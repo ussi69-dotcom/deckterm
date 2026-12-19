@@ -63,7 +63,7 @@ const SIGNIN_COOKIE_ATTRIBUTES = "Path=/; HttpOnly; Secure; SameSite=Lax";
 /** The first byte of every sealed value. */
 export const SIGNIN_COOKIE_VERSION = 0x01;
 /** The longest sealed value open() looks at, in characters. A value with a
- * return_to of 2,048 characters is about 3,250. */
+ * return_to of 2,048 characters is about 3,200; one without, about 480. */
 export const SIGNIN_COOKIE_MAX_LENGTH = 3_600;
 /** How long a key seals new cookies before it is replaced. */
 export const SIGNIN_KEY_ROTATION_MS = 60 * 60 * 1000;

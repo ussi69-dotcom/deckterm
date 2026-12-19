@@ -274,15 +274,15 @@ here so a reviewer can check it:
 
 | Route | Method | Who | What it does |
 | --- | --- | --- | --- |
-| `/auth/login` | GET | anyone, rate-limited | Creates a login transaction, sets the transaction cookie, redirects to the issuer. Optional `return_to` (a same-site path). (review: no invitation parameter) |
-| `/auth/callback` | GET | the issuer's redirect, rate-limited | Consumes the transaction, runs the code exchange and all checks, resolves the person, creates the session and redirects to `return_to`, or answers with the "not invited" page (5.2 step 6). |
+| `/auth/login` | GET | anyone, rate-limited | Seals a new sign-in in progress into the sign-in cookie (nothing is stored on the server), redirects to the issuer. Optional `return_to` (a same-site path). (review: no invitation parameter) |
+| `/auth/callback` | GET | the issuer's redirect, rate-limited | Opens the sign-in cookie of its own request, takes it once, runs the code exchange and all checks, resolves the person, creates the session and redirects to `return_to`, or answers with the "not invited" page (5.2 step 6). |
 | `/api/auth/logout` | POST | signed-in | Revokes the session server-side, clears the cookie, returns `{ redirect }` with the issuer's sign-out address. Needs the `X-DeckTerm-Request` marker like every unsafe `/api/` call. |
 | `/api/auth/me` | GET | signed-in | Display name, e-mail (display only), role, session expiry. Never tokens. Does not count as activity. |
 | `/auth/signed-out` | GET | anyone | Static "you are signed out" page; also the post-logout redirect target registered in Entra. |
 | `/signin.html`, `/signin.js` | GET | anyone | Static pages for "account disabled", "sign-in failed", "too many attempts" and, before bootstrap only, the bootstrap token form. No inline script (CSP). |
 
 `/auth/*` routes are outside `/api/`, so the marker rule does not apply to them; they are GET-only and
-change nothing a cross-site page can exploit (the callback is bound to the browser's own transaction).
+change nothing a cross-site page can exploit (the callback is bound to the browser's own sign-in cookie).
 
 **Hygiene on every `/auth/*` and `/api/auth/*` response (review):** `Cache-Control: no-store` and
 `Referrer-Policy: no-referrer` (this overrides the global `same-origin` policy,
@@ -317,14 +317,28 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
   address, the gate host's own address counts. Never further left and never twice, so a client still
   cannot pick its bucket; a listed host is trusted to append honestly. With the list empty the rule is
   exactly the one above.
-- **Stored login transactions:** they expire after 10 minutes; at most 1,000 exist at once. A new
-  transaction first deletes expired rows; if the table is still full, the oldest sign-in in progress is
-  deleted to make room, and one `auth.signin.evicted` row (inside the audit caps below) records how many
-  went. A full table never refuses a sign-in. The first version answered 503 there, and that let anyone
-  who kept the table full lock every person out: 20 requests a minute from five addresses fill 1,000
-  rows in ten minutes and keep them full. What is left: to push out one sign-in in progress, 1,000 newer
-  rows must arrive while it runs, which takes 50 addresses at the full rate for a sign-in of one minute
-  and more for a quicker one; the person whose row went is asked to sign in again.
+- **A sign-in in progress lives in an encrypted cookie; the server keeps nothing per start.** State,
+  nonce, PKCE verifier, `return_to`, the configuration fingerprint (5.6) and the expiry (10 minutes)
+  are sealed with AES-256-GCM into `__Host-deckterm_signin` (`backend/services/signin-cookie.ts`). The
+  key is made with Web Crypto at the first sign-in after start, is not extractable and lives only in the
+  process's memory, never on disk, in the database or in a backup; it is replaced every hour and the
+  previous key still opens, so no sign-in breaks at a replacement. Every cookie gets a fresh random
+  12-byte IV, and the key id plus a fixed label are authenticated with it, so any changed byte is
+  refused. The callback reads only its own request's cookie, so nothing another browser does can end a
+  person's sign-in in progress. Earlier releases kept each sign-in in progress as a row of the table
+  `oidc_login_transactions`, at most 1,000 at once, and a full table made room by dropping the oldest
+  row: someone who started sign-ins from many addresses could push out another person's sign-in before
+  it finished. That table is no longer written or read; it stays in the schema, and the revoke tool, the
+  start-up steps and the retention sweep still delete rows an earlier release left in it. The cookie
+  with its name and attributes is about 550 bytes, and about 3.3 KB with the longest `return_to` (2,048
+  characters), under the 4,096 bytes a browser keeps for one cookie.
+- **Single use:** a cookie cannot be deleted on the server, so the callback keeps an in-memory list of the
+  states it has taken (their SHA-256 only, at most 10,000, expired entries dropped first, then the
+  oldest). A state on the list is refused before any request to the issuer, and check and add are one
+  step, so two callbacks with one cookie cannot both pass. The list can only refuse a state it was given.
+  If it has forgotten one (it is full, or the process restarted, which also changes the key), a replay
+  still fails: the authorization code is single-use at the issuer and redeemable only with DeckTerm's
+  certificate and the verifier, and the state and the nonce must match.
 - **Audit growth:** failed sign-ins write a deny row only for the first 5 failures per address per minute
   and at most 60 deny rows per minute overall; beyond that DeckTerm counts and writes one
   `auth.signin.suppressed` row per minute with the number suppressed. So failed attempts add at most
@@ -336,10 +350,11 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
 
 1. **Start.** `GET /auth/login` creates fresh random values for state, nonce and the PKCE code
    verifier (oauth4webapi's `generateRandomCodeVerifier` and `calculatePKCECodeChallenge` for PKCE;
-   state and nonce from the same kind of 32-byte random value) and stores them in a new row of
-   `oidc_login_transactions`, keyed by the SHA-256 hash of a random transaction handle, together with the
-   configuration fingerprint (5.6) (review). The handle goes to the browser in `__Host-deckterm_login`
-   (HttpOnly, Secure, `SameSite=Lax`, `Path=/`, `Max-Age=600`). Redirect to the issuer's
+   state and nonce from the same kind of 32-byte random value) and seals them, with `return_to`, the
+   configuration fingerprint (5.6) and the expiry, into `__Host-deckterm_signin` (HttpOnly, Secure,
+   `SameSite=Lax`, `Path=/`, `Max-Age=600`, no `Domain`; 5.1). Nothing is written to the database
+   except deny rows within the caps of 5.1. A browser that still holds `__Host-deckterm_login`, the
+   cookie of earlier releases, has it cleared. Redirect to the issuer's
    authorization endpoint with `client_id`, `response_type=code`, `response_mode=query`,
    `scope=openid profile` (`oid` needs the `profile` scope — Microsoft Learn, token claims reference),
    `code_challenge` with `S256`, `state`, `nonce`, and the configured `redirect_uri` (review: the
@@ -347,14 +362,21 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
 2. **Why `response_mode=query`.** Microsoft recommends `form_post` in some cases, and the default for a
    code-only request is `query` (Microsoft Learn, authorization code flow). A `form_post` answer is a
    cross-site POST, and a `SameSite=Lax` cookie is sent cross-site only on top-level navigations
-   (MDN, Set-Cookie: SameSite), so the transaction cookie would be missing. `query` is a top-level GET
+   (MDN, Set-Cookie: SameSite), so the sign-in cookie would be missing. `query` is a top-level GET
    and keeps the cookie. RFC 9700 §4.2 lists `form_post` as one further measure against Referer leaks;
    here `Referrer-Policy: no-referrer` and the single-use state cover that risk (review).
-3. **Return.** `GET /auth/callback` reads the transaction cookie, deletes the matching transaction row in
-   the same database transaction that reads it (single use: a replayed callback finds nothing), checks
-   its 10-minute expiry and its configuration fingerprint, then calls
-   `validateAuthResponse(as, client, url, state)` (review: fingerprint).
-4. **Exchange.** `authorizationCodeGrantRequest` with the stored code verifier and the certificate
+3. **Return.** `GET /auth/callback` reads exactly one `__Host-deckterm_signin` and opens it. In order:
+   no cookie is `state_invalid`, or `server_restarted` when the browser still holds
+   `__Host-deckterm_login` (a sign-in started before an upgrade; that cookie is cleared); a value of a key
+   this process does not hold (DeckTerm restarted since the start) is `server_restarted`, any other value
+   that does not open is `state_invalid`, and both clear the cookie; a `state` in the answer that is not
+   the cookie's own (compared in constant time) is `state_invalid` and leaves the sign-in and its cookie
+   alone, so another tab's answer or an address someone made up does not end it; past the 10-minute
+   expiry is `transaction_expired`, another configuration fingerprint `config_changed`, a state already
+   taken (5.1, single use) `state_invalid`, each clearing the cookie. From then on the cookie is cleared
+   whatever happens, and the callback calls `validateAuthResponse(as, client, url, state)` (review:
+   fingerprint).
+4. **Exchange.** `authorizationCodeGrantRequest` with the cookie's code verifier and the certificate
    client assertion (section 8), then `processAuthorizationCodeResponse` with `expectedNonce` and
    `requireIdToken`, then `validateApplicationLevelSignature` against the issuer's published keys
    (review: certificate only).
@@ -378,13 +400,14 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
 7. **Session.** Create a fresh session (never reuse a handle presented before sign-in). The insert runs
    in one database transaction that first re-checks that the user is still enabled and that the identity
    row still maps this triple to the same user; if either changed since step 6, nothing is inserted and
-   the sign-in fails (review). Then set `__Host-deckterm_session`, delete the transaction cookie, write
+   the sign-in fails (review). Then set `__Host-deckterm_session`, clear the sign-in cookie, write
    an `auth.signin` audit row, and redirect to `return_to` if it is a relative path starting with a
    single `/` (no `//`, no backslash, no scheme), otherwise to `/`.
 
 Every other failure ends on `/signin.html?reason=<code>` with an audit row within the limits of 5.1
-(`auth.signin`, decision `deny`, reason such as `state_invalid`, `nonce_mismatch`, `token_invalid`,
-`audience_invalid`, `tenant_mismatch`, `user_disabled`, `config_changed`, `rate_limited`) (review).
+(`auth.signin`, decision `deny`, reason such as `state_invalid`, `server_restarted`,
+`transaction_expired`, `nonce_mismatch`, `token_invalid`, `audience_invalid`, `tenant_mismatch`,
+`user_disabled`, `config_changed`, `rate_limited`) (review).
 Audit rows never contain codes or tokens.
 
 ### 5.3 Where the session lives
@@ -488,8 +511,9 @@ Audit rows never contain codes or tokens.
 
 ### 5.5 Sign-out
 
-`POST /api/auth/logout` revokes the session, clears both cookies, closes the session's sockets and
-returns the issuer's `end_session_endpoint` with `post_logout_redirect_uri=<origin>/auth/signed-out`.
+`POST /api/auth/logout` revokes the session, clears the session cookie and the sign-in cookie (both
+names: `__Host-deckterm_signin` and the `__Host-deckterm_login` of earlier releases), closes the
+session's sockets and returns the issuer's `end_session_endpoint` with `post_logout_redirect_uri=<origin>/auth/signed-out`.
 Entra requires the post-logout address to match one of the app's registered redirect URIs (Microsoft
 Learn, OIDC protocol, "Send a sign-out request"), so the administrator registers it (section 9).
 Front-channel logout (Entra calling DeckTerm in a hidden frame when the person signs out elsewhere) is
@@ -497,11 +521,14 @@ not used: DeckTerm's CSP forbids being framed, and the cross-site frame would no
 
 ### 5.6 Configuration fingerprint (review)
 
-Every session and every login transaction records a fingerprint: the SHA-256 of the issuer, tenant id,
-client ID and subject-claim kind (`oid` in version 1). At start-up DeckTerm revokes every session
-(reason `config_changed`) and deletes every login transaction whose fingerprint differs from the current
-configuration, and the callback refuses a transaction with another fingerprint. So pointing an install at
-another tenant or app registration can never leave sessions from the old one alive.
+Every session records a fingerprint: the SHA-256 of the issuer, tenant id, client ID and subject-claim
+kind (`oid` in version 1). A sign-in in progress carries the fingerprint inside its sealed cookie (5.1).
+At start-up DeckTerm revokes every session (reason `config_changed`) whose fingerprint differs from the
+current configuration, and deletes such rows an earlier release left in the old table of sign-ins in
+progress. A configuration change needs a restart, and a restart makes a new cookie key, so a sign-in in
+progress at that moment ends with `server_restarted`; the callback also refuses a cookie sealed under
+another fingerprint (`config_changed`), a second guard that keeps this rule testable. So pointing an
+install at another tenant or app registration can never leave sessions from the old one alive.
 
 ## 6. Identity, tenant, admission and roles
 
@@ -722,19 +749,19 @@ object IDs come from the colleagues themselves through the "not invited" page (r
 | --- | --- | --- |
 | I1 | Identity is `('oidc', issuer, 'oid:<object id>')`; the claim kind is part of the key; e-mail is never a lookup key; the `oidc` resolver ignores issuer-less rows and `users.id` equality (review) | `foundation-users-state.test.ts`: "I1 (e-mail is never a lookup key): oidc e-mail changed keeps the same user", "I1 (e-mail is never a lookup key): same e-mail, different oid is unknown", "I1 (the resolver ignores issuer-less rows): issuer-less oidc row never matches", "I1 (no users.id fallback): users.id equal to subject never matches", "I1 (the claim kind is part of the key): a sub-kind identity never matches an oid-kind one with the same value" (O4) |
 | I2 | Tenant pinned: exact discovery issuer, exact `iss`, `tid` and `iss`/`tid` consistency; multi-tenant issuers refused | `oidc-config.test.ts` refusals; `oidc-client.test.ts` "wrong tenant issuer", "tid mismatch", "discovery issuer mismatch" (O1, O2) |
-| I3 | State single-use and bound to the browser; nonce checked; PKCE S256; the authorization request carries `client_id` (review) | `oidc-client.test.ts` "state mismatch", "verifier mismatch: PKCE is always sent and checked", "authorization URL carries client_id, S256, state and nonce", "an old, validly signed ID token inside a new, valid transaction is refused (nonce)" (review); `foundation-oidc-signin.test.ts` "replayed callback fails and writes a deny row", "callback with another browser's transaction fails" (O2, O5) |
+| I3 | State single-use and bound to the browser; nonce checked; PKCE S256; the authorization request carries `client_id` (review); a sign-in in progress is sealed in its own browser's cookie, and no other browser's requests can end it | `oidc-client.test.ts` "state mismatch", "verifier mismatch: PKCE is always sent and checked", "authorization URL carries client_id, S256, state and nonce", "an old, validly signed ID token inside a new, valid transaction is refused (nonce)" (review); `foundation-oidc-signin.test.ts` "replayed callback fails and writes a deny row", "callback with another browser's transaction fails", "two callbacks with the same cookie at the same time make at most one session and one token request", "a replay the replay list has forgotten is refused by the provider", "a changed byte in the cookie is refused with state_invalid before any call to the token endpoint", "a sign-in in progress survives a thousand newer sign-ins from fifty addresses" (and its case behind a gate); `signin-cookie.test.ts` "a changed byte at any position of a sealed value is refused", "the replay list never refuses a state it was not given" (O2, O5) |
 | I4 | ID token: signature verified with the issuer's keys, `alg` pinned (never `none`), exactly one audience equal to the client ID, `azp` equal to the client ID when present, `exp`/`nbf` with the library's 30 s tolerance (oauth4webapi docs, `clockTolerance`) (review) | `oidc-client.test.ts` "alg none", "signed by unknown key", "wrong audience", "two audiences including ours are refused", "azp present and different is refused", "expired", "future nbf" (O2) |
-| I5 | No tokens in the browser or the database: cookies hold random handles; the DB stores only SHA-256 of handles; IdP tokens are discarded after the callback | `auth-sessions-state.test.ts` "raw handle never stored (scan every column)"; `foundation-oidc-http.test.ts` and `foundation-oidc-signin.test.ts` "no token, code or key material in any response body, cookie or audit row" (O3, O5) |
+| I5 | No tokens in the browser or the database: cookies hold a random handle or a value only the running server can open (the sealed sign-in in progress, whose key never leaves the process's memory); the DB stores only SHA-256 of handles; IdP tokens are discarded after the callback | `auth-sessions-state.test.ts` "raw handle never stored (scan every column)"; `foundation-oidc-http.test.ts` and `foundation-oidc-signin.test.ts` "no token, code or key material in any response body, cookie or audit row"; `signin-cookie.test.ts` "seal then open gives the same values back, with and without a return address", "the key is AES-GCM 256 and not extractable; every cookie gets a fresh random 12-byte IV and the key id plus a fixed label as additional data" (O3, O5) |
 | I6 | Validity is checked at every use: every HTTP request, the atomic touch, and input on a socket; revocation is immediate for HTTP and WebSocket; per-session timers close sockets at expiry; the sweep is only a backstop (review) | `auth-sessions-state.test.ts` "touch on a revoked, expired, idle or disabled-user session changes nothing and reports it"; `foundation-oidc-http.test.ts` "old cookie after logout is 401"; `oidc-socket-sessions.test.ts` "revoked session ⇒ close 4401: at once through endSession, and by the sweep when another writer revoked it", "input after expiry is not delivered and closes the socket", "timer closes sockets at idle expiry with the sweep disabled", "in company sign-in mode an upgrade whose actor has no session id is refused (fail closed); with sign-in off nothing changes"; `foundation-oidc-ws.test.ts` "sign-out closes the session's sockets with 4401 within a second; the terminal keeps running and re-attaches after signing in again" (O3, O5, O6, integrated review) |
 | I7 | Disabled wins: no new session, existing sessions revoked, terminals killed; enabling a person again ends, in the same transaction, any session left from before the disable; session creation re-checks enabled user and identity mapping in the insert's transaction (review) | `foundation-oidc-signin.test.ts` "disabled user gets no session", "user disabled between resolve and insert gets no session", "identity re-mapped between resolve and insert gets no session"; `foundation-oidc-ws.test.ts` "disable kills terminals and closes sockets", "a disable whose sign-in revoke fails still closes the person's sockets with 4401, ends their terminals and reports the failure", "enabling a person again ends the sign-in sessions left from before the disable, with the revoke row" (O5, O6, review round 2 and its re-check) |
-| I8 | After bootstrap an uninvited person gets no session and nothing is stored about them; before bootstrap the only session without a user can reach only sign-out, status and bootstrap, and gets only the short health answer (status and release); anonymous requests cannot grow the database or the audit log without bound (rate limits, transaction cap, audit cap) (review) | `foundation-oidc-signin.test.ts` "uninvited person after bootstrap: 403 page with escaped name and object ID, no session row, no user row, audit row without subject", "21st login per address per minute is 429, and the callback has its own count", "deny audit rows are capped per address, then one auth.signin.suppressed row for the minute"; `foundation-oidc-http.test.ts` "pre-bootstrap session is 403 on settings, terminals, files and tasks", "before bootstrap, wrong setup tokens from one waiting session leave at most five deny rows a minute, then one count row (review of the integrated pass, F5)"; `signin-limits.test.ts` "deny audit rows: 5 per address and 60 overall per minute, then one suppressed-count row"; `auth-sessions-state.test.ts` "transaction table cap: expired rows go first, then the oldest sign-in in progress makes room"; `foundation-oidc-signin.test.ts` "a full table of sign-ins in progress does not stop a new sign-in: the oldest one makes room, and audit rows within the caps say so"; `health-allowlist.test.ts` "company sign-in: only a session with a person gets the full health answer; a waiting, a revoked and an expired session get status and release, and both answers are no-store (review round 2)" (O3, O5, integrated review) |
+| I8 | After bootstrap an uninvited person gets no session and nothing is stored about them; before bootstrap the only session without a user can reach only sign-out, status and bootstrap, and gets only the short health answer (status and release); anonymous requests cannot grow the database or the audit log without bound (rate limits, audit cap; a sign-in start writes nothing) (review) | `foundation-oidc-signin.test.ts` "uninvited person after bootstrap: 403 page with escaped name and object ID, no session row, no user row, audit row without subject", "21st login per address per minute is 429, and the callback has its own count", "deny audit rows are capped per address, then one auth.signin.suppressed row for the minute"; `foundation-oidc-http.test.ts` "pre-bootstrap session is 403 on settings, terminals, files and tasks", "before bootstrap, wrong setup tokens from one waiting session leave at most five deny rows a minute, then one count row (review of the integrated pass, F5)"; `signin-limits.test.ts` "deny audit rows: 5 per address and 60 overall per minute, then one suppressed-count row"; `foundation-oidc-signin.test.ts` "a sign-in start stores nothing"; `signin-cookie.test.ts` "the replay list takes a state once, keeps at most 10,000 entries and forgets the oldest first"; `health-allowlist.test.ts` "company sign-in: only a session with a person gets the full health answer; a waiting, a revoked and an expired session get status and release, and both answers are no-store (review round 2)" (O3, O5, integrated review) |
 | I9 | Browser boundary unchanged: Origin first, marker on unsafe `/api/` (including logout), CSP unchanged, WebSocket Origin before auth; `no-store` and `no-referrer` on sign-in routes; no query string in logs (review) | existing `browser-boundary.test.ts` and `ws-auth-boundary.test.ts` stay green; new cases `foundation-oidc-http.test.ts` "logout without marker is 403", "every /auth/* and /api/auth/* response has Cache-Control: no-store and Referrer-Policy: no-referrer"; `ws-auth-boundary.test.ts` "a server started in OIDC mode refuses every WebSocket upgrade without a sign-in session, whatever other actor source it carries (company sign-in, slices O5b and O6)", "OIDC mode: the upgrade needs the session cookie, the Origin check comes before any session lookup, and Bearer is refused (company sign-in, slice O6)"; `foundation-oidc-signin.test.ts` "callback logs no code or state on success or failure", "every route registered under /auth/ is on the explicit list of public sign-in routes" (O5, O6, integrated review) |
 | I10 | Fail-closed configuration (refusals in section 7) | `oidc-config.test.ts` one case per refusal; `startup-failure.test.ts` "OIDC with DECKTERM_LEGACY_NO_BOOTSTRAP=1 refuses to start" (O1) |
 | I11 | Secrets never reach shells, logs, audit or the env-info route | `terminal-env.test.ts` "DECKTERM_OIDC_* are stripped from a shell"; `foundation-env-info.test.ts` "GET /api/settings/env-info: no OIDC key path or value"; `foundation-oidc-http.test.ts` "no token, code or key material in any response body, cookie or audit row", "Setup doctor with company sign-in: a member's call opens no key or certificate file and no line names a sign-in file; the owner's still says what is wrong (review of the integrated pass, F3)" (O1, O5, integrated review) |
 | I12 | Cloudflare Access and legacy installs unchanged; no OIDC work at start-up when the flag is unset, except ending sign-in sessions left in the database (I15) | full `bun run test:unit` green at every slice; `startup-failure.test.ts` "flag unset performs no discovery fetch: with company sign-in not switched on, start-up makes no request"; `oidc-config.test.ts` "flag unset returns null and reads no file" (every slice) |
 | I13 | No open redirect: `return_to` is a same-site path only | `foundation-oidc-signin.test.ts` "absolute, protocol-relative and backslash return_to fall back to /" (O5) |
 | I14 | Bootstrap in OIDC mode: token only; owner gets an opaque id and a full-triple identity | `foundation-oidc-bootstrap.test.ts` (O4) |
-| I15 | A configuration change ends old sessions and transactions (fingerprint) (review) | `auth-sessions-state.test.ts` "start-up revokes sessions and deletes transactions with another fingerprint"; `foundation-oidc-signin.test.ts` "callback with a transaction from another configuration fails" (O3, O5) |
+| I15 | A configuration change ends old sessions and sign-ins in progress (fingerprint, and a new cookie key at the restart) (review) | `auth-sessions-state.test.ts` "start-up revokes sessions and deletes rows of sign-ins in progress with another fingerprint"; `foundation-oidc-signin.test.ts` "a sign-in started before a restart ends with server_restarted"; `signin-cookie.test.ts` "the callback refuses a sign-in sealed under another configuration with config_changed, before any call to the identity provider" (O3, O5) |
 | I16 | Only real activity extends the idle time: terminal input that delivers at least one character and requests carrying the activity header; polling does not (review) | `foundation-oidc-http.test.ts` "request without X-DeckTerm-Active does not move idle_expires_at, with it does"; `oidc-socket-sessions.test.ts` "resize, ping, output and empty input do not extend, input does (at most once a minute)", "only a message that delivers at least one character counts as input"; `foundation-oidc-ws.test.ts` "only input that delivers at least one character extends the session's idle time"; `web/api-client.test.js` "header only within 60 s of a trusted input event" (O5, O6, O7) |
 | I17 | In OIDC mode the isolation plan's guard applies to adding people by object ID (review) | `foundation-oidc-users.test.ts` "with isolation off and no trusted team, adding by object ID is 409 team_requires_isolation" (O4, after isolation slice I1) |
 | I18 | Every sign-in, sign-out, revoke and add-a-person step leaves one audit row with the canonical actor id; failures within the caps of 5.1; a sign-in, a sign-out, the revoke of a disable and the start-up revokes commit together with their audit row, in one transaction | assertions inside O4, O5, O6 tests; `foundation-oidc-http.test.ts` "the revoke row of a disable names the administrator who disabled the person (review of the integrated pass, F4)"; `foundation-oidc-signin.test.ts` "a sign-in whose audit row cannot be written leaves no session and sets no session cookie", "a start-up revoke whose audit row cannot be written changes nothing (one transaction)"; `foundation-oidc-ws.test.ts` "a sign-out whose audit row cannot be written answers 500, leaves the session as it was and still closes its sockets with 4401" |
@@ -744,6 +771,8 @@ object IDs come from the colleagues themselves through the "not invited" page (r
 - Answers the terminal emulator sends by itself (cursor position, device attributes) travel as input and so count as activity: a program that asks in a loop keeps an unattended tab's session from going idle; the absolute lifetime still ends it.
 - An older sign-in answer that completes while a second tab started a sign-in clears that tab's sign-in cookie; the second tab then starts again (no account is mixed up).
 - The audit caps of 5.1 are per surface (the sign-in routes, bootstrap); a shared ceiling comes with the slice that reads the client's address behind the reverse proxy.
+- A restart ends every sign-in in progress (`server_restarted`, "DeckTerm restarted while you were signing in. Sign in again."): the cookie key lives only in the process's memory. Entra usually signs the person in again without a prompt.
+- The attempt limits of 5.1 count per address, so everyone DeckTerm counts as one address shares one allowance: outside `nginx` mode, behind a gate whose hosts are not all in `DECKTERM_SIGNIN_GATE_ADDRESSES`, or behind one office address, 20 sign-in starts in a minute from that address make the route answer 429 for all of them until the minute ends.
 
 ## 11. Tests without a tenant
 

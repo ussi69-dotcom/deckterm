@@ -1600,6 +1600,19 @@ example on mobile data) signs in normally. If the colleague also gets "Too many
 sign-in attempts", the addresses in the setting are not the ones nginx sees:
 compare them with the addresses in nginx's access log.
 
+**Behind a gate, sign in once with a long address.** A sign-in in progress
+travels in a cookie of up to about 3.3 KB, and a gate that limits the size of
+request headers below that breaks sign-ins that return to a long address. Print
+a sign-in address that returns to a page address of about 2,000 characters:
+
+```bash
+printf 'https://%s/auth/login?return_to=/?check=%s\n' '<public address>' "$(head -c 2000 /dev/zero | tr '\0' a)"
+```
+
+Open it in a browser and sign in. You land on DeckTerm (the address ends in
+`check=aaa...`). If you get `state_invalid` instead, the gate dropped or cut the
+cookie: raise its request header limit.
+
 ### 8.6 Switch it on and make the first owner
 
 With the installer (8.0) DeckTerm is already running, and the command it printed
@@ -1844,6 +1857,7 @@ log); it keeps an audit row with the reason only.
 | `rate_limited` | "Too many sign-in attempts" | Wait one minute. If it happens to many people at once, nginx probably does not send `X-Forwarded-For`, or DeckTerm sits behind a gate whose host addresses are not all in `DECKTERM_SIGNIN_GATE_ADDRESSES` (8.5). People who share one outside address (an office behind one NAT address) share one allowance. |
 | `state_invalid` | The sign-in was used already, or started in another browser or tab | Sign in again from the same browser. If it always happens: the person must open the same host name as in `DECKTERM_OIDC_REDIRECT_URI`, over HTTPS, and the proxy must pass cookies. |
 | `transaction_expired` | The sign-in took longer than ten minutes | Sign in again. |
+| `server_restarted` | "DeckTerm restarted while you were signing in" | Sign in again. A sign-in in progress lives in a cookie that only the running DeckTerm can open, so every restart (an update, a crash, a configuration change) ends the sign-ins that were in progress at that moment. If it happens without a restart, check that only one DeckTerm answers the public address. |
 | `config_changed` | The sign-in settings changed meanwhile | Sign in again (the tenant, client ID or issuer changed and DeckTerm restarted). |
 | `bootstrap_complete` | DeckTerm got its owner meanwhile | Sign in again. |
 | `identity_changed`, `user_missing` | The account changed meanwhile | Sign in again. |
@@ -1861,10 +1875,11 @@ log); it keeps an audit row with the reason only.
 
 Two other answers are full pages, not codes: "You do not have a DeckTerm account
 yet" (add the person, 8.7) and "Too many sign-in attempts" (the 21st start of a
-sign-in from one address within a minute). DeckTerm keeps at most 1,000 sign-ins
-in progress: a new one that finds the table full takes the place of the oldest,
-whose person is asked to sign in again, and the audit trail counts them in
-`auth.signin.evicted` rows.
+sign-in from one address within a minute). A sign-in in progress is kept in an
+encrypted cookie in the person's own browser, not on the server, so other
+people's sign-ins never end it; starting a sign-in writes nothing to the
+database. Audit rows named `auth.signin.evicted` come only from earlier
+releases.
 
 ## 9. Care for the host
 
