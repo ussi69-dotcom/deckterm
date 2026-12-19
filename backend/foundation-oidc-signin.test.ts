@@ -82,6 +82,8 @@ let allowedRoot: string;
 let credentialDir: string;
 let privateKeyPem: string;
 let fingerprint: string;
+/** The company sign-in settings the app was built with. */
+let oidcEnv: Record<string, string>;
 let issuer: TestIssuer;
 let serverModule: any;
 let app: {
@@ -258,7 +260,7 @@ beforeAll(async () => {
   const certFile = join(credentialDir, "client-cert.pem");
   await writeFile(keyFile, credential.privateKeyPem, { mode: 0o600 });
   await writeFile(certFile, credential.certificatePem, { mode: 0o644 });
-  const oidcEnv = {
+  oidcEnv = {
     DECKTERM_OIDC_REQUIRED: "1",
     DECKTERM_OIDC_PROFILE: "entra",
     DECKTERM_OIDC_ISSUER: ISSUER,
@@ -905,6 +907,43 @@ test("21st login per address per minute is 429, and the callback has its own cou
     expect(neighbour.res.status).toBe(302);
   } finally {
     delete process.env.DECKTERM_PUBLISH_MODE;
+  }
+});
+
+test("behind a gate in front of the local proxy, the entry the gate appended counts (DECKTERM_SIGNIN_GATE_ADDRESSES)", async () => {
+  // The gate's host is 203.0.113.50: the local proxy appends it, and the gate
+  // appended the person's own address just before it. The list comes from
+  // the validated configuration, so this test builds an app from one.
+  const gateConfig = await serverModule.loadOidcSignInConfig({
+    ...oidcEnv,
+    DECKTERM_SIGNIN_GATE_ADDRESSES: "203.0.113.50",
+  });
+  if (!gateConfig) throw new Error("the gate test configuration did not validate");
+  const ownApp = app;
+  const savedMode = process.env.DECKTERM_PUBLISH_MODE;
+  app = serverModule.createWebApp({
+    oidcClock: clockNow,
+    oidcClient: createOidcClient(gateConfig, { fetch: (url, init) => issuer.fetch(url, init) }),
+    oidcBeforeSessionInsert: () => raceHook(),
+  });
+  process.env.DECKTERM_PUBLISH_MODE = "nginx";
+  try {
+    const login = (forwardedFor: string) =>
+      send("/auth/login", { peer: "127.0.0.1", headers: { "x-forwarded-for": forwardedFor } });
+    for (let i = 0; i < 20; i += 1) {
+      expect((await login("198.51.100.1, 203.0.113.50")).res.status).toBe(302);
+    }
+    expect((await login("198.51.100.1, 203.0.113.50")).res.status).toBe(429);
+    // A colleague on another network, behind the same gate, is not locked out.
+    expect((await login("198.51.100.2, 203.0.113.50")).res.status).toBe(302);
+    // An entry the person wrote does not move them out of their bucket.
+    expect((await login("10.0.0.1, 198.51.100.1, 203.0.113.50")).res.status).toBe(429);
+  } finally {
+    app = ownApp;
+    if (savedMode === undefined) delete process.env.DECKTERM_PUBLISH_MODE;
+    else process.env.DECKTERM_PUBLISH_MODE = savedMode;
+    // Back to the configuration the other tests' app was built with.
+    await serverModule.loadOidcSignInConfig(oidcEnv);
   }
 });
 

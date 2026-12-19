@@ -66,6 +66,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `DECKTERM_SESSION_MAX_HOURS` | `12` | Company sign-in: every sign-in ends after this many hours (1 to 168). |
 | `DECKTERM_OIDC_PROFILE` | `entra` | The only profile in this version. |
 | `DECKTERM_OIDC_DEV_ALLOW_HTTP` | unset | Plain http only for the development issuer (section 8.11). |
+| `DECKTERM_SIGNIN_GATE_ADDRESSES` | unset | Company sign-in behind a gate in front of the local TLS proxy (publish mode `nginx`), such as the connectors of the Microsoft Entra application proxy: the exact IP addresses of the gate's hosts, separated by commas, at most 16 (no ranges, host names or ports). When the last `X-Forwarded-For` entry is one of them, sign-in attempts count against the entry the gate added before it, so each person keeps their own allowance of 20 a minute. A malformed value refuses to start; outside `nginx` mode it has no effect and start-up warns (section 8.5 of the install guide). |
 | `DECKTERM_RUNTIME_ENV` | unset | `development` marks a development instance (no sign-in needed). Never on a real server. |
 | `DECKTERM_LEGACY_NO_BOOTSTRAP` | unset | `1` switches database authorization off in development, CI and tests only; elsewhere it is ignored with a warning. |
 

@@ -305,7 +305,16 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
   `DECKTERM_PUBLISH_MODE=nginx` with a loopback peer the **rightmost** `X-Forwarded-For` entry (the one
   the local proxy appended) is used, never the leftmost. A forged header can only shift a rate-limit
   bucket, never an identity. The counters live in memory, like the existing terminal rate limiter
-  (`backend/services/terminal-rate-limiter.ts`).
+  (`backend/services/terminal-rate-limiter.ts`). **Behind a gate** in front of the local proxy (a second
+  proxy, such as the connectors of the Microsoft Entra application proxy, which add the client address
+  they saw at the end of `X-Forwarded-For`), the rightmost entry is the gate host's own address, and the
+  whole company would share one bucket. `DECKTERM_SIGNIN_GATE_ADDRESSES` lists the gate hosts' exact
+  addresses (at most 16; a malformed list refuses the start, a list outside `nginx` mode is a warning):
+  when the rightmost entry equals one of them by value, the entry directly before it counts, the one the
+  gate appended, without a port and in canonical form; when there is no such entry or it is not an
+  address, the gate host's own address counts. Never further left and never twice, so a client still
+  cannot pick its bucket; a listed host is trusted to append honestly. With the list empty the rule is
+  exactly the one above.
 - **Stored login transactions:** they expire after 10 minutes; at most 1,000 exist at once. A new
   transaction first deletes expired rows; if the table is still full, the oldest sign-in in progress is
   deleted to make room, and one `auth.signin.evicted` row (inside the audit caps below) records how many

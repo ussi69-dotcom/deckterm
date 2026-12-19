@@ -1288,8 +1288,10 @@ installed this way as on any other.
 server design: your own TLS reverse proxy on this server, reached directly or
 over the company network. Whether DeckTerm behind Microsoft's Entra application
 proxy (the "gate" of `docs/plans/2026-12-12-company-server-exposure-design.md`)
-keeps this publish mode, and from which address behind that gate it counts
-sign-in attempts, is still open with the owner and the company's network team.
+keeps this publish mode is still open with the owner and the company's network
+team. How DeckTerm counts sign-in attempts behind such a gate is settled: list
+the gate hosts' addresses in `DECKTERM_SIGNIN_GATE_ADDRESSES` (8.4, 8.5). The
+installer does not write that setting; add it to the settings file by hand.
 
 ### 8.0a The same by hand
 
@@ -1496,6 +1498,7 @@ DECKTERM_OIDC_CLIENT_CERT_FILE=<home>/.config/deckterm/deckterm-oidc-cert.pem
 | `DECKTERM_SESSION_IDLE_MINUTES` | Optional. Minutes without real use after which a sign-in ends (8.8). Default `120`, at least `5`. | `120` |
 | `DECKTERM_SESSION_MAX_HOURS` | Optional. Hours after which every sign-in ends. Default `12`, from `1` to `168`. | `12` |
 | `DECKTERM_OIDC_PROFILE` | Optional. The only profile in this version is `entra`, the default. | `entra` |
+| `DECKTERM_SIGNIN_GATE_ADDRESSES` | Optional, only with a gate in front of nginx (8.5). The exact IP addresses of the gate's hosts, separated by commas, at most 16; no ranges, host names or ports. A malformed value refuses to start; outside publish mode `nginx` it has no effect and the log shows a warning. | `192.0.2.10,192.0.2.11` |
 | `TRUSTED_ORIGINS` | Required: the exact public origin people open. | `https://deckterm.example.com` |
 
 With `DECKTERM_OIDC_REQUIRED=1` DeckTerm also refuses to start together with
@@ -1562,11 +1565,28 @@ Use the nginx example of 8.0 with three additions for company sign-in:
   request headers (passed unchanged), and `X-Forwarded-For` as above: in
   `nginx` mode DeckTerm counts sign-in attempts per address using the last entry
   of that header, the one nginx appends. Without it, every colleague shares one
-  allowance of 20 sign-ins a minute. With a second proxy in front of nginx, that
-  last entry is the second proxy's address.
+  allowance of 20 sign-ins a minute. With a second proxy in front of nginx (a
+  "gate", such as the connectors of the Microsoft Entra application proxy), that
+  last entry is the gate host's address, and everyone behind the gate would
+  again share one allowance. Put the gate hosts' addresses in
+  `DECKTERM_SIGNIN_GATE_ADDRESSES` (8.4): when the last entry is one of them,
+  DeckTerm counts against the entry just before it, the person's address that
+  the gate added. It never reads further left, because a browser can write
+  anything there. List only hosts you run: DeckTerm trusts a listed host to add
+  the real address. People who share one outside address (an office network
+  behind one NAT address) still share one allowance.
 - **WebSocket upgrade:** `Upgrade` and `Connection` as above, HTTP/1.1, no
   buffering and long timeouts, as 8.0 says. Terminals use the same session
   cookie over the WebSocket.
+
+**Behind a gate, check the count once.** With `DECKTERM_SIGNIN_GATE_ADDRESSES`
+set and DeckTerm restarted, one person starts sign-in 21 times within a minute:
+open `https://<public address>/auth/login` in the browser, stop at Microsoft's
+sign-in page and open the address again. The 21st time DeckTerm shows "Too many
+sign-in attempts". In that same minute a colleague on another network (for
+example on mobile data) signs in normally. If the colleague also gets "Too many
+sign-in attempts", the addresses in the setting are not the ones nginx sees:
+compare them with the addresses in nginx's access log.
 
 ### 8.6 Switch it on and make the first owner
 
@@ -1809,7 +1829,7 @@ log); it keeps an audit row with the reason only.
 | Reason code | What the person sees | What the administrator does |
 |---|---|---|
 | `user_disabled` | "Your DeckTerm account is turned off" | Intended after offboarding. Otherwise Settings → Users → Enable (needs isolation or a trusted team). |
-| `rate_limited` | "Too many sign-in attempts" | Wait one minute. If it happens to many people at once, nginx probably does not send `X-Forwarded-For` (8.5). |
+| `rate_limited` | "Too many sign-in attempts" | Wait one minute. If it happens to many people at once, nginx probably does not send `X-Forwarded-For`, or DeckTerm sits behind a gate whose host addresses are not all in `DECKTERM_SIGNIN_GATE_ADDRESSES` (8.5). People who share one outside address (an office behind one NAT address) share one allowance. |
 | `state_invalid` | The sign-in was used already, or started in another browser or tab | Sign in again from the same browser. If it always happens: the person must open the same host name as in `DECKTERM_OIDC_REDIRECT_URI`, over HTTPS, and the proxy must pass cookies. |
 | `transaction_expired` | The sign-in took longer than ten minutes | Sign in again. |
 | `config_changed` | The sign-in settings changed meanwhile | Sign in again (the tenant, client ID or issuer changed and DeckTerm restarted). |
@@ -1929,7 +1949,7 @@ most rows are about installing.
 
 | From | To | For |
 |---|---|---|
-| What stands in front of DeckTerm: people's browsers on the office or VPN network, or the hosts of a gate, such as the connectors of the Microsoft Entra application proxy (`docs/plans/2026-12-12-company-server-exposure-design.md`) | Port 443 of the TLS reverse proxy on the server (8.5) | The page and its live terminal connections (WebSockets) |
+| What stands in front of DeckTerm: people's browsers on the office or VPN network, or the hosts of a gate, such as the connectors of the Microsoft Entra application proxy (`docs/plans/2026-12-12-company-server-exposure-design.md`); list the gate hosts' addresses in `DECKTERM_SIGNIN_GATE_ADDRESSES` too, so that sign-in attempts are counted per person (8.5) | Port 443 of the TLS reverse proxy on the server (8.5) | The page and its live terminal connections (WebSockets) |
 | Administrators | SSH | Installing, upgrading, the root step |
 
 DeckTerm's own port listens on `127.0.0.1` and is never opened (9.1). A

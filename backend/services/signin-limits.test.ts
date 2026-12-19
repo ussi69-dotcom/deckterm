@@ -6,7 +6,9 @@ import {
   SIGNIN_TRACKED_ADDRESSES_MAX,
   SIGNIN_UNKNOWN_ADDRESS,
   SIGNIN_WINDOW_MS,
+  SIGNIN_GATE_ADDRESSES_MAX,
   createSigninLimits,
+  parseSigninGateAddresses,
   signinClientAddress,
 } from "./signin-limits";
 
@@ -150,5 +152,202 @@ describe("signin limits: review R3", () => {
       expect(limits.allowAttempt("callback", `new-callback-${i}`)).toBe(true);
     }
     expect(limits.allowAttempt("callback", "new-callback-x")).toBe(false);
+  });
+});
+
+// A gate in front of the local proxy (DECKTERM_SIGNIN_GATE_ADDRESSES): the
+// local proxy appends the gate host's address, and the gate appended the
+// person's address just before it. The list below is already canonical, as
+// the start-up check hands it over.
+describe("signin limits: a gate in front of the local proxy", () => {
+  const GATES = ["203.0.113.50", "2001:db8::50"];
+  const behind = (forwardedFor: string | null) =>
+    signinClientAddress({
+      peer: "127.0.0.1",
+      forwardedFor,
+      publishMode: "nginx",
+      gateAddresses: GATES,
+    });
+
+  test("the entry the gate appended counts; entries a client wrote never do", () => {
+    expect(behind("198.51.100.7, 203.0.113.50")).toBe("198.51.100.7");
+    expect(behind("198.51.100.7,203.0.113.50")).toBe("198.51.100.7");
+    expect(behind("forged, 198.51.100.7, 203.0.113.50")).toBe("198.51.100.7");
+    expect(behind("10.0.0.1, 198.51.100.7, 203.0.113.50")).toBe("198.51.100.7");
+    expect(behind("2001:db8::7, 2001:db8::50")).toBe("2001:db8::7");
+  });
+
+  test("a gate address with nothing usable before it counts as the gate host itself", () => {
+    for (const header of [
+      "203.0.113.50",
+      "garbage, 203.0.113.50",
+      " , 203.0.113.50",
+      ",203.0.113.50",
+      "<script>, 203.0.113.50",
+      "999.1.1.1, 203.0.113.50",
+      "gate.example.test, 203.0.113.50",
+      "198.51.100.7/24, 203.0.113.50",
+    ]) {
+      expect([header, behind(header)]).toEqual([header, "203.0.113.50"]);
+    }
+    expect(behind("2001:db8::50")).toBe("2001:db8::50");
+  });
+
+  test("the appended entry may carry a port; it counts against its address", () => {
+    expect(behind("198.51.100.7:51234, 203.0.113.50")).toBe("198.51.100.7");
+    expect(behind("[2001:db8::7]:443, 203.0.113.50")).toBe("2001:db8::7");
+    expect(behind("[2001:db8::7], 203.0.113.50")).toBe("2001:db8::7");
+    expect(behind("[2001:0DB8::7]:443, 2001:db8::50")).toBe("2001:db8::7");
+    // Brackets belong to IPv6 only.
+    expect(behind("[198.51.100.7]:443, 203.0.113.50")).toBe("203.0.113.50");
+  });
+
+  test("addresses are compared by value, not by spelling", () => {
+    // The rightmost entry written another way is still the gate.
+    expect(behind("198.51.100.7, 2001:0DB8:0:0:0:0:0:50")).toBe("198.51.100.7");
+    expect(behind("198.51.100.7, ::ffff:203.0.113.50")).toBe("198.51.100.7");
+    expect(behind("198.51.100.7, ::FFFF:CB00:7132")).toBe("198.51.100.7");
+    // The appended entry is counted in one canonical form.
+    expect(behind("::ffff:198.51.100.7, 203.0.113.50")).toBe("198.51.100.7");
+    expect(behind("2001:0DB8:0000::0007, 203.0.113.50")).toBe("2001:db8::7");
+  });
+
+  test("never skipped twice: an appended entry that is itself a gate address is the bucket", () => {
+    expect(behind("198.51.100.7, 2001:db8::50, 203.0.113.50")).toBe("2001:db8::50");
+    expect(behind("198.51.100.7, 203.0.113.50, 203.0.113.50")).toBe("203.0.113.50");
+  });
+
+  test("a rightmost entry that is not a gate address counts as today", () => {
+    // A browser that reaches the local proxy directly (the office network).
+    expect(behind("198.51.100.7, 192.0.2.99")).toBe("192.0.2.99");
+    expect(behind("192.0.2.99")).toBe("192.0.2.99");
+    expect(behind("198.51.100.7, 2001:DB8::99")).toBe("2001:db8::99");
+    // Not an address at all: the peer.
+    expect(behind("198.51.100.7, <script>")).toBe("127.0.0.1");
+    // An entry of address characters that is not one address stays as today
+    // (the text itself), and it is not the gate.
+    expect(behind("198.51.100.7, 203.0.113.50:443")).toBe("203.0.113.50:443");
+    expect(behind(null)).toBe("127.0.0.1");
+    expect(behind("")).toBe("127.0.0.1");
+  });
+
+  test("the header is still read only in nginx mode with a loopback peer", () => {
+    const header = "198.51.100.7, 203.0.113.50";
+    for (const peer of ["192.0.2.44", "203.0.113.50", "2001:db8::1"]) {
+      expect(
+        signinClientAddress({ peer, forwardedFor: header, publishMode: "nginx", gateAddresses: GATES }),
+      ).toBe(peer);
+    }
+    for (const publishMode of [undefined, "", "local", "direct", "cloudflare", "cloudflare-access", "cloudflare-tunnel", "NGINX"]) {
+      expect(
+        signinClientAddress({ peer: "127.0.0.1", forwardedFor: header, publishMode, gateAddresses: GATES }),
+      ).toBe("127.0.0.1");
+    }
+    expect(
+      signinClientAddress({ peer: null, forwardedFor: header, publishMode: "nginx", gateAddresses: GATES }),
+    ).toBe(SIGNIN_UNKNOWN_ADDRESS);
+  });
+
+  test("with an empty list every result is exactly today's", () => {
+    const cases: Array<[string | null, string]> = [
+      [null, "127.0.0.1"],
+      ["", "127.0.0.1"],
+      ["203.0.113.50", "203.0.113.50"],
+      ["198.51.100.7, 203.0.113.50", "203.0.113.50"],
+      ["10.9.9.9, 203.0.113.50", "203.0.113.50"],
+      ["198.51.100.7, 2001:DB8::50", "2001:db8::50"],
+      // No canonical form without a list: the text as today, in lower case.
+      ["198.51.100.7, ::FFFF:203.0.113.50", "::ffff:203.0.113.50"],
+      ["198.51.100.7, 2001:0DB8:0:0:0:0:0:50", "2001:0db8:0:0:0:0:0:50"],
+      ["198.51.100.7, <script>", "127.0.0.1"],
+      ["198.51.100.7:51234", "198.51.100.7:51234"],
+    ];
+    for (const gateAddresses of [undefined, []]) {
+      for (const [forwardedFor, expected] of cases) {
+        expect([forwardedFor, signinClientAddress({ peer: "127.0.0.1", forwardedFor, publishMode: "nginx", gateAddresses })]).toEqual([
+          forwardedFor,
+          expected,
+        ]);
+      }
+    }
+  });
+
+  test("a header with 5,000 entries is decided by its last two alone", () => {
+    const forged = Array.from({ length: 5_000 }, (_, i) => `10.${(i >> 8) & 255}.${i & 255}.1`).join(", ");
+    expect(behind(`${forged}, 198.51.100.7, 203.0.113.50`)).toBe("198.51.100.7");
+    // Forged gate addresses on the left change nothing either.
+    const forgedGates = Array.from({ length: 5_000 }, () => "203.0.113.50").join(",");
+    expect(behind(`${forgedGates}, 198.51.100.7, 203.0.113.50`)).toBe("198.51.100.7");
+    expect(behind(`${forgedGates}, garbage, 203.0.113.50`)).toBe("203.0.113.50");
+    expect(behind(`${forged}, 198.51.100.7, 192.0.2.99`)).toBe("192.0.2.99");
+  });
+});
+
+describe("signin limits: reading DECKTERM_SIGNIN_GATE_ADDRESSES", () => {
+  test("unset, empty or blank: no list and no problem", () => {
+    for (const value of [undefined, null, "", "   "]) {
+      expect(parseSigninGateAddresses(value)).toEqual({ addresses: [], problems: [] });
+    }
+  });
+
+  test("exact addresses are kept in one canonical form; duplicates collapse", () => {
+    const accepted: Array<[string, string[]]> = [
+      ["203.0.113.50", ["203.0.113.50"]],
+      [" 203.0.113.50 , 2001:DB8::50 ", ["203.0.113.50", "2001:db8::50"]],
+      ["2001:0DB8:0:0:0:0:0:10,2001:db8::10", ["2001:db8::10"]],
+      ["::ffff:192.0.2.7", ["192.0.2.7"]],
+      ["192.0.2.7, ::FFFF:192.0.2.7, 192.0.2.7", ["192.0.2.7"]],
+      ["198.51.100.1,198.51.100.2", ["198.51.100.1", "198.51.100.2"]],
+    ];
+    for (const [value, addresses] of accepted) {
+      expect([value, parseSigninGateAddresses(value)]).toEqual([value, { addresses, problems: [] }]);
+    }
+    expect(SIGNIN_GATE_ADDRESSES_MAX).toBe(16);
+    const sixteen = Array.from({ length: 16 }, (_, i) => `198.51.100.${i + 1}`);
+    expect(parseSigninGateAddresses(sixteen.join(","))).toEqual({ addresses: sixteen, problems: [] });
+  });
+
+  test("everything but exact addresses is refused, each with one plain sentence", () => {
+    const refused: Array<[string, RegExp]> = [
+      ["192.0.2.0/24", /range/],
+      ["2001:db8::/32", /range/],
+      ["gate.example.test", /host name/],
+      ["01.2.3.4", /not an IP address/],
+      ["fe80::1%eth0", /zone/],
+      ["192.0.2.7:443", /port/],
+      ["[2001:db8::7]:443", /port/],
+      ["[2001:db8::7]", /port/],
+      ["127.0.0.1", /loopback/],
+      ["127.1.2.3", /loopback/],
+      ["::1", /loopback/],
+      ["::ffff:127.0.0.1", /loopback/],
+      ["0.0.0.0", /unspecified/],
+      ["::", /unspecified/],
+      ["::ffff:0.0.0.0", /unspecified/],
+      ["192.0.2.7,,192.0.2.8", /empty entry/],
+      ["192.0.2.7,", /empty entry/],
+      [",192.0.2.7", /empty entry/],
+      [Array.from({ length: 17 }, (_, i) => `198.51.100.${i + 1}`).join(","), /more than 16/],
+    ];
+    for (const [value, reason] of refused) {
+      const parsed = parseSigninGateAddresses(value);
+      expect([value, parsed.addresses, parsed.problems.length]).toEqual([value, [], 1]);
+      expect([value, parsed.problems[0]]).toEqual([value, expect.stringMatching(reason)]);
+      expect(parsed.problems[0]).toStartWith("DECKTERM_SIGNIN_GATE_ADDRESSES");
+      expect(parsed.problems[0].endsWith(".")).toBe(true);
+    }
+    // One sentence per bad entry; a good entry beside them gives no list.
+    const two = parseSigninGateAddresses("192.0.2.7, 192.0.2.0/24, gate.example.test");
+    expect(two.addresses).toEqual([]);
+    expect(two.problems).toHaveLength(2);
+    expect(two.problems[0]).toContain('"192.0.2.0/24"');
+    expect(two.problems[1]).toContain('"gate.example.test"');
+    // A value pasted into the wrong setting is not repeated.
+    const pasted = parseSigninGateAddresses("sk_live_gate_77a1 b2");
+    expect(pasted.problems).toHaveLength(1);
+    expect(pasted.problems[0]).not.toContain("sk_live");
+    // More than 16 entries: one sentence, not one per entry.
+    const many = parseSigninGateAddresses(Array.from({ length: 5_000 }, () => "x").join(","));
+    expect(many.problems).toHaveLength(1);
   });
 });

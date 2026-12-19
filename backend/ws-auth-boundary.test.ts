@@ -167,6 +167,7 @@ test("a server started in OIDC mode refuses every WebSocket upgrade without a si
       DECKTERM_OIDC_DEV_ALLOW_HTTP: "",
       DECKTERM_SESSION_MAX_HOURS: "",
       DECKTERM_SESSION_IDLE_MINUTES: "",
+      DECKTERM_SIGNIN_GATE_ADDRESSES: "",
     },
     stdout: "pipe",
     stderr: "pipe",
