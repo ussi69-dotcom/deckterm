@@ -297,8 +297,22 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
 
 **Limits on the sign-in routes (review):**
 
-- **Attempts per client address:** at most 20 `/auth/login` and 20 `/auth/callback` requests per address
-  per minute; above that the route answers 429 with the "too many attempts" page. The address is the
+- **Attempts per client key:** at most 20 `/auth/login` requests per key per minute, and 20
+  `/auth/callback` requests per key per minute that are about to ask the issuer (5.2 step 3). Above that
+  `/auth/login` answers 429 with the "too many attempts" page, and the callback redirects to
+  `/signin.html?reason=rate_limited` (so the code and state leave the address bar). The callback asks for
+  its allowance only after the sign-in cookie has been opened and its state, expiry and configuration
+  fingerprint checked, and before the replay list takes the state: a callback refused before that point
+  (no cookie, another state, an old or foreign cookie) costs no more than any request without a session
+  and uses none of the allowance, and a callback refused for the allowance keeps its cookie and its
+  state, so the same callback goes through once the minute is over. The key is the client address
+  below, in one canonical form (an IPv6 address compared by value, an IPv4-mapped IPv6 address as its
+  IPv4 address): an IPv4 address counts as itself, an IPv6 address by its /64 prefix (written as the
+  prefix, for example `2001:db8:1:2::/64`, never as one address), so a client cannot take a new key for
+  every request from the addresses of its own /64. Each route keeps its own table of at most 10,000 keys,
+  in the order in which their windows started (a window that ends and starts again moves to the end), so
+  a sweep for room drops ended windows from the front and stops at the first one that still runs; while a
+  route's table is full of running windows, new keys share that route's one bucket. The address is the
   connection's peer (Hono's `getConnInfo` from `hono/bun`, which reads Bun's `server.requestIP` —
   Hono docs, "ConnInfo helper"; Bun docs, `server.requestIP`; `server.ts:12841` already passes the
   server to Hono). Behind a reverse proxy on the same machine every peer is the loopback address, so in
@@ -317,6 +331,23 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
   address, the gate host's own address counts. Never further left and never twice, so a client still
   cannot pick its bucket; a listed host is trusted to append honestly. With the list empty the rule is
   exactly the one above.
+- **What the limits do not do.** People who share one counted key (an office behind one NAT address,
+  one IPv6 /64, everyone behind a proxy whose address DeckTerm sees) share its 20 starts and 20 exchanges
+  with the issuer a minute, so one of them can use the allowance up for the others. A client that holds
+  more than one /64 has one key per /64. Past 10,000 keys a minute on one route, newcomers on that route
+  share one bucket.
+- **Only a navigation is sent to sign in.** Without a good session, a request outside `/api/` whose
+  `Sec-Fetch-Mode` names a mode that is not a navigation (`cors`, `no-cors`, `same-origin`,
+  `websocket`: a script, a picture, a stylesheet, the service worker's file, a fetch) is answered 401
+  with a short plain-text body and `no-store`, with no redirect and no cookie. A redirect would start a
+  sign-in nobody sees, count against the start allowance and set a new sign-in cookie, which replaces the
+  cookie of a sign-in under way in another tab of the same browser. W3C Fetch Metadata Request Headers,
+  section 2.2: the header carries the request's mode, among the values `cors`, `navigate`, `no-cors`,
+  `same-origin` and `websocket`; a browser sets it only for potentially trustworthy URLs, and a server
+  should ignore a value it does not know. RFC 6265 section 3: a user agent must process `Set-Cookie` in
+  any response other than a 1xx one, so a cookie on the answer to a script request is stored. A
+  navigation, a request without the header (an older browser, a command-line client, plain HTTP) and a
+  value that is not one of the five are redirected as before; `/api/` answers are unchanged.
 - **A sign-in in progress lives in an encrypted cookie; the server keeps nothing per start.** State,
   nonce, PKCE verifier, `return_to`, the configuration fingerprint (5.6) and the expiry (10 minutes)
   are sealed with AES-256-GCM into `__Host-deckterm_signin` (`backend/services/signin-cookie.ts`). The
@@ -337,9 +368,9 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
   first, then the oldest). The list is a first refusal inside this process: while a state is on it, a
   second use of that cookie is refused without a request to the issuer, and check and add are one step,
   so two callbacks with one cookie at the same moment end in at most one code exchange. It can only
-  refuse a state it was given, and it is bounded: both sign-in routes allow 20 requests a minute per
-  address, so pushing out a state that is still valid takes about 200,000 further sign-ins taken within
-  the ten minutes a sign-in lives, some 1,000 addresses at the full rate; at its limit the list holds
+  refuse a state it was given, and it is bounded: the callback lets 20 callbacks a minute per key reach
+  the list, so pushing out a state that is still valid takes about 200,000 further sign-ins taken within
+  the ten minutes a sign-in lives, some 1,000 keys at the full rate; at its limit the list holds
   about 33 MB. A restart empties the list and also replaces the key, so no earlier cookie opens. What
   holds without the list is the issuer's rule: it accepts an authorization code once (RFC 6749 §4.1.2 and
   §10.5 require that a code used a second time is denied; Microsoft Entra answers one with the error
@@ -349,7 +380,7 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
   has forgotten a state: with a new code, which only the issuer gives, to a browser that signs in there
   again for the same request, that cookie completes one more sign-in within its ten minutes, and
   DeckTerm makes a session for the person the issuer names, as for a sign-in started again.
-- **Audit growth:** failed sign-ins write a deny row only for the first 5 failures per address per minute
+- **Audit growth:** failed sign-ins write a deny row only for the first 5 failures per key per minute
   and at most 60 deny rows per minute overall; beyond that DeckTerm counts and writes one
   `auth.signin.suppressed` row per minute with the number suppressed. So failed attempts add at most
   about 61 audit rows a minute however hard someone hammers the routes. This follows the existing
@@ -386,8 +417,10 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
    that does not open is `state_invalid`, and both clear the cookie; a `state` in the answer that is not
    the cookie's own (compared in constant time) is `state_invalid` and leaves the sign-in and its cookie
    alone, so another tab's answer or an address someone made up does not end it; past the 10-minute
-   expiry is `transaction_expired`, another configuration fingerprint `config_changed`, a state already
-   taken (5.1, single use) `state_invalid`, each clearing the cookie. From then on the cookie is cleared
+   expiry is `transaction_expired`, another configuration fingerprint `config_changed`, each clearing the
+   cookie. Only now does the callback use one of its key's 20 callbacks a minute (5.1); when none is left
+   it is `rate_limited`, and the sign-in and its cookie stay as they are. Then a state already taken (5.1,
+   single use) is `state_invalid` and clears the cookie. From then on the cookie is cleared
    whatever happens, and the callback calls `validateAuthResponse(as, client, url, state)` (review:
    fingerprint).
 4. **Exchange.** `authorizationCodeGrantRequest` with the cookie's code verifier and the certificate
@@ -671,7 +704,8 @@ is readable by group or others (the same rule the bootstrap token file uses, `fo
   `location.assign`), which `connect-src` and `form-action` do not govern; no form posts to the
   issuer; the token exchange is server-to-server. The sign-in and "not invited" pages use an external
   script only.
-- Unauthenticated requests in OIDC mode: HTML navigation answers 302 to `/auth/login?return_to=…`; `/api/`
+- Unauthenticated requests in OIDC mode: HTML navigation answers 302 to `/auth/login?return_to=…`; a request
+  that says it is not a navigation answers a plain 401 (5.1, "Only a navigation is sent to sign in"); `/api/`
   answers 401 with `{ reason: "signin_required" }`; `/api/health` stays open (the deploy health gate
   needs it, `server.ts:6957-6961`); `/auth/*`, the sign-in page and `/assets/*` are open; every other
   static file needs a session.
@@ -786,7 +820,7 @@ object IDs come from the colleagues themselves through the "not invited" page (r
 - An older sign-in answer that completes while a second tab started a sign-in clears that tab's sign-in cookie; the second tab then starts again (no account is mixed up).
 - The audit caps of 5.1 are per surface (the sign-in routes, bootstrap); a shared ceiling comes with the slice that reads the client's address behind the reverse proxy.
 - A restart ends every sign-in in progress (`server_restarted`, "DeckTerm restarted while you were signing in. Sign in again."): the cookie key lives only in the process's memory. Entra usually signs the person in again without a prompt.
-- The attempt limits of 5.1 count per address, so everyone DeckTerm counts as one address shares one allowance: outside `nginx` mode, behind a gate whose hosts are not all in `DECKTERM_SIGNIN_GATE_ADDRESSES`, or behind one office address, 20 sign-in starts in a minute from that address make the route answer 429 for all of them until the minute ends.
+- The attempt limits of 5.1 count per key (an address, an IPv6 address by its /64), so everyone DeckTerm counts as one key shares one allowance: outside `nginx` mode, behind a gate whose hosts are not all in `DECKTERM_SIGNIN_GATE_ADDRESSES`, or behind one office address, 20 sign-in starts in a minute from that key make `/auth/login` answer 429 for all of them until the minute ends, and 20 callbacks from it that reach the step before the issuer is asked do the same for the callback.
 
 ## 11. Tests without a tenant
 

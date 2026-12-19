@@ -1575,9 +1575,10 @@ Use the nginx example of 8.0 with three additions for company sign-in:
   unchanged), `Origin` (DeckTerm compares it with `TRUSTED_ORIGINS`; do not
   rewrite it), DeckTerm's own `X-DeckTerm-Request` and `X-DeckTerm-Active`
   request headers (passed unchanged), and `X-Forwarded-For` as above: in
-  `nginx` mode DeckTerm counts sign-in attempts per address using the last entry
-  of that header, the one nginx appends. Without it, every colleague shares one
-  allowance of 20 sign-ins a minute. With a second proxy in front of nginx (a
+  `nginx` mode DeckTerm counts sign-in attempts per address (an IPv6 address by
+  its /64 network) using the last entry of that header, the one nginx appends.
+  Without it, every colleague shares one allowance of 20 sign-ins a minute. With
+  a second proxy in front of nginx (a
   "gate", such as the connectors of the Microsoft Entra application proxy), that
   last entry is the gate host's address, and everyone behind the gate would
   again share one allowance. Put the gate hosts' addresses in
@@ -1875,8 +1876,9 @@ log); it keeps an audit row with the reason only.
 
 Two other answers are full pages, not codes: "You do not have a DeckTerm account
 yet" (add the person, 8.7) and "Too many sign-in attempts" (the 21st start of a
-sign-in from one address within a minute). A sign-in in progress is kept in an
-encrypted cookie in the person's own browser, not on the server, so other
+sign-in from one address, or one IPv6 /64 network, within a minute). A sign-in
+in progress is kept in an encrypted cookie in the person's own browser, not on
+the server, so other
 people's sign-ins never end it; starting a sign-in writes nothing to the
 database. Audit rows named `auth.signin.evicted` come only from earlier
 releases.
