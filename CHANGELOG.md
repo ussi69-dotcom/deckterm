@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.14] - 2026-12-20
+
 ### Security
 
 - Company sign-in: a sign-in in progress now lives in an encrypted cookie in the person's own browser instead of a table on the server. The table held at most 1,000 sign-ins for everyone and made room by dropping the oldest, so someone who started sign-ins from many addresses could push out another person's sign-in before it finished, for as long as the requests came. Now the server keeps nothing shared about a sign-in in progress, and no other request can end it. A restart of DeckTerm ends the sign-ins in progress at that moment, the update to this version included: the sign-in page says that DeckTerm restarted, and the person starts again. What is left: the server keeps its list of sign-ins that have already come back from the identity provider only in memory (200,000 of them). A second use of the same answer from the identity provider is refused by the provider itself; a cookie the server has forgotten can complete a sign-in again only with a new code from the provider, within its ten minutes. Company sign-in is off unless a server turns it on. Found by the weekly code check.
