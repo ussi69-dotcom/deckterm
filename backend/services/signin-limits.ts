@@ -7,6 +7,16 @@
 //   peer) the RIGHTMOST X-Forwarded-For entry, the one that proxy appended.
 //   A forged header can only move a request into another bucket, never make
 //   an identity.
+// - Behind a gate in front of that proxy (a second proxy such as the
+//   connectors of an application proxy), the rightmost entry is the gate
+//   host's own address, so everyone would share one allowance. When that
+//   entry is one of the gate's addresses (DECKTERM_SIGNIN_GATE_ADDRESSES,
+//   compared by value), the entry just before it counts: the one the gate
+//   appended. Never further left, and never twice: everything before that
+//   entry was written by the client. A listed address is trusted to append
+//   honestly, which is why the setting takes exact addresses only (no
+//   ranges, no names to look up) and the guide says to list only hosts the
+//   administrator runs.
 // - At most 20 /auth/login and 20 /auth/callback requests per address per
 //   minute; the route answers the 21st with 429.
 // - Deny audit rows: at most 5 per address and 60 overall per minute; what is
@@ -17,6 +27,8 @@
 // terminal rate limiter, and every decision reads an injected clock. A
 // "minute" starts with the first request it counts, so a burst is never cut
 // in two by the wall clock.
+
+import { isIP } from "node:net";
 
 export const SIGNIN_WINDOW_MS = 60 * 1000;
 export const SIGNIN_ATTEMPTS_PER_ADDRESS = 20;
@@ -32,8 +44,134 @@ const SHARED_ADDRESS = "shared";
 
 export type SigninRoute = "login" | "callback";
 
+/** The most gate addresses DECKTERM_SIGNIN_GATE_ADDRESSES may list: a gate
+ * has a few hosts, and the list is compared on every sign-in request. */
+export const SIGNIN_GATE_ADDRESSES_MAX = 16;
+const GATE_SETTING = "DECKTERM_SIGNIN_GATE_ADDRESSES";
+
 /** An IPv4 or IPv6 address as text; anything else is not used as a key. */
 const ADDRESS = /^[0-9A-Fa-f:.]{2,45}$/;
+
+/**
+ * One text form per address, or null when the text is not exactly one IPv4
+ * or IPv6 address. IPv4 is kept as written (net.isIP refuses leading zeros,
+ * so an IPv4 address has one spelling); IPv6 is compared by value, so it
+ * takes the URL parser's compressed lower-case form, and an IPv4-mapped IPv6
+ * address (::ffff:a.b.c.d) becomes its IPv4 address, the form a dual-stack
+ * proxy may write for the same client. A zone (fe80::1%eth0) names an
+ * interface on one host and is not an address another host could send from.
+ */
+export function canonicalAddress(text: string): string | null {
+  const family = isIP(text);
+  if (family === 4) return text;
+  if (family !== 6 || text.includes("%")) return null;
+  let host: string;
+  try {
+    host = new URL(`http://[${text}]/`).hostname.slice(1, -1);
+  } catch {
+    return null;
+  }
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (!mapped) return host;
+  const high = parseInt(mapped[1], 16);
+  const low = parseInt(mapped[2], 16);
+  return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+}
+
+const IPV4_WITH_PORT = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/;
+const BRACKETED = /^\[([^\]]*)\](?::\d{1,5})?$/;
+
+/** The address of one X-Forwarded-For entry that may carry a port
+ * ("198.51.100.7:51234", "[2001:db8::7]:443", "[2001:db8::7]"), canonical;
+ * null when it is not an address. Brackets belong to IPv6 only. The digits
+ * after the colon are dropped, not checked as a port number: only the
+ * address is a key. */
+function entryAddress(entry: string): string | null {
+  const bracketed = BRACKETED.exec(entry);
+  if (bracketed) {
+    return isIP(bracketed[1]) === 6 ? canonicalAddress(bracketed[1]) : null;
+  }
+  const withPort = IPV4_WITH_PORT.exec(entry);
+  return canonicalAddress(withPort ? withPort[1] : entry);
+}
+
+/** An entry as a refusal may quote it: short and made of the characters of
+ * an address, a range or a host name. Anything else (a value pasted into the
+ * wrong setting) is not repeated into the journal. */
+function shownEntry(entry: string): string {
+  return /^[A-Za-z0-9.:[\]\/%-]{1,64}$/.test(entry)
+    ? `"${entry}"`
+    : "(the entry is not shown)";
+}
+
+/**
+ * Reads DECKTERM_SIGNIN_GATE_ADDRESSES: the exact IP addresses of the hosts
+ * of a gate in front of the local proxy, separated by commas. Unset, empty or
+ * blank: no list (sign-in counts as before). Each address is kept once, in
+ * canonical form. Refused, each with one plain sentence: a range, a host name
+ * (DeckTerm compares addresses and never looks a name up), an address with a
+ * port or brackets, a loopback or unspecified address (neither is ever a
+ * gate host), an empty entry and more than SIGNIN_GATE_ADDRESSES_MAX
+ * entries. With any problem the list is empty: the start-up check refuses
+ * the start, and no lenient reading exists beside this one.
+ */
+export function parseSigninGateAddresses(value: string | null | undefined): {
+  addresses: string[];
+  problems: string[];
+} {
+  const text = (value ?? "").trim();
+  if (text === "") return { addresses: [], problems: [] };
+  const entries = text.split(",");
+  if (entries.length > SIGNIN_GATE_ADDRESSES_MAX) {
+    return {
+      addresses: [],
+      problems: [
+        `${GATE_SETTING} lists ${entries.length} entries, more than ${SIGNIN_GATE_ADDRESSES_MAX}; a gate has a few hosts, so list only their addresses.`,
+      ],
+    };
+  }
+  const addresses: string[] = [];
+  const problems: string[] = [];
+  for (const raw of entries) {
+    const entry = raw.trim();
+    const shown = shownEntry(entry);
+    if (entry === "") {
+      problems.push(`${GATE_SETTING} has an empty entry between commas.`);
+    } else if (entry.includes("/")) {
+      problems.push(
+        `${GATE_SETTING} lists ${shown}, a range; it accepts exact addresses of the gate's hosts only.`,
+      );
+    } else if (BRACKETED.test(entry) || IPV4_WITH_PORT.test(entry)) {
+      problems.push(
+        `${GATE_SETTING} lists ${shown}, which carries a port or brackets; write the address alone.`,
+      );
+    } else if (entry.includes("%") && isIP(entry) === 6) {
+      problems.push(
+        `${GATE_SETTING} lists ${shown}, an address with a zone, which only means something on one host.`,
+      );
+    } else {
+      const address = canonicalAddress(entry);
+      if (address === null) {
+        problems.push(
+          /[g-z]/i.test(entry)
+            ? `${GATE_SETTING} lists ${shown}, which looks like a host name; DeckTerm never looks a name up, so write the host's IP address.`
+            : `${GATE_SETTING} lists ${shown}, which is not an IP address.`,
+        );
+      } else if (/^127\./.test(address) || address === "::1") {
+        problems.push(
+          `${GATE_SETTING} lists ${shown}, a loopback address; the local proxy itself is never the gate.`,
+        );
+      } else if (address === "0.0.0.0" || address === "::") {
+        problems.push(
+          `${GATE_SETTING} lists ${shown}, the unspecified address, which no host sends from.`,
+        );
+      } else if (!addresses.includes(address)) {
+        addresses.push(address);
+      }
+    }
+  }
+  return problems.length > 0 ? { addresses: [], problems } : { addresses, problems };
+}
 
 function isLoopbackPeer(address: string): boolean {
   const a = address.toLowerCase();
@@ -46,11 +184,21 @@ function isLoopbackPeer(address: string): boolean {
  * only with a loopback peer is X-Forwarded-For read, and then only its last
  * entry: the local proxy appends the address it saw, while every entry
  * before it came from the client.
+ *
+ * gateAddresses (the canonical list of parseSigninGateAddresses) changes one
+ * case: when that last entry is a gate host, the entry just before it, which
+ * the gate appended, counts instead, without its port. When there is no such
+ * entry or it is not an address, the gate host's own address counts, as
+ * without the list. Only the last two entries are ever looked at, so a long
+ * header costs no more decisions than a short one, and nothing a client
+ * wrote can pick the bucket. With an empty list every answer is the one
+ * given before the list existed.
  */
 export function signinClientAddress(input: {
   peer: string | null | undefined;
   forwardedFor: string | null | undefined;
   publishMode: string | null | undefined;
+  gateAddresses?: readonly string[];
 }): string {
   const peer =
     typeof input.peer === "string" && ADDRESS.test(input.peer)
@@ -58,9 +206,18 @@ export function signinClientAddress(input: {
       : null;
   if (!peer) return SIGNIN_UNKNOWN_ADDRESS;
   if (input.publishMode !== "nginx" || !isLoopbackPeer(peer)) return peer;
-  const entries = (input.forwardedFor ?? "").split(",");
-  const rightmost = entries[entries.length - 1]?.trim() ?? "";
-  return ADDRESS.test(rightmost) ? rightmost.toLowerCase() : peer;
+  const header = input.forwardedFor ?? "";
+  const lastComma = header.lastIndexOf(",");
+  const rightmost = header.slice(lastComma + 1).trim();
+  if (!ADDRESS.test(rightmost)) return peer;
+  const proxySaw = rightmost.toLowerCase();
+  const gates = input.gateAddresses ?? [];
+  if (gates.length === 0 || lastComma < 0) return proxySaw;
+  const rightmostAddress = canonicalAddress(rightmost);
+  if (rightmostAddress === null || !gates.includes(rightmostAddress)) return proxySaw;
+  const commaBefore = lastComma > 0 ? header.lastIndexOf(",", lastComma - 1) : -1;
+  const gateSaw = entryAddress(header.slice(commaBefore + 1, lastComma).trim());
+  return gateSaw ?? proxySaw;
 }
 
 type Window = { start: number; count: number };

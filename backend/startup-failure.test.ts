@@ -690,6 +690,7 @@ function pinnedOidcEnv(values: Record<string, string> = {}): Record<string, stri
     DECKTERM_OIDC_DEV_ALLOW_HTTP: "",
     DECKTERM_SESSION_MAX_HOURS: "",
     DECKTERM_SESSION_IDLE_MINUTES: "",
+    DECKTERM_SIGNIN_GATE_ADDRESSES: "",
     DECKTERM_BOOTSTRAP_ADMIN_EMAIL: "",
     ...values,
   };

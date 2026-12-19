@@ -225,7 +225,7 @@
     },
     {
       "name": "GitHub Actions used by the workflows",
-      "version": "pinned by full commit SHA in each file under .github/workflows/; on 2026-12-17: actions/checkout v7.0.1, oven-sh/setup-bun v2.2.0, actions/setup-node v7.2.0, actions/upload-artifact v7.0.2, actions/download-artifact v8.0.2, actions/attest-build-provenance v2.2.3",
+      "version": "pinned by full commit SHA in each file under .github/workflows/; on 2026-12-19: actions/checkout v7.0.1, oven-sh/setup-bun v2.2.0, actions/setup-node v7.2.0, actions/upload-artifact v7.0.2, actions/download-artifact v8.0.2, actions/attest-build-provenance v4.2.2",
       "where": ".github/workflows/ (they build, test and package DeckTerm; none of their code is in a release)",
       "source": "github.com/<owner>/<action> at the pinned commit",
       "license": "MIT (each action's own repository)",

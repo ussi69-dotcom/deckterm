@@ -744,6 +744,7 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       peer: peerAddress(c),
       forwardedFor: c.req.header("x-forwarded-for"),
       publishMode: deps.publishMode?.(),
+      gateAddresses: deps.config.signinGateAddresses,
     });
 
   /** One auth.signin.suppressed row for a minute that ended with deny rows

@@ -1326,7 +1326,10 @@ function buildNginxSnippet(
   // Company sign-in: the issuer's one-time code and state arrive in the query
   // string of the callback, so that one address is not written to the access
   // log; X-Forwarded-For lets DeckTerm count sign-in attempts per person
-  // rather than for everyone at once (signin-limits.ts).
+  // rather than for everyone at once (signin-limits.ts). Behind a gate in
+  // front of this proxy that also needs DECKTERM_SIGNIN_GATE_ADDRESSES;
+  // companySignInChecks reports on it in the start-up check's own words, as
+  // on every sign-in setting.
   const signInBlock = companySignIn
     ? `
     location = ${OIDC_CALLBACK_PATH} {

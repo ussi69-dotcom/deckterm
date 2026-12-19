@@ -15,8 +15,10 @@
 // following a link, imported into a non-extractable WebCrypto key, and the
 // byte buffers that held it are overwritten. No refusal text contains a key,
 // file contents or a setting's value; only a path the administrator
-// configured may be named. This module keeps no state of its own: the caller
-// holds the returned configuration.
+// configured may be named, and an entry of DECKTERM_SIGNIN_GATE_ADDRESSES
+// that is made of address characters (signin-limits.ts quotes nothing
+// else). This module keeps no state of its own: the caller holds the
+// returned configuration.
 
 import { createHash, createPrivateKey, X509Certificate } from "node:crypto";
 import {
@@ -34,6 +36,10 @@ import {
   isEdgeProtectedTunnelMode,
 } from "./foundation-actors";
 import { isLoopbackBindHost, type StartupProblem } from "../startup-config";
+import {
+  parseSigninGateAddresses,
+  SIGNIN_ATTEMPTS_PER_ADDRESS,
+} from "./signin-limits";
 
 type OidcEnv = Record<string, string | undefined>;
 
@@ -181,6 +187,12 @@ export type OidcConfig = Readonly<{
   credential: Readonly<OidcClientCredential>;
   /** design 5.6: sessions and login transactions carry it. */
   fingerprint: string;
+  /** design 5.1: the canonical addresses of a gate's hosts in front of the
+   * local proxy (DECKTERM_SIGNIN_GATE_ADDRESSES); empty when none is set.
+   * The sign-in routes count attempts with this list, the one this check
+   * accepted, so no second reading of the setting exists. Not part of the
+   * fingerprint: changing it ends no sign-in. */
+  signinGateAddresses: readonly string[];
 }>;
 
 export type OidcConfigResult = {
@@ -543,8 +555,49 @@ export async function validateOidcConfig(
     );
   }
 
-  // ── plain http (design 7): development or test AND loopback AND the flag ──
+  // ── where sign-in attempts are counted (design 5.1) ──
+  // DeckTerm does not terminate TLS itself, so a real server always has a
+  // proxy in front. Outside nginx mode the sign-in routes count attempts
+  // against the connection's peer (signin-limits.ts), which is then that
+  // proxy: everyone shares one allowance, and nothing would say so. A
+  // warning and not a refusal: sign-in itself works, only the limit is
+  // shared. Not in development, CI or tests; not for cloudflare-tunnel,
+  // refused above.
   const development = hasExplicitLegacyDevActorMode(env);
+  if (
+    env.DECKTERM_PUBLISH_MODE !== "nginx" &&
+    !development &&
+    !isEdgeProtectedTunnelMode(env)
+  ) {
+    warning(
+      "DECKTERM_PUBLISH_MODE",
+      `Outside nginx mode DeckTerm counts sign-in attempts against the address that connects to it; behind a proxy that address is the proxy's, so everyone shares one allowance of ${SIGNIN_ATTEMPTS_PER_ADDRESS} sign-in attempts a minute.`,
+      "Put DeckTerm behind a TLS reverse proxy on this server that sends X-Forwarded-For, and set DECKTERM_PUBLISH_MODE=nginx (install guide, section 8.5).",
+    );
+  }
+
+  // ── a gate in front of the local proxy (design 5.1) ──
+  // Malformed refuses: a list that silently dropped an entry would put the
+  // whole company back into one allowance without anyone noticing. Outside
+  // nginx mode the list does nothing, because X-Forwarded-For is read only
+  // from the local proxy; that is worth a warning, not a refusal.
+  const gate = parseSigninGateAddresses(env.DECKTERM_SIGNIN_GATE_ADDRESSES);
+  for (const problem of gate.problems) {
+    error(
+      "DECKTERM_SIGNIN_GATE_ADDRESSES",
+      problem,
+      "List the exact IP addresses of the gate's hosts in front of the local TLS proxy, separated by commas (for example 192.0.2.10,2001:db8::10), or remove DECKTERM_SIGNIN_GATE_ADDRESSES.",
+    );
+  }
+  if (gate.addresses.length > 0 && env.DECKTERM_PUBLISH_MODE !== "nginx") {
+    warning(
+      "DECKTERM_SIGNIN_GATE_ADDRESSES",
+      "DECKTERM_SIGNIN_GATE_ADDRESSES is ignored: the gate's addresses are looked for only in the X-Forwarded-For header of nginx mode.",
+      "Remove DECKTERM_SIGNIN_GATE_ADDRESSES, or keep it for when this server moves to nginx mode.",
+    );
+  }
+
+  // ── plain http (design 7): development or test AND loopback AND the flag ──
   const devFlag = env.DECKTERM_OIDC_DEV_ALLOW_HTTP ?? "";
   if (!["", "0", "1"].includes(devFlag)) {
     error(
@@ -874,6 +927,7 @@ export async function validateOidcConfig(
       clientId,
       subjectClaim: OIDC_SUBJECT_CLAIM,
     }),
+    signinGateAddresses: Object.freeze([...gate.addresses]),
   });
   return { problems, config };
 }

@@ -16,10 +16,11 @@
 //
 // Settings checked elsewhere are not repeated here: DECKTERM_PUBLISH_MODE,
 // HOST and TRUSTED_ORIGINS (startup-config.ts), the company sign-in settings
-// DECKTERM_OIDC_* and DECKTERM_SESSION_* (services/oidc-config.ts, only when
-// company sign-in is on), DECKTERM_RUNTIME_ENV (an open value: anything but
-// development, ci or test is a real server) and DECKTERM_BACKUP_KEEP, which
-// only scripts/backup-state.sh reads.
+// DECKTERM_OIDC_*, DECKTERM_SESSION_* and DECKTERM_SIGNIN_GATE_ADDRESSES
+// (services/oidc-config.ts, only when company sign-in is on; the gate list is
+// a list of addresses, not a number or a choice), DECKTERM_RUNTIME_ENV (an
+// open value: anything but development, ci or test is a real server) and
+// DECKTERM_BACKUP_KEEP, which only scripts/backup-state.sh reads.
 
 import type { StartupProblem } from "./startup-config";
 import { readPushExtraHosts } from "./services/push-endpoint-hosts";

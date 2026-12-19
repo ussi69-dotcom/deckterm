@@ -699,6 +699,154 @@ describe("the key and certificate files", () => {
   });
 });
 
+describe("company sign-in outside nginx mode (where sign-in attempts are counted)", () => {
+  const modeWarnings = (problems: StartupProblem[]) =>
+    problems.filter((p) => p.level === "warning" && p.key === "DECKTERM_PUBLISH_MODE");
+
+  test("on a real server every mode but nginx gets one warning: everyone behind a proxy shares one allowance", async () => {
+    for (const mode of [undefined, "", "local", "direct", "cloudflare", "cloudflare-access"]) {
+      const { problems, config } = await validateOidcConfig(validEnv({ DECKTERM_PUBLISH_MODE: mode }), {
+        files: goodFiles().files,
+      });
+      expect({ mode, found: problems.map((p) => [p.level, p.key]) }).toEqual({
+        mode,
+        found: [["warning", "DECKTERM_PUBLISH_MODE"]],
+      });
+      const [line] = problems;
+      expect(line.problem).toContain("nginx");
+      expect(line.problem).toContain("one allowance of 20 sign-in attempts a minute");
+      expect(line.fix).toContain("X-Forwarded-For");
+      expect(line.fix).toContain("DECKTERM_PUBLISH_MODE=nginx");
+      expect(line.fix).toContain("8.5");
+      // A warning: the start goes on.
+      expect(config).not.toBeNull();
+    }
+  });
+
+  test("none in nginx mode", async () => {
+    const { problems } = await validateOidcConfig(validEnv({ DECKTERM_PUBLISH_MODE: "nginx" }), {
+      files: goodFiles().files,
+    });
+    expect(problems).toEqual([]);
+  });
+
+  test("none in a development, CI or test runtime", async () => {
+    for (const runtime of [
+      { DECKTERM_RUNTIME_ENV: "development" },
+      { CI: "true" },
+      { NODE_ENV: "test" },
+      { BUN_ENV: "test" },
+    ]) {
+      for (const mode of [undefined, "local", "direct", "cloudflare-access"]) {
+        const { problems } = await validateOidcConfig(validEnv({ ...runtime, DECKTERM_PUBLISH_MODE: mode }), {
+          files: goodFiles().files,
+        });
+        expect({ runtime, mode, found: modeWarnings(problems) }).toEqual({ runtime, mode, found: [] });
+      }
+    }
+  });
+
+  test("cloudflare-tunnel keeps its one refusal and gets no second line for the same key", async () => {
+    const { problems } = await validateOidcConfig(validEnv({ DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" }), {
+      files: goodFiles().files,
+    });
+    expect(problems.filter((p) => p.key === "DECKTERM_PUBLISH_MODE").map((p) => p.level)).toEqual(["error"]);
+  });
+});
+
+describe("DECKTERM_SIGNIN_GATE_ADDRESSES (a gate in front of the local proxy)", () => {
+  const KEY = "DECKTERM_SIGNIN_GATE_ADDRESSES";
+
+  test("a malformed list refuses the start, names the setting and quotes at most the bad entry", async () => {
+    for (const value of [
+      "192.0.2.0/24",
+      "gate.example.test",
+      "192.0.2.7:443",
+      "127.0.0.1",
+      "0.0.0.0",
+      "192.0.2.7,,192.0.2.8",
+      Array.from({ length: 17 }, (_, i) => `198.51.100.${i + 1}`).join(","),
+    ]) {
+      const { problems, config } = await validateOidcConfig(validEnv({ [KEY]: value }), {
+        files: goodFiles().files,
+      });
+      const found = problems.filter((p) => p.level === "error");
+      expect({ value, keys: found.map((p) => p.key), config }).toEqual({ value, keys: [KEY], config: null });
+      expectRefusal(found, KEY);
+    }
+    // The good entry beside a bad one is not echoed; the bad one is.
+    const found = await errorsFor(validEnv({ [KEY]: "198.51.100.7, 192.0.2.0/24" }));
+    expect(found).toHaveLength(1);
+    expect(found[0].problem).toContain('"192.0.2.0/24"');
+    expect(found[0].problem).not.toContain("198.51.100.7");
+    expect(found[0].fix).not.toContain("198.51.100.7");
+    // A value pasted into the wrong setting is never printed.
+    const pasted = await errorsFor(validEnv({ [KEY]: "sk_live_gate_9f9f" }));
+    expect(pasted.map((p) => p.key)).toEqual([KEY]);
+    expect(JSON.stringify(pasted)).not.toContain("sk_live");
+  });
+
+  test("a well-formed list outside nginx mode is a warning: the header is read only behind the local proxy", async () => {
+    for (const mode of [undefined, "", "local", "direct", "cloudflare-access"]) {
+      const { problems, config } = await validateOidcConfig(
+        validEnv({ [KEY]: "203.0.113.50", DECKTERM_PUBLISH_MODE: mode }),
+        { files: goodFiles().files },
+      );
+      // On a real server the publish-mode warning comes first; each says
+      // its own thing (the shared allowance, the ignored list).
+      expect({ mode, found: problems.map((p) => [p.level, p.key]) }).toEqual({
+        mode,
+        found: [
+          ["warning", "DECKTERM_PUBLISH_MODE"],
+          ["warning", KEY],
+        ],
+      });
+      const [modeLine, gateLine] = problems;
+      expect(gateLine.problem).toContain("nginx");
+      expect(gateLine.problem).not.toContain("allowance");
+      expect(modeLine.problem).not.toContain(KEY);
+      expect(gateLine.fix).not.toBe(modeLine.fix);
+      expect(gateLine.fix.length).toBeGreaterThan(10);
+      expect(config).not.toBeNull();
+    }
+    // In development only the list's own warning remains.
+    const dev = await validateOidcConfig(
+      validEnv({ [KEY]: "203.0.113.50", DECKTERM_PUBLISH_MODE: "local", DECKTERM_RUNTIME_ENV: "development" }),
+      { files: goodFiles().files },
+    );
+    expect(dev.problems.map((p) => [p.level, p.key])).toEqual([["warning", KEY]]);
+  });
+
+  test("a well-formed list in nginx mode: no problem, and the config holds the canonical list", async () => {
+    const { problems, config } = await validateOidcConfig(
+      validEnv({ [KEY]: " 203.0.113.50 , 2001:0DB8::50, ::ffff:203.0.113.50" }),
+      { files: goodFiles().files },
+    );
+    expect(problems).toEqual([]);
+    expect(config!.signinGateAddresses).toEqual(["203.0.113.50", "2001:db8::50"]);
+    expect(Object.isFrozen(config!.signinGateAddresses)).toBe(true);
+    // The list is not part of the fingerprint: changing it ends no sign-in.
+    const { config: plain } = await validateOidcConfig(validEnv(), { files: goodFiles().files });
+    expect(config!.fingerprint).toBe(plain!.fingerprint);
+  });
+
+  test("unset or empty: today's result, with an empty list", async () => {
+    for (const value of [undefined, "", "  "]) {
+      const { problems, config } = await validateOidcConfig(validEnv({ [KEY]: value }), {
+        files: goodFiles().files,
+      });
+      expect({ value, problems }).toEqual({ value, problems: [] });
+      expect(config!.signinGateAddresses).toEqual([]);
+    }
+    // Company sign-in off: nothing is read or reported, whatever the value.
+    expect(
+      await validateOidcConfig(validEnv({ DECKTERM_OIDC_REQUIRED: undefined, [KEY]: "192.0.2.0/24" }), {
+        files: NO_FILES,
+      }),
+    ).toEqual({ problems: [], config: null });
+  });
+});
+
 describe("what refusals may say", () => {
   test("no refusal contains a key, file contents or a secret-looking value", async () => {
     const secrets = {

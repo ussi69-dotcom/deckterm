@@ -1,3 +1,4 @@
+import { NameTooLongError, nameTooLong } from "./file-names";
 import { FsExecError, type FsExecutor } from "./fs-executor";
 
 // What happens when an upload (POST /api/files/upload) meets a name that is
@@ -60,7 +61,9 @@ export async function createNoReplace(
 
 /** Create the upload under the first free name of the kind "name (1).ext"
  * in the folder `dirRel`. Returns the name used. Lists the folder once to
- * skip names already taken; a name taken meanwhile is skipped too. */
+ * skip names already taken; a name taken meanwhile is skipped too. A
+ * numbered name longer than a file system takes is never tried: it throws
+ * NameTooLongError before anything is written. */
 export async function createUnderFreeName(
   fx: FsExecutor,
   root: string,
@@ -74,6 +77,7 @@ export async function createUnderFreeName(
   for (let attempt = 0; attempt < 20; attempt++) {
     const candidate = firstFreeNumberedName(name, taken);
     if (!candidate) break;
+    if (nameTooLong(candidate)) throw new NameTooLongError();
     const rel = dirRel ? `${dirRel}/${candidate}` : candidate;
     try {
       await createNoReplace(fx, root, rel, content);
