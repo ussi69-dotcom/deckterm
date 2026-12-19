@@ -142,6 +142,37 @@ async function startRawServer(): Promise<Harness> {
   throw new Error(`server on port ${port} never became healthy:\n${h.output.join("")}`);
 }
 
+// A terminal's socket carries two kinds of text frames: the terminal's output,
+// and the server's own frames (JSON objects with a `type`: the state of the
+// terminal, the reconnect steps, pong and so on). The page takes its own
+// frames out before it draws (socket.onmessage in web/app.js) and so does this
+// reader. One of them can arrive between two frames of output: when a program
+// ends, `terminal_state` is sent at once and now and then overtakes the last
+// piece of output. A reader that kept it counted its 121 characters as output.
+const CONTROL_FRAME_TYPES = new Set([
+  "ping",
+  "pong",
+  "reconnect_lifecycle",
+  "terminal_state",
+  "agents_changed",
+  "scroll-position",
+  "exit",
+  "terminal_dead",
+  "terminal_ended",
+  "session_handoff",
+  "idle_timeout",
+]);
+
+function isControlFrame(frame: string): boolean {
+  if (!frame.startsWith("{")) return false;
+  try {
+    const parsed = JSON.parse(frame) as { type?: unknown } | null;
+    return typeof parsed?.type === "string" && CONTROL_FRAME_TYPES.has(parsed.type);
+  } catch {
+    return false;
+  }
+}
+
 async function openTerminal(h: Harness) {
   const res = await fetch(`http://127.0.0.1:${h.port}/api/terminals`, {
     method: "POST",
@@ -154,6 +185,7 @@ async function openTerminal(h: Harness) {
   const received: string[] = [];
   ws.addEventListener("message", (event) => {
     // Output frames are text; a binary frame would fail the test below.
+    if (typeof event.data === "string" && isControlFrame(event.data)) return;
     received.push(typeof event.data === "string" ? event.data : "<binary frame>");
   });
   await new Promise<void>((resolve, reject) => {
@@ -182,6 +214,28 @@ function between(text: string, start: string, end: string): string {
   const to = text.indexOf(end, from);
   return from >= 0 && to > from ? text.slice(from + start.length, to) : "";
 }
+
+test("the server's own frames are told from terminal output", () => {
+  // The two state frames as a server sent them around a program's run.
+  const started =
+    '{"type":"terminal_state","running":true,"lastExitCode":null,"agentName":null,"agentState":null,"agentTurnCompletedAt":null}';
+  const ended =
+    '{"type":"terminal_state","running":false,"lastExitCode":0,"agentName":null,"agentState":null,"agentTurnCompletedAt":null}';
+  expect(ended.length).toBe(121);
+  expect([started, ended, '{"type":"pong"}', '{"type":"agents_changed"}'].map(isControlFrame)).toEqual([
+    true,
+    true,
+    true,
+    true,
+  ]);
+  // Output stays output: text, text that only begins like an object, an object
+  // with a type the server does not send, and JSON that is not an object.
+  expect(
+    ["plain ascii ", "{ not json", '{"type":"something a program printed"}', '{"running":false}', "[1,2]", "null"].map(
+      isControlFrame,
+    ),
+  ).toEqual([false, false, false, false, false, false]);
+});
 
 test("a character written in two pieces reaches the page whole", async () => {
   const h = await startRawServer();
