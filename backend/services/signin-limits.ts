@@ -22,9 +22,11 @@
 //   ranges, no names to look up) and the guide says to list only hosts the
 //   administrator runs.
 // - At most 20 /auth/login requests per key per minute (the 21st is
-//   answered with 429) and 20 /auth/callback requests that are about to ask
-//   the identity provider (the 21st is sent to the sign-in page with
-//   rate_limited; a callback refused before that step is not counted). Each
+//   answered with 429) and 20 /auth/callback requests that have passed the
+//   checks of their own sign-in (cookie, state, expiry, configuration); the
+//   replay list and the identity provider come next (the 21st is sent to the
+//   sign-in page with rate_limited; a callback refused before that step is
+//   not counted). Each
 //   route keeps its own table of at most 10,000 keys, in the order in which
 //   their windows started, so a sweep for room stops at the first window
 //   that still runs; while a table is full of running windows, new keys
@@ -339,7 +341,8 @@ export function createSigninLimits(options: {
 
   /** Drops ended windows from the front of the table and stops at the first
    * live one: everything behind it started later and runs too. A sweep looks
-   * at the ended windows plus one, never the whole table. */
+   * at the windows that have ended and at one more, the first live one, so
+   * its work follows what has ended, not the size of the table. */
   function sweep(table: Table, now: number): void {
     for (const [key, window] of table.keys) {
       if (probe) probe.visited += 1;
