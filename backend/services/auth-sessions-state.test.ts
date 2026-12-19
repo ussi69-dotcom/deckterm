@@ -14,6 +14,7 @@ import {
   AUTH_SESSION_RETENTION_MS,
   createSession,
   lookupSession,
+  lookupSessionPerson,
   revokeAllSessions,
   revokeAllSessionsForUser,
   revokeForeignFingerprints,
@@ -440,4 +441,51 @@ test("createSession refuses a subject that is not oid:<lower-case GUID> and leav
   expect(db.query("SELECT count(*) AS n FROM auth_sessions").get()).toEqual({ n: 0 });
   // The proper form still works (a person exists, so with that person).
   expect(signIn(db, "user_r2a1", { provider: "oidc", issuer: ISSUER, subject: `oid:${guid}` }).ok).toBe(true);
+});
+
+test("lookupSessionPerson names the person of a row in any state, and nothing else; it writes nothing", () => {
+  const db = freshDb();
+  // Before the first person exists, a session without a person.
+  const waitingIdentity = { provider: "oidc", issuer: ISSUER, subject: "oid:dddddddd-0000-0000-0000-000000000004" };
+  const waiting = signIn(db, null, waitingIdentity);
+  if (!waiting.ok) throw new Error(waiting.reason);
+  const alice = addPerson(db, "user_alice", "aaaaaaaa-0000-0000-0000-000000000001");
+  const live = signIn(db, "user_alice", alice);
+  const revoked = signIn(db, "user_alice", alice);
+  const expired = signIn(db, "user_alice", alice);
+  const otherConfig = signIn(db, "user_alice", alice);
+  if (!live.ok || !revoked.ok || !expired.ok || !otherConfig.ok) throw new Error("session refused");
+  revokeSession(db, revoked.session.id, { now: at(MINUTE), reason: "admin" });
+  db.query("UPDATE auth_sessions SET expires_at = ?, idle_expires_at = ? WHERE id = ?").run(
+    at(MINUTE).getTime(),
+    at(MINUTE).getTime(),
+    expired.session.id,
+  );
+  db.query("UPDATE auth_sessions SET config_fingerprint = ? WHERE id = ?").run(OTHER_FP, otherConfig.session.id);
+
+  const rows = () => JSON.stringify(db.query("SELECT * FROM auth_sessions ORDER BY id").all());
+  const changes = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+  const rowsBefore = rows();
+  const changesBefore = changes();
+
+  const person = { issuer: ISSUER, subject: alice.subject };
+  expect(lookupSessionPerson(db, live.handle)).toEqual(person);
+  // An ended row still names its person: revoked, expired, another configuration.
+  expect(lookupSessionPerson(db, revoked.handle)).toEqual(person);
+  expect(lookupSessionPerson(db, expired.handle)).toEqual(person);
+  expect(lookupSessionPerson(db, otherConfig.handle)).toEqual(person);
+  expect(lookupSession(db, revoked.handle, { now: at(2 * MINUTE), fingerprint: FP }).ok).toBe(false);
+  // A row without a person names nobody.
+  expect(lookupSessionPerson(db, waiting.handle)).toBeNull();
+  // An unknown handle of the right shape, and handles of the wrong shape.
+  expect(lookupSessionPerson(db, "x".repeat(43))).toBeNull();
+  for (const malformed of ["", "short", "x".repeat(42), "x".repeat(44), "=".repeat(43), live.handle + " "]) {
+    expect([malformed.length, lookupSessionPerson(db, malformed)]).toEqual([malformed.length, null]);
+  }
+  expect(lookupSessionPerson(db, 42 as never)).toBeNull();
+
+  // Nothing was written: the rows are as they were and the connection made no change.
+  expect(rows()).toBe(rowsBefore);
+  expect(changes()).toBe(changesBefore);
+  db.close();
 });

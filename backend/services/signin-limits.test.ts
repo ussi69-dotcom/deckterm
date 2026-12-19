@@ -3,12 +3,15 @@ import {
   SIGNIN_ATTEMPTS_PER_ADDRESS,
   SIGNIN_DENY_ROWS_OVERALL,
   SIGNIN_DENY_ROWS_PER_ADDRESS,
+  SIGNIN_PERSON_EXTRA_ATTEMPTS,
   SIGNIN_TRACKED_KEYS_PER_ROUTE,
   SIGNIN_UNKNOWN_ADDRESS,
   SIGNIN_WINDOW_MS,
   SIGNIN_GATE_ADDRESSES_MAX,
   canonicalAddress,
+  type SigninLimits,
   type SigninLimitsProbe,
+  type SigninRoute,
   createSigninLimits,
   parseSigninGateAddresses,
   signinAddressKey,
@@ -533,5 +536,173 @@ describe("signin limits: reading DECKTERM_SIGNIN_GATE_ADDRESSES", () => {
     // More than 16 entries: one sentence, not one per entry.
     const many = parseSigninGateAddresses(Array.from({ length: 5_000 }, () => "x").join(","));
     expect(many.problems).toHaveLength(1);
+  });
+});
+
+// A returning person's extra allowance: only when a key's own allowance is
+// spent, a request whose browser brings the session cookie of a person
+// DeckTerm has seen may use that person's extra. The person function is the
+// route's way to name the person (or null); the limiter only counts.
+describe("signin limits: a returning person's extra allowance", () => {
+  const spend = (limits: SigninLimits, route: SigninRoute, key: string) => {
+    for (let i = 0; i < SIGNIN_ATTEMPTS_PER_ADDRESS; i += 1) {
+      expect([key, i, limits.allowAttempt(route, key)]).toEqual([key, i, true]);
+    }
+  };
+  const newProbe = (): SigninLimitsProbe => ({ visited: 0, sizes: { login: 0, callback: 0, denyRows: 0 } });
+
+  test("a spent key with a person: 20 more go through on the person's extra, the next is refused", () => {
+    const time = clock();
+    const limits = createSigninLimits({ now: time.now });
+    expect(SIGNIN_PERSON_EXTRA_ATTEMPTS).toBe(20);
+    spend(limits, "login", "192.0.2.1");
+    expect(limits.allowAttempt("login", "192.0.2.1")).toBe(false);
+    const person = () => "person p1";
+    for (let i = 0; i < SIGNIN_PERSON_EXTRA_ATTEMPTS; i += 1) {
+      expect([i, limits.allowAttempt("login", "192.0.2.1", person)]).toEqual([i, true]);
+    }
+    expect(limits.allowAttempt("login", "192.0.2.1", person)).toBe(false);
+    // Without the person the key is refused as before.
+    expect(limits.allowAttempt("login", "192.0.2.1")).toBe(false);
+    // A minute after its first use the extra is there again.
+    time.advance(SIGNIN_WINDOW_MS);
+    spend(limits, "login", "192.0.2.1");
+    expect(limits.allowAttempt("login", "192.0.2.1", person)).toBe(true);
+  });
+
+  test("the person function is not called while the key has room", () => {
+    const time = clock();
+    const limits = createSigninLimits({ now: time.now });
+    let calls = 0;
+    const person = () => {
+      calls += 1;
+      return "person p1";
+    };
+    for (let i = 0; i < SIGNIN_ATTEMPTS_PER_ADDRESS; i += 1) {
+      expect(limits.allowAttempt("callback", "192.0.2.9", person)).toBe(true);
+    }
+    expect(calls).toBe(0);
+    expect(limits.allowAttempt("callback", "192.0.2.9", person)).toBe(true);
+    expect(calls).toBe(1);
+    // A key that never runs out never asks.
+    expect(limits.allowAttempt("callback", "192.0.2.10", person)).toBe(true);
+    expect(calls).toBe(1);
+  });
+
+  test("two keys that bring the same person share one extra", () => {
+    const time = clock();
+    const limits = createSigninLimits({ now: time.now });
+    spend(limits, "login", "192.0.2.1");
+    spend(limits, "login", "2001:db8:1:2::/64");
+    const person = () => "person p1";
+    for (let i = 0; i < SIGNIN_PERSON_EXTRA_ATTEMPTS / 2; i += 1) {
+      expect(limits.allowAttempt("login", "192.0.2.1", person)).toBe(true);
+      expect(limits.allowAttempt("login", "2001:db8:1:2::/64", person)).toBe(true);
+    }
+    expect(limits.allowAttempt("login", "192.0.2.1", person)).toBe(false);
+    expect(limits.allowAttempt("login", "2001:db8:1:2::/64", person)).toBe(false);
+    // Another person at the same key has an extra of their own.
+    expect(limits.allowAttempt("login", "192.0.2.1", () => "person p2")).toBe(true);
+  });
+
+  test("the same person has one extra per route", () => {
+    const time = clock();
+    const limits = createSigninLimits({ now: time.now });
+    const person = () => "person p1";
+    spend(limits, "login", "192.0.2.1");
+    for (let i = 0; i < SIGNIN_PERSON_EXTRA_ATTEMPTS; i += 1) {
+      expect(limits.allowAttempt("login", "192.0.2.1", person)).toBe(true);
+    }
+    expect(limits.allowAttempt("login", "192.0.2.1", person)).toBe(false);
+    spend(limits, "callback", "192.0.2.1");
+    for (let i = 0; i < SIGNIN_PERSON_EXTRA_ATTEMPTS; i += 1) {
+      expect([i, limits.allowAttempt("callback", "192.0.2.1", person)]).toEqual([i, true]);
+    }
+    expect(limits.allowAttempt("callback", "192.0.2.1", person)).toBe(false);
+  });
+
+  test("a person table full of live windows gives no extra", () => {
+    const time = clock();
+    const probe = newProbe();
+    const limits = createSigninLimits({ now: time.now, probe });
+    spend(limits, "login", "192.0.2.1");
+    for (let i = 0; i < SIGNIN_TRACKED_KEYS_PER_ROUTE; i += 1) {
+      expect(limits.allowAttempt("login", "192.0.2.1", () => `person ${i}`)).toBe(true);
+    }
+    expect(probe.sizes.personLogin).toBe(SIGNIN_TRACKED_KEYS_PER_ROUTE);
+    // A new person gets nothing: no bucket that persons share.
+    for (let i = 0; i < 3; i += 1) {
+      expect(limits.allowAttempt("login", "192.0.2.1", () => `person new-${i}`)).toBe(false);
+    }
+    expect(probe.sizes.personLogin).toBe(SIGNIN_TRACKED_KEYS_PER_ROUTE);
+    // A person in the table still has the rest of their extra.
+    expect(limits.allowAttempt("login", "192.0.2.1", () => "person 0")).toBe(true);
+    // The callback's persons are another table.
+    spend(limits, "callback", "192.0.2.1");
+    expect(limits.allowAttempt("callback", "192.0.2.1", () => "person new-0")).toBe(true);
+    expect(probe.sizes.personCallback).toBe(1);
+  });
+
+  test("its sweep visits ended windows plus one", () => {
+    const time = clock();
+    const probe = newProbe();
+    const limits = createSigninLimits({ now: time.now, probe });
+    const half = SIGNIN_TRACKED_KEYS_PER_ROUTE / 2;
+    spend(limits, "login", "192.0.2.1");
+    for (let i = 0; i < half; i += 1) limits.allowAttempt("login", "192.0.2.1", () => `person ${i}`);
+    time.advance(SIGNIN_WINDOW_MS / 2);
+    for (let i = half; i < SIGNIN_TRACKED_KEYS_PER_ROUTE; i += 1) {
+      limits.allowAttempt("login", "192.0.2.1", () => `person ${i}`);
+    }
+    // The first half's windows end (and the key's own); the second half's still run.
+    time.advance(SIGNIN_WINDOW_MS / 2);
+    spend(limits, "login", "192.0.2.2");
+    // 100 persons of the first half start new windows, which go to the end.
+    for (let i = 0; i < 100; i += 1) {
+      expect(limits.allowAttempt("login", "192.0.2.2", () => `person ${i}`)).toBe(true);
+    }
+    expect(probe.visited).toBe(0);
+    expect(probe.sizes.personLogin).toBe(SIGNIN_TRACKED_KEYS_PER_ROUTE);
+    // A new person: the table is full, so the ended windows go.
+    expect(limits.allowAttempt("login", "192.0.2.2", () => "person fresh")).toBe(true);
+    expect(probe.visited).toBe(half - 100 + 1);
+    expect(probe.sizes.personLogin).toBe(half + 100 + 1);
+    // Nothing more to sweep while there is room.
+    expect(limits.allowAttempt("login", "192.0.2.2", () => "person fresh-2")).toBe(true);
+    expect(probe.visited).toBe(half - 100 + 1);
+  });
+
+  test("without a person function, and with one that returns null, every answer is slice A's", () => {
+    // One script of requests, played against three limiters: no person
+    // function, a function that returns null, and an explicit undefined.
+    const play = (person: (() => string | null) | undefined, passIt: boolean) => {
+      const time = clock();
+      const limits = createSigninLimits({ now: time.now });
+      const answers: boolean[] = [];
+      const ask = (route: SigninRoute, key: string) =>
+        answers.push(passIt ? limits.allowAttempt(route, key, person) : limits.allowAttempt(route, key));
+      for (let round = 0; round < 3; round += 1) {
+        for (let i = 0; i < 25; i += 1) {
+          for (const key of ["192.0.2.1", "192.0.2.2", "2001:db8:1:2::/64", SIGNIN_UNKNOWN_ADDRESS]) {
+            ask("login", key);
+            ask("callback", key);
+          }
+        }
+        time.advance(SIGNIN_WINDOW_MS / 2);
+      }
+      // A full login table: new keys share its one bucket.
+      time.advance(SIGNIN_WINDOW_MS);
+      for (let i = 0; i < SIGNIN_TRACKED_KEYS_PER_ROUTE; i += 1) ask("login", `fill-${i}`);
+      for (let i = 0; i < 25; i += 1) ask("login", `new-${i}`);
+      return answers;
+    };
+    const plain = play(undefined, false);
+    expect(play(() => null, true)).toEqual(plain);
+    expect(play(undefined, true)).toEqual(plain);
+    // And slice A's answers are 20 a minute per key: the first round of
+    // 25 is 20 yes, then 5 no, for each key and route.
+    const firstKey = plain.filter((_, i) => i < 25 * 8 && i % 8 === 0);
+    expect(firstKey).toEqual([...Array(20).fill(true), ...Array(5).fill(false)]);
+    expect(plain.slice(-25)).toEqual([...Array(20).fill(true), ...Array(5).fill(false)]);
   });
 });

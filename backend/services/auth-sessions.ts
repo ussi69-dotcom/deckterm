@@ -437,6 +437,29 @@ export function lookupSessionById(
   return reason ? { ok: false, reason } : { ok: true, session: mapSession(flags) };
 }
 
+/**
+ * The person a session handle belonged to, for the sign-in limits' extra
+ * allowance of a returning person (signin-limits.ts): the row's issuer and
+ * subject when a row with this handle exists in any state (live, expired,
+ * revoked; ended rows stay for AUTH_SESSION_RETENTION_MS) and has a person;
+ * null for a row without a person, an unknown handle and a handle of the
+ * wrong shape. It says nothing about whether the session is good and grants
+ * nothing. One SELECT by the unique handle_hash; changes nothing. A database
+ * error is thrown to the caller.
+ */
+export function lookupSessionPerson(
+  db: Database,
+  handle: string,
+): Readonly<{ issuer: string; subject: string }> | null {
+  if (typeof handle !== "string" || !HANDLE.test(handle)) return null;
+  const row = db
+    .query(
+      "SELECT issuer, subject FROM auth_sessions WHERE handle_hash = ? AND user_id IS NOT NULL",
+    )
+    .get(hashHandle(handle)) as { issuer: string; subject: string } | null;
+  return row ? { issuer: row.issuer, subject: row.subject } : null;
+}
+
 export type TouchResult =
   | Readonly<{ ok: true; idleExpiresAt: number }>
   | Readonly<{ ok: false; reason: AuthSessionEndReason }>;

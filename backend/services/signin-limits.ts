@@ -29,6 +29,14 @@
 //   their windows started, so a sweep for room stops at the first window
 //   that still runs; while a table is full of running windows, new keys
 //   share that route's one bucket.
+// - A returning person's extra allowance: when a key's own allowance on a
+//   route is spent, a request whose browser brings the session cookie of a
+//   person DeckTerm has seen (the route names the person) may use that
+//   person's extra 20 a minute on that route, shared by all the person's
+//   browsers. It is an extra, never a replacement (see allowAttempt). Each
+//   route keeps its persons in a table of their own of at most 10,000, in
+//   the same order; while that table is full of running windows, a new
+//   person gets no extra.
 // - Deny audit rows: at most 5 per key and 60 overall per minute; what is
 //   held back is counted and reported once, in one auth.signin.suppressed row
 //   for that minute.
@@ -42,6 +50,10 @@ import { isIP } from "node:net";
 
 export const SIGNIN_WINDOW_MS = 60 * 1000;
 export const SIGNIN_ATTEMPTS_PER_ADDRESS = 20;
+/** A returning person's extra allowance per route and minute: used only by a
+ * request whose key has spent its own SIGNIN_ATTEMPTS_PER_ADDRESS, and only
+ * when its browser brings the session cookie of a person DeckTerm has seen. */
+export const SIGNIN_PERSON_EXTRA_ATTEMPTS = 20;
 export const SIGNIN_DENY_ROWS_PER_ADDRESS = 5;
 export const SIGNIN_DENY_ROWS_OVERALL = 60;
 /** Keys each sign-in route tracks at once; past this, new keys share that
@@ -266,13 +278,24 @@ export type SigninLimitsProbe = {
   visited: number;
   /** Keys each table holds after the last call (the shared buckets are not
    * in a table). */
-  sizes: { login: number; callback: number; denyRows: number };
+  sizes: {
+    login: number;
+    callback: number;
+    denyRows: number;
+    /** The tables of persons' extra allowances (not set before the first
+     * call). */
+    personLogin?: number;
+    personCallback?: number;
+  };
 };
 
 export type SigninLimits = {
   /** Counts one request on a route; false once this key (signinAddressKey)
-   * has made SIGNIN_ATTEMPTS_PER_ADDRESS of them in its current minute. */
-  allowAttempt(route: SigninRoute, key: string): boolean;
+   * has made SIGNIN_ATTEMPTS_PER_ADDRESS of them in its current minute,
+   * unless person names a person whose extra allowance on this route has
+   * room. person is called only when the key's own allowance is spent; it
+   * answers the person key or null, and must not throw. */
+  allowAttempt(route: SigninRoute, key: string, person?: () => string | null): boolean;
   /** Whether a deny audit row may be written for this key now. A false
    * answer is counted for the auth.signin.suppressed row. */
   allowDenyRow(key: string): boolean;
@@ -298,6 +321,14 @@ export function createSigninLimits(options: {
     login: newTable(SIGNIN_TRACKED_KEYS_PER_ROUTE),
     callback: newTable(SIGNIN_TRACKED_KEYS_PER_ROUTE),
   };
+  // A returning person's extra allowance (allowAttempt): one table of
+  // persons per route, each with the same cap and order as the key tables,
+  // and no shared bucket: while a table is full of live windows, a new
+  // person gets no extra, so nothing that persons share can be used up.
+  const persons: Record<SigninRoute, Table> = {
+    login: newTable(SIGNIN_TRACKED_KEYS_PER_ROUTE),
+    callback: newTable(SIGNIN_TRACKED_KEYS_PER_ROUTE),
+  };
   const denyRows = newTable(SIGNIN_DENY_ROW_KEYS_MAX);
   let overall: Window = { start: Number.NEGATIVE_INFINITY, count: 0 };
   let suppressedNow = 0;
@@ -317,28 +348,34 @@ export function createSigninLimits(options: {
     }
   }
 
-  /** The window of one key. A window that has ended is started again at the
-   * end of the table (delete, then set: a Map keeps the place of a key that
-   * is set again), so the table stays in the order of the windows. A new key
-   * finds room after a sweep, or, with the table still full of live windows,
-   * shares the table's one bucket. */
-  function windowFor(table: Table, key: string, now: number): Window {
+  /** The window of one key in a table, or null when the key has none and
+   * the table is still full of live windows after a sweep. A window that has
+   * ended is started again at the end of the table (delete, then set: a Map
+   * keeps the place of a key that is set again), so the table stays in the
+   * order of the windows. */
+  function ownWindow(table: Table, key: string, now: number): Window | null {
     const current = table.keys.get(key);
     if (current && !ended(current, now)) return current;
     if (current) {
       table.keys.delete(key);
     } else if (table.keys.size >= table.max) {
       sweep(table, now);
-      if (table.keys.size >= table.max) {
-        if (!table.shared || ended(table.shared, now)) {
-          table.shared = { start: now, count: 0 };
-        }
-        return table.shared;
-      }
+      if (table.keys.size >= table.max) return null;
     }
     const window = { start: now, count: 0 };
     table.keys.set(key, window);
     return window;
+  }
+
+  /** The window of one key; with the table full of live windows, a new key
+   * shares the table's one bucket. */
+  function windowFor(table: Table, key: string, now: number): Window {
+    const own = ownWindow(table, key, now);
+    if (own) return own;
+    if (!table.shared || ended(table.shared, now)) {
+      table.shared = { start: now, count: 0 };
+    }
+    return table.shared;
   }
 
   function report(): void {
@@ -347,6 +384,8 @@ export function createSigninLimits(options: {
       login: attempts.login.keys.size,
       callback: attempts.callback.keys.size,
       denyRows: denyRows.keys.size,
+      personLogin: persons.login.keys.size,
+      personCallback: persons.callback.keys.size,
     };
   }
 
@@ -358,11 +397,29 @@ export function createSigninLimits(options: {
   }
 
   return {
-    allowAttempt(route, key) {
-      const window = windowFor(attempts[route], key, options.now());
+    allowAttempt(route, key, person) {
+      const now = options.now();
+      const window = windowFor(attempts[route], key, now);
+      if (window.count < SIGNIN_ATTEMPTS_PER_ADDRESS) {
+        window.count += 1;
+        report();
+        return true;
+      }
+      // The key's own allowance is spent. A person DeckTerm has seen may use
+      // their EXTRA allowance; it never replaces the key's. If a request that
+      // names a person counted only against that person, whoever holds one
+      // of the person's session handles (an ended one too) could use up the
+      // person's allowance from any address, and the person's own browsers,
+      // which bring their cookie too, would then be refused at every address.
+      // As an extra, a handle can spend only the extra: at a key whose own
+      // allowance has room the person is never affected by what happens
+      // elsewhere. The person is looked up only here, so a request at a key
+      // with room costs no lookup; the key's own count does not change.
+      const personKey = person ? person() : null;
+      const extra = personKey === null ? null : ownWindow(persons[route], personKey, now);
       report();
-      if (window.count >= SIGNIN_ATTEMPTS_PER_ADDRESS) return false;
-      window.count += 1;
+      if (!extra || extra.count >= SIGNIN_PERSON_EXTRA_ATTEMPTS) return false;
+      extra.count += 1;
       return true;
     },
     allowDenyRow(key) {
