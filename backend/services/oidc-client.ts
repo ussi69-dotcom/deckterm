@@ -533,7 +533,8 @@ export function createOidcClient(
     if (issuerRefused) throw new OidcTransportError("issuer_insecure");
     if (discovered && now() < discovered.expiresAtMs) return discovered.as;
     if (failed && now() < failed.untilMs) throw failed.error;
-    discovering ??= (async () => {
+    if (discovering) return discovering;
+    const read: Promise<oauth.AuthorizationServer> = (async () => {
       const response = await oauth.discoveryRequest(issuerUrl, {
         [oauth.customFetch]: seam,
         ...httpOption,
@@ -550,15 +551,21 @@ export function createOidcClient(
       discovered = { as, expiresAtMs: now() + discoveryTtlMs };
       failed = null;
       return as;
-    })()
-      .catch((error: unknown) => {
-        failed = { error, untilMs: now() + discoveryRetryAfterMs };
-        throw error;
-      })
-      .finally(() => {
-        discovering = null;
-      });
-    return discovering;
+    })();
+    discovering = read;
+    // One handler puts the read away: a failure is stamped and the slot is
+    // freed in the same step, so no call can find the pause over and the
+    // failed read still in the slot. (Not a finally inside the read: a read
+    // that throws before its first await would free the slot before the
+    // assignment above fills it, and the failed read would stay there.)
+    const putAway = (): void => {
+      if (discovering === read) discovering = null;
+    };
+    read.then(putAway, (error: unknown) => {
+      failed = { error, untilMs: now() + discoveryRetryAfterMs };
+      putAway();
+    });
+    return read;
   }
 
   /** The certificate client assertion (design 8). The private key object is

@@ -695,6 +695,37 @@ describe("oidc client: the fetch seam, timeouts, size and caches", () => {
     expect(attempts).toBe(3);
   });
 
+  test("a start that arrives the moment the pause ends, right after the failed read was stamped, makes a new request", async () => {
+    let clock = 0;
+    let attempts = 0;
+    let stamped = false;
+    let second: ReturnType<OidcClient["startSignIn"]> | null = null;
+    const fetch: OidcFetch = async () => {
+      attempts += 1;
+      throw new TypeError("connection refused");
+    };
+    // The first reading of the clock is the stamp on the failed read. Right
+    // after it, before anything else runs, the pause is over and a second
+    // start arrives.
+    const now = () => {
+      if (!stamped) {
+        stamped = true;
+        queueMicrotask(() => {
+          clock += OIDC_DISCOVERY_RETRY_AFTER_MS;
+          second = client.startSignIn();
+        });
+      }
+      return clock;
+    };
+    const client = createOidcClient(config, { fetch, now });
+    expect((await client.startSignIn()).ok).toBe(false);
+    expect(stamped).toBe(true);
+    expect(second).not.toBeNull();
+    expect((await second!).ok).toBe(false);
+    // The second start was past the pause, so it asked the issuer itself.
+    expect(attempts).toBe(2);
+  });
+
   test("a key the cache does not know triggers at most one refetch per sign-in", async () => {
     const { issuer, rec, client } = await setup();
     const keyFetches = () => rec.calls.filter((c) => c.url === issuer.jwksUri).length;
