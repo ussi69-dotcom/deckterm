@@ -1178,6 +1178,24 @@ test("21st login per address per minute is 429, and the callback has its own cou
   }
 });
 
+test("sign-in starts from IPv6 count by their /64, and an IPv4-mapped peer counts as its IPv4 address", async () => {
+  for (let i = 1; i <= 20; i += 1) {
+    expect((await send("/auth/login", { peer: "2001:db8:5:6::" + i.toString(16) })).res.status).toBe(302);
+  }
+  const refused = await send("/auth/login", { peer: "2001:db8:5:6:abcd::1" });
+  expect(refused.res.status).toBe(429);
+  expect(cookieValue(refused.cookies, SIGNIN_COOKIE)).toBeUndefined();
+  // Another /64 has its own allowance.
+  expect((await send("/auth/login", { peer: "2001:db8:5:7::1" })).res.status).toBe(302);
+  // One allowance for 198.51.100.77, however the peer is written.
+  for (let i = 0; i < 10; i += 1) {
+    expect((await send("/auth/login", { peer: "198.51.100.77" })).res.status).toBe(302);
+    expect((await send("/auth/login", { peer: "::ffff:198.51.100.77" })).res.status).toBe(302);
+  }
+  expect((await send("/auth/login", { peer: "::ffff:198.51.100.77" })).res.status).toBe(429);
+  expect((await send("/auth/login", { peer: "::ffff:198.51.100.78" })).res.status).toBe(302);
+});
+
 test("behind a gate in front of the local proxy, the entry the gate appended counts (DECKTERM_SIGNIN_GATE_ADDRESSES)", async () => {
   // The gate's host is 203.0.113.50: the local proxy appends it, and the gate
   // appended the person's own address just before it. The list comes from

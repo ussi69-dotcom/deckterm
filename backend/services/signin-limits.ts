@@ -6,7 +6,11 @@
 //   the local reverse proxy (DECKTERM_PUBLISH_MODE=nginx with a loopback
 //   peer) the RIGHTMOST X-Forwarded-For entry, the one that proxy appended.
 //   A forged header can only move a request into another bucket, never make
-//   an identity.
+//   an identity. Whichever entry counts, it is read in one canonical form, so
+//   one address written two ways is one address.
+// - What the limiter counts against (signinAddressKey): an IPv4 address as
+//   it is, an IPv6 address by its /64 prefix, so that a client cannot take a
+//   new key for every request from the addresses of its own /64.
 // - Behind a gate in front of that proxy (a second proxy such as the
 //   connectors of an application proxy), the rightmost entry is the gate
 //   host's own address, so everyone would share one allowance. When that
@@ -17,7 +21,7 @@
 //   honestly, which is why the setting takes exact addresses only (no
 //   ranges, no names to look up) and the guide says to list only hosts the
 //   administrator runs.
-// - At most 20 /auth/login and 20 /auth/callback requests per address per
+// - At most 20 /auth/login and 20 /auth/callback requests per key per
 //   minute; the route answers the 21st with 429.
 // - Deny audit rows: at most 5 per address and 60 overall per minute; what is
 //   held back is counted and reported once, in one auth.signin.suppressed row
@@ -93,6 +97,28 @@ function entryAddress(entry: string): string | null {
   }
   const withPort = IPV4_WITH_PORT.exec(entry);
   return canonicalAddress(withPort ? withPort[1] : entry);
+}
+
+/**
+ * The key one sign-in request counts against, from the address
+ * signinClientAddress gave: an IPv4 address as it is; an IPv6 address as its
+ * /64 prefix, the first four groups followed by "::/64" (a text that is never
+ * one address, so it cannot meet an address key); an IPv4-mapped IPv6
+ * address as its IPv4 address, never as the /64 every such address shares;
+ * anything else (SIGNIN_UNKNOWN_ADDRESS, or a text that is not one address)
+ * as it is.
+ */
+export function signinAddressKey(address: string): string {
+  const canonical = canonicalAddress(address);
+  if (canonical === null) return address;
+  if (isIP(canonical) !== 6) return canonical;
+  // The canonical form is lower-case hexadecimal groups with at most one "::".
+  const [head, tail] = canonical.split("::");
+  const headGroups = head === "" ? [] : head.split(":");
+  const tailGroups = tail === undefined || tail === "" ? [] : tail.split(":");
+  const zeros = 8 - headGroups.length - tailGroups.length;
+  const groups = [...headGroups, ...Array.from({ length: zeros }, () => "0"), ...tailGroups];
+  return `${groups.slice(0, 4).join(":")}::/64`;
 }
 
 /** An entry as a refusal may quote it: short and made of the characters of
@@ -183,7 +209,9 @@ function isLoopbackPeer(address: string): boolean {
  * connection's own address (Bun's server.requestIP). Only in nginx mode and
  * only with a loopback peer is X-Forwarded-For read, and then only its last
  * entry: the local proxy appends the address it saw, while every entry
- * before it came from the client.
+ * before it came from the client. The answer is in the canonical form of
+ * canonicalAddress whichever entry counts; a text that is not one address
+ * (an entry with a port, say) is kept as it is, in lower case.
  *
  * gateAddresses (the canonical list of parseSigninGateAddresses) changes one
  * case: when that last entry is a gate host, the entry just before it, which
@@ -191,8 +219,8 @@ function isLoopbackPeer(address: string): boolean {
  * entry or it is not an address, the gate host's own address counts, as
  * without the list. Only the last two entries are ever looked at, so a long
  * header costs no more decisions than a short one, and nothing a client
- * wrote can pick the bucket. With an empty list every answer is the one
- * given before the list existed.
+ * wrote can pick the bucket. With an empty list the entry that counts is the
+ * one that counted before the list existed.
  */
 export function signinClientAddress(input: {
   peer: string | null | undefined;
@@ -200,20 +228,21 @@ export function signinClientAddress(input: {
   publishMode: string | null | undefined;
   gateAddresses?: readonly string[];
 }): string {
-  const peer =
+  const peerText =
     typeof input.peer === "string" && ADDRESS.test(input.peer)
       ? input.peer.toLowerCase()
       : null;
-  if (!peer) return SIGNIN_UNKNOWN_ADDRESS;
-  if (input.publishMode !== "nginx" || !isLoopbackPeer(peer)) return peer;
+  if (!peerText) return SIGNIN_UNKNOWN_ADDRESS;
+  const peer = canonicalAddress(peerText) ?? peerText;
+  if (input.publishMode !== "nginx" || !isLoopbackPeer(peerText)) return peer;
   const header = input.forwardedFor ?? "";
   const lastComma = header.lastIndexOf(",");
   const rightmost = header.slice(lastComma + 1).trim();
   if (!ADDRESS.test(rightmost)) return peer;
-  const proxySaw = rightmost.toLowerCase();
+  const rightmostAddress = canonicalAddress(rightmost);
+  const proxySaw = rightmostAddress ?? rightmost.toLowerCase();
   const gates = input.gateAddresses ?? [];
   if (gates.length === 0 || lastComma < 0) return proxySaw;
-  const rightmostAddress = canonicalAddress(rightmost);
   if (rightmostAddress === null || !gates.includes(rightmostAddress)) return proxySaw;
   const commaBefore = lastComma > 0 ? header.lastIndexOf(",", lastComma - 1) : -1;
   const gateSaw = entryAddress(header.slice(commaBefore + 1, lastComma).trim());
@@ -223,12 +252,12 @@ export function signinClientAddress(input: {
 type Window = { start: number; count: number };
 
 export type SigninLimits = {
-  /** Counts one request on a route; false once this address has made
-   * SIGNIN_ATTEMPTS_PER_ADDRESS of them in its current minute. */
-  allowAttempt(route: SigninRoute, address: string): boolean;
-  /** Whether a deny audit row may be written for this address now. A false
+  /** Counts one request on a route; false once this key (signinAddressKey)
+   * has made SIGNIN_ATTEMPTS_PER_ADDRESS of them in its current minute. */
+  allowAttempt(route: SigninRoute, key: string): boolean;
+  /** Whether a deny audit row may be written for this key now. A false
    * answer is counted for the auth.signin.suppressed row. */
-  allowDenyRow(address: string): boolean;
+  allowDenyRow(key: string): boolean;
   /** How many deny rows were held back in a minute that has ended, once;
    * null when there is nothing to report. */
   takeSuppressedCount(): number | null;

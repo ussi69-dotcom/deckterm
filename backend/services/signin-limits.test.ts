@@ -10,6 +10,7 @@ import {
   canonicalAddress,
   createSigninLimits,
   parseSigninGateAddresses,
+  signinAddressKey,
   signinClientAddress,
 } from "./signin-limits";
 
@@ -249,7 +250,7 @@ describe("signin limits: a gate in front of the local proxy", () => {
     ).toBe(SIGNIN_UNKNOWN_ADDRESS);
   });
 
-  test("with an empty list every result is exactly today's", () => {
+  test("with an empty list the entry that counts is the one of before the list", () => {
     const cases: Array<[string | null, string]> = [
       [null, "127.0.0.1"],
       ["", "127.0.0.1"],
@@ -257,9 +258,9 @@ describe("signin limits: a gate in front of the local proxy", () => {
       ["198.51.100.7, 203.0.113.50", "203.0.113.50"],
       ["10.9.9.9, 203.0.113.50", "203.0.113.50"],
       ["198.51.100.7, 2001:DB8::50", "2001:db8::50"],
-      // No canonical form without a list: the text as today, in lower case.
-      ["198.51.100.7, ::FFFF:203.0.113.50", "::ffff:203.0.113.50"],
-      ["198.51.100.7, 2001:0DB8:0:0:0:0:0:50", "2001:0db8:0:0:0:0:0:50"],
+      // The same entry, in its canonical form.
+      ["198.51.100.7, ::FFFF:203.0.113.50", "203.0.113.50"],
+      ["198.51.100.7, 2001:0DB8:0:0:0:0:0:50", "2001:db8::50"],
       ["198.51.100.7, <script>", "127.0.0.1"],
       ["198.51.100.7:51234", "198.51.100.7:51234"],
     ];
@@ -314,6 +315,84 @@ describe("signin limits: one text form per address", () => {
       }
     }
     expect(parseSigninGateAddresses("2001:db8::1:0:0:1").addresses).toEqual(["2001:db8::1:0:0:1"]);
+  });
+});
+
+describe("signin limits: the key the limiter counts", () => {
+  const keyOf = (peer: string, forwardedFor: string | null = null, publishMode?: string) =>
+    signinAddressKey(signinClientAddress({ peer, forwardedFor, publishMode }));
+
+  test("an IPv4 address is its own key; an IPv6 address counts by its /64; unknown stays unknown", () => {
+    const keys: Array<[string, string]> = [
+      ["198.51.100.7", "198.51.100.7"],
+      ["2001:db8:1:2::7", "2001:db8:1:2::/64"],
+      ["2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64"],
+      ["2001:db8::7", "2001:db8:0:0::/64"],
+      ["2001:DB8:0001:0002:0:0:0:7", "2001:db8:1:2::/64"],
+      ["::ffff:198.51.100.7", "198.51.100.7"],
+      [SIGNIN_UNKNOWN_ADDRESS, SIGNIN_UNKNOWN_ADDRESS],
+    ];
+    for (const [address, key] of keys) {
+      expect([address, signinAddressKey(address)]).toEqual([address, key]);
+    }
+    // A /64 key can never be read as one address.
+    expect(canonicalAddress(signinAddressKey("2001:db8:1:2::7"))).toBeNull();
+  });
+
+  test("IPv6 addresses in one /64 share one allowance; the next /64 has its own", () => {
+    const time = clock();
+    const limits = createSigninLimits({ now: time.now });
+    for (let i = 1; i <= 20; i += 1) {
+      expect(limits.allowAttempt("login", keyOf(`2001:db8:1:2::${i.toString(16)}`))).toBe(true);
+    }
+    expect(limits.allowAttempt("login", keyOf("2001:db8:1:2:abcd::1"))).toBe(false);
+    expect(limits.allowAttempt("login", keyOf("2001:db8:1:3::1"))).toBe(true);
+    // The same through the local proxy's entry.
+    expect(limits.allowAttempt("login", keyOf("127.0.0.1", "2001:db8:1:2::99", "nginx"))).toBe(false);
+  });
+
+  test("an IPv4-mapped peer counts as its IPv4 address, not as one shared /64", () => {
+    const time = clock();
+    const limits = createSigninLimits({ now: time.now });
+    expect(signinClientAddress({ peer: "::ffff:198.51.100.7", forwardedFor: null, publishMode: undefined })).toBe("198.51.100.7");
+    for (let i = 0; i < 10; i += 1) {
+      expect(limits.allowAttempt("login", keyOf("::ffff:198.51.100.7"))).toBe(true);
+      expect(limits.allowAttempt("login", keyOf("198.51.100.7"))).toBe(true);
+    }
+    expect(limits.allowAttempt("login", keyOf("::ffff:198.51.100.7"))).toBe(false);
+    expect(limits.allowAttempt("login", keyOf("198.51.100.7"))).toBe(false);
+    expect(limits.allowAttempt("login", keyOf("::ffff:198.51.100.8"))).toBe(true);
+    expect(limits.allowAttempt("login", keyOf("::FFFF:C633:6408"))).toBe(true);
+  });
+
+  test("one IPv6 address written in upper case, with leading zeros or uncompressed is one key, as the peer and as the proxy's entry", () => {
+    const spellings = [
+      "2001:db8::7",
+      "2001:DB8::7",
+      "2001:0db8:0000:0000:0000:0000:0000:0007",
+      "2001:db8:0:0:0:0:0:7",
+      "2001:0DB8::0007",
+    ];
+    for (const spelling of spellings) {
+      expect([spelling, signinClientAddress({ peer: spelling, forwardedFor: null, publishMode: undefined })]).toEqual([spelling, "2001:db8::7"]);
+      expect([spelling, signinClientAddress({ peer: "127.0.0.1", forwardedFor: `10.0.0.1, ${spelling}`, publishMode: "nginx" })]).toEqual([spelling, "2001:db8::7"]);
+    }
+    const time = clock();
+    const limits = createSigninLimits({ now: time.now });
+    for (let i = 0; i < 20; i += 1) {
+      const spelling = spellings[i % spellings.length];
+      expect(limits.allowAttempt("callback", keyOf(i % 2 === 0 ? spelling : "127.0.0.1", i % 2 === 0 ? null : spelling, "nginx"))).toBe(true);
+    }
+    for (const spelling of spellings) {
+      expect([spelling, limits.allowAttempt("callback", keyOf(spelling))]).toEqual([spelling, false]);
+    }
+  });
+
+  test("a text that is not one address stays as it is", () => {
+    expect(signinClientAddress({ peer: "127.0.0.1", forwardedFor: "198.51.100.7:51234", publishMode: "nginx" })).toBe("198.51.100.7:51234");
+    expect(signinClientAddress({ peer: "abc", forwardedFor: null, publishMode: undefined })).toBe("abc");
+    expect(signinAddressKey("198.51.100.7:51234")).toBe("198.51.100.7:51234");
+    expect(signinAddressKey("abc")).toBe("abc");
   });
 });
 

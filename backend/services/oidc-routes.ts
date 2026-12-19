@@ -61,7 +61,11 @@ import {
   sameSigninState,
   signinCookieHeader,
 } from "./signin-cookie";
-import { createSigninLimits, signinClientAddress } from "./signin-limits";
+import {
+  createSigninLimits,
+  signinAddressKey,
+  signinClientAddress,
+} from "./signin-limits";
 import { allowSlowAnswer } from "./slow-answers";
 
 /** The session cookie (design 5.3). The __Host- prefix makes the browser
@@ -785,13 +789,18 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
   const sealer = createSigninCookieSealer({ now: () => deps.clock().getTime() });
   const replay = createSigninReplayList({ max: deps.signinReplayMax });
 
-  const addressOf = (c: Context) =>
-    signinClientAddress({
-      peer: peerAddress(c),
-      forwardedFor: c.req.header("x-forwarded-for"),
-      publishMode: deps.publishMode?.(),
-      gateAddresses: deps.config.signinGateAddresses,
-    });
+  /** The key a sign-in request counts against (signin-limits.ts): its
+   * client address, an IPv6 address by its /64. The deny-row caps count
+   * against the same key. */
+  const keyOf = (c: Context) =>
+    signinAddressKey(
+      signinClientAddress({
+        peer: peerAddress(c),
+        forwardedFor: c.req.header("x-forwarded-for"),
+        publishMode: deps.publishMode?.(),
+        gateAddresses: deps.config.signinGateAddresses,
+      }),
+    );
 
   /** One auth.signin.suppressed row for a minute that ended with deny rows
    * held back (design 5.1). */
@@ -811,8 +820,8 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
 
   /** A deny row with the reason only (never a code, state, name or object
    * ID), within the caps of signin-limits.ts. */
-  function auditRefusal(db: Database, address: string, reason: string, now: Date): void {
-    if (!limits.allowDenyRow(address)) return;
+  function auditRefusal(db: Database, key: string, reason: string, now: Date): void {
+    if (!limits.allowDenyRow(key)) return;
     writeAuditEvent(db, {
       actorUserId: null,
       action: "auth.signin",
@@ -826,15 +835,15 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
   app.get("/auth/login", async (c) => {
     const db = await deps.db();
     const now = deps.clock();
-    const address = addressOf(c);
+    const key = keyOf(c);
     reportSuppressed(db, now);
-    if (!limits.allowAttempt("login", address)) {
-      auditRefusal(db, address, "rate_limited", now);
+    if (!limits.allowAttempt("login", key)) {
+      auditRefusal(db, key, "rate_limited", now);
       return c.html(tooManyAttemptsPageHtml(), 429);
     }
     const start = await client.startSignIn();
     if (!start.ok) {
-      auditRefusal(db, address, start.reason, now);
+      auditRefusal(db, key, start.reason, now);
       return c.redirect(signinFailureLocation(start.reason), 302);
     }
     // Kept only when it is a same-site path (I13) in plain ASCII.
@@ -873,7 +882,7 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       }
     }
     if (sealed === null) {
-      auditRefusal(db, address, "internal_error", now);
+      auditRefusal(db, key, "internal_error", now);
       return c.redirect(signinFailureLocation("internal_error"), 302);
     }
     c.header("Set-Cookie", signinCookieHeader(sealed), { append: true });
@@ -1033,10 +1042,10 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
   app.get("/auth/callback", async (c) => {
     const db = await deps.db();
     const now = deps.clock();
-    const address = addressOf(c);
+    const key = keyOf(c);
     reportSuppressed(db, now);
-    if (!limits.allowAttempt("callback", address)) {
-      auditRefusal(db, address, "rate_limited", now);
+    if (!limits.allowAttempt("callback", key)) {
+      auditRefusal(db, key, "rate_limited", now);
       // A redirect, not a page at this address: the code and state the
       // issuer put in it must not stay in the address bar (review R3, F4).
       return c.redirect(signinFailureLocation("rate_limited"), 302);
@@ -1055,12 +1064,12 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       c.header("Set-Cookie", clearedLoginCookieHeader(), { append: true });
     }
     if (outcome.kind === "refused") {
-      auditRefusal(db, address, outcome.reason, now);
+      auditRefusal(db, key, outcome.reason, now);
       return c.redirect(signinFailureLocation(outcome.reason), 302);
     }
     if (outcome.kind === "not_invited") {
       // Nothing about the person is stored: the row has the reason only.
-      auditRefusal(db, address, "user_unknown", now);
+      auditRefusal(db, key, "user_unknown", now);
       return c.html(notInvitedPageHtml(outcome), 403);
     }
     const signedInAt = deps.clock();
