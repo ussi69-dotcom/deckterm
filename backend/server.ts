@@ -11137,7 +11137,7 @@ export function createWebApp(
      * the person and inserting the session. */
     oidcBeforeSessionInsert?: () => void | Promise<void>;
     /** Company sign-in, tests only: how many taken sign-ins the callback's
-     * replay list remembers (default 10,000). */
+     * replay list remembers (default SIGNIN_REPLAY_LIST_MAX, 200,000). */
     oidcSigninReplayMax?: number;
     /** Tests only: how long one health result is reused (default 5 s). */
     healthCacheMs?: number;

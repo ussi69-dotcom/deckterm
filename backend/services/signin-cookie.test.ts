@@ -307,7 +307,8 @@ test("the state comparison (same-secret.ts) matches only the same state and refu
   expect(sameSigninState(state + "x", state)).toBe(false);
 });
 
-test("the replay list takes a state once, keeps at most 10,000 entries and forgets the oldest first", () => {
+test("the replay list takes a state once, keeps at most 200,000 entries and forgets the oldest first", () => {
+  expect(SIGNIN_REPLAY_LIST_MAX).toBe(200_000);
   const list = createSigninReplayList();
   const now = T0;
   const later = T0 + 10 * MINUTE;

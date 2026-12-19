@@ -143,7 +143,7 @@ export type OidcHttpDeps = Readonly<{
    * terminal sockets close at once (design 5.4, 5.5). */
   sessionEnded?: (sessionId: string) => void;
   /** Tests only: how many taken sign-ins the replay list remembers (default
-   * 10,000), so a test can make it forget one. */
+   * SIGNIN_REPLAY_LIST_MAX, 200,000), so a test can make it forget one. */
   signinReplayMax?: number;
 }>;
 
@@ -829,21 +829,31 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
         : null;
     // The sign-in in progress goes to this browser only, sealed: nothing is
     // stored on the server, so no other request can push it out or end it.
-    let sealed: string;
-    try {
-      const createdAt = now.getTime();
-      sealed = await sealer.seal(
-        {
-          state: start.transaction.state,
-          nonce: start.transaction.nonce,
-          codeVerifier: start.transaction.codeVerifier,
-          returnTo,
-          createdAt,
-          expiresAt: createdAt + LOGIN_TRANSACTION_LIFETIME_MS,
-        },
-        deps.config.fingerprint,
-      );
-    } catch {
+    // A return_to of the allowed length whose characters JSON must escape
+    // (double quotes, say) can make the sealed value too long for the cookie;
+    // then the sign-in goes on without it and the person lands on "/". Only
+    // when sealing without it fails too is the sign-in refused.
+    let sealed: string | null = null;
+    const createdAt = now.getTime();
+    for (const keptReturnTo of returnTo === null ? [null] : [returnTo, null]) {
+      try {
+        sealed = await sealer.seal(
+          {
+            state: start.transaction.state,
+            nonce: start.transaction.nonce,
+            codeVerifier: start.transaction.codeVerifier,
+            returnTo: keptReturnTo,
+            createdAt,
+            expiresAt: createdAt + LOGIN_TRANSACTION_LIFETIME_MS,
+          },
+          deps.config.fingerprint,
+        );
+        break;
+      } catch {
+        // Tried once more without the return_to, if there was one.
+      }
+    }
+    if (sealed === null) {
       auditRefusal(db, address, "internal_error", now);
       return c.redirect(signinFailureLocation("internal_error"), 302);
     }
@@ -868,9 +878,12 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       const cookieHeader = c.req.header("cookie");
       const sealed = readSingleCookie(cookieHeader, SIGNIN_COOKIE);
       if (!sealed) {
-        // No sign-in cookie. A browser that brings the cookie of a sign-in
-        // started before an upgrade is told that DeckTerm restarted (the
-        // route clears that cookie); anything else is state_invalid.
+        // No usable sign-in cookie. A browser that brings the cookie of a
+        // sign-in started before an upgrade is told that DeckTerm restarted
+        // (the route clears that cookie); anything else is state_invalid. A
+        // sign-in cookie that is there but cannot be used (an empty value, or
+        // two of them) can never complete a sign-in, so it is cleared too.
+        if (hasCookie(cookieHeader, SIGNIN_COOKIE)) progress.ended = true;
         return refused(
           hasCookie(cookieHeader, OIDC_LOGIN_COOKIE) ? "server_restarted" : "state_invalid",
         );
@@ -899,14 +912,16 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
         progress.ended = true;
         return refused("config_changed");
       }
-      // Single use: a state already taken is refused before any call to the
-      // identity provider, and two callbacks with one cookie cannot both pass
-      // (take() checks and adds in one synchronous step). From here the
-      // cookie goes, whatever happens next.
+      // A state the replay list holds is refused before any call to the
+      // identity provider, and two callbacks with one cookie at the same
+      // moment end in at most one code exchange (take() checks and adds in one
+      // synchronous step; what the list keeps and what it does not is said in
+      // services/signin-cookie.ts). From here the cookie goes, whatever
+      // happens next.
       progress.ended = true;
       if (!replay.take(signin.state, signin.expiresAt, openedAt)) return refused("state_invalid");
       // Only now, with the sign-in flow's own state proven (this browser's
-      // sealed, single-use sign-in); no person is signed in yet, that is
+      // sealed sign-in, not on the replay list); no person is signed in yet, that is
       // known only after the three calls to the identity provider below,
       // which may outlast Bun's 10 s idle rule (services/slow-answers.ts).
       allowSlowAnswer(c, "GET /auth/callback");
@@ -1011,8 +1026,8 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
     const outcome = await completeSignIn(c, db, progress);
     // The sign-in cookie is cleared only when its sign-in ended here: taken,
     // used before, expired, of another configuration, or a value that can
-    // never be opened. A wrong or missing state leaves the sign-in in
-    // progress (and its cookie) alone.
+    // never be opened or used (empty, or two of them). A wrong or missing
+    // state leaves the sign-in in progress (and its cookie) alone.
     if (progress.ended) {
       c.header("Set-Cookie", signinCookieHeader(null), { append: true });
     }

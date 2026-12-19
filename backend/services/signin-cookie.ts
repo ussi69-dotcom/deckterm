@@ -25,22 +25,34 @@
 //   version (1 byte, 0x01) | key id (8 bytes) | IV (12 bytes) | ciphertext and
 //   its 16-byte tag
 // with "deckterm-signin-v1:" plus the key id in hex as additional
-// authenticated data, so a changed version or key id fails the tag check like
-// any other changed byte. The plaintext is JSON: state, nonce, codeVerifier,
+// authenticated data. The plaintext is JSON: state, nonce, codeVerifier,
 // returnTo, fingerprint, createdAt, expiresAt.
 //
 // open() never throws. Any value that is not exactly what seal() made (wrong
-// alphabet, too long, truncated, another version, a changed byte) is refused
-// as "invalid"; a well-formed value of a key this process does not hold is
-// refused as "unknown_key". Nothing here logs, and no error message or
-// refusal carries a value.
+// alphabet, too long, truncated, another version, a changed byte outside the
+// key id) is refused as "invalid". A value whose key id this process does not
+// hold is answered "unknown_key" before any tag check, so a changed key id
+// reads as "unknown_key", not "invalid". The callback reports such a value as
+// server_restarted: a restart is the likely explanation, not a proof of one.
+// Nothing here logs, and no error message or refusal carries a value.
 //
-// The replay list remembers the states of the sign-ins the callback has
-// already taken, so a cookie used once is refused before any call to the
-// identity provider. A cookie cannot be deleted on the server; if the list has
-// forgotten a state (it is bounded, and a restart empties it), the provider
-// still refuses the replayed authorization code. The list can only refuse a
-// state it was given, never a sign-in it has not seen.
+// The replay list is a first refusal inside this process. It remembers the
+// states of the sign-ins the callback has already taken: while a state is on
+// it, a second use of that cookie is refused without a call to the identity
+// provider, and two callbacks with one cookie at the same moment end in at
+// most one code exchange. A cookie cannot be deleted on the server, and the
+// list is bounded, so it can forget a state whose cookie is still valid; it
+// can only refuse a state it was given, never a sign-in it has not seen. (A
+// restart empties the list and replaces the key, so no earlier cookie opens.)
+//
+// What holds without the list is the identity provider's rule: it accepts an
+// authorization code once, and only with the PKCE verifier sealed in this
+// browser's cookie, so the same answer never makes a second session. A cookie
+// the list has forgotten can still complete a sign-in with a new code, which
+// only the provider gives, to a browser that signs in there again within the
+// cookie's ten minutes: DeckTerm then makes a session for the person the
+// provider names, as for a sign-in started again. The callback itself
+// compares the state with the cookie's before it asks the provider.
 
 import { createHash } from "node:crypto";
 import {
@@ -67,8 +79,13 @@ export const SIGNIN_COOKIE_VERSION = 0x01;
 export const SIGNIN_COOKIE_MAX_LENGTH = 3_600;
 /** How long a key seals new cookies before it is replaced. */
 export const SIGNIN_KEY_ROTATION_MS = 60 * 60 * 1000;
-/** The most states the replay list remembers at once. */
-export const SIGNIN_REPLAY_LIST_MAX = 10_000;
+/** The most states the replay list remembers at once. Both sign-in routes
+ * allow 20 requests a minute per address, so pushing out a state that is
+ * still valid (a sign-in lives ten minutes) takes about 200,000 further
+ * sign-ins taken within those ten minutes: some 1,000 addresses at the full
+ * rate. At its limit the list holds about 33 MB (some 160 bytes per entry,
+ * measured with Bun). */
+export const SIGNIN_REPLAY_LIST_MAX = 200_000;
 /** The longest return_to a sign-in keeps (the routes' own rule). */
 export const SIGNIN_RETURN_TO_MAX = 2_048;
 
@@ -95,9 +112,9 @@ export type SigninCookieValues = Readonly<{
 
 export type SigninCookieOpenResult =
   | Readonly<{ ok: true; values: SigninCookieValues }>
-  /** unknown_key: made by a key this process does not hold (a restart, or a
-   * key two replacements old). invalid: anything else that is not a sealed
-   * value of this server. */
+  /** unknown_key: the value names a key this process does not hold (a
+   * restart, a key two replacements old, or a changed key id). invalid:
+   * anything else that is not a sealed value of this server. */
   | Readonly<{ ok: false; reason: "unknown_key" | "invalid" }>;
 
 export type SigninCookieSealer = Readonly<{
@@ -339,8 +356,8 @@ export type SigninReplayList = Readonly<{
   /**
    * Takes one sign-in's state: false when the list already holds it (the
    * cookie was used), otherwise it is added and the answer is true. Check
-   * and add are one synchronous step, so two callbacks of one process with
-   * the same cookie cannot both pass.
+   * and add are one synchronous step, so of two callbacks of one process
+   * that bring the same cookie at the same moment only one passes.
    */
   take(state: string, expiresAt: number, now: number): boolean;
   readonly size: number;
@@ -351,6 +368,15 @@ export type SigninReplayList = Readonly<{
  * not kept) with the moment its cookie expires, in the order they came. On
  * each add, expired entries at the front go first, then the oldest while the
  * list is full. A state it was not given is never refused.
+ *
+ * The list is a first refusal inside this process: while it holds a state it
+ * refuses a second use of that sign-in cookie without a call to the identity
+ * provider, and two callbacks with one cookie at the same moment end in at
+ * most one code exchange. It is bounded, so it can forget a state whose
+ * cookie is still valid. Without the list the identity provider's rule still
+ * holds: an authorization code is accepted once and only with the PKCE
+ * verifier sealed in the cookie. A cookie the list has forgotten completes a
+ * sign-in again only with a new code from the provider.
  */
 export function createSigninReplayList(opts: { max?: number } = {}): SigninReplayList {
   const max = opts.max ?? SIGNIN_REPLAY_LIST_MAX;

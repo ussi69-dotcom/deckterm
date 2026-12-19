@@ -631,6 +631,36 @@ test("absolute, protocol-relative and backslash return_to fall back to /", async
   expect(callback.location).toBe("/index.html");
 });
 
+test("a return_to that cannot be sealed is dropped: the sign-in goes on and lands on /", async () => {
+  // The longest return_to the routes keep (2,048 characters), nearly all
+  // double quotes: an allowed same-site path, but JSON writes each quote as
+  // two characters, so the sealed value would be longer than the cookie limit.
+  const returnTo = "/" + '"'.repeat(2_047);
+  expect(returnTo).toHaveLength(2_048);
+  const before = denyRows("internal_error");
+  issuer.signInAs(OWNER);
+  const login = await send("/auth/login?return_to=" + encodeURIComponent(returnTo));
+  expect(login.res.status).toBe(302);
+  expect(login.location).not.toBe("/signin.html?reason=internal_error");
+  const authorization = new URL(login.location!);
+  expect(authorization.origin + authorization.pathname).toBe(issuer.authorizationEndpoint);
+  secrets.add(authorization.searchParams.get("state")!);
+  secrets.add(authorization.searchParams.get("nonce")!);
+  const signinCookie = cookieValue(login.cookies, SIGNIN_COOKIE)!;
+  expect(signinCookie).toMatch(SEALED);
+  sealedCookies.add(signinCookie);
+  expect(denyRows("internal_error")).toBe(before);
+  const answer = await issuer.fetch(login.location!, { redirect: "manual" });
+  const back = new URL(answer.headers.get("location")!);
+  if (back.searchParams.get("code")) secrets.add(back.searchParams.get("code")!);
+  const callback = await send("/auth/callback" + back.search, { cookies: { [SIGNIN_COOKIE]: signinCookie } });
+  expect(callback.res.status).toBe(302);
+  expect(callback.location).toBe("/");
+  const handle = cookieValue(callback.cookies, SESSION_COOKIE);
+  expect(handle).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  secrets.add(handle!);
+});
+
 test("callback logs no code or state on success or failure", async () => {
   const logged: string[] = [];
   const methods = ["log", "info", "warn", "error", "debug", "trace"] as const;
@@ -835,6 +865,42 @@ test("a changed byte in the cookie is refused with state_invalid before any call
   secrets.add(cookieValue(own.cookies, SESSION_COOKIE)!);
 });
 
+test("a sign-in cookie that is there but cannot be used (empty, or two of them) is cleared, with the same reason as before", async () => {
+  const started = await startSignIn(OWNER);
+  const other = await startSignIn(OWNER);
+  const sessions = count("SELECT count(*) AS n FROM auth_sessions");
+  const tokenRequestsBefore = tokenRequests.length;
+  for (const [cookie, reason] of [
+    [SIGNIN_COOKIE + "=", "state_invalid"],
+    [SIGNIN_COOKIE + "=" + started.signinCookie + "; " + SIGNIN_COOKIE + "=" + other.signinCookie, "state_invalid"],
+    [SIGNIN_COOKIE + "=" + started.signinCookie + "; " + SIGNIN_COOKIE + "=" + started.signinCookie, "state_invalid"],
+    // With the cookie of a sign-in started before an upgrade, the reason
+    // stays server_restarted, and both cookies are cleared.
+    [SIGNIN_COOKIE + "=; " + OLD_LOGIN_COOKIE + "=" + "L".repeat(43), "server_restarted"],
+  ]) {
+    const answer = await send(started.callbackPath, { headers: { cookie } });
+    expect(answer.location).toBe("/signin.html?reason=" + reason);
+    expect(cookieValue(answer.cookies, SIGNIN_COOKIE)).toBe("");
+    const cleared = answer.cookies.find((value) => value.startsWith(SIGNIN_COOKIE + "="))!;
+    expect(expectCookieAttributes(cleared, SIGNIN_COOKIE).attributes.get("max-age")).toBe("0");
+    expect(cookieValue(answer.cookies, SESSION_COOKIE)).toBeUndefined();
+  }
+  // No sign-in cookie at all: nothing to clear, the reason is unchanged.
+  const none = await send(started.callbackPath);
+  expect(none.location).toBe("/signin.html?reason=state_invalid");
+  expect(none.cookies).toEqual([]);
+  const old = await send(started.callbackPath, { cookies: { [OLD_LOGIN_COOKIE]: "L".repeat(43) } });
+  expect(old.location).toBe("/signin.html?reason=server_restarted");
+  expect(cookieValue(old.cookies, SIGNIN_COOKIE)).toBeUndefined();
+  expect(cookieValue(old.cookies, OLD_LOGIN_COOKIE)).toBe("");
+  expect(tokenRequests.length).toBe(tokenRequestsBefore);
+  expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions);
+  // None of this took the sign-in: the browser's own single cookie still works.
+  const own = await send(started.callbackPath, { cookies: { [SIGNIN_COOKIE]: started.signinCookie } });
+  expect(own.location).toBe("/");
+  secrets.add(cookieValue(own.cookies, SESSION_COOKIE)!);
+});
+
 test("two callbacks with the same cookie at the same time make at most one session and one token request", async () => {
   const started = await startSignIn(OWNER);
   const sessions = count("SELECT count(*) AS n FROM auth_sessions");
@@ -856,7 +922,7 @@ test("a replay the replay list has forgotten is refused by the provider", async 
   const config = await serverModule.loadOidcSignInConfig(oidcEnv);
   const ownApp = app;
   // A replay list that remembers one sign-in only, so the next one pushes
-  // the first out (the real list holds 10,000; services/signin-cookie.test.ts).
+  // the first out (the real list holds 200,000; services/signin-cookie.test.ts).
   app = restartedApp(config, { oidcSigninReplayMax: 1 });
   try {
     const first = await signIn(OWNER);
@@ -872,6 +938,54 @@ test("a replay the replay list has forgotten is refused by the provider", async 
     expect(cookieValue(replay.cookies, SESSION_COOKIE)).toBeUndefined();
     expect(cookieValue(replay.cookies, SIGNIN_COOKIE)).toBe("");
     expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions);
+  } finally {
+    app = ownApp;
+  }
+});
+
+test("with a new code from the provider, a sign-in cookie is refused while the replay list holds its state and signs in once more after the list forgot it", async () => {
+  // The provider answers one authorization request a second time: a new code
+  // for the same state, nonce and PKCE challenge.
+  const newAnswer = async (started: Awaited<ReturnType<typeof signIn>>) => {
+    issuer.signInAs(OWNER);
+    const answer = await issuer.fetch(started.login.location!, { redirect: "manual" });
+    const back = new URL(answer.headers.get("location")!);
+    const code = back.searchParams.get("code")!;
+    expect(code).not.toBe(started.code);
+    secrets.add(code);
+    return "/auth/callback" + back.search;
+  };
+  // The list holds the state: refused, and the provider is not asked.
+  const held = await signIn(OWNER);
+  expect(held.callback.location).toBe("/");
+  const heldPath = await newAnswer(held);
+  const sessionsHeld = count("SELECT count(*) AS n FROM auth_sessions");
+  const tokenRequestsHeld = tokenRequests.length;
+  const refusedAgain = await send(heldPath, { cookies: { [SIGNIN_COOKIE]: held.signinCookie } });
+  expect(refusedAgain.location).toBe("/signin.html?reason=state_invalid");
+  expect(tokenRequests.length).toBe(tokenRequestsHeld);
+  expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessionsHeld);
+  // The stated limit: a list that has forgotten the state (here it remembers
+  // one sign-in only) lets the cookie complete one more sign-in, and only
+  // because the provider gave a new code.
+  const config = await serverModule.loadOidcSignInConfig(oidcEnv);
+  const ownApp = app;
+  app = restartedApp(config, { oidcSigninReplayMax: 1 });
+  try {
+    const first = await signIn(OWNER);
+    expect(first.callback.location).toBe("/");
+    const second = await signIn(OWNER);
+    expect(second.callback.location).toBe("/");
+    const path = await newAnswer(first);
+    const sessions = count("SELECT count(*) AS n FROM auth_sessions");
+    const tokenRequestsBefore = tokenRequests.length;
+    const again = await send(path, { cookies: { [SIGNIN_COOKIE]: first.signinCookie } });
+    expect(tokenRequests.length).toBe(tokenRequestsBefore + 1);
+    expect(again.location).toBe("/");
+    const handle = cookieValue(again.cookies, SESSION_COOKIE);
+    expect(handle).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    secrets.add(handle!);
+    expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions + 1);
   } finally {
     app = ownApp;
   }
