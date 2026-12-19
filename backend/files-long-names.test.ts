@@ -33,7 +33,12 @@ const threeByte = "\u3042".repeat(100);
 let allowedRoot: string;
 let stateDir: string;
 let work: string;
-let deep: string; // a folder whose path is a little under 4000 bytes
+// A folder whose path is exactly DEEP_BYTES long whatever the length of the
+// home folder, so that one more 200-byte name always makes a path longer than
+// the system's 4096 bytes. (A path built by steps of 200 only ended under the
+// limit below a short home folder, and the file system rightly took it.)
+const DEEP_BYTES = 3990;
+let deep: string;
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 
 beforeAll(async () => {
@@ -47,7 +52,14 @@ beforeAll(async () => {
   await writeFile(join(work, "rename", "src.txt"), "source\n");
 
   deep = join(work, "deep");
-  while (Buffer.byteLength(deep) + 201 < 3990) deep = join(deep, ascii(200, "d"));
+  while (DEEP_BYTES - Buffer.byteLength(deep) - 1 > 255)
+    deep = join(deep, ascii(200, "d"));
+  deep = join(deep, ascii(DEEP_BYTES - Buffer.byteLength(deep) - 1, "d"));
+  if (Buffer.byteLength(deep) !== DEEP_BYTES) {
+    throw new Error(
+      `the deep folder's path is ${Buffer.byteLength(deep)} bytes, not ${DEEP_BYTES}`,
+    );
+  }
   await mkdir(deep, { recursive: true });
 
   process.env.DECKTERM_STATE_DIR = stateDir;
