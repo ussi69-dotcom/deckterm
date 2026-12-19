@@ -36,7 +36,10 @@ import {
   isEdgeProtectedTunnelMode,
 } from "./foundation-actors";
 import { isLoopbackBindHost, type StartupProblem } from "../startup-config";
-import { parseSigninGateAddresses } from "./signin-limits";
+import {
+  parseSigninGateAddresses,
+  SIGNIN_ATTEMPTS_PER_ADDRESS,
+} from "./signin-limits";
 
 type OidcEnv = Record<string, string | undefined>;
 
@@ -552,6 +555,27 @@ export async function validateOidcConfig(
     );
   }
 
+  // ── where sign-in attempts are counted (design 5.1) ──
+  // DeckTerm does not terminate TLS itself, so a real server always has a
+  // proxy in front. Outside nginx mode the sign-in routes count attempts
+  // against the connection's peer (signin-limits.ts), which is then that
+  // proxy: everyone shares one allowance, and nothing would say so. A
+  // warning and not a refusal: sign-in itself works, only the limit is
+  // shared. Not in development, CI or tests; not for cloudflare-tunnel,
+  // refused above.
+  const development = hasExplicitLegacyDevActorMode(env);
+  if (
+    env.DECKTERM_PUBLISH_MODE !== "nginx" &&
+    !development &&
+    !isEdgeProtectedTunnelMode(env)
+  ) {
+    warning(
+      "DECKTERM_PUBLISH_MODE",
+      `Outside nginx mode DeckTerm counts sign-in attempts against the address that connects to it; behind a proxy that address is the proxy's, so everyone shares one allowance of ${SIGNIN_ATTEMPTS_PER_ADDRESS} sign-in attempts a minute.`,
+      "Put DeckTerm behind a TLS reverse proxy on this server that sends X-Forwarded-For, and set DECKTERM_PUBLISH_MODE=nginx (install guide, section 8.5).",
+    );
+  }
+
   // ── a gate in front of the local proxy (design 5.1) ──
   // Malformed refuses: a list that silently dropped an entry would put the
   // whole company back into one allowance without anyone noticing. Outside
@@ -568,13 +592,12 @@ export async function validateOidcConfig(
   if (gate.addresses.length > 0 && env.DECKTERM_PUBLISH_MODE !== "nginx") {
     warning(
       "DECKTERM_SIGNIN_GATE_ADDRESSES",
-      "DECKTERM_SIGNIN_GATE_ADDRESSES has no effect because DECKTERM_PUBLISH_MODE is not nginx: DeckTerm reads X-Forwarded-For only from a TLS reverse proxy on this machine.",
-      "Remove DECKTERM_SIGNIN_GATE_ADDRESSES, or set DECKTERM_PUBLISH_MODE=nginx if DeckTerm sits behind a TLS reverse proxy on this server.",
+      "DECKTERM_SIGNIN_GATE_ADDRESSES is ignored: the gate's addresses are looked for only in the X-Forwarded-For header of nginx mode.",
+      "Remove DECKTERM_SIGNIN_GATE_ADDRESSES, or keep it for when this server moves to nginx mode.",
     );
   }
 
   // ── plain http (design 7): development or test AND loopback AND the flag ──
-  const development = hasExplicitLegacyDevActorMode(env);
   const devFlag = env.DECKTERM_OIDC_DEV_ALLOW_HTTP ?? "";
   if (!["", "0", "1"].includes(devFlag)) {
     error(

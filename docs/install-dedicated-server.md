@@ -1507,7 +1507,10 @@ With `DECKTERM_OIDC_REQUIRED=1` DeckTerm also refuses to start together with
 owner comes only from the setup token), or a client secret
 (`DECKTERM_OIDC_CLIENT_SECRET`, `DECKTERM_OIDC_CLIENT_SECRET_FILE`). It lists
 every problem at once, by setting name, in the service log
-(`journalctl --user -u deckterm.service`).
+(`journalctl --user -u deckterm.service`). In any publish mode other than
+`nginx` it starts but warns there, because it then counts sign-in attempts
+against the address that connects to it, which behind a proxy is the proxy, so
+everyone would share one allowance of 20 a minute.
 
 The Setup doctor checks the same rules with the same words. Choose the profile
 "nginx reverse proxy + company sign-in (Entra ID)" in More → Setup, or ask the

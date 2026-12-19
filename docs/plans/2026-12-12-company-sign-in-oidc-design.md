@@ -303,7 +303,9 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
   Hono docs, "ConnInfo helper"; Bun docs, `server.requestIP`; `server.ts:12841` already passes the
   server to Hono). Behind a reverse proxy on the same machine every peer is the loopback address, so in
   `DECKTERM_PUBLISH_MODE=nginx` with a loopback peer the **rightmost** `X-Forwarded-For` entry (the one
-  the local proxy appended) is used, never the leftmost. A forged header can only shift a rate-limit
+  the local proxy appended) is used, never the leftmost. In every other mode except `cloudflare-tunnel`
+  (refused, section 7) start-up warns outside development, CI and tests: DeckTerm does not terminate TLS,
+  so the peer is some proxy and everyone would share one bucket. A forged header can only shift a rate-limit
   bucket, never an identity. The counters live in memory, like the existing terminal rate limiter
   (`backend/services/terminal-rate-limiter.ts`). **Behind a gate** in front of the local proxy (a second
   proxy, such as the connectors of the Microsoft Entra application proxy, which add the client address

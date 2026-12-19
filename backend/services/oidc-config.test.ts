@@ -699,6 +699,61 @@ describe("the key and certificate files", () => {
   });
 });
 
+describe("company sign-in outside nginx mode (where sign-in attempts are counted)", () => {
+  const modeWarnings = (problems: StartupProblem[]) =>
+    problems.filter((p) => p.level === "warning" && p.key === "DECKTERM_PUBLISH_MODE");
+
+  test("on a real server every mode but nginx gets one warning: everyone behind a proxy shares one allowance", async () => {
+    for (const mode of [undefined, "", "local", "direct", "cloudflare", "cloudflare-access"]) {
+      const { problems, config } = await validateOidcConfig(validEnv({ DECKTERM_PUBLISH_MODE: mode }), {
+        files: goodFiles().files,
+      });
+      expect({ mode, found: problems.map((p) => [p.level, p.key]) }).toEqual({
+        mode,
+        found: [["warning", "DECKTERM_PUBLISH_MODE"]],
+      });
+      const [line] = problems;
+      expect(line.problem).toContain("nginx");
+      expect(line.problem).toContain("one allowance of 20 sign-in attempts a minute");
+      expect(line.fix).toContain("X-Forwarded-For");
+      expect(line.fix).toContain("DECKTERM_PUBLISH_MODE=nginx");
+      expect(line.fix).toContain("8.5");
+      // A warning: the start goes on.
+      expect(config).not.toBeNull();
+    }
+  });
+
+  test("none in nginx mode", async () => {
+    const { problems } = await validateOidcConfig(validEnv({ DECKTERM_PUBLISH_MODE: "nginx" }), {
+      files: goodFiles().files,
+    });
+    expect(problems).toEqual([]);
+  });
+
+  test("none in a development, CI or test runtime", async () => {
+    for (const runtime of [
+      { DECKTERM_RUNTIME_ENV: "development" },
+      { CI: "true" },
+      { NODE_ENV: "test" },
+      { BUN_ENV: "test" },
+    ]) {
+      for (const mode of [undefined, "local", "direct", "cloudflare-access"]) {
+        const { problems } = await validateOidcConfig(validEnv({ ...runtime, DECKTERM_PUBLISH_MODE: mode }), {
+          files: goodFiles().files,
+        });
+        expect({ runtime, mode, found: modeWarnings(problems) }).toEqual({ runtime, mode, found: [] });
+      }
+    }
+  });
+
+  test("cloudflare-tunnel keeps its one refusal and gets no second line for the same key", async () => {
+    const { problems } = await validateOidcConfig(validEnv({ DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" }), {
+      files: goodFiles().files,
+    });
+    expect(problems.filter((p) => p.key === "DECKTERM_PUBLISH_MODE").map((p) => p.level)).toEqual(["error"]);
+  });
+});
+
 describe("DECKTERM_SIGNIN_GATE_ADDRESSES (a gate in front of the local proxy)", () => {
   const KEY = "DECKTERM_SIGNIN_GATE_ADDRESSES";
 
@@ -737,14 +792,29 @@ describe("DECKTERM_SIGNIN_GATE_ADDRESSES (a gate in front of the local proxy)", 
         validEnv({ [KEY]: "203.0.113.50", DECKTERM_PUBLISH_MODE: mode }),
         { files: goodFiles().files },
       );
+      // On a real server the publish-mode warning comes first; each says
+      // its own thing (the shared allowance, the ignored list).
       expect({ mode, found: problems.map((p) => [p.level, p.key]) }).toEqual({
         mode,
-        found: [["warning", KEY]],
+        found: [
+          ["warning", "DECKTERM_PUBLISH_MODE"],
+          ["warning", KEY],
+        ],
       });
-      expect(problems[0].problem).toContain("nginx");
-      expect(problems[0].fix.length).toBeGreaterThan(10);
+      const [modeLine, gateLine] = problems;
+      expect(gateLine.problem).toContain("nginx");
+      expect(gateLine.problem).not.toContain("allowance");
+      expect(modeLine.problem).not.toContain(KEY);
+      expect(gateLine.fix).not.toBe(modeLine.fix);
+      expect(gateLine.fix.length).toBeGreaterThan(10);
       expect(config).not.toBeNull();
     }
+    // In development only the list's own warning remains.
+    const dev = await validateOidcConfig(
+      validEnv({ [KEY]: "203.0.113.50", DECKTERM_PUBLISH_MODE: "local", DECKTERM_RUNTIME_ENV: "development" }),
+      { files: goodFiles().files },
+    );
+    expect(dev.problems.map((p) => [p.level, p.key])).toEqual([["warning", KEY]]);
   });
 
   test("a well-formed list in nginx mode: no problem, and the config holds the canonical list", async () => {
