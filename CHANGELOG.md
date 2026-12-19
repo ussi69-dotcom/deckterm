@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.13] - 2026-12-19
+
 ### Changed
 
 - With company sign-in on, start-up warns when the publish mode is not `nginx`: sign-in attempts are then counted against the proxy's address, so everyone shares one allowance.
