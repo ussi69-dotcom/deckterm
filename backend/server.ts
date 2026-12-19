@@ -684,25 +684,9 @@ process.on("unhandledRejection", (reason, promise) => {
   // Don't exit - try to keep serving
 });
 
-// Bun.Terminal API types (Bun 1.3.5+) - not yet in bun-types
-interface BunTerminalOptions {
-  cols: number;
-  rows: number;
-  data: (terminal: BunTerminalInstance, data: string | Uint8Array) => void;
-}
-
-interface BunTerminalInstance {
-  write(data: string | Uint8Array): void;
-  resize(cols: number, rows: number): void;
-  close(): void;
-}
-
-// Type-safe wrapper for Bun.Terminal (API not yet in bun-types)
-const BunTerminal = (
-  Bun as unknown as {
-    Terminal: new (opts: BunTerminalOptions) => BunTerminalInstance;
-  }
-).Terminal;
+// The PTY handle of each terminal (Bun.Terminal).
+const BunTerminal = Bun.Terminal;
+type BunTerminalInstance = Bun.Terminal;
 
 type Terminal = {
   id: string;

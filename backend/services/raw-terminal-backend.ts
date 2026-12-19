@@ -84,7 +84,6 @@ export class RawTerminalBackend implements TerminalBackend {
         LINES: String(options.rows),
         PATH: `${home}/.opencode/bin:${this.baseEnv.PATH || "/usr/bin"}`,
       },
-      // @ts-expect-error - terminal option is Bun 1.3.5+ API, not yet in bun-types
       terminal: options.terminal,
       onExit: options.onExit,
     });

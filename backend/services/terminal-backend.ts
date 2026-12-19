@@ -58,7 +58,7 @@ export type TerminalBackendAttachOptions = {
   cwd: string;
   cols: number;
   rows: number;
-  terminal: unknown;
+  terminal: Bun.Terminal | undefined;
   shellCommand?: string[];
   env?: Record<string, string | undefined>;
   waitForClient?: boolean;
@@ -67,10 +67,12 @@ export type TerminalBackendAttachOptions = {
    * legacy service-account spawn, byte-identical to pre-B2 (invariant §7.1).
    */
   exec?: BrokeredExecContext;
+  /** Bun.spawn's exit callback: no exit code after a signal, and the signal
+   *  as a number or a name. */
   onExit?: (
     proc: Subprocess,
-    exitCode: number,
-    signalCode?: number | null,
+    exitCode: number | null,
+    signalCode: number | NodeJS.Signals | null,
   ) => void;
 };
 
