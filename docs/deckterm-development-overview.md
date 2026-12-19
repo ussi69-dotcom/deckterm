@@ -1,13 +1,30 @@
 # DeckTerm — přehled vývoje a stav projektu
 
-> **Datum:** 2026-05-29 · **Delta 2026-10-22 viz sekce 0x** (mezitím: QoL 2026-10-12 a tmux 3.8 2026-10-13 jsou v `docs/handoffs/` a v OpenKnowledge)
+> **Datum:** 2026-05-29 · **Nejnovější delta 2026-12-19 viz sekce 0u**, starší delty následují pod ní (mezi nimi: QoL 2026-10-12 a tmux 3.8 2026-10-13 jsou v `docs/handoffs/` a v OpenKnowledge)
 
-## 0v. Delta 2026-12-12 — příprava na firemní server (na `dev`, ne v produkci)
+## 0u. Delta 2026-12-19 — dvanáct kandidátů na vydání, produkce běží na `1.0.0-rc.12`
 
-Od 11. prosince 2026 se DeckTerm chystá na sdílený firemní server: víc lidí, každý pod svým účtem, přihlášení firemním účtem. Vše níže je na větvi `dev`; v produkci je z toho jen oprava složek se znakem `#` nebo `%`.
+Mezi 13. a 19. prosincem 2026 vyšlo dvanáct číslovaných kandidátů na vydání (release candidate, zkratka „rc“), `1.0.0-rc.1` až `1.0.0-rc.12`. Každý je na GitHubu předběžné vydání (pre-release) s archivem `deckterm-<verze>.tar.gz`, souborem kontrolních součtů `SHA256SUMS` a podpisem původu (attestation); vydává ho workflow `release.yml`, když se do repozitáře pošle značka verze. K 19. prosinci 2026 běží produkce na `1.0.0-rc.12`, takže všechno ze sekce 0v i ze starších delt níže je v produkci; oddělení uživatelů a přihlášení firemním účtem zůstávají vypnuté, dokud je správce serveru nezapne. Větev `dev` je produkce plus změny z oddílu „Unreleased“ v `CHANGELOG.md`, které čekají na další vydání. Níže je, co kandidáti přinesli navíc oproti 0v; podrobnosti po verzích jsou v `CHANGELOG.md`.
+
+- **Instalace s průvodcem.** `bash scripts/install.sh --guide` se sám zeptá, jak se k DeckTermu lidé dostanou (tým za Cloudflare Access, jeden člověk přes Cloudflare Tunnel, nebo firma s Microsoft Entra ID), ukáže plán a instaluje až po posledním „ano“. Návod k instalaci začíná stažením pojmenovaného vydání, které se ověří příkazem `sha256sum`.
+- **Povýšení a návrat hlídají pomocníka s právy roota.** `upgrade.sh`, `rollback.sh` i nové spuštění instalátoru řeknou, když nainstalovaný pomocník není kopie z běžícího vydání a jaký krok zbývá; zastavené povýšení řekne, kde hledat důvod. Oddělení uživatelů zapne `scripts/isolation-on.sh`: nejdřív projde kontroly a při první chybě nic nezapíše.
+- **CI zkouší i firemní instalaci.** Úloha `fresh-install-guide` projde instalaci s průvodcem od první otázky po běžící službu, `fresh-install-isolation` firemní instalaci s přihlášením a oddělením uživatelů, dva kolegy s vlastními účty, povýšení a návrat.
+- **Server s omezeným internetem.** Návod k instalaci má oddíl 9.5: která spojení DeckTerm potřebuje dovnitř a ven a jak dostat Bun na server bez přístupu k internetu.
+- **Správcovské příkazy nečtou cizí nastavení.** Instalátor, doctor, záloha a skripty, které nasazují vydání, už nenechají Bun načíst `bunfig.toml` nebo `.env` ze složky, ve které je někdo spustí. Setup už nedokáže změnit nastavení tak, aby server oslabil.
+- **Stavová složka mimo panely.** Panely Soubory, hledání a Git nevydají stavovou složku DeckTermu (databázi, soubor s tokenem, zálohy), ani když leží uvnitř povolené složky, a nepřejmenují ani nesmažou složku, která ji obsahuje. Před ostatními lidmi ji úplně chrání až oddělení uživatelů.
+- **Přísnější vstup na server.** Režim `cloudflare-tunnel` pro jednoho člověka odmítne požadavek, který nenese jméno člověka; odběr push notifikací se přijme jen s adresou push služby prohlížeče; požadavek s nesmyslnou hlavičkou `Host` dostane prosté „400“ a nečekaná chyba už neukáže vývojovou stránku Bunu se zdrojovým kódem. Plná tabulka rozběhnutých firemních přihlášení už neodmítá nová přihlášení: nejstarší rozběhnuté uvolní místo.
+- **Telefon.** Sheet Compose bere fotky z fotoaparátu nebo galerie (až čtyři na zprávu, velkou fotku prohlížeč nejdřív zmenší); „Select text“ ukáže obsah terminálu jako text, který jde označit úchyty telefonu. Sheety vyjíždějí zdola, malé ovládací prvky mají dotykovou plochu aspoň 44 × 44 px a tlačítka u souboru v panelu Soubory jsou vidět stále; se systémovým omezením pohybu se nic nehýbe.
+- **Jména sezení a serverů.** Sezení s agentem nese titulek, který mu dal agent, takže víc agentů v jedné složce jde rozlišit. Volitelné `DECKTERM_INSTANCE_NAME` pojmenuje server v titulku záložky prohlížeče a v liště, aby příkaz neodešel na špatný server.
+- **Nahrávání souborů.** Nahrávání po pomalém spojení se už neutne po 30 s (končí až po 30 s bez jediného bajtu, nebo celkem po 6 minutách, u souborů v panelu Soubory po 15). Odmítnuté nahrání dostane odpověď hned, nahrání nesáhne na složku stejného jména a obrázek se uloží, jen když jeho první bajty odpovídají ohlášenému typu.
+- **Každodenní opravy.** Pomalá odpověď (git na velkém repozitáři, Setup, přihlášení) se už neztratí po 10 s ticha; fetch, pull nebo push na vzdálený repozitář, který neodpovídá, skončí po 30 s; písmeno s diakritikou, které přišlo ve dvou kusech, se už neukáže jako „�“; zkratky stránky neberou klávesy psané do textového pole.
+- **Lehčí stránka a novější knihovny.** Stránka stahuje jen 87 ikon, které používá, místo celé sady Lucide (asi 7 KB místo 100 KB). Sada ikon, písmo terminálu, náhradní zobrazení rozdílů, části editoru souborů a framework Hono jsou na novějších verzích.
+
+## 0v. Delta 2026-12-12 — příprava na firemní server (dnes v produkci)
+
+Od 11. prosince 2026 se DeckTerm chystá na sdílený firemní server: víc lidí, každý pod svým účtem, přihlášení firemním účtem. Vše níže vyšlo v kandidátech na vydání `1.0.0-rc.1` až `1.0.0-rc.12` a běží v produkci (sekce 0u); oddělení uživatelů a přihlášení firemním účtem zůstávají vypnuté, dokud je správce serveru nezapne.
 
 - **Instalace jedním příkazem.** `scripts/install.sh` nainstaluje DeckTerm na čistý stroj, umí povýšení a návrat verze a denní zálohu; úloha `fresh-install` v CI to dokazuje na čistém stroji. Návod: `docs/install-dedicated-server.md`.
-- **Oddělení uživatelů (per-user isolation).** Terminály, soubory, git i hledání každého člověka běží pod jeho vlastním unixovým účtem přes malého pomocníka s právy roota (`scripts/broker/`). Sezení přežijí restart služby; co v tomto režimu zatím nejde, to řekne jednou větou. Úloha `isolation-e2e` v CI to zkouší na dvou skutečných účtech. Zatím vypnuto na všech serverech.
+- **Oddělení uživatelů (per-user isolation).** Terminály, soubory, git i hledání každého člověka běží pod jeho vlastním unixovým účtem přes malého pomocníka s právy roota (`scripts/broker/`). Sezení přežijí restart služby; co v tomto režimu zatím nejde, to řekne jednou větou. Úloha `isolation-e2e` v CI to zkouší na dvou skutečných účtech. Vypnuto, dokud ho správce serveru nezapne.
 - **Přihlášení firemním účtem Microsoft (Entra ID).** Vlastní přihlášení DeckTermu přes OpenID Connect, správa lidí v Nastavení, předání role vlastníka z příkazové řádky. Zapíná se nastavením; bez něj se nic nemění.
 - **Pravidlo pro správce.** Správce cizí sezení vidí a může je ukončit, ale neotevře je.
 - **Nový vzhled „Session signals“.** Neutrální barvy, jantarová jen tam, kde agent čeká na člověka; logo. Přichází po částech, každou vlastník nejdřív vidí na obrázku.
@@ -39,11 +56,11 @@ Od 11. prosince 2026 se DeckTerm chystá na sdílený firemní server: víc lid�
 - **Soupis cizího kódu.** `third-party-inventory.json` s kontrolou (`bun run vendor:check`), `SECURITY.md` a model hrozeb (`docs/threat-model.md`).
 - **Kde číst dál:** audit `docs/audits/2026-12-11-project-upgrade.md`, plány `docs/plans/2026-12-12-*.md`, `docs/security-model.md`, `CHANGELOG.md`.
 
-## 0w. Delta 2026-11-14 — operátorské session v panelu Agents (na `dev`, ne v produkci)
+## 0w. Delta 2026-11-14 — operátorské session v panelu Agents (dnes v produkci)
 
 Na přání vlastníka (14. 11. 2026) panel Agents, pohled Agents v IDE, štítek na telefonu a Sessions sheet ukazují i běžící **operátory**: dlouhé session Claude Code spuštěné přes `operator-tmux` mimo DeckTerm (vlastní unit, vlastní tmux server se systémovým tmux 3.4). Řádek má jméno, složku, stav (čeká na tebe / pracuje / nečinný z pravidel obrazovky) a štítek „operator“. Klik otevře terminál, který je k operátorovi jen připojený (klient systémového tmux spuštěný jako argv, bez přepisu do pipe logu); zavření ho jen odpojí. DeckTerm operátory nikdy nespouští, nezastavuje ani do nich nepíše. Návrh a plán: `docs/plans/2026-11-14-operator-sessions-panel{-design,}.md`.
 
-## 0x. Delta 2026-10-22 — oprava mobilu + funkce z herdru (na `dev`, ne v produkci)
+## 0x. Delta 2026-10-22 — oprava mobilu + funkce z herdru (dnes v produkci)
 
 Běh podle `docs/handoffs/2026-10-22-herdr-adoption-operator.md`; kontrakty v `docs/plans/2026-10-22-mobile-touch-repair-design.md` a `docs/plans/2026-10-22-agent-attention{-design,}.md`, revize mobilu v `docs/audits/2026-10-22-mobile-usability-review.md`.
 
@@ -237,7 +254,7 @@ Tohle je živý přehledový dokument. Detailní rozhodnutí a plány jsou v `do
 
 Browser-based terminálový workspace pro dlouhoběžící vzdálené dev session: perzistentní tmux shelly, plovoucí/dlaždicový window manager, mobile-first ovládání, file explorer + git panel omezený na povolené rooty, agent-aware status badge a supervizovaný task runner.
 
-**Stack:** Bun runtime (kvůli `Bun.Terminal` PTY API) · Hono (routing/CORS) + nativní Bun WebSocket · vanilla JS + xterm.js frontend · `bun:sqlite` pro foundation state · tmux pro perzistenci. Jediné runtime dependency: `hono`, `@hono/cloudflare-access`.
+**Stack:** Bun runtime (kvůli `Bun.Terminal` PTY API) · Hono (routing/CORS) + nativní Bun WebSocket · vanilla JS + xterm.js frontend · `bun:sqlite` pro foundation state · tmux pro perzistenci. Jediné runtime dependency: `hono`, `@hono/cloudflare-access`, `oauth4webapi` (přihlášení firemním účtem) a `web-push` (push notifikace).
 
 Klíčová vlastnost z hlediska rizika: **je to mocný nástroj na host-shell a filesystem.** Proto poslední ~3 měsíce vývoje nejsou nové terminálové fíčury, ale **bezpečnostní foundation**.
 
@@ -335,7 +352,7 @@ Sdílený `requireFileAccess()` gate v `server.ts` rozšiřuje stejnou actor/roo
 
 ### 3.5 OS-level disclaimer (důležité!)
 
-Multiuser permissions izolují přístup **na aplikační úrovni**. Všechny terminály a tmux session ale běží pod **stejným Unix uživatelem** (`deploy`). DeckTerm tedy **neposkytuje OS-level izolaci** procesů/souborů/secrets mezi uživateli. Pro tvrdou multi-tenant izolaci jsou potřeba kontejnery/VM/samostatní Unix uživatelé — to je plánováno (viz sekce 5), ale není hotové. Tenhle disclaimer je v `docs/operations-guide.md` a v onboarding/admin statusu.
+Multiuser permissions izolují přístup **na aplikační úrovni**. Všechny terminály a tmux session ale běží pod **stejným Unix uživatelem** (`deploy`). DeckTerm tedy **neposkytuje OS-level izolaci** procesů/souborů/secrets mezi uživateli. Pro tvrdou multi-tenant izolaci jsou potřeba kontejnery/VM/samostatní Unix uživatelé — to je plánováno (viz sekce 5), ale není hotové. Tenhle disclaimer je v `docs/operations-guide.md` a v onboarding/admin statusu. **Pozn. 2026-12-19:** oddělení uživatelů pod vlastními unixovými účty je mezitím postavené a vydané (sekce 0v a 0u), ale vypnuté, dokud ho správce serveru nezapne; bez něj platí tento odstavec dál.
 
 ---
 
@@ -474,7 +491,7 @@ Takže: **doctor ti vygeneruje konfiguráky a ukáže, co dodělat ručně. Nege
 
 ### Co je v plánu (a co ne)
 
-Z foundation rozhodnutí (#27 config hierarchy): `defaults < config file < env vars < CLI flags + config doctor`, plus "effective config printing s redakcí" — částečně se rozvíjí přes doctor. Plný "one-command bootstrap" pro nový server **není explicitně naplánovaný**; směr je spíš dotahovat setup wizard (víc remediací, víc profilů), ne psát black-box installer.
+Z foundation rozhodnutí (#27 config hierarchy): `defaults < config file < env vars < CLI flags + config doctor`, plus "effective config printing s redakcí" — částečně se rozvíjí přes doctor. Plný "one-command bootstrap" pro nový server tehdy nebyl naplánovaný. **Pozn. 2026-12-19:** od prosince 2026 existuje instalátor `scripts/install.sh`, který DeckTerm nainstaluje jedním příkazem, i s průvodcem `--guide` (sekce 0v a 0u); ruční kroky v Cloudflare ze sekce 6 zůstávají.
 
 ---
 
@@ -536,7 +553,7 @@ Nejbližší logické pokračování po C2: dotáhnout multisession backlog (sek
 
 **Kód:**
 
-- `backend/server.ts` — ~5.3k řádků, celý HTTP/WS povrch. Seamy: `createWebApp()`, `startWebServer()`, `reconcileSessionsOnStartup()`.
+- `backend/server.ts` — ~21k řádků, celý HTTP/WS povrch. Seamy: `createWebApp()`, `startWebServer()`, `reconcileSessionsOnStartup()`.
 - `backend/services/foundation-state.ts` — DB, migrace, granty, sessions, audit.
 - `backend/services/foundation-authorization.ts` — autorizační rozhodnutí, route registry.
 - `backend/services/foundation-actors.ts` — Cloudflare Access → aktér.
@@ -544,7 +561,7 @@ Nejbližší logické pokračování po C2: dotáhnout multisession backlog (sek
 - `backend/task-runner.ts` — supervizovaný task runner.
 - `backend/onboarding-doctor.ts` — setup wizard / autoconfig asistent.
 - `backend/telemetry.ts` — agent badge klasifikace.
-- `web/app.js` — ~12k řádků frontendu (TileManager, TerminalManager, ReconnectingWebSocket, SessionRegistry).
+- `web/app.js` — ~21k řádků frontendu (TileManager, TerminalManager, ReconnectingWebSocket, SessionRegistry).
 
 **Dokumenty:**
 
