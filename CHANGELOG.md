@@ -7,6 +7,11 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- Backups: a keep number (`DECKTERM_BACKUP_KEEP`) of 0, a negative number or a fraction no longer deletes every older backup set but one. Only a whole number of at least 1 deletes older sets; any other value keeps them all in that run and says how to write the number.
+- A first install that failed after the service had already written its state folder: the release driver's text no longer promises that the same command simply retries it, and the driver's and the installer's refusal lines say what to do then (read the service's journal and, only if the new server holds nothing you need, empty the state folder or choose another one).
+
 ## [1.0.0-rc.13] - 2026-12-19
 
 ### Changed
