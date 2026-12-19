@@ -477,9 +477,11 @@ runs, checked with SQLite's integrity check, and described by a manifest file
 go into `backups/` in the state folder (mode 0700); the newest 7 are kept
 (`DECKTERM_BACKUP_KEEP`). The wrapper takes that number from its environment
 first (the shipped timer unit sets 7), then from the release's settings file,
-else 7; an empty value counts as not set, a value that is not a number (such as
-`30 # monthly`: write the number alone) deletes no older backup and says so, and
-a `.env` in the folder you start it in plays no part. Users' own home folders are not part of it.
+else 7; an empty value counts as not set. Only a whole number of at least 1
+deletes older backups: any other value (`30 # monthly`, where you write the
+number alone, or `0`, a negative number or a fraction such as `0.5`) deletes no
+older backup in that run and says so, and a `.env` in the folder you start it
+in plays no part. Users' own home folders are not part of it.
 
 **Daily, automatically.** Install with `--with-backup`, or later copy
 `deploy/systemd/deckterm-backup.service` and `deckterm-backup.timer` unchanged to

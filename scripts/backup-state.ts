@@ -34,7 +34,9 @@ export interface RunBackupOptions {
   keep?: number;
   now?: Date;
   /** false: delete no older set in this run (the command asks for this when
-   *  the number it was given is unclear). Default true. */
+   *  the number it was given is unclear). Default true; a value of
+   *  DECKTERM_BACKUP_KEEP in the environment that is set but is not a whole
+   *  number of at least 1 also turns it off when keep is not given. */
   prune?: boolean;
 }
 
@@ -409,10 +411,15 @@ export async function runBackup(
   opts: RunBackupOptions,
 ): Promise<RunBackupResult> {
   const stateDir = resolve(opts.stateDir);
+  // The environment is an outside source: only a whole number of at least 1
+  // from it decides how many sets stay. Any other value that is set leaves
+  // every older set in place in this run (the command says why on stderr).
   const fromEnv = keepValue(process.env[KEEP_NAME]);
-  const keep = normalizeKeep(
-    opts.keep ?? (fromEnv === undefined ? DEFAULT_KEEP : Number(fromEnv)),
-  );
+  const envKeep = fromEnv === undefined ? undefined : wholeKeep(fromEnv);
+  const keep = normalizeKeep(opts.keep ?? envKeep ?? DEFAULT_KEEP);
+  const prune =
+    opts.prune !== false &&
+    (opts.keep !== undefined || fromEnv === undefined || envKeep !== undefined);
   const now = opts.now ?? new Date();
   const backupId = formatUtcTimestamp(now);
 
@@ -519,7 +526,7 @@ export async function runBackup(
     manifestPublished = true;
     fsyncDirectory(backupsDir);
 
-    const pruned = opts.prune === false ? [] : pruneBackups(backupsDir, keep);
+    const pruned = prune ? pruneBackups(backupsDir, keep) : [];
     return {
       backupPath,
       manifestPath,
@@ -540,8 +547,11 @@ export async function runBackup(
   }
 }
 
-/** One rule for the number of sets to keep, whatever it came from: a finite
- *  number is rounded down and is at least 1; anything else is the default. */
+/** The keep option of runBackup, which only code gives (the tests, and the
+ *  command, which passes only a whole number of at least 1): a finite number
+ *  is rounded down and is at least 1; anything else is the default. Values
+ *  from the environment or a settings file never reach this rounding: they
+ *  go through wholeKeep, and any other value deletes nothing. */
 function normalizeKeep(raw: number): number {
   return Number.isFinite(raw) ? Math.max(1, Math.floor(raw)) : DEFAULT_KEEP;
 }
@@ -662,8 +672,19 @@ function isNumber(value: string): boolean {
   return Number.isFinite(Number(value));
 }
 
+/** The number of sets to keep when the value is a whole number of at least 1
+ *  ("7", " 7 ", "7e0"), else undefined. 0, a negative number and a fraction
+ *  such as 0.5 or 7.5 are numbers too, but none says clearly how many sets
+ *  to keep: 0 most likely meant "keep everything", and rounding it up to 1
+ *  would delete every older set but one. */
+function wholeKeep(value: string): number | undefined {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 ? n : undefined;
+}
+
 const NOTHING_DELETED = "no older backup set was deleted in this run";
 const HOW_TO_WRITE = `write the number alone on its line, with no comment after it (for example ${KEEP_NAME}=${DEFAULT_KEEP})`;
+const HOW_TO_WRITE_WHOLE = `write a whole number of at least 1, the number of newest sets to keep (for example ${KEEP_NAME}=${DEFAULT_KEEP})`;
 
 /**
  * The number of sets the command keeps. Precedence, first match wins:
@@ -675,28 +696,33 @@ const HOW_TO_WRITE = `write the number alone on its line, with no comment after 
  *    (keepFromSettingsFile),
  * 4. the default, 7.
  * An empty or all-blank value counts as not set, so the next source applies.
- * A value that is set but is not a number, and a named settings file that
- * exists but cannot be read or understood, never delete: the backup runs,
- * deletes no older set in that run (prune: false) and one line on stderr
- * says why (a link whose target is gone counts as a file that cannot be
- * read). A named file that does not exist means the default, with one
+ * Only a whole number of at least 1 decides how many sets stay. A value that
+ * is set but is not a number, a number that is not a whole number of at
+ * least 1 (0, a negative number, a fraction such as 0.5 or 7.5), and a named
+ * settings file that exists but cannot be read or understood, never delete:
+ * the backup runs, deletes no older set in that run (prune: false) and one
+ * line on stderr says why and how to write the number (a link whose target
+ * is gone counts as a file that cannot be read). A named file that does not exist means the default, with one
  * line (the wrapper names its release's settings file, which an installed
  * release always has, so its absence is worth saying). No value is printed.
  * Without --settings-file no settings file is read: the tool never guesses
  * where its release is (the release driver starts its own copy of this file
  * directly, and passes its settings with --env-file). The wrapper starts Bun
  * with --no-env-file, so a .env in the folder the command is started in plays
- * no part. keep undefined leaves the choice to runBackup (the environment,
- * then the default); every number goes through the same normalizeKeep.
+ * no part. keep undefined, when nothing names a number, leaves the default
+ * to runBackup.
  */
 async function commandKeep(
   settingsFile: string | undefined,
 ): Promise<{ keep?: number; prune: boolean }> {
   const fromEnv = keepValue(process.env[KEEP_NAME]);
   if (fromEnv !== undefined) {
-    if (isNumber(fromEnv)) return { prune: true };
+    const keep = wholeKeep(fromEnv);
+    if (keep !== undefined) return { keep, prune: true };
     console.error(
-      `backup: ${KEEP_NAME} in the environment is not a number, so ${NOTHING_DELETED}; ${HOW_TO_WRITE}`,
+      isNumber(fromEnv)
+        ? `backup: ${KEEP_NAME} in the environment is not a whole number of at least 1, so ${NOTHING_DELETED}; ${HOW_TO_WRITE_WHOLE}`
+        : `backup: ${KEEP_NAME} in the environment is not a number, so ${NOTHING_DELETED}; ${HOW_TO_WRITE}`,
     );
     return { prune: false };
   }
@@ -721,7 +747,14 @@ async function commandKeep(
     );
     return { prune: false };
   }
-  return { keep: Number(found.value), prune: true };
+  const keep = wholeKeep(found.value);
+  if (keep === undefined) {
+    console.error(
+      `backup: ${KEEP_NAME} in the settings file ${settingsFile} is not a whole number of at least 1, so ${NOTHING_DELETED}; ${HOW_TO_WRITE_WHOLE}`,
+    );
+    return { prune: false };
+  }
+  return { keep, prune: true };
 }
 
 function usage(): never {

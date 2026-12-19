@@ -495,7 +495,7 @@ describe("the number of backup sets to keep", () => {
     expect(manifests(stateDir)).toHaveLength(3);
   });
 
-  for (const [written, kept] of [["2.9", 2], ["0", 1], ["-3", 1], ["3", 3], ['"3"', 3], ["3 ", 3], ["3e0", 3]] as const) {
+  for (const [written, kept] of [["1", 1], ["3", 3], ["7", 7], ['"3"', 3], ["3 ", 3], ["3e0", 3]] as const) {
     test("a number from the settings file gets the same checks as one from the environment: " + written + " keeps " + kept, async () => {
       const { release, stateDir, home, elsewhere } = scratchRelease("DECKTERM_BACKUP_KEEP=" + written + "\n");
       await olderSets(stateDir, 7);
@@ -506,6 +506,76 @@ describe("the number of backup sets to keep", () => {
       expect(manifests(stateDir)).toHaveLength(kept);
     });
   }
+  for (const [written, kept] of [["1", 1], ["7", 7]] as const) {
+    test("an environment value " + written + " keeps " + kept, async () => {
+      const { release, stateDir, home, elsewhere } = scratchRelease("TMUX_BACKEND=1\n");
+      await olderSets(stateDir, 7);
+
+      const r = runWrapper(release, stateDir, home, elsewhere, { DECKTERM_BACKUP_KEEP: written });
+
+      expect([r.exitCode, r.stderr]).toEqual([0, ""]);
+      expect(manifests(stateDir)).toHaveLength(kept);
+    });
+  }
+
+  // A number that is not a whole number of at least 1 (0, a negative number,
+  // a fraction) does not say clearly how many sets to keep: 0 most likely
+  // meant "keep everything", so it must not be rounded up to 1. No older set
+  // is deleted in that run, and one line says how to write the number,
+  // without the value.
+  const NOT_WHOLE = "is not a whole number of at least 1";
+  const HOW_TO_WRITE_WHOLE = "write a whole number of at least 1";
+  for (const written of ["0", "-1", "0.5", "7.5"]) {
+    test("a settings file whose number is " + written + ": no older set is deleted, one line says how to write it", async () => {
+      const { release, stateDir, home, elsewhere } = scratchRelease("DECKTERM_BACKUP_KEEP=" + written + "\n");
+      await olderSets(stateDir, 8);
+
+      const r = runWrapper(release, stateDir, home, elsewhere, {}, ["--json"]);
+
+      expect(r.exitCode).toBe(0);
+      expect((JSON.parse(r.stdout) as { pruned: unknown }).pruned).toEqual([]);
+      const lines = r.stderr.trim().split("\n");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("in the settings file " + join(release, ".env") + " " + NOT_WHOLE);
+      expect(lines[0]).toContain(NOTHING_DELETED);
+      expect(lines[0]).toContain(HOW_TO_WRITE_WHOLE);
+      expect(lines[0]!.split(join(release, ".env")).join("")).not.toContain(written);
+      expect(manifests(stateDir)).toHaveLength(9);
+    });
+    test("an environment value " + written + ": no older set is deleted, one line says how to write it", async () => {
+      // The environment comes first: the settings file's 3 plays no part.
+      const { release, stateDir, home, elsewhere } = scratchRelease("DECKTERM_BACKUP_KEEP=3\n");
+      await olderSets(stateDir, 8);
+
+      const r = runWrapper(release, stateDir, home, elsewhere, { DECKTERM_BACKUP_KEEP: written }, ["--json"]);
+
+      expect(r.exitCode).toBe(0);
+      expect((JSON.parse(r.stdout) as { pruned: unknown }).pruned).toEqual([]);
+      const lines = r.stderr.trim().split("\n");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("in the environment " + NOT_WHOLE);
+      expect(lines[0]).toContain(NOTHING_DELETED);
+      expect(lines[0]).toContain(HOW_TO_WRITE_WHOLE);
+      expect(lines[0]).not.toContain(written);
+      expect(manifests(stateDir)).toHaveLength(9);
+    });
+  }
+
+  test("runBackup called without keep: an environment value 0 deletes nothing", async () => {
+    const stateDir = fixture();
+    createStateDb(stateDir).close();
+    await olderSets(stateDir, 3);
+    const before = process.env.DECKTERM_BACKUP_KEEP;
+    process.env.DECKTERM_BACKUP_KEEP = "0";
+    try {
+      const result = await runBackup({ stateDir });
+      expect(result.pruned).toEqual([]);
+    } finally {
+      if (before === undefined) delete process.env.DECKTERM_BACKUP_KEEP;
+      else process.env.DECKTERM_BACKUP_KEEP = before;
+    }
+    expect(manifests(stateDir)).toHaveLength(4);
+  });
 
   // A named settings file that exists but cannot be read or understood: no
   // older set is deleted in that run, and one line says so.
