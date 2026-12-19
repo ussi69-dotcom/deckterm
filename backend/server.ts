@@ -16070,6 +16070,10 @@ export function createWebApp(
     if (rawQuery.length > SEARCH_MAX_QUERY_LEN) {
       return c.json({ error: "Query too long", requestId }, 400);
     }
+    // grep gets the query as an argument, which cannot hold a NUL character.
+    if (rawQuery.includes("\0")) {
+      return c.json({ error: "Query holds a NUL character", requestId }, 400);
+    }
 
     let maxResults = SEARCH_DEFAULT_MAX_RESULTS;
     if (
@@ -16766,6 +16770,10 @@ export function createWebApp(
     }
     if (rawQuery.length > SEARCH_MAX_QUERY_LEN) {
       return c.json({ error: "Query too long" }, 400);
+    }
+    // grep gets the query as an argument, which cannot hold a NUL character.
+    if (rawQuery.includes("\0")) {
+      return c.json({ error: "Query holds a NUL character" }, 400);
     }
     if (replacement.length > SEARCH_MAX_QUERY_LEN) {
       return c.json({ error: "Replacement too long" }, 400);
@@ -17986,6 +17994,17 @@ export function createWebApp(
     timeoutMs = 10000,
     extraEnv: Record<string, string> = {},
   ): Promise<{ ok: boolean; output: string; stderr: string; code: number }> {
+    // A program's argument cannot hold a NUL character, and Bun.spawn refuses
+    // one with a TypeError: a request with one in a path or a message gets
+    // a plain git failure, and git is not started.
+    if (args.some((arg) => arg.includes("\0"))) {
+      return {
+        ok: false,
+        output: "",
+        stderr: "git was not run: a value holds a NUL character",
+        code: 128,
+      };
+    }
     if (git.ctx.kind === "brokered") {
       // Brokered git shares the per-uid/global broker concurrency cap so it can't
       // fork-storm sudo/systemd-run (Codex integrated #3). Over the cap the call
