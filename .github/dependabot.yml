@@ -20,6 +20,29 @@ updates:
     open-pull-requests-limit: 3
     commit-message:
       prefix: "chore(deps)"
+    ignore:
+      # A new major version of a package that runs on the server is a change
+      # of its own, made with its migration guide and the whole test gate. It
+      # is left out here so that the weekly pull request offers the newest
+      # release of the line in use instead of the major. Hono 4 gets security
+      # fixes until the end of April 2027 (the v5.0.0 release notes).
+      # Dependabot reads x.y.z as major.minor.patch also below 1.0.0, so for a
+      # 0.x package the minors are left out too. web/ci-config.test.js keeps
+      # this list complete.
+      - dependency-name: "@hono/cloudflare-access"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "hono"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "oauth4webapi"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "web-push"
+        update-types: ["version-update:semver-major"]
+      # bun-types describes the Bun that the workflows install (bun-version)
+      # and moves with it, by hand; the same test keeps the two equal. A
+      # bun-types that is ahead fails the type check and would hold back the
+      # other development packages of its group. Nothing here says that a
+      # newer Bun exists: that is looked up on Bun's releases page.
+      - dependency-name: "bun-types"
     groups:
       # What runs on the server (hono, oauth4webapi, web-push and the rest).
       runtime:
