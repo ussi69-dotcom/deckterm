@@ -894,10 +894,13 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
   });
 
   /** Design 5.2 steps 3 to 7; one outcome, never a throw. progress.ended is
-   * set when the sign-in in progress is over and its cookie must go. */
+   * set when the sign-in in progress is over and its cookie must go. key is
+   * what the callback's allowance counts against; only a callback about to
+   * ask the identity provider uses it. */
   async function completeSignIn(
     c: Context,
     db: Database,
+    key: string,
     progress: { ended: boolean },
   ): Promise<CallbackOutcome> {
     const refused = (reason: string): CallbackOutcome => ({ kind: "refused", reason });
@@ -940,6 +943,12 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
         progress.ended = true;
         return refused("config_changed");
       }
+      // The allowance (signin-limits.ts) is used only here, by a callback
+      // whose own sealed sign-in got this far: every refusal above costs as
+      // little as any request and uses none of it. A refusal here leaves the
+      // sign-in in progress as it is: its cookie stays and its state is not
+      // taken, so the same callback goes through once the minute is over.
+      if (!limits.allowAttempt("callback", key)) return refused("rate_limited");
       // A state the replay list holds is refused before any call to the
       // identity provider, and two callbacks with one cookie at the same
       // moment end in at most one code exchange (take() checks and adds in one
@@ -1044,14 +1053,8 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
     const now = deps.clock();
     const key = keyOf(c);
     reportSuppressed(db, now);
-    if (!limits.allowAttempt("callback", key)) {
-      auditRefusal(db, key, "rate_limited", now);
-      // A redirect, not a page at this address: the code and state the
-      // issuer put in it must not stay in the address bar (review R3, F4).
-      return c.redirect(signinFailureLocation("rate_limited"), 302);
-    }
     const progress = { ended: false };
-    const outcome = await completeSignIn(c, db, progress);
+    const outcome = await completeSignIn(c, db, key, progress);
     // The sign-in cookie is cleared only when its sign-in ended here: taken,
     // used before, expired, of another configuration, or a value that can
     // never be opened or used (empty, or two of them). A wrong or missing
@@ -1065,6 +1068,9 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
     }
     if (outcome.kind === "refused") {
       auditRefusal(db, key, outcome.reason, now);
+      // A redirect, not a page at this address, also for rate_limited: the
+      // code and state the issuer put in it must not stay in the address bar
+      // (review R3, F4).
       return c.redirect(signinFailureLocation(outcome.reason), 302);
     }
     if (outcome.kind === "not_invited") {

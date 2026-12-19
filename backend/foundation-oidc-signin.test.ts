@@ -265,6 +265,21 @@ async function signIn(person: TestPerson, returnTo?: string) {
   return { ...started, callback, sessionHandle };
 }
 
+/** Sign-ins started from addresses of their own (firstPeer, firstPeer + 1,
+ * ...), each answered by the issuer; the callback path carries a code the
+ * issuer never gave, so its callback reaches the token request and fails
+ * there (token_request_failed). */
+async function startedWithMadeUpCode(n: number, firstPeer: number) {
+  const started: Array<{ path: string; cookie: string }> = [];
+  for (let i = 0; i < n; i += 1) {
+    const flow = await startSignIn(OWNER, undefined, { peer: "203.0.113." + (firstPeer + i) });
+    const params = new URLSearchParams(flow.callbackPath.slice("/auth/callback?".length));
+    params.set("code", "made-up-" + i);
+    started.push({ path: "/auth/callback?" + params.toString(), cookie: flow.signinCookie });
+  }
+  return started;
+}
+
 function denyRows(reason: string): number {
   return count(
     "SELECT count(*) AS n FROM audit_events WHERE action = 'auth.signin' AND decision = 'deny' AND reason = ?",
@@ -1144,10 +1159,17 @@ test("21st login per address per minute is 429, and the callback has its own cou
   expect(denyRows("rate_limited")).toBe(1);
   // Another address is not affected.
   expect((await send("/auth/login", { peer: "198.51.100.200" })).res.status).toBe(302);
-  for (let i = 0; i < 20; i += 1) expect((await send("/auth/callback")).res.status).toBe(302);
+  // The callback has its own count, used only by callbacks about to ask the
+  // identity provider: sign-ins started from other addresses, each answered
+  // here with a code the issuer never gave.
+  const started = await startedWithMadeUpCode(21, 130);
+  for (let i = 0; i < 20; i += 1) {
+    const answer = await send(started[i].path, { cookies: { [SIGNIN_COOKIE]: started[i].cookie } });
+    expect(answer.location).toBe("/signin.html?reason=token_request_failed");
+  }
   // The 21st callback is sent away from its own address, so the issuer's
   // code and state do not stay in the address bar (review R3, F4).
-  const callbackRefused = await send("/auth/callback?code=abc&state=" + "s".repeat(43));
+  const callbackRefused = await send(started[20].path, { cookies: { [SIGNIN_COOKIE]: started[20].cookie } });
   expect(callbackRefused.res.status).toBe(302);
   expect(callbackRefused.location).toBe("/signin.html?reason=rate_limited");
   expect(callbackRefused.body).toBe("");
@@ -1176,6 +1198,50 @@ test("21st login per address per minute is 429, and the callback has its own cou
   } finally {
     delete process.env.DECKTERM_PUBLISH_MODE;
   }
+});
+
+test("callbacks refused before the token request use no allowance: after 100 of them a real sign-in from that address completes", async () => {
+  const before = tokenRequests.length;
+  for (let i = 0; i < 100; i += 1) {
+    const answer = await send(i % 2 === 0 ? "/auth/callback" : "/auth/callback?code=x&state=" + "s".repeat(43));
+    expect(answer.location).toBe("/signin.html?reason=state_invalid");
+  }
+  expect(tokenRequests.length).toBe(before);
+  const flow = await signIn(OWNER);
+  expect(flow.callback.location).toBe("/");
+  expect(flow.sessionHandle).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(tokenRequests.length).toBe(before + 1);
+});
+
+test("the 21st callback of an address that would ask the identity provider is refused before the token request, keeps its sign-in, and the same callback goes through after the minute", async () => {
+  const started = await startedWithMadeUpCode(21, 100);
+  const before = tokenRequests.length;
+  for (let i = 0; i < 20; i += 1) {
+    // Refused before the token request, so they use nothing: no cookie, and
+    // this sign-in's cookie with another state.
+    expect((await send("/auth/callback")).location).toBe("/signin.html?reason=state_invalid");
+    const crossed = await send("/auth/callback?code=x&state=" + "s".repeat(43), {
+      cookies: { [SIGNIN_COOKIE]: started[i].cookie },
+    });
+    expect(crossed.location).toBe("/signin.html?reason=state_invalid");
+    const answer = await send(started[i].path, { cookies: { [SIGNIN_COOKIE]: started[i].cookie } });
+    expect([i, answer.location]).toEqual([i, "/signin.html?reason=token_request_failed"]);
+  }
+  expect(tokenRequests.length).toBe(before + 20);
+  const last = started[20];
+  const refused = await send(last.path, { cookies: { [SIGNIN_COOKIE]: last.cookie } });
+  expect(refused.res.status).toBe(302);
+  expect(refused.location).toBe("/signin.html?reason=rate_limited");
+  expect(refused.body).toBe("");
+  // Refused before the token request; the sign-in cookie is not cleared.
+  expect(tokenRequests.length).toBe(before + 20);
+  expect(refused.cookies.filter((header) => header.startsWith(SIGNIN_COOKIE + "="))).toEqual([]);
+  // A minute later the very same callback, with the same cookie, reaches the
+  // token request: its state was not taken.
+  offsetMs += MINUTE;
+  const again = await send(last.path, { cookies: { [SIGNIN_COOKIE]: last.cookie } });
+  expect(tokenRequests.length).toBe(before + 21);
+  expect(again.location).toBe("/signin.html?reason=token_request_failed");
 });
 
 test("sign-in starts from IPv6 count by their /64, and an IPv4-mapped peer counts as its IPv4 address", async () => {
@@ -1220,15 +1286,22 @@ test("behind a gate in front of the local proxy, the entry the gate appended cou
     expect((await login("198.51.100.2, 203.0.113.50")).res.status).toBe(302);
     // An entry the person wrote does not move them out of their bucket.
     expect((await login("10.0.0.1, 198.51.100.1, 203.0.113.50")).res.status).toBe(429);
-    // The callback counts the same way, with its own allowance.
-    const callback = (forwardedFor: string) =>
-      send("/auth/callback", { peer: "127.0.0.1", headers: { "x-forwarded-for": forwardedFor } });
+    // The callback counts the same way, with its own allowance, for callbacks
+    // about to ask the identity provider (sign-ins started from other
+    // addresses, answered with a code the issuer never gave).
+    const started = await startedWithMadeUpCode(21, 160);
+    const callback = (forwardedFor: string, i: number) =>
+      send(started[i].path, {
+        peer: "127.0.0.1",
+        headers: { "x-forwarded-for": forwardedFor },
+        cookies: { [SIGNIN_COOKIE]: started[i].cookie },
+      });
     for (let i = 0; i < 20; i += 1) {
-      expect((await callback("198.51.100.1, 203.0.113.50")).location).not.toBe("/signin.html?reason=rate_limited");
+      expect((await callback("198.51.100.1, 203.0.113.50", i)).location).not.toBe("/signin.html?reason=rate_limited");
     }
-    expect((await callback("198.51.100.1, 203.0.113.50")).location).toBe("/signin.html?reason=rate_limited");
-    expect((await callback("198.51.100.2, 203.0.113.50")).location).not.toBe("/signin.html?reason=rate_limited");
-    expect((await callback("10.0.0.1, 198.51.100.1, 203.0.113.50")).location).toBe("/signin.html?reason=rate_limited");
+    expect((await callback("198.51.100.1, 203.0.113.50", 20)).location).toBe("/signin.html?reason=rate_limited");
+    expect((await callback("198.51.100.2, 203.0.113.50", 20)).location).not.toBe("/signin.html?reason=rate_limited");
+    expect((await callback("10.0.0.1, 198.51.100.1, 203.0.113.50", 19)).location).toBe("/signin.html?reason=rate_limited");
   } finally {
     app = ownApp;
     if (savedMode === undefined) delete process.env.DECKTERM_PUBLISH_MODE;

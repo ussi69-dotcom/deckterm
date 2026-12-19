@@ -21,13 +21,15 @@
 //   honestly, which is why the setting takes exact addresses only (no
 //   ranges, no names to look up) and the guide says to list only hosts the
 //   administrator runs.
-// - At most 20 /auth/login and 20 /auth/callback requests per key per
-//   minute; the route answers the 21st with 429. Each route keeps its own
-//   table of at most 10,000 keys, in the order in which their windows
-//   started, so a sweep for room stops at the first window that still runs;
-//   while a table is full of running windows, new keys share that route's
-//   one bucket.
-// - Deny audit rows: at most 5 per address and 60 overall per minute; what is
+// - At most 20 /auth/login requests per key per minute (the 21st is
+//   answered with 429) and 20 /auth/callback requests that are about to ask
+//   the identity provider (the 21st is sent to the sign-in page with
+//   rate_limited; a callback refused before that step is not counted). Each
+//   route keeps its own table of at most 10,000 keys, in the order in which
+//   their windows started, so a sweep for room stops at the first window
+//   that still runs; while a table is full of running windows, new keys
+//   share that route's one bucket.
+// - Deny audit rows: at most 5 per key and 60 overall per minute; what is
 //   held back is counted and reported once, in one auth.signin.suppressed row
 //   for that minute.
 //
