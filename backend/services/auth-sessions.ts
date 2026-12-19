@@ -131,9 +131,13 @@ export type LoginTransactionValues = Readonly<{
 // ── helpers ───────────────────────────────────────────────────────────────
 
 const HANDLE = /^[A-Za-z0-9_-]{43}$/;
-const FINGERPRINT = /^[0-9a-f]{64}$/;
-const RANDOM_VALUE = /^[A-Za-z0-9_-]{43,128}$/;
-const CODE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
+/** A configuration fingerprint: SHA-256, lower-case hex. */
+export const FINGERPRINT = /^[0-9a-f]{64}$/;
+/** state and nonce as the OIDC client makes them (base64url). The sign-in
+ * cookie (signin-cookie.ts) checks the values it opens with these too. */
+export const RANDOM_VALUE = /^[A-Za-z0-9_-]{43,128}$/;
+/** A PKCE verifier (RFC 7636 section 4.1: 43 to 128 unreserved characters). */
+export const CODE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 
 function millis(now: Date): number {
   const value = now instanceof Date ? now.getTime() : Number.NaN;

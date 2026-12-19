@@ -32,8 +32,8 @@
 // (backend/services/oidc-client.test.ts checks).
 
 import * as oauth from "oauth4webapi";
-import { createHash, timingSafeEqual } from "node:crypto";
 import type { OidcConfig } from "./oidc-config";
+import { sameSecret } from "./same-secret";
 import { isLoopbackBindHost } from "../startup-config";
 
 // ── fixed values ──────────────────────────────────────────────────────────
@@ -207,14 +207,6 @@ const LOWER_CASE_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 const RANDOM_VALUE = /^[A-Za-z0-9_-]{43,128}$/;
 /** RFC 7636 section 4.1: 43 to 128 unreserved characters. */
 const CODE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
-
-/** Compares two strings without an early exit on the first difference. */
-function sameSecret(actual: unknown, expected: string): boolean {
-  if (typeof actual !== "string" || actual.length === 0) return false;
-  const a = createHash("sha256").update(actual, "utf8").digest();
-  const b = createHash("sha256").update(expected, "utf8").digest();
-  return timingSafeEqual(a, b);
-}
 
 /** aud must be exactly one value, equal to the client id; a one-element
  * list is accepted. Stricter than the library, which accepts several
