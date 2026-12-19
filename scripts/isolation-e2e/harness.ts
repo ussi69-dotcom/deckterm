@@ -154,6 +154,14 @@ export async function waitForHealth(
 export class Harness {
   edge!: MockEdge;
   stateDir!: string;
+  /** An allowed folder of the harness that lies two levels above the state
+   *  folder (wideRoot/holder/state), as an installer's --state-dir below a
+   *  granted folder would. Nobody holds root.use on it until the case "a
+   *  folder that holds the service's state folder" grants it to alice. */
+  wideRoot!: string;
+  /** The folder between wideRoot and the state folder: the file routes must
+   *  never delete, rename or move it. */
+  stateHolder!: string;
   private tmpRoot!: string;
   private certPath!: string;
   private keyPath!: string;
@@ -185,7 +193,7 @@ export class Harness {
    * (after a restart, isolation plan slice I3). Nobody holds root.use on the
    * linked folder until the slice I14 case grants it to alice, nor on the
    * shared folder (SHARED_GRANTED_ROOT) until fix round 1's case grants it to
-   * bob.
+   * bob. The fourth is wideRoot, the folder that lies above the state folder.
    */
   /** The last `bytes` of what the running server printed. */
   outputTail(bytes = 3000): string {
@@ -197,14 +205,19 @@ export class Harness {
       join(this.tmpRoot, "projects"),
       LINKED_GRANTED_ROOT,
       SHARED_GRANTED_ROOT,
+      this.wideRoot,
     ].join(",");
   }
 
   /** One-time setup: temp dirs, cert, mock edge, offline owner seed. */
   async setup(): Promise<void> {
     this.tmpRoot = mkdtempSync(join(tmpdir(), "deckterm-iso-e2e-"));
-    this.stateDir = join(this.tmpRoot, "state");
+    this.wideRoot = join(this.tmpRoot, "wide");
+    this.stateHolder = join(this.wideRoot, "holder");
+    this.stateDir = join(this.stateHolder, "state");
     mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+    // A folder next to the holder that holds nothing of the service.
+    mkdirSync(join(this.wideRoot, "neighbour"), { mode: 0o700 });
     mkdirSync(join(this.tmpRoot, "projects"), { recursive: true, mode: 0o700 });
 
     const cert = genCert(this.tmpRoot);
