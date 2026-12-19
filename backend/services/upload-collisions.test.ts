@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { NameTooLongError, nameTooLong, pathTooLong } from "./file-names";
 import { FsExecError, getFsExecutor } from "./fs-executor";
 import {
   createNoReplace,
@@ -77,6 +78,30 @@ test("a create that fails after its temporary file was made leaves no temporary 
   const err = await createNoReplace(fx, dir, longName, Buffer.from("x")).catch((e) => e);
   expect(err?.code).toBe("ENAMETOOLONG");
   expect(readdirSync(dir)).toEqual([]);
+});
+
+test("a name is measured in bytes of UTF-8, not in characters", () => {
+  expect(nameTooLong("a".repeat(255))).toBe(false);
+  expect(nameTooLong("a".repeat(256))).toBe(true);
+  // 100 characters of three bytes each.
+  expect(nameTooLong("\u3042".repeat(100))).toBe(true);
+  expect(pathTooLong(`/w/${"a".repeat(255)}/b`)).toBe(false);
+  expect(pathTooLong(`/w/${"a".repeat(256)}/b`)).toBe(true);
+  expect(pathTooLong(`/${"a/".repeat(2046)}aa`)).toBe(false); // 4095 bytes
+  expect(pathTooLong(`/${"a/".repeat(2047)}a`)).toBe(true); // 4096 bytes
+});
+
+test("keep both never tries a numbered name longer than a file system takes", async () => {
+  const dir = folder();
+  const name = "q".repeat(253); // fits; "… (1)" would be 257 bytes
+  writeFileSync(join(dir, name), "old");
+  const fx = getFsExecutor({ kind: "legacy" });
+  const err = await createUnderFreeName(fx, dir, "", name, Buffer.from("new")).catch(
+    (e) => e,
+  );
+  expect(err).toBeInstanceOf(NameTooLongError);
+  expect(readdirSync(dir)).toEqual([name]);
+  expect(readFileSync(join(dir, name), "utf8")).toBe("old");
 });
 
 test("keep both picks the first free numbered name in the folder", async () => {

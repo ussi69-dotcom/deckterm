@@ -59,6 +59,12 @@ import {
   parseUploadChoice,
 } from "./services/upload-collisions";
 import {
+  NAME_TOO_LONG_ANSWER,
+  isNameTooLongError,
+  nameTooLong,
+  pathTooLong,
+} from "./services/file-names";
+import {
   formatStartupWarnings,
   isLoopbackBindHost,
   readInstanceName,
@@ -7609,6 +7615,12 @@ function preflightTerminalActor(
  *  return. Broker/transient failures are 503; a busy cap is 429; the rest map to
  *  the closest 4xx. Kept centralized so every fs route is consistent. */
 function fsErrorResponse(c: any, err: unknown, fallbackMsg: string): Response {
+  // A name or path longer than the file system takes (services/file-names.ts)
+  // is the sender's mistake with one plain answer, whichever executor met it:
+  // the plain path operations without isolation throw the system's own
+  // ENAMETOOLONG, which is no FsExecError.
+  if (isNameTooLongError(err))
+    return c.json({ ...NAME_TOO_LONG_ANSWER }, 400);
   if (err instanceof FsExecError) {
     const map: Record<string, number> = {
       not_found: 404,
@@ -16492,6 +16504,10 @@ export function createWebApp(
     if (!requestedPath || content === null) {
       return c.json({ error: "path and content required" }, 400);
     }
+    // A name the file system cannot take is refused before anything else,
+    // in both execution contexts (services/file-names.ts).
+    if (pathTooLong(requestedPath))
+      return c.json({ ...NAME_TOO_LONG_ANSWER }, 400);
     if (Buffer.byteLength(content, "utf8") > EDITOR_MAX_FILE_BYTES) {
       return c.json(
         { error: "Content too large", maxBytes: EDITOR_MAX_FILE_BYTES },
@@ -16708,7 +16724,7 @@ export function createWebApp(
     } catch (err) {
       if (err instanceof FsExecError && err.code === "exists")
         return c.json({ error: "File already exists" }, 409);
-      if (err instanceof FsExecError)
+      if (err instanceof FsExecError || isNameTooLongError(err))
         return fsErrorResponse(c, err, "Cannot write file");
       return c.json({ error: "Cannot write file", message: String(err) }, 500);
     }
@@ -17074,6 +17090,12 @@ export function createWebApp(
           { error: "The file needs a name", reason: "bad_request" },
           400,
         );
+      // A name the file system cannot take (services/file-names.ts). The
+      // numbered name of "keep both" is checked where it is made
+      // (createUnderFreeName), and a whole path that is too long is met by
+      // the file system; both end in the same answer (fsErrorResponse).
+      if (nameTooLong(fileName))
+        return c.json({ ...NAME_TOO_LONG_ANSWER }, 400);
       const content = Buffer.from(await file.arrayBuffer());
 
       // The last decision, as late as it can be: the form is parsed, the
@@ -17284,7 +17306,7 @@ export function createWebApp(
     } catch (err) {
       if (uploadChange?.ok) await uploadChange.failed();
       logFailure("upload", "upload failed", err, { detail: false });
-      if (err instanceof FsExecError)
+      if (err instanceof FsExecError || isNameTooLongError(err))
         return fsErrorResponse(c, err, "Failed to upload file");
       return c.json({ error: "Failed to upload file" }, 500);
     }
@@ -17296,6 +17318,10 @@ export function createWebApp(
     if (!requestedPath) {
       return c.json({ error: "Path required" }, 400);
     }
+    // A name the file system cannot take is refused before anything else,
+    // in both execution contexts (services/file-names.ts).
+    if (pathTooLong(requestedPath))
+      return c.json({ ...NAME_TOO_LONG_ANSWER }, 400);
     const execCtx = await resolveExecFsContext(c, "files");
     if (!execCtx.ok) {
       return c.json(execCtx.body, { status: execCtx.status as any });
@@ -17326,7 +17352,7 @@ export function createWebApp(
       ) {
         return c.json({ error: "Directory already exists" }, 400);
       }
-      if (err instanceof FsExecError)
+      if (err instanceof FsExecError || isNameTooLongError(err))
         return fsErrorResponse(c, err, "Failed to create directory");
       return c.json({ error: "Failed to create directory" }, 500);
     }
@@ -17486,6 +17512,11 @@ export function createWebApp(
     if (!fromInput || !toInput) {
       return c.json({ error: "from and to paths required" }, 400);
     }
+    // A new name (or a move's new last part) the file system cannot take is
+    // refused before anything else, in both execution contexts
+    // (services/file-names.ts). The source exists, so its name fits.
+    if (typeof toInput === "string" && pathTooLong(toInput))
+      return c.json({ ...NAME_TOO_LONG_ANSWER }, 400);
     const execCtx = await resolveExecFsContext(c, "files");
     if (!execCtx.ok) {
       return c.json(execCtx.body, { status: execCtx.status as any });
@@ -17582,7 +17613,7 @@ export function createWebApp(
       if (renameChange?.ok) await renameChange.failed();
       if (err instanceof FsExecError && err.code === "exists")
         return c.json({ error: RENAME_EXISTS_MESSAGE, reason: "exists" }, 409);
-      if (err instanceof FsExecError)
+      if (err instanceof FsExecError || isNameTooLongError(err))
         return fsErrorResponse(c, err, "Failed to rename");
       return c.json({ error: "Failed to rename" }, 500);
     }
