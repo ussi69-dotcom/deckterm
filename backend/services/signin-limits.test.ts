@@ -706,3 +706,31 @@ describe("signin limits: a returning person's extra allowance", () => {
     expect(plain.slice(-25)).toEqual([...Array(20).fill(true), ...Array(5).fill(false)]);
   });
 });
+
+describe("sign-in key: an IPv4 client behind a translator with the well-known prefix", () => {
+  test("an address in 64:ff9b::/96 counts as the IPv4 address it carries, in every written form", () => {
+    expect(signinAddressKey("64:ff9b::c633:6407")).toBe("198.51.100.7");
+    expect(signinAddressKey("64:FF9B:0:0:0:0:C633:6407")).toBe("198.51.100.7");
+    expect(signinAddressKey("64:ff9b::198.51.100.7")).toBe("198.51.100.7");
+    expect(signinAddressKey("64:ff9b::c633:6408")).toBe("198.51.100.8");
+    expect(signinAddressKey("64:ff9b::1")).toBe("0.0.0.1");
+  });
+
+  test("only the well-known /96 is read so: its neighbours are IPv6 networks like any other", () => {
+    expect(signinAddressKey("64:ff9b:1::c633:6407")).toBe("64:ff9b:1:0::/64");
+    expect(signinAddressKey("64:ff9b:0:0:1:0:c633:6407")).toBe("64:ff9b:0:0::/64");
+    expect(signinAddressKey("64:ff9a::c633:6407")).toBe("64:ff9a:0:0::/64");
+    expect(signinAddressKey("2001:db8::c633:6407")).toBe("2001:db8:0:0::/64");
+  });
+
+  test("a translated client and the same client over IPv4 share one allowance; another translated client has its own", () => {
+    const limits = createSigninLimits({ now: () => 1_000 });
+    const key = (address: string) =>
+      signinAddressKey(signinClientAddress({ peer: address, forwardedFor: null, publishMode: undefined }));
+    for (let i = 0; i < SIGNIN_ATTEMPTS_PER_ADDRESS; i += 1) {
+      expect(limits.allowAttempt("login", key("64:ff9b::c633:6407"))).toBe(true);
+    }
+    expect(limits.allowAttempt("login", key("198.51.100.7"))).toBe(false);
+    expect(limits.allowAttempt("login", key("64:ff9b::c633:6408"))).toBe(true);
+  });
+});

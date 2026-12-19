@@ -127,6 +127,9 @@ function entryAddress(entry: string): string | null {
  * /64 prefix, the first four groups followed by "::/64" (a text that is never
  * one address, so it cannot meet an address key); an IPv4-mapped IPv6
  * address as its IPv4 address, never as the /64 every such address shares;
+ * an address in the well-known translation prefix 64:ff9b::/96 (RFC 6052,
+ * section 2.1) as the IPv4 address in its last 32 bits, because a translator
+ * in front of the server writes every IPv4 client into that one /64;
  * anything else (SIGNIN_UNKNOWN_ADDRESS, or a text that is not one address)
  * as it is.
  */
@@ -140,6 +143,11 @@ export function signinAddressKey(address: string): string {
   const tailGroups = tail === undefined || tail === "" ? [] : tail.split(":");
   const zeros = 8 - headGroups.length - tailGroups.length;
   const groups = [...headGroups, ...Array.from({ length: zeros }, () => "0"), ...tailGroups];
+  if (groups[0] === "64" && groups[1] === "ff9b" && groups.slice(2, 6).every((group) => group === "0")) {
+    const high = parseInt(groups[6], 16);
+    const low = parseInt(groups[7], 16);
+    return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+  }
   return `${groups.slice(0, 4).join(":")}::/64`;
 }
 

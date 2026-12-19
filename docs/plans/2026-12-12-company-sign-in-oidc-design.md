@@ -309,7 +309,8 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
   the issuer (whether its code is still good then is the issuer's rule; Microsoft's codes are
   short-lived). The key is the client address
   below, in one canonical form (an IPv6 address compared by value, an IPv4-mapped IPv6 address as its
-  IPv4 address): an IPv4 address counts as itself, an IPv6 address by its /64 prefix (written as the
+  IPv4 address, and an address in the well-known translation prefix `64:ff9b::/96` of RFC 6052, section
+  2.1, as the IPv4 address it carries): an IPv4 address counts as itself, an IPv6 address by its /64 prefix (written as the
   prefix, for example `2001:db8:1:2::/64`, never as one address), so a client cannot take a new key for
   every request from the addresses of its own /64. Each route keeps its own table of at most 10,000 keys,
   in the order in which their windows started (a window that ends and starts again moves to the end), so
@@ -364,9 +365,9 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
   with the issuer a minute, so one of them can use the allowance up for the others; only a browser that
   brings the session cookie of a person DeckTerm has seen has more, that person's extra 20 (above). The
   holder of a person's handle can use up that person's extra, never the key allowance the person has
-  elsewhere. People on one IPv6 /64 share one key, where each of their addresses had its own allowance before; IPv4
-  clients that a translator maps into one IPv6 /64 (the well-known prefix `64:ff9b::/96` of RFC 6052, for
-  example) are one key too. A client that holds more than one /64 has one key per /64. Past 10,000 keys a minute on one
+  elsewhere. People on one IPv6 /64 share one key, where each of their addresses had its own allowance before; an
+  IPv4 client behind a translator with the well-known prefix `64:ff9b::/96` counts as its IPv4 address, but a
+  translator with a prefix of its own still makes all its IPv4 clients one key. A client that holds more than one /64 has one key per /64. Past 10,000 keys a minute on one
   route, newcomers on that route share one bucket; past 10,000 persons a minute on one route, a person new
   in that minute gets no extra.
 - **Only a navigation is sent to sign in.** Without a good session, a request outside `/api/` whose
