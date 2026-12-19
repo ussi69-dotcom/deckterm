@@ -7,6 +7,18 @@ release candidate.
 
 ## [Unreleased]
 
+### Changed
+
+- With company sign-in on, start-up warns when the publish mode is not `nginx`: sign-in attempts are then counted against the proxy's address, so everyone shares one allowance.
+
+### Security
+
+- Company sign-in behind a gate in front of the local TLS proxy (for example the connectors of the Microsoft Entra application proxy) no longer gives everyone one shared allowance of 20 sign-in attempts a minute: list the gate's host addresses in the new setting `DECKTERM_SIGNIN_GATE_ADDRESSES` and each person's own address, the one the gate added, is counted instead.
+
+### Fixed
+
+- Files: a file or folder name longer than the file system allows (255 bytes, so fewer characters in non-Latin scripts) is now refused with "The name is too long" on upload, new folder, new file, save and rename, instead of "Failed to upload file" or a "Forbidden path" message that blamed the allowed folders; "Keep both" writes nothing when the numbered name would be too long.
+
 ## [1.0.0-rc.12] - 2026-12-19
 
 ### Security
