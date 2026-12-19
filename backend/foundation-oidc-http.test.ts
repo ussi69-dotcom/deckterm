@@ -289,6 +289,52 @@ test("unauthenticated HTML is 302 to /auth/login, API is 401 signin_required, /a
   expect(health.json.status).toBe("ok");
 });
 
+test("without a session only a navigation is sent to sign in: a script, a picture or a fetch gets 401 with no redirect and no cookie", async () => {
+  const today = await send("/app.js");
+  expect(today.res.status).toBe(302);
+  const todayLocation = today.res.headers.get("location");
+  expect(todayLocation).toBe(`/auth/login?return_to=${encodeURIComponent("/app.js")}`);
+  // The request modes a browser sends for anything that is not a navigation
+  // (W3C Fetch Metadata Request Headers, section 2.2).
+  for (const mode of ["no-cors", "cors", "same-origin", "websocket"]) {
+    const answer = await send("/app.js", { headers: { "sec-fetch-mode": mode } });
+    expect([mode, answer.res.status]).toEqual([mode, 401]);
+    expect([mode, answer.res.headers.get("location")]).toEqual([mode, null]);
+    expect([mode, answer.cookies]).toEqual([mode, []]);
+    expect([mode, answer.res.headers.get("cache-control")]).toEqual([mode, "no-store"]);
+    expect(answer.res.headers.get("content-type")).toStartWith("text/plain");
+    expect(answer.body.length).toBeGreaterThan(0);
+    expect(answer.body.length).toBeLessThan(100);
+  }
+  // A navigation, a request without the header (an old browser, a command-line
+  // client) and a value that is not one of the known modes: the redirect of
+  // today, to the same address.
+  const redirected: Array<Record<string, string>> = [
+    { "sec-fetch-mode": "navigate" },
+    {},
+    { "sec-fetch-mode": "made-up" },
+    { "sec-fetch-mode": "" },
+  ];
+  for (const headers of redirected) {
+    const answer = await send("/app.js", { headers });
+    expect([headers, answer.res.status]).toEqual([headers, 302]);
+    expect([headers, answer.res.headers.get("location")]).toEqual([headers, todayLocation]);
+    expect(answer.res.headers.get("cache-control")).toBe("no-store");
+  }
+  // An API path answers the 401 JSON of today in every case.
+  for (const mode of [undefined, "navigate", "no-cors", "cors", "same-origin", "websocket", "made-up"]) {
+    const answer = await send("/api/settings", { headers: mode === undefined ? {} : { "sec-fetch-mode": mode } });
+    expect([mode, answer.res.status]).toEqual([mode, 401]);
+    expect([mode, answer.json]).toEqual([mode, { error: "Sign-in required", reason: "signin_required" }]);
+    expect(answer.res.headers.get("location")).toBeNull();
+  }
+  // An open path is served in every case.
+  for (const mode of [undefined, "navigate", "no-cors", "cors", "same-origin", "websocket", "made-up"]) {
+    const answer = await send("/signin.html", { headers: mode === undefined ? {} : { "sec-fetch-mode": mode } });
+    expect([mode, answer.res.status]).toEqual([mode, 200]);
+  }
+});
+
 test("a forged Cloudflare, tunnel or legacy development actor in OIDC mode makes no actor", async () => {
   // Legacy development actor: the development runtime is set, no header.
   expect((await send("/api/settings")).res.status).toBe(401);

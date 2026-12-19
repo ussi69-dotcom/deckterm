@@ -298,12 +298,31 @@ function noStore(c: Context): void {
   c.header("Cache-Control", "no-store");
 }
 
-/** No good session: an API call gets 401 signin_required, anything else is
- * sent to sign in. */
+/** The request modes a browser names in Sec-Fetch-Mode for a request that
+ * is not a navigation (W3C Fetch Metadata Request Headers, section 2.2). */
+const NOT_A_NAVIGATION = new Set(["cors", "no-cors", "same-origin", "websocket"]);
+
+/**
+ * No good session: an API call gets 401 signin_required. A request that says
+ * it is not a navigation (a script, a picture, a stylesheet, the service
+ * worker's file, a fetch) gets a plain 401 too: a redirect to /auth/login
+ * would start a sign-in nobody sees, count against the sign-in allowance and
+ * set a new sign-in cookie, which a browser stores even on the answer to a
+ * script (RFC 6265 section 3) and which replaces the cookie of a sign-in
+ * under way in another tab. Everything else is sent to sign in: a
+ * navigation, a request without Sec-Fetch-Mode (an older browser, a
+ * command-line client, a plain-HTTP address, where browsers do not send it)
+ * and a value that is not one of the known modes, which the specification
+ * says to ignore.
+ */
 export function signInRequired(c: Context): Response {
   noStore(c);
   if (c.req.path.startsWith("/api/")) {
     return c.json({ error: "Sign-in required", reason: "signin_required" }, 401);
+  }
+  const mode = c.req.header("sec-fetch-mode");
+  if (mode !== undefined && NOT_A_NAVIGATION.has(mode)) {
+    return c.text("Sign-in required.", 401);
   }
   return c.redirect(loginRedirectLocation(c.req.url), 302);
 }
