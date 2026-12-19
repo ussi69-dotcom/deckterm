@@ -489,6 +489,7 @@ import {
 } from "./services/push-notifications";
 import { readPushExtraHosts } from "./services/push-endpoint-hosts";
 import {
+  holdsStateFolder,
   isReservedStatePath,
   stateFoldersOfGitWorkTree,
 } from "./services/state-folder-guard";
@@ -4595,6 +4596,14 @@ async function isReservedStateRealPath(realPath: string): Promise<boolean> {
     await getStateFolderPaths(),
     await getAllowedRealRoots(),
   );
+}
+
+/** Does this folder hold the state folder (services/state-folder-guard.ts)?
+ *  Renaming, moving or deleting it would take the live state folder along,
+ *  and after a rename the folder would lie at a path that
+ *  isReservedStateRealPath no longer knows. */
+async function holdsStateFolderPath(path: string): Promise<boolean> {
+  return holdsStateFolder(path, await getStateFolderPaths());
 }
 
 async function resolveAllowedPath(
@@ -17053,7 +17062,18 @@ export function createWebApp(
       const earlyTooLarge = sizeRefusal(early.ctx.kind, file.size);
       if (earlyTooLarge) return earlyTooLarge;
 
-      const fileName = basename(file.name);
+      // A form part whose file name is empty reaches here with no name at
+      // all (Bun leaves it undefined), which basename() cannot take.
+      const fileName =
+        typeof file.name === "string" ? basename(file.name) : "";
+      // An empty name, "." or ".." (also the last part of "a/..") is no file
+      // name: it would end in a failed write or in a name of the folder
+      // itself or of its parent.
+      if (fileName === "" || fileName === "." || fileName === "..")
+        return c.json(
+          { error: "The file needs a name", reason: "bad_request" },
+          400,
+        );
       const content = Buffer.from(await file.arrayBuffer());
 
       // The last decision, as late as it can be: the form is parsed, the
@@ -17345,6 +17365,18 @@ export function createWebApp(
     ) {
       return c.json({ error: "Cannot delete root or home directory" }, 403);
     }
+    // A folder above DeckTerm's own state folder (an allowed root above the
+    // state folder's parent) would take the live state folder into the
+    // Trash, from where it can be deleted for good. Refused like a root:
+    // before any Trash work and without an audit row.
+    if (await holdsStateFolderPath(absPath))
+      return c.json(
+        {
+          error: "This folder holds DeckTerm's own state folder",
+          reason: "holds_state_folder",
+        },
+        403,
+      );
 
     try {
       const binding: FileTrashBinding = {
@@ -17482,6 +17514,19 @@ export function createWebApp(
         403,
       );
     }
+    // Renaming or moving a folder above DeckTerm's own state folder would
+    // take the live state folder along, to a path the file routes' rule no
+    // longer knows, so its files would be served. One check before the split
+    // below covers a rename in one root, a move across roots and the brokered
+    // context (where the path is lexical).
+    if (await holdsStateFolderPath(sourcePath))
+      return c.json(
+        {
+          error: "This folder holds DeckTerm's own state folder",
+          reason: "holds_state_folder",
+        },
+        403,
+      );
     // BROKERED only: the helper resolves both endpoints beneath ONE root fd, so a
     // cross-root move is refused. LEGACY preserves the prior behavior (each
     // endpoint access-checked independently, fs.rename across allowed roots works

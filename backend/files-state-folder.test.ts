@@ -708,3 +708,75 @@ test("an upload with replace whose name is a folder answers that a folder has th
   expect(await readFile(join(folder, "keep.txt"), "utf8")).toBe("keep\n");
   expect(trashRowsFor("work/build")).toBe(0);
 });
+
+// A name the server cannot use as a file name: empty, ".", "..", or a path
+// whose last part is one of those. The multipart body is written by hand so
+// the name reaches the server exactly as given (FormData and File may change
+// some of them).
+async function uploadRaw(dir: string, filename: string, onExists?: string) {
+  const boundary = "----deckterm-upload-name-test";
+  const body =
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+    "Content-Type: application/octet-stream\r\n\r\n" +
+    "uploaded\n\r\n" +
+    `--${boundary}--\r\n`;
+  const query = new URLSearchParams({ path: dir });
+  if (onExists) query.set("onExists", onExists);
+  const res = await app.fetch(
+    new Request(`http://deckterm.test/api/files/upload?${query}`, {
+      method: "POST",
+      headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+      body,
+    }),
+  );
+  const text = await res.text();
+  let json: { reason?: string; error?: string } = {};
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  return { status: res.status, body: json };
+}
+
+test("an upload with an empty or path-like name never moves a folder", async () => {
+  const work = join(allowedRoot, "work");
+  const identity = async (path: string) => {
+    const st = await stat(path);
+    return { ino: st.ino, ctimeMs: st.ctimeMs };
+  };
+  const stateBefore = await identity(stateDir);
+  const workBefore = await identity(work);
+  // The last part of these is no file name.
+  const noName = new Set(["", ".", "..", "./", "../", "a/.."]);
+  // The last part of these is the state folder's name.
+  const stateName = new Set([".deckterm/", "work/../.deckterm"]);
+  const names = ["", ".", "..", "sub/", "./", "../", "a/..", ".deckterm/", "work/../.deckterm"];
+  for (const name of names) {
+    for (const onExists of [undefined, "keep_both", "replace"]) {
+      const answer = await uploadRaw(allowedRoot, name, onExists);
+      const seen = { name, onExists: onExists ?? "none", status: answer.status };
+      expect(answer.status).toBeLessThan(500);
+      if (noName.has(name)) {
+        expect({ ...seen, body: answer.body }).toEqual({
+          ...seen,
+          status: 400,
+          body: { error: "The file needs a name", reason: "bad_request" },
+        });
+      }
+      if (stateName.has(name)) {
+        expect({ ...seen, reason: answer.body.reason }).toEqual({
+          ...seen,
+          status: 403,
+          reason: "state_folder_reserved",
+        });
+      }
+      expect({ ...seen, state: await identity(stateDir) }).toEqual({ ...seen, state: stateBefore });
+      expect({ ...seen, work: await identity(work) }).toEqual({ ...seen, work: workBefore });
+    }
+  }
+  expect(await readFile(join(stateDir, "inside.txt"), "utf8")).toBe("needle in state\n");
+  // "sub/" is a usable name once its last part is taken: the upload with
+  // "replace" came last and left its bytes in the file "sub".
+  expect((await stat(join(allowedRoot, "sub"))).isFile()).toBe(true);
+  expect(await readFile(join(allowedRoot, "sub"), "utf8")).toBe("uploaded\n");
+});

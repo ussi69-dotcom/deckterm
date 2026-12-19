@@ -404,6 +404,9 @@ const OTHER_REFUSALS = Object.freeze({
   state_folder_reserved: {
     text: "That name belongs to DeckTerm's own folder on this server, so nothing was uploaded. Give the file another name.",
   },
+  holds_state_folder: {
+    text: "This folder holds DeckTerm's own folder on this server, so it cannot be renamed, moved or deleted here.",
+  },
   upload_replace_not_trashed: {
     text: "The old file could not be moved to the Trash, so nothing was replaced and nothing was uploaded.",
     serverFirst: true,
