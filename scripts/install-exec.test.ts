@@ -375,6 +375,11 @@ describe("refusals change nothing", () => {
     const text = lines.join("\n");
     expect(text).toContain("port 4300 is already in use");
     expect(text).toContain("already holds DeckTerm state");
+    // The same finding is what a failed install leaves once the service has
+    // written its state folder; the line says what to do in both cases.
+    expect(text).toContain("For an install that runs, use --adopt.");
+    expect(text).toContain("journalctl --user -u deckterm.service");
+    expect(text).toContain("only if this server holds nothing you need, empty the state folder yourself or choose another --state-dir");
     expect(text).toContain("a unit named deckterm.service");
     expect(snapshot(p.root).filter((l) => !l.startsWith("/log"))).toEqual(before.filter((l) => !l.startsWith("/log")));
   });

@@ -702,9 +702,10 @@ const HOW_TO_WRITE_WHOLE = `write a whole number of at least 1, the number of ne
  * settings file that exists but cannot be read or understood, never delete:
  * the backup runs, deletes no older set in that run (prune: false) and one
  * line on stderr says why and how to write the number (a link whose target
- * is gone counts as a file that cannot be read). A named file that does not exist means the default, with one
- * line (the wrapper names its release's settings file, which an installed
- * release always has, so its absence is worth saying). No value is printed.
+ * is gone counts as a file that cannot be read). A named file that does not
+ * exist means the default, with one line (the wrapper names its release's
+ * settings file, which an installed release always has, so its absence is
+ * worth saying). No value is printed.
  * Without --settings-file no settings file is read: the tool never guesses
  * where its release is (the release driver starts its own copy of this file
  * directly, and passes its settings with --env-file). The wrapper starts Bun

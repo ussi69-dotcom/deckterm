@@ -1604,7 +1604,13 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     if (state.kind === "not-a-folder") refuse("the state folder path exists and is not a folder");
     if (state.entries === null) refuse("the state folder cannot be read, so the installer cannot tell whether it is empty");
     if (state.deckTermFiles.length > 0) {
-      refuse("the state folder already holds DeckTerm state (" + state.deckTermFiles.join(", ") + "): another install uses it. Use --adopt, or choose another --state-dir; nothing was changed");
+      refuse(
+        "the state folder already holds DeckTerm state (" +
+          state.deckTermFiles.join(", ") +
+          "): another install uses it, or an earlier install here failed after the service had started. For an install that runs, use --adopt. After a failed install, find out why in the service's journal (journalctl --user -u " +
+          UNIT_NAME +
+          ") and, only if this server holds nothing you need, empty the state folder yourself or choose another --state-dir; nothing was changed",
+      );
     } else if (state.kind === "folder" && state.entries !== null && state.entries > 0) {
       refuse("the state folder is not empty; choose an empty or new folder with --state-dir");
     }
