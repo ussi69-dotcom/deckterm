@@ -345,9 +345,9 @@ test("names the Bun version this release pins in .bun-version, and warns when an
       : `WARN: Bun ${Bun.version} runs this doctor, but this release pins Bun ${pinned} (.bun-version); the service starts ~/.bun/bin/bun, which must be ${pinned}`,
   );
   const { bunVersionVerdict } = await import("../backend/doctor-rules");
-  expect(bunVersionVerdict("1.3.4", "1.3.5").status).toBe("warning");
-  expect(bunVersionVerdict("1.3.5", "1.3.5").status).toBe("ok");
-  expect(bunVersionVerdict("1.3.5", null).status).toBe("warning");
+  expect(bunVersionVerdict("1.4.4", "1.4.5").status).toBe("warning");
+  expect(bunVersionVerdict("1.4.5", "1.4.5").status).toBe("ok");
+  expect(bunVersionVerdict("1.4.5", null).status).toBe("warning");
 });
 
 // --- --unit: the unit's own settings (doctor follow-up to installer slice 9) --

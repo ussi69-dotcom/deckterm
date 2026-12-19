@@ -101,10 +101,10 @@ can add the daily backup (`--with-backup`, section 3).
   file `.bun-version` of the release, installed as the service account in its
   home folder (`~/.bun`), because the service unit starts `~/.bun/bin/bun`. The
   documented command (https://bun.com/docs/installation), for the version in
-  `.bun-version` (1.3.5 at the time of writing), run as the service account:
+  `.bun-version` (1.4.5 at the time of writing), run as the service account:
 
   ```bash
-  curl -fsSL https://bun.com/install | bash -s "bun-v1.3.5"
+  curl -fsSL https://bun.com/install | bash -s "bun-v1.4.5"
   ```
 
   Bun's install script needs `unzip`; a minimal server may lack it
@@ -2026,12 +2026,12 @@ whatever those programs reach; that list is theirs to make, not DeckTerm's.
 **Bun without internet access.** A Bun release is one program in a zip file,
 and Bun's install script does no more than download that file and unpack it. On
 a machine with internet access, download the file for the server's processor
-and the checksum list of the same release (replace `1.3.5` with the version in
+and the checksum list of the same release (replace `1.4.5` with the version in
 the release's `.bun-version`):
 
 ```bash
-curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.3.5/bun-linux-x64.zip
-curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.3.5/SHASUMS256.txt
+curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
+curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/SHASUMS256.txt
 ```
 
 `bun-linux-x64.zip` is for a 64-bit Intel or AMD processor with AVX2

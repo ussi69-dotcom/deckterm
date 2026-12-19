@@ -118,7 +118,7 @@ bash scripts/install.sh --guide
 | 3. a company | Microsoft Entra ID sign-in, behind your own reverse proxy | an app registration in Entra, a key and certificate made on this server (install guide, section 8.3), and nginx or another TLS proxy |
 
 This is a release candidate. The installer never runs as root and never downloads
-anything: it needs Bun 1.3.5 in the account's home, and it prints the one short
+anything: it needs Bun 1.4.5 in the account's home, and it prints the one short
 root step for an administrator to run. With a Unix account per person, the
 administrator first puts a root-owned copy of the release in place; the
 installer prints those commands too. `sha256sum` shows that the download is

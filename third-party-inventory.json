@@ -201,7 +201,7 @@
     },
     {
       "name": "Bun runtime",
-      "version": "1.3.5",
+      "version": "1.4.5",
       "where": ".bun-version; the service runs ~/.bun/bin/bun of the service account",
       "source": "https://bun.com (the installer prints the documented install command with this exact version; it never downloads Bun itself)",
       "license": "MIT (Bun; it includes JavaScriptCore under LGPL-2)",
@@ -210,7 +210,7 @@
       "pins": [
         {
           "file": ".bun-version",
-          "text": "1.3.5"
+          "text": "1.4.5"
         }
       ]
     },
