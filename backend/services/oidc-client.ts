@@ -61,6 +61,11 @@ export const OIDC_MAX_RESPONSE_BYTES = 256 * 1024;
 /** How long discovered issuer metadata is reused before it is fetched again. */
 export const OIDC_DISCOVERY_TTL_MS = 60 * 60 * 1000;
 
+/** After a failed discovery the same failure is answered, without a new
+ * request to the issuer, for this long: sign-ins that arrive while the
+ * issuer fails do not each send it another request. */
+export const OIDC_DISCOVERY_RETRY_AFTER_MS = 10_000;
+
 /** design 5.2 step 1: oid needs the profile scope. */
 export const OIDC_SCOPE = "openid profile";
 
@@ -181,6 +186,8 @@ export type OidcClientOptions = {
   requestTimeoutMs?: number;
   maxResponseBytes?: number;
   discoveryTtlMs?: number;
+  /** Default: OIDC_DISCOVERY_RETRY_AFTER_MS. */
+  discoveryRetryAfterMs?: number;
   /** Milliseconds since the epoch. Default: Date.now. */
   now?: () => number;
 };
@@ -489,6 +496,7 @@ export function createOidcClient(
   const timeoutMs = options.requestTimeoutMs ?? OIDC_REQUEST_TIMEOUT_MS;
   const maxBytes = options.maxResponseBytes ?? OIDC_MAX_RESPONSE_BYTES;
   const discoveryTtlMs = options.discoveryTtlMs ?? OIDC_DISCOVERY_TTL_MS;
+  const discoveryRetryAfterMs = options.discoveryRetryAfterMs ?? OIDC_DISCOVERY_RETRY_AFTER_MS;
   const now = options.now ?? (() => Date.now());
   const seam = boundedFetch(baseFetch, timeoutMs, maxBytes);
   const issuerUrl = new URL(config.issuer);
@@ -512,10 +520,19 @@ export function createOidcClient(
   // discovery also starts a fresh key cache.
   let discovered: { as: oauth.AuthorizationServer; expiresAtMs: number } | null = null;
   let discovering: Promise<oauth.AuthorizationServer> | null = null;
+  // The last failed discovery and the moment until which it is the answer.
+  // While the issuer fails, every sign-in start and callback would otherwise
+  // send it a request of its own (requests at the same moment already share
+  // one); with the pause it is asked at most once per
+  // discoveryRetryAfterMs. The cost: for that long after the issuer is back,
+  // sign-ins still get the old failure. Metadata that is still good is used
+  // without asking, whatever failed before.
+  let failed: { error: unknown; untilMs: number } | null = null;
 
   async function discover(): Promise<oauth.AuthorizationServer> {
     if (issuerRefused) throw new OidcTransportError("issuer_insecure");
     if (discovered && now() < discovered.expiresAtMs) return discovered.as;
+    if (failed && now() < failed.untilMs) throw failed.error;
     discovering ??= (async () => {
       const response = await oauth.discoveryRequest(issuerUrl, {
         [oauth.customFetch]: seam,
@@ -531,10 +548,16 @@ export function createOidcClient(
         if (!sameOriginEndpoint(endpoint, issuerUrl.origin)) throw new Error("endpoint");
       }
       discovered = { as, expiresAtMs: now() + discoveryTtlMs };
+      failed = null;
       return as;
-    })().finally(() => {
-      discovering = null;
-    });
+    })()
+      .catch((error: unknown) => {
+        failed = { error, untilMs: now() + discoveryRetryAfterMs };
+        throw error;
+      })
+      .finally(() => {
+        discovering = null;
+      });
     return discovering;
   }
 

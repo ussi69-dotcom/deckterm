@@ -16,6 +16,7 @@ release candidate.
 
 ### Fixed
 
+- Company sign-in: while the identity provider's metadata cannot be read, DeckTerm asks for it at most once in ten seconds. Before, every sign-in start and every callback sent a request of its own to a provider that was already failing. The cost: for up to ten seconds after the provider is back, sign-ins still get the earlier failure.
 - Backups: a keep number (`DECKTERM_BACKUP_KEEP`) of 0, a negative number or a fraction no longer deletes every older backup set but one. Only a whole number of at least 1 deletes older sets; any other value keeps them all in that run and says how to write the number.
 - A first install that failed after the service had already written its state folder: the release driver's text no longer promises that the same command simply retries it, and the driver's and the installer's refusal lines say what to do then (read the service's journal and, only if the new server holds nothing you need, empty the state folder or choose another one).
 

@@ -424,7 +424,10 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
 
 ### 5.2 Step by step
 
-1. **Start.** `GET /auth/login` creates fresh random values for state, nonce and the PKCE code
+1. **Start.** `GET /auth/login` needs the issuer's metadata, which DeckTerm keeps for one hour; after a
+   read that failed it answers the same failure for ten seconds without asking again, so sign-ins that
+   arrive while the issuer fails do not each send it a request (the callback reads the same metadata).
+   It then creates fresh random values for state, nonce and the PKCE code
    verifier (oauth4webapi's `generateRandomCodeVerifier` and `calculatePKCECodeChallenge` for PKCE;
    state and nonce from the same kind of 32-byte random value) and seals them, with `return_to`, the
    configuration fingerprint (5.6) and the expiry, into `__Host-deckterm_signin` (HttpOnly, Secure,
