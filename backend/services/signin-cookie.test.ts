@@ -1,4 +1,9 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { Hono } from "hono";
+import { migrateFoundationDb } from "./foundation-state";
+import type { OidcConfig } from "./oidc-config";
+import { registerOidcSignInRoutes, type OidcSignInClient } from "./oidc-routes";
 import {
   SIGNIN_COOKIE,
   SIGNIN_COOKIE_MAX_LENGTH,
@@ -359,4 +364,69 @@ test("two callbacks with one state at the same moment: exactly one takes it", as
   };
   const answers = await Promise.all([callback(), callback(), callback()]);
   expect(answers.filter(Boolean)).toHaveLength(1);
+});
+
+// The callback's own check of the configuration (design 5.6). In production
+// a new configuration needs a restart, which makes a new key, so a person
+// sees server_restarted first; this check is the second guard. Here the
+// routes run on their own, with a configuration the test changes between
+// the start and the callback, and a client that only counts its calls.
+test("the callback refuses a sign-in sealed under another configuration with config_changed, before any call to the identity provider", async () => {
+  const db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys = ON");
+  migrateFoundationDb(db);
+  const transaction = { state: randomValue(), nonce: randomValue(), codeVerifier: randomValue() };
+  let callbacks = 0;
+  const client: OidcSignInClient = {
+    async startSignIn() {
+      return { ok: true, authorizationUrl: "https://issuer.example.test/authorize", transaction };
+    },
+    async completeCallback() {
+      callbacks += 1;
+      return { ok: false, reason: "token_request_failed" };
+    },
+    async signOutUrl() {
+      return null;
+    },
+  };
+  const config = {
+    fingerprint: FP,
+    redirectUri: "https://deckterm.example.test/auth/callback",
+    signinGateAddresses: [],
+    sessionIdleMinutes: 120,
+    sessionMaxHours: 12,
+  } as unknown as { -readonly [K in keyof OidcConfig]: OidcConfig[K] };
+  const app = new Hono();
+  registerOidcSignInRoutes(app, { config, db: async () => db, clock: () => new Date(), client });
+  try {
+    const start = async () => {
+      const login = await app.request("/auth/login");
+      expect(login.status).toBe(302);
+      const header = login.headers.getSetCookie().find((value) => value.startsWith(SIGNIN_COOKIE + "="))!;
+      return header.slice(SIGNIN_COOKIE.length + 1, header.indexOf(";"));
+    };
+    const callback = (sealed: string) =>
+      app.request("/auth/callback?code=abc&state=" + transaction.state, {
+        headers: { cookie: SIGNIN_COOKIE + "=" + sealed },
+      });
+
+    const sealed = await start();
+    config.fingerprint = OTHER_FP;
+    const refused = await callback(sealed);
+    expect(refused.headers.get("location")).toBe("/signin.html?reason=config_changed");
+    expect(refused.headers.getSetCookie()).toEqual([signinCookieHeader(null)]);
+    expect(callbacks).toBe(0);
+    expect(
+      db.query("SELECT count(*) AS n FROM audit_events WHERE action = 'auth.signin' AND reason = 'config_changed'").get(),
+    ).toEqual({ n: 1 });
+
+    // Under the configuration it was sealed with, the same kind of sign-in
+    // reaches the identity provider.
+    config.fingerprint = FP;
+    const own = await callback(await start());
+    expect(own.headers.get("location")).toBe("/signin.html?reason=token_request_failed");
+    expect(callbacks).toBe(1);
+  } finally {
+    db.close();
+  }
 });

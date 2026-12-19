@@ -26,6 +26,7 @@ test("every reason code the sign-in routes send has a plain sentence that says w
     "config_changed",
     "state_invalid",
     "transaction_expired",
+    "server_restarted",
     "authorization_denied",
     "bootstrap_complete",
     "identity_changed",
@@ -49,6 +50,10 @@ test("every reason code the sign-in routes send has a plain sentence that says w
   expect(reasonText("user_disabled").sentence).toContain("turned off");
   expect(reasonText("rate_limited").sentence).toContain("Wait one minute");
   expect(reasonText("config_changed").sentence).toContain("settings changed");
+  expect(reasonText("server_restarted")).toEqual({
+    title: "Sign-in did not work",
+    sentence: "DeckTerm restarted while you were signing in. Sign in again.",
+  });
 });
 
 test("an unknown reason code gets the general sentence and is never shown", () => {

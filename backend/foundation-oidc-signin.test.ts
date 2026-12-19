@@ -1,11 +1,10 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { LOGIN_TRANSACTION_CAP, createLoginTransaction, createSession } from "./services/auth-sessions";
+import { createSession } from "./services/auth-sessions";
 import { createOidcClient } from "./services/oidc-client";
 import { migrateFoundationDb } from "./services/foundation-state";
 import { revokeSessionsWithoutSignIn } from "./services/oidc-routes";
@@ -36,7 +35,12 @@ const REDIRECT_URI = ORIGIN + "/auth/callback";
 const ISSUER = "https://login.microsoftonline.com/" + TENANT + "/v2.0";
 const BASE = "http://deckterm.test";
 const SESSION_COOKIE = "__Host-deckterm_session";
-const LOGIN_COOKIE = "__Host-deckterm_login";
+/** The sign-in in progress, sealed (services/signin-cookie.ts). */
+const SIGNIN_COOKIE = "__Host-deckterm_signin";
+/** The sign-in-in-progress cookie of earlier releases: a handle to a table row. */
+const OLD_LOGIN_COOKIE = "__Host-deckterm_login";
+/** What a sealed sign-in cookie looks like from outside. */
+const SEALED = /^[A-Za-z0-9_-]{100,3600}$/;
 const MINUTE = 60 * 1000;
 
 const OWNER: TestPerson = {
@@ -102,6 +106,33 @@ let raceHook: () => void = () => {};
 // "no secret material" test at the end.
 const answers: Array<{ path: string; body: string; cookies: string[]; location: string | null }> = [];
 const secrets = new Set<string>();
+/** Every sealed sign-in cookie the server handed out. */
+const sealedCookies = new Set<string>();
+/** The PKCE verifier of every request DeckTerm sent to the token endpoint,
+ * in order: the count is the number of token requests. */
+const tokenRequests: string[] = [];
+
+/** The OIDC client's way to the test issuer, recording every token request
+ * and the verifier it carried (the server keeps no copy to read back). */
+async function issuerFetch(url: string | URL | globalThis.Request, init?: RequestInit) {
+  const request = new globalThis.Request(url, init);
+  if (request.method === "POST" && request.url === issuer.tokenEndpoint) {
+    const verifier = new URLSearchParams(await request.clone().text()).get("code_verifier") ?? "";
+    tokenRequests.push(verifier);
+    if (verifier) secrets.add(verifier);
+  }
+  return issuer.fetch(request);
+}
+
+/** An app built anew from a configuration: to the sign-in routes, a restart. */
+function restartedApp(config: unknown, extra: Record<string, unknown> = {}) {
+  return serverModule.createWebApp({
+    oidcClock: clockNow,
+    oidcClient: createOidcClient(config as any, { fetch: issuerFetch }),
+    oidcBeforeSessionInsert: () => raceHook(),
+    ...extra,
+  });
+}
 let bootstrapToken = "";
 let ownerId = "";
 let memberId = "";
@@ -198,35 +229,36 @@ function expectCookieAttributes(header: string, name: string) {
 }
 
 /** Starts a sign-in: /auth/login, then the issuer's authorization step. */
-async function startSignIn(person: TestPerson, returnTo?: string) {
+async function startSignIn(
+  person: TestPerson,
+  returnTo?: string,
+  via: { peer?: string; headers?: Record<string, string> } = {},
+) {
   issuer.signInAs(person);
   const login = await send(
     "/auth/login" + (returnTo === undefined ? "" : "?return_to=" + encodeURIComponent(returnTo)),
+    via,
   );
   expect(login.res.status).toBe(302);
-  const loginHandle = cookieValue(login.cookies, LOGIN_COOKIE)!;
-  expect(loginHandle).toMatch(/^[A-Za-z0-9_-]{43}$/);
-  secrets.add(loginHandle);
+  const signinCookie = cookieValue(login.cookies, SIGNIN_COOKIE)!;
+  expect(signinCookie).toMatch(SEALED);
+  sealedCookies.add(signinCookie);
   const authorization = new URL(login.location!);
   secrets.add(authorization.searchParams.get("state")!);
   secrets.add(authorization.searchParams.get("nonce")!);
-  const verifier = query<{ code_verifier: string }>(
-    "SELECT code_verifier FROM oidc_login_transactions WHERE handle_hash = ?",
-    createHash("sha256").update(loginHandle).digest("hex"),
-  )[0]?.code_verifier;
-  if (verifier) secrets.add(verifier);
+  // The verifier is recorded when the callback sends it (issuerFetch).
   const answer = await issuer.fetch(login.location!, { redirect: "manual" });
   const back = new URL(answer.headers.get("location")!);
   const code = back.searchParams.get("code");
   if (code) secrets.add(code);
-  return { login, loginHandle, callbackPath: "/auth/callback" + back.search, code, state: back.searchParams.get("state") };
+  return { login, signinCookie, callbackPath: "/auth/callback" + back.search, code, state: back.searchParams.get("state") };
 }
 
 /** A whole sign-in: start, then the callback with this browser's cookie. */
 async function signIn(person: TestPerson, returnTo?: string) {
   const started = await startSignIn(person, returnTo);
   const callback = await send(started.callbackPath, {
-    cookies: { [LOGIN_COOKIE]: started.loginHandle },
+    cookies: { [SIGNIN_COOKIE]: started.signinCookie },
   });
   const sessionHandle = cookieValue(callback.cookies, SESSION_COOKIE);
   if (sessionHandle) secrets.add(sessionHandle);
@@ -292,14 +324,7 @@ beforeAll(async () => {
   const config = await serverModule.loadOidcSignInConfig(oidcEnv);
   if (!config) throw new Error("the OIDC test configuration did not validate");
   fingerprint = config.fingerprint;
-  const client = createOidcClient(config, {
-    fetch: (url, init) => issuer.fetch(url, init),
-  });
-  app = serverModule.createWebApp({
-    oidcClock: clockNow,
-    oidcClient: client,
-    oidcBeforeSessionInsert: () => raceHook(),
-  });
+  app = restartedApp(config);
   // Opens the foundation state (and writes the setup token).
   await send("/api/foundation/status", { cookies: { [SESSION_COOKIE]: "A".repeat(43) } });
   bootstrapToken = (await readFile(join(stateDir, "bootstrap-token"), "utf8")).trim();
@@ -346,22 +371,48 @@ test("login redirects to the issuer with client_id, code, query mode, openid pro
   secrets.add(p.get("state")!);
   secrets.add(p.get("nonce")!);
 
-  // The sign-in in progress: a __Host- cookie for ten minutes, a row that
-  // keeps the same-site return_to, keyed by the handle's hash only.
-  const header = login.cookies.find((value) => value.startsWith(LOGIN_COOKIE + "="))!;
-  const cookie = expectCookieAttributes(header, LOGIN_COOKIE);
+  // The sign-in in progress is a sealed cookie in this browser: nothing of
+  // it can be read there, and nothing is stored on the server.
+  const header = login.cookies.find((value) => value.startsWith(SIGNIN_COOKIE + "="))!;
+  const cookie = expectCookieAttributes(header, SIGNIN_COOKIE);
   expect(cookie.attributes.get("max-age")).toBe("600");
-  secrets.add(cookie.value);
-  const rows = query<{ handle_hash: string; return_to: string | null; config_fingerprint: string }>(
-    "SELECT handle_hash, return_to, config_fingerprint FROM oidc_login_transactions",
-  );
-  expect(rows).toEqual([
-    {
-      handle_hash: createHash("sha256").update(cookie.value).digest("hex"),
-      return_to: "/index.html?view=git",
-      config_fingerprint: fingerprint,
-    },
-  ]);
+  expect(cookie.value).toMatch(SEALED);
+  sealedCookies.add(cookie.value);
+  for (const clear of [p.get("state")!, p.get("nonce")!, "view=git", "index.html"]) {
+    expect(cookie.value.includes(clear)).toBe(false);
+    expect(Buffer.from(cookie.value, "base64url").toString("latin1").includes(clear)).toBe(false);
+  }
+  expect(count("SELECT count(*) AS n FROM oidc_login_transactions")).toBe(0);
+});
+
+test("the sign-in cookie: __Host- name, Secure, HttpOnly, SameSite=Lax, Path=/, no Domain, Max-Age=600", async () => {
+  const started = await startSignIn(WAITING);
+  const headers = started.login.cookies.filter((value) => value.startsWith(SIGNIN_COOKIE + "="));
+  expect(headers).toHaveLength(1);
+  const cookie = expectCookieAttributes(headers[0], SIGNIN_COOKIE);
+  expect(cookie.attributes.get("max-age")).toBe("600");
+  expect([...cookie.attributes.keys()].sort()).toEqual(["httponly", "max-age", "path", "samesite", "secure"]);
+  // The cookie of earlier releases is not set.
+  expect(started.login.cookies.some((value) => value.startsWith(OLD_LOGIN_COOKIE + "="))).toBe(false);
+});
+
+test("a sign-in start stores nothing", async () => {
+  // A first request reports what earlier tests held back (one
+  // auth.signin.suppressed row at most) before the count starts; it is
+  // refused (no sign-in cookie) and writes its deny row now.
+  await send("/auth/callback", { peer: "198.51.100.254" });
+  const watch = new Database(join(stateDir, "deckterm.db"), { readonly: true });
+  try {
+    const version = () => (watch.query("PRAGMA data_version").get() as { data_version: number }).data_version;
+    const rowsBefore = count("SELECT count(*) AS n FROM oidc_login_transactions");
+    const before = version();
+    for (let i = 0; i < 20; i += 1) expect((await send("/auth/login")).res.status).toBe(302);
+    // No other connection committed anything: not a row, not an audit row.
+    expect(version()).toBe(before);
+    expect(count("SELECT count(*) AS n FROM oidc_login_transactions")).toBe(rowsBefore);
+  } finally {
+    watch.close();
+  }
 });
 
 test("a first sign-in before bootstrap gets a waiting session and lands on the bootstrap form", async () => {
@@ -372,14 +423,9 @@ test("a first sign-in before bootstrap gets a waiting session and lands on the b
   expect(flow.callback.location).toBe("/signin.html");
   const header = flow.callback.cookies.find((value) => value.startsWith(SESSION_COOKIE + "="))!;
   expectCookieAttributes(header, SESSION_COOKIE);
-  // The sign-in in progress is over: its cookie is cleared, its row is gone.
-  expect(parseSetCookie(flow.callback.cookies.find((v) => v.startsWith(LOGIN_COOKIE + "="))!).attributes.get("max-age")).toBe("0");
-  expect(
-    count(
-      "SELECT count(*) AS n FROM oidc_login_transactions WHERE handle_hash = ?",
-      createHash("sha256").update(flow.loginHandle).digest("hex"),
-    ),
-  ).toBe(0);
+  // The sign-in in progress is over: its cookie is cleared.
+  expect(parseSetCookie(flow.callback.cookies.find((v) => v.startsWith(SIGNIN_COOKIE + "="))!).attributes.get("max-age")).toBe("0");
+  expect(cookieValue(flow.callback.cookies, SIGNIN_COOKIE)).toBe("");
   expect(
     query("SELECT user_id, subject, email FROM auth_sessions WHERE revoked_at IS NULL"),
   ).toEqual([{ user_id: null, subject: "oid:" + WAITING.oid, email: WAITING.email }]);
@@ -577,14 +623,12 @@ test("absolute, protocol-relative and backslash return_to fall back to /", async
     expect(flow.callback.res.status).toBe(302);
     expect(flow.callback.location).toBe("/");
   }
-  // A stored value is checked again before it is used.
+  // The kept value cannot be changed on the way: the cookie is sealed, and a
+  // changed byte is refused (see "a changed byte in the cookie ..."). The
+  // callback still checks it again before it is used.
   const started = await startSignIn(OWNER, "/index.html");
-  run(
-    "UPDATE oidc_login_transactions SET return_to = '//evil.example/x' WHERE handle_hash = ?",
-    createHash("sha256").update(started.loginHandle).digest("hex"),
-  );
-  const callback = await send(started.callbackPath, { cookies: { [LOGIN_COOKIE]: started.loginHandle } });
-  expect(callback.location).toBe("/");
+  const callback = await send(started.callbackPath, { cookies: { [SIGNIN_COOKIE]: started.signinCookie } });
+  expect(callback.location).toBe("/index.html");
 });
 
 test("callback logs no code or state on success or failure", async () => {
@@ -602,18 +646,18 @@ test("callback logs no code or state on success or failure", async () => {
     expect(good.callback.location).toBe("/");
     values.push(good.code!, good.state!);
     // A replay, a mismatched state and an error answer from the issuer.
-    const replay = await send(good.callbackPath, { cookies: { [LOGIN_COOKIE]: good.loginHandle } });
+    const replay = await send(good.callbackPath, { cookies: { [SIGNIN_COOKIE]: good.signinCookie } });
     expect(replay.location).toBe("/signin.html?reason=state_invalid");
     const other = await startSignIn(OWNER);
     values.push(other.code!, other.state!);
     const wrong = await send(other.callbackPath.replace(/state=[^&]+/, "state=" + "x".repeat(43)), {
-      cookies: { [LOGIN_COOKIE]: other.loginHandle },
+      cookies: { [SIGNIN_COOKIE]: other.signinCookie },
     });
     expect(wrong.location).toBe("/signin.html?reason=state_invalid");
     const denied = await startSignIn(OWNER);
     const errorAnswer = await send(
       "/auth/callback?error=access_denied&error_description=secret-description&state=" + denied.state,
-      { cookies: { [LOGIN_COOKIE]: denied.loginHandle } },
+      { cookies: { [SIGNIN_COOKIE]: denied.signinCookie } },
     );
     expect(errorAnswer.location).toBe("/signin.html?reason=authorization_denied");
     values.push(denied.state!, "secret-description");
@@ -630,11 +674,16 @@ test("replayed callback fails and writes a deny row", async () => {
   expect(flow.callback.location).toBe("/");
   const sessions = count("SELECT count(*) AS n FROM auth_sessions");
   const before = denyRows("state_invalid");
-  // Same callback, same browser cookie: the transaction was used up.
-  const replay = await send(flow.callbackPath, { cookies: { [LOGIN_COOKIE]: flow.loginHandle } });
+  const tokenRequestsBefore = tokenRequests.length;
+  // Same callback, same browser cookie: the sign-in was used up. The replay
+  // list refuses it before any request to the identity provider, and the
+  // cookie is cleared again.
+  const replay = await send(flow.callbackPath, { cookies: { [SIGNIN_COOKIE]: flow.signinCookie } });
   expect(replay.res.status).toBe(302);
   expect(replay.location).toBe("/signin.html?reason=state_invalid");
   expect(cookieValue(replay.cookies, SESSION_COOKIE)).toBeUndefined();
+  expect(cookieValue(replay.cookies, SIGNIN_COOKIE)).toBe("");
+  expect(tokenRequests.length).toBe(tokenRequestsBefore);
   // And without the cookie, which the first callback cleared.
   const bare = await send(flow.callbackPath);
   expect(bare.location).toBe("/signin.html?reason=state_invalid");
@@ -647,16 +696,16 @@ test("callback with another browser's transaction fails", async () => {
   const browserB = await startSignIn(OWNER);
   const sessions = count("SELECT count(*) AS n FROM auth_sessions");
   // B's answer from the issuer, presented with A's cookie.
-  const crossed = await send(browserB.callbackPath, { cookies: { [LOGIN_COOKIE]: browserA.loginHandle } });
+  const crossed = await send(browserB.callbackPath, { cookies: { [SIGNIN_COOKIE]: browserA.signinCookie } });
   expect(crossed.location).toBe("/signin.html?reason=state_invalid");
   expect(cookieValue(crossed.cookies, SESSION_COOKIE)).toBeUndefined();
   expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions);
   // Neither sign-in is used up by that attempt (review R3, F6): A's own
   // answer and B's own answer still work in their own browsers.
-  const again = await send(browserA.callbackPath, { cookies: { [LOGIN_COOKIE]: browserA.loginHandle } });
+  const again = await send(browserA.callbackPath, { cookies: { [SIGNIN_COOKIE]: browserA.signinCookie } });
   expect(again.location).toBe("/");
   secrets.add(cookieValue(again.cookies, SESSION_COOKIE)!);
-  const own = await send(browserB.callbackPath, { cookies: { [LOGIN_COOKIE]: browserB.loginHandle } });
+  const own = await send(browserB.callbackPath, { cookies: { [SIGNIN_COOKIE]: browserB.signinCookie } });
   expect(own.location).toBe("/");
   expect(cookieValue(own.cookies, SESSION_COOKIE)).toMatch(/^[A-Za-z0-9_-]{43}$/);
   secrets.add(cookieValue(own.cookies, SESSION_COOKIE)!);
@@ -666,61 +715,166 @@ test("two sign-ins in one browser: the older tab's callback is refused with stat
   // Both tabs share the browser's one cookie, which now names the newer tab.
   const older = await startSignIn(OWNER);
   const newer = await startSignIn(OWNER);
-  const olderAnswer = await send(older.callbackPath, { cookies: { [LOGIN_COOKIE]: newer.loginHandle } });
+  const olderAnswer = await send(older.callbackPath, { cookies: { [SIGNIN_COOKIE]: newer.signinCookie } });
   expect(olderAnswer.location).toBe("/signin.html?reason=state_invalid");
   expect(cookieValue(olderAnswer.cookies, SESSION_COOKIE)).toBeUndefined();
   // The newer tab's sign-in and its cookie are left alone.
-  expect(cookieValue(olderAnswer.cookies, LOGIN_COOKIE)).toBeUndefined();
-  const newerAnswer = await send(newer.callbackPath, { cookies: { [LOGIN_COOKIE]: newer.loginHandle } });
+  expect(cookieValue(olderAnswer.cookies, SIGNIN_COOKIE)).toBeUndefined();
+  const newerAnswer = await send(newer.callbackPath, { cookies: { [SIGNIN_COOKIE]: newer.signinCookie } });
   expect(newerAnswer.location).toBe("/");
   expect(cookieValue(newerAnswer.cookies, SESSION_COOKIE)).toMatch(/^[A-Za-z0-9_-]{43}$/);
   secrets.add(cookieValue(newerAnswer.cookies, SESSION_COOKIE)!);
-  expect(cookieValue(newerAnswer.cookies, LOGIN_COOKIE)).toBe("");
+  expect(cookieValue(newerAnswer.cookies, SIGNIN_COOKIE)).toBe("");
 });
 
 test("a callback with a wrong or missing state does not end the sign-in in progress; a replay of the right state still finds nothing (review R3, F6)", async () => {
   const started = await startSignIn(OWNER);
-  const hash = createHash("sha256").update(started.loginHandle).digest("hex");
-  const row = () =>
-    query("SELECT state, expires_at FROM oidc_login_transactions WHERE handle_hash = ?", hash);
-  const before = row();
-  expect(before).toHaveLength(1);
+  const tokenRequestsBefore = tokenRequests.length;
   // What a cross-site page could send this browser to.
   for (const path of [
     "/auth/callback?state=" + "x".repeat(43) + "&code=forged",
     "/auth/callback?code=forged",
     "/auth/callback",
   ]) {
-    const answer = await send(path, { cookies: { [LOGIN_COOKIE]: started.loginHandle } });
+    const answer = await send(path, { cookies: { [SIGNIN_COOKIE]: started.signinCookie } });
     expect(answer.location).toBe("/signin.html?reason=state_invalid");
+    // The sign-in in progress and its cookie are left as they are.
     expect(answer.cookies).toEqual([]);
-    expect(row()).toEqual(before);
   }
-  const good = await send(started.callbackPath, { cookies: { [LOGIN_COOKIE]: started.loginHandle } });
+  expect(tokenRequests.length).toBe(tokenRequestsBefore);
+  const good = await send(started.callbackPath, { cookies: { [SIGNIN_COOKIE]: started.signinCookie } });
   expect(good.location).toBe("/");
   secrets.add(cookieValue(good.cookies, SESSION_COOKIE)!);
-  expect(row()).toEqual([]);
-  const replay = await send(started.callbackPath, { cookies: { [LOGIN_COOKIE]: started.loginHandle } });
+  expect(cookieValue(good.cookies, SIGNIN_COOKIE)).toBe("");
+  const replay = await send(started.callbackPath, { cookies: { [SIGNIN_COOKIE]: started.signinCookie } });
   expect(replay.location).toBe("/signin.html?reason=state_invalid");
   expect(cookieValue(replay.cookies, SESSION_COOKIE)).toBeUndefined();
 });
 
-test("callback with a transaction from another configuration fails", async () => {
-  const started = await startSignIn(OWNER);
-  const hash = createHash("sha256").update(started.loginHandle).digest("hex");
-  run("UPDATE oidc_login_transactions SET config_fingerprint = ? WHERE handle_hash = ?", "c".repeat(64), hash);
-  const before = denyRows("config_changed");
-  const answer = await send(started.callbackPath, { cookies: { [LOGIN_COOKIE]: started.loginHandle } });
-  expect(answer.location).toBe("/signin.html?reason=config_changed");
-  expect(cookieValue(answer.cookies, SESSION_COOKIE)).toBeUndefined();
-  expect(count("SELECT count(*) AS n FROM oidc_login_transactions WHERE handle_hash = ?", hash)).toBe(0);
-  expect(denyRows("config_changed")).toBe(before + 1);
-
-  // A transaction older than ten minutes is refused the same way.
+// A sign-in of another configuration (config_changed) cannot reach this
+// app's callback: a new configuration needs a restart, which makes a new key
+// (see "a sign-in started before a restart ..."). The callback's own check of
+// the configuration is tested in services/signin-cookie.test.ts.
+test("callback with a sign-in older than ten minutes fails", async () => {
   const late = await startSignIn(OWNER);
   offsetMs += 10 * MINUTE + 1000;
-  const expired = await send(late.callbackPath, { cookies: { [LOGIN_COOKIE]: late.loginHandle } });
+  const before = denyRows("transaction_expired");
+  const tokenRequestsBefore = tokenRequests.length;
+  const expired = await send(late.callbackPath, { cookies: { [SIGNIN_COOKIE]: late.signinCookie } });
   expect(expired.location).toBe("/signin.html?reason=transaction_expired");
+  expect(cookieValue(expired.cookies, SESSION_COOKIE)).toBeUndefined();
+  expect(cookieValue(expired.cookies, SIGNIN_COOKIE)).toBe("");
+  expect(denyRows("transaction_expired")).toBe(before + 1);
+  expect(tokenRequests.length).toBe(tokenRequestsBefore);
+});
+
+test("a sign-in started before a restart ends with server_restarted", async () => {
+  const started = await startSignIn(OWNER);
+  const config = await serverModule.loadOidcSignInConfig(oidcEnv);
+  const ownApp = app;
+  app = restartedApp(config);
+  try {
+    const sessions = count("SELECT count(*) AS n FROM auth_sessions");
+    const before = denyRows("server_restarted");
+    const tokenRequestsBefore = tokenRequests.length;
+    const answer = await send(started.callbackPath, { cookies: { [SIGNIN_COOKIE]: started.signinCookie } });
+    expect(answer.location).toBe("/signin.html?reason=server_restarted");
+    expect(cookieValue(answer.cookies, SESSION_COOKIE)).toBeUndefined();
+    expect(cookieValue(answer.cookies, SIGNIN_COOKIE)).toBe("");
+    expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions);
+    expect(denyRows("server_restarted")).toBe(before + 1);
+    expect(tokenRequests.length).toBe(tokenRequestsBefore);
+  } finally {
+    app = ownApp;
+  }
+});
+
+test("an old-format sign-in cookie after the upgrade ends with server_restarted and is cleared", async () => {
+  const sessions = count("SELECT count(*) AS n FROM auth_sessions");
+  const before = denyRows("server_restarted");
+  const old = "L".repeat(43);
+  const answer = await send("/auth/callback?code=abc&state=" + "s".repeat(43), {
+    cookies: { [OLD_LOGIN_COOKIE]: old },
+  });
+  expect(answer.location).toBe("/signin.html?reason=server_restarted");
+  expect(cookieValue(answer.cookies, OLD_LOGIN_COOKIE)).toBe("");
+  expect(parseSetCookie(answer.cookies.find((v) => v.startsWith(OLD_LOGIN_COOKIE + "="))!).attributes.get("max-age")).toBe("0");
+  expect(cookieValue(answer.cookies, SESSION_COOKIE)).toBeUndefined();
+  expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions);
+  expect(denyRows("server_restarted")).toBe(before + 1);
+  // Signing in again from that browser clears the old cookie too and works.
+  issuer.signInAs(OWNER);
+  const login = await send("/auth/login", { cookies: { [OLD_LOGIN_COOKIE]: old } });
+  expect(login.res.status).toBe(302);
+  expect(cookieValue(login.cookies, OLD_LOGIN_COOKIE)).toBe("");
+  expect(cookieValue(login.cookies, SIGNIN_COOKIE)).toMatch(SEALED);
+  sealedCookies.add(cookieValue(login.cookies, SIGNIN_COOKIE)!);
+});
+
+test("a changed byte in the cookie is refused with state_invalid before any call to the token endpoint", async () => {
+  const started = await startSignIn(OWNER);
+  const bytes = Buffer.from(started.signinCookie, "base64url");
+  const sessions = count("SELECT count(*) AS n FROM auth_sessions");
+  const tokenRequestsBefore = tokenRequests.length;
+  // One byte in the ciphertext, one in the IV, one in the tag, the version.
+  for (const position of [bytes.length >> 1, 12, bytes.length - 1, 0]) {
+    const changed = Buffer.from(bytes);
+    changed[position] ^= 0x01;
+    const answer = await send(started.callbackPath, {
+      cookies: { [SIGNIN_COOKIE]: changed.toString("base64url") },
+    });
+    expect(answer.location).toBe("/signin.html?reason=state_invalid");
+    expect(cookieValue(answer.cookies, SIGNIN_COOKIE)).toBe("");
+    expect(cookieValue(answer.cookies, SESSION_COOKIE)).toBeUndefined();
+  }
+  expect(tokenRequests.length).toBe(tokenRequestsBefore);
+  expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions);
+  // The browser's own cookie, unchanged, still works.
+  const own = await send(started.callbackPath, { cookies: { [SIGNIN_COOKIE]: started.signinCookie } });
+  expect(own.location).toBe("/");
+  secrets.add(cookieValue(own.cookies, SESSION_COOKIE)!);
+});
+
+test("two callbacks with the same cookie at the same time make at most one session and one token request", async () => {
+  const started = await startSignIn(OWNER);
+  const sessions = count("SELECT count(*) AS n FROM auth_sessions");
+  const tokenRequestsBefore = tokenRequests.length;
+  const both = await Promise.all([
+    send(started.callbackPath, { cookies: { [SIGNIN_COOKIE]: started.signinCookie } }),
+    send(started.callbackPath, { cookies: { [SIGNIN_COOKIE]: started.signinCookie } }),
+  ]);
+  expect(both.map((answer) => answer.location).sort()).toEqual(["/", "/signin.html?reason=state_invalid"]);
+  for (const answer of both) {
+    const handle = cookieValue(answer.cookies, SESSION_COOKIE);
+    if (handle) secrets.add(handle);
+  }
+  expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions + 1);
+  expect(tokenRequests.length).toBe(tokenRequestsBefore + 1);
+});
+
+test("a replay the replay list has forgotten is refused by the provider", async () => {
+  const config = await serverModule.loadOidcSignInConfig(oidcEnv);
+  const ownApp = app;
+  // A replay list that remembers one sign-in only, so the next one pushes
+  // the first out (the real list holds 10,000; services/signin-cookie.test.ts).
+  app = restartedApp(config, { oidcSigninReplayMax: 1 });
+  try {
+    const first = await signIn(OWNER);
+    expect(first.callback.location).toBe("/");
+    const second = await signIn(OWNER);
+    expect(second.callback.location).toBe("/");
+    const sessions = count("SELECT count(*) AS n FROM auth_sessions");
+    const tokenRequestsBefore = tokenRequests.length;
+    const replay = await send(first.callbackPath, { cookies: { [SIGNIN_COOKIE]: first.signinCookie } });
+    // It reaches the identity provider, which refuses the used code.
+    expect(tokenRequests.length).toBe(tokenRequestsBefore + 1);
+    expect(replay.location).toBe("/signin.html?reason=token_request_failed");
+    expect(cookieValue(replay.cookies, SESSION_COOKIE)).toBeUndefined();
+    expect(cookieValue(replay.cookies, SIGNIN_COOKIE)).toBe("");
+    expect(count("SELECT count(*) AS n FROM auth_sessions")).toBe(sessions);
+  } finally {
+    app = ownApp;
+  }
 });
 
 test("disabled user gets no session", async () => {
@@ -810,7 +964,7 @@ test("uninvited person after bootstrap: 403 page with escaped name and object ID
   expect(page.body).not.toContain(" style=");
   // No session: the only cookie is the cleared sign-in-in-progress one.
   expect(flow.sessionHandle).toBeUndefined();
-  expect(page.cookies.map((header) => parseSetCookie(header).name)).toEqual([LOGIN_COOKIE]);
+  expect(page.cookies.map((header) => parseSetCookie(header).name)).toEqual([SIGNIN_COOKIE]);
   expect({
     users: count("SELECT count(*) AS n FROM users"),
     identities: count("SELECT count(*) AS n FROM auth_identities"),
@@ -872,7 +1026,7 @@ test("21st login per address per minute is 429, and the callback has its own cou
   expect(refused.body).toContain("Too many sign-in attempts");
   expect(refused.res.headers.get("cache-control")).toBe("no-store");
   expect(refused.res.headers.get("referrer-policy")).toBe("no-referrer");
-  expect(refused.cookies.some((header) => header.startsWith(LOGIN_COOKIE + "=") && !header.startsWith(LOGIN_COOKIE + "=;"))).toBe(false);
+  expect(refused.cookies.some((header) => header.startsWith(SIGNIN_COOKIE + "=") && !header.startsWith(SIGNIN_COOKIE + "=;"))).toBe(false);
   expect(denyRows("rate_limited")).toBe(1);
   // Another address is not affected.
   expect((await send("/auth/login", { peer: "198.51.100.200" })).res.status).toBe(302);
@@ -921,11 +1075,7 @@ test("behind a gate in front of the local proxy, the entry the gate appended cou
   if (!gateConfig) throw new Error("the gate test configuration did not validate");
   const ownApp = app;
   const savedMode = process.env.DECKTERM_PUBLISH_MODE;
-  app = serverModule.createWebApp({
-    oidcClock: clockNow,
-    oidcClient: createOidcClient(gateConfig, { fetch: (url, init) => issuer.fetch(url, init) }),
-    oidcBeforeSessionInsert: () => raceHook(),
-  });
+  app = restartedApp(gateConfig);
   process.env.DECKTERM_PUBLISH_MODE = "nginx";
   try {
     const login = (forwardedFor: string) =>
@@ -976,71 +1126,81 @@ test("deny audit rows are capped per address, then one auth.signin.suppressed ro
   expect(suppressedRows().slice(reported)).toEqual([{ suppressed: 4 }]);
 });
 
-test("a full table of sign-ins in progress does not stop a new sign-in: the oldest one makes room, and audit rows within the caps say so", async () => {
+// Nothing another browser does may end a person's sign-in in progress: no
+// number of newer sign-ins, from however many addresses, pushes it out.
+test("a sign-in in progress survives a thousand newer sign-ins from fifty addresses", async () => {
   run("DELETE FROM oidc_login_transactions");
-  const value = (n: number) => ("v" + n).padEnd(43, "x");
-  const db = openDb();
-  try {
-    const now = clockNow().getTime();
-    // One outer transaction only to make the thousand writes quick. Each row
-    // is a millisecond older than the next, and all are older than the
-    // sign-in below, so the row of value(0) is the oldest.
-    db.transaction(() => {
-      for (let n = 0; n < LOGIN_TRANSACTION_CAP; n += 1) {
-        const made = createLoginTransaction(db, {
-          transaction: { state: value(n), nonce: value(n), codeVerifier: value(n) },
-          fingerprint,
-          now: new Date(now - (LOGIN_TRANSACTION_CAP - n)),
-        });
-        if (!made.ok) throw new Error("could not fill the table: " + made.reason);
-      }
-    })();
-  } finally {
-    db.close();
+  const person = await startSignIn(OWNER);
+  // The newer sign-ins start a second later.
+  offsetMs += 1000;
+  for (let address = 1; address <= 50; address += 1) {
+    for (let i = 0; i < 20; i += 1) {
+      expect((await send("/auth/login", { peer: "198.51.100." + address })).res.status).toBe(302);
+    }
   }
-  const rows = () => count("SELECT count(*) AS n FROM oidc_login_transactions");
-  const held = (n: number) =>
-    count("SELECT count(*) AS n FROM oidc_login_transactions WHERE state = ?", value(n));
-  const evictedRows = () =>
-    query<{ data_json: string }>(
-      "SELECT data_json FROM audit_events WHERE action = 'auth.signin.evicted' ORDER BY created_at",
-    ).map((row) => JSON.parse(row.data_json));
-  expect(rows()).toBe(LOGIN_TRANSACTION_CAP);
-  const reported = evictedRows().length;
+  const callback = await send(person.callbackPath, { cookies: { [SIGNIN_COOKIE]: person.signinCookie } });
+  expect(callback.location).toBe("/");
+  expect(cookieValue(callback.cookies, SESSION_COOKIE)).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  secrets.add(cookieValue(callback.cookies, SESSION_COOKIE)!);
+}, 120_000);
 
-  // A whole sign-in with the table full: it starts, and it ends in a session.
-  const live = await signIn(OWNER);
-  expect(live.login.res.status).toBe(302);
-  expect(live.callback.location).toBe("/");
-  expect(live.sessionHandle).toBeDefined();
-  // The table did not grow; the row that made room is the oldest one and no
-  // other; the callback then took the new sign-in's own row.
-  expect(rows()).toBe(LOGIN_TRANSACTION_CAP - 1);
-  expect(held(0)).toBe(0);
-  expect(held(1)).toBe(1);
-  expect(evictedRows().slice(reported)).toEqual([{ evicted: 1 }]);
-  expect(denyRows("table_full")).toBe(0);
-
-  // More sign-ins from the same address: the first fills the free place, the
-  // six after it each take the oldest row's. The audit rows stay within the
-  // caps (5 for one address in a minute).
-  for (let i = 0; i < 7; i += 1) expect((await send("/auth/login")).res.status).toBe(302);
-  expect(rows()).toBe(LOGIN_TRANSACTION_CAP);
-  for (let n = 1; n <= 6; n += 1) expect(held(n)).toBe(0);
-  expect(held(7)).toBe(1);
-  expect(evictedRows().length - reported).toBe(5);
+test("behind a gate, a sign-in in progress survives a thousand newer sign-ins from fifty forwarded addresses", async () => {
   run("DELETE FROM oidc_login_transactions");
-});
+  const gateConfig = await serverModule.loadOidcSignInConfig({
+    ...oidcEnv,
+    DECKTERM_SIGNIN_GATE_ADDRESSES: "203.0.113.50",
+  });
+  if (!gateConfig) throw new Error("the gate test configuration did not validate");
+  const ownApp = app;
+  const savedMode = process.env.DECKTERM_PUBLISH_MODE;
+  app = restartedApp(gateConfig);
+  process.env.DECKTERM_PUBLISH_MODE = "nginx";
+  try {
+    const through = (address: string) => ({
+      peer: "127.0.0.1",
+      headers: { "x-forwarded-for": address + ", 203.0.113.50" },
+    });
+    const person = await startSignIn(OWNER, undefined, through("192.0.2.250"));
+    offsetMs += 1000;
+    for (let address = 1; address <= 50; address += 1) {
+      for (let i = 0; i < 20; i += 1) {
+        expect((await send("/auth/login", through("198.51.100." + address))).res.status).toBe(302);
+      }
+    }
+    const callback = await send(person.callbackPath, {
+      ...through("192.0.2.250"),
+      cookies: { [SIGNIN_COOKIE]: person.signinCookie },
+    });
+    expect(callback.location).toBe("/");
+    expect(cookieValue(callback.cookies, SESSION_COOKIE)).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    secrets.add(cookieValue(callback.cookies, SESSION_COOKIE)!);
+  } finally {
+    app = ownApp;
+    if (savedMode === undefined) delete process.env.DECKTERM_PUBLISH_MODE;
+    else process.env.DECKTERM_PUBLISH_MODE = savedMode;
+    // Back to the configuration the other tests' app was built with.
+    await serverModule.loadOidcSignInConfig(oidcEnv);
+  }
+}, 120_000);
 
 test("a start with sign-in off ends every sign-in session and sign-in in progress; sign-in on again with the same configuration brings none back (review R3, F2)", async () => {
   const live = await signIn(OWNER);
   expect(live.callback.location).toBe("/");
   const pending = await startSignIn(OWNER);
-  const handleHash = createHash("sha256").update(pending.loginHandle).digest("hex");
-  expect(count("SELECT count(*) AS n FROM oidc_login_transactions WHERE handle_hash = ?", handleHash)).toBe(1);
+  // A row an earlier release left in the table of sign-ins in progress.
+  run(
+    `INSERT INTO oidc_login_transactions
+      (handle_hash, state, nonce, code_verifier, return_to, config_fingerprint, created_at, expires_at)
+     VALUES (?, 's', 'n', 'v', NULL, ?, ?, ?)`,
+    "e".repeat(64),
+    fingerprint,
+    clockNow().getTime(),
+    clockNow().getTime() + 10 * MINUTE,
+  );
   const liveSessions = count("SELECT count(*) AS n FROM auth_sessions WHERE revoked_at IS NULL");
   const transactions = count("SELECT count(*) AS n FROM oidc_login_transactions");
   expect(liveSessions).toBeGreaterThan(0);
+  expect(transactions).toBe(1);
 
   // The start-up step of a server without company sign-in.
   const db = openDb();
@@ -1052,12 +1212,21 @@ test("a start with sign-in off ends every sign-in session and sign-in in progres
   } finally {
     db.close();
   }
-  // Sign-in on again (this app, same fingerprint): nothing comes back.
-  const me = await send("/api/auth/me", { cookies: { [SESSION_COOKIE]: live.sessionHandle! } });
-  expect(me.res.status).toBe(401);
-  expect(count("SELECT count(*) AS n FROM oidc_login_transactions")).toBe(0);
-  const late = await send(pending.callbackPath, { cookies: { [LOGIN_COOKIE]: pending.loginHandle } });
-  expect(late.location).toBe("/signin.html?reason=state_invalid");
+  // Sign-in on again (a new start, same fingerprint): nothing comes back. The
+  // sign-in that was in progress cannot be finished: the new start has a new
+  // key, so its cookie no longer opens.
+  const ownApp = app;
+  app = restartedApp(await serverModule.loadOidcSignInConfig(oidcEnv));
+  try {
+    const me = await send("/api/auth/me", { cookies: { [SESSION_COOKIE]: live.sessionHandle! } });
+    expect(me.res.status).toBe(401);
+    expect(count("SELECT count(*) AS n FROM oidc_login_transactions")).toBe(0);
+    const late = await send(pending.callbackPath, { cookies: { [SIGNIN_COOKIE]: pending.signinCookie } });
+    expect(late.location).toBe("/signin.html?reason=server_restarted");
+    expect(cookieValue(late.cookies, SESSION_COOKIE)).toBeUndefined();
+  } finally {
+    app = ownApp;
+  }
   expect(query("SELECT revoke_reason FROM auth_sessions WHERE revoked_at IS NULL")).toEqual([]);
   expect(
     query<{ reason: string; data_json: string }>(
@@ -1185,16 +1354,40 @@ test("no token, code or key material in any response body, cookie or audit row",
     .split("\n")
     .filter((line) => line && !line.startsWith("-----"))
     .join("");
-  const material = [...secrets, ...issuer.issuedIdTokens, bootstrapToken, fingerprint, keyBody.slice(0, 40), "PRIVATE KEY"];
+  // The verifiers DeckTerm sent to the token endpoint and the nonces it sent
+  // to the authorization step are the sign-ins' secrets; none may show up
+  // anywhere but in those two requests.
+  expect(tokenRequests.length).toBeGreaterThan(10);
+  for (const verifier of tokenRequests) expect(verifier).toMatch(/^[A-Za-z0-9._~-]{43,128}$/);
+  const material = [
+    ...secrets,
+    ...tokenRequests,
+    ...issuer.issuedIdTokens,
+    bootstrapToken,
+    fingerprint,
+    keyBody.slice(0, 40),
+    "PRIVATE KEY",
+  ];
   const handleLike = /^[A-Za-z0-9_-]{43}$/;
   expect(answers.length).toBeGreaterThan(50);
+  expect(sealedCookies.size).toBeGreaterThan(10);
   for (const answer of answers) {
-    for (const secret of material) expect(answer.body.includes(secret)).toBe(false);
+    for (const secret of [...material, ...sealedCookies]) expect(answer.body.includes(secret)).toBe(false);
     for (const header of answer.cookies) {
-      // A Set-Cookie carries only a fresh handle or nothing.
+      // A Set-Cookie carries only a fresh session handle, a sealed sign-in,
+      // or nothing; never a value in clear.
       const cookie = parseSetCookie(header);
-      expect(cookie.value === "" || handleLike.test(cookie.value)).toBe(true);
-      for (const secret of [...issuer.issuedIdTokens, bootstrapToken, fingerprint, keyBody.slice(0, 40)]) {
+      if (cookie.name === SIGNIN_COOKIE && cookie.value !== "") {
+        expect(cookie.value).toMatch(SEALED);
+        const opened = Buffer.from(cookie.value, "base64url").toString("latin1");
+        for (const secret of material) expect(opened.includes(secret)).toBe(false);
+      } else {
+        expect(cookie.value === "" || handleLike.test(cookie.value)).toBe(true);
+      }
+      for (const secret of material) {
+        // A session handle is in the secrets set; its own Set-Cookie is the
+        // one place it may appear.
+        if (cookie.name === SESSION_COOKIE && cookie.value === secret) continue;
         expect(header.includes(secret)).toBe(false);
       }
     }
@@ -1205,5 +1398,5 @@ test("no token, code or key material in any response body, cookie or audit row",
     }
   }
   const auditText = JSON.stringify(query("SELECT * FROM audit_events"));
-  for (const secret of material) expect(auditText.includes(secret)).toBe(false);
+  for (const secret of [...material, ...sealedCookies]) expect(auditText.includes(secret)).toBe(false);
 });

@@ -7,9 +7,11 @@
 //   auth_sessions            one row per signed-in browser. The browser holds
 //                            a random handle in a cookie; the row holds only
 //                            the SHA-256 of that handle.
-//   oidc_login_transactions  one row per sign-in in progress: state, nonce and
-//                            the PKCE verifier that the OIDC client hands back,
-//                            keyed by the SHA-256 of a second random handle.
+//   oidc_login_transactions  held one row per sign-in in progress in earlier
+//                            releases. Nothing writes or reads it now (a
+//                            sign-in in progress lives in an encrypted cookie,
+//                            signin-cookie.ts); the revoke, start-up and
+//                            retention steps below still delete its rows.
 //
 // Rules this module keeps:
 // - A raw handle exists in memory once, when it is made, and is returned
@@ -22,8 +24,6 @@
 //   When the touch changes nothing, a read afterwards only names the reason.
 // - Creating a session re-checks the person and the identity inside the
 //   insert's own transaction; a refusal leaves no row.
-// - A login transaction is taken by one DELETE ... RETURNING, so it can be
-//   used once, also by two callers at the same time.
 // - No function here reads the clock: every caller passes `now`.
 //
 // No route uses this module yet: slice O5 adds sign-in, sign-out and the
@@ -54,9 +54,6 @@ export const AUTH_SESSION_TOUCH_INTERVAL_MS = 60 * 1000;
 
 /** A sign-in in progress expires after 10 minutes (design 5.1). */
 export const LOGIN_TRANSACTION_LIFETIME_MS = 10 * 60 * 1000;
-
-/** At most this many sign-ins in progress exist at once (design 5.1). */
-export const LOGIN_TRANSACTION_CAP = 1_000;
 
 /** How long an ended session row (revoked or expired) is kept before the
  * retention sweep deletes it. The design names no period; 30 days matches the
@@ -528,8 +525,10 @@ export function revokeAllSessionsForUser(
 
 /**
  * Revokes every not yet revoked session (expired ones included, so none can
- * come back if the clock is set back) and deletes every sign-in in progress,
- * in one transaction. Used by scripts/auth-sessions-revoke.ts (design 7.1).
+ * come back if the clock is set back) and deletes every row an earlier
+ * release left in the table of sign-ins in progress, in one transaction.
+ * Sign-ins in progress in cookies end at the restart that follows, which
+ * gives the process a new key (signin-cookie.ts). Used by scripts/auth-sessions-revoke.ts (design 7.1).
  */
 export function revokeAllSessions(
   db: Database,
@@ -552,9 +551,9 @@ export function revokeAllSessions(
 
 /**
  * Start-up step (design 5.6): revokes every session (reason config_changed)
- * and deletes every sign-in in progress whose configuration fingerprint is
- * not the current one. Nothing calls it yet; slice O5 runs it at start-up
- * when company sign-in is on.
+ * and deletes every row left in the old table of sign-ins in progress whose
+ * configuration fingerprint is not the current one. Nothing calls it yet;
+ * slice O5 runs it at start-up when company sign-in is on.
  */
 export function revokeForeignFingerprints(
   db: Database,
@@ -577,9 +576,9 @@ export function revokeForeignFingerprints(
 
 /**
  * Retention (called by the daily prune in retention.ts): deletes every
- * expired sign-in in progress, and every session row that ended (revoked,
- * past its absolute expiry or past its idle expiry) longer ago than the
- * retention period. Live sessions are never touched. Audit rows are in
+ * expired row left in the old table of sign-ins in progress, and every
+ * session row that ended (revoked, past its absolute expiry or past its idle
+ * expiry) longer ago than the retention period. Live sessions are never touched. Audit rows are in
  * another table and stay.
  */
 export function sweepExpired(
@@ -604,182 +603,10 @@ export function sweepExpired(
   })).immediate();
 }
 
-// ── sign-ins in progress (login transactions) ─────────────────────────────
-
-export type CreateLoginTransactionResult =
-  | Readonly<{
-      ok: true;
-      /** The raw handle for the transaction cookie. Returned this once. */
-      handle: string;
-      expiresAt: number;
-      /** How many sign-ins in progress were removed to make room (0 unless
-       * the table was full of live rows). */
-      evicted: number;
-    }>
-  | Readonly<{ ok: false; reason: "transaction_invalid" }>;
-
-/**
- * Stores one sign-in in progress (design 5.2 step 1). In one immediate
- * transaction: expired rows are deleted first; if LOGIN_TRANSACTION_CAP live
- * rows remain, the oldest of them is deleted to make room; then the new row
- * is written. "Oldest" is by created_at, the time the route read when the
- * request arrived, and rows of one millisecond go in the order of their
- * handle hashes: close to the order of arrival, not exactly it. The table never holds more than the cap, and a full table
- * never refuses a new sign-in: a refusal would let anyone who keeps the
- * table full (20 requests a minute from a handful of addresses are enough)
- * lock every person out. What an attacker can still do is push out a
- * sign-in that is in progress, and for that a thousand newer rows have to
- * arrive while it runs; the person whose row went is told to sign in again.
- *
- * state, nonce and the PKCE verifier are stored as they are, because the
- * callback needs them back as they are: the verifier is sent to the token
- * endpoint, state and nonce are compared with what comes back. Only the
- * transaction handle is stored hashed. A reader of the database learns
- * nothing it can use without the authorization code, which never reaches
- * the database, and the row lives at most ten minutes and is deleted when
- * used.
- */
-export function createLoginTransaction(
-  db: Database,
-  input: {
-    transaction: LoginTransactionValues;
-    /** Where to go after sign-in; slice O5 checks it is a same-site path
-     * before storing it and again before using it. */
-    returnTo?: string | null;
-    fingerprint: string;
-    now: Date;
-  },
-): CreateLoginTransactionResult {
-  const now = millis(input.now);
-  const fingerprint = requireFingerprint(input.fingerprint);
-  const t = input.transaction;
-  if (
-    !t ||
-    typeof t.state !== "string" ||
-    !RANDOM_VALUE.test(t.state) ||
-    typeof t.nonce !== "string" ||
-    !RANDOM_VALUE.test(t.nonce) ||
-    typeof t.codeVerifier !== "string" ||
-    !CODE_VERIFIER.test(t.codeVerifier) ||
-    (input.returnTo != null && typeof input.returnTo !== "string")
-  ) {
-    return { ok: false, reason: "transaction_invalid" };
-  }
-  const handle = newHandle();
-  const expiresAt = now + LOGIN_TRANSACTION_LIFETIME_MS;
-  const evicted = db
-    .transaction(() => {
-      db.query("DELETE FROM oidc_login_transactions WHERE expires_at <= ?").run(now);
-      const live = (
-        db.query("SELECT COUNT(*) AS n FROM oidc_login_transactions").get() as {
-          n: number;
-        }
-      ).n;
-      // Room for one: the oldest rows go (more than one only if the table
-      // was ever over the cap). The handle hash settles a tie in time.
-      const gone =
-        live < LOGIN_TRANSACTION_CAP
-          ? 0
-          : db
-              .query(
-                `DELETE FROM oidc_login_transactions WHERE handle_hash IN (
-                   SELECT handle_hash FROM oidc_login_transactions
-                   ORDER BY created_at ASC, handle_hash ASC LIMIT ?)`,
-              )
-              .run(live - LOGIN_TRANSACTION_CAP + 1).changes;
-      db.query(
-        `INSERT INTO oidc_login_transactions
-          (handle_hash, state, nonce, code_verifier, return_to,
-           config_fingerprint, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        hashHandle(handle),
-        t.state,
-        t.nonce,
-        t.codeVerifier,
-        input.returnTo ?? null,
-        fingerprint,
-        now,
-        expiresAt,
-      );
-      return gone;
-    })
-    .immediate();
-  return { ok: true, handle, expiresAt, evicted };
-}
-
-export type ConsumeLoginTransactionResult =
-  | Readonly<{
-      ok: true;
-      transaction: LoginTransactionValues;
-      returnTo: string | null;
-    }>
-  | Readonly<{
-      ok: false;
-      reason: "not_found" | "state_invalid" | "expired" | "config_changed";
-    }>;
-
-/**
- * Takes a sign-in in progress for the callback (design 5.2 step 3). One
- * DELETE ... RETURNING removes the row and hands back its values only when
- * both the handle (from the browser's cookie) and the state (from the
- * issuer's answer) match, so only one caller ever gets them and a replay
- * finds nothing. A handle whose row holds another state is refused as
- * state_invalid and its row is left as it is: another tab's sign-in, or a
- * callback address made up by someone else, does not end the sign-in in
- * progress (review R3, F6). Once taken, the row is gone whatever happens
- * next; an expired row or one from another configuration is then refused.
- */
-export function consumeLoginTransaction(
-  db: Database,
-  handle: string,
-  opts: { now: Date; fingerprint: string; state: string | null | undefined },
-): ConsumeLoginTransactionResult {
-  const now = millis(opts.now);
-  const fingerprint = requireFingerprint(opts.fingerprint);
-  if (typeof handle !== "string" || !HANDLE.test(handle)) {
-    return { ok: false, reason: "not_found" };
-  }
-  const hash = hashHandle(handle);
-  const state = opts.state;
-  if (typeof state !== "string" || !RANDOM_VALUE.test(state)) {
-    return db
-      .query("SELECT 1 FROM oidc_login_transactions WHERE handle_hash = ?")
-      .get(hash)
-      ? { ok: false, reason: "state_invalid" }
-      : { ok: false, reason: "not_found" };
-  }
-  const row = db
-    .query(
-      `DELETE FROM oidc_login_transactions WHERE handle_hash = ? AND state = ?
-       RETURNING state, nonce, code_verifier, return_to, config_fingerprint, expires_at`,
-    )
-    .get(hash, state) as {
-    state: string;
-    nonce: string;
-    code_verifier: string;
-    return_to: string | null;
-    config_fingerprint: string;
-    expires_at: number;
-  } | null;
-  if (!row) {
-    return db
-      .query("SELECT 1 FROM oidc_login_transactions WHERE handle_hash = ?")
-      .get(hash)
-      ? { ok: false, reason: "state_invalid" }
-      : { ok: false, reason: "not_found" };
-  }
-  if (Number(row.expires_at) <= now) return { ok: false, reason: "expired" };
-  if (row.config_fingerprint !== fingerprint) {
-    return { ok: false, reason: "config_changed" };
-  }
-  return {
-    ok: true,
-    transaction: Object.freeze({
-      state: row.state,
-      nonce: row.nonce,
-      codeVerifier: row.code_verifier,
-    }),
-    returnTo: row.return_to,
-  };
-}
+// ── sign-ins in progress ──────────────────────────────────────────────────
+//
+// A sign-in in progress is no longer stored here: it travels in an encrypted
+// cookie in the person's own browser (signin-cookie.ts), so nothing another
+// browser does can push it out. The table oidc_login_transactions stays in
+// the schema; the DELETE statements above remove rows an earlier release left
+// in it.

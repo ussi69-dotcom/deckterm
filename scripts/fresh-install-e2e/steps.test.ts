@@ -545,8 +545,8 @@ describe("the company sign-in pass (installer slice 15)", () => {
 
   test("cookies are kept as a browser keeps them: set, replaced, removed by an empty value or Max-Age=0", () => {
     const jar = new Map<string, string>();
-    S.applySetCookies(jar, ["__Host-deckterm_login=abc; Max-Age=600; Path=/; HttpOnly; Secure; SameSite=Lax"]);
-    S.applySetCookies(jar, ["__Host-deckterm_session=s1; Max-Age=43200; Path=/", "__Host-deckterm_login=; Max-Age=0; Path=/"]);
+    S.applySetCookies(jar, ["__Host-deckterm_signin=abc; Max-Age=600; Path=/; HttpOnly; Secure; SameSite=Lax"]);
+    S.applySetCookies(jar, ["__Host-deckterm_session=s1; Max-Age=43200; Path=/", "__Host-deckterm_signin=; Max-Age=0; Path=/"]);
     expect([...jar]).toEqual([["__Host-deckterm_session", "s1"]]);
     S.applySetCookies(jar, ["__Host-deckterm_session=s2; Path=/", "bad-header-without-value"]);
     expect(S.cookieHeader(jar)).toBe("__Host-deckterm_session=s2");

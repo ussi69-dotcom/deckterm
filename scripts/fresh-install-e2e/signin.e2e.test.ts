@@ -526,7 +526,7 @@ step("S15", async () => {
   check(q.get("client_id") === CLIENT, "the authorization request names another client");
   check(q.get("redirect_uri") === PUBLIC_ORIGIN + "/auth/callback", "the authorization request names redirect_uri " + JSON.stringify(q.get("redirect_uri")));
   check(q.get("response_type") === "code" && q.get("code_challenge_method") === "S256" && (q.get("scope") ?? "").split(" ").includes("openid"), "the authorization request is not a code flow with PKCE (S256) and the openid scope");
-  check(res.headers.getSetCookie().some((c) => c.startsWith("__Host-deckterm_login=")), "/auth/login set no sign-in cookie");
+  check(res.headers.getSetCookie().some((c) => c.startsWith("__Host-deckterm_signin=")), "/auth/login set no sign-in cookie");
 });
 
 step("S16", async () => {

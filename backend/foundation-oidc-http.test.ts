@@ -3,10 +3,7 @@ import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import {
-  createLoginTransaction,
-  createSession,
-} from "./services/auth-sessions";
+import { createSession } from "./services/auth-sessions";
 import { createTestClientCredential } from "./oidc-test-issuer";
 import { nodeOidcFileAccess } from "./services/oidc-config";
 
@@ -495,10 +492,14 @@ test("cookie is __Host-deckterm_session, Secure, HttpOnly, SameSite=Lax, Path=/,
   const cleared = expectSessionCookieAttributes(sessionCookieOf(logoutSetCookies)!);
   expect(cleared.value).toBe("");
   expect([...set.attributes.keys()].sort()).toEqual([...cleared.attributes.keys()].sort());
-  // Sign-out also clears the sign-in-in-progress cookie (design 5.5).
-  const login = logoutSetCookies.find((header) => header.startsWith("__Host-deckterm_login="));
-  expect(login).toBeDefined();
-  expect(parseSetCookie(login!).attributes.get("max-age")).toBe("0");
+  // Sign-out also clears the sign-in-in-progress cookie (design 5.5), and
+  // the one of earlier releases.
+  for (const name of ["__Host-deckterm_signin", "__Host-deckterm_login"]) {
+    const inProgress = logoutSetCookies.find((header) => header.startsWith(name + "="));
+    expect(inProgress).toBeDefined();
+    expect(parseSetCookie(inProgress!).value).toBe("");
+    expect(parseSetCookie(inProgress!).attributes.get("max-age")).toBe("0");
+  }
 });
 
 // ── after bootstrap ───────────────────────────────────────────────────────
@@ -795,18 +796,18 @@ test("start-up ends sessions and sign-ins in progress of another configuration",
   const foreign = newSession(ownerId, OID_A, { fingerprint: "c".repeat(64) });
   const db = openDb();
   try {
-    const values = (seed: string) => ({
-      state: seed.repeat(43),
-      nonce: seed.repeat(43),
-      codeVerifier: seed.repeat(43),
-    });
-    const keep = createLoginTransaction(db, { transaction: values("k"), fingerprint, now: new Date() });
-    const drop = createLoginTransaction(db, {
-      transaction: values("d"),
-      fingerprint: "c".repeat(64),
-      now: new Date(),
-    });
-    expect(keep.ok && drop.ok).toBe(true);
+    // Rows of sign-ins in progress as earlier releases wrote them (nothing
+    // writes that table now): one of this configuration, one of another.
+    const oldSigninRow = (hash: string, rowFingerprint: string) =>
+      db
+        .query(
+          `INSERT INTO oidc_login_transactions
+            (handle_hash, state, nonce, code_verifier, return_to, config_fingerprint, created_at, expires_at)
+           VALUES (?, 's', 'n', 'v', NULL, ?, ?, ?)`,
+        )
+        .run(hash, rowFingerprint, Date.now(), Date.now() + 10 * 60 * 1000);
+    oldSigninRow("k".repeat(64), fingerprint);
+    oldSigninRow("d".repeat(64), "c".repeat(64));
     const result = revokeSessionsOfOtherConfigurations(db, { fingerprint, now: new Date() });
     expect(result).toEqual({ sessionsRevoked: 1, loginTransactionsDeleted: 1 });
   } finally {

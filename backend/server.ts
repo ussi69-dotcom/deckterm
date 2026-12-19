@@ -11136,6 +11136,9 @@ export function createWebApp(
     /** Company sign-in, tests only: runs in the callback between resolving
      * the person and inserting the session. */
     oidcBeforeSessionInsert?: () => void | Promise<void>;
+    /** Company sign-in, tests only: how many taken sign-ins the callback's
+     * replay list remembers (default 10,000). */
+    oidcSigninReplayMax?: number;
     /** Tests only: how long one health result is reused (default 5 s). */
     healthCacheMs?: number;
   } = {},
@@ -11255,6 +11258,7 @@ export function createWebApp(
         client: options.oidcClient ?? null,
         publishMode: () => process.env.DECKTERM_PUBLISH_MODE,
         beforeSessionInsert: options.oidcBeforeSessionInsert,
+        signinReplayMax: options.oidcSigninReplayMax,
         // Slice O6: sign-out closes the session's terminal sockets at once.
         sessionEnded: (sessionId) => oidcSocketSessions?.endSession(sessionId),
       }
