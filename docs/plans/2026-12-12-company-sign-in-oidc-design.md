@@ -305,7 +305,9 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
   fingerprint checked, and before the replay list takes the state: a callback refused before that point
   (no cookie, another state, an old or foreign cookie) costs no more than any request without a session
   and uses none of the allowance, and a callback refused for the allowance keeps its cookie and its
-  state, so the same callback goes through once the minute is over. The key is the client address
+  state: the refusal does not end the sign-in, and after the minute the same callback is let through to
+  the issuer (whether its code is still good then is the issuer's rule; Microsoft's codes are
+  short-lived). The key is the client address
   below, in one canonical form (an IPv6 address compared by value, an IPv4-mapped IPv6 address as its
   IPv4 address): an IPv4 address counts as itself, an IPv6 address by its /64 prefix (written as the
   prefix, for example `2001:db8:1:2::/64`, never as one address), so a client cannot take a new key for
@@ -362,15 +364,18 @@ files); RFC 9700 §4.2 does not speak about proxy logs.
   with the issuer a minute, so one of them can use the allowance up for the others; only a browser that
   brings the session cookie of a person DeckTerm has seen has more, that person's extra 20 (above). The
   holder of a person's handle can use up that person's extra, never the key allowance the person has
-  elsewhere. A client that holds more than one /64 has one key per /64. Past 10,000 keys a minute on one
+  elsewhere. People on one IPv6 /64 share one key, where each of their addresses had its own allowance before; IPv4
+  clients that a translator maps into one IPv6 /64 (the well-known prefix `64:ff9b::/96` of RFC 6052, for
+  example) are one key too. A client that holds more than one /64 has one key per /64. Past 10,000 keys a minute on one
   route, newcomers on that route share one bucket; past 10,000 persons a minute on one route, a person new
   in that minute gets no extra.
 - **Only a navigation is sent to sign in.** Without a good session, a request outside `/api/` whose
   `Sec-Fetch-Mode` names a mode that is not a navigation (`cors`, `no-cors`, `same-origin`,
   `websocket`: a script, a picture, a stylesheet, the service worker's file, a fetch) is answered 401
   with a short plain-text body and `no-store`, with no redirect and no cookie. A redirect would start a
-  sign-in nobody sees, count against the start allowance and set a new sign-in cookie, which replaces the
-  cookie of a sign-in under way in another tab of the same browser. W3C Fetch Metadata Request Headers,
+  sign-in nobody sees, count against the start allowance and set a new sign-in cookie, which would replace
+  the cookie of a sign-in under way in another tab of the same browser (derived from the code and the RFC
+  below, not observed in a browser). W3C Fetch Metadata Request Headers,
   section 2.2: the header carries the request's mode, among the values `cors`, `navigate`, `no-cors`,
   `same-origin` and `websocket`; a browser sets it only for potentially trustworthy URLs, and a server
   should ignore a value it does not know. RFC 6265 section 3: a user agent must process `Set-Cookie` in

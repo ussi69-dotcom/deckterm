@@ -313,8 +313,8 @@ const NOT_A_NAVIGATION = new Set(["cors", "no-cors", "same-origin", "websocket"]
  * worker's file, a fetch) gets a plain 401 too: a redirect to /auth/login
  * would start a sign-in nobody sees, count against the sign-in allowance and
  * set a new sign-in cookie, which a browser stores even on the answer to a
- * script (RFC 6265 section 3) and which replaces the cookie of a sign-in
- * under way in another tab. Everything else is sent to sign in: a
+ * script (RFC 6265 section 3) and which would then replace the cookie of a
+ * sign-in under way in another tab. Everything else is sent to sign in: a
  * navigation, a request without Sec-Fetch-Mode (an older browser, a
  * command-line client, a plain-HTTP address, where browsers do not send it)
  * and a value that is not one of the known modes, which the specification
@@ -972,7 +972,9 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       // whose own sealed sign-in got this far: every refusal above costs as
       // little as any request and uses none of it. A refusal here leaves the
       // sign-in in progress as it is: its cookie stays and its state is not
-      // taken, so the same callback goes through once the minute is over.
+      // taken. After the minute the same callback is let through to the
+      // identity provider; whether its code is still good then is the
+      // provider's rule.
       // A returning person's extra allowance applies here too: their session
       // cookie rides along on this top-level navigation (SameSite=Lax).
       if (!limits.allowAttempt("callback", key, personOf(c, db))) return refused("rate_limited");

@@ -1213,7 +1213,7 @@ test("callbacks refused before the token request use no allowance: after 100 of 
   expect(tokenRequests.length).toBe(before + 1);
 });
 
-test("the 21st callback of an address that would ask the identity provider is refused before the token request, keeps its sign-in, and the same callback goes through after the minute", async () => {
+test("the 21st callback of an address that would ask the identity provider is refused before the token request, keeps its sign-in, and the same callback reaches the token request after the minute", async () => {
   const started = await startedWithMadeUpCode(21, 100);
   const before = tokenRequests.length;
   for (let i = 0; i < 20; i += 1) {
