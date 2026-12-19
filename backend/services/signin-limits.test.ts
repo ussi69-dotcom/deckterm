@@ -3,11 +3,12 @@ import {
   SIGNIN_ATTEMPTS_PER_ADDRESS,
   SIGNIN_DENY_ROWS_OVERALL,
   SIGNIN_DENY_ROWS_PER_ADDRESS,
-  SIGNIN_TRACKED_ADDRESSES_MAX,
+  SIGNIN_TRACKED_KEYS_PER_ROUTE,
   SIGNIN_UNKNOWN_ADDRESS,
   SIGNIN_WINDOW_MS,
   SIGNIN_GATE_ADDRESSES_MAX,
   canonicalAddress,
+  type SigninLimitsProbe,
   createSigninLimits,
   parseSigninGateAddresses,
   signinAddressKey,
@@ -138,22 +139,92 @@ describe("signin limits: counting", () => {
 });
 
 describe("signin limits: review R3", () => {
-  test("with the address table full, each route gets its own shared bucket (F7)", () => {
+  test("with a route's table full of live windows, new keys share that route's one bucket (F7)", () => {
     const time = clock();
     const limits = createSigninLimits({ now: time.now });
-    for (let i = 0; i < SIGNIN_TRACKED_ADDRESSES_MAX; i += 1) {
+    for (let i = 0; i < SIGNIN_TRACKED_KEYS_PER_ROUTE; i += 1) {
       limits.allowAttempt("login", `a${i}`);
     }
-    // New addresses on /auth/login share one allowance...
+    // New keys on /auth/login share one allowance...
     for (let i = 0; i < SIGNIN_ATTEMPTS_PER_ADDRESS; i += 1) {
       expect(limits.allowAttempt("login", `new-login-${i}`)).toBe(true);
     }
     expect(limits.allowAttempt("login", "new-login-x")).toBe(false);
-    // ...which callbacks from new addresses do not use up.
-    for (let i = 0; i < SIGNIN_ATTEMPTS_PER_ADDRESS; i += 1) {
+    // ...which callbacks do not use up: the callback table has room.
+    expect(limits.allowAttempt("callback", "new-callback-0")).toBe(true);
+    // With the callback table full too, new keys on /auth/callback share
+    // their own bucket.
+    for (let i = 1; i < SIGNIN_TRACKED_KEYS_PER_ROUTE; i += 1) {
+      limits.allowAttempt("callback", `c${i}`);
+    }
+    for (let i = 1; i <= SIGNIN_ATTEMPTS_PER_ADDRESS; i += 1) {
       expect(limits.allowAttempt("callback", `new-callback-${i}`)).toBe(true);
     }
     expect(limits.allowAttempt("callback", "new-callback-x")).toBe(false);
+    expect(limits.allowAttempt("login", "new-login-y")).toBe(false);
+  });
+});
+
+describe("signin limits: one table per route, kept in the order of the windows", () => {
+  test("with the login table full of live windows, a callback from a new key gets its own window", () => {
+    const time = clock();
+    const limits = createSigninLimits({ now: time.now });
+    for (let i = 0; i < SIGNIN_TRACKED_KEYS_PER_ROUTE; i += 1) {
+      expect(limits.allowAttempt("login", `a${i}`)).toBe(true);
+    }
+    for (let i = 0; i < SIGNIN_ATTEMPTS_PER_ADDRESS; i += 1) {
+      expect(limits.allowAttempt("callback", "new-1")).toBe(true);
+    }
+    expect(limits.allowAttempt("callback", "new-1")).toBe(false);
+    // Not a shared bucket: the next new key has its own allowance.
+    expect(limits.allowAttempt("callback", "new-2")).toBe(true);
+  });
+
+  test("a sweep visits the ended windows at the front and the first live one, not the whole table", () => {
+    const time = clock();
+    const probe: SigninLimitsProbe = { visited: 0, sizes: { login: 0, callback: 0, denyRows: 0 } };
+    const limits = createSigninLimits({ now: time.now, probe });
+    const half = SIGNIN_TRACKED_KEYS_PER_ROUTE / 2;
+    for (let i = 0; i < half; i += 1) limits.allowAttempt("login", `a${i}`);
+    time.advance(SIGNIN_WINDOW_MS / 2);
+    for (let i = half; i < SIGNIN_TRACKED_KEYS_PER_ROUTE; i += 1) limits.allowAttempt("login", `a${i}`);
+    // The first half's windows end; the second half's still run.
+    time.advance(SIGNIN_WINDOW_MS / 2);
+    // 100 keys of the first half start new windows, which go to the end.
+    for (let i = 0; i < 100; i += 1) expect(limits.allowAttempt("login", `a${i}`)).toBe(true);
+    expect(probe.visited).toBe(0);
+    expect(probe.sizes.login).toBe(SIGNIN_TRACKED_KEYS_PER_ROUTE);
+    // A new key: the table is full, so the ended windows go.
+    expect(limits.allowAttempt("login", "fresh")).toBe(true);
+    expect(probe.visited).toBe(half - 100 + 1);
+    expect(probe.sizes.login).toBe(half + 100 + 1);
+    // The new key has its own window, not the shared bucket.
+    for (let i = 1; i < SIGNIN_ATTEMPTS_PER_ADDRESS; i += 1) {
+      expect(limits.allowAttempt("login", "fresh")).toBe(true);
+    }
+    expect(limits.allowAttempt("login", "fresh")).toBe(false);
+    expect(limits.allowAttempt("login", "fresh-2")).toBe(true);
+    // Nothing more to sweep while there is room.
+    expect(probe.visited).toBe(half - 100 + 1);
+  });
+
+  test("the tables never hold more keys than their caps", () => {
+    const time = clock();
+    const probe: SigninLimitsProbe = { visited: 0, sizes: { login: 0, callback: 0, denyRows: 0 } };
+    const limits = createSigninLimits({ now: time.now, probe });
+    for (let round = 0; round < 3; round += 1) {
+      for (let i = 0; i < SIGNIN_TRACKED_KEYS_PER_ROUTE; i += 1) {
+        limits.allowAttempt("login", `l${round}-${i}`);
+        limits.allowAttempt("callback", `c${round}-${i}`);
+        limits.allowDenyRow(`d${round}-${i}`);
+      }
+      expect(probe.sizes.login).toBeLessThanOrEqual(SIGNIN_TRACKED_KEYS_PER_ROUTE);
+      expect(probe.sizes.callback).toBeLessThanOrEqual(SIGNIN_TRACKED_KEYS_PER_ROUTE);
+      expect(probe.sizes.denyRows).toBeLessThanOrEqual(SIGNIN_TRACKED_KEYS_PER_ROUTE);
+      time.advance(SIGNIN_WINDOW_MS / 3);
+    }
+    expect(probe.sizes.login).toBe(SIGNIN_TRACKED_KEYS_PER_ROUTE);
+    expect(probe.sizes.callback).toBe(SIGNIN_TRACKED_KEYS_PER_ROUTE);
   });
 });
 

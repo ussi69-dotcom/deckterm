@@ -22,7 +22,11 @@
 //   ranges, no names to look up) and the guide says to list only hosts the
 //   administrator runs.
 // - At most 20 /auth/login and 20 /auth/callback requests per key per
-//   minute; the route answers the 21st with 429.
+//   minute; the route answers the 21st with 429. Each route keeps its own
+//   table of at most 10,000 keys, in the order in which their windows
+//   started, so a sweep for room stops at the first window that still runs;
+//   while a table is full of running windows, new keys share that route's
+//   one bucket.
 // - Deny audit rows: at most 5 per address and 60 overall per minute; what is
 //   held back is counted and reported once, in one auth.signin.suppressed row
 //   for that minute.
@@ -38,13 +42,15 @@ export const SIGNIN_WINDOW_MS = 60 * 1000;
 export const SIGNIN_ATTEMPTS_PER_ADDRESS = 20;
 export const SIGNIN_DENY_ROWS_PER_ADDRESS = 5;
 export const SIGNIN_DENY_ROWS_OVERALL = 60;
-/** Addresses tracked at once; past this, new addresses share one bucket
- * per route, so a spray of addresses cannot grow memory without bound. */
-export const SIGNIN_TRACKED_ADDRESSES_MAX = 10_000;
+/** Keys each sign-in route tracks at once; past this, new keys share that
+ * route's one bucket, so a spray of addresses cannot grow memory without
+ * bound. */
+export const SIGNIN_TRACKED_KEYS_PER_ROUTE = 10_000;
+/** Keys the deny-row table tracks at once, with the same rule. */
+const SIGNIN_DENY_ROW_KEYS_MAX = 10_000;
 /** The bucket an address goes to when it cannot be told, or when the table
  * is full. */
 export const SIGNIN_UNKNOWN_ADDRESS = "unknown";
-const SHARED_ADDRESS = "shared";
 
 export type SigninRoute = "login" | "callback";
 
@@ -251,6 +257,16 @@ export function signinClientAddress(input: {
 
 type Window = { start: number; count: number };
 
+/** Test-only: what the limiter did, for tests that check its work and its
+ * memory. The routes never pass one. */
+export type SigninLimitsProbe = {
+  /** Entries the sweeps have looked at, summed over all sweeps. */
+  visited: number;
+  /** Keys each table holds after the last call (the shared buckets are not
+   * in a table). */
+  sizes: { login: number; callback: number; denyRows: number };
+};
+
 export type SigninLimits = {
   /** Counts one request on a route; false once this key (signinAddressKey)
    * has made SIGNIN_ATTEMPTS_PER_ADDRESS of them in its current minute. */
@@ -263,9 +279,24 @@ export type SigninLimits = {
   takeSuppressedCount(): number | null;
 };
 
-export function createSigninLimits(options: { now: () => number }): SigninLimits {
-  const attempts = new Map<string, Window>();
-  const denyRows = new Map<string, Window>();
+/** One table of windows: at most max keys, in the order in which their
+ * windows started (every window is as long, so also the order in which they
+ * end), and the one bucket new keys share while the table is full. */
+type Table = { keys: Map<string, Window>; max: number; shared: Window | null };
+
+export function createSigninLimits(options: {
+  now: () => number;
+  probe?: SigninLimitsProbe;
+}): SigninLimits {
+  const probe = options.probe;
+  const newTable = (max: number): Table => ({ keys: new Map(), max, shared: null });
+  // One table per route (review R3 F7: each route has its own shared
+  // bucket), so a full table on one route leaves the other alone.
+  const attempts: Record<SigninRoute, Table> = {
+    login: newTable(SIGNIN_TRACKED_KEYS_PER_ROUTE),
+    callback: newTable(SIGNIN_TRACKED_KEYS_PER_ROUTE),
+  };
+  const denyRows = newTable(SIGNIN_DENY_ROW_KEYS_MAX);
   let overall: Window = { start: Number.NEGATIVE_INFINITY, count: 0 };
   let suppressedNow = 0;
   let suppressedEnded = 0;
@@ -273,27 +304,48 @@ export function createSigninLimits(options: { now: () => number }): SigninLimits
   const ended = (window: Window, now: number) =>
     now - window.start >= SIGNIN_WINDOW_MS;
 
-  /** The window of one key, with old windows dropped when the table fills;
-   * past that, new keys use sharedKey (one per route, review R3 F7). */
-  function windowFor(
-    table: Map<string, Window>,
-    key: string,
-    sharedKey: string,
-    now: number,
-  ): Window {
-    let window = table.get(key);
-    if (window && !ended(window, now)) return window;
-    if (!window && table.size >= SIGNIN_TRACKED_ADDRESSES_MAX) {
-      for (const [k, w] of table) if (ended(w, now)) table.delete(k);
-      if (table.size >= SIGNIN_TRACKED_ADDRESSES_MAX) {
-        key = sharedKey;
-        window = table.get(key);
-        if (window && !ended(window, now)) return window;
+  /** Drops ended windows from the front of the table and stops at the first
+   * live one: everything behind it started later and runs too. A sweep looks
+   * at the ended windows plus one, never the whole table. */
+  function sweep(table: Table, now: number): void {
+    for (const [key, window] of table.keys) {
+      if (probe) probe.visited += 1;
+      if (!ended(window, now)) return;
+      table.keys.delete(key);
+    }
+  }
+
+  /** The window of one key. A window that has ended is started again at the
+   * end of the table (delete, then set: a Map keeps the place of a key that
+   * is set again), so the table stays in the order of the windows. A new key
+   * finds room after a sweep, or, with the table still full of live windows,
+   * shares the table's one bucket. */
+  function windowFor(table: Table, key: string, now: number): Window {
+    const current = table.keys.get(key);
+    if (current && !ended(current, now)) return current;
+    if (current) {
+      table.keys.delete(key);
+    } else if (table.keys.size >= table.max) {
+      sweep(table, now);
+      if (table.keys.size >= table.max) {
+        if (!table.shared || ended(table.shared, now)) {
+          table.shared = { start: now, count: 0 };
+        }
+        return table.shared;
       }
     }
-    window = { start: now, count: 0 };
-    table.set(key, window);
+    const window = { start: now, count: 0 };
+    table.keys.set(key, window);
     return window;
+  }
+
+  function report(): void {
+    if (!probe) return;
+    probe.sizes = {
+      login: attempts.login.keys.size,
+      callback: attempts.callback.keys.size,
+      denyRows: denyRows.keys.size,
+    };
   }
 
   function rollOverall(now: number): void {
@@ -304,22 +356,18 @@ export function createSigninLimits(options: { now: () => number }): SigninLimits
   }
 
   return {
-    allowAttempt(route, address) {
-      const now = options.now();
-      const window = windowFor(
-        attempts,
-        `${route} ${address}`,
-        `${route} ${SHARED_ADDRESS}`,
-        now,
-      );
+    allowAttempt(route, key) {
+      const window = windowFor(attempts[route], key, options.now());
+      report();
       if (window.count >= SIGNIN_ATTEMPTS_PER_ADDRESS) return false;
       window.count += 1;
       return true;
     },
-    allowDenyRow(address) {
+    allowDenyRow(key) {
       const now = options.now();
       rollOverall(now);
-      const own = windowFor(denyRows, address, SHARED_ADDRESS, now);
+      const own = windowFor(denyRows, key, now);
+      report();
       if (
         own.count >= SIGNIN_DENY_ROWS_PER_ADDRESS ||
         overall.count >= SIGNIN_DENY_ROWS_OVERALL
