@@ -97,8 +97,8 @@ export const SIGN_IN_SOURCES: ReadonlyArray<{
   {
     // Company sign-in (docs/plans/2026-12-12-company-sign-in-oidc-design.md).
     // Its own refusals are in backend/services/oidc-config.ts, which
-    // startOwnedWebServer runs next to this check; until the sign-in routes
-    // exist (OIDC_SIGN_IN_READY there) an OIDC start is refused.
+    // startOwnedWebServer runs next to this check; a complete configuration
+    // starts.
     id: "oidc",
     settings:
       "DECKTERM_OIDC_REQUIRED=1 with the DECKTERM_OIDC_* values (Microsoft Entra ID), usually behind nginx",

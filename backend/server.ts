@@ -3538,7 +3538,7 @@ let oidcSocketSessions: SocketSessions | null = null;
  * Validates the company sign-in settings in `env` and holds the result as
  * this server's OIDC mode (null when sign-in is not requested or a setting is
  * wrong). Exported so the tests can enter OIDC mode without binding a port;
- * start-up uses checkOidcAtStartup instead, which adds the readiness refusal.
+ * start-up uses checkOidcAtStartup instead, which reports every problem.
  */
 export async function loadOidcSignInConfig(
   env: Record<string, string | undefined> = process.env,
@@ -20067,8 +20067,7 @@ async function startOwnedWebServer(
   // Company sign-in plan, slice O1: only when DECKTERM_OIDC_REQUIRED is set
   // (unset: nothing runs and no file is read). Its problems join the list
   // above, so every problem is reported at once, before the port opens and
-  // before the foundation state is opened. Until the sign-in routes exist
-  // (OIDC_SIGN_IN_READY) even a correct OIDC configuration refuses here.
+  // before the foundation state is opened. A complete configuration passes.
   if (oidcSignInRequested(startupEnv)) {
     const oidcCheck = await checkOidcAtStartup(startupEnv);
     configProblems.push(...oidcCheck.problems);
