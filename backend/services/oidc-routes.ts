@@ -38,6 +38,7 @@ import {
   revokeAllSessions,
   createSession,
   lookupSession,
+  lookupSessionPerson,
   revokeAllSessionsForUser,
   revokeForeignFingerprints,
   revokeSession,
@@ -802,6 +803,30 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       }),
     );
 
+  /** The person whose extra sign-in allowance a request may use once its key's
+   * own allowance is spent (signin-limits.ts, allowAttempt): from the session
+   * cookie the browser brings, the person of that handle's row in any state
+   * (live, expired, revoked), as "person " and the SHA-256 (hex) of the JSON
+   * array of issuer and subject, so no subject is ever a table key or part of
+   * a log line. null for no cookie, two of them, a value that is not a
+   * handle, a row without a person or no row, and for any database error:
+   * then the request is refused as one without a cookie. Called only when the
+   * key's allowance is spent, so an ordinary request makes no lookup. */
+  const personOf = (c: Context, db: Database) => (): string | null => {
+    try {
+      const handle = readSessionHandle(c.req.header("cookie"));
+      if (handle === null) return null;
+      const person = lookupSessionPerson(db, handle);
+      if (person === null) return null;
+      const digest = createHash("sha256")
+        .update(JSON.stringify([person.issuer, person.subject]), "utf8")
+        .digest("hex");
+      return `person ${digest}`;
+    } catch {
+      return null;
+    }
+  };
+
   /** One auth.signin.suppressed row for a minute that ended with deny rows
    * held back (design 5.1). */
   function reportSuppressed(db: Database, now: Date): void {
@@ -837,7 +862,7 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
     const now = deps.clock();
     const key = keyOf(c);
     reportSuppressed(db, now);
-    if (!limits.allowAttempt("login", key)) {
+    if (!limits.allowAttempt("login", key, personOf(c, db))) {
       auditRefusal(db, key, "rate_limited", now);
       return c.html(tooManyAttemptsPageHtml(), 429);
     }
@@ -948,7 +973,9 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       // little as any request and uses none of it. A refusal here leaves the
       // sign-in in progress as it is: its cookie stays and its state is not
       // taken, so the same callback goes through once the minute is over.
-      if (!limits.allowAttempt("callback", key)) return refused("rate_limited");
+      // A returning person's extra allowance applies here too: their session
+      // cookie rides along on this top-level navigation (SameSite=Lax).
+      if (!limits.allowAttempt("callback", key, personOf(c, db))) return refused("rate_limited");
       // A state the replay list holds is refused before any call to the
       // identity provider, and two callbacks with one cookie at the same
       // moment end in at most one code exchange (take() checks and adds in one

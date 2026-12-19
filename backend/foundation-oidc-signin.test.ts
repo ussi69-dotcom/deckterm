@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createSession } from "./services/auth-sessions";
+import { createSession, hashHandle, revokeSession } from "./services/auth-sessions";
 import { createOidcClient } from "./services/oidc-client";
 import { migrateFoundationDb } from "./services/foundation-state";
 import { revokeSessionsWithoutSignIn } from "./services/oidc-routes";
@@ -1260,6 +1260,154 @@ test("sign-in starts from IPv6 count by their /64, and an IPv4-mapped peer count
   }
   expect((await send("/auth/login", { peer: "::ffff:198.51.100.77" })).res.status).toBe(429);
   expect((await send("/auth/login", { peer: "::ffff:198.51.100.78" })).res.status).toBe(302);
+});
+
+// A returning person's extra allowance (design 5.1): only when the key's own
+// allowance is spent, a browser that brings the session cookie of a person
+// DeckTerm has seen (a row in any state, with a person) may use that
+// person's extra 20 a minute on each route.
+
+/** A session of the owner made directly, ended at once (as an administrator's
+ * revoke would end it) unless it is to stay live; returns its handle. */
+function ownerSession(state: "ended" | "live"): string {
+  const db = openDb();
+  try {
+    const created = createSession(db, {
+      userId: ownerId,
+      identity: { provider: "oidc", issuer: ISSUER, subject: "oid:" + OWNER.oid },
+      fingerprint,
+      now: clockNow(),
+    });
+    if (!created.ok) throw new Error("session refused: " + created.reason);
+    if (state === "ended") revokeSession(db, created.session.id, { now: clockNow(), reason: "admin" });
+    secrets.add(created.handle);
+    return created.handle;
+  } finally {
+    db.close();
+  }
+}
+
+/** 32 random bytes as base64url: exactly the 43 characters of a handle. */
+function madeUpHandle(): string {
+  const handle = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+  expect(handle).toHaveLength(43);
+  secrets.add(handle);
+  return handle;
+}
+
+test("at an address whose 20 starts are used up, a browser that brings the cookie of an ended session still starts; a browser without one gets 429", async () => {
+  const ended = ownerSession("ended");
+  for (let i = 0; i < 20; i += 1) expect((await send("/auth/login")).res.status).toBe(302);
+  expect((await send("/auth/login")).res.status).toBe(429);
+  const returning = await send("/auth/login", { cookies: { [SESSION_COOKIE]: ended } });
+  expect(returning.res.status).toBe(302);
+  expect(returning.location!.startsWith(issuer.authorizationEndpoint)).toBe(true);
+  expect(cookieValue(returning.cookies, SIGNIN_COOKIE)).toMatch(SEALED);
+  sealedCookies.add(cookieValue(returning.cookies, SIGNIN_COOKIE)!);
+  // The browser without the cookie is still refused: the extra is the person's.
+  const stranger = await send("/auth/login");
+  expect(stranger.res.status).toBe(429);
+  expect(stranger.body).toContain("Too many sign-in attempts");
+});
+
+test("a revoked handle used from another address cannot lock its person out", async () => {
+  // Handle H of the owner, revoked, used from this test's address A.
+  const revoked = ownerSession("ended");
+  for (let i = 0; i < 40; i += 1) {
+    expect([i, (await send("/auth/login", { cookies: { [SESSION_COOKIE]: revoked } })).res.status]).toEqual([i, 302]);
+  }
+  // A's 20 and the owner's extra 20 are used up.
+  expect((await send("/auth/login", { cookies: { [SESSION_COOKIE]: revoked } })).res.status).toBe(429);
+  // The owner's own browser, with another handle, at address B starts 20 times.
+  const own = ownerSession("live");
+  for (let i = 0; i < 20; i += 1) {
+    const start = await send("/auth/login", { peer: "198.51.100.230", cookies: { [SESSION_COOKIE]: own } });
+    expect([i, start.res.status]).toEqual([i, 302]);
+    expect(start.location!.startsWith(issuer.authorizationEndpoint)).toBe(true);
+  }
+});
+
+test("a made-up cookie of the right shape gets no extra", async () => {
+  const madeUp = madeUpHandle();
+  for (let i = 0; i < 20; i += 1) {
+    expect((await send("/auth/login", { cookies: { [SESSION_COOKIE]: madeUp } })).res.status).toBe(302);
+  }
+  expect((await send("/auth/login", { cookies: { [SESSION_COOKIE]: madeUp } })).res.status).toBe(429);
+});
+
+test("the cookie of a session without a user gets no extra", async () => {
+  // A waiting session (before the first owner it has no person), here one
+  // that ended at bootstrap, inserted as the tests insert rows.
+  const handle = madeUpHandle();
+  const now = clockNow().getTime();
+  run(
+    `INSERT INTO auth_sessions
+      (id, handle_hash, user_id, provider, issuer, subject, email, user_agent, config_fingerprint,
+       created_at, last_activity_at, idle_expires_at, expires_at, revoked_at, revoke_reason)
+     VALUES (?, ?, NULL, 'oidc', ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 'bootstrap_complete')`,
+    "asess_" + "c0ffee".repeat(4),
+    hashHandle(handle),
+    ISSUER,
+    "oid:" + WAITING.oid,
+    fingerprint,
+    now,
+    now,
+    now + 2 * 60 * MINUTE,
+    now + 12 * 60 * MINUTE,
+    now,
+  );
+  for (let i = 0; i < 20; i += 1) {
+    expect((await send("/auth/login", { cookies: { [SESSION_COOKIE]: handle } })).res.status).toBe(302);
+  }
+  expect((await send("/auth/login", { cookies: { [SESSION_COOKIE]: handle } })).res.status).toBe(429);
+});
+
+test("the extra works for the callback", async () => {
+  const ended = ownerSession("ended");
+  // Sign-ins started from addresses of their own; their callbacks come from
+  // this test's address and reach the token request with a made-up code.
+  const started = await startedWithMadeUpCode(41, 200);
+  const before = tokenRequests.length;
+  const callback = (i: number, cookies: Record<string, string> = {}) =>
+    send(started[i].path, { cookies: { [SIGNIN_COOKIE]: started[i].cookie, ...cookies } });
+  for (let i = 0; i < 20; i += 1) {
+    expect([i, (await callback(i)).location]).toEqual([i, "/signin.html?reason=token_request_failed"]);
+  }
+  // This key's 20 callbacks reached the identity provider this minute.
+  const without = await callback(20);
+  expect(without.location).toBe("/signin.html?reason=rate_limited");
+  expect(tokenRequests.length).toBe(before + 20);
+  // With the cookie of an ended session of the owner, 20 more reach the
+  // token request (the 21st sign-in, refused above, among them).
+  for (let i = 20; i < 40; i += 1) {
+    const answer = await callback(i, { [SESSION_COOKIE]: ended });
+    expect([i, answer.location]).toEqual([i, "/signin.html?reason=token_request_failed"]);
+  }
+  expect(tokenRequests.length).toBe(before + 40);
+  const refused = await callback(40, { [SESSION_COOKIE]: ended });
+  expect(refused.res.status).toBe(302);
+  expect(refused.location).toBe("/signin.html?reason=rate_limited");
+  expect(tokenRequests.length).toBe(before + 40);
+  // Refused before the token request: the sign-in cookie is not cleared.
+  expect(refused.cookies.filter((header) => header.startsWith(SIGNIN_COOKIE + "="))).toEqual([]);
+});
+
+test("a database error while looking up the person refuses as without a cookie, with no error to the browser", async () => {
+  const ended = ownerSession("ended");
+  for (let i = 0; i < 20; i += 1) {
+    expect((await send("/auth/login", { cookies: { [SESSION_COOKIE]: ended } })).res.status).toBe(302);
+  }
+  // The lookup's table is away: the lookup throws.
+  run("ALTER TABLE auth_sessions RENAME TO auth_sessions_away");
+  try {
+    const refused = await send("/auth/login", { cookies: { [SESSION_COOKIE]: ended } });
+    expect(refused.res.status).toBe(429);
+    expect(refused.body).toContain("Too many sign-in attempts");
+  } finally {
+    run("ALTER TABLE auth_sessions_away RENAME TO auth_sessions");
+  }
+  // With the table back, the same browser starts on its extra.
+  expect((await send("/auth/login", { cookies: { [SESSION_COOKIE]: ended } })).res.status).toBe(302);
 });
 
 test("behind a gate in front of the local proxy, the entry the gate appended counts (DECKTERM_SIGNIN_GATE_ADDRESSES)", async () => {
