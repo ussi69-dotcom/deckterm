@@ -10537,7 +10537,7 @@ async function createManagedTerminal({
 
   const finalizeTerminalExit = (
     exitCode: number,
-    signalCode?: number | null,
+    signalCode?: number | NodeJS.Signals | null,
   ) => {
     if (!ownsTerminalSlot()) {
       debug(
@@ -10580,7 +10580,7 @@ async function createManagedTerminal({
   // is handed over so the gap's markers are processed once.
   const detachDeadAttach = (
     exitCode: number,
-    signalCode: number | null | undefined,
+    signalCode: number | NodeJS.Signals | null | undefined,
     sessionName: string,
     liveness: TmuxSessionLiveness,
   ) => {
@@ -10599,7 +10599,7 @@ async function createManagedTerminal({
 
   const closeAndRemoveTerminal = (
     exitCode: number,
-    signalCode?: number | null,
+    signalCode?: number | NodeJS.Signals | null,
   ) => {
     // Deploy detach, not a real terminal exit: the shutdown routine already
     // closed the sockets and (raw mode only) persisted ended synchronously.
@@ -10718,7 +10718,7 @@ async function createManagedTerminal({
       onExit(
         _proc: Subprocess,
         exitCode: number | null,
-        signalCode?: number | null,
+        signalCode?: number | NodeJS.Signals | null,
       ) {
         closeAndRemoveTerminal(exitCode ?? 0, signalCode);
       },
