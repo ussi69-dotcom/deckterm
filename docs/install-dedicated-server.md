@@ -1587,14 +1587,17 @@ Use the nginx example of 8.0 with three additions for company sign-in:
   the gate added. It never reads further left, because a browser can write
   anything there. List only hosts you run: DeckTerm trusts a listed host to add
   the real address. People who share one outside address (an office network
-  behind one NAT address) still share one allowance.
+  behind one NAT address) still share one allowance; a browser that brings the
+  session cookie of someone who signed in there before has that person's extra
+  allowance of 20 a minute besides (design 5.1).
 - **WebSocket upgrade:** `Upgrade` and `Connection` as above, HTTP/1.1, no
   buffering and long timeouts, as 8.0 says. Terminals use the same session
   cookie over the WebSocket.
 
 **Behind a gate, check the count once.** With `DECKTERM_SIGNIN_GATE_ADDRESSES`
 set and DeckTerm restarted, one person starts sign-in 21 times within a minute:
-open `https://<public address>/auth/login` in the browser, stop at Microsoft's
+open `https://<public address>/auth/login` in a private window (a browser that
+holds a DeckTerm session cookie has 20 more), stop at Microsoft's
 sign-in page and open the address again. The 21st time DeckTerm shows "Too many
 sign-in attempts". In that same minute a colleague on another network (for
 example on mobile data) signs in normally. If the colleague also gets "Too many
@@ -1855,7 +1858,7 @@ log); it keeps an audit row with the reason only.
 | Reason code | What the person sees | What the administrator does |
 |---|---|---|
 | `user_disabled` | "Your DeckTerm account is turned off" | Intended after offboarding. Otherwise Settings → Users → Enable (needs isolation or a trusted team). |
-| `rate_limited` | "Too many sign-in attempts" | Wait one minute. If it happens to many people at once, nginx probably does not send `X-Forwarded-For`, or DeckTerm sits behind a gate whose host addresses are not all in `DECKTERM_SIGNIN_GATE_ADDRESSES` (8.5). People who share one outside address (an office behind one NAT address) share one allowance. |
+| `rate_limited` | "Too many sign-in attempts" | Wait one minute. If it happens to many people at once, nginx probably does not send `X-Forwarded-For`, or DeckTerm sits behind a gate whose host addresses are not all in `DECKTERM_SIGNIN_GATE_ADDRESSES` (8.5). People who share one outside address (an office behind one NAT address) share one allowance; a browser that still holds the DeckTerm session cookie of someone who signed in before has that person's 20 more. |
 | `state_invalid` | The sign-in was used already, or started in another browser or tab | Sign in again from the same browser. If it always happens: the person must open the same host name as in `DECKTERM_OIDC_REDIRECT_URI`, over HTTPS, and the proxy must pass cookies. |
 | `transaction_expired` | The sign-in took longer than ten minutes | Sign in again. |
 | `server_restarted` | "DeckTerm restarted while you were signing in" | Sign in again. A sign-in in progress lives in a cookie that only the running DeckTerm can open, so every restart (an update, a crash, a configuration change) ends the sign-ins that were in progress at that moment. If it happens without a restart, check that only one DeckTerm answers the public address. |
@@ -1876,7 +1879,9 @@ log); it keeps an audit row with the reason only.
 
 Two other answers are full pages, not codes: "You do not have a DeckTerm account
 yet" (add the person, 8.7) and "Too many sign-in attempts" (the 21st start of a
-sign-in from one address, or one IPv6 /64 network, within a minute). A sign-in
+sign-in from one address, or one IPv6 /64 network, within a minute; from a
+browser that brings the session cookie of someone who signed in before, after
+that person's 20 more). A sign-in
 in progress is kept in an encrypted cookie in the person's own browser, not on
 the server, so other
 people's sign-ins never end it; starting a sign-in writes nothing to the

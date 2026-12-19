@@ -672,7 +672,7 @@ describe("signin limits: a returning person's extra allowance", () => {
     expect(probe.visited).toBe(half - 100 + 1);
   });
 
-  test("without a person function, and with one that returns null, every answer is slice A's", () => {
+  test("without a person function, and with one that returns null, every answer is the key allowance's alone", () => {
     // One script of requests, played against three limiters: no person
     // function, a function that returns null, and an explicit undefined.
     const play = (person: (() => string | null) | undefined, passIt: boolean) => {
@@ -699,7 +699,7 @@ describe("signin limits: a returning person's extra allowance", () => {
     const plain = play(undefined, false);
     expect(play(() => null, true)).toEqual(plain);
     expect(play(undefined, true)).toEqual(plain);
-    // And slice A's answers are 20 a minute per key: the first round of
+    // And the key allowance's answers are 20 a minute per key: the first round of
     // 25 is 20 yes, then 5 no, for each key and route.
     const firstKey = plain.filter((_, i) => i < 25 * 8 && i % 8 === 0);
     expect(firstKey).toEqual([...Array(20).fill(true), ...Array(5).fill(false)]);
