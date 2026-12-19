@@ -37,8 +37,13 @@ without the flag, or register the install with the installer's --adopt. The
 service is started with "start", never "restart". When a first install fails or
 is interrupted, it removes only what it created (the current link, the release
 folder and the candidate's private state, and stops the service this run
-started or tried to start), never the state folder; run the same command again to retry
-with the same release id.
+started or tried to start), never the state folder. Running the same command
+again with the same release id retries it as long as the service had not yet
+written into the state folder. When the service had started and written there
+before the failure, the retry is refused, because DeckTerm has already run with
+that folder: find out why the service failed in its journal and, only if the
+new server holds nothing you need, empty the state folder yourself before you
+run the command again.
 
 A release archive made by scripts/build-release.ts carries MANIFEST.sha256 and
 its runtime packages in node_modules. When SOURCE_DIR holds that file, the
@@ -332,6 +337,19 @@ first_install_refuse_found() {
   exit 1
 }
 
+# The state folder holds what DeckTerm writes when it runs. Besides an earlier
+# install, that is also what an earlier first install leaves when its service
+# started and wrote there before the run failed: cleanup never touches the
+# state folder, so the same command cannot simply be run again.
+first_install_refuse_state() {
+  local journal="its journal"
+  if [[ -n "$systemd_service" ]]; then
+    journal="its journal (journalctl --user -u $systemd_service)"
+  fi
+  echo "First install refused: found $1, so DeckTerm has already run with the state folder $2. If an earlier first install on this host failed after the service had started, find out why in $journal and, only if this new server holds nothing you need, empty the state folder yourself, then run the same command again. Otherwise this host already has (or had) DeckTerm: run this driver without --first-install to upgrade it, or register it with the installer's --adopt. Nothing was deleted." >&2
+  exit 1
+}
+
 # First install does not guess the state folder: the service may get another
 # HOME than this driver, so the default HOME/.deckterm could name the wrong
 # folder. DECKTERM_STATE_DIR must be set in the shared settings file itself,
@@ -449,7 +467,7 @@ first_install_checks() {
   fi
   for name in "${first_install_state_names[@]}"; do
     if [[ -e "$state_dir/$name" || -L "$state_dir/$name" ]]; then
-      first_install_refuse_found "found $state_dir/$name, so DeckTerm has already run with this state folder"
+      first_install_refuse_state "$state_dir/$name" "$state_dir"
     fi
   done
   # Any entry in the schema-contracts folder is the record of an earlier
@@ -462,7 +480,8 @@ first_install_checks() {
   done
   # On an empty host nothing listens on the service's port. Something that does
   # would make the service fail after it wrote its state folder, the one failure
-  # a retry cannot recover from by itself.
+  # a retry cannot recover from by itself (the retry then refuses that folder,
+  # see first_install_refuse_state).
   if ss -ltnH "sport = :${target_port}" 2>/dev/null | grep -q .; then
     first_install_refuse "something already listens on the target port ${target_port}; stop it or choose another TARGET_PORT"
   fi

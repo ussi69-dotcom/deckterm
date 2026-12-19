@@ -765,6 +765,14 @@ if [[ -n "${"$"}{FAKE_SYSTEMCTL_RELINK:-}" && "${"$"}{2:-}" == start ]]; then
   : >"$FAKE_SYSTEMCTL_RELINK/state/deckterm.db"
   exit 5
 fi
+if [[ "$FAKE_SYSTEMCTL_FAIL_ONCE" == "write-state" && "${"$"}{2:-}" == start && ! -e "$FAKE_SYSTEMCTL_FAIL_MARKER" ]]; then
+  # A service that started, wrote its database into its state folder, and
+  # then failed: the start reports failure once.
+  : >"$FAKE_SYSTEMCTL_FAIL_MARKER"
+  mkdir -p "$FAKE_LIVE_STATE"
+  : >"$FAKE_LIVE_STATE/deckterm.db"
+  exit 5
+fi
 if [[ "$FAKE_SYSTEMCTL_FAIL_ONCE" == "1" && ! -e "$FAKE_SYSTEMCTL_FAIL_MARKER" ]]; then
   : >"$FAKE_SYSTEMCTL_FAIL_MARKER"
   exit 5
@@ -971,6 +979,10 @@ test("first install refuses when a state database exists", async () => {
     expect(lines[0]).toContain(refusal.expectText(setup));
     expect(lines[0]).toContain("without --first-install");
     expect(lines[0]).toContain("--adopt");
+    // The same finding is what an earlier failed first install leaves; the
+    // line says what to do then.
+    expect(lines[0]).toContain("journalctl --user -u fake-deckterm.service");
+    expect(lines[0]).toContain("empty the state folder yourself, then run the same command again");
     expect(pathExists(refusal.expectText(setup))).toBe(true);
     expect(pathExists(setup.currentLink)).toBe(false);
     expect(pathExists(join(setup.releasesDir, "first-release"))).toBe(false);
@@ -1128,6 +1140,46 @@ test("a failed first install removes current and the release folder, and the sam
   expect(retried.stdout).toContain("DeckTerm is serving release retry-first");
   expect(readlinkSync(setup.currentLink)).toBe(join(setup.releasesDir, "retry-first"));
   expect(existsSync(join(setup.contractsDir, "retry-first.json"))).toBe(true);
+}, 60_000);
+
+test("a first install whose service wrote its state folder before it failed: the retry is refused and says what to do", async () => {
+  const setup = createFirstInstallFixture();
+  const [targetPort, candidatePort] = await twoFreePorts();
+  const env = firstInstallEnv(setup, targetPort, candidatePort);
+  env.FAKE_SYSTEMCTL_FAIL_ONCE = "write-state";
+  const db = join(setup.liveState, "deckterm.db");
+
+  const failed = await runShell(driver, ["--first-install", "wrote-state"], env);
+  expect(failed.exitCode).not.toBe(0);
+  expect(failed.stderr).toContain("First install: starting fake-deckterm.service failed");
+  expect(pathExists(setup.currentLink)).toBe(false);
+  expect(pathExists(join(setup.releasesDir, "wrote-state"))).toBe(false);
+  expect(pathExists(join(setup.contractsDir, "wrote-state.json"))).toBe(false);
+  // Cleanup never touches the state folder, so the database stays.
+  expect(existsSync(db)).toBe(true);
+
+  // The same command is refused: DeckTerm has already run with that folder.
+  const retried = await runShell(driver, ["--first-install", "wrote-state"], env);
+  expect(retried.exitCode).toBe(1);
+  const lines = retried.stderr.trim().split("\n");
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toStartWith("First install refused: found " + db + ", so DeckTerm has already run with the state folder " + setup.liveState + ".");
+  expect(lines[0]).toContain("If an earlier first install on this host failed after the service had started");
+  expect(lines[0]).toContain("journalctl --user -u fake-deckterm.service");
+  expect(lines[0]).toContain("only if this new server holds nothing you need, empty the state folder yourself, then run the same command again");
+  expect(lines[0]).toEndWith("Nothing was deleted.");
+  expect(existsSync(db)).toBe(true);
+  expect(pathExists(setup.currentLink)).toBe(false);
+  expect(pathExists(join(setup.releasesDir, "wrote-state"))).toBe(false);
+
+  // What the line says works: with the state folder emptied, the same
+  // command installs.
+  rmSync(db);
+  const installed = await runShell(driver, ["--first-install", "wrote-state"], env);
+  expect(installed.exitCode).toBe(0);
+  expect(installed.stdout).toContain("DeckTerm is serving release wrote-state");
+  expect(readlinkSync(setup.currentLink)).toBe(join(setup.releasesDir, "wrote-state"));
+  await expectPortClosed(candidatePort);
 }, 60_000);
 
 test("an interrupted first install stops its service and removes only what it created", async () => {

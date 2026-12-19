@@ -287,8 +287,15 @@ Next:
 
 If a step fails before the release is live, the installer removes what that run
 created (and only that) and says what it removed. Fix the problem and run it
-again. A run on a machine that is already installed says "Nothing to do" and
-changes nothing.
+again. One case needs a step of yours first: when the release driver had
+already started the service and the service wrote into the state folder before
+the failure, the installer keeps that folder (it never removes a state folder
+that is not empty), and the next run refuses it because it already holds
+DeckTerm state. Find out why the service failed in its journal
+(`journalctl --user -u deckterm.service`) and, only if this new server holds
+nothing you need, empty the state folder yourself (or choose another
+`--state-dir`), then run the installer again. A run on a machine that is
+already installed says "Nothing to do" and changes nothing.
 
 One exception: when the install uses per-user isolation (`DECKTERM_OS_ISOLATION=1`
 in `~/apps/deckterm/shared/.env`, section 7) and the root helper installed on the
