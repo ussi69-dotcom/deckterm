@@ -7,6 +7,18 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.12] - 2026-12-19
+
+### Security
+
+- An upload no longer touches a folder that has its file's name. With "Replace", such a folder was moved into the Trash and put back before the upload was refused, and a put-back that failed left it in the Trash; a file named like DeckTerm's own state folder, uploaded to the folder that holds it, did that to the state folder of the running server. Now DeckTerm looks first and moves only a regular file (the editor's "keep mine" and replace in files as well), and an upload named like the state folder is refused whatever the choice. What is left: a folder that takes the name in the instant between the look and the move is still moved and put back. Found by the weekly code check.
+- Company sign-in: a full table of sign-ins in progress no longer refuses new sign-ins. DeckTerm keeps at most 1,000 of them for ten minutes each, and one address may start 20 a minute, so a handful of addresses could keep the table full, and every person then got "Sign-in is busy" for as long as the requests came. Now the oldest sign-in in progress makes room for a new one: its person is asked to sign in again, and the audit trail counts such rows (`auth.signin.evicted`). What is left: to push out one sign-in, a thousand newer ones must arrive while it runs. Company sign-in is off unless a server turns it on. Found by the weekly code check.
+- The Files panel no longer renames, moves or deletes a folder that holds DeckTerm's own state folder. Where an allowed folder lies above the state folder's parent (not the default layout: a `--state-dir` deeper in the home folder, or a wide `ALLOWED_FILE_ROOTS`), such a folder could be put in the Trash together with the state folder of the running server, and after a rename the state folder lay at a path the file routes no longer refused, so its files, the database included, could be read and downloaded. Now both requests are refused (`holds_state_folder`). What is left: the rule guards the file routes; without per-user isolation a terminal moves and reads the folder all the same (security model, §5 and §8).
+
+### Fixed
+
+- An upload whose file name is empty, `.` or `..` is refused with "The file needs a name". An empty name used to end in a server error.
+
 ## [1.0.0-rc.11] - 2026-12-18
 
 ### Added

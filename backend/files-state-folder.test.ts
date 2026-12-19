@@ -11,6 +11,7 @@ import {
   unlink,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import {
   bootstrapFirstAdmin,
   initializeFoundationState,
@@ -621,4 +622,161 @@ test("an ignore question git answers with a fatal error is refused: a submodule 
     await rm(submodule, { recursive: true, force: true });
     await rm(broken, { recursive: true, force: true });
   }
+});
+
+// ── an upload that has the state folder's name, or a folder's ───────────────
+
+// Trash rows of the server's database for one path, whatever their status: a
+// folder that was moved and put back leaves a "restored" row, which the
+// Trash listing does not show.
+function trashRowsFor(relPath: string): number {
+  const db = new Database(join(stateDir, "deckterm.db"), { readonly: true });
+  try {
+    const table = db
+      .query(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'file_trash_items'",
+      )
+      .get();
+    if (!table) return 0;
+    return (
+      db
+        .query(
+          "SELECT count(*) AS n FROM file_trash_items WHERE original_rel_path = ?",
+        )
+        .get(relPath) as { n: number }
+    ).n;
+  } finally {
+    db.close();
+  }
+}
+
+async function uploadNamed(dir: string, name: string, onExists?: string) {
+  const form = new FormData();
+  form.append("file", new File(["uploaded\n"], name));
+  const query = new URLSearchParams({ path: dir });
+  if (onExists) query.set("onExists", onExists);
+  const res = await app.fetch(
+    new Request(`http://deckterm.test/api/files/upload?${query}`, {
+      method: "POST",
+      body: form,
+    }),
+  );
+  return { status: res.status, body: (await res.json()) as any };
+}
+
+// A rename changes a folder's ctime, so an unchanged ctime says the folder
+// never moved, not even into the Trash and back.
+async function expectStateFolderUploadRefused(onExists?: string) {
+  const inside = join(stateDir, "inside.txt");
+  const ctimeBefore = (await stat(stateDir)).ctimeMs;
+  const answer = await uploadNamed(allowedRoot, ".deckterm", onExists);
+  expect(answer.status).toBe(403);
+  expect(answer.body.reason).toBe("state_folder_reserved");
+  expect((await stat(stateDir)).ctimeMs).toBe(ctimeBefore);
+  expect(await readFile(inside, "utf8")).toBe("needle in state\n");
+  expect(trashRowsFor(".deckterm")).toBe(0);
+  expect(await stat(join(allowedRoot, ".deckterm (1)")).catch(() => null)).toBeNull();
+}
+
+test("an upload named like the state folder with replace is refused, and the folder never moves", async () => {
+  await expectStateFolderUploadRefused("replace");
+});
+
+test("an upload named like the state folder with keep both is refused, and nothing is written beside it", async () => {
+  await expectStateFolderUploadRefused("keep_both");
+});
+
+test("an upload named like the state folder without a choice is refused", async () => {
+  await expectStateFolderUploadRefused();
+});
+
+test("an upload with replace whose name is a folder answers that a folder has the name, and the folder never moves", async () => {
+  const target = join(allowedRoot, "work");
+  const folder = join(target, "build");
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "keep.txt"), "keep\n");
+  const ctimeBefore = (await stat(folder)).ctimeMs;
+  const answer = await uploadNamed(target, "build", "replace");
+  expect(answer.status).toBe(409);
+  expect(answer.body).toMatchObject({
+    reason: "upload_exists",
+    existingKind: "dir",
+    choices: ["keep_both"],
+  });
+  expect(answer.body.trashItemId).toBeUndefined();
+  expect((await stat(folder)).ctimeMs).toBe(ctimeBefore);
+  expect(await readFile(join(folder, "keep.txt"), "utf8")).toBe("keep\n");
+  expect(trashRowsFor("work/build")).toBe(0);
+});
+
+// A name the server cannot use as a file name: empty, ".", "..", or a path
+// whose last part is one of those. The multipart body is written by hand so
+// the name reaches the server exactly as given (FormData and File may change
+// some of them).
+async function uploadRaw(dir: string, filename: string, onExists?: string) {
+  const boundary = "----deckterm-upload-name-test";
+  const body =
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+    "Content-Type: application/octet-stream\r\n\r\n" +
+    "uploaded\n\r\n" +
+    `--${boundary}--\r\n`;
+  const query = new URLSearchParams({ path: dir });
+  if (onExists) query.set("onExists", onExists);
+  const res = await app.fetch(
+    new Request(`http://deckterm.test/api/files/upload?${query}`, {
+      method: "POST",
+      headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+      body,
+    }),
+  );
+  const text = await res.text();
+  let json: { reason?: string; error?: string } = {};
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  return { status: res.status, body: json };
+}
+
+test("an upload with an empty or path-like name never moves a folder", async () => {
+  const work = join(allowedRoot, "work");
+  const identity = async (path: string) => {
+    const st = await stat(path);
+    return { ino: st.ino, ctimeMs: st.ctimeMs };
+  };
+  const stateBefore = await identity(stateDir);
+  const workBefore = await identity(work);
+  // The last part of these is no file name.
+  const noName = new Set(["", ".", "..", "./", "../", "a/.."]);
+  // The last part of these is the state folder's name.
+  const stateName = new Set([".deckterm/", "work/../.deckterm"]);
+  const names = ["", ".", "..", "sub/", "./", "../", "a/..", ".deckterm/", "work/../.deckterm"];
+  for (const name of names) {
+    for (const onExists of [undefined, "keep_both", "replace"]) {
+      const answer = await uploadRaw(allowedRoot, name, onExists);
+      const seen = { name, onExists: onExists ?? "none", status: answer.status };
+      expect(answer.status).toBeLessThan(500);
+      if (noName.has(name)) {
+        expect({ ...seen, body: answer.body }).toEqual({
+          ...seen,
+          status: 400,
+          body: { error: "The file needs a name", reason: "bad_request" },
+        });
+      }
+      if (stateName.has(name)) {
+        expect({ ...seen, reason: answer.body.reason }).toEqual({
+          ...seen,
+          status: 403,
+          reason: "state_folder_reserved",
+        });
+      }
+      expect({ ...seen, state: await identity(stateDir) }).toEqual({ ...seen, state: stateBefore });
+      expect({ ...seen, work: await identity(work) }).toEqual({ ...seen, work: workBefore });
+    }
+  }
+  expect(await readFile(join(stateDir, "inside.txt"), "utf8")).toBe("needle in state\n");
+  // "sub/" is a usable name once its last part is taken: the upload with
+  // "replace" came last and left its bytes in the file "sub".
+  expect((await stat(join(allowedRoot, "sub"))).isFile()).toBe(true);
+  expect(await readFile(join(allowedRoot, "sub"), "utf8")).toBe("uploaded\n");
 });

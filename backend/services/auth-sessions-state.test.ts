@@ -400,42 +400,67 @@ test("expired transaction refused", () => {
   db.close();
 });
 
-test("transaction table cap: expired rows go first, then new transactions are refused", () => {
+test("transaction table cap: expired rows go first, then the oldest sign-in in progress makes room", () => {
   const db = freshDb();
   expect(LOGIN_TRANSACTION_CAP).toBe(1000);
   const count = () => (db.query("SELECT COUNT(*) AS n FROM oidc_login_transactions").get() as { n: number }).n;
-  // 400 made at T0 (expired by T0 + 10 min), 600 made five minutes later.
+  // 400 made at T0 (expired by T0 + 10 min), 600 made five minutes later,
+  // each a millisecond after the one before, so "the oldest" is one row.
   for (let i = 0; i < 400; i++) {
     expect(createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: T0 }).ok).toBe(true);
   }
   const live: Array<{ handle: string; state: string }> = [];
   for (let i = 0; i < 600; i++) {
     const values = txValues();
-    const made = createLoginTransaction(db, { transaction: values, fingerprint: FP, now: at(5 * MINUTE) });
+    const made = createLoginTransaction(db, { transaction: values, fingerprint: FP, now: at(5 * MINUTE + i) });
     if (!made.ok) throw new Error(made.reason);
+    expect(made.evicted).toBe(0);
     live.push({ handle: made.handle, state: values.state });
   }
   expect(count()).toBe(1000);
-  expect(createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: at(5 * MINUTE) })).toEqual({
-    ok: false,
-    reason: "table_full",
-  });
-  expect(count()).toBe(1000);
 
-  // Once the first 400 have expired they are deleted to make room.
+  // A full table never refuses a new sign-in, or a handful of addresses that
+  // keep it full would lock everybody out. The oldest sign-in in progress
+  // makes room: here one of the 400 made at T0, none of them expired yet.
+  const newcomerValues = txValues();
+  const newcomer = createLoginTransaction(db, {
+    transaction: newcomerValues,
+    fingerprint: FP,
+    now: at(6 * MINUTE),
+  });
+  if (!newcomer.ok) throw new Error(newcomer.reason);
+  expect(newcomer.evicted).toBe(1);
+  expect(count()).toBe(1000);
+  expect(
+    (db.query("SELECT COUNT(*) AS n FROM oidc_login_transactions WHERE created_at = ?").get(T0.getTime()) as {
+      n: number;
+    }).n,
+  ).toBe(399);
+
+  // Once the rows made at T0 have expired they are deleted first, and nobody
+  // is evicted while that leaves room.
   const later = at(10 * MINUTE);
-  for (let i = 0; i < 400; i++) {
-    expect(createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: later }).ok).toBe(true);
+  for (let i = 0; i < 399; i++) {
+    const made = createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: later });
+    if (!made.ok) throw new Error(made.reason);
+    expect(made.evicted).toBe(0);
   }
   expect(count()).toBe(1000);
-  expect(createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: later })).toEqual({
-    ok: false,
-    reason: "table_full",
-  });
-  // No live transaction was evicted.
-  for (const { handle, state } of live.slice(0, 5)) {
+  // Full of live rows: the next sign-in takes the place of the oldest one,
+  // and of no other.
+  const next = createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: later });
+  if (!next.ok) throw new Error(next.reason);
+  expect(next.evicted).toBe(1);
+  expect(count()).toBe(1000);
+  expect(
+    consumeLoginTransaction(db, live[0].handle, { now: later, fingerprint: FP, state: live[0].state }),
+  ).toEqual({ ok: false, reason: "not_found" });
+  for (const { handle, state } of live.slice(1, 6)) {
     expect(consumeLoginTransaction(db, handle, { now: later, fingerprint: FP, state }).ok).toBe(true);
   }
+  expect(
+    consumeLoginTransaction(db, newcomer.handle, { now: later, fingerprint: FP, state: newcomerValues.state }).ok,
+  ).toBe(true);
   db.close();
 });
 

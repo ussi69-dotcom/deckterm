@@ -12,7 +12,10 @@
 // write, rename, delete, tree, search, replace), for the folder a git call
 // starts in, and for the git routes in a repository whose work tree holds
 // the state folder (stateFoldersOfGitWorkTree below: refused unless the
-// repository ignores the folder and tracks nothing in it).
+// repository ignores the folder and tracks nothing in it). A folder that
+// holds the state folder is not renamed, moved or put in the Trash by the
+// file routes (holdsStateFolder below): that would take the live folder
+// along, to a path this rule no longer knows.
 //
 // What it is not: a boundary. Without per-user isolation everyone DeckTerm
 // serves is the service account. A terminal reads the folder with one
@@ -64,6 +67,26 @@ export function isReservedStatePath(
 function isBelow(path: string, folder: string): boolean {
   if (path === folder) return false;
   return folder === "/" ? path.startsWith("/") : path.startsWith(`${folder}/`);
+}
+
+/**
+ * Does this folder hold the state folder, so that renaming, moving or
+ * deleting it would take the live state folder along?
+ *
+ * - `path`: the folder a file route would rename, move or delete.
+ * - `stateFolders`: as for isReservedStatePath.
+ *
+ * True when a state folder lies below `path` ("/" holds every other absolute
+ * path). The state folder itself and the paths inside it do not hold it:
+ * they are left to isReservedStatePath and its exceptions. An allowed root
+ * gets no exemption here: a folder above the state folder holds it, whatever
+ * root it lies in.
+ */
+export function holdsStateFolder(
+  path: string,
+  stateFolders: readonly string[],
+): boolean {
+  return stateFolders.some((state) => Boolean(state) && isBelow(state, path));
 }
 
 /** What the work tree of a git repository has to do with the state folder. */

@@ -40,9 +40,8 @@ server, and who checks the person before any byte reaches the server.
 | **B. Microsoft's gate** | The gate publishes DeckTerm at a public HTTPS address. Microsoft checks the sign-in and Conditional Access first; a connector inside the network carries the traffic; no inbound port is opened [M1, M6]. | Works from any browser without a VPN. The company's existing Microsoft rules (second factor, device, location) apply before DeckTerm sees a request [M6]. Microsoft's DDoS protection sits in front [M6]. | Needs Entra ID P1 or P2 [M2] and one or more Windows Servers for the connector [M12]. WebSocket limits are not documented (section 4). The server's sign-in is checked twice, so two sessions exist. |
 | **C. Cloudflare, as on the owner's own servers** | Cloudflare Access in front, with Entra as Cloudflare's identity provider (the sign-in design, option A, cites Cloudflare's docs for this). | Known setup: the owner runs DeckTerm this way today. | The company must adopt Cloudflare for its AI server, which nobody has promised; the sign-in design already chose sign-in inside DeckTerm for that reason (sign-in design, lines 158-168). |
 
-**The owner's direction**, verbatim: "Myslim ze se interne domluvim na B (pokud to bude safe) Ale at jsem schopen
-rychle reagovat" ("I think I'll agree on B internally (if it's safe), but so that I can react quickly"). So B is
-the direction if it is safe, and A is the fallback.
+**The owner's direction** (12 December 2026): B if it is safe, and so that he can still react quickly from a
+phone; A is the fallback.
 
 **Recommendation: B**, with every condition of section 3, a company-owned domain (not Microsoft's default domain),
 and the section 6 test passed before anyone else is added. Reason: it is the only option that gives a phone

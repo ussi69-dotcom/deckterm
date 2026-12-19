@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   statSync,
@@ -1087,6 +1088,100 @@ describe("move first, check what was moved, create without replacing", () => {
     expect(outcome).toMatchObject({ kind: "create_failed", restored: true });
     expect(readFileSync(join(root, "doc.txt"), "utf8")).toBe("before");
     expect(await listTrashItems(db, binding)).toEqual([]);
+    db.close();
+  });
+
+  test("a folder at the path: nothing moves, nothing is recorded and the caller is never asked; a file beside it is swapped as before", async () => {
+    const { db, binding, root } = setup();
+    mkdirSync(join(root, "build"));
+    writeFileSync(join(root, "build", "keep.txt"), "keep");
+    // A rename changes a folder's ctime, so an unchanged ctime says it never moved.
+    const ctimeBefore = statSync(join(root, "build")).ctimeMs;
+    let asked = 0;
+    const outcome = await swapThroughTrash(
+      db,
+      binding,
+      "build",
+      () => {
+        asked++;
+        return { write: Buffer.from("x") };
+      },
+      { readMaxBytes: 1024 },
+    );
+    expect(outcome).toEqual({ kind: "not_a_file", entryKind: "dir" });
+    expect(asked).toBe(0);
+    expect(statSync(join(root, "build")).ctimeMs).toBe(ctimeBefore);
+    expect(readFileSync(join(root, "build", "keep.txt"), "utf8")).toBe("keep");
+    expect(db.query("SELECT count(*) AS n FROM file_trash_items").get()).toEqual({ n: 0 });
+    const trashDir = join(root, FILE_TRASH_DIR);
+    expect(existsSync(trashDir) ? readdirSync(trashDir) : []).toEqual([]);
+
+    writeFileSync(join(root, "doc.txt"), "before");
+    const file = await swapThroughTrash(db, binding, "doc.txt", () => ({ write: Buffer.from("after") }), {
+      readMaxBytes: 1024,
+    });
+    expect(file.kind).toBe("done");
+    expect(readFileSync(join(root, "doc.txt"), "utf8")).toBe("after");
+    expect((await listTrashItems(db, binding)).map((i) => i.originalRelPath)).toEqual(["doc.txt"]);
+    db.close();
+  });
+
+  // The look and the move are two steps. A folder that takes the name in
+  // between is still moved; the caller's own check on what was moved then
+  // refuses it, and it is put back.
+  test("a folder that takes the name between the look and the move is moved, refused by the caller and put back", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "build"), "a file when it was looked at");
+    const executor = hooked({
+      identity: () => {
+        rmSync(join(root, "build"));
+        mkdirSync(join(root, "build"));
+        writeFileSync(join(root, "build", "keep.txt"), "keep");
+      },
+    });
+    const kinds: string[] = [];
+    const outcome = await swapThroughTrash(
+      db,
+      binding,
+      "build",
+      (moved) => {
+        kinds.push(moved.kind);
+        return moved.kind === "file" ? { write: Buffer.from("x") } : { refuse: "not_a_file" };
+      },
+      { executor, readMaxBytes: 1024 },
+    );
+    expect(kinds).toEqual(["dir"]);
+    expect(outcome).toMatchObject({ kind: "refused", reason: "not_a_file", restored: true });
+    expect(readFileSync(join(root, "build", "keep.txt"), "utf8")).toBe("keep");
+    expect(await listTrashItems(db, binding)).toEqual([]);
+    db.close();
+  });
+
+  test("such a folder stays in the Trash, where it can be restored, when something new has its name before it is put back", async () => {
+    const { db, binding, root } = setup();
+    writeFileSync(join(root, "build"), "a file when it was looked at");
+    const executor = hooked({
+      identity: () => {
+        rmSync(join(root, "build"));
+        mkdirSync(join(root, "build"));
+        writeFileSync(join(root, "build", "keep.txt"), "keep");
+      },
+    });
+    const outcome = await swapThroughTrash(
+      db,
+      binding,
+      "build",
+      () => {
+        writeFileSync(join(root, "build"), "new arrival");
+        return { refuse: "not_a_file" };
+      },
+      { executor, readMaxBytes: 1024 },
+    );
+    expect(outcome).toMatchObject({ kind: "refused", restored: false });
+    expect(readFileSync(join(root, "build"), "utf8")).toBe("new arrival");
+    const items = await listTrashItems(db, binding);
+    expect(items.map((i) => i.originalRelPath)).toEqual(["build"]);
+    expect(readFileSync(join(root, FILE_TRASH_DIR, items[0]!.id, "keep.txt"), "utf8")).toBe("keep");
     db.close();
   });
 

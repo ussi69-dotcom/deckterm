@@ -144,12 +144,12 @@ downloaded files and the unpacked folder; the service runs its own copy in
 
 ```bash
 cd ~
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.11/deckterm-1.0.0-rc.11.tar.gz
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.11/SHA256SUMS
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.12/deckterm-1.0.0-rc.12.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.12/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
-`sha256sum -c` must print `deckterm-1.0.0-rc.11.tar.gz: OK`: the archive arrived
+`sha256sum -c` must print `deckterm-1.0.0-rc.12.tar.gz: OK`: the archive arrived
 whole. These lines name one release by its version. The releases so far are
 release candidates (pre-releases), which GitHub's "latest release" link does
 not show; https://github.com/ussi69-dotcom/deckterm/releases lists every
@@ -159,15 +159,15 @@ additionally proves which workflow of the repository built the archive, from
 which tag, with the same options `upgrade.sh` uses (section 4):
 
 ```bash
-gh attestation verify deckterm-1.0.0-rc.11.tar.gz --repo ussi69-dotcom/deckterm \
+gh attestation verify deckterm-1.0.0-rc.12.tar.gz --repo ussi69-dotcom/deckterm \
   --signer-workflow ussi69-dotcom/deckterm/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.0-rc.11 --deny-self-hosted-runners
+  --source-ref refs/tags/v1.0.0-rc.12 --deny-self-hosted-runners
 ```
 
 **Unpack it and start the guided installer:**
 
 ```bash
-tar -xzf deckterm-1.0.0-rc.11.tar.gz && cd deckterm-1.0.0-rc.11
+tar -xzf deckterm-1.0.0-rc.12.tar.gz && cd deckterm-1.0.0-rc.12
 bash scripts/install.sh --guide
 ```
 
@@ -813,10 +813,10 @@ which features are unavailable under it, and what survives a restart:
    ```bash
    sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm
    cd /usr/local/src/deckterm
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.11/deckterm-1.0.0-rc.11.tar.gz
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.11/SHA256SUMS
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.12/deckterm-1.0.0-rc.12.tar.gz
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.12/SHA256SUMS
    sudo sha256sum -c SHA256SUMS
-   sudo tar -xzf deckterm-1.0.0-rc.11.tar.gz --strip-components=1
+   sudo tar -xzf deckterm-1.0.0-rc.12.tar.gz --strip-components=1
    ```
 
    On a server without internet access, copy the release archive and its
@@ -1827,10 +1827,12 @@ log); it keeps an audit row with the reason only.
 | `issuer_insecure` | General sentence | The issuer is plain http, allowed only for the development issuer (8.11). |
 | `transaction_invalid`, `identity_invalid`, `internal_error` | General sentence | Read the service log and report it. |
 
-Three other answers are full pages, not codes: "You do not have a DeckTerm account
-yet" (add the person, 8.7), "Too many sign-in attempts" (the 21st start of a
-sign-in from one address within a minute), and "Sign-in is busy" (1,000 sign-ins
-in progress at once; wait a few minutes).
+Two other answers are full pages, not codes: "You do not have a DeckTerm account
+yet" (add the person, 8.7) and "Too many sign-in attempts" (the 21st start of a
+sign-in from one address within a minute). DeckTerm keeps at most 1,000 sign-ins
+in progress: a new one that finds the table full takes the place of the oldest,
+whose person is asked to sign in again, and the audit trail counts them in
+`auth.signin.evicted` rows.
 
 ## 9. Care for the host
 

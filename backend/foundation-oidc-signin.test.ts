@@ -928,19 +928,21 @@ test("deny audit rows are capped per address, then one auth.signin.suppressed ro
   expect(suppressedRows().slice(reported)).toEqual([{ suppressed: 4 }]);
 });
 
-test("the 1,000 transaction cap answers 503 and writes nothing", async () => {
+test("a full table of sign-ins in progress does not stop a new sign-in: the oldest one makes room, and audit rows within the caps say so", async () => {
+  run("DELETE FROM oidc_login_transactions");
+  const value = (n: number) => ("v" + n).padEnd(43, "x");
   const db = openDb();
   try {
-    const now = clockNow();
-    const existing = count("SELECT count(*) AS n FROM oidc_login_transactions WHERE expires_at > ?", now.getTime());
-    const value = (n: number) => ("v" + n).padEnd(43, "x");
-    // One outer transaction only to make the thousand writes quick.
+    const now = clockNow().getTime();
+    // One outer transaction only to make the thousand writes quick. Each row
+    // is a millisecond older than the next, and all are older than the
+    // sign-in below, so the row of value(0) is the oldest.
     db.transaction(() => {
-      for (let n = existing; n < LOGIN_TRANSACTION_CAP; n += 1) {
+      for (let n = 0; n < LOGIN_TRANSACTION_CAP; n += 1) {
         const made = createLoginTransaction(db, {
           transaction: { state: value(n), nonce: value(n), codeVerifier: value(n) },
           fingerprint,
-          now,
+          now: new Date(now - (LOGIN_TRANSACTION_CAP - n)),
         });
         if (!made.ok) throw new Error("could not fill the table: " + made.reason);
       }
@@ -948,19 +950,37 @@ test("the 1,000 transaction cap answers 503 and writes nothing", async () => {
   } finally {
     db.close();
   }
-  const rows = count("SELECT count(*) AS n FROM oidc_login_transactions");
-  const answer = await send("/auth/login");
-  expect(answer.res.status).toBe(503);
-  expect(answer.body).toContain("Sign-in is busy");
-  expect(answer.cookies).toEqual([]);
-  // No transaction row; one deny row (review R3, F1).
-  expect(count("SELECT count(*) AS n FROM oidc_login_transactions")).toBe(rows);
-  expect(rows).toBe(LOGIN_TRANSACTION_CAP);
-  expect(denyRows("table_full")).toBe(1);
-  // And still none past the caps (5 per address per minute).
-  for (let i = 0; i < 6; i += 1) expect((await send("/auth/login")).res.status).toBe(503);
-  expect(denyRows("table_full")).toBe(5);
-  expect(count("SELECT count(*) AS n FROM oidc_login_transactions")).toBe(rows);
+  const rows = () => count("SELECT count(*) AS n FROM oidc_login_transactions");
+  const held = (n: number) =>
+    count("SELECT count(*) AS n FROM oidc_login_transactions WHERE state = ?", value(n));
+  const evictedRows = () =>
+    query<{ data_json: string }>(
+      "SELECT data_json FROM audit_events WHERE action = 'auth.signin.evicted' ORDER BY created_at",
+    ).map((row) => JSON.parse(row.data_json));
+  expect(rows()).toBe(LOGIN_TRANSACTION_CAP);
+  const reported = evictedRows().length;
+
+  // A whole sign-in with the table full: it starts, and it ends in a session.
+  const live = await signIn(OWNER);
+  expect(live.login.res.status).toBe(302);
+  expect(live.callback.location).toBe("/");
+  expect(live.sessionHandle).toBeDefined();
+  // The table did not grow; the row that made room is the oldest one and no
+  // other; the callback then took the new sign-in's own row.
+  expect(rows()).toBe(LOGIN_TRANSACTION_CAP - 1);
+  expect(held(0)).toBe(0);
+  expect(held(1)).toBe(1);
+  expect(evictedRows().slice(reported)).toEqual([{ evicted: 1 }]);
+  expect(denyRows("table_full")).toBe(0);
+
+  // More sign-ins from the same address: the first fills the free place, the
+  // six after it each take the oldest row's. The audit rows stay within the
+  // caps (5 for one address in a minute).
+  for (let i = 0; i < 7; i += 1) expect((await send("/auth/login")).res.status).toBe(302);
+  expect(rows()).toBe(LOGIN_TRANSACTION_CAP);
+  for (let n = 1; n <= 6; n += 1) expect(held(n)).toBe(0);
+  expect(held(7)).toBe(1);
+  expect(evictedRows().length - reported).toBe(5);
   run("DELETE FROM oidc_login_transactions");
 });
 

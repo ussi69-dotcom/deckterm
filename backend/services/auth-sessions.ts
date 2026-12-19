@@ -608,15 +608,24 @@ export type CreateLoginTransactionResult =
       /** The raw handle for the transaction cookie. Returned this once. */
       handle: string;
       expiresAt: number;
+      /** How many sign-ins in progress were removed to make room (0 unless
+       * the table was full of live rows). */
+      evicted: number;
     }>
-  | Readonly<{ ok: false; reason: "transaction_invalid" | "table_full" }>;
+  | Readonly<{ ok: false; reason: "transaction_invalid" }>;
 
 /**
  * Stores one sign-in in progress (design 5.2 step 1). In one immediate
- * transaction: expired rows are deleted first; then the new row is written
- * only if fewer than LOGIN_TRANSACTION_CAP rows remain, by one INSERT ...
- * SELECT that counts and writes together. A full table refuses the new
- * sign-in (the route answers 503); a live row is never evicted.
+ * transaction: expired rows are deleted first; if LOGIN_TRANSACTION_CAP live
+ * rows remain, the oldest of them is deleted to make room; then the new row
+ * is written. "Oldest" is by created_at, the time the route read when the
+ * request arrived, and rows of one millisecond go in the order of their
+ * handle hashes: close to the order of arrival, not exactly it. The table never holds more than the cap, and a full table
+ * never refuses a new sign-in: a refusal would let anyone who keeps the
+ * table full (20 requests a minute from a handful of addresses are enough)
+ * lock every person out. What an attacker can still do is push out a
+ * sign-in that is in progress, and for that a thousand newer rows have to
+ * arrive while it runs; the person whose row went is told to sign in again.
  *
  * state, nonce and the PKCE verifier are stored as they are, because the
  * callback needs them back as they are: the verifier is sent to the token
@@ -654,32 +663,45 @@ export function createLoginTransaction(
   }
   const handle = newHandle();
   const expiresAt = now + LOGIN_TRANSACTION_LIFETIME_MS;
-  const inserted = db
+  const evicted = db
     .transaction(() => {
       db.query("DELETE FROM oidc_login_transactions WHERE expires_at <= ?").run(now);
-      return db
-        .query(
-          `INSERT INTO oidc_login_transactions
-            (handle_hash, state, nonce, code_verifier, return_to,
-             config_fingerprint, created_at, expires_at)
-           SELECT ?, ?, ?, ?, ?, ?, ?, ?
-           WHERE (SELECT COUNT(*) FROM oidc_login_transactions) < ?`,
-        )
-        .run(
-          hashHandle(handle),
-          t.state,
-          t.nonce,
-          t.codeVerifier,
-          input.returnTo ?? null,
-          fingerprint,
-          now,
-          expiresAt,
-          LOGIN_TRANSACTION_CAP,
-        ).changes;
+      const live = (
+        db.query("SELECT COUNT(*) AS n FROM oidc_login_transactions").get() as {
+          n: number;
+        }
+      ).n;
+      // Room for one: the oldest rows go (more than one only if the table
+      // was ever over the cap). The handle hash settles a tie in time.
+      const gone =
+        live < LOGIN_TRANSACTION_CAP
+          ? 0
+          : db
+              .query(
+                `DELETE FROM oidc_login_transactions WHERE handle_hash IN (
+                   SELECT handle_hash FROM oidc_login_transactions
+                   ORDER BY created_at ASC, handle_hash ASC LIMIT ?)`,
+              )
+              .run(live - LOGIN_TRANSACTION_CAP + 1).changes;
+      db.query(
+        `INSERT INTO oidc_login_transactions
+          (handle_hash, state, nonce, code_verifier, return_to,
+           config_fingerprint, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        hashHandle(handle),
+        t.state,
+        t.nonce,
+        t.codeVerifier,
+        input.returnTo ?? null,
+        fingerprint,
+        now,
+        expiresAt,
+      );
+      return gone;
     })
     .immediate();
-  if (inserted !== 1) return { ok: false, reason: "table_full" };
-  return { ok: true, handle, expiresAt };
+  return { ok: true, handle, expiresAt, evicted };
 }
 
 export type ConsumeLoginTransactionResult =

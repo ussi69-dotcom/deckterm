@@ -1201,6 +1201,11 @@ export type SwapDecision = { write: Buffer; mode?: number } | { refuse: string }
 export type SwapOutcome =
   /** Nothing was at the path; nothing was moved or written. */
   | { kind: "missing" }
+  /** Something that is not a regular file is at the path (a folder, a
+   *  device, a link that leads to one): nothing was moved, recorded or
+   *  written, and the caller was not asked. `entryKind` is what the look
+   *  found. */
+  | { kind: "not_a_file"; entryKind: string }
   /** The earlier entry is the Trash item; the new content is at the path. */
   | { kind: "done"; item: FileTrashItem; moved: MovedEntry }
   /** The caller refused what was moved. `restored`: it is back at its path;
@@ -1220,15 +1225,22 @@ export type SwapOutcome =
  * file: replace across files, its Undo, "keep mine" in the editor and an
  * upload with "replace".
  *
- *   1. Move whatever is at the path into the Trash (one rename: whatever was
+ *   1. Look at the path first. Nothing there: "missing". Anything that is not
+ *      a regular file (a folder above all, which may be a whole tree such as
+ *      DeckTerm's own state folder): "not_a_file", and nothing is moved or
+ *      recorded, because a folder taken away and put back can fail to come
+ *      back and is gone from its place meanwhile.
+ *   2. Move whatever is at the path into the Trash (one rename: whatever was
  *      there at that instant is now safe, whoever wrote it).
- *   2. Read what was moved, from the Trash, and let the caller decide on it
- *      (its SHA-256, its time and size, or that it is a regular file).
- *   3. Refused: put it back without replacing anything (if something new has
+ *   3. Read what was moved, from the Trash, and let the caller decide on it
+ *      (its SHA-256, its time and size, or that it is a regular file). The
+ *      entry can change between the look and the move, so the caller still
+ *      checks that it is a regular file.
+ *   4. Refused: put it back without replacing anything (if something new has
  *      the name by now, it stays in the Trash).
- *   4. Accepted: create the new content exclusively, never replacing; a file
+ *   5. Accepted: create the new content exclusively, never replacing; a file
  *      that appeared meanwhile is kept and nothing is written.
- *   5. A create that fails otherwise: try to put the moved entry back without
+ *   6. A create that fails otherwise: try to put the moved entry back without
  *      replacing; the answer names the Trash item either way.
  *
  * The path is absent for an instant between the move and the create. That is
@@ -1245,13 +1257,22 @@ export async function swapThroughTrash(
   const current = snapshotBinding(binding);
   const executor = executorFor(binding, options);
   const normalized = normalizeRelPath(relPath);
+  const isMissing = (err: unknown) =>
+    (err instanceof FsExecError && err.code === "not_found") ||
+    (err as { code?: string })?.code === "ENOENT";
+  try {
+    const st = await executor.statPath(current.rootPath, normalized);
+    if (st.kind !== "file") return { kind: "not_a_file", entryKind: st.kind };
+  } catch (err) {
+    if (isMissing(err)) return { kind: "missing" };
+    throw err;
+  }
   let item: FileTrashItem;
   try {
     item = await trashPath(db, binding, normalized, options);
   } catch (err) {
     if (
-      (err instanceof FsExecError && err.code === "not_found") ||
-      (err as { code?: string })?.code === "ENOENT" ||
+      isMissing(err) ||
       (err instanceof FileTrashError &&
         err.code === "not_moved" &&
         err.message.includes("no longer in its folder"))

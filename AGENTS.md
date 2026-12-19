@@ -140,7 +140,7 @@ adds it through `web/api-client.js`; keep new client mutations on that path.
 | `DECKTERM_OPERATOR_TMUX_DIR` | `/tmp/tmux-<uid>` | Operator tmux socket folder (owned by the service user, 0700) |
 | `DECKTERM_OPERATOR_TMUX_BIN` | `/usr/bin/tmux` | tmux binary the operator servers run |
 
-The full table, checked against the code, is in `README.md` ("Configuration").
+The full table, checked against the code, is in `docs/configuration.md`.
 
 Public or proxy publishing, and Cloudflare Access, require explicit
 `TRUSTED_ORIGINS`; the server refuses to start without them. Values must be
@@ -194,3 +194,7 @@ performs bounded expiry cleanup during a later explicit delete.
 - Do not hard-code deployment paths in runtime code; use configuration.
 - Do not bypass rate limits, filesystem containment, state ownership, or
   release preflight checks to make a test pass.
+- Do not write an unfixed security weakness, the owner's own words or the
+  company's plans into this public repository: not into a file, a commit
+  message, a pull request, an issue or the changelog. A finding is described
+  in the same push as its fix; session state lives outside the repository.

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  holdsStateFolder,
   isReservedStatePath,
   stateFoldersOfGitWorkTree,
 } from "./state-folder-guard";
@@ -122,5 +123,42 @@ describe("a git work tree and the state folder", () => {
     expect(stateFoldersOfGitWorkTree("/data", states, ["/data"]).held).toEqual([
       "/data/deckterm-state",
     ]);
+  });
+});
+
+describe("a folder that holds the state folder", () => {
+  test("the folders above the state folder hold it, up to the file system's top folder", () => {
+    const state = "/a/b/state";
+    expect(holdsStateFolder("/a/b", [state])).toBe(true);
+    expect(holdsStateFolder("/a", [state])).toBe(true);
+    expect(holdsStateFolder("/", [state])).toBe(true);
+  });
+
+  test("the state folder itself and a path inside it do not hold it (isReservedStatePath decides about those)", () => {
+    const state = "/a/b/state";
+    expect(holdsStateFolder(state, [state])).toBe(false);
+    expect(holdsStateFolder(`${state}/deckterm.db`, [state])).toBe(false);
+    expect(holdsStateFolder(`${state}/worktrees/task-1`, [state])).toBe(false);
+  });
+
+  test("a folder beside the state folder, or one whose name only starts like it, does not hold it", () => {
+    expect(holdsStateFolder("/a/b/other", ["/a/b/state"])).toBe(false);
+    expect(holdsStateFolder("/a/b/state-other", ["/a/b/state"])).toBe(false);
+    // And the other way round: a folder whose name the state folder's starts with.
+    expect(holdsStateFolder("/a/b/state", ["/a/b/state-other"])).toBe(false);
+    expect(holdsStateFolder("/a/bc", ["/a/b/state"])).toBe(false);
+  });
+
+  test("the folder as it is set and with its links resolved: a folder above either one holds it", () => {
+    const states = ["/home/svc/.deckterm", "/data/deckterm-state"];
+    expect(holdsStateFolder("/home/svc", states)).toBe(true);
+    expect(holdsStateFolder("/data", states)).toBe(true);
+    expect(holdsStateFolder("/srv", states)).toBe(false);
+    expect(holdsStateFolder("/data/deckterm-state", states)).toBe(false);
+  });
+
+  test("an empty state folder entry is held by nothing", () => {
+    expect(holdsStateFolder("/", [""])).toBe(false);
+    expect(holdsStateFolder("/a", [])).toBe(false);
   });
 });

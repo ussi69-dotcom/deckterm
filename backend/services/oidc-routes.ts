@@ -672,18 +672,6 @@ export function tooManyAttemptsPageHtml(): string {
   });
 }
 
-/** 503 on /auth/login when 1,000 sign-ins are in progress (design 5.1). */
-export function signInBusyPageHtml(): string {
-  return signinPageHtml({
-    title: "Sign-in is busy",
-    paragraphs: [
-      "Too many sign-ins are in progress on this DeckTerm right now, so yours was not started.",
-      "Wait a few minutes, then sign in again.",
-    ],
-    action: SIGN_IN_AGAIN,
-  });
-}
-
 /**
  * 403 after bootstrap for a person DeckTerm does not know (design 5.2 step 6,
  * 6.3): their name and object ID, escaped, in this answer only, with a Copy
@@ -788,6 +776,21 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
     });
   }
 
+  /** One row when a new sign-in pushed out the oldest ones in progress: the
+   * count only, within the caps of signin-limits.ts. */
+  function auditEvicted(db: Database, address: string, evicted: number, now: Date): void {
+    if (!limits.allowDenyRow(address)) return;
+    writeAuditEvent(db, {
+      actorUserId: null,
+      action: "auth.signin.evicted",
+      resourceType: "auth_session",
+      decision: "deny",
+      reason: "table_full",
+      data: { evicted },
+      now,
+    });
+  }
+
   app.get("/auth/login", async (c) => {
     const db = await deps.db();
     const now = deps.clock();
@@ -818,15 +821,13 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       now,
     });
     if (!stored.ok) {
-      // A full table stores no transaction (design 5.1); the refusal is
-      // audited like every other, inside the caps (review R3, F1).
-      if (stored.reason === "table_full") {
-        auditRefusal(db, address, "table_full", now);
-        return c.html(signInBusyPageHtml(), 503);
-      }
       auditRefusal(db, address, "internal_error", now);
       return c.redirect(signinFailureLocation("internal_error"), 302);
     }
+    // A full table made room by dropping its oldest sign-in in progress
+    // (design 5.1). That is worth a row, inside the same caps as the deny
+    // rows: someone may be filling the table on purpose.
+    if (stored.evicted > 0) auditEvicted(db, address, stored.evicted, now);
     c.header("Set-Cookie", loginCookieHeader(stored.handle), { append: true });
     return c.redirect(start.authorizationUrl, 302);
   });

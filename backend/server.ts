@@ -489,6 +489,7 @@ import {
 } from "./services/push-notifications";
 import { readPushExtraHosts } from "./services/push-endpoint-hosts";
 import {
+  holdsStateFolder,
   isReservedStatePath,
   stateFoldersOfGitWorkTree,
 } from "./services/state-folder-guard";
@@ -4597,6 +4598,14 @@ async function isReservedStateRealPath(realPath: string): Promise<boolean> {
   );
 }
 
+/** Does this folder hold the state folder (services/state-folder-guard.ts)?
+ *  Renaming, moving or deleting it would take the live state folder along,
+ *  and after a rename the folder would lie at a path that
+ *  isReservedStateRealPath no longer knows. */
+async function holdsStateFolderPath(path: string): Promise<boolean> {
+  return holdsStateFolder(path, await getStateFolderPaths());
+}
+
 async function resolveAllowedPath(
   inputPath: string,
   opts: { allowMissing?: boolean } = {},
@@ -6432,6 +6441,13 @@ async function applyReplace(
       counts.skipped_conflict++;
       continue;
     }
+    // No longer a regular file (a folder took the name): nothing was moved,
+    // so it is answered as a refusal whose entry stayed in its place.
+    if (outcome.kind === "not_a_file") {
+      results.push({ path: p, state: "skipped_conflict" });
+      counts.skipped_conflict++;
+      continue;
+    }
     if (outcome.kind === "refused") {
       const refusedState = outcome.reason as ReplaceFileResultState;
       results.push({
@@ -6704,6 +6720,12 @@ async function undoReplace(
     }
     if (outcome.kind === "missing") {
       push(entry.relPath, "missing");
+      continue;
+    }
+    // Not a regular file any more: nothing was moved, as with a refusal
+    // whose entry is back in its place.
+    if (outcome.kind === "not_a_file") {
+      push(entry.relPath, "changed_since");
       continue;
     }
     if (outcome.kind === "refused") {
@@ -16566,6 +16588,16 @@ export function createWebApp(
             { error: "File no longer exists", reason: "mtime_conflict" },
             409,
           );
+        // Not a regular file any more: nothing was moved, so the answer is
+        // that of a refusal whose version is back in its place.
+        if (outcome.kind === "not_a_file")
+          return c.json(
+            {
+              error: "File changed on disk since it was opened",
+              reason: "mtime_conflict",
+            },
+            409,
+          );
         if (outcome.kind === "refused")
           return c.json(
             {
@@ -17030,7 +17062,18 @@ export function createWebApp(
       const earlyTooLarge = sizeRefusal(early.ctx.kind, file.size);
       if (earlyTooLarge) return earlyTooLarge;
 
-      const fileName = basename(file.name);
+      // A form part whose file name is empty reaches here with no name at
+      // all (Bun leaves it undefined), which basename() cannot take.
+      const fileName =
+        typeof file.name === "string" ? basename(file.name) : "";
+      // An empty name, "." or ".." (also the last part of "a/..") is no file
+      // name: it would end in a failed write or in a name of the folder
+      // itself or of its parent.
+      if (fileName === "" || fileName === "." || fileName === "..")
+        return c.json(
+          { error: "The file needs a name", reason: "bad_request" },
+          400,
+        );
       const content = Buffer.from(await file.arrayBuffer());
 
       // The last decision, as late as it can be: the form is parsed, the
@@ -17049,6 +17092,21 @@ export function createWebApp(
         : fileName;
       if (isReservedTrashPath(destRel))
         return c.json({ error: "Trash path is reserved" }, 403);
+      // The target folder was checked against DeckTerm's own state folder
+      // (resolveAllowedPath), the name inside it was not: an upload named
+      // like the state folder and sent to the folder that holds it (".deckterm"
+      // to the home folder, the usual layout) is refused here, before anything
+      // is recorded, moved or written, whatever the choice. Like the folder's
+      // own check it is made before the write: without per-user isolation a
+      // target folder swapped for a link in between is still written through.
+      if (await isReservedStateRealPath(join(scoped.root, destRel)))
+        return c.json(
+          {
+            error: "DeckTerm's own state folder is reserved",
+            reason: "state_folder_reserved",
+          },
+          403,
+        );
 
       // A name that is already taken is never overwritten silently (audit
       // R6): without a choice the answer is 409 "upload_exists" and nothing
@@ -17146,6 +17204,10 @@ export function createWebApp(
               if (!(err instanceof FsExecError && err.code === "exists")) throw err;
               return existsAnswer((await exists())?.kind ?? "file");
             }
+          } else if (outcome.kind === "not_a_file") {
+            // A folder (or anything else that is not a regular file) has the
+            // name: it was never moved, and only "keep both" can upload.
+            return existsAnswer("dir");
           } else if (outcome.kind === "refused") {
             if (outcome.restored) return existsAnswer("dir");
             return c.json(
@@ -17303,6 +17365,18 @@ export function createWebApp(
     ) {
       return c.json({ error: "Cannot delete root or home directory" }, 403);
     }
+    // A folder above DeckTerm's own state folder (an allowed root above the
+    // state folder's parent) would take the live state folder into the
+    // Trash, from where it can be deleted for good. Refused like a root:
+    // before any Trash work and without an audit row.
+    if (await holdsStateFolderPath(absPath))
+      return c.json(
+        {
+          error: "This folder holds DeckTerm's own state folder",
+          reason: "holds_state_folder",
+        },
+        403,
+      );
 
     try {
       const binding: FileTrashBinding = {
@@ -17440,6 +17514,19 @@ export function createWebApp(
         403,
       );
     }
+    // Renaming or moving a folder above DeckTerm's own state folder would
+    // take the live state folder along, to a path the file routes' rule no
+    // longer knows, so its files would be served. One check before the split
+    // below covers a rename in one root, a move across roots and the brokered
+    // context (where the path is lexical).
+    if (await holdsStateFolderPath(sourcePath))
+      return c.json(
+        {
+          error: "This folder holds DeckTerm's own state folder",
+          reason: "holds_state_folder",
+        },
+        403,
+      );
     // BROKERED only: the helper resolves both endpoints beneath ONE root fd, so a
     // cross-root move is refused. LEGACY preserves the prior behavior (each
     // endpoint access-checked independently, fs.rename across allowed roots works
