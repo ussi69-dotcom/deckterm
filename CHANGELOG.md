@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- Tasks: deleting a task removes its whole folder. Before, when something else removed a file of the task's folder at the same moment, the delete could answer that it was done and leave the rest of the folder in DeckTerm's state folder, where nothing listed it any more. Now DeckTerm looks whether the folder is gone and removes again; a folder that cannot be removed is an error instead of a success.
+
 ## [1.0.0-rc.14] - 2026-12-20
 
 ### Security

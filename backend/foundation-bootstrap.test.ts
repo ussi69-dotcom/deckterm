@@ -1,8 +1,9 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { removeTreeUntilGone } from "./services/remove-tree";
 
 const tempDirs: string[] = [];
 const servers: Array<{ stop: () => void }> = [];
@@ -79,9 +80,11 @@ afterEach(async () => {
       process.env[key] = previousEnv[key];
     }
   }
-  await Promise.all(
-    tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
-  );
+  // The server is still closing its database files when the folders are
+  // removed, and one remove can then end early: remove until each is gone.
+  for (const dir of tempDirs.splice(0)) {
+    await removeTreeUntilGone(dir, { attempts: 20 });
+  }
 });
 
 test("foundation C0 bootstraps first admin with one-time token and allows terminal in imported root", async () => {

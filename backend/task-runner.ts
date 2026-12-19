@@ -11,6 +11,10 @@ import {
 } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { getAgentHarness } from "./services/agent-harnesses";
+import {
+  RemoveTreeError,
+  removeTreeUntilGone,
+} from "./services/remove-tree";
 import { sanitizeTerminalEnv } from "./services/terminal-env";
 import { writeTaskFileAtomic } from "./task-file-io";
 import {
@@ -1100,7 +1104,18 @@ export function createTaskRunner(options: TaskRunnerOptions) {
           }
         }
       }
-      await rm(task.taskDir, { recursive: true, force: true });
+      // The folder must be gone before the delete answers "ok": one remove
+      // can end early and leave the rest (see removeTreeUntilGone).
+      try {
+        await removeTreeUntilGone(task.taskDir);
+      } catch (err) {
+        if (!(err instanceof RemoveTreeError)) throw err;
+        console.warn("Task " + task.id + ": " + err.message);
+        throw new TaskRunnerError(
+          "The task's folder could not be removed whole",
+          500,
+        );
+      }
       return { ok: true };
     },
 
