@@ -83,7 +83,9 @@ const BRACKETED = /^\[([^\]]*)\](?::\d{1,5})?$/;
 
 /** The address of one X-Forwarded-For entry that may carry a port
  * ("198.51.100.7:51234", "[2001:db8::7]:443", "[2001:db8::7]"), canonical;
- * null when it is not an address. Brackets belong to IPv6 only. */
+ * null when it is not an address. Brackets belong to IPv6 only. The digits
+ * after the colon are dropped, not checked as a port number: only the
+ * address is a key. */
 function entryAddress(entry: string): string | null {
   const bracketed = BRACKETED.exec(entry);
   if (bracketed) {

@@ -7,6 +7,7 @@ import {
   SIGNIN_UNKNOWN_ADDRESS,
   SIGNIN_WINDOW_MS,
   SIGNIN_GATE_ADDRESSES_MAX,
+  canonicalAddress,
   createSigninLimits,
   parseSigninGateAddresses,
   signinClientAddress,
@@ -280,6 +281,39 @@ describe("signin limits: a gate in front of the local proxy", () => {
     expect(behind(`${forgedGates}, 198.51.100.7, 203.0.113.50`)).toBe("198.51.100.7");
     expect(behind(`${forgedGates}, garbage, 203.0.113.50`)).toBe("203.0.113.50");
     expect(behind(`${forged}, 198.51.100.7, 192.0.2.99`)).toBe("192.0.2.99");
+  });
+});
+
+describe("signin limits: one text form per address", () => {
+  test("an address has one canonical form, and that form is stable", () => {
+    const forms: Array<[string, string | null]> = [
+      ["203.0.113.50", "203.0.113.50"],
+      ["2001:db8::50", "2001:db8::50"],
+      ["2001:0DB8:0:0:0:0:0:50", "2001:db8::50"],
+      ["2001:db8:0:0:1:0:0:1", "2001:db8::1:0:0:1"],
+      ["::ffff:203.0.113.50", "203.0.113.50"],
+      ["::FFFF:CB00:7132", "203.0.113.50"],
+      ["0:0:0:0:0:ffff:cb00:7132", "203.0.113.50"],
+      ["::1", "::1"],
+      ["::", "::"],
+      // Not exactly one address.
+      ["", null],
+      ["01.2.3.4", null],
+      ["1.2.3", null],
+      ["203.0.113.50:443", null],
+      ["[2001:db8::50]", null],
+      ["fe80::1%eth0", null],
+      ["gate.example.test", null],
+      [" 203.0.113.50", null],
+    ];
+    for (const [text, canonical] of forms) {
+      expect([text, canonicalAddress(text)]).toEqual([text, canonical]);
+      // Canonical text stays as it is, and the setting's parser keeps it too.
+      if (canonical !== null) {
+        expect([text, canonicalAddress(canonical)]).toEqual([text, canonical]);
+      }
+    }
+    expect(parseSigninGateAddresses("2001:db8::1:0:0:1").addresses).toEqual(["2001:db8::1:0:0:1"]);
   });
 });
 

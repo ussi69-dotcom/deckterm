@@ -938,6 +938,15 @@ test("behind a gate in front of the local proxy, the entry the gate appended cou
     expect((await login("198.51.100.2, 203.0.113.50")).res.status).toBe(302);
     // An entry the person wrote does not move them out of their bucket.
     expect((await login("10.0.0.1, 198.51.100.1, 203.0.113.50")).res.status).toBe(429);
+    // The callback counts the same way, with its own allowance.
+    const callback = (forwardedFor: string) =>
+      send("/auth/callback", { peer: "127.0.0.1", headers: { "x-forwarded-for": forwardedFor } });
+    for (let i = 0; i < 20; i += 1) {
+      expect((await callback("198.51.100.1, 203.0.113.50")).location).not.toBe("/signin.html?reason=rate_limited");
+    }
+    expect((await callback("198.51.100.1, 203.0.113.50")).location).toBe("/signin.html?reason=rate_limited");
+    expect((await callback("198.51.100.2, 203.0.113.50")).location).not.toBe("/signin.html?reason=rate_limited");
+    expect((await callback("10.0.0.1, 198.51.100.1, 203.0.113.50")).location).toBe("/signin.html?reason=rate_limited");
   } finally {
     app = ownApp;
     if (savedMode === undefined) delete process.env.DECKTERM_PUBLISH_MODE;
