@@ -680,6 +680,12 @@ version (without internet access: the steps of section 9.5), then run
 `upgrade.sh`. Bun's install script and the steps of 9.5 put the new program in
 place by renaming it, so the running service keeps its old one until it
 restarts, and the upgrade's own restart starts the new release on the new Bun.
+When the running release is newer than `1.0.0-rc.15`, its `upgrade.sh` checks
+this itself: before it unpacks anything it reads the new release's
+`.bun-version` and refuses when the Bun in `~/.bun` is another version, naming
+the one to install. `--with-installed-bun` upgrades with the installed Bun
+anyway. The `upgrade.sh` of `1.0.0-rc.15` and of earlier releases does not
+check.
 If you upgraded first, update Bun afterwards and restart DeckTerm as the service
 account (`systemctl --user restart deckterm.service`; people's terminals stay).
 `bash ~/apps/deckterm/current/scripts/doctor.sh` warns as long as the `bun` it

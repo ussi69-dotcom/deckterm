@@ -9,6 +9,7 @@ release candidate.
 
 ### Changed
 
+- `scripts/upgrade.sh` reads the Bun version the new release names (`.bun-version`, out of the checked archive) and refuses, before it unpacks anything, when the Bun in `~/.bun` is another version or the archive names none: the new release would be tried and started with the installed one. It says which Bun to install first; `--with-installed-bun` upgrades with the installed Bun anyway. An upgrade is run by the release that is running, so the check works for upgrades that start from this release or a later one; until then the order is in the install guide, section 4.
 - `tests/unit-gate.sh` refuses to start when the `bun` on `PATH` is not the version `.bun-version` names, or when there is none, and says which version it found and where. A test can pass on one version of Bun and fail on another. `DECKTERM_GATE_ANY_BUN=1` runs on the `bun` of `PATH` anyway, for a trial of another version.
 
 ## [1.0.0-rc.15] - 2026-12-20

@@ -3,9 +3,9 @@
 # slice 13). Run it as the account DeckTerm runs under, from the running
 # release:
 #
-#   bash ~/apps/deckterm/current/scripts/upgrade.sh <version> [--require-attestation]
+#   bash ~/apps/deckterm/current/scripts/upgrade.sh <version> [--require-attestation] [--with-installed-bun]
 #   bash ~/apps/deckterm/current/scripts/upgrade.sh --archive <deckterm-<version>.tar.gz> \
-#     --sums <SHA256SUMS> [--require-attestation]
+#     --sums <SHA256SUMS> [--require-attestation] [--with-installed-bun]
 #
 # What it does, in this order, and nothing out of order:
 #   1. gets the release archive and SHA256SUMS: downloads both from the
@@ -18,6 +18,10 @@
 #   4. reads the archive's member list and refuses any link, device or other
 #      special file, any absolute path, any ".." and anything outside the one
 #      top folder deckterm-<version>/, and an archive without MANIFEST.sha256;
+#      then reads the archive's .bun-version and refuses when the Bun in ~/.bun
+#      is not exactly the version it names (the driver tries the release with
+#      that Bun and the service starts it; a release is tested on the Bun it
+#      names); --with-installed-bun upgrades with the installed Bun anyway;
 #   5. unpacks into ~/apps/deckterm/incoming/<version>;
 #   6. runs the RUNNING release's own driver (scripts/deploy_release.sh of the
 #      release "current" points to, never the incoming one's) with
@@ -48,8 +52,8 @@ readonly release_id_pattern='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
 
 usage() {
   cat <<USAGE
-Usage: $0 <version> [--require-attestation]
-       $0 --archive <deckterm-<version>.tar.gz> --sums <SHA256SUMS> [--require-attestation]
+Usage: $0 <version> [--require-attestation] [--with-installed-bun]
+       $0 --archive <deckterm-<version>.tar.gz> --sums <SHA256SUMS> [--require-attestation] [--with-installed-bun]
 
 Upgrades this server's DeckTerm (set up by scripts/install.sh) to a published
 release. With a version it downloads deckterm-<version>.tar.gz and SHA256SUMS
@@ -61,6 +65,11 @@ refuse without that check), and every name in the archive, unpacks it into
 release driver, which backs up the database, tries the new release on the trial
 port and switches only when it answers. Ports and the unit come from
 ~/apps/deckterm/shared/install.json.
+
+The release is tried and started with the Bun in ~/.bun. When that is not
+exactly the version the release names in its .bun-version file, upgrade.sh
+refuses before it unpacks anything: install that Bun first, then run this
+command again. --with-installed-bun upgrades with the installed Bun anyway.
 
 upgrade.sh only installs a release this server does not have yet and that is
 not older than the running one. To go back to an earlier release, use
@@ -94,6 +103,7 @@ sums_arg=""
 archive_given=0
 sums_given=0
 require_attestation=0
+with_installed_bun=0
 while (( $# > 0 )); do
   case "$1" in
     --archive)
@@ -106,6 +116,8 @@ while (( $# > 0 )); do
       sums_arg=$2; sums_given=1; shift 2 ;;
     --require-attestation)
       require_attestation=1; shift ;;
+    --with-installed-bun)
+      with_installed_bun=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
     -*)
@@ -387,6 +399,7 @@ fi
 declare -A seen_members=()
 member_count=0
 manifest_member=0
+runtime_member=0
 while IFS= read -r line; do
   # GNU tar, C quoting: <type><mode> <uid>/<gid> <size> <date> <time> "<name>"...
   # A name with any escape (a quote, a backslash, a control or non-ASCII
@@ -427,6 +440,9 @@ while IFS= read -r line; do
     [[ "$kind" == "-" ]] || refuse "the archive's MANIFEST.sha256 is not a regular file"
     manifest_member=1
   fi
+  if [[ "$path" == "$top/.bun-version" && "$kind" == "-" ]]; then
+    runtime_member=1
+  fi
 done <"$work_dir/members.txt"
 if (( member_count == 0 )); then
   refuse "the archive is empty"
@@ -444,6 +460,73 @@ if [[ ! "$manifest_sha" =~ ^[0-9a-f]{64}$ ]]; then
   refuse "the archive's MANIFEST.sha256 could not be read"
 fi
 say "Checked: $member_count names, all regular files and folders inside $top/, no link; its MANIFEST.sha256 has the SHA-256 $manifest_sha."
+
+# The Bun the release names (runtime_named), read like the manifest straight
+# out of the checked archive file. The driver tries the release with the Bun in
+# ~/.bun and the service starts that one, and a release is tested on exactly
+# the Bun it names. With another version installed this command refuses here,
+# before anything is unpacked, unless --with-installed-bun was given. (These
+# variables have no "bun" in their names: scripts/start-folder.test.ts reads
+# such a word, where a command can start, as a start of Bun.)
+#
+# One version number and nothing else: in the C locale [0-9] is the ten ASCII
+# digits only, and a length is a count of bytes.
+is_version_number() {
+  local LC_ALL=C
+  (( ${#1} <= 32 )) && [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+# Sets version_read to the version number a file holds, or to nothing. The file
+# must be that number and nothing else, with or without one line feed after
+# it. Compared as bytes: a NUL the shell dropped, a space, a carriage return, a
+# second line or a second line feed cannot pass. Never fails: when a step
+# cannot run, nothing was read.
+read_version_file() {
+  local file=$1 line="" sum="" sum_with_lf="" sum_without_lf=""
+  version_read=""
+  IFS= read -r line <"$file" 2>/dev/null || true
+  is_version_number "$line" || return 0
+  sum=$(sha256sum <"$file" 2>/dev/null) || return 0
+  sum_with_lf=$(printf '%s\n' "$line" | sha256sum 2>/dev/null) || return 0
+  sum_without_lf=$(printf '%s' "$line" | sha256sum 2>/dev/null) || return 0
+  if [[ "$sum" =~ ^[0-9a-f]{64} ]] && [[ "$sum" == "$sum_with_lf" || "$sum" == "$sum_without_lf" ]]; then
+    version_read=$line
+  fi
+  return 0
+}
+# At most 65 bytes of each answer are kept; a version number and its line feed
+# are shorter.
+runtime_named=""
+if (( runtime_member == 1 )); then
+  if tar --extract --gzip --to-stdout --file="$work_archive" -- "$top/.bun-version" 2>/dev/null | head -c 65 >"$work_dir/runtime-named"; then
+    read_version_file "$work_dir/runtime-named"
+    runtime_named=$version_read
+  fi
+fi
+# Asked in the running release's folder, as every Bun start of this command.
+# An answer counts only when the question succeeded.
+runtime_installed=""
+if (cd "$script_dir/.." && "$bun_bin" --version) 2>/dev/null | head -c 65 >"$work_dir/runtime-installed"; then
+  read_version_file "$work_dir/runtime-installed"
+  runtime_installed=$version_read
+fi
+if [[ -n "$runtime_installed" ]]; then
+  installed_words="Bun $runtime_installed"
+else
+  installed_words="a Bun that did not tell its version"
+fi
+if [[ -n "$runtime_named" && "$runtime_installed" == "$runtime_named" ]]; then
+  say "Checked: release $version names Bun $runtime_named (.bun-version), and that is the Bun in ~/.bun."
+elif (( with_installed_bun == 1 )); then
+  if [[ -n "$runtime_named" ]]; then
+    say "Not checked: --with-installed-bun was given. Release $version names Bun $runtime_named (.bun-version); it will be tried and started with $installed_words from ~/.bun. A release is tested on the Bun it names, and the doctor warns as long as the two differ."
+  else
+    say "Not checked: --with-installed-bun was given, and the archive has no valid .bun-version file. Release $version will be tried and started with $installed_words from ~/.bun."
+  fi
+elif [[ -z "$runtime_named" ]]; then
+  refuse "the archive has no valid .bun-version file (one version number and a line feed), so the Bun that release $version needs cannot be checked" "use the deckterm-<version>.tar.gz published on the release page. --with-installed-bun upgrades with the Bun in ~/.bun without this check."
+else
+  refuse "release $version names Bun $runtime_named (.bun-version), but ~/.bun holds $installed_words, and the release would be tried and started with that one" "install Bun $runtime_named as this account first (docs/install-dedicated-server.md, section 4, \"When a release names a newer Bun\"), then run this command again. To upgrade with the installed Bun anyway, add --with-installed-bun."
+fi
 
 # ── 5. Unpack ─────────────────────────────────────────────────────────────
 say "Step 5 of 6: unpacking into $incoming_version_dir."

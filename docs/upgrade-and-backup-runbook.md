@@ -392,7 +392,11 @@ The command prints each step as it goes:
 4. It reads the list of names in the archive before unpacking anything, and refuses a link, a device or any other
    special file, an absolute path, a path with `..`, anything outside the one top folder `deckterm-<version>/`, and
    an archive without its `MANIFEST.sha256` (the list of every file with its SHA-256). It also takes the SHA-256 of
-   that manifest straight from the checked archive.
+   that manifest straight from the checked archive. Then it reads the archive's `.bun-version` and refuses when the
+   Bun in `~/.bun` is not exactly the version the release names, or when the archive has no such file with one
+   version number: the driver tries the new release with that Bun and the service starts it. Install the named Bun
+   first (install guide, section 4), then run the command again; `--with-installed-bun` upgrades with the installed
+   Bun anyway, and the doctor then warns as long as the two differ.
 5. It unpacks the archive into `~/apps/deckterm/incoming/<version>`.
 6. It hands over to the release driver of the release that is running now (never the new release's own copy),
    with `REQUIRE_RELEASE_MANIFEST=1` and the manifest's SHA-256. The driver checks every file against the

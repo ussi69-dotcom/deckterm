@@ -179,7 +179,7 @@ const MANIFEST_TEXT = (v: string) => "0".repeat(64) + "  VERSION\n" + "1".repeat
 function makeArchive(
   p: Box,
   version: string,
-  opts: { manifest?: boolean; extra?: (top: string) => void; tarArgs?: string[]; versionLine?: string } = {},
+  opts: { manifest?: boolean; extra?: (top: string) => void; tarArgs?: string[]; versionLine?: string; bunVersion?: string | null } = {},
 ) {
   const top = "deckterm-" + version;
   const dir = join(p.build, version);
@@ -191,6 +191,9 @@ function makeArchive(
   tool(join(dir, top, "scripts", "deploy_release.sh"), INCOMING_DRIVER);
   tool(join(dir, top, "scripts", "rollback_release.sh"), INCOMING_DRIVER);
   if (opts.manifest !== false) writeFileSync(join(dir, top, "MANIFEST.sha256"), MANIFEST_TEXT(version));
+  // The Bun the release names: by default the one that runs this test, which
+  // is also the one in the sandbox's ~/.bun. null: an archive without the file.
+  if (opts.bunVersion !== null) writeFileSync(join(dir, top, ".bun-version"), opts.bunVersion ?? Bun.version + "\n");
   opts.extra?.(join(dir, top));
   const archive = join(p.server, top + ".tar.gz");
   rmSync(archive, { force: true });
@@ -293,7 +296,7 @@ describe("upgrade.sh", () => {
         "SOURCE_DIR", "SYSTEMCTL_BIN", "SYSTEMD_SERVICE", "TARGET_PORT", "XDG_RUNTIME_DIR", "_"].sort(),
     );
     // The driver saw the unpacked tree (top folder stripped).
-    expect(readLog(p, "driver-source.txt").split("\n").filter(Boolean).sort()).toEqual(["MANIFEST.sha256", "VERSION", "backend", "scripts"]);
+    expect(readLog(p, "driver-source.txt").split("\n").filter(Boolean).sort()).toEqual([".bun-version", "MANIFEST.sha256", "VERSION", "backend", "scripts"]);
     // Afterwards: current names the new release, install.json its version, the unpacked copy is gone.
     expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "2.0.0"));
     const record = JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8"));
@@ -303,7 +306,185 @@ describe("upgrade.sh", () => {
     expect(readdirSync(p.tmp)).toEqual([]);
     expect(r.out).toContain("Checked: the SHA-256 of deckterm-2.0.0.tar.gz matches SHA256SUMS (" + a.sum + ").");
     expect(r.out).toContain("Not checked: the GitHub CLI (gh) is not installed.");
+    expect(r.out).toContain("Checked: release 2.0.0 names Bun " + Bun.version + " (.bun-version), and that is the Bun in ~/.bun.");
     expect(r.out).toContain("Done: DeckTerm 2.0.0 is running (current -> releases/2.0.0). Release 1.0.0 stays installed (previous -> releases/1.0.0).");
+  });
+
+  test("a release that names another Bun than the one in ~/.bun is refused before anything is unpacked", () => {
+    const p = sandbox();
+    const a = makeArchive(p, "2.0.0", { bunVersion: "0.0.1\n" });
+    const before = snapshot(p);
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(1);
+    expect(r.err).toContain(
+      "upgrade: refused: release 2.0.0 names Bun 0.0.1 (.bun-version), but ~/.bun holds Bun " + Bun.version + ", and the release would be tried and started with that one",
+    );
+    expect(r.err).toContain("Nothing was installed: the incoming and releases folders and the current link are as they were.");
+    expect(r.err).toContain(
+      'Next: install Bun 0.0.1 as this account first (docs/install-dedicated-server.md, section 4, "When a release names a newer Bun"), then run this command again. To upgrade with the installed Bun anyway, add --with-installed-bun.',
+    );
+    expect(r.out).not.toContain("Step 5 of 6");
+    expect(snapshot(p)).toEqual(before);
+    expect(readLog(p, "driver.log")).toBe("");
+    expect(readdirSync(p.tmp)).toEqual([]);
+    // The downloaded form refuses the same way.
+    const byVersion = run(p, UPGRADE, ["2.0.0"]);
+    expect(byVersion.code).toBe(1);
+    expect(byVersion.err).toContain("upgrade: refused: release 2.0.0 names Bun 0.0.1 (.bun-version), but ~/.bun holds Bun " + Bun.version);
+    expect(snapshot(p)).toEqual(before);
+  });
+
+  test("a Bun in ~/.bun that does not tell its version is not the version the release names", () => {
+    // Stand-ins that are the real Bun for everything but the version question:
+    // no answer; the right answer with a failure; an answer that is more than a version number.
+    const answers: [string, string][] = [
+      ["nothing", "exit 0"],
+      ["the version, then a failure", "echo " + Bun.version + "; exit 1"],
+      ["the version and a word", "echo " + Bun.version + "-debug; exit 0"],
+      ["two lines", "echo " + Bun.version + "; echo " + Bun.version + "; exit 0"],
+      ["the version and a second line feed", "printf '%s\\n\\n' " + Bun.version + "; exit 0"],
+      ["a NUL inside the version, which the shell would drop", "printf '%s\\0%s\\n' " + Bun.version.slice(0, 2) + " " + Bun.version.slice(2) + "; exit 0"],
+      ["the version, then far more", "printf '%s\\n' " + Bun.version + "; head -c 200000 /dev/zero; exit 0"],
+    ];
+    for (const [label, answer] of answers) {
+      const p = sandbox();
+      rmSync(join(p.home, ".bun", "bin", "bun"));
+      tool(join(p.home, ".bun", "bin", "bun"), 'if [[ "${1:-}" == "--version" ]]; then ' + answer + '; fi\nexec ' + JSON.stringify(process.execPath) + ' "$@"');
+      const a = makeArchive(p, "2.0.0");
+      const before = snapshot(p);
+      const r = run(p, UPGRADE, copyIn(p, a));
+      expect([label, r.code]).toEqual([label, 1]);
+      expect(r.err).toContain(
+        "upgrade: refused: release 2.0.0 names Bun " + Bun.version + " (.bun-version), but ~/.bun holds a Bun that did not tell its version, and the release would be tried and started with that one",
+      );
+      expect(snapshot(p)).toEqual(before);
+      expect(readLog(p, "driver.log")).toBe("");
+      // The option goes on, and does not say more than it knows.
+      const forced = run(p, UPGRADE, [...copyIn(p, a), "--with-installed-bun"]);
+      expect([label, forced.code]).toEqual([label, 0]);
+      expect(forced.out).toContain("it will be tried and started with a Bun that did not tell its version from ~/.bun.");
+    }
+  });
+
+  test("when the checksum tool fails while a version is read, the upgrade refuses in words and never just stops", () => {
+    // sha256sum with no file name is what reads the manifest (first such start)
+    // and then compares the two version texts (three starts each). A stand-in
+    // fails at one chosen start.
+    const real = ["/usr/bin/sha256sum", "/bin/sha256sum"].find((path) => existsSync(path))!;
+    for (let failsAt = 2; failsAt <= 7; failsAt++) {
+      const p = sandbox();
+      rmSync(join(p.bin, "sha256sum"));
+      tool(
+        join(p.bin, "sha256sum"),
+        [
+          BOX,
+          "if (( $# == 0 )); then",
+          '  n=$(( $(cat "$box/sum-count" 2>/dev/null || echo 0) + 1 ))',
+          '  echo "$n" >"$box/sum-count"',
+          '  if [[ "$n" == "' + failsAt + '" ]]; then exit 1; fi',
+          "fi",
+          "exec " + real + ' "$@"',
+        ].join("\n"),
+      );
+      const a = makeArchive(p, "2.0.0");
+      const before = snapshot(p);
+      const r = run(p, UPGRADE, copyIn(p, a));
+      expect([failsAt, r.code]).toEqual([failsAt, 1]);
+      expect([failsAt, r.err.includes(
+        failsAt <= 4
+          ? "upgrade: refused: the archive has no valid .bun-version file (one version number and a line feed)"
+          : "upgrade: refused: release 2.0.0 names Bun " + Bun.version + " (.bun-version), but ~/.bun holds a Bun that did not tell its version",
+      )]).toEqual([failsAt, true]);
+      expect(r.err).toContain("Nothing was installed: the incoming and releases folders and the current link are as they were.");
+      expect(snapshot(p)).toEqual(before);
+      expect(readLog(p, "driver.log")).toBe("");
+    }
+    // The stand-in itself changes nothing when it never fails.
+    const p = sandbox();
+    rmSync(join(p.bin, "sha256sum"));
+    tool(join(p.bin, "sha256sum"), "exec " + real + ' "$@"');
+    expect(run(p, UPGRADE, copyIn(p, makeArchive(p, "2.0.0"))).code).toBe(0);
+  });
+
+  test("--with-installed-bun upgrades with the Bun in ~/.bun although the release names another, and says so", () => {
+    const p = sandbox();
+    const a = makeArchive(p, "2.0.0", { bunVersion: "0.0.1\n" });
+    const r = run(p, UPGRADE, [...copyIn(p, a), "--with-installed-bun"]);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(
+      "Not checked: --with-installed-bun was given. Release 2.0.0 names Bun 0.0.1 (.bun-version); it will be tried and started with Bun " + Bun.version +
+        " from ~/.bun. A release is tested on the Bun it names, and the doctor warns as long as the two differ.",
+    );
+    expect(envOf(readLog(p, "driver.log")).BUN_BIN).toBe(join(p.home, ".bun", "bin", "bun"));
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "2.0.0"));
+    // The downloaded form takes the option too, before or after the version.
+    for (const args of [["2.0.0", "--with-installed-bun"], ["--with-installed-bun", "2.0.0"]]) {
+      const d = sandbox();
+      makeArchive(d, "2.0.0", { bunVersion: "0.0.1\n" });
+      const byVersion = run(d, UPGRADE, args);
+      expect(byVersion.code).toBe(0);
+      expect(byVersion.out).toContain("Not checked: --with-installed-bun was given. Release 2.0.0 names Bun 0.0.1 (.bun-version)");
+      expect(readlinkSync(join(d.deploy, "current"))).toBe(join(d.deploy, "releases", "2.0.0"));
+    }
+    // With the named Bun installed the option changes nothing: the check passes and says so.
+    const same = sandbox();
+    const b = makeArchive(same, "2.0.0");
+    const ok = run(same, UPGRADE, ["--with-installed-bun", ...copyIn(same, b)]);
+    expect(ok.code).toBe(0);
+    expect(ok.out).toContain("Checked: release 2.0.0 names Bun " + Bun.version + " (.bun-version), and that is the Bun in ~/.bun.");
+    expect(ok.out).not.toContain("Not checked: --with-installed-bun");
+  });
+
+  test("an archive without a valid .bun-version is refused; --with-installed-bun installs it and says the file is missing", () => {
+    const cases: [string, Parameters<typeof makeArchive>[2]][] = [
+      ["no file", { bunVersion: null }],
+      ["an empty file", { bunVersion: "" }],
+      ["a word", { bunVersion: "latest\n" }],
+      ["two numbers", { bunVersion: "1.4\n" }],
+      ["a version with a suffix", { bunVersion: Bun.version + "-canary\n" }],
+      ["two lines", { bunVersion: Bun.version + "\n" + Bun.version + "\n" }],
+      ["two line feeds", { bunVersion: Bun.version + "\n\n" }],
+      ["a space before", { bunVersion: " " + Bun.version + "\n" }],
+      ["a space after", { bunVersion: Bun.version + " \n" }],
+      ["a carriage return", { bunVersion: Bun.version + "\r\n" }],
+      ["a NUL inside, which the shell would drop", { bunVersion: Bun.version.slice(0, 2) + "\0" + Bun.version.slice(2) + "\n" }],
+      ["a NUL after", { bunVersion: Bun.version + "\0\n" }],
+      ["a wide space after", { bunVersion: Bun.version + "\u2003\n" }],
+      ["spaces up to 64 bytes", { bunVersion: Bun.version + " ".repeat(63 - Bun.version.length) + "\n" }],
+      ["spaces up to 65 bytes", { bunVersion: Bun.version + " ".repeat(64 - Bun.version.length) + "\n" }],
+      ["the version, then far more than 65 bytes", { bunVersion: Bun.version + "\n" + "x".repeat(200_000) }],
+      ["a number of 40 digits", { bunVersion: "1.4." + "5".repeat(40) + "\n" }],
+      ["a folder of that name", { bunVersion: null, extra: (top) => mkdirSync(join(top, ".bun-version")) }],
+    ];
+    for (const [label, opts] of cases) {
+      const p = sandbox();
+      const a = makeArchive(p, "2.0.0", opts);
+      const before = snapshot(p);
+      const r = run(p, UPGRADE, copyIn(p, a));
+      expect([label, r.code]).toEqual([label, 1]);
+      expect([label, r.err.includes("upgrade: refused: the archive has no valid .bun-version file (one version number and a line feed), so the Bun that release 2.0.0 needs cannot be checked")]).toEqual([label, true]);
+      expect(r.err).toContain("--with-installed-bun upgrades with the Bun in ~/.bun without this check.");
+      expect(snapshot(p)).toEqual(before);
+      expect(readLog(p, "driver.log")).toBe("");
+    }
+    const p = sandbox();
+    const a = makeArchive(p, "2.0.0", { bunVersion: null });
+    const r = run(p, UPGRADE, [...copyIn(p, a), "--with-installed-bun"]);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(
+      "Not checked: --with-installed-bun was given, and the archive has no valid .bun-version file. Release 2.0.0 will be tried and started with Bun " + Bun.version + " from ~/.bun.",
+    );
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "2.0.0"));
+  });
+
+  test("a .bun-version is one version number with or without its line feed, and this checkout's own file is in that form", () => {
+    const p = sandbox();
+    const a = makeArchive(p, "2.0.0", { bunVersion: Bun.version });
+    const r = run(p, UPGRADE, copyIn(p, a));
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("Checked: release 2.0.0 names Bun " + Bun.version + " (.bun-version), and that is the Bun in ~/.bun.");
+    // What a release built from this checkout carries.
+    expect(readFileSync(join(repoRoot, ".bun-version"), "utf8")).toMatch(/^[0-9]+\.[0-9]+\.[0-9]+\n$/);
   });
 
   test("a wrong checksum refuses and leaves incoming, releases and current untouched", () => {
