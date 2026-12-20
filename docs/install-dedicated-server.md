@@ -766,6 +766,23 @@ finish it says where the reason is, as the upgrade does (the lines above, or
 `journalctl --user -u deckterm.service -n 200 --no-pager` when the release did not
 start or did not answer).
 
+**A rollback does not change Bun.** The service starts the Bun in `~/.bun`, so
+after a rollback the older release runs on the Bun that is installed. That may
+be a newer one, installed for the release you left (section 4, "When a release
+names a newer Bun"), while a release is tested on exactly the Bun it names in
+`.bun-version`. When the two differ, `rollback.sh` says so after "Done", with
+both versions, and `bash ~/apps/deckterm/current/scripts/doctor.sh` warns as
+long as they differ. To run the older release on the Bun it names, install that
+version as the service account with the command of section 1.1 (without
+internet access: the steps of section 9.5), then restart DeckTerm
+(`systemctl --user restart deckterm.service`; people's terminals stay): the
+running service keeps the Bun it was started with until then. When the rollback
+does not finish and the two differ, it names both versions before "Next:". When
+the comparison cannot run it says "Not checked:" and why. These lines only
+inform: they never stop a rollback. A rollback is run by the release that is
+running, and the `rollback.sh` of `1.0.0-rc.15` and of earlier releases says
+nothing about Bun.
+
 ## 6. Remove DeckTerm
 
 ```bash

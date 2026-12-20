@@ -97,10 +97,14 @@ const RECORD = {
   createdFiles: [],
 };
 
-function installRelease(releases: string, id: string) {
+// bunVersion: the text of the release's .bun-version. By default it names the
+// Bun that runs this test, which is also the one in the sandbox's ~/.bun.
+// null: a release without the file.
+function installRelease(releases: string, id: string, bunVersion: string | null = Bun.version + "\n") {
   const dir = join(releases, id);
   mkdirSync(join(dir, "scripts"), { recursive: true });
   writeFileSync(join(dir, "RELEASE_ID"), id + "\n");
+  if (bunVersion !== null) writeFileSync(join(dir, ".bun-version"), bunVersion);
   tool(join(dir, "scripts", "deploy_release.sh"), FAKE_DRIVER);
   tool(join(dir, "scripts", "rollback_release.sh"), FAKE_ROLLBACK);
   return dir;
@@ -844,6 +848,194 @@ describe("rollback.sh", () => {
     expect(none.code).toBe(1);
     expect(none.err).toContain("this server has no install record DeckTerm's installer wrote");
     expect(readLog(p, "rollback.log")).toBe("");
+  });
+
+  // A rollback does not change Bun: the service starts the one in ~/.bun, and
+  // the release it goes back to may name another. The lines only inform.
+  const outLines = (text: string) => text.split("\n").filter((line) => line !== "");
+  const returnLine = (p: Box) => "To return to it: bash " + join(p.deploy, "current") + "/scripts/rollback.sh 1.0.0";
+  const NOT_FINISHED = (code: number) => [
+    "rollback: the rollback did not finish (exit " + code + "); current -> releases/1.0.0. install.json is unchanged.",
+    'Where the reason is: the lines above name the check that stopped it. When release 0.9.0 did not start or did not answer ("Rollback target failed health or identity verification" above), the reason is not in these lines but in the service\'s own log: journalctl --user -u deckterm.service -n 200 --no-pager',
+  ];
+  const NEXT = "Next: read the lines above; a missing or incompatible schema contract means that release cannot use the current database.";
+  const NO_VALID_FILE =
+    "Not checked: release 0.9.0 has no valid .bun-version file (one version number and a line feed), so the Bun in ~/.bun was not compared with the one it names.";
+  const NO_ANSWER =
+    "Not checked: the Bun in ~/.bun did not tell its version, so it was not compared with Bun " + Bun.version + ", which release 0.9.0 names (.bun-version).";
+  /** Release 0.9.0 as the previous release, with this .bun-version (see installRelease). */
+  const previousRelease = (p: Box, bunVersion?: string | null, extra?: (dir: string) => void) => {
+    const dir = installRelease(join(p.deploy, "releases"), "0.9.0", bunVersion);
+    extra?.(dir);
+    symlinkSync(dir, join(p.deploy, "previous"));
+    return dir;
+  };
+
+  test("a release that names the Bun in ~/.bun, with or without the line feed: no line about Bun, and no temporary folder is left", () => {
+    for (const text of [Bun.version + "\n", Bun.version]) {
+      const p = sandbox();
+      previousRelease(p, text);
+      const r = run(p, ROLLBACK, []);
+      expect(r.code).toBe(0);
+      expect(r.all).not.toContain(".bun-version");
+      expect(r.all).not.toContain("does not change Bun");
+      expect(outLines(r.out).at(-1)).toBe(returnLine(p));
+      expect(readdirSync(p.tmp)).toEqual([]);
+    }
+  });
+
+  test("a release that names another Bun than the one in ~/.bun: the rollback succeeds and says so after its Done lines", () => {
+    const p = sandbox();
+    previousRelease(p, "0.0.1\n");
+    const r = run(p, ROLLBACK, []);
+    expect(r.code).toBe(0);
+    expect(outLines(r.out).slice(-3)).toEqual([
+      returnLine(p),
+      "A rollback does not change Bun: release 0.9.0 names Bun 0.0.1 (.bun-version), and ~/.bun, where the service starts it, holds Bun " + Bun.version +
+        ". A release is tested on the Bun it names, and the doctor warns as long as the two differ.",
+      'To run release 0.9.0 on Bun 0.0.1: install that version as this account (docs/install-dedicated-server.md, section 5, "A rollback does not change Bun"), then restart DeckTerm, which keeps the Bun it was started with until then (people\'s terminals stay): systemctl --user restart deckterm.service',
+    ]);
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "0.9.0"));
+    expect(JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8"))).toEqual({ ...RECORD, version: "0.9.0" });
+    expect(readdirSync(p.tmp)).toEqual([]);
+    // The section the two lines name is in the install guide, under "5. Roll back".
+    const guide = readFileSync(join(repoRoot, "docs", "install-dedicated-server.md"), "utf8");
+    const rollBack = guide.slice(guide.indexOf("\n## 5. Roll back\n"), guide.indexOf("\n## 6. "));
+    expect(rollBack).toContain("**A rollback does not change Bun.**");
+  });
+
+  test("a .bun-version that is not one version number, or none: one Not checked line, and the rollback still succeeds", () => {
+    const file = (text: string | Buffer) => (dir: string) => writeFileSync(join(dir, ".bun-version"), text);
+    const forms: [string, (dir: string) => void][] = [
+      ["no file", () => {}],
+      ["an empty file", file("")],
+      ["a word after the number", file(Bun.version + "-debug\n")],
+      ["two lines", file(Bun.version + "\n" + Bun.version + "\n")],
+      ["a second line feed", file(Bun.version + "\n\n")],
+      ["a carriage return", file(Bun.version + "\r\n")],
+      ["a NUL inside the version, which the shell would drop", file(Buffer.from(Bun.version.slice(0, 2) + "\0" + Bun.version.slice(2) + "\n"))],
+      ["the version, then far more", file(Bun.version + "\n" + "x".repeat(200000))],
+      ["a link to a valid file", (dir) => {
+        writeFileSync(join(dir, "elsewhere"), Bun.version + "\n");
+        symlinkSync(join(dir, "elsewhere"), join(dir, ".bun-version"));
+      }],
+      ["a folder", (dir) => mkdirSync(join(dir, ".bun-version"))],
+    ];
+    for (const [label, make] of forms) {
+      const p = sandbox();
+      previousRelease(p, null, make);
+      const r = run(p, ROLLBACK, []);
+      expect([label, r.code]).toEqual([label, 0]);
+      expect([label, outLines(r.out).slice(-2)]).toEqual([label, [returnLine(p), NO_VALID_FILE]]);
+      expect([label, readdirSync(p.tmp)]).toEqual([label, []]);
+    }
+  });
+
+  test("a Bun that does not tell its version, a checksum tool that fails, no temporary folder: Not checked, and never a stopped rollback", () => {
+    // Stand-ins that are the real Bun for everything but the version question.
+    const answers: [string, string][] = [
+      ["nothing", "exit 0"],
+      ["the version, then a failure", "echo " + Bun.version + "; exit 1"],
+      ["the version and a word", "echo " + Bun.version + "-debug; exit 0"],
+      ["two lines", "echo " + Bun.version + "; echo " + Bun.version + "; exit 0"],
+      ["the version, then far more", "printf '%s\\n' " + Bun.version + "; head -c 200000 /dev/zero; exit 0"],
+    ];
+    for (const [label, answer] of answers) {
+      const p = sandbox();
+      previousRelease(p);
+      rmSync(join(p.home, ".bun", "bin", "bun"));
+      tool(join(p.home, ".bun", "bin", "bun"), 'if [[ "${1:-}" == "--version" ]]; then ' + answer + '; fi\nexec ' + JSON.stringify(process.execPath) + ' "$@"');
+      const r = run(p, ROLLBACK, []);
+      expect([label, r.code]).toEqual([label, 0]);
+      expect([label, outLines(r.out).slice(-2)]).toEqual([label, [returnLine(p), NO_ANSWER]]);
+      expect([label, readdirSync(p.tmp)]).toEqual([label, []]);
+    }
+
+    // sha256sum with no file name compares the two version texts (three starts
+    // each). A stand-in fails at one chosen start; one that never fails adds nothing.
+    const real = ["/usr/bin/sha256sum", "/bin/sha256sum"].find((path) => existsSync(path))!;
+    for (let failsAt = 1; failsAt <= 7; failsAt++) {
+      const p = sandbox();
+      previousRelease(p);
+      rmSync(join(p.bin, "sha256sum"));
+      tool(
+        join(p.bin, "sha256sum"),
+        [
+          BOX,
+          "if (( $# == 0 )); then",
+          '  n=$(( $(cat "$box/sum-count" 2>/dev/null || echo 0) + 1 ))',
+          '  echo "$n" >"$box/sum-count"',
+          '  if [[ "$n" == "' + failsAt + '" ]]; then exit 1; fi',
+          "fi",
+          "exec " + real + ' "$@"',
+        ].join("\n"),
+      );
+      const r = run(p, ROLLBACK, []);
+      expect([failsAt, r.code]).toEqual([failsAt, 0]);
+      const expected = failsAt <= 3 ? [returnLine(p), NO_VALID_FILE] : failsAt <= 6 ? [returnLine(p), NO_ANSWER] : [returnLine(p)];
+      expect([failsAt, outLines(r.out).slice(-expected.length)]).toEqual([failsAt, expected]);
+      expect([failsAt, r.all.includes("Not checked")]).toEqual([failsAt, failsAt <= 6]);
+      // A failed start ends the reading of that text only: the other one is still read.
+      expect([failsAt, readFileSync(join(p.root, "sum-count"), "utf8").trim()]).toEqual([failsAt, String(failsAt <= 3 ? failsAt + 3 : Math.min(failsAt, 6))]);
+      expect([failsAt, readdirSync(p.tmp)]).toEqual([failsAt, []]);
+    }
+
+    // No temporary folder: the reason, whatever the release names.
+    const p = sandbox();
+    previousRelease(p, "0.0.1\n");
+    rmSync(join(p.bin, "mktemp"));
+    tool(join(p.bin, "mktemp"), "exit 1");
+    const r = run(p, ROLLBACK, []);
+    expect(r.code).toBe(0);
+    expect(outLines(r.out).slice(-2)).toEqual([
+      returnLine(p),
+      "Not checked: the Bun in ~/.bun was not compared with the one release 0.9.0 names: a temporary folder could not be made.",
+    ]);
+  });
+
+  test("when the rollback did not finish and the release names another Bun: both versions before the Next line, and the exit stays", () => {
+    const p = sandbox();
+    previousRelease(p, "0.0.1\n");
+    writeFileSync(join(p.root, "rollback-exit"), "3");
+    const r = run(p, ROLLBACK, []);
+    expect(r.code).toBe(3);
+    expect(outLines(r.err).slice(-4)).toEqual([
+      ...NOT_FINISHED(3),
+      "A rollback does not change Bun: release 0.9.0 names Bun 0.0.1 (.bun-version), and ~/.bun, where the service starts it, holds Bun " + Bun.version +
+        ' (docs/install-dedicated-server.md, section 5, "A rollback does not change Bun").',
+      NEXT,
+    ]);
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "1.0.0"));
+    expect(JSON.parse(readFileSync(join(p.deploy, "shared", "install.json"), "utf8"))).toEqual(RECORD);
+    expect(readdirSync(p.tmp)).toEqual([]);
+
+    // The same Bun, nothing to compare, or a release that is not installed: the lines as before.
+    for (const [bunVersion, args] of [[undefined, []], [null, []], [undefined, ["0.8.0"]]] as [string | null | undefined, string[]][]) {
+      const q = sandbox();
+      previousRelease(q, bunVersion);
+      writeFileSync(join(q.root, "rollback-exit"), "3");
+      const same = run(q, ROLLBACK, args);
+      expect(same.code).toBe(3);
+      expect(same.all).not.toContain(".bun-version");
+      expect(outLines(same.err).at(-1)).toBe(NEXT);
+      expect(readdirSync(q.tmp)).toEqual([]);
+    }
+  });
+
+  test("rollback.sh reads a version with upgrade.sh's own two functions, line for line", () => {
+    const part = (script: string) => {
+      const text = readFileSync(script, "utf8");
+      const end = "    version_read=$line\n  fi\n  return 0\n}\n";
+      const from = text.indexOf("# One version number and nothing else:");
+      const to = text.indexOf(end, from);
+      expect(from).toBeGreaterThan(-1);
+      expect(to).toBeGreaterThan(from);
+      expect(text.indexOf("read_version_file() {", to)).toBe(-1);
+      return text.slice(from, to + end.length);
+    };
+    expect(part(UPGRADE)).toContain("\nis_version_number() {\n");
+    expect(part(UPGRADE)).toContain("\nread_version_file() {\n");
+    expect(part(ROLLBACK)).toBe(part(UPGRADE));
   });
 });
 

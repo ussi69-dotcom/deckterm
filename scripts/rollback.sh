@@ -17,6 +17,10 @@
 # it. When its settings file names this account and it differs from the copy
 # of the release now running, the end of a successful rollback says that this
 # needs no action; it only prints and never changes the exit status.
+#
+# Bun is outside the release too: the service starts the one in ~/.bun. When
+# that is not the version the release it went back to names (.bun-version),
+# the end of the rollback says so; that only prints as well.
 set -euo pipefail
 unset CDPATH # with it, a relative cd looks in other folders first and prints the one it chose
 umask 077
@@ -122,6 +126,70 @@ if ! { [[ -f "$script_dir/root-helper-lines.sh" && ! -L "$script_dir/root-helper
   }
 fi
 
+# A rollback does not change Bun either. The release it goes back to is started
+# with the Bun in ~/.bun, and that may be the newer one the release it leaves
+# needed. A release is tested on exactly the Bun it names in .bun-version, so
+# after the rollback this command compares the two and says when they differ.
+# It only prints and never changes the exit status. is_version_number and
+# read_version_file are upgrade.sh's, line for line (scripts/upgrade.test.ts
+# compares the two copies). (These variables have no "bun" in their names:
+# scripts/start-folder.test.ts reads such a word, where a command can start,
+# as a start of Bun.)
+#
+# One version number and nothing else: in the C locale [0-9] is the ten ASCII
+# digits only, and a length is a count of bytes.
+is_version_number() {
+  local LC_ALL=C
+  (( ${#1} <= 32 )) && [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+# Sets version_read to the version number a file holds, or to nothing. The file
+# must be that number and nothing else, with or without one line feed after
+# it. Compared as bytes: a NUL the shell dropped, a space, a carriage return, a
+# second line or a second line feed cannot pass. Never fails: when a step
+# cannot run, nothing was read.
+read_version_file() {
+  local file=$1 line="" sum="" sum_with_lf="" sum_without_lf=""
+  version_read=""
+  IFS= read -r line <"$file" 2>/dev/null || true
+  is_version_number "$line" || return 0
+  sum=$(sha256sum <"$file" 2>/dev/null) || return 0
+  sum_with_lf=$(printf '%s\n' "$line" | sha256sum 2>/dev/null) || return 0
+  sum_without_lf=$(printf '%s' "$line" | sha256sum 2>/dev/null) || return 0
+  if [[ "$sum" =~ ^[0-9a-f]{64} ]] && [[ "$sum" == "$sum_with_lf" || "$sum" == "$sum_without_lf" ]]; then
+    version_read=$line
+  fi
+  return 0
+}
+# Sets runtime_named (the Bun a release folder names) and runtime_installed
+# (the Bun in ~/.bun), each to a version number or to nothing, and
+# runtime_problem when neither could be read. Never fails.
+runtime_compare() {
+  local release_dir=$1 work=""
+  runtime_named=""
+  runtime_installed=""
+  runtime_problem=""
+  if ! work=$(mktemp -d "${TMPDIR:-/tmp}/deckterm-rollback.XXXXXX" 2>/dev/null) || [[ -z "$work" || ! -d "$work" ]]; then
+    runtime_problem="a temporary folder could not be made"
+    return 0
+  fi
+  # At most 65 bytes of each text are kept; a version number and its line feed
+  # are shorter. Only a regular file that is not a link is opened.
+  if [[ -f "$release_dir/.bun-version" && ! -L "$release_dir/.bun-version" ]] &&
+    { head -c 65 <"$release_dir/.bun-version" >"$work/runtime-named"; } 2>/dev/null; then
+    read_version_file "$work/runtime-named"
+    runtime_named=$version_read
+  fi
+  # Asked in the folder of the release this command belongs to, as every Bun
+  # start of this command. An answer counts only when the question succeeded.
+  if { (cd "$script_dir/.." && "$bun_bin" --version) | head -c 65 >"$work/runtime-installed"; } 2>/dev/null; then
+    read_version_file "$work/runtime-installed"
+    runtime_installed=$version_read
+  fi
+  rm -f -- "$work/runtime-named" "$work/runtime-installed" 2>/dev/null || true
+  rmdir -- "$work" 2>/dev/null || true
+  return 0
+}
+
 if ! record_text=$(record_command read "$install_record" 2>&1); then
   refuse "this server has no install record DeckTerm's installer wrote ($record_text)" "rollback.sh works only on a server set up by scripts/install.sh (or registered with its --adopt)."
 fi
@@ -195,6 +263,17 @@ if (( rollback_status == 0 )) && [[ "$now_dir" == "$releases_real/$target_releas
   fi
   say "Done: DeckTerm $target_release is running (current -> releases/$target_release). Release $active_release stays installed (previous -> releases/$active_release)."
   say "To return to it: bash $current_link/scripts/rollback.sh $active_release"
+  runtime_compare "$releases_real/$target_release"
+  if [[ -n "$runtime_problem" ]]; then
+    say "Not checked: the Bun in ~/.bun was not compared with the one release $target_release names: $runtime_problem."
+  elif [[ -z "$runtime_named" ]]; then
+    say "Not checked: release $target_release has no valid .bun-version file (one version number and a line feed), so the Bun in ~/.bun was not compared with the one it names."
+  elif [[ -z "$runtime_installed" ]]; then
+    say "Not checked: the Bun in ~/.bun did not tell its version, so it was not compared with Bun $runtime_named, which release $target_release names (.bun-version)."
+  elif [[ "$runtime_installed" != "$runtime_named" ]]; then
+    say "A rollback does not change Bun: release $target_release names Bun $runtime_named (.bun-version), and ~/.bun, where the service starts it, holds Bun $runtime_installed. A release is tested on the Bun it names, and the doctor warns as long as the two differ."
+    say "To run release $target_release on Bun $runtime_named: install that version as this account (docs/install-dedicated-server.md, section 5, \"A rollback does not change Bun\"), then restart DeckTerm, which keeps the Bun it was started with until then (people's terminals stay): systemctl --user restart $unit"
+  fi
   helper_check "$releases_real/$target_release/scripts/broker" "$target_release"
   if [[ -n "$helper_problem" ]]; then
     say "Not checked: the root helper installed on this server was not compared with release $target_release's copy: $helper_problem."
@@ -214,6 +293,10 @@ if (( rollback_status == 0 )) && [[ "$now_dir" == "$releases_real/$target_releas
 fi
 printf 'rollback: the rollback did not finish (exit %s); current -> releases/%s. install.json is unchanged.\n' "$rollback_status" "$now_release" >&2
 printf 'Where the reason is: the lines above name the check that stopped it. When release %s did not start or did not answer ("Rollback target failed health or identity verification" above), the reason is not in these lines but in the service'"'"'s own log: journalctl --user -u %s -n 200 --no-pager\n' "$target_release" "$unit" >&2
+runtime_compare "$releases_real/$target_release"
+if [[ -n "$runtime_named" && -n "$runtime_installed" && "$runtime_installed" != "$runtime_named" ]]; then
+  printf 'A rollback does not change Bun: release %s names Bun %s (.bun-version), and ~/.bun, where the service starts it, holds Bun %s (docs/install-dedicated-server.md, section 5, "A rollback does not change Bun").\n' "$target_release" "$runtime_named" "$runtime_installed" >&2
+fi
 printf 'Next: read the lines above; a missing or incompatible schema contract means that release cannot use the current database.\n' >&2
 if (( rollback_status == 0 )); then
   exit 1
