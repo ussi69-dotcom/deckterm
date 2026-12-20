@@ -670,6 +670,21 @@ line. `upgrade.sh` only moves forward: a release that is already installed or
 older than the running one is refused (use `rollback.sh`). Every step and what
 each check proves: `docs/upgrade-and-backup-runbook.md`, section 8.
 
+**When a release names a newer Bun.** `upgrade.sh` installs DeckTerm's own
+files. It does not change Bun: the release driver tries and starts the new
+release with the Bun that is already in `~/.bun`. The releases up to
+`1.0.0-rc.14` name Bun 1.3.5 in `.bun-version`; `1.0.0-rc.15` names 1.4.5, which
+fixes two security advisories of Bun's maintainers (`CHANGELOG.md`). Update Bun
+first, as the service account, with the command of section 1.1 for the new
+version (without internet access: the steps of section 9.5), then run
+`upgrade.sh`. Bun's install script and the steps of 9.5 put the new program in
+place by renaming it, so the running service keeps its old one until it
+restarts, and the upgrade's own restart starts the new release on the new Bun.
+If you upgraded first, update Bun afterwards and restart DeckTerm as the service
+account (`systemctl --user restart deckterm.service`; people's terminals stay).
+`bash ~/apps/deckterm/current/scripts/doctor.sh` warns as long as the `bun` it
+finds is not the version the release names.
+
 With per-user isolation the root helper is not part of the release (section 7).
 When its settings file names the service account, the upgrade compares it with
 the new release's copy at the end. When they match it prints "Checked: the root
