@@ -71,6 +71,14 @@ reaches it. `tests/unit-gate.sh` runs the same tests with
 - a short temporary folder (the path of a tmux socket must stay under 100
   characters) with a state folder in it that does not exist yet.
 
+The script first asks the `bun` on `PATH` for its version and refuses to start
+when that is not the version in `.bun-version`, or when there is no `bun`: a
+test can pass on one version of Bun and fail on another, and a run on another
+version says nothing about the release. Where the machine's default `bun` is
+another version, put the folder of the pinned one first on `PATH`.
+`DECKTERM_GATE_ANY_BUN=1` runs on the `bun` of `PATH` whatever its version, for
+a trial of a version before `.bun-version` names it.
+
 Afterwards the script fails when the tests' home holds a `.deckterm` folder: a
 test then started DeckTerm without naming a state folder, and with your own
 home it would have been the live one. CI runs `bun run test:unit` directly,
