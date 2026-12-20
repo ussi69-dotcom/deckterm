@@ -58,12 +58,14 @@ export type BrokerSpawnOptions = BrokerExecContext & {
    * argv attack surface. Ignored by `spawn` (which hands the child a PTY).
    */
   stdin?: string;
-  /** The PTY handle to hand the child (Bun.Terminal). */
-  terminal?: unknown;
+  /** The PTY handle to hand the child. */
+  terminal?: Bun.Terminal;
+  /** Bun.spawn's exit callback: no exit code after a signal, and the signal
+   *  as a number or a name. */
   onExit?: (
     proc: Subprocess,
-    exitCode: number,
-    signalCode?: number | null,
+    exitCode: number | null,
+    signalCode: number | NodeJS.Signals | null,
   ) => void;
 };
 
@@ -136,7 +138,6 @@ export function brokerSpawn(
     // env_reset strips ours; the sanitized env is defense in depth so service
     // secrets never reach sudo even if env_reset were misconfigured.
     env: sanitizeTerminalEnv(process.env),
-    // @ts-expect-error - terminal option is Bun 1.3.5+ API, not yet in bun-types
     terminal: opts.terminal,
     onExit: opts.onExit,
   });

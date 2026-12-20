@@ -116,7 +116,7 @@ async function sandbox() {
   await tool(p.bin, "flock", "exit 0");
   await tool(p.bin, "rsync", "exit 0");
   await mkdir(join(p.home, ".bun", "bin"), { recursive: true });
-  await tool(join(p.home, ".bun", "bin"), "bun", "echo 1.3.5");
+  await tool(join(p.home, ".bun", "bin"), "bun", "echo 1.4.5");
   // The tree to install: the real templates and root script, a stand-in driver.
   for (const rel of [
     ".bun-version",

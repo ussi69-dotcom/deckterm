@@ -11,13 +11,7 @@ import { TmuxTerminalBackend } from "./tmux-terminal-backend";
 // DeckTerm's, so wheel reports and arrow keys travel the browser-input path.
 
 const TMUX_AVAILABLE = Boolean(Bun.which("tmux"));
-const BunTerminal = (Bun as any).Terminal as
-  | (new (opts: {
-      cols: number;
-      rows: number;
-      data: (terminal: unknown, data: string | Uint8Array) => void;
-    }) => { write(data: string): void; close(): void })
-  | undefined;
+const BunTerminal = Bun.Terminal as typeof Bun.Terminal | undefined;
 const CAN_ATTACH = TMUX_AVAILABLE && typeof BunTerminal === "function";
 
 type Fixture = {

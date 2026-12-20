@@ -7,8 +7,10 @@ import {
   rename,
   rm,
   symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -707,4 +709,43 @@ test("runChecks stops when stillAllowed refuses and records the rest as not run"
   expect(results[2]?.stderr).toBe(
     "Not run: access to this folder was withdrawn while the checks were running",
   );
+});
+
+test("deleteTask leaves nothing of the task's folder when its files vanish while it is removed", async () => {
+  const projectRoot = await createTempDir();
+  const stateDir = await createTempDir();
+  const runner = createTaskRunner({
+    stateDir,
+    resolveAllowedPath: async (value) =>
+      value === projectRoot ? projectRoot : null,
+    runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+  });
+
+  for (let round = 0; round < 8; round++) {
+    const task = await runner.createTask(
+      {
+        title: "Vanishing files " + round,
+        description: "Something else removes files of the folder meanwhile.",
+        projectRoot,
+        workerProvider: "codex",
+        judgeProvider: "codex",
+        useWorktree: false,
+      },
+      { ownerId: "user-1" },
+    );
+    const names = Array.from({ length: 300 }, (_, index) => "note-" + index);
+    await Promise.all(
+      names.map((name) => writeFile(join(task.taskDir, name), "x")),
+    );
+    // Another writer removes the same files one by one while the delete runs.
+    const other = (async () => {
+      for (const name of names) {
+        await unlink(join(task.taskDir, name)).catch(() => {});
+      }
+    })();
+    await runner.deleteTask(task.id, { ownerId: "user-1" });
+    const leftAfterDelete = existsSync(task.taskDir);
+    await other;
+    expect(leftAfterDelete).toBe(false);
+  }
 });

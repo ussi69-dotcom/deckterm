@@ -11,6 +11,11 @@ if ! command -v bun >/dev/null 2>&1; then
   exit 1
 fi
 
+# Bun keeps a cache of the files it has transpiled in the home folder
+# (~/.bun/install/cache/@t@, for every file of 4 KB or more); the doctor
+# writes nothing, so Bun starts without that cache.
+export BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+
 # --no-env-file: Bun must not load a .env from the current folder into the
 # doctor's environment; the doctor reads the settings file itself.
 # --config=/dev/null: Bun would otherwise read a bunfig.toml from the current

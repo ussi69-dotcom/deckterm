@@ -51,7 +51,11 @@ test("a killed process releases the ownership lock without stale-file deletion",
     [
       process.execPath,
       "-e",
-      `import {acquireStateOwnership} from ${JSON.stringify(module)}; acquireStateOwnership(${JSON.stringify(dir)}); console.log('LOCKED'); setInterval(()=>{},1000);`,
+      // The child keeps the handle, as the server and the tools do: the lock
+      // lives as long as its database object, and a garbage collection ends an
+      // object that nothing holds. Without the handle this test raced with the
+      // child's collector.
+      `import {acquireStateOwnership} from ${JSON.stringify(module)}; globalThis.lease = acquireStateOwnership(${JSON.stringify(dir)}); console.log('LOCKED'); setInterval(()=>{},1000);`,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );

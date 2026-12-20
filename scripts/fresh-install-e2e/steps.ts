@@ -359,8 +359,8 @@ const DROP_IN_VALUE = /^[A-Za-z0-9._:\/=-]+$/;
  * TEST SCAFFOLDING: the drop-in the job writes after the install so the
  * service sends its one Cloudflare key fetch to the job's mock edge. It is
  * never part of the installer or a release. BUN_OPTIONS reaches the Bun that
- * "bun run start" starts, and --preload= must be one word: Bun 1.3.5 ignores
- * the start command when the path follows after a space.
+ * "bun run start" starts, and --preload= must be one word: Bun (1.3.5 and
+ * 1.4.5 alike) ignores the start command when the path follows after a space.
  */
 export function testOnlyDropIn(values: { preloadPath: string; caCertPath: string; jwksFrom: string; jwksTo: string }): string {
   for (const [name, value] of Object.entries(values)) {

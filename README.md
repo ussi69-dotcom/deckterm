@@ -103,11 +103,11 @@ not with `su` or `sudo -u`) and run these in its home folder:
 
 ```bash
 cd ~
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.14/deckterm-1.0.0-rc.14.tar.gz
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.14/SHA256SUMS
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.15/deckterm-1.0.0-rc.15.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.15/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf deckterm-1.0.0-rc.14.tar.gz
-cd deckterm-1.0.0-rc.14
+tar -xzf deckterm-1.0.0-rc.15.tar.gz
+cd deckterm-1.0.0-rc.15
 bash scripts/install.sh --guide
 ```
 
@@ -118,7 +118,7 @@ bash scripts/install.sh --guide
 | 3. a company | Microsoft Entra ID sign-in, behind your own reverse proxy | an app registration in Entra, a key and certificate made on this server (install guide, section 8.3), and nginx or another TLS proxy |
 
 This is a release candidate. The installer never runs as root and never downloads
-anything: it needs Bun 1.3.5 in the account's home, and it prints the one short
+anything: it needs Bun 1.4.5 in the account's home, and it prints the one short
 root step for an administrator to run. With a Unix account per person, the
 administrator first puts a root-owned copy of the release in place; the
 installer prints those commands too. `sha256sum` shows that the download is

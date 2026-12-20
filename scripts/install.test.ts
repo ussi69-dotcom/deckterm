@@ -39,8 +39,8 @@ function facts(over: Partial<InstallFacts> = {}, existing: Partial<InstallFacts[
     platform: "linux",
     systemd: true,
     userManager: true,
-    bun: { path: HOME + "/.bun/bin/bun", version: "1.3.5" },
-    pinnedBunVersion: "1.3.5",
+    bun: { path: HOME + "/.bun/bin/bun", version: "1.4.5" },
+    pinnedBunVersion: "1.4.5",
     tmux: { path: "/usr/bin/tmux", versionOutput: "tmux 3.4" },
     tools: {
       systemctl: "/usr/bin/systemctl",
@@ -343,7 +343,7 @@ describe("other machine checks", () => {
 
   test("a missing or wrong Bun is refused with the documented command, which the installer never runs", () => {
     const lines = refusals(planInstall(facts({ bun: { path: HOME + "/.bun/bin/bun", version: null } }), flags()));
-    expect(lines.some((r) => r.includes('bash -s "bun-v1.3.5"') && r.includes("never runs it"))).toBe(true);
+    expect(lines.some((r) => r.includes('bash -s "bun-v1.4.5"') && r.includes("never runs it"))).toBe(true);
     expect(planInstall(facts({ bun: { path: HOME + "/.bun/bin/bun", version: "1.3.4" } }), flags()).status).toBe("refused");
   });
 

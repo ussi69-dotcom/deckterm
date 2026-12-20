@@ -101,10 +101,10 @@ can add the daily backup (`--with-backup`, section 3).
   file `.bun-version` of the release, installed as the service account in its
   home folder (`~/.bun`), because the service unit starts `~/.bun/bin/bun`. The
   documented command (https://bun.com/docs/installation), for the version in
-  `.bun-version` (1.3.5 at the time of writing), run as the service account:
+  `.bun-version` (1.4.5 at the time of writing), run as the service account:
 
   ```bash
-  curl -fsSL https://bun.com/install | bash -s "bun-v1.3.5"
+  curl -fsSL https://bun.com/install | bash -s "bun-v1.4.5"
   ```
 
   Bun's install script needs `unzip`; a minimal server may lack it
@@ -144,12 +144,12 @@ downloaded files and the unpacked folder; the service runs its own copy in
 
 ```bash
 cd ~
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.14/deckterm-1.0.0-rc.14.tar.gz
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.14/SHA256SUMS
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.15/deckterm-1.0.0-rc.15.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.15/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
-`sha256sum -c` must print `deckterm-1.0.0-rc.14.tar.gz: OK`: the archive arrived
+`sha256sum -c` must print `deckterm-1.0.0-rc.15.tar.gz: OK`: the archive arrived
 whole. These lines name one release by its version. The releases so far are
 release candidates (pre-releases), which GitHub's "latest release" link does
 not show; https://github.com/ussi69-dotcom/deckterm/releases lists every
@@ -159,15 +159,15 @@ additionally proves which workflow of the repository built the archive, from
 which tag, with the same options `upgrade.sh` uses (section 4):
 
 ```bash
-gh attestation verify deckterm-1.0.0-rc.14.tar.gz --repo ussi69-dotcom/deckterm \
+gh attestation verify deckterm-1.0.0-rc.15.tar.gz --repo ussi69-dotcom/deckterm \
   --signer-workflow ussi69-dotcom/deckterm/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.0-rc.14 --deny-self-hosted-runners
+  --source-ref refs/tags/v1.0.0-rc.15 --deny-self-hosted-runners
 ```
 
 **Unpack it and start the guided installer:**
 
 ```bash
-tar -xzf deckterm-1.0.0-rc.14.tar.gz && cd deckterm-1.0.0-rc.14
+tar -xzf deckterm-1.0.0-rc.15.tar.gz && cd deckterm-1.0.0-rc.15
 bash scripts/install.sh --guide
 ```
 
@@ -670,6 +670,21 @@ line. `upgrade.sh` only moves forward: a release that is already installed or
 older than the running one is refused (use `rollback.sh`). Every step and what
 each check proves: `docs/upgrade-and-backup-runbook.md`, section 8.
 
+**When a release names a newer Bun.** `upgrade.sh` installs DeckTerm's own
+files. It does not change Bun: the release driver tries and starts the new
+release with the Bun that is already in `~/.bun`. The releases up to
+`1.0.0-rc.14` name Bun 1.3.5 in `.bun-version`; `1.0.0-rc.15` names 1.4.5, which
+fixes two security advisories of Bun's maintainers (`CHANGELOG.md`). Update Bun
+first, as the service account, with the command of section 1.1 for the new
+version (without internet access: the steps of section 9.5), then run
+`upgrade.sh`. Bun's install script and the steps of 9.5 put the new program in
+place by renaming it, so the running service keeps its old one until it
+restarts, and the upgrade's own restart starts the new release on the new Bun.
+If you upgraded first, update Bun afterwards and restart DeckTerm as the service
+account (`systemctl --user restart deckterm.service`; people's terminals stay).
+`bash ~/apps/deckterm/current/scripts/doctor.sh` warns as long as the `bun` it
+finds is not the version the release names.
+
 With per-user isolation the root helper is not part of the release (section 7).
 When its settings file names the service account, the upgrade compares it with
 the new release's copy at the end. When they match it prints "Checked: the root
@@ -822,10 +837,10 @@ which features are unavailable under it, and what survives a restart:
    ```bash
    sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm
    cd /usr/local/src/deckterm
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.14/deckterm-1.0.0-rc.14.tar.gz
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.14/SHA256SUMS
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.15/deckterm-1.0.0-rc.15.tar.gz
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.15/SHA256SUMS
    sudo sha256sum -c SHA256SUMS
-   sudo tar -xzf deckterm-1.0.0-rc.14.tar.gz --strip-components=1
+   sudo tar -xzf deckterm-1.0.0-rc.15.tar.gz --strip-components=1
    ```
 
    On a server without internet access, copy the release archive and its
@@ -2026,12 +2041,12 @@ whatever those programs reach; that list is theirs to make, not DeckTerm's.
 **Bun without internet access.** A Bun release is one program in a zip file,
 and Bun's install script does no more than download that file and unpack it. On
 a machine with internet access, download the file for the server's processor
-and the checksum list of the same release (replace `1.3.5` with the version in
+and the checksum list of the same release (replace `1.4.5` with the version in
 the release's `.bun-version`):
 
 ```bash
-curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.3.5/bun-linux-x64.zip
-curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.3.5/SHASUMS256.txt
+curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
+curl -fLO https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/SHASUMS256.txt
 ```
 
 `bun-linux-x64.zip` is for a 64-bit Intel or AMD processor with AVX2

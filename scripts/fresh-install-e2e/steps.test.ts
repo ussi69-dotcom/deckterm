@@ -78,8 +78,8 @@ function freshFacts(over: Partial<InstallFacts> = {}, existing: Partial<InstallF
     platform: "linux",
     systemd: true,
     userManager: false,
-    bun: { path: HOME + "/.bun/bin/bun", version: "1.3.5" },
-    pinnedBunVersion: "1.3.5",
+    bun: { path: HOME + "/.bun/bin/bun", version: "1.4.5" },
+    pinnedBunVersion: "1.4.5",
     tmux: { path: null, versionOutput: null },
     tools: {
       systemctl: "/usr/bin/systemctl",
@@ -164,13 +164,13 @@ describe("the job follows the guide", () => {
 
   test("the Bun command is the guide's, for the version in .bun-version", () => {
     const command = documentedBunCommand(readFileSync(join(repoRoot, ".bun-version"), "utf8"));
-    expect(command).toBe('curl -fsSL https://bun.com/install | bash -s "bun-v1.3.5"');
+    expect(command).toBe('curl -fsSL https://bun.com/install | bash -s "bun-v1.4.5"');
     expect(guide.includes(command)).toBe(true);
     expect(() => documentedBunCommand("latest")).toThrow();
   });
 
   test("the Bun command gets one more attempt when the first fails or times out, and the job log says why", async () => {
-    const command = documentedBunCommand("1.3.5\n");
+    const command = documentedBunCommand("1.4.5\n");
     // Each attempt is the documented command itself, unchanged, under timeout(1).
     expect(S.bunAttemptArgv(command)).toEqual(["timeout", "--kill-after=5", "55", "bash", "-c", command]);
     // Two attempts and the version check fit the step's own limit.

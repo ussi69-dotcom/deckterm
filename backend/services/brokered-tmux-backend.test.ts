@@ -117,7 +117,7 @@ test("createSession assembles new-session with broker identity + session name", 
 
 test("attach spawns a PTY attach-session through the broker", async () => {
   const b = backend();
-  const term = {};
+  const term = {} as Bun.Terminal;
   await b.attach("deckterm_decktermdev_s1", {
     cwd: "/home/alice",
     cols: 100,
@@ -588,7 +588,7 @@ test("raw backend attach with exec spawns the pty profile through the broker", a
     cwd: "/home/alice",
     cols: 80,
     rows: 24,
-    terminal: {},
+    terminal: {} as Bun.Terminal,
     exec: { uid: 2000, gid: 2000, osUsername: "alice" },
   });
   const spawn = calls.find((c) => c.fn === "brokerSpawn");
@@ -608,7 +608,7 @@ test("raw backend kill routes a brokered session through brokerKill", async () =
     cwd: "/home/alice",
     cols: 80,
     rows: 24,
-    terminal: {},
+    terminal: {} as Bun.Terminal,
     exec: { uid: 2000, gid: 2000, osUsername: "alice" },
   });
   calls.length = 0;
@@ -776,7 +776,7 @@ test("liveness is unknown on exit 71 or a timeout", async () => {
 test("the pipe is not re-armed when #{pane_pipe} is 1", async () => {
   const { b } = backendWith(3);
   execResult = { code: 0, stdout: "1\n", stderr: "" };
-  await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} });
+  await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} as Bun.Terminal });
   expect(execArgs()).toContainEqual(["display-message", "-t", S1, "-p", "#{pane_pipe}"]);
   expect(execArgs().filter((a) => a[0] === "pipe-pane")).toHaveLength(0);
 
@@ -802,7 +802,7 @@ test("the pipe is not re-armed when #{pane_pipe} is 1", async () => {
 test("the pipe is armed once when #{pane_pipe} is 0, and not at all when it cannot be read", async () => {
   const { b } = backendWith(3);
   execResult = { code: 0, stdout: "0\n", stderr: "" };
-  await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} });
+  await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} as Bun.Terminal });
   const args = execArgs();
   const asked = args.findIndex((a) => a[0] === "display-message");
   const armed = args.findIndex((a) => a[0] === "pipe-pane");
@@ -812,7 +812,7 @@ test("the pipe is armed once when #{pane_pipe} is 0, and not at all when it cann
 
   calls.length = 0;
   execResult = { code: 71, stdout: "", stderr: "not permitted" };
-  await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} });
+  await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} as Bun.Terminal });
   expect(execArgs().filter((a) => a[0] === "pipe-pane")).toHaveLength(0);
 });
 
@@ -825,7 +825,7 @@ test("the pipe is neither asked about nor armed without a true proof of the serv
   ] as ((uid: number) => Promise<Facts | null>)[]) {
     calls.length = 0;
     const { b, verifyCalls } = backendWith(3, verify);
-    await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} });
+    await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} as Bun.Terminal });
     expect(verifyCalls).toEqual([[2000]]);
     expect(execArgs().filter((a) => a[0] === "display-message")).toHaveLength(0);
     expect(execArgs().filter((a) => a[0] === "pipe-pane")).toHaveLength(0);
@@ -1013,7 +1013,7 @@ test("only new-session sends the terminal's folder; every other tmux call sends 
     "a@example.com",
   );
   const name = session.sessionName;
-  await b.attach(name, { cwd: folder, cols: 80, rows: 24, terminal: {} });
+  await b.attach(name, { cwd: folder, cols: 80, rows: 24, terminal: {} as Bun.Terminal });
   await b.capture(name);
   await b.sessionExists(name);
   await b.sessionLiveness(name);
@@ -1036,7 +1036,7 @@ test("after a restart the pane's folder is not sent with the attach or its calls
   const { b } = backendWith(3);
   execResult = { code: 0, stdout: "0\n", stderr: "" };
   // The folder the person's pane reported, which may since have been removed.
-  await b.attach(S1, { cwd: "/home/alice/removed", cols: 80, rows: 24, terminal: {} });
+  await b.attach(S1, { cwd: "/home/alice/removed", cols: 80, rows: 24, terminal: {} as Bun.Terminal });
   await b.kill(S1);
   const tmuxCalls = calls.filter(
     (c) => (c.fn === "brokerExec" || c.fn === "brokerSpawn") && c.opts.profile === "tmux",

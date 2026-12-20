@@ -202,7 +202,7 @@ test("download lines: a placeholder, a file with no download line, a missing fil
   const text = [
     "It downloads deckterm-<version>.tar.gz and SHA256SUMS.",
     "bash upgrade.sh --archive <folder>/deckterm-<version>.tar.gz --sums <folder>/SHA256SUMS",
-    "Bun 1.3.5 at the time of writing; DeckTerm 0.9.0 was older.",
+    "Bun 1.4.5 at the time of writing; DeckTerm 0.9.0 was older.",
   ].join("\n");
   expect(checkReleaseMetadata(pkg("1.0.0-rc.2"), okHeadings, { documents: { [GUIDE]: text, "README.md": "# DeckTerm\n", "OTHER.md": null } })).toEqual([]);
 });
