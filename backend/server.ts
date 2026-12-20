@@ -36,6 +36,7 @@ import {
   unlinkAnswerSeconds,
 } from "./services/slow-answers";
 import {
+  CommandStartError,
   GROUP_OUTPUT_MAX_BYTES,
   runCommandGroup,
   type GroupCommandResult,
@@ -7174,6 +7175,8 @@ export function setChangeFailedRetryMsForTests(ms: number): void {
 let gitNetworkTimeoutMs = 30_000;
 // Tests: told the process group of each direct git call as it starts.
 let gitGroupObserver: ((pgid: number) => void) | undefined;
+// Tests: a stand-in for the start of each direct git call.
+let gitSpawnForTests: Parameters<typeof runCommandGroup>[1]["spawn"];
 /** For tests: a shorter limit for network git, and an observer of the
  *  process group of each direct git call. */
 /**
@@ -7217,9 +7220,11 @@ export function gitCallResult(
 export function setGitCallSeamsForTests(seams: {
   networkTimeoutMs?: number;
   onGitGroup?: (pgid: number) => void;
+  spawn?: Parameters<typeof runCommandGroup>[1]["spawn"];
 }): void {
   if (seams.networkTimeoutMs !== undefined) gitNetworkTimeoutMs = seams.networkTimeoutMs;
   gitGroupObserver = seams.onGitGroup;
+  gitSpawnForTests = seams.spawn;
 }
 
 /**
@@ -18073,22 +18078,44 @@ export function createWebApp(
     // most about 2 s later; before, git alone got SIGTERM and a surviving
     // helper kept its stderr open, so the call never answered
     // (services/bounded-command.ts, runCommandGroup).
-    const result = await runCommandGroup(
-      ["git", ...hardened.argv],
-      {
-        cwd,
-        // Git writes keep the user's repo hooks: user code, so no service
-        // secrets (terminal-env.ts).
-        env: {
-          ...sanitizeTerminalEnv(process.env),
-          GIT_TERMINAL_PROMPT: "0",
-          ...hardened.env,
-          ...extraEnv,
+    let result: GroupCommandResult;
+    try {
+      result = await runCommandGroup(
+        ["git", ...hardened.argv],
+        {
+          cwd,
+          // Git writes keep the user's repo hooks: user code, so no service
+          // secrets (terminal-env.ts).
+          env: {
+            ...sanitizeTerminalEnv(process.env),
+            GIT_TERMINAL_PROMPT: "0",
+            ...hardened.env,
+            ...extraEnv,
+          },
+          timeoutMs,
+          onStart: gitGroupObserver,
+          ...(gitSpawnForTests ? { spawn: gitSpawnForTests } : {}),
         },
-        timeoutMs,
-        onStart: gitGroupObserver,
-      },
-    );
+      );
+    } catch (error) {
+      // git was never started. When the folder to start it in is gone (it was
+      // there when the route checked the path, and a terminal removed or
+      // renamed it since), that is a failed git call for the person, answered
+      // as the routes answer one, and no server error. Any other failure to
+      // start, and an error while the output was read, stays an error.
+      if (
+        error instanceof CommandStartError &&
+        !(await stat(cwd).then((entry) => entry.isDirectory(), () => false))
+      ) {
+        return {
+          ok: false,
+          output: "",
+          stderr: "git was not run: the folder no longer exists",
+          code: 128,
+        };
+      }
+      throw error;
+    }
     const { ok, stderr } = gitCallResult(result, timeoutMs);
     return { ok, output: result.stdout, stderr, code: result.code };
   }

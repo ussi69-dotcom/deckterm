@@ -5,13 +5,14 @@ import {
   GIT_TOP_CHANGED_MESSAGE,
   GIT_TOP_UNKNOWN_MESSAGE,
 } from "./git-readonly";
+import { rmSync } from "node:fs";
 import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
   initializeFoundationState,
 } from "./services/foundation-state";
-import { runCommandGroup } from "./services/bounded-command";
+import { CommandStartError, runCommandGroup } from "./services/bounded-command";
 
 // Git action endpoints (push/pull/fetch/discard/stash/branch) share the
 // module-level foundation-state singleton, so this file runs as its own
@@ -2229,6 +2230,83 @@ test("a fetch from a remote that never answers ends soon after its limit and lea
     remote.stop();
   }
 }, 20_000);
+
+test("a folder that goes away between the path check and the git call is a failed git call, not a server error", async () => {
+  await git(allowedRoot, "init", "-q", "-b", "main", "vanishing");
+  const vanishing = join(allowedRoot, "vanishing");
+  let starts = 0;
+  // The stand-in removes the folder right before each real start: the route's
+  // check of the path has passed, and Bun.spawn finds no folder to start in.
+  setGitCallSeamsForTests({
+    networkTimeoutMs: 30_000,
+    spawn: (argv, options) => {
+      starts++;
+      rmSync(vanishing, { recursive: true, force: true });
+      return Bun.spawn(argv, options as any) as any;
+    },
+  });
+  try {
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/git/stash?cwd=${encodeURIComponent(vanishing)}`),
+    );
+    expect(await res.json()).toEqual({
+      error: "Git stash failed",
+      message: "git was not run: the folder no longer exists",
+    });
+    expect(res.status).toBe(400);
+    expect(starts).toBeGreaterThan(0);
+  } finally {
+    setGitCallSeamsForTests({ networkTimeoutMs: 30_000 });
+  }
+});
+
+test("a git call that cannot start although its folder is there is still a server error", async () => {
+  let starts = 0;
+  setGitCallSeamsForTests({
+    networkTimeoutMs: 30_000,
+    spawn: () => {
+      starts++;
+      throw new Error("no start, for another reason");
+    },
+  });
+  try {
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/git/stash?cwd=${encodeURIComponent(repo)}`),
+    );
+    expect(res.status).toBe(500);
+    expect(starts).toBeGreaterThan(0);
+  } finally {
+    setGitCallSeamsForTests({ networkTimeoutMs: 30_000 });
+  }
+  // And with the seam taken out the same call answers.
+  const after = await app.fetch(
+    new Request(`http://deckterm.test/api/git/stash?cwd=${encodeURIComponent(repo)}`),
+  );
+  expect(after.status).toBe(200);
+});
+
+test("a command that cannot start throws a CommandStartError with Bun's error as its cause", async () => {
+  const missing = join(allowedRoot, "no-such-folder");
+  const error = await runCommandGroup(["git", "--version"], { cwd: missing, timeoutMs: 5_000 }).then(
+    () => null,
+    (e: unknown) => e,
+  );
+  expect(error).toBeInstanceOf(CommandStartError);
+  expect(((error as Error).cause as { code?: string }).code).toBe("ENOENT");
+  expect((error as Error).message).toContain("ENOENT");
+  const standInError = new Error("the stand-in does not start");
+  const viaStandIn = await runCommandGroup(["git", "never-runs"], {
+    timeoutMs: 5_000,
+    spawn: () => {
+      throw standInError;
+    },
+  }).then(
+    () => null,
+    (e: unknown) => e,
+  );
+  expect(viaStandIn).toBeInstanceOf(CommandStartError);
+  expect((viaStandIn as Error).cause).toBe(standInError);
+});
 
 test("a git call that ends in time is read exactly as before", async () => {
   // A byte order mark, a non-ASCII letter, stderr and an exit code.

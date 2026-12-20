@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- A folder that is removed or renamed in the moment between the check of its path and the start of git gave the Git panel a server error (500). The call now fails like any other git call, with the message "git was not run: the folder no longer exists".
+
 ### Changed
 
 - The lock that keeps a second DeckTerm process or maintenance command off a state folder now holds on to itself until it is released or the process ends. Before, it lived only as long as the caller kept the handle it was given; the server and every command of DeckTerm did keep it.
