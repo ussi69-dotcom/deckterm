@@ -24,8 +24,10 @@
 // invited", "too many attempts", "busy" and "signed out" pages.
 //
 // Nothing here logs, stores or answers a raw handle except the Set-Cookie
-// header that hands a new one to its browser. The callback logs nothing at
-// all, so its query string (code, state) never reaches a log.
+// header that hands a new one to its browser. A sign-in in progress travels
+// only sealed, in its own browser's cookie (signin-cookie.ts); its values are
+// never logged, stored or answered. The callback logs nothing at all, so its
+// query string (code, state) never reaches a log.
 
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -34,10 +36,9 @@ import {
   AUTH_SESSION_TOUCH_INTERVAL_MS,
   LOGIN_TRANSACTION_LIFETIME_MS,
   revokeAllSessions,
-  consumeLoginTransaction,
-  createLoginTransaction,
   createSession,
   lookupSession,
+  lookupSessionPerson,
   revokeAllSessionsForUser,
   revokeForeignFingerprints,
   revokeSession,
@@ -53,14 +54,29 @@ import {
   writeAuditEvent,
 } from "./foundation-state";
 import type { OidcConfig } from "./oidc-config";
-import { createSigninLimits, signinClientAddress } from "./signin-limits";
+import { sameSecret } from "./same-secret";
+import {
+  SIGNIN_COOKIE,
+  createSigninCookieSealer,
+  createSigninReplayList,
+  sameSigninState,
+  signinCookieHeader,
+} from "./signin-cookie";
+import {
+  createSigninLimits,
+  signinAddressKey,
+  signinClientAddress,
+} from "./signin-limits";
 import { allowSlowAnswer } from "./slow-answers";
 
 /** The session cookie (design 5.3). The __Host- prefix makes the browser
  * refuse it unless it is Secure, host-only and on Path=/. */
 export const OIDC_SESSION_COOKIE = "__Host-deckterm_session";
-/** The sign-in-in-progress cookie of slice O5b (design 5.2 step 1); sign-out
- * clears it too (design 5.5). */
+/** The sign-in-in-progress cookie of earlier releases: a handle to a row in
+ * a table on the server. Nothing sets it any more; a browser that still
+ * brings one (a sign-in started before the upgrade) is told to sign in again
+ * and the cookie is cleared, and sign-out clears it too (design 5.5). The
+ * cookie that replaced it is SIGNIN_COOKIE (signin-cookie.ts). */
 export const OIDC_LOGIN_COOKIE = "__Host-deckterm_login";
 /** Sent by the page only within 60 s of a real input event (design 5.3). It
  * grants nothing; it only lets the request extend the idle time. */
@@ -131,6 +147,9 @@ export type OidcHttpDeps = Readonly<{
   /** Slice O6: told the row id of a session sign-out just ended, so that its
    * terminal sockets close at once (design 5.4, 5.5). */
   sessionEnded?: (sessionId: string) => void;
+  /** Tests only: how many taken sign-ins the replay list remembers (default
+   * SIGNIN_REPLAY_LIST_MAX, 200,000), so a test can make it forget one. */
+  signinReplayMax?: number;
 }>;
 
 const COOKIE_ATTRIBUTES = "Path=/; HttpOnly; Secure; SameSite=Lax";
@@ -164,17 +183,19 @@ export function sessionCookieHeader(
   return `${OIDC_SESSION_COOKIE}=${value.handle}; Max-Age=${maxAge}; ${COOKIE_ATTRIBUTES}`;
 }
 
-/** Clears the sign-in-in-progress cookie with the attributes O5b sets it with. */
+/** Clears the old sign-in-in-progress cookie (OIDC_LOGIN_COOKIE) with the
+ * attributes earlier releases set it with. */
 export function clearedLoginCookieHeader(): string {
   return `${OIDC_LOGIN_COOKIE}=; Max-Age=0; ${COOKIE_ATTRIBUTES}`;
 }
 
-/** Sets the sign-in-in-progress cookie (design 5.2 step 1): the transaction
- * handle, for as long as the transaction lives (10 minutes). */
-export function loginCookieHeader(handle: string): string {
-  if (!HANDLE.test(handle)) throw new TypeError("not a transaction handle");
-  const maxAge = Math.floor(LOGIN_TRANSACTION_LIFETIME_MS / 1000);
-  return `${OIDC_LOGIN_COOKIE}=${handle}; Max-Age=${maxAge}; ${COOKIE_ATTRIBUTES}`;
+/** Whether a Cookie header carries any cookie of this name. */
+function hasCookie(cookieHeader: string | null | undefined, name: string): boolean {
+  if (!cookieHeader) return false;
+  return cookieHeader.split(";").some((part) => {
+    const separator = part.indexOf("=");
+    return separator >= 0 && part.slice(0, separator).trim() === name;
+  });
 }
 
 /** The one value of a cookie, or null when it is missing or there are two. */
@@ -282,12 +303,31 @@ function noStore(c: Context): void {
   c.header("Cache-Control", "no-store");
 }
 
-/** No good session: an API call gets 401 signin_required, anything else is
- * sent to sign in. */
+/** The request modes a browser names in Sec-Fetch-Mode for a request that
+ * is not a navigation (W3C Fetch Metadata Request Headers, section 2.2). */
+const NOT_A_NAVIGATION = new Set(["cors", "no-cors", "same-origin", "websocket"]);
+
+/**
+ * No good session: an API call gets 401 signin_required. A request that says
+ * it is not a navigation (a script, a picture, a stylesheet, the service
+ * worker's file, a fetch) gets a plain 401 too: a redirect to /auth/login
+ * would start a sign-in nobody sees, count against the sign-in allowance and
+ * set a new sign-in cookie, which a browser stores even on the answer to a
+ * script (RFC 6265 section 3) and which would then replace the cookie of a
+ * sign-in under way in another tab. Everything else is sent to sign in: a
+ * navigation, a request without Sec-Fetch-Mode (an older browser, a
+ * command-line client, a plain-HTTP address, where browsers do not send it)
+ * and a value that is not one of the known modes, which the specification
+ * says to ignore.
+ */
 export function signInRequired(c: Context): Response {
   noStore(c);
   if (c.req.path.startsWith("/api/")) {
     return c.json({ error: "Sign-in required", reason: "signin_required" }, 401);
+  }
+  const mode = c.req.header("sec-fetch-mode");
+  if (mode !== undefined && NOT_A_NAVIGATION.has(mode)) {
+    return c.text("Sign-in required.", 401);
   }
   return c.redirect(loginRedirectLocation(c.req.url), 302);
 }
@@ -424,7 +464,10 @@ export function registerOidcAuthRoutes(app: Hono, deps: OidcHttpDeps): void {
     } finally {
       deps.sessionEnded?.(session.id);
     }
+    // Both sign-in-in-progress cookies, the current one and the one of
+    // earlier releases.
     c.header("Set-Cookie", sessionCookieHeader(null), { append: true });
+    c.header("Set-Cookie", signinCookieHeader(null), { append: true });
     c.header("Set-Cookie", clearedLoginCookieHeader(), { append: true });
     const redirect = deps.client
       ? await deps.client.signOutUrl(signedOutAddress(deps.config))
@@ -549,9 +592,11 @@ function revokeWithAuditRow(
 }
 
 /**
- * Start-up step in OIDC mode (design 5.6): ends every session and deletes
- * every sign-in in progress of another configuration, with one audit row
- * when anything ended.
+ * Start-up step in OIDC mode (design 5.6): ends every session of another
+ * configuration and deletes the rows of another configuration that earlier
+ * releases left in the table of sign-ins in progress, with one audit row
+ * when anything ended. A sign-in in progress in a cookie cannot outlive the
+ * start: the process makes a new key (signin-cookie.ts).
  */
 export function revokeSessionsOfOtherConfigurations(
   db: Database,
@@ -569,9 +614,10 @@ export function revokeSessionsOfOtherConfigurations(
  * Start-up step of a server whose company sign-in is OFF (design 7.1, review
  * R3 F2): ends every sign-in session that is not yet revoked (reason
  * config_changed: the sign-in configuration changed, to none) and deletes
- * every sign-in in progress, with one audit row when anything ended. So a
- * session cannot come back when sign-in is later switched on again with the
- * same configuration (same fingerprint). On a server that never used company
+ * every row earlier releases left in the table of sign-ins in progress, with
+ * one audit row when anything ended. So a session cannot come back when
+ * sign-in is later switched on again with the same configuration (same
+ * fingerprint). On a server that never used company
  * sign-in both tables are empty: one read each, no write, no audit row.
  */
 export function revokeSessionsWithoutSignIn(
@@ -738,14 +784,48 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
   const client = deps.client;
   if (!client) return;
   const limits = createSigninLimits({ now: () => deps.clock().getTime() });
+  // One key ring and one replay list per set of routes: one per process in
+  // production, so a restart ends every sign-in in progress (its cookie can
+  // no longer be opened: server_restarted).
+  const sealer = createSigninCookieSealer({ now: () => deps.clock().getTime() });
+  const replay = createSigninReplayList({ max: deps.signinReplayMax });
 
-  const addressOf = (c: Context) =>
-    signinClientAddress({
-      peer: peerAddress(c),
-      forwardedFor: c.req.header("x-forwarded-for"),
-      publishMode: deps.publishMode?.(),
-      gateAddresses: deps.config.signinGateAddresses,
-    });
+  /** The key a sign-in request counts against (signin-limits.ts): its
+   * client address, an IPv6 address by its /64. The deny-row caps count
+   * against the same key. */
+  const keyOf = (c: Context) =>
+    signinAddressKey(
+      signinClientAddress({
+        peer: peerAddress(c),
+        forwardedFor: c.req.header("x-forwarded-for"),
+        publishMode: deps.publishMode?.(),
+        gateAddresses: deps.config.signinGateAddresses,
+      }),
+    );
+
+  /** The person whose extra sign-in allowance a request may use once its key's
+   * own allowance is spent (signin-limits.ts, allowAttempt): from the session
+   * cookie the browser brings, the person of that handle's row in any state
+   * (live, expired, revoked), as "person " and the SHA-256 (hex) of the JSON
+   * array of issuer and subject, so no subject is ever a table key or part of
+   * a log line. null for no cookie, two of them, a value that is not a
+   * handle, a row without a person or no row, and for any database error:
+   * then the request is refused as one without a cookie. Called only when the
+   * key's allowance is spent, so an ordinary request makes no lookup. */
+  const personOf = (c: Context, db: Database) => (): string | null => {
+    try {
+      const handle = readSessionHandle(c.req.header("cookie"));
+      if (handle === null) return null;
+      const person = lookupSessionPerson(db, handle);
+      if (person === null) return null;
+      const digest = createHash("sha256")
+        .update(JSON.stringify([person.issuer, person.subject]), "utf8")
+        .digest("hex");
+      return `person ${digest}`;
+    } catch {
+      return null;
+    }
+  };
 
   /** One auth.signin.suppressed row for a minute that ended with deny rows
    * held back (design 5.1). */
@@ -765,8 +845,8 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
 
   /** A deny row with the reason only (never a code, state, name or object
    * ID), within the caps of signin-limits.ts. */
-  function auditRefusal(db: Database, address: string, reason: string, now: Date): void {
-    if (!limits.allowDenyRow(address)) return;
+  function auditRefusal(db: Database, key: string, reason: string, now: Date): void {
+    if (!limits.allowDenyRow(key)) return;
     writeAuditEvent(db, {
       actorUserId: null,
       action: "auth.signin",
@@ -777,33 +857,18 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
     });
   }
 
-  /** One row when a new sign-in pushed out the oldest ones in progress: the
-   * count only, within the caps of signin-limits.ts. */
-  function auditEvicted(db: Database, address: string, evicted: number, now: Date): void {
-    if (!limits.allowDenyRow(address)) return;
-    writeAuditEvent(db, {
-      actorUserId: null,
-      action: "auth.signin.evicted",
-      resourceType: "auth_session",
-      decision: "deny",
-      reason: "table_full",
-      data: { evicted },
-      now,
-    });
-  }
-
   app.get("/auth/login", async (c) => {
     const db = await deps.db();
     const now = deps.clock();
-    const address = addressOf(c);
+    const key = keyOf(c);
     reportSuppressed(db, now);
-    if (!limits.allowAttempt("login", address)) {
-      auditRefusal(db, address, "rate_limited", now);
+    if (!limits.allowAttempt("login", key, personOf(c, db))) {
+      auditRefusal(db, key, "rate_limited", now);
       return c.html(tooManyAttemptsPageHtml(), 429);
     }
     const start = await client.startSignIn();
     if (!start.ok) {
-      auditRefusal(db, address, start.reason, now);
+      auditRefusal(db, key, start.reason, now);
       return c.redirect(signinFailureLocation(start.reason), 302);
     }
     // Kept only when it is a same-site path (I13) in plain ASCII.
@@ -815,64 +880,128 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
       PRINTABLE_ASCII.test(requested)
         ? requested
         : null;
-    const stored = createLoginTransaction(db, {
-      transaction: start.transaction,
-      returnTo,
-      fingerprint: deps.config.fingerprint,
-      now,
-    });
-    if (!stored.ok) {
-      auditRefusal(db, address, "internal_error", now);
+    // The sign-in in progress goes to this browser only, sealed: nothing is
+    // stored on the server, so no other request can push it out or end it.
+    // A return_to of the allowed length whose characters JSON must escape
+    // (double quotes, say) can make the sealed value too long for the cookie;
+    // then the sign-in goes on without it and the person lands on "/". Only
+    // when sealing without it fails too is the sign-in refused.
+    let sealed: string | null = null;
+    const createdAt = now.getTime();
+    for (const keptReturnTo of returnTo === null ? [null] : [returnTo, null]) {
+      try {
+        sealed = await sealer.seal(
+          {
+            state: start.transaction.state,
+            nonce: start.transaction.nonce,
+            codeVerifier: start.transaction.codeVerifier,
+            returnTo: keptReturnTo,
+            createdAt,
+            expiresAt: createdAt + LOGIN_TRANSACTION_LIFETIME_MS,
+          },
+          deps.config.fingerprint,
+        );
+        break;
+      } catch {
+        // Tried once more without the return_to, if there was one.
+      }
+    }
+    if (sealed === null) {
+      auditRefusal(db, key, "internal_error", now);
       return c.redirect(signinFailureLocation("internal_error"), 302);
     }
-    // A full table made room by dropping its oldest sign-in in progress
-    // (design 5.1). That is worth a row, inside the same caps as the deny
-    // rows: someone may be filling the table on purpose.
-    if (stored.evicted > 0) auditEvicted(db, address, stored.evicted, now);
-    c.header("Set-Cookie", loginCookieHeader(stored.handle), { append: true });
+    c.header("Set-Cookie", signinCookieHeader(sealed), { append: true });
+    // The cookie of a sign-in started before an upgrade can never be used.
+    if (hasCookie(c.req.header("cookie"), OIDC_LOGIN_COOKIE)) {
+      c.header("Set-Cookie", clearedLoginCookieHeader(), { append: true });
+    }
     return c.redirect(start.authorizationUrl, 302);
   });
 
-  /** Design 5.2 steps 3 to 7; one outcome, never a throw. */
+  /** Design 5.2 steps 3 to 7; one outcome, never a throw. progress.ended is
+   * set when the sign-in in progress is over and its cookie must go. key is
+   * what the callback's allowance counts against; only a callback about to
+   * ask the identity provider uses it. */
   async function completeSignIn(
     c: Context,
     db: Database,
+    key: string,
     progress: { ended: boolean },
   ): Promise<CallbackOutcome> {
     const refused = (reason: string): CallbackOutcome => ({ kind: "refused", reason });
     try {
       const fingerprint = deps.config.fingerprint;
-      const handle = readSingleCookie(c.req.header("cookie"), OIDC_LOGIN_COOKIE);
-      if (!handle) return refused("state_invalid");
-      // Single use: the row is deleted by the statement that reads it, and
-      // only when the state of this answer is the row's own (review R3, F6):
-      // another tab's answer or a made-up address leaves it in place.
-      const taken = consumeLoginTransaction(db, handle, {
-        now: deps.clock(),
-        fingerprint,
-        state: new URL(c.req.url).searchParams.get("state"),
-      });
-      if (taken.ok || taken.reason === "expired" || taken.reason === "config_changed") {
-        progress.ended = true;
-      }
-      if (!taken.ok) {
+      const cookieHeader = c.req.header("cookie");
+      const sealed = readSingleCookie(cookieHeader, SIGNIN_COOKIE);
+      if (!sealed) {
+        // No usable sign-in cookie. A browser that brings the cookie of a
+        // sign-in started before an upgrade is told that DeckTerm restarted
+        // (the route clears that cookie); anything else is state_invalid. A
+        // sign-in cookie that is there but cannot be used (an empty value, or
+        // two of them) can never complete a sign-in, so it is cleared too.
+        if (hasCookie(cookieHeader, SIGNIN_COOKIE)) progress.ended = true;
         return refused(
-          taken.reason === "expired"
-            ? "transaction_expired"
-            : taken.reason === "config_changed"
-              ? "config_changed"
-              : "state_invalid",
+          hasCookie(cookieHeader, OIDC_LOGIN_COOKIE) ? "server_restarted" : "state_invalid",
         );
       }
+      const opened = await sealer.open(sealed);
+      if (!opened.ok) {
+        // Sealed by a key this process does not hold: DeckTerm restarted
+        // since the sign-in started. Anything else can never work. Either
+        // way the cookie goes.
+        progress.ended = true;
+        return refused(opened.reason === "unknown_key" ? "server_restarted" : "state_invalid");
+      }
+      const signin = opened.values;
+      // The answer must carry this sign-in's own state. Another tab's answer
+      // or an address someone made up leaves the sign-in and its cookie in
+      // place (review R3, F6).
+      if (!sameSigninState(new URL(c.req.url).searchParams.get("state"), signin.state)) {
+        return refused("state_invalid");
+      }
+      const openedAt = deps.clock().getTime();
+      if (openedAt >= signin.expiresAt) {
+        progress.ended = true;
+        return refused("transaction_expired");
+      }
+      if (!sameSecret(signin.fingerprint, fingerprint)) {
+        progress.ended = true;
+        return refused("config_changed");
+      }
+      // The allowance (signin-limits.ts) is used only here, by a callback
+      // whose own sealed sign-in got this far: every refusal above costs as
+      // little as any request and uses none of it. A refusal here leaves the
+      // sign-in in progress as it is: its cookie stays and its state is not
+      // taken. After the minute the same callback is let through to the
+      // identity provider; whether its code is still good then is the
+      // provider's rule.
+      // A returning person's extra allowance applies here too: their session
+      // cookie rides along on this top-level navigation (SameSite=Lax).
+      if (!limits.allowAttempt("callback", key, personOf(c, db))) return refused("rate_limited");
+      // A state the replay list holds is refused before any call to the
+      // identity provider, and two callbacks with one cookie at the same
+      // moment end in at most one code exchange (take() checks and adds in one
+      // synchronous step; what the list keeps and what it does not is said in
+      // services/signin-cookie.ts). From here the cookie goes, whatever
+      // happens next.
+      progress.ended = true;
+      if (!replay.take(signin.state, signin.expiresAt, openedAt)) return refused("state_invalid");
       // Only now, with the sign-in flow's own state proven (this browser's
-      // single-use login transaction); no person is signed in yet, that is
+      // sealed sign-in, not on the replay list); no person is signed in yet, that is
       // known only after the three calls to the identity provider below,
       // which may outlast Bun's 10 s idle rule (services/slow-answers.ts).
       allowSlowAnswer(c, "GET /auth/callback");
       // The configured redirect address plus this request's query string,
       // never the request's Host (delivery record of O1 and O2).
       const callbackUrl = deps.config.redirectUri + new URL(c.req.url).search;
-      const result = await client!.completeCallback(callbackUrl, taken.transaction);
+      const result = await client!.completeCallback(
+        callbackUrl,
+        Object.freeze({
+          state: signin.state,
+          nonce: signin.nonce,
+          codeVerifier: signin.codeVerifier,
+        }),
+      );
       if (!result.ok) return refused(result.reason);
       const identity = result.identity;
 
@@ -941,7 +1070,7 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
         location:
           created.session.userId === null
             ? SIGNIN_PAGE_PATH
-            : safeReturnTo(taken.returnTo),
+            : safeReturnTo(signin.returnTo),
       };
     } catch {
       return refused("internal_error");
@@ -951,29 +1080,31 @@ export function registerOidcSignInRoutes(app: Hono, deps: OidcHttpDeps): void {
   app.get("/auth/callback", async (c) => {
     const db = await deps.db();
     const now = deps.clock();
-    const address = addressOf(c);
+    const key = keyOf(c);
     reportSuppressed(db, now);
-    if (!limits.allowAttempt("callback", address)) {
-      auditRefusal(db, address, "rate_limited", now);
-      // A redirect, not a page at this address: the code and state the
-      // issuer put in it must not stay in the address bar (review R3, F4).
-      return c.redirect(signinFailureLocation("rate_limited"), 302);
-    }
     const progress = { ended: false };
-    const outcome = await completeSignIn(c, db, progress);
-    // The transaction cookie is cleared only when its sign-in ended here:
-    // taken, expired or of another configuration. A wrong or missing state
-    // leaves the sign-in in progress (and its cookie) alone.
+    const outcome = await completeSignIn(c, db, key, progress);
+    // The sign-in cookie is cleared only when its sign-in ended here: taken,
+    // used before, expired, of another configuration, or a value that can
+    // never be opened or used (empty, or two of them). A wrong or missing
+    // state leaves the sign-in in progress (and its cookie) alone.
     if (progress.ended) {
+      c.header("Set-Cookie", signinCookieHeader(null), { append: true });
+    }
+    // The cookie of a sign-in started before an upgrade can never be used.
+    if (hasCookie(c.req.header("cookie"), OIDC_LOGIN_COOKIE)) {
       c.header("Set-Cookie", clearedLoginCookieHeader(), { append: true });
     }
     if (outcome.kind === "refused") {
-      auditRefusal(db, address, outcome.reason, now);
+      auditRefusal(db, key, outcome.reason, now);
+      // A redirect, not a page at this address, also for rate_limited: the
+      // code and state the issuer put in it must not stay in the address bar
+      // (review R3, F4).
       return c.redirect(signinFailureLocation(outcome.reason), 302);
     }
     if (outcome.kind === "not_invited") {
       // Nothing about the person is stored: the row has the reason only.
-      auditRefusal(db, address, "user_unknown", now);
+      auditRefusal(db, key, "user_unknown", now);
       return c.html(notInvitedPageHtml(outcome), 403);
     }
     const signedInAt = deps.clock();

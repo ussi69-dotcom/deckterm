@@ -6,7 +6,11 @@
 //   the local reverse proxy (DECKTERM_PUBLISH_MODE=nginx with a loopback
 //   peer) the RIGHTMOST X-Forwarded-For entry, the one that proxy appended.
 //   A forged header can only move a request into another bucket, never make
-//   an identity.
+//   an identity. Whichever entry counts, it is read in one canonical form, so
+//   one address written two ways is one address.
+// - What the limiter counts against (signinAddressKey): an IPv4 address as
+//   it is, an IPv6 address by its /64 prefix, so that a client cannot take a
+//   new key for every request from the addresses of its own /64.
 // - Behind a gate in front of that proxy (a second proxy such as the
 //   connectors of an application proxy), the rightmost entry is the gate
 //   host's own address, so everyone would share one allowance. When that
@@ -17,9 +21,25 @@
 //   honestly, which is why the setting takes exact addresses only (no
 //   ranges, no names to look up) and the guide says to list only hosts the
 //   administrator runs.
-// - At most 20 /auth/login and 20 /auth/callback requests per address per
-//   minute; the route answers the 21st with 429.
-// - Deny audit rows: at most 5 per address and 60 overall per minute; what is
+// - At most 20 /auth/login requests per key per minute (the 21st is
+//   answered with 429) and 20 /auth/callback requests that have passed the
+//   checks of their own sign-in (cookie, state, expiry, configuration); the
+//   replay list and the identity provider come next (the 21st is sent to the
+//   sign-in page with rate_limited; a callback refused before that step is
+//   not counted). Each
+//   route keeps its own table of at most 10,000 keys, in the order in which
+//   their windows started, so a sweep for room stops at the first window
+//   that still runs; while a table is full of running windows, new keys
+//   share that route's one bucket.
+// - A returning person's extra allowance: when a key's own allowance on a
+//   route is spent, a request whose browser brings the session cookie of a
+//   person DeckTerm has seen (the route names the person) may use that
+//   person's extra 20 a minute on that route, shared by all the person's
+//   browsers. It is an extra, never a replacement (see allowAttempt). Each
+//   route keeps its persons in a table of their own of at most 10,000, in
+//   the same order; while that table is full of running windows, a new
+//   person gets no extra.
+// - Deny audit rows: at most 5 per key and 60 overall per minute; what is
 //   held back is counted and reported once, in one auth.signin.suppressed row
 //   for that minute.
 //
@@ -32,15 +52,21 @@ import { isIP } from "node:net";
 
 export const SIGNIN_WINDOW_MS = 60 * 1000;
 export const SIGNIN_ATTEMPTS_PER_ADDRESS = 20;
+/** A returning person's extra allowance per route and minute: used only by a
+ * request whose key has spent its own SIGNIN_ATTEMPTS_PER_ADDRESS, and only
+ * when its browser brings the session cookie of a person DeckTerm has seen. */
+export const SIGNIN_PERSON_EXTRA_ATTEMPTS = 20;
 export const SIGNIN_DENY_ROWS_PER_ADDRESS = 5;
 export const SIGNIN_DENY_ROWS_OVERALL = 60;
-/** Addresses tracked at once; past this, new addresses share one bucket
- * per route, so a spray of addresses cannot grow memory without bound. */
-export const SIGNIN_TRACKED_ADDRESSES_MAX = 10_000;
+/** Keys each sign-in route tracks at once; past this, new keys share that
+ * route's one bucket, so a spray of addresses cannot grow memory without
+ * bound. */
+export const SIGNIN_TRACKED_KEYS_PER_ROUTE = 10_000;
+/** Keys the deny-row table tracks at once, with the same rule. */
+const SIGNIN_DENY_ROW_KEYS_MAX = 10_000;
 /** The bucket an address goes to when it cannot be told, or when the table
  * is full. */
 export const SIGNIN_UNKNOWN_ADDRESS = "unknown";
-const SHARED_ADDRESS = "shared";
 
 export type SigninRoute = "login" | "callback";
 
@@ -93,6 +119,36 @@ function entryAddress(entry: string): string | null {
   }
   const withPort = IPV4_WITH_PORT.exec(entry);
   return canonicalAddress(withPort ? withPort[1] : entry);
+}
+
+/**
+ * The key one sign-in request counts against, from the address
+ * signinClientAddress gave: an IPv4 address as it is; an IPv6 address as its
+ * /64 prefix, the first four groups followed by "::/64" (a text that is never
+ * one address, so it cannot meet an address key); an IPv4-mapped IPv6
+ * address as its IPv4 address, never as the /64 every such address shares;
+ * an address in the well-known translation prefix 64:ff9b::/96 (RFC 6052,
+ * section 2.1) as the IPv4 address in its last 32 bits, because a translator
+ * in front of the server writes every IPv4 client into that one /64;
+ * anything else (SIGNIN_UNKNOWN_ADDRESS, or a text that is not one address)
+ * as it is.
+ */
+export function signinAddressKey(address: string): string {
+  const canonical = canonicalAddress(address);
+  if (canonical === null) return address;
+  if (isIP(canonical) !== 6) return canonical;
+  // The canonical form is lower-case hexadecimal groups with at most one "::".
+  const [head, tail] = canonical.split("::");
+  const headGroups = head === "" ? [] : head.split(":");
+  const tailGroups = tail === undefined || tail === "" ? [] : tail.split(":");
+  const zeros = 8 - headGroups.length - tailGroups.length;
+  const groups = [...headGroups, ...Array.from({ length: zeros }, () => "0"), ...tailGroups];
+  if (groups[0] === "64" && groups[1] === "ff9b" && groups.slice(2, 6).every((group) => group === "0")) {
+    const high = parseInt(groups[6], 16);
+    const low = parseInt(groups[7], 16);
+    return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+  }
+  return `${groups.slice(0, 4).join(":")}::/64`;
 }
 
 /** An entry as a refusal may quote it: short and made of the characters of
@@ -183,7 +239,9 @@ function isLoopbackPeer(address: string): boolean {
  * connection's own address (Bun's server.requestIP). Only in nginx mode and
  * only with a loopback peer is X-Forwarded-For read, and then only its last
  * entry: the local proxy appends the address it saw, while every entry
- * before it came from the client.
+ * before it came from the client. The answer is in the canonical form of
+ * canonicalAddress whichever entry counts; a text that is not one address
+ * (an entry with a port, say) is kept as it is, in lower case.
  *
  * gateAddresses (the canonical list of parseSigninGateAddresses) changes one
  * case: when that last entry is a gate host, the entry just before it, which
@@ -191,8 +249,8 @@ function isLoopbackPeer(address: string): boolean {
  * entry or it is not an address, the gate host's own address counts, as
  * without the list. Only the last two entries are ever looked at, so a long
  * header costs no more decisions than a short one, and nothing a client
- * wrote can pick the bucket. With an empty list every answer is the one
- * given before the list existed.
+ * wrote can pick the bucket. With an empty list the entry that counts is the
+ * one that counted before the list existed.
  */
 export function signinClientAddress(input: {
   peer: string | null | undefined;
@@ -200,20 +258,21 @@ export function signinClientAddress(input: {
   publishMode: string | null | undefined;
   gateAddresses?: readonly string[];
 }): string {
-  const peer =
+  const peerText =
     typeof input.peer === "string" && ADDRESS.test(input.peer)
       ? input.peer.toLowerCase()
       : null;
-  if (!peer) return SIGNIN_UNKNOWN_ADDRESS;
-  if (input.publishMode !== "nginx" || !isLoopbackPeer(peer)) return peer;
+  if (!peerText) return SIGNIN_UNKNOWN_ADDRESS;
+  const peer = canonicalAddress(peerText) ?? peerText;
+  if (input.publishMode !== "nginx" || !isLoopbackPeer(peerText)) return peer;
   const header = input.forwardedFor ?? "";
   const lastComma = header.lastIndexOf(",");
   const rightmost = header.slice(lastComma + 1).trim();
   if (!ADDRESS.test(rightmost)) return peer;
-  const proxySaw = rightmost.toLowerCase();
+  const rightmostAddress = canonicalAddress(rightmost);
+  const proxySaw = rightmostAddress ?? rightmost.toLowerCase();
   const gates = input.gateAddresses ?? [];
   if (gates.length === 0 || lastComma < 0) return proxySaw;
-  const rightmostAddress = canonicalAddress(rightmost);
   if (rightmostAddress === null || !gates.includes(rightmostAddress)) return proxySaw;
   const commaBefore = lastComma > 0 ? header.lastIndexOf(",", lastComma - 1) : -1;
   const gateSaw = entryAddress(header.slice(commaBefore + 1, lastComma).trim());
@@ -222,21 +281,65 @@ export function signinClientAddress(input: {
 
 type Window = { start: number; count: number };
 
+/** Test-only: what the limiter did, for tests that check its work and its
+ * memory. The routes never pass one. */
+export type SigninLimitsProbe = {
+  /** Entries the sweeps have looked at, summed over all sweeps. */
+  visited: number;
+  /** Keys each table holds after the last call (the shared buckets are not
+   * in a table). */
+  sizes: {
+    login: number;
+    callback: number;
+    denyRows: number;
+    /** The tables of persons' extra allowances (not set before the first
+     * call). */
+    personLogin?: number;
+    personCallback?: number;
+  };
+};
+
 export type SigninLimits = {
-  /** Counts one request on a route; false once this address has made
-   * SIGNIN_ATTEMPTS_PER_ADDRESS of them in its current minute. */
-  allowAttempt(route: SigninRoute, address: string): boolean;
-  /** Whether a deny audit row may be written for this address now. A false
+  /** Counts one request on a route; false once this key (signinAddressKey)
+   * has made SIGNIN_ATTEMPTS_PER_ADDRESS of them in its current minute,
+   * unless person names a person whose extra allowance on this route has
+   * room. person is called only when the key's own allowance is spent; it
+   * answers the person key or null, and must not throw. */
+  allowAttempt(route: SigninRoute, key: string, person?: () => string | null): boolean;
+  /** Whether a deny audit row may be written for this key now. A false
    * answer is counted for the auth.signin.suppressed row. */
-  allowDenyRow(address: string): boolean;
+  allowDenyRow(key: string): boolean;
   /** How many deny rows were held back in a minute that has ended, once;
    * null when there is nothing to report. */
   takeSuppressedCount(): number | null;
 };
 
-export function createSigninLimits(options: { now: () => number }): SigninLimits {
-  const attempts = new Map<string, Window>();
-  const denyRows = new Map<string, Window>();
+/** One table of windows: at most max keys, in the order in which their
+ * windows started (every window is as long, so also the order in which they
+ * end), and the one bucket new keys share while the table is full. */
+type Table = { keys: Map<string, Window>; max: number; shared: Window | null };
+
+export function createSigninLimits(options: {
+  now: () => number;
+  probe?: SigninLimitsProbe;
+}): SigninLimits {
+  const probe = options.probe;
+  const newTable = (max: number): Table => ({ keys: new Map(), max, shared: null });
+  // One table per route (review R3 F7: each route has its own shared
+  // bucket), so a full table on one route leaves the other alone.
+  const attempts: Record<SigninRoute, Table> = {
+    login: newTable(SIGNIN_TRACKED_KEYS_PER_ROUTE),
+    callback: newTable(SIGNIN_TRACKED_KEYS_PER_ROUTE),
+  };
+  // A returning person's extra allowance (allowAttempt): one table of
+  // persons per route, each with the same cap and order as the key tables,
+  // and no shared bucket: while a table is full of live windows, a new
+  // person gets no extra, so nothing that persons share can be used up.
+  const persons: Record<SigninRoute, Table> = {
+    login: newTable(SIGNIN_TRACKED_KEYS_PER_ROUTE),
+    callback: newTable(SIGNIN_TRACKED_KEYS_PER_ROUTE),
+  };
+  const denyRows = newTable(SIGNIN_DENY_ROW_KEYS_MAX);
   let overall: Window = { start: Number.NEGATIVE_INFINITY, count: 0 };
   let suppressedNow = 0;
   let suppressedEnded = 0;
@@ -244,27 +347,57 @@ export function createSigninLimits(options: { now: () => number }): SigninLimits
   const ended = (window: Window, now: number) =>
     now - window.start >= SIGNIN_WINDOW_MS;
 
-  /** The window of one key, with old windows dropped when the table fills;
-   * past that, new keys use sharedKey (one per route, review R3 F7). */
-  function windowFor(
-    table: Map<string, Window>,
-    key: string,
-    sharedKey: string,
-    now: number,
-  ): Window {
-    let window = table.get(key);
-    if (window && !ended(window, now)) return window;
-    if (!window && table.size >= SIGNIN_TRACKED_ADDRESSES_MAX) {
-      for (const [k, w] of table) if (ended(w, now)) table.delete(k);
-      if (table.size >= SIGNIN_TRACKED_ADDRESSES_MAX) {
-        key = sharedKey;
-        window = table.get(key);
-        if (window && !ended(window, now)) return window;
-      }
+  /** Drops ended windows from the front of the table and stops at the first
+   * live one: everything behind it started later and runs too. A sweep looks
+   * at the windows that have ended and at one more, the first live one, so
+   * its work follows what has ended, not the size of the table. */
+  function sweep(table: Table, now: number): void {
+    for (const [key, window] of table.keys) {
+      if (probe) probe.visited += 1;
+      if (!ended(window, now)) return;
+      table.keys.delete(key);
     }
-    window = { start: now, count: 0 };
-    table.set(key, window);
+  }
+
+  /** The window of one key in a table, or null when the key has none and
+   * the table is still full of live windows after a sweep. A window that has
+   * ended is started again at the end of the table (delete, then set: a Map
+   * keeps the place of a key that is set again), so the table stays in the
+   * order of the windows. */
+  function ownWindow(table: Table, key: string, now: number): Window | null {
+    const current = table.keys.get(key);
+    if (current && !ended(current, now)) return current;
+    if (current) {
+      table.keys.delete(key);
+    } else if (table.keys.size >= table.max) {
+      sweep(table, now);
+      if (table.keys.size >= table.max) return null;
+    }
+    const window = { start: now, count: 0 };
+    table.keys.set(key, window);
     return window;
+  }
+
+  /** The window of one key; with the table full of live windows, a new key
+   * shares the table's one bucket. */
+  function windowFor(table: Table, key: string, now: number): Window {
+    const own = ownWindow(table, key, now);
+    if (own) return own;
+    if (!table.shared || ended(table.shared, now)) {
+      table.shared = { start: now, count: 0 };
+    }
+    return table.shared;
+  }
+
+  function report(): void {
+    if (!probe) return;
+    probe.sizes = {
+      login: attempts.login.keys.size,
+      callback: attempts.callback.keys.size,
+      denyRows: denyRows.keys.size,
+      personLogin: persons.login.keys.size,
+      personCallback: persons.callback.keys.size,
+    };
   }
 
   function rollOverall(now: number): void {
@@ -275,22 +408,36 @@ export function createSigninLimits(options: { now: () => number }): SigninLimits
   }
 
   return {
-    allowAttempt(route, address) {
+    allowAttempt(route, key, person) {
       const now = options.now();
-      const window = windowFor(
-        attempts,
-        `${route} ${address}`,
-        `${route} ${SHARED_ADDRESS}`,
-        now,
-      );
-      if (window.count >= SIGNIN_ATTEMPTS_PER_ADDRESS) return false;
-      window.count += 1;
+      const window = windowFor(attempts[route], key, now);
+      if (window.count < SIGNIN_ATTEMPTS_PER_ADDRESS) {
+        window.count += 1;
+        report();
+        return true;
+      }
+      // The key's own allowance is spent. A person DeckTerm has seen may use
+      // their EXTRA allowance; it never replaces the key's. If a request that
+      // names a person counted only against that person, whoever holds one
+      // of the person's session handles (an ended one too) could use up the
+      // person's allowance from any address, and the person's own browsers,
+      // which bring their cookie too, would then be refused at every address.
+      // As an extra, a handle can spend only the extra: at a key whose own
+      // allowance has room the person is never affected by what happens
+      // elsewhere. The person is looked up only here, so a request at a key
+      // with room costs no lookup; the key's own count does not change.
+      const personKey = person ? person() : null;
+      const extra = personKey === null ? null : ownWindow(persons[route], personKey, now);
+      report();
+      if (!extra || extra.count >= SIGNIN_PERSON_EXTRA_ATTEMPTS) return false;
+      extra.count += 1;
       return true;
     },
-    allowDenyRow(address) {
+    allowDenyRow(key) {
       const now = options.now();
       rollOverall(now);
-      const own = windowFor(denyRows, address, SHARED_ADDRESS, now);
+      const own = windowFor(denyRows, key, now);
+      report();
       if (
         own.count >= SIGNIN_DENY_ROWS_PER_ADDRESS ||
         overall.count >= SIGNIN_DENY_ROWS_OVERALL

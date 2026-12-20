@@ -43,13 +43,6 @@ import {
 
 type OidcEnv = Record<string, string | undefined>;
 
-/**
- * True since the sign-in routes exist (slice O5b). While it was false, a
- * server started with DECKTERM_OIDC_REQUIRED=1 refused to start even with a
- * correct configuration, because it could sign nobody in.
- */
-export const OIDC_SIGN_IN_READY = true;
-
 /** The claim that identifies a person; version 1 uses Entra's object ID. */
 export const OIDC_SUBJECT_CLAIM = "oid";
 
@@ -934,26 +927,12 @@ export async function validateOidcConfig(
 
 /**
  * The start-up call (backend/server.ts startOwnedWebServer, only when
- * oidcSignInRequested): the validator's problems, plus one refusal while
- * OIDC sign-in is not complete in this version (OIDC_SIGN_IN_READY).
+ * oidcSignInRequested): the validator's problems and, when there is no
+ * error, the configuration the server signs people in with.
  */
 export async function checkOidcAtStartup(
   env: OidcEnv,
-  {
-    files = nodeOidcFileAccess,
-    signInReady = OIDC_SIGN_IN_READY,
-  }: { files?: OidcFileAccess; signInReady?: boolean } = {},
+  { files = nodeOidcFileAccess }: { files?: OidcFileAccess } = {},
 ): Promise<OidcConfigResult> {
-  const result = await validateOidcConfig(env, { files });
-  if (!signInReady && env.DECKTERM_OIDC_REQUIRED === "1") {
-    result.problems.push({
-      level: "error",
-      key: "DECKTERM_OIDC_REQUIRED",
-      problem:
-        "Company sign-in (OIDC) is not complete in this version of DeckTerm: its sign-in pages do not exist yet, so nobody could sign in.",
-      fix: "Remove DECKTERM_OIDC_REQUIRED and use another sign-in method until a DeckTerm version with company sign-in is installed.",
-    });
-    return { problems: result.problems, config: null };
-  }
-  return result;
+  return validateOidcConfig(env, { files });
 }

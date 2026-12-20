@@ -326,7 +326,7 @@ test("wal checkpoint job records a completed run", async () => {
 test("retention prune: removes sign-in sessions 30 days after they ended and expired sign-ins in progress", async () => {
   const { state } = await setupState();
   const db = state.db;
-  const { createLoginTransaction, createSession } = await import("./auth-sessions");
+  const { createSession } = await import("./auth-sessions");
   const now = new Date("2026-08-10T00:00:00Z");
   const day = 24 * 60 * 60 * 1000;
   const fingerprint = "d".repeat(64);
@@ -344,22 +344,23 @@ test("retention prune: removes sign-in sessions 30 days after they ended and exp
   const endedLongAgo = make(new Date(now.getTime() - 40 * day));
   const endedRecently = make(new Date(now.getTime() - 20 * day));
   const live = make(new Date(now.getTime() - 60 * 60 * 1000));
-  const values = () => ({
-    state: "s".repeat(43),
-    nonce: "n".repeat(43),
-    codeVerifier: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url"),
-  });
-  const expiredTx = createLoginTransaction(db, {
-    transaction: values(),
-    fingerprint,
-    now: new Date(now.getTime() - 9.9 * 60 * 1000 - 60 * 1000),
-  });
-  const liveTx = createLoginTransaction(db, {
-    transaction: values(),
-    fingerprint,
-    now: new Date(now.getTime() - 9.9 * 60 * 1000),
-  });
-  expect(expiredTx.ok && liveTx.ok).toBe(true);
+  // Two rows of sign-ins in progress as earlier releases wrote them (nothing
+  // writes that table now); ten minutes after it was made, a row has expired.
+  const oldSigninRow = (createdAt: number) =>
+    db
+      .query(
+        `INSERT INTO oidc_login_transactions
+          (handle_hash, state, nonce, code_verifier, return_to, config_fingerprint, created_at, expires_at)
+         VALUES (?, 's', 'n', 'v', NULL, ?, ?, ?)`,
+      )
+      .run(
+        Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex"),
+        fingerprint,
+        createdAt,
+        createdAt + 10 * 60 * 1000,
+      );
+  oldSigninRow(now.getTime() - 9.9 * 60 * 1000 - 60 * 1000);
+  oldSigninRow(now.getTime() - 9.9 * 60 * 1000);
 
   const result = await runRetentionPrune(db, { now });
   expect(result.authSessionsPruned).toBe(1);

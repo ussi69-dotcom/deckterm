@@ -3,10 +3,7 @@ import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import {
-  createLoginTransaction,
-  createSession,
-} from "./services/auth-sessions";
+import { createSession } from "./services/auth-sessions";
 import { createTestClientCredential } from "./oidc-test-issuer";
 import { nodeOidcFileAccess } from "./services/oidc-config";
 
@@ -292,6 +289,52 @@ test("unauthenticated HTML is 302 to /auth/login, API is 401 signin_required, /a
   expect(health.json.status).toBe("ok");
 });
 
+test("without a session only a navigation is sent to sign in: a script, a picture or a fetch gets 401 with no redirect and no cookie", async () => {
+  const today = await send("/app.js");
+  expect(today.res.status).toBe(302);
+  const todayLocation = today.res.headers.get("location");
+  expect(todayLocation).toBe(`/auth/login?return_to=${encodeURIComponent("/app.js")}`);
+  // The request modes a browser sends for anything that is not a navigation
+  // (W3C Fetch Metadata Request Headers, section 2.2).
+  for (const mode of ["no-cors", "cors", "same-origin", "websocket"]) {
+    const answer = await send("/app.js", { headers: { "sec-fetch-mode": mode } });
+    expect([mode, answer.res.status]).toEqual([mode, 401]);
+    expect([mode, answer.res.headers.get("location")]).toEqual([mode, null]);
+    expect([mode, answer.cookies]).toEqual([mode, []]);
+    expect([mode, answer.res.headers.get("cache-control")]).toEqual([mode, "no-store"]);
+    expect(answer.res.headers.get("content-type")).toStartWith("text/plain");
+    expect(answer.body.length).toBeGreaterThan(0);
+    expect(answer.body.length).toBeLessThan(100);
+  }
+  // A navigation, a request without the header (an old browser, a command-line
+  // client) and a value that is not one of the known modes: the redirect of
+  // today, to the same address.
+  const redirected: Array<Record<string, string>> = [
+    { "sec-fetch-mode": "navigate" },
+    {},
+    { "sec-fetch-mode": "made-up" },
+    { "sec-fetch-mode": "" },
+  ];
+  for (const headers of redirected) {
+    const answer = await send("/app.js", { headers });
+    expect([headers, answer.res.status]).toEqual([headers, 302]);
+    expect([headers, answer.res.headers.get("location")]).toEqual([headers, todayLocation]);
+    expect(answer.res.headers.get("cache-control")).toBe("no-store");
+  }
+  // An API path answers the 401 JSON of today in every case.
+  for (const mode of [undefined, "navigate", "no-cors", "cors", "same-origin", "websocket", "made-up"]) {
+    const answer = await send("/api/settings", { headers: mode === undefined ? {} : { "sec-fetch-mode": mode } });
+    expect([mode, answer.res.status]).toEqual([mode, 401]);
+    expect([mode, answer.json]).toEqual([mode, { error: "Sign-in required", reason: "signin_required" }]);
+    expect(answer.res.headers.get("location")).toBeNull();
+  }
+  // An open path is served in every case.
+  for (const mode of [undefined, "navigate", "no-cors", "cors", "same-origin", "websocket", "made-up"]) {
+    const answer = await send("/signin.html", { headers: mode === undefined ? {} : { "sec-fetch-mode": mode } });
+    expect([mode, answer.res.status]).toEqual([mode, 200]);
+  }
+});
+
 test("a forged Cloudflare, tunnel or legacy development actor in OIDC mode makes no actor", async () => {
   // Legacy development actor: the development runtime is set, no header.
   expect((await send("/api/settings")).res.status).toBe(401);
@@ -495,10 +538,14 @@ test("cookie is __Host-deckterm_session, Secure, HttpOnly, SameSite=Lax, Path=/,
   const cleared = expectSessionCookieAttributes(sessionCookieOf(logoutSetCookies)!);
   expect(cleared.value).toBe("");
   expect([...set.attributes.keys()].sort()).toEqual([...cleared.attributes.keys()].sort());
-  // Sign-out also clears the sign-in-in-progress cookie (design 5.5).
-  const login = logoutSetCookies.find((header) => header.startsWith("__Host-deckterm_login="));
-  expect(login).toBeDefined();
-  expect(parseSetCookie(login!).attributes.get("max-age")).toBe("0");
+  // Sign-out also clears the sign-in-in-progress cookie (design 5.5), and
+  // the one of earlier releases.
+  for (const name of ["__Host-deckterm_signin", "__Host-deckterm_login"]) {
+    const inProgress = logoutSetCookies.find((header) => header.startsWith(name + "="));
+    expect(inProgress).toBeDefined();
+    expect(parseSetCookie(inProgress!).value).toBe("");
+    expect(parseSetCookie(inProgress!).attributes.get("max-age")).toBe("0");
+  }
 });
 
 // ── after bootstrap ───────────────────────────────────────────────────────
@@ -795,18 +842,18 @@ test("start-up ends sessions and sign-ins in progress of another configuration",
   const foreign = newSession(ownerId, OID_A, { fingerprint: "c".repeat(64) });
   const db = openDb();
   try {
-    const values = (seed: string) => ({
-      state: seed.repeat(43),
-      nonce: seed.repeat(43),
-      codeVerifier: seed.repeat(43),
-    });
-    const keep = createLoginTransaction(db, { transaction: values("k"), fingerprint, now: new Date() });
-    const drop = createLoginTransaction(db, {
-      transaction: values("d"),
-      fingerprint: "c".repeat(64),
-      now: new Date(),
-    });
-    expect(keep.ok && drop.ok).toBe(true);
+    // Rows of sign-ins in progress as earlier releases wrote them (nothing
+    // writes that table now): one of this configuration, one of another.
+    const oldSigninRow = (hash: string, rowFingerprint: string) =>
+      db
+        .query(
+          `INSERT INTO oidc_login_transactions
+            (handle_hash, state, nonce, code_verifier, return_to, config_fingerprint, created_at, expires_at)
+           VALUES (?, 's', 'n', 'v', NULL, ?, ?, ?)`,
+        )
+        .run(hash, rowFingerprint, Date.now(), Date.now() + 10 * 60 * 1000);
+    oldSigninRow("k".repeat(64), fingerprint);
+    oldSigninRow("d".repeat(64), "c".repeat(64));
     const result = revokeSessionsOfOtherConfigurations(db, { fingerprint, now: new Date() });
     expect(result).toEqual({ sessionsRevoked: 1, loginTransactionsDeleted: 1 });
   } finally {

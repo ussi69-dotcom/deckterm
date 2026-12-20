@@ -144,12 +144,12 @@ downloaded files and the unpacked folder; the service runs its own copy in
 
 ```bash
 cd ~
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.13/deckterm-1.0.0-rc.13.tar.gz
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.13/SHA256SUMS
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.14/deckterm-1.0.0-rc.14.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.14/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
-`sha256sum -c` must print `deckterm-1.0.0-rc.13.tar.gz: OK`: the archive arrived
+`sha256sum -c` must print `deckterm-1.0.0-rc.14.tar.gz: OK`: the archive arrived
 whole. These lines name one release by its version. The releases so far are
 release candidates (pre-releases), which GitHub's "latest release" link does
 not show; https://github.com/ussi69-dotcom/deckterm/releases lists every
@@ -159,15 +159,15 @@ additionally proves which workflow of the repository built the archive, from
 which tag, with the same options `upgrade.sh` uses (section 4):
 
 ```bash
-gh attestation verify deckterm-1.0.0-rc.13.tar.gz --repo ussi69-dotcom/deckterm \
+gh attestation verify deckterm-1.0.0-rc.14.tar.gz --repo ussi69-dotcom/deckterm \
   --signer-workflow ussi69-dotcom/deckterm/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.0-rc.13 --deny-self-hosted-runners
+  --source-ref refs/tags/v1.0.0-rc.14 --deny-self-hosted-runners
 ```
 
 **Unpack it and start the guided installer:**
 
 ```bash
-tar -xzf deckterm-1.0.0-rc.13.tar.gz && cd deckterm-1.0.0-rc.13
+tar -xzf deckterm-1.0.0-rc.14.tar.gz && cd deckterm-1.0.0-rc.14
 bash scripts/install.sh --guide
 ```
 
@@ -287,8 +287,15 @@ Next:
 
 If a step fails before the release is live, the installer removes what that run
 created (and only that) and says what it removed. Fix the problem and run it
-again. A run on a machine that is already installed says "Nothing to do" and
-changes nothing.
+again. One case needs a step of yours first: when the release driver had
+already started the service and the service wrote into the state folder before
+the failure, the installer keeps that folder (it never removes a state folder
+that is not empty), and the next run refuses it because it already holds
+DeckTerm state. Find out why the service failed in its journal
+(`journalctl --user -u deckterm.service`) and, only if this new server holds
+nothing you need, empty the state folder yourself (or choose another
+`--state-dir`), then run the installer again. A run on a machine that is
+already installed says "Nothing to do" and changes nothing.
 
 One exception: when the install uses per-user isolation (`DECKTERM_OS_ISOLATION=1`
 in `~/apps/deckterm/shared/.env`, section 7) and the root helper installed on the
@@ -477,9 +484,11 @@ runs, checked with SQLite's integrity check, and described by a manifest file
 go into `backups/` in the state folder (mode 0700); the newest 7 are kept
 (`DECKTERM_BACKUP_KEEP`). The wrapper takes that number from its environment
 first (the shipped timer unit sets 7), then from the release's settings file,
-else 7; an empty value counts as not set, a value that is not a number (such as
-`30 # monthly`: write the number alone) deletes no older backup and says so, and
-a `.env` in the folder you start it in plays no part. Users' own home folders are not part of it.
+else 7; an empty value counts as not set. Only a whole number of at least 1
+deletes older backups: any other value (`30 # monthly`, where you write the
+number alone, or `0`, a negative number or a fraction such as `0.5`) deletes no
+older backup in that run and says so, and a `.env` in the folder you start it
+in plays no part. Users' own home folders are not part of it.
 
 **Daily, automatically.** Install with `--with-backup`, or later copy
 `deploy/systemd/deckterm-backup.service` and `deckterm-backup.timer` unchanged to
@@ -813,10 +822,10 @@ which features are unavailable under it, and what survives a restart:
    ```bash
    sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm
    cd /usr/local/src/deckterm
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.13/deckterm-1.0.0-rc.13.tar.gz
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.13/SHA256SUMS
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.14/deckterm-1.0.0-rc.14.tar.gz
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.14/SHA256SUMS
    sudo sha256sum -c SHA256SUMS
-   sudo tar -xzf deckterm-1.0.0-rc.13.tar.gz --strip-components=1
+   sudo tar -xzf deckterm-1.0.0-rc.14.tar.gz --strip-components=1
    ```
 
    On a server without internet access, copy the release archive and its
@@ -1566,9 +1575,10 @@ Use the nginx example of 8.0 with three additions for company sign-in:
   unchanged), `Origin` (DeckTerm compares it with `TRUSTED_ORIGINS`; do not
   rewrite it), DeckTerm's own `X-DeckTerm-Request` and `X-DeckTerm-Active`
   request headers (passed unchanged), and `X-Forwarded-For` as above: in
-  `nginx` mode DeckTerm counts sign-in attempts per address using the last entry
-  of that header, the one nginx appends. Without it, every colleague shares one
-  allowance of 20 sign-ins a minute. With a second proxy in front of nginx (a
+  `nginx` mode DeckTerm counts sign-in attempts per address (an IPv6 address by
+  its /64 network) using the last entry of that header, the one nginx appends.
+  Without it, every colleague shares one allowance of 20 sign-ins a minute. With
+  a second proxy in front of nginx (a
   "gate", such as the connectors of the Microsoft Entra application proxy), that
   last entry is the gate host's address, and everyone behind the gate would
   again share one allowance. Put the gate hosts' addresses in
@@ -1577,19 +1587,35 @@ Use the nginx example of 8.0 with three additions for company sign-in:
   the gate added. It never reads further left, because a browser can write
   anything there. List only hosts you run: DeckTerm trusts a listed host to add
   the real address. People who share one outside address (an office network
-  behind one NAT address) still share one allowance.
+  behind one NAT address) still share one allowance; a browser that brings the
+  session cookie of someone who signed in there before has that person's extra
+  allowance of 20 a minute besides (design 5.1).
 - **WebSocket upgrade:** `Upgrade` and `Connection` as above, HTTP/1.1, no
   buffering and long timeouts, as 8.0 says. Terminals use the same session
   cookie over the WebSocket.
 
 **Behind a gate, check the count once.** With `DECKTERM_SIGNIN_GATE_ADDRESSES`
 set and DeckTerm restarted, one person starts sign-in 21 times within a minute:
-open `https://<public address>/auth/login` in the browser, stop at Microsoft's
+open `https://<public address>/auth/login` in a private window (a browser that
+holds a DeckTerm session cookie has 20 more), stop at Microsoft's
 sign-in page and open the address again. The 21st time DeckTerm shows "Too many
 sign-in attempts". In that same minute a colleague on another network (for
 example on mobile data) signs in normally. If the colleague also gets "Too many
 sign-in attempts", the addresses in the setting are not the ones nginx sees:
 compare them with the addresses in nginx's access log.
+
+**Behind a gate, sign in once with a long address.** A sign-in in progress
+travels in a cookie of up to about 3.3 KB, and a gate that limits the size of
+request headers below that breaks sign-ins that return to a long address. Print
+a sign-in address that returns to a page address of about 2,000 characters:
+
+```bash
+printf 'https://%s/auth/login?return_to=/?check=%s\n' '<public address>' "$(head -c 2000 /dev/zero | tr '\0' a)"
+```
+
+Open it in a browser and sign in. You land on DeckTerm (the address ends in
+`check=aaa...`). If you get `state_invalid` instead, the gate dropped or cut the
+cookie: raise its request header limit.
 
 ### 8.6 Switch it on and make the first owner
 
@@ -1832,15 +1858,16 @@ log); it keeps an audit row with the reason only.
 | Reason code | What the person sees | What the administrator does |
 |---|---|---|
 | `user_disabled` | "Your DeckTerm account is turned off" | Intended after offboarding. Otherwise Settings → Users → Enable (needs isolation or a trusted team). |
-| `rate_limited` | "Too many sign-in attempts" | Wait one minute. If it happens to many people at once, nginx probably does not send `X-Forwarded-For`, or DeckTerm sits behind a gate whose host addresses are not all in `DECKTERM_SIGNIN_GATE_ADDRESSES` (8.5). People who share one outside address (an office behind one NAT address) share one allowance. |
+| `rate_limited` | "Too many sign-in attempts" | Wait one minute. If it happens to many people at once, nginx probably does not send `X-Forwarded-For`, or DeckTerm sits behind a gate whose host addresses are not all in `DECKTERM_SIGNIN_GATE_ADDRESSES` (8.5). People who share one outside address (an office behind one NAT address) share one allowance; a browser that still holds the DeckTerm session cookie of someone who signed in before has that person's 20 more. |
 | `state_invalid` | The sign-in was used already, or started in another browser or tab | Sign in again from the same browser. If it always happens: the person must open the same host name as in `DECKTERM_OIDC_REDIRECT_URI`, over HTTPS, and the proxy must pass cookies. |
 | `transaction_expired` | The sign-in took longer than ten minutes | Sign in again. |
+| `server_restarted` | "DeckTerm restarted while you were signing in" | Sign in again. A sign-in in progress lives in a cookie that only the running DeckTerm can open, so every restart (an update, a crash, a configuration change) ends the sign-ins that were in progress at that moment. If it happens without a restart, check that only one DeckTerm answers the public address. |
 | `config_changed` | The sign-in settings changed meanwhile | Sign in again (the tenant, client ID or issuer changed and DeckTerm restarted). |
 | `bootstrap_complete` | DeckTerm got its owner meanwhile | Sign in again. |
 | `identity_changed`, `user_missing` | The account changed meanwhile | Sign in again. |
 | `authorization_denied` | The company sign-in did not finish | Entra answered with an error: the person cancelled, is not assigned to the app (8.2 step 5), or admin consent is missing (step 4). Entra may show its own error page instead. |
 | `tenant_mismatch`, `issuer_mismatch` | The account belongs to another organisation | The person must use their company account. If everyone gets it, check `DECKTERM_OIDC_TENANT_ID` and `DECKTERM_OIDC_ISSUER`. |
-| `issuer_unreachable`, `issuer_timeout`, `discovery_failed`, `response_too_large` | DeckTerm could not reach the company sign-in service | Check outbound HTTPS from the server to `login.microsoftonline.com` (DNS, firewall, proxy). |
+| `issuer_unreachable`, `issuer_timeout`, `discovery_failed`, `response_too_large` | DeckTerm could not reach the company sign-in service | Check outbound HTTPS from the server to `login.microsoftonline.com` (DNS, firewall, proxy). After a failed read of the service's metadata DeckTerm asks again only after ten seconds, so this answer can outlast the repair by that long. |
 | `token_expired`, `token_not_yet_valid` | The answer did not fit the server's time | Fix the server's clock (`timedatectl`); DeckTerm allows 30 seconds of difference. |
 | `token_request_failed` | General sentence | Entra refused DeckTerm's own request. Most often the certificate: not uploaded, expired, or not the one in `DECKTERM_OIDC_CLIENT_CERT_FILE` (8.3, `openssl x509 -in <certificate file> -noout -dates`); or the client ID, or a redirect URI that is not registered exactly. |
 | `audience_invalid`, `azp_invalid` | General sentence | The answer was not issued for DeckTerm: check `DECKTERM_OIDC_CLIENT_ID` against the Application (client) ID. |
@@ -1852,10 +1879,14 @@ log); it keeps an audit row with the reason only.
 
 Two other answers are full pages, not codes: "You do not have a DeckTerm account
 yet" (add the person, 8.7) and "Too many sign-in attempts" (the 21st start of a
-sign-in from one address within a minute). DeckTerm keeps at most 1,000 sign-ins
-in progress: a new one that finds the table full takes the place of the oldest,
-whose person is asked to sign in again, and the audit trail counts them in
-`auth.signin.evicted` rows.
+sign-in from one address, or one IPv6 /64 network, within a minute; from a
+browser that brings the session cookie of someone who signed in before, after
+that person's 20 more). A sign-in
+in progress is kept in an encrypted cookie in the person's own browser, not on
+the server, so other
+people's sign-ins never end it; starting a sign-in writes nothing to the
+database. Audit rows named `auth.signin.evicted` come only from earlier
+releases.
 
 ## 9. Care for the host
 

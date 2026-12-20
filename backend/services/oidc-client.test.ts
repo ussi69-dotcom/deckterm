@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import {
   OIDC_CLIENT_ASSERTION_LIFETIME_SECONDS,
   OIDC_CLOCK_TOLERANCE_SECONDS,
+  OIDC_DISCOVERY_RETRY_AFTER_MS,
   OIDC_FAILURE_REASONS,
   checkAuthorizedParty,
   checkIssuerExact,
@@ -611,6 +612,118 @@ describe("oidc client: the fetch seam, timeouts, size and caches", () => {
     clock += 60_001;
     expect((await client.startSignIn()).ok).toBe(true);
     expect(discoveries()).toBe(2);
+  });
+
+  test("after a failed discovery, starts inside the pause get the same failure without a new request, and the first start after it asks again", async () => {
+    let clock = Date.now();
+    let down = true;
+    let attempts = 0;
+    const issuer = await createTestIssuer({
+      clientId: CLIENT,
+      tenantId: TENANT,
+      redirectUris: [REDIRECT_URI],
+      clientCertificate: { der: credential.certificateDer, publicKey: credential.publicKey },
+    });
+    const rec = recorder(issuer);
+    const fetch: OidcFetch = async (url, init) => {
+      if (String(url).split("?")[0] === issuer.discoveryUrl) {
+        attempts += 1;
+        if (down) throw new TypeError("connection refused");
+      }
+      return rec.fetch(url, init);
+    };
+    const client = createOidcClient(config, { fetch, now: () => clock });
+    const first = await client.startSignIn();
+    expect(first.ok).toBe(false);
+    expect(attempts).toBe(1);
+    // Twenty more starts inside the ten seconds: the same answer, no request.
+    for (let i = 0; i < 20; i += 1) {
+      clock += 400;
+      expect(await client.startSignIn()).toEqual(first);
+    }
+    expect(attempts).toBe(1);
+    // The issuer answers again, but the pause still runs: no request yet.
+    down = false;
+    clock += 1_000;
+    expect(await client.startSignIn()).toEqual(first);
+    expect(attempts).toBe(1);
+    // The pause is over (ten seconds after the failure): the next start asks.
+    clock = clock + (OIDC_DISCOVERY_RETRY_AFTER_MS - 9_000);
+    expect((await client.startSignIn()).ok).toBe(true);
+    expect(attempts).toBe(2);
+  });
+
+  test("the pause after a failed discovery holds for a callback too, and metadata that is still good is used without a request", async () => {
+    let clock = Date.now();
+    let down = false;
+    let attempts = 0;
+    const issuer = await createTestIssuer({
+      clientId: CLIENT,
+      tenantId: TENANT,
+      redirectUris: [REDIRECT_URI],
+      clientCertificate: { der: credential.certificateDer, publicKey: credential.publicKey },
+    });
+    const rec = recorder(issuer);
+    const fetch: OidcFetch = async (url, init) => {
+      if (String(url).split("?")[0] === issuer.discoveryUrl) {
+        attempts += 1;
+        if (down) throw new TypeError("connection refused");
+      }
+      return rec.fetch(url, init);
+    };
+    const client = createOidcClient(config, { fetch, now: () => clock, discoveryTtlMs: 60_000 });
+    // Good metadata: a failing issuer is not even asked while it is kept.
+    const { callback, transaction } = await authorize(client, issuer, rec);
+    expect(attempts).toBe(1);
+    down = true;
+    expect((await client.startSignIn()).ok).toBe(true);
+    expect(attempts).toBe(1);
+    // The metadata has expired and the issuer fails: one request, then the
+    // callback inside the pause is refused without another.
+    clock += 60_001;
+    const refused = await client.completeCallback(callback, transaction);
+    expect(refused.ok).toBe(false);
+    expect(attempts).toBe(2);
+    clock += 5_000;
+    expect(await client.completeCallback(callback, transaction)).toEqual(refused);
+    expect((await client.startSignIn()).ok).toBe(false);
+    expect(attempts).toBe(2);
+    // After the pause a working discovery ends it: the same callback goes on.
+    down = false;
+    clock += OIDC_DISCOVERY_RETRY_AFTER_MS;
+    expect((await client.completeCallback(callback, transaction)).ok).toBe(true);
+    expect(attempts).toBe(3);
+  });
+
+  test("a start that arrives the moment the pause ends, right after the failed read was stamped, makes a new request", async () => {
+    let clock = 0;
+    let attempts = 0;
+    let stamped = false;
+    let second: ReturnType<OidcClient["startSignIn"]> | null = null;
+    const fetch: OidcFetch = async () => {
+      attempts += 1;
+      throw new TypeError("connection refused");
+    };
+    // The first reading of the clock is the stamp on the failed read. Right
+    // after it, before anything else runs, the pause is over and a second
+    // start arrives.
+    const now = () => {
+      if (!stamped) {
+        stamped = true;
+        queueMicrotask(() => {
+          clock += OIDC_DISCOVERY_RETRY_AFTER_MS;
+          second = client.startSignIn();
+        });
+      }
+      return clock;
+    };
+    const client = createOidcClient(config, { fetch, now });
+    expect((await client.startSignIn()).ok).toBe(false);
+    expect(stamped).toBe(true);
+    expect(second).not.toBeNull();
+    expect((await second!).ok).toBe(false);
+    // The second start was past the pause, so it asked the issuer itself.
+    expect(attempts).toBe(2);
   });
 
   test("a key the cache does not know triggers at most one refetch per sign-in", async () => {

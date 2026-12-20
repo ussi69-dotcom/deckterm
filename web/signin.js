@@ -69,6 +69,10 @@
       sentence:
         "This sign-in took longer than ten minutes and has expired. Sign in again.",
     },
+    server_restarted: {
+      title: "Sign-in did not work",
+      sentence: "DeckTerm restarted while you were signing in. Sign in again.",
+    },
     authorization_denied: {
       title: "Sign-in did not work",
       sentence:

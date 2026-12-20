@@ -27,6 +27,52 @@ test("dependabot targets the dev integration branch", () => {
   expect(dependabotConfig).toContain('target-branch: "dev"');
 });
 
+// The part of dependabot.yml that covers the root package.json and bun.lock.
+const dependabotBunEntry = () => {
+  const entries = readText("../.github/dependabot.yml").split(/^  - package-ecosystem: /m);
+  const bun = entries.filter((entry) => entry.startsWith('"bun"'));
+  expect(bun).toHaveLength(1);
+  return bun[0];
+};
+
+test("a new major version of a server package is not part of the weekly pull request", () => {
+  const entry = dependabotBunEntry();
+  const leftOut = Object.fromEntries(
+    [...entry.matchAll(/^ {6}- dependency-name: "([^"]+)"\n {8}update-types: \[([^\]]*)\]$/gm)].map((match) => [
+      match[1],
+      match[2],
+    ]),
+  );
+  const serverPackages = JSON.parse(readText("../package.json")).dependencies;
+  // Dependabot reads x.y.z as major.minor.patch also below 1.0.0: to it, 0.4
+  // to 0.5 is a minor. A 0.x package may break there, so its minors go too.
+  const expected = Object.fromEntries(
+    Object.entries(serverPackages).map(([name, version]) => [
+      name,
+      /^\D*0\./.test(version)
+        ? '"version-update:semver-minor", "version-update:semver-major"'
+        : '"version-update:semver-major"',
+    ]),
+  );
+
+  expect(Object.keys(expected).length).toBeGreaterThan(0);
+  expect(leftOut).toEqual(expected);
+});
+
+test("bun-types is the Bun version every workflow installs, and the weekly update leaves it alone", () => {
+  const installed = ["ci.yml", "deploy-main.yml", "release.yml"].flatMap((name) =>
+    [...readText(`../.github/workflows/${name}`).matchAll(/^\s*bun-version:\s*(\S+)\s*$/gm)].map(
+      (match) => match[1],
+    ),
+  );
+  const types = JSON.parse(readText("../package.json")).devDependencies["bun-types"];
+
+  expect(installed.length).toBeGreaterThan(0);
+  expect([...new Set(installed)]).toEqual([types]);
+  // An entry with no update-types leaves every version of the package out.
+  expect(dependabotBunEntry()).toMatch(/^ {6}- dependency-name: "bun-types"\n(?! {8}update-types:)/m);
+});
+
 test("CI and deploy smoke runs use explicit temporary bootstrap compatibility bypass", () => {
   const ciWorkflow = readText("../.github/workflows/ci.yml");
   const deployWorkflow = readText("../.github/workflows/deploy-main.yml");

@@ -2601,6 +2601,110 @@ describe("a granted folder that another account replaced with a link", () => {
 });
 
 // ---------------------------------------------------------------------------
+// A folder that holds the service's state folder. The harness keeps the state
+// folder two levels below an allowed folder of its own (Harness.wideRoot,
+// then "holder", then "state"), as an installer's --state-dir below a granted
+// folder would. With root.use on that allowed folder alice still cannot
+// delete, rename or move the folder between them: the file routes refuse it
+// by name (holds_state_folder) before the root helper is asked, and the
+// database is not served. State on entry: as the case above left it. State on
+// exit: the same, plus alice holds root.use on Harness.wideRoot.
+// ---------------------------------------------------------------------------
+describe("a folder that holds the service's state folder", () => {
+  test("alice, granted the folder above it, cannot delete, rename or move it, and the database is not served", async () => {
+    // Product rule: holdsStateFolder (backend/services/state-folder-guard.ts),
+    // asked by DELETE /api/files and POST /api/files/rename in
+    // backend/server.ts before the two execution contexts part, on the path
+    // as spelled (the brokered context resolves no link).
+    const rows = h.readDb(
+      "SELECT id FROM project_roots WHERE path = ?",
+      h.wideRoot,
+    );
+    expect(rows).toHaveLength(1);
+    const grant = await h.fetchAs(PERSONAS.owner, "/api/grants", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        userId: userIds.alice,
+        capability: "root.use",
+        resourceType: "root",
+        resourceId: rows[0]!.id as string,
+      }),
+    });
+    expect(grant.status).toBe(200);
+
+    const holder = h.stateHolder;
+    const neighbour = join(h.wideRoot, "neighbour");
+    const renamed = join(h.wideRoot, "renamed");
+    // A rename changes a folder's ctime and a move to another file system
+    // its inode: the same two say that the folder never moved.
+    const identity = (path: string) => {
+      const st = statSync(path);
+      return { ino: st.ino, ctimeMs: st.ctimeMs };
+    };
+    const trashRows = () =>
+      h.readDb("SELECT count(*) AS n FROM file_trash_items")[0]!.n;
+    const before = {
+      holder: identity(holder),
+      state: identity(h.stateDir),
+      trash: trashRows(),
+    };
+
+    const remove = (path: string) =>
+      h.fetchAs(
+        PERSONAS.alice,
+        `/api/files?path=${encodeURIComponent(path)}`,
+        { method: "DELETE" },
+      );
+    const rename = (from: string, to: string) =>
+      h.fetchAs(PERSONAS.alice, "/api/files/rename", {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ from, to }),
+      });
+    const expectHolds = async (res: Response) => {
+      const body = await res.json();
+      expect({ status: res.status, reason: body.reason }).toEqual({
+        status: 403,
+        reason: "holds_state_folder",
+      });
+    };
+
+    await expectHolds(await remove(holder));
+    await expectHolds(await rename(holder, renamed));
+    // A move into her own home, another folder she holds.
+    await expectHolds(await rename(holder, `${ALICE_HOME}/taken-holder`));
+
+    expect({
+      holder: identity(holder),
+      state: identity(h.stateDir),
+      trash: trashRows(),
+    }).toEqual(before);
+    expect(existsSync(renamed)).toBe(false);
+
+    // The rule names this folder alone. Its neighbour gets another answer
+    // (alice's account has no right in the service's folder) and stays too.
+    const other = await remove(neighbour);
+    expect(other.status).toBeGreaterThanOrEqual(400);
+    expect(await other.text()).not.toContain("holds_state_folder");
+    expect(existsSync(neighbour)).toBe(true);
+
+    // Her granted folder now reaches the state folder: the database is still
+    // not served, and the server still answers.
+    const database = join(h.stateDir, "deckterm.db");
+    for (const route of ["/api/files/content", "/api/files/download"]) {
+      const res = await h.fetchAs(
+        PERSONAS.alice,
+        `${route}?path=${encodeURIComponent(database)}`,
+      );
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(await res.text()).not.toContain("SQLite format 3");
+    }
+    expect((await fetch(`${h.baseUrl}/api/health`)).status).toBe(200);
+  }, 60000);
+});
+
+// ---------------------------------------------------------------------------
 // Isolation plan slice I14, fix round 2 — a link swapped in before a start.
 // While DeckTerm is stopped, dtalice (her own rights, sudo -u dtalice)
 // replaces dtbob's granted folder in the shared folder with a link to his

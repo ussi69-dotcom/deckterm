@@ -5,19 +5,16 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { migrateFoundationDb } from "./foundation-state";
 import {
   AUTH_SESSION_IDLE_TIMEOUT_MS,
   AUTH_SESSION_MAX_LIFETIME_MS,
   AUTH_SESSION_RETENTION_MS,
-  LOGIN_TRANSACTION_CAP,
-  LOGIN_TRANSACTION_LIFETIME_MS,
-  consumeLoginTransaction,
-  createLoginTransaction,
   createSession,
   lookupSession,
+  lookupSessionPerson,
   revokeAllSessions,
   revokeAllSessionsForUser,
   revokeForeignFingerprints,
@@ -80,8 +77,25 @@ function randomValue() {
   return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
 }
 
-function txValues() {
-  return { state: randomValue(), nonce: randomValue(), codeVerifier: randomValue() };
+/**
+ * A row of the table of sign-ins in progress as earlier releases wrote it
+ * (nothing writes it now; the revoke, start-up and retention steps still
+ * delete such rows). Returns its handle hash.
+ */
+function oldSigninRow(db: Database, opts: { fingerprint?: string; createdAt?: Date; expiresAt?: Date } = {}): string {
+  const createdAt = opts.createdAt ?? T0;
+  const expiresAt = opts.expiresAt ?? new Date(createdAt.getTime() + 10 * MINUTE);
+  const hash = createHash("sha256").update(randomValue()).digest("hex");
+  db.query(
+    `INSERT INTO oidc_login_transactions
+      (handle_hash, state, nonce, code_verifier, return_to, config_fingerprint, created_at, expires_at)
+     VALUES (?, ?, ?, ?, NULL, ?, ?, ?)`,
+  ).run(hash, randomValue(), randomValue(), randomValue(), opts.fingerprint ?? FP, createdAt.getTime(), expiresAt.getTime());
+  return hash;
+}
+
+function hasOldSigninRow(db: Database, hash: string): boolean {
+  return db.query("SELECT 1 FROM oidc_login_transactions WHERE handle_hash = ?").get(hash) !== null;
 }
 
 function allCells(db: Database): string[] {
@@ -144,26 +158,15 @@ test("raw handle never stored (scan every column)", () => {
   const created = signIn(db, "user_alice", alice);
   if (!created.ok) throw new Error(created.reason);
   expect(created.handle).toMatch(/^[A-Za-z0-9_-]{43}$/);
-  const tx = txValues();
-  const login = createLoginTransaction(db, { transaction: tx, fingerprint: FP, now: T0 });
-  if (!login.ok) throw new Error(login.reason);
-  expect(login.handle).toMatch(/^[A-Za-z0-9_-]{43}$/);
-  expect(login.handle === created.handle).toBe(false);
 
   const cells = allCells(db);
   expect(cells.length).toBeGreaterThan(0);
-  for (const raw of [created.handle, login.handle]) {
-    // Compared as booleans, so a failure never prints a handle.
-    expect(cells.some((cell) => cell.includes(raw))).toBe(false);
-  }
+  // Compared as a boolean, so a failure never prints a handle.
+  expect(cells.some((cell) => cell.includes(created.handle))).toBe(false);
   const sha = (value: string) => createHash("sha256").update(value).digest("hex");
   expect(
     (db.query("SELECT handle_hash FROM auth_sessions").get() as { handle_hash: string }).handle_hash ===
       sha(created.handle),
-  ).toBe(true);
-  expect(
-    (db.query("SELECT handle_hash FROM oidc_login_transactions").get() as { handle_hash: string })
-      .handle_hash === sha(login.handle),
   ).toBe(true);
   // The returned session describes the row and carries no handle or hash.
   expect(JSON.stringify(created.session).includes(created.handle)).toBe(false);
@@ -328,164 +331,14 @@ test("createSession refuses a disabled user and an identity re-mapped to another
   empty.close();
 });
 
-test("a login transaction can be consumed once", () => {
-  const db = freshDb();
-  const tx = txValues();
-  const login = createLoginTransaction(db, { transaction: tx, returnTo: "/work", fingerprint: FP, now: T0 });
-  if (!login.ok) throw new Error(login.reason);
-  expect(login.expiresAt).toBe(T0.getTime() + LOGIN_TRANSACTION_LIFETIME_MS);
-  const first = consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP, state: tx.state });
-  expect(first.ok).toBe(true);
-  if (first.ok) {
-    expect(first.transaction.state === tx.state).toBe(true);
-    expect(first.transaction.nonce === tx.nonce).toBe(true);
-    expect(first.transaction.codeVerifier === tx.codeVerifier).toBe(true);
-    expect(first.returnTo).toBe("/work");
-  }
-  expect(consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP, state: tx.state })).toEqual({
-    ok: false,
-    reason: "not_found",
-  });
-  db.close();
-
-  // Two connections to one database file, each taking the same transaction:
-  // exactly one gets it.
-  const dir = mkdtempSync(join(process.env.TMPDIR || "/tmp", "dk-as-"));
-  dirs.push(dir);
-  const path = join(dir, "deckterm.db");
-  const a = new Database(path);
-  a.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000");
-  migrateFoundationDb(a);
-  const b = new Database(path);
-  b.exec("PRAGMA busy_timeout = 5000");
-  const sharedTx = txValues();
-  const shared = createLoginTransaction(a, { transaction: sharedTx, fingerprint: FP, now: T0 });
-  if (!shared.ok) throw new Error(shared.reason);
-  const results = [a, b].map((conn) =>
-    consumeLoginTransaction(conn, shared.handle, { now: at(MINUTE), fingerprint: FP, state: sharedTx.state }).ok,
-  );
-  expect(results.filter(Boolean)).toHaveLength(1);
-  a.close();
-  b.close();
-});
-
-test("expired transaction refused", () => {
-  const db = freshDb();
-  const loginTx = txValues();
-  const login = createLoginTransaction(db, { transaction: loginTx, fingerprint: FP, now: T0 });
-  if (!login.ok) throw new Error(login.reason);
-  expect(
-    consumeLoginTransaction(db, login.handle, {
-      now: at(LOGIN_TRANSACTION_LIFETIME_MS),
-      fingerprint: FP,
-      state: loginTx.state,
-    }),
-  ).toEqual({ ok: false, reason: "expired" });
-  // Refused and gone.
-  expect((db.query("SELECT COUNT(*) AS n FROM oidc_login_transactions").get() as { n: number }).n).toBe(0);
-  const freshTx = txValues();
-  const fresh = createLoginTransaction(db, { transaction: freshTx, fingerprint: FP, now: T0 });
-  if (!fresh.ok) throw new Error(fresh.reason);
-  expect(
-    consumeLoginTransaction(db, fresh.handle, {
-      now: at(LOGIN_TRANSACTION_LIFETIME_MS - 1),
-      fingerprint: FP,
-      state: freshTx.state,
-    }).ok,
-  ).toBe(true);
-  // Malformed values are never stored.
-  expect(
-    createLoginTransaction(db, { transaction: { ...txValues(), codeVerifier: "short" }, fingerprint: FP, now: T0 }),
-  ).toEqual({ ok: false, reason: "transaction_invalid" });
-  db.close();
-});
-
-test("transaction table cap: expired rows go first, then the oldest sign-in in progress makes room", () => {
-  const db = freshDb();
-  expect(LOGIN_TRANSACTION_CAP).toBe(1000);
-  const count = () => (db.query("SELECT COUNT(*) AS n FROM oidc_login_transactions").get() as { n: number }).n;
-  // 400 made at T0 (expired by T0 + 10 min), 600 made five minutes later,
-  // each a millisecond after the one before, so "the oldest" is one row.
-  for (let i = 0; i < 400; i++) {
-    expect(createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: T0 }).ok).toBe(true);
-  }
-  const live: Array<{ handle: string; state: string }> = [];
-  for (let i = 0; i < 600; i++) {
-    const values = txValues();
-    const made = createLoginTransaction(db, { transaction: values, fingerprint: FP, now: at(5 * MINUTE + i) });
-    if (!made.ok) throw new Error(made.reason);
-    expect(made.evicted).toBe(0);
-    live.push({ handle: made.handle, state: values.state });
-  }
-  expect(count()).toBe(1000);
-
-  // A full table never refuses a new sign-in, or a handful of addresses that
-  // keep it full would lock everybody out. The oldest sign-in in progress
-  // makes room: here one of the 400 made at T0, none of them expired yet.
-  const newcomerValues = txValues();
-  const newcomer = createLoginTransaction(db, {
-    transaction: newcomerValues,
-    fingerprint: FP,
-    now: at(6 * MINUTE),
-  });
-  if (!newcomer.ok) throw new Error(newcomer.reason);
-  expect(newcomer.evicted).toBe(1);
-  expect(count()).toBe(1000);
-  expect(
-    (db.query("SELECT COUNT(*) AS n FROM oidc_login_transactions WHERE created_at = ?").get(T0.getTime()) as {
-      n: number;
-    }).n,
-  ).toBe(399);
-
-  // Once the rows made at T0 have expired they are deleted first, and nobody
-  // is evicted while that leaves room.
-  const later = at(10 * MINUTE);
-  for (let i = 0; i < 399; i++) {
-    const made = createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: later });
-    if (!made.ok) throw new Error(made.reason);
-    expect(made.evicted).toBe(0);
-  }
-  expect(count()).toBe(1000);
-  // Full of live rows: the next sign-in takes the place of the oldest one,
-  // and of no other.
-  const next = createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: later });
-  if (!next.ok) throw new Error(next.reason);
-  expect(next.evicted).toBe(1);
-  expect(count()).toBe(1000);
-  expect(
-    consumeLoginTransaction(db, live[0].handle, { now: later, fingerprint: FP, state: live[0].state }),
-  ).toEqual({ ok: false, reason: "not_found" });
-  for (const { handle, state } of live.slice(1, 6)) {
-    expect(consumeLoginTransaction(db, handle, { now: later, fingerprint: FP, state }).ok).toBe(true);
-  }
-  expect(
-    consumeLoginTransaction(db, newcomer.handle, { now: later, fingerprint: FP, state: newcomerValues.state }).ok,
-  ).toBe(true);
-  db.close();
-});
-
-test("start-up revokes sessions and deletes transactions with another fingerprint", () => {
+test("start-up revokes sessions and deletes rows of sign-ins in progress with another fingerprint", () => {
   const db = freshDb();
   const alice = addPerson(db, "user_alice", "aaaaaaaa-0000-0000-0000-000000000001");
   const old = signIn(db, "user_alice", alice, { fingerprint: OTHER_FP });
   const current = signIn(db, "user_alice", alice);
   if (!old.ok || !current.ok) throw new Error("setup");
-  const oldValues = txValues();
-  const currentValues = txValues();
-  const oldTx = createLoginTransaction(db, { transaction: oldValues, fingerprint: OTHER_FP, now: T0 });
-  const currentTx = createLoginTransaction(db, { transaction: currentValues, fingerprint: FP, now: T0 });
-  if (!oldTx.ok || !currentTx.ok) throw new Error("setup");
-
-  // The callback refuses a transaction from another configuration on its own.
-  const probeValues = txValues();
-  const probe = createLoginTransaction(db, { transaction: probeValues, fingerprint: OTHER_FP, now: T0 });
-  if (!probe.ok) throw new Error("setup");
-  expect(
-    consumeLoginTransaction(db, probe.handle, { now: at(MINUTE), fingerprint: FP, state: probeValues.state }),
-  ).toEqual({
-    ok: false,
-    reason: "config_changed",
-  });
+  const oldRow = oldSigninRow(db, { fingerprint: OTHER_FP });
+  const currentRow = oldSigninRow(db, { fingerprint: FP });
 
   expect(revokeForeignFingerprints(db, { now: at(MINUTE), fingerprint: FP })).toEqual({
     sessionsRevoked: 1,
@@ -500,15 +353,8 @@ test("start-up revokes sessions and deletes transactions with another fingerprin
     reason: "revoked",
   });
   expect(lookupSession(db, current.handle, { now: at(2 * MINUTE), fingerprint: FP }).ok).toBe(true);
-  expect(
-    consumeLoginTransaction(db, oldTx.handle, { now: at(2 * MINUTE), fingerprint: OTHER_FP, state: oldValues.state }),
-  ).toEqual({
-    ok: false,
-    reason: "not_found",
-  });
-  expect(
-    consumeLoginTransaction(db, currentTx.handle, { now: at(2 * MINUTE), fingerprint: FP, state: currentValues.state }).ok,
-  ).toBe(true);
+  expect(hasOldSigninRow(db, oldRow)).toBe(false);
+  expect(hasOldSigninRow(db, currentRow)).toBe(true);
   // Running it again finds nothing more.
   expect(revokeForeignFingerprints(db, { now: at(3 * MINUTE), fingerprint: FP })).toEqual({
     sessionsRevoked: 0,
@@ -525,7 +371,7 @@ test("revoking all sessions of one person, or of everyone", () => {
   const a2 = signIn(db, "user_alice", alice);
   const b1 = signIn(db, "user_bob", bob);
   if (!a1.ok || !a2.ok || !b1.ok) throw new Error("setup");
-  createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: T0 });
+  oldSigninRow(db);
 
   expect(revokeAllSessionsForUser(db, "user_alice", { now: at(MINUTE), reason: "user_disabled" })).toBe(2);
   expect(lookupSession(db, a1.handle, { now: at(MINUTE), fingerprint: FP })).toEqual({ ok: false, reason: "revoked" });
@@ -542,7 +388,7 @@ test("revoking all sessions of one person, or of everyone", () => {
   db.close();
 });
 
-test("sweepExpired keeps live and recently ended sessions and removes expired transactions", () => {
+test("sweepExpired keeps live and recently ended sessions and removes expired rows of sign-ins in progress", () => {
   const db = freshDb();
   const alice = addPerson(db, "user_alice", "aaaaaaaa-0000-0000-0000-000000000001");
   const make = () => {
@@ -565,19 +411,17 @@ test("sweepExpired keeps live and recently ended sessions and removes expired tr
     recent,
   );
   revokeSession(db, recent, { now: at(30 * DAY), reason: "signed_out" });
-  // The second is made before the first expires, so neither is cleared on
-  // creation; at `now` only the first has expired.
-  const oldTx = createLoginTransaction(db, { transaction: txValues(), fingerprint: FP, now: at(31 * DAY - 10 * MINUTE - 30_000) });
-  const newValues = txValues();
-  const newTx = createLoginTransaction(db, { transaction: newValues, fingerprint: FP, now: at(31 * DAY - 10 * MINUTE + 10_000) });
-  if (!oldTx.ok || !newTx.ok) throw new Error("setup");
+  // Two rows an earlier release left: at `now` only the first has expired.
+  const oldRow = oldSigninRow(db, { createdAt: at(31 * DAY - 10 * MINUTE - 30_000) });
+  const newRow = oldSigninRow(db, { createdAt: at(31 * DAY - 10 * MINUTE + 10_000) });
 
   expect(AUTH_SESSION_RETENTION_MS).toBe(30 * DAY);
   expect(sweepExpired(db, { now })).toEqual({ sessionsDeleted: 2, loginTransactionsDeleted: 1 });
   const left = (db.query("SELECT id FROM auth_sessions ORDER BY id").all() as Array<{ id: string }>).map((r) => r.id);
   expect(left.sort()).toEqual([live, recent].sort());
   expect(left.includes(idleLongAgo)).toBe(false);
-  expect(consumeLoginTransaction(db, newTx.handle, { now, fingerprint: FP, state: newValues.state }).ok).toBe(true);
+  expect(hasOldSigninRow(db, oldRow)).toBe(false);
+  expect(hasOldSigninRow(db, newRow)).toBe(true);
   db.close();
 });
 
@@ -599,39 +443,49 @@ test("createSession refuses a subject that is not oid:<lower-case GUID> and leav
   expect(signIn(db, "user_r2a1", { provider: "oidc", issuer: ISSUER, subject: `oid:${guid}` }).ok).toBe(true);
 });
 
-// Review R3 (F6): the state from the issuer's answer is part of the key, so
-// another tab's sign-in or a made-up callback address cannot use up or end
-// the sign-in in progress.
-test("a login transaction is taken only with its own state; another state or none leaves it as it is", () => {
+test("lookupSessionPerson names the person of a row in any state, and nothing else; it writes nothing", () => {
   const db = freshDb();
-  const tx = txValues();
-  const login = createLoginTransaction(db, { transaction: tx, returnTo: "/work", fingerprint: FP, now: T0 });
-  if (!login.ok) throw new Error(login.reason);
-  const row = () =>
-    db
-      .query("SELECT state, expires_at FROM oidc_login_transactions WHERE handle_hash = ?")
-      .get(createHash("sha256").update(login.handle).digest("hex"));
-  const before = row();
-  expect(before).not.toBeNull();
-  for (const state of [txValues().state, null, undefined, "", "short", tx.state + "x"]) {
-    expect(consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP, state })).toEqual({
-      ok: false,
-      reason: "state_invalid",
-    });
-    expect(row()).toEqual(before);
+  // Before the first person exists, a session without a person.
+  const waitingIdentity = { provider: "oidc", issuer: ISSUER, subject: "oid:dddddddd-0000-0000-0000-000000000004" };
+  const waiting = signIn(db, null, waitingIdentity);
+  if (!waiting.ok) throw new Error(waiting.reason);
+  const alice = addPerson(db, "user_alice", "aaaaaaaa-0000-0000-0000-000000000001");
+  const live = signIn(db, "user_alice", alice);
+  const revoked = signIn(db, "user_alice", alice);
+  const expired = signIn(db, "user_alice", alice);
+  const otherConfig = signIn(db, "user_alice", alice);
+  if (!live.ok || !revoked.ok || !expired.ok || !otherConfig.ok) throw new Error("session refused");
+  revokeSession(db, revoked.session.id, { now: at(MINUTE), reason: "admin" });
+  db.query("UPDATE auth_sessions SET expires_at = ?, idle_expires_at = ? WHERE id = ?").run(
+    at(MINUTE).getTime(),
+    at(MINUTE).getTime(),
+    expired.session.id,
+  );
+  db.query("UPDATE auth_sessions SET config_fingerprint = ? WHERE id = ?").run(OTHER_FP, otherConfig.session.id);
+
+  const rows = () => JSON.stringify(db.query("SELECT * FROM auth_sessions ORDER BY id").all());
+  const changes = () => (db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+  const rowsBefore = rows();
+  const changesBefore = changes();
+
+  const person = { issuer: ISSUER, subject: alice.subject };
+  expect(lookupSessionPerson(db, live.handle)).toEqual(person);
+  // An ended row still names its person: revoked, expired, another configuration.
+  expect(lookupSessionPerson(db, revoked.handle)).toEqual(person);
+  expect(lookupSessionPerson(db, expired.handle)).toEqual(person);
+  expect(lookupSessionPerson(db, otherConfig.handle)).toEqual(person);
+  expect(lookupSession(db, revoked.handle, { now: at(2 * MINUTE), fingerprint: FP }).ok).toBe(false);
+  // A row without a person names nobody.
+  expect(lookupSessionPerson(db, waiting.handle)).toBeNull();
+  // An unknown handle of the right shape, and handles of the wrong shape.
+  expect(lookupSessionPerson(db, "x".repeat(43))).toBeNull();
+  for (const malformed of ["", "short", "x".repeat(42), "x".repeat(44), "=".repeat(43), live.handle + " "]) {
+    expect([malformed.length, lookupSessionPerson(db, malformed)]).toEqual([malformed.length, null]);
   }
-  // An unknown handle is not found, whatever the state.
-  expect(consumeLoginTransaction(db, "Z".repeat(43), { now: at(MINUTE), fingerprint: FP, state: tx.state })).toEqual({
-    ok: false,
-    reason: "not_found",
-  });
-  // Its own state takes it, once.
-  const taken = consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP, state: tx.state });
-  expect(taken.ok).toBe(true);
-  expect(row()).toBeNull();
-  expect(consumeLoginTransaction(db, login.handle, { now: at(MINUTE), fingerprint: FP, state: tx.state })).toEqual({
-    ok: false,
-    reason: "not_found",
-  });
+  expect(lookupSessionPerson(db, 42 as never)).toBeNull();
+
+  // Nothing was written: the rows are as they were and the connection made no change.
+  expect(rows()).toBe(rowsBefore);
+  expect(changes()).toBe(changesBefore);
   db.close();
 });

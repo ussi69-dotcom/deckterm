@@ -7,7 +7,8 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { createLoginTransaction, createSession } from "../backend/services/auth-sessions";
+import { createHash } from "node:crypto";
+import { createSession } from "../backend/services/auth-sessions";
 import { initializeFoundationState } from "../backend/services/foundation-state";
 
 const SCRIPT = resolve(import.meta.dir, "auth-sessions-revoke.ts");
@@ -34,6 +35,27 @@ async function tempDir() {
 
 function randomValue() {
   return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+}
+
+/** A row of the table of sign-ins in progress as earlier releases wrote it
+ * (nothing writes that table now); returns the raw handle its hash belongs
+ * to, so the output can be checked for it. */
+function oldSigninRow(db: Database, now: Date): string {
+  const handle = randomValue();
+  db.query(
+    `INSERT INTO oidc_login_transactions
+      (handle_hash, state, nonce, code_verifier, return_to, config_fingerprint, created_at, expires_at)
+     VALUES (?, ?, ?, ?, NULL, ?, ?, ?)`,
+  ).run(
+    createHash("sha256").update(handle).digest("hex"),
+    randomValue(),
+    randomValue(),
+    randomValue(),
+    FP,
+    now.getTime(),
+    now.getTime() + 10 * 60 * 1000,
+  );
+  return handle;
 }
 
 /** A state folder with two people, three sessions (one already revoked) and
@@ -71,13 +93,7 @@ async function seededStateDir() {
   db.query(
     "UPDATE auth_sessions SET revoked_at = 1, revoke_reason = 'signed_out' WHERE rowid = (SELECT MIN(rowid) FROM auth_sessions)",
   ).run();
-  const tx = createLoginTransaction(db, {
-    transaction: { state: randomValue(), nonce: randomValue(), codeVerifier: randomValue() },
-    fingerprint: FP,
-    now,
-  });
-  if (!tx.ok) throw new Error(tx.reason);
-  handles.push(tx.handle);
+  handles.push(oldSigninRow(db, now));
   db.close();
   return { stateDir, handles };
 }

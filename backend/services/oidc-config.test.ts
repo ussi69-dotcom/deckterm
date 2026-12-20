@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   OIDC_SESSION_DEFAULTS,
-  OIDC_SIGN_IN_READY,
   OIDC_SUBJECT_CLAIM,
   checkOidcAtStartup,
   nodeOidcFileAccess,
@@ -914,23 +913,10 @@ describe("fingerprint and start-up", () => {
     expect(OIDC_SUBJECT_CLAIM).toBe("oid");
   });
 
-  test("a complete configuration passes the start-up check now that OIDC sign-in is complete in this version", async () => {
-    expect(OIDC_SIGN_IN_READY).toBe(true);
+  test("a complete configuration passes the start-up check", async () => {
     const { problems, config } = await checkOidcAtStartup(validEnv(), { files: goodFiles().files });
     expect(problems).toEqual([]);
     expect(config).not.toBeNull();
-    // The readiness refusal itself still works when it is asked for.
-    const notReady = await checkOidcAtStartup(validEnv(), { files: goodFiles().files, signInReady: false });
-    expect(notReady.config).toBeNull();
-    expect(notReady.problems).toHaveLength(1);
-    const refusal = expectRefusal(notReady.problems, "DECKTERM_OIDC_REQUIRED");
-    expect(refusal.problem).toContain("not complete in this version");
-    // Other problems are reported together with it.
-    const both = await checkOidcAtStartup(validEnv({ CF_ACCESS_REQUIRED: "1" }), {
-      files: goodFiles().files,
-      signInReady: false,
-    });
-    expect(both.problems.map((p) => p.key).sort()).toEqual(["CF_ACCESS_REQUIRED", "DECKTERM_OIDC_REQUIRED"]);
   });
 });
 

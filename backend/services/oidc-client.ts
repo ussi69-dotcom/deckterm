@@ -32,8 +32,8 @@
 // (backend/services/oidc-client.test.ts checks).
 
 import * as oauth from "oauth4webapi";
-import { createHash, timingSafeEqual } from "node:crypto";
 import type { OidcConfig } from "./oidc-config";
+import { sameSecret } from "./same-secret";
 import { isLoopbackBindHost } from "../startup-config";
 
 // ── fixed values ──────────────────────────────────────────────────────────
@@ -60,6 +60,11 @@ export const OIDC_MAX_RESPONSE_BYTES = 256 * 1024;
 
 /** How long discovered issuer metadata is reused before it is fetched again. */
 export const OIDC_DISCOVERY_TTL_MS = 60 * 60 * 1000;
+
+/** After a failed discovery the same failure is answered, without a new
+ * request to the issuer, for this long: sign-ins that arrive while the
+ * issuer fails do not each send it another request. */
+export const OIDC_DISCOVERY_RETRY_AFTER_MS = 10_000;
 
 /** design 5.2 step 1: oid needs the profile scope. */
 export const OIDC_SCOPE = "openid profile";
@@ -181,6 +186,8 @@ export type OidcClientOptions = {
   requestTimeoutMs?: number;
   maxResponseBytes?: number;
   discoveryTtlMs?: number;
+  /** Default: OIDC_DISCOVERY_RETRY_AFTER_MS. */
+  discoveryRetryAfterMs?: number;
   /** Milliseconds since the epoch. Default: Date.now. */
   now?: () => number;
 };
@@ -207,14 +214,6 @@ const LOWER_CASE_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 const RANDOM_VALUE = /^[A-Za-z0-9_-]{43,128}$/;
 /** RFC 7636 section 4.1: 43 to 128 unreserved characters. */
 const CODE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
-
-/** Compares two strings without an early exit on the first difference. */
-function sameSecret(actual: unknown, expected: string): boolean {
-  if (typeof actual !== "string" || actual.length === 0) return false;
-  const a = createHash("sha256").update(actual, "utf8").digest();
-  const b = createHash("sha256").update(expected, "utf8").digest();
-  return timingSafeEqual(a, b);
-}
 
 /** aud must be exactly one value, equal to the client id; a one-element
  * list is accepted. Stricter than the library, which accepts several
@@ -497,6 +496,7 @@ export function createOidcClient(
   const timeoutMs = options.requestTimeoutMs ?? OIDC_REQUEST_TIMEOUT_MS;
   const maxBytes = options.maxResponseBytes ?? OIDC_MAX_RESPONSE_BYTES;
   const discoveryTtlMs = options.discoveryTtlMs ?? OIDC_DISCOVERY_TTL_MS;
+  const discoveryRetryAfterMs = options.discoveryRetryAfterMs ?? OIDC_DISCOVERY_RETRY_AFTER_MS;
   const now = options.now ?? (() => Date.now());
   const seam = boundedFetch(baseFetch, timeoutMs, maxBytes);
   const issuerUrl = new URL(config.issuer);
@@ -520,11 +520,21 @@ export function createOidcClient(
   // discovery also starts a fresh key cache.
   let discovered: { as: oauth.AuthorizationServer; expiresAtMs: number } | null = null;
   let discovering: Promise<oauth.AuthorizationServer> | null = null;
+  // The last failed discovery and the moment until which it is the answer.
+  // While the issuer fails, every sign-in start and callback would otherwise
+  // send it a request of its own (requests at the same moment already share
+  // one); with the pause it is asked at most once per
+  // discoveryRetryAfterMs. The cost: for that long after the issuer is back,
+  // sign-ins still get the old failure. Metadata that is still good is used
+  // without asking, whatever failed before.
+  let failed: { error: unknown; untilMs: number } | null = null;
 
   async function discover(): Promise<oauth.AuthorizationServer> {
     if (issuerRefused) throw new OidcTransportError("issuer_insecure");
     if (discovered && now() < discovered.expiresAtMs) return discovered.as;
-    discovering ??= (async () => {
+    if (failed && now() < failed.untilMs) throw failed.error;
+    if (discovering) return discovering;
+    const read: Promise<oauth.AuthorizationServer> = (async () => {
       const response = await oauth.discoveryRequest(issuerUrl, {
         [oauth.customFetch]: seam,
         ...httpOption,
@@ -539,11 +549,23 @@ export function createOidcClient(
         if (!sameOriginEndpoint(endpoint, issuerUrl.origin)) throw new Error("endpoint");
       }
       discovered = { as, expiresAtMs: now() + discoveryTtlMs };
+      failed = null;
       return as;
-    })().finally(() => {
-      discovering = null;
+    })();
+    discovering = read;
+    // One handler puts the read away: a failure is stamped and the slot is
+    // freed in the same step, so no call can find the pause over and the
+    // failed read still in the slot. (Not a finally inside the read: a read
+    // that throws before its first await would free the slot before the
+    // assignment above fills it, and the failed read would stay there.)
+    const putAway = (): void => {
+      if (discovering === read) discovering = null;
+    };
+    read.then(putAway, (error: unknown) => {
+      failed = { error, untilMs: now() + discoveryRetryAfterMs };
+      putAway();
     });
-    return discovering;
+    return read;
   }
 
   /** The certificate client assertion (design 8). The private key object is
