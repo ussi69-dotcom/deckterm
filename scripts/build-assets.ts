@@ -19,7 +19,7 @@ const repositoryRoot = resolve(import.meta.dir, "..");
 const assetsRoot = resolve(repositoryRoot, "web/assets");
 const indexHtmlPath = resolve(repositoryRoot, "web/index.html");
 
-const LUCIDE_VERSION = "1.91.0";
+const LUCIDE_VERSION = "1.94.0";
 // The page's <script> tag for the icon file; the build points it at the
 // current subset file name.
 const LUCIDE_SCRIPT_SRC = /\/assets\/lucide-[^"]+\.js/g;
@@ -223,7 +223,7 @@ function plannedFiles(): PlannedFile[] {
       "bundles/css/diff2html.min.css",
       "diff2html-3.8.16.min.css",
     ),
-    copiedPackageFile("lucide", "1.91.0", "LICENSE", "licenses/lucide-ISC.txt"),
+    copiedPackageFile("lucide", "1.94.0", "LICENSE", "licenses/lucide-ISC.txt"),
     copiedPackageFile(
       "diff2html",
       "3.8.16",
@@ -262,7 +262,7 @@ function manifestFor(files: PlannedFile[]): Buffer {
           },
           diff2html: { version: "3.8.16", license: "MIT" },
           lucide: {
-            version: "1.91.0",
+            version: "1.94.0",
             license: "ISC and MIT for listed Feather-derived icons",
           },
         },

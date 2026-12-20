@@ -10,12 +10,12 @@
         "path": "web/vendor/codemirror.js",
         "name": "CodeMirror 6 editor bundle",
         "version": "codemirror 6.0.2 with @codemirror/view 6.43.1, @codemirror/state 6.6.0, @codemirror/language 6.12.3, @codemirror/merge 6.13.0, @codemirror/search 6.7.3 and the language packages listed in bun.lock",
-        "versionEvidence": "Built on 2026-12-17 with Bun 1.3.5 from the packages bun.lock records, with the command in the header of scripts/build-codemirror-vendor.js; a second build gave the same bytes. The file before it (977,755 bytes) was byte-identical to a build from the lock of that day, so the difference is the update of @codemirror/lang-html, lang-markdown, merge and search.",
+        "versionEvidence": "Built on 2026-12-20 with Bun 1.4.5 from the packages bun.lock records, with the command in the header of scripts/build-codemirror-vendor.js; a second build gave the same bytes. The file before it (979,418 bytes) was built with Bun 1.3.5. Bun 1.4.5 writes 979,297 bytes from the lock of that file, so the two Bun versions do not write the same bytes for the same packages, and the difference to this file is that and the update of @codemirror/lang-yaml (6.1.4, with @lezer/yaml 1.1.0).",
         "source": "Built by this repository from the @codemirror/*, @lezer/* and codemirror npm packages (devDependencies in package.json, exact versions in bun.lock) with scripts/build-codemirror-vendor.js.",
         "license": "MIT (CodeMirror, Lezer, crelt, style-mod, w3c-keyname, @marijn/find-cluster-break; copyright their authors)",
         "update": "Bump the @codemirror/* or codemirror devDependencies, run the bun build command in the header of scripts/build-codemirror-vendor.js, then record the new byte count and SHA-256 here.",
-        "bytes": 979418,
-        "sha256": "c3b5c81a02daf2f49aa0eff9a298fc5697970d05a6ceb890472987a7ee87b35c"
+        "bytes": 979980,
+        "sha256": "683a9a2b14dba0f78587c4698432a1cc61f8055a63b9a853ca0ddbe8f6eee526"
       },
       {
         "path": "web/vendor/xterm-addon-fit.min.js",
@@ -99,16 +99,16 @@
   "otherPieces": [
     {
       "name": "Lucide icons",
-      "version": "1.91.0",
-      "where": "web/assets/lucide-1.91.0-subset-<hash>.js (only the icons the page uses, listed in scripts/lucide-subset.ts)",
-      "source": "npm package lucide@1.91.0 (devDependency): scripts/build-assets.ts copies the runtime code and the listed icon definitions of dist/umd/lucide.js unchanged",
+      "version": "1.94.0",
+      "where": "web/assets/lucide-1.94.0-subset-<hash>.js (only the icons the page uses, listed in scripts/lucide-subset.ts)",
+      "source": "npm package lucide@1.94.0 (devDependency): scripts/build-assets.ts copies the runtime code and the listed icon definitions of dist/umd/lucide.js unchanged",
       "license": "ISC, plus MIT for the Feather-derived icons it lists (web/assets/licenses/lucide-ISC.txt)",
       "integrity": "web/assets/manifest.json records the SHA-256 of the copy and of its source; bun run assets:check (in CI) compares them byte for byte; bun.lock records the package's SHA-512.",
       "update": "Change the exact version in package.json and scripts/build-assets.ts, run bun install and bun run assets:build (a new versioned file name), then update this entry. A new icon: add its name to LUCIDE_ICONS in scripts/lucide-subset.ts and run bun run assets:build.",
       "pins": [
         {
           "file": "package.json",
-          "text": "\"lucide\": \"1.91.0\""
+          "text": "\"lucide\": \"1.94.0\""
         }
       ]
     },

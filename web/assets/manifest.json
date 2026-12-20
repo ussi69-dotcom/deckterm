@@ -11,7 +11,7 @@
       "license": "MIT"
     },
     "lucide": {
-      "version": "1.91.0",
+      "version": "1.94.0",
       "license": "ISC and MIT for listed Feather-derived icons"
     }
   },
@@ -194,12 +194,12 @@
       }
     },
     {
-      "path": "lucide-1.91.0-subset-1940e453578b.js",
-      "bytes": 29444,
-      "sha256": "1940e453578b21d4d1db19b979c91ab30a6ef1599d44df3f94047c580a831883",
+      "path": "lucide-1.94.0-subset-835ee52ee95b.js",
+      "bytes": 29466,
+      "sha256": "835ee52ee95bb29b520075fafc07a305b8cfddb668c8b43f767b4de1d9ee9906",
       "source": {
         "path": "node_modules/lucide/dist/umd/lucide.js",
-        "sha256": "e9d991836ccb6cf80749bd6af6c4d4f3d56464455cdc9a2546b90fa623da18c4",
+        "sha256": "d99d9bf592682f40b4e0c29c46fabcd4f6ceefb2148eb887e7cec8bd161dd91e",
         "transform": "Keep the runtime code and only the 87 icons listed in scripts/lucide-subset.ts, copied unchanged"
       }
     },
