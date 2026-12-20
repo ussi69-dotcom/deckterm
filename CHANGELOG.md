@@ -7,6 +7,17 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.15] - 2026-12-20
+
+### Security
+
+- DeckTerm now names Bun 1.4.5 as its runtime (`.bun-version`; 1.3.5 before). Bun 1.4.4 and later fix two advisories of Bun's maintainers of 23 October 2026 that cover 1.3.5: the list of trusted certificate authorities built into Bun held a root under which authorities with compromised keys issue certificates, so someone in the network path could pose as a TLS server that DeckTerm calls (GHSA-26q8-h657-pf84), and the bundled brotli decoder could write outside its memory (GHSA-663w-cv8g-jj2p, CVE-2026-111497). DeckTerm calls other servers over TLS for sign-in (the keys of Cloudflare Access, the company identity provider) and for push notifications. **An upgrade of DeckTerm does not update Bun.** Update Bun to 1.4.5 as the service account first, then upgrade DeckTerm: section 4 of `docs/install-dedicated-server.md` has the steps, and `scripts/doctor.sh` warns as long as another version runs it.
+- A NUL character in the query of a search or a replace, or in a value that goes to git (a commit or stash message, a path), is refused with a plain 400 and DeckTerm's own message, and the program is not started. Bun 1.4.5 refuses to start a program with such an argument. On Bun 1.3.5 the program started with the text cut at that character: a search looked for the shorter text, and a commit was made with the shorter message.
+
+### Changed
+
+- `scripts/doctor.sh` starts Bun without its cache of transpiled files, so a doctor run still writes nothing into the home folder on Bun 1.4, which caches smaller files than 1.3.5 did.
+
 ### Fixed
 
 - Tasks: deleting a task removes its whole folder. Before, when something else removed a file of the task's folder at the same moment, the delete could answer that it was done and leave the rest of the folder in DeckTerm's state folder, where nothing listed it any more. Now DeckTerm looks whether the folder is gone and removes again; a folder that cannot be removed is an error instead of a success.
