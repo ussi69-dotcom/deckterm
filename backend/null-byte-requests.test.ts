@@ -1,6 +1,6 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
@@ -113,10 +113,18 @@ test("a search or replace query with a NUL character is a plain 400; one without
   ).toBe("Query holds a NUL character");
   const found = await post("/api/files/search", { cwd: repo, query: "one" });
   expect(found.status).toBe(200);
-  expect(JSON.stringify(await found.json())).toContain("a.txt");
+  const foundBody = (await found.json()) as {
+    matches: Array<{ path: string; line: number; text: string }>;
+  };
+  expect(foundBody.matches).toEqual([
+    { path: join(await realpath(repo), "a.txt"), line: 1, text: "one" },
+  ]);
 });
 
-test("a git message or path with a NUL character is a plain 400, git is not run and nothing changes", async () => {
+// The paths end in a real file name before the NUL: a runtime that cut the
+// argument there would hand git "a.txt" and "b.txt", and the checks at the end
+// would see the discard, the stage and the unstage.
+test("a git message or path with a NUL character is a plain 400, the refused command is not started and nothing changes", async () => {
   const head = (await git(repo, "rev-parse", "HEAD")).trim();
   await writeFile(join(repo, "a.txt"), "changed\n");
   await writeFile(join(repo, "b.txt"), "two\n");
@@ -126,9 +134,14 @@ test("a git message or path with a NUL character is a plain 400, git is not run 
   expect(commit.message).toBe("git was not run: a value holds a NUL character");
   const stash = await plain400(await post("/api/git/stash", { cwd: repo, action: "push", message: "m\0x" }));
   expect(stash.message).toBe("git was not run: a value holds a NUL character");
-  await plain400(await post("/api/git/discard", { cwd: repo, paths: ["a\0.txt"], confirm: true }));
-  await plain400(await post("/api/git/stage", { cwd: repo, paths: ["a\0.txt"] }));
-  await plain400(await post("/api/git/unstage", { cwd: repo, paths: ["b\0.txt"] }));
+  const discard = await plain400(
+    await post("/api/git/discard", { cwd: repo, paths: ["a.txt\0suffix"], confirm: true }),
+  );
+  const stage = await plain400(await post("/api/git/stage", { cwd: repo, paths: ["a.txt\0suffix"] }));
+  const unstage = await plain400(await post("/api/git/unstage", { cwd: repo, paths: ["b.txt\0suffix"] }));
+  for (const refused of [discard, stage, unstage]) {
+    expect(refused.message).toBe("git was not run: a value holds a NUL character");
+  }
 
   expect((await git(repo, "rev-parse", "HEAD")).trim()).toBe(head);
   expect(await git(repo, "stash", "list")).toBe("");
