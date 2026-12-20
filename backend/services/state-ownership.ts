@@ -2,6 +2,13 @@ import { Database } from "bun:sqlite";
 import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
+/** Every lock this process holds. A lock lives exactly as long as its database
+ * object, and a database object that nothing refers to is closed when the
+ * garbage collector finds it. A caller that drops the returned handle must not
+ * lose the lock that way, so each lock stays here until release() takes it
+ * out; without a release it ends with the process. */
+const heldLocks = new Set<Database>();
+
 /** A separate SQLite file supplies a kernel-managed lifetime lock. Never unlink it:
  * another process may already have the same inode open. Crash/SIGKILL releases
  * SQLite's OS locks, so stale files and recycled process IDs need no special case. */
@@ -45,15 +52,18 @@ export function acquireStateOwnership(stateDir: string): { release(): void } {
       { cause: error },
     );
   }
+  const held = lock;
+  heldLocks.add(held);
   let released = false;
   return {
     release() {
       if (released) return;
       released = true;
+      heldLocks.delete(held);
       try {
-        lock!.exec("ROLLBACK");
+        held.exec("ROLLBACK");
       } finally {
-        lock!.close();
+        held.close();
       }
     },
   };

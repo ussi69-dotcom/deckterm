@@ -43,6 +43,41 @@ test("state ownership refuses a dangling lock symlink without creating its targe
   expect(existsSync(target)).toBe(false);
 });
 
+test("a caller that drops the handle still holds the lock: a garbage collection does not release it", async () => {
+  const dir = fixture();
+  const module = new URL("./services/state-ownership.ts", import.meta.url)
+    .pathname;
+  // The child takes the lock in a function that returns nothing, so nothing of
+  // the child's own refers to the handle, then collects garbage several times
+  // before it says so, and keeps collecting.
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `import {acquireStateOwnership} from ${JSON.stringify(module)}; (() => { acquireStateOwnership(${JSON.stringify(dir)}); })(); for (let i = 0; i < 5; i++) { Bun.gc(true); await Bun.sleep(20); } console.log('COLLECTED'); setInterval(()=>{ Bun.gc(true); },100);`,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  try {
+    const reader = child.stdout.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toContain("COLLECTED");
+    reader.releaseLock();
+    // A lock this test gets by mistake is given back, so a failure here does
+    // not hold the folder for the rest of the test process.
+    expect(() => acquireStateOwnership(dir).release()).toThrow("already owned");
+    await Bun.sleep(300);
+    expect(() => acquireStateOwnership(dir).release()).toThrow("already owned");
+    // The lock still ends with the process.
+    child.kill("SIGKILL");
+    await child.exited;
+    acquireStateOwnership(dir).release();
+  } finally {
+    child.kill();
+    await child.exited;
+  }
+});
+
 test("a killed process releases the ownership lock without stale-file deletion", async () => {
   const dir = fixture();
   const module = new URL("./services/state-ownership.ts", import.meta.url)
