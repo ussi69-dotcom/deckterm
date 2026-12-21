@@ -55,6 +55,6 @@
     "codemirror": "^6.0.2",
     "diff2html": "3.8.16",
     "lucide": "1.94.0",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   }
 }
