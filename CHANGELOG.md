@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.17] - 2026-12-22
+
 ### Added
 
 - Per-user isolation can be added to a server that was installed without it. `bash scripts/install.sh --isolation` on such a server no longer answers "Nothing to do": it changes nothing, refuses what isolation cannot work with, and prints what is left, the root step for isolation of the running release when the root helper does not fit it, then the command that switches isolation on. The install guide's section 7 has the order in "Add it to a server installed without it". Without `--isolation` the installer answers as before.
