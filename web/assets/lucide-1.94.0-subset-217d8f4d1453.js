@@ -142,9 +142,18 @@
     return element.parentNode?.replaceChild(svgElement, element);
   };
 
-  // DeckTerm keeps 87 of the 2520 icon names (aliases included) of
+  // DeckTerm keeps 88 of the 2520 icon names (aliases included) of
   // Lucide 1.94.0: the ones listed in scripts/lucide-subset.ts. Made by
   // scripts/build-assets.ts; the code above and the icons below are Lucide's own.
+
+  const Activity = [
+    [
+      "path",
+      {
+        d: "M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"
+      }
+    ]
+  ];
 
   const Archive = [
     ["rect", { width: "20", height: "5", x: "2", y: "3", rx: "1" }],
@@ -768,6 +777,7 @@
 
   var iconAndAliases = /*#__PURE__*/Object.freeze({
     __proto__: null,
+    Activity: Activity,
     Archive: Archive,
     ArrowDown: ArrowDown,
     ArrowDownToLine: ArrowDownToLine,
@@ -899,6 +909,7 @@
     }
   };
 
+  exports.Activity = Activity;
   exports.Archive = Archive;
   exports.ArrowDown = ArrowDown;
   exports.ArrowDownToLine = ArrowDownToLine;

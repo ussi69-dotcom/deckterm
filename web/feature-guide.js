@@ -34,6 +34,9 @@
       "Search every action by name; @ switches sessions, $ runs saved commands",
     tasks:
       "Give an agent a job: it runs in its own terminal, your checks run, a second agent reviews the result",
+    // Offered only where the host monitor answers this person.
+    monitor:
+      "How busy, hot and full the GPU cards and the server are, now and over the last minutes to 30 days",
     setup:
       "Check how this server is published and secured, and apply the suggested fixes",
     settings:
@@ -100,6 +103,7 @@
     "new-task-workspace":
       "Start a supervised agent run with a worker, a reviewer and your checks",
     "open-tasks": ACTION_DESCRIPTIONS.tasks,
+    "open-monitor": ACTION_DESCRIPTIONS.monitor,
     "open-git": ACTION_DESCRIPTIONS.git,
     "open-file-manager": ACTION_DESCRIPTIONS.files,
     "compose-message": ACTION_DESCRIPTIONS.compose,
@@ -128,6 +132,8 @@
   const PANEL_INTROS = Object.freeze({
     tasks:
       "Give an agent a job. It works in its own terminal (optionally its own git worktree), your checks run, and a second agent reviews the result.",
+    monitor:
+      "The GPU cards and the server itself, now and over time. Looking at it puts no load on the cards.",
     compose:
       "Write a longer message here, then send it to the terminal in one piece. Add a photo and the agent gets its file path with your words.",
     users:
@@ -161,6 +167,7 @@
     { title: "Next agent", featureId: "next-agent" },
     { title: "Files", featureId: "files" },
     { title: "Git", featureId: "git" },
+    { title: "Monitor", featureId: "monitor" },
     { title: "Search", featureId: "search" },
     { title: "Quick replies", featureId: "quick-replies" },
     { title: "Needs-you card", featureId: "needs-you-card" },
@@ -250,9 +257,10 @@
     });
   }
 
-  // Rows for the Help modal's "What's what" section.
-  function buildWhatsWhat(shortcuts) {
-    return WHATS_WHAT.map((entry) => ({
+  // Rows for the Help modal's "What's what" section. hidden: feature ids this
+  // person is not offered.
+  function buildWhatsWhat(shortcuts, { hidden = [] } = {}) {
+    return WHATS_WHAT.filter((entry) => !hidden.includes(entry.featureId)).map((entry) => ({
       title: entry.title,
       featureId: entry.featureId,
       description: describeAction(entry.featureId),
@@ -282,9 +290,9 @@
   // using the same markup as the shortcut sections so the two-column flow and
   // key-column alignment stay intact. It goes first: it answers "what is this?"
   // before the key lists answer "which keys?".
-  function renderWhatsWhat(container, doc, shortcuts) {
+  function renderWhatsWhat(container, doc, shortcuts, options) {
     if (!container || !doc) return;
-    const rows = buildWhatsWhat(shortcuts);
+    const rows = buildWhatsWhat(shortcuts, options);
     if (!rows.length) return;
     const section = doc.createElement("section");
     section.className = "help-section help-whats-what";

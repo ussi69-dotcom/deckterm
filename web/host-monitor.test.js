@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import FeatureGuide from "./feature-guide";
+import PaletteProviders from "./palette-providers";
 import {
   CHIP_STEPS_BY_TIER,
+  createChipLinks,
   createHostMonitorStrip,
   createSummaryPoll,
   pickChipStep,
@@ -259,8 +262,14 @@ class FakeElement {
   setAttribute(name, value) {
     this.attributes[name] = value;
   }
+  removeAttribute(name) {
+    delete this.attributes[name];
+  }
   addEventListener(type, fn) {
     this.listeners[type] = fn;
+  }
+  removeEventListener(type, fn) {
+    if (this.listeners[type] === fn) delete this.listeners[type];
   }
   find(className) {
     return this.children.flatMap((child) => [
@@ -280,15 +289,17 @@ function stripHarness(replies) {
   const root = doc.createElement("div");
   root.hidden = true;
   let changes = 0;
+  const told = [];
   const strip = createHostMonitorStrip({
     ...h.options,
     root,
+    onAvailable: (available) => told.push(available),
     onChange: () => {
       changes += 1;
     },
   });
   const buttons = () => root.find("host-gpu-figure");
-  return { ...h, root, strip, events, buttons, changes: () => changes };
+  return { ...h, root, strip, events, buttons, told, changes: () => changes };
 }
 
 describe("the strip", () => {
@@ -468,6 +479,103 @@ describe("the strip", () => {
   });
 });
 
+describe("whether this person has the Monitor", () => {
+  const start = async (replies) => {
+    const h = stripHarness(replies);
+    expect(h.strip.isAvailable()).toBe(false);
+    h.strip.start();
+    await settle();
+    return h;
+  };
+
+  test("an answer makes it available, and the page hears of it once", async () => {
+    const { strip, told, tick } = await start([ok(answer())]);
+    expect(strip.isAvailable()).toBe(true);
+    await tick();
+    await tick();
+    expect(told).toEqual([true]);
+  });
+
+  test("a host without cards still has it: the server's own figures", async () => {
+    for (const first of [answer({ provider: "none", gpus: [] }), answer({ gpus: [] })]) {
+      const { root, strip, told } = await start([ok(first)]);
+      expect(root.hidden).toBe(true);
+      expect(strip.isAvailable()).toBe(true);
+      expect(told).toEqual([true]);
+    }
+  });
+
+  test("a monitor that is off, a refusal or no answer at all never offers it", async () => {
+    for (const first of [ok({ enabled: false }), refused(403), refused(401), new Error("offline"), refused(502)]) {
+      const { strip, told, tick } = await start([first]);
+      await tick();
+      expect(strip.isAvailable()).toBe(false);
+      expect(told).toEqual([]);
+    }
+  });
+
+  test("a refusal takes it back, a missed poll does not", async () => {
+    for (const last of [ok({ enabled: false }), refused(403), refused(401)]) {
+      const { strip, told, tick } = await start([ok(answer()), new Error("offline"), last]);
+      await tick();
+      expect(strip.isAvailable()).toBe(true);
+      await tick();
+      expect(strip.isAvailable()).toBe(false);
+      expect(told).toEqual([true, false]);
+    }
+  });
+});
+
+describe("the CPU and RAM chips as ways in", () => {
+  function chipsHarness() {
+    const events = [];
+    const doc = {
+      createElement: (tag) => new FakeElement(tag, doc),
+      dispatchEvent: (event) => events.push([event.type, event.detail]),
+    };
+    const chips = ["host.cpu", "host.mem"].map((series) => ({ el: doc.createElement("span"), series }));
+    return { events, chips, links: createChipLinks([...chips, { el: null, series: "host.load" }]) };
+  }
+  const press = (chip, type, event = {}) => {
+    let prevented = false;
+    chip.el.listeners[type]({ preventDefault: () => (prevented = true), ...event });
+    return prevented;
+  };
+
+  test("plain chips until the Monitor is available, and again when it is not", () => {
+    const { chips, links } = chipsHarness();
+    const looks = () => chips.map(({ el }) => [el.attributes, Object.keys(el.listeners)]);
+    links.setLinked(false);
+    expect(looks()).toEqual([[{}, []], [{}, []]]);
+    links.setLinked(true);
+    links.setLinked(true);
+    expect(chips.map(({ el }) => el.attributes)).toEqual([
+      { role: "button", tabindex: "0" },
+      { role: "button", tabindex: "0" },
+    ]);
+    links.setLinked(false);
+    expect(looks()).toEqual([[{}, []], [{}, []]]);
+  });
+
+  test("a click, Enter and Space open the chip's own history", () => {
+    const { events, chips, links } = chipsHarness();
+    links.setLinked(true);
+    press(chips[0], "click");
+    expect(press(chips[1], "keydown", { key: "Enter" })).toBe(true);
+    expect(press(chips[1], "keydown", { key: " " })).toBe(true);
+    expect(press(chips[1], "keydown", { key: "Tab" })).toBe(false);
+    // A key held down opens it once.
+    press(chips[1], "keydown", { key: "Enter", repeat: true });
+    expect(events).toEqual([
+      ["deckterm:host-monitor-open", { series: "host.cpu" }],
+      ["deckterm:host-monitor-open", { series: "host.mem" }],
+      ["deckterm:host-monitor-open", { series: "host.mem" }],
+    ]);
+    // A press keeps the keyboard in the terminal, like the GPU figures.
+    expect(press(chips[0], "mousedown")).toBe(true);
+  });
+});
+
 describe("how the chips give way", () => {
   // Widths measured at a 1440 px window, with the "demo" mark.
   const TIGHT = { units: 866, values: 773, "busy-labels": 714, busy: 621 };
@@ -557,5 +665,260 @@ describe("the page wires it", () => {
     expect(hidesMark).toEqual([
       '.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-mark:not(.host-gpu-demo)',
     ]);
+  });
+});
+
+// Methods read out of app.js and run against a stand-in page, like the other
+// app.js tests (see refusal-surfaces.test.js).
+function appMethods(names, globals = {}) {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const sources = names.map((name) => {
+    const start = app.search(new RegExp("\\n  (?:async )?" + name + "\\("));
+    const end = app.indexOf("\n  }\n", start);
+    if (start < 0 || end < 0) throw new Error(name + " not found");
+    return app.slice(start + 1, end + 4);
+  });
+  const keys = Object.keys(globals);
+  return new Function(...keys, "return ({" + sources.join(",\n") + "});")(...keys.map((key) => globals[key]));
+}
+
+describe("the Monitor's window and sheet", () => {
+  function pageHarness({ windowed = true, hasView = true } = {}) {
+    const log = [];
+    const doc = { activeElement: null, createElement: (tag) => new FakeElement(tag, doc) };
+    class HTMLElement extends FakeElement {}
+    const control = (name) => {
+      const el = new HTMLElement("button", doc);
+      el.isConnected = true;
+      el.focus = () => {
+        doc.activeElement = el;
+        log.push("focus " + name);
+      };
+      return el;
+    };
+    const root = new HTMLElement("div", doc);
+    const closeButton = control("close");
+    const panel = new HTMLElement("div", doc);
+    panel.className = "setup-panel hidden";
+    panel.classList.add = (name) => panel.classList.toggle(name, true);
+    panel.classList.remove = (name) => panel.classList.toggle(name, false);
+    panel.contains = () => false;
+    panel.querySelector = (selector) =>
+      ({ "#monitor-panel-body": root, "#monitor-panel-close": closeButton })[selector] || null;
+    doc.getElementById = (id) => (id === "monitor-panel" ? panel : null);
+    const page = {
+      document: doc,
+      HTMLElement,
+      ResizeObserver: class {
+        constructor(fn) {
+          this.fn = fn;
+        }
+        observe(el) {
+          log.push(el === root ? "watch size" : "watch something else");
+          page.resized = this.fn;
+        }
+        disconnect() {
+          log.push("size left alone");
+        }
+      },
+      fetch: async (url, options) => {
+        log.push([url, options]);
+        return { ok: true };
+      },
+      hostMonitorSignal: (signal) => signal,
+      window: {
+        HostMonitorView: hasView && {
+          createHostMonitorView: (options) => {
+            log.push("view made");
+            page.options = options;
+            return {
+              open: ({ series }) => log.push("view open " + series),
+              close: () => log.push("view close"),
+              resize: () => log.push("view resize"),
+            };
+          },
+        },
+      },
+    };
+    const manager = Object.assign(
+      appMethods(["getMonitorPanel", "createMonitorView", "openMonitorPanel", "closeMonitorPanel"], page),
+      {
+        closeSurfacesForOpen: (id) => log.push("make room for " + id),
+        mountOverlayPanel: async (id, el, onClose) => {
+          manager.closeFromWindow = onClose;
+          return windowed;
+        },
+        isPanelInSurfaceWindow: () => windowed,
+        surfaceWindowManager: { close: (id) => log.push("window close " + id) },
+        syncSurfaceButtonState: () => {},
+        focusFirstPanelControl: () => log.push("focus first control"),
+        focusActiveTerminalSoft: () => log.push("focus terminal"),
+        restorePanelFocus: (target) => {
+          target?.focus();
+          return Boolean(target);
+        },
+      },
+    );
+    return { log, doc, page, panel, manager, control };
+  }
+
+  test("a window opens with the view in it, and closing ends the view", async () => {
+    const { log, page, panel, manager } = pageHarness();
+    await manager.openMonitorPanel({ series: "gpus.temp" });
+    expect(panel.classList.contains("hidden")).toBe(false);
+    expect(panel.attributes["aria-hidden"]).toBe("false");
+    expect(log).toEqual([
+      "view made",
+      "make room for monitor",
+      "view open gpus.temp",
+      "watch size",
+      "focus first control",
+    ]);
+    page.resized();
+    expect(log.at(-1)).toBe("view resize");
+
+    log.length = 0;
+    manager.closeFromWindow();
+    expect(panel.classList.contains("hidden")).toBe(true);
+    expect(panel.attributes["aria-hidden"]).toBe("true");
+    expect(log).toEqual(["size left alone", "view close", "window close monitor", "focus terminal"]);
+    // Closing what is closed does nothing.
+    log.length = 0;
+    manager.closeMonitorPanel();
+    expect(log).toEqual([]);
+  });
+
+  test("a second way in shows its panel in the same view and leaves the focus", async () => {
+    const { log, manager } = pageHarness();
+    await manager.openMonitorPanel();
+    log.length = 0;
+    await manager.openMonitorPanel({ series: "host.cpu" });
+    expect(log).toEqual(["make room for monitor", "view open host.cpu"]);
+  });
+
+  test("the sheet takes the focus to its close button and gives it back", async () => {
+    const { log, doc, manager, control } = pageHarness({ windowed: false });
+    control("opener").focus();
+    log.length = 0;
+    await manager.openMonitorPanel();
+    expect(log.at(-1)).toBe("focus close");
+    log.length = 0;
+    manager.closeMonitorPanel();
+    expect(log).toEqual(["size left alone", "view close", "focus opener"]);
+  });
+
+  test("without the view's script nothing opens", async () => {
+    const { log, panel, manager } = pageHarness({ hasView: false });
+    await manager.openMonitorPanel({ series: "gpus.util" });
+    expect(log).toEqual([]);
+    expect(panel.classList.contains("hidden")).toBe(true);
+  });
+
+  test("the view's three requests", async () => {
+    const { log, page, manager } = pageHarness();
+    await manager.openMonitorPanel();
+    log.length = 0;
+    const signal = {};
+    await page.options.fetchSummary({ signal });
+    await page.options.fetchHistory(["gpu.0.util", "host.cpu"], 900, { signal });
+    await page.options.postQuiet(true);
+    expect(log).toEqual([
+      ["/api/host/summary", { signal }],
+      ["/api/host/history?keys=gpu.0.util,host.cpu&rangeS=900", { signal }],
+      [
+        "/api/host/quiet",
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: '{"quiet":true}' },
+      ],
+    ]);
+  });
+});
+
+describe("where the Monitor is offered", () => {
+  const offers = (monitorAvailable) => {
+    const providers = [];
+    const manager = Object.assign(
+      appMethods(["registerCommandPaletteActions"], { window: { FeatureGuide, PaletteProviders }, localStorage: null }),
+      {
+        monitorAvailable,
+        opened: 0,
+        openMonitorPanel() {
+          this.opened += 1;
+        },
+        commandPaletteRegistry: { register() {}, registerProvider: (provider) => providers.push(provider) },
+      },
+    );
+    manager.registerCommandPaletteActions();
+    const provider = providers.find((candidate) => String(candidate).includes("open-monitor"));
+    return { manager, rows: provider() };
+  };
+
+  test("the command palette has its row only while it is available", () => {
+    expect(offers(false).rows).toEqual([]);
+    const { manager, rows } = offers(true);
+    expect(rows.map(({ id, title, icon }) => [id, title, icon])).toEqual([["open-monitor", "Open Monitor", "activity"]]);
+    expect(rows[0].description).toBe(FeatureGuide.ACTION_DESCRIPTIONS.monitor);
+    rows[0].run();
+    expect(manager.opened).toBe(1);
+  });
+
+  // A figure of the GPU group carries the action's name and opens the Monitor
+  // by an event of its own, with its series; the page must not open it twice.
+  test("the action opens it, except for a figure that already did", async () => {
+    const opened = [];
+    const manager = Object.assign(appMethods(["handleSurfaceAction"]), {
+      openMonitorPanel: async () => opened.push("open"),
+      syncSurfaceButtonState: () => {},
+    });
+    await manager.handleSurfaceAction("monitor", { dataset: { series: "gpus.util" }, closest: () => null });
+    expect(opened).toEqual([]);
+    await manager.handleSurfaceAction("monitor", { dataset: {}, closest: () => null });
+    expect(opened).toEqual(["open"]);
+  });
+
+  test("a change redraws only what may show it", () => {
+    const drawn = [];
+    const help = { replaceChildren: () => drawn.push("help emptied") };
+    const modal = { classList: { contains: () => true } };
+    const document = { getElementById: (id) => (id === "help-shortcuts" ? help : modal) };
+    const make = (pinned) =>
+      Object.assign(appMethods(["noteMonitorAvailable"], { document }), {
+        monitorAvailable: false,
+        getLayoutPinnedActionIds: () => pinned,
+        renderActionSurfaces: () => drawn.push("all"),
+        refreshToolsSheetIfOpen: () => drawn.push("open sheet"),
+        renderHelpShortcuts: () => drawn.push("help"),
+      });
+    const manager = make(["files"]);
+    manager.noteMonitorAvailable(false);
+    expect(drawn).toEqual([]);
+    manager.noteMonitorAvailable(true);
+    expect(manager.monitorAvailable).toBe(true);
+    expect(drawn).toEqual(["open sheet", "help emptied"]);
+    drawn.length = 0;
+    make(["monitor"]).noteMonitorAvailable(true);
+    expect(drawn).toEqual(["all", "help emptied"]);
+  });
+
+  test("the page has the sheet, the scripts in order, and the chips wired to the strip", () => {
+    const read = (name) => readFileSync(new URL("./" + name, import.meta.url), "utf8");
+    const html = read("index.html");
+    const sheet = html.slice(html.indexOf('id="monitor-panel"'), html.indexOf("<!-- Sessions Panel"));
+    for (const part of ['aria-hidden="true"', 'class="setup-panel-backdrop"', 'id="monitor-panel-close"', 'id="monitor-panel-body"']) {
+      expect(sheet).toContain(part);
+    }
+    const order = ["host-chart.js", "host-monitor-data.js", "host-monitor-view.js", "app.js"].map((src) =>
+      html.indexOf('<script src="/' + src),
+    );
+    expect(order[0]).toBeGreaterThan(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    // Plain chips in the page: only the strip's answer makes them buttons.
+    expect(html).toContain('<span class="stat" id="stat-cpu" title="CPU"');
+    const app = read("app.js");
+    const wire = app.slice(app.indexOf("function startHostMonitorStrip("));
+    const body = wire.slice(0, wire.indexOf("\n}\n"));
+    expect(body).toContain("noteMonitorAvailable");
+    expect(body).toMatch(/"stat-cpu"[^}]*"host\.cpu"/);
+    expect(body).toMatch(/"stat-ram"[^}]*"host\.mem"/);
+    expect(body).not.toContain("stat-disk");
   });
 });

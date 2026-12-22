@@ -113,6 +113,11 @@ say where the switch stands: `off`, `stopping` (the reader was told to end and h
 is confirmed) or `failed` (the reader could not be stopped and may still run). A pause that could not be written
 down is answered with an error, because it would not survive a restart.
 
+Those who may read the monitor also get the **Monitor** (More menu, command palette, or a click on a GPU figure or on
+the CPU or RAM chip): one tile per card and charts of the recorded history from 5 minutes to 30 days
+(`docs/plans/2026-12-22-host-monitor-view-design.md`). It reads only what the sampler recorded and never causes a
+query of the cards. On a server without cards it shows the server's own charts.
+
 Legacy compatibility note:
 
 - The OpenCode proxy routes were removed in June 2026 (OpenCode is not part of the DeckTerm workflow). The `OPENCODE_WEB_*` env var names remain for deployment compatibility: they configure DeckTerm itself (debug logging, terminal caps, rate limits), not OpenCode.

@@ -223,6 +223,19 @@ function plannedFiles(): PlannedFile[] {
       "bundles/css/diff2html.min.css",
       "diff2html-3.8.16.min.css",
     ),
+    copiedPackageFile(
+      "uplot",
+      "1.6.32",
+      "dist/uPlot.iife.min.js",
+      "uplot-1.6.32.iife.min.js",
+    ),
+    copiedPackageFile(
+      "uplot",
+      "1.6.32",
+      "dist/uPlot.min.css",
+      "uplot-1.6.32.min.css",
+    ),
+    copiedPackageFile("uplot", "1.6.32", "LICENSE", "licenses/uplot-MIT.txt"),
     copiedPackageFile("lucide", "1.94.0", "LICENSE", "licenses/lucide-ISC.txt"),
     copiedPackageFile(
       "diff2html",
@@ -265,6 +278,7 @@ function manifestFor(files: PlannedFile[]): Buffer {
             version: "1.94.0",
             license: "ISC and MIT for listed Feather-derived icons",
           },
+          uplot: { version: "1.6.32", license: "MIT" },
         },
         nerdFonts: {
           repository: "https://github.com/ryanoasis/nerd-fonts",

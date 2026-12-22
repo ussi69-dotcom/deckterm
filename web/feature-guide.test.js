@@ -201,6 +201,17 @@ test("What's what is generated from the shared descriptions", () => {
   }
 });
 
+test("the Monitor has its lines, and What's what leaves out what is not offered", () => {
+  const text = describeAction("monitor");
+  expect(text).toMatch(/GPU/);
+  expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
+  expect(describePaletteAction("open-monitor")).toBe(text);
+  expect(PANEL_INTROS.monitor.length).toBeGreaterThan(0);
+  const titles = (options) => buildWhatsWhat(KEYBOARD_SHORTCUTS, options).map((row) => row.title);
+  expect(titles()).toContain("Monitor");
+  expect(titles({ hidden: ["monitor"] })).toEqual(titles().filter((title) => title !== "Monitor"));
+});
+
 test("planLauncherTips resolves exactly three tips with their shortcuts", () => {
   const tips = planLauncherTips(LAUNCHER_TIPS, KEYBOARD_SHORTCUTS);
   expect(tips.map((tip) => tip.title)).toEqual([

@@ -436,6 +436,15 @@ const ACTION_BUTTON_CONFIG = Object.freeze({
     desktopTone: "secondary",
     description: describeFeature("tasks"),
   }),
+  // Shown only where the host monitor answers this person (isActionOffered).
+  monitor: Object.freeze({
+    label: "Monitor",
+    icon: "activity",
+    action: "monitor",
+    toolsId: "tools-sheet-monitor",
+    desktopTone: "secondary",
+    description: describeFeature("monitor"),
+  }),
   setup: Object.freeze({
     label: "Setup",
     icon: "shield-check",
@@ -3158,15 +3167,33 @@ class StatsManager {
   }
 }
 
+// A request of the Monitor that hangs is given up, so the ones after it still
+// go out. signal: the view's own, for a request it no longer needs.
+function hostMonitorSignal(signal) {
+  const deadline = AbortSignal.timeout?.(15000);
+  if (!signal || !deadline) return signal || deadline;
+  return AbortSignal.any?.([signal, deadline]) || signal;
+}
+
 // The GPU group beside the load chips (web/host-monitor.js). It sits inside
 // #server-stats, so the toolbar's width budget measures it with them; when
-// its width changes the budget is worked out again.
+// its width changes the budget is worked out again. It also learns whether
+// this person has the Monitor: only then is the action offered, and are the
+// CPU and RAM chips ways into it (Disk has no history).
 function startHostMonitorStrip(manager) {
   const root = document.getElementById("host-gpu-stats");
   const create = window.HostMonitor?.createHostMonitorStrip;
   if (!root || !create) return null;
+  const chipLinks = window.HostMonitor.createChipLinks([
+    { el: document.getElementById("stat-cpu"), series: "host.cpu" },
+    { el: document.getElementById("stat-ram"), series: "host.mem" },
+  ]);
   const strip = create({
     root,
+    onAvailable: (available) => {
+      manager?.noteMonitorAvailable?.(available);
+      chipLinks.setLinked(available);
+    },
     // Given up before the next poll is due, so a request that hangs counts
     // as missed instead of holding up the ones after it.
     fetchSummary: () =>
@@ -6795,6 +6822,7 @@ class TerminalManager {
     this.setupToolsSheet();
     this.setupTaskPanel();
     this.setupSetupPanel();
+    this.setupMonitorPanel();
     this.setupSessionsPanel();
 
     // Sessions button trigger
@@ -7634,6 +7662,24 @@ class TerminalManager {
     this.refreshToolsSheetIfOpen();
   }
 
+  // The strip in the toolbar learned whether the host monitor answers this
+  // person (web/host-monitor.js). Most people have the Monitor in More, which
+  // is drawn when it opens; the toolbar is drawn again only for a pinned one.
+  noteMonitorAvailable(available) {
+    if (Boolean(this.monitorAvailable) === available) return;
+    this.monitorAvailable = available;
+    const pinned = ["desktop", "mobile"].some((mode) =>
+      this.getLayoutPinnedActionIds(mode).includes("monitor"),
+    );
+    if (pinned) this.renderActionSurfaces();
+    else this.refreshToolsSheetIfOpen();
+    // Help keeps its rows once drawn, and one of them is the Monitor's.
+    document.getElementById("help-shortcuts")?.replaceChildren();
+    if (!document.getElementById("help-modal")?.classList.contains("hidden")) {
+      this.renderHelpShortcuts();
+    }
+  }
+
   refreshToolsSheetIfOpen() {
     if (this.toolsSheet && !this.toolsSheet.classList.contains("hidden")) {
       this.renderToolsSheetGrid();
@@ -7875,6 +7921,12 @@ class TerminalManager {
     return ACTION_BUTTON_CONFIG[actionId] || null;
   }
 
+  // The Monitor is offered only while the host monitor answers this person
+  // (noteMonitorAvailable); every other action always is.
+  isActionOffered(actionId) {
+    return actionId !== "monitor" || Boolean(this.monitorAvailable);
+  }
+
   getLayoutPinnedActionIds(mode) {
     const normalizedMode = mode === "mobile" ? "mobile" : "desktop";
     const state = this.getActionLayoutState();
@@ -7899,7 +7951,10 @@ class TerminalManager {
       actionIds.push("sign-out");
     }
 
-    return actionIds.filter((actionId) => this.getActionButtonConfig(actionId));
+    return actionIds.filter(
+      (actionId) =>
+        this.getActionButtonConfig(actionId) && this.isActionOffered(actionId),
+    );
   }
 
   getPrimaryActionIds(mode) {
@@ -7908,7 +7963,10 @@ class TerminalManager {
 
     actionIds.push("more");
 
-    return actionIds.filter((actionId) => this.getActionButtonConfig(actionId));
+    return actionIds.filter(
+      (actionId) =>
+        this.getActionButtonConfig(actionId) && this.isActionOffered(actionId),
+    );
   }
 
   getActionButtonId(actionId, surface) {
@@ -8850,6 +8908,10 @@ class TerminalManager {
       document.getElementById("setup-panel") &&
       !document.getElementById("setup-panel").classList.contains("hidden"),
     );
+    const monitorPanel = this.getMonitorPanel();
+    const monitorOpen = Boolean(
+      monitorPanel && !monitorPanel.classList.contains("hidden"),
+    );
     const paletteOpen = this.isCommandPaletteOpen();
 
     const { filesOpen, gitOpen } = this.getFilesGitVisibility(surface);
@@ -8865,6 +8927,8 @@ class TerminalManager {
         button.classList.toggle("active", tasksOpen);
       } else if (actionId === "setup") {
         button.classList.toggle("active", setupOpen);
+      } else if (actionId === "monitor") {
+        button.classList.toggle("active", monitorOpen);
       } else if (actionId === "settings") {
         button.classList.toggle(
           "active",
@@ -8919,7 +8983,11 @@ class TerminalManager {
     else if (action === "git") await this.openGitPanel();
     else if (action === "tasks") await this.openTaskPanel();
     else if (action === "setup") await this.openSetupPanel();
-    else if (action === "settings") await this.openSettings();
+    else if (action === "monitor") {
+      // A figure of the GPU group (it names a series) opened the Monitor by
+      // its own event already.
+      if (!button?.dataset.series) await this.openMonitorPanel();
+    } else if (action === "settings") await this.openSettings();
     else if (action === "toggle-tools-sheet") this.toggleToolsSheet();
     else if (action === "open-dir-picker") this.openDirPicker();
     else if (action === "clipboard") this.clipboardManager.togglePanel();
@@ -9185,6 +9253,39 @@ class TerminalManager {
         toggle.textContent = "Show details";
       }
     });
+  }
+
+  setupMonitorPanel() {
+    const panel = this.getMonitorPanel();
+    if (!panel) return;
+    const intro = panel.querySelector("#monitor-panel-intro");
+    if (intro) {
+      intro.textContent = window.FeatureGuide?.PANEL_INTROS?.monitor || "";
+    }
+    const close = () => this.closeMonitorPanel();
+    panel
+      .querySelector(".setup-panel-backdrop")
+      ?.addEventListener("click", close);
+    panel
+      .querySelector("#monitor-panel-close")
+      ?.addEventListener("click", close);
+    // Escape closes the sheet; in a window it is the window's own key. The
+    // view keeps it for itself while something inside it is open.
+    panel.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      if (this.isPanelInSurfaceWindow(panel)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    });
+    // The GPU figures and the CPU and RAM chips (web/host-monitor.js).
+    document.addEventListener("deckterm:host-monitor-open", (event) => {
+      void this.openMonitorPanel({ series: event.detail?.series });
+    });
+  }
+
+  getMonitorPanel() {
+    return document.getElementById("monitor-panel");
   }
 
   getTaskPanel() {
@@ -10627,7 +10728,89 @@ class TerminalManager {
     }
   }
 
-  // --- Setup / Sessions hosting (window on desktop, sheet on phones) -------
+  // The Monitor's view (web/host-monitor-view.js) and its three requests; null
+  // when its script did not load.
+  createMonitorView(root) {
+    const create = window.HostMonitorView?.createHostMonitorView;
+    if (!create) return null;
+    return create({
+      root,
+      fetchSummary: ({ signal } = {}) =>
+        fetch("/api/host/summary", { signal: hostMonitorSignal(signal) }),
+      fetchHistory: (keys, rangeS, { signal } = {}) =>
+        fetch(
+          `/api/host/history?keys=${keys.map(encodeURIComponent).join(",")}&rangeS=${rangeS}`,
+          { signal: hostMonitorSignal(signal) },
+        ),
+      postQuiet: (quiet) =>
+        fetch("/api/host/quiet", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ quiet }),
+        }),
+      isHidden: () => document.hidden,
+    });
+  }
+
+  // Desktop: a SurfaceWindow; phones: a sheet. The view lives only while the
+  // surface is open, so nothing is asked for behind a closed one. series: the
+  // panel to show, also when the Monitor is open already.
+  async openMonitorPanel({ series } = {}) {
+    const panel = this.getMonitorPanel();
+    const root = panel?.querySelector("#monitor-panel-body");
+    if (root) this.monitorView ||= this.createMonitorView(root);
+    if (!root || !this.monitorView) return;
+
+    const wasHidden = panel.classList.contains("hidden");
+    this.closeSurfacesForOpen("monitor");
+    // Captured after the More sheet closed (it hands focus to its trigger).
+    if (wasHidden) {
+      this.monitorReturnFocus =
+        document.activeElement instanceof HTMLElement &&
+        !panel.contains(document.activeElement)
+          ? document.activeElement
+          : null;
+    }
+    const inWindow = await this.mountOverlayPanel("monitor", panel, () =>
+      this.closeMonitorPanel(),
+    );
+    panel.classList.remove("hidden");
+    panel.setAttribute("aria-hidden", "false");
+    // Shown first: the charts take their size from the page.
+    this.monitorView.open({ series });
+    this.syncSurfaceButtonState();
+    if (!wasHidden) return;
+    this.monitorResizeObserver ||= new ResizeObserver(() =>
+      this.monitorView.resize(),
+    );
+    this.monitorResizeObserver.observe(root);
+    if (inWindow) this.focusFirstPanelControl(panel);
+    else {
+      panel
+        .querySelector("#monitor-panel-close")
+        ?.focus({ preventScroll: true });
+    }
+  }
+
+  closeMonitorPanel({ restoreFocus = true } = {}) {
+    const panel = this.getMonitorPanel();
+    if (!panel || panel.classList.contains("hidden")) return;
+    const inWindow = this.isPanelInSurfaceWindow(panel);
+    this.monitorResizeObserver?.disconnect();
+    this.monitorView?.close();
+    panel.classList.add("hidden");
+    panel.setAttribute("aria-hidden", "true");
+    if (inWindow) this.surfaceWindowManager?.close("monitor");
+    this.syncSurfaceButtonState();
+    const returnTarget = this.monitorReturnFocus;
+    this.monitorReturnFocus = null;
+    if (!restoreFocus) return;
+    if (!this.restorePanelFocus(returnTarget) && inWindow) {
+      this.focusActiveTerminalSoft();
+    }
+  }
+
+  // --- Setup / Sessions / Monitor hosting (window on desktop, sheet on phones)
 
   isPanelInSurfaceWindow(panel) {
     return Boolean(
@@ -10647,14 +10830,16 @@ class TerminalManager {
       else if (target === "tasks") this.closeTaskPanel();
       else if (target === "setup")
         this.closeSetupPanel({ restoreFocus: false });
+      else if (target === "monitor")
+        this.closeMonitorPanel({ restoreFocus: false });
       else if (target === "sessions") {
         this.closeSessionsPanel({ restoreFocus: false });
       }
     }
   }
 
-  // Mount Setup/Sessions in their SurfaceWindow on desktop (true), or give
-  // the element back to #app for the sheet (false).
+  // Mount Setup/Sessions/Monitor in their SurfaceWindow on desktop (true), or
+  // give the element back to #app for the sheet (false).
   async mountOverlayPanel(id, panel, onClose) {
     const config = window.SurfaceWindows?.OVERLAY_SURFACE_WINDOWS?.[id];
     if (config && this.isWindowedSurfaces()) {
@@ -10662,7 +10847,12 @@ class TerminalManager {
         title: config.title,
         icon: config.icon,
         contentEl: panel,
-        bounds: { ...config.bounds },
+        bounds: window.SurfaceWindows.overlayWindowBounds(
+          config,
+          document
+            .getElementById("surface-windows-layer")
+            ?.getBoundingClientRect(),
+        ),
         minWidthPx: config.minWidthPx,
         minHeightPx: config.minHeightPx,
         onClose,
@@ -12123,9 +12313,12 @@ class TerminalManager {
     const mode = this.getLayoutEditorMode();
     const state = this.getActionLayoutState();
     const pinnedKey = this.getLayoutEditorPinnedKey();
-    const pinned = Array.isArray(state[pinnedKey]) ? state[pinnedKey] : [];
-    const available =
-      this.navigationSurface.getAvailableActionIds?.(mode, pinned) || [];
+    const offered = (actionId) => this.isActionOffered(actionId);
+    const allPinned = Array.isArray(state[pinnedKey]) ? state[pinnedKey] : [];
+    const pinned = allPinned.filter(offered);
+    const available = (
+      this.navigationSurface.getAvailableActionIds?.(mode, allPinned) || []
+    ).filter(offered);
 
     if (root) {
       root.dataset.mode = mode;
@@ -12978,6 +13171,23 @@ class TerminalManager {
       window.FeatureGuide?.withPaletteDescriptions?.(list) || list;
     describe(hintedActions).forEach((action) =>
       this.commandPaletteRegistry.register(action),
+    );
+
+    // Only where the host monitor answers this person.
+    this.commandPaletteRegistry.registerProvider(() =>
+      this.monitorAvailable
+        ? describe([
+            {
+              id: "open-monitor",
+              title: "Open Monitor",
+              group: "Actions",
+              icon: "activity",
+              keywords: ["gpu", "cpu", "memory", "temperature", "power", "load", "charts", "history"],
+              priority: 35,
+              run: () => this.openMonitorPanel(),
+            },
+          ])
+        : [],
     );
 
     // Company sign-in only: Sign out, saying who is signed in.
@@ -15309,7 +15519,9 @@ class TerminalManager {
     const container = document.getElementById("help-shortcuts");
     if (!shortcuts || !container || container.childElementCount) return;
     shortcuts.renderHelpShortcuts(container, document);
-    window.FeatureGuide?.renderWhatsWhat(container, document, shortcuts.KEYBOARD_SHORTCUTS);
+    window.FeatureGuide?.renderWhatsWhat(container, document, shortcuts.KEYBOARD_SHORTCUTS, {
+      hidden: this.monitorAvailable ? [] : ["monitor"],
+    });
     const footnote = document.getElementById("help-footnote");
     if (footnote) footnote.textContent = shortcuts.SHORTCUT_FOOTNOTE || "";
   }
@@ -15464,12 +15676,15 @@ class TerminalManager {
     this.closeFileExplorer?.();
     this.closeGitPanel?.();
     this.closeTaskPanel?.();
-    // Setup/Sessions windows close too; they reopen as sheets from here on.
+    // Setup/Sessions/Monitor windows close too; they reopen as sheets.
     if (this.isPanelInSurfaceWindow(this.getSessionsPanel())) {
       this.closeSessionsPanel({ restoreFocus: false });
     }
     if (this.isPanelInSurfaceWindow(this.getSetupPanel())) {
       this.closeSetupPanel({ restoreFocus: false });
+    }
+    if (this.isPanelInSurfaceWindow(this.getMonitorPanel())) {
+      this.closeMonitorPanel({ restoreFocus: false });
     }
     if (this.surfaceWindowManager?.isOpen?.("settings")) {
       void this.closeSettings({ repairViewportFocus: true });
@@ -15494,7 +15709,7 @@ class TerminalManager {
     return this.surfaceWindowManager;
   }
 
-  // The Sessions/Setup sheets and the More sheet stack above the floating
+  // The Sessions/Setup/Monitor sheets and the More sheet stack above the floating
   // windows (styles.css) with a backdrop that dims them. A window opened while
   // one of those sheets is up (palette action, shortcut) would land under that
   // backdrop, so opening a window dismisses the sheets first. Sessions/Setup
@@ -15511,6 +15726,9 @@ class TerminalManager {
     }
     if (isSheetOpen(this.getSetupPanel())) {
       this.closeSetupPanel({ restoreFocus: false });
+    }
+    if (isSheetOpen(this.getMonitorPanel())) {
+      this.closeMonitorPanel({ restoreFocus: false });
     }
     const isOpen = (el) => Boolean(el && !el.classList.contains("hidden"));
     if (isOpen(this.toolsSheet)) this.closeToolsSheet();
@@ -17133,6 +17351,9 @@ class TerminalManager {
     }
     if (this.isPanelInSurfaceWindow(this.getSetupPanel())) {
       this.closeSetupPanel({ restoreFocus: false });
+    }
+    if (this.isPanelInSurfaceWindow(this.getMonitorPanel())) {
+      this.closeMonitorPanel({ restoreFocus: false });
     }
     // The scrollback-search overlay is positioned relative to the active
     // terminal's tile, which the IDE reflow can detach/resize mid-session —

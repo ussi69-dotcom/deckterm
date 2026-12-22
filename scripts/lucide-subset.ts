@@ -20,6 +20,7 @@ import { join } from "node:path";
 
 /** Every Lucide icon name the page can ask for, sorted. */
 export const LUCIDE_ICONS: readonly string[] = [
+  "activity",
   "archive",
   "arrow-down",
   "arrow-down-to-line",
@@ -130,6 +131,7 @@ export const NOT_ICON_WORDS: Readonly<Record<string, string>> = {
   folders: "a users-admin section",
   form: "an HTML element",
   fullscreen: "an action id (its icon is maximize-2)",
+  gpu: "a palette search keyword",
   grid: "a window snap behaviour",
   group: "an ARIA role",
   home: "a layout host and a path segment in comments",
@@ -144,6 +146,7 @@ export const NOT_ICON_WORDS: Readonly<Record<string, string>> = {
   palette: "an action id (its icon is search)",
   person: "an audit-trail filter field (audit-trail.js)",
   phone: "a layout variant",
+  power: "a palette search keyword",
   presentation: "an ARIA role",
   radio: "an input type",
   repeat: "a clipboard drop reason",
@@ -158,6 +161,7 @@ export const NOT_ICON_WORDS: Readonly<Record<string, string>> = {
   signal: "the stop signal of an upload (image-upload.js)",
   split: "a diff layout",
   "stroke-width": "an SVG attribute",
+  summary: "a choice of what the Monitor's GPU charts show (host-monitor-data.js)",
   table: "an HTML element",
   text: "an input type",
   timeline: "a Git panel view",

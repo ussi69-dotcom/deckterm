@@ -22,10 +22,11 @@
     <link rel="stylesheet" href="/assets/nerd-fonts-v3.4.0.css" />
     <link rel="stylesheet" href="/vendor/xterm.css" />
     <link rel="stylesheet" href="/assets/diff2html-3.8.16.min.css" />
+    <link rel="stylesheet" href="/assets/uplot-1.6.32.min.css" />
     <link rel="stylesheet" href="/styles.css?v=20260719a" />
     <link rel="stylesheet" href="/interaction.css?v=20260905a" />
     <!-- Lucide Icons for modern UI -->
-    <script src="/assets/lucide-1.94.0-subset-835ee52ee95b.js" defer></script>
+    <script src="/assets/lucide-1.94.0-subset-217d8f4d1453.js" defer></script>
   </head>
   <body>
     <div id="app">
@@ -499,6 +500,39 @@
             <h4>Doctor Output</h4>
             <pre id="setup-output-text"></pre>
           </section>
+        </section>
+      </div>
+
+      <!-- Monitor: a window on desktop, a sheet on phones, in Setup's frame.
+           web/host-monitor-view.js draws into the body while it is open. -->
+      <div
+        id="monitor-panel"
+        class="setup-panel monitor-panel hidden"
+        aria-hidden="true"
+      >
+        <div class="setup-panel-backdrop"></div>
+        <section
+          class="setup-panel-shell"
+          role="dialog"
+          aria-modal="false"
+          aria-labelledby="monitor-panel-title"
+        >
+          <div class="setup-panel-header">
+            <div>
+              <h3 id="monitor-panel-title">Monitor</h3>
+              <p id="monitor-panel-intro" class="task-panel-intro"></p>
+            </div>
+            <button
+              id="monitor-panel-close"
+              class="btn-icon"
+              type="button"
+              title="Close Monitor"
+              aria-label="Close Monitor"
+            >
+              <i data-lucide="x"></i>
+            </button>
+          </div>
+          <div id="monitor-panel-body" class="monitor-panel-body"></div>
         </section>
       </div>
 
@@ -979,6 +1013,10 @@
     <script src="/vendor/xterm-addon-search.min.js"></script>
     <script src="/vendor/xterm-addon-webgl.min.js"></script>
     <script src="/vendor/xterm-addon-unicode11.min.js"></script>
+    <script src="/assets/uplot-1.6.32.iife.min.js"></script>
+    <script src="/host-chart.js?v=20261222a"></script>
+    <script src="/host-monitor-data.js?v=20261222a"></script>
+    <script src="/host-monitor-view.js?v=20261222a"></script>
     <script src="/debug-bootstrap.js?v=20260905a"></script>
     <script src="/html-escape.js?v=20260617a"></script>
     <script src="/format-bytes.js?v=20260829a"></script>

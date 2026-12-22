@@ -128,6 +128,21 @@
       ]
     },
     {
+      "name": "uPlot",
+      "version": "1.6.32",
+      "where": "web/assets/uplot-1.6.32.iife.min.js and web/assets/uplot-1.6.32.min.css (the charts of the Monitor; only web/host-chart.js calls it)",
+      "source": "npm package uplot@1.6.32 (devDependency), copied by scripts/build-assets.ts",
+      "license": "MIT (web/assets/licenses/uplot-MIT.txt)",
+      "integrity": "web/assets/manifest.json and bun run assets:check, as for Lucide; bun.lock records the package's SHA-512.",
+      "update": "As for Lucide.",
+      "pins": [
+        {
+          "file": "package.json",
+          "text": "\"uplot\": \"1.6.32\""
+        }
+      ]
+    },
+    {
       "name": "JetBrains Mono font (400)",
       "version": "5.3.1",
       "where": "web/assets/jetbrains-mono-5.3.1-400.css and web/assets/jetbrains-mono-5.3.1-files/",

@@ -1,0 +1,604 @@
+// The Monitor (design: docs/plans/2026-12-22-host-monitor-view-design.md) as
+// data: which history a range and a choice of cards need, the answers put
+// together, and every text, limit and axis of its tiles and charts. Pure;
+// web/host-monitor-view.js draws the result. The answers it reads are
+// HostSummary and HostHistory in backend/services/host-monitor-types.ts.
+//
+// A figure nobody reported is null and reads "n/a", never 0.
+
+// Wrapped so its helpers never leak into (or clash with) the other classic
+// <script> globals; the public surface is the exported object below.
+(function () {
+  const GIB = 1024 * 1024 * 1024;
+  const NOT_REPORTED = "n/a";
+  // The most keys one history request may name.
+  const KEYS_PER_REQUEST = 16;
+  // Missed polls in a row before the figures on screen are called old, as in
+  // the toolbar's GPU group.
+  const STALE_AFTER_MISSES = 3;
+  // How many of the last steps may be empty before a line counts as ended.
+  // The step that holds "now" often has no sample yet.
+  const FRESH_STEPS = 3;
+  // The charts of the Monitor share one cursor.
+  const SYNC_KEY = "host-monitor";
+
+  const RANGES = [
+    { label: "5 min", seconds: 300 },
+    { label: "15 min", seconds: 900, initial: true },
+    { label: "1 h", seconds: 3600 },
+    { label: "6 h", seconds: 6 * 3600 },
+    { label: "24 h", seconds: 24 * 3600 },
+    { label: "7 d", seconds: 7 * 86400 },
+    { label: "30 d", seconds: 30 * 86400 },
+  ];
+
+  // One look per card for as long as the page lives; colour says which card,
+  // never how loaded it is. dash: lengths of line and gap in CSS pixels.
+  const LONG_DASH = [9, 4];
+  const SHORT_DASH = [3, 3];
+  const DASH_DOT = [9, 3, 2, 3];
+  const CARD_STYLES = [
+    { mark: "●", dash: [] },
+    { mark: "■", dash: LONG_DASH },
+    { mark: "▲", dash: SHORT_DASH },
+    { mark: "◆", dash: DASH_DOT },
+    { mark: "✚", dash: [] },
+    { mark: "×", dash: LONG_DASH },
+    { mark: "▼", dash: SHORT_DASH },
+    { mark: "⬡", dash: DASH_DOT },
+  ].map((style, index) => ({ token: `--chart-gpu-${index}`, width: 1.5, ...style }));
+  const SUMMARY_STYLE = { token: "--chart-summary", mark: "—", dash: [], width: 3 };
+  // The server's own lines stand alone in their charts: the summary's colour,
+  // as thin as a card's line.
+  const SERVER_STYLE = { ...SUMMARY_STYLE, width: 1.5 };
+
+  const cardStyle = (index) => CARD_STYLES[index % CARD_STYLES.length];
+
+  function resolveFormat() {
+    if (typeof window !== "undefined" && window.HostMonitorFormat) {
+      return window.HostMonitorFormat;
+    }
+    return typeof require !== "undefined" ? require("./host-monitor-format") : null;
+  }
+
+  // Number(null) is 0, so a missing figure must not go through Number().
+  function known(value) {
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  }
+
+  // ---------------------------------------------------------------- units
+
+  const orMissing = (write) => (value) => (known(value) === null ? NOT_REPORTED : write(value));
+
+  // One decimal below 10 GiB, none above.
+  function gib(bytes) {
+    const size = bytes / GIB;
+    const tenths = Math.round(size * 10) / 10;
+    return String(tenths >= 10 ? Math.round(size) : tenths);
+  }
+
+  const inKilowatts = (watts) => Math.round(watts) >= 1000;
+
+  const percentText = orMissing((value) => `${Math.round(value)}%`);
+  const bytesText = orMissing((value) => `${gib(value)} GiB`);
+  const wattsText = orMissing((value) =>
+    inKilowatts(value) ? `${(value / 1000).toFixed(2)} kW` : `${Math.round(value)} W`,
+  );
+  const degreesText = orMissing((value) => `${Math.round(value)} °C`);
+  const loadText = orMissing((value) => value.toFixed(2));
+
+  // "12 / 48 GiB", "12 GiB" without a total, "n/a" without either.
+  function memoryPair(used, total) {
+    if (known(total) === null || total <= 0) return bytesText(used);
+    return `${known(used) === null ? NOT_REPORTED : gib(used)} / ${bytesText(total)}`;
+  }
+
+  // The unit is said once when both are in it: "298 / 300 W".
+  function powerPair(drawn, limit) {
+    if (known(limit) === null || limit <= 0) return wattsText(drawn);
+    const sameUnit = known(drawn) !== null && inKilowatts(drawn) === inKilowatts(limit);
+    const first = sameUnit ? wattsText(drawn).replace(/ \S+$/, "") : wattsText(drawn);
+    return `${first} / ${wattsText(limit)}`;
+  }
+
+  // ---------------------------------------------------------------- ranges
+
+  const RAW_KEEP_S = 3600;
+  const MINUTES_KEEP_S = 48 * 3600;
+  const MAX_STEPS = 720;
+
+  // Samples come a little further apart than the interval, so the server's
+  // finest step is a little longer too, and may be a fraction of a second.
+  const sampleStepS = (intervalMs) => (intervalMs + Math.min(1000, intervalMs / 5)) / 1000;
+
+  // What the server will answer from, by the rule of query() in
+  // backend/services/host-monitor-store.ts: samples up to an hour, minutes up
+  // to two days, quarters of an hour beyond, and never more than 720 steps.
+  //   stepS: seconds between two points; refreshMs: how often a new point is
+  //   worth a request.
+  function tierFor(rangeS, intervalMs) {
+    if (rangeS <= RAW_KEEP_S) {
+      const stepS = Math.max(Math.ceil(rangeS / MAX_STEPS), sampleStepS(intervalMs));
+      return { stepS, refreshMs: intervalMs };
+    }
+    const bucketS = rangeS <= MINUTES_KEEP_S ? 60 : 900;
+    return {
+      stepS: bucketS * Math.ceil(rangeS / bucketS / MAX_STEPS),
+      refreshMs: bucketS === 60 ? 60_000 : 300_000,
+    };
+  }
+
+  function duration(seconds) {
+    if (seconds < 60) return `${Math.round(seconds)} s`;
+    if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
+    return `${Math.round(seconds / 3600)} h`;
+  }
+
+  // Said of the step the server really answered with: soon after a restart it
+  // answers a short range from the minutes too.
+  function resolutionText(stepS, intervalMs) {
+    const single = stepS <= sampleStepS(intervalMs);
+    return single ? `${duration(intervalMs / 1000)} samples` : `${duration(stepS)} averages`;
+  }
+
+  const pad = (value) => String(value).padStart(2, "0");
+  const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+  function clockText(atMs, { seconds = true } = {}) {
+    const at = new Date(atMs);
+    const minutes = `${pad(at.getHours())}:${pad(at.getMinutes())}`;
+    return seconds ? `${minutes}:${pad(at.getSeconds())}` : minutes;
+  }
+
+  // The moment under the cursor in the browser's own time zone: a sample's
+  // second, or the span an average covers; with the day in longer ranges.
+  function momentText(atS, { stepS, rangeS }) {
+    const at = new Date(atS * 1000);
+    const day = rangeS > 43_200 ? `${WEEKDAYS[at.getDay()]} ${at.getDate()} ${MONTHS[at.getMonth()]}, ` : "";
+    if (stepS < 60) return day + clockText(atS * 1000);
+    const end = clockText((atS + stepS) * 1000, { seconds: false });
+    return `${day}${clockText(atS * 1000, { seconds: false })} to ${end}`;
+  }
+
+  // ---------------------------------------------------------------- history
+
+  // One card's line in a panel: "gpus.mem" of card 2 is "gpu.2.mem".
+  const cardKey = (panel, index) => panel.series.replace("gpus.", `gpu.${index}.`);
+
+  // The keys of every panel, by its series. mode: "cards" (a line per card),
+  // "summary" (one line for all) or the index of one card. cards: the indexes
+  // this host has.
+  function keysFor({ mode, cards }) {
+    const shown = mode === "cards" ? cards : [mode];
+    const keysOf = (panel) => {
+      if (isServerPanel(panel)) return [panel.series];
+      if (cards.length === 0) return [];
+      if (mode === "summary") return [panel.series];
+      return shown.map((index) => cardKey(panel, index));
+    };
+    return Object.fromEntries(PANELS.map((panel) => [panel.series, keysOf(panel)]));
+  }
+
+  function chunk(keys, size = KEYS_PER_REQUEST) {
+    const parts = [];
+    for (let at = 0; at < keys.length; at += size) parts.push(keys.slice(at, at + size));
+    return parts;
+  }
+
+  const COLUMNS = ["avg", "min", "max"];
+
+  // A finer answer on the steps of a coarser one: mean, lowest and highest of
+  // what falls into each step.
+  function coarsen(answer, t, stepS) {
+    const series = answer.series.map((line) => {
+      const buckets = t.map(() => []);
+      let step = 0;
+      answer.t.forEach((at, i) => {
+        while (step < t.length && at >= t[step] + stepS) step += 1;
+        if (step < t.length && at >= t[step] && known(line.avg[i]) !== null) buckets[step].push(i);
+      });
+      const over = (column, join) =>
+        buckets.map((rows) => (rows.length ? join(rows.map((i) => (line[column] ?? line.avg)[i])) : null));
+      return {
+        ...line,
+        avg: over("avg", (values) => values.reduce((a, b) => a + b, 0) / values.length),
+        min: over("min", (values) => Math.min(...values)),
+        max: over("max", (values) => Math.max(...values)),
+      };
+    });
+    return { t, stepS, series };
+  }
+
+  // Several answers as one: every line on the same times. Answers that crossed
+  // a step meet on all their times, with null where one has nothing.
+  function mergeHistories(answers) {
+    const [first] = answers;
+    if (!first) return { t: [], stepS: 0, series: [] };
+    const stepS = Math.max(...answers.map((answer) => answer.stepS));
+    const coarse = answers.find((answer) => answer.stepS === stepS);
+    const parts = answers.map((answer) =>
+      answer.stepS === stepS ? answer : coarsen(answer, coarse.t, stepS),
+    );
+    const sameTimes = parts.every(
+      ({ t }) => t.length === first.t.length && t.every((at, i) => at === parts[0].t[i]),
+    );
+    if (sameTimes) return { t: parts[0].t, stepS, series: parts.flatMap((part) => part.series) };
+    const t = [...new Set(parts.flatMap((part) => part.t))].sort((a, b) => a - b);
+    const series = parts.flatMap((part) => {
+      const rowAt = new Map(part.t.map((at, i) => [at, i]));
+      return part.series.map((line) => {
+        const moved = { ...line };
+        for (const column of COLUMNS) {
+          if (!line[column]) continue;
+          moved[column] = t.map((at) => line[column][rowAt.get(at)] ?? null);
+        }
+        return moved;
+      });
+    });
+    return { t, stepS, series };
+  }
+
+  const lineOf = (history, key) => history?.series.find((line) => line.key === key) ?? null;
+
+  function valueAt(history, key, index) {
+    return known(lineOf(history, key)?.avg[index]);
+  }
+
+  // Which step holds a line's newest value; null when the line ended earlier.
+  function newestIndex(history, key) {
+    const values = lineOf(history, key)?.avg ?? [];
+    for (let i = values.length - 1; i >= 0 && i >= values.length - FRESH_STEPS; i -= 1) {
+      if (known(values[i]) !== null) return i;
+    }
+    return null;
+  }
+
+  function newestValue(history, key) {
+    const index = newestIndex(history, key);
+    return index === null ? null : valueAt(history, key, index);
+  }
+
+  // ---------------------------------------------------------------- panels
+
+  const cardsOf = (summary) => (Array.isArray(summary?.gpus) ? summary.gpus : []);
+  const cardOf = (summary, index) => cardsOf(summary).find((gpu) => gpu.index === index) ?? null;
+
+  // series: the panel's name everywhere, and the toolbar figure that leads here. all / one: the value now for all cards and for one.
+  // several: the word before a value of more than one card.
+  const PANELS = [
+    {
+      series: "gpus.util",
+      title: "GPU busy",
+      sentence: "Share of time in which the card ran anything, however little.",
+      format: percentText,
+      together: "mean",
+      several: "Mean ",
+      all: ({ totals }) => percentText(totals?.utilPercent),
+      one: (gpu) => percentText(gpu?.utilPercent),
+    },
+    {
+      series: "gpus.mem",
+      title: "GPU memory",
+      sentence: "Memory can stay reserved while a card is idle.",
+      format: bytesText,
+      together: "total",
+      several: "",
+      all: ({ totals }) => memoryPair(totals?.memoryUsedBytes, totals?.memoryTotalBytes),
+      one: (gpu) => memoryPair(gpu?.memoryUsedBytes, gpu?.memoryTotalBytes),
+    },
+    {
+      series: "gpus.temp",
+      title: "Temperature",
+      sentence: "A card slows itself down at the temperature it reports.",
+      format: degreesText,
+      together: "the hottest",
+      several: "Hottest ",
+      all: ({ totals }, several) => {
+        const text = degreesText(totals?.hottestC);
+        const named = several && known(totals?.hottestC) !== null && known(totals?.hottestIndex) !== null;
+        return named ? `${text} · GPU ${totals.hottestIndex}` : text;
+      },
+      one: (gpu) => degreesText(gpu?.tempC),
+    },
+    {
+      series: "gpus.power",
+      title: "Power",
+      sentence: "Running at the limit is normal; a short overshoot is too.",
+      format: wattsText,
+      together: "total",
+      several: "Total ",
+      all: ({ totals }) => wattsText(totals?.powerW),
+      one: (gpu) => wattsText(gpu?.powerW),
+    },
+    {
+      series: "host.cpu",
+      title: "Server CPU",
+      sentence: "Share of time all cores spent working.",
+      format: percentText,
+      now: ({ host }) => percentText(host?.cpuPercent),
+    },
+    {
+      series: "host.mem",
+      title: "Server memory",
+      sentence: "Memory in use on the server, apart from the cards' own.",
+      format: bytesText,
+      now: ({ host }) => memoryPair(host?.memoryUsedBytes, host?.memoryTotalBytes),
+    },
+    {
+      series: "host.load",
+      title: "Load",
+      sentence: "Average number of tasks running or waiting.",
+      format: loadText,
+      now: ({ host }) => loadText(host?.load1),
+    },
+  ];
+
+  const isServerPanel = (panel) => Boolean(panel.now);
+  const panelForSeries = (series) => PANELS.find((panel) => panel.series === series) ?? null;
+
+  function valueNow(panel, summary, mode) {
+    if (!summary) return NOT_REPORTED;
+    if (isServerPanel(panel)) return panel.now(summary);
+    if (typeof mode === "number") return `GPU ${mode} · ${panel.one(cardOf(summary, mode))}`;
+    const several = cardsOf(summary).length > 1;
+    const text = panel.all(summary, several);
+    return several && !text.startsWith(NOT_REPORTED) ? panel.several + text : text;
+  }
+
+  const LIMITS = {
+    "gpus.mem": {
+      of: (gpu) => gpu.memoryTotalBytes,
+      all: (summary) => summary.totals?.memoryTotalBytes,
+      label: (value) => `Capacity ${bytesText(value)}`,
+    },
+    "gpus.temp": {
+      of: (gpu) => gpu.tempLimitC,
+      label: (value) => `Slows down at ${degreesText(value)}`,
+    },
+    "gpus.power": {
+      of: (gpu) => gpu.powerLimitW,
+      all: (summary) => summary.totals?.powerLimitW,
+      label: (value) => `Limit ${wattsText(value)}`,
+    },
+    "host.mem": {
+      server: (summary) => summary.host?.memoryTotalBytes,
+      label: (value) => `Capacity ${bytesText(value)}`,
+    },
+  };
+
+  const positive = (value) => (known(value) !== null && value > 0 ? value : null);
+  const inSentence = (text) => text[0].toLowerCase() + text.slice(1);
+
+  // The lines worth drawing across a chart: at most one, so that labels never
+  // lie over each other. highlighted: the index of the card under the pointer.
+  function limitsFor(panel, { summary, mode, highlighted = null }) {
+    const rule = LIMITS[panel.series];
+    if (!rule || !summary) return [];
+    const line = (value, label = rule.label) =>
+      positive(value) === null ? [] : [{ value, label: label(value) }];
+    if (rule.server) return line(rule.server(summary));
+    if (typeof mode === "number") return line(rule.of(cardOf(summary, mode) ?? {}));
+    if (mode === "summary" && rule.all) return line(rule.all(summary));
+    const limits = cardsOf(summary).map(rule.of).filter((value) => positive(value) !== null);
+    const shared = new Set(limits.map((value) => Math.round(value))).size === 1;
+    if (shared) return line(limits[0]);
+    if (mode === "summary") {
+      return limits.length === 0
+        ? []
+        : line(Math.min(...limits), (value) => `First card ${inSentence(rule.label(value))}`);
+    }
+    if (highlighted === null) return [];
+    return line(rule.of(cardOf(summary, highlighted) ?? {}), (value) => `GPU ${highlighted}: ${inSentence(rule.label(value))}`);
+  }
+
+  // The temperature axis starts here, not at zero: no card is that cold.
+  const COLDEST_C = 20;
+  // The top of an automatic axis with nothing to draw.
+  const EMPTY_TOPS = { "gpus.temp": 100, "gpus.power": 100, "gpus.mem": GIB, "host.mem": GIB, "host.load": 1 };
+
+  // max null: the top follows the values, with room above them and the limit.
+  function axisFor(panel, { summary, mode }) {
+    if (panel.format === percentText) return { min: 0, max: 100 };
+    if (panel.series === "host.mem") return { min: 0, max: positive(summary?.host?.memoryTotalBytes) };
+    if (panel.series === "gpus.temp") return { min: COLDEST_C, max: null };
+    if (panel.series !== "gpus.mem") return { min: 0, max: null };
+    if (mode === "summary") return { min: 0, max: positive(summary?.totals?.memoryTotalBytes) };
+    const shown = cardsOf(summary).filter((gpu) => mode === "cards" || gpu.index === mode);
+    return { min: 0, max: positive(Math.max(0, ...shown.map((gpu) => known(gpu.memoryTotalBytes) ?? 0))) };
+  }
+
+  // The look of a line, by its key.
+  function styleOf(key) {
+    const card = /^gpu\.(\d+)\./.exec(key);
+    if (card) return cardStyle(Number(card[1]));
+    return key.startsWith("gpus.") ? SUMMARY_STYLE : SERVER_STYLE;
+  }
+
+  // index: the step under the cursor, or null for the newest values. span: the
+  // lowest and highest value of that step where it covers several samples.
+  function legendFor(panel, { keys, history, index = null }) {
+    return keys.map((key) => {
+      const card = /^gpu\.(\d+)\./.exec(key);
+      const row = index ?? newestIndex(history, key);
+      const line = lineOf(history, key);
+      const low = panel.format(row === null ? null : line?.min?.[row]);
+      const high = panel.format(row === null ? null : line?.max?.[row]);
+      const { mark, token } = styleOf(key);
+      let label = "Server";
+      if (card) label = `GPU ${card[1]}`;
+      else if (key.startsWith("gpus.")) label = `All cards, ${panel.together}`;
+      return {
+        key,
+        card: card ? Number(card[1]) : null,
+        mark,
+        token,
+        label,
+        text: panel.format(row === null ? null : valueAt(history, key, row)),
+        span: low === high ? "" : `${low} to ${high}`,
+      };
+    });
+  }
+
+  // A tenth of room above the highest reading and the highest limit of the
+  // cards shown.
+  function automaticTop(panel, { keys, history, summary, mode, top }) {
+    const readings = keys.flatMap((key) => {
+      const line = lineOf(history, key);
+      return line?.max ?? line?.avg ?? [];
+    });
+    const limits = cardsOf(summary).flatMap((gpu) => limitsFor(panel, { summary, mode, highlighted: gpu.index }));
+    const highest = [...readings, ...limits.map(({ value }) => value)].reduce(
+      (most, value) => (known(value) !== null && value > most ? value : most),
+      0,
+    );
+    if (highest === 0) return top;
+    return Math.max(top ?? 0, Math.round(highest * 110) / 100);
+  }
+
+  // What createChart().setData() of web/host-chart.js takes for one panel.
+  // top: the top its automatic axis had so far, which only grows; the result
+  // holds the next one.
+  function chartInput(panel, { keys, history, summary, mode, highlighted = null, top = null }) {
+    // Memory is drawn in GiB, so that the axis is labelled at round GiB.
+    const unit = panel.format === bytesText ? GIB : 1;
+    const scaled = (values) => values?.map((value) => (known(value) === null ? null : value / unit));
+    const { min: yMin, max } = axisFor(panel, { summary, mode });
+    const nextTop = max === null ? automaticTop(panel, { keys, history, summary, mode, top }) : null;
+    const yMax = max ?? nextTop ?? EMPTY_TOPS[panel.series];
+    const nothing = history.t.map(() => null);
+    return {
+      t: history.t,
+      series: legendFor(panel, { keys, history }).map(({ key, label, token }) => {
+        const line = lineOf(history, key);
+        const { dash, width } = styleOf(key);
+        const drawn = { key, label, color: token, dash, width, values: scaled(line?.avg ?? nothing) };
+        return line?.min && line?.max ? { ...drawn, min: scaled(line.min), max: scaled(line.max) } : drawn;
+      }),
+      format: (value) => panel.format(value * unit),
+      yMin,
+      yMax: yMax / unit,
+      top: nextTop,
+      // The page writes the name of the limit beside the chart (limitsFor):
+      // inside, it would lie over the lines near it.
+      limits: limitsFor(panel, { summary, mode, highlighted }).map(({ value }) => ({ value: value / unit, label: "" })),
+      syncKey: SYNC_KEY,
+      highlight: highlighted === null ? null : cardKey(panel, highlighted),
+    };
+  }
+
+  // ---------------------------------------------------------------- state
+
+  // What the reading and the switch say, in the words of the window's header.
+  // The states are those of the toolbar's GPU group (describeHostSummary).
+  function stateLine(summary, { missedPolls = 0, nowMs = null } = {}) {
+    const unanswered = missedPolls >= STALE_AFTER_MISSES;
+    if (!summary) {
+      const text = unanswered ? "The server does not answer. Trying again." : "Loading";
+      return { kind: "loading", text, demo: false };
+    }
+    if (summary.provider === "none" && !unanswered) {
+      return { kind: "none", text: "No cards found on this server", demo: false };
+    }
+    // The toolbar shows nothing without cards; here the state still counts.
+    const { state, note, synthetic } = resolveFormat().describeHostSummary(
+      {
+        ...summary,
+        provider: summary.provider === "none" ? "" : summary.provider,
+        // A pause that was asked for is one only when the server says so.
+        quietState: summary.quietState ?? (summary.quiet ? "stopping" : "off"),
+        gpus: cardsOf(summary).length > 0 ? cardsOf(summary) : [{}],
+      },
+      { missedPolls: unanswered ? missedPolls : 0 },
+    );
+    const line = (kind, text) => ({ kind, text, demo: synthetic });
+    if (state === "paused") return line("paused", "GPU sampling paused");
+    if (state === "pausing") return line("pausing", "Pausing GPU sampling");
+    if (state === "failed") {
+      return line("cannot-stop", "Cannot stop the reader: it may still be reading the cards");
+    }
+    if (state === "waiting") return line("waiting", note);
+    // The server's clock and the browser's may differ. The server says whether
+    // the reading is old; an age that contradicts it is left out.
+    const old = 3 * summary.intervalMs;
+    const ageMs = known(nowMs) === null || known(summary.atMs) === null ? null : nowMs - summary.atMs;
+    if (state === "stale") {
+      const aged = !unanswered && !summary.error && ageMs !== null && ageMs > old;
+      return line("stale", aged ? `No fresh data for ${duration(ageMs / 1000)}` : note);
+    }
+    const plausible = ageMs !== null && ageMs >= 0 && ageMs <= old + summary.intervalMs;
+    return line("live", plausible ? `Live · ${duration(ageMs / 1000)} ago` : "Live");
+  }
+
+  // ---------------------------------------------------------------- tiles
+
+  function shareOf(value, total) {
+    if (known(value) === null || positive(total) === null) return null;
+    return Math.min(100, Math.max(0, (value / total) * 100));
+  }
+
+  // One per card, in the order of their numbers. live: whether the card
+  // reports anything at all now.
+  function tiles(summary) {
+    return cardsOf(summary)
+      .map((gpu) => {
+        const { mark, token } = cardStyle(gpu.index);
+        const slows = positive(gpu.tempLimitC);
+        return {
+          index: gpu.index,
+          label: `GPU ${gpu.index}`,
+          name: gpu.name || "",
+          mark,
+          token,
+          busy: { text: percentText(gpu.utilPercent), share: shareOf(gpu.utilPercent, 100) },
+          memory: {
+            text: memoryPair(gpu.memoryUsedBytes, gpu.memoryTotalBytes),
+            share: shareOf(gpu.memoryUsedBytes, gpu.memoryTotalBytes),
+          },
+          temperature: {
+            text: degreesText(gpu.tempC),
+            limit: slows === null ? "" : `slows at ${degreesText(slows)}`,
+          },
+          power: { text: powerPair(gpu.powerW, gpu.powerLimitW) },
+          live: [gpu.utilPercent, gpu.memoryUsedBytes, gpu.powerW, gpu.tempC].some((value) => known(value) !== null),
+        };
+      })
+      .sort((a, b) => a.index - b.index);
+  }
+
+  const HostMonitorData = {
+    CARD_STYLES,
+    PANELS,
+    RANGES,
+    SUMMARY_STYLE,
+    axisFor,
+    cardKey,
+    cardStyle,
+    chartInput,
+    chunk,
+    clockText,
+    isServerPanel,
+    keysFor,
+    legendFor,
+    limitsFor,
+    mergeHistories,
+    momentText,
+    newestValue,
+    panelForSeries,
+    resolutionText,
+    stateLine,
+    styleOf,
+    tierFor,
+    tiles,
+    valueAt,
+    valueNow,
+  };
+
+  if (typeof window !== "undefined") {
+    window.HostMonitorData = HostMonitorData;
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = HostMonitorData;
+  }
+})();

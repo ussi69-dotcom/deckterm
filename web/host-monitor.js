@@ -54,10 +54,11 @@
   // Asks every 10 s while the page is visible, one request at a time.
   //   onUpdate(summary, missedPolls): after every request, with the last good
   //     answer (null before the first) and how many failed since then;
-  //   onEnd(): there is nothing to show this person: the monitor is off, the
-  //     host has no card source (it cannot get one while the server runs),
-  //     the person may not read it (HTTP 403) or is signed out (HTTP 401).
-  //     Nothing is asked again until the page is loaded anew.
+  //   onEnd(answer): there is nothing to show this person: the monitor is off,
+  //     the host has no card source (it cannot get one while the server runs),
+  //     the person may not read it (HTTP 403) or is signed out (HTTP 401); the
+  //     last two give no answer (null). Nothing is asked again until the page
+  //     is loaded anew.
   function createSummaryPoll({
     fetchSummary,
     onUpdate,
@@ -98,7 +99,7 @@
       if (refused || answer?.enabled === false || answer?.provider === "none") {
         ended = true;
         stop();
-        onEnd?.();
+        onEnd?.(answer);
         return;
       }
       if (answer?.enabled === true) {
@@ -132,13 +133,24 @@
   // Draws into root, an empty container the page keeps hidden. onChange runs
   // when the group may have another width than before (shown, hidden, another
   // mark, longer text), so the toolbar can share out its room again.
-  function createHostMonitorStrip({ root, onChange, ...pollOptions }) {
+  // onAvailable(available) runs when it turns out that this person has the
+  // Monitor or has it no more: the server answered them, also from a host
+  // without cards, whose own figures it still has. A missed poll changes
+  // nothing. isAvailable() says the same when asked; false until an answer.
+  function createHostMonitorStrip({ root, onChange, onAvailable, ...pollOptions }) {
     const doc = root.ownerDocument;
     const format = resolveFormat();
     const buttons = new Map();
     let stateMark = null;
     let demoMark = null;
     let layout = "";
+    let available = false;
+
+    function setAvailable(next) {
+      if (next === available) return;
+      available = next;
+      onAvailable?.(available);
+    }
 
     function element(tag, className) {
       const el = doc.createElement(tag);
@@ -238,18 +250,71 @@
       onChange?.();
     }
 
-    return createSummaryPoll({
+    const poll = createSummaryPoll({
       ...pollOptions,
       onUpdate: (summary, missed) => {
+        if (summary) setAvailable(true);
         const missedPolls = missed >= STALE_AFTER_MISSES ? missed : 0;
         show(format?.describeHostSummary(summary, { missedPolls }) || null);
       },
-      onEnd: () => show(null),
+      onEnd: (answer) => {
+        setAvailable(answer?.enabled === true);
+        show(null);
+      },
     });
+    return { ...poll, isAvailable: () => available };
+  }
+
+  // Load chips that lead to their own history, like the GPU figures, while the
+  // Monitor is available. Only attributes and listeners come and go, so a chip
+  // keeps its look and width and is the plain chip again without them.
+  // chips: [{ el, series }].
+  function createChipLinks(chips) {
+    const present = chips.filter(({ el }) => el);
+    let linked = false;
+
+    const links = present.map(({ el, series }) => {
+      const open = () =>
+        el.ownerDocument.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: { series } }));
+      return {
+        el,
+        listeners: {
+          click: open,
+          // A press must not take the keyboard from the terminal.
+          mousedown: (event) => event.preventDefault(),
+          keydown: (event) => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault();
+            if (!event.repeat) open();
+          },
+        },
+      };
+    });
+
+    function setLinked(next) {
+      if (next === linked) return;
+      linked = next;
+      for (const { el, listeners } of links) {
+        if (linked) {
+          el.setAttribute("role", "button");
+          el.setAttribute("tabindex", "0");
+        } else {
+          el.removeAttribute("role");
+          el.removeAttribute("tabindex");
+        }
+        for (const [type, listener] of Object.entries(listeners)) {
+          if (linked) el.addEventListener(type, listener);
+          else el.removeEventListener(type, listener);
+        }
+      }
+    }
+
+    return { setLinked };
   }
 
   const HostMonitor = {
     createHostMonitorStrip,
+    createChipLinks,
     createSummaryPoll,
     CHIP_STEPS_BY_TIER,
     pickChipStep,

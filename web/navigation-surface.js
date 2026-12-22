@@ -19,6 +19,8 @@ const NAVIGATION_SURFACE_HIERARCHY = Object.freeze({
     "setup",
     "settings",
     "tasks",
+    // Offered only where the host monitor answers (isActionOffered in app.js).
+    "monitor",
     "clipboard",
     "toggle-extra-keys",
     "wrap-lines",

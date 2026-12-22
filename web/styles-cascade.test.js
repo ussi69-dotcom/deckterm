@@ -864,6 +864,11 @@ const MOTION_ON_BEFORE_SLICE_16 = [
   [".settings-toggle", "transition", null, "background 0.15s ease, border-color 0.15s ease"],
   [".settings-toggle::before", "transition", null, "transform 0.15s ease, background 0.15s ease"],
   [".touch-scroll-thumb", "transition", null, "width 0.12s ease, right 0.12s ease, opacity 0.12s ease"],
+  // The Monitor (22 December 2026): its bars, a new range, the enlarged panel.
+  [".host-monitor-fill", "transition", null, "width var(--dur-step) var(--ease-out)"],
+  ['.host-monitor-view[data-fade="a"] .host-monitor-chart', "animation", null, "host-monitor-fade-a var(--dur-quick) var(--ease-out)"],
+  ['.host-monitor-view[data-fade="b"] .host-monitor-chart', "animation", null, "host-monitor-fade-b var(--dur-quick) var(--ease-out)"],
+  ['.host-monitor-view[data-enlarged="true"] .host-monitor-panel', "animation", null, "host-monitor-fade-a var(--dur-step) var(--ease-out)"],
 ];
 
 test("with motion on, every listed motion resolves to what it was before slice 16", () => {
