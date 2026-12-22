@@ -6,6 +6,7 @@ import {
   newTerminalHint,
   renderWorkspaceLauncher,
   planLauncherSetup,
+  copyText,
 } from "./workspace-launcher";
 import { LAUNCHER_TIPS, planLauncherTips } from "./feature-guide";
 import { KEYBOARD_SHORTCUTS } from "./keyboard-shortcuts";
@@ -680,5 +681,150 @@ for (const hostile of HOSTILE) {
     expect(dirRow.title).toBe(`New terminal in /home/${hostile}`);
     expect(textOf(dirRow, "launcher-row-title")).toEqual([hostile]);
     expect(textOf(dirRow, "launcher-row-meta")).toEqual([`/home/${hostile}`]);
+  });
+}
+
+// --- Adding a colleague: a person without an account -----------------------
+// docs/plans/2026-12-22-access-add-colleague-design.md. A person who passed
+// Cloudflare Access but has no DeckTerm account gets a card with their own
+// e-mail and ID (auth.notInvited), never the normal launcher.
+
+const notInvitedStatus = (auth = {}) => ({
+  runtime: { environment: "production", backendMode: "tmux", port: "4174" },
+  auth: {
+    actor: { id: "sub-42", email: "ana@example.com", source: "cloudflare_access" },
+    user: null,
+    notInvited: true,
+    ...auth,
+  },
+  bootstrap: { bootstrapped: true, mode: "complete", expectedEmail: null },
+  roots: [],
+});
+
+test("planLauncherSetup: a person without an account gets the card with their e-mail and ID", () => {
+  const plan = planLauncherSetup(notInvitedStatus());
+  expect(plan).toEqual({
+    kind: "not-invited",
+    title: "You do not have a DeckTerm account yet",
+    text: "You passed Cloudflare Access as ana@example.com, but the DeckTerm owner has not added you yet. Send them your ID; once they add you, reload this page.",
+    accountId: "sub-42",
+    steps: [],
+    action: { id: "reload", label: "Reload page" },
+  });
+});
+
+test("planLauncherSetup: no account card without the flag, for a known person, or before bootstrap", () => {
+  const { notInvited, ...noFlag } = notInvitedStatus().auth;
+  expect(planLauncherSetup({ ...notInvitedStatus(), auth: noFlag })).toBe(null);
+  expect(
+    planLauncherSetup(
+      notInvitedStatus({
+        user: { id: "u1", role: "member", disabled: false },
+        notInvited: undefined,
+      }),
+    ),
+  ).toBe(null);
+  // Only the exact value true counts.
+  expect(planLauncherSetup(notInvitedStatus({ notInvited: "yes" }))).toBe(null);
+  // Before bootstrap the setup card applies, whatever the flag says.
+  const pending = {
+    ...notInvitedStatus(),
+    bootstrap: { bootstrapped: false, mode: "token", tokenPath: "/t", expectedEmail: null },
+  };
+  expect(planLauncherSetup(pending).kind).toBe("setup");
+});
+
+function listeningDoc() {
+  const doc = fakeDoc();
+  const make = doc.createElement;
+  return {
+    createElement(tag) {
+      const node = make(tag);
+      node.listeners = {};
+      node.addEventListener = (type, fn) => {
+        node.listeners[type] = fn;
+      };
+      return node;
+    },
+  };
+}
+
+test("renderWorkspaceLauncher: the account card shows the ID in a code element, Copy and Reload", async () => {
+  const doc = listeningDoc();
+  const root = doc.createElement("div");
+  const copied = [];
+  let answer = true;
+  let reloads = 0;
+  renderWorkspaceLauncher(
+    root,
+    doc,
+    { sessions: [], directories: [], setup: planLauncherSetup(notInvitedStatus()) },
+    {
+      onCopyText: async (text) => {
+        copied.push(text);
+        return answer;
+      },
+      onReload: () => reloads++,
+    },
+  );
+  const found = [];
+  walk(root, (node) => found.push(node));
+  expect(found.some((n) => n.id === "launcher-new-terminal")).toBe(false);
+  expect(found.find((n) => n.className === "launcher-title").textContent).toBe(
+    "You do not have a DeckTerm account yet",
+  );
+  const id = found.find((n) => n.id === "launcher-account-id");
+  expect(id.tag).toBe("code");
+  expect(id.textContent).toBe("sub-42");
+  const copy = found.find((n) => n.id === "launcher-copy-id");
+  const note = found.find((n) => n.id === "launcher-copy-id-note");
+  expect(copy.textContent).toBe("Copy");
+  expect(note.textContent).toBe("");
+
+  await copy.listeners.click();
+  expect(copied).toEqual(["sub-42"]);
+  expect(copy.textContent).toBe("Copied");
+  expect(note.textContent).toBe("");
+
+  answer = false;
+  await copy.listeners.click();
+  expect(copy.textContent).toBe("Copy");
+  expect(note.textContent).toBe("Copy did not work. Select the ID and copy it.");
+
+  const reload = found.find((n) => n.id === "launcher-reload");
+  reload.listeners.click();
+  expect(reloads).toBe(1);
+});
+
+test("copyText: true when the clipboard took the text, false when it refused or is missing", async () => {
+  const taken = [];
+  expect(await copyText("sub-42", { writeText: async (t) => void taken.push(t) })).toBe(true);
+  expect(taken).toEqual(["sub-42"]);
+  expect(
+    await copyText("sub-42", {
+      writeText: async () => {
+        throw new Error("denied");
+      },
+    }),
+  ).toBe(false);
+  expect(await copyText("sub-42", undefined)).toBe(false);
+});
+
+for (const hostile of HOSTILE) {
+  test(`the account card keeps ${JSON.stringify(hostile)} as text`, () => {
+    const doc = strictDoc([hostile]);
+    const root = doc.createElement("div");
+    const setup = planLauncherSetup(
+      notInvitedStatus({
+        actor: { id: hostile, email: hostile, source: "cloudflare_access" },
+      }),
+    );
+    renderWorkspaceLauncher(root, doc, { setup }, { onCopyText: async () => true });
+    const found = [];
+    walk(root, (n) => found.push(n));
+    expect(found.find((n) => n.id === "launcher-account-id").textContent).toBe(hostile);
+    expect(found.find((n) => n.className === "launcher-subtitle").textContent).toContain(
+      `as ${hostile},`,
+    );
   });
 }

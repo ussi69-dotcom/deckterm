@@ -401,6 +401,25 @@ function buildOidcInvitePayload(fields = {}) {
   };
 }
 
+// The POST /api/users body for adding a person in Cloudflare Access mode, or
+// { ok: false, reason } when the ID is missing. The issuer is never sent:
+// the server uses its configured team name.
+function buildAccessInvitePayload(fields = {}) {
+  const text = (value) => (typeof value === "string" ? value.trim() : "");
+  const subject = text(fields.subject);
+  if (!subject) return { ok: false, reason: "subject_required" };
+  return {
+    ok: true,
+    payload: {
+      provider: "cloudflare_access",
+      subject,
+      email: text(fields.email) || undefined,
+      displayName: text(fields.displayName) || undefined,
+      role: text(fields.role) || "member",
+    },
+  };
+}
+
 function oidcInviteFormHtml(roleOptions, extras) {
   return `
     <form class="users-admin-invite" data-users-admin-form="invite" data-invite-provider="oidc">
@@ -465,18 +484,15 @@ function inviteFormHtml(model) {
     .join("");
   const extras = inviteExtrasHtml(model);
   if (model.inviteProvider === "oidc") return oidcInviteFormHtml(roleOptions, extras);
+  // Cloudflare Access: a person is added by the ID their Access token names
+  // (its "sub"). The issuer is never sent: the server uses its configured
+  // team name.
   return `
-    <form class="users-admin-invite" data-users-admin-form="invite">
-      <h3 class="users-admin-section-title">Invite user</h3>
+    <form class="users-admin-invite" data-users-admin-form="invite" data-invite-provider="cloudflare_access">
+      <h3 class="users-admin-section-title">Add a person</h3>
       <div class="users-admin-invite-grid">
-        <label class="users-admin-field">Provider
-          <input type="text" name="provider" class="users-admin-input" value="cloudflare_access" readonly />
-        </label>
-        <label class="users-admin-field">Issuer
-          <input type="text" name="issuer" class="users-admin-input" placeholder="CF Access team domain" required />
-        </label>
-        <label class="users-admin-field">Subject
-          <input type="text" name="subject" class="users-admin-input" required />
+        <label class="users-admin-field users-admin-field-wide">ID from Cloudflare Access
+          <input type="text" name="subject" class="users-admin-input" autocomplete="off" spellcheck="false" required />
         </label>
         <label class="users-admin-field">Email
           <input type="email" name="email" class="users-admin-input" />
@@ -487,8 +503,9 @@ function inviteFormHtml(model) {
         <label class="users-admin-field">Role
           <select name="role" class="users-admin-input">${roleOptions}</select>
         </label>${extras.fields}
-      </div>${extras.hint}
-      <button type="submit" class="users-admin-btn primary">Invite</button>
+      </div>
+      <p class="users-admin-detail-text users-admin-invite-hint">The person sees this ID on the page DeckTerm shows them after they pass Cloudflare Access, with a Copy button.</p>${extras.hint}
+      <button type="submit" class="users-admin-btn primary">Add person</button>
     </form>`;
 }
 
@@ -701,6 +718,14 @@ const ERROR_SENTENCES = {
     "Enter the person's object ID: a GUID such as 1111aaaa-2222-4333-8444-55555555cafe.",
   object_id_invalid:
     "That is not an object ID. An object ID is a GUID such as 1111aaaa-2222-4333-8444-55555555cafe; copy it from the person's 'not invited' page.",
+  // Adding a person in Cloudflare Access mode (POST /api/users).
+  subject_required: "Enter the person's ID.",
+  issuer_not_configured:
+    "This server has no Cloudflare Access team name set (CF_ACCESS_TEAM_NAME), so it cannot add people. An administrator of the server sets it in the settings file and restarts DeckTerm.",
+  issuer_mismatch:
+    "The request named another Cloudflare Access team than this server uses. Reload the page and try again.",
+  provider_not_supported:
+    "This server does not add people this way. Reload the page and try again.",
 };
 
 // A refusal code (or a sentence) -> the sentence the panel shows. The
@@ -1921,14 +1946,19 @@ class UsersAdminController {
       }
       payload = built.payload;
     } else {
-      payload = {
-        provider: "cloudflare_access",
-        issuer: els.issuer?.value?.trim() || "",
-        subject: els.subject?.value?.trim() || "",
-        email: els.email?.value?.trim() || undefined,
-        displayName: els.displayName?.value?.trim() || undefined,
-        role: els.role?.value || "member",
-      };
+      const built = buildAccessInvitePayload({
+        subject: els.subject?.value,
+        email: els.email?.value,
+        displayName: els.displayName?.value,
+        role: els.role?.value,
+      });
+      if (!built.ok) {
+        // Refused before sending: nothing reaches the server.
+        this.error = built.reason;
+        this.render();
+        return;
+      }
+      payload = built.payload;
     }
     // The optional later steps: a folder, and (owner, isolation on) the
     // Unix account. Read before the add, which re-renders the form.
@@ -2032,6 +2062,7 @@ const UsersAdminModule = {
   inviteFormHtml,
   isObjectId,
   buildOidcInvitePayload,
+  buildAccessInvitePayload,
   grantsSectionHtml,
   userRowHtml,
   usersAdminHtml,
@@ -2082,6 +2113,7 @@ if (typeof exports !== "undefined") {
   exports.inviteFormHtml = inviteFormHtml;
   exports.isObjectId = isObjectId;
   exports.buildOidcInvitePayload = buildOidcInvitePayload;
+  exports.buildAccessInvitePayload = buildAccessInvitePayload;
   exports.grantsSectionHtml = grantsSectionHtml;
   exports.userRowHtml = userRowHtml;
   exports.usersAdminHtml = usersAdminHtml;

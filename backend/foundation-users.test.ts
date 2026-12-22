@@ -318,6 +318,51 @@ test("POST /api/users rejects a mismatched issuer", async () => {
   expect(body.reason).toBe("issuer_mismatch");
 });
 
+// The request no longer has to carry the issuer: the stored one is always
+// the configured team name (CF_ACCESS_TEAM_NAME), never empty.
+function storedIssuerOf(userId: string): string | null {
+  const db = new Database(join(stateDir, "deckterm.db"), { readonly: true });
+  try {
+    const row = db
+      .query("select issuer from auth_identities where user_id = ?")
+      .get(userId) as { issuer: string } | null;
+    return row?.issuer ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+test("POST /api/users adds a member with no issuer in the request, under the configured team name", async () => {
+  const { res, body } = await invite("member", "no-issuer-subject", {
+    issuer: undefined,
+  });
+  expect(res.status).toBe(200);
+  expect(body.user.role).toBe("member");
+  expect(storedIssuerOf(body.user.id)).toBe(TEST_ISSUER);
+});
+
+test("POST /api/users treats an empty issuer like a missing one", async () => {
+  const { res, body } = await invite("member", "empty-issuer-subject", {
+    issuer: "   ",
+  });
+  expect(res.status).toBe(200);
+  expect(storedIssuerOf(body.user.id)).toBe(TEST_ISSUER);
+});
+
+test("POST /api/users with no team name configured is refused with issuer_not_configured", async () => {
+  const before = process.env.CF_ACCESS_TEAM_NAME;
+  delete process.env.CF_ACCESS_TEAM_NAME;
+  try {
+    const { res, body } = await invite("member", "no-team-subject", {
+      issuer: undefined,
+    });
+    expect(res.status).toBe(400);
+    expect(body.reason).toBe("issuer_not_configured");
+  } finally {
+    process.env.CF_ACCESS_TEAM_NAME = before;
+  }
+});
+
 test("POST /api/users rejects a duplicate identity triple with 409", async () => {
   await invite("member", "dup-subject-1");
   const { res, body } = await invite("member", "dup-subject-1");

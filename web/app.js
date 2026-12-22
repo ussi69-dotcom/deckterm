@@ -7226,6 +7226,7 @@ class TerminalManager {
         onOpenFirstTerminal: () => void this.openFirstTerminalAfterSetup(),
         onReload: () => window.location.reload(),
         onCopyCommand: (text) => void this.clipboardManager?.copyToClipboard(text),
+        onCopyText: (text) => api.copyText(text, navigator.clipboard),
       },
     );
     const tokenInput = root.querySelector("#launcher-setup-token");
@@ -14906,9 +14907,16 @@ class TerminalManager {
 
   // M8b: whether a folder refusal offers Open Setup follows the server's
   // own onboarding decision, answered as auth.maySetup (web/access-denied.js).
+  // The same answer's auth.notInvited (a person who passed Cloudflare Access
+  // but has no DeckTerm account) turns the folder refusals into the sentence
+  // that asks them to send their ID to the owner.
   noteSetupAccess(status) {
     const mayOf = window.AccessDenied?.maySetupFromStatus;
     window.AccessDenied?.setCallerMaySetup?.(mayOf ? mayOf(status) : false);
+    const notInvitedOf = window.AccessDenied?.notInvitedFromStatus;
+    window.AccessDenied?.setCallerNotInvited?.(
+      notInvitedOf ? notInvitedOf(status) : false,
+    );
   }
 
   // Per-user isolation (plan slice I12): the features the server lists as

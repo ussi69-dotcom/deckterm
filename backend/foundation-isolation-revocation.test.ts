@@ -1131,3 +1131,33 @@ test("round 2 pin: with isolation off a delete still refuses up front while a br
   expect(status("term_uli_1")).toBe("active");
   expect(mappingStatus(uli)).toBe("active");
 });
+
+// Adding a colleague in Cloudflare Access mode (docs/plans/
+// 2026-12-22-access-add-colleague-design.md): this file already signs requests
+// as different people, so it also pins that GET /api/foundation/status tells a
+// verified person without an account so (auth.notInvited), and nobody else.
+test("status says notInvited only to a Cloudflare Access person without an account", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  const read = async (sub: string) =>
+    (await (await as(sub, "/api/foundation/status")).json()) as any;
+
+  const stranger = await read("stranger-sub");
+  expect(stranger.auth.actor).toMatchObject({
+    id: "stranger-sub",
+    email: "stranger-sub@example.test",
+    source: "cloudflare_access",
+  });
+  expect(stranger.auth.user).toBeNull();
+  expect(stranger.auth.notInvited).toBe(true);
+
+  const owner = await read(ownerSub);
+  expect(owner.auth.user).not.toBeNull();
+  expect("notInvited" in owner.auth).toBe(false);
+
+  const known = member("known-member-sub");
+  expect("notInvited" in (await read("known-member-sub")).auth).toBe(false);
+  setUserDisabled(db, { userId: known, disabled: true });
+  const disabled = await read("known-member-sub");
+  expect(disabled.auth.user).toMatchObject({ id: known, disabled: true });
+  expect("notInvited" in disabled.auth).toBe(false);
+});

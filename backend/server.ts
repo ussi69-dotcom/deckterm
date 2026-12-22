@@ -123,6 +123,7 @@ import {
   decideSetupAccess,
   type SetupAccessFacts,
 } from "./services/setup-access";
+import { needsAccountNotice } from "./services/account-notice";
 import {
   browserRequestAllowed,
   configuredBrowserBoundary,
@@ -8024,6 +8025,7 @@ async function getFoundationStatus(
   // capability-checking path, this is just "do we know who you are yet."
   let user: { id: string; role: FoundationUserRole; disabled: boolean } | null =
     null;
+  let identityConflict = false;
   try {
     const canonical = resolveCanonicalOwnerId(state, actor);
     if (canonical.user) {
@@ -8035,7 +8037,19 @@ async function getFoundationStatus(
     }
   } catch (err) {
     if (!(err instanceof IdentityConflictError)) throw err;
+    identityConflict = true;
   }
+  // A verified Cloudflare Access sign-in that found no person
+  // (services/account-notice.ts): the page shows the caller their own ID to
+  // send to the owner. Absent in every other state.
+  const notInvited = needsAccountNotice({
+    actorSource: actor.source,
+    legacyBypass: isFoundationLegacyBypassEnabled(),
+    edgeTunnel: isEdgeProtectedTunnelMode(process.env),
+    bootstrapped: state.bootstrap.bootstrapped,
+    identityConflict,
+    user,
+  });
   return {
     runtime: {
       environment:
@@ -8076,6 +8090,7 @@ async function getFoundationStatus(
       cloudflareAccessRequired: CF_ACCESS_REQUIRED,
       cloudflareAccessTeamConfigured: Boolean(CF_ACCESS_TEAM_NAME),
       cloudflareAccessAudienceConfigured: Boolean(CF_ACCESS_AUD),
+      ...(notInvited ? { notInvited: true } : {}),
     },
     bootstrap: {
       bootstrapped: state.bootstrap.bootstrapped,
@@ -11911,14 +11926,16 @@ export function createWebApp(
       if (!subject) {
         return deny("subject_required");
       }
+      // The issuer is the configured team name, as for company sign-in: a
+      // request may leave it out, and one that names another team is refused.
       const configuredIssuer = process.env.CF_ACCESS_TEAM_NAME?.trim() || "";
       if (!configuredIssuer) {
         return deny("issuer_not_configured");
       }
-      if (!issuer || issuer !== configuredIssuer) {
+      if (issuer && issuer !== configuredIssuer) {
         return deny("issuer_mismatch");
       }
-      invite = { provider, issuer, subject };
+      invite = { provider, issuer: configuredIssuer, subject };
     }
     if (!requestedRole) {
       return deny("invalid_role");

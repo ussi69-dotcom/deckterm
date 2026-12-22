@@ -1167,3 +1167,76 @@ test("M8b: the locked-terminal overlay offers Setup before the first owner exist
     expect(setupOverlayOffersSetup({ bootstrapped: true })).toBe(true);
   });
 });
+
+// Adding a colleague in Cloudflare Access mode: a person who passed Access
+// but has no DeckTerm account (status auth.notInvited) is asked for an
+// account, not told they lack a folder. The server's reasons stay the same.
+import { notInvitedFromStatus, setCallerNotInvited } from "./access-denied";
+
+const NO_ACCOUNT_TEXT =
+  "You do not have a DeckTerm account yet. Send your ID to the DeckTerm owner; once they add you, reload this page.";
+
+test("notInvitedFromStatus reads only auth.notInvited === true", () => {
+  expect(notInvitedFromStatus({ auth: { notInvited: true } })).toBe(true);
+  for (const status of [
+    { auth: { notInvited: "true" } },
+    { auth: { user: null } },
+    { auth: null },
+    { httpStatus: 401 },
+    null,
+    undefined,
+  ]) {
+    expect(notInvitedFromStatus(status)).toBe(false);
+  }
+});
+
+test("a person without an account reads the account sentence for a terminal or a folder", () => {
+  const terminal = {
+    error: "DeckTerm capability denied",
+    reason: "missing_capability",
+    capability: "terminal.create",
+    resourceType: "root",
+    resourceId: "root_0123abcd",
+  };
+  const folder = {
+    reason: "missing_capability",
+    capability: "root.use",
+    resourceType: "root",
+    resourceId: "root_0123abcd",
+  };
+  setCallerNotInvited(true);
+  try {
+    const notice = planRefusalNotice({
+      title: "Couldn't open a terminal",
+      status: 403,
+      payload: terminal,
+      scope: "terminal-create",
+    });
+    expect(notice.body).toBe(NO_ACCOUNT_TEXT);
+    expect(notice.action).toBe(null);
+    expect(notice.key).toBe("refusal:no_account");
+    expect(describeAccessDenied(folder, { status: 403, scope: "files" }).text).toBe(
+      NO_ACCOUNT_TEXT,
+    );
+    // Other refusals keep their own words.
+    expect(
+      describeAccessDenied({
+        reason: "missing_capability",
+        capability: "terminal.attach",
+        resourceType: "terminal",
+      }).code,
+    ).toBe("missing_capability");
+  } finally {
+    setCallerNotInvited(false);
+  }
+  // Without the flag the folder sentences are back.
+  expect(
+    planRefusalNotice({
+      title: "Couldn't open a terminal",
+      status: 403,
+      payload: terminal,
+      scope: "terminal-create",
+    }).key,
+  ).toBe("refusal:no_folder");
+  expect(describeAccessDenied(folder).code).toBe("no_folder");
+});
