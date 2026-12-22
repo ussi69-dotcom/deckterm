@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.16] - 2026-12-22
+
 ### Security
 
 - What one person keeps in their settings (`PUT /api/settings`) is now bounded in total: at most 200 keys and 256 KiB of JSON text. A write that would grow the settings past that is refused with 400 `settings_full` and saves nothing, and the page says once that the settings are full; deleting and shrinking always work. Before, only one request was bounded, so many requests could store without limit.
