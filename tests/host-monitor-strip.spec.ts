@@ -189,8 +189,10 @@ test.describe("GPU group in the toolbar", () => {
     ["on", "paused", "paused", /^Paused: nothing reads the cards\./],
     ["stopping", "pausing", "pausing", /^Pausing: the card reader was told to stop and has not ended yet\./],
     ["failed", "failed", "cannot stop", /^Cannot stop: .* may still be reading the cards\./],
+    // No word about the reader: JSON leaves the undefined field out.
+    [undefined, "pausing", "pausing", /^Pausing: the server did not confirm that the card reader has stopped\./],
   ] as const) {
-    test(`the quiet switch, reader ${quietState}: the group says "${word}"`, async ({ page }) => {
+    test(`the quiet switch, reader ${quietState ?? "not confirmed"}: the group says "${word}"`, async ({ page }) => {
       answer = { json: { ...LIVE, quiet: true, quietState, quietSinceMs: 1_000_000 } };
       await open(page);
       await expect(group(page)).toHaveAttribute("data-state", state);

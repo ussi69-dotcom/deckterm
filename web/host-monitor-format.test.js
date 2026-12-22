@@ -296,8 +296,18 @@ describe("the state of the group", () => {
     }
   });
 
-  test("an answer without quietState goes by the switch", () => {
-    expect(stateOf({ quiet: true, quietState: undefined }).state).toBe("paused");
+  test("a switch that is on without a confirmed stop is pausing, never paused", () => {
+    for (const quietState of [undefined, null, "", "off", "something new"]) {
+      const view = quietAs(quietState);
+      expect({ quietState, state: view.state, mark: view.mark, note: view.note }).toEqual({
+        quietState,
+        state: "pausing",
+        mark: "pausing",
+        note: "Pausing: the server did not confirm that the card reader has stopped",
+      });
+      const words = view.figures.map((entry) => figureTooltip(view, entry)).join(" ");
+      expect({ quietState, claims: /paused|nothing reads/i.test(words) }).toEqual({ quietState, claims: false });
+    }
     expect(stateOf({ quiet: false, quietState: undefined }).state).toBe("live");
   });
 

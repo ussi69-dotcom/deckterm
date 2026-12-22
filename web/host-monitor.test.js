@@ -373,6 +373,7 @@ describe("the strip", () => {
       ok(answer({ stale: true })),
       ok(answer({ quiet: true, quietState: "stopping" })),
       ok(answer({ quiet: true, quietState: "failed" })),
+      ok(answer({ quiet: true, quietState: undefined })),
     ]);
     const marks = () =>
       root
@@ -390,8 +391,10 @@ describe("the strip", () => {
     expect([root.dataset.state, marks()]).toEqual(["pausing", ["pausing"]]);
     await tick();
     expect([root.dataset.state, marks()]).toEqual(["failed", ["cannot stop"]]);
+    await tick();
+    expect([root.dataset.state, marks()]).toEqual(["pausing", ["pausing"]]);
     // Each has another width.
-    expect(changes()).toBe(5);
+    expect(changes()).toBe(6);
   });
 
   test("the example mark keeps its first letter when its word is hidden, and explains itself", async () => {

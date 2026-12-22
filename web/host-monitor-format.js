@@ -213,9 +213,8 @@
       return { state: "stale", mark: "stale", note: `The server did not answer the last ${which}` };
     }
     // "Nothing reads the cards" is a promise somebody may measure by, so only
-    // a reader that has really ended is called paused. A server older than
-    // quietState knew the switch alone.
-    const quietState = summary.quietState ?? (summary.quiet ? "on" : "off");
+    // a reader the server says has ended (quietState "on") is called paused.
+    const { quietState } = summary;
     if (quietState === "on") {
       return { state: "paused", mark: "paused", note: "Paused: nothing reads the cards" };
     }
@@ -231,6 +230,14 @@
         state: "failed",
         mark: "cannot stop",
         note: "Cannot stop: the card reader could not be stopped and may still be reading the cards",
+      };
+    }
+    // The switch is on, but no state above says what became of the reader.
+    if (summary.quiet) {
+      return {
+        state: "pausing",
+        mark: "pausing",
+        note: "Pausing: the server did not confirm that the card reader has stopped",
       };
     }
     if (!read) {
