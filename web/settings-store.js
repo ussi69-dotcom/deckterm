@@ -471,9 +471,11 @@ function createSettingsStore({
           dropListChanges();
           throw new Error(`Settings sync refused: HTTP ${status}`);
         }
-        if (status === 400 || status === 409) {
+        if (status === 400 && (await refusalReason(response)) === SETTINGS_FULL) {
+          throw settingsFullError();
+        }
+        if (status === 409) {
           const reason = await refusalReason(response);
-          if (status === 400 && reason === SETTINGS_FULL) throw settingsFullError();
           if (reason === SETTINGS_OWNER_CHANGED) {
             markOwnerChanged();
             throw settingsOwnerChangedError();

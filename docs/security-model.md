@@ -136,7 +136,7 @@ to (`resolveUserForActor`), and by the login only where no person resolves:
 
 What one person (or one login with no person) keeps in settings is bounded in total, over all
 requests, not only per request: at most 200 keys and 256 KiB of JSON text (the summed length of
-each value's JSON text, the unit of the 16 KiB bound on one value). A write that would leave more
+each value's JSON text in characters, the unit of the 16 KiB bound on one value). A write that would leave more
 than that and holds more keys or more text than before is refused with 400 `settings_full` and
 writes nothing; a write that deletes or shrinks is always taken, so a store over the bound can be
 made smaller. The page drops the refused change and says once that the settings are full

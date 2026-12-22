@@ -11,7 +11,7 @@ was bounded: 200 keys, a key of at most 128 characters, a value of at most 16 Ki
 
 Now each owner, of either kind, holds at most `SETTINGS_MAX_KEYS_PER_OWNER` (200) keys and
 `SETTINGS_MAX_TOTAL_BYTES_PER_OWNER` (256 KiB) of JSON text, counted like the bound on one value: the summed
-JavaScript string length of each stored value's JSON text. Both constants are in
+JavaScript string length of each stored value's JSON text (characters, not UTF-8 bytes). Both constants are in
 `backend/services/person-settings.ts`.
 
 ## The rule
