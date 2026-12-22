@@ -2490,6 +2490,7 @@ describe("the engines' own figures", () => {
     program: "python3",
     settings: [{ name: "port", value: "8999" }],
     enginePort: port,
+    enginePage: true,
     cards: [{ index, memoryUsedBytes: 41 * GIB, processes: 1 }],
     ...overrides,
   });
@@ -2504,6 +2505,7 @@ describe("the engines' own figures", () => {
     firstTokenS: 0.3,
     cachePercent: 37,
     tokensOutTotal: 1_200_000,
+    tokensOutGrowth: 2250,
     ...overrides,
   });
   const LINE = "6 running · 2 waiting · 150 tokens/s out · 1,240 tokens/s in · first token 0.30 s · cache 37%";
@@ -2756,13 +2758,13 @@ describe("the engines' own figures", () => {
   describe("what an earlier run wrote", () => {
     const usage = (overrides = {}) => ({
       utilPercent: 87, powerW: 640, energyWh: 187.5, hottestC: 78, coveredS: 8000, lengthS: 8000,
-      tokensOut: 1_200_000, tokensOutPerS: 150, tokensOutAtS: NOW_S - 550, ...overrides,
+      tokensOut: 1_200_000, tokensOutPerS: 150, tokensOutMore: false, ...overrides,
     });
     const heads = ({ all }) => all("earlier-cell").filter(({ hidden }) => !hidden).map((el) => el.textContent);
     const withRuns = (...runs) => harness({ runs: (rangeS) => runsReply(rangeS, runs) });
 
     test("one more column and a sentence, with n/a and nothing for a run without it", async () => {
-      const page = withRuns(run(9000, { usage: usage() }), run(9000, { id: "c:older", endedAtS: NOW_S - 600, usage: usage({ tokensOut: null, tokensOutPerS: null, tokensOutAtS: null }) }));
+      const page = withRuns(run(9000, { usage: usage() }), run(9000, { id: "c:older", endedAtS: NOW_S - 600, usage: usage({ tokensOut: null, tokensOutPerS: null }) }));
       await page.open();
       expect(heads(page).slice(6, 10)).toEqual(["Most memory", "Busy", "Energy", "Tokens/s"]);
       expect(page.one("earlier").dataset.tokens).toBe("true");

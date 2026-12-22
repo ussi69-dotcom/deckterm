@@ -544,7 +544,7 @@ describe("runs", () => {
     lengthS: 50,
     tokensOut: 4_500,
     tokensOutPerS: 100,
-    tokensOutAtS: S0 - 55,
+    tokensOutMore: false,
   };
   const save = (store: ReturnType<typeof createHostMonitorStore>, ...runs: HostRun[]) =>
     store.saveRuns({ runs, unread: [], listAtMs: T0 });
@@ -762,20 +762,25 @@ describe("runs", () => {
       ]),
       "json_set(facts, '$.usage.tokensOut', '4500')",
       "json_set(facts, '$.usage.tokensOutPerS', json('[]'))",
-      "json_set(facts, '$.usage.tokensOutAtS', 'now')",
-      "json_set(facts, '$.usage.tokensOutAtS', -1)",
-      // A time without a count.
-      "json_set(facts, '$.usage.tokensOut', null)",
+      "json_set(facts, '$.usage.tokensOutMore', 'true')",
+      "json_set(facts, '$.usage.tokensOutMore', 1)",
+      "json_set(facts, '$.usage.tokensOutMore', null)",
+      // More than a count that is not known.
+      "json_set(facts, '$.usage.tokensOut', null, '$.usage.tokensOutMore', json('true'))",
     ]) {
       expect([change, answerAfter(change)]).toEqual([change, [{ ...ended, usage: null }]]);
     }
     // A row from before the engines' figures keeps the others.
-    expect(answerAfter("json_remove(facts, '$.usage.tokensOut', '$.usage.tokensOutPerS', '$.usage.tokensOutAtS')")).toEqual([
-      { ...ended, usage: { ...USAGE, tokensOut: null, tokensOutPerS: null, tokensOutAtS: null } },
+    expect(answerAfter("json_remove(facts, '$.usage.tokensOut', '$.usage.tokensOutPerS', '$.usage.tokensOutMore')")).toEqual([
+      { ...ended, usage: { ...USAGE, tokensOut: null, tokensOutPerS: null, tokensOutMore: false } },
     ]);
-    // One with a count from before its time was kept: the count is known, its time is not.
-    expect(answerAfter("json_remove(facts, '$.usage.tokensOutAtS')")).toEqual([
-      { ...ended, usage: { ...USAGE, tokensOutAtS: null } },
+    // One with a count that does not say whether there may be more: there may. Its time, from an older row, is dropped.
+    const without = "json_remove(facts, '$.usage.tokensOutMore')";
+    for (const older of [without, `json_set(${without}, '$.usage.tokensOutAtS', ${S0 - 55})`]) {
+      expect(answerAfter(older)).toEqual([{ ...ended, usage: { ...USAGE, tokensOutMore: true } }]);
+    }
+    expect(answerAfter("json_set(facts, '$.usage.tokensOutMore', json('true'))")).toEqual([
+      { ...ended, usage: { ...USAGE, tokensOutMore: true } },
     ]);
     store.close();
   });

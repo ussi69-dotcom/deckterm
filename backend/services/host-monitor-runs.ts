@@ -28,6 +28,8 @@ import type {
 
 /** Without a list for longer than this many intervals, nobody knows who held the cards. */
 const UNREAD_INTERVALS = 3;
+/** A count of tokens that was told longer ago than this many intervals may lack something. */
+const COUNTED_INTERVALS = 2;
 const WRITE_EVERY_MS = 60_000;
 /** How long an answer tells again what a run that is still going has used so far. */
 const USAGE_EVERY_MS = 60_000;
@@ -38,7 +40,7 @@ const MAX_UNREAD = 200;
 const MAX_WAITING = 1_000;
 
 /** What the history says of a run. How many tokens its engine wrote is not there. */
-export type HostHistoryUsage = Omit<HostRunUsage, "tokensOut" | "tokensOutAtS">;
+export type HostHistoryUsage = Omit<HostRunUsage, "tokensOut" | "tokensOutMore">;
 
 export type HostRunsRecord = {
   /** Takes the next list. Throws when it cannot be written; it is then written with a later one. */
@@ -156,12 +158,8 @@ export function createHostRunsRecord({
     open.set(run.id, { ...run, lastSeenS: Math.max(run.lastSeenS, secondsOf(lastListMs)) });
     openInFile.add(keyOf(run));
   }
-  /**
-   * What the engines of the open runs wrote, by the id of their holder. An
-   * engine counts from its start: base is what it had counted before it was
-   * started again under the same holder.
-   */
-  const written = new Map<string, { base: number; newest: number; atS: number }>();
+  /** What the engines of the open runs wrote, by the id of their holder, and when that was last told. */
+  const written = new Map<string, { tokens: number; atS: number }>();
   /** What the open runs used so far, by their key, when that was worked out and until when. */
   const usedSoFar = new Map<
     string,
@@ -185,9 +183,10 @@ export function createHostRunsRecord({
       // Not known, then.
     }
     const count = written.get(run.id);
+    const countedS = (COUNTED_INTERVALS * holdersEveryMs) / 1000;
     const tokens = {
-      tokensOut: count ? count.base + count.newest : null,
-      tokensOutAtS: count?.atS ?? null,
+      tokensOut: count?.tokens ?? null,
+      tokensOutMore: count !== undefined && (run.endedUnseen || untilS - count.atS > countedS),
     };
     return { ...run, usage: usage && { ...usage, ...tokens } };
   }
@@ -307,14 +306,16 @@ export function createHostRunsRecord({
     },
 
     takeFigures(figures) {
-      for (const { holderId, tokensOutTotal, atMs } of figures) {
+      for (const { holderId, tokensOutTotal, tokensOutGrowth, atMs } of figures) {
         if (tokensOutTotal === null || !open.has(holderId)) continue;
-        const { base, newest } = written.get(holderId) ?? { base: 0, newest: 0 };
-        written.set(holderId, {
-          base: tokensOutTotal < newest ? base + newest : base,
-          newest: tokensOutTotal,
-          atS: secondsOf(atMs),
-        });
+        const before = written.get(holderId)?.tokens;
+        const tokens =
+          before === undefined || tokensOutGrowth === null
+            ? // A first read, perhaps again: what was counted already is in the engine's own
+              // count, unless that started anew meanwhile.
+              Math.max(before ?? 0, tokensOutTotal)
+            : before + tokensOutGrowth;
+        written.set(holderId, { tokens, atS: secondsOf(atMs) });
       }
     },
 
@@ -352,7 +353,6 @@ export function createHostRunsRecord({
           .map((run) => (run.endedAtS === null ? withUsageSoFar(run, nowMs, knownUntilS) : run))
           .sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1)),
         truncated: byEnd.length > MAX_RUNS,
-        listEveryS: Math.round(holdersEveryMs / 1000),
         unknown: fewer(
           unread
             .map((stretch) => ({

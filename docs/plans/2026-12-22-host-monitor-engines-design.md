@@ -44,7 +44,13 @@ that engine's prefix (`vllm:`, `sglang:`), or nothing is taken from it.
   only right after a list that names the engine.
 - A round never outlasts the time to the next list: after 10 seconds nothing more is asked in it
   and what is under way is abandoned. What was read by then counts.
+- A new list of holders ends a round that is still under way, and what that round had read is
+  dropped: every list starts from what is true now.
+- A round that was cut starts the next one where it stopped, so that no page waits forever behind
+  others that do not answer.
 - SGLang is asked only when its command line has `--enable-metrics`: without it there is no page.
+  Its port is known all the same, so that it stands in the way of asking that port for another
+  engine.
 - A page is worked out once, whoever shares it: its figures are told to each holder on its port,
   recorded once under that port, and counted once where engines are added up. The read before,
   for the rates, is the page's: it counts only while the same holders are on that port.
@@ -131,7 +137,12 @@ counted before is added to what comes after. A run whose engine's page was never
 count.
 
 - The count is exact up to its last read. When that read was more than two lists before the run's
-  end, or the end was not seen, the engine may have written more: the page says "at least".
+  end, or the end was not seen, the engine may have written more. The run says so itself: it is
+  decided when its end is written, with the lists as far apart as they were then, so that a later
+  change of the settings does not change what an old run says. For a run that is still going the
+  same is judged against the time its figures are for. The page shows "at least".
+- When several engines answer on one page and one of them is started again, only that one's count
+  starts anew: what a page's count grew by is worked out series by series.
 - A holder that shares its engine's page with others (the processes of one engine outside a
   container) is told the whole engine's count, as each holder of a shared card is told the whole
   card's.

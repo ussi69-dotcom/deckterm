@@ -61,7 +61,6 @@ const RUNS: HostRuns = {
   toS: 4_600,
   runs: [],
   truncated: false,
-  listEveryS: 15,
   unknown: [{ fromS: 1_000, toS: 1_200 }],
 };
 

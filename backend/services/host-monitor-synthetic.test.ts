@@ -116,6 +116,7 @@ describe("example holders", () => {
           { name: "port", value: "8000" },
         ],
         enginePort: 8000,
+        enginePage: true,
         cards: [onCard(0), onCard(1)],
       },
       {
@@ -135,6 +136,7 @@ describe("example holders", () => {
           { name: "port", value: "8001" },
         ],
         enginePort: 8001,
+        enginePage: true,
         cards: [onCard(2)],
       },
       {
@@ -149,6 +151,7 @@ describe("example holders", () => {
         program: "python",
         settings: [],
         enginePort: null,
+        enginePage: false,
         cards: [onCard(3)],
       },
     ]);
@@ -218,6 +221,7 @@ describe("example figures of the engines", () => {
         firstTokenS: expect.any(Number),
         cachePercent: expect.any(Number),
         tokensOutTotal: expect.any(Number),
+        tokensOutGrowth: null,
       },
     ]);
     expect(figuresAt(at)).toEqual(figuresAt(at));

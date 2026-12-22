@@ -582,21 +582,20 @@ export function createHostMonitor({
     return now() - holders.atMs > STALE_INTERVALS * holdersEveryMs ? null : holders;
   }
 
-  /** The figures of the holders that are known now, each while it can be true. */
-  function currentEngines(): HostEngineFigures[] | null {
-    const known = currentHolders();
-    if (!known || (!readsEngines && provider?.id !== "synthetic")) return null;
-    const here = new Set(known.list.map((holder) => holder.id));
-    return engineFigures.filter(
-      ({ holderId, atMs }) =>
-        here.has(holderId) && now() - atMs <= STALE_INTERVALS * holdersEveryMs,
-    );
+  /** Those of the holders in the newest list that are still on the port the page was read on. */
+  function stillTrue(figures: HostEngineFigures[]): HostEngineFigures[] {
+    const ports = new Map(holders?.list.map((holder) => [holder.id, holder.enginePort]));
+    return figures.filter(({ holderId, port }) => ports.get(holderId) === port);
   }
 
-  /** Those of the holders in the newest list: one may have gone during the round. */
+  /** The figures of the holders that are known now, each while it can be true. */
+  function currentEngines(): HostEngineFigures[] | null {
+    if (!currentHolders() || (!readsEngines && provider?.id !== "synthetic")) return null;
+    return stillTrue(engineFigures).filter(({ atMs }) => now() - atMs <= STALE_INTERVALS * holdersEveryMs);
+  }
+
   function takeEngineFigures(figures: HostEngineFigures[]): void {
-    const here = new Set(holders?.list.map((holder) => holder.id));
-    const own = figures.filter(({ holderId }) => here.has(holderId));
+    const own = stillTrue(figures);
     engineFigures = own;
     if (own.length === 0) return;
     record(Math.max(...own.map((each) => each.atMs)), engineSeries(own));
@@ -641,6 +640,7 @@ export function createHostMonitor({
           holders = newest;
           if (!newest) {
             // Such a list says nothing about any run, and no engine is asked after it.
+            reader?.abandon();
             engineFigures = [];
             return;
           }
@@ -888,7 +888,7 @@ export function createHostMonitor({
       // Without the record nothing is known of the range, which is not "no run".
       const toS = Math.floor(now() / 1000);
       const fromS = toS - rangeS;
-      return { fromS, toS, runs: [], truncated: false, listEveryS: Math.round(holdersEveryMs / 1000), unknown: [{ fromS, toS }] };
+      return { fromS, toS, runs: [], truncated: false, unknown: [{ fromS, toS }] };
     },
 
     async setQuiet(quiet) {

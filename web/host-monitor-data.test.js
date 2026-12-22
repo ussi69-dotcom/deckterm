@@ -1555,7 +1555,7 @@ describe("what a run wrote", () => {
   const wrote = (overrides = {}) =>
     usage({
       energyWh: 187.5, coveredS: 8000, lengthS: 8000,
-      tokensOut: 1_200_000, tokensOutPerS: 150, tokensOutAtS: at(14, 23, 45), ...overrides,
+      tokensOut: 1_200_000, tokensOutPerS: 150, tokensOutMore: false, ...overrides,
     });
   const row = (value, more = {}) => runRows(answerOf([run({ usage: value, ...more })]), { rangeS: 900 })[0];
   const SENTENCE = "Wrote 1.2 M tokens, 150 tokens/s on average, 6.4 k tokens per Wh.";
@@ -1578,17 +1578,6 @@ describe("what a run wrote", () => {
     );
   });
 
-  test("two lists are as long as the server's lists are apart", () => {
-    const least = "at least 1.2 M tokens, 150 tokens/s on average";
-    const whole = SENTENCE.slice(6, -1);
-    const told = (tokensOutAtS, listEveryS) =>
-      runRows({ ...answerOf([run({ usage: wrote({ tokensOutAtS }) })]), listEveryS }, { rangeS: 900 })[0].wrote;
-    // A minute between two lists: a count two minutes old is the newest there can be.
-    expect([told(at(14, 22), 60), told(at(14, 21, 59), 60)]).toEqual([whole, least]);
-    // An answer that does not say it, or says nonsense: 15 seconds.
-    expect([told(at(14, 23, 29), undefined), told(at(14, 23, 29), 0), told(at(14, 23, 30), null)]).toEqual([least, least, whole]);
-  });
-
   test("not known: n/a in the column and nothing in the sentence", () => {
     for (const none of [null, usage(), wrote({ tokensOut: null, tokensOutPerS: null })]) {
       expect(row(none)).toMatchObject({ tokens: "n/a", wrote: "" });
@@ -1596,26 +1585,23 @@ describe("what a run wrote", () => {
     }
   });
 
-  test("at least that much when the count is older than two lists at the end, or nobody saw the end", () => {
+  test("at least that much exactly when the run says that its engine may have written more", () => {
     const least = "at least 1.2 M tokens, 150 tokens/s on average";
-    const whole = SENTENCE.slice(6, -1);
-    const told = (tokensOutAtS, more) => row(wrote({ tokensOutAtS }), more).wrote;
-    expect([at(14, 24), at(14, 23, 30)].map((atS) => told(atS))).toEqual([whole, whole]);
-    // A row from before its time was kept has a count of unknown age.
-    expect([at(14, 23, 29), at(14, 18), null, undefined].map((atS) => told(atS))).toEqual(Array(4).fill(least));
-    expect(told(at(14, 24), { endedUnseen: true })).toBe(least);
+    expect(row(wrote({ tokensOutMore: true })).wrote).toBe(least);
+    expect(row(wrote({ tokensOutMore: true }), { endedUnseen: true })).toMatchObject({ wrote: least, energy: "at least 188 Wh" });
     // The length of its history says nothing of the count: an engine loads its model first.
-    expect(row(wrote({ lengthS: 16_000, coveredS: 16_000 })).wrote).toBe(whole);
+    expect(row(wrote({ lengthS: 16_000, coveredS: 16_000 })).wrote).toBe(SENTENCE.slice(6, -1));
   });
 
-  test("a run that is still going is never judged by the time of its count", () => {
-    const text = (tokensOutAtS) => bandOf([run({ ...held, usage: wrote({ tokensOutAtS }) })]).lanes[0].segments[0].text;
-    for (const atS of [TO_S - 5, at(14, 18), null]) expect(text(atS)).toEndWith(SENTENCE);
+  test("and so for a run that is still going", () => {
+    const text = (tokensOutMore) => bandOf([run({ ...held, usage: wrote({ tokensOutMore }) })]).lanes[0].segments[0].text;
+    expect(text(false)).toEndWith(SENTENCE);
+    expect(text(true)).toEndWith("Wrote at least 1.2 M tokens, 150 tokens/s on average.");
   });
 
   test("without a rate the count stands alone, and a rate without a count is only in the column", () => {
     expect(row(wrote({ tokensOutPerS: null }))).toMatchObject({ tokens: "n/a", wrote: "1.2 M tokens, 6.4 k tokens per Wh" });
-    expect(row(wrote({ tokensOut: null, tokensOutAtS: null }))).toMatchObject({ tokens: "150", wrote: "" });
+    expect(row(wrote({ tokensOut: null }))).toMatchObject({ tokens: "150", wrote: "" });
   });
 
   test("per watt-hour only when neither of the two is a part", () => {

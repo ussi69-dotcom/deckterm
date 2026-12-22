@@ -11,30 +11,33 @@ Design: [2026-12-22-host-monitor-engines-design.md](2026-12-22-host-monitor-engi
    SGLang); `figuresOf` makes figures of two reads (per-series differences added up, no rate over a restart, no
    mean time to first token without a request); the reader asks each engine's page once after a list of holders:
    one `GET /metrics` on the local address, no key, no proxy, no redirect, 2 seconds, 2 MiB, at most 8 at once,
-   abandoned by a stop and after 10 seconds for the whole round. A page is worked out once per port and told to each
+   abandoned by a stop, by a newer list and after 10 seconds for the whole round. The ports are asked in a fixed order
+   that goes on behind the last one asked. A page is worked out once per port and told to each
    holder on it; the read before is the page's too, and counts only while the same holders are on the port.
 2. **`backend/services/host-monitor-holders.ts`.** Where engines are read, a holder says its engine's port on this
    server (`enginePort`): the engine's own port (its `--port`, else its default) when its process shares the
    server's network, else the host port of the runtime's port forwarder for the address and port of the engine's
-   own network. All of it from the process table; nothing is read for it where engines are not read. An SGLang
-   without `--enable-metrics` has no page and so no port.
+   own network. All of it from the process table; nothing is read for it where engines are not read.
+   `enginePage` says whether its command line leaves room for a page of figures: not for an SGLang without
+   `--enable-metrics`, whose port is told all the same.
 3. **`backend/services/host-monitor.ts`.** The setting `engines` (`off` or `auto`); the pages are read only with
    `auto` on the real card reader, right after a list of holders, never while the quiet switch is on. The summary
    carries `engines`; each round goes into the history as `engine.<port>.out`, `.in`, `.running`, `.waiting`,
    `.first`, `.cache`, once per port. Figures of a holder that is not in the newest list are neither told nor
    recorded. `hostRunUsage` adds the mean of the rates of a run's engine.
 4. **`backend/services/host-monitor-store.ts`, `host-monitor-runs.ts`.** A series that is recorded more rarely
-   than the others is weighted and drawn by its own interval. The record of runs takes each round's count of written
-   tokens (`tokensOutTotal`) for the open runs and writes it with a run's end. A run's row keeps `enginePort`,
-   `tokensOut`, `tokensOutAtS` (when the count was last read) and `tokensOutPerS`; rows from before them read as
-   "not known".
+   than the others is weighted and drawn by its own interval. The record of runs keeps one count of written
+   tokens per open run: the engine's own at the first read (`tokensOutTotal`), then what each read adds
+   (`tokensOutGrowth`), and writes it with the run's end. A run's row keeps `enginePort`, `tokensOut`,
+   `tokensOutMore` (the engine may have written more) and `tokensOutPerS`; rows from before them read as "not known",
+   and a count without `tokensOutMore` as one that may be more.
 5. **`backend/services/host-monitor-synthetic.ts`.** Example figures for the example engine that would be read,
    following its load curve, with a count of tokens that grows with them; none for the example llama.cpp holder. The example provider never sends a request.
 6. **`backend/settings-check.ts`, `backend/server.ts`.** `DECKTERM_HOST_MONITOR_ENGINES` is a checked choice
    (`off`, `auto`): another value is a configuration problem and the server does not start.
 7. **`web/host-monitor-data.js`, `web/host-monitor-view.js`, `web/styles.css`.** A line under a holder's row
    (requests running and waiting, tokens per second out and in, first token, cache), a "Tokens per second" panel
-   with a line per engine port, named after who was on the port in the range, and for an ended run its tokens, its
+   with a line per engine port, named after who was on the port in the range, and for a run its tokens, its
    mean tokens per second and its tokens per watt-hour ("at least", and no tokens per watt-hour, when the engine may
    have written more). A run whose end nobody saw shows its energy with "at least" as well. A server that does not send the fields gets the page as it
    was.
@@ -50,11 +53,17 @@ Design: [2026-12-22-host-monitor-engines-design.md](2026-12-22-host-monitor-engi
 - **A command line that was cut names no port at all**, also when one stands before the cut: a later one, or a socket
   file, may stand behind it. A port forwarder whose command line was cut is none, for the same reason.
 - **Holders are put together by port before anyone asks which engine is read**: otherwise an engine that must not be
-  read could be asked because another one names the same port.
+  read could be asked because another one names the same port. That holds for an engine without its page as well.
 - **A run's tokens are the engine's own count, not the mean rate times the covered time.** The first version worked
   them out from the history and lost what was written between a first read, a failed read or a last read and the
-  run's end. A count that goes down means the engine was started again: what was counted before is added. That sum is
-  kept in memory only; after a restart of the server the engine's page tells its count again.
+  run's end. A series that goes down means that its engine was started again: it counts from zero, the others of the
+  page go on. The count is kept in memory only; after a restart of the server the engine's page tells it again.
+- **A first read again never makes a count jump**: when the reader was started anew, or the holders on the port
+  changed, the higher of the run's count and the engine's own stands.
+- **A growth is no rate**: it is told from the last read that counted, however long ago that was, while a rate needs a
+  read before that is not too old.
+- **Nothing of a round counts before it has ended** by itself or by its time. A newer list, or one that could not be
+  read, ends it before that, and the next round starts from the reads before it.
 - **A run is told its count and its cards' figures at the same moment**, at most once a minute while it goes on, so
   that its tokens per watt-hour are never made of two different times.
 - **When the history cannot be read a run has no usage at all**, also when its count is known.
@@ -63,8 +72,9 @@ Design: [2026-12-22-host-monitor-engines-design.md](2026-12-22-host-monitor-engi
   lines.
 - **A forwarder is a process of the system account** with that name; anyone can take the name.
 - **A run keeps its last known port** when a later list has none.
-- **"Two lists" is told by the server.** The runs' answer says how far apart the lists of holders are, so that
-  "at least" in front of a run's tokens does not hang on a fixed number of seconds.
+- **A run says itself whether its engine may have written more.** The record decides it with the lists as far apart
+  as they are then, and writes it with the run's end; the page does no judging of its own, and a later change of the
+  settings changes nothing of an old run.
 - **No default port for an engine whose default differs between its versions.** Such an engine without a
   `--port` is on a port nobody knows.
 - **llama.cpp is never read**: a read of its page resets two of its figures for the next reader.
@@ -78,7 +88,8 @@ Design: [2026-12-22-host-monitor-engines-design.md](2026-12-22-host-monitor-engi
 - `backend/services/host-monitor-engines.test.ts`: the parser on constructed pages of both engines and both forms;
   the arithmetic; the reader against a stand-in page server (the request's exact shape, the limits, a redirect,
   never two at once, never after a stop, never for an engine outside the table or without a port on the server, never
-  on a port that an engine outside the table shares; the end of a round; two holders on one page; a page of long
+  on a port that an engine outside the table or without its page shares; the end of a round, by its time, by a newer
+  list and without one; the round after one that was cut; two holders on one page; a page of long
   numbers within half a second; thousands of rounds that leave nothing behind).
 - `backend/services/host-monitor-holders.test.ts`: the engine's own port from the command line (flag, default,
   settings file, socket file, a cut line) and its port on the server from stand-in process tables (the server's
@@ -87,8 +98,8 @@ Design: [2026-12-22-host-monitor-engines-design.md](2026-12-22-host-monitor-engi
 - `backend/services/host-monitor.test.ts`, `host-monitor-store.test.ts`, `host-monitor-runs.test.ts`,
   `host-monitor-synthetic.test.ts`: off by default, no request with the example provider or while paused, the
   series recorded once per port, a holder that went during a round, a start in a pause (and that the same start
-  without it does ask), a run's tokens (the newest count, a restart of the engine, a restart of the server) and port,
-  old rows.
+  without it does ask), a run's tokens (the newest count, a restart of one or all engines of a page, a restart
+  of the server, a count that may be more) and port, old rows.
 - `backend/settings-check.test.ts`: the setting's values.
 - `web/host-monitor-data.test.js`, `web/host-monitor-view.test.js`, `tests/host-monitor-view.spec.ts`: the
   holder's line, the panel and its names, one rate per port in its sum, a run's figures, "at least", "n/a", an older

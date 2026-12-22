@@ -106,6 +106,7 @@ const NOTHING = {
   firstTokenS: null,
   cachePercent: null,
   tokensOutTotal: null,
+  tokensOutGrowth: null,
 };
 
 describe("a page", () => {
@@ -302,6 +303,31 @@ describe("two reads", () => {
     expect(total({ generation_tokens_total: 0 })).toBe(0);
   });
 
+  test("what the count of written tokens grew by is worked out series by series, also over a restart", () => {
+    const series = (values: number[]) => ({
+      ...FIRST,
+      generation_tokens_total: 0,
+      ...Object.fromEntries(values.map((value, i) => [`generation_tokens_total{engine="${i}"}`, value])),
+    });
+    const growth = (before: number[], after: number[], ms = 10_000) =>
+      figuresOf(at(0, series(before)), at(ms, series(after))).tokensOutGrowth;
+    expect(growth([100, 1000], [160, 1040])).toBe(100);
+    // One of two that was started again counts its whole new value, the other its difference.
+    expect(growth([100, 1000], [110, 5])).toBe(15);
+    expect(growth([100, 100], [250, 10])).toBe(160);
+    // One that is new, and one that is gone.
+    expect(growth([100], [130, 40])).toBe(70);
+    expect(growth([100, 1000], [130])).toBe(30);
+    expect(growth([100], [100])).toBe(0);
+    for (const [before, after] of [[[NaN], [100]], [[100], [NaN]], [[100, 5], [130, NaN]]] as const) {
+      expect(growth([...before], [...after])).toBeNull();
+    }
+    // It is no rate: the time between the reads does not matter to it.
+    expect(growth([100], [130], 0)).toBe(30);
+    expect(figuresOf(null, at(0, series([100]))).tokensOutGrowth).toBeNull();
+    expect(figuresOf(at(0, FIRST), at(1, { prompt_tokens_total: 5 })).tokensOutGrowth).toBeNull();
+  });
+
   test("a counter that went down: the engine was started again, the window has no value", () => {
     expect(rates(at(0, FIRST), at(10_000, { ...FIRST, generation_tokens_total: 100 }))).toEqual([null, null, null]);
     // Also when the other counters have passed their old value already.
@@ -381,6 +407,7 @@ const holder = (id: string, enginePort: number | null, over: Partial<HostHolder>
   program: "vllm",
   settings: [{ name: "port", value: "8999" }],
   enginePort,
+  enginePage: true,
   cards: [{ index: 0, memoryUsedBytes: 1, processes: 1 }],
   ...over,
 });
@@ -514,6 +541,16 @@ describe("the reader", () => {
     expect(await next(10_000, tokens(9500))).toEqual([50]);
   });
 
+  test("what a count grew by is told from the last read, however long ago that was", async () => {
+    let count = 1000;
+    const h = harness({ 8000: () => tokens(count) }, { maxWindowMs: 45_000 });
+    const list = [holder("c:a", 8000)];
+    await h.reader.read(list);
+    h.pass(600_000);
+    count = 40;
+    expect(await h.reader.read(list)).toMatchObject([{ tokensOutPerS: null, tokensOutTotal: 40, tokensOutGrowth: 40 }]);
+  });
+
   test("forgets a holder that is gone, and never mixes two that follow each other on one port", async () => {
     let count = 1000;
     const h = harness({ 8000: () => tokens(count) });
@@ -584,6 +621,19 @@ describe("the reader", () => {
     expect(h.asked).toEqual([]);
   });
 
+  test("nor one that is shared with an engine whose command line rules out a page", async () => {
+    const h = harness({ 8000: VLLM_TEXT, 8001: SGLANG_TEXT });
+    const process = (id: string, over: Partial<HostHolder>) => holder(id, 8000, { kind: "process", container: null, ...over });
+    const without = { engine: "SGLang", enginePage: false };
+    expect(await h.reader.read([holder("c:a", 8000), holder("c:b", 8000, without)])).toEqual([]);
+    expect(await h.reader.read([process("p:1:1", {}), process("p:2:1", without)])).toEqual([]);
+    expect(await h.reader.read([process("p:1:1", { engine: "SGLang" }), process("p:2:1", without)])).toEqual([]);
+    expect(await h.reader.read([holder("c:b", 8001, without)])).toEqual([]);
+    expect(h.asked).toEqual([]);
+    expect(await h.reader.read([holder("c:b", 8001, { engine: "SGLang" })])).toHaveLength(1);
+    expect(h.asked).toEqual([8001]);
+  });
+
   test("any other two with one port: whose page it is is not known", async () => {
     const h = harness({ 8000: VLLM_TEXT, 8001: VLLM_TEXT });
     const list = [holder("c:a", 8000), holder("c:b", 8000), holder("c:c", 8001)];
@@ -609,18 +659,98 @@ describe("the reader", () => {
     expect(h.most()).toBe(8);
   });
 
-  test("never two at once at one engine: a list that comes during a round starts none", async () => {
+  test("a new list ends the round that is under way: its requests are abandoned, and what it had queued is never asked", async () => {
     const h = harness();
-    const list = [holder("c:a", 8000)];
-    const first = h.reader.read(list);
+    const first = h.reader.read(Array.from({ length: 12 }, (_, i) => holder(`c:${i}`, 9000 + i)));
     await settle();
-    expect(await h.reader.read(list)).toBeNull();
-    expect(h.asked).toEqual([8000]);
-    h.open.get(8000)!.answer(VLLM_TEXT);
-    expect(await first).toHaveLength(1);
-    void h.reader.read(list);
-    expect(h.asked).toEqual([8000, 8000]);
+    const requests = [...h.open.values()];
+    expect(requests).toHaveLength(8);
+    const second = h.reader.read([holder("c:0", 9000)]);
+    expect(requests.every(({ signal }) => signal.aborted)).toBe(true);
+    // At once, also when a request does not let go.
+    expect(await first).toBeNull();
+    for (const { answer } of requests) answer(VLLM_TEXT);
+    await settle();
+    expect(h.asked).toEqual([9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9000]);
+    expect(h.signals.at(-1)!.aborted).toBe(false);
     h.reader.stop();
+    expect(await second).toBeNull();
+  });
+
+  test("nothing of a round that a new list ended is kept as the read before", async () => {
+    let count = 1000;
+    const pages: Record<number, string | (() => string)> = { 9000: () => tokens(count), 9001: tokens(7) };
+    const h = harness(pages);
+    const list = [holder("c:a", 9000), holder("c:b", 9001)];
+    await h.reader.read(list);
+    // This one reads the first page and waits for the second.
+    delete pages[9001];
+    h.pass(10_000);
+    count = 1200;
+    const ended = h.reader.read(list);
+    await settle();
+    pages[9001] = tokens(7);
+    h.pass(10_000);
+    count = 3000;
+    expect(await h.reader.read(list)).toMatchObject([{ tokensOutPerS: 100, tokensOutGrowth: 2000 }, {}]);
+    expect(await ended).toBeNull();
+    expect(h.asked).toHaveLength(6);
+  });
+
+  test("a holder that joined a port for one list and left again leaves no rate across that change", async () => {
+    let count = 1000;
+    const pages: Record<number, () => string> = { 8000: () => tokens(count) };
+    const h = harness(pages);
+    const [one, two] = ["p:1:1", "p:2:1"].map((id) => holder(id, 8000, { kind: "process", container: null }));
+    const next = (...list: HostHolder[]) => {
+      h.pass(5_000);
+      count += 500;
+      return h.reader.read(list);
+    };
+    await next(one!);
+    expect(await next(one!)).toMatchObject([{ tokensOutPerS: 100 }]);
+    // Both lists come while a page is waited for.
+    const { 8000: page } = pages;
+    delete pages[8000];
+    const under = [next(one!), next(one!, two!)];
+    pages[8000] = page!;
+    expect(await next(one!)).toMatchObject([{ tokensOutPerS: null, tokensOutGrowth: null }]);
+    expect(await Promise.all(under)).toEqual([null, null]);
+    expect(await next(one!)).toMatchObject([{ tokensOutPerS: 100 }]);
+  });
+
+  test("a round can be abandoned without a new list; the reads before stay as they were", async () => {
+    const pages: Record<number, string> = { 8000: tokens(1000) };
+    const h = harness(pages);
+    const list = [holder("c:a", 8000)];
+    await h.reader.read(list);
+    delete pages[8000];
+    const reading = h.reader.read(list);
+    await settle();
+    h.reader.abandon();
+    expect(h.signals.at(-1)!.aborted).toBe(true);
+    expect(await reading).toBeNull();
+    pages[8000] = tokens(4000);
+    h.pass(30_000);
+    expect(await h.reader.read(list)).toMatchObject([{ tokensOutPerS: 100 }]);
+  });
+
+  test("a round that was cut is followed by one that starts behind the last page asked: none waits for ever", async () => {
+    // Twenty that never answer in front of the one that does.
+    const h = harness({ 9020: tokens(5) }, { roundMs: 20 });
+    const list = Array.from({ length: 21 }, (_, i) => holder(`c:${i}`, 9000 + i));
+    const read: string[][] = [];
+    const asked: number[][] = [];
+    for (let i = 0; i < 3; i++) {
+      h.asked.length = 0;
+      // The order of the list says nothing.
+      read.push((await h.reader.read(i === 1 ? [...list].reverse() : list))!.map((each) => each.holderId));
+      asked.push([...h.asked]);
+    }
+    const ports = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    // Eight at once; behind the last port the first ones follow.
+    expect(asked).toEqual([ports(9000, 9007), ports(9008, 9015), [...ports(9016, 9020), ...ports(9000, 9003)]]);
+    expect(read).toEqual([[], [], ["c:20"]]);
   });
 
   test("a round ends by itself: nothing more is asked, what is under way is abandoned, what was read counts", async () => {

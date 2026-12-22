@@ -116,18 +116,21 @@ function usageOf(facts: any): HostRunUsage | null {
   if (typeof facts !== "object" || facts === null) return null;
   const { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS } = facts;
   // A row from before the engines' figures were read has none of these.
-  const { tokensOut = null, tokensOutPerS = null, tokensOutAtS = null } = facts;
-  const tokens = { tokensOut, tokensOutPerS, tokensOutAtS };
+  const { tokensOut = null, tokensOutPerS = null } = facts;
+  // One with a count that does not say whether there may be more: there may.
+  const { tokensOutMore = tokensOut !== null } = facts;
   const fits =
-    [utilPercent, powerW, energyWh, hottestC, ...Object.values(tokens)].every(isAmountOrNull) &&
+    [utilPercent, powerW, energyWh, hottestC, tokensOut, tokensOutPerS].every(isAmountOrNull) &&
     [coveredS, lengthS].every(isAmount) &&
     coveredS <= lengthS &&
     // A share of the whole, and energy is power over time: one is not there without the other.
     (utilPercent ?? 0) <= 100 &&
     (powerW === null) === (energyWh === null) &&
-    // A count may be without its time (an older row), a time not without its count.
-    (tokensOutAtS === null || tokensOut !== null);
-  return fits ? { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS, ...tokens } : null;
+    typeof tokensOutMore === "boolean" &&
+    (!tokensOutMore || tokensOut !== null);
+  if (!fits) return null;
+  const cards = { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS };
+  return { ...cards, tokensOut, tokensOutMore, tokensOutPerS };
 }
 
 /** A row as a run, field by field: nothing else in it gets any further. Null when it does not fit. */

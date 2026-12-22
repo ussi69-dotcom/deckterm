@@ -81,6 +81,7 @@ const exampleHolders = () => ({
         { name: "port", value: "8000" },
       ],
       enginePort: 8000 as number | null,
+      enginePage: true,
       cards: [
         { index: 0, memoryUsedBytes: 41 * GIB, processes: 1 },
         { index: 1, memoryUsedBytes: 41 * GIB, processes: 1 },
@@ -101,6 +102,7 @@ const exampleHolders = () => ({
         { name: "port", value: "8001" },
       ],
       enginePort: 8001,
+      enginePage: true,
       cards: [{ index: 2, memoryUsedBytes: 22 * GIB, processes: 1 }],
     },
     {
@@ -115,6 +117,7 @@ const exampleHolders = () => ({
       program: "python",
       settings: [],
       enginePort: null,
+      enginePage: false,
       cards: [{ index: 3, memoryUsedBytes: 6 * GIB, processes: 1 }],
     },
   ],
@@ -132,6 +135,7 @@ const exampleFigures = (overrides = {}) => ({
   firstTokenS: 0.3 as number | null,
   cachePercent: 37 as number | null,
   tokensOutTotal: 1_200_000 as number | null,
+  tokensOutGrowth: 2250 as number | null,
   ...overrides,
 });
 
@@ -148,7 +152,7 @@ type Usage = {
   // Not sent by a server from before the engines' figures.
   tokensOut?: number | null;
   tokensOutPerS?: number | null;
-  tokensOutAtS?: number | null;
+  tokensOutMore?: boolean;
 };
 const exampleUsage = (overrides: Partial<Usage> = {}): Usage => ({
   utilPercent: 86.6,
@@ -731,9 +735,8 @@ test.describe("the Monitor", () => {
           const answer = exampleRuns(rangeS);
           const [, first, ended] = answer.runs;
           first.enginePort = 9000;
-          // Its engine's count was read one list before its end.
-          first.usage = exampleUsage({ tokensOut: 117_000, tokensOutPerS: 150, tokensOutAtS: first.endedAtS! - 15 });
-          ended.usage = exampleUsage({ tokensOut: null, tokensOutPerS: null, tokensOutAtS: null });
+          first.usage = exampleUsage({ tokensOut: 117_000, tokensOutPerS: 150, tokensOutMore: false });
+          ended.usage = exampleUsage({ tokensOut: null, tokensOutPerS: null, tokensOutMore: false });
           return answer;
         };
         await open(page);

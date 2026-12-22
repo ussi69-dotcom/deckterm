@@ -40,11 +40,10 @@ export type EngineStart = {
   engine: string;
   model: string | null;
   settings: HostHolder["settings"];
-  /**
-   * The port its page of figures is on, in the network of its own process: the
-   * one it listens on. Null when that is not known, or when it has no such page.
-   */
+  /** The port it listens on, in the network of its own process. Null when that is not known. */
   port: number | null;
+  /** Its command line does not rule out that it has a page of figures there. */
+  page: boolean;
 };
 
 type Engine = {
@@ -67,7 +66,7 @@ type Engine = {
   portMayBeIn?: string[];
   /** Flags with which it listens on something other than its port. */
   noPortWith?: string[];
-  /** Its page of figures is there only with one of these flags. */
+  /** Its page of figures is there only with one of these switches. */
   pageOnlyWith?: string[];
 };
 
@@ -243,6 +242,9 @@ function argumentsOf(engine: Engine, argv: string[]): string[] | null {
   return null;
 }
 
+/** Does this value behind a switch's "=" leave it on? */
+const isOn = (value: string) => /^(true|1)$/i.test(value);
+
 /** A port as a command line gives it: a whole number from 1 to 65535, or null. */
 function portFrom(value: string | undefined): number | null {
   const port = /^[1-9]\d{0,4}$/.test(value ?? "") ? Number(value) : 0;
@@ -250,8 +252,8 @@ function portFrom(value: string | undefined): number | null {
 }
 
 /**
- * The engine a command line starts, with its model, the listed settings and
- * the port of its page; null for any other program. cut: more may have
+ * The engine a command line starts, with its model, the listed settings, its
+ * port and whether it may have a page; null for any other program. cut: more may have
  * followed, another port or a socket file too, so the port is not known.
  */
 export function engineOf(argv: string[], { cut = false } = {}): EngineStart | null {
@@ -264,7 +266,7 @@ export function engineOf(argv: string[], { cut = false } = {}): EngineStart | nu
     let portGiven = false;
     let portElsewhere = false;
     let noPort = cut;
-    let hasPage = !engine.pageOnlyWith;
+    let page = !engine.pageOnlyWith;
     // Only the very first argument: further on, a bare word may be the value of
     // a flag that is not listed (a key, even several).
     const argument =
@@ -277,7 +279,7 @@ export function engineOf(argv: string[], { cut = false } = {}): EngineStart | nu
       const spelling = equals < 0 ? arg : arg.slice(0, equals);
       if (engine.portMayBeIn?.includes(spelling)) portElsewhere = true;
       if (engine.noPortWith?.includes(spelling)) noPort = true;
-      if (engine.pageOnlyWith?.includes(spelling)) hasPage = true;
+      if (engine.pageOnlyWith?.includes(spelling)) page = equals < 0 || isOn(arg.slice(equals + 1));
       const flag = known.find((spellings) => spellings.includes(spelling))?.[0];
       if (flag === undefined) continue;
       if (flag === "--port") portGiven = true;
@@ -292,11 +294,12 @@ export function engineOf(argv: string[], { cut = false } = {}): EngineStart | nu
         return value === null ? [] : [{ name: flag!.replace(/^-+/, ""), value }];
       }),
       // The default only when nothing else can have set the port.
-      port: noPort || !hasPage
+      port: noPort
         ? null
         : portGiven || portElsewhere
           ? portFrom(values.get("--port"))
           : (engine.defaultPort ?? null),
+      page,
     };
   }
   return null;
@@ -636,6 +639,7 @@ export async function holdersOf(
       program: program ?? null,
       settings: started?.settings ?? [],
       enginePort: enginePorts && started ? await portOnServer(processes, started) : null,
+      enginePage: started?.page ?? false,
       cards: cardsOf(rows),
     };
   }

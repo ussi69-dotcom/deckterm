@@ -810,6 +810,7 @@ describe("who holds the cards", () => {
     program: "python",
     settings: [],
     enginePort: null,
+    enginePage: false,
     cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
   };
   const listAt = (atMs: number, list: HostHolder[] = [holder]): HostHolders => ({ atMs, list });
@@ -939,6 +940,7 @@ describe("the engines' own figures", () => {
     // The port inside its container: nobody asks that one.
     settings: [{ name: "port", value: "8999" }],
     enginePort: port,
+    enginePage: true,
     cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
     ...over,
   });
@@ -1039,13 +1041,14 @@ describe("the engines' own figures", () => {
       firstTokenS: null,
       cachePercent: 50,
       tokensOutTotal: 6_000,
+      tokensOutGrowth: null,
     };
     expect(h.summary().engines).toEqual([first]);
     h.clock.advance(15_000);
     expect(h.requests).toHaveLength(1);
     await h.deliver(holder("c:a", 8000));
     expect(h.summary().engines).toEqual([
-      { ...first, atMs: T0 + 75_000, tokensOutPerS: 100, tokensOutTotal: 7_500 },
+      { ...first, atMs: T0 + 75_000, tokensOutPerS: 100, tokensOutTotal: 7_500, tokensOutGrowth: 1_500 },
     ]);
     await h.monitor.stop();
     expect(h.summary().engines).toBeNull();
@@ -1078,8 +1081,19 @@ describe("the engines' own figures", () => {
     expect(h.summary().engines).toMatchObject([{ holderId: "c:b", atMs: T0 }]);
     h.clock.advance(15_000);
     await h.deliver(holder("c:b", 8001));
-    // The round has not ended: no second request to that engine.
-    expect(h.requests).toHaveLength(3);
+    // The new list has ended the round: never two requests at once to that engine.
+    expect(h.requests.map(({ port, signal }) => [port, signal.aborted])).toEqual([
+      [8000, false],
+      [8001, false],
+      [8001, true],
+      [8001, false],
+    ]);
+    expect(h.summary().engines).toMatchObject([{ holderId: "c:b", atMs: T0 }]);
+    // Nor of one that is on another port by now.
+    await h.deliver(holder("c:b", 8002));
+    expect(h.summary().engines).toEqual([]);
+    await h.deliver(holder("c:b", 8001));
+    expect(h.summary().engines).toHaveLength(1);
     h.clock.advance(15_001);
     await h.deliver(holder("c:b", 8001));
     expect(h.summary().engines).toEqual([]);
@@ -1101,7 +1115,8 @@ describe("the engines' own figures", () => {
     expect(series.map(({ avg }) => avg.some((value) => value !== null))).toEqual([false, true]);
     expect(h.monitor.runs(60).runs.map(({ id, usage }) => [id, usage!.tokensOut])).toEqual([
       ["c:a", null],
-      ["c:b", 1_500],
+      // Read after the newer list: the round before it was ended.
+      ["c:b", 1_600],
     ]);
     // Nor when the newest list could not be read.
     h.clock.advance(15_000);
@@ -1114,15 +1129,94 @@ describe("the engines' own figures", () => {
     await h.monitor.stop();
   });
 
-  test("two processes of one engine: both are told its figures, and the history has its rate once", async () => {
+  test("a round that ends just as a newer list comes puts nothing under a port its holder has left", async () => {
+    // The list comes one step later each time, so that one of them falls between
+    // the end of the round and the taking of its figures.
+    for (let steps = 0; steps < 30; steps++) {
+      let newer = false;
+      const late: string[] = [];
+      const h = engines({
+        stateDir: join(stateDir, String(steps)),
+        createStore: (opts) => {
+          const store = createHostMonitorStore({ ...opts, dir: null });
+          return {
+            ...store,
+            record: (atMs, values) => {
+              if (newer) late.push(...Object.keys(values).filter((key) => key.startsWith("engine.")));
+              store.record(atMs, values);
+            },
+          };
+        },
+      });
+      await h.monitor.start();
+      h.state.hold = true;
+      await h.deliver(holder("c:a", 8000));
+      h.requests[0]!.answer();
+      for (let i = 0; i < steps; i++) await Promise.resolve();
+      newer = true;
+      await h.deliver(holder("c:a", 8001));
+      expect([steps, late]).toEqual([steps, []]);
+      await h.monitor.stop();
+    }
+  });
+
+  test("a list that could not be read ends the round as well, and nothing it counted is lost", async () => {
     const h = engines();
+    await h.monitor.start();
+    h.clock.advance(10_000);
+    await h.deliver(holder("c:a", 8000));
+    h.state.hold = true;
+    h.clock.advance(15_000);
+    await h.deliver(holder("c:a", 8000));
+    h.fake.deliverHolders(null);
+    expect(h.requests[1]!.signal.aborted).toBe(true);
+    h.requests[1]!.answer();
+    await settle();
+    h.state.hold = false;
+    h.clock.advance(15_000);
+    await h.deliver(holder("c:a", 8000));
+    // Grown since the read that was taken, not since the one that was not.
+    expect(h.summary().engines).toMatchObject([{ tokensOutPerS: 100, tokensOutTotal: 4_000, tokensOutGrowth: 3_000 }]);
+    expect(h.monitor.runs(60).runs).toMatchObject([{ usage: { tokensOut: 4_000 } }]);
+    await h.monitor.stop();
+  });
+
+  test.each([
+    ["stopped answering", true],
+    ["goes on answering", false],
+  ])("a run still going whose engine %s while its cards go on", async (_name, broken) => {
+    const h = engines();
+    await h.monitor.start();
+    for (let i = 0; i < 6; i++) {
+      h.clock.advance(15_000);
+      h.state.broken = broken && i >= 2;
+      h.fake.deliver([card(0)], h.clock.deps.now());
+      await h.deliver(holder("c:a", 8000));
+    }
+    expect(h.monitor.runs(3600).runs).toMatchObject([
+      { endedAtS: null, usage: { powerW: 100, tokensOut: broken ? 3_000 : 9_000, tokensOutMore: broken } },
+    ]);
+    await h.monitor.stop();
+  });
+
+  test("two processes of one engine: both are told its figures, and the history has its rate once", async () => {
+    /** Every time a rate was recorded under the port, and the rate. */
+    const recorded: Array<[afterMs: number, rate: number | null]> = [];
+    const h = engines({
+      createStore: (opts) => {
+        const store = createHostMonitorStore(opts);
+        return {
+          ...store,
+          record: (atMs, values) => {
+            if ("engine.8000.out" in values) recorded.push([atMs - T0, values["engine.8000.out"]!]);
+            store.record(atMs, values);
+          },
+        };
+      },
+    });
     const process = (id: string) => holder(id, 8000, { kind: "process", container: null });
     await h.monitor.start();
     const rates = () => h.summary().engines!.map((each) => [each.holderId, each.tokensOutPerS]);
-    const recorded = () => {
-      const { avg } = h.monitor.history(["engine.8000.out"], 300).series[0]!;
-      return new Set(avg.filter((value) => value !== null));
-    };
     const next = async (...ids: string[]) => {
       await h.deliver(...ids.map(process));
       h.clock.advance(15_000);
@@ -1130,14 +1224,14 @@ describe("the engines' own figures", () => {
     await next("p:1:1", "p:2:1");
     await next("p:1:1", "p:2:1");
     expect(rates()).toEqual([["p:1:1", 100], ["p:2:1", 100]]);
-    expect(recorded()).toEqual(new Set([100]));
+    expect(recorded).toEqual([[0, null], [15_000, 100]]);
     expect(h.requests).toHaveLength(2);
     // One that joins has no rate, and neither has the page: a first read for all of them.
     await next("p:1:1", "p:2:1", "p:3:1");
     expect(rates().map(([, rate]) => rate)).toEqual([null, null, null]);
     await next("p:1:1", "p:2:1", "p:3:1");
     expect(rates().map(([, rate]) => rate)).toEqual([100, 100, 100]);
-    expect(recorded()).toEqual(new Set([100]));
+    expect(recorded.slice(2)).toEqual([[30_000, null], [45_000, 100]]);
     await h.monitor.stop();
   });
 
@@ -1261,8 +1355,8 @@ describe("the engines' own figures", () => {
     expect(run!.usage!.lengthS).toBe(315);
     expect(run!.usage!.tokensOutPerS).toBe(100);
     // The engine's own count at the last list the run was in.
-    expect(run!.usage).toMatchObject({ tokensOut: 30_000, tokensOutAtS: S0 + 300 });
-    expect(other!.usage).toMatchObject({ tokensOut: null, tokensOutPerS: null, tokensOutAtS: null });
+    expect(run!.usage).toMatchObject({ tokensOut: 30_000, tokensOutMore: false });
+    expect(other!.usage).toMatchObject({ tokensOut: null, tokensOutPerS: null, tokensOutMore: false });
     await h.monitor.stop();
   });
 
@@ -1331,6 +1425,7 @@ describe("runs over time", () => {
     program: "vllm",
     settings: [],
     enginePort: null,
+    enginePage: true,
     cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
   });
   /** One list every 15 seconds for as long as it says, the clock going with it. */
@@ -1399,7 +1494,6 @@ describe("runs over time", () => {
       toS: S0 + 105,
       runs: [],
       truncated: false,
-      listEveryS: 15,
       unknown: [{ fromS: S0 + 45, toS: S0 + 105 }],
     });
     await h.monitor.start();
@@ -1455,9 +1549,9 @@ describe("runs over time", () => {
     expect(usage!.tokensOut! / usage!.tokensOutPerS!).toBeGreaterThan(620);
     expect(usage!.tokensOut! / usage!.tokensOutPerS!).toBeLessThan(680);
     // Told until its end, so that the page need not say "at least".
-    expect(first!.endedAtS! - usage!.tokensOutAtS!).toBeLessThanOrEqual(30);
+    expect(usage!.tokensOutMore).toBe(false);
     const other = runs.find((run) => run.engine === "llama.cpp")!;
-    expect(other.usage).toMatchObject({ tokensOut: null, tokensOutPerS: null, tokensOutAtS: null });
+    expect(other.usage).toMatchObject({ tokensOut: null, tokensOutPerS: null, tokensOutMore: false });
     await h.monitor.stop();
     expect(existsSync(join(stateDir, HOST_MONITOR_FILE))).toBe(false);
   });

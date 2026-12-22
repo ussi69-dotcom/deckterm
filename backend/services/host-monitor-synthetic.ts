@@ -138,6 +138,7 @@ const EXAMPLE_HOLDERS: ExampleHolder[] = [
       { name: "port", value: "8000" },
     ],
     enginePort: 8000,
+    enginePage: true,
     cards: [0, 1],
   },
   {
@@ -155,6 +156,7 @@ const EXAMPLE_HOLDERS: ExampleHolder[] = [
       { name: "port", value: "8001" },
     ],
     enginePort: 8001,
+    enginePage: true,
     cards: [2],
   },
   {
@@ -167,6 +169,7 @@ const EXAMPLE_HOLDERS: ExampleHolder[] = [
     program: "python",
     settings: [],
     enginePort: null,
+    enginePage: false,
     cards: [3],
   },
 ];
@@ -235,6 +238,8 @@ export function syntheticEngineFigures({ atMs, list }: HostHolders): HostEngineF
         firstTokenS: about(0.25 + 0.1 * requestsWaiting, 0.03, 3),
         cachePercent: about(30 + 45 * peak, 2, 4),
         tokensOutTotal: Math.round(TOKENS_PER_PERCENT * steady * servedS),
+        // Nothing is read, so there is no read before.
+        tokensOutGrowth: null,
       },
     ];
   });

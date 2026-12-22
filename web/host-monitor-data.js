@@ -1001,7 +1001,7 @@
     return { ...run.usage, lengthS: run.usage.lengthS + missedS };
   }
 
-  function usageFigures(run, answer = null) {
+  function usageFigures(run) {
     const usage = run ? usageOf(run) : null;
     const covered = coveredText(usage ?? {});
     // Of a run whose end nobody saw the figures reach only to its last sight.
@@ -1014,38 +1014,24 @@
       hottest: degreesText(usage?.hottestC),
       covered,
       tokens: rateNumber(usage?.tokensOutPerS),
-      wrote: wroteText(run, { partOfEnergy: partly, answer }),
+      wrote: wroteText(run, { partOfEnergy: partly }),
     };
   }
 
   const tellsTokens = (answer) =>
     runsOf(answer).some(({ usage }) => known(usage?.tokensOutPerS) !== null || known(usage?.tokensOut) !== null);
 
-  // The time between two lists of holders where an answer does not say it.
-  const LIST_EVERY_S = 15;
-
-  // Whether the engine of a run may have written more than its last count says:
-  // a count read more than two lists before the run's end may lack what came
-  // after it. One that is still going is not judged. answer: the runs' answer,
-  // which says how far apart the lists are.
-  function mayHaveWrittenMore({ endedAtS, endedUnseen, usage }, answer) {
-    if (known(endedAtS) === null) return false;
-    const toldAtS = known(usage.tokensOutAtS);
-    const twoLists = 2 * (positive(answer?.listEveryS) ?? LIST_EVERY_S);
-    return Boolean(endedUnseen) || toldAtS === null || endedAtS - toldAtS > twoLists;
-  }
-
   // What the engine of a run wrote, by its own count; empty when that is not
-  // known. partOfEnergy: the energy of its cards is not all there.
-  function wroteText(run, { partOfEnergy, answer = null }) {
+  // known. tokensOutMore: it may have written more, says the server.
+  // partOfEnergy: the energy of its cards is not all there.
+  function wroteText(run, { partOfEnergy }) {
     const tokens = known(run?.usage?.tokensOut);
     if (tokens === null) return "";
-    const { tokensOutPerS, energyWh } = run.usage;
-    const partly = mayHaveWrittenMore(run, answer);
-    const parts = [`${partly ? "at least " : ""}${amountText(tokens)} tokens`];
+    const { tokensOutPerS, tokensOutMore, energyWh } = run.usage;
+    const parts = [`${tokensOutMore ? "at least " : ""}${amountText(tokens)} tokens`];
     if (known(tokensOutPerS) !== null) parts.push(`${rateText(tokensOutPerS)} on average`);
     // A part of one over the whole of the other would say nothing.
-    if (!partly && !partOfEnergy && positive(energyWh) !== null) {
+    if (!tokensOutMore && !partOfEnergy && positive(energyWh) !== null) {
       parts.push(`${amountText(tokens / energyWh)} tokens per Wh`);
     }
     return parts.join(", ");
@@ -1103,7 +1089,7 @@
     // Before the rest, which a line that is too long may lose.
     const used = usageText(run, { full });
     if (used) sentences.push(used);
-    const { wrote } = usageFigures(run, answer);
+    const { wrote } = usageFigures(run);
     if (wrote) sentences.push(`Wrote ${wrote}.`);
     if (firstSeen) sentences.push(`First seen ${firstSeen}.`);
     if (run.firstSeenS < range.fromS) sentences.push("Began before this range.");
@@ -1191,7 +1177,7 @@
           ended: state === "unseen" ? `after ${ended}` : ended,
           duration: length,
           memory: bytesText(run.peakMemoryBytes),
-          ...usageFigures(run, answer),
+          ...usageFigures(run),
           text: runText(run, answer, range, { full: true }),
           // What the band says of it.
           line: runText(run, answer, range),

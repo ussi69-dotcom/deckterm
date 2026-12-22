@@ -128,6 +128,7 @@ describe("engines", () => {
         { name: "port", value: "8000" },
       ],
       port: 8000,
+      page: true,
     };
     const args =
       "serve example-org/example-model --port 8000 --gpu-memory-utilization=0.90 --tensor-parallel-size 2";
@@ -143,6 +144,7 @@ describe("engines", () => {
       model: "example-org/example-model",
       settings: [{ name: "dtype", value: "auto" }],
       port: 8000,
+      page: true,
     });
     expect(
       words("python3 -m sglang.launch_server --model-path example-org/example-model --tp-size 4 --mem-fraction-static 0.8 --enable-metrics"),
@@ -154,6 +156,7 @@ describe("engines", () => {
         { name: "mem-fraction-static", value: "0.8" },
       ],
       port: 30_000,
+      page: true,
     });
     expect(words("python3 -m sglang.launch_server --model example-org/example-model")!.model).toBe(
       "example-org/example-model",
@@ -171,6 +174,7 @@ describe("engines", () => {
         { name: "batch-size", value: "512" },
       ],
       port: null,
+      page: true,
     });
   });
 
@@ -180,18 +184,21 @@ describe("engines", () => {
       model: "example-org/example-model",
       settings: [{ name: "num-shard", value: "2" }],
       port: null,
+      page: true,
     });
     expect(words("/usr/bin/ollama runner --model /x --port 1")).toEqual({
       engine: "Ollama",
       model: null,
       settings: [],
       port: null,
+      page: true,
     });
     expect(words("tritonserver --model-repository /x")).toEqual({
       engine: "Triton",
       model: null,
       settings: [],
       port: null,
+      page: true,
     });
   });
 
@@ -214,6 +221,7 @@ describe("engines", () => {
         model: "example-org/example-model",
         settings: [{ name: "port", value: "8000" }],
         port: 8000,
+        page: true,
       });
     }
     // Which bare word is the model cannot be told, so none is shown.
@@ -234,6 +242,7 @@ describe("engines", () => {
       model: "one",
       settings: [{ name: "port", value: "1" }],
       port: 1,
+      page: true,
     });
   });
 
@@ -288,6 +297,7 @@ describe("engines", () => {
       model: "m".repeat(96),
       settings: [{ name: "served-model-name", value: "x".repeat(96) }],
       port: 8000,
+      page: true,
     });
     expect(engineOf(["vllm", "serve", "a\u001b[31m"])!.model).toBeNull();
   });
@@ -328,15 +338,27 @@ describe("engines", () => {
     expect(engineOf(["vllm", "serve", "m", "--port", "80"], { cut: true })!.settings).toEqual([{ name: "port", value: "80" }]);
   });
 
-  test("SGLang has a page to ask only with its metrics switch", () => {
-    const sglang = "python3 -m sglang.launch_server --model-path m";
-    for (const without of [sglang, `${sglang} --port 30001`, `${sglang} -- --enable-metrics`, `${sglang} --enable-metrics-for-all`]) {
-      expect([without, words(without)!.port]).toEqual([without, null]);
+  test("SGLang has a page of figures only with its metrics switch; its port is known without it too", () => {
+    const told = (more: string) => {
+      const { port, page } = words(`python3 -m sglang.launch_server --model-path m${more}`)!;
+      return [more, port, page];
+    };
+    for (const off of [
+      "",
+      " -- --enable-metrics",
+      " --enable-metrics-for-all",
+      ...["false", "0", "", "yes"].map((value) => ` --enable-metrics=${value}`),
+      " --enable-metrics --enable-metrics=false",
+    ]) {
+      expect(told(off)).toEqual([off, 30_000, false]);
     }
-    expect(words(`${sglang} --enable-metrics`)!.port).toBe(30_000);
-    expect(words(`${sglang} --enable-metrics --port 30001`)!.port).toBe(30_001);
-    // vLLM needs none.
-    expect(words("vllm serve m")!.port).toBe(8000);
+    for (const on of ["", "=true", "=True", "=TRUE", "=1"].map((value) => ` --enable-metrics${value}`)) {
+      expect(told(on)).toEqual([on, 30_000, true]);
+    }
+    expect(told(" --port 30001")).toEqual([" --port 30001", 30_001, false]);
+    // The others need none.
+    expect(words("vllm serve m")!.page).toBe(true);
+    expect(words("llama-server -m m.gguf --enable-metrics=false")!.page).toBe(true);
   });
 
   test.each([
@@ -404,6 +426,7 @@ describe("a process outside a container", () => {
         program: "python3",
         settings: [],
         enginePort: null,
+        enginePage: false,
         cards: [
           { index: 1, memoryUsedBytes: null, processes: 1 },
           { index: 3, memoryUsedBytes: 2 * GIB, processes: 1 },
@@ -459,6 +482,7 @@ describe("a process outside a container", () => {
         program: null,
         settings: [],
         enginePort: null,
+        enginePage: false,
         cards: [{ index: 0, memoryUsedBytes: 2 * GIB, processes: 1 }],
       },
       expect.objectContaining({ id: "p:99:?", program: "python3" }),
@@ -544,6 +568,7 @@ describe("a container", () => {
         program: "VLLM::Worker_TP0",
         settings: [{ name: "tensor-parallel-size", value: "2" }],
         enginePort: null,
+        enginePage: true,
         cards: [
           { index: 0, memoryUsedBytes: 2 * GIB, processes: 1 },
           // One of the two is not known, so the sum is not either.
@@ -882,8 +907,7 @@ describe("the port of an engine on this server", () => {
     expect(await portOf()).toBeNull();
   });
 
-  test("an SGLang without its metrics switch has no port to ask, and is never asked", async () => {
-    network(100, SERVER);
+  test("an SGLang without its metrics switch tells its port, is never asked, and stands in the way of who else names that port", async () => {
     const asked: number[] = [];
     const reader = createEngineReader({
       fetchPage: async (port) => {
@@ -891,16 +915,22 @@ describe("the port of an engine on this server", () => {
         return null;
       },
     });
-    const askedOf = async (argv: string[]) => {
+    const askedOf = async (...lines: string[][]) => {
       asked.length = 0;
-      addProcess(100, { argv });
-      const holders = await read([row(0, 100)], { enginePorts: true });
-      expect(holders[0]!.engine).toBe("SGLang");
+      lines.forEach((argv, i) => {
+        addProcess(100 + i, { argv: [...argv, "--port", "30001"] });
+        network(100 + i, SERVER);
+      });
+      const holders = await read(lines.map((_, i) => row(i, 100 + i)), { enginePorts: true });
       await reader.read(holders);
-      return [holders[0]!.enginePort, [...asked]];
+      return [holders.map(({ enginePort, enginePage }) => [enginePort, enginePage]), [...asked]];
     };
-    expect(await askedOf([...SGLANG, "--port", "30001"])).toEqual([null, []]);
-    expect(await askedOf([...SGLANG, "--port", "30001", "--enable-metrics"])).toEqual([30_001, [30_001]]);
+    const [without, withPage] = [[30_001, false], [30_001, true]];
+    expect(await askedOf(SGLANG)).toEqual([[without], []]);
+    expect(await askedOf([...SGLANG, "--enable-metrics=false"])).toEqual([[without], []]);
+    expect(await askedOf([...SGLANG, "--enable-metrics"])).toEqual([[withPage], [30_001]]);
+    expect(await askedOf(ENGINE, SGLANG)).toEqual([[withPage, without], []]);
+    expect(await askedOf(ENGINE)).toEqual([[withPage], [30_001]]);
   });
 });
 

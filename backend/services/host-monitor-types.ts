@@ -112,10 +112,15 @@ export type HostHolder = {
    * The port on this server's local address behind which the engine's own port
    * is, when the process table says so. Not its port setting: a container may
    * have a network of its own. Null when it cannot be told, for a holder that
-   * is no engine, for an SGLang started without its metrics switch (it has no
-   * page of figures, so there is no port to ask), and where engines are not read.
+   * is no engine, and where engines are not read.
    */
   enginePort: number | null;
+  /**
+   * Its command line does not rule out a page of figures: for SGLang only with
+   * its metrics switch, for any other engine always. False for a holder that is
+   * no engine.
+   */
+  enginePage: boolean;
   /** The cards it holds memory on, by position, ascending. */
   cards: Array<{
     index: number;
@@ -163,11 +168,11 @@ export type HostRunUsage = {
    */
   tokensOut: number | null;
   /**
-   * When that count was last read, in seconds since the epoch: the engine may
-   * have written more since. Null without a count, and for a run recorded
-   * before this was kept.
+   * True when the engine may have written more than that: the run ended unseen,
+   * or the count was last read more than two lists of holders before the time
+   * these figures are for. False without a count.
    */
-  tokensOutAtS: number | null;
+  tokensOutMore: boolean;
   /** The mean of its engine's recorded rates over the time they cover; null when there are none. */
   tokensOutPerS: number | null;
 };
@@ -201,6 +206,11 @@ export type HostEngineFigures = {
   cachePercent: number | null;
   /** The tokens written since the engine started, by its own count at this read. */
   tokensOutTotal: number | null;
+  /**
+   * What that count grew by since the read before, series by series: one that
+   * went down or is new was counted from 0. Null without a read before.
+   */
+  tokensOutGrowth: number | null;
 };
 
 /**
@@ -263,8 +273,6 @@ export type HostRuns = {
   runs: HostRun[];
   /** True when more runs overlap the range than one answer carries; the newest are kept. */
   truncated: boolean;
-  /** The time between two lists of holders, in seconds: what "two lists ago" is on this server. */
-  listEveryS: number;
   /**
    * Stretches of the range without a list of holders (longer than three of its
    * intervals), oldest first. At most 200: of more, those with the shortest
