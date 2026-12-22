@@ -7,11 +7,16 @@ import { join } from "node:path";
 import { setUserDisabled, setUserRole } from "./services/foundation-state";
 import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
 import { SYNTHETIC_CYCLE_MS, syntheticHolders } from "./services/host-monitor-synthetic";
-import type { HostHistory, HostQuietResult, HostSummary } from "./services/host-monitor-types";
+import type {
+  HostHistory,
+  HostQuietResult,
+  HostRuns,
+  HostSummary,
+} from "./services/host-monitor-types";
 
 // The routes of the host monitor (GET /api/host/summary, GET
-// /api/host/history, POST /api/host/quiet): who may read, what is audited and
-// what reaches the monitor. The monitor is a small fake, so no timer, file or
+// /api/host/history, GET /api/host/runs, POST /api/host/quiet): who may read,
+// what is audited and what reaches the monitor. The monitor is a small fake, so no timer, file or
 // card is involved; the real one has its own tests
 // (services/host-monitor.test.ts).
 //
@@ -45,6 +50,14 @@ const HISTORY: HostHistory = {
   t: [1_000, 1_005],
   stepS: 5,
   series: [{ key: "gpus.util", kind: "percent", top: 100, limit: null, avg: [40, null] }],
+};
+
+const RUNS: HostRuns = {
+  fromS: 1_000,
+  toS: 4_600,
+  runs: [],
+  truncated: false,
+  unknown: [{ fromS: 1_000, toS: 1_200 }],
 };
 
 function summaryWith(mayQuiet: boolean): HostSummary {
@@ -111,6 +124,7 @@ function fakeMonitor(
   const calls = {
     summary: [] as Array<{ mayQuiet: boolean }>,
     history: [] as Array<{ keys: string[]; rangeS: number }>,
+    runs: [] as number[],
     setQuiet: [] as boolean[],
   };
   const monitor: HostMonitor = {
@@ -124,6 +138,10 @@ function fakeMonitor(
     history: (keys, rangeS) => {
       calls.history.push({ keys, rangeS });
       return HISTORY;
+    },
+    runs: (rangeS) => {
+      calls.runs.push(rangeS);
+      return RUNS;
     },
     setQuiet: (quiet) => {
       calls.setQuiet.push(quiet);
@@ -190,6 +208,8 @@ async function call(request: Request): Promise<{ status: number; body: any; audi
 const getSummary = () => call(new ApiRequest("http://deckterm.test/api/host/summary"));
 const getHistory = (query = "?keys=gpus.util&rangeS=3600") =>
   call(new ApiRequest(`http://deckterm.test/api/host/history${query}`));
+const getRuns = (query = "?rangeS=3600") =>
+  call(new ApiRequest(`http://deckterm.test/api/host/runs${query}`));
 const quietInit = (body: string) => ({
   method: "POST",
   headers: { "content-type": "application/json" },
@@ -292,6 +312,13 @@ describe("before the first owner exists", () => {
     expect(body.reason).toBe("bootstrap_required");
     expect(fake.calls.history).toEqual([]);
   });
+
+  test("and so are the runs", async () => {
+    const { status, body } = await getRuns();
+    expect(status).toBe(403);
+    expect(body.reason).toBe("bootstrap_required");
+    expect(fake.calls.runs).toEqual([]);
+  });
 });
 
 describe("with an owner", () => {
@@ -319,8 +346,9 @@ describe("with an owner", () => {
       expect(body).toEqual({ enabled: false });
     });
 
-    test("the history answers 404", async () => {
+    test("the history and the runs answer 404", async () => {
       expect((await getHistory()).status).toBe(404);
+      expect((await getRuns()).status).toBe(404);
     });
 
     test("the quiet switch answers 404 and flips nothing", async () => {
@@ -372,6 +400,84 @@ describe("with an owner", () => {
       expect(status).toBe(200);
       expect(body).toEqual(HISTORY);
       expect(audit).toEqual([]);
+    });
+
+    test("the runs of the example cards are told to the owner and to an administrator, with no audit row", async () => {
+      // The real monitor with its example provider. Its clock and its timers are
+      // the test's: one whole cycle and the busy part of the next go by at once.
+      let now = SYNTHETIC_CYCLE_MS * 1_000;
+      const end = now + SYNTHETIC_CYCLE_MS + 10 * 60_000;
+      let nextId = 1;
+      const timers = new Map<number, { at: number; fn: () => void }>();
+      const monitor = createHostMonitor({
+        mode: "synthetic",
+        intervalMs: 5_000,
+        stateDir: await mkdtemp(join(workDir, "monitor-")),
+        now: () => now,
+        setTimer: (fn, ms) => {
+          timers.set(nextId, { at: now + ms, fn });
+          return nextId++;
+        },
+        clearTimer: (id) => void timers.delete(id as number),
+      });
+      await monitor.start();
+      for (;;) {
+        const [id, timer] = [...timers].sort((a, b) => a[1].at - b[1].at)[0]!;
+        if (timer.at > end) break;
+        timers.delete(id);
+        now = timer.at;
+        timer.fn();
+      }
+      setHostMonitorForTests(monitor);
+      const owners = async () => {
+        const { status, body, audit } = await getRuns("?rangeS=1800");
+        expect(status).toBe(200);
+        expect(audit).toEqual([]);
+        expect(body).toMatchObject({
+          fromS: end / 1000 - 1800,
+          toS: end / 1000,
+          truncated: false,
+          unknown: [],
+        });
+        expect(body.runs.map((run: any) => [run.engine, run.cards, run.endedAtS === null])).toEqual([
+          ["vLLM", [0, 1], false],
+          ["llama.cpp", [2], false],
+          [null, [3], false],
+          ["vLLM", [0, 1], true],
+          ["llama.cpp", [2], true],
+          [null, [3], true],
+        ]);
+      };
+      try {
+        await owners();
+        await actingAs({ role: "admin" }, owners);
+      } finally {
+        await monitor.stop();
+      }
+    });
+
+    test("a member and a turned-off administrator are refused the runs, with one audit row", async () => {
+      for (const [change, reason] of [
+        [{ role: "member" }, "missing_role"],
+        [{ role: "admin", disabled: true }, "user_disabled"],
+      ] as const) {
+        await actingAs(change, async () => {
+          const { status, body, audit } = await getRuns();
+          expect(status).toBe(403);
+          expect(body.reason).toBe(reason);
+          expect(audit).toEqual([
+            {
+              actor: "anonymous",
+              action: "host.read",
+              decision: "deny",
+              reason,
+              resourceType: "host",
+              data: {},
+            },
+          ]);
+        });
+      }
+      expect(fake.calls.runs).toEqual([]);
     });
 
     test("an administrator reads the summary and may flip the switch", async () => {
@@ -613,6 +719,26 @@ describe("with an owner", () => {
         { requested: true, saved: true, quiet: false, quietState: "off" },
         { requested: false, saved: false, quiet: false, quietState: "off" },
       ]);
+    });
+  });
+
+  describe("the range of the runs", () => {
+    test.each(["59", "2592001", "1h", ""])("%p answers 400 and asks the monitor nothing", async (rangeS) => {
+      const { status, body } = await getRuns(`?rangeS=${rangeS}`);
+      expect(status).toBe(400);
+      expect(body).toEqual({ error: "invalid_range" });
+      expect(fake.calls.runs).toEqual([]);
+    });
+
+    test.each([
+      ["", 3600],
+      ["?rangeS=60", 60],
+      ["?rangeS=2592000", 2_592_000],
+    ])("%p asks the monitor for %p seconds", async (query, rangeS) => {
+      const { status, body } = await getRuns(query);
+      expect(status).toBe(200);
+      expect(body).toEqual(RUNS);
+      expect(fake.calls.runs).toEqual([rangeS]);
     });
   });
 

@@ -10852,6 +10852,10 @@ class TerminalManager {
           `/api/host/history?keys=${keys.map(encodeURIComponent).join(",")}&rangeS=${rangeS}`,
           { signal: hostMonitorSignal(signal) },
         ),
+      fetchRuns: (rangeS, { signal } = {}) =>
+        fetch(`/api/host/runs?rangeS=${rangeS}`, {
+          signal: hostMonitorSignal(signal),
+        }),
       postQuiet: (quiet) =>
         fetch("/api/host/quiet", {
           method: "POST",

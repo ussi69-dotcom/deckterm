@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HostSeriesInfo } from "./host-monitor-types";
+import type { HostRun, HostSeriesInfo } from "./host-monitor-types";
 import { HOST_MONITOR_FILE, createHostMonitorStore } from "./host-monitor-store";
 
 // A full hour, so that minute, quarter and merged steps all start here.
@@ -263,6 +263,120 @@ describe("retention", () => {
     expect(store.prune()).toBe(500);
     expect(count("quarters")).toBe(100);
     store.close();
+  });
+});
+
+describe("runs", () => {
+  const S0 = T0 / 1000;
+  const run = (id: string, firstSeenS: number, endedAtS: number | null): HostRun => ({
+    id,
+    kind: "container",
+    container: "0a1b2c3d4e5f",
+    account: "root",
+    own: false,
+    engine: "vLLM",
+    model: "example-org/example-model",
+    program: "vllm",
+    settings: [{ name: "port", value: "8000" }],
+    cards: [0, 1],
+    startedAtS: null,
+    firstSeenS,
+    lastSeenS: endedAtS ?? firstSeenS,
+    endedAtS,
+    endedUnseen: endedAtS !== null,
+    peakMemoryBytes: null,
+  });
+  const save = (store: ReturnType<typeof createHostMonitorStore>, ...runs: HostRun[]) =>
+    store.saveRuns({ runs, unread: [], listAtMs: T0 });
+
+  test("a reopened file keeps the runs, the unread stretches and the time of the last list", () => {
+    const first = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    expect(first.lastListAtMs()).toBeNull();
+    const ended = run("c:a", S0 - 100, S0 - 50);
+    const open = run("c:b", S0 - 60, null);
+    first.saveRuns({
+      runs: [run("c:a", S0 - 100, null), open],
+      unread: [{ fromS: S0 - 90, toS: S0 - 50 }],
+      listAtMs: T0 - 1,
+    });
+    // The same run again takes the place of its row.
+    first.saveRuns({ runs: [ended], unread: [], listAtMs: T0 });
+    first.close();
+    const second = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    expect(second.lastListAtMs()).toBe(T0);
+    expect(second.openRuns()).toEqual([open]);
+    expect(second.runsIn(S0 - 3600, S0, 10)).toEqual([ended, open]);
+    expect(second.unreadIn(S0 - 3600, S0)).toEqual([{ fromS: S0 - 90, toS: S0 - 50 }]);
+    second.close();
+  });
+
+  test("a range has what overlaps it; of too many the ones that ended last", () => {
+    const { store } = memoryStore();
+    save(
+      store,
+      run("c:before", S0, S0 + 9),
+      run("c:into", S0, S0 + 10),
+      run("c:open", S0 - 500, null),
+      run("c:in", S0 + 12, S0 + 14),
+      run("c:after", S0 + 21, null),
+    );
+    const ids = (limit: number) => store.runsIn(S0 + 10, S0 + 20, limit).map((found) => found.id);
+    expect(ids(10)).toEqual(["c:open", "c:into", "c:in"]);
+    expect(ids(2)).toEqual(["c:open", "c:in"]);
+    store.saveRuns({
+      runs: [],
+      unread: [
+        { fromS: S0, toS: S0 + 10 },
+        { fromS: S0 + 11, toS: S0 + 30 },
+        { fromS: S0 + 40, toS: S0 + 50 },
+      ],
+      listAtMs: T0,
+    });
+    expect(store.unreadIn(S0 + 10, S0 + 20)).toEqual([{ fromS: S0 + 11, toS: S0 + 30 }]);
+  });
+
+  test("go 30 days after their end, as do unread stretches; an open one stays", () => {
+    const { store, at } = memoryStore();
+    store.saveRuns({
+      runs: [run("c:a", S0, S0 + 10), run("c:b", S0, S0 + 20), run("c:open", S0, null)],
+      unread: [
+        { fromS: S0, toS: S0 + 10 },
+        { fromS: S0 + 10, toS: S0 + 20 },
+      ],
+      listAtMs: T0,
+    });
+    at(T0 + 30 * DAY + 10_000);
+    expect(store.prune()).toBe(0);
+    at(T0 + 30 * DAY + 15_000);
+    expect(store.prune()).toBe(2);
+    expect(store.runsIn(0, S0 + 100, 10).map((found) => found.id)).toEqual(["c:b", "c:open"]);
+    expect(store.unreadIn(0, S0 + 100)).toEqual([{ fromS: S0 + 10, toS: S0 + 20 }]);
+    at(T0 + 90 * DAY);
+    expect(store.prune()).toBe(2);
+    expect(store.openRuns().map((found) => found.id)).toEqual(["c:open"]);
+  });
+
+  test("at most 5000 are kept: the ones that ended first go, never an open one", () => {
+    const { store, at } = memoryStore();
+    const runs = [run("c:open", S0 - 10, null)];
+    for (let i = 0; i < 5_001; i++) runs.push(run(`c:${i}`, S0 + i, S0 + i + 1));
+    save(store, ...runs);
+    at(T0 + 6_000_000);
+    expect(store.prune()).toBe(2);
+    expect(store.prune()).toBe(0);
+    const left = store.runsIn(0, S0 + 6_000, 10_000).map((found) => found.id);
+    expect(left).toHaveLength(5_000);
+    expect(left.slice(0, 2)).toEqual(["c:open", "c:2"]);
+  });
+
+  test("what is saved together is saved whole or not at all", () => {
+    const { store } = memoryStore();
+    const broken = { ...run("c:b", S0, null), firstSeenS: null as unknown as number };
+    expect(() =>
+      store.saveRuns({ runs: [run("c:a", S0, null), broken], unread: [], listAtMs: T0 }),
+    ).toThrow();
+    expect(store.openRuns()).toEqual([]);
+    expect(store.lastListAtMs()).toBeNull();
   });
 });
 

@@ -4,14 +4,19 @@
 // of its own one row per minute for 48 hours and one row per quarter of an hour
 // for 30 days, each with the lowest, the mean and the highest figure. A sample
 // updates its minute and its quarter in one transaction, so a crash loses at
-// most one sample. The file is disposable: without it only charts are missing.
+// most one sample. The file is disposable: without it only charts and the
+// record of earlier runs are missing.
 //
 // A figure that was not reported is not stored, so a gap stays a gap.
+//
+// The same file keeps the runs (who held the cards when) and the stretches in
+// which nobody read them. What a run is and when it is written is decided in
+// host-monitor-runs.ts; here are only the rows.
 
 import { Database } from "bun:sqlite";
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
-import type { HostHistory, HostSeriesInfo } from "./host-monitor-types";
+import type { HostHistory, HostRun, HostRuns, HostSeriesInfo } from "./host-monitor-types";
 
 export const HOST_MONITOR_FILE = "host-monitor.sqlite";
 /** The example cards record here, never beside real figures. */
@@ -30,6 +35,11 @@ const MINUTES: Tier = { table: "minutes", bucketS: 60, keepS: 48 * 3_600 };
 const QUARTERS: Tier = { table: "quarters", bucketS: 900, keepS: 30 * 86_400 };
 const TIERS = [MINUTES, QUARTERS];
 
+/** Runs and unread stretches stay this long after their end, like the coarsest tier. */
+const RUNS_KEEP_S = QUARTERS.keepS;
+const MAX_RUNS = 5_000;
+const LAST_LIST_KEY = "holdersListAtMs";
+
 export type HostMonitorStore = {
   /** Records one moment; a null is not stored. */
   record(atMs: number, values: Record<string, number | null>): void;
@@ -47,7 +57,32 @@ export type HostMonitorStore = {
   /** A small fact kept beside the history, such as the quiet switch. */
   readState(key: string): string | null;
   writeState(key: string, value: string | null): void;
+  /** The runs without an end. */
+  openRuns(): HostRun[];
+  /** The runs that overlap a range, oldest first; of more than limit those that ended last. */
+  runsIn(fromS: number, toS: number, limit: number): HostRun[];
+  /** The unread stretches that overlap a range, whole, oldest first. */
+  unreadIn(fromS: number, toS: number): HostRuns["unknown"];
+  /** When the last saved list of holders was read, or null before the first. */
+  lastListAtMs(): number | null;
+  /** Writes these together or not at all. A run that is there already is replaced. */
+  saveRuns(saved: { runs: HostRun[]; unread: HostRuns["unknown"]; listAtMs: number }): void;
 };
+
+type RunRow = {
+  id: string;
+  firstSeenS: number;
+  lastSeenS: number;
+  endedAtS: number | null;
+  endedUnseen: number;
+  facts: string;
+};
+const RUN_COLUMNS = `id, first_seen_s AS firstSeenS, last_seen_s AS lastSeenS,
+  ended_at_s AS endedAtS, ended_unseen AS endedUnseen, facts`;
+
+function runOf({ facts, endedUnseen, ...row }: RunRow): HostRun {
+  return { ...JSON.parse(facts), ...row, endedUnseen: endedUnseen === 1 };
+}
 
 type RawSeries = { at: number[]; values: number[] };
 type Columns = {
@@ -85,6 +120,18 @@ function prepareSchema(db: Database): void {
     ) WITHOUT ROWID`);
   }
   db.exec("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  // facts: what nothing is searched by, as JSON (the holder's description, its
+  // cards, its own start, the most memory).
+  db.exec(`CREATE TABLE IF NOT EXISTS runs (
+    id TEXT NOT NULL,
+    first_seen_s INTEGER NOT NULL,
+    last_seen_s INTEGER NOT NULL,
+    ended_at_s INTEGER,
+    ended_unseen INTEGER NOT NULL,
+    facts TEXT NOT NULL,
+    PRIMARY KEY (id, first_seen_s)
+  ) WITHOUT ROWID`);
+  db.exec("CREATE TABLE IF NOT EXISTS unread (from_s INTEGER PRIMARY KEY, to_s INTEGER NOT NULL)");
 }
 
 /** Two decimals are finer than any figure here and keep the answers small. */
@@ -212,6 +259,49 @@ export function createHostMonitorStore({
       }
     }
   });
+
+  const putState = db.query<unknown, [string, string]>(
+    "INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)",
+  );
+  const putRun = db.query<unknown, [string, number, number, number | null, number, string]>(
+    `INSERT OR REPLACE INTO runs (id, first_seen_s, last_seen_s, ended_at_s, ended_unseen, facts)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  );
+  const putUnread = db.query<unknown, [number, number]>(
+    "INSERT OR REPLACE INTO unread (from_s, to_s) VALUES (?, ?)",
+  );
+  const saveRuns = db.transaction(
+    ({ runs, unread, listAtMs }: Parameters<HostMonitorStore["saveRuns"]>[0]) => {
+      for (const { id, firstSeenS, lastSeenS, endedAtS, endedUnseen, ...facts } of runs) {
+        putRun.run(id, firstSeenS, lastSeenS, endedAtS, endedUnseen ? 1 : 0, JSON.stringify(facts));
+      }
+      for (const { fromS, toS } of unread) putUnread.run(fromS, toS);
+      putState.run(LAST_LIST_KEY, String(listAtMs));
+    },
+  );
+
+  /** Deletes up to `left` outdated runs and unread stretches and says how many it deleted. */
+  function pruneRuns(left: number): number {
+    const before = Math.floor(now() / 1000) - RUNS_KEEP_S;
+    const { count } = db.query<{ count: number }, []>("SELECT count(*) AS count FROM runs").get()!;
+    // The first ended come first, so those over the number are the first of them.
+    const runs = db
+      .query<unknown, [number, number, number]>(
+        `DELETE FROM runs WHERE (id, first_seen_s) IN (
+           SELECT id, first_seen_s FROM (
+             SELECT id, first_seen_s, ended_at_s,
+                    row_number() OVER (ORDER BY ended_at_s, first_seen_s) AS place
+             FROM runs WHERE ended_at_s IS NOT NULL
+           ) WHERE ended_at_s < ?1 OR place <= ?2 ORDER BY place LIMIT ?3)`,
+      )
+      .run(before, count - MAX_RUNS, left).changes;
+    const unread = db
+      .query<unknown, [number, number]>(
+        "DELETE FROM unread WHERE from_s IN (SELECT from_s FROM unread WHERE to_s < ? LIMIT ?)",
+      )
+      .run(before, left - runs).changes;
+    return runs + unread;
+  }
 
   function remember(atMs: number, key: string, value: number): void {
     let series = raw.get(key);
@@ -342,6 +432,7 @@ export function createHostMonitorStore({
           left -= outdated.run(id, before, left).changes;
         }
       }
+      if (left > 0) left -= pruneRuns(left);
       return PRUNE_BATCH_ROWS - left;
     },
 
@@ -365,10 +456,46 @@ export function createHostMonitorStore({
       db.exec("PRAGMA synchronous = FULL");
       try {
         if (value === null) db.query("DELETE FROM state WHERE key = ?").run(key);
-        else db.query("INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)").run(key, value);
+        else putState.run(key, value);
       } finally {
         db.exec("PRAGMA synchronous = NORMAL");
       }
     },
+
+    openRuns: () =>
+      db
+        .query<RunRow, []>(
+          `SELECT ${RUN_COLUMNS} FROM runs WHERE ended_at_s IS NULL ORDER BY first_seen_s, id`,
+        )
+        .all()
+        .map(runOf),
+
+    runsIn: (fromS, toS, limit) =>
+      db
+        .query<RunRow, [number, number, number]>(
+          `SELECT * FROM (
+             SELECT ${RUN_COLUMNS} FROM runs
+             WHERE first_seen_s <= ?2 AND (ended_at_s IS NULL OR ended_at_s >= ?1)
+             ORDER BY ended_at_s IS NULL DESC, ended_at_s DESC, first_seen_s DESC LIMIT ?3
+           ) ORDER BY firstSeenS, id`,
+        )
+        .all(fromS, toS, limit)
+        .map(runOf),
+
+    unreadIn: (fromS, toS) =>
+      db
+        .query<{ fromS: number; toS: number }, [number, number]>(
+          "SELECT from_s AS fromS, to_s AS toS FROM unread WHERE from_s < ?2 AND to_s > ?1 ORDER BY from_s",
+        )
+        .all(fromS, toS),
+
+    lastListAtMs: () => {
+      const row = db
+        .query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?")
+        .get(LAST_LIST_KEY);
+      return row ? Number(row.value) : null;
+    },
+
+    saveRuns: (saved) => saveRuns(saved),
   };
 }

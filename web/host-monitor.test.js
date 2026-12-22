@@ -1244,17 +1244,19 @@ describe("the Monitor's window and sheet", () => {
     expect(panel.classList.contains("hidden")).toBe(true);
   });
 
-  test("the view's three requests", async () => {
+  test("the view's four requests", async () => {
     const { log, page, manager } = pageHarness();
     await manager.openMonitorPanel();
     log.length = 0;
     const signal = {};
     await page.options.fetchSummary({ signal });
     await page.options.fetchHistory(["gpu.0.util", "host.cpu"], 900, { signal });
+    await page.options.fetchRuns(900, { signal });
     await page.options.postQuiet(true);
     expect(log).toEqual([
       ["/api/host/summary", { signal }],
       ["/api/host/history?keys=gpu.0.util,host.cpu&rangeS=900", { signal }],
+      ["/api/host/runs?rangeS=900", { signal }],
       [
         "/api/host/quiet",
         {

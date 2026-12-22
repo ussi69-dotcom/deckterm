@@ -172,6 +172,20 @@ describe("example holders", () => {
     expect(next![0]!.startedAtS! - early![0]!.startedAtS!).toBe(SYNTHETIC_CYCLE_MS / 1000);
   });
 
+  test("every cycle has holders of its own, whose ids look like real ones", () => {
+    const seen = new Set<string>();
+    for (let cycle = 0; cycle < 100; cycle++) {
+      const holders = syntheticHolders(START + cycle * SYNTHETIC_CYCLE_MS + 10 * MINUTE);
+      expect(holders.map((holder) => holder.engine)).toEqual(["vLLM", "llama.cpp", null]);
+      for (const { id, container } of holders) {
+        expect(id).toMatch(container ? /^c:[0-9a-f]{64}$/ : /^p:\d+:\d+$/);
+        if (container) expect(id.slice(2, 14)).toBe(container);
+        seen.add(id);
+      }
+    }
+    expect(seen.size).toBe(300);
+  });
+
   test("fewer or more cards than four", () => {
     const at = START + 10 * MINUTE;
     const cardsOf = (cards: number) =>

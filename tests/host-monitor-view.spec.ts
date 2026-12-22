@@ -117,8 +117,46 @@ const exampleHolders = () => ({
   ],
 });
 
+// Over the last `rangeS` seconds: a run on two cards that is still held, two in
+// a row on the third, one that ended on the fourth, and a stretch in the
+// middle in which nothing was read.
+const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
+  const at = (share: number) => Math.round(endS - (1 - share) * rangeS);
+  const run = (id: string, cards: number[], from: number, to: number | null) => ({
+    id: `c:${id}`,
+    kind: "container",
+    container: "3f2a9c1d7b4e",
+    account: "root",
+    own: false,
+    engine: "vLLM",
+    model: "example-org/example-model-70b",
+    program: "python3",
+    settings: [] as { name: string; value: string }[],
+    cards,
+    startedAtS: null as number | null,
+    firstSeenS: at(from),
+    lastSeenS: at(to ?? 1),
+    endedAtS: to === null ? null : at(to),
+    endedUnseen: false,
+    peakMemoryBytes: (to === null ? null : 40 * GIB) as number | null,
+  });
+  return {
+    fromS: endS - rangeS,
+    toS: endS,
+    runs: [
+      run("whole", [0, 1], -1, null),
+      run("first", [2], 0.1, 0.4),
+      run("ended", [3], 0.2, 0.3),
+      run("second", [2], 0.4, null),
+    ],
+    truncated: false,
+    unknown: [{ fromS: at(0.5), toS: at(0.6) }],
+  };
+};
+
 const history = (keys: string[], rangeS: number) => {
-  const stepS = rangeS <= 3600 ? 5 : rangeS <= 48 * 3600 ? 60 : 900;
+  // Sixty steps over the whole range, as the server's answer covers all of it.
+  const stepS = rangeS / 60;
   const end = Math.floor(Date.now() / 1000 / stepS) * stepS;
   const t = Array.from({ length: 60 }, (_, i) => end - (59 - i) * stepS);
   return {
@@ -146,6 +184,9 @@ test.describe("the Monitor", () => {
   let offered = true;
   // Who holds the cards; undefined: a server that does not send the field.
   let holders: ReturnType<typeof exampleHolders> | null | undefined;
+  // The answer about the runs; null: a server without the route.
+  let runs: ((rangeS: number) => ReturnType<typeof exampleRuns>) | null = null;
+  let askedRuns: number[] = [];
   let summaries = 0;
   let asked: { keys: string[]; rangeS: number }[] = [];
   let quiet: { body: unknown; header: string | undefined }[] = [];
@@ -153,6 +194,8 @@ test.describe("the Monitor", () => {
   test.beforeEach(async ({ page }) => {
     offered = true;
     holders = undefined;
+    runs = null;
+    askedRuns = [];
     summaries = 0;
     asked = [];
     quiet = [];
@@ -171,6 +214,16 @@ test.describe("the Monitor", () => {
         const rangeS = Number(query.get("rangeS"));
         asked.push({ keys, rangeS });
         return route.fulfill({ json: history(keys, rangeS) });
+      },
+    );
+    await page.route(
+      (url) => url.pathname === "/api/host/runs",
+      (route) => {
+        const rangeS = Number(new URL(route.request().url()).searchParams.get("rangeS"));
+        askedRuns.push(rangeS);
+        return runs
+          ? route.fulfill({ json: runs(rangeS) })
+          : route.fulfill({ status: 404, json: { error: "Not found" } });
       },
     );
     await page.route(
@@ -346,6 +399,132 @@ test.describe("the Monitor", () => {
       await expect(surface(page).locator(".host-monitor-holders")).toBeHidden();
     });
 
+    test("the runs stand on a lane per card, and the ended ones in a list behind a line", async ({ page }) => {
+      runs = exampleRuns;
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const band = surface(page).locator(".host-monitor-runs");
+      await expect(band).toBeVisible();
+      await expect(band.locator(".host-monitor-run-card")).toHaveText(["●GPU 0", "■GPU 1", "▲GPU 2", "◆GPU 3"]);
+      const lane = (index: number) => band.locator(".host-monitor-run-track").nth(index);
+      const segments = (index: number) => lane(index).locator(".host-monitor-run-segment");
+      for (const [index, count] of [1, 1, 2, 1].entries()) await expect(segments(index)).toHaveCount(count);
+      await expect(segments(0)).toHaveText("vLLM · example-model-70b");
+      await expect(segments(0)).toHaveAttribute("title", /on GPU 0 and GPU 1\. .*still running\. Began before this range\.$/);
+      await expect(band.locator(".host-monitor-run-gap")).toHaveCount(4);
+      await expect(band.locator(".host-monitor-runs-key")).toBeVisible();
+
+      // Places in the lane: the whole of it, and two runs with a gap between.
+      const box = async (locator: ReturnType<typeof lane>) => (await locator.boundingBox())!;
+      const track = await box(lane(0));
+      const whole = await box(segments(0));
+      expect(Math.abs(whole.x - track.x)).toBeLessThan(2);
+      expect(Math.abs(whole.x + whole.width - track.x - track.width)).toBeLessThan(2);
+      const share = (x: number) => (x - track.x) / track.width;
+      // What was not read covers its lane from top to bottom, and nothing else.
+      const gap = await box(lane(0).locator(".host-monitor-run-gap"));
+      expect(Math.abs(gap.y - track.y)).toBeLessThan(1);
+      expect(Math.abs(gap.height - track.height)).toBeLessThan(1);
+      const second = await box(segments(2).nth(1));
+      expect(share(second.x)).toBeGreaterThan(0.33);
+      expect(share(second.x)).toBeLessThan(0.47);
+      expect(share(second.x + second.width)).toBeGreaterThan(0.99);
+
+      // The list is closed until its line is pressed.
+      const line = band.getByRole("button", { name: "Earlier runs (2)" });
+      const table = surface(page).getByRole("table", { name: "Earlier runs" });
+      await expect(line).toHaveAttribute("aria-expanded", "false");
+      await expect(table).toBeHidden();
+      await line.click();
+      await expect(line).toHaveAttribute("aria-expanded", "true");
+      await expect(table).toBeVisible();
+      const rows = surface(page).locator(".host-monitor-earlier-run");
+      await expect(rows).toHaveCount(2);
+      const cell = (row: number, part: string) => rows.nth(row).locator(`[data-part="${part}"]`);
+      await expect(cell(0, "cards")).toHaveText("▲GPU 2");
+      await expect(cell(1, "cards")).toHaveText("◆GPU 3");
+      await expect(cell(1, "model")).toHaveText("example-org/example-model-70b");
+      await expect(cell(1, "memory")).toHaveText("40 GiB");
+      await expect(surface(page).locator(".host-monitor-more-runs")).toBeHidden();
+
+      // Both ways: a segment marks its row, a row its segment.
+      await segments(3).hover();
+      await expect(rows.nth(1)).toHaveAttribute("data-lit", "true");
+      await expect(rows.nth(0)).toHaveAttribute("data-lit", "false");
+      await rows.nth(0).hover();
+      await expect(segments(2).nth(0)).toHaveAttribute("data-lit", "true");
+      await expect(segments(3)).toHaveAttribute("data-lit", "false");
+
+      // The moment under a chart's cursor is a line across the lanes.
+      const moment = band.locator(".host-monitor-run-cursor");
+      await expect(moment).toBeHidden();
+      await panel(page, "gpus.util").locator(".u-over").hover();
+      await expect(moment).toBeVisible();
+
+      // One card alone has one lane.
+      await surface(page).locator(".host-monitor-mode").selectOption("3");
+      await expect(band.locator(".host-monitor-run-track")).toHaveCount(1);
+      await expect(segments(0)).toHaveCount(1);
+
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+    });
+
+    test("the band is one stop for the keyboard, and selecting an ended run opens its row", async ({ page }) => {
+      runs = exampleRuns;
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const band = surface(page).locator(".host-monitor-runs");
+      const segment = (card: number, place = 0) =>
+        band.locator(".host-monitor-run-track").nth(card).locator(".host-monitor-run-segment").nth(place);
+      await expect(band.locator(".host-monitor-run-segment")).toHaveCount(5);
+      await expect(band.locator('.host-monitor-run-segment[tabindex="0"]')).toHaveCount(1);
+      await segment(0).focus();
+      await page.keyboard.press("ArrowDown");
+      await expect(segment(1)).toBeFocused();
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Home");
+      await expect(segment(2)).toBeFocused();
+      await page.keyboard.press("End");
+      await expect(segment(2, 1)).toBeFocused();
+      await page.keyboard.press("ArrowLeft");
+      await expect(segment(2)).toBeFocused();
+      await expect(band.locator('.host-monitor-run-segment[tabindex="0"]')).toHaveCount(1);
+      await expect(band.locator(".host-monitor-run-text")).toHaveText((await segment(2).getAttribute("title"))!);
+
+      const rows = surface(page).locator(".host-monitor-earlier-run");
+      await expect(rows.first()).toBeHidden();
+      await page.keyboard.press("Enter");
+      await expect(rows.first()).toBeInViewport();
+      await expect(rows.first()).toHaveAttribute("data-lit", "true");
+      // Tab leaves the band.
+      await page.keyboard.press("Tab");
+      await expect(band.locator(".host-monitor-runs-toggle")).toBeFocused();
+    });
+
+    test("another range asks for its runs, and an empty one says so", async ({ page }) => {
+      runs = (rangeS) => ({ ...exampleRuns(rangeS), ...(rangeS === 900 ? {} : { runs: [], unknown: [] }) });
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await expect.poll(() => askedRuns).toEqual([900]);
+      await surface(page).getByRole("radio", { name: "24 h" }).click();
+      await expect.poll(() => askedRuns).toEqual([900, 86400]);
+      const band = surface(page).locator(".host-monitor-runs");
+      await expect(band.locator(".host-monitor-runs-message")).toHaveText("No run in this range");
+      await expect(band.locator(".host-monitor-run-lanes")).toBeHidden();
+      await expect(band.locator(".host-monitor-runs-toggle")).toBeHidden();
+    });
+
+    test("a server without the runs is asked once and shows nothing of them", async ({ page }) => {
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await expect.poll(() => askedRuns.length).toBe(1);
+      await surface(page).getByRole("radio", { name: "1 h", exact: true }).click();
+      await expect.poll(() => asked.at(-1)?.rangeS).toBe(3600);
+      expect(askedRuns).toEqual([900]);
+      await expect(surface(page).locator(".host-monitor-runs")).toBeHidden();
+    });
+
     for (const [name, close] of [
       ["the title bar's button", (page: Page) => surfaceWindow(page).locator(".surface-window-close").click()],
       ["Escape", (page: Page) => page.keyboard.press("Escape")],
@@ -403,6 +582,7 @@ test.describe("the Monitor", () => {
     });
 
     test("the action opens a full-height sheet, and closing it ends the requests", async ({ page }) => {
+      runs = exampleRuns;
       await open(page);
       await openToolsSheet(page);
       await page.locator("#tools-sheet-monitor").tap();
@@ -438,6 +618,17 @@ test.describe("the Monitor", () => {
       await expect(held).toHaveCount(3);
       const widths = await held.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().width));
       expect(Math.max(...widths)).toBeLessThanOrEqual(390);
+
+      // So are the earlier runs, and the lanes keep inside it too.
+      const lanes = surface(page).locator(".host-monitor-run-track");
+      await expect(lanes).toHaveCount(4);
+      await surface(page).locator(".host-monitor-runs-toggle").tap();
+      await expect(surface(page).locator(".host-monitor-earlier-run").first()).toBeVisible();
+      const inner = await surface(page)
+        .locator(".host-monitor-earlier-run, .host-monitor-run-track")
+        .evaluateAll((els) => els.map((el) => el.getBoundingClientRect().right));
+      expect(inner.length).toBe(6);
+      expect(Math.max(...inner)).toBeLessThanOrEqual(390);
 
       // A phone has the ranges as a menu.
       await surface(page).locator(".host-monitor-range-menu").selectOption("3600");

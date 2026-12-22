@@ -12,6 +12,9 @@
 // queries the cards. The switch is kept beside the history and read back at the
 // next start; whether it could be written down is part of every answer.
 //
+// Every list of holders also goes into the record of runs (host-monitor-runs.ts),
+// which is kept in the same file.
+//
 // Nothing a provider, the store or a host read throws reaches the caller; it
 // is logged, and the figure is missing.
 
@@ -21,6 +24,7 @@ import { join } from "node:path";
 import { logFailure as logFailureLine, type FailureLogger } from "../failure-log";
 import { cpuUsagePercentBetween, sampleCpuTimes, type CpuTimes } from "./cpu-usage";
 import { createNvidiaSmiProvider, findNvidiaSmi } from "./host-monitor-nvidia";
+import { createHostRunsRecord, type HostRunsRecord } from "./host-monitor-runs";
 import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
@@ -36,6 +40,7 @@ import type {
   HostHolders,
   HostQuietResult,
   HostReading,
+  HostRuns,
   HostSeriesInfo,
   HostSeriesKind,
   HostSummary,
@@ -56,6 +61,8 @@ export type HostMonitor = {
   stop(): Promise<void>;
   summary(opts: { mayQuiet: boolean }): HostSummary;
   history(keys: string[], rangeS: number): HostHistory;
+  /** Who held the cards when, as far as the record knows. */
+  runs(rangeS: number): HostRuns;
   /**
    * Resolves when the reader has ended (or runs again), at the latest after
    * stopWaitMs; quietState says how far it came.
@@ -244,6 +251,12 @@ export function hostSeriesInfo(key: string, latest: Latest): HostSeriesInfo {
   return { key, kind, top, limit };
 }
 
+/** The range of a request in seconds, an hour by default; null when it is not one. */
+export function parseHostRangeS(rangeS: string | undefined): number | null {
+  const range = rangeS === undefined ? 3_600 : /^\d{1,7}$/.test(rangeS) ? Number(rangeS) : NaN;
+  return range >= 60 && range <= 2_592_000 ? range : null;
+}
+
 /** Checks the query of GET /api/host/history. */
 export function parseHostHistoryQuery(
   keys: string | undefined,
@@ -253,8 +266,8 @@ export function parseHostHistoryQuery(
   if (list.length > 16 || !list.every((key) => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(key))) {
     return { ok: false, error: "invalid_keys" };
   }
-  const range = rangeS === undefined ? 3_600 : /^\d{1,7}$/.test(rangeS) ? Number(rangeS) : NaN;
-  if (!(range >= 60 && range <= 2_592_000)) return { ok: false, error: "invalid_range" };
+  const range = parseHostRangeS(rangeS);
+  if (range === null) return { ok: false, error: "invalid_range" };
   return { ok: true, keys: [...new Set(list)], rangeS: range };
 }
 
@@ -380,6 +393,7 @@ export function createHostMonitor({
   let gpusAtMs: number | null = null;
   const holdersEveryMs = Math.max(HOLDERS_MIN_INTERVAL_MS, intervalMs);
   let holders: HostHolders | null = null;
+  let runsRecord: HostRunsRecord | null = null;
   let savedCards: string | null = null;
   let error: string | null = null;
   let quietSinceMs: number | null = null;
@@ -482,7 +496,10 @@ export function createHostMonitor({
         },
         holdersEveryMs,
         onHolders: (newest) => {
-          if (current()) holders = newest;
+          if (!current()) return;
+          holders = newest;
+          // A list that could not be read says nothing about any run.
+          if (newest) attempt("the runs were not recorded", () => runsRecord?.record(newest));
         },
       });
     } catch (err) {
@@ -615,6 +632,15 @@ export function createHostMonitor({
     }
   }
 
+  function openRunsRecord(): void {
+    const opened = store;
+    if (!opened) return;
+    runsRecord =
+      attempt("the record of runs could not be read", () =>
+        createHostRunsRecord({ store: opened, holdersEveryMs, now }),
+      ) ?? null;
+  }
+
   return {
     mode,
 
@@ -623,6 +649,7 @@ export function createHostMonitor({
       running = true;
       error = null;
       openStore();
+      openRunsRecord();
       recallCards();
       prune();
       sampleHost();
@@ -643,6 +670,8 @@ export function createHostMonitor({
       settleProvider();
       for (const timer of repeats) clearRepeat(timer);
       repeats = [];
+      attempt("the last of the runs was not saved", () => runsRecord?.flush());
+      runsRecord = null;
       const closing = store;
       store = null;
       attempt("the history file was not closed", () => closing?.close());
@@ -683,6 +712,15 @@ export function createHostMonitor({
           series: keys.map((key) => ({ ...info(key), avg: [] })),
         }
       );
+    },
+
+    runs(rangeS) {
+      const answer = attempt("the runs could not be read", () => runsRecord?.query(rangeS));
+      if (answer) return answer;
+      // Without the record nothing is known of the range, which is not "no run".
+      const toS = Math.floor(now() / 1000);
+      const fromS = toS - rangeS;
+      return { fromS, toS, runs: [], truncated: false, unknown: [{ fromS, toS }] };
     },
 
     async setQuiet(quiet) {

@@ -125,6 +125,14 @@ second query of the cards: one short run of `nvidia-smi` at most every 15 second
 rarer (one more run after a start and when a card appears, to find the cards' positions). A pause stops it with the
 rest. While it is not known, the summary says so (`holders` is `null`); an empty list means the cards are free.
 
+From those lists the monitor keeps a record of **runs**: who held which cards from when to when, and the most memory
+held (`docs/plans/2026-12-22-host-monitor-runs-design.md`). `GET /api/host/runs?rangeS=3600` (60 seconds to 30 days,
+an hour by default) answers with the runs that overlap the range, at most 200, and with the stretches in which the
+holders were not read (`unknown`: a pause, a restart, failed reads, the time before the record began); it is open to
+those who may read the history. The record is in the same file as the history and causes no query of the cards. A run is
+kept for 30 days after its end, at most 5000 of them; its times are exact to one interval of the list, and a run
+shorter than that can be missed.
+
 Legacy compatibility note:
 
 - The OpenCode proxy routes were removed in June 2026 (OpenCode is not part of the DeckTerm workflow). The `OPENCODE_WEB_*` env var names remain for deployment compatibility: they configure DeckTerm itself (debug logging, terminal caps, rate limits), not OpenCode.

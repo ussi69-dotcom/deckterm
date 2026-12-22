@@ -7,12 +7,22 @@
 // While it is open and the page visible it asks for the summary every sample
 // interval and for history as often as the range has new points. The server
 // answers from what it recorded; nothing here causes a query of the cards.
+// With the history it asks which runs held the cards (design:
+// docs/plans/2026-12-22-host-monitor-runs-design.md).
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported object below.
 (function () {
   // Until the first summary says how often the server samples.
   const DEFAULT_INTERVAL_MS = 5000;
+  // The runs change with the lists of holders, which are read about this often.
+  const RUNS_EVERY_MS = 15_000;
+  // A timer that fires a little early must not cost a whole interval.
+  const TIMER_SLACK_MS = 200;
+  // How many earlier runs the table shows, and how many each press adds.
+  const RUN_ROWS = 10;
+  // The room left beside a row that is scrolled to.
+  const REVEAL_MARGIN_PX = 12;
   // How long the panel a toolbar figure led to stays outlined.
   const CALLED_MS = 1600;
 
@@ -20,6 +30,9 @@
   const OFF_TEXT = "The host monitor is off on this server.";
   const CONFIRM_TEXT =
     "This pauses GPU readings for everyone and leaves a gap in the history. The server's own figures go on.";
+  const RUNS_FAILED_TEXT = "The runs could not be read. Trying again.";
+  const RUNS_SENTENCE =
+    "From the list of holders, read every few seconds: times are that exact, and a very short run can be missing.";
   const NO_ANSWER_TEXT = "The switch got no answer from the server. Try again.";
 
   // What a card and all cards together report while nothing reads them.
@@ -45,6 +58,17 @@
     ["container", "Container"],
     ["running", "Running"],
     ["settings", "Settings"],
+  ];
+
+  // The same for the table of earlier runs.
+  const RUN_COLUMNS = [
+    ["who", "Run"],
+    ["model", "Model"],
+    ["cards", "Cards"],
+    ["started", "Started"],
+    ["ended", "Ended"],
+    ["duration", "Duration"],
+    ["memory", "Most memory"],
   ];
 
   // A summary as the server gives it once the reader has stopped: names,
@@ -106,12 +130,15 @@
   //   root: an empty element that gives the view its size;
   //   fetchSummary({ signal }), fetchHistory(keys, rangeS, { signal }),
   //   postQuiet(quiet): answers as fetch() gives them;
+  //   fetchRuns(rangeS, { signal }): the same for the runs; without it, or when
+  //   the server has no such route, the view shows nothing of them;
   //   onState(line): the state line changed ({ kind, text, demo, error };
   //   kind "ended": this person or this server has no Monitor).
   function createHostMonitorView({
     root,
     fetchSummary,
     fetchHistory,
+    fetchRuns = null,
     postQuiet,
     createChart = window.HostChart.createChart,
     setTimer = (fn, ms) => setTimeout(fn, ms),
@@ -124,12 +151,15 @@
     const data = resolveData();
     const summaryRequest = createRequest();
     const historyRequest = createRequest();
+    const runsRequest = createRequest();
     const quietRequest = createRequest();
 
     // The elements in the page; null while closed.
     let ui = null;
     // The one line that is left when there is nothing to show for good.
     let ended = null;
+    // This server does not tell the runs; that stays so until the page is loaded anew.
+    let noRuns = fetchRuns === null;
     let pollTimer = null;
     // The pause the waiting timer was set with.
     let pollEveryMs = null;
@@ -146,6 +176,21 @@
     let historyKeys;
     let historyFailed;
     let historyAskedAtMs;
+    // The newest answer about the runs, and the range it is for.
+    let runs;
+    let runsRangeS;
+    let runsFailed;
+    let runsAskedAtMs;
+    let runsAskedRangeS;
+    // The run under the pointer and the one with the focus, by key, or null.
+    let hoveredRun;
+    let focusedRun;
+    // The segment that is the band's one stop for the Tab key: { index, key,
+    // left, width } of its lane, its run and its place; null before the first.
+    let runStop;
+    // The list of earlier runs: whether it is open, and how many rows it has.
+    let earlierOpen;
+    let runRowsShown;
     let mode;
     let rangeS;
     let highlighted;
@@ -165,6 +210,16 @@
       historyKeys = [];
       historyFailed = false;
       historyAskedAtMs = -Infinity;
+      runs = null;
+      runsRangeS = null;
+      runsFailed = false;
+      runsAskedAtMs = -Infinity;
+      runsAskedRangeS = null;
+      hoveredRun = null;
+      focusedRun = null;
+      runStop = null;
+      earlierOpen = false;
+      runRowsShown = RUN_ROWS;
       mode = "cards";
       rangeS = data.RANGES.find((range) => range.initial).seconds;
       highlighted = null;
@@ -222,6 +277,7 @@
         return;
       }
       historyAskedAtMs = now();
+      if (runsDue()) void askRuns();
       const askedRangeS = rangeS;
       const askedKeys = Object.values(keysNow()).flat();
       const asking = historyRequest.send((signal) =>
@@ -249,6 +305,30 @@
         ui.view.dataset.fade = ui.view.dataset.fade === "a" ? "b" : "a";
       }
       drawHistory();
+    }
+
+    // For another range at once; for the same one not faster than it changes.
+    function runsDue() {
+      if (noRuns || cards().length === 0) return false;
+      if (runsAskedRangeS !== rangeS) return true;
+      return !runsRequest.busy() && now() - runsAskedAtMs >= RUNS_EVERY_MS - TIMER_SLACK_MS;
+    }
+
+    async function askRuns() {
+      const askedRangeS = rangeS;
+      runsAskedAtMs = now();
+      runsAskedRangeS = askedRangeS;
+      const answers = await runsRequest.send((signal) => [fetchRuns(askedRangeS, { signal })]);
+      if (!answers || !ui) return;
+      if (refused(answers)) return finish(REFUSED_TEXT);
+      const [{ ok, status, body }] = answers;
+      noRuns = status === 404;
+      runsFailed = !ok || !Array.isArray(body?.runs);
+      if (!runsFailed) {
+        runs = body;
+        runsRangeS = askedRangeS;
+      }
+      drawRuns();
     }
 
     // The lines of another range must not stand under the one that is chosen
@@ -280,6 +360,8 @@
       if (summary) drawState();
       if (!summaryRequest.busy()) void askSummary();
       if (summary && !historyRequest.busy() && historyDue()) void askHistory();
+      // The history of a long range is asked for too rarely to try again with it.
+      if (runsFailed && runsDue()) void askRuns();
     }
 
     const mayQuiet = () => Boolean(summary?.mayQuiet) && summary.provider !== "none";
@@ -339,6 +421,41 @@
       el.setAttribute("data-lucide", name);
       el.setAttribute("aria-hidden", "true");
       return el;
+    }
+
+    // A card as it is named everywhere: its mark in its colour, then its number.
+    function cardName(name, { mark, token, label }) {
+      const el = element("span", name);
+      const sign = element("span", "mark", mark);
+      sign.style.color = `var(${token})`;
+      el.append(sign, element("span", `${name}-label`, label));
+      return el;
+    }
+
+    // Calls set(true) while el is pointed at or has the focus.
+    function onPoint(el, set) {
+      for (const type of ["mouseenter", "focus"]) el.addEventListener(type, () => set(true));
+      for (const type of ["mouseleave", "blur"]) el.addEventListener(type, () => set(false));
+    }
+
+    // Brings the elements in parent in line with keys. An element stays the
+    // same for as long as its key is there, and only a change of order moves
+    // one: a moved element would lose the keyboard's focus.
+    //   shown: key -> { el, ... } of what is there; build(key) makes a new one.
+    function arrange(parent, shown, keys, build) {
+      const wanted = new Set(keys);
+      for (const [key, { el }] of shown) {
+        if (wanted.has(key)) continue;
+        el.remove();
+        shown.delete(key);
+      }
+      return keys.map((key, place) => {
+        const entry = shown.get(key) ?? build(key);
+        shown.set(key, entry);
+        const there = parent.children[place];
+        if (there !== entry.el) parent.insertBefore(entry.el, there ?? null);
+        return entry;
+      });
     }
 
     // Writing the same text again would still make the browser lay it out.
@@ -489,46 +606,135 @@
       return el;
     }
 
-    function buildHolders() {
-      ui.holders = element("section", "holders");
-      ui.holders.hidden = true;
-      ui.holders.setAttribute("role", "group");
-      ui.holders.setAttribute("aria-label", "Who holds the cards");
-      const header = element("div", "holders-header");
-      ui.holdersNote = element("span", "holders-note");
-      header.append(element("h3", "holders-title", "Holders"), ui.holdersNote);
-      const table = tablePart("table", "holders-table", "table");
-      table.setAttribute("aria-label", "Holders");
-      const head = tablePart("thead", "holders-head", "rowgroup");
-      const names = tablePart("tr", "holders-names", "row");
+    // A section with a heading, hidden until there is something to say.
+    function buildSection(name, title, label) {
+      const el = element("section", name);
+      el.hidden = true;
+      el.setAttribute("role", "group");
+      el.setAttribute("aria-label", label);
+      const header = element("div", `${name}-header`);
+      const note = element("span", `${name}-note`);
+      header.append(element("h3", `${name}-title`, title), note);
+      el.append(header);
+      return { el, header, note };
+    }
+
+    // name: of the parts of the table; cell: of the cells in its head.
+    function buildTable(name, cell, label, columns) {
+      const table = tablePart("table", `${name}-table`, "table");
+      table.setAttribute("aria-label", label);
+      const head = tablePart("thead", `${name}-head`, "rowgroup");
+      const names = tablePart("tr", `${name}-names`, "row");
       names.append(
-        ...HOLDER_COLUMNS.map(([part, label]) => {
-          const cell = tablePart("th", "holder-head", "columnheader");
-          cell.dataset.part = part;
-          cell.textContent = label;
-          return cell;
+        ...columns.map(([part, text]) => {
+          const el = tablePart("th", cell, "columnheader");
+          el.dataset.part = part;
+          el.textContent = text;
+          return el;
         }),
       );
       head.append(names);
-      ui.holderList = tablePart("tbody", "holders-list", "rowgroup");
-      table.append(head, ui.holderList);
-      ui.holders.append(header, table);
-      return ui.holders;
+      const list = tablePart("tbody", `${name}-list`, "rowgroup");
+      table.append(head, list);
+      return { table, list };
+    }
+
+    // A row with an empty cell per column, by the column's part.
+    function buildRow(name, cell, columns) {
+      const el = tablePart("tr", name, "row");
+      el.tabIndex = 0;
+      const row = { el };
+      for (const [part, label] of columns) {
+        row[part] = tablePart("td", `${cell}-${part}`, "cell");
+        row[part].dataset.part = part;
+        // The header of the column, for the narrow window's cards.
+        row[part].dataset.label = label;
+        el.append(row[part]);
+      }
+      return row;
+    }
+
+    function buildHolders() {
+      const { el, note } = buildSection("holders", "Holders", "Who holds the cards");
+      const { table, list } = buildTable("holders", "holder-head", "Holders", HOLDER_COLUMNS);
+      Object.assign(ui, { holders: el, holdersNote: note, holderList: list });
+      el.append(table);
+      return el;
+    }
+
+    // The runs that ended, behind a line that opens them.
+    function buildEarlier() {
+      ui.runsToggle = button("runs-toggle", "", () => {
+        earlierOpen = !earlierOpen;
+        drawPlaces();
+      });
+      ui.runsToggleText = element("span", "runs-toggle-text");
+      ui.runsToggle.append(icon("chevron-right", "▸"), ui.runsToggleText);
+      ui.earlier = element("div", "earlier");
+      ui.earlier.id = "host-monitor-earlier";
+      ui.runsToggle.setAttribute("aria-controls", ui.earlier.id);
+      const { table, list } = buildTable("earlier", "earlier-cell", "Earlier runs", RUN_COLUMNS);
+      ui.earlierList = list;
+      ui.moreRuns = button("more-runs", "Show more", showMoreRuns);
+      ui.earlier.append(table, ui.moreRuns);
+      return [ui.runsToggle, ui.earlier];
+    }
+
+    // The band: a lane per card on the time of the charts, with a segment per
+    // run, and the line under the charts' cursor over all of them.
+    function buildRuns() {
+      const { el, header, note } = buildSection("runs", "Runs", "Runs on the cards over time");
+      ui.runsKey = element("span", "runs-key", "Not read");
+      header.append(ui.runsKey);
+      ui.runsMessage = element("p", "runs-message");
+      ui.runLanes = element("div", "run-lanes");
+      ui.laneList = element("div", "run-list");
+      // Plain groups: the arrow keys work here without a role that promises more.
+      ui.laneList.setAttribute("role", "group");
+      ui.laneList.setAttribute("aria-label", "Runs per card");
+      ui.laneList.addEventListener("keydown", onRunKey);
+      const over = element("div", "run-over");
+      over.setAttribute("aria-hidden", "true");
+      ui.runCursor = element("span", "run-cursor");
+      ui.runCursor.hidden = true;
+      over.append(ui.runCursor);
+      const edges = element("div", "run-edges");
+      ui.runEdges = [element("span", "run-edge"), element("span", "run-edge")];
+      edges.append(...ui.runEdges);
+      ui.runText = element("p", "run-text", RUNS_SENTENCE);
+      const plot = element("div", "run-plot");
+      plot.append(ui.laneList, over);
+      ui.runLanes.append(plot, edges, ui.runText);
+      Object.assign(ui, { runs: el, runsNote: note });
+      el.append(ui.runsMessage, ui.runLanes, ...buildEarlier());
+      return el;
     }
 
     function build() {
-      ui = { panels: new Map(), tiles: new Map(), rows: new Map(), error: "" };
+      ui = {
+        panels: new Map(),
+        tiles: new Map(),
+        rows: new Map(),
+        lanes: new Map(),
+        // The lanes from top to bottom, and the keys of all earlier runs.
+        laneOrder: [],
+        earlierRows: new Map(),
+        earlierKeys: [],
+        runTexts: new Map(),
+        error: "",
+      };
       ui.view = element("div", "view");
-      const bar = element("div", "bar");
-      bar.append(buildStatus(), buildQuiet(), buildControls(), buildConfirm());
+      ui.bar = element("div", "bar");
+      ui.bar.append(buildStatus(), buildQuiet(), buildControls(), buildConfirm());
       ui.tileRow = element("div", "tiles", "Loading");
       ui.gpuPanels = element("div", "gpu-panels");
       ui.gpuPanels.append(...data.PANELS.filter((panel) => !data.isServerPanel(panel)).map(buildPanel));
       const charts = element("div", "charts");
       charts.append(ui.gpuPanels, buildServer());
       const content = element("div", "content");
-      content.append(ui.tileRow, buildHolders(), charts);
-      ui.view.append(bar, content);
+      // The band is next to the charts: they share the time and the cursor.
+      content.append(ui.tileRow, buildHolders(), buildRuns(), charts);
+      ui.view.append(ui.bar, content);
       ui.view.addEventListener("keydown", onKeydown);
       ui.view.addEventListener("click", (event) => {
         if (!ui?.quiet.contains(event.target)) closeMenu();
@@ -596,6 +802,11 @@
       const serverEnlarged = enlarged !== null && data.isServerPanel(data.panelForSeries(enlarged));
       ui.tileRow.hidden = none || enlarged !== null;
       ui.holders.hidden = ui.tileRow.hidden || ui.rows.size === 0;
+      ui.runsToggle.hidden = ui.earlierRows.size === 0;
+      ui.runsToggle.setAttribute("aria-expanded", String(earlierOpen));
+      ui.earlier.hidden = ui.runsToggle.hidden || !earlierOpen;
+      // Nothing before the first answer: the server may not know the runs.
+      ui.runs.hidden = ui.tileRow.hidden || noRuns || (runs === null && !runsFailed);
       ui.gpuPanels.hidden = none || serverEnlarged;
       ui.server.hidden = enlarged !== null && !serverEnlarged;
       for (const [series, { el }] of ui.panels) el.hidden = enlarged !== null && enlarged !== series;
@@ -603,10 +814,7 @@
 
     function buildTile(index) {
       const el = button("tile", "", () => setMode(mode === index ? "cards" : index));
-      el.addEventListener("mouseenter", () => setHighlight(index));
-      el.addEventListener("mouseleave", () => setHighlight(null));
-      el.addEventListener("focus", () => setHighlight(index));
-      el.addEventListener("blur", () => setHighlight(null));
+      onPoint(el, (on) => setHighlight(on ? index : null));
       const tile = { el };
       const { mark, token } = data.cardStyle(index);
       const head = element("span", "tile-head");
@@ -705,25 +913,12 @@
     }
 
     function buildHolderRow(id) {
-      const el = tablePart("tr", "holder", "row");
-      el.tabIndex = 0;
-      const point = (next) => () => {
-        pointedHolder = next;
+      const row = buildRow("holder", "holder", HOLDER_COLUMNS);
+      Object.assign(row, { indexes: [], cardMemory: [], shownCards: "", shownSettings: "[]" });
+      onPoint(row.el, (on) => {
+        pointedHolder = on ? id : null;
         drawMarks();
-      };
-      el.addEventListener("mouseenter", point(id));
-      el.addEventListener("mouseleave", point(null));
-      el.addEventListener("focus", point(id));
-      el.addEventListener("blur", point(null));
-      const row = { el, indexes: [], cardMemory: [], shownCards: "", shownSettings: "[]" };
-      for (const [part, label] of HOLDER_COLUMNS) {
-        const cell = tablePart("td", `holder-${part}`, "cell");
-        cell.dataset.part = part;
-        // The header of the column, for the narrow window's cards.
-        cell.dataset.label = label;
-        row[part] = cell;
-        el.append(cell);
-      }
+      });
       row.name = element("span", "holder-name");
       row.own = element("span", "holder-own", "you");
       row.own.title = "The account DeckTerm runs as";
@@ -739,11 +934,9 @@
         row.indexes = indexes;
         row.cardMemory = held.map(() => element("span", "holder-card-memory"));
         row.cards.replaceChildren(
-          ...held.map(({ mark, token, label }, place) => {
-            const el = element("span", "holder-card");
-            const sign = element("span", "mark", mark);
-            sign.style.color = `var(${token})`;
-            el.append(sign, element("span", "holder-card-label", label), row.cardMemory[place]);
+          ...held.map((card, place) => {
+            const el = cardName("holder-card", card);
+            el.append(row.cardMemory[place]);
             return el;
           }),
         );
@@ -765,24 +958,14 @@
       );
     }
 
-    // A row stays the same element for as long as its holder lives, and only a
-    // change of order moves one: a moved row would lose the keyboard's focus.
     function drawHolders() {
       const holders = summary?.holders;
       const next = data.holderRows(holders);
-      const ids = new Set(next.map(({ id }) => id));
-      for (const [id, { el }] of ui.rows) {
-        if (ids.has(id)) continue;
-        el.remove();
-        ui.rows.delete(id);
-        // Nothing says that the pointer left a row that is gone.
-        if (pointedHolder === id) pointedHolder = null;
-      }
+      const rows = arrange(ui.holderList, ui.rows, next.map(({ id }) => id), buildHolderRow);
+      // Nothing says that the pointer left a row that is gone.
+      if (!ui.rows.has(pointedHolder)) pointedHolder = null;
       next.forEach((holder, place) => {
-        const row = ui.rows.get(holder.id) ?? buildHolderRow(holder.id);
-        ui.rows.set(holder.id, row);
-        const there = ui.holderList.children[place];
-        if (there !== row.el) ui.holderList.insertBefore(row.el, there ?? null);
+        const row = rows[place];
         for (const part of ["who", "model", "memory", "container", "running"]) write(row[part], holder[part]);
         write(row.name, holder.account);
         // What a narrow column cuts.
@@ -804,6 +987,238 @@
       const pointed = ui.rows.get(pointedHolder)?.indexes ?? [];
       for (const [index, { el }] of ui.tiles) el.dataset.lit = String(pointed.includes(index));
       for (const { el, indexes } of ui.rows.values()) el.dataset.lit = String(indexes.includes(highlighted));
+    }
+
+    // The runs to show: those of the chosen range or, until its answer is here,
+    // of the range the charts still show.
+    const shownRuns = () => (runs && (runsRangeS === rangeS || runsRangeS === historyRangeS) ? runs : null);
+
+    // The charts' own time, so that a moment has one place in both. The answer
+    // may be a little newer: the last step of an average began earlier.
+    function runRange(answer) {
+      const t = historyRangeS === runsRangeS ? history.t : [];
+      const { fromS, toS } = answer;
+      return { rangeS: runsRangeS, ...(t.length > 1 ? { fromS: t[0], toS: Math.max(t.at(-1), toS) } : { fromS, toS }) };
+    }
+
+    function pointAtRun(el, key) {
+      const on = (type, note) =>
+        el.addEventListener(type, () => {
+          note();
+          drawRunMarks();
+        });
+      on("mouseenter", () => (hoveredRun = key));
+      on("mouseleave", () => (hoveredRun = null));
+      on("focus", () => (focusedRun = key));
+      on("blur", () => (focusedRun = null));
+    }
+
+    function drawRuns() {
+      const answer = shownRuns();
+      const drawn = answer ? { ...runRange(answer), cards: typeof mode === "number" ? [mode] : cards() } : null;
+      ui.view.dataset.waitingRuns = String(answer !== null && runsRangeS !== rangeS);
+      ui.runTexts.clear();
+      drawBand(drawn && data.runBand(answer, drawn));
+      drawEarlier(drawn ? data.runRows(answer, drawn) : [], Boolean(answer?.truncated));
+      // Nothing says that the pointer or the focus left a run that is gone.
+      if (!ui.runTexts.has(hoveredRun)) hoveredRun = null;
+      if (!ui.runTexts.has(focusedRun)) focusedRun = null;
+      drawRunMarks();
+      drawRunCursor();
+      drawPlaces();
+    }
+
+    // band null: there is no answer for this range.
+    function drawBand(band) {
+      const waiting = runsFailed && !runsRequest.busy() ? RUNS_FAILED_TEXT : "Loading";
+      const message = band ? band.empty : waiting;
+      write(ui.runsMessage, message);
+      ui.runsMessage.hidden = message === "";
+      ui.runLanes.hidden = message !== "";
+      ui.runsKey.hidden = !band?.unread;
+      write(ui.runsNote, band?.note ?? "");
+      if (!band) return;
+      write(ui.runEdges[0], band.fromText);
+      write(ui.runEdges[1], band.toText);
+      // The key names the unread stretches: over a segment they take no pointer.
+      ui.runsKey.title = band.lanes[0]?.unread.map(({ text }) => text).join(" ") ?? "";
+      const named = new Map(band.lanes.map((lane) => [lane.index, lane]));
+      const focused = ui.laneList.contains(doc.activeElement);
+      ui.laneOrder = arrange(ui.laneList, ui.lanes, [...named.keys()], (index) => buildLane(named.get(index)));
+      band.lanes.forEach((lane, place) => drawLane(ui.laneOrder[place], lane));
+      drawRunStop(focused);
+    }
+
+    // Keeps the band's one stop for the Tab key on a segment that is there. It
+    // follows its run; when that is gone, it goes to the neighbour in time.
+    // focused: the keyboard was in the band before this drawing.
+    function drawRunStop(focused = false) {
+      const lanes = ui.laneOrder.filter(({ list }) => list.length > 0);
+      const lane = lanes.find(({ index }) => index === runStop?.index) ?? lanes[0];
+      const same = lane?.list.find(({ key }) => key === runStop?.key);
+      const next = same ?? (runStop ? data.nearestInTime(lane?.list ?? [], runStop) : lane?.list[0]);
+      runStop = next ? { ...next, index: lane.index } : null;
+      for (const { index, segments } of ui.laneOrder) {
+        for (const [key, { el }] of segments) {
+          el.tabIndex = index === runStop.index && key === runStop.key ? 0 : -1;
+        }
+      }
+      if (focused && next && !ui.laneList.contains(doc.activeElement)) {
+        lane.segments.get(next.key).el.focus({ preventScroll: true });
+      }
+    }
+
+    function onRunKey(event) {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !runStop) return;
+      const lanes = ui.laneOrder.filter(({ list }) => list.length > 0);
+      const row = lanes.findIndex(({ index }) => index === runStop.index);
+      const { list } = lanes[row];
+      const place = list.findIndex(({ key }) => key === runStop.key);
+      const inLane = (to) => [lanes[row], list[to]];
+      const inOther = (to) => [lanes[to], lanes[to] && data.nearestInTime(lanes[to].list, runStop)];
+      const target = {
+        ArrowLeft: () => inLane(place - 1),
+        ArrowRight: () => inLane(place + 1),
+        Home: () => inLane(0),
+        End: () => inLane(list.length - 1),
+        ArrowUp: () => inOther(row - 1),
+        ArrowDown: () => inOther(row + 1),
+      }[event.key];
+      if (!target) return;
+      event.preventDefault();
+      const [lane, next] = target();
+      if (next) lane.segments.get(next.key).el.focus();
+    }
+
+    function buildLane(lane) {
+      const el = element("div", "run-lane");
+      el.setAttribute("role", "group");
+      el.setAttribute("aria-label", lane.label);
+      const track = element("div", "run-track");
+      // The segments take their colour from here.
+      track.style.color = `var(${lane.token})`;
+      const gapList = element("div", "run-gaps");
+      const segmentList = element("div", "run-segments");
+      // What was not read lies over the runs that passed through it, too.
+      track.append(segmentList, gapList);
+      el.append(cardName("run-card", lane), track);
+      // list: the segments as data, in the order of their start.
+      return { el, index: lane.index, track, gapList, segmentList, gaps: new Map(), segments: new Map(), list: [] };
+    }
+
+    function drawLane(shown, { rows, segments, unread }) {
+      shown.list = segments;
+      shown.track.style.height = `calc(${rows} * (var(--run-row) + 2px) - 2px)`;
+      const gaps = arrange(shown.gapList, shown.gaps, [...unread.keys()], () => {
+        const el = element("span", "run-gap");
+        el.setAttribute("role", "img");
+        return { el };
+      });
+      unread.forEach(({ left, width, text }, place) => {
+        const { el } = gaps[place];
+        el.style.left = `${left}%`;
+        el.style.width = `${width}%`;
+        el.setAttribute("aria-label", text);
+      });
+      const entries = arrange(shown.segmentList, shown.segments, segments.map(({ key }) => key), (key) => {
+        const el = button("run-segment", "", () => selectRun(el, key));
+        const label = element("span", "run-label");
+        el.append(label);
+        pointAtRun(el, key);
+        el.addEventListener("focus", () => {
+          runStop = { ...shown.list.find((segment) => segment.key === key), index: shown.index };
+          drawRunStop();
+        });
+        return { el, label };
+      });
+      segments.forEach(({ key, left, width, row, state, before, label, text }, place) => {
+        const { el, label: name } = entries[place];
+        // The shortest run is still seen, also at the right edge.
+        el.style.left = `min(${left}%, 100% - var(--run-least))`;
+        el.style.width = `${width}%`;
+        el.style.top = `calc(${row} * (var(--run-row) + 2px))`;
+        el.dataset.state = state;
+        el.dataset.before = String(before);
+        write(name, label);
+        el.title = text;
+        el.setAttribute("aria-label", text);
+        ui.runTexts.set(key, text);
+      });
+    }
+
+    function buildEarlierRow(key) {
+      const row = buildRow("earlier-run", "earlier", RUN_COLUMNS);
+      pointAtRun(row.el, key);
+      row.shownCards = "";
+      return row;
+    }
+
+    // truncated: older runs than these are not in the answer.
+    function drawEarlier(all, truncated) {
+      write(ui.runsToggleText, `Earlier runs (${all.length}${truncated ? "+" : ""})`);
+      ui.earlierKeys = all.map(({ key }) => key);
+      const next = all.slice(0, runRowsShown);
+      const rows = arrange(ui.earlierList, ui.earlierRows, next.map(({ key }) => key), buildEarlierRow);
+      next.forEach((run, place) => {
+        const row = rows[place];
+        for (const part of ["who", "model", "started", "ended", "duration", "memory"]) write(row[part], run[part]);
+        const indexes = run.cards.map(({ index }) => index).join();
+        if (indexes !== row.shownCards) {
+          row.shownCards = indexes;
+          row.cards.replaceChildren(...run.cards.map((card) => cardName("earlier-card", card)));
+        }
+        row.el.title = run.text;
+        ui.runTexts.set(run.key, run.text);
+      });
+      ui.moreRuns.hidden = all.length <= next.length;
+    }
+
+    function showMoreRuns() {
+      const before = ui.earlierRows.size;
+      const focused = doc.activeElement === ui.moreRuns;
+      runRowsShown += RUN_ROWS;
+      drawRuns();
+      // The button took the focus with it.
+      if (focused && ui.moreRuns.hidden) ui.earlierList.children[before]?.focus();
+    }
+
+    // A run that ended is shown in the list of them, whatever hides it there.
+    function selectRun(el, key) {
+      // Not every browser gives the focus to a button that is pressed.
+      el.focus({ preventScroll: true });
+      const place = ui.earlierKeys.indexOf(key);
+      if (place === -1) return;
+      earlierOpen = true;
+      runRowsShown = Math.max(runRowsShown, Math.ceil((place + 1) / RUN_ROWS) * RUN_ROWS);
+      drawRuns();
+      reveal(ui.earlierRows.get(key).el);
+    }
+
+    // Scrolls the Monitor, and nothing around it, as far as el needs.
+    function reveal(el) {
+      const { top, bottom } = el.getBoundingClientRect();
+      const above = ui.bar.getBoundingClientRect().bottom - top;
+      const below = bottom - ui.view.getBoundingClientRect().bottom;
+      if (above > 0) ui.view.scrollTop -= above + REVEAL_MARGIN_PX;
+      else if (below > 0) ui.view.scrollTop += below + REVEAL_MARGIN_PX;
+    }
+
+    // A run is one thing on all its lanes and in the table. What it is stands
+    // below the lanes too: a title shows neither to the keyboard nor to a finger.
+    function drawRunMarks() {
+      const pointedRun = hoveredRun ?? focusedRun;
+      const lists = [ui.earlierRows, ...[...ui.lanes.values()].map(({ segments }) => segments)];
+      for (const list of lists) {
+        for (const [key, { el }] of list) el.dataset.lit = String(key === pointedRun);
+      }
+      write(ui.runText, ui.runTexts.get(pointedRun) ?? RUNS_SENTENCE);
+    }
+
+    function drawRunCursor() {
+      const answer = shownRuns();
+      const at = answer && historyRangeS === runsRangeS && cursor !== null ? history.t[cursor] : undefined;
+      ui.runCursor.hidden = at === undefined;
+      if (at !== undefined) ui.runCursor.style.left = `${data.shareOfRange(at, runRange(answer))}%`;
     }
 
     // The value now in every panel's header and in the server's row.
@@ -920,6 +1335,7 @@
       // Lines of another range stay, stepped back, until the new ones are here.
       ui.view.dataset.waiting = String(historyRangeS !== null && historyRangeS !== rangeS);
       for (const entry of ui.panels.values()) drawNote(entry);
+      drawRuns();
     }
 
     function drawLegends() {
@@ -927,6 +1343,7 @@
       const at = cursor === null ? null : (history?.t[cursor] ?? null);
       ui.view.dataset.cursor = String(at !== null);
       write(ui.time, at === null ? "Values now" : data.momentText(at, { stepS: history.stepS, rangeS: historyRangeS }));
+      drawRunCursor();
     }
 
     function drawHistory() {
@@ -958,6 +1375,7 @@
     function setRange(seconds) {
       if (seconds === rangeS) return;
       rangeS = seconds;
+      runRowsShown = RUN_ROWS;
       void askHistory();
     }
 
@@ -1070,7 +1488,7 @@
       pollTimer = null;
       pollEveryMs = null;
       calledTimer = null;
-      for (const request of [summaryRequest, historyRequest, quietRequest]) request.drop();
+      for (const request of [summaryRequest, historyRequest, runsRequest, quietRequest]) request.drop();
       if (!ui) return;
       const { panels } = ui;
       ui = null;

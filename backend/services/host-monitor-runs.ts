@@ -1,0 +1,226 @@
+// The host monitor's record of runs: which engine and model was on a card when
+// (design: docs/plans/2026-12-22-host-monitor-runs-design.md).
+//
+// A run is one holder from the first list of holders it is in to the last. The
+// rules are here; the store only keeps what it is given. Time comes with the
+// lists and from the clock passed in, so there is no timer: nothing here makes
+// anyone read the cards.
+//
+// The file may be up to a minute behind: a run that only goes on is written
+// once a minute, and so is the time of the last list while nothing changes.
+// Answers do not wait for that, and a clean stop writes the rest (flush). After
+// a crash up to a minute is missing, and the gap is told as that much longer.
+
+import type { HostMonitorStore } from "./host-monitor-store";
+import type { HostHolder, HostHolders, HostRun, HostRuns } from "./host-monitor-types";
+
+/** Without a list for longer than this many intervals, nobody knows who held the cards. */
+const UNREAD_INTERVALS = 3;
+const WRITE_EVERY_MS = 60_000;
+/** The most runs, and the most unread stretches, one answer carries. */
+const MAX_RUNS = 200;
+const MAX_UNREAD = 200;
+
+export type HostRunsRecord = {
+  /** Takes the next list. Throws when it cannot be written; it is then written with a later one. */
+  record(holders: HostHolders): void;
+  query(rangeS: number): HostRuns;
+  /** Writes what the file does not have yet: the last word before the store closes. */
+  flush(): void;
+};
+
+const secondsOf = (ms: number) => Math.floor(ms / 1000);
+const keyOf = (run: HostRun) => `${run.firstSeenS} ${run.id}`;
+
+/** A run that is still going ends after all others. */
+const endOf = (run: HostRun) => run.endedAtS ?? Number.MAX_SAFE_INTEGER;
+
+/** What is written down of a holder: these fields and no others. */
+function described(holder: HostHolder) {
+  const { id, kind, container, account, own, engine, model, program, settings } = holder;
+  return { id, kind, container, account, own, engine, model, program, settings };
+}
+
+/** Its memory on all cards that report it, or null when none does. */
+function memoryOf({ cards }: HostHolder): number | null {
+  const held = cards.map((card) => card.memoryUsedBytes).filter((bytes) => bytes !== null);
+  return held.length === 0 ? null : held.reduce((a, b) => a + b, 0);
+}
+
+/**
+ * The stretches oldest first, at most `most` of them. Stretches that touch are
+ * one. When there are still more, those with the shortest reads between them
+ * are told as one: first reads too short for any band to show (a 2000th of the
+ * range), then twice as long, until they fit. None is dropped.
+ */
+function fewer(stretches: HostRuns["unknown"], rangeS: number, most: number): HostRuns["unknown"] {
+  let left = [...stretches].sort((a, b) => a.fromS - b.fromS);
+  for (let joinS = 0; ; joinS = joinS === 0 ? Math.max(1, Math.ceil(rangeS / 2000)) : joinS * 2) {
+    const joined: HostRuns["unknown"] = [];
+    for (const stretch of left) {
+      const last = joined.at(-1);
+      if (last && stretch.fromS - last.toS <= joinS) last.toS = Math.max(last.toS, stretch.toS);
+      else joined.push({ ...stretch });
+    }
+    if (joined.length <= most) return joined;
+    left = joined;
+  }
+}
+
+function begin(holder: HostHolder, atS: number): HostRun {
+  return {
+    ...described(holder),
+    cards: holder.cards.map((card) => card.index).sort((a, b) => a - b),
+    startedAtS: holder.startedAtS,
+    firstSeenS: atS,
+    lastSeenS: atS,
+    endedAtS: null,
+    endedUnseen: false,
+    peakMemoryBytes: memoryOf(holder),
+  };
+}
+
+function goOn(run: HostRun, holder: HostHolder, atS: number): HostRun {
+  const memory = memoryOf(holder);
+  const cards = new Set([...run.cards, ...holder.cards.map((card) => card.index)]);
+  return {
+    ...run,
+    ...described(holder),
+    cards: [...cards].sort((a, b) => a - b),
+    // The first start it reported: later its oldest process may be another one.
+    startedAtS: run.startedAtS ?? holder.startedAtS,
+    // The clock may have been set back.
+    lastSeenS: Math.max(run.lastSeenS, atS),
+    peakMemoryBytes:
+      memory === null ? run.peakMemoryBytes : Math.max(run.peakMemoryBytes ?? 0, memory),
+  };
+}
+
+/** Is there more to write down than that the run went on? */
+function changed(before: HostRun, after: HostRun): boolean {
+  const facts = (run: HostRun) => JSON.stringify({ ...run, lastSeenS: 0, peakMemoryBytes: 0 });
+  return facts(before) !== facts(after);
+}
+
+export function createHostRunsRecord({
+  store,
+  holdersEveryMs,
+  now = Date.now,
+}: {
+  store: Pick<
+    HostMonitorStore,
+    "openRuns" | "runsIn" | "unreadIn" | "lastListAtMs" | "saveRuns"
+  >;
+  /** The time between two lists as it was asked of the provider. */
+  holdersEveryMs: number;
+  now?: () => number;
+}): HostRunsRecord {
+  /** The runs still going, by the id of their holder. */
+  const open = new Map(store.openRuns().map((run) => [run.id, run]));
+  // Before the first list ever nobody was read either: that stretch began at 0.
+  let lastListMs = store.lastListAtMs() ?? 0;
+  /** What must be written at once and is not in the file yet. */
+  const unsaved = new Map<string, HostRun>();
+  let unsavedUnread: HostRuns["unknown"] = [];
+  /** When everything was last written, and whether a list came since. */
+  let allSavedMs: number | null = null;
+  let behind = false;
+
+  const isGap = (untilMs: number) => untilMs - lastListMs > UNREAD_INTERVALS * holdersEveryMs;
+
+  function save(all: boolean): void {
+    // The time of the list goes with every write, in the same transaction: a gap
+    // told after a crash must not begin before a change that is in the file.
+    const runs = new Map(unsaved);
+    if (all) for (const run of open.values()) runs.set(keyOf(run), run);
+    store.saveRuns({
+      runs: [...runs.values()],
+      unread: unsavedUnread,
+      listAtMs: lastListMs,
+    });
+    unsaved.clear();
+    unsavedUnread = [];
+    if (all) {
+      allSavedMs = lastListMs;
+      behind = false;
+    }
+  }
+
+  return {
+    record({ atMs, list }) {
+      const atS = secondsOf(atMs);
+      const afterGap = isGap(atMs);
+      if (afterGap) unsavedUnread.push({ fromS: secondsOf(lastListMs), toS: atS });
+      lastListMs = atMs;
+      behind = true;
+
+      const here = new Set(list.map((holder) => holder.id));
+      for (const [id, run] of open) {
+        if (here.has(id)) continue;
+        open.delete(id);
+        unsaved.set(keyOf(run), {
+          ...run,
+          endedAtS: Math.max(run.lastSeenS, atS),
+          endedUnseen: afterGap,
+        });
+      }
+      for (const holder of list) {
+        const before = open.get(holder.id);
+        const run = before ? goOn(before, holder, atS) : begin(holder, atS);
+        open.set(holder.id, run);
+        if (!before || changed(before, run) || unsaved.has(keyOf(run))) {
+          unsaved.set(keyOf(run), run);
+        }
+      }
+
+      const due =
+        allSavedMs === null || atMs < allSavedMs || atMs - allSavedMs >= WRITE_EVERY_MS;
+      if (due || unsaved.size > 0 || unsavedUnread.length > 0) save(due);
+    },
+
+    query(rangeS) {
+      const nowMs = now();
+      const toS = secondsOf(nowMs);
+      const fromS = toS - rangeS;
+
+      const found = new Map(
+        store.runsIn(fromS, toS, MAX_RUNS + 1).map((run) => [keyOf(run), run]),
+      );
+      // The file may be behind; what is known here counts.
+      for (const run of [...unsaved.values(), ...open.values()]) {
+        if (run.firstSeenS <= toS && (run.endedAtS ?? toS) >= fromS) found.set(keyOf(run), run);
+        else found.delete(keyOf(run));
+      }
+      // Too many: those that ended first go. A run that is still going stays,
+      // however long ago it began, or its card would look free.
+      const byEnd = [...found.values()].sort(
+        (a, b) => endOf(b) - endOf(a) || b.firstSeenS - a.firstSeenS,
+      );
+
+      const unread = [...store.unreadIn(fromS, toS), ...unsavedUnread];
+      if (isGap(nowMs)) unread.push({ fromS: secondsOf(lastListMs), toS });
+      return {
+        fromS,
+        toS,
+        runs: byEnd
+          .slice(0, MAX_RUNS)
+          .sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1)),
+        truncated: byEnd.length > MAX_RUNS,
+        unknown: fewer(
+          unread
+            .map((stretch) => ({
+              fromS: Math.max(fromS, stretch.fromS),
+              toS: Math.min(toS, stretch.toS),
+            }))
+            .filter((stretch) => stretch.fromS < stretch.toS),
+          rangeS,
+          MAX_UNREAD,
+        ),
+      };
+    },
+
+    flush() {
+      if (behind) save(true);
+    },
+  };
+}

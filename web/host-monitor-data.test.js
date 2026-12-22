@@ -18,7 +18,11 @@ import {
   momentText,
   newestValue,
   panelForSeries,
+  nearestInTime,
   resolutionText,
+  runBand,
+  runRows,
+  shareOfRange,
   stateLine,
   tierFor,
   tiles,
@@ -790,4 +794,247 @@ test("colours, marks and dashes: a token per card, four dash patterns, one summa
   expect(SUMMARY_STYLE).toEqual({ token: "--chart-summary", mark: "—", dash: [], width: 3 });
   // A ninth card wears the first one's again, and its number tells them apart.
   expect(cardStyle(8)).toEqual(CARD_STYLES[0]);
+});
+
+// A quarter of an hour that ends at half past two.
+const at = (hour, minute, second = 0, day = 22) => new Date(2026, 11, day, hour, minute, second).getTime() / 1000;
+const TO_S = at(14, 30);
+const FROM_S = TO_S - 900;
+const run = (overrides = {}) => ({
+  id: "c:one",
+  kind: "container",
+  container: "3f2a9c1d7b4e",
+  account: "root",
+  own: false,
+  engine: "vLLM",
+  model: "example-org/example-model-70b",
+  program: "python3",
+  settings: [],
+  cards: [0],
+  startedAtS: null,
+  firstSeenS: at(14, 18),
+  lastSeenS: at(14, 23, 45),
+  endedAtS: at(14, 24),
+  endedUnseen: false,
+  peakMemoryBytes: 41 * GIB,
+  ...overrides,
+});
+const answerOf = (runs, overrides = {}) => ({ fromS: FROM_S, toS: TO_S, runs, truncated: false, unknown: [], ...overrides });
+const bandOf = (runs, { cards = [0, 1], ...overrides } = {}) =>
+  runBand(answerOf(runs, overrides), { cards, rangeS: 900 });
+const held = { endedAtS: null, lastSeenS: TO_S - 5 };
+
+describe("the band of runs", () => {
+  test("a run inside the range: its place, its label and its full text", () => {
+    const { lanes, fromText, toText, note, empty, unread } = bandOf([run()]);
+    expect(lanes.map(({ index, label, mark, token }) => [index, label, mark, token])).toEqual([
+      [0, "GPU 0", "●", "--chart-gpu-0"],
+      [1, "GPU 1", "■", "--chart-gpu-1"],
+    ]);
+    expect(lanes[0].segments).toEqual([
+      {
+        key: `c:one@${at(14, 18)}`,
+        left: 20,
+        width: 40,
+        row: 0,
+        state: "ended",
+        before: false,
+        label: "vLLM · example-model-70b",
+        text: "vLLM · example-org/example-model-70b on GPU 0. From 14:18:00 to 14:24:00, for 6 min.",
+      },
+    ]);
+    expect(lanes[1]).toMatchObject({ segments: [], unread: [], rows: 1 });
+    expect([fromText, toText, note, empty, unread]).toEqual(["14:15:00", "14:30:00", "", "", false]);
+  });
+
+  test("a run seen before the range begins at the left edge and says so", () => {
+    const [{ segments }] = bandOf([run({ firstSeenS: at(13, 0) })]).lanes;
+    expect(segments[0]).toMatchObject({ left: 0, width: 60, before: true });
+    expect(segments[0].text).toBe(
+      "vLLM · example-org/example-model-70b on GPU 0. From 13:00:00 to 14:24:00, for 1 h 24 min. Began before this range.",
+    );
+  });
+
+  test("a run that is still held reaches the right edge", () => {
+    const [{ segments }] = bandOf([run(held)]).lanes;
+    expect(segments[0]).toMatchObject({ left: 20, width: 80, state: "running" });
+    expect(segments[0].text).toEndWith("Since 14:18:00, for 12 min, still running.");
+  });
+
+  test("the holder's own start is named when it is older than the monitor's first sight", () => {
+    const own = (startedAtS) => bandOf([run({ ...held, startedAtS })]).lanes[0].segments[0];
+    const older = own(at(9, 0, 0, 20));
+    // The place stays the monitor's own sight.
+    expect(older.left).toBe(20);
+    expect(older.text).toEndWith("Since 20 Dec, 09:00, for 2 d 5 h, still running. First seen 14:18:00.");
+    // Within a minute it is the same moment, and a start that is younger is not believed.
+    expect(own(at(14, 17, 50)).text).toEndWith("Since 14:17:50, for 12 min, still running.");
+    expect(own(at(14, 20)).text).toEndWith("Since 14:18:00, for 12 min, still running.");
+  });
+
+  test("a run that ended unseen reaches to where it was last seen, and into the unread stretch", () => {
+    const gap = { fromS: at(14, 21), toS: at(14, 27) };
+    const { lanes, unread } = bandOf(
+      [run({ lastSeenS: gap.fromS, endedAtS: gap.toS, endedUnseen: true })],
+      { unknown: [gap] },
+    );
+    expect(lanes[0].segments[0]).toMatchObject({ left: 20, width: 20, state: "unseen" });
+    expect(lanes[0].segments[0].text).toEndWith(
+      "From 14:18:00, last seen 14:21:00, for at least 3 min, ended while nothing was read.",
+    );
+    // Every lane says that nothing was read.
+    expect(unread).toBe(true);
+    for (const lane of lanes) {
+      expect(lane.unread).toEqual([{ left: 40, width: 40, text: "Nothing was read from 14:21:00 to 14:27:00." }]);
+    }
+  });
+
+  test("a run seen once and gone unseen has a place and claims no length", () => {
+    const once = run({ lastSeenS: at(14, 18), endedUnseen: true });
+    const [segment] = bandOf([once]).lanes[0].segments;
+    expect([segment.left, segment.width]).toEqual([20, 0]);
+    expect(segment.text).toEndWith("From 14:18:00, last seen 14:18:00, ended while nothing was read.");
+    const [soon] = bandOf([{ ...once, lastSeenS: at(14, 18, 30) }]).lanes[0].segments;
+    expect(soon.text).toContain("for at least 30 s,");
+  });
+
+  test("while nothing is read an open run ends where knowledge ends", () => {
+    const unknown = [{ fromS: at(14, 24), toS: TO_S }];
+    const [{ segments, unread }] = bandOf([run({ endedAtS: null, lastSeenS: at(14, 24) })], { unknown }).lanes;
+    expect(segments[0]).toMatchObject({ left: 20, width: 40, state: "unread" });
+    expect(segments[0].text).toEndWith("From 14:18:00, last seen 14:24:00, for at least 6 min, nothing was read since.");
+    expect(unread).toMatchObject([{ left: 60, width: 40 }]);
+    // An earlier stretch it lived through takes nothing from it.
+    const through = bandOf([run(held)], { unknown: [{ fromS: at(14, 20), toS: at(14, 22) }] });
+    expect(through.lanes[0].segments[0]).toMatchObject({ left: 20, width: 80, state: "running" });
+  });
+
+  test("a run on two cards is on both lanes, under one key", () => {
+    const { lanes } = bandOf([run({ cards: [0, 2] })], { cards: [0, 1, 2] });
+    expect(lanes.map(({ segments }) => segments.length)).toEqual([1, 0, 1]);
+    expect(lanes[0].segments).toEqual(lanes[2].segments);
+    expect(lanes[0].segments[0].text).toContain(" on GPU 0 and GPU 2. ");
+    const three = bandOf([run({ cards: [0, 1, 3] })]);
+    expect(three.lanes[0].segments[0].text).toContain(" on GPU 0, GPU 1 and GPU 3. ");
+  });
+
+  test("two runs in a row share a row of the lane; two at the same time do not", () => {
+    const first = run();
+    const second = run({ id: "c:two", firstSeenS: first.endedAtS, ...held });
+    const rows = (...runs) => {
+      const [lane] = bandOf(runs).lanes;
+      return [lane.rows, lane.segments.map(({ key, row }) => [key.split("@")[0], row])];
+    };
+    expect(rows(first, second)).toEqual([1, [["c:one", 0], ["c:two", 0]]]);
+    const beside = run({ id: "p:three", firstSeenS: at(14, 20), ...held });
+    expect(rows(first, beside, { ...second, id: "c:two" })).toEqual([2, [["c:one", 0], ["p:three", 1], ["c:two", 0]]]);
+    // The same id seen again later is another run.
+    const again = run({ firstSeenS: at(14, 26), ...held });
+    expect(new Set(bandOf([first, again]).lanes[0].segments.map(({ key }) => key)).size).toBe(2);
+  });
+
+  test("the label is the tile's line of the holder", () => {
+    const label = (overrides) => bandOf([run(overrides)]).lanes[0].segments[0].label;
+    const bare = { engine: null, model: null };
+    expect(label({ model: null })).toBe("vLLM");
+    expect(label({ ...bare, account: null })).toBe("python3");
+    expect(label({ ...bare, program: null })).toBe("Container 3f2a9c1d7b4e");
+    expect(label({ ...bare, program: null, kind: "process", container: null, account: null })).toBe("Process");
+  });
+
+  test("the lanes take the charts' range: later than the answer, the open ends go on", () => {
+    const open = { cards: [0], rangeS: 900, fromS: FROM_S + 30, toS: TO_S + 30 };
+    const running = runBand(answerOf([run(held)]), open).lanes[0].segments[0];
+    expect(running.left + running.width).toBe(100);
+    const paused = answerOf([], { unknown: [{ fromS: at(14, 0), toS: TO_S }] });
+    expect(runBand(paused, open).lanes[0].unread).toMatchObject([{ left: 0, width: 100 }]);
+    // An answer that is minutes old says nothing about the time since.
+    const [old] = runBand(answerOf([run(held)]), { ...open, toS: TO_S + 330 }).lanes;
+    expect(old.unread).toMatchObject([{ width: 27.5 }]);
+    expect(old.segments[0]).toMatchObject({ state: "unread", width: 60 });
+  });
+
+  test("what lies outside the range is left out", () => {
+    const before = run({ firstSeenS: at(13, 0), lastSeenS: at(14, 14), endedAtS: at(14, 20), endedUnseen: true });
+    const stretches = [{ fromS: at(13, 0), toS: FROM_S }, { fromS: at(14, 10), toS: at(14, 18) }];
+    const [lane] = bandOf([before], { unknown: stretches }).lanes;
+    expect(lane.segments).toEqual([]);
+    expect(lane.unread).toEqual([{ left: 0, width: 20, text: "Nothing was read from 14:10:00 to 14:18:00." }]);
+  });
+
+  test("no run says so in one line; an unread stretch is not an empty range", () => {
+    expect(bandOf([]).empty).toBe("No run in this range");
+    expect(bandOf([run()], { cards: [1] }).empty).toBe("No run on GPU 1 in this range");
+    expect(bandOf([], { unknown: [{ fromS: at(14, 20), toS: at(14, 22) }] }).empty).toBe("");
+  });
+
+  test("an answer that was cut says so", () => {
+    expect(bandOf([run()], { truncated: true }).note).toBe("Older runs are not shown");
+  });
+
+  test("a range of a day names the day", () => {
+    const { fromText, toText, lanes } = runBand(answerOf([run()], { fromS: TO_S - 86_400 }), { cards: [0], rangeS: 86_400 });
+    expect([fromText, toText]).toEqual(["21 Dec, 14:30", "22 Dec, 14:30"]);
+    expect(lanes[0].segments[0].text).toEndWith("From 22 Dec, 14:18 to 22 Dec, 14:24, for 6 min.");
+  });
+
+  test("a moment as its share of the range, never outside it", () => {
+    const share = (atS) => shareOfRange(atS, { fromS: 100, toS: 200 });
+    expect([90, 100, 125, 200, 210].map(share)).toEqual([0, 0, 25, 100, 100]);
+  });
+});
+
+describe("the segment nearest in time", () => {
+  const segment = (key, left, width) => ({ key, left, width });
+  const nearest = (list, from) => nearestInTime(list, from)?.key;
+
+  test("one that overlaps before one that does not, then the nearer middle", () => {
+    const list = [segment("a", 0, 10), segment("b", 20, 20), segment("c", 40, 50)];
+    expect(nearest(list, segment("x", 12, 2))).toBe("a");
+    expect(nearest(list, segment("x", 17, 1))).toBe("b");
+    // Its middle is nearer to b, but it shares its time with c.
+    expect(nearest(list, segment("x", 41, 2))).toBe("c");
+    expect(nearest(list, segment("x", 0, 100))).toBe("c");
+    expect(nearest([segment("a", 0, 10), segment("b", 30, 40), segment("c", 90, 10)], segment("x", 0, 100))).toBe("b");
+    expect(nearest([], segment("x", 0, 1))).toBeUndefined();
+  });
+});
+
+describe("the rows of earlier runs", () => {
+  const rows = (runs, options = {}) => runRows(answerOf(runs), { rangeS: 900, ...options });
+
+  test("the ended ones, newest first", () => {
+    const later = run({ id: "c:two", firstSeenS: at(14, 24), endedAtS: at(14, 28), cards: [1, 2], peakMemoryBytes: null, model: null });
+    const list = rows([run(), later, run({ id: "c:three", ...held })]);
+    expect(list.map(({ key }) => key.split("@")[0])).toEqual(["c:two", "c:one"]);
+    expect(list[1]).toEqual({
+      key: `c:one@${at(14, 18)}`,
+      who: "vLLM",
+      model: "example-org/example-model-70b",
+      cards: [{ index: 0, label: "GPU 0", mark: "●", token: "--chart-gpu-0" }],
+      started: "14:18:00",
+      ended: "14:24:00",
+      duration: "6 min",
+      memory: "41 GiB",
+      text: "vLLM · example-org/example-model-70b on GPU 0. From 14:18:00 to 14:24:00, for 6 min.",
+    });
+    expect(list[0]).toMatchObject({ model: "n/a", memory: "n/a" });
+    expect(list[0].cards.map(({ mark, label }) => mark + label)).toEqual(["■GPU 1", "▲GPU 2"]);
+  });
+
+  test("an end nobody saw is after the last sight, and the length is the least it can be", () => {
+    const [unseen] = rows([run({ lastSeenS: at(14, 21), endedUnseen: true })]);
+    expect(unseen).toMatchObject({ ended: "after 14:21:00", duration: "at least 3 min" });
+    const [once] = rows([run({ lastSeenS: at(14, 18), endedUnseen: true })]);
+    expect(once.duration).toBe("n/a");
+  });
+
+  test("the start is the holder's own when it is older, as in the table of holders", () => {
+    const [row] = rows([run({ startedAtS: at(12, 0) })]);
+    expect(row).toMatchObject({ started: "12:00:00", duration: "2 h 24 min" });
+  });
+
+  test("none without an answer", () => {
+    expect([rows([]), runRows(null, { rangeS: 900 })]).toEqual([[], []]);
+  });
 });

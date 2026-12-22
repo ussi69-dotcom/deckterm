@@ -16,6 +16,7 @@ import {
   createHostReader,
   hostSeriesInfo,
   parseHostHistoryQuery,
+  parseHostRangeS,
   quietNotSavedText,
 } from "./host-monitor";
 import {
@@ -917,6 +918,156 @@ describe("who holds the cards", () => {
   });
 });
 
+describe("runs over time", () => {
+  const S0 = T0 / 1000;
+  const holder = (id: string): HostHolder => ({
+    id,
+    kind: "container",
+    container: id.slice(2),
+    account: "root",
+    own: false,
+    startedAtS: S0 - 60,
+    engine: "vLLM",
+    model: "example-org/example-model",
+    program: "vllm",
+    settings: [],
+    cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
+  });
+  /** One list every 15 seconds for as long as it says, the clock going with it. */
+  const deliverFor = (
+    h: ReturnType<typeof setup>,
+    fake: ReturnType<typeof fakeProvider>,
+    ms: number,
+    list: HostHolder[],
+  ) => {
+    for (let left = ms; left > 0; left -= 15_000) {
+      h.clock.advance(15_000);
+      fake.deliverHolders({ atMs: h.clock.deps.now(), list });
+    }
+  };
+
+  test("every list of holders goes into the record; one that could not be read changes nothing", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    deliverFor(h, fake, 60_000, [holder("c:one")]);
+    fake.deliverHolders(null);
+    h.clock.advance(15_000);
+    fake.deliverHolders(null);
+    deliverFor(h, fake, 15_000, [holder("c:one")]);
+    deliverFor(h, fake, 15_000, []);
+    const { runs, unknown, truncated } = h.monitor.runs(60);
+    expect(runs).toMatchObject([
+      { id: "c:one", firstSeenS: S0 + 15, lastSeenS: S0 + 90, endedAtS: S0 + 105, endedUnseen: false },
+    ]);
+    expect(unknown).toEqual([]);
+    expect(truncated).toBe(false);
+    await h.monitor.stop();
+  });
+
+  test("a pause is a stretch nobody read, and a list that comes late is not taken", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    deliverFor(h, fake, 60_000, [holder("c:one")]);
+    await h.monitor.setQuiet(true);
+    fake.deliverHolders({ atMs: h.clock.deps.now(), list: [] });
+    h.clock.advance(600_000);
+    expect(h.monitor.runs(600)).toMatchObject({
+      runs: [{ lastSeenS: S0 + 60, endedAtS: null }],
+      unknown: [{ fromS: S0 + 60, toS: S0 + 660 }],
+    });
+    await h.monitor.setQuiet(false);
+    deliverFor(h, fake, 15_000, []);
+    expect(h.monitor.runs(600)).toMatchObject({
+      runs: [{ endedAtS: S0 + 675, endedUnseen: true }],
+      unknown: [{ fromS: S0 + 75, toS: S0 + 675 }],
+    });
+    await h.monitor.stop();
+  });
+
+  test("a stop writes the last word, so the next start goes on with the run", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    // The last of these lists is no minute's write of its own.
+    deliverFor(h, fake, 105_000, [holder("c:one")]);
+    await h.monitor.stop();
+    // Stopped, nothing is known, and nothing is claimed.
+    expect(h.monitor.runs(60)).toEqual({
+      fromS: S0 + 45,
+      toS: S0 + 105,
+      runs: [],
+      truncated: false,
+      unknown: [{ fromS: S0 + 45, toS: S0 + 105 }],
+    });
+    await h.monitor.start();
+    deliverFor(h, fake, 15_000, [holder("c:one")]);
+    expect(h.monitor.runs(60)).toMatchObject({
+      runs: [{ firstSeenS: S0 + 15, lastSeenS: S0 + 120, endedAtS: null }],
+      unknown: [],
+    });
+    await h.monitor.stop();
+  });
+
+  test("a gap is counted in the intervals of the holders, also when samples are rarer", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider, intervalMs: 60_000 });
+    await h.monitor.start();
+    fake.deliverHolders({ atMs: T0, list: [] });
+    h.clock.advance(180_000);
+    expect(h.monitor.runs(180).unknown).toEqual([]);
+    h.clock.advance(1_000);
+    expect(h.monitor.runs(180).unknown).toEqual([{ fromS: S0 + 1, toS: S0 + 181 }]);
+    await h.monitor.stop();
+  });
+
+  test("the example provider leaves new runs with every cycle, in its own file", async () => {
+    const h = setup({ mode: "synthetic", gpuProvider: undefined });
+    await h.monitor.start();
+    // Two whole cycles and the busy part of a third.
+    h.clock.advance(50 * 60_000);
+    const { runs, unknown } = h.monitor.runs(50 * 60);
+    expect(unknown).toEqual([]);
+    expect(runs).toHaveLength(9);
+    expect(new Set(runs.map((run) => run.id)).size).toBe(9);
+    expect(runs.map((run) => run.endedAtS === null)).toEqual([...Array(6).fill(false), true, true, true]);
+    expect(runs.find((run) => run.engine === "vLLM")!.cards).toEqual([0, 1]);
+    await h.monitor.stop();
+    expect(existsSync(join(stateDir, HOST_MONITOR_FILE))).toBe(false);
+  });
+
+  test("off, there is no record", async () => {
+    const h = setup({ mode: "off", stateDir: join(stateDir, "not-there-yet") });
+    await h.monitor.start();
+    expect(h.monitor.runs(60).runs).toEqual([]);
+    expect(existsSync(join(stateDir, "not-there-yet"))).toBe(false);
+  });
+
+  test("a record that cannot be written is logged, and the summary still has the holders", async () => {
+    const fake = fakeProvider();
+    const h = setup({
+      gpuProvider: fake.provider,
+      createStore: (opts) => ({
+        ...createHostMonitorStore({ ...opts, dir: null }),
+        saveRuns: () => {
+          throw new Error("disk full");
+        },
+        runsIn: () => {
+          throw new Error("disk full");
+        },
+      }),
+    });
+    await h.monitor.start();
+    const list = { atMs: T0, list: [holder("c:one")] };
+    expect(() => fake.deliverHolders(list)).not.toThrow();
+    expect(h.summary().holders).toEqual(list);
+    expect(h.failures).toEqual(["host-monitor: the runs were not recorded"]);
+    expect(h.monitor.runs(60)).toMatchObject({ runs: [], unknown: [{ fromS: S0 - 60, toS: S0 }] });
+    await h.monitor.stop();
+  });
+});
+
 describe("when something fails", () => {
   test("a reading older than three intervals is stale, the next one is not", async () => {
     const fake = fakeProvider();
@@ -1151,6 +1302,12 @@ describe("what a history request may ask", () => {
       });
     }
     expect(parseHostHistoryQuery("host.cpu", "2592000").ok).toBe(true);
+  });
+
+  test("the range alone follows the same rule", () => {
+    expect(parseHostRangeS(undefined)).toBe(3600);
+    expect(parseHostRangeS("60")).toBe(60);
+    for (const range of ["", "59", "2592001", "1e3"]) expect(parseHostRangeS(range)).toBeNull();
   });
 });
 

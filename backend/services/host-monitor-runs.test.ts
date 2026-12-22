@@ -1,0 +1,462 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { HostHolder } from "./host-monitor-types";
+import { createHostRunsRecord } from "./host-monitor-runs";
+import { createHostMonitorStore, type HostMonitorStore } from "./host-monitor-store";
+
+const T0 = 1_800_000_000_000;
+const S0 = T0 / 1000;
+const EVERY = 15_000;
+const MINUTE = 60_000;
+const HOUR_S = 3_600;
+const GIB = 1024 ** 3;
+
+const holder = (over: Partial<HostHolder> = {}): HostHolder => ({
+  id: "c:one",
+  kind: "container",
+  container: "one",
+  account: "root",
+  own: false,
+  startedAtS: S0 - 100,
+  engine: "vLLM",
+  model: "example-org/example-model",
+  program: "vllm",
+  settings: [{ name: "port", value: "8000" }],
+  cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
+  ...over,
+});
+const cards = (...held: Array<[index: number, gib: number | null]>): HostHolder["cards"] =>
+  held.map(([index, gib]) => ({
+    index,
+    memoryUsedBytes: gib === null ? null : gib * GIB,
+    processes: 1,
+  }));
+
+let dir: string;
+let stores: HostMonitorStore[];
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "host-monitor-"));
+  stores = [];
+});
+afterEach(() => {
+  for (const store of stores) store.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+type Saved = Parameters<HostMonitorStore["saveRuns"]>[0];
+
+/** The record on a file of its own and a clock that the lists move. */
+function setup() {
+  let nowMs = T0;
+  let broken = false;
+  const saves: Saved[] = [];
+  const now = () => nowMs;
+  const open = () => {
+    const real = createHostMonitorStore({ dir, intervalMs: 5_000, now });
+    stores.push(real);
+    const store: HostMonitorStore = {
+      ...real,
+      saveRuns: (saved) => {
+        if (broken) throw new Error("disk full");
+        saves.push(saved);
+        real.saveRuns(saved);
+      },
+    };
+    return { store, record: createHostRunsRecord({ store, holdersEveryMs: EVERY, now }) };
+  };
+  let current = open();
+  return {
+    saves,
+    at: (ms: number) => {
+      nowMs = T0 + ms;
+    },
+    list(ms: number, ...list: HostHolder[]) {
+      nowMs = T0 + ms;
+      current.record.record({ atMs: nowMs, list });
+    },
+    query: (rangeS = HOUR_S) => current.record.query(rangeS),
+    runs: (rangeS = HOUR_S) => current.record.query(rangeS).runs,
+    breakWrites: (on: boolean) => {
+      broken = on;
+    },
+    /** The server ends: cleanly, or without a last word. */
+    restart(how: "clean" | "crash") {
+      if (how === "clean") current.record.flush();
+      current.store.close();
+      current = open();
+    },
+  };
+}
+
+describe("a run", () => {
+  test("begins with the first list it is in, goes on, and ends with the first list without it", () => {
+    const h = setup();
+    h.list(0, holder());
+    expect(h.runs()).toEqual([
+      {
+        id: "c:one",
+        kind: "container",
+        container: "one",
+        account: "root",
+        own: false,
+        engine: "vLLM",
+        model: "example-org/example-model",
+        program: "vllm",
+        settings: [{ name: "port", value: "8000" }],
+        cards: [0],
+        startedAtS: S0 - 100,
+        firstSeenS: S0,
+        lastSeenS: S0,
+        endedAtS: null,
+        endedUnseen: false,
+        peakMemoryBytes: 10 * GIB,
+      },
+    ]);
+    h.list(15_000, holder());
+    expect(h.runs()).toMatchObject([{ firstSeenS: S0, lastSeenS: S0 + 15, endedAtS: null }]);
+    h.list(30_000);
+    expect(h.runs()).toMatchObject([
+      { firstSeenS: S0, lastSeenS: S0 + 15, endedAtS: S0 + 30, endedUnseen: false },
+    ]);
+    // It ended once; later lists do not move the end.
+    h.list(45_000);
+    expect(h.runs()).toMatchObject([{ endedAtS: S0 + 30 }]);
+  });
+
+  test("collects its cards and keeps the most memory it held at one list", () => {
+    const h = setup();
+    h.list(0, holder({ cards: cards([2, 10], [1, 10]) }));
+    h.list(15_000, holder({ cards: cards([0, 15]) }));
+    expect(h.runs()).toMatchObject([{ cards: [0, 1, 2], peakMemoryBytes: 20 * GIB }]);
+    h.list(30_000, holder({ cards: cards([0, 15], [1, 15]) }));
+    expect(h.runs()).toMatchObject([{ cards: [0, 1, 2], peakMemoryBytes: 30 * GIB }]);
+  });
+
+  test("memory that was never reported is null, not zero", () => {
+    const h = setup();
+    h.list(0, holder({ cards: cards([0, null]) }));
+    expect(h.runs()[0]!.peakMemoryBytes).toBeNull();
+    h.list(15_000, holder({ cards: cards([0, null], [1, 5]) }));
+    expect(h.runs()[0]!.peakMemoryBytes).toBe(5 * GIB);
+    h.list(30_000, holder({ cards: cards([0, null]) }));
+    expect(h.runs()[0]!.peakMemoryBytes).toBe(5 * GIB);
+  });
+
+  test("is described as last seen, and keeps the first start it reported", () => {
+    const h = setup();
+    h.list(0, holder({ startedAtS: null, engine: null, model: null }));
+    h.list(15_000, holder());
+    expect(h.runs()).toMatchObject([{ startedAtS: S0 - 100, engine: "vLLM" }]);
+    // Its oldest process went, the run is the same.
+    h.list(30_000, holder({ startedAtS: S0 + 20, settings: [] }));
+    expect(h.runs()).toMatchObject([{ startedAtS: S0 - 100, settings: [] }]);
+  });
+
+  test("keeps nothing of a holder outside the known fields", () => {
+    const h = setup();
+    h.list(0, { ...holder(), commandLine: "--secret" } as HostHolder);
+    expect(JSON.stringify([h.saves, h.query()])).not.toContain("secret");
+  });
+
+  test("an id that comes back after its end is a new run", () => {
+    const h = setup();
+    h.list(0, holder());
+    h.list(15_000);
+    h.list(30_000, holder());
+    expect(h.runs().map((run) => [run.firstSeenS, run.endedAtS])).toEqual([
+      [S0, S0 + 15],
+      [S0 + 30, null],
+    ]);
+  });
+
+  test("two holders at once are two runs, each with its own end", () => {
+    const h = setup();
+    h.list(0, holder(), holder({ id: "p:1:1", kind: "process", container: null }));
+    h.list(15_000, holder());
+    expect(h.runs().map((run) => [run.id, run.endedAtS])).toEqual([
+      ["c:one", null],
+      ["p:1:1", S0 + 15],
+    ]);
+  });
+
+  test("a clock that was set back gives no run that ends before it was last seen", () => {
+    const h = setup();
+    h.list(0, holder());
+    h.list(15_000, holder());
+    h.list(-30_000, holder());
+    h.list(-15_000);
+    h.at(60_000);
+    expect(h.runs()).toMatchObject([{ firstSeenS: S0, lastSeenS: S0 + 15, endedAtS: S0 + 15 }]);
+  });
+});
+
+describe("stretches without a list", () => {
+  test("three intervals are no gap", () => {
+    const h = setup();
+    h.list(0, holder());
+    h.list(3 * EVERY);
+    expect(h.query(60).unknown).toEqual([{ fromS: S0 - 15, toS: S0 }]);
+    expect(h.runs()).toMatchObject([{ endedAtS: S0 + 45, endedUnseen: false }]);
+  });
+
+  test("after a longer one the holders still there go on, the others ended unseen", () => {
+    const h = setup();
+    h.list(0, holder(), holder({ id: "c:two" }));
+    h.list(3 * EVERY + 1_000, holder());
+    expect(h.runs()).toMatchObject([
+      { id: "c:one", firstSeenS: S0, lastSeenS: S0 + 46, endedAtS: null, endedUnseen: false },
+      { id: "c:two", firstSeenS: S0, lastSeenS: S0, endedAtS: S0 + 46, endedUnseen: true },
+    ]);
+    expect(h.query(46).unknown).toEqual([{ fromS: S0, toS: S0 + 46 }]);
+    // An end after that is a seen one again.
+    h.list(61_000);
+    expect(h.runs()[0]).toMatchObject({ id: "c:one", endedAtS: S0 + 61, endedUnseen: false });
+  });
+
+  test("one that still goes on reaches now, and the runs stay open", () => {
+    const h = setup();
+    h.list(0, holder());
+    h.at(3 * EVERY);
+    expect(h.query(45).unknown).toEqual([]);
+    h.at(10 * MINUTE);
+    const answer = h.query(20 * 60);
+    // The time before the first list and the time after it touch: one stretch.
+    expect(answer.unknown).toEqual([{ fromS: S0 - 600, toS: S0 + 600 }]);
+    expect(answer.runs).toMatchObject([{ lastSeenS: S0, endedAtS: null }]);
+  });
+
+  test("they are clipped to the range, and left out when they lie before it", () => {
+    const h = setup();
+    h.list(0);
+    h.list(10 * MINUTE);
+    expect(h.query(300)).toEqual({
+      fromS: S0 + 300,
+      toS: S0 + 600,
+      runs: [],
+      truncated: false,
+      unknown: [{ fromS: S0 + 300, toS: S0 + 600 }],
+    });
+    for (let ms = 10 * MINUTE; ms <= 12 * MINUTE; ms += EVERY) h.list(ms);
+    expect(h.query(120).unknown).toEqual([]);
+  });
+
+  test("the time before the first list ever is one: nobody knows who held the cards then", () => {
+    const h = setup();
+    expect(h.query(60).unknown).toEqual([{ fromS: S0 - 60, toS: S0 }]);
+    h.list(0);
+    h.list(15_000);
+    expect(h.query(60).unknown).toEqual([{ fromS: S0 - 45, toS: S0 }]);
+  });
+});
+
+describe("a restart of the server", () => {
+  test("a short one neither ends a run nor leaves a gap", () => {
+    const h = setup();
+    h.list(0, holder());
+    h.list(15_000, holder({ cards: cards([0, 12]) }));
+    h.restart("clean");
+    expect(h.runs()).toMatchObject([{ lastSeenS: S0 + 15, peakMemoryBytes: 12 * GIB }]);
+    h.list(45_000, holder());
+    expect(h.query(45)).toMatchObject({
+      runs: [{ firstSeenS: S0, lastSeenS: S0 + 45, endedAtS: null }],
+      unknown: [],
+    });
+  });
+
+  test("a long one is a gap from the last list before it", () => {
+    const h = setup();
+    h.list(0, holder(), holder({ id: "c:two" }));
+    h.list(15_000, holder(), holder({ id: "c:two" }));
+    h.restart("clean");
+    h.at(5 * MINUTE);
+    expect(h.query(300).unknown).toEqual([{ fromS: S0 + 15, toS: S0 + 300 }]);
+    h.list(5 * MINUTE, holder());
+    expect(h.query(300)).toMatchObject({
+      runs: [
+        { id: "c:one", firstSeenS: S0, lastSeenS: S0 + 300, endedAtS: null },
+        { id: "c:two", lastSeenS: S0 + 15, endedAtS: S0 + 300, endedUnseen: true },
+      ],
+      unknown: [{ fromS: S0 + 15, toS: S0 + 300 }],
+    });
+    h.restart("crash");
+    expect(h.query(300).unknown).toEqual([{ fromS: S0 + 15, toS: S0 + 300 }]);
+  });
+
+  test("after a crash the record is at most a minute behind", () => {
+    const h = setup();
+    for (let ms = 0; ms <= 105_000; ms += EVERY) h.list(ms, holder());
+    h.restart("crash");
+    h.at(5 * MINUTE);
+    expect(h.query(300)).toMatchObject({
+      runs: [{ firstSeenS: S0, lastSeenS: S0 + 60, endedAtS: null }],
+      unknown: [{ fromS: S0 + 60, toS: S0 + 300 }],
+    });
+  });
+});
+
+describe("what is written", () => {
+  test("a run that only goes on: at most once a minute", () => {
+    const h = setup();
+    for (let ms = 0; ms <= 3 * MINUTE; ms += EVERY) {
+      h.list(ms, holder({ cards: cards([0, 1 + ms / EVERY]) }));
+    }
+    expect(h.saves.map((saved) => [saved.listAtMs - T0, saved.runs.length])).toEqual([
+      [0, 1],
+      [60_000, 1],
+      [120_000, 1],
+      [180_000, 1],
+    ]);
+    // The answer does not wait for the file.
+    h.list(3 * MINUTE + EVERY, holder());
+    expect(h.runs()[0]!.lastSeenS).toBe(S0 + 195);
+    expect(h.saves).toHaveLength(4);
+  });
+
+  test("free cards: only the time of the list, once a minute", () => {
+    const h = setup();
+    for (let ms = 0; ms <= MINUTE; ms += EVERY) h.list(ms);
+    expect(h.saves.map((saved) => [saved.listAtMs - T0, saved.runs])).toEqual([
+      [0, []],
+      [60_000, []],
+    ]);
+  });
+
+  test("a new run, other cards, another description and an end: at once, and only that run", () => {
+    const h = setup();
+    const other = holder({ id: "c:two" });
+    h.list(0, other);
+    h.list(10_000, other, holder());
+    h.list(20_000, other, holder({ cards: cards([0, 1], [1, 1]) }));
+    h.list(30_000, other, holder({ cards: cards([0, 1]), model: "example-model-2" }));
+    h.list(40_000, other);
+    h.list(50_000, other);
+    expect(h.saves.map((saved) => saved.runs.map((run) => run.id))).toEqual([
+      ["c:two"],
+      ["c:one"],
+      ["c:one"],
+      ["c:one"],
+      ["c:one"],
+    ]);
+    expect(h.saves.at(-1)!.runs[0]).toMatchObject({
+      cards: [0, 1],
+      model: "example-model-2",
+      endedAtS: S0 + 40,
+    });
+  });
+
+  test("the last word of a clean end is written once", () => {
+    const h = setup();
+    h.restart("clean");
+    expect(h.saves).toEqual([]);
+    h.list(0, holder());
+    h.restart("clean");
+    expect(h.saves).toHaveLength(1);
+    h.list(15_000, holder());
+    h.list(30_000, holder());
+    const before = h.saves.length;
+    h.restart("clean");
+    expect(h.saves).toHaveLength(before + 1);
+    expect(h.saves.at(-1)).toMatchObject({ listAtMs: T0 + 30_000, runs: [{ lastSeenS: S0 + 30 }] });
+  });
+
+  test("what could not be written is still answered, and written with the next list", () => {
+    const h = setup();
+    h.list(0, holder());
+    h.breakWrites(true);
+    expect(() => h.list(5 * MINUTE, holder({ id: "c:two" }))).toThrow("disk full");
+    expect(() => h.list(5 * MINUTE + EVERY)).toThrow("disk full");
+    const expected = {
+      runs: [
+        { id: "c:one", endedAtS: S0 + 300, endedUnseen: true },
+        { id: "c:two", firstSeenS: S0 + 300, endedAtS: S0 + 315, endedUnseen: false },
+      ],
+      unknown: [{ fromS: S0, toS: S0 + 300 }],
+    };
+    expect(h.query(315)).toMatchObject(expected);
+    h.breakWrites(false);
+    h.list(5 * MINUTE + 2 * EVERY);
+    h.restart("crash");
+    expect(h.query(330)).toMatchObject(expected);
+  });
+});
+
+describe("what is answered", () => {
+  test("the runs that overlap the range, oldest first", () => {
+    const h = setup();
+    h.list(0, holder({ id: "c:long" }), holder({ id: "c:early" }));
+    h.list(15_000, holder({ id: "c:long" }));
+    for (let ms = 30_000; ms <= 5 * MINUTE; ms += EVERY) h.list(ms, holder({ id: "c:long" }));
+    h.list(5 * MINUTE + EVERY, holder({ id: "c:long" }), holder({ id: "c:late" }));
+    expect(h.runs(60).map((run) => run.id)).toEqual(["c:long", "c:late"]);
+    expect(h.runs(300).map((run) => run.id)).toEqual(["c:early", "c:long", "c:late"]);
+  });
+
+  test("at most 200 unread stretches: those with the shortest reads between them are told as one, none is dropped", () => {
+    const h = setup();
+    // 150 short reads a minute apart, two hours of steady reads, 150 short reads again.
+    const gaps: Array<[fromS: number, toS: number]> = [];
+    let ms = 0;
+    const shortReads = (times: number) => {
+      for (let i = 0; i < times; i++) {
+        h.list(ms);
+        h.list(ms + EVERY);
+        gaps.push([S0 + (ms + EVERY) / 1000, S0 + (ms + 5 * EVERY) / 1000]);
+        ms += 5 * EVERY;
+      }
+    };
+    shortReads(150);
+    const steadyFromS = S0 + ms / 1000;
+    for (let i = 0; i < 480; i++, ms += EVERY) h.list(ms);
+    const steadyToS = S0 + (ms - EVERY) / 1000;
+    gaps.pop();
+    shortReads(150);
+    gaps.pop();
+    h.at(ms - 4 * EVERY);
+
+    const { unknown, fromS, toS } = h.query(86_400);
+    expect(unknown.length).toBeLessThanOrEqual(200);
+    expect(unknown.length).toBeGreaterThan(1);
+    for (const [index, stretch] of unknown.entries()) {
+      expect(stretch.fromS).toBeLessThan(stretch.toS);
+      expect(stretch.fromS).toBeGreaterThanOrEqual(fromS);
+      expect(stretch.toS).toBeLessThanOrEqual(toS);
+      if (index > 0) expect(stretch.fromS).toBeGreaterThan(unknown[index - 1]!.toS);
+      // Two hours of reads are no gap, however many gaps there are around them.
+      expect(stretch.toS <= steadyFromS || stretch.fromS >= steadyToS).toBe(true);
+    }
+    for (const [gapFromS, gapToS] of gaps) {
+      expect(unknown.some((s) => s.fromS <= gapFromS && s.toS >= gapToS)).toBe(true);
+    }
+  });
+
+  test("a few unread stretches are answered as they are", () => {
+    const h = setup();
+    h.list(0);
+    h.list(5 * EVERY);
+    h.list(6 * EVERY);
+    h.list(11 * EVERY);
+    h.at(11 * EVERY);
+    // The time before the first list touches the first gap: one stretch.
+    expect(h.query(600).unknown).toEqual([
+      { fromS: S0 + 165 - 600, toS: S0 + 75 },
+      { fromS: S0 + 90, toS: S0 + 165 },
+    ]);
+  });
+
+  test("at most 200: the ones that ended last stay, and one still going is never left out", () => {
+    const h = setup();
+    const going = holder({ id: "c:going" });
+    for (let i = 0; i < 199; i++) h.list(i * EVERY, going, holder({ id: `c:${i}` }));
+    let answer = h.query(HOUR_S);
+    expect(answer.runs).toHaveLength(200);
+    expect(answer.truncated).toBe(false);
+    for (let i = 199; i < 210; i++) h.list(i * EVERY, going, holder({ id: `c:${i}` }));
+    answer = h.query(HOUR_S);
+    expect(answer.truncated).toBe(true);
+    expect(answer.runs).toHaveLength(200);
+    expect(answer.runs.slice(0, 2).map((run) => run.id)).toEqual(["c:going", "c:11"]);
+    expect(answer.runs.at(-1)!.id).toBe("c:209");
+  });
+});

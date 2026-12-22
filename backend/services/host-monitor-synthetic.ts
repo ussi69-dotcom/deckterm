@@ -106,11 +106,16 @@ export function syntheticGpuReadings(atMs: number, cards = 4): GpuReading[] {
   });
 }
 
-const EXAMPLE_HOLDERS: Array<Omit<HostHolder, "startedAtS" | "cards"> & { cards: number[] }> = [
+type ExampleHolder = Omit<HostHolder, "id" | "container" | "startedAtS" | "cards"> & {
+  /** The first digits of a container's id, the number of the cycle follows; null for a plain process. */
+  containerPrefix: string | null;
+  cards: number[];
+};
+
+const EXAMPLE_HOLDERS: ExampleHolder[] = [
   {
-    id: `c:${"0a1b2c3d4e5f".padEnd(64, "0")}`,
     kind: "container",
-    container: "0a1b2c3d4e5f",
+    containerPrefix: "0a1b",
     account: "root",
     own: false,
     engine: "vLLM",
@@ -125,9 +130,8 @@ const EXAMPLE_HOLDERS: Array<Omit<HostHolder, "startedAtS" | "cards"> & { cards:
     cards: [0, 1],
   },
   {
-    id: `c:${"1b2c3d4e5f60".padEnd(64, "0")}`,
     kind: "container",
-    container: "1b2c3d4e5f60",
+    containerPrefix: "1b2c",
     account: "root",
     own: false,
     engine: "llama.cpp",
@@ -142,9 +146,8 @@ const EXAMPLE_HOLDERS: Array<Omit<HostHolder, "startedAtS" | "cards"> & { cards:
     cards: [2],
   },
   {
-    id: "p:4242:424200",
     kind: "process",
-    container: null,
+    containerPrefix: null,
     account: "demo",
     own: true,
     engine: null,
@@ -158,19 +161,28 @@ const EXAMPLE_HOLDERS: Array<Omit<HostHolder, "startedAtS" | "cards"> & { cards:
 /**
  * Who holds the example cards at one moment: a card has a holder while its
  * figures show more memory than when it idles. Further cards repeat the four.
+ * Every cycle has containers and a process of its own, as if they were started
+ * anew: their ids carry the number of the cycle.
  */
 export function syntheticHolders(atMs: number, cards = 4): HostHolder[] {
   const held = syntheticGpuReadings(atMs, cards).filter(
     (gpu) => gpu.memoryUsedBytes! > idleMibOf(gpu.index) * MIB,
   );
   const startedAtS = Math.floor((atMs - cycleMsOf(atMs) + LOAD_FROM_MS) / 1000);
-  return EXAMPLE_HOLDERS.map((example) => ({
-    ...example,
-    startedAtS,
-    cards: held
-      .filter((gpu) => example.cards.includes(gpu.index % SERVING.length))
-      .map((gpu) => ({ index: gpu.index, memoryUsedBytes: gpu.memoryUsedBytes, processes: 1 })),
-  })).filter((holder) => holder.cards.length > 0);
+  const cycle = Math.floor(atMs / SYNTHETIC_CYCLE_MS);
+  return EXAMPLE_HOLDERS.map(({ containerPrefix, ...example }) => {
+    const container =
+      containerPrefix && containerPrefix + (cycle >>> 0).toString(16).padStart(8, "0");
+    return {
+      ...example,
+      id: container ? `c:${container.padEnd(64, "0")}` : `p:4242:${startedAtS}`,
+      container,
+      startedAtS,
+      cards: held
+        .filter((gpu) => example.cards.includes(gpu.index % SERVING.length))
+        .map((gpu) => ({ index: gpu.index, memoryUsedBytes: gpu.memoryUsedBytes, processes: 1 })),
+    };
+  }).filter((holder) => holder.cards.length > 0);
 }
 
 export function createSyntheticGpuProvider({

@@ -2,7 +2,7 @@
 // data: which history a range and a choice of cards need, the answers put
 // together, and every text, limit and axis of its tiles and charts. Pure;
 // web/host-monitor-view.js draws the result. The answers it reads are
-// HostSummary and HostHistory in backend/services/host-monitor-types.ts.
+// HostSummary, HostHistory and HostRuns in backend/services/host-monitor-types.ts.
 //
 // A figure nobody reported is null and reads "n/a", never 0.
 
@@ -580,6 +580,11 @@
   const holdersOf = (holders) => (Array.isArray(holders?.list) ? holders.list : []);
   const cardsHeld = (holder) => (Array.isArray(holder.cards) ? holder.cards : []);
 
+  function namedCard(index) {
+    const { mark, token } = cardStyle(index);
+    return { index, label: `GPU ${index}`, mark, token };
+  }
+
   function holderName(holder) {
     const unnamed = holder.container ? `Container ${holder.container}` : "Container";
     return holder.engine || holder.program || (holder.kind === "container" ? unnamed : "Process");
@@ -652,10 +657,7 @@
           id: holder.id,
           who: holderName(holder),
           model: holder.model || NOT_REPORTED,
-          cards: held.map(({ index, memoryUsedBytes }) => {
-            const { mark, token } = cardStyle(index);
-            return { index, label: `GPU ${index}`, mark, token, memory: bytesText(memoryUsedBytes) };
-          }),
+          cards: held.map(({ index, memoryUsedBytes }) => ({ ...namedCard(index), memory: bytesText(memoryUsedBytes) })),
           // A sum without one of its cards would be too small.
           memory: bytesText(complete ? sizes.reduce((sum, size) => sum + size, 0) : null),
           account: holder.account || NOT_REPORTED,
@@ -666,6 +668,185 @@
         };
       })
       .sort((a, b) => (a.cards[0]?.index ?? Infinity) - (b.cards[0]?.index ?? Infinity) || (a.id < b.id ? -1 : 1));
+  }
+
+  // ---------------------------------------------------------------- runs
+
+  // HostRuns, the answer of /api/host/runs: a run is a holder from the first
+  // list the monitor saw it in to the last. All times are the server's.
+  const runsOf = (answer) => (Array.isArray(answer?.runs) ? answer.runs : []);
+  // The holder's id alone may come back after a stretch nobody saw.
+  const runKey = ({ id, firstSeenS }) => `${id}@${firstSeenS}`;
+  // An answer this much older than the end of the band says nothing about the
+  // time since; below that it is only waiting for its next refresh.
+  const OLD_ANSWER_S = 60;
+
+  function shareOfRange(atS, { fromS, toS }) {
+    const share = ((atS - fromS) / (toS - fromS)) * 100;
+    return Math.round(Math.min(100, Math.max(0, share)) * 1000) / 1000;
+  }
+
+  // Where a stretch lies in the range, or null when it lies outside.
+  function placeInRange(fromS, toS, range) {
+    if (toS < range.fromS || fromS > range.toS || (toS === range.fromS && fromS < toS)) return null;
+    const left = shareOfRange(fromS, range);
+    return { left, width: Math.round((shareOfRange(toS, range) - left) * 1000) / 1000 };
+  }
+
+  // A clock time; with the day in longer ranges, as under the charts' cursor,
+  // and wherever it is not the day the range ends on.
+  function whenText(atS, { toS, rangeS }) {
+    const day = new Date(atS * 1000);
+    const lastDay = new Date(toS * 1000).toDateString() === day.toDateString();
+    if (lastDay && rangeS <= 43_200) return clockText(atS * 1000, { seconds: rangeS <= RAW_KEEP_S });
+    return `${day.getDate()} ${MONTHS[day.getMonth()]}, ${clockText(atS * 1000, { seconds: false })}`;
+  }
+
+  // The stretches in which nobody read who holds the cards. One that lasts
+  // until the answer goes on until the end of the band.
+  function unreadStretches(answer, range) {
+    const stretches = (answer.unknown || []).map(({ fromS, toS }) => ({
+      fromS,
+      toS: toS >= answer.toS ? range.toS : toS,
+    }));
+    const covered = stretches.some(({ toS }) => toS === range.toS);
+    if (!covered && range.toS - answer.toS > OLD_ANSWER_S) stretches.push({ fromS: answer.toS, toS: range.toS });
+    return stretches;
+  }
+
+  // How a run ended, and until when it is known to have held its cards:
+  //   "running": still held; "ended": found gone; "unseen": gone while nothing
+  //   was read; "unread": nothing is read now, so nobody knows.
+  function endOfRun(run, answer, range) {
+    if (known(run.endedAtS) !== null) {
+      return run.endedUnseen ? { state: "unseen", toS: run.lastSeenS } : { state: "ended", toS: run.endedAtS };
+    }
+    const unread = unreadStretches(answer, range).find(({ toS }) => toS === range.toS);
+    if (unread) return { state: "unread", toS: Math.max(run.lastSeenS, unread.fromS) };
+    return { state: "running", toS: range.toS };
+  }
+
+  // What the band's text and the table say of a run's times. It began when its
+  // holder says so, if that is before the monitor first saw it: the table of
+  // holders counts from there too.
+  function runTimes(run, answer, range) {
+    const { state, toS } = endOfRun(run, answer, range);
+    const beganS = Math.min(known(run.startedAtS) ?? run.firstSeenS, run.firstSeenS);
+    // The end nobody saw came some time after the last sight.
+    const least = state === "unseen" || state === "unread";
+    const seconds = (least ? run.lastSeenS : toS) - beganS;
+    let length = runningText(seconds);
+    if (least) length = seconds > 0 ? `at least ${seconds < 60 ? duration(seconds) : length}` : NOT_REPORTED;
+    return {
+      state,
+      toS,
+      length,
+      began: whenText(beganS, range),
+      // Less than a minute apart is the time until the next list was read.
+      firstSeen: run.firstSeenS - beganS > 60 ? whenText(run.firstSeenS, range) : "",
+      ended: whenText(least ? run.lastSeenS : toS, range),
+    };
+  }
+
+  function listed(names) {
+    return names.length < 2 ? names.join() : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  }
+
+  // Everything about a run, for its title and for a screen reader.
+  function runText(run, answer, range) {
+    const { state, length, began, firstSeen, ended } = runTimes(run, answer, range);
+    const lasted = length === NOT_REPORTED ? "" : `, for ${length}`;
+    const times = {
+      running: `Since ${began}${lasted}, still running.`,
+      ended: `From ${began} to ${ended}${lasted}.`,
+      unseen: `From ${began}, last seen ${ended}${lasted}, ended while nothing was read.`,
+      unread: `From ${began}, last seen ${ended}${lasted}, nothing was read since.`,
+    }[state];
+    const sentences = [`${holderText(run)} on ${listed(run.cards.map((index) => `GPU ${index}`))}.`, times];
+    if (firstSeen) sentences.push(`First seen ${firstSeen}.`);
+    if (run.firstSeenS < range.fromS) sentences.push("Began before this range.");
+    return sentences.join(" ");
+  }
+
+  // One lane per card shown, with places in percent of the range. fromS, toS:
+  // the range drawn, which is the charts' own; it may end a little after the
+  // answer. row: runs that share a card at the same time lie below each other.
+  function runBand(answer, { cards, rangeS, fromS = answer.fromS, toS = answer.toS }) {
+    const range = { fromS, toS, rangeS };
+    const runs = [...runsOf(answer)].sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1));
+    const unread = unreadStretches(answer, range).flatMap((stretch) => {
+      const place = placeInRange(stretch.fromS, stretch.toS, range);
+      if (!place || place.width === 0) return [];
+      const [from, to] = [stretch.fromS, stretch.toS].map((atS) => whenText(atS, range));
+      return [{ ...place, text: `Nothing was read from ${from} to ${to}.` }];
+    });
+    const lanes = cards.map((index) => {
+      const rowEnds = [];
+      const segments = runs.flatMap((run) => {
+        if (!run.cards.includes(index)) return [];
+        const end = endOfRun(run, answer, range);
+        const place = placeInRange(run.firstSeenS, end.toS, range);
+        if (!place) return [];
+        const free = rowEnds.findIndex((endS) => endS <= run.firstSeenS);
+        const row = free === -1 ? rowEnds.length : free;
+        rowEnds[row] = end.toS;
+        return [
+          {
+            key: runKey(run),
+            ...place,
+            row,
+            state: end.state,
+            before: run.firstSeenS < fromS,
+            label: holderText(run, { short: true }),
+            text: runText(run, answer, range),
+          },
+        ];
+      });
+      return { ...namedCard(index), rows: Math.max(1, rowEnds.length), segments, unread };
+    });
+    let empty = "";
+    if (unread.length === 0 && lanes.every(({ segments }) => segments.length === 0)) {
+      const elsewhere = runs.length > 0 && lanes.length === 1;
+      empty = elsewhere ? `No run on ${lanes[0].label} in this range` : "No run in this range";
+    }
+    return {
+      lanes,
+      fromText: whenText(fromS, range),
+      toText: whenText(toS, range),
+      unread: unread.length > 0,
+      note: answer.truncated ? "Older runs are not shown" : "",
+      empty,
+    };
+  }
+
+  // Of the segments of another lane the one nearest in time to this one: the
+  // smallest distance, and of those that share its time the nearest middle.
+  function nearestInTime(segments, { left, width }) {
+    const apart = (other) => Math.max(0, other.left - left - width, left - other.left - other.width);
+    const middle = (other) => Math.abs(other.left + other.width / 2 - left - width / 2);
+    return [...segments].sort((a, b) => apart(a) - apart(b) || middle(a) - middle(b))[0];
+  }
+
+  // The runs that ended, the newest first.
+  function runRows(answer, { rangeS, fromS = answer?.fromS, toS = answer?.toS }) {
+    const range = { fromS, toS, rangeS };
+    return runsOf(answer)
+      .filter(({ endedAtS }) => known(endedAtS) !== null)
+      .sort((a, b) => b.endedAtS - a.endedAtS || b.firstSeenS - a.firstSeenS || (a.id < b.id ? -1 : 1))
+      .map((run) => {
+        const { state, length, began, ended } = runTimes(run, answer, range);
+        return {
+          key: runKey(run),
+          who: holderName(run),
+          model: run.model || NOT_REPORTED,
+          cards: run.cards.map(namedCard),
+          started: began,
+          ended: state === "unseen" ? `after ${ended}` : ended,
+          duration: length,
+          memory: bytesText(run.peakMemoryBytes),
+          text: runText(run, answer, range),
+        };
+      });
   }
 
   const HostMonitorData = {
@@ -687,9 +868,13 @@
     limitsFor,
     mergeHistories,
     momentText,
+    nearestInTime,
     newestValue,
     panelForSeries,
     resolutionText,
+    runBand,
+    runRows,
+    shareOfRange,
     stateLine,
     styleOf,
     tierFor,

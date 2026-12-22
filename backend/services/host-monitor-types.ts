@@ -125,6 +125,59 @@ export type HostHolders = {
   list: HostHolder[];
 };
 
+/**
+ * One run: a holder from the first time the monitor saw it to the last. The
+ * monitor writes runs down itself, from the lists of holders it reads; nothing
+ * is asked of a container runtime or a scheduler.
+ *
+ * The descriptive fields are the holder's as last seen (see HostHolder for
+ * what may be in them and what never is).
+ */
+export type HostRun = Pick<
+  HostHolder,
+  "id" | "kind" | "container" | "account" | "own" | "engine" | "model" | "program" | "settings"
+> & {
+  /** Every card it held memory on at some time, by position, ascending. */
+  cards: number[];
+  /** When the holder itself started (it may be older than the monitor's first sight of it), or null. */
+  startedAtS: number | null;
+  /** The first and the last list of holders it was in, in seconds since the epoch. */
+  firstSeenS: number;
+  lastSeenS: number;
+  /**
+   * When it was found gone: the time of the first list without it. Null while
+   * it is still held, or while nobody knows (the reader is stopped).
+   */
+  endedAtS: number | null;
+  /**
+   * True when it ended while nothing was read (a pause, a restart, failed
+   * reads): it was alive at lastSeenS and gone at endedAtS, and nothing is
+   * known in between.
+   */
+  endedUnseen: boolean;
+  /** The most memory it held on all its cards together at one list, or null when never reported. */
+  peakMemoryBytes: number | null;
+};
+
+/**
+ * GET /api/host/runs?rangeS=3600: the runs that overlap the range, oldest
+ * first, and the stretches of the range in which holders were not read.
+ */
+export type HostRuns = {
+  /** The range answered: seconds since the epoch. */
+  fromS: number;
+  toS: number;
+  runs: HostRun[];
+  /** True when more runs overlap the range than one answer carries; the newest are kept. */
+  truncated: boolean;
+  /**
+   * Stretches of the range without a list of holders (longer than three of its
+   * intervals), oldest first. At most 200: of more, those with the shortest
+   * reads between them are told as one.
+   */
+  unknown: Array<{ fromS: number; toS: number }>;
+};
+
 /** What a series measures; the page picks the unit and the wording from it. */
 export type HostSeriesKind = "percent" | "bytes" | "watts" | "celsius" | "load";
 

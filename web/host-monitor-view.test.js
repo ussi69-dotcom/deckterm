@@ -128,6 +128,11 @@ class FakeElement {
     this.ownerDocument.activeElement = this;
     this.fire("focus", {}, false);
   }
+  // Set by a test that is about places.
+  rect = { top: 0, bottom: 0 };
+  getBoundingClientRect() {
+    return this.rect;
+  }
   scrollIntoView() {
     this.scrolledInto += 1;
   }
@@ -160,13 +165,17 @@ const range = (count, fn) => Array.from({ length: count }, (_, i) => fn(i));
 
 // summaries, quietReplies: taken in order, the last one repeats; each may be a
 // function, an Error or a promise. Time moves only by advance().
-function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [] } = {}) {
+// runs(rangeS, count): the answer to a request for the runs; without it the view
+// is given no way to ask for them.
+function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null } = {}) {
   const state = {
     nowMs: START_MS + 3000,
     hidden: false,
     timers: new Map(),
     summaries: 0,
     asked: [],
+    askedRuns: [],
+    runSignals: [],
     quiet: [],
     charts: [],
     states: [],
@@ -197,6 +206,13 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
       state.asked.push([rangeS, keys]);
       return history ? history(keys, rangeS, state.asked.length) : reply(200, historyFor(keys));
     },
+    fetchRuns:
+      runs &&
+      (async (rangeS, { signal } = {}) => {
+        state.runSignals.push(signal);
+        state.askedRuns.push(rangeS);
+        return runs(rangeS, state.askedRuns.length);
+      }),
     postQuiet: async (quiet) => {
       state.quiet.push(quiet);
       return take(quietReplies, state.quiet.length - 1);
@@ -800,6 +816,603 @@ describe("who holds the cards", () => {
     expect(page.one("holders").hidden).toBe(true);
     await page.click(enlarge);
     expect(page.one("holders").hidden).toBe(false);
+  });
+});
+
+describe("runs over time", () => {
+  const NOW_S = START_MS / 1000;
+  const runOf = (overrides = {}) => ({
+    id: "c:one",
+    kind: "container",
+    container: "3f2a9c1d7b4e",
+    account: "root",
+    own: false,
+    engine: "vLLM",
+    model: "example-org/example-model-70b",
+    program: "python3",
+    settings: [],
+    cards: [0, 1],
+    startedAtS: null,
+    firstSeenS: NOW_S - 450,
+    lastSeenS: NOW_S - 5,
+    endedAtS: null,
+    endedUnseen: false,
+    peakMemoryBytes: 82 * GIB,
+    ...overrides,
+  });
+  const ended = (overrides = {}) =>
+    runOf({ id: "c:two", cards: [1], firstSeenS: NOW_S - 810, lastSeenS: NOW_S - 550, endedAtS: NOW_S - 540, peakMemoryBytes: 40 * GIB, ...overrides });
+  const manyEnded = (count) =>
+    range(count, (i) => ended({ id: `c:${i}`, firstSeenS: NOW_S - 800 + i * 20, endedAtS: NOW_S - 790 + i * 20 }));
+  const runsReply = (rangeS, runs, overrides = {}) =>
+    reply(200, { fromS: NOW_S - rangeS, toS: NOW_S, runs, truncated: false, unknown: [], ...overrides });
+  // History over the whole range, as the server gives it.
+  const fullHistory = (keys, rangeS) =>
+    reply(200, {
+      t: [NOW_S - rangeS, NOW_S - rangeS / 2, NOW_S],
+      stepS: 6,
+      series: keys.map((key) => ({ key, avg: [1, 2, 3] })),
+    });
+  const withRuns = (runs, options = {}) =>
+    harness({ history: fullHistory, runs: typeof runs === "function" ? runs : (rangeS) => runsReply(rangeS, runs), ...options });
+  const lane = ({ all }, place) => all("run-track")[place];
+  const segments = (page, place) => lane(page, place).find("host-monitor-run-segment");
+  const rowsOf = ({ all }) => all("earlier-run");
+  const cells = (row) => row.children.map((cell) => cell.textContent);
+  const lit = (elements) => elements.map((el) => el.dataset.lit === "true");
+  // The list of earlier runs behind its line: its text, or null when there is none.
+  const toggle = ({ one }) => (one("runs-toggle").hidden ? null : one("runs-toggle-text").textContent);
+  const listOpen = ({ one }) => {
+    expect(one("runs-toggle").getAttribute("aria-expanded")).toBe(String(!one("earlier").hidden));
+    return !one("earlier").hidden;
+  };
+  const openList = (page) => page.click(page.one("runs-toggle"));
+  const message = ({ one }) => (one("runs-message").hidden ? "" : one("runs-message").textContent);
+
+  describe("asking for them", () => {
+    test("together with the history, for the same range, and not more often than every 15 seconds", async () => {
+      const page = withRuns([]);
+      await page.open();
+      expect(page.state.askedRuns).toEqual([900]);
+      await page.advance(10_000);
+      expect([page.state.asked.length, page.state.askedRuns.length]).toEqual([3, 1]);
+      await page.advance(5000);
+      expect([page.state.asked.length, page.state.askedRuns.length]).toEqual([4, 2]);
+      await page.click(page.rangeButton("5 min"));
+      expect(page.state.askedRuns).toEqual([900, 900, 300]);
+      // Other lines of the same range need no other runs.
+      await page.click(page.all("tile")[1]);
+      expect(page.state.askedRuns.length).toBe(3);
+    });
+
+    test("a longer range asks as often as its history", async () => {
+      const page = withRuns([]);
+      await page.open();
+      await page.click(page.rangeButton("24 h"));
+      page.state.askedRuns.length = 0;
+      await page.advance(55_000);
+      expect(page.state.askedRuns).toEqual([]);
+      await page.advance(5000);
+      expect(page.state.askedRuns).toEqual([86_400]);
+    });
+
+    test("a hidden page asks nothing; a slow answer is not asked for twice", async () => {
+      const page = withRuns(() => new Promise(() => {}));
+      await page.open();
+      await page.advance(60_000);
+      expect(page.state.askedRuns.length).toBe(1);
+      page.state.hidden = true;
+      await page.click(page.rangeButton("1 h"));
+      expect(page.state.askedRuns.length).toBe(1);
+      page.state.hidden = false;
+      page.view.wake();
+      await settle();
+      expect(page.state.askedRuns).toEqual([900, 3600]);
+      expect(page.state.runSignals[0].aborted).toBe(true);
+      page.view.close();
+      expect(page.state.runSignals[1].aborted).toBe(true);
+    });
+
+    test("a server without the route is asked once and shows nothing of it, for good", async () => {
+      const page = withRuns(() => reply(404, {}));
+      await page.open();
+      expect(page.one("runs").hidden).toBe(true);
+      await page.advance(60_000);
+      await page.click(page.rangeButton("24 h"));
+      page.view.close();
+      await page.open();
+      expect(page.state.askedRuns.length).toBe(1);
+      expect(page.one("runs").hidden).toBe(true);
+      expect(page.state.asked.length).toBeGreaterThan(10);
+    });
+
+    test("without a way to ask nothing is shown either", async () => {
+      const page = harness();
+      await page.open();
+      expect(page.one("runs").hidden).toBe(true);
+    });
+
+    test("a refusal counts as for the history", async () => {
+      for (const status of [401, 403]) {
+        const page = withRuns(() => reply(status, {}));
+        await page.open();
+        expect(page.root.textContent).toBe("The Monitor is not available for this sign-in.");
+        expect(page.state.timers.size).toBe(0);
+      }
+    });
+
+    test("an answer that cannot be read is asked for again after 15 seconds, and says so meanwhile", async () => {
+      const page = withRuns((rangeS, count) => (count === 1 ? reply(500, {}) : runsReply(rangeS, [runOf()])));
+      await page.open();
+      expect(message(page)).toBe("The runs could not be read. Trying again.");
+      await page.advance(10_000);
+      expect(page.state.askedRuns.length).toBe(1);
+      await page.advance(5000);
+      expect(page.state.askedRuns.length).toBe(2);
+      expect(message(page)).toBe("");
+      expect(segments(page, 0)).toHaveLength(1);
+
+      // Also in a range whose history is asked for once in five minutes.
+      const long = withRuns((rangeS) => (rangeS === 900 ? runsReply(rangeS, []) : reply(500, {})));
+      await long.open();
+      await long.click(long.rangeButton("7 d"));
+      await long.advance(15_000);
+      expect(long.state.askedRuns).toEqual([900, 604_800, 604_800]);
+    });
+
+    test("a failed refresh keeps the band it has", async () => {
+      const page = withRuns((rangeS, count) => (count === 1 ? runsReply(rangeS, [runOf()]) : reply(500, {})));
+      await page.open();
+      await page.advance(15_000);
+      expect(page.state.askedRuns.length).toBe(2);
+      expect(segments(page, 0)).toHaveLength(1);
+      expect(message(page)).toBe("");
+    });
+
+    test("not on a server without cards", async () => {
+      const page = withRuns([], { summaries: [reply(200, answer({ provider: "none", gpus: [], atMs: null }))] });
+      await page.open();
+      expect(page.state.askedRuns).toEqual([]);
+      expect(page.one("runs").hidden).toBe(true);
+    });
+  });
+
+  describe("the band", () => {
+    test("a lane per card with its segments, between the holders and the charts", async () => {
+      const page = withRuns([ended(), runOf()]);
+      await page.open();
+      expect(page.one("runs").hidden).toBe(false);
+      expect(page.all("run-card").map((el) => el.textContent)).toEqual(["●GPU 0", "■GPU 1"]);
+      expect(page.all("run-lane").map((el) => el.getAttribute("aria-label"))).toEqual(["GPU 0", "GPU 1"]);
+      expect([segments(page, 0).length, segments(page, 1).length]).toEqual([1, 2]);
+      const [first, second] = segments(page, 1);
+      expect([first.style.width, second.style.width]).toEqual(["30%", "50%"]);
+      expect([first.style.left, second.style.left].map((left) => left.match(/[\d.]+%/)[0])).toEqual(["10%", "50%"]);
+      expect([first.dataset.state, second.dataset.state]).toEqual(["ended", "running"]);
+      expect(second.tagName).toBe("button");
+      expect(second.textContent).toBe("vLLM · example-model-70b");
+      expect(second.title).toMatch(/^vLLM · example-org\/example-model-70b on GPU 0 and GPU 1\. Since .*, for 7 min, still running\.$/);
+      expect(second.getAttribute("aria-label")).toBe(second.title);
+      expect(page.all("run-edge").map((el) => el.textContent.length > 0)).toEqual([true, true]);
+      const order = page.one("content").children.map((el) => el.className.replace("host-monitor-", ""));
+      expect(order).toEqual(["tiles", "holders", "runs", "charts"]);
+    });
+
+    test("one card chosen: its lane only; in the summary all of them", async () => {
+      const page = withRuns([ended()]);
+      await page.open();
+      const names = () => page.all("run-card").map((el) => el.textContent);
+      await page.click(page.all("tile")[1]);
+      expect(names()).toEqual(["■GPU 1"]);
+      await page.click(page.all("tile")[0]);
+      expect(message(page)).toBe("No run on GPU 0 in this range");
+      page.one("mode").value = "summary";
+      page.one("mode").fire("change");
+      await settle();
+      expect(names()).toEqual(["●GPU 0", "■GPU 1"]);
+      expect(message(page)).toBe("");
+      // The list is about the range, whatever the lanes show.
+      expect(toggle(page)).toBe("Earlier runs (1)");
+    });
+
+    test("no run: one line in place of the lanes, and no list", async () => {
+      const page = withRuns([]);
+      await page.open();
+      expect(message(page)).toBe("No run in this range");
+      expect([page.one("run-lanes").hidden, toggle(page)]).toEqual([true, null]);
+    });
+
+    test("an unread stretch is on every lane and named in the heading", async () => {
+      const unknown = [{ fromS: NOW_S - 450, toS: NOW_S - 360 }];
+      const page = withRuns((rangeS) => runsReply(rangeS, [], { unknown }));
+      await page.open();
+      expect(message(page)).toBe("");
+      expect(page.one("runs-key").hidden).toBe(false);
+      const gaps = page.all("run-gap");
+      expect(gaps.map((el) => [el.style.left, el.style.width])).toEqual([["50%", "10%"], ["50%", "10%"]]);
+      expect(gaps[0].getAttribute("aria-label")).toMatch(/^Nothing was read from /);
+      // The pointer goes through to the segment below: the heading tells the time.
+      expect(page.one("runs-key").title).toBe(gaps[0].getAttribute("aria-label"));
+      const read = withRuns([runOf()]);
+      await read.open();
+      expect([read.one("runs-key").hidden, read.all("run-gap").length]).toEqual([true, 0]);
+    });
+
+    test("an unread stretch lies over the segments, inside the lane", async () => {
+      const unknown = [{ fromS: NOW_S - 300, toS: NOW_S - 200 }];
+      const page = withRuns((rangeS) => runsReply(rangeS, [runOf()], { unknown }));
+      await page.open();
+      expect(lane(page, 0).children.map((el) => el.className)).toEqual(["host-monitor-run-segments", "host-monitor-run-gaps"]);
+    });
+
+    test("an answer that was cut says so", async () => {
+      const page = withRuns((rangeS) => runsReply(rangeS, [ended()], { truncated: true }));
+      await page.open();
+      expect(page.one("runs-note").textContent).toBe("Older runs are not shown");
+      expect(toggle(page)).toBe("Earlier runs (1+)");
+    });
+
+    test("a refresh keeps the elements and moves them", async () => {
+      const later = [ended({ firstSeenS: NOW_S - 720 }), runOf({ firstSeenS: NOW_S - 450, endedAtS: NOW_S, lastSeenS: NOW_S }), runOf({ id: "c:new", firstSeenS: NOW_S - 90 })];
+      const first = [ended({ id: "c:gone" }), runOf()];
+      const page = withRuns((rangeS, count) => runsReply(rangeS, count === 1 ? first : later));
+      await page.open();
+      const [, kept] = segments(page, 1);
+      const [track] = page.all("run-track");
+      await page.advance(15_000);
+      expect(page.all("run-track")[0]).toBe(track);
+      expect(segments(page, 1)).toHaveLength(3);
+      expect(segments(page, 1)[1]).toBe(kept);
+      expect(kept.dataset.state).toBe("ended");
+      expect(kept.title).toMatch(/for 7 min\.$/);
+    });
+
+    test("runs that share a card at the same time lie below each other", async () => {
+      const page = withRuns([runOf(), runOf({ id: "p:three", cards: [1], firstSeenS: NOW_S - 300 })]);
+      await page.open();
+      const tops = segments(page, 1).map((el) => el.style.top);
+      expect(new Set(tops).size).toBe(2);
+      expect(lane(page, 0).style.height).not.toBe(lane(page, 1).style.height);
+    });
+
+    test("the moment under the charts' cursor is a line across the lanes", async () => {
+      const page = withRuns([runOf()]);
+      await page.open();
+      const line = page.one("run-cursor");
+      expect(line.hidden).toBe(true);
+      page.chartOf("host.cpu").onCursor(NOW_S - 450, 1);
+      expect([line.hidden, line.style.left]).toEqual([false, "50%"]);
+      page.chartOf("host.cpu").onCursor(null, null);
+      expect(line.hidden).toBe(true);
+    });
+
+    test("an enlarged panel hides it with the tiles", async () => {
+      const page = withRuns([ended()]);
+      await page.open();
+      const enlarge = page.panel("gpus.power").find("host-monitor-enlarge")[0];
+      await page.click(enlarge);
+      await page.advance(15_000);
+      expect(page.one("runs").hidden).toBe(true);
+      await page.click(enlarge);
+      expect(page.one("runs").hidden).toBe(false);
+    });
+  });
+
+  describe("the band by keyboard", () => {
+    // Lane 0: a, b, c in a row. Lane 1: none. Lane 2: d early, e late. Lane 3: f.
+    const at = (from, to) => ({ firstSeenS: NOW_S - 900 + from * 9, lastSeenS: NOW_S - 900 + to * 9, endedAtS: NOW_S - 900 + to * 9 });
+    const list = [
+      ended({ id: "a", cards: [0], ...at(10, 20) }),
+      ended({ id: "b", cards: [0], ...at(30, 50) }),
+      ended({ id: "c", cards: [0], ...at(60, 90) }),
+      ended({ id: "d", cards: [2], ...at(5, 15) }),
+      ended({ id: "e", cards: [2], ...at(70, 80) }),
+      ended({ id: "f", cards: [3], ...at(0, 95) }),
+    ];
+    const four = { summaries: [reply(200, answer({ gpus: range(4, (index) => card(index)) }))] };
+    const all = (page) => page.all("run-segment");
+    const stops = (page) => all(page).filter((el) => el.tabIndex === 0);
+    const names = ["a", "b", "c", "d", "e", "f"];
+    const focused = (page) => names[all(page).indexOf(page.doc.activeElement)];
+    const press = (page, key, event = {}) => {
+      let prevented = false;
+      page.doc.activeElement.fire("keydown", { key, preventDefault: () => (prevented = true), ...event });
+      return [focused(page), prevented];
+    };
+
+    test("one stop for the Tab key, where the keyboard was last", async () => {
+      const page = withRuns(list, four);
+      await page.open();
+      expect(stops(page)).toEqual([all(page)[0]]);
+      all(page)[0].focus();
+      press(page, "ArrowRight");
+      expect(stops(page)).toEqual([all(page)[1]]);
+      all(page)[1].fire("blur", {}, false);
+      await page.advance(15_000);
+      expect(stops(page)).toEqual([all(page)[1]]);
+      // A press moves it too.
+      await page.click(all(page)[4]);
+      expect(stops(page)).toEqual([all(page)[4]]);
+    });
+
+    test("left and right, Home and End along a lane; it does not turn around", async () => {
+      const page = withRuns(list, four);
+      await page.open();
+      all(page)[0].focus();
+      expect(press(page, "ArrowRight")).toEqual(["b", true]);
+      expect(press(page, "End")).toEqual(["c", true]);
+      expect(press(page, "ArrowRight")).toEqual(["c", true]);
+      expect(press(page, "ArrowLeft")).toEqual(["b", true]);
+      expect(press(page, "Home")).toEqual(["a", true]);
+      expect(press(page, "ArrowLeft")).toEqual(["a", true]);
+      expect(page.one("run-text").textContent).toBe(all(page)[0].title);
+    });
+
+    test("up and down to the run nearest in time, over a lane without one", async () => {
+      const page = withRuns(list, four);
+      await page.open();
+      all(page)[2].focus();
+      expect(press(page, "ArrowDown")).toEqual(["e", true]);
+      expect(press(page, "ArrowDown")).toEqual(["f", true]);
+      expect(press(page, "ArrowDown")).toEqual(["f", true]);
+      all(page)[3].focus();
+      expect(press(page, "ArrowUp")).toEqual(["a", true]);
+      expect(press(page, "ArrowUp")).toEqual(["a", true]);
+    });
+
+    test("the lanes keep their order after one card was shown alone", async () => {
+      const page = withRuns(list, four);
+      await page.open();
+      await page.click(page.all("tile")[2]);
+      await page.click(page.all("tile")[2]);
+      all(page)[2].focus();
+      expect(press(page, "ArrowDown")).toEqual(["e", true]);
+    });
+
+    test("other keys, and arrows with a modifier, are left alone", async () => {
+      const page = withRuns(list, four);
+      await page.open();
+      all(page)[0].focus();
+      expect(press(page, "ArrowRight", { altKey: true })).toEqual(["a", false]);
+      expect(press(page, "ArrowRight", { ctrlKey: true })).toEqual(["a", false]);
+      // The button's own click selects.
+      expect(press(page, "Enter")).toEqual(["a", false]);
+      expect(press(page, "Tab")).toEqual(["a", false]);
+    });
+
+    test("a run that leaves the answer hands the keyboard to its neighbour", async () => {
+      const page = withRuns((rangeS, count) => runsReply(rangeS, count === 1 ? list : list.filter(({ id }) => id !== "b")), four);
+      await page.open();
+      all(page)[1].focus();
+      await page.advance(15_000);
+      // Of a and c, as far away as each other, the middle of a is nearer.
+      expect(page.doc.activeElement).toBe(all(page)[0]);
+      expect(stops(page)).toEqual([all(page)[0]]);
+      // Without the focus only the stop moves.
+      const idle = withRuns((rangeS, count) => runsReply(rangeS, count === 1 ? list : list.slice(1)), four);
+      await idle.open();
+      await idle.advance(15_000);
+      expect(stops(idle)).toEqual([all(idle)[0]]);
+      expect(idle.doc.activeElement).toBeNull();
+    });
+
+    test("the band and its lanes say what they are", async () => {
+      const page = withRuns(list, four);
+      await page.open();
+      const band = page.one("run-list");
+      expect([band.getAttribute("role"), band.getAttribute("aria-label")]).toEqual(["group", "Runs per card"]);
+      expect(all(page).every((el) => el.getAttribute("aria-label") === el.title && el.title !== "")).toBe(true);
+    });
+  });
+
+  describe("another range", () => {
+    const pending = () => {
+      let release;
+      const promise = new Promise((resolve) => {
+        release = resolve;
+      });
+      return { promise, release };
+    };
+
+    test("the old band steps back with the charts and never stands under the new ones", async () => {
+      const history = pending();
+      const runs = pending();
+      const page = withRuns((rangeS) => (rangeS === 900 ? runsReply(rangeS, [runOf(), ended()]) : runs.promise), {
+        history: (keys, rangeS) => (rangeS === 900 ? fullHistory(keys, rangeS) : history.promise),
+      });
+      await page.open();
+      page.chartOf("host.cpu").onCursor(NOW_S - 450, 1);
+      await page.click(page.rangeButton("1 h"));
+      expect(page.one("view").dataset.waitingRuns).toBe("true");
+      expect(segments(page, 0)).toHaveLength(1);
+      // The charts are there first.
+      history.release(fullHistory(["host.cpu"], 3600));
+      await settle();
+      expect(message(page)).toBe("Loading");
+      expect([page.one("run-lanes").hidden, toggle(page), page.one("run-cursor").hidden]).toEqual([true, null, true]);
+      runs.release(runsReply(3600, [ended()]));
+      await settle();
+      expect(message(page)).toBe("");
+      expect(page.one("view").dataset.waitingRuns).toBe("false");
+      expect(segments(page, 1)[0].style.width).toBe("7.5%");
+    });
+
+    test("the runs may be there first, without the cursor of the old charts", async () => {
+      const page = withRuns((rangeS) => runsReply(rangeS, [ended()]), {
+        history: (keys, rangeS) => (rangeS === 900 ? fullHistory(keys, rangeS) : new Promise(() => {})),
+      });
+      await page.open();
+      page.chartOf("host.cpu").onCursor(NOW_S - 450, 1);
+      await page.click(page.rangeButton("1 h"));
+      expect(segments(page, 1)[0].style.width).toBe("7.5%");
+      expect(page.one("run-cursor").hidden).toBe(true);
+    });
+
+    test("runs that cannot be read take the old band away", async () => {
+      const page = withRuns((rangeS) => (rangeS === 900 ? runsReply(rangeS, [ended()]) : reply(500, {})));
+      await page.open();
+      await page.click(page.rangeButton("6 h"));
+      expect(message(page)).toBe("The runs could not be read. Trying again.");
+      expect(toggle(page)).toBeNull();
+    });
+  });
+
+  describe("earlier runs", () => {
+    test("behind a line with their count, closed until it is pressed, open for as long as the Monitor is", async () => {
+      const page = withRuns((rangeS) => runsReply(rangeS, rangeS === 300 ? [runOf()] : [ended(), ended({ id: "c:new" }), runOf()]));
+      await page.open();
+      expect([toggle(page), listOpen(page)]).toEqual(["Earlier runs (2)", false]);
+      const line = page.one("runs-toggle");
+      expect([line.tagName, line.getAttribute("aria-controls")]).toEqual(["button", page.one("earlier").id]);
+      await openList(page);
+      expect(listOpen(page)).toBe(true);
+      await page.advance(15_000);
+      expect(listOpen(page)).toBe(true);
+      // A range without an ended run has no line, and does not forget the choice.
+      await page.click(page.rangeButton("5 min"));
+      expect([toggle(page), page.one("earlier").hidden]).toEqual([null, true]);
+      await page.click(page.rangeButton("1 h"));
+      expect([toggle(page), listOpen(page)]).toEqual(["Earlier runs (2)", true]);
+      await openList(page);
+      expect(listOpen(page)).toBe(false);
+    });
+
+    test("selecting an ended run in the band opens them at its row", async () => {
+      const page = withRuns([...manyEnded(25), runOf()]);
+      await page.open();
+      const view = page.one("view");
+      view.scrollTop = 100;
+      view.rect = { top: 0, bottom: 600 };
+      page.one("bar").rect = { top: 0, bottom: 80 };
+      // The oldest is the 25th of the list.
+      const [oldest] = segments(page, 1);
+      await page.click(oldest);
+      expect(listOpen(page)).toBe(true);
+      expect(rowsOf(page)).toHaveLength(25);
+      expect(lit(rowsOf(page)).indexOf(true)).toBe(24);
+      // Also where a press does not give a button the focus, and after the pointer left.
+      expect(page.doc.activeElement).toBe(oldest);
+      oldest.fire("mouseenter");
+      oldest.fire("mouseleave");
+      expect(lit(rowsOf(page)).indexOf(true)).toBe(24);
+    });
+
+    test("the row is scrolled to only when it is outside the Monitor", async () => {
+      const page = withRuns([ended()]);
+      await page.open();
+      const view = page.one("view");
+      view.rect = { top: 0, bottom: 600 };
+      page.one("bar").rect = { top: 0, bottom: 80 };
+      const [segment] = segments(page, 1);
+      const after = async (rect) => {
+        view.scrollTop = 100;
+        rowsOf(page)[0].rect = rect;
+        await page.click(segment);
+        return view.scrollTop;
+      };
+      expect(await after({ top: 80, bottom: 600 })).toBe(100);
+      expect(await after({ top: 610, bottom: 634 })).toBeGreaterThanOrEqual(134);
+      // Under the bar that stays on top is outside too.
+      expect(await after({ top: 60, bottom: 84 })).toBeLessThanOrEqual(80);
+    });
+
+    test("selecting a run that is still held opens nothing", async () => {
+      const page = withRuns([ended(), runOf()]);
+      await page.open();
+      await page.click(segments(page, 0)[0]);
+      expect(listOpen(page)).toBe(false);
+    });
+
+    test("a row per ended run, the newest first", async () => {
+      const page = withRuns([ended(), ended({ id: "c:new", cards: [0, 1], endedAtS: NOW_S - 60, peakMemoryBytes: null }), runOf()]);
+      await page.open();
+      expect(page.all("earlier-cell").map((el) => el.textContent)).toEqual([
+        "Run", "Model", "Cards", "Started", "Ended", "Duration", "Most memory",
+      ]);
+      const [first, second] = rowsOf(page).map(cells);
+      expect([first[2], first[6], second[2], second[5], second[6]]).toEqual(["●GPU 0■GPU 1", "n/a", "■GPU 1", "4 min", "40 GiB"]);
+      expect(second.slice(0, 2)).toEqual(["vLLM", "example-org/example-model-70b"]);
+      expect(rowsOf(page)[1].title).toMatch(/for 4 min\.$/);
+      expect(page.one("more-runs").hidden).toBe(true);
+    });
+
+    test("ten rows, and ten more with every press; a new range starts again with ten", async () => {
+      const page = withRuns(manyEnded(25));
+      await page.open();
+      const [newest] = rowsOf(page);
+      const more = page.one("more-runs");
+      expect([rowsOf(page).length, more.hidden, more.textContent]).toEqual([10, false, "Show more"]);
+      await page.click(more);
+      expect([rowsOf(page).length, more.hidden]).toEqual([20, false]);
+      expect(rowsOf(page)[0]).toBe(newest);
+      // A refresh takes nothing back.
+      await page.advance(15_000);
+      expect(rowsOf(page).length).toBe(20);
+      more.focus();
+      await page.click(more);
+      expect([rowsOf(page).length, more.hidden]).toEqual([25, true]);
+      // The button is gone: the keyboard goes on at the first new row.
+      expect(page.doc.activeElement).toBe(rowsOf(page)[20]);
+      await page.click(page.rangeButton("1 h"));
+      expect([rowsOf(page).length, more.hidden]).toEqual([10, false]);
+    });
+
+    test("a pointer that leaves gives the marks back to the segment with the focus", async () => {
+      const page = withRuns([ended(), runOf()]);
+      await page.open();
+      const [first, second] = segments(page, 1);
+      first.focus();
+      second.fire("mouseenter");
+      expect(lit(segments(page, 1))).toEqual([false, true]);
+      second.fire("mouseleave");
+      expect(lit(segments(page, 1))).toEqual([true, false]);
+      expect(page.one("run-text").textContent).toBe(first.title);
+    });
+
+    test("a segment points at its row and at itself on the other lanes, by hover and by focus", async () => {
+      const page = withRuns([ended({ cards: [0, 1] }), ended({ id: "c:new", endedAtS: NOW_S - 60, firstSeenS: NOW_S - 400 })]);
+      await page.open();
+      const sentence = page.one("run-text").textContent;
+      const [segment] = segments(page, 0);
+      const seen = () => [lit(segments(page, 0)), lit(segments(page, 1)), lit(rowsOf(page))];
+      const none = [[false], [false, false], [false, false]];
+      segment.fire("mouseenter");
+      expect(seen()).toEqual([[true], [true, false], [false, true]]);
+      // A title is not seen on a touch screen or by keyboard.
+      expect(page.one("run-text").textContent).toBe(segment.title);
+      await page.advance(15_000);
+      expect(seen()).toEqual([[true], [true, false], [false, true]]);
+      segment.fire("mouseleave");
+      expect(seen()).toEqual(none);
+      expect(page.one("run-text").textContent).toBe(sentence);
+      segment.focus();
+      expect(seen()[2]).toEqual([false, true]);
+      segment.fire("blur", {}, false);
+      expect(seen()).toEqual(none);
+    });
+
+    test("a row points at its segments, by hover and by focus", async () => {
+      const page = withRuns([ended({ cards: [0, 1] }), ended({ id: "c:new", endedAtS: NOW_S - 60, firstSeenS: NOW_S - 400 })]);
+      await page.open();
+      const seen = () => [lit(segments(page, 0)), lit(segments(page, 1))];
+      const [newest, oldest] = rowsOf(page);
+      oldest.fire("mouseenter");
+      expect(seen()).toEqual([[true], [true, false]]);
+      oldest.fire("mouseleave");
+      expect(newest.tabIndex).toBe(0);
+      newest.focus();
+      expect(seen()).toEqual([[false], [false, true]]);
+      newest.fire("blur", {}, false);
+      expect(seen()).toEqual([[false], [false, false]]);
+    });
+
+    test("a run that left the answer is no longer pointed at", async () => {
+      const page = withRuns((rangeS, count) => runsReply(rangeS, count === 2 ? [] : [ended()]));
+      await page.open();
+      rowsOf(page)[0].fire("mouseenter");
+      await page.advance(30_000);
+      expect(lit(rowsOf(page))).toEqual([false]);
+    });
   });
 });
 
