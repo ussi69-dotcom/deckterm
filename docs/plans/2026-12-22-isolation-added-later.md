@@ -30,10 +30,9 @@ Design: [2026-12-22-isolation-added-later-design.md](2026-12-22-isolation-added-
 - Run alone through `tests/unit-gate.sh`: `scripts/install.test.ts`, `scripts/install-guide.test.ts`,
   `scripts/fresh-install-e2e/steps.test.ts`, `scripts/check-release-metadata.test.ts`, `scripts/upgrade.test.ts`,
   `backend/deploy-artifacts.test.ts`; `bun x tsc --noEmit` and `bun run typecheck:scripts`.
-- `scripts/install-exec.test.ts` holds one assertion of the old answer through the real facts ("a helper that fits,
-  or an install without isolation: Nothing to do, exit 0"). That file is outside this slice; its change (the new
-  answer through the real facts: exit 1 with the root step and the switch, exit 0 with the switch only, nothing
-  written, nothing run as root) is handed over with the slice and must land before the branch merges.
+- `scripts/install-exec.test.ts`, the installer run through its real facts: the test "a helper that fits, or an
+  install without isolation" now also asks for the new answer (exit 1 with the root step and the switch, exit 0
+  with the switch only, nothing written, nothing run as root).
 
 ## Not verified
 
