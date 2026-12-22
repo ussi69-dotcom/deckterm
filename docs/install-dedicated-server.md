@@ -432,6 +432,42 @@ From the public address, check that:
   the WebSocket passes the tunnel);
 - the Files and Git panels open only folders under `ALLOWED_FILE_ROOTS`.
 
+### 1.8 Add a colleague
+
+This section is for installs that use Cloudflare Access (1.5). With company
+sign-in, see 8.7.
+
+Passing Cloudflare Access and having a DeckTerm account are two separate
+things. The Access application's policy decides who reaches DeckTerm at all
+(1.5); DeckTerm's own list in Settings → Users decides who may work in it.
+
+1. The colleague opens DeckTerm and passes Cloudflare Access. Because DeckTerm
+   has no account for them, they see "You do not have a DeckTerm account yet"
+   with their e-mail, their **ID** and a **Copy** button. They send you the ID.
+2. You (the owner, or an admin for the member role) open **Settings → Users**,
+   fill in **Add a person**: ID from Cloudflare Access (required), e-mail and
+   display name (shown only, never used to recognise the person), and the role
+   (`member`; only the owner can add an `admin`). Choose **Add person**.
+3. The colleague reloads the page and is in.
+
+DeckTerm refuses step 2 with "This server keeps everyone under one Unix account,
+so it does not add more people" (`team_requires_isolation`) while per-user
+isolation is off and no trusted team is declared. The two answers are the same
+as in 8.7: per-user isolation (section 7), or a declared trusted team
+(`DECKTERM_TRUSTED_TEAM=1`). 8.7 says what each one means. The list "What a
+newly added person can do at once" in 8.7 applies unchanged.
+
+What the ID is: the person's user ID in your Cloudflare Zero Trust
+organization, the `sub` value of the Access token. DeckTerm recognises the
+person by this ID, never by the e-mail. Cloudflare's documentation of the
+application token says a person gets a different ID when they are removed from
+the Zero Trust organization and added again, or when they sign in through
+another organization. They then see the "no account yet" page again: add the
+new ID, and turn the old row off (**Disable**) in Settings → Users.
+
+Whoever's ID you add gets the account, so take the ID from the person over a
+channel you trust.
+
 ### Installer options
 
 `bash scripts/install.sh --guide` asks for these values one question at a time
