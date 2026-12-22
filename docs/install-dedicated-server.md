@@ -1012,6 +1012,42 @@ which features are unavailable under it, and what survives a restart:
 Run only one DeckTerm with isolation on per machine: the root helper names each
 person's tmux unit by their user id, not by DeckTerm instance.
 
+### Add it to a server installed without it
+
+A server that was installed without `--isolation` can get it later. Check
+first:
+
+- DeckTerm runs under an account of its own. A person's Unix account may not be
+  the service account or a member of its group (step 5 above), so where
+  DeckTerm runs under someone's personal account, that person needs another
+  Unix account for their own terminals.
+- The publish mode (`DECKTERM_PUBLISH_MODE` in `~/apps/deckterm/shared/.env`)
+  is not `cloudflare-tunnel`: with isolation on, DeckTerm refuses to open
+  terminals or files for anyone signed in through the tunnel.
+- Neither the unit nor a drop-in sets `NoNewPrivileges=true`: the root helper
+  is reached through `sudo`.
+- No other DeckTerm on this machine uses isolation (the paragraph above).
+- The restart that switches isolation on ends every terminal open under the
+  service account, with the programs in it (step 4 above).
+- Files and folders made in DeckTerm so far belong to the service account,
+  because without isolation every shell runs as that account. Afterwards each
+  person reaches them only as their own account's Unix permissions allow;
+  "Before the first colleague" below says how to set up groups and folders.
+
+Then, in this order:
+
+1. Run the installer again with `--isolation`, as the service account, for
+   example the running release's copy:
+   `bash ~/apps/deckterm/current/scripts/install.sh --isolation`. It changes
+   nothing. It refuses what isolation cannot work with; otherwise it prints the
+   root step for isolation, built for the running release, when the root helper
+   is missing or is not that release's copy, and then the command that switches
+   isolation on.
+2. An administrator runs that root step from a root-owned copy of the running
+   release, as step 2 above says.
+3. Switch isolation on as step 4 above says.
+4. Give every person their own Unix account and link it, as step 5 above says.
+
 ### Before the first colleague: Unix permissions are the wall
 
 With per-user isolation on, everything DeckTerm does for a person runs as that person's Unix account: their
