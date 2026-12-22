@@ -2,12 +2,19 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { GpuProvider, GpuReading, HostReading, HostSummary } from "./host-monitor-types";
+import type {
+  GpuProvider,
+  GpuReading,
+  HostReading,
+  HostSummary,
+  QuietState,
+} from "./host-monitor-types";
 import {
   createHostMonitor,
   createHostReader,
   hostSeriesInfo,
   parseHostHistoryQuery,
+  quietNotSavedText,
 } from "./host-monitor";
 import {
   HOST_MONITOR_FILE,
@@ -145,6 +152,7 @@ describe("off", () => {
     expect(existsSync(dir)).toBe(false);
     expect(h.monitor.summary({ mayQuiet: true })).toEqual({ enabled: false });
     expect(await h.monitor.setQuiet(true)).toEqual({
+      requested: true,
       quiet: false,
       quietState: "off",
       quietSinceMs: null,
@@ -305,6 +313,7 @@ describe("the quiet switch", () => {
     h.clock.advance(INTERVAL);
     const quietAt = T0 + INTERVAL;
     expect(await h.monitor.setQuiet(true)).toEqual({
+      requested: true,
       quiet: true,
       quietState: "on",
       quietSinceMs: quietAt,
@@ -328,6 +337,7 @@ describe("the quiet switch", () => {
     // A second "pause" keeps the first moment.
     expect((await h.monitor.setQuiet(true)).quietSinceMs).toBe(quietAt);
     expect(await h.monitor.setQuiet(false)).toEqual({
+      requested: false,
       quiet: false,
       quietState: "off",
       quietSinceMs: null,
@@ -541,6 +551,7 @@ describe("the quiet switch", () => {
     h.clock.advance(1);
     await pausing;
     expect(answer).toEqual({
+      requested: true,
       quiet: true,
       quietState: "stopping",
       quietSinceMs: T0,
@@ -589,13 +600,115 @@ describe("the quiet switch", () => {
     });
     // Before anything was awaited: an exit right now has already sent the kill.
     expect(fake.calls).toEqual(["start", "stop"]);
-    expect(h.clock.timers.size).toBe(0);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(ended).toBe(false);
     expect(h.summary().error).toBe("still stopping");
     fake.end().ok();
     await stopping;
     expect(h.summary().error).toBeNull();
+    expect(h.clock.timers.size).toBe(0);
+  });
+
+  /** Lets time pass in small steps, with everything that waits for it. */
+  async function pass(clock: ReturnType<typeof fakeClock>, ms: number) {
+    for (let left = ms; left > 0; left -= 50) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      clock.advance(Math.min(50, left));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  test("a reader that cannot be stopped holds the monitor's stop for the whole wait, and is asked again", async () => {
+    for (const refuse of [
+      () => Promise.reject(new Error("broken stop")),
+      () => {
+        throw new Error("broken stop");
+      },
+    ]) {
+      const fake = fakeProvider();
+      fake.provider.stop = () => {
+        fake.calls.push("stop");
+        return refuse();
+      };
+      const h = setup({ gpuProvider: fake.provider, stopWaitMs: 3_000 });
+      await h.monitor.start();
+      let ended = false;
+      const stopping = h.monitor.stop().then(() => {
+        ended = true;
+      });
+      await pass(h.clock, 2_950);
+      expect(ended).toBe(false);
+      expect(fake.calls.filter((call) => call === "stop").length).toBeGreaterThan(3);
+      await pass(h.clock, 50);
+      await stopping;
+      expect(h.failures.at(-1)).toBe("host-monitor: the card reader had not ended after 3000 ms");
+      expect(h.clock.timers.size).toBe(0);
+    }
+  });
+
+  test("a stop that works at a later try ends the wait", async () => {
+    const fake = lateProvider();
+    const h = setup({ gpuProvider: fake.provider, stopWaitMs: 3_000 });
+    await h.monitor.start();
+    // It failed already during a pause; the monitor's stop asks once more.
+    const pausing = h.monitor.setQuiet(true);
+    fake.end().broken();
+    expect((await pausing).quietState).toBe("failed");
+    let ended = false;
+    const stopping = h.monitor.stop().then(() => {
+      ended = true;
+    });
+    fake.end().broken();
+    await pass(h.clock, 1_000);
+    expect(ended).toBe(false);
+    fake.end().ok();
+    await stopping;
+    expect(h.summary().error).toBeNull();
+    expect(h.clock.timers.size).toBe(0);
+  });
+
+  test("a reader that never ends holds the monitor's stop for the wait, not longer", async () => {
+    const fake = lateProvider();
+    const h = setup({ gpuProvider: fake.provider, stopWaitMs: 3_000 });
+    await h.monitor.start();
+    const stopping = h.monitor.stop();
+    await pass(h.clock, 3_000);
+    await stopping;
+    expect(fake.calls).toEqual(["start", "stop"]);
+    expect(h.failures.at(-1)).toBe("host-monitor: the card reader had not ended after 3000 ms");
+  });
+
+  test("each of two overlapping requests is told whether its own wish was saved", async () => {
+    const fake = lateProvider();
+    let broken = false;
+    const createStore: typeof createHostMonitorStore = (opts) => {
+      const store = createHostMonitorStore(opts);
+      return {
+        ...store,
+        writeState: (key, value) => {
+          if (broken) throw new Error("disk full");
+          store.writeState(key, value);
+        },
+      };
+    };
+    const h = setup({ gpuProvider: fake.provider, createStore });
+    await h.monitor.start();
+    const pausing = h.monitor.setQuiet(true);
+    broken = true;
+    const resuming = h.monitor.setQuiet(false);
+    fake.end().ok();
+    const now = { quiet: false, quietState: "off" as const, quietSinceMs: null };
+    expect(await pausing).toEqual({ requested: true, saved: true, ...now });
+    expect(await resuming).toEqual({ requested: false, saved: false, ...now });
+    const stopping = h.monitor.stop();
+    fake.end().ok();
+    await stopping;
+
+    // The file still holds the pause, as the second answer said.
+    const next = setup({ gpuProvider: fakeProvider().provider });
+    await next.monitor.start();
+    expect(next.summary().quiet).toBe(true);
+    await next.monitor.stop();
   });
 
   test("a stop of the monitor during a pause that hangs waits for the same stop", async () => {
@@ -626,6 +739,7 @@ describe("the quiet switch", () => {
     const h = setup({ gpuProvider: fake.provider, createStore });
     await h.monitor.start();
     expect(await h.monitor.setQuiet(true)).toEqual({
+      requested: true,
       quiet: true,
       quietState: "on",
       quietSinceMs: T0,
@@ -722,7 +836,12 @@ describe("when something fails", () => {
     expect(h.summary().error).toBe("cannot start");
     expect(await h.monitor.setQuiet(true)).toMatchObject({ quiet: true, quietState: "failed" });
     await h.monitor.setQuiet(false);
-    await h.monitor.stop();
+    const stopping = h.monitor.stop();
+    for (let i = 0; i < 40; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      h.clock.advance(100);
+    }
+    await stopping;
     expect(h.failures.length).toBeGreaterThan(0);
   });
 
@@ -838,6 +957,43 @@ describe("the server's own figures", () => {
     const reading = createHostReader()();
     expect(reading.memoryTotalBytes!).toBeGreaterThan(0);
     expect(reading.memoryUsedBytes!).toBeLessThanOrEqual(reading.memoryTotalBytes!);
+  });
+});
+
+describe("what is said when a request was not saved", () => {
+  const text = (requested: boolean, quietState: QuietState) =>
+    quietNotSavedText({
+      requested,
+      saved: false,
+      quiet: quietState !== "off",
+      quietState,
+      quietSinceMs: null,
+    });
+
+  test("the text follows the state as it is", () => {
+    expect(text(true, "on")).toBe(
+      "The pause is in force but could not be saved: it will not survive a restart.",
+    );
+    expect(text(true, "stopping")).toBe(
+      "The pause was asked for and the reader is still stopping; the request could not be saved, so it will not survive a restart.",
+    );
+    expect(text(true, "failed")).toBe(
+      "The reader could not be stopped, and the request could not be saved.",
+    );
+    expect(text(false, "off")).toBe(
+      "The pause has ended but that could not be saved: after a restart the pause may be back.",
+    );
+  });
+
+  test("a newer request for the other direction is not talked over", () => {
+    expect(text(true, "off")).toBe(
+      "The pause was asked for but could not be saved, and it is not in force now.",
+    );
+    for (const state of ["stopping", "on", "failed"] as const) {
+      expect(text(false, state)).toBe(
+        "The end of the pause could not be saved, and a pause is asked for again.",
+      );
+    }
   });
 });
 

@@ -64,8 +64,9 @@ async function startChild(opts: {
   tmux: boolean;
   graceMs: number;
   /** Runs the host monitor with a stand-in reader that needs this long to end
-   *  (null: it never does). No real card reader is involved. */
-  readerEndsAfterMs?: number | null;
+   *  (null: it never does; "fails": every stop is refused). No real card reader
+   *  is involved. */
+  readerEndsAfterMs?: number | null | "fails";
 }): Promise<Child> {
   const dir = mkdtempSync(join(tmpdir(), "dk-stop-"));
   dirs.push(dir);
@@ -132,16 +133,17 @@ async function startChild(opts: {
 }
 
 /** Replaces the example cards in the child by a reader that ends slowly and says so. */
-function standInReader(endsAfterMs: number | null): string {
+function standInReader(endsAfterMs: number | null | "fails"): string {
   const contents = `
     export const createSyntheticGpuProvider = () => ({
       id: "synthetic",
       start() { console.log("[reader] started"); },
       stop() {
         console.log("[reader] asked to end");
+        if (${JSON.stringify(endsAfterMs)} === "fails") return Promise.reject(new Error("refused"));
         return new Promise((resolve) => {
-          if (${endsAfterMs} === null) return;
-          setTimeout(() => { console.log("[reader] ended"); resolve(); }, ${endsAfterMs});
+          if (${JSON.stringify(endsAfterMs)} === null) return;
+          setTimeout(() => { console.log("[reader] ended"); resolve(); }, ${JSON.stringify(endsAfterMs)});
         });
       },
     });`;
@@ -314,6 +316,18 @@ test("a card reader that never ends holds the exit for 3 s, not longer", async (
   const took = Date.now() - sentAt;
   expect(took).toBeGreaterThanOrEqual(2900);
   expect(took).toBeLessThan(5000);
+  expect(h.output()).toContain("the card reader had not ended after 3000 ms");
+}, 60_000);
+
+test("a card reader that refuses to stop is asked again and holds the exit for 3 s", async () => {
+  const h = await startChild({ tmux: false, graceMs: 1000, readerEndsAfterMs: "fails" });
+  const sentAt = Date.now();
+  h.child.kill("SIGTERM");
+  expect(await exitWithin(h.child, 8000)).toBe(0);
+  const took = Date.now() - sentAt;
+  expect(took).toBeGreaterThanOrEqual(2900);
+  expect(took).toBeLessThan(5000);
+  expect(h.output().split("[reader] asked to end").length - 1).toBeGreaterThan(3);
   expect(h.output()).toContain("the card reader had not ended after 3000 ms");
 }, 60_000);
 

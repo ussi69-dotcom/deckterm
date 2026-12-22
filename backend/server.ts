@@ -183,6 +183,7 @@ import { createCpuUsageMeter } from "./services/cpu-usage";
 import {
   createHostMonitor,
   parseHostHistoryQuery,
+  quietNotSavedText,
   type HostMonitor,
   type HostMonitorMode,
 } from "./services/host-monitor";
@@ -975,13 +976,6 @@ export function setHostMonitorForTests(monitor: HostMonitor | null): void {
 // quiet switch (its answer then says "stopping") and not the server's exit.
 const HOST_MONITOR_STOP_WAIT_MS = 3_000;
 
-function withinHostMonitorWait<T>(work: Promise<T>): Promise<T | "timeout"> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const limit = new Promise<"timeout">((done) => {
-    timer = setTimeout(() => done("timeout"), HOST_MONITOR_STOP_WAIT_MS);
-  });
-  return Promise.race([work, limit]).finally(() => clearTimeout(timer));
-}
 declare module "hono" {
   interface ContextVariableMap {
     // Set when the static handler already chose this response's
@@ -13394,14 +13388,14 @@ export function createWebApp(
       resourceType: "host",
       resourceId: null,
       decision: "allow",
-      data: { quiet, quietState: result.quietState, saved: result.saved },
+      data: {
+        requested: result.requested,
+        saved: result.saved,
+        quiet: result.quiet,
+        quietState: result.quietState,
+      },
     });
-    if (!result.saved) {
-      const error = quiet
-        ? "The pause is in force but could not be saved: it will not survive a restart."
-        : "The pause has ended but that could not be saved: after a restart the pause may be back.";
-      return c.json({ error, ...result }, 500);
-    }
+    if (!result.saved) return c.json({ error: quietNotSavedText(result), ...result }, 500);
     return c.json(result);
   });
 
@@ -21545,13 +21539,7 @@ async function startOwnedWebServer(
   const stopHostMonitor = async (): Promise<void> => {
     if (activeHostMonitor === hostMonitor) activeHostMonitor = null;
     try {
-      const outcome = await withinHostMonitorWait(hostMonitor.stop());
-      if (outcome === "timeout") {
-        logFailure(
-          "host-monitor",
-          `the card reader had not ended after ${HOST_MONITOR_STOP_WAIT_MS} ms`,
-        );
-      }
+      await hostMonitor.stop();
     } catch (err) {
       logFailure("host-monitor", "the host monitor did not stop cleanly", err);
     }

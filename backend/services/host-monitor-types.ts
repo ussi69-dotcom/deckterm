@@ -58,7 +58,10 @@ export interface GpuProvider {
     onReading: (gpus: GpuReading[], atMs: number) => void;
     onError: (reason: string) => void;
   }): void;
-  /** Stops at once: after it returns, nothing queries the cards. */
+  /**
+   * Stops at once: when it resolves, nothing queries the cards. It rejects when
+   * the reader could not be stopped; calling it again tries again.
+   */
   stop(): Promise<void>;
 }
 
@@ -87,13 +90,19 @@ export type HostSeriesInfo = {
  */
 export type QuietState = "off" | "stopping" | "on" | "failed";
 
-/** The answer of POST /api/host/quiet and of the monitor's setQuiet. */
+/**
+ * The answer of POST /api/host/quiet and of the monitor's setQuiet. requested
+ * and saved are about this one request; the rest is the state at the moment of
+ * the answer, which may already come from a newer request.
+ */
 export type HostQuietResult = {
-  /** What was asked for and is now in force in this process. */
+  /** What this request asked for. */
+  requested: boolean;
+  /** The switch as it was last asked for. Whether the reader has stopped: quietState. */
   quiet: boolean;
   quietState: QuietState;
   quietSinceMs: number | null;
-  /** False when the state could not be written down: it would not survive a restart. */
+  /** False when this request's own wish could not be written down: it would not survive a restart. */
   saved: boolean;
 };
 

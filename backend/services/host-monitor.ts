@@ -48,8 +48,9 @@ export type HostMonitor = {
   /** With mode "off" this does nothing at all. */
   start(): Promise<void>;
   /**
-   * Asks the provider to end before anything else, stops the timers, closes the
-   * store and resolves when the provider has ended (which may be never).
+   * Asks the provider to end before anything else, stops the timers and closes
+   * the store. Resolves when the provider's end is confirmed, at the latest after
+   * stopWaitMs; until then a stop that fails is tried again.
    */
   stop(): Promise<void>;
   summary(opts: { mayQuiet: boolean }): HostSummary;
@@ -61,6 +62,8 @@ export type HostMonitor = {
   setQuiet(quiet: boolean): Promise<HostQuietResult>;
 };
 
+/** Between two tries to stop a provider that refused. */
+const STOP_RETRY_MS = 250;
 const PRUNE_EVERY_MS = 3_600_000;
 /** Enough for an hour of 256 series; more waits for the next hour. */
 const PRUNE_MAX_BATCHES = 8;
@@ -252,6 +255,29 @@ export function parseHostHistoryQuery(
   return { ok: true, keys: [...new Set(list)], rangeS: range };
 }
 
+/**
+ * What to say when a request of the quiet switch could not be saved. It speaks
+ * of a pause in force only when the reader has really stopped, and leaves room
+ * for a newer request that went the other way meanwhile.
+ */
+export function quietNotSavedText({ requested, quietState }: HostQuietResult): string {
+  if (!requested) {
+    return quietState === "off"
+      ? "The pause has ended but that could not be saved: after a restart the pause may be back."
+      : "The end of the pause could not be saved, and a pause is asked for again.";
+  }
+  switch (quietState) {
+    case "on":
+      return "The pause is in force but could not be saved: it will not survive a restart.";
+    case "stopping":
+      return "The pause was asked for and the reader is still stopping; the request could not be saved, so it will not survive a restart.";
+    case "failed":
+      return "The reader could not be stopped, and the request could not be saved.";
+    case "off":
+      return "The pause was asked for but could not be saved, and it is not in force now.";
+  }
+}
+
 /** Reads the server's own figures; the CPU share is the one since the previous read. */
 export function createHostReader({
   cpus = () => os.cpus(),
@@ -297,12 +323,8 @@ export function createHostMonitor({
   intervalMs,
   stateDir,
   now = Date.now,
-  setTimer = (fn, ms) => {
-    const timer = setTimeout(fn, ms);
-    timer.unref();
-    return timer;
-  },
-  clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  setTimer,
+  clearTimer,
   setRepeat = (fn, ms) => {
     const timer = setInterval(fn, ms);
     timer.unref();
@@ -323,7 +345,7 @@ export function createHostMonitor({
   clearTimer?: (timer: unknown) => void;
   setRepeat?: (fn: () => void, ms: number) => unknown;
   clearRepeat?: (timer: unknown) => void;
-  /** How long setQuiet waits for the reader's end before it answers "stopping". */
+  /** How long setQuiet and stop wait for the reader's end. */
   stopWaitMs?: number;
   /** Left out: what the mode asks for. Null: no cards. */
   gpuProvider?: GpuProvider | null;
@@ -337,6 +359,11 @@ export function createHostMonitor({
     return binary ? createNvidiaSmiProvider({ binary, now, setTimer, clearTimer }) : null;
   }
   const provider = gpuProvider === undefined ? defaultProvider() : gpuProvider;
+  // Unlike a sampling timer, these keep the process alive: the server's exit
+  // waits for the reader through them.
+  const setWait = setTimer ?? ((fn: () => void, ms: number): unknown => setTimeout(fn, ms));
+  const clearWait =
+    clearTimer ?? ((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>));
   // Example figures never mix with real ones: each source has its own file, and
   // with it its own switch and its own remembered cards.
   const file = mode === "synthetic" ? HOST_MONITOR_SYNTHETIC_FILE : HOST_MONITOR_FILE;
@@ -473,7 +500,7 @@ export function createHostMonitor({
     const ended = (next: "idle" | "failed") => {
       phase = next;
       // Someone may have resumed meanwhile. A stop that failed is not repeated
-      // here: the next request does that.
+      // here: the next request does that, or the monitor's own stop.
       if (running && quietSinceMs === null) settleProvider();
       for (const done of [...waiting]) done();
     };
@@ -486,18 +513,46 @@ export function createHostMonitor({
     );
   }
 
-  /** Resolves when the stop in flight has ended, or after limitMs. */
-  function untilStopped(limitMs: number | null): Promise<void> {
+  /** For a request: resolves when the stop in flight has ended, or after stopWaitMs. */
+  function untilStopped(): Promise<void> {
     if (phase !== "stopping") return Promise.resolve();
     return new Promise((resolve) => {
-      let timer: unknown = null;
       const done = () => {
         waiting.delete(done);
-        if (timer !== null) clearTimer(timer);
+        clearWait(timer);
         resolve();
       };
       waiting.add(done);
-      if (limitMs !== null) timer = setTimer(done, limitMs);
+      const timer = setWait(done, stopWaitMs);
+    });
+  }
+
+  /**
+   * For the monitor's own stop, after which the server may exit: only a
+   * confirmed end counts. A stop that failed is tried again until stopWaitMs.
+   */
+  function untilEnded(): Promise<void> {
+    if (phase !== "stopping" && phase !== "failed") return Promise.resolve();
+    return new Promise((resolve) => {
+      let retry: unknown = null;
+      const finish = () => {
+        waiting.delete(check);
+        clearWait(limit);
+        if (retry !== null) clearWait(retry);
+        resolve();
+      };
+      const check = () => {
+        if (phase !== "failed") return finish();
+        retry = setWait(() => {
+          retry = null;
+          settleProvider();
+        }, STOP_RETRY_MS);
+      };
+      waiting.add(check);
+      const limit = setWait(() => {
+        logFailure(LOG_TAG, `the card reader had not ended after ${stopWaitMs} ms`);
+        finish();
+      }, stopWaitMs);
     });
   }
 
@@ -561,7 +616,11 @@ export function createHostMonitor({
     },
 
     async stop() {
-      if (!running) return untilStopped(null);
+      if (!running) {
+        // Stopped already, but the reader may still be there.
+        settleProvider();
+        return untilEnded();
+      }
       running = false;
       // First of all, and before anything is awaited: a process that exits right
       // after this call has already sent its reader the signal.
@@ -571,7 +630,7 @@ export function createHostMonitor({
       const closing = store;
       store = null;
       attempt("the history file was not closed", () => closing?.close());
-      await untilStopped(null);
+      await untilEnded();
     },
 
     summary({ mayQuiet }) {
@@ -620,9 +679,17 @@ export function createHostMonitor({
         // Written on every call, so that asking again repairs a failed write.
         saved = saveQuiet();
         settleProvider();
-        await untilStopped(stopWaitMs);
+        await untilStopped();
       }
-      return { quiet: quietSinceMs !== null, quietState: quietState(), quietSinceMs, saved };
+      // requested and saved are this request's own; the rest is the state now,
+      // which a newer request may have changed during the wait.
+      return {
+        requested: quiet,
+        saved,
+        quiet: quietSinceMs !== null,
+        quietState: quietState(),
+        quietSinceMs,
+      };
     },
   };
 }

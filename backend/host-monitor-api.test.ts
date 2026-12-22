@@ -87,12 +87,14 @@ function summaryWith(mayQuiet: boolean): HostSummary {
 }
 
 const QUIET_RESULT: HostQuietResult = {
+  requested: true,
   quiet: true,
   quietState: "on",
   quietSinceMs: 1_234_567,
   saved: true,
 };
 const RESUMED: HostQuietResult = {
+  requested: false,
   quiet: false,
   quietState: "off",
   quietSinceMs: null,
@@ -451,7 +453,7 @@ describe("with an owner", () => {
           decision: "allow",
           reason: null,
           resourceType: "host",
-          data: { quiet: true, quietState: "on", saved: true },
+          data: { requested: true, saved: true, quiet: true, quietState: "on" },
         },
       ]);
     });
@@ -463,7 +465,7 @@ describe("with an owner", () => {
       expect(body).toEqual(RESUMED);
       expect(fake.calls.setQuiet).toEqual([false]);
       expect(audit.map((row) => row.data)).toEqual([
-        { quiet: false, quietState: "off", saved: true },
+        { requested: false, saved: true, quiet: false, quietState: "off" },
       ]);
     });
 
@@ -497,7 +499,7 @@ describe("with an owner", () => {
         expect(status).toBe(200);
         expect(body).toEqual({ ...QUIET_RESULT, quietState });
         expect(audit.map((row) => [row.action, row.decision, row.data])).toEqual([
-          ["host.quiet", "allow", { quiet: true, quietState, saved: true }],
+          ["host.quiet", "allow", { requested: true, saved: true, quiet: true, quietState }],
         ]);
       },
     );
@@ -506,6 +508,14 @@ describe("with an owner", () => {
       [
         QUIET_RESULT,
         "The pause is in force but could not be saved: it will not survive a restart.",
+      ],
+      [
+        { ...QUIET_RESULT, quietState: "stopping" as const },
+        "The pause was asked for and the reader is still stopping; the request could not be saved, so it will not survive a restart.",
+      ],
+      [
+        { ...QUIET_RESULT, quietState: "failed" as const },
+        "The reader could not be stopped, and the request could not be saved.",
       ],
       [
         RESUMED,
@@ -520,8 +530,47 @@ describe("with an owner", () => {
         [
           "host.quiet",
           "allow",
-          { quiet: result.quiet, quietState: result.quietState, saved: false },
+          {
+            requested: result.requested,
+            saved: false,
+            quiet: result.quiet,
+            quietState: result.quietState,
+          },
         ],
+      ]);
+    });
+
+    test("of two overlapping requests each answer and audit row is about its own", async () => {
+      // The pause was saved and still waits when a resume comes that is not saved.
+      const waiting: Array<(result: HostQuietResult) => void> = [];
+      useFake("synthetic", () => new Promise((resolve) => waiting.push(resolve)));
+      const before = lastAuditRowid();
+      const send = (quiet: boolean) =>
+        app.fetch(
+          new ApiRequest("http://deckterm.test/api/host/quiet", quietInit(JSON.stringify({ quiet }))),
+        );
+      const pausing = send(true);
+      while (waiting.length < 1) await Bun.sleep(1);
+      const resuming = send(false);
+      while (waiting.length < 2) await Bun.sleep(1);
+      waiting[0]!({ ...RESUMED, requested: true, saved: true });
+      const paused = await pausing;
+      waiting[1]!({ ...RESUMED, requested: false, saved: false });
+      const resumed = await resuming;
+
+      expect(fake.calls.setQuiet).toEqual([true, false]);
+      expect(paused.status).toBe(200);
+      expect(await paused.json()).toEqual({ ...RESUMED, requested: true, saved: true });
+      expect(resumed.status).toBe(500);
+      expect(await resumed.json()).toEqual({
+        error:
+          "The pause has ended but that could not be saved: after a restart the pause may be back.",
+        ...RESUMED,
+        saved: false,
+      });
+      expect(auditSince(before).map((row) => row.data)).toEqual([
+        { requested: true, saved: true, quiet: false, quietState: "off" },
+        { requested: false, saved: false, quiet: false, quietState: "off" },
       ]);
     });
   });
