@@ -157,7 +157,9 @@ figures give way one at a time: power, temperature and memory of the cards, then
 CPU; the busy figure with its bars and the caption "GPU" is the last to stay on a host with
 cards. Before a figure goes, the load chips give up their boxes when that lets one more figure
 show; the plan is one pure function of the room and of widths reserved for the longest value,
-so changing numbers never change it. What is hidden is named with its value in the tooltip of what is shown, and the Monitor has
+so changing numbers never change it. A chip that reaches 100 % is a few pixels wider than the
+room kept for it: the tab strip gives those pixels and, once it is at its least width, the row
+of buttons does (at most 21 pixels with all three chips at 100 %). What is hidden is named with its value in the tooltip of what is shown, and the Monitor has
 all of it. The state of the quiet switch ("paused", "pausing", "cannot stop") comes before every
 figure and is readable at every width. The mark of example figures is the whole word "demo" or
 not shown; the group's title and accessible name then say it.

@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import FeatureGuide from "./feature-guide";
 import PaletteProviders from "./palette-providers";
-import { createChipLinks, createHostMonitorStrip, createSummaryPoll } from "./host-monitor";
+import HostMonitor, { createChipLinks, createHostMonitorStrip, createSummaryPoll } from "./host-monitor";
+import NavigationSurface from "./navigation-surface";
 import ServerStatsFormat from "./server-stats-format";
 import ToolbarLayout from "./toolbar-layout";
 
@@ -849,33 +850,259 @@ describe("sharing out the strip's room", () => {
     expect([fit(194).length, look()]).toEqual([3, [undefined, false]]);
   });
 
-  test("the title of what is shown names what is not, with the values of now", () => {
-    const { manager, fit, all } = toolbarHarness();
+  test("the title of what is shown names what is not", () => {
+    const { fit, all } = toolbarHarness();
     fit(113, 142);
     const [cpu, ram, disk, busy] = all;
     const line = "Not shown here: Disk 51%, VRAM 43/192G, TEMP 70°C, PWR 600W.";
     for (const el of [cpu, ram, busy]) expect(el.title.split("\n").slice(1)).toEqual([line]);
     expect(cpu.title).toBe("CPU in full\n" + line);
     expect(disk.title).toBe("Disk in full");
-    // A new reading writes the plain title again; the line comes back once.
-    cpu.title = "CPU: 4% busy";
-    manager.nameHiddenFigures();
-    manager.nameHiddenFigures();
-    expect(cpu.title).toBe("CPU: 4% busy\n" + line);
     // Room for everything: no line.
     fit(216, 400);
     expect(all.map((el) => el.title.includes("\n"))).toEqual(all.map(() => false));
   });
+});
 
-  test("a phone's toolbar gives every figure back", () => {
-    const { manager, fit, all, stats, toolbar } = toolbarHarness();
-    fit(113);
-    manager.clearServerStatsFit();
-    expect(all.some((el) => el.hasAttribute("data-no-room"))).toBe(false);
-    expect(all.some((el) => el.title.includes("\n"))).toBe(false);
-    expect(stats.style.minWidth).toBe("");
-    expect(toolbar.dataset.chips).toBeUndefined();
-  });
+// The toolbar's own pass, the strip's start-up and the load chips' update as
+// app.js has them, on a page whose elements have the widths measured in a
+// 1440 px window. It tells its observers of a changed title as a browser does.
+describe("the strip on a page", () => {
+  const WIDTHS = {
+    boxed: { "stat-cpu": 66, "stat-ram": 68, "stat-disk": 70 },
+    plain: { "stat-cpu": 47, "stat-ram": 49, "stat-disk": 51 },
+    group: { "gpus.util": 90, "gpus.mem": 106, "gpus.temp": 76, "gpus.power": 78 },
+    bare: { normal: 216, compact: 216, tight: 113, "icon-only": 107 },
+    actions: { normal: 344, compact: 338, tight: 306, "icon-only": 148 },
+  };
+  const LOAD = { cpu: { usage: 2 }, memory: { percent: 3 }, disk: { percent: 51 } };
+
+  function realPage(summary) {
+    const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+    const observers = [];
+    const within = (parent, el) => parent.children.some((child) => child === el || within(child, el));
+    class PageElement extends FakeElement {
+      get title() {
+        return this.titleText;
+      }
+      set title(value) {
+        this.titleText = value;
+        for (const observer of observers) observer.changed(this, "title");
+      }
+      hasAttribute(name) {
+        return name in this.attributes;
+      }
+      // Any of the class names in the selector.
+      querySelectorAll(selector) {
+        if (selector === "[data-no-room]") return parts().filter((el) => el.hasAttribute("data-no-room"));
+        const names = selector.split(",").map((part) => part.trim());
+        return names.flatMap((name) => (name.includes("[") ? [] : this.find(name.slice(1))));
+      }
+      querySelector(selector) {
+        return this.querySelectorAll(selector)[0] || null;
+      }
+    }
+    class MutationObserver {
+      constructor(fn) {
+        this.fn = fn;
+        observers.push(this);
+      }
+      observe(target, options) {
+        Object.assign(this, { target, options });
+      }
+      changed(el, name) {
+        const { subtree, attributeFilter = [] } = this.options || {};
+        if (this.due || !subtree || !attributeFilter.includes(name) || !within(this.target, el)) return;
+        this.due = true;
+        queueMicrotask(() => {
+          this.due = false;
+          this.fn();
+        });
+      }
+    }
+    const ids = {};
+    const document = {
+      hidden: false,
+      createElement: (tag) => {
+        const el = new PageElement(tag, document);
+        el.getBoundingClientRect = () => ({ width: widthOf(el) });
+        return el;
+      },
+      getElementById: (id) => ids[id] || null,
+      addEventListener: () => {},
+    };
+    const make = (id, className = "") => {
+      const el = document.createElement("div");
+      ids[id] = el;
+      el.id = id;
+      el.className = className;
+      return el;
+    };
+    const stats = make("server-stats", "server-stats");
+    for (const [id, label] of [["stat-cpu", "CPU"], ["stat-ram", "RAM"], ["stat-disk", "Disk"]]) {
+      const chip = make(id, "stat");
+      for (const [className, text] of [["stat-label", label], ["stat-value", "--%"]]) {
+        const span = document.createElement("span");
+        span.className = className;
+        span.textContent = text;
+        chip.append(span);
+      }
+      stats.append(chip);
+    }
+    const root = make("host-gpu-stats", "host-gpu-stats");
+    root.hidden = true;
+    stats.append(root);
+    const actions = make("desktop-primary-actions");
+    Object.defineProperty(actions, "scrollWidth", { get: () => widthOf(actions) });
+    const tabs = make("terminals-tabs");
+    const tab = document.createElement("div");
+    tabs.querySelectorAll = () => [tab];
+    tabs.style = { setProperty() {}, removeProperty() {} };
+    const toolbar = { dataset: {}, querySelector: () => null };
+
+    const parts = () => [...stats.find("stat"), ...stats.find("host-gpu-figure")];
+    const visible = (el) => !el.hasAttribute("data-no-room") && !(root.hidden && within(root, el));
+    const sum = (els) => els.filter(visible).reduce((total, el) => total + widthOf(el), 0);
+    function widthOf(el) {
+      const { chips, tabDensity = "normal" } = toolbar.dataset;
+      if (el === actions) return WIDTHS.actions[actions.dataset.density || "normal"];
+      // One tab, which takes what the others leave.
+      if (el === tabs) return 785 - widthOf(actions) - widthOf(stats);
+      if (el === root) return root.hidden ? 0 : sum(root.find("host-gpu-figure")) + 2;
+      if (el === stats) {
+        if (chips === "bare") return WIDTHS.bare[tabDensity];
+        return Math.max(parseFloat(stats.style.minWidth) || 0, sum(stats.find("stat")) + widthOf(root));
+      }
+      if (el.classList.contains("stat-value")) return 21;
+      if (el.id in WIDTHS.boxed) return visible(el) ? WIDTHS[chips === "plain" ? "plain" : "boxed"][el.id] : 0;
+      return visible(el) ? WIDTHS.group[el.dataset.series] || 0 : 0;
+    }
+
+    const page = { chrome: "desktop", summary };
+    const globals = {
+      document,
+      MutationObserver,
+      window: { ToolbarLayout, ServerStatsFormat, HostMonitor },
+      getComputedStyle: (el) =>
+        el === root ? { marginLeft: "8px" } : { columnGap: toolbar.dataset.chips === "plain" ? "8px" : "6px" },
+      requestAnimationFrame: () => {},
+      fetch: async () => ok(page.summary),
+    };
+    const manager = Object.assign(
+      appMethods(
+        [
+          "syncDesktopToolbarDensity",
+          "measureDesktopActionWidthsByTier",
+          "getDesktopTabReserveWidth",
+          "getDesktopTabLayout",
+          "syncDesktopTabLayout",
+          "stripFigures",
+          "clearServerStatsFit",
+          "measureServerStats",
+          "fitServerStats",
+          "nameHiddenFigures",
+        ],
+        globals,
+      ),
+      {
+        toolbar,
+        tabs,
+        navigationSurface: NavigationSurface,
+        getActiveChromeMode: () => page.chrome,
+        getPrimaryActionIds: () => [],
+        syncDesktopTabCopyFits: () => false,
+        syncToolbarOverlayOffset: () => {},
+        scheduleDesktopToolbarDensitySync() {
+          this.syncDesktopToolbarDensity();
+        },
+      },
+    );
+    const loadChips = Object.assign(appMethods(["updateUI"], globals), {
+      cpuEl: ids["stat-cpu"],
+      ramEl: ids["stat-ram"],
+      diskEl: ids["stat-disk"],
+    });
+    const from = app.indexOf("function startHostMonitorStrip(");
+    const source = app.slice(from, app.indexOf("\n}\n", from) + 2);
+    const start = new Function(...Object.keys(globals), source + "return startHostMonitorStrip;")(
+      ...Object.values(globals),
+    );
+    const name = (el) => el.id || el.dataset.series;
+    return Object.assign(page, {
+      manager,
+      toolbar,
+      stats,
+      loadChips,
+      parts,
+      start: () => start(manager),
+      shown: () => parts().filter(visible),
+      names: () => parts().filter(visible).map(name),
+    });
+  }
+
+  const opened = async (run) => {
+    const page = realPage(answer());
+    page.loadChips.updateUI(LOAD);
+    const strip = page.start();
+    try {
+      await settle();
+      expect(page.toolbar.dataset.tabDensity).toBe("normal");
+      expect(page.names()).toEqual(["stat-cpu", "stat-ram", "gpus.util"]);
+      await run(page, strip);
+    } finally {
+      strip.stop();
+    }
+  };
+  const count = (text, part) => text.split(part).length - 1;
+
+  test("a new value of a hidden figure reaches the title of every one that is shown, once", () =>
+    opened(async (page, strip) => {
+      const line = (disk, temp) => `Not shown here: Disk ${disk}, VRAM 48/192G, TEMP ${temp}, PWR 400W.`;
+      const said = () => page.shown().map((el) => el.title.split("\n").slice(1));
+      expect(said()).toEqual(Array(3).fill([line("51%", "53°C")]));
+
+      // The load chips' own update, as it comes from the server every 10 s.
+      page.loadChips.updateUI({ ...LOAD, disk: { percent: 64 } });
+      await settle();
+      expect(said()).toEqual(Array(3).fill([line("64%", "53°C")]));
+      for (const el of page.shown()) {
+        expect([count(el.title, "Not shown here"), count(el.title, "Disk 64%")]).toEqual([1, 1]);
+      }
+
+      // The cards' next answer: only a hidden figure has changed.
+      page.summary = answer({ totals: { ...answer().totals, hottestC: 61 } });
+      strip.refresh();
+      await settle();
+      expect(said()).toEqual(Array(3).fill([line("64%", "61°C")]));
+      // A hidden figure's own title has no such line.
+      const hidden = page.parts().filter((el) => !page.shown().includes(el));
+      expect(hidden.map((el) => count(el.title, "Not shown here"))).toEqual([0, 0, 0, 0]);
+    }));
+
+  test("a desktop page that becomes a phone's gives every figure back", () =>
+    opened(async (page) => {
+      expect(page.stats.style.minWidth).toBe("216px");
+      expect(page.toolbar.dataset.chips).toBe("plain");
+      page.chrome = "mobile";
+      page.manager.syncDesktopToolbarDensity();
+      await settle();
+      expect(page.names()).toEqual([
+        "stat-cpu",
+        "stat-ram",
+        "stat-disk",
+        "gpus.util",
+        "gpus.mem",
+        "gpus.temp",
+        "gpus.power",
+      ]);
+      expect(page.parts().map((el) => el.title).filter((title) => /\n|Not shown/.test(title))).toEqual([]);
+      expect(page.stats.style.minWidth).toBe("");
+      expect(["chips", "measuring", "tabDensity"].filter((key) => key in page.toolbar.dataset)).toEqual([]);
+      // And back again: the same figures as before.
+      page.chrome = "desktop";
+      page.manager.syncDesktopToolbarDensity();
+      expect(page.names()).toEqual(["stat-cpu", "stat-ram", "gpus.util"]);
+    }));
 });
 
 describe("the Monitor's window and sheet", () => {

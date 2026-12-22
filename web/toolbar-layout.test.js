@@ -396,6 +396,31 @@ describe("planLoadStrip", () => {
     ).toMatchObject({ shown: chips, boxes: true });
   });
 
+  // The last figure stays whatever the room, so a plan may be wider than the
+  // room; then the look that is less too wide is the better one.
+  test("a last figure that does not fit with its box goes without it", () => {
+    const only = (look) => ({ chipGap: look.chipGap, widths: { "stat-cpu": look.widths["stat-cpu"] } });
+    const cpuAt = (chipsRoom) => planLoadStrip({ chipsRoom, boxed: only(boxed), plain: only(plain) });
+    const without = { shown: ["stat-cpu"], width: 47.2, boxes: false };
+    // Without the box it fits, or is at least less too wide.
+    expect(cpuAt(60)).toEqual(without);
+    expect(cpuAt(47.2)).toEqual(without);
+    expect(cpuAt(40)).toEqual(without);
+    expect(cpuAt(0)).toEqual(without);
+    expect(cpuAt(-10)).toEqual(without);
+    // The box is back as soon as it fits, to the pixel.
+    expect(cpuAt(66.2)).toEqual({ shown: ["stat-cpu"], width: 66.2, boxes: true });
+    expect(cpuAt(66)).toEqual(without);
+  });
+
+  test("the last figure of a host with cards stays without room too, with the switch's word", () => {
+    for (const room of [0, -10, 60]) {
+      expect(at(room)).toEqual({ shown: ["gpus.util"], width: 91.8, boxes: false });
+      const word = { "gpus.util": 96, bars: 22, demo: 32.5 };
+      expect(at(room, 0, word)).toEqual({ shown: ["gpus.util"], width: 98, boxes: false });
+    }
+  });
+
   test("never fewer figures than with the boxes, and the plan fits", () => {
     for (let room = 92; room < 700; room += 1) {
       const chosen = at(room);

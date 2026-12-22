@@ -55,35 +55,87 @@ const askAgain = (page: Page) =>
 const WITH_GROUP = ["GPU", "CPU", "RAM", "Disk", "VRAM", "TEMP", "PWR"];
 const WITHOUT_GROUP = ["CPU", "RAM", "Disk"];
 
-// What the toolbar shows: the visible figures in the order above, those of them
-// without a visible label, and everything beside the strip that must not move.
-const toolbarNow = (page: Page, order: string[]) =>
-  page.evaluate((order) => {
-    const visible = (el: Element) => el.getClientRects().length > 0;
-    const widthOf = (selector: string) =>
-      document.querySelector(selector)!.getBoundingClientRect().width;
-    const shown = [
-      ...document.querySelectorAll("#server-stats .stat, #server-stats .host-gpu-figure"),
-    ].filter(visible);
-    const label = (figure: Element) => figure.querySelector(".stat-label, .host-gpu-label")!;
-    return {
-      figures: shown
-        .map((figure) => label(figure).textContent!)
-        .sort((a, b) => order.indexOf(a) - order.indexOf(b)),
-      unlabelled: shown.filter((figure) => !visible(label(figure))).length,
-      titles: shown.map((figure) => (figure as HTMLElement).title),
-      beside: {
-        tier: (document.querySelector(".toolbar") as HTMLElement).dataset.tabDensity,
-        actions: [...document.querySelectorAll("#desktop-primary-actions .toolbar-action-btn")].map(
-          (button) => (button as HTMLElement).innerText.trim(),
-        ),
-        tab: widthOf("#terminals-tabs .tab"),
-        folder: widthOf(".dir-input"),
-        actionBar: widthOf("#desktop-primary-actions"),
-        ide: document.getElementById("ide-toggle-btn")!.getBoundingClientRect().width,
-      },
-    };
-  }, order);
+// What the toolbar shows, read in the page: the visible figures in the order
+// above, what cannot be read of them, every load chip's number, and everything
+// beside the strip.
+const readToolbar = (order: string[]) => {
+  const parts = [
+    ...document.querySelectorAll<HTMLElement>("#server-stats .stat, #server-stats .host-gpu-figure"),
+  ];
+  const labelOf = (figure: Element) => figure.querySelector<HTMLElement>(".stat-label, .host-gpu-label")!;
+  const valueOf = (figure: Element) => figure.querySelector<HTMLElement>(".stat-value, .host-gpu-value")!;
+  const nameOf = (figure: Element) => labelOf(figure).textContent!;
+  const widthOf = (selector: string) =>
+    document.querySelector(selector)!.getBoundingClientRect().width;
+
+  // Drawn at all: has a box of its own and nothing on the way up hides it.
+  const drawn = (el: Element) => {
+    const box = el.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return false;
+    if (getComputedStyle(el).visibility !== "visible") return false;
+    for (let up: Element | null = el; up; up = up.parentElement) {
+      const style = getComputedStyle(up);
+      if (style.display === "none" || Number(style.opacity) === 0) return false;
+    }
+    return true;
+  };
+  const inside = (el: Element, outer: { left: number; right: number; top: number; bottom: number }) => {
+    const box = el.getBoundingClientRect();
+    const slack = 0.5;
+    return (
+      box.left >= outer.left - slack &&
+      box.right <= outer.right + slack &&
+      box.top >= outer.top - slack &&
+      box.bottom <= outer.bottom + slack
+    );
+  };
+  // In one piece: inside its chip, inside every parent that cuts off what is
+  // too wide, inside the window, and not cut off by itself.
+  const whole = (el: HTMLElement, figure: Element) => {
+    if (!inside(el, figure.getBoundingClientRect())) return false;
+    for (let up = el.parentElement; up; up = up.parentElement) {
+      if (getComputedStyle(up).overflowX !== "visible" && !inside(el, up.getBoundingClientRect())) return false;
+    }
+    if (!inside(el, { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight })) return false;
+    return el.scrollWidth <= el.clientWidth + 1;
+  };
+
+  const shown = parts.filter((figure) => figure.getClientRects().length > 0);
+  const unreadable = shown.flatMap((figure) =>
+    ([["label", labelOf(figure)], ["value", valueOf(figure)]] as const)
+      .filter(([, el]) => !(el.textContent!.trim() && drawn(el) && whole(el, figure)))
+      .map(([what]) => nameOf(figure) + " " + what),
+  );
+  return {
+    figures: shown.map(nameOf).sort((a, b) => order.indexOf(a) - order.indexOf(b)),
+    unreadable,
+    titles: shown.map((figure) => figure.title),
+    // The load chips by name, hidden ones too, and what is drawn of them.
+    load: Object.fromEntries(
+      parts
+        .filter((figure) => figure.classList.contains("stat"))
+        .map((chip) => [nameOf(chip), valueOf(chip).textContent]),
+    ),
+    drawnLoad: Object.fromEntries(
+      shown
+        .filter((figure) => figure.classList.contains("stat"))
+        .map((chip) => [nameOf(chip), valueOf(chip).innerText.trim()]),
+    ),
+    look: document.querySelector<HTMLElement>(".toolbar")!.dataset.chips ?? "boxes",
+    beside: {
+      tier: document.querySelector<HTMLElement>(".toolbar")!.dataset.tabDensity,
+      actions: [...document.querySelectorAll<HTMLElement>("#desktop-primary-actions .toolbar-action-btn")].map(
+        (button) => button.innerText.trim(),
+      ),
+      folder: widthOf(".dir-input"),
+      actionBar: widthOf("#desktop-primary-actions"),
+      ide: widthOf("#ide-toggle-btn"),
+      tab: widthOf("#terminals-tabs .tab"),
+    },
+    tabStrip: widthOf("#terminals-tabs"),
+  };
+};
+const toolbarNow = (page: Page, order: string[]) => page.evaluate(readToolbar, order);
 
 const chipsWidth = (page: Page) =>
   page.locator("#server-stats").evaluate((el) => el.getBoundingClientRect().width);
@@ -190,7 +242,7 @@ test.describe("GPU group in the toolbar", () => {
         await resizeWindow(page, width, 900);
         await page.waitForTimeout(400);
         const now = await toolbarNow(page, order);
-        expect(now.unlabelled).toBe(0);
+        expect(now.unreadable).toEqual([]);
         // The first ones of the order, without a hole.
         expect(now.figures).toEqual(order.slice(0, now.figures.length));
         // Each title names what is not there.
@@ -223,33 +275,74 @@ test.describe("GPU group in the toolbar", () => {
     expect(withGroup.map((now) => now.beside)).toEqual(without.map((now) => now.beside));
   });
 
-  test("the chips' look and what is shown do not change with the numbers", async ({ page }) => {
-    let load = { cpu: { usage: 2 }, memory: { percent: 3 }, disk: { percent: 51 } };
-    await page.route(
-      (url) => url.pathname === "/api/stats",
-      (route) => route.fulfill({ json: load }),
-    );
-    await open(page);
-    await expect(group(page)).toBeVisible();
-    // The page asks for the load, draws it, and lays the toolbar out anew.
-    const look = async () => {
-      await page.evaluate(async () => {
-        await (window as any).statsManager.fetchStats();
-        (window as any).terminalManager.syncDesktopToolbarDensity();
-      });
-      const { figures, beside } = await toolbarNow(page, WITH_GROUP);
-      const chips = await page.locator(".toolbar").getAttribute("data-chips");
-      return { figures, chips, tier: beside.tier };
-    };
-    for (const width of [1240, 1366, 1440, 1536, 1700]) {
-      await resizeWindow(page, width, 900);
-      await page.waitForTimeout(400);
-      load = { cpu: { usage: 2 }, memory: { percent: 3 }, disk: { percent: 51 } };
-      const calm = await look();
-      load = { cpu: { usage: 100 }, memory: { percent: 100 }, disk: { percent: 100 } };
-      expect(await look()).toEqual(calm);
-    }
-  });
+  for (const cards of [true, false]) {
+    test(`new numbers are drawn and move nothing, ${cards ? "with" : "without"} the GPU group`, async ({ page }) => {
+      const LOW = { cpu: { usage: 2 }, memory: { percent: 3 }, disk: { percent: 51 } };
+      const FULL = { cpu: { usage: 100 }, memory: { percent: 100 }, disk: { percent: 100 } };
+      const order = cards ? WITH_GROUP : WITHOUT_GROUP;
+      let load = LOW;
+      await page.route(
+        (url) => url.pathname === "/api/stats",
+        (route) => route.fulfill({ json: load }),
+      );
+      if (!cards) answer = { json: { enabled: false } };
+      await open(page);
+      if (cards) await expect(group(page)).toBeVisible();
+      else await expect(group(page)).toBeHidden();
+
+      // The page asks for the load and draws it; then the toolbar is laid out.
+      const show = async (next: typeof LOW) => {
+        load = next;
+        await page.evaluate(async () => {
+          await (window as any).statsManager.fetchStats();
+          (window as any).terminalManager.syncDesktopToolbarDensity();
+        });
+        const now = await toolbarNow(page, order);
+        const all: Record<string, string> = {
+          CPU: `${next.cpu.usage}%`,
+          RAM: `${next.memory.percent}%`,
+          Disk: `${next.disk.percent}%`,
+        };
+        // The numbers of this answer, in the chips that are hidden too.
+        expect(now.load).toEqual(all);
+        const chips = now.figures.filter((name) => name in all);
+        expect(now.drawnLoad).toEqual(Object.fromEntries(chips.map((name) => [name, all[name]])));
+        expect(now.unreadable).toEqual([]);
+        return now;
+      };
+
+      // From wide to narrow, so that each tier is kept to its last pixel. At
+      // 1366 px (with an instance name) and 1300 px (without) the tabs have the
+      // least to spare for one more character.
+      for (const width of [1700, 1536, 1440, 1366, 1300, 1240]) {
+        await resizeWindow(page, width, 900);
+        await page.waitForTimeout(400);
+        const low = await show(LOW);
+        const full = await show(FULL);
+        expect(full.figures).toEqual(low.figures);
+        expect(full.look).toBe(low.look);
+        // "100%" is one character wider than the room kept for a number: 21 px
+        // at most for the three chips together (0.1 for the browser's sums). The
+        // tab strip gives them, and the action bar only what the strip cannot
+        // give at its least width (140 px, one tab); nothing else gives a pixel.
+        const { tab: lowTab, actionBar: lowBar, ...lowRest } = low.beside;
+        const { tab: fullTab, actionBar: fullBar, ...fullRest } = full.beside;
+        expect(fullRest).toEqual(lowRest);
+        const fromStrip = low.tabStrip - full.tabStrip;
+        const fromBar = lowBar - fullBar;
+        for (const taken of [lowTab - fullTab, fromStrip, fromBar]) {
+          expect(taken).toBeGreaterThanOrEqual(-0.1);
+        }
+        expect(lowTab - fullTab).toBeLessThanOrEqual(21.1);
+        expect(fromStrip + fromBar).toBeLessThanOrEqual(21.1);
+        if (fromBar > 0.1) expect(full.tabStrip).toBeLessThanOrEqual(140.1);
+        // And back: the same toolbar as before.
+        const again = await show(LOW);
+        expect(again.beside).toEqual(low.beside);
+        expect(again.tabStrip).toBe(low.tabStrip);
+      }
+    });
+  }
 
   test("a click names the figure's history", async ({ page }) => {
     await open(page);

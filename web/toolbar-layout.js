@@ -187,7 +187,8 @@
   }
 
   // The whole strip: which parts show, and whether the load chips keep their
-  // boxes. They drop them only where that shows more figures.
+  // boxes. They drop them where that shows more figures, and where the last
+  // figure, which stays whatever the room, does not fit with its box.
   //   boxed, plain: the strip's measures (planStripFigures) with the boxes and
   //     without, taken with numbers of one width, never with the digits of now;
   //   chipsRoom: what the three chips take without the group;
@@ -198,11 +199,14 @@
     const room = chipsRoom + Math.max(0, freeRoom - freeReserve);
     const figures = ({ shown }) =>
       shown.filter((part) => !STRIP_EXTRAS.includes(part)).length;
+    const tooWide = ({ width }) =>
+      width > room + WIDTH_TOLERANCE ? width - room : 0;
     const withBoxes = planStripFigures({ ...boxed, room });
     const without = planStripFigures({ ...plain, room });
-    return figures(without) > figures(withBoxes)
-      ? { ...without, boxes: false }
-      : { ...withBoxes, boxes: true };
+    const dropBoxes =
+      figures(without) > figures(withBoxes) ||
+      (tooWide(withBoxes) > 0 && tooWide(without) <= tooWide(withBoxes));
+    return dropBoxes ? { ...without, boxes: false } : { ...withBoxes, boxes: true };
   }
 
   const STATUS_LABELS = {
