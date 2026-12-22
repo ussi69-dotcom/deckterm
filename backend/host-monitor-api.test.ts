@@ -9,7 +9,9 @@ import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./ser
 import {
   SYNTHETIC_CYCLE_MS,
   syntheticEngineFigures,
+  syntheticFlows,
   syntheticHolders,
+  syntheticVolumes,
 } from "./services/host-monitor-synthetic";
 import type {
   HostHistory,
@@ -99,7 +101,20 @@ function summaryWith(mayQuiet: boolean): HostSummary {
       hottestC: 55,
       hottestIndex: 0,
     },
-    host: { cpuPercent: 10, memoryUsedBytes: 1, memoryTotalBytes: 4, load1: 0.5 },
+    host: {
+      cpuPercent: 10,
+      memoryUsedBytes: 1,
+      memoryTotalBytes: 4,
+      load1: 0.5,
+      diskReadBytesPerS: 2_048,
+      diskWrittenBytesPerS: 0,
+      netReceivedBytesPerS: null,
+      netSentBytesPerS: null,
+    },
+    volumes: {
+      atMs: 1_000_000,
+      list: [{ id: "root", mount: "/", totalBytes: 100, usedBytes: 40, fillPercent: 42.11 }],
+    },
     holders: { atMs: 1_000_000, list: [] },
     engines: [],
     mayQuiet,
@@ -396,6 +411,43 @@ describe("with an owner", () => {
         });
         await actingAs({ role: "admin", disabled: true }, async () => {
           expect((await getSummary()).body).toEqual({ enabled: false });
+        });
+      } finally {
+        await monitor.stop();
+      }
+    });
+
+    test("how full the disks are and what goes over them is told to those who may read, and to nobody else", async () => {
+      // While the example model loads.
+      const at = SYNTHETIC_CYCLE_MS * 1_000 + 4 * 60_000;
+      const monitor = createHostMonitor({
+        mode: "synthetic",
+        intervalMs: 5_000,
+        stateDir: await mkdtemp(join(workDir, "monitor-")),
+        now: () => at,
+      });
+      await monitor.start();
+      setHostMonitorForTests(monitor);
+      try {
+        const told = { volumes: syntheticVolumes(at), host: syntheticFlows(at) };
+        expect(told.volumes.list).toHaveLength(3);
+        const keys = "host.disk.read,host.net.sent,host.vol.data.fill";
+        const history = () => getHistory(`?keys=${keys}&rangeS=300`);
+        expect((await getSummary()).body).toMatchObject(told);
+        const { status, body } = await history();
+        expect(status).toBe(200);
+        expect(body.series.map((line: any) => [line.key, line.kind, line.top])).toEqual([
+          ["host.disk.read", "bytesPerS", null],
+          ["host.net.sent", "bytesPerS", null],
+          ["host.vol.data.fill", "percent", 100],
+        ]);
+        for (const { avg } of body.series) expect(avg.at(-1)).toBeGreaterThan(0);
+        await actingAs({ role: "admin" }, async () => {
+          expect((await getSummary()).body).toMatchObject(told);
+        });
+        await actingAs({ role: "member" }, async () => {
+          expect((await getSummary()).body).toEqual({ enabled: false });
+          expect((await history()).status).toBe(403);
         });
       } finally {
         await monitor.stop();

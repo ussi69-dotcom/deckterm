@@ -379,7 +379,7 @@ function forwarderOf(argv: string[]): Forwarder | null {
  * its size: the files of /proc say 0. Not the synchronous kind either: the
  * kernel can hold a read of a stuck process, and the server must go on.
  */
-async function readStart(path: string, maxBytes: number): Promise<string | null> {
+export async function readStart(path: string, maxBytes: number): Promise<string | null> {
   try {
     const file = await open(path, "r");
     try {

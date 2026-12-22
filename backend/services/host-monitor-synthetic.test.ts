@@ -4,8 +4,10 @@ import {
   SYNTHETIC_CYCLE_MS,
   createSyntheticGpuProvider,
   syntheticEngineFigures,
+  syntheticFlows,
   syntheticGpuReadings,
   syntheticHolders,
+  syntheticVolumes,
 } from "./host-monitor-synthetic";
 
 const GIB = 1024 ** 3;
@@ -269,6 +271,61 @@ test("the example engine's count grows with its rate, from nothing, and anew wit
   expect(count(from + 15_000)).toBeGreaterThan(count(from));
   expect(count(from + 60_000)).toBe(4 * count(from + 15_000));
   expect(count(from + 60_000 + 20 * MINUTE)).toBe(count(from + 60_000));
+});
+
+describe("example disks and network", () => {
+  test("three volumes with plausible sizes, one of them filling slowly", () => {
+    const at = START + 8 * MINUTE;
+    const now = syntheticVolumes(at);
+    expect(now).toEqual(syntheticVolumes(at));
+    expect(now.atMs).toBe(at);
+    expect(now.list.map(({ id, mount }) => [id, mount])).toEqual([
+      ["root", "/"],
+      ["data", "/data"],
+      ["mnt-models", "/mnt/models"],
+    ]);
+    const changed = new Set<string>();
+    let before = now.list;
+    for (let minute = 0; minute < 24 * 60; minute++) {
+      const { list } = syntheticVolumes(START + minute * MINUTE);
+      list.forEach((volume, i) => {
+        expect(volume.usedBytes).toBeGreaterThan(0);
+        expect(volume.usedBytes).toBeLessThan(volume.totalBytes);
+        expect(volume.fillPercent).toBeGreaterThan(5);
+        expect(volume.fillPercent).toBeLessThan(95);
+        if (volume.fillPercent !== before[i]!.fillPercent) changed.add(volume.id);
+      });
+      before = list;
+    }
+    expect([...changed]).toEqual(["data"]);
+    const fill = (minute: number) => syntheticVolumes(START + minute * MINUTE).list[1]!.fillPercent;
+    expect(fill(60)).toBeGreaterThan(fill(0));
+    expect(fill(60) - fill(0)).toBeLessThan(10);
+  });
+
+  test("much is read while the example model loads, little else", () => {
+    const mean = (from: number, to: number, pick: (flows: ReturnType<typeof syntheticFlows>) => number | null) => {
+      let sum = 0;
+      for (let at = START + from * MINUTE; at < START + to * MINUTE; at += 1_000) sum += pick(syntheticFlows(at))!;
+      return sum / ((to - from) * 60);
+    };
+    const read = (from: number, to: number) => mean(from, to, (flows) => flows.diskReadBytesPerS);
+    // What is read is what the cards then hold.
+    const held = syntheticGpuReadings(START + 6 * MINUTE).reduce((sum, gpu) => sum + gpu.memoryUsedBytes!, 0);
+    expect((read(3, 5) * 120) / held).toBeCloseTo(1, 1);
+    expect([read(0, 3), read(5, 20)]).toEqual([0, 0]);
+    for (let at = START; at < START + SYNTHETIC_CYCLE_MS; at += 1_000) {
+      const flows = syntheticFlows(at);
+      expect(flows).toEqual(syntheticFlows(at));
+      for (const value of Object.values(flows)) expect(value!).toBeGreaterThanOrEqual(0);
+      expect(flows.diskWrittenBytesPerS!).toBeLessThan(10 * MIB);
+      expect(flows.netReceivedBytesPerS!).toBeLessThan(10 * MIB);
+      expect(flows.netSentBytesPerS!).toBeLessThan(10 * MIB);
+    }
+    // It answers requests while it serves.
+    const sent = (from: number, to: number) => mean(from, to, (flows) => flows.netSentBytesPerS);
+    expect(sent(6, 15)).toBeGreaterThan(3 * sent(0, 3));
+  });
 });
 
 describe("synthetic provider", () => {

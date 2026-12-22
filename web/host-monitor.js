@@ -107,7 +107,9 @@
   // Monitor or has it no more: the server answered them, also from a host
   // without cards, whose own figures it still has. A missed poll changes
   // nothing. isAvailable() says the same when asked; false until an answer.
-  function createHostMonitorStrip({ root, onChange, onAvailable, ...pollOptions }) {
+  // onVolumes(given) runs in the same way when the server begins or ceases to say
+  // how full its filesystems are.
+  function createHostMonitorStrip({ root, onChange, onAvailable, onVolumes, ...pollOptions }) {
     const doc = root.ownerDocument;
     const format = resolveFormat();
     const buttons = new Map();
@@ -115,6 +117,14 @@
     let demoMark = null;
     let layout = "";
     let available = false;
+    let volumesGiven = false;
+
+    function takeVolumes(summary) {
+      const given = (summary?.volumes?.list?.length ?? 0) > 0;
+      if (given === volumesGiven) return;
+      volumesGiven = given;
+      onVolumes?.(given);
+    }
 
     function setAvailable(next) {
       if (next === available) return;
@@ -234,11 +244,13 @@
       ...pollOptions,
       onUpdate: (summary, missed) => {
         if (summary) setAvailable(true);
+        takeVolumes(summary);
         const missedPolls = missed >= STALE_AFTER_MISSES ? missed : 0;
         show(format?.describeHostSummary(summary, { missedPolls }) || null);
       },
       onEnd: (answer) => {
         setAvailable(answer?.enabled === true);
+        takeVolumes(answer);
         show(null);
       },
     });

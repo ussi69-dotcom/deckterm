@@ -37,6 +37,39 @@ export type HostReading = {
   memoryTotalBytes: number | null;
   /** Load average over one minute. */
   load1: number | null;
+  /**
+   * What goes to and from all disks, and over all network adapters, together:
+   * bytes per second since the previous sample. Null at the first sample, when
+   * the counters began again and where there is no such hardware.
+   */
+  diskReadBytesPerS: number | null;
+  diskWrittenBytesPerS: number | null;
+  netReceivedBytesPerS: number | null;
+  netSentBytesPerS: number | null;
+};
+
+/** The four rates of HostReading, which have a reader of their own. */
+export type HostFlows = Pick<
+  HostReading,
+  "diskReadBytesPerS" | "diskWrittenBytesPerS" | "netReceivedBytesPerS" | "netSentBytesPerS"
+>;
+
+/** One of the server's filesystems on a device of its own. */
+export type HostVolume = {
+  /** Its name in the history (volumeId): the same for as long as it has this mount point. */
+  id: string;
+  /** Where it is mounted: the shortest place when there are several. */
+  mount: string;
+  totalBytes: number;
+  usedBytes: number;
+  /** Used, of what an ordinary account can reach: the share "df" shows. */
+  fillPercent: number;
+};
+
+/** The filesystems at one moment, by mount point. One that did not answer is left out. */
+export type HostVolumes = {
+  atMs: number;
+  list: HostVolume[];
 };
 
 export type GpuProviderId = "synthetic" | "nvidia-smi";
@@ -292,13 +325,17 @@ export type HostSeriesKind =
   | "tokens"
   /** A number of requests. */
   | "requests"
-  | "seconds";
+  | "seconds"
+  /** Bytes per second. */
+  | "bytesPerS";
 
 /**
  * One line of history. Keys are stable and plain:
  *   gpu.<index>.util | gpu.<index>.mem | gpu.<index>.power | gpu.<index>.temp
  *   gpus.util (mean of the cards) | gpus.mem | gpus.power (sums) | gpus.temp (the hottest)
  *   host.cpu | host.mem | host.load
+ *   host.disk.read | host.disk.written | host.net.received | host.net.sent (bytes per second)
+ *   host.vol.<id>.fill (percent, once a minute; <id>: HostVolume's id)
  *   engine.<port>.out | engine.<port>.in (tokens per second) | engine.<port>.running |
  *   engine.<port>.waiting (requests) | engine.<port>.first (seconds) | engine.<port>.cache (percent)
  *   (<port>: the engine's port on this server, HostHolder's enginePort)
@@ -373,6 +410,12 @@ export type HostSummary =
         hottestIndex: number | null;
       };
       host: HostReading;
+      /**
+       * How full the server's filesystems are, read once a minute. Null before
+       * the first read, where it cannot be read, and when the newest read is
+       * older than three minutes.
+       */
+      volumes: HostVolumes | null;
       /**
        * Who holds the cards, or null when that is not known: before the first
        * read, while the reader is stopped, after a read that failed, when the

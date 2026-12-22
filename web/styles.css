@@ -4319,8 +4319,9 @@ body.touch-input-mode .xterm .composition-view.active {
    One scrolling view that fills the element it is given. Its own width decides
    the layout (container queries), so the same rules hold in a window, docked
    and on a phone. From wide to narrow: server panels beside the cards' panels
-   from 1280 px, two columns of tiles below 900 px, one column of charts below
-   720 px. Colour says which card (--chart-gpu-N), never how loaded it is. */
+   and those of the disks and the network in a row below both from 1280 px, two
+   columns of tiles below 900 px, one column of charts below 720 px. Colour says
+   which card (--chart-gpu-N), never how loaded it is. */
 .host-monitor-view {
   container: host-monitor / inline-size;
   position: relative;
@@ -4742,14 +4743,16 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .host-monitor-gpu-panels,
-.host-monitor-server-panels {
+.host-monitor-server-panels,
+.host-monitor-extra-panels {
   display: grid;
   flex: 1 0 auto;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-2);
 }
 
-.host-monitor-server-panels {
+.host-monitor-server-panels,
+.host-monitor-extra-panels {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
@@ -4936,6 +4939,11 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--muted);
 }
 
+/* A volume's sizes, beside its share. */
+.host-monitor-legend-detail {
+  color: var(--muted);
+}
+
 /* The lowest and highest value of an averaged step: with room for it only. */
 .host-monitor-legend-span {
   display: none;
@@ -4949,7 +4957,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* One panel over the whole area. */
-.host-monitor-view[data-enlarged="true"] :is(.host-monitor-gpu-panels, .host-monitor-server-panels) {
+.host-monitor-view[data-enlarged="true"] :is(.host-monitor-gpu-panels, .host-monitor-server-panels, .host-monitor-extra-panels) {
   grid-template-columns: minmax(0, 1fr);
 }
 
@@ -4979,8 +4987,17 @@ body.touch-input-mode .xterm .composition-view.active {
   grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
 }
 
+/* A mount point with its share and its sizes; a rate with the pattern of its line. */
+.host-monitor-panel[data-series="host.volumes"] .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
+}
+
+.host-monitor-panel:is([data-series="host.disk"], [data-series="host.net"]) .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr));
+}
+
 /* With the span of an averaged step beside the value. */
-.host-monitor-view[data-enlarged="true"] .host-monitor-panel[data-series="engines.out"] .host-monitor-legend {
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel:is([data-series="engines.out"], [data-series="host.volumes"], [data-series="host.disk"], [data-series="host.net"]) .host-monitor-legend {
   grid-template-columns: repeat(auto-fill, minmax(min(400px, 100%), 1fr));
 }
 
@@ -4991,7 +5008,7 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 2px;
 }
 
-.host-monitor-panel[data-series="engines.out"] .host-monitor-legend-label {
+.host-monitor-panel:is([data-series="engines.out"], [data-series="host.volumes"]) .host-monitor-legend-label {
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -5023,7 +5040,8 @@ body.touch-input-mode .xterm .composition-view.active {
   .host-monitor-tiles,
   .host-monitor-gpu-panels,
   .host-monitor-server,
-  .host-monitor-server-panels {
+  .host-monitor-server-panels,
+  .host-monitor-extra-panels {
     gap: var(--space-3);
   }
 
@@ -5039,6 +5057,16 @@ body.touch-input-mode .xterm .composition-view.active {
 
   .host-monitor-server-panels {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Six panels in one column would be twice as high as the cards' panels: the
+     second three stand below both, so the section itself draws no box. */
+  .host-monitor-view:not([data-cards="none"], [data-enlarged="true"]) .host-monitor-server {
+    display: contents;
+  }
+
+  .host-monitor-extra-panels {
+    grid-column: 1 / -1;
   }
 
   .host-monitor-chart-frame {
@@ -5140,7 +5168,8 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 
   .host-monitor-gpu-panels,
-  .host-monitor-server-panels {
+  .host-monitor-server-panels,
+  .host-monitor-extra-panels {
     grid-template-columns: minmax(0, 1fr);
   }
 

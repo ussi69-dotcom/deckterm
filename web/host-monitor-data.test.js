@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   CARD_STYLES,
   ENGINE_PANEL,
+  EXTRA_PANELS,
   FORMATS,
   PANELS,
   RANGES,
@@ -15,6 +16,7 @@ import {
   clockText,
   engineLine,
   enginePorts,
+  extraPanels,
   holderLine,
   holderRows,
   holderUsage,
@@ -1261,7 +1263,7 @@ const NO_ENGINE_FIGURES = {
 };
 
 test("a format for every kind of series", () => {
-  expect(Object.keys(FORMATS)).toEqual(["percent", "bytes", "watts", "celsius", "load", "tokens", "requests", "seconds"]);
+  expect(Object.keys(FORMATS)).toEqual(["percent", "bytes", "watts", "celsius", "load", "tokens", "requests", "seconds", "bytesPerS"]);
   for (const format of Object.values(FORMATS)) expect([format(null), format(undefined)]).toEqual(["n/a", "n/a"]);
   expect([0, 0.3, 149.6, 1240, 12_400, 1_234_567].map(FORMATS.tokens)).toEqual([
     "0 tokens/s", "under 1 tokens/s", "150 tokens/s", "1,240 tokens/s", "12,400 tokens/s", "1,234,567 tokens/s",
@@ -1547,6 +1549,171 @@ describe("the engines' panel", () => {
     // The title says the unit; a step below one keeps its fraction.
     expect([0, 2.5, 1500].map(format)).toEqual(["0", "2.5", "1,500"]);
     expect(chart({ keys: [] })).toMatchObject({ series: [], yMax: 10, top: null });
+  });
+});
+
+describe("the disks and the network", () => {
+  const TIB = 1024 * GIB;
+  const KIB = 1024;
+  const MIB = 1024 * KIB;
+  const [SPACE, DISKS, NETWORK] = EXTRA_PANELS;
+  const root = { id: "root", mount: "/", totalBytes: 440 * GIB, usedBytes: 180 * GIB, fillPercent: 43.16 };
+  const data = { id: "data", mount: "/data", totalBytes: 7.3 * TIB, usedBytes: 5.2 * TIB, fillPercent: 71.23 };
+  const flows = (overrides = {}) => ({
+    ...summary().host,
+    diskReadBytesPerS: 1.5 * GIB,
+    diskWrittenBytesPerS: 12 * KIB,
+    netReceivedBytesPerS: 0,
+    netSentBytesPerS: 512,
+    ...overrides,
+  });
+  const reading = (list, host = flows()) => summary({ host, volumes: list && { atMs: 1_000_000, list } });
+  const both = reading([root, data]);
+  const keys = ["host.vol.root.fill", "host.vol.data.fill"];
+
+  test("three panels beside the others, each with its sentence", () => {
+    expect(EXTRA_PANELS.map(({ title, series }) => [title, series])).toEqual([
+      ["Disk space", "host.volumes"],
+      ["Disk activity", "host.disk"],
+      ["Network", "host.net"],
+    ]);
+    for (const panel of EXTRA_PANELS) {
+      expect(panel.sentence).toEndWith(".");
+      expect(PANELS).not.toContain(panel);
+      expect(panelForSeries(panel.series)).toBe(panel);
+    }
+  });
+
+  test("a panel is there when the summary has its field, whatever is in it", () => {
+    const shown = (s) => extraPanels(s).map(({ series }) => series);
+    expect(shown(both)).toEqual(["host.volumes", "host.disk", "host.net"]);
+    const none = flows({ diskReadBytesPerS: null, diskWrittenBytesPerS: null, netReceivedBytesPerS: null, netSentBytesPerS: null });
+    expect(shown(reading(null, none))).toEqual(["host.volumes", "host.disk", "host.net"]);
+    // An older server, and before the first answer.
+    expect([shown(summary()), shown(null)]).toEqual([[], []]);
+    expect(shown(reading([], summary().host))).toEqual(["host.volumes"]);
+  });
+
+  test("their keys: a line per volume, and two for each kind of traffic", () => {
+    const asked = (options) => keysFor({ mode: "cards", cards: [0], ...options });
+    const all = asked({ extras: EXTRA_PANELS, volumes: [root, data], ports: [8000] });
+    expect([all["host.volumes"], all["host.disk"], all["host.net"]]).toEqual([
+      keys,
+      ["host.disk.read", "host.disk.written"],
+      ["host.net.received", "host.net.sent"],
+    ]);
+    expect(Object.values(all).flat().slice(-8)).toEqual(["host.load", ...keys, ...all["host.disk"], ...all["host.net"], "engine.8000.out"]);
+    expect(asked({ extras: [DISKS], volumes: [root] })).not.toHaveProperty(["host.volumes"]);
+    expect(asked({ extras: EXTRA_PANELS })["host.volumes"]).toEqual([]);
+    expect(Object.keys(asked({}))).toHaveLength(7);
+  });
+
+  test("bytes per second: no more than three digits before the unit, and never a zero for something", () => {
+    const { format } = DISKS;
+    expect([0, 0.2, 5.44, 512, 999.6, 9.94 * KIB, 12.4 * MIB, 999 * MIB, 1000 * MIB, 3.42 * GIB, null].map(format)).toEqual([
+      "0 B/s", "under 1 B/s", "5.4 B/s", "512 B/s", "1 KiB/s", "9.9 KiB/s", "12 MiB/s", "999 MiB/s", "1 GiB/s", "3.4 GiB/s", "n/a",
+    ]);
+    expect(FORMATS.bytesPerS).toBe(format);
+  });
+
+  test("the value now: one volume with its sizes, of several the fullest; both ways together", () => {
+    const now = (s) => EXTRA_PANELS.map((panel) => valueNow(panel, s, 1));
+    expect(now(both)).toEqual(["Fullest 71% · /data", "Total 1.5 GiB/s", "Total 512 B/s"]);
+    expect(now(reading([root]))[0]).toBe("43% · 180 / 440 GiB");
+    expect([now(reading([]))[0], now(reading(null))[0]]).toEqual(["n/a", "n/a"]);
+    expect(now(reading(null, flows({ diskReadBytesPerS: null, netSentBytesPerS: 0 })))).toEqual(["n/a", "n/a", "Total 0 B/s"]);
+    expect(now(null)).toEqual(["n/a", "n/a", "n/a"]);
+  });
+
+  describe("the legend", () => {
+    const history = {
+      t: [0, 60],
+      stepS: 60,
+      series: [
+        line("host.vol.root.fill", [40, 43], { min: [39, 43], max: [41, 43] }),
+        line("host.vol.data.fill", [null, 71]),
+        line("host.disk.read", [2 * MIB, 5 * MIB]),
+      ],
+    };
+    const legend = (panel, own, options = {}) =>
+      legendFor(panel, { keys: own, history, summary: both, volumes: [root, data], ...options });
+    const said = (entries) => entries.map(({ label, text, detail }) => [label, text, detail]);
+
+    test("every volume by its mount point: now with its sizes, under the cursor its share then", () => {
+      expect(said(legend(SPACE, keys))).toEqual([
+        ["/", "43%", "180 / 440 GiB"],
+        ["/data", "71%", "5.2 / 7.3 TiB"],
+      ]);
+      expect(said(legend(SPACE, keys, { index: 0 }))).toEqual([
+        ["/", "40%", ""],
+        ["/data", "n/a", ""],
+      ]);
+      expect(legend(SPACE, keys, { index: 0 })[0].span).toBe("39% to 41%");
+      expect(legend(SPACE, keys).map(({ title }) => title)).toEqual(["/", "/data"]);
+    });
+
+    test("a small part of a large volume has a unit of its own", () => {
+      const small = { ...data, usedBytes: 312 * GIB, fillPercent: 4.17 };
+      expect(legend(SPACE, keys, { summary: reading([root, small]) })[1].detail).toBe("312 GiB / 7.3 TiB");
+    });
+
+    test("what is not known now is n/a, whatever the history has; the names stay", () => {
+      expect(said(legend(SPACE, keys, { summary: reading(null) }))).toEqual([
+        ["/", "n/a", ""],
+        ["/data", "n/a", ""],
+      ]);
+    });
+
+    test("the two ways of the traffic, from the history", () => {
+      expect(said(legend(DISKS, ["host.disk.read", "host.disk.written"]))).toEqual([
+        ["Read", "5 MiB/s", ""],
+        ["Written", "n/a", ""],
+      ]);
+      expect(legend(NETWORK, ["host.net.received", "host.net.sent"]).map(({ label }) => label)).toEqual(["Received", "Sent"]);
+    });
+
+    test("lines without a mark: the pattern says which, and no two look the same", () => {
+      const twelve = Array.from({ length: 12 }, (_, i) => ({ ...data, id: `v${i}`, mount: `/v${i}` }));
+      const own = keysFor({ mode: "cards", cards: [], extras: [SPACE], volumes: twelve })["host.volumes"];
+      const { series } = chartInput(SPACE, { keys: own, history, summary: both, volumes: twelve, mode: "cards" });
+      expect(new Set(series.map(({ color, dash }) => JSON.stringify([color, dash]))).size).toBe(12);
+      // Four and fewer are the server's own colour, as the other lines of it.
+      expect(new Set(series.slice(0, 4).map(({ color }) => color))).toEqual(new Set(["--chart-summary"]));
+      const entries = legend(DISKS, ["host.disk.read", "host.disk.written"]);
+      expect(entries.map(({ mark, sample }) => [mark, sample])).toEqual([
+        ["", "currentColor"],
+        ["", "repeating-linear-gradient(90deg, currentColor 0px 9px, transparent 9px 13px)"],
+      ]);
+    });
+  });
+
+  test("the charts: a share from 0 to 100, traffic in one round unit", () => {
+    const history = {
+      t: [0, 60],
+      stepS: 60,
+      series: [line("host.vol.root.fill", [40, 43]), line("host.disk.read", [0, 2 * GIB]), line("host.disk.written", [null, MIB])],
+    };
+    const chart = (panel, own, more = {}) =>
+      chartInput(panel, { keys: own, history, summary: both, volumes: [root, data], mode: "cards", ...more });
+    const space = chart(SPACE, keys);
+    expect(space).toMatchObject({ yMin: 0, yMax: 100, top: null, limits: [], highlight: null });
+    expect(space.series.map(({ label, values }) => [label, values])).toEqual([["/", [40, 43]], ["/data", [null, null]]]);
+    expect(space.format(50)).toBe("50%");
+
+    const own = ["host.disk.read", "host.disk.written"];
+    const busy = chart(DISKS, own);
+    expect(busy).toMatchObject({ yMin: 0, limits: [], highlight: null });
+    expect(busy.yMax).toBeCloseTo(2.2, 5);
+    expect(busy.series[0].values).toEqual([0, 2]);
+    expect(busy.series[1].values).toEqual([null, 1 / 1024]);
+    // On the axis every label has the same unit.
+    expect([0, 0.5, 1.5].map(busy.format)).toEqual(["0", "0.5 GiB/s", "1.5 GiB/s"]);
+    // The top is told in bytes and only grows, also into another unit.
+    const quiet = { ...history, series: [line("host.disk.read", [0, 300 * KIB])] };
+    expect(chart(DISKS, own, { history: quiet, top: busy.top }).yMax).toBeCloseTo(2.2, 5);
+    expect(chart(DISKS, own, { history: quiet }).format(100)).toBe("100 KiB/s");
+    const nothing = { t: [0], stepS: 6, series: [] };
+    expect(chart(DISKS, own, { history: nothing })).toMatchObject({ yMax: 1, top: null });
   });
 });
 

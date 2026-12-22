@@ -43,7 +43,7 @@ they also hold when the window is docked or narrow, and a phone gets them throug
 
 ## One panel for every figure
 
-All seven charts use the same panel:
+All charts use the same panel:
 
 - **Header**: the figure's name, its value now (which stays current while the cursor moves
   through history), and a button that enlarges the panel to the whole content area (Escape goes
@@ -160,7 +160,9 @@ one of these is instant.
 - Who holds a card (process, container, engine) is not shown yet; each tile keeps a line free for
   it, and the engines get their own tab in a later slice.
 - A pause is a gap like any other in the history: the charts do not yet mark why data is missing.
-- Disk has no history yet; its chip is not a way into the Monitor.
+- Disk had no history in this slice. It has one since
+  [2026-12-23-host-monitor-disks-design.md](2026-12-23-host-monitor-disks-design.md), with three more panels, and
+  its chip is a way into the Monitor.
 - The cursor follows the pointer; pinning it and moving it by keyboard come later. Every value is
   also in the page as text.
 - On the phone sheet, Escape closes the sheet when its own close button has the focus, also
@@ -179,6 +181,6 @@ one of these is instant.
 - The view on a stand-in for the page, with an injected clock: the requests and their pace,
   picking a card, the enlarged panel and Escape, the quiet switch, and the paused, example-data
   and no-cards states.
-- Browser, with fixed answers: a figure in the toolbar opens the Monitor; tiles and seven panels
+- Browser, with fixed answers: a figure in the toolbar opens the Monitor; tiles and panels
   are there; a range change asks for that range; the quiet switch asks first; closing ends the
   requests; the CPU and RAM chips; a server without the monitor; the phone sheet.

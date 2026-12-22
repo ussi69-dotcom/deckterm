@@ -73,11 +73,25 @@
 
   const orMissing = (write) => (value) => (known(value) === null ? NOT_REPORTED : write(value));
 
-  // One decimal below 10 GiB, none above.
-  function gib(bytes) {
-    const size = bytes / GIB;
+  // One decimal below ten, none above.
+  function short(size) {
     const tenths = Math.round(size * 10) / 10;
     return String(tenths >= 10 ? Math.round(size) : tenths);
+  }
+
+  const gib = (bytes) => short(bytes / GIB);
+
+  // An amount of bytes in the unit that leaves at most three digits before the
+  // point. size: one of that unit in bytes.
+  const BYTE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  function byteUnit(bytes) {
+    let size = 1;
+    let place = 0;
+    while (Math.round(bytes / size) >= 1000 && place < BYTE_UNITS.length - 1) {
+      size *= 1024;
+      place += 1;
+    }
+    return { size, name: BYTE_UNITS[place] };
   }
 
   const inKilowatts = (watts) => Math.round(watts) >= 1000;
@@ -101,6 +115,12 @@
   const countText = orMissing(grouped);
   const rateNumber = orMissing((value) => (value > 0 && value < 0.5 ? "under 1" : grouped(value)));
   const rateText = orMissing((value) => `${rateNumber(value)} tokens/s`);
+  // Bytes per second of the disks and the network.
+  const flowText = orMissing((value) => {
+    if (value > 0 && value < 1) return "under 1 B/s";
+    const { size, name } = byteUnit(value);
+    return `${short(value / size)} ${name}/s`;
+  });
   const secondsText = orMissing((value) => `${value.toFixed(value < 9.995 ? 2 : 1)} s`);
 
   // The format of every kind of series (HostSeriesKind).
@@ -113,6 +133,7 @@
     tokens: rateText,
     requests: countText,
     seconds: secondsText,
+    bytesPerS: flowText,
   };
 
   // An amount of tokens: "950", "12.4 k", "1.2 M".
@@ -133,6 +154,15 @@
   function memoryPair(used, total) {
     if (known(total) === null || total <= 0) return bytesText(used);
     return `${known(used) === null ? NOT_REPORTED : gib(used)} / ${bytesText(total)}`;
+  }
+
+  // A disk's sizes: "180 / 440 GiB", "312 GiB / 7.3 TiB".
+  function sizePair(used, total) {
+    const [part, whole] = [used, total].map((bytes) => {
+      const { size, name } = byteUnit(bytes);
+      return { text: short(bytes / size), name };
+    });
+    return `${part.text}${part.name === whole.name ? "" : ` ${part.name}`} / ${whole.text} ${whole.name}`;
   }
 
   // The unit is said once when both are in it: "298 / 300 W".
@@ -211,7 +241,8 @@
   // The keys of every panel, by its series. mode: "cards" (a line per card),
   // "summary" (one line for all) or the index of one card. cards: the indexes
   // this host has. ports: the engines' (enginePorts), when engines are read.
-  function keysFor({ mode, cards, ports = null }) {
+  // extras: the panels of extraPanels; volumes: the filesystems with a line.
+  function keysFor({ mode, cards, ports = null, extras = [], volumes = [] }) {
     const shown = mode === "cards" ? cards : [mode];
     const keysOf = (panel) => {
       if (isServerPanel(panel)) return [panel.series];
@@ -220,6 +251,7 @@
       return shown.map((index) => cardKey(panel, index));
     };
     const keys = Object.fromEntries(PANELS.map((panel) => [panel.series, keysOf(panel)]));
+    for (const panel of extras) keys[panel.series] = panel.keys(volumes);
     if (ports) keys[ENGINE_PANEL.series] = ports.map((port) => `engine.${port}.out`);
     return keys;
   }
@@ -406,9 +438,64 @@
     },
   };
 
+  const volumeKey = ({ id }) => `host.vol.${id}.fill`;
+  const volumesNow = (summary) => (Array.isArray(summary?.volumes?.list) ? summary.volumes.list : []);
+  const volumeSizes = ({ usedBytes, totalBytes }) => sizePair(usedBytes, totalBytes);
+
+  // Two lines, in and out; the value now is both together. fields: of HostReading.
+  const flowPanel = ({ keys, fields, ...panel }) => ({
+    ...panel,
+    format: flowText,
+    keys: () => Object.keys(keys),
+    labels: keys,
+    told: ({ host }) => fields.some((field) => host?.[field] !== undefined),
+    now: ({ host }) => {
+      const [first, second] = fields.map((field) => known(host?.[field]));
+      return first === null || second === null ? NOT_REPORTED : `Total ${flowText(first + second)}`;
+    },
+  });
+
+  // The server's panels that an older server has no figures for. told: whether
+  // this one has; keys: the lines, volumes being the filesystems to draw.
+  const EXTRA_PANELS = [
+    {
+      series: "host.volumes",
+      title: "Disk space",
+      sentence: "How full each of the server's filesystems is.",
+      format: percentText,
+      keys: (volumes) => volumes.map(volumeKey),
+      told: ({ volumes }) => volumes !== undefined,
+      // The legend has them all.
+      now: (summary) => {
+        const list = volumesNow(summary);
+        if (list.length === 0) return NOT_REPORTED;
+        const fullest = list.reduce((most, volume) => (volume.fillPercent > most.fillPercent ? volume : most));
+        const fill = percentText(fullest.fillPercent);
+        return list.length > 1 ? `Fullest ${fill} · ${fullest.mount}` : `${fill} · ${volumeSizes(fullest)}`;
+      },
+    },
+    flowPanel({
+      series: "host.disk",
+      title: "Disk activity",
+      sentence: "What is read from and written to all disks together.",
+      keys: { "host.disk.read": "Read", "host.disk.written": "Written" },
+      fields: ["diskReadBytesPerS", "diskWrittenBytesPerS"],
+    }),
+    flowPanel({
+      series: "host.net",
+      title: "Network",
+      sentence: "What all network adapters together receive and send.",
+      keys: { "host.net.received": "Received", "host.net.sent": "Sent" },
+      fields: ["netReceivedBytesPerS", "netSentBytesPerS"],
+    }),
+  ];
+  const [VOLUMES_PANEL] = EXTRA_PANELS;
+
+  const extraPanels = (summary) => (summary ? EXTRA_PANELS.filter((panel) => panel.told(summary)) : []);
+
   const isServerPanel = (panel) => panel.series.startsWith("host.");
   const isCardPanel = (panel) => panel.series.startsWith("gpus.");
-  const panelForSeries = (series) => [...PANELS, ENGINE_PANEL].find((panel) => panel.series === series) ?? null;
+  const panelForSeries = (series) => [...PANELS, ENGINE_PANEL, ...EXTRA_PANELS].find((panel) => panel.series === series) ?? null;
 
   function valueNow(panel, summary, mode) {
     if (!summary) return NOT_REPORTED;
@@ -468,7 +555,7 @@
   // The temperature axis starts here, not at zero: no card is that cold.
   const COLDEST_C = 20;
   // The top of an automatic axis with nothing to draw.
-  const EMPTY_TOPS = { "gpus.temp": 100, "gpus.power": 100, "gpus.mem": GIB, "host.mem": GIB, "host.load": 1, "engines.out": 10 };
+  const EMPTY_TOPS = { "gpus.temp": 100, "gpus.power": 100, "gpus.mem": GIB, "host.mem": GIB, "host.load": 1, "engines.out": 10, "host.disk": 1024, "host.net": 1024 };
 
   // max null: the top follows the values, with room above them and the limit.
   function axisFor(panel, { summary, mode }) {
@@ -490,9 +577,10 @@
 
   // The lines of a panel: key, name, look and card (null: not a card's own).
   // title: the name in full, sample: the pattern for the legend, where the mark
-  // does not say it; both only of the engines' lines.
-  function linesOf(panel, { keys, history, summary, runs }) {
+  // does not say it; both only of the engines' lines and of EXTRA_PANELS.
+  function linesOf(panel, { keys, history, summary, runs, volumes }) {
     if (panel === ENGINE_PANEL) return engineLines({ keys, history, summary, runs });
+    if (EXTRA_PANELS.includes(panel)) return extraLines(panel, { keys, volumes });
     return keys.map((key) => {
       const card = /^gpu\.(\d+)\./.exec(key);
       let label = "Server";
@@ -502,11 +590,33 @@
     });
   }
 
+  // Lines of the server that no card's look fits: its own colour with the
+  // patterns of the set, as an engine's without a holder. More than four take the
+  // next colours, so that no two of the volumes look the same.
+  function extraLines(panel, { keys, volumes }) {
+    const mounts = new Map(volumes.map((volume) => [volumeKey(volume), volume.mount]));
+    const patterns = patternsFrom([]);
+    return keys.map((key, place) => {
+      const label = panel.labels?.[key] ?? mounts.get(key) ?? key;
+      const dash = patterns[place % patterns.length];
+      const { token } = [SERVER_STYLE, ...CARD_STYLES][Math.floor(place / patterns.length)];
+      return { key, card: null, label, title: label, style: { ...SERVER_STYLE, token, mark: "", dash }, sample: dashSample(dash) };
+    });
+  }
+
+  // What the summary says of a line's volume now: its share, and its sizes beside it.
+  function volumeNow(summary, key) {
+    const volume = volumesNow(summary).find((each) => volumeKey(each) === key);
+    return { text: percentText(volume?.fillPercent), detail: volume ? volumeSizes(volume) : "" };
+  }
+
   // index: the step under the cursor, or null for the newest values. span: the
   // lowest and highest value of that step where it covers several samples.
-  // summary, runs: for the names of the engines.
-  function legendFor(panel, { keys, history, index = null, summary = null, runs = null }) {
-    return linesOf(panel, { keys, history, summary, runs }).map(({ key, card, label, style, title = "", sample = "" }) => {
+  // summary, runs: for the names of the engines. volumes: the filesystems the
+  // keys are of; detail: what more there is to say of one now.
+  function legendFor(panel, { keys, history, index = null, summary = null, runs = null, volumes = [] }) {
+    return linesOf(panel, { keys, history, summary, runs, volumes }).map(({ key, card, label, style, title = "", sample = "" }) => {
+      const now = index === null && panel === VOLUMES_PANEL ? volumeNow(summary, key) : null;
       const row = index ?? newestIndex(history, key);
       const line = lineOf(history, key);
       const low = panel.format(row === null ? null : line?.min?.[row]);
@@ -519,7 +629,8 @@
         label,
         title,
         sample,
-        text: panel.format(row === null ? null : valueAt(history, key, row)),
+        text: now?.text ?? panel.format(row === null ? null : valueAt(history, key, row)),
+        detail: now?.detail ?? "",
         span: low === high ? "" : `${panel.number?.(line.min[row]) ?? low} to ${high}`,
       };
     });
@@ -544,22 +655,25 @@
   // What createChart().setData() of web/host-chart.js takes for one panel.
   // top: the top its automatic axis had so far, which only grows; the result
   // holds the next one.
-  function chartInput(panel, { keys, history, summary, runs = null, mode, highlighted = null, top = null }) {
-    // Memory is drawn in GiB, so that the axis is labelled at round GiB.
-    const unit = panel.format === bytesText ? GIB : 1;
-    const scaled = (values) => values?.map((value) => (known(value) === null ? null : value / unit));
+  function chartInput(panel, { keys, history, summary, runs = null, volumes = [], mode, highlighted = null, top = null }) {
     const { min: yMin, max } = axisFor(panel, { summary, mode });
     const nextTop = max === null ? automaticTop(panel, { keys, history, summary, mode, top }) : null;
     const yMax = max ?? nextTop ?? EMPTY_TOPS[panel.series];
+    // Memory is drawn in GiB, so that the axis is labelled at round GiB; bytes
+    // per second in the unit of the top, which all labels then have.
+    const flow = panel.format === flowText ? byteUnit(yMax) : null;
+    const unit = flow?.size ?? (panel.format === bytesText ? GIB : 1);
+    const scaled = (values) => values?.map((value) => (known(value) === null ? null : value / unit));
+    const flowLabel = (value) => (value === 0 ? "0" : `${Math.round(value * 100) / 100} ${flow.name}/s`);
     const nothing = history.t.map(() => null);
     return {
       t: history.t,
-      series: linesOf(panel, { keys, history, summary, runs }).map(({ key, label, style: { token, dash, width } }) => {
+      series: linesOf(panel, { keys, history, summary, runs, volumes }).map(({ key, label, style: { token, dash, width } }) => {
         const line = lineOf(history, key);
         const drawn = { key, label, color: token, dash, width, values: scaled(line?.avg ?? nothing) };
         return line?.min && line?.max ? { ...drawn, min: scaled(line.min), max: scaled(line.max) } : drawn;
       }),
-      format: panel.axis ?? ((value) => panel.format(value * unit)),
+      format: panel.axis ?? (flow ? flowLabel : (value) => panel.format(value * unit)),
       yMin,
       yMax: yMax / unit,
       top: nextTop,
@@ -1188,6 +1302,7 @@
   const HostMonitorData = {
     CARD_STYLES,
     ENGINE_PANEL,
+    EXTRA_PANELS,
     FORMATS,
     PANELS,
     RANGES,
@@ -1201,6 +1316,7 @@
     clockText,
     engineLine,
     enginePorts,
+    extraPanels,
     holderLine,
     holderRows,
     holderUsage,

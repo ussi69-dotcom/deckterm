@@ -2791,6 +2791,143 @@ describe("the engines' own figures", () => {
   });
 });
 
+describe("the disks and the network", () => {
+  const SPACE = "host.volumes";
+  const FLOW_KEYS = ["host.disk.read", "host.disk.written", "host.net.received", "host.net.sent"];
+  const volume = (id, fillPercent, overrides = {}) => ({
+    id,
+    mount: id === "root" ? "/" : `/${id}`,
+    totalBytes: 100 * GIB,
+    usedBytes: fillPercent * GIB,
+    fillPercent,
+    ...overrides,
+  });
+  const flows = { diskReadBytesPerS: 2048, diskWrittenBytesPerS: 0, netReceivedBytesPerS: null, netSentBytesPerS: null };
+  const told = (list, overrides = {}) =>
+    reply(200, answer({ host: { ...answer().host, ...flows }, volumes: list && { atMs: START_MS, list }, ...overrides }));
+  const valueOf = (page, series) => page.panel(series).find("host-monitor-panel-value")[0].textContent;
+  const legendOf = (page) =>
+    page.panel(SPACE).find("host-monitor-legend-entry").map((entry) =>
+      ["label", "value", "detail"].map((part) => entry.find("host-monitor-legend-" + part)[0].textContent),
+    );
+
+  test("three panels behind Load, with their keys and values", async () => {
+    const page = harness({ summaries: [told([volume("root", 40), volume("data", 71)])] });
+    await page.open();
+    const server = page.one("server");
+    expect(server.find("host-monitor-panel").map((el) => el.dataset.series)).toEqual([
+      "host.cpu", "host.mem", "host.load", SPACE, "host.disk", "host.net",
+    ]);
+    expect(page.state.asked.flatMap(([, keys]) => keys)).toEqual([
+      ...cardKeys(0, 1), ...SERVER_KEYS, "host.vol.root.fill", "host.vol.data.fill", ...FLOW_KEYS,
+    ]);
+    expect([SPACE, "host.disk", "host.net"].map((series) => valueOf(page, series))).toEqual([
+      "Fullest 71% · /data", "Total 2 KiB/s", "n/a",
+    ]);
+    expect(legendOf(page)).toEqual([["/", "40%", "40 / 100 GiB"], ["/data", "71%", "71 / 100 GiB"]]);
+    // The row of the server's values keeps its three.
+    expect(page.all("server-value").length).toBe(3);
+    page.view.close();
+    expect(page.state.charts.length).toBe(10);
+    expect(page.state.charts.every((chart) => chart.destroyed)).toBe(true);
+  });
+
+  test("the same on a server without cards", async () => {
+    const page = harness({ summaries: [told([volume("root", 40)], { provider: "none", gpus: [], atMs: null })] });
+    await page.open();
+    expect(page.one("gpu-panels").hidden).toBe(true);
+    expect([SPACE, "host.disk", "host.net"].map((series) => page.panel(series).hidden)).toEqual([false, false, false]);
+    expect(valueOf(page, SPACE)).toBe("40% · 40 / 100 GiB");
+  });
+
+  test("a server from before them has none of the three, and is asked for none", async () => {
+    const page = harness();
+    await page.open();
+    expect(page.all("panel").length).toBe(7);
+    expect(page.one("extra-panels").hidden).toBe(true);
+    expect(page.state.asked).toEqual([[900, [...cardKeys(0, 1), ...SERVER_KEYS]]]);
+  });
+
+  test("a volume that comes gets its line, one that goes loses it", async () => {
+    const page = harness({
+      summaries: [told([volume("root", 40)]), told([volume("data", 71), volume("root", 40)]), told([volume("data", 72)]), told([])],
+    });
+    const drawn = () => page.chartOf(SPACE).inputs.at(-1).series.map(({ label }) => label);
+    await page.open();
+    expect(drawn()).toEqual(["/"]);
+    await page.advance(5000);
+    expect(drawn()).toEqual(["/data", "/"]);
+    // Its history comes with the next request, as an engine's does.
+    await page.advance(5000);
+    expect(page.state.asked.slice(-2).flatMap(([, keys]) => keys)).toContain("host.vol.data.fill");
+    expect(drawn()).toEqual(["/data"]);
+    expect(legendOf(page)).toEqual([["/data", "72%", "72 / 100 GiB"]]);
+    // The last one goes as well: nothing old stays in the chart.
+    await page.advance(5000);
+    expect([drawn(), legendOf(page), valueOf(page, SPACE)]).toEqual([[], [], "n/a"]);
+  });
+
+  test("while it is not known how full they are the lines stay and the values say so", async () => {
+    const page = harness({ summaries: [told([volume("root", 40)]), told(null)] });
+    await page.open();
+    await page.advance(5000);
+    expect(valueOf(page, SPACE)).toBe("n/a");
+    expect(legendOf(page)).toEqual([["/", "n/a", ""]]);
+    expect(page.chartOf(SPACE).inputs.at(-1).series[0].values).toEqual([1, 2, 3]);
+    expect(page.state.asked.at(-1)[1]).toContain("host.vol.root.fill");
+  });
+
+  test("under the cursor the share of that moment, without the sizes of now", async () => {
+    const page = harness({ summaries: [told([volume("root", 40)])] });
+    await page.open();
+    page.chartOf(SPACE).onCursor(START_MS / 1000 - 12, 0);
+    expect(legendOf(page)).toEqual([["/", "1%", ""]]);
+  });
+
+  test("the Disk chip's panel is found although only the first answer brings it", async () => {
+    const page = harness({ summaries: [told([volume("root", 40)])] });
+    await page.open({ series: SPACE });
+    expect(page.panel(SPACE).scrolledInto).toBe(1);
+    expect(page.panel(SPACE).classList.contains("is-called")).toBe(true);
+    // Once only.
+    await page.advance(5000);
+    expect(page.panel(SPACE).scrolledInto).toBe(1);
+    expect(page.panel(SPACE).classList.contains("is-called")).toBe(false);
+
+    // Another figure was pressed meanwhile: that one counts.
+    let release;
+    const slow = new Promise((resolve) => {
+      release = resolve;
+    });
+    const other = harness({ summaries: [slow] });
+    await other.open({ series: SPACE });
+    other.view.focusSeries("host.cpu");
+    release(told([volume("root", 40)]));
+    await settle();
+    expect(other.panel(SPACE).scrolledInto).toBe(0);
+  });
+
+  test("enlarged alone, with no empty rows beside it; an answer without them brings all back", async () => {
+    const page = harness({ summaries: [told([volume("root", 40)]), reply(200, answer())] });
+    await page.open();
+    await page.click(page.panel(SPACE).find("host-monitor-enlarge")[0]);
+    expect(page.all("panel").filter((el) => !el.hidden)).toEqual([page.panel(SPACE)]);
+    expect([page.one("server-panels").hidden, page.one("extra-panels").hidden, page.one("gpu-panels").hidden]).toEqual([true, false, true]);
+    await page.click(page.panel(SPACE).find("host-monitor-enlarge")[0]);
+    await page.click(page.panel("host.load").find("host-monitor-enlarge")[0]);
+    expect([page.one("server-panels").hidden, page.one("extra-panels").hidden]).toEqual([false, true]);
+    await page.click(page.panel("host.load").find("host-monitor-enlarge")[0]);
+
+    await page.click(page.panel("host.net").find("host-monitor-enlarge")[0]);
+    const chart = page.chartOf("host.net");
+    await page.advance(5000);
+    expect(page.all("panel").length).toBe(7);
+    expect(chart.destroyed).toBe(true);
+    expect(page.one("view").dataset.enlarged).toBe("false");
+    expect(page.panel("host.load").contains(page.doc.activeElement)).toBe(true);
+  });
+});
+
 test("resize hands the new size to every chart", async () => {
   const { state, view, open } = harness();
   view.resize();

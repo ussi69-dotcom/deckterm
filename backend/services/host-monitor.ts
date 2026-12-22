@@ -1,10 +1,11 @@
 // The host monitor: one sampler for all viewers
 // (design: docs/plans/2026-12-22-host-monitor-design.md).
 //
-// The server's own figures are read on a timer; the cards' figures are
-// delivered by a provider. A page never causes a query: summary() and
-// history() answer from memory and from the store. Off, it does nothing: no
-// timer, no file.
+// The server's own figures are read on a timer, with them what goes to its disks
+// and over its network and, once a minute, how full its filesystems are
+// (host-monitor-disks.ts); the cards' figures are delivered by a provider. A page
+// never causes a query: summary() and history() answer from memory and from the
+// store. Off, it does nothing: no timer, no file.
 //
 // The quiet switch stops the provider, not only the recording. What was asked
 // for (quiet) and what is known (quietState) are kept apart: only when the
@@ -25,6 +26,7 @@ import * as os from "node:os";
 import { join } from "node:path";
 import { logFailure as logFailureLine, type FailureLogger } from "../failure-log";
 import { cpuUsagePercentBetween, sampleCpuTimes, type CpuTimes } from "./cpu-usage";
+import { createFlowReader, createVolumeReader } from "./host-monitor-disks";
 import {
   createEngineReader,
   enginePortOf,
@@ -44,11 +46,17 @@ import {
   createHostMonitorStore,
   type HostMonitorStore,
 } from "./host-monitor-store";
-import { createSyntheticGpuProvider, syntheticEngineFigures } from "./host-monitor-synthetic";
+import {
+  createSyntheticGpuProvider,
+  syntheticEngineFigures,
+  syntheticFlows,
+  syntheticVolumes,
+} from "./host-monitor-synthetic";
 import type {
   GpuProvider,
   GpuReading,
   HostEngineFigures,
+  HostFlows,
   HostHistory,
   HostHolders,
   HostQuietResult,
@@ -57,6 +65,8 @@ import type {
   HostSeriesInfo,
   HostSeriesKind,
   HostSummary,
+  HostVolume,
+  HostVolumes,
   QuietState,
 } from "./host-monitor-types";
 
@@ -93,16 +103,28 @@ const PRUNE_MAX_BATCHES = 8;
 const STALE_INTERVALS = 3;
 /** Who holds the cards is asked for at most this often: every time is a query of its own. */
 const HOLDERS_MIN_INTERVAL_MS = 15_000;
+/** How full the filesystems are changes slowly. The longest sample interval is no longer. */
+const VOLUMES_EVERY_MS = 60_000;
 const QUIET_STATE_KEY = "quietSinceMs";
 const CARDS_STATE_KEY = "cards";
 const LOG_TAG = "host-monitor";
 
-const NO_HOST_READING: HostReading = {
+/** The server's figures without those that host-monitor-disks.ts reads. */
+type HostOwnReading = Omit<HostReading, keyof HostFlows>;
+
+const NO_OWN_READING: HostOwnReading = {
   cpuPercent: null,
   memoryUsedBytes: null,
   memoryTotalBytes: null,
   load1: null,
 };
+const NO_FLOWS: HostFlows = {
+  diskReadBytesPerS: null,
+  diskWrittenBytesPerS: null,
+  netReceivedBytesPerS: null,
+  netSentBytesPerS: null,
+};
+const NO_HOST_READING: HostReading = { ...NO_OWN_READING, ...NO_FLOWS };
 
 type Latest = { gpus: GpuReading[]; host: HostReading | null };
 
@@ -228,7 +250,17 @@ function hostSeries(host: HostReading): Record<string, number | null> {
     "host.cpu": host.cpuPercent,
     "host.mem": host.memoryUsedBytes,
     "host.load": host.load1,
+    "host.disk.read": host.diskReadBytesPerS,
+    "host.disk.written": host.diskWrittenBytesPerS,
+    "host.net.received": host.netReceivedBytesPerS,
+    "host.net.sent": host.netSentBytesPerS,
   };
+}
+
+function volumeSeries(volumes: HostVolume[]): Record<string, number | null> {
+  return Object.fromEntries(
+    volumes.map(({ id, fillPercent }) => [`host.vol.${id}.fill`, fillPercent]),
+  );
 }
 
 /** The figures of one round, once for each port: holders that share a page have the same. */
@@ -257,6 +289,11 @@ const KIND_BY_ENDING: Record<string, HostSeriesKind> = {
   waiting: "requests",
   first: "seconds",
   cache: "percent",
+  fill: "percent",
+  read: "bytesPerS",
+  written: "bytesPerS",
+  received: "bytesPerS",
+  sent: "bytesPerS",
 };
 
 /**
@@ -395,7 +432,7 @@ export function createHostReader({
   totalmem?: () => number;
   freemem?: () => number;
   load1?: () => number | null;
-} = {}): () => HostReading {
+} = {}): () => HostOwnReading {
   let previous: CpuTimes | null = null;
 
   const availableBytes = () => {
@@ -447,6 +484,8 @@ export function createHostMonitor({
   fetchEnginePage,
   engineClock,
   readHost = createHostReader(),
+  readFlows = createFlowReader({ intervalMs }),
+  readVolumes = createVolumeReader({ now, setTimer, clearTimer }),
   logFailure = logFailureLine,
   createStore = createHostMonitorStore,
 }: {
@@ -469,7 +508,10 @@ export function createHostMonitor({
   fetchEnginePage?: FetchEnginePage;
   /** For the time between two reads of a page: a clock that does not jump. */
   engineClock?: () => number;
-  readHost?: () => HostReading;
+  readHost?: () => HostOwnReading;
+  /** The readers of the real disks and the real network; the example mode asks neither. */
+  readFlows?: () => HostFlows;
+  readVolumes?: () => Promise<HostVolumes | null>;
   logFailure?: FailureLogger;
   createStore?: typeof createHostMonitorStore;
 }): HostMonitor {
@@ -495,6 +537,11 @@ export function createHostMonitor({
   let repeats: unknown[] = [];
   const latest: Latest = { gpus: [], host: null };
   let gpusAtMs: number | null = null;
+  /** The newest read of the filesystems; whether it still counts: currentVolumes. */
+  let volumes: HostVolumes | null = null;
+  /** The minute of the newest read, counted from the epoch. */
+  let volumesMinute: number | null = null;
+  let volumesRun = 0;
   const holdersEveryMs = Math.max(HOLDERS_MIN_INTERVAL_MS, intervalMs);
   let holders: HostHolders | null = null;
   const readsEngines = engines === "auto" && provider?.id === "nvidia-smi";
@@ -554,9 +601,53 @@ export function createHostMonitor({
   }
 
   function sampleHost(): void {
-    latest.host =
-      attempt("the server's own figures could not be read", readHost) ?? NO_HOST_READING;
-    record(now(), hostSeries(latest.host));
+    const atMs = now();
+    const own = attempt("the server's own figures could not be read", readHost) ?? NO_OWN_READING;
+    const flows =
+      attempt("what goes to the disks and over the network could not be read", () =>
+        mode === "synthetic" ? syntheticFlows(atMs) : readFlows(),
+      ) ?? NO_FLOWS;
+    latest.host = { ...own, ...flows };
+    record(atMs, hostSeries(latest.host));
+    sampleVolumes(atMs);
+  }
+
+  /**
+   * With the first sample of every minute by the clock, not a minute after the
+   * read before: samples come a little late, and now and then a minute of the
+   * history would have none.
+   */
+  function sampleVolumes(atMs: number): void {
+    const minute = Math.floor(atMs / VOLUMES_EVERY_MS);
+    if (minute === volumesMinute) return;
+    volumesMinute = minute;
+    if (mode === "synthetic") return takeVolumes(syntheticVolumes(atMs));
+    const failed = "the filesystems could not be read";
+    const run = volumesRun;
+    attempt(failed, () => {
+      readVolumes().then(
+        (read) => {
+          // A late word from before a stop does not count.
+          if (run === volumesRun) takeVolumes(read);
+        },
+        (err) => logFailure(LOG_TAG, failed, err),
+      );
+    });
+  }
+
+  function takeVolumes(read: HostVolumes | null): void {
+    volumes = read;
+    if (read) record(read.atMs, volumeSeries(read.list));
+  }
+
+  function dropVolumes(): void {
+    volumesRun++;
+    volumes = null;
+    volumesMinute = null;
+  }
+
+  function currentVolumes(): HostVolumes | null {
+    return volumes && now() - volumes.atMs <= STALE_INTERVALS * VOLUMES_EVERY_MS ? volumes : null;
   }
 
   function prune(): void {
@@ -765,10 +856,15 @@ export function createHostMonitor({
     return written ?? false;
   }
 
-  /** The engines' figures come with the lists of holders, not with every sample. */
-  // The engines are read with the holders, so their figures come as far apart as the lists.
-  const everyMsOf = (key: string, sampledEveryMs: number) =>
-    key.startsWith("engine.") ? Math.max(HOLDERS_MIN_INTERVAL_MS, sampledEveryMs) : sampledEveryMs;
+  /**
+   * Not every figure comes with every sample: the engines are read with the lists
+   * of holders, the filesystems once a minute.
+   */
+  function everyMsOf(key: string, sampledEveryMs: number): number {
+    if (key.startsWith("engine.")) return Math.max(HOLDERS_MIN_INTERVAL_MS, sampledEveryMs);
+    if (key.startsWith("host.vol.")) return Math.max(VOLUMES_EVERY_MS, sampledEveryMs);
+    return sampledEveryMs;
+  }
 
   function openStore(): void {
     try {
@@ -837,6 +933,7 @@ export function createHostMonitor({
       settleProvider();
       for (const timer of repeats) clearRepeat(timer);
       repeats = [];
+      dropVolumes();
       attempt("the last of the runs was not saved", () => runsRecord?.flush());
       runsRecord = null;
       const closing = store;
@@ -865,6 +962,7 @@ export function createHostMonitor({
         })),
         totals: totalsOf(latest.gpus),
         host: latest.host ?? NO_HOST_READING,
+        volumes: currentVolumes(),
         holders: currentHolders(),
         engines: currentEngines(),
         mayQuiet,

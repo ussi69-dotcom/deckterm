@@ -10,7 +10,8 @@
 // With the history it asks which runs held the cards (design:
 // docs/plans/2026-12-22-host-monitor-runs-design.md). The engines' own figures
 // come with these answers (design:
-// docs/plans/2026-12-22-host-monitor-engines-design.md).
+// docs/plans/2026-12-22-host-monitor-engines-design.md), and so do the disks and
+// the network (docs/plans/2026-12-23-host-monitor-disks-design.md).
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported object below.
@@ -237,6 +238,12 @@
     let runStop;
     // Whether this server reads engines, as far as it has said.
     let readsEngines;
+    // The panels it has figures for beside the usual ones, and the filesystems of
+    // the newest answer that names them: their lines stay while it cannot say.
+    let extras;
+    let volumes;
+    // The panel a toolbar figure asked for before the first answer brought it.
+    let calledSeries;
     // The list of earlier runs: whether it is open, and how many rows it has.
     let earlierOpen;
     let runRowsShown;
@@ -272,6 +279,9 @@
       focusedRun = null;
       runStop = null;
       readsEngines = false;
+      extras = [];
+      volumes = [];
+      calledSeries = null;
       earlierOpen = false;
       runRowsShown = RUN_ROWS;
       mode = "cards";
@@ -288,7 +298,7 @@
     const intervalMs = () => summary?.intervalMs || DEFAULT_INTERVAL_MS;
     const cards = () => [...seen.keys()].sort((a, b) => a - b);
     const keysNow = () =>
-      data.keysFor({ mode, cards: cards(), ports: readsEngines ? data.enginePorts(summary, runs) : null });
+      data.keysFor({ mode, cards: cards(), ports: readsEngines ? data.enginePorts(summary, runs) : null, extras, volumes });
     const refused = (answers) => answers.some(({ status }) => status === 401 || status === 403);
 
     async function askSummary() {
@@ -324,10 +334,14 @@
       // Somebody else switched it: the question has no object any more.
       if (Boolean(next.quiet) === ui.askedQuiet) ui.confirm.hidden = true;
       readsEngines = data.readsEngines(next, readsEngines);
-      placeEnginePanel();
+      extras = data.extraPanels(next);
+      volumes = next.volumes?.list ?? volumes;
+      placePanel(data.ENGINE_PANEL, readsEngines, ui.gpuPanels, "gpus.power");
+      for (const panel of data.EXTRA_PANELS) placePanel(panel, extras.includes(panel), ui.extraPanels, "host.load");
       if (seen.size !== before) drawModes();
       drawReading();
       drawHistory();
+      if (calledSeries !== null) focusSeries(calledSeries);
       return seen.size !== before;
     }
 
@@ -666,20 +680,22 @@
       });
     }
 
-    // The engines' panel is there only while the server reads engines.
-    function placeEnginePanel() {
-      const { series } = data.ENGINE_PANEL;
+    // A panel that is there only while the server has figures for it: the
+    // engines' and those of data.EXTRA_PANELS. neighbour: the panel that takes the
+    // keyboard when this one goes with it.
+    function placePanel(panel, wanted, parent, neighbour) {
+      const { series } = panel;
       const entry = ui.panels.get(series);
-      if (readsEngines === Boolean(entry)) return;
-      if (readsEngines) {
-        const el = buildPanel(data.ENGINE_PANEL);
-        ui.gpuPanels.append(el);
+      if (wanted === Boolean(entry)) return;
+      if (wanted) {
+        const el = buildPanel(panel);
+        parent.append(el);
         startChart(ui.panels.get(series));
         drawIcons(el);
         return;
       }
       if (enlarged === series) setEnlarged(null, { focus: false });
-      if (entry.el.contains(doc.activeElement)) ui.panels.get("gpus.power").enlarge.focus({ preventScroll: true });
+      if (entry.el.contains(doc.activeElement)) ui.panels.get(neighbour).enlarge.focus({ preventScroll: true });
       ui.panels.delete(series);
       entry.chart.destroy();
       entry.el.remove();
@@ -734,9 +750,10 @@
         row.append(item);
         return value;
       });
-      const panels = element("div", "server-panels");
-      panels.append(...data.PANELS.filter(data.isServerPanel).map(buildPanel));
-      ui.server.append(row, panels);
+      ui.serverPanels = element("div", "server-panels");
+      ui.serverPanels.append(...data.PANELS.filter(data.isServerPanel).map(buildPanel));
+      ui.extraPanels = element("div", "extra-panels");
+      ui.server.append(row, ui.serverPanels, ui.extraPanels);
       return ui.server;
     }
 
@@ -958,6 +975,8 @@
       ui.gpuPanels.hidden = none || serverEnlarged;
       ui.server.hidden = enlarged !== null && !serverEnlarged;
       for (const [series, { el }] of ui.panels) el.hidden = enlarged !== null && enlarged !== series;
+      // An empty row would take room from the panel in view.
+      for (const row of [ui.serverPanels, ui.extraPanels]) row.hidden = [...row.children].every((el) => el.hidden);
     }
 
     function buildTile(index) {
@@ -1489,13 +1508,15 @@
     function drawChart(entry) {
       if (!history) return;
       const keys = keysNow()[entry.panel.series];
-      // Without cards their panels are hidden; without engines theirs is empty.
-      if (keys.length === 0 && entry.panel !== data.ENGINE_PANEL) return;
+      // Without cards their panels are hidden; without engines or filesystems
+      // theirs is empty.
+      if (keys.length === 0 && data.isCardPanel(entry.panel)) return;
       const input = data.chartInput(entry.panel, {
         keys,
         history,
         summary,
         runs: shownRuns(),
+        volumes,
         mode,
         // Only the cards' panels have a line per card.
         highlighted: data.isCardPanel(entry.panel) ? highlighted : null,
@@ -1517,7 +1538,7 @@
 
     function drawLegend(entry) {
       const keys = keysNow()[entry.panel.series];
-      const items = data.legendFor(entry.panel, { keys, history, index: cursor, summary, runs: shownRuns() });
+      const items = data.legendFor(entry.panel, { keys, history, index: cursor, summary, runs: shownRuns(), volumes });
       // An engine's line takes its name and its look from who is on its port.
       const looks = ({ label, title, token, sample }) => JSON.stringify([label, title, token, sample]);
       const same = (item) => entry.lines.get(item.key)?.looks === looks(item);
@@ -1538,20 +1559,23 @@
             name.title = title;
             const value = element("span", "legend-value");
             const span = element("span", "legend-span");
-            el.append(...signs, name, value, span);
+            const detail = element("span", "legend-detail");
+            el.append(...signs, name, value, span, detail);
             if (card !== null) {
               el.addEventListener("mouseenter", () => setHighlight(card));
               el.addEventListener("mouseleave", () => setHighlight(null));
             }
-            entry.lines.set(key, { looks: looks(item), value, span });
+            entry.lines.set(key, { looks: looks(item), value, span, detail });
             return el;
           }),
         );
       }
-      for (const { key, text, span } of items) {
+      for (const { key, text, span, detail } of items) {
         const line = entry.lines.get(key);
         write(line.value, text);
         write(line.span, span);
+        write(line.detail, detail);
+        line.detail.hidden = detail === "";
       }
     }
 
@@ -1670,6 +1694,8 @@
 
     function focusSeries(series) {
       const entry = ui?.panels.get(series);
+      // Which panels there are is known with the first answer.
+      calledSeries = !entry && ui && summary === null ? series : null;
       if (!entry) return;
       if (enlarged !== null && enlarged !== series) setEnlarged(null);
       if (calledTimer !== null) clearTimer(calledTimer);

@@ -115,7 +115,7 @@ is confirmed) or `failed` (the reader could not be stopped and may still run). A
 down is answered with an error, because it would not survive a restart.
 
 Those who may read the monitor also get the **Monitor** (More menu, command palette, or a click on a GPU figure or on
-the CPU or RAM chip): one tile per card and charts of the recorded history from 5 minutes to 30 days
+the CPU, RAM or Disk chip): one tile per card and charts of the recorded history from 5 minutes to 30 days
 (`docs/plans/2026-12-22-host-monitor-view-design.md`). It reads only what the sampler recorded and never causes a
 query of the cards. On a server without cards it shows the server's own charts.
 

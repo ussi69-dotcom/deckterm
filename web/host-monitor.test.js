@@ -304,16 +304,18 @@ function stripHarness(replies) {
   root.hidden = true;
   let changes = 0;
   const told = [];
+  const volumes = [];
   const strip = createHostMonitorStrip({
     ...h.options,
     root,
     onAvailable: (available) => told.push(available),
+    onVolumes: (given) => volumes.push(given),
     onChange: () => {
       changes += 1;
     },
   });
   const buttons = () => root.find("host-gpu-figure");
-  return { ...h, root, strip, events, buttons, told, changes: () => changes };
+  return { ...h, root, strip, events, buttons, told, volumes, changes: () => changes };
 }
 
 describe("the strip", () => {
@@ -596,6 +598,45 @@ describe("whether this person has the Monitor", () => {
       expect(strip.isAvailable()).toBe(false);
       expect(told).toEqual([true, false]);
     }
+  });
+});
+
+describe("whether the server says how full its disks are", () => {
+  const start = async (replies) => {
+    const h = stripHarness(replies);
+    h.strip.start();
+    await settle();
+    return h;
+  };
+  const root = { id: "root", mount: "/", totalBytes: 440 * GIB, usedBytes: 180 * GIB, fillPercent: 43.16 };
+  const full = (list = [root]) => ok(answer({ volumes: { atMs: 1_000_000, list } }));
+
+  test("the page hears of it when it changes, and a missed poll changes nothing", async () => {
+    const { volumes, tick } = await start([full(), full(), new Error("offline"), ok(answer({ volumes: null })), full()]);
+    expect(volumes).toEqual([true]);
+    await tick();
+    await tick();
+    expect(volumes).toEqual([true]);
+    await tick();
+    expect(volumes).toEqual([true, false]);
+    await tick();
+    expect(volumes).toEqual([true, false, true]);
+  });
+
+  test("an older server, or one without a filesystem to show, never says so", async () => {
+    for (const first of [ok(answer()), ok(answer({ volumes: null })), full([]), ok({ enabled: false }), refused(403)]) {
+      const { volumes, tick } = await start([first]);
+      await tick();
+      expect(volumes).toEqual([]);
+    }
+  });
+
+  test("a host without cards says it with its one answer; a refusal takes it back", async () => {
+    const alone = await start([ok(answer({ provider: "none", gpus: [], volumes: { atMs: 1, list: [root] } }))]);
+    expect(alone.volumes).toEqual([true]);
+    const { volumes, tick } = await start([full(), refused(403)]);
+    await tick();
+    expect(volumes).toEqual([true, false]);
   });
 });
 
@@ -1390,6 +1431,8 @@ describe("where the Monitor is offered", () => {
     expect(body).toContain("noteMonitorAvailable");
     expect(body).toMatch(/"stat-cpu"[^}]*"host\.cpu"/);
     expect(body).toMatch(/"stat-ram"[^}]*"host\.mem"/);
-    expect(body).not.toContain("stat-disk");
+    // Disk only while the server says how full its filesystems are.
+    expect(body).toMatch(/"stat-disk"[^}]*"host\.volumes"/);
+    expect(body).toMatch(/onVolumes: \(given\) => diskLink\.setLinked\(given\)/);
   });
 });

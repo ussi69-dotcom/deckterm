@@ -5,10 +5,13 @@ import { join } from "node:path";
 import type {
   GpuProvider,
   GpuReading,
+  HostFlows,
   HostHolder,
   HostHolders,
   HostReading,
   HostSummary,
+  HostVolume,
+  HostVolumes,
   QuietState,
 } from "./host-monitor-types";
 import {
@@ -27,22 +30,37 @@ import {
 } from "./host-monitor-store";
 import {
   syntheticEngineFigures,
+  syntheticFlows,
   syntheticGpuReadings,
   syntheticHolders,
+  syntheticVolumes,
 } from "./host-monitor-synthetic";
 
-// "auto" is only ever used here with a provider of the test's own (or null),
-// so that no test looks for a real card.
+// "auto" is only ever used here with a provider of the test's own (or null) and
+// with readers of its own for the disks and the network, so that no test looks
+// for a real card or reads the machine's mounts and counters.
 
 const T0 = 1_800_000_000_000;
 const INTERVAL = 5_000;
 const GIB = 1024 ** 3;
 
-const HOST: HostReading = {
+const HOST: Omit<HostReading, keyof HostFlows> = {
   cpuPercent: 12,
   memoryUsedBytes: 8 * GIB,
   memoryTotalBytes: 64 * GIB,
   load1: 1.5,
+};
+const FLOWS: HostFlows = {
+  diskReadBytesPerS: 2 * GIB,
+  diskWrittenBytesPerS: 0,
+  netReceivedBytesPerS: 1_000,
+  netSentBytesPerS: 250,
+};
+const NO_FLOWS: HostFlows = {
+  diskReadBytesPerS: null,
+  diskWrittenBytesPerS: null,
+  netReceivedBytesPerS: null,
+  netSentBytesPerS: null,
 };
 
 const card = (index: number, over: Partial<GpuReading> = {}): GpuReading => ({
@@ -142,6 +160,8 @@ function setup(over: Partial<Parameters<typeof createHostMonitor>[0]> = {}) {
       stateDir,
       gpuProvider: null,
       readHost: () => HOST,
+      readFlows: () => NO_FLOWS,
+      readVolumes: async () => null,
       logFailure: (tag, message) => failures.push(`${tag}: ${message}`),
       ...clock.deps,
       ...over,
@@ -1411,6 +1431,204 @@ describe("the engines' own figures", () => {
   });
 });
 
+describe("the disks and the network", () => {
+  const MINUTE = 60_000;
+  const volume = (id: string, fillPercent: number): HostVolume => ({
+    id,
+    mount: id === "root" ? "/" : `/${id}`,
+    totalBytes: 100 * GIB,
+    usedBytes: fillPercent * GIB,
+    fillPercent,
+  });
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+  /** The reader of the volumes as a stand-in: list says what is there, null: not to be read. */
+  function volumesAt(clock: () => number, list: () => HostVolume[] | null) {
+    const readAt: number[] = [];
+    const read = async (): Promise<HostVolumes | null> => {
+      const atMs = clock();
+      readAt.push(atMs - T0);
+      const now = list();
+      return now && { atMs, list: now };
+    };
+    return { read, readAt };
+  }
+  /** Goes on interval by interval, so that what was read arrives in between. */
+  async function pass(h: ReturnType<typeof setup>, ms: number, step = INTERVAL) {
+    for (let left = ms; left > 0; left -= step) {
+      h.clock.advance(Math.min(left, step));
+      await turn();
+    }
+  }
+
+  test("the flows come with every read of the server's own figures", async () => {
+    let flows = NO_FLOWS;
+    const h = setup({ readFlows: () => flows });
+    await h.monitor.start();
+    expect(h.summary().host).toEqual({ ...HOST, ...NO_FLOWS });
+    flows = FLOWS;
+    h.clock.advance(INTERVAL);
+    expect(h.summary().host).toEqual({ ...HOST, ...FLOWS });
+    const keys = ["host.disk.read", "host.disk.written", "host.net.received", "host.net.sent"];
+    const { series } = h.monitor.history(keys, 60);
+    expect(series.map(({ avg }) => avg.at(-1))).toEqual([2 * GIB, 0, 1_000, 250]);
+    // The first sample had none: a gap, not a zero.
+    expect(series[1]!.avg.filter((value) => value !== null)).toEqual([0]);
+    await h.monitor.stop();
+  });
+
+  test("a reader that throws takes only its own figures away", async () => {
+    const broken = () => {
+      throw new Error("no such file");
+    };
+    const h = setup({ readFlows: broken, readVolumes: broken });
+    await h.monitor.start();
+    expect(h.summary()).toMatchObject({ host: { ...HOST, ...NO_FLOWS }, volumes: null });
+    expect(h.failures).toHaveLength(2);
+    await h.monitor.stop();
+
+    const late = setup({ readHost: broken, readFlows: () => FLOWS, readVolumes: () => Promise.reject(new Error("no")) });
+    await late.monitor.start();
+    await turn();
+    expect(late.summary()).toMatchObject({ host: { cpuPercent: null, ...FLOWS }, volumes: null });
+    expect(late.failures).toHaveLength(2);
+    await late.monitor.stop();
+  });
+
+  test("the volumes are read at the start and once in every minute", async () => {
+    let list: HostVolume[] | null = [volume("root", 40), volume("data", 70)];
+    const h: ReturnType<typeof setup> = setup({ readVolumes: () => reader.read() });
+    const reader = volumesAt(h.clock.deps.now, () => list);
+    // Half a minute before the next one begins.
+    h.clock.advance(MINUTE / 2);
+    const starting = h.monitor.start();
+    expect(h.summary().volumes).toBeNull();
+    await starting;
+    await turn();
+    expect(h.summary().volumes).toEqual({ atMs: T0 + MINUTE / 2, list });
+    await pass(h, 3 * MINUTE);
+    expect(reader.readAt.map((ms) => ms / MINUTE)).toEqual([0.5, 1, 2, 3]);
+
+    // One that is gone is gone from the summary, and nothing is recorded for it.
+    list = [volume("root", 41)];
+    await pass(h, MINUTE);
+    expect(h.summary().volumes!.list.map(({ id }) => id)).toEqual(["root"]);
+    const [root, data] = h.monitor.history(["host.vol.root.fill", "host.vol.data.fill"], 300).series;
+    expect([root!.kind, root!.top]).toEqual(["percent", 100]);
+    // Its last figure stood for the minute after it.
+    expect([root!.avg.at(-1), data!.avg.at(-1), data!.avg.includes(70)]).toEqual([41, null, true]);
+
+    // A mount table that cannot be read: not known, at once.
+    list = null;
+    await pass(h, MINUTE);
+    expect(h.summary().volumes).toBeNull();
+    await h.monitor.stop();
+  });
+
+  test("their line has no holes, in the samples and in the minutes, whatever the interval", async () => {
+    for (const intervalMs of [1_000, 7_000, 25_000, 60_000]) {
+      const h: ReturnType<typeof setup> = setup({ intervalMs, stateDir: join(stateDir, String(intervalMs)), readVolumes: () => reader.read() });
+      const reader = volumesAt(h.clock.deps.now, () => [volume("root", 40)]);
+      h.clock.advance(17_300);
+      await h.monitor.start();
+      await pass(h, 20 * MINUTE, intervalMs);
+      for (const [rangeS, stepS] of [[900, null], [2 * 3_600, 60]] as const) {
+        const history = h.monitor.history(["host.vol.root.fill"], rangeS);
+        if (stepS !== null) expect(history.stepS).toBe(stepS);
+        const { avg } = history.series[0]!;
+        // The newest step may not have been read yet.
+        const drawn = avg.slice(avg.findIndex((value) => value !== null), -1);
+        expect(drawn.length).toBeGreaterThan(10);
+        expect([intervalMs, rangeS, drawn.filter((value) => value === null)]).toEqual([intervalMs, rangeS, []]);
+      }
+      await h.monitor.stop();
+    }
+  });
+
+  test("a list older than three minutes is no longer true", async () => {
+    let answers = true;
+    const h = setup({
+      readVolumes: () =>
+        answers ? Promise.resolve({ atMs: T0, list: [volume("root", 40)] }) : new Promise<null>(() => {}),
+    });
+    await h.monitor.start();
+    await turn();
+    answers = false;
+    h.clock.advance(3 * MINUTE);
+    expect(h.summary().volumes).not.toBeNull();
+    h.clock.advance(1);
+    expect(h.summary().volumes).toBeNull();
+    await h.monitor.stop();
+  });
+
+  test("what comes back after a stop is neither told nor written, also when it runs again", async () => {
+    const releases: Array<(value: HostVolumes) => void> = [];
+    const recorded: string[] = [];
+    const h = setup({
+      readVolumes: () => new Promise((resolve) => releases.push(resolve)),
+      createStore: (opts) => {
+        const store = createHostMonitorStore({ ...opts, dir: null });
+        return {
+          ...store,
+          record: (atMs, values) => {
+            recorded.push(...Object.keys(values));
+            store.record(atMs, values);
+          },
+        };
+      },
+    });
+    await h.monitor.start();
+    await h.monitor.stop();
+    await h.monitor.start();
+    expect(releases).toHaveLength(2);
+    releases[0]!({ atMs: T0, list: [volume("old", 1)] });
+    await turn();
+    expect(h.summary().volumes).toBeNull();
+    releases[1]!({ atMs: T0, list: [volume("root", 40)] });
+    await turn();
+    expect(h.summary().volumes!.list).toHaveLength(1);
+    h.clock.advance(MINUTE);
+    await h.monitor.stop();
+    expect(h.summary().volumes).toBeNull();
+    releases[2]!({ atMs: T0 + MINUTE, list: [volume("late", 1)] });
+    await turn();
+    expect(h.summary().volumes).toBeNull();
+    expect(recorded.filter((key) => key.startsWith("host.vol."))).toEqual(["host.vol.root.fill"]);
+    expect(h.failures).toEqual([]);
+  });
+
+  test("the pause of the cards does not touch them", async () => {
+    const h: ReturnType<typeof setup> = setup({
+      gpuProvider: fakeProvider().provider,
+      readFlows: () => FLOWS,
+      readVolumes: () => reader.read(),
+    });
+    const reader = volumesAt(h.clock.deps.now, () => [volume("root", 40)]);
+    await h.monitor.start();
+    await h.monitor.setQuiet(true);
+    await pass(h, 2 * MINUTE);
+    expect(reader.readAt).toEqual([0, MINUTE, 2 * MINUTE]);
+    expect(h.summary()).toMatchObject({ quietState: "on", host: FLOWS, volumes: { atMs: T0 + 2 * MINUTE } });
+    await h.monitor.stop();
+  });
+
+  test("the example figures are made up, and nothing of this server is read for them", async () => {
+    const real = () => {
+      throw new Error("not to be read");
+    };
+    const h = setup({ mode: "synthetic", gpuProvider: undefined, readFlows: real, readVolumes: real });
+    await h.monitor.start();
+    expect(h.summary().volumes).toEqual(syntheticVolumes(T0));
+    h.clock.advance(4 * MINUTE);
+    const at = T0 + 4 * MINUTE;
+    expect(h.summary().host).toEqual({ ...HOST, ...syntheticFlows(at) });
+    expect(h.summary().volumes).toEqual(syntheticVolumes(at));
+    const { series } = h.monitor.history(["host.disk.read", "host.vol.data.fill"], 300);
+    for (const { avg } of series) expect(avg.at(-1)!).toBeGreaterThan(0);
+    expect(h.failures).toEqual([]);
+    await h.monitor.stop();
+  });
+});
+
 describe("runs over time", () => {
   const S0 = T0 / 1000;
   const holder = (id: string): HostHolder => ({
@@ -1987,7 +2205,7 @@ describe("what a history request may ask", () => {
 });
 
 test("what a series measures, its top and the line worth drawing", () => {
-  const latest = { gpus: [card(0), card(1, { tempC: 60, tempMarginC: 25 })], host: HOST };
+  const latest = { gpus: [card(0), card(1, { tempC: 60, tempMarginC: 25 })], host: { ...HOST, ...FLOWS } };
   const facts = (key: string) => {
     const { kind, top, limit } = hostSeriesInfo(key, latest);
     return [kind, top, limit];
@@ -2004,6 +2222,14 @@ test("what a series measures, its top and the line worth drawing", () => {
   expect(facts("host.cpu")).toEqual(["percent", 100, null]);
   expect(facts("host.mem")).toEqual(["bytes", 64 * GIB, null]);
   expect(facts("host.load")).toEqual(["load", null, null]);
+  // Rates of bytes: the server's memory is no top for them.
+  expect(facts("host.disk.read")).toEqual(["bytesPerS", null, null]);
+  expect(facts("host.disk.written")).toEqual(["bytesPerS", null, null]);
+  expect(facts("host.net.received")).toEqual(["bytesPerS", null, null]);
+  expect(facts("host.net.sent")).toEqual(["bytesPerS", null, null]);
+  for (const id of ["root", "data", "mem", "mnt-models-0a1b2c"]) {
+    expect(facts(`host.vol.${id}.fill`)).toEqual(["percent", 100, null]);
+  }
   expect(facts("engine.8000.out")).toEqual(["tokens", null, null]);
   expect(facts("engine.8000.in")).toEqual(["tokens", null, null]);
   expect(facts("engine.8000.running")).toEqual(["requests", null, null]);

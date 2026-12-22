@@ -490,8 +490,11 @@ export function createHostMonitorStore({
   }
 
   function forgetOld(atMs: number): void {
-    for (const { at, values } of raw.values()) {
-      while (at.length > RAW_MAX_SAMPLES + 1 || (at.length > 0 && at[0]! < atMs - RAW_KEEP_MS)) {
+    for (const [key, { at, values }] of raw) {
+      // The first steps of an hour show what a rarer series had just before it.
+      const everyMs = everyMsOf(key, intervalMs);
+      const fromMs = atMs - RAW_KEEP_MS - (everyMs > intervalMs ? everyMs : 0);
+      while (at.length > RAW_MAX_SAMPLES + 1 || (at.length > 0 && at[0]! < fromMs)) {
         at.shift();
         values.shift();
       }

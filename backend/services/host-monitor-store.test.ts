@@ -202,6 +202,28 @@ describe("a series with a rarer rhythm than the samples", () => {
   });
 });
 
+describe("a series with one figure a minute", () => {
+  test("an hour of it is answered from the samples, and begins with its line", () => {
+    let now = T0;
+    const store = createHostMonitorStore({
+      dir: null,
+      intervalMs: 5_000,
+      now: () => now,
+      everyMsOf: (key, every) => (key === "rare" ? 60_000 : every),
+    });
+    for (let ms = 0; ms < 3 * 3_600_000; ms += 5_000) {
+      now = T0 + ms;
+      store.record(now, { often: 1, rare: ms % 60_000 === 0 ? 7 : null });
+      if (ms <= 2 * 3_600_000) continue;
+      // Asked for alone, as in a request that has only such keys.
+      const { stepS, series } = store.query(["rare"], 3_600, info);
+      expect([ms, stepS]).toEqual([ms, 6]);
+      expect(series[0]!.avg).not.toContain(null);
+    }
+    store.close();
+  });
+});
+
 describe("minutes and quarters", () => {
   test("a minute holds the lowest, the mean and the highest of its samples", () => {
     const { store, at } = memoryStore();

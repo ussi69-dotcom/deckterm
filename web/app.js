@@ -3180,7 +3180,8 @@ function hostMonitorSignal(signal) {
 // room is shared out again. A new reading writes the tooltips of the chips and
 // the figures anew, so those that are shown name the ones without room again.
 // It also learns whether this person has the Monitor: only then is the action
-// offered, and are the CPU and RAM chips ways into it (Disk has no history).
+// offered, and are the CPU and RAM chips ways into it. Disk is one while the
+// server also says how full its filesystems are: an older one has no history of it.
 function startHostMonitorStrip(manager) {
   const stats = document.getElementById("server-stats");
   if (stats && manager) {
@@ -3196,12 +3197,16 @@ function startHostMonitorStrip(manager) {
     { el: document.getElementById("stat-cpu"), series: "host.cpu" },
     { el: document.getElementById("stat-ram"), series: "host.mem" },
   ]);
+  const diskLink = window.HostMonitor.createChipLinks([
+    { el: document.getElementById("stat-disk"), series: "host.volumes" },
+  ]);
   const strip = create({
     root,
     onAvailable: (available) => {
       manager?.noteMonitorAvailable?.(available);
       chipLinks.setLinked(available);
     },
+    onVolumes: (given) => diskLink.setLinked(given),
     // Given up before the next poll is due, so a request that hangs counts
     // as missed instead of holding up the ones after it.
     fetchSummary: () =>
@@ -9384,7 +9389,7 @@ class TerminalManager {
       event.stopPropagation();
       close();
     });
-    // The GPU figures and the CPU and RAM chips (web/host-monitor.js).
+    // The GPU figures and the CPU, RAM and Disk chips (web/host-monitor.js).
     document.addEventListener("deckterm:host-monitor-open", (event) => {
       void this.openMonitorPanel({ series: event.detail?.series });
     });

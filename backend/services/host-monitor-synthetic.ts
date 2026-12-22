@@ -1,17 +1,21 @@
-// Example cards for the host monitor (DECKTERM_HOST_MONITOR=synthetic).
+// Example cards for the host monitor (DECKTERM_HOST_MONITOR=synthetic), with
+// example disks and an example network beside them.
 //
 // The figures are a fixed function of time: a cycle of 20 minutes in which the
 // cards idle, load a model, serve it and cool down. The same moment always
 // gives the same figures, so tests and browser tests have fixed data, and the
 // monitor can be developed and shown on a machine without cards.
 
+import { volumeId } from "./host-monitor-disks";
 import { enginePortOf } from "./host-monitor-engines";
 import type {
   GpuProvider,
   GpuReading,
   HostEngineFigures,
+  HostFlows,
   HostHolder,
   HostHolders,
+  HostVolumes,
 } from "./host-monitor-types";
 
 export const SYNTHETIC_CYCLE_MS = 20 * 60_000;
@@ -243,6 +247,50 @@ export function syntheticEngineFigures({ atMs, list }: HostHolders): HostEngineF
       },
     ];
   });
+}
+
+const GIB = 1024 ** 3;
+/** One example volume fills up over this time, is cleared, and begins again. */
+const FILLING_MS = 24 * 60 * MINUTE_MS;
+// kept: the share an ordinary account cannot use, as some file systems have one.
+const EXAMPLE_VOLUMES = [
+  { mount: "/", totalGib: 440, kept: 0.05, used: () => 0.41 },
+  { mount: "/data", totalGib: 7_300, kept: 0, used: (day: number) => 0.62 + 0.24 * day },
+  { mount: "/mnt/models", totalGib: 3_600, kept: 0, used: () => 0.55 },
+];
+
+/** How full the example volumes are at one moment. */
+export function syntheticVolumes(atMs: number): HostVolumes {
+  const day = (((atMs % FILLING_MS) + FILLING_MS) % FILLING_MS) / FILLING_MS;
+  const list = EXAMPLE_VOLUMES.map(({ mount, totalGib, kept, used }) => {
+    const totalBytes = totalGib * GIB;
+    const usedBytes = Math.round((totalBytes * used(day)) / MIB) * MIB;
+    const fillPercent = Math.round((usedBytes / (totalBytes * (1 - kept))) * 10_000) / 100;
+    return { id: volumeId(mount), mount, totalBytes, usedBytes, fillPercent };
+  });
+  return { atMs, list };
+}
+
+/**
+ * What goes to the example disks and over the example network: the model is
+ * read while the cards load it, and its answers go out while they serve.
+ */
+export function syntheticFlows(atMs: number): HostFlows {
+  const second = Math.floor(atMs / 1000);
+  const cycleMs = cycleMsOf(atMs);
+  const loading = cycleMs >= LOAD_FROM_MS && cycleMs < SERVE_FROM_MS;
+  const serving = cycleMs >= SERVE_FROM_MS && cycleMs < COOL_FROM_MS;
+  const modelMib = SERVING.reduce((sum, _, card) => sum + MEMORY_HELD_MIB - idleMibOf(card), 0);
+  const modelBytesPerS = (modelMib * MIB) / ((SERVE_FROM_MS - LOAD_FROM_MS) / 1000);
+  // Beside the cards, whose jitter has the numbers from 0.
+  const about = (value: number, figure: number) =>
+    Math.round(value * (1 + 0.2 * jitter(second, SERVING.length, figure)));
+  return {
+    diskReadBytesPerS: loading ? about(modelBytesPerS, 0) : 0,
+    diskWrittenBytesPerS: about(160 * 1024, 1),
+    netReceivedBytesPerS: about((serving ? 90 : 6) * 1024, 2),
+    netSentBytesPerS: about((serving ? 420 : 9) * 1024, 3),
+  };
 }
 
 export function createSyntheticGpuProvider({

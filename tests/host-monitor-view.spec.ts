@@ -139,6 +139,24 @@ const exampleFigures = (overrides = {}) => ({
   ...overrides,
 });
 
+// How full the filesystems are and what goes to the disks and over the network.
+const exampleDisks = () => ({
+  volumes: {
+    atMs: Date.now(),
+    list: [
+      { id: "root", mount: "/", totalBytes: 440 * GIB, usedBytes: 180 * GIB, fillPercent: 43.06 },
+      { id: "data", mount: "/data", totalBytes: 7300 * GIB, usedBytes: 5200 * GIB, fillPercent: 71.23 },
+      { id: "mnt-models", mount: "/mnt/models", totalBytes: 3600 * GIB, usedBytes: 1980 * GIB, fillPercent: 55 },
+    ],
+  },
+  flows: {
+    diskReadBytesPerS: 1.5 * GIB,
+    diskWrittenBytesPerS: 0,
+    netReceivedBytesPerS: 96 * 1024 as number | null,
+    netSentBytesPerS: 4 * 1024 as number | null,
+  },
+});
+
 // Over the last `rangeS` seconds: a run on two cards that is still held, two in
 // a row on the third, one that ended on the fourth, and a stretch in the
 // middle in which nothing was read.
@@ -233,6 +251,8 @@ test.describe("the Monitor", () => {
   let holders: ReturnType<typeof exampleHolders> | null | undefined;
   // The engines' own figures; null: not read on this server; undefined: not sent.
   let engines: ReturnType<typeof exampleFigures>[] | null | undefined;
+  // The disks and the network; null: a server from before them.
+  let disks: ReturnType<typeof exampleDisks> | null = null;
   // The history keys the server has nothing for.
   let silent: RegExp | null = null;
   // What a test changes in the summary's own fields.
@@ -248,6 +268,7 @@ test.describe("the Monitor", () => {
     offered = true;
     holders = undefined;
     engines = undefined;
+    disks = null;
     silent = null;
     cards = {};
     runs = null;
@@ -259,7 +280,10 @@ test.describe("the Monitor", () => {
       (url) => url.pathname === "/api/host/summary",
       (route) => {
         summaries += 1;
-        return route.fulfill({ json: offered ? { ...summary(), ...cards, holders, engines } : { enabled: false } });
+        const own = { ...summary(), ...cards };
+        const host = { ...own.host, ...disks?.flows };
+        const answer = { ...own, host, holders, engines, volumes: disks?.volumes };
+        return route.fulfill({ json: offered ? answer : { enabled: false } });
       },
     );
     await page.route(
@@ -840,7 +864,59 @@ test.describe("the Monitor", () => {
       });
     }
 
-    test("the CPU and RAM chips are ways in with the same look, Disk is not", async ({ page }) => {
+    test("the disks and the network: three panels behind Load, with a line per filesystem", async ({ page }) => {
+      disks = exampleDisks();
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const titles = surface(page).locator(".host-monitor-server .host-monitor-panel-title");
+      await expect(titles).toHaveText(["Server CPU", "Server memory", "Load", "Disk space", "Disk activity", "Network"]);
+      await expect(surface(page).locator(".host-monitor-panel canvas")).toHaveCount(10);
+      const value = (series: string) => panel(page, series).locator(".host-monitor-panel-value");
+      await expect(value("host.volumes")).toHaveText("Fullest 71% · /data");
+      await expect(value("host.disk")).toHaveText("Total 1.5 GiB/s");
+      await expect(value("host.net")).toHaveText("Total 100 KiB/s");
+      const legend = (series: string, part: string) => panel(page, series).locator(`.host-monitor-legend-${part}`);
+      await expect(legend("host.volumes", "label")).toHaveText(["/", "/data", "/mnt/models"]);
+      await expect(legend("host.volumes", "value")).toHaveText(["43%", "71%", "55%"]);
+      await expect(legend("host.volumes", "detail")).toHaveText(["180 / 440 GiB", "5.1 / 7.1 TiB", "1.9 / 3.5 TiB"]);
+      await expect(legend("host.disk", "label")).toHaveText(["Read", "Written"]);
+      await expect(legend("host.net", "label")).toHaveText(["Received", "Sent"]);
+      await expect.poll(() => asked.flatMap(({ keys }) => keys)).toContain("host.vol.mnt-models.fill");
+      expect(asked.every(({ keys }) => keys.length <= 16)).toBe(true);
+
+      // One row of three below the first one, and nothing wider than its place.
+      const box = async (series: string) => (await panel(page, series).boundingBox())!;
+      const load = await box("host.load");
+      const row = [await box("host.volumes"), await box("host.disk"), await box("host.net")];
+      for (const { y } of row) expect(Math.abs(y - row[0].y)).toBeLessThan(1);
+      expect(row[0].y).toBeGreaterThan(load.y + load.height - 1);
+      const inside = await surface(page)
+        .locator(".host-monitor-extra-panels .host-monitor-legend")
+        .evaluateAll((els) => els.map((el) => el.scrollWidth - el.clientWidth));
+      expect(Math.max(...inside)).toBeLessThan(2);
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+
+      // Not known: the lines keep their names and say so.
+      disks = { volumes: null as never, flows: { ...disks.flows, netReceivedBytesPerS: null, netSentBytesPerS: null } };
+      await expect(value("host.volumes")).toHaveText("n/a");
+      await expect(value("host.net")).toHaveText("n/a");
+      await expect(legend("host.volumes", "value")).toHaveText(["n/a", "n/a", "n/a"]);
+    });
+
+    test("the Disk chip opens the Monitor at Disk space while the server says how full it is", async ({ page }) => {
+      disks = exampleDisks();
+      await open(page);
+      const chip = page.locator("#stat-disk");
+      await expect(chip).toHaveAttribute("role", "button");
+      await expect(chip).toHaveAttribute("tabindex", "0");
+      await chip.click();
+      await expect(surfaceWindow(page)).toBeVisible();
+      await expect(panel(page, "host.volumes")).toHaveClass(/is-called/);
+      await expect(panel(page, "host.volumes")).toBeInViewport();
+    });
+
+    test("from a server before the disks' history: the CPU and RAM chips are ways in with the same look, Disk is not", async ({ page }) => {
       await open(page);
       const cpu = page.locator("#stat-cpu");
       const ram = page.locator("#stat-ram");
@@ -939,6 +1015,22 @@ test.describe("the Monitor", () => {
       await page.locator("#monitor-panel-close").tap();
       await expect(surface(page)).toBeHidden();
       await expectNoMoreRequests(page);
+    });
+
+    test("the disks and the network are there too, one below the other inside the screen", async ({ page }) => {
+      disks = exampleDisks();
+      await open(page);
+      await openToolsSheet(page);
+      await page.locator("#tools-sheet-monitor").tap();
+      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(10);
+      const boxes = await surface(page)
+        .locator(".host-monitor-extra-panels .host-monitor-panel")
+        .evaluateAll((els) => els.map((el) => el.getBoundingClientRect()).map(({ top, right, bottom }) => ({ top, right, bottom })));
+      expect(boxes.length).toBe(3);
+      boxes.forEach(({ top, right }, i) => {
+        expect(right).toBeLessThanOrEqual(390);
+        if (i > 0) expect(top).toBeGreaterThan(boxes[i - 1].bottom - 1);
+      });
     });
   });
 });
