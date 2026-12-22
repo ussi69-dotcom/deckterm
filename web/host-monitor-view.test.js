@@ -1092,6 +1092,25 @@ describe("states", () => {
     expect(chartNotes(h)).toEqual(Array(7).fill(""));
   });
 
+  test("a refresh that fails says so also where the last answer had nothing", async () => {
+    const h = harness({
+      history: (keys, _rangeS, count) =>
+        count > 1
+          ? reply(500, {})
+          : reply(200, { t: [10, 20], stepS: 6, series: SERVER_KEYS.map((key) => ({ key, avg: [1, 2] })) }),
+    });
+    await h.open();
+    expect(chartNotes(h)).toEqual([...Array(4).fill("No data in this range"), "", "", ""]);
+    await h.advance(5000);
+    expect(h.state.asked.length).toBe(2);
+    expect(chartNotes(h)).toEqual([
+      ...Array(4).fill("The history could not be read. Trying again."),
+      "",
+      "",
+      "",
+    ]);
+  });
+
   test("an answer without a line for a panel is no data; loading is said only before an answer", async () => {
     const h = harness({
       history: (keys, _rangeS, count) =>

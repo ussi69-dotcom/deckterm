@@ -737,8 +737,9 @@
       const answered = historyRangeS === rangeS && keys.every((key) => historyKeys.includes(key));
       let text = "";
       if (!drawn) {
-        if (answered) text = "No data in this range";
-        else if (historyFailed && !historyRequest.busy()) text = "The history could not be read. Trying again.";
+        // The newest try counts: an older answer with nothing in it is no longer what is known.
+        if (historyFailed && !historyRequest.busy()) text = "The history could not be read. Trying again.";
+        else if (answered) text = "No data in this range";
         else text = "Loading";
       }
       write(note, text);
