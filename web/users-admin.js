@@ -401,13 +401,29 @@ function buildOidcInvitePayload(fields = {}) {
   };
 }
 
+// The longest ID from Cloudflare Access the server accepts
+// (backend/services/access-subject.ts).
+const ACCESS_SUBJECT_MAX_LENGTH = 128;
+// One or more printable ASCII characters other than a space (0x21 to 0x7E),
+// the server's rule.
+const ACCESS_SUBJECT_PATTERN = /^[\x21-\x7e]+$/;
+
 // The POST /api/users body for adding a person in Cloudflare Access mode, or
-// { ok: false, reason } when the ID is missing. The issuer is never sent:
-// the server uses its configured team name.
+// { ok: false, reason } when the ID is missing, looks like a pasted e-mail
+// (the page's own check; the server does not refuse an "@") or breaks the
+// server's rule. The issuer is never sent: the server uses its configured
+// team name.
 function buildAccessInvitePayload(fields = {}) {
   const text = (value) => (typeof value === "string" ? value.trim() : "");
   const subject = text(fields.subject);
   if (!subject) return { ok: false, reason: "subject_required" };
+  if (subject.includes("@")) return { ok: false, reason: "subject_is_email" };
+  if (
+    subject.length > ACCESS_SUBJECT_MAX_LENGTH ||
+    !ACCESS_SUBJECT_PATTERN.test(subject)
+  ) {
+    return { ok: false, reason: "subject_invalid" };
+  }
   return {
     ok: true,
     payload: {
@@ -720,6 +736,10 @@ const ERROR_SENTENCES = {
     "That is not an object ID. An object ID is a GUID such as 1111aaaa-2222-4333-8444-55555555cafe; copy it from the person's 'not invited' page.",
   // Adding a person in Cloudflare Access mode (POST /api/users).
   subject_required: "Enter the person's ID.",
+  subject_invalid:
+    "That is not an ID from Cloudflare Access. The ID is one word of at most 128 characters, without spaces; copy it from the person's 'You do not have a DeckTerm account yet' card.",
+  subject_is_email:
+    "That is an e-mail address, not the ID. DeckTerm recognises a person by the ID on their 'You do not have a DeckTerm account yet' card; ask them to copy it from there.",
   issuer_not_configured:
     "This server has no Cloudflare Access team name set (CF_ACCESS_TEAM_NAME), so it cannot add people. An administrator of the server sets it in the settings file and restarts DeckTerm.",
   issuer_mismatch:
