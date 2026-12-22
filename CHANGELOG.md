@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Added
+
+- Per-user isolation can be added to a server that was installed without it. `bash scripts/install.sh --isolation` on such a server no longer answers "Nothing to do": it changes nothing, refuses what isolation cannot work with, and prints what is left, the root step for isolation of the running release when the root helper does not fit it, then the command that switches isolation on. The install guide's section 7 has the order in "Add it to a server installed without it". Without `--isolation` the installer answers as before.
+
 ### Changed
 
 - The install guide says, in section 1.5, why the public address may not open from inside the server's own network and whose matter that is, and in section 1.6 that `--owner-email` is compared exactly, capital letters included, and how to correct a different spelling.
