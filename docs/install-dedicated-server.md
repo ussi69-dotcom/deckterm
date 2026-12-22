@@ -382,6 +382,16 @@ A way in that stays inside the network is company sign-in behind your own
 reverse proxy (section 8); one DeckTerm uses exactly one sign-in method, so
 that is another install, not an addition to this one.
 
+**When a Cloudflare sign-in ends.** How long a sign-in lasts is the session
+duration of the Access application, not a DeckTerm setting. When it ends while
+a DeckTerm page is open, the page shows "Your sign-in has ended" with one
+action, "Reload page"; the reload leads through Cloudflare's sign-in and back.
+The terminals and the programs in them keep running on the server. A terminal
+that is connected at that moment can go on working until its connection drops;
+everything else the page asks the server for (files, git, a new terminal, a
+reconnect) is refused until the reload. The notice can be closed, and comes
+back when something you ask for is refused.
+
 For company sign-in behind your own reverse proxy (nginx), see section 8.
 
 ### 1.6 Become the owner: the first-run card and the setup token
