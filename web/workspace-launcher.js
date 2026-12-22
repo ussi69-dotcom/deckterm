@@ -453,7 +453,7 @@
 
     if (setup.accountId) {
       const row = el("div", "launcher-setup-command-row");
-      const code = el("code", "launcher-setup-command", setup.accountId);
+      const code = el("code", "launcher-setup-command launcher-account-id", setup.accountId);
       code.id = "launcher-account-id";
       row.appendChild(code);
       // A refused copy speaks here, beside the button, as on the sign-in page.
