@@ -37,8 +37,23 @@ export type StatFs = (
 const isBootPart = (mount: string) =>
   mount === "/boot" || mount.startsWith("/boot/") || mount === "/efi";
 
-/** The mount points of the filesystems that are shown, from the text of a mount table. */
-export function volumeMounts(table: string): string[] {
+/**
+ * The folders above a mount point, without "/": what was mounted while the system
+ * started can stand before the root in the table, and is not below another one.
+ */
+function parentsOf(mount: string): string[] {
+  const parents: string[] = [];
+  for (let at = mount.lastIndexOf("/"); at > 0; at = mount.lastIndexOf("/", at - 1)) {
+    parents.push(mount.slice(0, at));
+  }
+  return parents;
+}
+
+/**
+ * The filesystems that are shown, from the text of a mount table, by mount point.
+ * The device is for the reader alone.
+ */
+export function volumeMounts(table: string): Array<{ device: string; mount: string }> {
   const lines = table.split("\n").flatMap((line) => {
     const [device, mount, type] = line.split(" ");
     if (!device || !mount || !type) return [];
@@ -48,26 +63,34 @@ export function volumeMounts(table: string): string[] {
     );
     return [{ device, mount: decoded, type }];
   });
-  // Of two mounts on one place only the later one can be reached.
-  const reached = new Map(lines.map((line) => [line.mount, line]));
+  // Of two mounts on one place only the later one can be reached, and nothing
+  // below a folder that was mounted over later.
+  const later = new Set<string>();
+  const reached = lines.reverse().filter(({ mount }) => {
+    const covered = later.has(mount) || parentsOf(mount).some((folder) => later.has(folder));
+    later.add(mount);
+    return !covered;
+  });
   const byDevice = new Map<string, string>();
-  for (const line of lines) {
-    const { device, mount, type } = line;
-    if (reached.get(mount) !== line) continue;
+  for (const { device, mount, type } of reached.reverse()) {
     if (!device.startsWith("/dev/") || device.startsWith("/dev/loop")) continue;
     if (IMAGE_TYPES.includes(type) || isBootPart(mount)) continue;
     // Two mounts of one device are one room.
     const known = byDevice.get(device);
     if (known === undefined || mount.length < known.length) byDevice.set(device, mount);
   }
-  return [...byDevice.values()].sort((a, b) => (a < b ? -1 : 1)).slice(0, MAX_VOLUMES);
+  return [...byDevice]
+    .map(([device, mount]) => ({ device, mount }))
+    .sort((a, b) => (a.mount < b.mount ? -1 : 1))
+    .slice(0, MAX_VOLUMES);
 }
 
 /**
  * The name of a volume in the history. It depends on the mount point alone, so
  * it is the same after a restart, whatever else is mounted then: a mount point
  * that is more than plain letters, digits and slashes, or too long, carries a
- * part of its hash. "root" is the name of "/", so "/root" needs it too.
+ * part of its hash. "root" is the name of "/", so "/root" needs it too. The hash
+ * stands behind an underscore, which no plain name has.
  */
 export function volumeId(mount: string): string {
   if (mount === "/") return "root";
@@ -75,7 +98,7 @@ export function volumeId(mount: string): string {
   const cut = plain.slice(0, MAX_ID_CHARS).replace(/-$/, "");
   if (cut === plain && plain !== "root" && /^(\/[a-z0-9]+)+$/.test(mount)) return plain;
   const hash = createHash("sha256").update(mount).digest("hex").slice(0, 6);
-  return cut ? `${cut}-${hash}` : hash;
+  return `${cut}_${hash}`;
 }
 
 /** One volume as "df" counts it, or null when the figures say nothing. */
@@ -97,12 +120,12 @@ function volumeOf(mount: string, room: Awaited<ReturnType<StatFs>>): HostVolume 
 /**
  * Reads how full the filesystems are. Null when the mount table cannot be read
  * as a whole. All are asked side by side; one that fails or does not answer in
- * time is left out, and is not asked again before its old answer came back.
+ * time is left out, and its device is not asked again, wherever it is mounted
+ * then, before the old answer came back. atMs: the caller's time of the read.
  */
 export function createVolumeReader({
   procRoot = "/proc",
   statfs = statfsOfSystem,
-  now = Date.now,
   setTimer = (fn, ms) => {
     const timer = setTimeout(fn, ms);
     timer.unref();
@@ -112,39 +135,45 @@ export function createVolumeReader({
 }: {
   procRoot?: string;
   statfs?: StatFs;
-  now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
-} = {}): () => Promise<HostVolumes | null> {
+} = {}): (atMs: number) => Promise<HostVolumes | null> {
+  /** The devices whose statfs has not come back yet. */
   const unanswered = new Set<string>();
 
-  async function ask(mount: string): Promise<HostVolume | null> {
+  type Mounted = { device: string; mount: string };
+  async function ask({ device, mount }: Mounted): Promise<HostVolume | null> {
     try {
       return volumeOf(mount, await statfs(mount));
     } catch {
       return null;
     } finally {
-      unanswered.delete(mount);
+      unanswered.delete(device);
     }
   }
 
-  function askInTime(mount: string): Promise<HostVolume | null> {
-    if (unanswered.has(mount)) return Promise.resolve(null);
-    unanswered.add(mount);
+  function askInTime(mounted: Mounted): Promise<HostVolume | null> {
+    if (unanswered.has(mounted.device)) return Promise.resolve(null);
+    unanswered.add(mounted.device);
     return new Promise((resolve) => {
       const timer = setTimer(() => resolve(null), STATFS_WAIT_MS);
-      void ask(mount).then((volume) => {
+      void ask(mounted).then((volume) => {
         clearTimer(timer);
         resolve(volume);
       });
     });
   }
 
-  return async () => {
-    const atMs = now();
+  return async (atMs) => {
     const table = await readStart(join(procRoot, "self", "mounts"), MAX_FILE_BYTES);
     if (table === null || Buffer.byteLength(table) >= MAX_FILE_BYTES) return null;
-    const volumes = await Promise.all(volumeMounts(table).map(askInTime));
+    // Two hashes can begin alike: never two volumes under one name.
+    const ids = new Set<string>();
+    const named = volumeMounts(table).filter(({ mount }) => {
+      const id = volumeId(mount);
+      return !ids.has(id) && ids.add(id);
+    });
+    const volumes = await Promise.all(named.map(askInTime));
     return { atMs, list: volumes.filter((volume) => volume !== null) };
   };
 }
@@ -152,13 +181,18 @@ export function createVolumeReader({
 // ---------------------------------------------------------------------- flows
 
 /** The kernel counts in sectors of this size, whatever the disk's own is. */
-const SECTOR_BYTES = 512;
+const SECTOR_BYTES = 512n;
 const LOOK_UP_EVERY_MS = 60_000;
 /** Over a longer time a mean says nothing of any moment in it. */
 const MAX_GAP_INTERVALS = 10;
 
-/** One line of counters: what came in and what went out, in bytes since some start. */
-type Counters = { name: string; in: number; out: number };
+/**
+ * One line of counters: what came in and what went out, in bytes since some
+ * start. They have 64 bits, more than a number can tell apart. Null: not a number.
+ */
+type Counters = { name: string; in: bigint | null; out: bigint | null };
+
+const counterOf = (word: string | undefined) => (word && /^\d+$/.test(word) ? BigInt(word) : null);
 
 const wordsOf = (line: string) => line.trim().split(/\s+/);
 
@@ -167,8 +201,11 @@ function diskCounters(text: string): Counters[] {
     // major, minor, name; reads, merged, sectors, ms; writes, merged, sectors, ...
     const words = wordsOf(line);
     if (words.length < 3) return [];
-    const [read, written] = [words[5], words[9]].map((sectors) => Number(sectors) * SECTOR_BYTES);
-    return [{ name: words[2]!, in: read!, out: written! }];
+    const bytesOf = (word: string | undefined) => {
+      const sectors = counterOf(word);
+      return sectors === null ? null : sectors * SECTOR_BYTES;
+    };
+    return [{ name: words[2]!, in: bytesOf(words[5]), out: bytesOf(words[9]) }];
   });
 }
 
@@ -178,24 +215,30 @@ function adapterCounters(text: string): Counters[] {
     if (colon === -1) return [];
     // Eight columns of what was received, then as many of what was sent.
     const words = wordsOf(line.slice(colon + 1));
-    return [{ name: line.slice(0, colon).trim(), in: Number(words[0]), out: Number(words[8]) }];
+    return [{ name: line.slice(0, colon).trim(), in: counterOf(words[0]), out: counterOf(words[8]) }];
   });
 }
 
-/** A whole small file of /proc, whose size says 0, or null: cut or not to be read. */
+/**
+ * A whole small file of counters in /proc, whose size says 0, or null: not to be
+ * read, or cut. Each of its lines has an end; without one a number may be cut.
+ */
 function readWhole(path: string): string | null {
   try {
     const file = openSync(path, "r");
     try {
       const parts: Buffer[] = [];
-      for (let size = 0; ; ) {
-        const part = Buffer.alloc(READ_PART_BYTES);
+      for (let size = 0; size < MAX_FILE_BYTES; ) {
+        const part = Buffer.alloc(Math.min(READ_PART_BYTES, MAX_FILE_BYTES - size + 1));
         const count = readSync(file, part, 0, part.length, null);
-        if (count === 0) return Buffer.concat(parts).toString("utf8");
+        if (count === 0) {
+          const text = Buffer.concat(parts).toString("utf8");
+          return text.endsWith("\n") ? text : null;
+        }
         size += count;
-        if (size > MAX_FILE_BYTES) return null;
         parts.push(part.subarray(0, count));
       }
+      return null;
     } finally {
       closeSync(file);
     }
@@ -227,12 +270,15 @@ function createRateReader({
   maxGapMs: number;
 }): () => Rates {
   let hardware = new Set<string>();
-  let lookedUpMs: number | null = null;
-  let before: { names: string; in: number; out: number; atMs: number } | null = null;
+  /** The names at the last look-up, and when that was. */
+  let looked: { names: Set<string>; atMs: number } | null = null;
+  let before: { counters: Map<string, { in: bigint; out: bigint }>; atMs: number } | null = null;
 
+  /** At most once a minute, but at once for a name that was not there the last time. */
   function lookUp(names: string[], atMs: number): void {
-    if (lookedUpMs !== null && atMs >= lookedUpMs && atMs - lookedUpMs < LOOK_UP_EVERY_MS) return;
-    lookedUpMs = atMs;
+    const age = looked === null ? Infinity : atMs - looked.atMs;
+    if (age >= 0 && age < LOOK_UP_EVERY_MS && names.every((name) => looked!.names.has(name))) return;
+    looked = { names: new Set(names), atMs };
     // A slash in a name is an exclamation mark there.
     hardware = new Set(
       names.filter((name) => existsSync(join(folder, name.replaceAll("/", "!"), "device"))),
@@ -246,23 +292,27 @@ function createRateReader({
     if (text === null) return NO_RATES;
     const all = countersOf(text);
     lookUp(all.map(({ name }) => name), atMs);
-    const counted = all.filter(({ name }) => hardware.has(name));
-    const sum = {
-      names: counted.map(({ name }) => name).sort().join(" "),
-      in: counted.reduce((total, each) => total + each.in, 0),
-      out: counted.reduce((total, each) => total + each.out, 0),
-      atMs,
-    };
-    if (!Number.isFinite(sum.in) || !Number.isFinite(sum.out)) return NO_RATES;
+    const counters = new Map<string, { in: bigint; out: bigint }>();
+    for (const each of all) {
+      if (!hardware.has(each.name)) continue;
+      if (each.in === null || each.out === null) return NO_RATES;
+      counters.set(each.name, { in: each.in, out: each.out });
+    }
     const last = before;
-    before = sum;
-    if (counted.length === 0 || last === null || last.names !== sum.names) return NO_RATES;
+    before = { counters, atMs };
+    if (counters.size === 0 || last === null || last.counters.size !== counters.size) return NO_RATES;
     const passedMs = atMs - last.atMs;
     if (!(passedMs > 0 && passedMs <= maxGapMs)) return NO_RATES;
-    // When one went down the counters began again, and the other one's growth is none.
-    if (sum.in < last.in || sum.out < last.out) return NO_RATES;
-    const perS = (growth: number) => (growth / passedMs) * 1_000;
-    return { in: perS(sum.in - last.in), out: perS(sum.out - last.out) };
+    const growth = { in: 0, out: 0 };
+    for (const [name, now] of counters) {
+      const then = last.counters.get(name);
+      // Another one than before, or one that began again: a sum could hide both.
+      if (!then || now.in < then.in || now.out < then.out) return NO_RATES;
+      growth.in += Number(now.in - then.in);
+      growth.out += Number(now.out - then.out);
+    }
+    const perS = (bytes: number) => (bytes / passedMs) * 1_000;
+    return { in: perS(growth.in), out: perS(growth.out) };
   };
 }
 

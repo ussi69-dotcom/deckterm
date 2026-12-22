@@ -484,8 +484,9 @@ export function createHostMonitor({
   fetchEnginePage,
   engineClock,
   readHost = createHostReader(),
-  readFlows = createFlowReader({ intervalMs }),
-  readVolumes = createVolumeReader({ now, setTimer, clearTimer }),
+  createFlows = createFlowReader,
+  readFlows,
+  readVolumes = createVolumeReader({ setTimer, clearTimer }),
   logFailure = logFailureLine,
   createStore = createHostMonitorStore,
 }: {
@@ -509,9 +510,13 @@ export function createHostMonitor({
   /** For the time between two reads of a page: a clock that does not jump. */
   engineClock?: () => number;
   readHost?: () => HostOwnReading;
-  /** The readers of the real disks and the real network; the example mode asks neither. */
+  /**
+   * The readers of the real disks and the real network; the example mode asks
+   * neither. Of the flows' reader every start makes a new one, unless one is given.
+   */
+  createFlows?: typeof createFlowReader;
   readFlows?: () => HostFlows;
-  readVolumes?: () => Promise<HostVolumes | null>;
+  readVolumes?: (atMs: number) => Promise<HostVolumes | null>;
   logFailure?: FailureLogger;
   createStore?: typeof createHostMonitorStore;
 }): HostMonitor {
@@ -541,7 +546,9 @@ export function createHostMonitor({
   let volumes: HostVolumes | null = null;
   /** The minute of the newest read, counted from the epoch. */
   let volumesMinute: number | null = null;
-  let volumesRun = 0;
+  /** Counts the reads and the stops: only the answer of the newest read is taken. */
+  let volumesTurn = 0;
+  let flowsOfRun: () => HostFlows = () => NO_FLOWS;
   const holdersEveryMs = Math.max(HOLDERS_MIN_INTERVAL_MS, intervalMs);
   let holders: HostHolders | null = null;
   const readsEngines = engines === "auto" && provider?.id === "nvidia-smi";
@@ -605,7 +612,7 @@ export function createHostMonitor({
     const own = attempt("the server's own figures could not be read", readHost) ?? NO_OWN_READING;
     const flows =
       attempt("what goes to the disks and over the network could not be read", () =>
-        mode === "synthetic" ? syntheticFlows(atMs) : readFlows(),
+        mode === "synthetic" ? syntheticFlows(atMs) : flowsOfRun(),
       ) ?? NO_FLOWS;
     latest.host = { ...own, ...flows };
     record(atMs, hostSeries(latest.host));
@@ -621,18 +628,20 @@ export function createHostMonitor({
     const minute = Math.floor(atMs / VOLUMES_EVERY_MS);
     if (minute === volumesMinute) return;
     volumesMinute = minute;
-    if (mode === "synthetic") return takeVolumes(syntheticVolumes(atMs));
-    const failed = "the filesystems could not be read";
-    const run = volumesRun;
-    attempt(failed, () => {
-      readVolumes().then(
-        (read) => {
-          // A late word from before a stop does not count.
-          if (run === volumesRun) takeVolumes(read);
-        },
-        (err) => logFailure(LOG_TAG, failed, err),
-      );
-    });
+    if (mode === "synthetic") takeVolumes(syntheticVolumes(atMs));
+    else void askVolumes(atMs);
+  }
+
+  async function askVolumes(atMs: number): Promise<void> {
+    const turn = ++volumesTurn;
+    let read: HostVolumes | null = null;
+    try {
+      read = await readVolumes(atMs);
+    } catch {
+      // Without the error, whose text could name a mount point.
+      logFailure(LOG_TAG, "the filesystems could not be read");
+    }
+    if (turn === volumesTurn) takeVolumes(read);
   }
 
   function takeVolumes(read: HostVolumes | null): void {
@@ -641,13 +650,16 @@ export function createHostMonitor({
   }
 
   function dropVolumes(): void {
-    volumesRun++;
+    volumesTurn++;
     volumes = null;
     volumesMinute = null;
   }
 
   function currentVolumes(): HostVolumes | null {
-    return volumes && now() - volumes.atMs <= STALE_INTERVALS * VOLUMES_EVERY_MS ? volumes : null;
+    if (!volumes) return null;
+    // Below zero the clock was set back since: how old they are is not known.
+    const ageMs = now() - volumes.atMs;
+    return ageMs >= 0 && ageMs <= STALE_INTERVALS * VOLUMES_EVERY_MS ? volumes : null;
   }
 
   function prune(): void {
@@ -915,6 +927,8 @@ export function createHostMonitor({
       openRunsRecord();
       recallCards();
       prune();
+      // A new one: its first rate must not be a mean over the time it stood still.
+      flowsOfRun = readFlows ?? createFlows({ intervalMs });
       sampleHost();
       repeats = [setRepeat(sampleHost, intervalMs), setRepeat(prune, PRUNE_EVERY_MS)];
       expectedSinceMs = now();

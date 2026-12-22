@@ -1616,10 +1616,19 @@ describe("the disks and the network", () => {
     expect(FORMATS.bytesPerS).toBe(format);
   });
 
+  test("a share is rounded up, as df does: nothing looks emptier than it is", () => {
+    const { format } = SPACE;
+    expect([0, 0.01, 0.5, 71, 71.004, 71.01, 71.23, 71.99, 99.01, 100, null].map(format)).toEqual([
+      "0%", "1%", "1%", "71%", "71%", "72%", "72%", "72%", "100%", "100%", "n/a",
+    ]);
+    // Every other share of the Monitor goes to the nearest one.
+    expect([FORMATS.percent(71.23), panelForSeries("host.cpu").format(71.23)]).toEqual(["71%", "71%"]);
+  });
+
   test("the value now: one volume with its sizes, of several the fullest; both ways together", () => {
     const now = (s) => EXTRA_PANELS.map((panel) => valueNow(panel, s, 1));
-    expect(now(both)).toEqual(["Fullest 71% · /data", "Total 1.5 GiB/s", "Total 512 B/s"]);
-    expect(now(reading([root]))[0]).toBe("43% · 180 / 440 GiB");
+    expect(now(both)).toEqual(["Fullest 72% · /data", "Total 1.5 GiB/s", "Total 512 B/s"]);
+    expect(now(reading([root]))[0]).toBe("44% · 180 / 440 GiB");
     expect([now(reading([]))[0], now(reading(null))[0]]).toEqual(["n/a", "n/a"]);
     expect(now(reading(null, flows({ diskReadBytesPerS: null, netSentBytesPerS: 0 })))).toEqual(["n/a", "n/a", "Total 0 B/s"]);
     expect(now(null)).toEqual(["n/a", "n/a", "n/a"]);
@@ -1630,7 +1639,7 @@ describe("the disks and the network", () => {
       t: [0, 60],
       stepS: 60,
       series: [
-        line("host.vol.root.fill", [40, 43], { min: [39, 43], max: [41, 43] }),
+        line("host.vol.root.fill", [40.2, 43.16], { min: [39.1, 43.16], max: [41.5, 43.16] }),
         line("host.vol.data.fill", [null, 71]),
         line("host.disk.read", [2 * MIB, 5 * MIB]),
       ],
@@ -1641,14 +1650,14 @@ describe("the disks and the network", () => {
 
     test("every volume by its mount point: now with its sizes, under the cursor its share then", () => {
       expect(said(legend(SPACE, keys))).toEqual([
-        ["/", "43%", "180 / 440 GiB"],
-        ["/data", "71%", "5.2 / 7.3 TiB"],
+        ["/", "44%", "180 / 440 GiB"],
+        ["/data", "72%", "5.2 / 7.3 TiB"],
       ]);
       expect(said(legend(SPACE, keys, { index: 0 }))).toEqual([
-        ["/", "40%", ""],
+        ["/", "41%", ""],
         ["/data", "n/a", ""],
       ]);
-      expect(legend(SPACE, keys, { index: 0 })[0].span).toBe("39% to 41%");
+      expect(legend(SPACE, keys, { index: 0 })[0].span).toBe("40% to 42%");
       expect(legend(SPACE, keys).map(({ title }) => title)).toEqual(["/", "/data"]);
     });
 
@@ -1664,11 +1673,24 @@ describe("the disks and the network", () => {
       ]);
     });
 
-    test("the two ways of the traffic, from the history", () => {
-      expect(said(legend(DISKS, ["host.disk.read", "host.disk.written"]))).toEqual([
+    test("the two ways of the traffic: now as the header has them, under the cursor from the history", () => {
+      const ways = ["host.disk.read", "host.disk.written"];
+      expect(said(legend(DISKS, ways))).toEqual([
+        ["Read", "1.5 GiB/s", ""],
+        ["Written", "12 KiB/s", ""],
+      ]);
+      expect(said(legend(DISKS, ways, { index: 1 }))).toEqual([
         ["Read", "5 MiB/s", ""],
         ["Written", "n/a", ""],
       ]);
+      expect(said(legend(NETWORK, ["host.net.received", "host.net.sent"]))).toEqual([
+        ["Received", "0 B/s", ""],
+        ["Sent", "512 B/s", ""],
+      ]);
+      // Not known now, whatever the history has.
+      const unknown = reading(null, flows({ diskReadBytesPerS: null }));
+      expect(said(legend(DISKS, ways, { summary: unknown }))[0]).toEqual(["Read", "n/a", ""]);
+      expect(said(legend(DISKS, ways, { summary: null })).map(([, text]) => text)).toEqual(["n/a", "n/a"]);
       expect(legend(NETWORK, ["host.net.received", "host.net.sent"]).map(({ label }) => label)).toEqual(["Received", "Sent"]);
     });
 
@@ -1698,7 +1720,7 @@ describe("the disks and the network", () => {
     const space = chart(SPACE, keys);
     expect(space).toMatchObject({ yMin: 0, yMax: 100, top: null, limits: [], highlight: null });
     expect(space.series.map(({ label, values }) => [label, values])).toEqual([["/", [40, 43]], ["/data", [null, null]]]);
-    expect(space.format(50)).toBe("50%");
+    expect([0, 50, 100].map(space.format)).toEqual(["0%", "50%", "100%"]);
 
     const own = ["host.disk.read", "host.disk.written"];
     const busy = chart(DISKS, own);

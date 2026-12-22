@@ -224,6 +224,59 @@ describe("a series with one figure a minute", () => {
   });
 });
 
+describe("how full a filesystem was, minute by minute", () => {
+  test("a different figure in every minute, and one minute without", () => {
+    let now = T0;
+    const store = createHostMonitorStore({
+      dir,
+      intervalMs: 5_000,
+      now: () => now,
+      everyMsOf: (_key, every) => Math.max(60_000, every),
+    });
+    const KEY = "host.vol.data.fill";
+    const MISSING = 7;
+    // Fifteen figures in sixteen minutes: 60.25, 61.25, ... with the minute in each.
+    const minutes = Array.from({ length: 16 }, (_, minute) => minute).filter((minute) => minute !== MISSING);
+    const fillOf = (minute: number) => 60.25 + minute;
+    for (const minute of minutes) {
+      now = T0 + minute * 60_000;
+      store.record(now, { [KEY]: fillOf(minute) });
+    }
+
+    const { t, stepS, series } = store.query([KEY], 900, info);
+    expect(stepS).toBe(6);
+    // Every figure stands until the next one; the seventh minute's is missing, so
+    // the sixth one's ends a minute after it was read.
+    const expected = t.map((at) => {
+      const secondsIn = at - T0 / 1000;
+      const minute = Math.floor(secondsIn / 60);
+      if (minute === MISSING) return secondsIn === MISSING * 60 ? fillOf(MISSING - 1) : null;
+      return fillOf(minute);
+    });
+    // The range begins one step after the first figure.
+    expect(t[0]).toBe(T0 / 1000 + 6);
+    expect(series[0]!.avg).toEqual(expected);
+    expect(expected.filter((value) => value === null)).toHaveLength(9);
+    store.close();
+
+    const db = new Database(join(dir, HOST_MONITOR_FILE), { readonly: true });
+    const rows = (table: string) =>
+      db.query(`SELECT bucket, min, avg, max, count FROM ${table} ORDER BY bucket`).all();
+    expect(rows("minutes")).toEqual(
+      minutes.map((minute) => {
+        const fill = fillOf(minute);
+        return { bucket: T0 / 1000 + minute * 60, min: fill, avg: fill, max: fill, count: 1 };
+      }),
+    );
+    // Fourteen figures in the first quarter: (0 + ... + 14 - 7) / 14 is 7.
+    expect(rows("quarters")).toEqual([
+      { bucket: T0 / 1000, min: 60.25, avg: 67.25, max: 74.25, count: 14 },
+      { bucket: T0 / 1000 + 900, min: 75.25, avg: 75.25, max: 75.25, count: 1 },
+    ]);
+    db.close();
+  });
+});
+
 describe("minutes and quarters", () => {
   test("a minute holds the lowest, the mean and the highest of its samples", () => {
     const { store, at } = memoryStore();

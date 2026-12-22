@@ -2806,8 +2806,8 @@ describe("the disks and the network", () => {
   const told = (list, overrides = {}) =>
     reply(200, answer({ host: { ...answer().host, ...flows }, volumes: list && { atMs: START_MS, list }, ...overrides }));
   const valueOf = (page, series) => page.panel(series).find("host-monitor-panel-value")[0].textContent;
-  const legendOf = (page) =>
-    page.panel(SPACE).find("host-monitor-legend-entry").map((entry) =>
+  const legendOf = (page, series = SPACE) =>
+    page.panel(series).find("host-monitor-legend-entry").map((entry) =>
       ["label", "value", "detail"].map((part) => entry.find("host-monitor-legend-" + part)[0].textContent),
     );
 
@@ -2825,6 +2825,9 @@ describe("the disks and the network", () => {
       "Fullest 71% · /data", "Total 2 KiB/s", "n/a",
     ]);
     expect(legendOf(page)).toEqual([["/", "40%", "40 / 100 GiB"], ["/data", "71%", "71 / 100 GiB"]]);
+    // The legend and the value above it are of the same moment.
+    expect(legendOf(page, "host.disk")).toEqual([["Read", "2 KiB/s", ""], ["Written", "0 B/s", ""]]);
+    expect(legendOf(page, "host.net")).toEqual([["Received", "n/a", ""], ["Sent", "n/a", ""]]);
     // The row of the server's values keeps its three.
     expect(page.all("server-value").length).toBe(3);
     page.view.close();

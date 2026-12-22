@@ -39,8 +39,9 @@ export type HostReading = {
   load1: number | null;
   /**
    * What goes to and from all disks, and over all network adapters, together:
-   * bytes per second since the previous sample. Null at the first sample, when
-   * the counters began again and where there is no such hardware.
+   * bytes per second since the previous sample. Null at the first sample after a
+   * start, when a counter began again, when a disk or an adapter came or went and
+   * where there is no such hardware.
    */
   diskReadBytesPerS: number | null;
   diskWrittenBytesPerS: number | null;
@@ -62,12 +63,13 @@ export type HostVolume = {
   mount: string;
   totalBytes: number;
   usedBytes: number;
-  /** Used, of what an ordinary account can reach: the share "df" shows. */
+  /** Used, of what an ordinary account can reach: the share "df" shows, which rounds it up. */
   fillPercent: number;
 };
 
 /** The filesystems at one moment, by mount point. One that did not answer is left out. */
 export type HostVolumes = {
+  /** The time of the sample that asked for them. */
   atMs: number;
   list: HostVolume[];
 };
@@ -412,8 +414,8 @@ export type HostSummary =
       host: HostReading;
       /**
        * How full the server's filesystems are, read once a minute. Null before
-       * the first read, where it cannot be read, and when the newest read is
-       * older than three minutes.
+       * the first read, where it cannot be read, after a read that failed, and when
+       * the newest read is older than three minutes or lies in the future.
        */
       volumes: HostVolumes | null;
       /**

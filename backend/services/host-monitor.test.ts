@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -23,6 +23,7 @@ import {
   parseHostRangeS,
   quietNotSavedText,
 } from "./host-monitor";
+import { createFlowReader } from "./host-monitor-disks";
 import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
@@ -1442,10 +1443,9 @@ describe("the disks and the network", () => {
   });
   const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
   /** The reader of the volumes as a stand-in: list says what is there, null: not to be read. */
-  function volumesAt(clock: () => number, list: () => HostVolume[] | null) {
+  function volumesAt(list: () => HostVolume[] | null) {
     const readAt: number[] = [];
-    const read = async (): Promise<HostVolumes | null> => {
-      const atMs = clock();
+    const read = async (atMs: number): Promise<HostVolumes | null> => {
       readAt.push(atMs - T0);
       const now = list();
       return now && { atMs, list: now };
@@ -1496,8 +1496,8 @@ describe("the disks and the network", () => {
 
   test("the volumes are read at the start and once in every minute", async () => {
     let list: HostVolume[] | null = [volume("root", 40), volume("data", 70)];
-    const h: ReturnType<typeof setup> = setup({ readVolumes: () => reader.read() });
-    const reader = volumesAt(h.clock.deps.now, () => list);
+    const reader = volumesAt(() => list);
+    const h = setup({ readVolumes: reader.read });
     // Half a minute before the next one begins.
     h.clock.advance(MINUTE / 2);
     const starting = h.monitor.start();
@@ -1526,8 +1526,8 @@ describe("the disks and the network", () => {
 
   test("their line has no holes, in the samples and in the minutes, whatever the interval", async () => {
     for (const intervalMs of [1_000, 7_000, 25_000, 60_000]) {
-      const h: ReturnType<typeof setup> = setup({ intervalMs, stateDir: join(stateDir, String(intervalMs)), readVolumes: () => reader.read() });
-      const reader = volumesAt(h.clock.deps.now, () => [volume("root", 40)]);
+      const reader = volumesAt(() => [volume("root", 40)]);
+      const h = setup({ intervalMs, stateDir: join(stateDir, String(intervalMs)), readVolumes: reader.read });
       h.clock.advance(17_300);
       await h.monitor.start();
       await pass(h, 20 * MINUTE, intervalMs);
@@ -1596,13 +1596,133 @@ describe("the disks and the network", () => {
     expect(h.failures).toEqual([]);
   });
 
-  test("the pause of the cards does not touch them", async () => {
+  test("only the newest read counts: an older one that comes back later is dropped", async () => {
+    const releases: Array<(value: HostVolumes) => void> = [];
+    const h = setup({ readVolumes: () => new Promise((resolve) => releases.push(resolve)) });
+    await h.monitor.start();
+    h.clock.advance(MINUTE);
+    expect(releases).toHaveLength(2);
+    const newest = { atMs: T0 + MINUTE, list: [volume("root", 41)] };
+    releases[1]!(newest);
+    await turn();
+    releases[0]!({ atMs: T0, list: [volume("root", 40), volume("old", 1)] });
+    await turn();
+    expect(h.summary().volumes).toEqual(newest);
+    const [root, old] = h.monitor.history(["host.vol.root.fill", "host.vol.old.fill"], 300).series;
+    expect([new Set(root!.avg), new Set(old!.avg)]).toEqual([new Set([null, 41]), new Set([null])]);
+
+    // Also while the newest one has not come back yet.
+    h.clock.advance(2 * MINUTE);
+    expect(releases).toHaveLength(4);
+    releases[2]!({ atMs: T0 + 2 * MINUTE, list: [volume("old", 1)] });
+    await turn();
+    expect(h.summary().volumes).toEqual(newest);
+    await h.monitor.stop();
+  });
+
+  test("a read that fails: not known from then on, and the log does not say where", async () => {
+    const said: unknown[][] = [];
+    const failures = [
+      () => {
+        throw new Error("no such folder: /mnt/models");
+      },
+      () => Promise.reject(new Error("no such folder: /mnt/models")),
+    ];
+    for (const [i, fail] of failures.entries()) {
+      let fails = false;
+      const h = setup({
+        stateDir: join(stateDir, String(i)),
+        readVolumes: (atMs) => (fails ? fail() : Promise.resolve({ atMs, list: [volume("root", 40)] })),
+        logFailure: (...args) => said.push(args),
+      });
+      await h.monitor.start();
+      await turn();
+      expect(h.summary().volumes).not.toBeNull();
+      fails = true;
+      await pass(h, MINUTE);
+      expect(h.summary().volumes).toBeNull();
+      fails = false;
+      await pass(h, MINUTE);
+      expect(h.summary().volumes).not.toBeNull();
+      await h.monitor.stop();
+    }
+    const line = ["host-monitor", "the filesystems could not be read"];
+    expect(said).toEqual([line, line]);
+  });
+
+  test("an older read that fails does not take the newest one's list away", async () => {
+    const waiting: Array<{ resolve: (value: HostVolumes) => void; reject: (err: Error) => void }> = [];
+    const h = setup({
+      readVolumes: () => new Promise((resolve, reject) => waiting.push({ resolve, reject })),
+    });
+    await h.monitor.start();
+    h.clock.advance(MINUTE);
+    waiting[1]!.resolve({ atMs: T0 + MINUTE, list: [volume("root", 40)] });
+    await turn();
+    waiting[0]!.reject(new Error("late"));
+    await turn();
+    expect(h.summary().volumes!.list).toHaveLength(1);
+    await h.monitor.stop();
+  });
+
+  test("a list from the future of a clock that was set back does not count", async () => {
+    let backMs = 0;
     const h: ReturnType<typeof setup> = setup({
+      now: () => h.clock.deps.now() - backMs,
+      readVolumes: async (atMs) => ({ atMs, list: [volume("root", 40)] }),
+    });
+    await h.monitor.start();
+    await turn();
+    expect(h.summary().volumes).not.toBeNull();
+    backMs = 1;
+    expect(h.summary().volumes).toBeNull();
+    // The next sample is in another minute, and reads them again.
+    backMs = 60 * MINUTE;
+    await pass(h, INTERVAL);
+    expect(h.summary().volumes).toEqual({ atMs: T0 - backMs + INTERVAL, list: [volume("root", 40)] });
+    await h.monitor.stop();
+  });
+
+  test("the first sample after a stop and a start has no rate, however short the time between", async () => {
+    const sent = (bytes: number) => {
+      mkdirSync(join(stateDir, "proc/net"), { recursive: true });
+      writeFileSync(join(stateDir, "proc/net/dev"), `eth0:0 0 0 0 0 0 0 0 ${bytes}\n`);
+    };
+    mkdirSync(join(stateDir, "sys/class/net/eth0/device"), { recursive: true });
+    const h: ReturnType<typeof setup> = setup({
+      readFlows: undefined,
+      createFlows: ({ intervalMs }) =>
+        createFlowReader({
+          intervalMs,
+          procRoot: join(stateDir, "proc"),
+          sysRoot: join(stateDir, "sys"),
+          clock: () => h.clock.deps.now(),
+        }),
+    });
+    const rate = () => h.summary().host.netSentBytesPerS;
+    sent(0);
+    await h.monitor.start();
+    sent(5_000);
+    h.clock.advance(INTERVAL);
+    expect(rate()).toBe(1_000);
+    await h.monitor.stop();
+    sent(1_000_000);
+    h.clock.advance(INTERVAL);
+    await h.monitor.start();
+    expect(rate()).toBeNull();
+    sent(1_005_000);
+    h.clock.advance(INTERVAL);
+    expect(rate()).toBe(1_000);
+    await h.monitor.stop();
+  });
+
+  test("the pause of the cards does not touch them", async () => {
+    const reader = volumesAt(() => [volume("root", 40)]);
+    const h = setup({
       gpuProvider: fakeProvider().provider,
       readFlows: () => FLOWS,
-      readVolumes: () => reader.read(),
+      readVolumes: reader.read,
     });
-    const reader = volumesAt(h.clock.deps.now, () => [volume("root", 40)]);
     await h.monitor.start();
     await h.monitor.setQuiet(true);
     await pass(h, 2 * MINUTE);
@@ -2227,7 +2347,7 @@ test("what a series measures, its top and the line worth drawing", () => {
   expect(facts("host.disk.written")).toEqual(["bytesPerS", null, null]);
   expect(facts("host.net.received")).toEqual(["bytesPerS", null, null]);
   expect(facts("host.net.sent")).toEqual(["bytesPerS", null, null]);
-  for (const id of ["root", "data", "mem", "mnt-models-0a1b2c"]) {
+  for (const id of ["root", "data", "mem", "mnt-models_0a1b2c"]) {
     expect(facts(`host.vol.${id}.fill`)).toEqual(["percent", 100, null]);
   }
   expect(facts("engine.8000.out")).toEqual(["tokens", null, null]);

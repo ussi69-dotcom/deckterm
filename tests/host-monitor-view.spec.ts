@@ -872,15 +872,17 @@ test.describe("the Monitor", () => {
       await expect(titles).toHaveText(["Server CPU", "Server memory", "Load", "Disk space", "Disk activity", "Network"]);
       await expect(surface(page).locator(".host-monitor-panel canvas")).toHaveCount(10);
       const value = (series: string) => panel(page, series).locator(".host-monitor-panel-value");
-      await expect(value("host.volumes")).toHaveText("Fullest 71% · /data");
+      await expect(value("host.volumes")).toHaveText("Fullest 72% · /data");
       await expect(value("host.disk")).toHaveText("Total 1.5 GiB/s");
       await expect(value("host.net")).toHaveText("Total 100 KiB/s");
       const legend = (series: string, part: string) => panel(page, series).locator(`.host-monitor-legend-${part}`);
       await expect(legend("host.volumes", "label")).toHaveText(["/", "/data", "/mnt/models"]);
-      await expect(legend("host.volumes", "value")).toHaveText(["43%", "71%", "55%"]);
+      await expect(legend("host.volumes", "value")).toHaveText(["44%", "72%", "55%"]);
       await expect(legend("host.volumes", "detail")).toHaveText(["180 / 440 GiB", "5.1 / 7.1 TiB", "1.9 / 3.5 TiB"]);
       await expect(legend("host.disk", "label")).toHaveText(["Read", "Written"]);
+      await expect(legend("host.disk", "value")).toHaveText(["1.5 GiB/s", "0 B/s"]);
       await expect(legend("host.net", "label")).toHaveText(["Received", "Sent"]);
+      await expect(legend("host.net", "value")).toHaveText(["96 KiB/s", "4 KiB/s"]);
       await expect.poll(() => asked.flatMap(({ keys }) => keys)).toContain("host.vol.mnt-models.fill");
       expect(asked.every(({ keys }) => keys.length <= 16)).toBe(true);
 
@@ -902,6 +904,7 @@ test.describe("the Monitor", () => {
       await expect(value("host.volumes")).toHaveText("n/a");
       await expect(value("host.net")).toHaveText("n/a");
       await expect(legend("host.volumes", "value")).toHaveText(["n/a", "n/a", "n/a"]);
+      await expect(legend("host.net", "value")).toHaveText(["n/a", "n/a"]);
     });
 
     test("the Disk chip opens the Monitor at Disk space while the server says how full it is", async ({ page }) => {

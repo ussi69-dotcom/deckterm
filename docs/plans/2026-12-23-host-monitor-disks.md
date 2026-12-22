@@ -8,7 +8,7 @@ Design: [2026-12-23-host-monitor-disks-design.md](2026-12-23-host-monitor-disks-
 
 1. **`backend/services/host-monitor-disks.ts`** (new). Two readers. `createVolumeReader` takes the filesystems out of
    the mount table (`volumeMounts`), asks each with one `statfs` that is given up after 2 seconds and not repeated
-   while it hangs, and names it for the history (`volumeId`). `createFlowReader` turns the kernel's counters of
+   while its device hangs, and names it for the history (`volumeId`). `createFlowReader` turns the kernel's counters of
    disks and adapters into four rates. The names of devices and adapters stay in this file.
 2. **`backend/services/host-monitor-types.ts`.** Four rates in `HostReading` (`HostFlows`), `HostVolume` and
    `HostVolumes`, `volumes` in the summary, and the kind `bytesPerS` for a series.
@@ -36,8 +36,7 @@ Design: [2026-12-23-host-monitor-disks-design.md](2026-12-23-host-monitor-disks-
   change when the other is mounted, and its line would go on under another name. So every mount point that is more
   than small letters, digits and slashes carries the hash, and so does `/root`.
 - **Of two mounts on one place the later one counts**: `statfs` answers for that one.
-- **When one of two sums went down neither has a rate.** The counters began again; the other sum's growth would be
-  a guess.
+- **When a counter went down neither way has a rate.** It began again; the growth of the others would be a guess.
 - **A read that failed does not end the measuring**: the next rate is a mean over the longer time, up to ten intervals.
 - **The panel says the fullest filesystem, the legend all of them.** The header has room for one.
 - **The sizes stand only beside the values of now**, never beside a moment of the past under the cursor.
@@ -47,6 +46,28 @@ Design: [2026-12-23-host-monitor-disks-design.md](2026-12-23-host-monitor-disks-
 - **In a wide window the three panels are a row of their own.** Six in the column beside the cards' panels would be
   twice as high as those.
 - **The panel the Disk chip asks for comes with the first answer**; the view remembers the wish until then.
+
+## After the review
+
+A second reader went through the change. Accepted, each with a test:
+
+- **Ids.** The hash stands behind an underscore, so an id with one is never the plain id of another mount point; of two
+  mount points whose hashes begin alike only the first is told.
+- **Reads of the filesystems.** Only the newest read counts, not only those since the last stop. A hanging `statfs` is
+  remembered by its device. A read carries the time of the sample that chose its minute. One that fails makes the
+  filesystems unknown, and the log does not repeat the error's text. A list from the future of a clock that was set
+  back does not count.
+- **The mount table.** Nothing below a folder that was mounted over later is shown. The root is left out of this rule: on
+  a usual system what was mounted during the start stands before it and can be reached.
+- **Rates.** The counters are compared name by name and as whole numbers of 64 bits, so one that began again is noticed
+  although the sum grew. A new name in the file is looked up at once. A file without an end of its last line was cut.
+  A read stops at its bound. Every start has a new reader, so no rate is a mean over a stop.
+- **The page.** Without the cursor the legends of the traffic come from the summary, as the headers do. The share of a
+  filesystem is rounded up as `df` does.
+- **The store's test** has a different figure in every minute and one minute without.
+
+Not changed, and now among the design's limits: the example mode's CPU, memory and load are the machine's own; on a
+server without cards a Disk chip that became a way in stays one when the filesystems cease to be told.
 
 ## Tests
 

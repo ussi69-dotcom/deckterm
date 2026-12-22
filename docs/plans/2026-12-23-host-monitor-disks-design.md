@@ -39,21 +39,28 @@ From the mount table (`/proc/self/mounts`):
 - not `/boot`, anything below it, or `/efi` (small parts that only start the server);
 - one per device, its shortest mount point, of equals the first: two mounts of one device are one
   room;
-- of two mounts on one place only the later one, which is the one that can be reached;
+- of two mounts on one place only the later one, which is the one that can be reached; so nothing below
+  a folder that a later line of the table mounted over. The root is no such folder: what was mounted
+  while the system started can stand before it in the table;
 - sorted by mount point, at most 12.
 
 Each is asked with one `statfs`, all side by side. The share is the one `df` shows: used, of used
-and what an ordinary account can still use. The sizes are the filesystem's whole and what is used
-of it.
+and what an ordinary account can still use. The summary and the history keep it with two decimals. The sizes are
+the filesystem's whole and what is used of it.
 
 **Bounds.** The mount table is read up to 1 MiB; a table that reaches it was cut and says nothing. A
 `statfs` is given up after 2 seconds: a disk that does not answer holds nothing up. That call cannot
-be taken back, so the filesystem is not asked again until the old call has come back: at most one
-hanging call per filesystem. One that fails, is late or has no blocks is left out this time.
+be taken back, so the device is not asked again until the old call has come back, also when its shortest
+mount point is another one by then: at most one hanging call per device. One that fails, is late or has
+no blocks is left out this time.
+
+**Only the newest read counts.** An older one that comes back later, or after a stop, is dropped. When the
+newest one fails as a whole the filesystems are not known, and the log says that without the error's own text,
+which could name a mount point.
 
 **"Once a minute" is by the clock**: with the first sample of every minute. Samples come a little
 later than their interval, so "a minute after the read before" would now and then leave a minute of
-the history without a figure, and a hole in the line.
+the history without a figure, and a hole in the line. A read carries the time of the sample that asked for it.
 
 ### Flows, with every sample of the server
 
@@ -65,17 +72,20 @@ the history without a figure, and a hole in the line.
   `device` in `/sys/class/net/<name>/`. The loopback, bridges, container pairs, tunnels, bonds and
   VLANs have none.
 
-Which names have a device is looked up at most once a minute. Each file is read up to 1 MiB.
+Which names have a device is looked up at most once a minute, and at once when the file has a name that was
+not there at the last look; a name that went away needs none. Each file is read up to 1 MiB.
 
-A rate is the growth of a sum over the time between two reads, by a clock that nobody sets. There is
-none ("not known", never zero):
+The counters have 64 bits, more than a JavaScript number holds exactly, so the growth of each one is taken in
+whole numbers of any size. A rate is the sum of these growths over the time between two reads, by a clock that
+nobody sets. There is none ("not known", never zero):
 
-- at the first read;
-- when one of the two sums went down: the counters began again, so the other one's growth is none either;
+- at the first read, also the first one after a stop: every start has a new reader;
+- when any counter of a disk or an adapter went down: it began again, and the sum of the others could hide that.
+  Neither way has a rate then, and the next one counts from here;
 - when a disk or an adapter came or went;
 - when the time between is not positive or more than ten intervals;
-- when the file cannot be read, was cut or does not fit. The read before stays, so the next rate is
-  a mean over the longer time;
+- when the file cannot be read, was cut (it reaches 1 MiB, or its last line has no end) or does not fit. The
+  read before stays, so the next rate is a mean over the longer time;
 - when there is no such disk or adapter at all.
 
 Disks that are there and do nothing have a rate of 0.
@@ -93,8 +103,8 @@ to nobody else. No route changes, and `GET /api/stats` with the chip's own numbe
 - `HostReading` has `diskReadBytesPerS`, `diskWrittenBytesPerS`, `netReceivedBytesPerS`,
   `netSentBytesPerS`.
 - The summary has `volumes`: `{ atMs, list }` with `id`, `mount`, `totalBytes`, `usedBytes` and
-  `fillPercent` each. Null before the first read, where the mount table cannot be read, and when the
-  newest read is older than three minutes.
+  `fillPercent` each. Null before the first read, where the mount table cannot be read, after a read that
+  failed, and when the newest read is older than three minutes or, after the clock was set back, lies in the future.
 
 ## History
 
@@ -105,9 +115,11 @@ to nobody else. No route changes, and `GET /api/stats` with the chip's own numbe
 
 **The id** of a volume is made from its mount point alone: `root` for `/`, else the mount point in lower
 case with hyphens (`/mnt/models` is `mnt-models`), at most 32 characters. When the mount point is more
-than plain small letters, digits and slashes, or is too long, a hyphen and six digits of its SHA-256
-follow; so do they for `/root`. So no two mount points share an id, and an id is the same after a
-restart, whatever else is mounted then.
+than plain small letters, digits and slashes, or is too long, an underscore and six digits of its SHA-256
+follow (`/Data` is `data_d33637`); so do they for `/root`. No plain id has an underscore, so one with a hash is
+never the plain one of another mount point. An id is the same after a restart, whatever else is mounted then.
+Two hashes can begin with the same six digits: of two such mount points only the first one is shown, so that
+there are never two figures under one key.
 
 A series that comes once a minute uses what the engines' figures use: in the raw hour a figure also
 stands in the steps after it for as long as the next one may take. Its samples are kept a minute
@@ -121,6 +133,8 @@ figure, because there is a read in every minute.
   column beside the cards', the three are a row of their own below both.
 - A panel is there when the summary carries its field, so an older server has none of them. A figure
   that is null reads "n/a".
+- The share of a filesystem as text is rounded up to a whole percent, as GNU `df` does: 71.23 reads "72%", 0 reads
+  "0%". So it is in the header, in the legend and under the cursor.
 - Sizes and rates have at most three digits before the point ("5.2 / 7.3 TiB", "1.5 GiB/s"); the axis of
   a rate has one unit for all its labels.
 - The lines have no mark; the legend shows each line's own pattern, as in the engines' panel. They are in the
@@ -128,13 +142,15 @@ figure, because there is a read in every minute.
   same.
 - A filesystem that comes or goes changes the lines, as an engine's port does. While the server cannot
   say how full they are, the lines and their names stay and the values read "n/a".
-- Under the cursor the legend shows the share of that moment, without the sizes, which are those of now.
+- Without the cursor the legends of the three panels show what the summary says, as the headers do, so that the two
+  never disagree. Under the cursor they show the history: the share or the rate of that moment, without the sizes,
+  which are those of now.
 - The toolbar's **Disk chip** opens the Monitor at "Disk space", like the CPU and RAM chips, but only while the
   summary gives at least one filesystem.
 
 ## Example figures
 
-With `DECKTERM_HOST_MONITOR=synthetic` the figures are a fixed function of time and never this server's own: three
+With `DECKTERM_HOST_MONITOR=synthetic` the figures of this slice are a fixed function of time and never this server's own: three
 filesystems, of which `/data` fills slowly over a day; the model is read from disk while the example
 cards load it, and its answers go over the network while they serve.
 
@@ -150,21 +166,28 @@ cards load it, and its answers go over the network while they serve.
   (native NVMe multipath) can be counted on both.
 - The rates are means over one sample interval; a shorter peak is not seen.
 - On a server without cards the toolbar asks once. When that one answer comes before the first read
-  of the filesystems, the Disk chip stays a plain chip until the page is loaded anew.
+  of the filesystems, the Disk chip stays a plain chip until the page is loaded anew. The other way round, a chip
+  that became a way in stays one when the filesystems cease to be told later.
+- In the example mode the CPU, the memory and the load are the machine's own, as before this slice; only the figures
+  of this slice are example figures there.
 
 ## Tests
 
 No test reads the machine it runs on: files and folders stand in for `/proc` and `/sys`, `statfs` and the clock
 are the tests' own, and every mount point, disk and adapter in them is made up.
 
-- The mount table: every rule above, escapes, a covered mount, a cut table, 13 filesystems.
-- `statfs`: a worked example, late, failing, without blocks, one that is still pending.
-- Ids: root, slashes, other characters, too long, mount points that look alike.
-- Flows: the first read, steady growth, a sum that went down, names that changed, a long gap, no file, a cut
-  one, no hardware, partitions and virtual adapters not counted, the look-up at most once a minute.
-- The service: the summary's fields, the rhythm, a line without holes for several intervals, old volumes,
-  nothing written after a stop, the pause, and an example mode that never calls the real readers.
-- The store: an hour of a series with one figure a minute.
+- The mount table: every rule above, escapes, a covered mount, a covered folder above one, a cut table, 13
+  filesystems.
+- `statfs`: a worked example, late, failing, without blocks, one that is still pending, also at another mount point.
+- Ids: root, slashes, other characters, too long, mount points that look alike, two with the same id.
+- Flows: the first read, steady growth, a counter that went down, also where the sum hides it, very large counters,
+  names that changed, a long gap, no file, a cut one, the bound, no hardware, partitions and virtual adapters not
+  counted, when the names are looked up.
+- The service: the summary's fields, the rhythm, a line without holes for several intervals, old volumes and ones
+  from the future, reads that come back in another order or fail, nothing written after a stop, no rate at a new
+  start, the pause, and an example mode that never calls the real readers.
+- The store: an hour of a series with one figure a minute; fifteen different figures with one minute left out, in
+  the samples, the minutes and the quarters.
 - The routes: told to those who may read, to nobody else.
 - The page: the panels with and without the fields, lines per filesystem, the formats, one that comes and
   goes, the Disk chip; in the browser the three panels with example data, on a desktop and on a phone.

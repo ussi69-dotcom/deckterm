@@ -97,6 +97,9 @@
   const inKilowatts = (watts) => Math.round(watts) >= 1000;
 
   const percentText = orMissing((value) => `${Math.round(value)}%`);
+  // How full a filesystem is, up to the next whole percent as df tells it; a
+  // hundredth is the finest share there is.
+  const fillText = orMissing((value) => `${Math.ceil(Math.round(value * 100) / 100)}%`);
   const bytesText = orMissing((value) => `${gib(value)} GiB`);
   const wattsText = orMissing((value) =>
     inKilowatts(value) ? `${(value / 1000).toFixed(2)} kW` : `${Math.round(value)} W`,
@@ -442,27 +445,33 @@
   const volumesNow = (summary) => (Array.isArray(summary?.volumes?.list) ? summary.volumes.list : []);
   const volumeSizes = ({ usedBytes, totalBytes }) => sizePair(usedBytes, totalBytes);
 
-  // Two lines, in and out; the value now is both together. fields: of HostReading.
-  const flowPanel = ({ keys, fields, ...panel }) => ({
+  // Two lines, in and out; the value now is both together. lines: of each its
+  // key, its name and its field of HostReading.
+  const flowPanel = ({ lines, ...panel }) => ({
     ...panel,
     format: flowText,
-    keys: () => Object.keys(keys),
-    labels: keys,
-    told: ({ host }) => fields.some((field) => host?.[field] !== undefined),
+    keys: () => lines.map(({ key }) => key),
+    labels: Object.fromEntries(lines.map(({ key, label }) => [key, label])),
+    told: ({ host }) => lines.some(({ field }) => host?.[field] !== undefined),
     now: ({ host }) => {
-      const [first, second] = fields.map((field) => known(host?.[field]));
+      const [first, second] = lines.map(({ field }) => known(host?.[field]));
       return first === null || second === null ? NOT_REPORTED : `Total ${flowText(first + second)}`;
     },
+    lineNow: (summary, key) => ({
+      text: flowText(summary?.host?.[lines.find((line) => line.key === key)?.field]),
+      detail: "",
+    }),
   });
 
   // The server's panels that an older server has no figures for. told: whether
-  // this one has; keys: the lines, volumes being the filesystems to draw.
+  // this one has; keys: the lines, volumes being the filesystems to draw; lineNow:
+  // what the summary says of one line, so that the legend agrees with the header.
   const EXTRA_PANELS = [
     {
       series: "host.volumes",
       title: "Disk space",
       sentence: "How full each of the server's filesystems is.",
-      format: percentText,
+      format: fillText,
       keys: (volumes) => volumes.map(volumeKey),
       told: ({ volumes }) => volumes !== undefined,
       // The legend has them all.
@@ -470,26 +479,34 @@
         const list = volumesNow(summary);
         if (list.length === 0) return NOT_REPORTED;
         const fullest = list.reduce((most, volume) => (volume.fillPercent > most.fillPercent ? volume : most));
-        const fill = percentText(fullest.fillPercent);
+        const fill = fillText(fullest.fillPercent);
         return list.length > 1 ? `Fullest ${fill} · ${fullest.mount}` : `${fill} · ${volumeSizes(fullest)}`;
+      },
+      // A share, and its sizes beside it.
+      lineNow: (summary, key) => {
+        const volume = volumesNow(summary).find((each) => volumeKey(each) === key);
+        return { text: fillText(volume?.fillPercent), detail: volume ? volumeSizes(volume) : "" };
       },
     },
     flowPanel({
       series: "host.disk",
       title: "Disk activity",
       sentence: "What is read from and written to all disks together.",
-      keys: { "host.disk.read": "Read", "host.disk.written": "Written" },
-      fields: ["diskReadBytesPerS", "diskWrittenBytesPerS"],
+      lines: [
+        { key: "host.disk.read", label: "Read", field: "diskReadBytesPerS" },
+        { key: "host.disk.written", label: "Written", field: "diskWrittenBytesPerS" },
+      ],
     }),
     flowPanel({
       series: "host.net",
       title: "Network",
       sentence: "What all network adapters together receive and send.",
-      keys: { "host.net.received": "Received", "host.net.sent": "Sent" },
-      fields: ["netReceivedBytesPerS", "netSentBytesPerS"],
+      lines: [
+        { key: "host.net.received", label: "Received", field: "netReceivedBytesPerS" },
+        { key: "host.net.sent", label: "Sent", field: "netSentBytesPerS" },
+      ],
     }),
   ];
-  const [VOLUMES_PANEL] = EXTRA_PANELS;
 
   const extraPanels = (summary) => (summary ? EXTRA_PANELS.filter((panel) => panel.told(summary)) : []);
 
@@ -559,7 +576,7 @@
 
   // max null: the top follows the values, with room above them and the limit.
   function axisFor(panel, { summary, mode }) {
-    if (panel.format === percentText) return { min: 0, max: 100 };
+    if (panel.format === percentText || panel.format === fillText) return { min: 0, max: 100 };
     if (panel.series === "host.mem") return { min: 0, max: positive(summary?.host?.memoryTotalBytes) };
     if (panel.series === "gpus.temp") return { min: COLDEST_C, max: null };
     if (panel.series !== "gpus.mem") return { min: 0, max: null };
@@ -604,19 +621,14 @@
     });
   }
 
-  // What the summary says of a line's volume now: its share, and its sizes beside it.
-  function volumeNow(summary, key) {
-    const volume = volumesNow(summary).find((each) => volumeKey(each) === key);
-    return { text: percentText(volume?.fillPercent), detail: volume ? volumeSizes(volume) : "" };
-  }
-
-  // index: the step under the cursor, or null for the newest values. span: the
+  // index: the step under the cursor, or null for the newest values, which a panel
+  // with lineNow takes from the summary and the others from the history. span: the
   // lowest and highest value of that step where it covers several samples.
   // summary, runs: for the names of the engines. volumes: the filesystems the
   // keys are of; detail: what more there is to say of one now.
   function legendFor(panel, { keys, history, index = null, summary = null, runs = null, volumes = [] }) {
     return linesOf(panel, { keys, history, summary, runs, volumes }).map(({ key, card, label, style, title = "", sample = "" }) => {
-      const now = index === null && panel === VOLUMES_PANEL ? volumeNow(summary, key) : null;
+      const now = index === null ? panel.lineNow?.(summary, key) : null;
       const row = index ?? newestIndex(history, key);
       const line = lineOf(history, key);
       const low = panel.format(row === null ? null : line?.min?.[row]);

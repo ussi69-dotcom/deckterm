@@ -33,10 +33,13 @@ const mountLine = (device: string, mount: string, type = "ext4") =>
   `${device} ${mount} ${type} rw,relatime 0 0`;
 const table = (...lines: string[]) => lines.join("\n") + "\n";
 
+/** Where the filesystems of a mount table are that count. */
+const mountsOf = (text: string) => volumeMounts(text).map(({ mount }) => mount);
+
 describe("which filesystems count", () => {
   test("those on a /dev device, sorted by their mount point", () => {
     expect(
-      volumeMounts(
+      mountsOf(
         table(
           mountLine("proc", "/proc", "proc"),
           mountLine("tmpfs", "/run", "tmpfs"),
@@ -53,7 +56,7 @@ describe("which filesystems count", () => {
 
   test("no loop device, no image of a disc, nothing that only starts the server", () => {
     expect(
-      volumeMounts(
+      mountsOf(
         table(
           mountLine("/dev/sda2", "/"),
           mountLine("/dev/loop3", "/snap/example/1", "ext4"),
@@ -71,7 +74,7 @@ describe("which filesystems count", () => {
 
   test("one line per device: its shortest mount point, of equals the first", () => {
     expect(
-      volumeMounts(
+      mountsOf(
         table(
           mountLine("/dev/sda2", "/var/lib/example"),
           mountLine("/dev/sda2", "/"),
@@ -85,7 +88,7 @@ describe("which filesystems count", () => {
 
   test("a mount point that another mount covers is the newer one's", () => {
     expect(
-      volumeMounts(
+      mountsOf(
         table(
           mountLine("/dev/sdb1", "/data"),
           mountLine("/dev/sdb1", "/mnt/models"),
@@ -97,9 +100,33 @@ describe("which filesystems count", () => {
     ).toEqual(["/mnt/models", "/work"]);
   });
 
+  test("so is one below a folder that another mount covers later", () => {
+    expect(
+      mountsOf(
+        table(
+          mountLine("/dev/sdb1", "/mnt/data"),
+          mountLine("/dev/sdb1", "/var/lib/example"),
+          mountLine("/dev/sdc1", "/work/a/b"),
+          mountLine("/dev/sdd1", "/mnt2/data"),
+          mountLine("/dev/sde1", "/mnt"),
+          mountLine("tmpfs", "/work", "tmpfs"),
+          // Mounted on the folder that is there now.
+          mountLine("/dev/sdf1", "/mnt/models"),
+        ),
+      ),
+    ).toEqual(["/mnt", "/mnt/models", "/mnt2/data", "/var/lib/example"]);
+  });
+
+  test("a root that stands behind them in the table covers nothing", () => {
+    // What was mounted while the system started can stand before it.
+    expect(
+      mountsOf(table(mountLine("/dev/sdb1", "/data"), mountLine("/dev/sda2", "/"))),
+    ).toEqual(["/", "/data"]);
+  });
+
   test("the escapes of a mount point are decoded", () => {
     expect(
-      volumeMounts(table(mountLine("/dev/sdb1", "/mnt/my\\040disk\\011a\\134b"))),
+      mountsOf(table(mountLine("/dev/sdb1", "/mnt/my\\040disk\\011a\\134b"))),
     ).toEqual(["/mnt/my disk\ta\\b"]);
   });
 
@@ -107,10 +134,10 @@ describe("which filesystems count", () => {
     const thirteen = Array.from({ length: 13 }, (_, i) =>
       mountLine(`/dev/vda${i + 1}`, `/data/${String(12 - i).padStart(2, "0")}`),
     );
-    const mounts = volumeMounts(table("", "/dev/sda1", ...thirteen));
+    const mounts = mountsOf(table("", "/dev/sda1", ...thirteen));
     expect(mounts).toHaveLength(12);
     expect([mounts[0], mounts.at(-1)]).toEqual(["/data/00", "/data/11"]);
-    expect(volumeMounts("")).toEqual([]);
+    expect(mountsOf("")).toEqual([]);
   });
 });
 
@@ -125,12 +152,12 @@ describe("the id of a volume", () => {
   });
 
   test("what loses more than its slashes gets six digits of its hash", () => {
-    expect(volumeId("/mnt/My Disk")).toBe("mnt-my-disk-" + sha("/mnt/My Disk"));
-    expect(volumeId("/Data")).toBe("data-" + sha("/Data"));
-    expect(volumeId("/data_1/")).toBe("data-1-" + sha("/data_1/"));
-    expect(volumeId("/\u017e")).toBe(sha("/\u017e"));
+    expect(volumeId("/mnt/My Disk")).toBe("mnt-my-disk_" + sha("/mnt/My Disk"));
+    expect(volumeId("/Data")).toBe("data_" + sha("/Data"));
+    expect(volumeId("/data_1/")).toBe("data-1_" + sha("/data_1/"));
+    expect(volumeId("/\u017e")).toBe("_" + sha("/\u017e"));
     const long = "/" + "a".repeat(31) + "/bcd";
-    expect(volumeId(long)).toBe("a".repeat(31) + "-" + sha(long));
+    expect(volumeId(long)).toBe("a".repeat(31) + "_" + sha(long));
     expect(volumeId("/" + "a".repeat(32))).toBe("a".repeat(32));
   });
 
@@ -139,11 +166,19 @@ describe("the id of a volume", () => {
     const ids = alike.map(volumeId);
     expect(new Set(ids).size).toBe(alike.length);
     expect(ids[0]).toBe("root");
-    expect(ids[1]).toBe("root-" + sha("/root"));
+    expect(ids[1]).toBe("root_" + sha("/root"));
     // Each depends on its own mount point alone, so it is the same after a
     // restart and when the other one comes or goes.
     expect(ids[2]).toBe("mnt-models");
-    expect(ids[3]).toBe("mnt-models-" + sha("/mnt-models"));
+    expect(ids[3]).toBe("mnt-models_" + sha("/mnt-models"));
+  });
+
+  test("one with a hash is never the plain one of another mount point", () => {
+    for (const [mount, folder] of [["/Data", "/data/"], ["/root", "/root/"], ["/\u017e", "/"]] as const) {
+      const other = folder + sha(mount);
+      expect(volumeId(other)).toBe(other.slice(1).replaceAll("/", "-"));
+      expect(volumeId(mount)).not.toBe(volumeId(other));
+    }
   });
 
   test("its series fits what a history request may name", () => {
@@ -165,10 +200,9 @@ describe("reading how full they are", () => {
     const timers = new Map<number, () => void>();
     let nowMs = T0;
     let next = 1;
-    const read = createVolumeReader({
+    const reader = createVolumeReader({
       procRoot: root,
       statfs,
-      now: () => nowMs,
       setTimer: (fn, ms) => {
         expect(ms).toBe(2_000);
         timers.set(next, fn);
@@ -180,7 +214,7 @@ describe("reading how full they are", () => {
       for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 0));
     };
     return {
-      read,
+      read: () => reader(nowMs),
       timers,
       settle,
       later: (ms: number) => (nowMs += ms),
@@ -264,6 +298,58 @@ describe("reading how full they are", () => {
     expect(h.timers.size).toBe(0);
   });
 
+  test("a disk that hangs is not asked a second time at another mount point", async () => {
+    put("self/mounts", table(mountLine("/dev/sda2", "/"), mountLine("/dev/sdb1", "/mnt/models")));
+    const asked: string[] = [];
+    let release!: (value: typeof room) => void;
+    const h = setup((mount) => {
+      asked.push(mount);
+      return mount === "/mnt/models" ? new Promise((resolve) => (release = resolve)) : Promise.resolve(room);
+    });
+    const first = h.read();
+    await h.settle();
+    h.giveUp();
+    await first;
+    // The same disk has a shorter mount point now.
+    put(
+      "self/mounts",
+      table(mountLine("/dev/sda2", "/"), mountLine("/dev/sdb1", "/mnt/models"), mountLine("/dev/sdb1", "/data")),
+    );
+    expect((await h.read())!.list.map(({ mount }) => mount)).toEqual(["/"]);
+    expect(asked).toEqual(["/", "/mnt/models", "/"]);
+    release(room);
+    await h.settle();
+    expect((await h.read())!.list.map(({ mount }) => mount)).toEqual(["/", "/data"]);
+  });
+
+  test("another disk at the mount point of one that hangs is asked", async () => {
+    put("self/mounts", table(mountLine("/dev/sdb1", "/data")));
+    let hangs = true;
+    const h = setup(() => (hangs ? new Promise(() => {}) : Promise.resolve(room)));
+    const first = h.read();
+    await h.settle();
+    h.giveUp();
+    await first;
+    hangs = false;
+    put("self/mounts", table(mountLine("/dev/sdc1", "/data")));
+    expect((await h.read())!.list.map(({ mount }) => mount)).toEqual(["/data"]);
+  });
+
+  test("of two with the same id only the first one is told, also while it says nothing", async () => {
+    // Two names whose hashes begin with the same six digits.
+    const [first, second] = ["/mnt/dAtaSETexAMPle", "/mnt/daTaSeTeXaMple"];
+    expect(volumeId(second!)).toBe(volumeId(first!));
+    put("self/mounts", table(mountLine("/dev/sdc1", second!), mountLine("/dev/sdb1", first!)));
+    let fails = false;
+    const h = setup(async (mount) => {
+      if (fails && mount === first) throw new Error("input/output error");
+      return room;
+    });
+    expect((await h.read())!.list.map(({ mount }) => mount)).toEqual([first!]);
+    fails = true;
+    expect((await h.read())!.list).toEqual([]);
+  });
+
   test("without a whole mount table nothing is known, and nothing is asked", async () => {
     const h = setup(() => {
       throw new Error("not to be asked");
@@ -286,7 +372,8 @@ describe("what goes to the disks and over the network", () => {
   };
 
   // name -> [sectors read, sectors written].
-  const disks = (counters: Record<string, [number, number]>) =>
+  type Pairs = Record<string, [number | bigint, number | bigint]>;
+  const disks = (counters: Pairs) =>
     put(
       "proc/diskstats",
       table(
@@ -297,7 +384,7 @@ describe("what goes to the disks and over the network", () => {
       ),
     );
   // name -> [bytes received, bytes sent].
-  const adapters = (counters: Record<string, [number, number]>) =>
+  const adapters = (counters: Pairs) =>
     put(
       "proc/net/dev",
       table(
@@ -364,7 +451,7 @@ describe("what goes to the disks and over the network", () => {
     });
   });
 
-  test("no rate over a sum that went down, and the next one counts from there", () => {
+  test("no rate when a counter went down, and the next one counts from there", () => {
     hardware("block/sda", "class/net/eth0");
     disks({ sda: [1_000, 1_000] });
     adapters({ eth0: [0, 0] });
@@ -378,20 +465,59 @@ describe("what goes to the disks and over the network", () => {
     expect(h.after(INTERVAL)).toMatchObject({ diskReadBytesPerS: (100 * 512) / 5, diskWrittenBytesPerS: 0 });
   });
 
+  test("one that began again is noticed although the sums did not go down", () => {
+    hardware("block/sda", "block/sdb", "class/net/eth0", "class/net/enp3s0");
+    disks({ sda: [5_000, 5_000], sdb: [100, 100] });
+    adapters({ eth0: [1_000, 1_000], enp3s0: [1_000, 1_000] });
+    const h = setup();
+    h.read();
+    disks({ sda: [0, 5_000], sdb: [9_000, 100] });
+    adapters({ eth0: [0, 0], enp3s0: [2_000, 2_000] });
+    expect(h.after(INTERVAL)).toEqual(NOTHING);
+    disks({ sda: [10, 5_000], sdb: [9_000, 100] });
+    adapters({ eth0: [500, 0], enp3s0: [2_500, 2_000] });
+    expect(h.after(INTERVAL)).toEqual({
+      diskReadBytesPerS: 1_024,
+      diskWrittenBytesPerS: 0,
+      netReceivedBytesPerS: 200,
+      netSentBytesPerS: 0,
+    });
+  });
+
+  test("a small growth of a very large counter is told exactly", () => {
+    hardware("block/sda", "class/net/eth0", "class/net/enp3s0");
+    const large = 2n ** 63n;
+    disks({ sda: [large, large] });
+    adapters({ eth0: [large, 0], enp3s0: [large + 1n, 0] });
+    const h = setup();
+    h.read();
+    disks({ sda: [large + 10n, large + 1n] });
+    adapters({ eth0: [large + 5n, 0], enp3s0: [large + 11n, 0] });
+    expect(h.after(INTERVAL)).toEqual({
+      diskReadBytesPerS: 1_024,
+      diskWrittenBytesPerS: 102.4,
+      netReceivedBytesPerS: 3,
+      netSentBytesPerS: 0,
+    });
+  });
+
   test("no rate when a disk or an adapter came or went", () => {
     hardware("block/sda", "block/sdb", "class/net/eth0", "class/net/enp3s0");
     disks({ sda: [100, 100] });
     adapters({ eth0: [100, 100], enp3s0: [100, 100] });
     const h = setup();
     h.read();
-    // sdb is noticed when the names are looked up again.
+    // sdb is counted from the first read that names it.
     disks({ sda: [200, 200], sdb: [9_000, 9_000] });
     adapters({ eth0: [9_000, 9_000] });
-    expect(h.after(INTERVAL)).toMatchObject({ diskReadBytesPerS: (100 * 512) / 5, netReceivedBytesPerS: null });
-    for (let i = 0; i < 10; i++) h.after(INTERVAL);
-    expect(h.after(INTERVAL)).toMatchObject({ diskReadBytesPerS: null, netReceivedBytesPerS: 0 });
-    disks({ sda: [300, 200], sdb: [9_000, 9_000] });
-    expect(h.after(INTERVAL).diskReadBytesPerS).toBe((100 * 512) / 5);
+    expect(h.after(INTERVAL)).toEqual(NOTHING);
+    disks({ sda: [300, 200], sdb: [9_100, 9_000] });
+    expect(h.after(INTERVAL)).toEqual({
+      diskReadBytesPerS: (200 * 512) / 5,
+      diskWrittenBytesPerS: 0,
+      netReceivedBytesPerS: 0,
+      netSentBytesPerS: 0,
+    });
   });
 
   test("no rate over a time that is too long, none at all or backwards", () => {
@@ -429,7 +555,53 @@ describe("what goes to the disks and over the network", () => {
     expect(other.after(INTERVAL)).toMatchObject({ diskReadBytesPerS: 1_024, netReceivedBytesPerS: 10 });
   });
 
-  test("which names have a device is looked up at most once a minute", () => {
+  test("a file whose last line has no end was cut, and does not change what the next rate counts from", () => {
+    hardware("block/sda", "class/net/eth0");
+    disks({ sda: [0, 0] });
+    adapters({ eth0: [0, 0] });
+    const h = setup();
+    h.read();
+    // Whole but for its end: the last number may have had more digits.
+    put("proc/diskstats", "   8 0 sda 1 2 50 3 4 5 50");
+    put("proc/net/dev", "  eth0:500 0 0 0 0 0 0 0 500");
+    expect(h.after(INTERVAL)).toEqual(NOTHING);
+    disks({ sda: [20, 0] });
+    adapters({ eth0: [100, 0] });
+    expect(h.after(INTERVAL)).toEqual({
+      diskReadBytesPerS: 1_024,
+      diskWrittenBytesPerS: 0,
+      netReceivedBytesPerS: 10,
+      netSentBytesPerS: 0,
+    });
+  });
+
+  test("a file is read up to a bound; one that reaches it says nothing", () => {
+    hardware("class/net/eth0");
+    const LINE = "eth0:0 0 0 0 0 0 0 0 0\n";
+    const ofSize = (bytes: number) => put("proc/net/dev", LINE + "\n".padStart(bytes - LINE.length, " "));
+    ofSize(1024 * 1024 - 1);
+    const h = setup();
+    h.read();
+    expect(h.after(INTERVAL).netReceivedBytesPerS).toBe(0);
+    ofSize(1024 * 1024);
+    expect(h.after(INTERVAL).netReceivedBytesPerS).toBeNull();
+  });
+
+  test("a name that went away is no reason to look them up again, a new one is", () => {
+    hardware("class/net/eth0");
+    adapters({ eth0: [0, 0], veth1a2b3c: [0, 0] });
+    const h = setup();
+    h.read();
+    // Only a look would notice this.
+    rmSync(join(root, "sys/class/net/eth0"), { recursive: true });
+    adapters({ eth0: [500, 0] });
+    expect(h.after(INTERVAL).netReceivedBytesPerS).toBe(100);
+    adapters({ eth0: [1_000, 0], docker0: [0, 0] });
+    expect(h.after(INTERVAL).netReceivedBytesPerS).toBeNull();
+    expect(h.after(INTERVAL).netReceivedBytesPerS).toBeNull();
+  });
+
+  test("which names have a device is looked up at most once a minute while they stay the same", () => {
     hardware("class/net/eth0");
     adapters({ eth0: [0, 0] });
     disks({ sda: [0, 0] });
