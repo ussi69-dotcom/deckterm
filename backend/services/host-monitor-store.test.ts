@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HostRun, HostSeriesInfo } from "./host-monitor-types";
+import type { HostRun, HostRunUsage, HostSeriesInfo } from "./host-monitor-types";
 import { HOST_MONITOR_FILE, createHostMonitorStore } from "./host-monitor-store";
 
 // A full hour, so that minute, quarter and merged steps all start here.
@@ -220,6 +220,125 @@ describe("minutes and quarters", () => {
   });
 });
 
+describe("the figures of a stretch", () => {
+  const S0 = T0 / 1000;
+  const MINUTE = 60_000;
+  /** A sample every 5 seconds from one moment until before another. */
+  const fill = (
+    store: ReturnType<typeof createHostMonitorStore>,
+    fromMs: number,
+    toMs: number,
+    value: number,
+  ) => {
+    for (let ms = fromMs; ms < toMs; ms += 5_000) store.record(T0 + ms, { a: value });
+  };
+
+  test("the mean weighs every minute by its samples; a series without a row is absent", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, MINUTE, 10);
+    fill(store, MINUTE, 1.5 * MINUTE, 40);
+    store.record(T0 + 3 * MINUTE, { late: 1 });
+    at(T0 + 2 * MINUTE);
+    const figures = store.figuresIn(["a", "late", "unknown"], S0, S0 + 120);
+    expect([...figures]).toEqual([["a", { avg: 20, max: 40, coveredS: 90 }]]);
+    expect(store.seriesCount()).toBe(2);
+  });
+
+  test("of a minute at an edge only the part inside the stretch counts", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, MINUTE, 10);
+    fill(store, MINUTE, 2 * MINUTE, 40);
+    fill(store, 2 * MINUTE, 3 * MINUTE, 1_000);
+    at(T0 + 3 * MINUTE);
+    const figures = (fromS: number, toS: number) =>
+      store.figuresIn(["a"], S0 + fromS, S0 + toS).get("a");
+    expect(figures(30, 90)).toEqual({ avg: 25, max: 40, coveredS: 60 });
+    expect(figures(45, 120)).toEqual({ avg: 34, max: 40, coveredS: 75 });
+    // A few seconds have the figures of their minute.
+    expect(figures(70, 85)).toEqual({ avg: 40, max: 40, coveredS: 15 });
+    expect(figures(0, 60)).toEqual({ avg: 10, max: 10, coveredS: 60 });
+    expect(figures(60, 60)).toBeUndefined();
+    expect(figures(120, 60)).toBeUndefined();
+  });
+
+  test("a gap is not covered", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, MINUTE, 10);
+    fill(store, 5 * MINUTE, 6 * MINUTE, 30);
+    at(T0 + 6 * MINUTE);
+    expect(store.figuresIn(["a"], S0, S0 + 360).get("a")).toEqual({
+      avg: 20,
+      max: 30,
+      coveredS: 120,
+    });
+    expect(store.figuresIn(["a"], S0 + 60, S0 + 300).size).toBe(0);
+  });
+
+  test("the minute that is still running is in it", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, 20_000, 10);
+    at(T0 + 20_000);
+    expect(store.figuresIn(["a"], S0, S0 + 20).get("a")).toEqual({ avg: 10, max: 10, coveredS: 20 });
+  });
+
+  test("what the minutes no longer reach comes from the quarters, and nothing counts twice", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, 15 * MINUTE, 10);
+    fill(store, 15 * MINUTE, 30 * MINUTE, 50);
+    fill(store, 30 * MINUTE, 35 * MINUTE, 90);
+    const whole = { avg: (15 * 10 + 15 * 50 + 5 * 90) / 35, max: 90, coveredS: 2_100 };
+    const figures = () => {
+      const { avg, ...rest } = store.figuresIn(["a"], S0, S0 + 2_100).get("a")!;
+      return { avg: Math.round(avg * 1e6) / 1e6, ...rest };
+    };
+    const expected = { ...whole, avg: Math.round(whole.avg * 1e6) / 1e6 };
+    at(T0 + 35 * MINUTE);
+    expect(figures()).toEqual(expected);
+    // Ten minutes, and then all of them, are older than 48 hours: before and after they went.
+    for (const age of [10 * MINUTE, 40 * MINUTE]) {
+      at(T0 + 2 * DAY + age);
+      expect(figures()).toEqual(expected);
+      expect(store.prune()).toBeGreaterThan(0);
+      expect(figures()).toEqual(expected);
+    }
+    // Part of a quarter has the quarter's mean.
+    expect(store.figuresIn(["a"], S0 + 300, S0 + 1_200).get("a")).toEqual({
+      avg: (600 * 10 + 300 * 50) / 900,
+      max: 50,
+      coveredS: 900,
+    });
+  });
+
+  test("an interval that does not divide a minute covers all of it, and never more than the stretch", () => {
+    const store = createHostMonitorStore({
+      dir: null,
+      intervalMs: 45_000,
+      now: () => T0 + 30 * MINUTE,
+    });
+    for (let i = 0; i < 40; i++) store.record(T0 + i * 45_000, { a: 1 });
+    const covered = (lengthS: number) =>
+      store.figuresIn(["a"], S0, S0 + lengthS).get("a")!.coveredS;
+    expect(covered(1_800)).toBe(1_800);
+    // Two of its samples fell into the first minute.
+    expect(covered(60)).toBe(60);
+    expect(covered(1)).toBe(1);
+  });
+
+  test("rows written with a shorter interval do not outweigh the others", () => {
+    const every = (intervalMs: number) =>
+      createHostMonitorStore({ dir, intervalMs, now: () => T0 + 2 * MINUTE });
+    const before = every(1_000);
+    for (let i = 0; i < 60; i++) before.record(T0 + i * 1_000, { a: 0 });
+    before.close();
+    const after = every(5_000);
+    fill(after, MINUTE, 2 * MINUTE, 100);
+    const { avg, coveredS } = after.figuresIn(["a"], S0, S0 + 120).get("a")!;
+    expect(avg).toBeGreaterThan(45);
+    expect(coveredS).toBe(120);
+    after.close();
+  });
+});
+
 test("at most 256 series are kept; further ones are ignored and counted", () => {
   const { store, at } = memoryStore();
   const values: Record<string, number> = {};
@@ -285,14 +404,23 @@ describe("runs", () => {
     endedAtS,
     endedUnseen: endedAtS !== null,
     peakMemoryBytes: null,
+    usage: null,
   });
+  const USAGE: HostRunUsage = {
+    utilPercent: 60.5,
+    powerW: 400,
+    energyWh: 11.67,
+    hottestC: null,
+    coveredS: 45,
+    lengthS: 50,
+  };
   const save = (store: ReturnType<typeof createHostMonitorStore>, ...runs: HostRun[]) =>
     store.saveRuns({ runs, unread: [], listAtMs: T0 });
 
   test("a reopened file keeps the runs, the unread stretches and the time of the last list", () => {
     const first = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
     expect(first.lastListAtMs()).toBeNull();
-    const ended = run("c:a", S0 - 100, S0 - 50);
+    const ended = { ...run("c:a", S0 - 100, S0 - 50), usage: USAGE };
     const open = run("c:b", S0 - 60, null);
     first.saveRuns({
       runs: [run("c:a", S0 - 100, null), open],
@@ -439,6 +567,34 @@ describe("runs", () => {
       expect(ids(2)).toEqual(["c:good", "c:open"]);
       store.close();
     });
+  });
+
+  test("a run of a file from before the usage has none, and one that does not fit is dropped, not its run", () => {
+    const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    const ended = { ...run("c:a", S0 - 100, S0 - 50), usage: USAGE };
+    save(store, ended);
+    const answerAfter = (change: string) => {
+      save(store, ended);
+      const db = new Database(join(dir, HOST_MONITOR_FILE));
+      db.run(`UPDATE runs SET facts = ${change}`);
+      db.close();
+      return store.runsIn(S0 - 100, S0, 10);
+    };
+    expect(answerAfter("json_set(facts, '$.usage.extra', 'secret')")).toEqual([ended]);
+    for (const change of [
+      "json_remove(facts, '$.usage')",
+      "json_remove(facts, '$.usage.powerW')",
+      "json_set(facts, '$.usage', 'much')",
+      "json_set(facts, '$.usage', json('[]'))",
+      "json_set(facts, '$.usage.utilPercent', '60')",
+      "json_set(facts, '$.usage.energyWh', json('true'))",
+      "json_set(facts, '$.usage.hottestC', json('{}'))",
+      "json_set(facts, '$.usage.coveredS', null)",
+      "json_set(facts, '$.usage.lengthS', -1)",
+    ]) {
+      expect([change, answerAfter(change)]).toEqual([change, [{ ...ended, usage: null }]]);
+    }
+    store.close();
   });
 
   test("what is saved together is saved whole or not at all", () => {

@@ -12,7 +12,13 @@
 // a crash up to a minute is missing, and the gap is told as that much longer.
 
 import type { HostMonitorStore } from "./host-monitor-store";
-import type { HostHolder, HostHolders, HostRun, HostRuns } from "./host-monitor-types";
+import type {
+  HostHolder,
+  HostHolders,
+  HostRun,
+  HostRuns,
+  HostRunUsage,
+} from "./host-monitor-types";
 
 /** Without a list for longer than this many intervals, nobody knows who held the cards. */
 const UNREAD_INTERVALS = 3;
@@ -80,6 +86,8 @@ function begin(holder: HostHolder, atS: number): HostRun {
     endedAtS: null,
     endedUnseen: false,
     peakMemoryBytes: memoryOf(holder),
+    // Until its end it is worked out for the answers only.
+    usage: null,
   };
 }
 
@@ -109,6 +117,7 @@ export function createHostRunsRecord({
   store,
   holdersEveryMs,
   now = Date.now,
+  usageOf = () => null,
 }: {
   store: Pick<
     HostMonitorStore,
@@ -117,6 +126,8 @@ export function createHostRunsRecord({
   /** The time between two lists as it was asked of the provider. */
   holdersEveryMs: number;
   now?: () => number;
+  /** What a run's cards did from its first sight until then; null when that is not known. */
+  usageOf?: (run: HostRun, untilS: number) => HostRunUsage | null;
 }): HostRunsRecord {
   // Before the first list ever nobody was read either: that stretch began at 0.
   let lastListMs = store.lastListAtMs() ?? 0;
@@ -138,6 +149,17 @@ export function createHostRunsRecord({
   let behind = false;
 
   const isGap = (untilMs: number) => untilMs - lastListMs > UNREAD_INTERVALS * holdersEveryMs;
+
+  /** The run with what it used until then. A run is kept also when that fails. */
+  function withUsage(run: HostRun, untilS: number): HostRun {
+    let usage: HostRunUsage | null = null;
+    try {
+      usage = usageOf(run, untilS);
+    } catch {
+      // Not known, then.
+    }
+    return { ...run, usage };
+  }
 
   /**
    * The first second from atS on in which no run of this holder began: after
@@ -209,11 +231,15 @@ export function createHostRunsRecord({
       for (const [id, run] of open) {
         if (here.has(id)) continue;
         open.delete(id);
-        unsaved.set(keyOf(run), {
-          ...run,
-          endedAtS: Math.max(run.lastSeenS, atS),
-          endedUnseen: afterGap,
-        });
+        const endedAtS = Math.max(run.lastSeenS, atS);
+        unsaved.set(
+          keyOf(run),
+          // After a gap nobody knows when it ended: up to its last sight it was there.
+          withUsage(
+            { ...run, endedAtS, endedUnseen: afterGap },
+            afterGap ? run.lastSeenS : endedAtS,
+          ),
+        );
       }
       for (const holder of list) {
         const before = open.get(holder.id);
@@ -256,12 +282,15 @@ export function createHostRunsRecord({
       );
 
       const unread = [...store.unreadIn(fromS, toS), ...unsavedUnread];
-      if (isGap(nowMs)) unread.push({ fromS: secondsOf(lastListMs), toS });
+      const unreadNow = isGap(nowMs);
+      if (unreadNow) unread.push({ fromS: secondsOf(lastListMs), toS });
+      const knownUntilS = unreadNow ? secondsOf(lastListMs) : toS;
       return {
         fromS,
         toS,
         runs: byEnd
           .slice(0, MAX_RUNS)
+          .map((run) => (run.endedAtS === null ? withUsage(run, knownUntilS) : run))
           .sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1)),
         truncated: byEnd.length > MAX_RUNS,
         unknown: fewer(

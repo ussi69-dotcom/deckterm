@@ -120,6 +120,24 @@ const exampleHolders = () => ({
 // Over the last `rangeS` seconds: a run on two cards that is still held, two in
 // a row on the third, one that ended on the fourth, and a stretch in the
 // middle in which nothing was read.
+type Usage = {
+  utilPercent: number | null;
+  powerW: number | null;
+  energyWh: number | null;
+  hottestC: number | null;
+  coveredS: number;
+  lengthS: number;
+};
+const exampleUsage = (overrides: Partial<Usage> = {}): Usage => ({
+  utilPercent: 86.6,
+  powerW: 640,
+  energyWh: 192,
+  hottestC: 78,
+  coveredS: 780,
+  lengthS: 780,
+  ...overrides,
+});
+
 const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
   const at = (share: number) => Math.round(endS - (1 - share) * rangeS);
   const run = (id: string, cards: number[], from: number, to: number | null) => ({
@@ -139,6 +157,8 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
     endedAtS: to === null ? null : at(to),
     endedUnseen: false,
     peakMemoryBytes: (to === null ? null : 40 * GIB) as number | null,
+    // Not sent by a server from before these figures.
+    usage: undefined as Usage | null | undefined,
   });
   return {
     fromS: endS - rangeS,
@@ -184,6 +204,8 @@ test.describe("the Monitor", () => {
   let offered = true;
   // Who holds the cards; undefined: a server that does not send the field.
   let holders: ReturnType<typeof exampleHolders> | null | undefined;
+  // What a test changes in the summary's own fields.
+  let cards: Partial<ReturnType<typeof summary>>;
   // The answer about the runs; null: a server without the route.
   let runs: ((rangeS: number) => ReturnType<typeof exampleRuns>) | null = null;
   let askedRuns: number[] = [];
@@ -194,6 +216,7 @@ test.describe("the Monitor", () => {
   test.beforeEach(async ({ page }) => {
     offered = true;
     holders = undefined;
+    cards = {};
     runs = null;
     askedRuns = [];
     summaries = 0;
@@ -203,7 +226,7 @@ test.describe("the Monitor", () => {
       (url) => url.pathname === "/api/host/summary",
       (route) => {
         summaries += 1;
-        return route.fulfill({ json: offered ? { ...summary(), holders } : { enabled: false } });
+        return route.fulfill({ json: offered ? { ...summary(), ...cards, holders } : { enabled: false } });
       },
     );
     await page.route(
@@ -328,6 +351,47 @@ test.describe("the Monitor", () => {
       await expect.poll(() => quiet.length).toBe(1);
       expect(quiet[0].body).toEqual({ quiet: true });
       expect(quiet[0].header).toBeTruthy();
+    });
+
+    test("the switch says when something is running on the cards", async ({ page }) => {
+      holders = exampleHolders();
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await surface(page).getByRole("button", { name: "Pause GPU sampling" }).click();
+      const question = surface(page).getByRole("group", { name: "Pause GPU sampling?" });
+      const running = question.getByText(
+        "Something is running on the cards now. Switching the reader changes the conditions inside a running job.",
+      );
+      await expect(running).toBeVisible();
+      // The list is gone and no card is busy: not known.
+      const idle = summary().gpus.map((gpu) => ({ ...gpu, utilPercent: 0 }));
+      cards = { gpus: idle };
+      holders = null;
+      const unknown = question.getByText(
+        "It is not known whether something is running on the cards. If a job is running, switching the reader changes the conditions inside it.",
+      );
+      await expect(unknown).toBeVisible();
+      await expect(running).toBeHidden();
+      // The cards are known to be free: the question stays, without a sentence.
+      holders = { atMs: Date.now(), list: [] };
+      await expect(unknown).toBeHidden();
+      await expect(running).toBeHidden();
+      await expect(question).toBeVisible();
+      expect(quiet).toEqual([]);
+    });
+
+    test("resuming asks when it is not known whether the cards are free", async ({ page }) => {
+      const gpus = summary().gpus.map((gpu) => ({ ...gpu, utilPercent: null as unknown as number }));
+      cards = { quiet: true, quietState: "on", gpus };
+      holders = null;
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await surface(page).getByRole("button", { name: "Resume GPU sampling" }).click();
+      const question = surface(page).getByRole("group", { name: "Resume GPU sampling?" });
+      await expect(question.getByText("It is not known whether something is running on the cards.")).toBeVisible();
+      expect(quiet).toEqual([]);
+      await question.getByRole("button", { name: "Resume sampling" }).click();
+      await expect.poll(() => quiet.map(({ body }) => body)).toEqual([{ quiet: false }]);
     });
 
     test("the tiles say who holds each card, and the table lists every holder once", async ({ page }) => {
@@ -500,6 +564,61 @@ test.describe("the Monitor", () => {
       // Tab leaves the band.
       await page.keyboard.press("Tab");
       await expect(band.locator(".host-monitor-runs-toggle")).toBeFocused();
+    });
+
+    test("what a run used: two columns, n/a for what is not known, and at least for a part", async ({ page }) => {
+      runs = (rangeS) => {
+        const answer = exampleRuns(rangeS);
+        const [whole, first, ended, second] = answer.runs;
+        whole.usage = exampleUsage({ energyWh: 1234 });
+        first.usage = exampleUsage({ coveredS: 540 });
+        ended.usage = null;
+        second.usage = exampleUsage();
+        return answer;
+      };
+      holders = exampleHolders();
+      holders.list[0].id = "c:whole";
+      holders.list[0].startedAtS = null as unknown as number;
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const band = surface(page).locator(".host-monitor-runs");
+      await expect(band.locator(".host-monitor-run-text")).toContainText("holders that share a card are each told the whole card's.");
+      await band.locator(".host-monitor-runs-toggle").click();
+      const table = surface(page).getByRole("table", { name: "Earlier runs" });
+      await expect(table.getByRole("columnheader")).toHaveText([
+        "Run", "Model", "Cards", "Started", "Ended", "Duration", "Most memory", "Busy", "Energy",
+      ]);
+      const rows = surface(page).locator(".host-monitor-earlier-run");
+      const cell = (row: number, part: string) => rows.nth(row).locator(`[data-part="${part}"]`);
+      await expect(cell(0, "busy")).toHaveText("87%");
+      await expect(cell(0, "energy")).toHaveText("at least 192 Wh");
+      await expect(rows.nth(0)).toHaveAttribute("title", /mean power 640 W, hottest 78 °C\. Figures for 9 of 13 min\./);
+      await expect(cell(1, "busy")).toHaveText("n/a");
+      await expect(cell(1, "energy")).toHaveText("n/a");
+      await band.locator(".host-monitor-run-track").nth(2).locator(".host-monitor-run-segment").first().hover();
+      await expect(band.locator(".host-monitor-run-text")).toContainText("Its cards: busy 87% on average, at least 192 Wh.");
+
+      // The holder with a run still going, beside its running time.
+      const held = surface(page).locator(".host-monitor-holder");
+      await expect(held.nth(0).locator('[data-part="busy"]')).toHaveText("87%");
+      await expect(held.nth(0).locator('[data-part="energy"]')).toHaveText("1.23 kWh");
+      await expect(held.nth(1).locator('[data-part="energy"]')).toHaveText("n/a");
+
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+    });
+
+    test("a server from before these figures has no columns for them", async ({ page }) => {
+      runs = exampleRuns;
+      holders = exampleHolders();
+      holders.list[0].id = "c:whole";
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await surface(page).locator(".host-monitor-runs-toggle").click();
+      const table = surface(page).getByRole("table", { name: "Earlier runs" });
+      await expect(table.getByRole("columnheader")).toHaveCount(7);
+      await expect(surface(page).getByRole("table", { name: "Holders" }).getByRole("columnheader", { name: "Busy" })).toHaveCount(0);
+      await expect(surface(page).locator(".host-monitor-run-text")).not.toContainText("whole card's");
     });
 
     test("another range asks for its runs, and an empty one says so", async ({ page }) => {

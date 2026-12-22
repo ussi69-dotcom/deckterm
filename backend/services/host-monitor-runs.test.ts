@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HostHolder } from "./host-monitor-types";
+import type { HostHolder, HostRun, HostRunUsage } from "./host-monitor-types";
 import { createHostRunsRecord } from "./host-monitor-runs";
 import {
   HOST_MONITOR_FILE,
@@ -53,7 +53,7 @@ afterEach(() => {
 type Saved = Parameters<HostMonitorStore["saveRuns"]>[0];
 
 /** The record on a file of its own and a clock that the lists move. */
-function setup() {
+function setup(usageOf?: (run: HostRun, untilS: number) => HostRunUsage | null) {
   let nowMs = T0;
   let broken = false;
   let blind = false;
@@ -77,7 +77,7 @@ function setup() {
         real.saveRuns(saved);
       },
     };
-    return { store, record: createHostRunsRecord({ store, holdersEveryMs: EVERY, now }) };
+    return { store, record: createHostRunsRecord({ store, holdersEveryMs: EVERY, now, usageOf }) };
   };
   let current = open();
   return {
@@ -130,6 +130,7 @@ describe("a run", () => {
         endedAtS: null,
         endedUnseen: false,
         peakMemoryBytes: 10 * GIB,
+        usage: null,
       },
     ]);
     h.list(15_000, holder());
@@ -519,6 +520,113 @@ describe("what is written", () => {
     expect(db.query("SELECT count(*) AS n FROM runs").get()).toEqual({ n: 1_001 });
     db.close();
     expect(h.query(30 * 86_400).runs.at(-1)!.id).toBe("c:2999");
+  });
+});
+
+describe("what a run used", () => {
+  const usage = (lengthS: number): HostRunUsage => ({
+    utilPercent: 50,
+    powerW: 300,
+    energyWh: 1.25,
+    hottestC: 70,
+    coveredS: lengthS,
+    lengthS,
+  });
+  /** Tells every run's length, and remembers what it was asked. */
+  function counted() {
+    const asked: Array<[id: string, untilS: number]> = [];
+    const h = setup((run, untilS) => {
+      asked.push([run.id, untilS - S0]);
+      return usage(untilS - run.firstSeenS);
+    });
+    return { ...h, asked };
+  }
+
+  test("a run that ended: worked out once, until its end, and written with it", () => {
+    const h = counted();
+    h.list(0, holder());
+    h.list(15_000, holder());
+    h.list(30_000);
+    h.list(45_000);
+    expect(h.asked).toEqual([["c:one", 30]]);
+    expect(h.saves.at(-1)!.runs).toMatchObject([{ endedAtS: S0 + 30, usage: usage(30) }]);
+    h.restart("crash");
+    expect(h.runs()).toMatchObject([{ endedAtS: S0 + 30, usage: usage(30) }]);
+    expect(h.asked).toHaveLength(1);
+  });
+
+  test("one that ended unseen: until its last sight", () => {
+    const h = counted();
+    h.list(0, holder());
+    h.list(15_000, holder());
+    h.list(10 * MINUTE);
+    expect(h.asked).toEqual([["c:one", 15]]);
+    expect(h.runs()).toMatchObject([{ endedUnseen: true, usage: usage(15) }]);
+  });
+
+  test("worked out once also when the end has to wait for the file", () => {
+    const h = counted();
+    h.list(0, holder());
+    h.breakWrites(true);
+    expect(() => h.list(15_000)).toThrow("disk full");
+    expect(() => h.list(30_000)).toThrow("disk full");
+    h.breakWrites(false);
+    h.list(45_000);
+    expect(h.runs()).toMatchObject([{ endedAtS: S0 + 15, usage: usage(15) }]);
+    expect(h.asked).toEqual([["c:one", 15]]);
+  });
+
+  test.each([
+    ["nothing is known", () => null],
+    [
+      "it cannot be worked out",
+      () => {
+        throw new Error("cannot read");
+      },
+    ],
+  ])("when %s the run and its end are kept all the same, without it", (_name, usageOf) => {
+    const h = setup(usageOf);
+    h.list(0, holder());
+    expect(h.runs()).toMatchObject([{ endedAtS: null, usage: null }]);
+    h.list(15_000);
+    h.restart("crash");
+    expect(h.runs()).toMatchObject([{ endedAtS: S0 + 15, usage: null }]);
+  });
+
+  test("a run that is still going: with every answer, up to now, and never written", () => {
+    const h = counted();
+    h.list(0, holder());
+    h.list(MINUTE - EVERY, holder());
+    h.list(MINUTE, holder());
+    expect(h.asked).toEqual([]);
+    h.at(70_000);
+    expect(h.runs()).toMatchObject([{ endedAtS: null, usage: usage(70) }]);
+    h.at(80_000);
+    expect(h.runs()).toMatchObject([{ usage: usage(80) }]);
+    h.restart("clean");
+    expect(h.saves.flatMap((saved) => saved.runs.map((run) => run.usage))).toEqual([null, null]);
+  });
+
+  test("while nobody reads the holders it stays at the last list", () => {
+    const h = counted();
+    h.list(0, holder());
+    h.list(15_000, holder());
+    h.at(15_000 + 3 * EVERY);
+    expect(h.runs()).toMatchObject([{ usage: usage(60) }]);
+    h.at(15_000 + 3 * EVERY + 1_000);
+    expect(h.runs()).toMatchObject([{ usage: usage(15) }]);
+  });
+
+  test("a run from before the usage was kept has none, and is not worked out later", () => {
+    const h = counted();
+    h.list(0, holder());
+    h.list(15_000);
+    const db = new Database(join(dir, HOST_MONITOR_FILE));
+    db.run("UPDATE runs SET facts = json_remove(facts, '$.usage')");
+    db.close();
+    h.restart("crash");
+    expect(h.runs()).toMatchObject([{ id: "c:one", endedAtS: S0 + 15, usage: null }]);
+    expect(h.asked).toHaveLength(1);
   });
 });
 

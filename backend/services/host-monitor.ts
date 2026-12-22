@@ -41,6 +41,7 @@ import type {
   HostQuietResult,
   HostReading,
   HostRuns,
+  HostRunUsage,
   HostSeriesInfo,
   HostSeriesKind,
   HostSummary,
@@ -249,6 +250,52 @@ export function hostSeriesInfo(key: string, latest: Latest): HostSeriesInfo {
     limit = limits.length === 0 ? null : Math.min(...limits);
   }
   return { key, kind, top, limit };
+}
+
+/**
+ * From this share of a run on, a card counts as covered for all of it: a real
+ * reader's samples come a little further apart than the interval they stand for,
+ * and its energy would always come out too low.
+ */
+const COVERED_PERCENT = 90;
+
+/**
+ * What the cards of a run did between two moments, from the history. The
+ * figures are the cards' own, whoever else held them. Two decimals are finer
+ * than any of them.
+ */
+export function hostRunUsage(
+  store: Pick<HostMonitorStore, "figuresIn">,
+  cards: number[],
+  fromS: number,
+  toS: number,
+): HostRunUsage {
+  const keysOf = (figure: string) => cards.map((index) => `gpu.${index}.${figure}`);
+  const found = store.figuresIn(["util", "power", "temp"].flatMap(keysOf), fromS, toS);
+  const known = (figure: string) => keysOf(figure).flatMap((key) => found.get(key) ?? []);
+  const tidy = (value: number | null) => (value === null ? null : Math.round(value * 100) / 100);
+
+  const util = known("util");
+  const power = known("power");
+  const temp = known("temp");
+  const lengthS = Math.max(0, toS - fromS);
+  // Decided in whole seconds, as coveredS is told: under this share of the length
+  // it says that the energy of some card is not all there.
+  const poweredS = (coveredS: number) =>
+    Math.floor(coveredS) * 100 >= lengthS * COVERED_PERCENT ? lengthS : coveredS;
+  // By the power, which the energy is made of; by any figure when no card reports it.
+  const telling = power.length > 0 ? ["power"] : ["util", "temp"];
+  const coveredOf = (index: number) =>
+    Math.max(...telling.map((figure) => found.get(`gpu.${index}.${figure}`)?.coveredS ?? 0));
+  const busyS = sumOf(util.map(({ avg, coveredS }) => avg * coveredS));
+  return {
+    utilPercent: tidy(busyS === null ? null : busyS / sumOf(util.map((card) => card.coveredS))!),
+    powerW: tidy(sumOf(power.map(({ avg }) => avg))),
+    energyWh: tidy(sumOf(power.map(({ avg, coveredS }) => (avg * poweredS(coveredS)) / 3600))),
+    hottestC: temp.length === 0 ? null : Math.max(...temp.map(({ max }) => max)),
+    coveredS: cards.length === 0 ? 0 : Math.floor(Math.min(...cards.map(coveredOf))),
+    lengthS,
+  };
 }
 
 /** The range of a request in seconds, an hour by default; null when it is not one. */
@@ -637,7 +684,15 @@ export function createHostMonitor({
     if (!opened) return;
     runsRecord =
       attempt("the record of runs could not be read", () =>
-        createHostRunsRecord({ store: opened, holdersEveryMs, now }),
+        createHostRunsRecord({
+          store: opened,
+          holdersEveryMs,
+          now,
+          usageOf: ({ cards, firstSeenS }, untilS) =>
+            attempt("what a run used could not be worked out", () =>
+              hostRunUsage(opened, cards, firstSeenS, untilS),
+            ) ?? null,
+        }),
       ) ?? null;
   }
 

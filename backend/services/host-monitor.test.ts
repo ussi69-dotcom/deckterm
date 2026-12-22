@@ -14,6 +14,7 @@ import type {
 import {
   createHostMonitor,
   createHostReader,
+  hostRunUsage,
   hostSeriesInfo,
   parseHostHistoryQuery,
   parseHostRangeS,
@@ -1032,9 +1033,45 @@ describe("runs over time", () => {
     expect(runs).toHaveLength(9);
     expect(new Set(runs.map((run) => run.id)).size).toBe(9);
     expect(runs.map((run) => run.endedAtS === null)).toEqual([...Array(6).fill(false), true, true, true]);
-    expect(runs.find((run) => run.engine === "vLLM")!.cards).toEqual([0, 1]);
+    const [first] = runs.filter((run) => run.engine === "vLLM");
+    expect(first!.cards).toEqual([0, 1]);
+    // From the third minute of the cycle to the sixteenth, most of it serving.
+    const { usage } = first!;
+    expect(usage!.lengthS).toBe(first!.endedAtS! - first!.firstSeenS);
+    expect(usage!.coveredS).toBeGreaterThan(0.95 * usage!.lengthS);
+    expect(usage!.coveredS).toBeLessThanOrEqual(usage!.lengthS);
+    expect(usage!.utilPercent).toBeGreaterThan(60);
+    expect(usage!.utilPercent).toBeLessThan(95);
+    expect(usage!.powerW).toBeGreaterThan(300);
+    expect(usage!.powerW).toBeLessThan(600);
+    expect(usage!.energyWh).toBeCloseTo((usage!.powerW! * usage!.lengthS) / 3600, 0);
+    expect(usage!.hottestC).toBeGreaterThan(70);
+    // One that is still going has them so far.
+    expect(runs.at(-1)!.usage!.energyWh).toBeGreaterThan(0);
     await h.monitor.stop();
     expect(existsSync(join(stateDir, HOST_MONITOR_FILE))).toBe(false);
+  });
+
+  test("a history that cannot be read leaves a run without usage, and with its end", async () => {
+    const fake = fakeProvider();
+    const h = setup({
+      gpuProvider: fake.provider,
+      createStore: (opts) => ({
+        ...createHostMonitorStore({ ...opts, dir: null }),
+        figuresIn: () => {
+          throw new Error("cannot read");
+        },
+      }),
+    });
+    await h.monitor.start();
+    deliverFor(h, fake, 15_000, [holder("c:one")]);
+    expect(h.monitor.runs(60).runs).toMatchObject([{ endedAtS: null, usage: null }]);
+    deliverFor(h, fake, 15_000, []);
+    expect(h.monitor.runs(60).runs).toMatchObject([{ endedAtS: S0 + 30, usage: null }]);
+    expect(new Set(h.failures)).toEqual(
+      new Set(["host-monitor: what a run used could not be worked out"]),
+    );
+    await h.monitor.stop();
   });
 
   test("off, there is no record", async () => {
@@ -1065,6 +1102,104 @@ describe("runs over time", () => {
     expect(h.failures).toEqual(["host-monitor: the runs were not recorded"]);
     expect(h.monitor.runs(60)).toMatchObject({ runs: [], unknown: [{ fromS: S0 - 60, toS: S0 }] });
     await h.monitor.stop();
+  });
+});
+
+describe("what the cards of a run did", () => {
+  const S0 = T0 / 1000;
+  /** Card 0 for two minutes, card 1 for the first of them and without a temperature. */
+  function history() {
+    const store = createHostMonitorStore({
+      dir: null,
+      intervalMs: INTERVAL,
+      now: () => T0 + 120_000,
+    });
+    for (let ms = 0; ms < 120_000; ms += INTERVAL) {
+      store.record(T0 + ms, {
+        "gpu.0.util": 80,
+        "gpu.0.power": 300,
+        "gpu.0.temp": ms === 30_000 ? 75 : 60,
+        "gpu.1.util": ms < 60_000 ? 20 : null,
+        "gpu.1.power": ms < 60_000 ? 100 : null,
+        "gpu.1.temp": null,
+      });
+    }
+    return store;
+  }
+
+  test("the mean by covered time, power and energy added up, the hottest card", () => {
+    expect(hostRunUsage(history(), [0, 1], S0, S0 + 120)).toEqual({
+      utilPercent: 60,
+      powerW: 400,
+      energyWh: 11.67,
+      hottestC: 75,
+      coveredS: 60,
+      lengthS: 120,
+    });
+  });
+
+  test("only its own cards count, and what a card does not report is null", () => {
+    expect(hostRunUsage(history(), [1], S0, S0 + 120)).toEqual({
+      utilPercent: 20,
+      powerW: 100,
+      energyWh: 1.67,
+      hottestC: null,
+      coveredS: 60,
+      lengthS: 120,
+    });
+  });
+
+  test("a card covered for nine tenths has the energy of the whole run, one covered less that of its part", () => {
+    /** An hour in which every card draws 100 W, each covered for so many seconds. */
+    const energy = (...coveredS: number[]) => {
+      const figuresIn = () =>
+        new Map(coveredS.map((s, i) => [`gpu.${i}.power`, { avg: 100, max: 120, coveredS: s }]));
+      const usage = hostRunUsage({ figuresIn }, coveredS.map((_, i) => i), S0, S0 + 3_600);
+      // What is covered is told as it is.
+      expect(usage).toMatchObject({ coveredS: Math.min(...coveredS), lengthS: 3_600 });
+      return usage.energyWh;
+    };
+    expect(energy(3_546)).toBe(100);
+    expect(energy(3_240)).toBe(100);
+    expect(energy(3_239)).toBe(89.97);
+    expect(energy(2_160)).toBe(60);
+    // Every card by its own cover.
+    expect(energy(3_546, 2_160)).toBe(160);
+  });
+
+  test("covered is the least-covered card, by its power: under nine tenths some energy is missing", () => {
+    const covered = (cards: number[], seconds: Record<string, number>) => {
+      const figuresIn = () =>
+        new Map(Object.entries(seconds).map(([key, s]) => [key, { avg: 1, max: 1, coveredS: s }]));
+      return hostRunUsage({ figuresIn }, cards, S0, S0 + 100).coveredS;
+    };
+    expect(covered([0, 1], { "gpu.0.power": 100, "gpu.1.power": 60 })).toBe(60);
+    // The other figures do not make up for a missing power.
+    expect(covered([0, 1], { "gpu.0.power": 100, "gpu.1.util": 100 })).toBe(0);
+    expect(covered([0], { "gpu.0.power": 60, "gpu.0.util": 100 })).toBe(60);
+    // Never rounded up to the nine tenths.
+    expect(covered([0], { "gpu.0.power": 89.9 })).toBe(89);
+    // No card reports power: what is known of the least-known card.
+    expect(covered([0, 1], { "gpu.0.util": 100, "gpu.1.util": 40, "gpu.1.temp": 70 })).toBe(70);
+    expect(covered([0, 1], { "gpu.0.util": 100 })).toBe(0);
+    expect(covered([0, 1], {})).toBe(0);
+  });
+
+  test("where nothing was recorded no figure is a zero, also for a stretch that is empty or backwards", () => {
+    const nothing = {
+      utilPercent: null,
+      powerW: null,
+      energyWh: null,
+      hottestC: null,
+      coveredS: 0,
+    };
+    const usage = (cards: number[], fromS: number, toS: number) =>
+      hostRunUsage(history(), cards, S0 + fromS, S0 + toS);
+    expect(usage([7], 0, 120)).toEqual({ ...nothing, lengthS: 120 });
+    expect(usage([], 0, 120)).toEqual({ ...nothing, lengthS: 120 });
+    expect(usage([0], -300, -200)).toEqual({ ...nothing, lengthS: 100 });
+    expect(usage([0], 60, 60)).toEqual({ ...nothing, lengthS: 0 });
+    expect(usage([0], 60, 0)).toEqual({ ...nothing, lengthS: 0 });
   });
 });
 

@@ -88,6 +88,13 @@
     inKilowatts(value) ? `${(value / 1000).toFixed(2)} kW` : `${Math.round(value)} W`,
   );
   const degreesText = orMissing((value) => `${Math.round(value)} °C`);
+  // Whole watt-hours up to a kilowatt-hour, a tenth below ten; what is more than
+  // nothing never reads as zero.
+  const energyText = orMissing((value) => {
+    if (Math.round(value) >= 1000) return `${(value / 1000).toFixed(value < 9995 ? 2 : 1)} kWh`;
+    if (value >= 9.95 || value <= 0) return `${Math.round(value)} Wh`;
+    return `${Math.max(1, Math.round(value * 10)) / 10} Wh`;
+  });
   const loadText = orMissing((value) => value.toFixed(2));
 
   // "12 / 48 GiB", "12 GiB" without a total, "n/a" without either.
@@ -602,6 +609,16 @@
     return detail ? `${name} · ${detail}` : name;
   }
 
+  // Whether something runs on the cards now: "running" by a holder or a busy
+  // card, "free" only by an answered, empty list, else "unknown" (as after a
+  // pause, when nothing is read).
+  function cardsNow(summary) {
+    const list = summary?.holders?.list;
+    const busy = cardsOf(summary).some(({ utilPercent }) => (known(utilPercent) ?? 0) > 0);
+    if (busy || (Array.isArray(list) && list.length > 0)) return "running";
+    return Array.isArray(list) ? "free" : "unknown";
+  }
+
   // The line in a card's tile, its full text and the words for a screen reader;
   // null when the server does not say. missing: the card is not in the reading,
   // so a list without it does not make it free. memoryUsedBytes, utilPercent:
@@ -677,6 +694,9 @@
   const runsOf = (answer) => (Array.isArray(answer?.runs) ? answer.runs : []);
   // The holder's id alone may come back after a stretch nobody saw.
   const runKey = ({ id, firstSeenS }) => `${id}@${firstSeenS}`;
+  // A start this little before the first sight is the time until the next list
+  // was read.
+  const FIRST_SIGHT_S = 60;
   const CUT_TEXT = "Not every run of this range is shown: choose a shorter range.";
 
   function shareOfRange(atS, { fromS, toS }) {
@@ -745,18 +765,86 @@
       toS,
       length,
       began: whenText(beganS, range),
-      // Less than a minute apart is the time until the next list was read.
-      firstSeen: run.firstSeenS - beganS > 60 ? whenText(run.firstSeenS, range) : "",
+      firstSeen: run.firstSeenS - beganS > FIRST_SIGHT_S ? whenText(run.firstSeenS, range) : "",
       ended: whenText(least ? run.lastSeenS : toS, range),
     };
+  }
+
+  // What the cards of a run did meanwhile (HostRunUsage), in words. usage: null
+  // when that is not known; a server from before these figures sends no field.
+  const tellsUsage = (answer) => runsOf(answer).some(({ usage }) => usage !== undefined);
+  // With less than this share of a run covered, its energy is only a part.
+  const COVERED_SHARE = 0.9;
+
+  // "9 of 13 min": how much of a run the figures are for; empty when it is
+  // (nearly) all of it.
+  function coveredText({ coveredS, lengthS }) {
+    if (known(coveredS) === null || known(lengthS) === null || coveredS >= COVERED_SHARE * lengthS) return "";
+    const whole = lengthS < 300 ? `${Math.round(lengthS)} s` : runningText(lengthS);
+    if (coveredS <= 0) return `none of ${whole}`;
+    if (lengthS < 300) return `${Math.round(coveredS)} of ${whole}`;
+    const inMinutes = coveredS >= 60 && lengthS < 3600;
+    return `${inMinutes ? Math.floor(coveredS / 60) : runningText(coveredS)} of ${whole}`;
+  }
+
+  // The server counts from the monitor's first sight. A run that began earlier
+  // (runTimes counts from there) has that time without figures as well.
+  function usageOf(run) {
+    const missedS = run.firstSeenS - (known(run.startedAtS) ?? run.firstSeenS);
+    if (!run.usage || missedS <= FIRST_SIGHT_S) return run.usage;
+    return { ...run.usage, lengthS: run.usage.lengthS + missedS };
+  }
+
+  function usageFigures(usage) {
+    const covered = coveredText(usage ?? {});
+    const energy = energyText(usage?.energyWh);
+    return {
+      busy: percentText(usage?.utilPercent),
+      energy: covered && energy !== NOT_REPORTED ? `at least ${energy}` : energy,
+      power: wattsText(usage?.powerW),
+      hottest: degreesText(usage?.hottestC),
+      covered,
+    };
+  }
+
+  // "Its cards", because a card that was shared did not work for this run alone.
+  // full: with the figures that have no column.
+  function usageText(usage, { full = false, subject = "Its cards" } = {}) {
+    if (!usage) return full && usage === null ? `${subject}: ${NOT_REPORTED}.` : "";
+    const { busy, energy, power, hottest, covered } = usageFigures(usage);
+    const parts = [
+      `busy ${busy}${busy === NOT_REPORTED ? "" : " on average"}`,
+      energy === NOT_REPORTED ? `energy ${energy}` : energy,
+    ];
+    if (full) parts.push(`mean power ${power}`, `hottest ${hottest}`);
+    return `${subject}: ${parts.join(", ")}.${full && covered ? ` Figures for ${covered}.` : ""}`;
+  }
+
+  // What the holders' cards did since their runs began, by the holder's id; null
+  // when there is no figure for any of them.
+  function holderUsage(holders, answer) {
+    const going = new Map(
+      runsOf(answer)
+        .filter(({ endedAtS, usage }) => known(endedAtS) === null && usage)
+        .map((run) => [run.id, usageOf(run)]),
+    );
+    const list = holdersOf(holders);
+    if (!list.some(({ id }) => going.has(id))) return null;
+    return new Map(
+      list.map(({ id }) => {
+        const { busy, energy } = usageFigures(going.get(id));
+        return [id, { busy, energy, text: usageText(going.get(id), { full: true, subject: "Its cards so far" }) }];
+      }),
+    );
   }
 
   function listed(names) {
     return names.length < 2 ? names.join() : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
   }
 
-  // Everything about a run, for its title and for a screen reader.
-  function runText(run, answer, range) {
+  // Everything about a run, for its title and for a screen reader. full: also
+  // every figure of what its cards did.
+  function runText(run, answer, range, { full = false } = {}) {
     const { state, length, began, firstSeen, ended } = runTimes(run, answer, range);
     const lasted = length === NOT_REPORTED ? "" : `, for ${length}`;
     const times = {
@@ -766,6 +854,9 @@
       unread: `From ${began}, last seen ${ended}${lasted}, nothing was read since.`,
     }[state];
     const sentences = [`${holderText(run)} on ${listed(run.cards.map((index) => `GPU ${index}`))}.`, times];
+    // Before the rest, which a line that is too long may lose.
+    const used = usageText(usageOf(run), { full });
+    if (used) sentences.push(used);
     if (firstSeen) sentences.push(`First seen ${firstSeen}.`);
     if (run.firstSeenS < range.fromS) sentences.push("Began before this range.");
     return sentences.join(" ");
@@ -852,7 +943,10 @@
           ended: state === "unseen" ? `after ${ended}` : ended,
           duration: length,
           memory: bytesText(run.peakMemoryBytes),
-          text: runText(run, answer, range),
+          ...usageFigures(usageOf(run)),
+          text: runText(run, answer, range, { full: true }),
+          // What the band says of it.
+          line: runText(run, answer, range),
         };
       });
   }
@@ -865,11 +959,13 @@
     axisFor,
     cardKey,
     cardStyle,
+    cardsNow,
     chartInput,
     chunk,
     clockText,
     holderLine,
     holderRows,
+    holderUsage,
     isServerPanel,
     keysFor,
     legendFor,
@@ -885,6 +981,7 @@
     shareOfRange,
     stateLine,
     styleOf,
+    tellsUsage,
     tierFor,
     tiles,
     valueAt,

@@ -4472,8 +4472,12 @@ body.touch-input-mode .xterm .composition-view.active {
   border-radius: var(--radius-sm);
 }
 
-.host-monitor-confirm-text {
+.host-monitor-confirm-words {
   flex: 1 1 320px;
+}
+
+.host-monitor-confirm-text,
+.host-monitor-confirm-running {
   margin: 0;
   font-size: var(--type-small-size);
   line-height: 1.45;
@@ -5213,9 +5217,10 @@ body.touch-input-mode .xterm .composition-view.active {
   font-weight: inherit;
 }
 
-:is(.host-monitor-holders-table, .host-monitor-earlier-table) [data-part="memory"] {
+:is(.host-monitor-holders-table, .host-monitor-earlier-table) :is([data-part="memory"], [data-part="busy"], [data-part="energy"]) {
   text-align: right;
 }
+
 
 .host-monitor-holder-who,
 .host-monitor-earlier-who {
@@ -5305,11 +5310,37 @@ body.touch-input-mode .xterm .composition-view.active {
   outline-offset: -2px;
 }
 
+/* What the cards did so far stands beside the running time; where that leaves no
+   room for the model, the model gets a line of its own. */
+@container host-monitor (min-width: 900px) {
+  .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
+    grid-template-columns: minmax(58px, 2fr) minmax(0, 5fr) 112px 50px 72px 82px 66px 34px 104px;
+    column-gap: 10px;
+  }
+}
+
+@container host-monitor (min-width: 720px) and (max-width: 899px) {
+  .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
+    grid-template-columns: minmax(0, 1fr) 112px 50px 72px 82px 66px 34px 104px;
+    column-gap: var(--space-2);
+  }
+
+  :is(.host-monitor-holders, .host-monitor-earlier)[data-usage="true"] :is(th, td)[data-part="model"] {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+}
+
 @container host-monitor (min-width: 1280px) {
   .host-monitor-holders-names,
   .host-monitor-holder {
     grid-template-columns: minmax(96px, 2fr) minmax(0, 4fr) 116px 56px 96px 88px 76px minmax(0, 7fr);
     column-gap: var(--space-4);
+  }
+
+  .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
+    grid-template-columns: minmax(80px, 2fr) minmax(0, 4fr) 116px 56px 80px 88px 68px 36px 104px minmax(0, 6fr);
+    column-gap: 14px;
   }
 
   .host-monitor-holders-table th[data-part="settings"] {
@@ -5373,7 +5404,7 @@ body.touch-input-mode .xterm .composition-view.active {
     font-size: var(--type-small-size);
   }
 
-  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td[data-part="memory"] {
+  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:is([data-part="memory"], [data-part="busy"], [data-part="energy"]) {
     text-align: left;
   }
 
@@ -5410,6 +5441,12 @@ body.touch-input-mode .xterm .composition-view.active {
 .host-monitor-earlier-names,
 .host-monitor-earlier-run {
   grid-template-columns: minmax(72px, 2fr) minmax(0, 5fr) 116px 80px 112px 108px 84px;
+}
+
+/* These have no column: they are in the row's title, and on a narrow window's
+   card, which has no title to show. */
+.host-monitor-earlier-table :is([data-part="power"], [data-part="hottest"], [data-part="covered"]) {
+  display: none;
 }
 
 .host-monitor-earlier-table .host-monitor-earlier-cards {
@@ -5624,17 +5661,11 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .host-monitor-run-text {
+  /* The place of two lines, so that pointing at a run moves nothing below. */
+  min-height: 2.7em;
   margin: var(--space-1) 0 0;
-  overflow: hidden;
   color: var(--muted);
   line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* The failure stands before a run's own text: both have to be readable. */
-.host-monitor-runs[data-failed="true"] .host-monitor-run-text {
-  white-space: normal;
 }
 
 .host-monitor-run-band:focus-visible {
@@ -5647,10 +5678,33 @@ body.touch-input-mode .xterm .composition-view.active {
   opacity: 0.4;
 }
 
+@container host-monitor (min-width: 900px) {
+  .host-monitor-earlier[data-usage="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
+    grid-template-columns: minmax(58px, 2fr) minmax(0, 6fr) 56px 78px 108px 100px 76px 34px 100px;
+    column-gap: 10px;
+  }
+}
+
+@container host-monitor (min-width: 720px) and (max-width: 899px) {
+  .host-monitor-earlier[data-usage="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
+    grid-template-columns: minmax(0, 1fr) 56px 78px 108px 100px 76px 34px 100px;
+    column-gap: var(--space-2);
+  }
+}
+
 @container host-monitor (min-width: 1280px) {
+  .host-monitor-run-text {
+    min-height: 1.35em;
+  }
+
   .host-monitor-earlier-names,
   .host-monitor-earlier-run {
     grid-template-columns: minmax(96px, 2fr) minmax(0, 7fr) minmax(116px, 2fr) 120px 140px 120px 100px;
+    column-gap: var(--space-4);
+  }
+
+  .host-monitor-earlier[data-usage="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
+    grid-template-columns: minmax(96px, 2fr) minmax(0, 6fr) minmax(116px, 2fr) 100px 128px 120px 80px 48px 110px;
     column-gap: var(--space-4);
   }
 }
@@ -5672,6 +5726,10 @@ body.touch-input-mode .xterm .composition-view.active {
 
   .host-monitor-earlier-table td {
     white-space: normal;
+  }
+
+  .host-monitor-earlier-table td:is([data-part="power"], [data-part="hottest"], [data-part="covered"]):not([hidden]) {
+    display: block;
   }
 
   .host-monitor-earlier-table .host-monitor-earlier-cards::before {
@@ -5700,8 +5758,7 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 
   .host-monitor-run-text {
-    min-height: 4.05em;
-    white-space: normal;
+    min-height: 5.4em;
   }
 }
 /* ===== end HOST MONITOR runs ===== */

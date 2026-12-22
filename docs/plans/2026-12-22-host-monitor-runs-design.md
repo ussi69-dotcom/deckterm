@@ -82,6 +82,12 @@ The ranges are those of the history.
 - **Times.** A run's start and duration count from the holder's own start when that is older
   than the monitor's first sight of it; the segment begins at the first sight. A run that ended
   unseen is told as "after" its last sight and "at least" that long.
+- **How fresh.** A run is drawn as still going only while the newest answer about the runs is
+  at most 45 seconds old by the page's own clock. After that its segment ends at that answer
+  and the time since is hatched; a failed request says so in the panel's text line. On ranges
+  over an hour, where the runs are asked for every one or five minutes, the limit is 45 seconds
+  past the next regular request (90 seconds up to 48 hours, 330 seconds beyond) while no
+  request has failed.
 - **One card chosen** (the mode menu): the band shows that card's lane only.
 - With no run and no unread stretch in the range, the band says "No run in this range" in one
   line and the list is not offered. On a server that does not have the route, the panel does not

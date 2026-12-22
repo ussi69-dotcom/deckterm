@@ -16,7 +16,13 @@
 import { Database } from "bun:sqlite";
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
-import type { HostHistory, HostRun, HostRuns, HostSeriesInfo } from "./host-monitor-types";
+import type {
+  HostHistory,
+  HostRun,
+  HostRuns,
+  HostRunUsage,
+  HostSeriesInfo,
+} from "./host-monitor-types";
 
 export const HOST_MONITOR_FILE = "host-monitor.sqlite";
 /** The example cards record here, never beside real figures. */
@@ -40,6 +46,9 @@ const RUNS_KEEP_S = QUARTERS.keepS;
 const MAX_RUNS = 5_000;
 const LAST_LIST_KEY = "holdersListAtMs";
 
+/** One series over a stretch: its mean and highest figure, and how many seconds have one. */
+export type StretchFigures = { avg: number; max: number; coveredS: number };
+
 export type HostMonitorStore = {
   /** Records one moment; a null is not stored. */
   record(atMs: number, values: Record<string, number | null>): void;
@@ -48,6 +57,11 @@ export type HostMonitorStore = {
     rangeS: number,
     info: (key: string) => HostSeriesInfo,
   ): HostHistory;
+  /**
+   * The figures of a stretch, exact to a minute, or to a quarter of an hour where
+   * the minutes no longer reach. A series with nothing in it is absent.
+   */
+  figuresIn(keys: string[], fromS: number, toS: number): Map<string, StretchFigures>;
   /** Deletes up to PRUNE_BATCH_ROWS outdated rows and says how many it deleted. */
   prune(): number;
   close(): void;
@@ -90,6 +104,19 @@ const isCard = (value: unknown): value is number => Number.isInteger(value) && N
 const isSetting = (value: any): value is HostRun["settings"][number] =>
   isText(value?.name) && isText(value?.value);
 
+const isSeconds = (value: unknown): value is number =>
+  Number.isFinite(value) && Number(value) >= 0;
+
+/** What a run used, or null when the row has none (an older file) or it does not fit. */
+function usageOf(facts: any): HostRunUsage | null {
+  if (typeof facts !== "object" || facts === null) return null;
+  const { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS } = facts;
+  const fits =
+    [utilPercent, powerW, energyWh, hottestC].every(isFigureOrNull) &&
+    [coveredS, lengthS].every(isSeconds);
+  return fits ? { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS } : null;
+}
+
 /** A row as a run, field by field: nothing else in it gets any further. Null when it does not fit. */
 function runOf(row: RunRow): HostRun | null {
   let facts: any;
@@ -131,6 +158,7 @@ function runOf(row: RunRow): HostRun | null {
     endedAtS: row.endedAtS,
     endedUnseen: row.endedUnseen === 1,
     peakMemoryBytes,
+    usage: usageOf(facts.usage),
   };
 }
 
@@ -173,7 +201,7 @@ function prepareSchema(db: Database): void {
   }
   db.exec("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
   // facts: what nothing is searched by, as JSON (the holder's description, its
-  // cards, its own start, the most memory).
+  // cards, its own start, the most memory, what it used).
   db.exec(`CREATE TABLE IF NOT EXISTS runs (
     id TEXT NOT NULL,
     first_seen_s INTEGER NOT NULL,
@@ -433,6 +461,30 @@ export function createHostMonitorStore({
     return { t, stepS, columns };
   }
 
+  /**
+   * One series between two moments, from one tier. A row covers its samples'
+   * intervals, and at an edge no more than the part of it that lies inside.
+   * Elsewhere one interval more than the row is long is let through: with an
+   * interval that does not divide a minute, one row has a sample too many and
+   * the next one too few. Rows of a shorter interval are held down by the same.
+   */
+  function tierFigures({ table, bucketS }: Tier, id: number, fromS: number, toS: number) {
+    const row = db
+      .query<
+        { covered: number | null; total: number; max: number },
+        [number, number, number, number, number]
+      >(
+        `SELECT sum(covers) AS covered, sum(avg * covers) AS total, max(max) AS max FROM (
+           SELECT avg, max, min(count * ?5,
+             CASE WHEN bucket < ?2 OR bucket + ?4 > ?3
+               THEN min(bucket + ?4, ?3) - max(bucket, ?2)
+               ELSE ?4 + ?5 END) AS covers
+           FROM ${table} WHERE series_id = ?1 AND bucket > ?2 - ?4 AND bucket < ?3)`,
+      )
+      .get(id, fromS, toS, bucketS, intervalMs / 1000)!;
+    return row.covered === null ? null : { ...row, covered: row.covered };
+  }
+
   return {
     record(atMs, values) {
       const entries: Array<[string, number]> = [];
@@ -470,6 +522,31 @@ export function createHostMonitorStore({
         stepS,
         series: keys.map((key, i) => ({ ...info(key), ...columns[i]! })),
       };
+    },
+
+    figuresIn(keys, fromS, toS) {
+      const found = new Map<string, StretchFigures>();
+      if (!(fromS < toS)) return found;
+      // The first full quarter whose minutes are all still there.
+      const minutesFromS =
+        Math.ceil((now() / 1000 - MINUTES.keepS) / QUARTERS.bucketS) * QUARTERS.bucketS;
+      const borderS = Math.min(toS, Math.max(fromS, minutesFromS));
+      for (const key of keys) {
+        const id = ids.get(key);
+        if (id === undefined) continue;
+        const parts = [
+          borderS > fromS ? tierFigures(QUARTERS, id, fromS, borderS) : null,
+          toS > borderS ? tierFigures(MINUTES, id, borderS, toS) : null,
+        ].filter((part) => part !== null);
+        if (parts.length === 0) continue;
+        const covered = parts.reduce((sum, part) => sum + part.covered, 0);
+        found.set(key, {
+          avg: parts.reduce((sum, part) => sum + part.total, 0) / covered,
+          max: Math.max(...parts.map((part) => part.max)),
+          coveredS: Math.min(toS - fromS, covered),
+        });
+      }
+      return found;
     },
 
     prune() {

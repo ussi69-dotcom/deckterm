@@ -33,9 +33,19 @@
   const OFF_TEXT = "The host monitor is off on this server.";
   const CONFIRM_TEXT =
     "This pauses GPU readings for everyone and leaves a gap in the history. The server's own figures go on.";
+  const RESUME_TEXT = "This starts the GPU readings again for everyone.";
+  // What the question adds, by what runs on the cards now.
+  const CARDS_TEXT = {
+    running: "Something is running on the cards now. Switching the reader changes the conditions inside a running job.",
+    unknown:
+      "It is not known whether something is running on the cards. If a job is running, switching the reader changes the conditions inside it.",
+    free: "",
+  };
   const RUNS_FAILED_TEXT = "The runs could not be read. Trying again.";
   const RUNS_SENTENCE =
     "From the list of holders, read every few seconds: times are that exact, and a very short run can be missing.";
+  const USAGE_SENTENCE =
+    "Busy and energy are the cards' figures over a run's time: holders that share a card are each told the whole card's.";
   const NO_ANSWER_TEXT = "The switch got no answer from the server. Try again.";
 
   // What a card and all cards together report while nothing reads them.
@@ -60,6 +70,8 @@
     ["account", "Account"],
     ["container", "Container"],
     ["running", "Running"],
+    ["busy", "Busy"],
+    ["energy", "Energy so far"],
     ["settings", "Settings"],
   ];
 
@@ -72,7 +84,17 @@
     ["ended", "Ended"],
     ["duration", "Duration"],
     ["memory", "Most memory"],
+    ["busy", "Busy"],
+    ["energy", "Energy"],
+    // These three only on the cards of a narrow window; a wide row has them in
+    // its title.
+    ["power", "Mean power"],
+    ["hottest", "Hottest"],
+    ["covered", "Figures for"],
   ];
+
+  // The columns that are there only when there are such figures.
+  const USAGE_PARTS = ["busy", "energy", "power", "hottest", "covered"];
 
   // A summary as the server gives it once the reader has stopped: names,
   // capacities and power limits stay, and so do the server's own figures.
@@ -272,7 +294,8 @@
         if (live) seen.set(gpu.index, { gpu, atMs: next.atMs });
         else seen.set(gpu.index, { gpu, atMs: seen.get(gpu.index)?.atMs ?? null });
       }
-      if (next.quiet) ui.confirm.hidden = true;
+      // Somebody else switched it: the question has no object any more.
+      if (Boolean(next.quiet) === ui.askedQuiet) ui.confirm.hidden = true;
       if (seen.size !== before) drawModes();
       drawReading();
       drawHistory();
@@ -519,8 +542,9 @@
       ui.more.setAttribute("aria-label", "More");
       ui.more.setAttribute("aria-expanded", "false");
       ui.quietButton = button("quiet-button", "Pause GPU sampling", () => {
-        if (summary.quiet) void setQuiet(false);
-        else askBeforePause();
+        // Resuming goes without a question only when the cards are known to be free.
+        if (summary.quiet && data.cardsNow(summary) === "free") void setQuiet(false);
+        else askBeforeSwitch(!summary.quiet);
       });
       ui.quiet.append(ui.more, ui.quietButton);
       return ui.quiet;
@@ -530,11 +554,15 @@
       ui.confirm = element("div", "confirm");
       ui.confirm.hidden = true;
       ui.confirm.setAttribute("role", "group");
-      ui.confirm.setAttribute("aria-label", "Pause GPU sampling?");
-      ui.confirmCancel = button("confirm-cancel", "Cancel", cancelPause);
+      ui.confirmCancel = button("confirm-cancel", "Cancel", cancelSwitch);
+      ui.confirmSwitch = button("confirm-pause", "", () => void setQuiet(ui.askedQuiet));
       const actions = element("div", "confirm-actions");
-      actions.append(ui.confirmCancel, button("confirm-pause", "Pause sampling", () => void setQuiet(true)));
-      ui.confirm.append(element("p", "confirm-text", CONFIRM_TEXT), actions);
+      actions.append(ui.confirmCancel, ui.confirmSwitch);
+      ui.confirmText = element("p", "confirm-text");
+      ui.confirmRunning = element("p", "confirm-running");
+      const words = element("div", "confirm-words");
+      words.append(ui.confirmText, ui.confirmRunning);
+      ui.confirm.append(words, actions);
       return ui.confirm;
     }
 
@@ -658,18 +686,18 @@
       table.setAttribute("aria-label", label);
       const head = tablePart("thead", `${name}-head`, "rowgroup");
       const names = tablePart("tr", `${name}-names`, "row");
-      names.append(
-        ...columns.map(([part, text]) => {
-          const el = tablePart("th", cell, "columnheader");
-          el.dataset.part = part;
-          el.textContent = text;
-          return el;
-        }),
-      );
+      // By the column's part, as the cells of a row are.
+      const heads = {};
+      for (const [part, text] of columns) {
+        heads[part] = tablePart("th", cell, "columnheader");
+        heads[part].dataset.part = part;
+        heads[part].textContent = text;
+        names.append(heads[part]);
+      }
       head.append(names);
       const list = tablePart("tbody", `${name}-list`, "rowgroup");
       table.append(head, list);
-      return { table, list };
+      return { table, list, heads };
     }
 
     // A row with an empty cell per column, by the column's part.
@@ -691,8 +719,8 @@
       const { el, header } = buildSection("holders", "Holders", "Who holds the cards");
       ui.holdersNote = element("span", "holders-note");
       header.append(ui.holdersNote);
-      const { table, list } = buildTable("holders", "holder-head", "Holders", HOLDER_COLUMNS);
-      Object.assign(ui, { holders: el, holderList: list });
+      const { table, list, heads } = buildTable("holders", "holder-head", "Holders", HOLDER_COLUMNS);
+      Object.assign(ui, { holders: el, holderList: list, holderHeads: heads });
       el.append(table);
       return el;
     }
@@ -708,8 +736,8 @@
       ui.earlier = element("div", "earlier");
       ui.earlier.id = "host-monitor-earlier";
       ui.runsToggle.setAttribute("aria-controls", ui.earlier.id);
-      const { table, list } = buildTable("earlier", "earlier-cell", "Earlier runs", RUN_COLUMNS);
-      ui.earlierList = list;
+      const { table, list, heads } = buildTable("earlier", "earlier-cell", "Earlier runs", RUN_COLUMNS);
+      Object.assign(ui, { earlierList: list, earlierHeads: heads });
       ui.moreRuns = button("more-runs", "Show more", showMoreRuns);
       ui.earlier.append(table, ui.moreRuns);
       return [ui.runsToggle, ui.earlier];
@@ -760,6 +788,9 @@
         earlierRows: new Map(),
         earlierKeys: [],
         runTexts: new Map(),
+        runsSentence: RUNS_SENTENCE,
+        // What the open question about the switch would set it to.
+        askedQuiet: null,
         error: "",
       };
       ui.view = element("div", "view");
@@ -813,6 +844,9 @@
         ui.confirm.hidden = true;
         closeMenu();
       }
+      const words = CARDS_TEXT[data.cardsNow(summary)];
+      write(ui.confirmRunning, words);
+      ui.confirmRunning.hidden = !words;
       write(ui.quietButton, summary?.quiet ? "Resume GPU sampling" : "Pause GPU sampling");
       ui.quietButton.disabled = quietRequest.busy();
     }
@@ -1015,9 +1049,34 @@
         drawHolderCards(row, holder.cards);
         drawHolderSettings(row, holder.settings);
       });
+      drawHolderUsage();
       // Old figures say so in the tiles; the list does it here.
       const old = ui.view.dataset.state === "stale" && next.length > 0;
       write(ui.holdersNote, old ? `Last read ${data.clockText(holders.atMs)}` : "");
+    }
+
+    // Shows or hides the columns of what a run used, in the head and the rows.
+    function showUsage(el, rows, shown) {
+      el.dataset.usage = String(shown);
+      for (const row of rows) {
+        for (const part of USAGE_PARTS) if (row[part]) row[part].hidden = !shown;
+      }
+    }
+
+    // What the cards of each holder did so far, from its run that is still
+    // going: only while the answer about the runs is a fresh one.
+    function drawHolderUsage() {
+      const fresh = runs !== null && !noRuns && runsHoldForMs() >= 0;
+      const used = data.holderUsage(summary?.holders, fresh ? runs : null);
+      showUsage(ui.holders, [ui.holderHeads, ...ui.rows.values()], used !== null);
+      if (!used) return;
+      for (const [id, row] of ui.rows) {
+        const { busy, energy, text } = used.get(id);
+        write(row.busy, busy);
+        write(row.energy, energy);
+        row.busy.title = text;
+        row.energy.title = text;
+      }
     }
 
     // A card that is pointed at marks its holders' rows, and a row the tiles
@@ -1062,7 +1121,8 @@
       ui.view.dataset.waitingRuns = String(answer !== null && runsRangeS !== rangeS);
       ui.runTexts.clear();
       drawBand(drawn && data.runBand(answer, drawn));
-      drawEarlier(drawn ? data.runRows(answer, drawn) : [], Boolean(answer?.truncated));
+      drawEarlier(drawn ? data.runRows(answer, drawn) : [], { truncated: answer?.truncated, usage: data.tellsUsage(answer) });
+      drawHolderUsage();
       // Nothing says that the pointer or the focus left a run that is gone.
       if (!ui.runTexts.has(hoveredRun)) hoveredRun = null;
       if (!ui.runTexts.has(focusedRun)) focusedRun = null;
@@ -1217,8 +1277,9 @@
       return row;
     }
 
-    // truncated: older runs than these are not in the answer.
-    function drawEarlier(all, truncated) {
+    // truncated: older runs than these are not in the answer. usage: whether the
+    // answer says what a run used.
+    function drawEarlier(all, { truncated = false, usage = false }) {
       write(ui.runsToggleText, `Earlier runs (${all.length}${truncated ? "+" : ""})`);
       ui.earlierKeys = all.map(({ key }) => key);
       // Newer runs do not push the row with the focus off the list.
@@ -1230,15 +1291,21 @@
       const rows = arrange(ui.earlierList, ui.earlierRows, next.map(({ key }) => key), buildEarlierRow);
       next.forEach((run, place) => {
         const row = rows[place];
-        for (const part of ["who", "model", "started", "ended", "duration", "memory"]) write(row[part], run[part]);
+        for (const part of ["who", "model", "started", "ended", "duration", "memory", ...USAGE_PARTS]) write(row[part], run[part]);
         const indexes = run.cards.map(({ index }) => index).join();
         if (indexes !== row.shownCards) {
           row.shownCards = indexes;
           row.cards.replaceChildren(...run.cards.map((card) => cardName("earlier-card", card)));
         }
         row.el.title = run.text;
-        ui.runTexts.set(run.key, run.text);
+        ui.runTexts.set(run.key, run.line);
       });
+      showUsage(ui.earlier, [ui.earlierHeads, ...rows], usage);
+      // Most runs are covered: only the others say how far.
+      next.forEach(({ covered }, place) => {
+        if (covered === "") rows[place].covered.hidden = true;
+      });
+      ui.runsSentence = usage ? `${RUNS_SENTENCE} ${USAGE_SENTENCE}` : RUNS_SENTENCE;
       ui.moreRuns.hidden = all.length <= next.length;
     }
 
@@ -1282,8 +1349,7 @@
       }
       // That the runs are old counts for each of them.
       const failed = runsFailedRangeS === null ? "" : RUNS_FAILED_TEXT;
-      ui.runs.dataset.failed = String(failed !== "");
-      const text = ui.runTexts.get(pointedRun) ?? (failed ? "" : RUNS_SENTENCE);
+      const text = ui.runTexts.get(pointedRun) ?? (failed ? "" : ui.runsSentence);
       write(ui.runText, [failed, text].filter(Boolean).join(" "));
     }
 
@@ -1528,13 +1594,18 @@
       if (doc.activeElement !== ui.quietButton) ui.more.focus();
     }
 
-    function askBeforePause() {
+    // quiet: what the switch would be set to.
+    function askBeforeSwitch(quiet) {
       closeMenu();
+      ui.askedQuiet = quiet;
+      ui.confirm.setAttribute("aria-label", quiet ? "Pause GPU sampling?" : "Resume GPU sampling?");
+      write(ui.confirmText, quiet ? CONFIRM_TEXT : RESUME_TEXT);
+      write(ui.confirmSwitch, quiet ? "Pause sampling" : "Resume sampling");
       ui.confirm.hidden = false;
       ui.confirmCancel.focus();
     }
 
-    function cancelPause() {
+    function cancelSwitch() {
       ui.confirm.hidden = true;
       focusQuiet();
     }
@@ -1543,7 +1614,7 @@
     // it is left to the window around the view.
     function onKeydown(event) {
       if (event.key !== "Escape" || event.isComposing) return;
-      if (!ui.confirm.hidden) cancelPause();
+      if (!ui.confirm.hidden) cancelSwitch();
       else if (ui.quiet.dataset.menu === "open") {
         closeMenu();
         focusQuiet();

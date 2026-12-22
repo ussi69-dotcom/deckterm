@@ -126,6 +126,31 @@ export type HostHolders = {
 };
 
 /**
+ * What the cards of a run did while it held them, worked out from the monitor's
+ * own history (design: docs/plans/2026-12-22-host-monitor-run-usage-design.md).
+ * The figures are the cards': when several holders shared a card, each is told
+ * the whole card's. A figure the history has nothing for is null, never 0.
+ */
+export type HostRunUsage = {
+  /** Mean busy share of its cards over the covered time, in percent. */
+  utilPercent: number | null;
+  /** Its cards' mean power, added up, in watts. */
+  powerW: number | null;
+  /**
+   * In watt-hours: each card's mean power times the run's length, added up. A
+   * card the history covers for less than 90 % of the run counts only for its
+   * covered time; coveredS then says so.
+   */
+  energyWh: number | null;
+  /** The highest temperature one of its cards reported. */
+  hottestC: number | null;
+  /** The seconds of the run the history has power figures for on its least-covered card, at most lengthS. */
+  coveredS: number;
+  /** From its first sight to its end, to its last sight when it ended unseen, or to now. */
+  lengthS: number;
+};
+
+/**
  * One run: a holder from the first time the monitor saw it to the last. The
  * monitor writes runs down itself, from the lists of holders it reads; nothing
  * is asked of a container runtime or a scheduler.
@@ -157,6 +182,12 @@ export type HostRun = Pick<
   endedUnseen: boolean;
   /** The most memory it held on all its cards together at one list, or null when never reported. */
   peakMemoryBytes: number | null;
+  /**
+   * What its cards did meanwhile. Worked out once at its end and kept; for a
+   * run that is still going, with every answer. Null for a run recorded before
+   * the monitor kept this, and when the history could not be read.
+   */
+  usage: HostRunUsage | null;
 };
 
 /**

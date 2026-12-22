@@ -49,6 +49,11 @@ Design: [2026-12-22-host-monitor-runs-design.md](2026-12-22-host-monitor-runs-de
 - **A run that ended unseen** ends at its last sight; the list says "after" that time and "at least" that long.
 - **Two runs on one card at the same time** lie below each other in its lane.
 - **The band is one stop for the Tab key.** A range can hold two hundred runs.
+- **"Still going" has a limit of 45 seconds** past the newest answer, counted by the page's clock (longer on
+  ranges that are asked for less often); beyond it the time is hatched, because a run that nobody has confirmed
+  is not known to be going.
+- **A cut answer makes no claim that there was no run**, and a row of the file that cannot be read is left out
+  instead of failing the answer.
 
 ## Tests
 

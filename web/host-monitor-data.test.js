@@ -6,12 +6,14 @@ import {
   SUMMARY_STYLE,
   axisFor,
   cardStyle,
+  cardsNow,
   chartInput,
   chunk,
   keysFor,
   clockText,
   holderLine,
   holderRows,
+  holderUsage,
   legendFor,
   limitsFor,
   mergeHistories,
@@ -24,6 +26,7 @@ import {
   runRows,
   shareOfRange,
   stateLine,
+  tellsUsage,
   tierFor,
   tiles,
   valueAt,
@@ -1045,7 +1048,7 @@ describe("the rows of earlier runs", () => {
     const later = run({ id: "c:two", firstSeenS: at(14, 24), endedAtS: at(14, 28), cards: [1, 2], peakMemoryBytes: null, model: null });
     const list = rows([run(), later, run({ id: "c:three", ...held })]);
     expect(list.map(({ key }) => key.split("@")[0])).toEqual(["c:two", "c:one"]);
-    expect(list[1]).toEqual({
+    expect(list[1]).toMatchObject({
       key: `c:one@${at(14, 18)}`,
       who: "vLLM",
       model: "example-org/example-model-70b",
@@ -1074,5 +1077,132 @@ describe("the rows of earlier runs", () => {
 
   test("none without an answer", () => {
     expect([rows([]), runRows(null, { rangeS: 900 })]).toEqual([[], []]);
+  });
+});
+
+// What the cards of a run did: eighteen minutes, all of them covered.
+const usage = (overrides = {}) => ({
+  utilPercent: 86.6,
+  powerW: 640.4,
+  energyWh: 192.12,
+  hottestC: 78,
+  coveredS: 1080,
+  lengthS: 1080,
+  ...overrides,
+});
+
+describe("what a run used", () => {
+  const row = (value) => runRows(answerOf([run({ usage: value })]), { rangeS: 900 })[0];
+  const energy = (energyWh) => row(usage({ energyWh })).energy;
+
+  test("the figures of a row, each with its unit, and all of them in its text", () => {
+    expect(row(usage())).toMatchObject({ busy: "87%", energy: "192 Wh", power: "640 W", hottest: "78 °C", covered: "" });
+    expect(row(usage()).text).toEndWith(
+      "for 6 min. Its cards: busy 87% on average, 192 Wh, mean power 640 W, hottest 78 °C.",
+    );
+  });
+
+  test("energy in watt-hours below a kilowatt-hour, in kilowatt-hours from there", () => {
+    expect([0, 0.02, 0.44, 9.96, 192.4, 999.4].map(energy)).toEqual(["0 Wh", "0.1 Wh", "0.4 Wh", "10 Wh", "192 Wh", "999 Wh"]);
+    expect([999.6, 1234, 9990, 12_345, 250_000].map(energy)).toEqual(["1.00 kWh", "1.23 kWh", "9.99 kWh", "12.3 kWh", "250.0 kWh"]);
+  });
+
+  test("what is not known is n/a, never zero and never empty", () => {
+    const nothing = { busy: "n/a", energy: "n/a", power: "n/a", hottest: "n/a", covered: "" };
+    expect(row(null)).toMatchObject(nothing);
+    expect(row(null).text).toEndWith("for 6 min. Its cards: n/a.");
+    const none = usage({ utilPercent: null, powerW: null, energyWh: null, hottestC: null, coveredS: 0 });
+    expect(row(none)).toMatchObject({ ...nothing, covered: "none of 18 min" });
+    expect(row(none).text).toContain("Its cards: busy n/a, energy n/a, mean power n/a, hottest n/a.");
+    expect(row(usage({ utilPercent: 0 })).busy).toBe("0%");
+  });
+
+  test("less than nine tenths covered: at least that much, and how much the figures cover", () => {
+    const partly = row(usage({ coveredS: 540, lengthS: 780 }));
+    expect(partly).toMatchObject({ busy: "87%", energy: "at least 192 Wh", covered: "9 of 13 min" });
+    expect(partly.text).toEndWith("at least 192 Wh, mean power 640 W, hottest 78 °C. Figures for 9 of 13 min.");
+    const covered = (coveredS, lengthS) => row(usage({ coveredS, lengthS })).covered;
+    expect(covered(900, 1000)).toBe("");
+    expect(covered(899, 1000)).toBe("14 of 16 min");
+    expect(covered(20, 70)).toBe("20 of 70 s");
+    expect(covered(30, 600)).toBe("under 1 min of 10 min");
+    expect(covered(3600, 11_100)).toBe("1 h of 3 h 5 min");
+    // Nothing to be at least of.
+    expect(row(usage({ energyWh: null, coveredS: 540, lengthS: 780 })).energy).toBe("n/a");
+  });
+
+  test("a run that began before the monitor saw it used more than the figures say", () => {
+    const early = (startedAtS) => runRows(answerOf([run({ usage: usage(), startedAtS })]), { rangeS: 900 })[0];
+    // The duration beside it counts from there too.
+    expect(early(at(12, 0))).toMatchObject({ duration: "2 h 24 min", energy: "at least 192 Wh", covered: "18 min of 2 h 36 min" });
+    // Until the next list is read is no such time.
+    expect(early(at(14, 17, 10))).toMatchObject({ energy: "192 Wh", covered: "" });
+    const going = run({ ...held, usage: usage(), startedAtS: at(12, 0) });
+    expect(holderUsage(holders(holder({ id: "c:one" })), answerOf([going])).get("c:one").energy).toBe("at least 192 Wh");
+  });
+
+  test("the band says it in one sentence, and nothing without figures", () => {
+    const text = (value, more = {}) => bandOf([run({ usage: value, ...more })]).lanes[0].segments[0].text;
+    expect(text(usage())).toEndWith("for 6 min. Its cards: busy 87% on average, 192 Wh.");
+    expect(text(usage({ coveredS: 60 }), held)).toEndWith("still running. Its cards: busy 87% on average, at least 192 Wh.");
+    expect(text(usage({ utilPercent: null, energyWh: null }))).toEndWith("Its cards: busy n/a, energy n/a.");
+    for (const none of [null, undefined]) expect(text(none)).toEndWith("for 6 min.");
+    // The line under the lanes says the same of a run that has no lane.
+    expect(row(usage()).line).toBe(text(usage()));
+    // What it used comes before where it began: a short line cuts the end.
+    expect(text(usage(), { firstSeenS: at(13, 0) })).toEndWith("192 Wh. Began before this range.");
+  });
+
+  test("a server from before this has no such figures, which is not n/a", () => {
+    expect(tellsUsage(answerOf([run()]))).toBe(false);
+    expect([null, answerOf([])].map((value) => tellsUsage(value))).toEqual([false, false]);
+    expect(tellsUsage(answerOf([run({ usage: null })]))).toBe(true);
+    expect(runRows(answerOf([run()]), { rangeS: 900 })[0].text).toEndWith("for 6 min.");
+  });
+});
+
+describe("what a holder has used so far", () => {
+  const list = holders(holder({ id: "c:one" }), plain({ id: "p:two" }));
+  const going = (overrides = {}) => run({ ...held, usage: usage(), ...overrides });
+
+  test("the figures of its run that is still going", () => {
+    const used = holderUsage(list, answerOf([run({ usage: usage({ utilPercent: 1 }) }), going({ firstSeenS: at(14, 25) })]));
+    expect(used.get("c:one")).toEqual({
+      busy: "87%",
+      energy: "192 Wh",
+      text: "Its cards so far: busy 87% on average, 192 Wh, mean power 640 W, hottest 78 °C.",
+    });
+    // A holder newer than the answer.
+    expect(used.get("p:two")).toEqual({ busy: "n/a", energy: "n/a", text: "" });
+  });
+
+  test("nothing at all where no holder has a figure", () => {
+    const answers = [null, answerOf([]), answerOf([run({ usage: usage() })]), answerOf([going({ usage: undefined })]), answerOf([going({ usage: null })])];
+    for (const answer of answers) expect(holderUsage(list, answer)).toBeNull();
+    expect(holderUsage(null, answerOf([going()]))).toBeNull();
+  });
+});
+
+describe("whether something runs on the cards", () => {
+  const now = (value, ...utils) =>
+    cardsNow({ holders: value, gpus: utils.map((utilPercent, index) => ({ index, utilPercent })) });
+
+  test("running: someone holds them, or a card is busy, whatever the list says", () => {
+    expect(now(holders(holder()), 0)).toBe("running");
+    expect(now(holders(holder()), null)).toBe("running");
+    for (const list of [holders(), null, undefined]) expect(now(list, 0, 3)).toBe("running");
+  });
+
+  test("free: only by an answered, empty list and no busy card", () => {
+    expect(now(holders(), 0, 0)).toBe("free");
+    expect(now(holders(), null)).toBe("free");
+  });
+
+  test("not known: no list, and no card known to be busy", () => {
+    for (const list of [null, undefined]) {
+      expect(now(list, 0, 0)).toBe("unknown");
+      expect(now(list, 0, null)).toBe("unknown");
+    }
+    expect(cardsNow(null)).toBe("unknown");
   });
 });

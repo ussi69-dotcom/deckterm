@@ -500,6 +500,7 @@ describe("when the server says no", () => {
     const second = harness({ summaries: [reply(200, paused())], quietReplies: [reply(403, {})] });
     await second.open();
     await second.click(second.one("quiet-button"));
+    await second.click(second.one("confirm-pause"));
     expect(second.root.textContent).toBe("The Monitor is not available for this sign-in.");
   });
 });
@@ -628,7 +629,7 @@ describe("who holds the cards", () => {
   const lines = ({ all }) => all("tile-holder").map((el) => el.textContent);
   const rowsOf = ({ all }) => all("holder");
   const seenText = (el) => (el.children.length ? el.children.filter(({ hidden }) => !hidden).map(seenText).join("") : el.textContent);
-  const cells = (row) => row.children.map(seenText);
+  const cells = (row) => row.children.filter(({ hidden }) => !hidden).map(seenText);
   const lit = (elements) => elements.map((el) => el.dataset.lit === "true");
 
   test("a line in every tile and a row per holder", async () => {
@@ -639,7 +640,7 @@ describe("who holds the cards", () => {
     expect(page.all("tile")[0].getAttribute("aria-label")).toContain("held by vLLM · example-org/example-model-70b.");
     expect(page.all("tile")[3].getAttribute("aria-label")).toContain(", free.");
     expect(page.one("holders").hidden).toBe(false);
-    expect(page.all("holder-head").map((el) => el.textContent)).toEqual([
+    expect(page.all("holder-head").filter(({ hidden }) => !hidden).map((el) => el.textContent)).toEqual([
       "Holder", "Model", "Cards", "Memory", "Account", "Container", "Running", "Settings",
     ]);
     expect(rowsOf(page).map(cells)).toEqual([
@@ -859,6 +860,7 @@ describe("runs over time", () => {
   const segments = (page, place) => lane(page, place).find("host-monitor-run-segment");
   const rowsOf = ({ all }) => all("earlier-run");
   const cells = (row) => row.children.map((cell) => cell.textContent);
+  const shownHeads = ({ all }) => all("earlier-cell").filter(({ hidden }) => !hidden).map((el) => el.textContent);
   const lit = (elements) => elements.map((el) => el.dataset.lit === "true");
   // The list of earlier runs behind its line: its text, or null when there is none.
   const toggle = ({ one }) => (one("runs-toggle").hidden ? null : one("runs-toggle-text").textContent);
@@ -1556,14 +1558,122 @@ describe("runs over time", () => {
     test("a row per ended run, the newest first", async () => {
       const page = withRuns([ended(), ended({ id: "c:new", cards: [0, 1], endedAtS: NOW_S - 60, peakMemoryBytes: null }), runOf()]);
       await page.open();
-      expect(page.all("earlier-cell").map((el) => el.textContent)).toEqual([
-        "Run", "Model", "Cards", "Started", "Ended", "Duration", "Most memory",
-      ]);
+      // Without the figures of what a run used: a server from before them.
+      expect(shownHeads(page)).toEqual(["Run", "Model", "Cards", "Started", "Ended", "Duration", "Most memory"]);
       const [first, second] = rowsOf(page).map(cells);
       expect([first[2], first[6], second[2], second[5], second[6]]).toEqual(["●GPU 0■GPU 1", "n/a", "■GPU 1", "4 min", "40 GiB"]);
       expect(second.slice(0, 2)).toEqual(["vLLM", "example-org/example-model-70b"]);
       expect(rowsOf(page)[1].title).toMatch(/for 4 min\.$/);
       expect(page.one("more-runs").hidden).toBe(true);
+    });
+
+    describe("what a run used", () => {
+      const usage = (overrides = {}) => ({
+        utilPercent: 86.6,
+        powerW: 640,
+        energyWh: 192,
+        hottestC: 78,
+        coveredS: 270,
+        lengthS: 270,
+        ...overrides,
+      });
+      const part = (row, name) => row.children.find((cell) => cell.dataset.part === name);
+      const texts = (row) => ["busy", "energy", "power", "hottest", "covered"].map((name) => part(row, name).textContent);
+
+      test("two more columns, and all five figures in the row's text", async () => {
+        const partly = ended({ id: "c:part", usage: usage({ coveredS: 540, lengthS: 780 }), endedAtS: NOW_S - 500 });
+        const page = withRuns([ended({ usage: usage() }), partly, ended({ id: "c:old", usage: null, endedAtS: NOW_S - 545 })]);
+        await page.open();
+        expect(shownHeads(page).slice(6, 9)).toEqual(["Most memory", "Busy", "Energy"]);
+        expect(page.one("earlier").dataset.usage).toBe("true");
+        const rows = rowsOf(page);
+        expect(rows.map(texts)).toEqual([
+          ["87%", "at least 192 Wh", "640 W", "78 °C", "9 of 13 min"],
+          ["87%", "192 Wh", "640 W", "78 °C", ""],
+          ["n/a", "n/a", "n/a", "n/a", ""],
+        ]);
+        expect(rows[0].title).toMatch(/mean power 640 W, hottest 78 °C\. Figures for 9 of 13 min\.$/);
+        // A card on a phone says only what there is to say.
+        expect(rows.map((row) => part(row, "covered").hidden)).toEqual([false, true, true]);
+      });
+
+      test("a server that does not send them has no such columns", async () => {
+        const page = withRuns([ended()]);
+        await page.open();
+        const [row] = rowsOf(page);
+        for (const name of ["busy", "energy", "power", "hottest", "covered"]) expect(part(row, name).hidden).toBe(true);
+        expect(page.one("earlier").dataset.usage).toBe("false");
+        expect(page.one("run-text").textContent).not.toContain("cards' figures");
+      });
+
+      test("the line under the lanes: one sentence for the run pointed at, else whose figures they are", async () => {
+        const page = withRuns([ended({ usage: usage() }), runOf({ usage: null })]);
+        await page.open();
+        const line = page.one("run-text");
+        expect(line.textContent).toEndWith(
+          "Busy and energy are the cards' figures over a run's time: holders that share a card are each told the whole card's.",
+        );
+        const [first, second] = segments(page, 1);
+        first.fire("mouseenter");
+        expect(line.textContent).toEndWith("for 4 min. Its cards: busy 87% on average, 192 Wh.");
+        expect(first.getAttribute("aria-label")).toBe(line.textContent);
+        first.fire("mouseleave");
+        rowsOf(page)[0].fire("mouseenter");
+        expect(line.textContent).toBe(first.title);
+        rowsOf(page)[0].fire("mouseleave");
+        second.fire("mouseenter");
+        expect(line.textContent).toEndWith("still running.");
+      });
+
+      describe("so far, in the table of holders", () => {
+        const holding = (id) => ({
+          ...runOf({ id }),
+          startedAtS: NOW_S - 720,
+          cards: [{ index: 0, memoryUsedBytes: 41 * GIB, processes: 1 }],
+        });
+        const summaries = [reply(200, answer({ holders: { atMs: START_MS, list: [holding("c:one"), holding("c:zero")] } }))];
+        const heads = (page) => page.all("holder-head").filter(({ hidden }) => !hidden).map((el) => el.textContent);
+        const used = (page) => page.all("holder").map((row) => ["busy", "energy"].map((name) => part(row, name).textContent));
+        const plain = ["Holder", "Model", "Cards", "Memory", "Account", "Container", "Running", "Settings"];
+
+        test("beside the running time, for the holder whose run is still going", async () => {
+          let count = 0;
+          const page = withRuns((rangeS) => runsReply(rangeS, [runOf({ usage: usage({ energyWh: 1500 + 100 * count++ }) })]), { summaries });
+          await page.open();
+          expect(heads(page)).toEqual([...plain.slice(0, 7), "Busy", "Energy so far", "Settings"]);
+          expect(page.one("holders").dataset.usage).toBe("true");
+          expect(used(page)).toEqual([["87%", "1.50 kWh"], ["n/a", "n/a"]]);
+          expect(part(page.all("holder")[0], "energy").title).toMatch(/^Its cards so far: busy 87% on average, 1\.50 kWh, mean/);
+          await page.advance(15_000);
+          expect(used(page)[0]).toEqual(["87%", "1.60 kWh"]);
+        });
+
+        test("nothing extra before the first answer, without the route or from an older server", async () => {
+          const pages = [
+            withRuns(() => new Promise(() => {}), { summaries }),
+            withRuns(() => reply(404, {}), { summaries }),
+            withRuns(() => reply(500, {}), { summaries }),
+            withRuns([runOf()], { summaries }),
+            withRuns([ended({ usage: usage() })], { summaries }),
+            harness({ summaries }),
+          ];
+          for (const page of pages) {
+            await page.open();
+            expect(heads(page)).toEqual(plain);
+            expect(page.one("holders").dataset.usage).toBe("false");
+            expect(part(page.all("holder")[0], "busy").hidden).toBe(true);
+          }
+        });
+
+        test("figures that are not refreshed any more are not \"so far\"", async () => {
+          const page = withRuns((rangeS, count) => (count === 1 ? runsReply(rangeS, [runOf({ usage: usage() })]) : reply(500, {})), { summaries });
+          await page.open();
+          await page.advance(40_000);
+          expect(heads(page)).toContain("Busy");
+          await page.advance(20_000);
+          expect(heads(page)).toEqual(plain);
+        });
+      });
     });
 
     test("ten rows, and ten more with every press; a new range starts again with ten", async () => {
@@ -1888,15 +1998,97 @@ describe("the quiet switch", () => {
     expect(h.state.quiet).toEqual([]);
   });
 
-  test("resuming asks nothing", async () => {
-    const h = harness({
-      summaries: [reply(200, paused()), reply(200, answer())],
-      quietReplies: [done({ requested: false, quiet: false, quietState: "off", quietSinceMs: null })],
+  describe("what runs on the cards", () => {
+    const RUNNING = "Something is running on the cards now. Switching the reader changes the conditions inside a running job.";
+    const UNKNOWN = "It is not known whether something is running on the cards. If a job is running, switching the reader changes the conditions inside it.";
+    const holding = { atMs: START_MS, list: [{ id: "c:one", kind: "container", container: null, account: null, own: false, startedAtS: null, engine: "vLLM", model: null, program: null, settings: [], cards: [{ index: 0, memoryUsedBytes: GIB, processes: 1 }] }] };
+    const nobody = { atMs: START_MS, list: [] };
+    const idle = [card(0), card(1, { utilPercent: 0 })];
+    const asked = ({ one }) => (one("confirm-running").hidden ? "" : one("confirm-running").textContent);
+    const started = () => done({ requested: false, quiet: false, quietState: "off", quietSinceMs: null });
+    const open = async (body, quietReplies = [started()]) => {
+      const h = harness({ summaries: [reply(200, body)], quietReplies });
+      await h.open();
+      await h.click(h.one("quiet-button"));
+      return h;
+    };
+
+    test("the question before a pause says so, by the holders or by a busy card nobody accounts for", async () => {
+      for (const body of [answer({ gpus: idle, holders: holding }), answer({ holders: null }), answer()]) {
+        const h = await open(body);
+        expect(h.one("confirm").hidden).toBe(false);
+        expect(asked(h)).toBe(RUNNING);
+        expect(h.one("confirm-text").textContent).toMatch(/^This pauses GPU readings for everyone/);
+        // Before the buttons.
+        const words = h.one("confirm").children.findIndex((el) => el.contains(h.one("confirm-running")));
+        expect(words).toBeLessThan(h.one("confirm").children.indexOf(h.one("confirm-actions")));
+      }
     });
-    await h.open();
-    await h.click(h.one("quiet-button"));
-    expect(h.state.quiet).toEqual([false]);
-    expect(h.one("quiet-button").textContent).toBe("Pause GPU sampling");
+
+    test("a busy card counts beside an empty list too", async () => {
+      expect(asked(await open(answer({ holders: nobody })))).toBe(RUNNING);
+    });
+
+    test("with cards known to be free a pause asks what it always did, and resuming asks nothing", async () => {
+      const h = await open(answer({ gpus: idle, holders: nobody }));
+      expect([h.one("confirm").hidden, asked(h)]).toEqual([false, ""]);
+      const free = await open(paused({ holders: nobody }));
+      expect(free.state.quiet).toEqual([false]);
+      expect(free.one("confirm").hidden).toBe(true);
+    });
+
+    test("when it is not known, a pause says that", async () => {
+      for (const body of [answer({ gpus: idle, holders: null }), answer({ gpus: idle })]) {
+        const h = await open(body);
+        expect([h.one("confirm").hidden, asked(h)]).toEqual([false, UNKNOWN]);
+      }
+    });
+
+    test("the open question follows the cards", async () => {
+      const bodies = [answer({ holders: holding }), answer({ gpus: idle, holders: null }), answer({ gpus: idle, holders: nobody })];
+      const h = harness({ summaries: bodies.map((body) => reply(200, body)) });
+      await h.open();
+      await h.click(h.one("quiet-button"));
+      expect(asked(h)).toBe(RUNNING);
+      for (const words of [UNKNOWN, ""]) {
+        await h.advance(5000);
+        expect([h.one("confirm").hidden, asked(h)]).toEqual([false, words]);
+      }
+    });
+
+    // After a pause nothing is read, so not known is the usual case.
+    for (const [name, overrides, words] of [
+      ["while something runs", { holders: holding }, RUNNING],
+      ["when it is not known", { holders: null }, UNKNOWN],
+      ["on a server that sends no holders", {}, UNKNOWN],
+    ]) {
+      test(`resuming asks too, ${name}`, async () => {
+        const still = reply(200, paused(overrides));
+        const h = harness({ summaries: [still, still, reply(200, answer())], quietReplies: [started()] });
+        await h.open();
+        await h.click(h.one("quiet-button"));
+        expect(h.state.quiet).toEqual([]);
+        expect(h.one("confirm").getAttribute("aria-label")).toBe("Resume GPU sampling?");
+        expect([h.one("confirm-text").textContent, asked(h)]).toEqual(["This starts the GPU readings again for everyone.", words]);
+        expect(h.one("confirm-pause").textContent).toBe("Resume sampling");
+        expect(h.doc.activeElement).toBe(h.one("confirm-cancel"));
+        // The next summary, still paused, leaves the question open.
+        await h.advance(5000);
+        expect(h.one("confirm").hidden).toBe(false);
+        await h.click(h.one("confirm-pause"));
+        expect(h.state.quiet).toEqual([false]);
+        expect(h.one("confirm").hidden).toBe(true);
+        expect(h.one("quiet-button").textContent).toBe("Pause GPU sampling");
+      });
+    }
+
+    test("a question that somebody else answered meanwhile goes away", async () => {
+      const h = harness({ summaries: [reply(200, paused({ holders: holding })), reply(200, answer({ holders: holding }))] });
+      await h.open();
+      await h.click(h.one("quiet-button"));
+      await h.advance(5000);
+      expect(h.one("confirm").hidden).toBe(true);
+    });
   });
 
   test("a pause that could not be saved says so beside the state, until the next try", async () => {
@@ -1917,6 +2109,7 @@ describe("the quiet switch", () => {
     await h.advance(10_000);
     expect(h.one("state-error").textContent).toBe(error);
     await h.click(h.one("quiet-button"));
+    await h.click(h.one("confirm-pause"));
     expect(h.one("state-error").textContent).toBe("");
   });
 
@@ -1924,6 +2117,7 @@ describe("the quiet switch", () => {
     const h = harness({ summaries: [reply(200, paused())], quietReplies: [new Error("offline")] });
     await h.open();
     await h.click(h.one("quiet-button"));
+    await h.click(h.one("confirm-pause"));
     expect(h.one("quiet-button").disabled).toBe(false);
     expect(h.one("quiet-button").textContent).toBe("Resume GPU sampling");
     expect(h.one("state-error").textContent).toBe("The switch got no answer from the server. Try again.");
