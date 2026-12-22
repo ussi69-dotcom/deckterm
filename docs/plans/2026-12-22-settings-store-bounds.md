@@ -44,8 +44,8 @@ values were kept and sent again with the next change, so one refused value made 
 the person was not told. On `settings_full` the store now drops that flush's changes (its ordinary values are not
 kept, its list steps leave the queue and the cached lists go back to the server's values), calls `onSettingsFull`
 once and rejects the flush with code `settings_full`. `web/app.js` shows one toast (key `settings-full`): "Your
-settings are full, so this change was not saved. Remove saved commands or recent folders you no longer need." Other
-400 answers are handled as before.
+settings are full", with "This change was not saved. Remove saved commands or recent folders you no longer need."
+Other 400 answers are handled as before.
 
 ## The status answer
 

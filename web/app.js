@@ -9810,8 +9810,8 @@ class TerminalManager {
     this.notify({
       key: "settings-full",
       kind: "warning",
-      title:
-        "Your settings are full, so this change was not saved. Remove saved commands or recent folders you no longer need.",
+      title: "Your settings are full",
+      body: "This change was not saved. Remove saved commands or recent folders you no longer need.",
     });
   }
 
