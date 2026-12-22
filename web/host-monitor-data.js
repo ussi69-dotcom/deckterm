@@ -677,9 +677,6 @@
   const runsOf = (answer) => (Array.isArray(answer?.runs) ? answer.runs : []);
   // The holder's id alone may come back after a stretch nobody saw.
   const runKey = ({ id, firstSeenS }) => `${id}@${firstSeenS}`;
-  // For this long after an answer its open runs are taken to go on: the next
-  // answer is on its way. Later nobody knows, and the page must not say so.
-  const RUNS_HOLD_S = 45;
   const CUT_TEXT = "Not every run of this range is shown: choose a shorter range.";
 
   function shareOfRange(atS, { fromS, toS }) {
@@ -704,14 +701,15 @@
   }
 
   // The stretches in which nobody read who holds the cards. One that lasts
-  // until the answer goes on until the end of the band.
+  // until the answer goes on until the end of the band. range.old: the page
+  // has waited too long for the next answer, so nothing is known since this one.
   function unreadStretches(answer, range) {
     const stretches = (answer.unknown || []).map(({ fromS, toS }) => ({
       fromS,
       toS: toS >= answer.toS ? range.toS : toS,
     }));
     const covered = stretches.some(({ toS }) => toS === range.toS);
-    if (!covered && range.toS - answer.toS > RUNS_HOLD_S) stretches.push({ fromS: answer.toS, toS: range.toS });
+    if (!covered && range.old && range.toS > answer.toS) stretches.push({ fromS: answer.toS, toS: range.toS });
     return stretches;
   }
 
@@ -776,8 +774,8 @@
   // One lane per card shown, with places in percent of the range. fromS, toS:
   // the range drawn, which is the charts' own; it may end a little after the
   // answer. row: runs that share a card at the same time lie below each other.
-  function runBand(answer, { cards, rangeS, fromS = answer.fromS, toS = answer.toS }) {
-    const range = { fromS, toS, rangeS };
+  function runBand(answer, { cards, rangeS, fromS = answer.fromS, toS = answer.toS, old = false }) {
+    const range = { fromS, toS, rangeS, old };
     const runs = [...runsOf(answer)].sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1));
     const unread = unreadStretches(answer, range).flatMap((stretch) => {
       const place = placeInRange(stretch.fromS, stretch.toS, range);
@@ -863,7 +861,6 @@
     CARD_STYLES,
     PANELS,
     RANGES,
-    RUNS_HOLD_S,
     SUMMARY_STYLE,
     axisFor,
     cardKey,

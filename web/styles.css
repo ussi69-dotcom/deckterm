@@ -5464,7 +5464,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .host-monitor-runs {
   --run-row: 22px;
-  /* The narrowest segment, with its gap. */
+  /* The narrowest segment, with its gap, and the narrowest unread stretch. */
   --run-least: 5px;
   /* Lets the run below and its label through. */
   --run-hatch: repeating-linear-gradient(135deg, color-mix(in srgb, var(--secondary) 50%, transparent) 0 1px, transparent 1px 6px),
@@ -5534,6 +5534,7 @@ body.touch-input-mode .xterm .composition-view.active {
   position: absolute;
   top: 0;
   bottom: 0;
+  min-width: var(--run-least);
   background: var(--run-hatch);
 }
 

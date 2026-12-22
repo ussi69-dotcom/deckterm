@@ -56,6 +56,7 @@ type Saved = Parameters<HostMonitorStore["saveRuns"]>[0];
 function setup() {
   let nowMs = T0;
   let broken = false;
+  let blind = false;
   const saves: Saved[] = [];
   /** How much each write wanted to write, those that failed too. */
   const tries: Array<{ runs: number; unread: number }> = [];
@@ -65,6 +66,10 @@ function setup() {
     stores.push(real);
     const store: HostMonitorStore = {
       ...real,
+      hasRun: (id, firstSeenS) => {
+        if (blind) throw new Error("cannot read");
+        return real.hasRun(id, firstSeenS);
+      },
       saveRuns: (saved) => {
         tries.push({ runs: saved.runs.length, unread: saved.unread.length });
         if (broken) throw new Error("disk full");
@@ -90,6 +95,9 @@ function setup() {
     runs: (rangeS = HOUR_S) => current.record.query(rangeS).runs,
     breakWrites: (on: boolean) => {
       broken = on;
+    },
+    breakReads: (on: boolean) => {
+      blind = on;
     },
     /** The server ends: cleanly, or without a last word. */
     restart(how: "clean" | "crash") {
@@ -230,6 +238,17 @@ describe("a run", () => {
       // For the second round: this one is over.
       h.list(30_000);
     }
+  });
+
+  test("that begins while the file cannot be asked is not lost", () => {
+    const h = setup();
+    h.list(0);
+    h.breakReads(true);
+    h.list(15_000, holder());
+    h.list(30_000);
+    expect(h.runs()).toMatchObject([
+      { firstSeenS: S0 + 15, lastSeenS: S0 + 15, endedAtS: S0 + 30, endedUnseen: false },
+    ]);
   });
 
   test("that is still going is answered also while the clock is behind its first sight", () => {

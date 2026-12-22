@@ -1026,6 +1026,58 @@ describe("runs over time", () => {
         await settle();
         expect(state(page)).toEqual(["unread", false]);
       });
+
+      // A month's history has a new step once an hour, and is asked for every five minutes.
+      const month = async (later) => {
+        const t = range(720, (i) => (Math.floor(NOW_S / 3600) - 719 + i) * 3600);
+        const page = withRuns(
+          (rangeS, count) =>
+            count < 3 ? runsReply(rangeS, [runOf()]) : later(rangeS, count),
+          { history: (keys) => reply(200, { t, stepS: 3600, series: keys.map((key) => ({ key, avg: t.map(() => 1) })) }) },
+        );
+        await page.open();
+        await page.click(page.rangeButton("30 d"));
+        return page;
+      };
+
+      test("a month: 45 seconds after the last answer by the page's own clock, without any new history", async () => {
+        const page = await month(() => reply(500, {}));
+        // Another mode asks for other lines and, after 15 seconds, for the runs.
+        await page.advance(20_000);
+        await page.click(page.all("tile")[0]);
+        expect(page.state.askedRuns.length).toBe(3);
+        const { length } = page.state.asked;
+        expect(state(page)).toEqual(["running", true]);
+        await page.advance(24_900);
+        expect(state(page)).toEqual(["running", true]);
+        await page.advance(200);
+        expect(state(page)).toEqual(["unread", false]);
+        expect(segments(page, 0)[0].title).toMatch(/nothing was read since\.$/);
+        expect(page.all("run-gap")).toHaveLength(1);
+        expect(page.state.asked.length).toBe(length);
+      });
+
+      test("a month that is well: the time between two regular requests is not unread", async () => {
+        const page = await month((rangeS) => runsReply(rangeS, [runOf()], { toS: NOW_S + 300 }));
+        for (let i = 0; i < 12; i += 1) {
+          await page.advance(50_000);
+          expect(state(page)).toEqual(["running", true]);
+        }
+        expect(page.state.askedRuns.length).toBeGreaterThan(3);
+      });
+
+      test("the one timer for it starts anew with every answer and ends with the view", async () => {
+        const page = await month(() => new Promise(() => {}));
+        // The poll of the summary, and this one.
+        expect(page.state.timers.size).toBe(2);
+        page.view.close();
+        expect(page.state.timers.size).toBe(0);
+
+        const { page: often } = going((rangeS) => runsReply(rangeS, [runOf()]));
+        await often.open();
+        await often.advance(40_000);
+        expect(often.state.timers.size).toBe(2);
+      });
     });
 
     test("not on a server without cards", async () => {
@@ -1088,7 +1140,7 @@ describe("runs over time", () => {
       expect(message(page)).toBe("");
       expect(page.one("runs-key").hidden).toBe(false);
       const gaps = page.all("run-gap");
-      expect(gaps.map((el) => [el.style.left, el.style.width])).toEqual([["50%", "10%"], ["50%", "10%"]]);
+      expect(gaps.map((el) => [el.style.left.match(/[\d.]+%/)[0], el.style.width])).toEqual([["50%", "10%"], ["50%", "10%"]]);
       expect(gaps[0].getAttribute("aria-label")).toMatch(/^Nothing was read from /);
       // The pointer goes through to the segment below: the heading tells the time.
       expect(page.one("runs-key").title).toBe(gaps[0].getAttribute("aria-label"));
@@ -1343,6 +1395,26 @@ describe("runs over time", () => {
         await page.advance(15_000);
         expect(place(page)).toBe("runs-toggle");
         expect(lit(rowsOf(page)).includes(true)).toBe(false);
+      });
+
+      test("the whole panel goes: to the chosen range", async () => {
+        for (const part of ["run-segment", "runs-toggle", "earlier-run"]) {
+          const page = withRuns((rangeS, count) => (count === 1 ? runsReply(rangeS, [running, ended()]) : reply(404, {})), four);
+          await page.open();
+          await openList(page);
+          page.one(part).focus();
+          await page.advance(15_000);
+          expect(page.one("runs").hidden).toBe(true);
+          expect(page.doc.activeElement).toBe(page.rangeButton("15 min"));
+          expect(page.doc.activeElement.tabIndex).toBe(0);
+          // Nothing is left to wait for but the next summary.
+          expect(page.state.timers.size).toBe(1);
+        }
+        const elsewhere = withRuns((rangeS, count) => (count === 1 ? runsReply(rangeS, [running]) : reply(404, {})), four);
+        await elsewhere.open();
+        elsewhere.one("mode").focus();
+        await elsewhere.advance(15_000);
+        expect(place(elsewhere)).toBe("mode");
       });
 
       test("the line itself goes with the last ended run", async () => {

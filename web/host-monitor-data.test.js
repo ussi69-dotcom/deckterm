@@ -948,8 +948,10 @@ describe("the band of runs", () => {
     expect(running.left + running.width).toBe(100);
     const paused = answerOf([], { unknown: [{ fromS: at(14, 0), toS: TO_S }] });
     expect(runBand(paused, open).lanes[0].unread).toMatchObject([{ left: 0, width: 100 }]);
-    // An answer that is minutes old says nothing about the time since.
-    const [old] = runBand(answerOf([run(held)]), { ...open, toS: TO_S + 330 }).lanes;
+    // A long range ends minutes after an answer that still holds.
+    expect(runBand(answerOf([run(held)]), { ...open, toS: TO_S + 330 }).lanes[0]).toMatchObject({ unread: [], segments: [{ state: "running" }] });
+    // An old one says nothing about the time since.
+    const [old] = runBand(answerOf([run(held)]), { ...open, toS: TO_S + 330, old: true }).lanes;
     expect(old.unread).toMatchObject([{ width: 27.5 }]);
     expect(old.segments[0]).toMatchObject({ state: "unread", width: 60 });
   });
@@ -968,17 +970,18 @@ describe("the band of runs", () => {
     expect(bandOf([], { unknown: [{ fromS: at(14, 20), toS: at(14, 22) }] }).empty).toBe("");
   });
 
-  test("an open run is drawn on for 45 seconds after its answer, and no longer", () => {
+  test("an open run of an old answer ends where the answer did", () => {
     const later = (seconds, unknown = []) =>
-      runBand(answerOf([run(held)], { unknown }), { cards: [0], rangeS: 900, fromS: FROM_S, toS: TO_S + seconds });
-    const [near] = later(45).lanes;
-    expect([near.segments[0].state, near.segments[0].left + near.segments[0].width, near.unread]).toEqual(["running", 100, []]);
+      runBand(answerOf([run(held)], { unknown }), { cards: [0], rangeS: 900, fromS: FROM_S, toS: TO_S + seconds, old: true });
     const [far] = later(100).lanes;
     // It ends where the answer did, and the rest was not read.
     expect(far.segments[0]).toMatchObject({ state: "unread", left: 18, width: 72 });
     expect(far.segments[0].text).toEndWith("last seen 14:29:55, for at least 11 min, nothing was read since.");
     expect(far.unread).toEqual([{ left: 90, width: 10, text: "Nothing was read from 14:30:00 to 14:31:40." }]);
-    expect([later(46).unread, later(46).lanes[0].segments[0].state]).toEqual([true, "unread"]);
+    // Also where less than a pixel of a long range is left for it.
+    const month = { cards: [0], rangeS: 2_592_000, fromS: TO_S - 2_592_000, toS: TO_S + 46, old: true };
+    const { unread, lanes } = runBand(answerOf([run(held)]), month);
+    expect([unread, lanes[0].segments[0].state]).toEqual([true, "unread"]);
     // An earlier stretch changes nothing of it.
     expect(later(100, [{ fromS: at(14, 16), toS: at(14, 17) }]).lanes[0].unread).toHaveLength(2);
   });
@@ -1001,7 +1004,7 @@ describe("the band of runs", () => {
     // Not over the run that reaches the edge too.
     expect([lane.rows, lane.segments.map(({ row }) => row)]).toEqual([2, [0, 1]]);
     // The same while the answer is old: its end lies before its beginning.
-    const old = { cards: [0], rangeS: 900, fromS: FROM_S, toS: TO_S + 100 };
+    const old = { cards: [0], rangeS: 900, fromS: FROM_S, toS: TO_S + 100, old: true };
     expect(runBand(answerOf([ahead]), old).lanes[0].segments[0]).toMatchObject({ left: 100, width: 0 });
     const between = run({ firstSeenS: TO_S + 50, lastSeenS: TO_S + 50, endedAtS: null });
     expect(runBand(answerOf([between]), old).lanes[0].segments[0]).toMatchObject({ left: 95, width: 0 });

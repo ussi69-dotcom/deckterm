@@ -17,6 +17,9 @@
   const DEFAULT_INTERVAL_MS = 5000;
   // The runs change with the lists of holders, which are read about this often.
   const RUNS_EVERY_MS = 15_000;
+  // For this long after an answer its open runs are taken to go on. Later
+  // nobody knows, and the page must not say that they do.
+  const RUNS_HOLD_MS = 45_000;
   // A timer that fires a little early must not cost a whole interval.
   const TIMER_SLACK_MS = 200;
   // How many earlier runs the table shows, and how many each press adds.
@@ -164,6 +167,7 @@
     // The pause the waiting timer was set with.
     let pollEveryMs = null;
     let calledTimer = null;
+    let runsTimer = null;
 
     let summary;
     let missed;
@@ -183,6 +187,8 @@
     let runsFailedRangeS;
     let runsAskedAtMs;
     let runsAskedRangeS;
+    // When the newest answer came, and the timer for the moment it gets old.
+    let runsAnsweredAtMs;
     // The run under the pointer and the one with the focus, by key, or null.
     let hoveredRun;
     let focusedRun;
@@ -216,6 +222,7 @@
       runsFailedRangeS = null;
       runsAskedAtMs = -Infinity;
       runsAskedRangeS = null;
+      runsAnsweredAtMs = -Infinity;
       hoveredRun = null;
       focusedRun = null;
       runStop = null;
@@ -324,13 +331,38 @@
       if (refused(answers)) return finish(REFUSED_TEXT);
       const [{ ok, status, body }] = answers;
       noRuns = status === 404;
+      if (noRuns) leaveRuns();
       const failed = !ok || !Array.isArray(body?.runs);
       runsFailedRangeS = failed ? askedRangeS : null;
       if (!failed) {
         runs = body;
         runsRangeS = askedRangeS;
+        runsAnsweredAtMs = now();
       }
       drawRuns();
+      waitForOldRuns();
+    }
+
+    // How much longer the open runs of the newest answer count as going on, by
+    // the page's own clock: the history of a long range has no new step for up
+    // to an hour. A range that is asked for less often than every 15 seconds
+    // gets the difference on top, or a page that is well would call the time
+    // between two regular requests unread; not once a request has failed.
+    function runsHoldForMs() {
+      const { refreshMs } = data.tierFor(runsRangeS, intervalMs());
+      const pause = runsFailedRangeS === null ? Math.max(0, refreshMs - RUNS_EVERY_MS) : 0;
+      return runsAnsweredAtMs + RUNS_HOLD_MS + pause - now();
+    }
+
+    // Draws the band once more when that time is over; asks for nothing.
+    function waitForOldRuns() {
+      if (runsTimer !== null) clearTimer(runsTimer);
+      runsTimer = null;
+      if (noRuns || runs === null || runsHoldForMs() < 0) return;
+      runsTimer = setTimer(() => {
+        waitForOldRuns();
+        drawRuns();
+      }, runsHoldForMs() + 1);
     }
 
     // The lines of another range must not stand under the one that is chosen
@@ -1001,19 +1033,14 @@
     const shownRuns = () => (runs && (runsRangeS === rangeS || runsRangeS === historyRangeS) ? runs : null);
 
     // The charts' own time, so that a moment has one place in both. The answer
-    // may be a little newer: the last step of an average began earlier. It may
-    // also be older by one refresh of a long range, for the moment in which the
-    // next one is on its way: until that comes the band ends where the answer
-    // still holds, so that no stretch is called unread and taken back at once.
+    // may be a little newer: the last step of an average began earlier. old: the
+    // band goes on to the present, also where the charts have no step for it yet.
     function runRange(answer) {
       const t = historyRangeS === runsRangeS ? history.t : [];
-      const { fromS, toS } = answer;
-      if (t.length < 2) return { rangeS: runsRangeS, fromS, toS };
-      const holdsUntilS = toS + data.RUNS_HOLD_S;
-      const refreshS = data.tierFor(runsRangeS, intervalMs()).refreshMs / 1000;
-      const coming = runsRequest.busy() && runsFailedRangeS === null && t.at(-1) <= holdsUntilS + refreshS;
-      const edgeS = coming ? Math.min(t.at(-1), holdsUntilS) : t.at(-1);
-      return { rangeS: runsRangeS, fromS: t[0], toS: Math.max(edgeS, toS) };
+      const [fromS, chartsToS] = t.length > 1 ? [t[0], t.at(-1)] : [answer.fromS, answer.toS];
+      const old = runsHoldForMs() < 0;
+      const presentS = old ? answer.toS + (now() - runsAnsweredAtMs) / 1000 : answer.toS;
+      return { rangeS: runsRangeS, fromS, toS: Math.max(chartsToS, presentS), old };
     }
 
     function pointAtRun(el, key) {
@@ -1043,6 +1070,15 @@
       if (focused) keepFocus();
       drawRunMarks();
       drawRunCursor();
+    }
+
+    // The panel goes for good: a keyboard that is in it goes to the chosen range,
+    // which a narrow window has as a menu.
+    function leaveRuns() {
+      if (!ui.runs.contains(doc.activeElement)) return;
+      const chosen = ui.rangeButtons.find(({ tabIndex }) => tabIndex === 0);
+      chosen.focus({ preventScroll: true });
+      if (doc.activeElement !== chosen) ui.rangeMenu.focus({ preventScroll: true });
     }
 
     // The keyboard was in this panel, and what it was on is gone or hidden: it
@@ -1144,7 +1180,7 @@
       });
       unread.forEach(({ left, width, text }, place) => {
         const { el } = gaps[place];
-        el.style.left = `${left}%`;
+        el.style.left = `min(${left}%, 100% - var(--run-least))`;
         el.style.width = `${width}%`;
         el.setAttribute("aria-label", text);
       });
@@ -1522,9 +1558,11 @@
     function stop() {
       if (pollTimer !== null) clearTimer(pollTimer);
       if (calledTimer !== null) clearTimer(calledTimer);
+      if (runsTimer !== null) clearTimer(runsTimer);
       pollTimer = null;
       pollEveryMs = null;
       calledTimer = null;
+      runsTimer = null;
       for (const request of [summaryRequest, historyRequest, runsRequest, quietRequest]) request.drop();
       if (!ui) return;
       const { panels } = ui;

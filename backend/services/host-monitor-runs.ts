@@ -144,8 +144,17 @@ export function createHostRunsRecord({
    * the clock was set back, a new run must not take the place of an ended one.
    */
   function freeSecond(id: string, atS: number): number {
+    const taken = (firstSeenS: number) => {
+      if (unsaved.has(keyOf({ id, firstSeenS }))) return true;
+      try {
+        return store.hasRun(id, firstSeenS);
+      } catch {
+        // A file that cannot be asked: the run begins all the same.
+        return false;
+      }
+    };
     let firstSeenS = atS;
-    while (unsaved.has(keyOf({ id, firstSeenS })) || store.hasRun(id, firstSeenS)) firstSeenS++;
+    while (taken(firstSeenS)) firstSeenS++;
     return firstSeenS;
   }
 
