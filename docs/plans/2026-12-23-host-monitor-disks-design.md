@@ -160,6 +160,8 @@ cards load it, and its answers go over the network while they serve.
 - Of more than 12 filesystems the first 12 by mount point are shown.
 - A filesystem that was unmounted has no line, though its history is kept.
 - Two filesystems that share a pool of storage (thin volumes) are told each by its own size.
+- A device is told by the name the mount table gives it. One that is mounted in two places under two names of the
+  same device is shown as two filesystems, and each of them can have a hanging `statfs` of its own.
 - Inside a container there may be no adapter with a device, and then no network figures; a disk may be
   named by a file that was mounted from it.
 - A disk that is reached over several paths which the kernel lists as disks of their own beside it

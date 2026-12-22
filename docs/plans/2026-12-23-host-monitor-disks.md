@@ -69,6 +69,10 @@ A second reader went through the change. Accepted, each with a test:
 Not changed, and now among the design's limits: the example mode's CPU, memory and load are the machine's own; on a
 server without cards a Disk chip that became a way in stays one when the filesystems cease to be told.
 
+A second look at the fixes found nothing new. It left one more limit: a device that is mounted under two of its names
+counts as two filesystems. And one point stays as built: a row of the filesystems keeps the time of the sample that
+asked for it, like the server's other figures of that sample, also when the clock was set back before the answer came.
+
 ## Tests
 
 - `backend/services/host-monitor-disks.test.ts` (new): the mount table, `statfs`, ids and flows, from stand-in files, a
