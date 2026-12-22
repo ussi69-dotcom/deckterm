@@ -6613,6 +6613,7 @@ class TerminalManager {
       window.SettingsStore?.createSettingsStore?.({
         onOwnerChanged: () => this.showSettingsOwnerChanged(),
         onSettingsFull: () => this.showSettingsFull(),
+        onWriteRefused: (message) => this.showSettingsRefused(message),
       }) || null;
     // Load server-side settings, then run the one-time legacy-localStorage
     // migration BEFORE any consumer reads, so canonical keys are populated and
@@ -9812,6 +9813,19 @@ class TerminalManager {
       kind: "warning",
       title: "Your settings are full",
       body: "This change was not saved. Remove saved commands or recent folders you no longer need.",
+    });
+  }
+
+  // The server refused a settings write for another reason (a value too
+  // large, a malformed list; web/settings-store.js drops that change). The
+  // server's sentence names internal keys, so it goes to the console only.
+  showSettingsRefused(message) {
+    console.warn("Settings change refused by the server:", String(message ?? ""));
+    this.notify({
+      key: "settings-refused",
+      kind: "warning",
+      title: "A setting was not saved",
+      body: "The server refused this change, so it was not saved. Reload the page to see what is saved.",
     });
   }
 

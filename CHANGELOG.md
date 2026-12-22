@@ -19,6 +19,7 @@ release candidate.
 
 ### Fixed
 
+- A setting the server refuses (for example a value that is too large) used to stop every later setting from being saved until the page was reloaded, and the page said nothing. Now only that one change is dropped, the page says once that a setting was not saved, and later changes are saved.
 - A folder that is removed or renamed in the moment between the check of its path and the start of git gave the Git panel a server error (500). The call now fails like any other git call, with the message "git was not run: the folder no longer exists".
 
 ### Changed
