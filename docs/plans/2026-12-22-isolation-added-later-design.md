@@ -56,6 +56,7 @@ because an installed server's second run looks only at the settings file, and th
 - The installer writes nothing and switches nothing on; `scripts/isolation-on.sh` stays the switch, with its own
   checks.
 - The guided mode (`--guide`) on an installed server still says there is nothing to do and asks nothing.
-- No end-to-end run in CI walks this order yet.
+- The end-to-end job for this order (`fresh-install-isolation-later`) does not repeat the upgrade and rollback of
+  the job `fresh-install-isolation`, and links one colleague, not two.
 - Moving files that the service account made before the switch to the people who use them is not covered; the guide
   says they belong to the service account and points to "Before the first colleague".

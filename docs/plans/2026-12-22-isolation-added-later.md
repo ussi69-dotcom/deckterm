@@ -15,6 +15,17 @@ Design: [2026-12-22-isolation-added-later-design.md](2026-12-22-isolation-added-
    `HELPER_SERVES_NOBODY`, `ISOLATION_ADDED_LATER_GUIDE`; the new machine's plan uses the first two as well.
 2. **Guide** (`docs/install-dedicated-server.md`, section 7). "Add it to a server installed without it".
 3. **Docs.** `CHANGELOG.md`, this pair.
+4. **End to end in CI.** A sixth fresh-install job, `fresh-install-isolation-later`
+   (`bash scripts/fresh-install-e2e/run.sh --isolation-later`, 15 minutes), walks the order of the guide's section
+   on a clean machine: the company install with company sign-in and without `--isolation`, the first owner and a
+   terminal the owner opens; the installer with `--isolation` from the running release (exit 1, nothing changed,
+   the root step for isolation of that release, the switch line and the guide's line); the root-owned copy and the
+   root step as printed; the installer again (exit 0, no root step needed); the switch, which names the open
+   terminal, and the restart it prints (isolation on, that terminal ended); a colleague's terminal under their own
+   Unix account. It runs the same privileged file as the job `fresh-install-isolation`
+   (`scripts/fresh-install-e2e/isolation.e2e.test.ts`, steps L01 to L99, `FRESH_INSTALL_E2E=isolation-later`);
+   that job's step bodies became named functions both passes call, and its steps, order and limits are unchanged.
+   The step list and the readers of the installer's lines are in `scripts/fresh-install-e2e/steps.ts`.
 
 ## Tests
 
@@ -33,10 +44,16 @@ Design: [2026-12-22-isolation-added-later-design.md](2026-12-22-isolation-added-
 - `scripts/install-exec.test.ts`, the installer run through its real facts: the test "a helper that fits, or an
   install without isolation" now also asks for the new answer (exit 1 with the root step and the switch, exit 0
   with the switch only, nothing written, nothing run as root).
+- `scripts/fresh-install-e2e/steps.test.ts`, new describe "per-user isolation added later": the step list (ids,
+  limits inside the job's 15 minutes), the privileged file defines each L step once and in order and the U steps as
+  before, the CI job (runner, timeout, the isolation job's pinned actions), `run.sh --isolation-later` outside CI,
+  and the readers against the installer's own output (the plain root step and an install without a switch line,
+  the lines the job reads before and after the root step, a switch line of another shape refused).
+- The order is walked in CI by the job `fresh-install-isolation-later`.
 
 ## Not verified
 
-- No run on a real server: the root step and the switch after an install without isolation were not run end to
-  end. The order rests on the plan tests and on the existing end-to-end pass of an install with `--isolation`.
+- No run on a server outside CI: the order is walked only on the CI job's throwaway machine, with a stand-in for
+  the company's sign-in and a release built from the commit, not a published one.
 - A server whose unit sets `DECKTERM_OS_ISOLATION` in `Environment=` and not in the settings file gets the new
   answer; the switch then says that isolation is already set. Not tried.
