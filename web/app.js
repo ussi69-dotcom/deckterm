@@ -943,8 +943,9 @@ class ReconnectingWebSocket {
           return;
         }
         // M8b: the server said why it refuses the upgrade. Sign-in ended
-        // (company sign-in) stops with "Sign in again"; any other refusal
-        // stops with its sentence instead of trying again.
+        // (company sign-in, or the sign-in in front of DeckTerm that the
+        // catalog's 401 showed) stops with "Your sign-in has ended"; any
+        // other refusal stops with its sentence instead of trying again.
         if (outcome === "signin") {
           this.stopForSignIn();
           return;
@@ -1013,10 +1014,23 @@ class ReconnectingWebSocket {
     let terminalInCatalog = false;
     let terminalEnded = false;
     let bootstrapped = null;
+    let signInEnded = false;
     try {
       const res = await fetch(`/api/terminals`);
       catalogOk = res.ok;
       catalogStatus = res.status;
+      // A 401 means the sign-in ended when Cloudflare Access wrote it, or
+      // when this page's person signed in at the edge (the page's own rule).
+      signInEnded =
+        res.status === 401 &&
+        Boolean(
+          window.AccessDenied?.endsSignIn?.({
+            kind: window.ApiClient?.answeredByAccess?.(res)
+              ? "access"
+              : "unauthorized",
+            edgeSignIn: Boolean(this.callbacks.isEdgeSignIn?.()),
+          }),
+        );
       if (res.ok) {
         const terminals = await res.json();
         const entry = terminals.find((t) => t.id === this.terminalId);
@@ -1048,6 +1062,7 @@ class ReconnectingWebSocket {
       terminalInCatalog,
       terminalEnded,
       bootstrapped,
+      signInEnded,
     });
   }
 
@@ -6520,10 +6535,31 @@ class TerminalManager {
     this.instanceName = null;
     this.pageTitleWaiting = 0;
     this.signInEnded = false;
+    // The person closed the "Your sign-in has ended" notice (showSignInEnded).
+    this.signInNoticeClosed = false;
     this.signingOut = false;
+    // Sign-in in front of DeckTerm (Cloudflare Access): true, for good, once
+    // a status answer names a person who signed in there (noteEdgeSignIn).
+    this.edgeSignIn = false;
     window.addEventListener("deckterm:signin-required", () =>
       this.showSignInEnded(),
     );
+    // A 401 that Cloudflare Access wrote means the sign-in ended, in every
+    // mode; any other 401 only where this page's person signed in at the
+    // edge (web/api-client.js announces both, AccessDenied.endsSignIn decides).
+    window.addEventListener("deckterm:access-signin-ended", () =>
+      this.showSignInEnded(),
+    );
+    window.addEventListener("deckterm:unauthorized", () => {
+      if (
+        window.AccessDenied?.endsSignIn?.({
+          kind: "unauthorized",
+          edgeSignIn: this.edgeSignIn,
+        })
+      ) {
+        this.showSignInEnded();
+      }
+    });
     this.telemetryRefreshTimer = null;
     this.telemetryRefreshPromise = null;
     this.telemetryRefreshInterval = null;
@@ -7248,6 +7284,18 @@ class TerminalManager {
       try {
         const res = await fetch("/api/foundation/status");
         if (res.status === 401) {
+          // The sign-in ended on this open page: the one notice says it, so
+          // the last known status stays and the launcher does not turn into
+          // the "could not sign you in" card underneath the notice.
+          if (
+            window.AccessDenied?.signInNoticeCovers401?.({
+              signInEnded: this.signInEnded,
+              edgeSignIn: this.edgeSignIn,
+            })
+          ) {
+            this.setupStatusStale = false;
+            return this.setupStatus;
+          }
           const body = await res.json().catch(() => null);
           this.setupStatus = { httpStatus: 401, reason: body?.reason || null };
           this.setupStatusStale = false;
@@ -7256,6 +7304,7 @@ class TerminalManager {
           this.setupStatus = await res.json();
           this.setupStatusStale = false;
           this.noteCompanySignIn(this.setupStatus);
+          this.noteEdgeSignIn(this.setupStatus);
           this.noteInstanceName(this.setupStatus);
           this.noteUnavailableSurfaces(this.setupStatus);
           this.noteSetupAccess(this.setupStatus);
@@ -7428,7 +7477,19 @@ class TerminalManager {
             action: retry ? "retry" : null,
           });
     // Company sign-in: an ended session gets the one "Sign in again" notice.
-    if (plan?.action === "signin") return this.showSignInEnded();
+    if (plan?.action === "signin") return this.showSignInEnded({ again: true });
+    // Sign-in in front of DeckTerm: a 401 on an open page is the same one
+    // notice, not a second toast in other words with a setup card under it.
+    // The person asked for something, so a notice they closed comes back.
+    if (
+      Number(status) === 401 &&
+      window.AccessDenied?.signInNoticeCovers401?.({
+        signInEnded: this.signInEnded,
+        edgeSignIn: this.edgeSignIn,
+      })
+    ) {
+      return this.showSignInEnded({ again: true });
+    }
     // A refusal that setup can lift also turns the launcher into the card.
     if (setupRefusal || Number(status) === 401) {
       if (setupRefusal) this.setupRefused = true;
@@ -7476,6 +7537,17 @@ class TerminalManager {
     this.companySignIn = true;
     void this.loadSignedInIdentity();
     this.refreshToolsSheetIfOpen();
+  }
+
+  // Sign-in in front of DeckTerm: the status answer names a person who came
+  // through Cloudflare (a verified Access token, or the e-mail header of the
+  // one-person tunnel mode). Kept for good, like companySignIn: once that
+  // sign-in has ended, a status refresh answers 401 and names nobody.
+  noteEdgeSignIn(status) {
+    if (this.edgeSignIn) return;
+    if (window.AccessDenied?.isEdgeSignInSource?.(status?.auth?.actor?.source)) {
+      this.edgeSignIn = true;
+    }
   }
 
   // "Say where you are": the instance's name (DECKTERM_INSTANCE_NAME) from
@@ -7547,25 +7619,59 @@ class TerminalManager {
     }
   }
 
-  // The sign-in session ended (a terminal socket closed with 4401, a failed
-  // connect that /api/auth/me answered with 401, or an API call answered 401
-  // signin_required): one notice with one action, shown once per page. It
-  // stays until used, because nothing else works until the person signs in.
-  showSignInEnded() {
-    if (this.signInEnded || this.signingOut) return null;
+  // The sign-in ended on this open page: one notice with one action, shown
+  // once per page (AccessDenied.signInEndedNotice, raisesSignInNotice).
+  //   - Company sign-in: a terminal socket closed with 4401, a failed connect
+  //     that /api/auth/me answered with 401, or an API call answered 401
+  //     signin_required. The action is the sign-in page, and the notice stays
+  //     until used: the server closed the terminals' sockets.
+  //   - Sign-in in front of DeckTerm (Cloudflare Access): an API call got a
+  //     401 that Access wrote, or any 401 where this page's person signed in
+  //     there. The action is a reload, which leads through that sign-in. A
+  //     terminal that is still connected keeps working meanwhile: this notice
+  //     never closes a socket; a socket stops only when its own reconnect
+  //     finds the sign-in ended (ReconnectingWebSocket.classifyReconnect). So
+  //     this one can be closed. A refused poll does not bring it back; a
+  //     refused request of the person, or a terminal that stops, does
+  //     (`again`), so nothing they do goes unexplained.
+  showSignInEnded({ again = false } = {}) {
+    if (this.signingOut) return null;
+    const raise =
+      window.AccessDenied?.raisesSignInNotice?.({
+        shown: this.signInEnded,
+        closed: this.signInNoticeClosed,
+        again,
+      }) ?? !this.signInEnded;
+    if (!raise) return null;
     this.signInEnded = true;
+    this.signInNoticeClosed = false;
+    const notice = window.AccessDenied?.signInEndedNotice?.({
+      companySignIn: this.companySignIn,
+    }) ?? {
+      title: "Your sign-in has ended",
+      body: "Reload the page to sign in again.",
+      actionLabel: "Reload page",
+      action: "reload",
+      dismissible: true,
+    };
     return this.notify({
       key: "signin-ended",
       kind: "warning",
-      title: "Your sign-in has ended",
-      body: "Your terminals keep running on the server. Sign in again to go on where you left off.",
+      title: notice.title,
+      body: notice.body,
       timeoutMs: 0,
-      dismissible: false,
+      dismissible: notice.dismissible,
+      onClose: (reason) => {
+        if (reason !== "replaced") this.signInNoticeClosed = true;
+      },
       actions: [
         {
-          label: "Sign in again",
+          label: notice.actionLabel,
           primary: true,
-          run: () => this.signInAgain(),
+          run: () =>
+            notice.action === "signin"
+              ? this.signInAgain()
+              : window.location.reload(),
         },
       ],
     });
@@ -17774,6 +17880,7 @@ class TerminalManager {
       onInputDropped: () => this.showInputDroppedNotice(id),
       getReconnectBehavior: () => this.reconnectBehavior,
       isCompanySignIn: () => this.companySignIn,
+      isEdgeSignIn: () => this.edgeSignIn,
     });
 
     const inputState = this.createInputState();
@@ -19412,7 +19519,9 @@ class TerminalManager {
     }
 
     this.updateOverlay(id, effectiveStatus, extra);
-    if (effectiveStatus === "signin_required") this.showSignInEnded();
+    if (effectiveStatus === "signin_required") {
+      this.showSignInEnded({ again: true });
+    }
     if (id === this.activeId) {
       this.updateConnectionStatus(
         t
@@ -19995,6 +20104,7 @@ class TerminalManager {
           onInputDropped: () => this.showInputDroppedNotice(id),
           getReconnectBehavior: () => this.reconnectBehavior,
           isCompanySignIn: () => this.companySignIn,
+          isEdgeSignIn: () => this.edgeSignIn,
         },
       );
 

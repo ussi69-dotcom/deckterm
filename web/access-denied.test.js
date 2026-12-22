@@ -1240,3 +1240,91 @@ test("a person without an account reads the account sentence for a terminal or a
   ).toBe("refusal:no_folder");
   expect(describeAccessDenied(folder).code).toBe("no_folder");
 });
+
+// Sign-in in front of DeckTerm
+// (docs/plans/2026-12-22-edge-signin-ended-design.md): the page's one notice
+// for an ended sign-in, and when a 401 raises it.
+import {
+  endsSignIn,
+  isEdgeSignInSource,
+  raisesSignInNotice,
+  signInEndedNotice,
+  signInNoticeCovers401,
+} from "./access-denied";
+
+test("the sign-in ended notice: company sign-in offers its sign-in page, everywhere else a reload", () => {
+  const company = signInEndedNotice({ companySignIn: true });
+  expect(company).toEqual({
+    title: "Your sign-in has ended",
+    body: "Your terminals keep running on the server. Sign in again to go on where you left off.",
+    actionLabel: "Sign in again",
+    action: "signin",
+    // The server closed the terminals: it stays until used.
+    dismissible: false,
+  });
+  for (const edge of [signInEndedNotice({ companySignIn: false }), signInEndedNotice(), signInEndedNotice({})]) {
+    expect(edge).toEqual({
+      title: "Your sign-in has ended",
+      body: "Your terminals keep running on the server. Reload the page to sign in again and go on where you left off.",
+      actionLabel: "Reload page",
+      action: "reload",
+      // A connected terminal keeps working under it: it can be closed.
+      dismissible: true,
+    });
+  }
+});
+
+test("the notice goes up once; after the person closed it, only for something they did", () => {
+  expect(raisesSignInNotice({ shown: false, closed: false, again: false })).toBe(true);
+  expect(raisesSignInNotice()).toBe(true);
+  // It is up: nothing raises a second one.
+  expect(raisesSignInNotice({ shown: true, closed: false, again: false })).toBe(false);
+  expect(raisesSignInNotice({ shown: true, closed: false, again: true })).toBe(false);
+  // Closed: a refused poll does not bring it back, a refused request of the
+  // person or a terminal that stops does.
+  expect(raisesSignInNotice({ shown: true, closed: true, again: false })).toBe(false);
+  expect(raisesSignInNotice({ shown: true, closed: true, again: true })).toBe(true);
+});
+
+test("a person signed in at the edge: an Access token or the tunnel's header, nothing else", () => {
+  expect(isEdgeSignInSource("cloudflare_access")).toBe(true);
+  expect(isEdgeSignInSource("cloudflare_tunnel")).toBe(true);
+  for (const source of ["oidc", "legacy_dev", "", undefined, null, "Cloudflare_Access"]) {
+    expect(isEdgeSignInSource(source)).toBe(false);
+  }
+});
+
+test("which 401 means the sign-in ended on an open page", () => {
+  // Written by Cloudflare Access, or company sign-in's own answer: always.
+  for (const edgeSignIn of [true, false]) {
+    expect(endsSignIn({ kind: "access", edgeSignIn })).toBe(true);
+    expect(endsSignIn({ kind: "signin_required", edgeSignIn })).toBe(true);
+  }
+  // Any other 401: only where this page's person signed in at the edge.
+  expect(endsSignIn({ kind: "unauthorized", edgeSignIn: true })).toBe(true);
+  expect(endsSignIn({ kind: "unauthorized", edgeSignIn: false })).toBe(false);
+  expect(endsSignIn({ kind: "unauthorized" })).toBe(false);
+  expect(endsSignIn({ kind: "unauthorized", edgeSignIn: "yes" })).toBe(false);
+  expect(endsSignIn({ kind: "forbidden", edgeSignIn: true })).toBe(false);
+  expect(endsSignIn()).toBe(false);
+});
+
+test("a page that has just loaded keeps the old 401 sentence; an open page with the notice does not repeat it", () => {
+  // Fresh page: no notice yet and no status answer that named an edge sign-in
+  // (a server whose own check refuses everyone answers 401 without it).
+  expect(signInNoticeCovers401({ signInEnded: false, edgeSignIn: false })).toBe(false);
+  expect(signInNoticeCovers401()).toBe(false);
+  const fresh = planRefusalNotice({
+    title: "Could not load setup status",
+    status: 401,
+    payload: { error: "Unauthorized", reason: "cloudflare_access_required" },
+    scope: "setup",
+  });
+  expect(fresh.body).toContain("This server could not sign you in (reason: cloudflare_access_required)");
+  expect(fresh.body).toContain("bash scripts/doctor.sh");
+  expect(fresh.action).toBe("reload");
+  // The notice is up, or the next event raises it: it speaks for every 401.
+  expect(signInNoticeCovers401({ signInEnded: true, edgeSignIn: false })).toBe(true);
+  expect(signInNoticeCovers401({ signInEnded: false, edgeSignIn: true })).toBe(true);
+  expect(signInNoticeCovers401({ signInEnded: "true", edgeSignIn: 1 })).toBe(false);
+});

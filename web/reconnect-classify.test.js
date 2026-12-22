@@ -172,7 +172,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as ReconnectClassifyModule from "./reconnect-classify";
 
-function loadReconnectingWebSocket(fetchStub) {
+function loadReconnectingWebSocket(fetchStub, windowExtras = {}) {
   const source = readFileSync(join(import.meta.dir, "app.js"), "utf8");
   const start = source.indexOf("class ReconnectingWebSocket {");
   const end = source.indexOf("\nclass ", start + 1);
@@ -205,7 +205,7 @@ function loadReconnectingWebSocket(fetchStub) {
     "WebSocket",
     "fetch",
     `${source.slice(start, end)}\nreturn ReconnectingWebSocket;`,
-  )({ ReconnectClassify: ReconnectClassifyModule }, Socket, fetchStub);
+  )({ ReconnectClassify: ReconnectClassifyModule, ...windowExtras }, Socket, fetchStub);
   return { Rws, Socket };
 }
 
@@ -889,4 +889,134 @@ test("app.js: waiting for the person to reconnect shows the Offline shape too; o
   expect(parts[".overlay-message"].textContent).toBe("Session resumed on another device");
   page.updateOverlay("t", "connected");
   expect(classes.has("hidden")).toBe(true);
+});
+
+// Sign-in in front of DeckTerm
+// (docs/plans/2026-12-22-edge-signin-ended-design.md). After that sign-in has
+// ended, Cloudflare Access answers the catalog probe with 401 (the page's
+// /api/ requests carry X-Requested-With), and the terminal says "Your sign-in
+// has ended" instead of the setup overlay of a locked server.
+import * as AccessDeniedForSockets from "./access-denied";
+import { answeredByAccess as answeredByAccessForSockets } from "./api-client.js";
+
+test("a catalog 401 is an ended sign-in only when the caller says so; nothing else ever is", () => {
+  const refused = { catalogOk: false, terminalInCatalog: false, bootstrapped: null };
+  expect(classifyReconnectFailure({ ...refused, catalogStatus: 401, signInEnded: true })).toBe("signin");
+  expect(classifyReconnectFailure({ ...refused, catalogStatus: 401, signInEnded: false })).toBe("blocked");
+  expect(classifyReconnectFailure({ ...refused, catalogStatus: 401 })).toBe("blocked");
+  expect(classifyReconnectFailure({ ...refused, catalogStatus: 403, signInEnded: true })).toBe("blocked");
+  expect(classifyReconnectFailure({ ...refused, catalogStatus: 0, signInEnded: true })).toBe("retry");
+  expect(classifyReconnectFailure({ ...refused, catalogStatus: 503, signInEnded: true })).toBe("retry");
+  expect(
+    classifyReconnectFailure({
+      catalogOk: true,
+      catalogStatus: 200,
+      terminalInCatalog: true,
+      bootstrapped: true,
+      signInEnded: true,
+    }),
+  ).toBe("retry");
+});
+
+const accessCatalogAnswer = () =>
+  new Response("<html><body>401 Unauthorized</body></html>", {
+    status: 401,
+    headers: {
+      "Content-Type": "text/html; charset=UTF-8",
+      "WWW-Authenticate":
+        'Cloudflare-Access resource_metadata="https://deckterm.example.test/.well-known/cloudflare-access-protected-resource/api/terminals"',
+    },
+  });
+const plainCatalogAnswer = () => new Response("Unauthorized", { status: 401 });
+
+function edgeSeries({ catalog, edgeSignIn = false, withPageRules = true }) {
+  const asked = [];
+  const fetchStub = async (url, init = {}) => {
+    asked.push(`${init.method || "GET"} ${url}`);
+    // The refusal check is not an /api/ request: once the sign-in has ended,
+    // Access answers it with a redirect to another host, which a fetch
+    // reports as a network failure.
+    if (String(url).startsWith("/ws/terminals/")) {
+      throw new TypeError("redirected to another origin");
+    }
+    if (String(url) === "/api/terminals") return catalog();
+    return new Response("{}", { status: 200 });
+  };
+  const { Rws, Socket } = loadReconnectingWebSocket(
+    fetchStub,
+    withPageRules
+      ? {
+          AccessDenied: AccessDeniedForSockets,
+          ApiClient: { answeredByAccess: answeredByAccessForSockets },
+        }
+      : {},
+  );
+  const statuses = [];
+  const rws = new Rws("ws://h/ws/terminals/t1?clientId=c", "t1", {
+    onMessage: () => {},
+    onStatusChange: (status) => statuses.push(status),
+    isCompanySignIn: () => false,
+    isEdgeSignIn: () => edgeSignIn,
+  });
+  rws.startHeartbeat = () => {};
+  rws.baseDelay = 1;
+  rws.maxDelay = 2;
+  return { rws, Socket, statuses, asked };
+}
+
+test("app.js: a catalog 401 that Cloudflare Access wrote stops the terminal with the sign-in ended, in every mode", async () => {
+  for (const edgeSignIn of [false, true]) {
+    const run = edgeSeries({ catalog: accessCatalogAnswer, edgeSignIn });
+    await failConnects(run.Socket, 3);
+    expect(run.asked).toContain("GET /api/terminals");
+    expect(run.statuses.at(-1)).toBe("signin_required");
+    expect(run.statuses).not.toContain("setup_required");
+    // Stopped for good: no timer, no further socket, and coming back online
+    // does not start it again.
+    const sockets = run.Socket.made.length;
+    expect(run.rws.reconnectTimer).toBe(null);
+    run.rws.reconnectNow();
+    await Bun.sleep(30);
+    expect(run.Socket.made.length).toBe(sockets);
+    run.rws.close();
+  }
+});
+
+test("app.js: where the person signed in at the edge, any catalog 401 stops the terminal the same way", async () => {
+  const run = edgeSeries({ catalog: plainCatalogAnswer, edgeSignIn: true });
+  await failConnects(run.Socket, 3);
+  expect(run.statuses.at(-1)).toBe("signin_required");
+  expect(run.rws.reconnectTimer).toBe(null);
+  run.rws.close();
+});
+
+test("app.js: elsewhere a plain catalog 401 keeps the overlay of a locked server", async () => {
+  const run = edgeSeries({ catalog: plainCatalogAnswer, edgeSignIn: false });
+  await failConnects(run.Socket, 3);
+  expect(run.statuses.at(-1)).toBe("setup_required");
+  expect(run.statuses).not.toContain("signin_required");
+  run.rws.close();
+  // A page without the two rule modules (an older cached file) behaves as
+  // before as well.
+  const older = edgeSeries({
+    catalog: accessCatalogAnswer,
+    edgeSignIn: true,
+    withPageRules: false,
+  });
+  await failConnects(older.Socket, 3);
+  expect(older.statuses.at(-1)).toBe("setup_required");
+  older.rws.close();
+});
+
+test("app.js: a terminal that is still connected is not touched by the page's notice", async () => {
+  const run = edgeSeries({ catalog: accessCatalogAnswer, edgeSignIn: true });
+  run.Socket.made[0].open();
+  await Bun.sleep(10);
+  // The page learned that the sign-in ended (a poll got the 401); the open
+  // socket is asked nothing and stays as it is.
+  expect(run.asked).toEqual([]);
+  expect(run.statuses).not.toContain("signin_required");
+  expect(run.Socket.made).toHaveLength(1);
+  expect(run.Socket.made[0].readyState).toBe(run.Socket.OPEN);
+  run.rws.close();
 });

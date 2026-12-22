@@ -19,16 +19,48 @@
 // saw pass (a sleep and a correction that cancel out to within those five
 // seconds).
 //
-// A 401 answer with reason "signin_required" (the sign-in session has ended)
-// is announced once per answer as the window event "deckterm:signin-required";
-// app.js turns it into one "Sign in again" notice. Nothing here reads, copies
-// or stores the session cookie or anyone's identity.
+// A 401 answer is announced once per answer as one of three window events;
+// app.js turns the ones that mean "the sign-in ended on this open page" into
+// one notice (docs/plans/2026-12-22-edge-signin-ended-design.md):
+//   - "deckterm:access-signin-ended": Cloudflare Access wrote the answer in
+//     front of DeckTerm (answeredByAccess below). Decided from the headers
+//     alone, so the event is out before the caller sees the answer.
+//   - "deckterm:signin-required": the body's reason is "signin_required"
+//     (company sign-in: the sign-in session has ended).
+//   - "deckterm:unauthorized": any other 401.
+// Nothing here reads, copies or stores a session cookie or anyone's identity.
+//
+// Every same-origin /api/ request also carries X-Requested-With:
+// XMLHttpRequest. DeckTerm never reads it and it grants nothing. It is for
+// Cloudflare Access: without it, Access answers a page's request whose
+// sign-in has ended with a redirect to its sign-in page on another host,
+// which a fetch cannot follow, so the page would see only a network error.
+// With it, Access answers 401, which the page can tell apart and say.
 (function () {
   const ACTIVITY_HEADER = "X-DeckTerm-Active";
   const ACTIVITY_WINDOW_MS = 60_000;
   const CLOCK_AGREEMENT_MS = 5_000;
   const SIGNIN_REQUIRED_EVENT = "deckterm:signin-required";
+  const ACCESS_SIGNIN_ENDED_EVENT = "deckterm:access-signin-ended";
+  const UNAUTHORIZED_EVENT = "deckterm:unauthorized";
+  const REQUESTED_WITH_HEADER = "X-Requested-With";
+  const REQUESTED_WITH_VALUE = "XMLHttpRequest";
   const TRUSTED_INPUT_EVENTS = ["keydown", "pointerdown", "touchstart"];
+
+  // Whether Cloudflare Access wrote this 401 itself, in front of DeckTerm: it
+  // names itself in WWW-Authenticate (DeckTerm never sets that header) and
+  // its body is a small HTML page. An answer with a JSON body is read as the
+  // server's own, whatever headers it carries, so the server's reason wins.
+  function answeredByAccess(response) {
+    try {
+      if (!response || response.status !== 401) return false;
+      const challenge = response.headers.get("WWW-Authenticate") || "";
+      if (!/^\s*Cloudflare-Access(\s|$)/i.test(challenge)) return false;
+      return !/json/i.test(response.headers.get("Content-Type") || "");
+    } catch {
+      return false;
+    }
+  }
 
   // `clocks` is for tests: one function (both clocks), or { wall, mono }.
   function installApiClient(win, loc, clocks) {
@@ -65,22 +97,31 @@
       );
     };
 
-    const announceSignInRequired = (response) => {
+    const announce = (type) => {
+      win.dispatchEvent(new win.Event(type));
+    };
+    const announceUnauthorized = (response) => {
       if (!response || response.status !== 401) return;
+      if (answeredByAccess(response)) {
+        announce(ACCESS_SIGNIN_ENDED_EVENT);
+        return;
+      }
       let copy;
       try {
         copy = response.clone();
       } catch {
+        announce(UNAUTHORIZED_EVENT);
         return;
       }
-      copy
-        .json()
-        .then((body) => {
-          if (body && body.reason === "signin_required") {
-            win.dispatchEvent(new win.Event(SIGNIN_REQUIRED_EVENT));
-          }
-        })
-        .catch(() => {});
+      copy.json().then(
+        (body) =>
+          announce(
+            body && body.reason === "signin_required"
+              ? SIGNIN_REQUIRED_EVENT
+              : UNAUTHORIZED_EVENT,
+          ),
+        () => announce(UNAUTHORIZED_EVENT),
+      );
     };
 
     win.fetch = function (input, init) {
@@ -95,23 +136,20 @@
         return nativeFetch(input, init);
       }
       const marker = !["GET", "HEAD", "OPTIONS"].includes(method);
-      const active = recentlyActive();
-      let pending;
-      if (!marker && !active) {
-        pending = nativeFetch(input, init);
-      } else {
-        const headers = new Headers(
-          init?.headers || (input instanceof Request ? input.headers : undefined),
-        );
-        if (marker) headers.set("X-DeckTerm-Request", "1");
-        if (active) headers.set(ACTIVITY_HEADER, "1");
-        pending = nativeFetch(input, { ...init, headers });
-      }
-      return pending.then((response) => {
-        announceSignInRequired(response);
+      const headers = new Headers(
+        init?.headers || (input instanceof Request ? input.headers : undefined),
+      );
+      headers.set(REQUESTED_WITH_HEADER, REQUESTED_WITH_VALUE);
+      if (marker) headers.set("X-DeckTerm-Request", "1");
+      if (recentlyActive()) headers.set(ACTIVITY_HEADER, "1");
+      return nativeFetch(input, { ...init, headers }).then((response) => {
+        announceUnauthorized(response);
         return response;
       });
     };
+    // The reconnect check of a terminal (app.js) asks the same question about
+    // an answer it fetched itself.
+    win.ApiClient = { answeredByAccess };
   }
 
   if (typeof window !== "undefined" && typeof location !== "undefined") {
@@ -120,9 +158,14 @@
 
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
+      ACCESS_SIGNIN_ENDED_EVENT,
       ACTIVITY_HEADER,
       ACTIVITY_WINDOW_MS,
+      REQUESTED_WITH_HEADER,
+      REQUESTED_WITH_VALUE,
       SIGNIN_REQUIRED_EVENT,
+      UNAUTHORIZED_EVENT,
+      answeredByAccess,
       installApiClient,
     };
   }
