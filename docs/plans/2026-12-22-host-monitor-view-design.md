@@ -36,10 +36,10 @@ Default window 960 x 680. From top to bottom, with one vertical scroll for the c
 5. **The server**: a row with CPU, memory and load now, then three panels for their history. From
    a content width of 1280 px the server's panels form a third column beside the GPU panels.
 
-Below 900 px of content width the panels form two columns of tiles and one of charts; below
-720 px everything is one column. The rules follow the width of the window itself (container
-queries), so they also hold when the window is docked or narrow. On a phone the range becomes a
-menu and the switch moves into a "more" menu.
+Below 900 px of content width the tiles form two columns; below 720 px the charts form one
+column, the range becomes a menu and the switch moves into a "more" menu; below 360 px the tiles
+form one column too. The rules follow the width of the window itself (container queries), so
+they also hold when the window is docked or narrow, and a phone gets them through its width.
 
 ## One panel for every figure
 
@@ -114,18 +114,26 @@ The Monitor reads what slice 1 records; it never causes a query of the cards.
 
 Tiles and the values in the headers come from the summary, read every sample interval while the
 Monitor is open (the toolbar strip keeps its own slower rhythm when it is closed). History keys
-are asked for in groups of at most 16 per request. Closing the window, or hiding the page, stops
-every request of the Monitor.
+are asked for in groups of at most 16 per request; the groups of one answer and the summary may
+run side by side, but nothing is asked for again while its last answer is still on its way.
+Closing the window ends every request of the Monitor; a hidden page starts none, and a page
+that is seen again asks at once. The quiet switch is the exception: once pressed it is sent,
+with a deadline, even when the window closes right after.
 
 ## States
 
 - **Paused**: tiles show "n/a" for the live figures, history stays, the server's panels go on.
-  "Paused" is said only for a stop the server confirms; "Pausing" and "Cannot stop the reader"
-  are their own states.
+  "Paused" is said only for a stop the server confirms, and the live figures go the moment it
+  does; "Pausing" and "Cannot stop the reader" are their own states and keep the last figures,
+  because the reader may still run.
 - **No fresh data**: neutral, dimmed, with the age; the last values stay with their time.
 - **Example data**: a plain mark in the state line and on every tile; never looks real.
 - **No cards on this host**: one line says so and the server's panels take the full width.
-- **Loading**: panels in their final sizes with "Loading".
+- **Loading**: panels in their final sizes with "Loading", only until the first answer for
+  what is chosen; an answer with nothing in it says "No data in this range".
+- **A range that cannot be read**: its charts are emptied and say so, and the request is tried
+  again. Lines of the range shown before never stay under the controls of another one. A refresh
+  of the same range that fails keeps the lines it has.
 - **A card that disappeared**: its tile stays with "n/a" and the time of its last reading; its
   line ends there.
 
@@ -155,6 +163,11 @@ one of these is instant.
 - Disk has no history yet; its chip is not a way into the Monitor.
 - The cursor follows the pointer; pinning it and moving it by keyboard come later. Every value is
   also in the page as text.
+- On the phone sheet, Escape closes the sheet when its own close button has the focus, also
+  while a chart is enlarged.
+- On a host without cards the toolbar stops asking after its first answer. A person who loses
+  the right to read the monitor after that keeps the action until the page is loaded anew; the
+  Monitor then says that it has nothing to show them.
 
 ## Tests
 

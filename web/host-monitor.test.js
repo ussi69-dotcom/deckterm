@@ -706,6 +706,8 @@ describe("the Monitor's window and sheet", () => {
     panel.querySelector = (selector) =>
       ({ "#monitor-panel-body": root, "#monitor-panel-close": closeButton })[selector] || null;
     doc.getElementById = (id) => (id === "monitor-panel" ? panel : null);
+    const listeners = {};
+    doc.addEventListener = (type, fn) => (listeners[type] ||= []).push(fn);
     const page = {
       document: doc,
       HTMLElement,
@@ -725,8 +727,9 @@ describe("the Monitor's window and sheet", () => {
         log.push([url, options]);
         return { ok: true };
       },
-      hostMonitorSignal: (signal) => signal,
+      hostMonitorSignal: (signal) => signal || "deadline only",
       window: {
+        hostMonitorStrip: { refresh: () => log.push("strip asks") },
         HostMonitorView: hasView && {
           createHostMonitorView: (options) => {
             log.push("view made");
@@ -735,13 +738,17 @@ describe("the Monitor's window and sheet", () => {
               open: ({ series }) => log.push("view open " + series),
               close: () => log.push("view close"),
               resize: () => log.push("view resize"),
+              wake: () => log.push("view wake"),
             };
           },
         },
       },
     };
     const manager = Object.assign(
-      appMethods(["getMonitorPanel", "createMonitorView", "openMonitorPanel", "closeMonitorPanel"], page),
+      appMethods(
+        ["setupMonitorPanel", "getMonitorPanel", "createMonitorView", "openMonitorPanel", "closeMonitorPanel"],
+        page,
+      ),
       {
         closeSurfacesForOpen: (id) => log.push("make room for " + id),
         mountOverlayPanel: async (id, el, onClose) => {
@@ -759,7 +766,7 @@ describe("the Monitor's window and sheet", () => {
         },
       },
     );
-    return { log, doc, page, panel, manager, control };
+    return { log, doc, page, panel, manager, control, listeners };
   }
 
   test("a window opens with the view in it, and closing ends the view", async () => {
@@ -827,9 +834,48 @@ describe("the Monitor's window and sheet", () => {
       ["/api/host/history?keys=gpu.0.util,host.cpu&rangeS=900", { signal }],
       [
         "/api/host/quiet",
-        { method: "POST", headers: { "Content-Type": "application/json" }, body: '{"quiet":true}' },
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: '{"quiet":true}',
+          // Not the view's own signal: a pressed switch outlives the window.
+          signal: "deadline only",
+        },
       ],
     ]);
+  });
+
+  test("a page that is seen again wakes the view, only while the Monitor is open", async () => {
+    const { log, manager, listeners } = pageHarness();
+    manager.setupMonitorPanel();
+    expect(listeners.visibilitychange?.length).toBe(1);
+    const [seenAgain] = listeners.visibilitychange;
+    seenAgain();
+    expect(log).toEqual([]);
+    await manager.openMonitorPanel();
+    log.length = 0;
+    seenAgain();
+    expect(log).toEqual(["view wake"]);
+    manager.closeMonitorPanel();
+    log.length = 0;
+    seenAgain();
+    expect(log).toEqual([]);
+    // One listener for the page, however often the Monitor is opened.
+    for (let i = 0; i < 3; i += 1) {
+      await manager.openMonitorPanel();
+      manager.closeMonitorPanel();
+    }
+    expect(listeners.visibilitychange.length).toBe(1);
+  });
+
+  test("when the view ends, the strip asks at once and learns the same", async () => {
+    const { log, page, manager } = pageHarness();
+    await manager.openMonitorPanel();
+    log.length = 0;
+    page.options.onState({ kind: "live" });
+    expect(log).toEqual([]);
+    page.options.onState({ kind: "ended" });
+    expect(log).toEqual(["strip asks"]);
   });
 });
 

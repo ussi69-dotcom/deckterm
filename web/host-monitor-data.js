@@ -189,17 +189,20 @@
   const COLUMNS = ["avg", "min", "max"];
 
   // A finer answer on the steps of a coarser one: mean, lowest and highest of
-  // what falls into each step.
+  // what falls into each step. A figure nobody reported counts for none of them.
   function coarsen(answer, t, stepS) {
     const series = answer.series.map((line) => {
       const buckets = t.map(() => []);
       let step = 0;
       answer.t.forEach((at, i) => {
         while (step < t.length && at >= t[step] + stepS) step += 1;
-        if (step < t.length && at >= t[step] && known(line.avg[i]) !== null) buckets[step].push(i);
+        if (step < t.length && at >= t[step]) buckets[step].push(i);
       });
       const over = (column, join) =>
-        buckets.map((rows) => (rows.length ? join(rows.map((i) => (line[column] ?? line.avg)[i])) : null));
+        buckets.map((rows) => {
+          const values = rows.map((i) => (line[column] ?? line.avg)[i]).filter((value) => known(value) !== null);
+          return values.length ? join(values) : null;
+        });
       return {
         ...line,
         avg: over("avg", (values) => values.reduce((a, b) => a + b, 0) / values.length),
@@ -210,21 +213,22 @@
     return { t, stepS, series };
   }
 
+  const timesOf = (answers) => [...new Set(answers.flatMap(({ t }) => t))].sort((a, b) => a - b);
+
   // Several answers as one: every line on the same times. Answers that crossed
   // a step meet on all their times, with null where one has nothing.
   function mergeHistories(answers) {
     const [first] = answers;
     if (!first) return { t: [], stepS: 0, series: [] };
     const stepS = Math.max(...answers.map((answer) => answer.stepS));
-    const coarse = answers.find((answer) => answer.stepS === stepS);
-    const parts = answers.map((answer) =>
-      answer.stepS === stepS ? answer : coarsen(answer, coarse.t, stepS),
-    );
+    // The steps of every coarse answer: one of them may lack a step another has.
+    const steps = timesOf(answers.filter((answer) => answer.stepS === stepS));
+    const parts = answers.map((answer) => (answer.stepS === stepS ? answer : coarsen(answer, steps, stepS)));
     const sameTimes = parts.every(
       ({ t }) => t.length === first.t.length && t.every((at, i) => at === parts[0].t[i]),
     );
     if (sameTimes) return { t: parts[0].t, stepS, series: parts.flatMap((part) => part.series) };
-    const t = [...new Set(parts.flatMap((part) => part.t))].sort((a, b) => a - b);
+    const t = timesOf(parts);
     const series = parts.flatMap((part) => {
       const rowAt = new Map(part.t.map((at, i) => [at, i]));
       return part.series.map((line) => {

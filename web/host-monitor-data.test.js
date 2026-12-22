@@ -207,6 +207,36 @@ describe("history keys", () => {
     expect(merged.series[0]).toEqual(line("a", [null, 3, null], { min: [null, 1, null], max: [null, 6, null] }));
     expect(merged.series[1].avg).toEqual([7, 8, 9]);
   });
+
+  test("the lowest and highest value of a step leave out what was not reported", () => {
+    const { series } = mergeHistories([
+      {
+        t: [0, 20, 60, 80],
+        stepS: 20,
+        series: [line("a", [40, 50, 10, 20], { min: [null, 45, null, null], max: [null, -5, null, null] })],
+      },
+      { t: [0, 60], stepS: 60, series: [line("b", [1, 2])] },
+    ]);
+    expect(series[0]).toEqual(line("a", [45, 15], { min: [45, null], max: [-5, null] }));
+  });
+
+  test("a finer answer keeps a reading whose step only one of the coarser answers has", () => {
+    const fine = { t: [100, 120], stepS: 20, series: [line("fine", [5, 7])] };
+    const early = { t: [0, 60], stepS: 60, series: [line("early", [1, 2])] };
+    const late = { t: [60, 120], stepS: 60, series: [line("late", [3, 4])] };
+    for (const answers of [
+      [early, late, fine],
+      [fine, late, early],
+    ]) {
+      const merged = mergeHistories(answers);
+      expect(merged.t).toEqual([0, 60, 120]);
+      expect(Object.fromEntries(merged.series.map(({ key, avg }) => [key, avg]))).toEqual({
+        early: [1, 2, null],
+        late: [null, 3, 4],
+        fine: [null, 5, 7],
+      });
+    }
+  });
 });
 
 describe("values of a line", () => {

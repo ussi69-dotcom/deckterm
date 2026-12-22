@@ -22,6 +22,30 @@
     "This pauses GPU readings for everyone and leaves a gap in the history. The server's own figures go on.";
   const NO_ANSWER_TEXT = "The switch got no answer from the server. Try again.";
 
+  // What a card and all cards together report while nothing reads them.
+  const NO_FIGURES = { utilPercent: null, memoryUsedBytes: null, powerW: null, tempC: null, tempLimitC: null };
+  const NO_TOTALS = {
+    utilPercent: null,
+    busyCount: null,
+    memoryUsedBytes: null,
+    memoryTotalBytes: null,
+    powerW: null,
+    powerLimitW: null,
+    hottestC: null,
+    hottestIndex: null,
+  };
+
+  // A summary as the server gives it once the reader has stopped: names,
+  // capacities and power limits stay, and so do the server's own figures.
+  function withoutReadings(summary) {
+    return {
+      ...summary,
+      atMs: null,
+      gpus: (summary.gpus || []).map((gpu) => ({ ...gpu, ...NO_FIGURES })),
+      totals: { ...summary.totals, ...NO_TOTALS },
+    };
+  }
+
   function resolveData() {
     if (typeof window !== "undefined" && window.HostMonitorData) return window.HostMonitorData;
     return typeof require !== "undefined" ? require("./host-monitor-data") : null;
@@ -103,7 +127,9 @@
     // index -> { gpu, atMs } of its last reading.
     let seen;
     let history;
+    // What the history answers: its range (null: nothing yet) and its keys.
     let historyRangeS;
+    let historyKeys;
     let historyFailed;
     let historyAskedAtMs;
     let mode;
@@ -120,6 +146,7 @@
       seen = new Map();
       history = null;
       historyRangeS = null;
+      historyKeys = [];
       historyFailed = false;
       historyAskedAtMs = -Infinity;
       mode = "cards";
@@ -179,9 +206,9 @@
       }
       historyAskedAtMs = now();
       const askedRangeS = rangeS;
-      const parts = data.chunk(Object.values(keysNow()).flat());
+      const askedKeys = Object.values(keysNow()).flat();
       const asking = historyRequest.send((signal) =>
-        parts.map((keys) => fetchHistory(keys, askedRangeS, { signal })),
+        data.chunk(askedKeys).map((keys) => fetchHistory(keys, askedRangeS, { signal })),
       );
       drawWaiting();
       const answers = await asking;
@@ -191,17 +218,29 @@
       if (historyFailed) {
         // Asked again with the next summary, whatever the range.
         historyAskedAtMs = -Infinity;
-        drawWaiting();
+        if (history && historyRangeS !== askedRangeS) dropHistory();
+        else drawWaiting();
         return;
       }
       const newRange = historyRangeS !== null && historyRangeS !== askedRangeS;
       history = data.mergeHistories(answers.map(({ body }) => body));
       historyRangeS = askedRangeS;
+      historyKeys = askedKeys;
       if (newRange) {
         startAxes();
         // Two names for one motion: a change of the name starts it again.
         ui.view.dataset.fade = ui.view.dataset.fade === "a" ? "b" : "a";
       }
+      drawHistory();
+    }
+
+    // The lines of another range must not stand under the one that is chosen
+    // now: empty charts over its time take their place.
+    function dropHistory() {
+      const nowS = now() / 1000;
+      history = { t: [nowS - rangeS, nowS], stepS: 0, series: [] };
+      historyRangeS = null;
+      startAxes();
       drawHistory();
     }
 
@@ -219,7 +258,6 @@
     }
 
     function tick() {
-      pollTimer = null;
       arm();
       if (isHidden()) return;
       if (summary) drawState();
@@ -227,7 +265,10 @@
       if (summary && !historyRequest.busy() && historyDue()) void askHistory();
     }
 
+    const mayQuiet = () => Boolean(summary?.mayQuiet) && summary.provider !== "none";
+
     async function setQuiet(quiet) {
+      if (!mayQuiet()) return;
       ui.confirm.hidden = true;
       closeMenu();
       ui.error = "";
@@ -244,6 +285,8 @@
       if (typeof body?.quiet === "boolean") {
         const { quietState, quietSinceMs } = body;
         summary = { ...summary, quiet: body.quiet, quietState, quietSinceMs };
+        // Only a confirmed stop: any other reader may still be reading.
+        if (body.quiet && quietState === "on") summary = withoutReadings(summary);
         summaryRequest.drop();
         void askSummary();
       }
@@ -467,8 +510,12 @@
     }
 
     function drawQuiet() {
-      const usable = Boolean(summary?.mayQuiet) && summary.provider !== "none";
+      const usable = mayQuiet();
       ui.quiet.hidden = !usable;
+      if (!usable) {
+        ui.confirm.hidden = true;
+        closeMenu();
+      }
       write(ui.quietButton, summary?.quiet ? "Resume GPU sampling" : "Pause GPU sampling");
       ui.quietButton.disabled = quietRequest.busy();
     }
@@ -478,6 +525,10 @@
       drawState();
       drawQuiet();
       const none = summary?.provider === "none" && seen.size === 0;
+      // Its button back would go with the GPU panels.
+      if (none && enlarged !== null && !data.isServerPanel(data.panelForSeries(enlarged))) {
+        setEnlarged(null, { focus: false });
+      }
       ui.view.dataset.cards = none ? "none" : "some";
       ui.mode.hidden = none;
       drawPlaces();
@@ -555,8 +606,7 @@
     function drawTiles() {
       const line = data.stateLine(summary, { missedPolls: missed, nowMs: now() });
       const reported = new Map((summary?.gpus || []).map((gpu) => [gpu.index, gpu]));
-      const gone = { utilPercent: null, memoryUsedBytes: null, powerW: null, tempC: null, tempLimitC: null };
-      const gpus = cards().map((index) => reported.get(index) ?? { ...seen.get(index).gpu, ...gone });
+      const gpus = cards().map((index) => reported.get(index) ?? { ...seen.get(index).gpu, ...NO_FIGURES });
       if (gpus.length !== ui.tiles.size) {
         for (const { index } of gpus) if (!ui.tiles.has(index)) ui.tiles.set(index, buildTile(index));
         ui.tileRow.replaceChildren(...gpus.map(({ index }) => ui.tiles.get(index).el));
@@ -626,7 +676,15 @@
       if (!history) return;
       const keys = keysNow()[entry.panel.series];
       if (keys.length === 0) return;
-      const input = data.chartInput(entry.panel, { keys, history, summary, mode, highlighted, top: entry.top });
+      const input = data.chartInput(entry.panel, {
+        keys,
+        history,
+        summary,
+        mode,
+        // Only the GPU panels have a line per card.
+        highlighted: data.isServerPanel(entry.panel) ? null : highlighted,
+        top: entry.top,
+      });
       entry.top = input.top;
       entry.chart.setData(input);
       drawLimit(entry);
@@ -672,13 +730,16 @@
 
     // What a chart says in place of lines.
     function drawNote({ panel, note }) {
-      const lines = (history?.series || []).filter(({ key }) => keysNow()[panel.series].includes(key));
+      const keys = keysNow()[panel.series];
+      const drawn = (history?.series || []).some(
+        ({ key, avg }) => keys.includes(key) && avg.some((value) => value !== null),
+      );
+      const answered = historyRangeS === rangeS && keys.every((key) => historyKeys.includes(key));
       let text = "";
-      if (lines.length === 0) {
-        const waiting = !historyFailed || historyRequest.busy();
-        text = waiting ? "Loading" : "The history could not be read. Trying again.";
-      } else if (lines.every(({ avg }) => avg.every((value) => value === null))) {
-        text = "No data in this range";
+      if (!drawn) {
+        if (answered) text = "No data in this range";
+        else if (historyFailed && !historyRequest.busy()) text = "The history could not be read. Trying again.";
+        else text = "Loading";
       }
       write(note, text);
       note.hidden = text === "";
@@ -687,7 +748,7 @@
     function drawWaiting() {
       drawControls();
       // Lines of another range stay, stepped back, until the new ones are here.
-      ui.view.dataset.waiting = String(history !== null && historyRangeS !== rangeS);
+      ui.view.dataset.waiting = String(historyRangeS !== null && historyRangeS !== rangeS);
       for (const entry of ui.panels.values()) drawNote(entry);
     }
 
@@ -705,16 +766,19 @@
     }
 
     // The top of an automatic axis only grows, until other lines are drawn.
-    function startAxes() {
+    // server: whether the server's panels get other lines too.
+    function startAxes({ server = true } = {}) {
       cursor = null;
-      for (const entry of ui.panels.values()) entry.top = null;
+      for (const entry of ui.panels.values()) {
+        if (server || !data.isServerPanel(entry.panel)) entry.top = null;
+      }
     }
 
     // ------------------------------------------------------------- choosing
 
     function setMode(next) {
       mode = next;
-      startAxes();
+      startAxes({ server: false });
       drawTiles();
       drawValues();
       drawHistory();
@@ -740,13 +804,15 @@
     }
 
     function moveCursor(entry, index) {
-      // The charts behind an enlarged one keep older samples.
-      if (!ui || entry.el.hidden || index === cursor) return;
+      // The charts behind an enlarged one keep older samples, and charts that
+      // were emptied have none.
+      if (!ui || entry.el.hidden || historyRangeS === null || index === cursor) return;
       cursor = index;
       drawLegends();
     }
 
-    function setEnlarged(series) {
+    // focus: false when nobody pressed a button, so the keyboard stays where it is.
+    function setEnlarged(series, { focus = true } = {}) {
       const entry = ui.panels.get(series ?? enlarged);
       if (series !== null) ui.scrollTop = ui.view.scrollTop;
       enlarged = series;
@@ -765,7 +831,7 @@
       drawPlaces();
       ui.view.scrollTop = series === null ? ui.scrollTop : 0;
       resize();
-      entry.enlarge.focus();
+      if (focus) entry.enlarge.focus();
     }
 
     function focusSeries(series) {
@@ -863,6 +929,11 @@
       if (series) focusSeries(series);
     }
 
+    // The page is seen again: asks at once for what a tick would ask for.
+    function wake() {
+      if (ui && !isHidden()) tick();
+    }
+
     function close() {
       stop();
       root.replaceChildren();
@@ -872,7 +943,7 @@
       for (const { chart } of ui?.panels.values() || []) chart.resize();
     }
 
-    return { open, close, resize, focusSeries };
+    return { open, close, resize, focusSeries, wake };
   }
 
   const HostMonitorView = { createHostMonitorView };

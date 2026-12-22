@@ -9282,6 +9282,10 @@ class TerminalManager {
     document.addEventListener("deckterm:host-monitor-open", (event) => {
       void this.openMonitorPanel({ series: event.detail?.series });
     });
+    // The view asks nothing while the page is hidden.
+    document.addEventListener("visibilitychange", () => {
+      if (!panel.classList.contains("hidden")) this.monitorView?.wake?.();
+    });
   }
 
   getMonitorPanel() {
@@ -10747,8 +10751,16 @@ class TerminalManager {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ quiet }),
+          // Only the deadline: a switch that was pressed is still sent when
+          // the window closes right after.
+          signal: hostMonitorSignal(),
         }),
       isHidden: () => document.hidden,
+      // Refused, or the monitor is off: the strip asks at once, gets the same
+      // answer and takes the offer back.
+      onState: ({ kind }) => {
+        if (kind === "ended") window.hostMonitorStrip?.refresh?.();
+      },
     });
   }
 

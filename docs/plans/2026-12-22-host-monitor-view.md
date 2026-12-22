@@ -20,7 +20,8 @@ Design: [2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-de
    one card; seven ranges; the resolution in words; the time under the cursor), one tile per card, four GPU panels
    and three for the server, an enlarged panel, and the states of the design (paused, pausing, no fresh data,
    example data, no cards, a card that disappeared). It asks for the summary every sample interval and for the
-   history as often as its tier gets a new point, one request at a time, and nothing while the page is hidden.
+   history as often as its tier gets a new point, never again while the last answer of that kind is still on its
+   way, and nothing while the page is hidden.
 5. **`web/app.js`, `web/surface-windows.js`, `web/navigation-surface.js`, `web/feature-guide.js`,
    `web/index.html`.** The surface: a movable window of 960 x 680 on desktop, a full-height sheet on phones; the
    action "Monitor" in More, in the layout editor and in the command palette; the guide lines. The view exists only
@@ -41,6 +42,10 @@ Design: [2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-de
 - **The phone sheet uses Setup's frame** and so appears and closes without sliding.
 - **The view follows the server's sample interval from its first answer.** Its first pause is planned before the
   server has said the interval; the timer is set again when the answer comes.
+- **The quiet switch is sent even when the window closes right after it was pressed**, with a deadline, so that a
+  request that hangs gives the switch back.
+- **A summary and the parts of one history answer may run side by side**; nothing is asked for again while its last
+  answer is still on its way.
 
 ## Tests
 

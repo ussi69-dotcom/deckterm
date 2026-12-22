@@ -314,20 +314,68 @@ describe("asking the server", () => {
   });
 
   test("a hidden page asks nothing, and at once what is due when it is seen again", async () => {
-    const { state, open, advance, click, rangeButton } = harness();
+    const { state, view, open, advance, click, rangeButton } = harness();
+    const wake = async () => {
+      view.wake();
+      await settle();
+    };
+    // Nothing is open yet.
+    await wake();
+    expect([state.summaries, state.timers.size]).toEqual([0, 0]);
     await open();
     await click(rangeButton("30 d"));
     state.hidden = true;
     state.summaries = 0;
     state.asked.length = 0;
-    await advance(3_600_000);
+    // Seen again in the middle of an interval.
+    await advance(3_602_000);
+    await wake();
     expect([state.summaries, state.asked.length]).toEqual([0, 0]);
     state.hidden = false;
-    await advance(5000);
+    await wake();
     expect([state.summaries, state.asked.length]).toEqual([1, 1]);
+    // The next interval starts here, and history that is not due is left alone.
+    expect(state.timers.size).toBe(1);
+    await advance(4000);
+    expect(state.summaries).toBe(1);
+    await advance(1000);
+    expect([state.summaries, state.asked.length]).toEqual([2, 1]);
   });
 
-  test("requests never overlap", async () => {
+  test("being seen again never leaves a second timer or a second request", async () => {
+    let release;
+    const slow = new Promise((resolve) => {
+      release = resolve;
+    });
+    const { state, view, open } = harness({ summaries: [slow, reply(200, answer()), reply(403, {})] });
+    await open();
+    for (let i = 0; i < 2; i += 1) {
+      view.wake();
+      expect([state.timers.size, state.summaries]).toEqual([1, 1]);
+    }
+    release(reply(200, answer()));
+    await settle();
+    view.wake();
+    view.wake();
+    expect([state.timers.size, state.summaries]).toEqual([1, 2]);
+    await settle();
+    expect(state.timers.size).toBe(1);
+
+    // Closed, then refused for good.
+    const quiet = async (summaries) => {
+      const asked = state.asked.length;
+      view.wake();
+      await settle();
+      expect([state.timers.size, state.summaries, state.asked.length]).toEqual([0, summaries, asked]);
+    };
+    view.close();
+    await quiet(2);
+    await open();
+    expect(state.states.at(-1).kind).toBe("ended");
+    await quiet(3);
+  });
+
+  test("a history request still on its way is not sent again, while the summary keeps its own pace", async () => {
     let release;
     const slow = new Promise((resolve) => {
       release = resolve;
@@ -339,6 +387,7 @@ describe("asking the server", () => {
     await open();
     await advance(20_000);
     expect(state.asked.length).toBe(1);
+    expect(state.summaries).toBe(5);
     release(reply(200, { t: [1], stepS: 6, series: [] }));
     await settle();
     await advance(5000);
@@ -504,6 +553,15 @@ describe("cards, summary and one card", () => {
     all("tile")[1].fire("mouseleave");
     expect(chartOf("gpus.power").inputs.at(-1)).toMatchObject({ limits: [], highlight: null });
   });
+
+  test("a refresh while a card is highlighted leaves the server's lines as they are", async () => {
+    const { open, all, chartOf, advance } = harness();
+    await open();
+    all("tile")[1].fire("mouseenter");
+    await advance(5000);
+    expect(chartOf("gpus.util").inputs.at(-1).highlight).toBe("gpu.1.util");
+    for (const series of SERVER_KEYS) expect(chartOf(series).inputs.at(-1).highlight).toBeNull();
+  });
 });
 
 describe("ranges and the cursor", () => {
@@ -541,18 +599,21 @@ describe("ranges and the cursor", () => {
   });
 
   test("the top of an automatic axis only grows, until a new range or other lines", async () => {
-    let load = 4;
-    const { open, advance, click, rangeButton, chartOf } = harness({
+    let load = 4000;
+    const { open, advance, all, click, rangeButton, chartOf } = harness({
       history: (keys) => reply(200, { t: [1], stepS: 6, series: keys.map((key) => ({ key, avg: [load] })) }),
     });
     await open();
-    const top = () => chartOf("host.load").inputs.at(-1).yMax;
-    expect(top()).toBe(4.4);
-    load = 2;
+    const tops = () => ["gpus.power", "host.load"].map((series) => chartOf(series).inputs.at(-1).yMax);
+    expect(tops()).toEqual([4400, 4400]);
+    load = 2000;
     await advance(5000);
-    expect(top()).toBe(4.4);
+    expect(tops()).toEqual([4400, 4400]);
+    // One card alone: other lines in the GPU panels, the same in the server's.
+    await click(all("tile")[1]);
+    expect(tops()).toEqual([2200, 4400]);
     await click(rangeButton("5 min"));
-    expect(top()).toBe(2.2);
+    expect(tops()).toEqual([2200, 2200]);
   });
 
   test("one cursor for all legends; without it they show the newest values", async () => {
@@ -630,6 +691,29 @@ describe("the panel a toolbar figure leads to", () => {
     expect(panel("gpus.mem").hidden).toBe(false);
     expect(panel("gpus.mem").scrolledInto).toBe(1);
   });
+
+  test("a GPU panel enlarged before the first answer is left when there are no cards", async () => {
+    for (const [series, left] of [["gpus.util", true], ["host.cpu", false]]) {
+      let release;
+      const slow = new Promise((resolve) => {
+        release = resolve;
+      });
+      const { doc, open, one, panel, click } = harness({ summaries: [slow] });
+      await open();
+      await click(panel(series).find("host-monitor-enlarge")[0]);
+      const elsewhere = doc.createElement("textarea");
+      elsewhere.focus();
+      release(reply(200, answer({ provider: "none", gpus: [], atMs: null })));
+      await settle();
+      expect(one("view").dataset.enlarged).toBe(String(!left));
+      expect(one("gpu-panels").hidden).toBe(true);
+      expect(one("server").hidden).toBe(false);
+      expect(panel("host.cpu").hidden).toBe(false);
+      expect(panel("host.load").hidden).toBe(!left);
+      // Nobody pressed a button: the keyboard stays where it was.
+      expect(doc.activeElement).toBe(elsewhere);
+    }
+  });
 });
 
 describe("the quiet switch", () => {
@@ -668,6 +752,45 @@ describe("the quiet switch", () => {
     expect(button.textContent).toBe("Resume GPU sampling");
     expect(h.one("state-text").textContent).toBe("GPU sampling paused");
     expect(h.state.summaries).toBe(2);
+  });
+
+  const loaded = answer({ gpus: [card(0, { utilPercent: 100 }), card(1)], totals: { ...answer().totals, utilPercent: 55 } });
+  const pauseWith = async (quietAnswer) => {
+    // The summary asked for after the switch does not come.
+    const h = harness({ summaries: [reply(200, loaded), new Promise(() => {})], quietReplies: [quietAnswer] });
+    await h.open();
+    const drawn = {
+      busy: () => h.all("tile-busy").map((el) => el.textContent),
+      values: () => h.all("panel-value").map((el) => el.textContent),
+    };
+    expect(drawn.busy()).toEqual(["100%", "10%"]);
+    expect(drawn.values()[0]).toBe("Mean 55%");
+    await h.click(h.one("quiet-button"));
+    await h.click(h.one("confirm-pause"));
+    expect(h.state.summaries).toBe(2);
+    return { ...h, ...drawn };
+  };
+
+  test("a confirmed pause leaves no live figure of the cards, before the next summary comes", async () => {
+    const h = await pauseWith(done());
+    expect(h.one("state-text").textContent).toBe("GPU sampling paused");
+    expect(h.busy()).toEqual(["n/a", "n/a"]);
+    expect(h.values()).toEqual(["n/a", "n/a", "n/a", "n/a", "32%", "42 / 128 GiB", "3.24"]);
+    expect(h.all("tile-note")[0].textContent).toMatch(/^Last reading \d\d:\d\d:\d\d$/);
+    // What stays true without a reading stays.
+    expect(h.all("tile")[0].getAttribute("aria-label")).toContain("memory n/a / 48 GiB");
+    expect(h.all("tile")[0].getAttribute("aria-label")).toContain("power n/a / 300 W");
+    expect(h.panel("gpus.power").find("host-monitor-limit")[0].textContent).toBe("Limit 300 W");
+    expect(h.chartOf("gpus.util").inputs.at(-1).series[0].values).toEqual([1, 2, 3]);
+    expect(h.panel("gpus.util").find("host-monitor-legend-value")[0].textContent).toBe("3%");
+  });
+
+  test("a reader that may still run keeps the last figures", async () => {
+    for (const quietState of ["stopping", "failed"]) {
+      const h = await pauseWith(done({ quietState }));
+      expect(h.busy()).toEqual(["100%", "10%"]);
+      expect(h.values()[0]).toBe("Mean 55%");
+    }
   });
 
   test("Cancel and Escape ask nothing and give the focus back", async () => {
@@ -722,6 +845,43 @@ describe("the quiet switch", () => {
     expect(h.one("quiet-button").disabled).toBe(false);
     expect(h.one("quiet-button").textContent).toBe("Resume GPU sampling");
     expect(h.one("state-error").textContent).toBe("The switch got no answer from the server. Try again.");
+  });
+
+  test("a switch that is given up after its deadline says so and can be pressed again", async () => {
+    let giveUp;
+    const slow = new Promise((_resolve, reject) => {
+      giveUp = () => reject(Object.assign(new Error("deadline"), { name: "TimeoutError" }));
+    });
+    const h = harness({ quietReplies: [slow] });
+    await h.open();
+    await h.click(h.one("quiet-button"));
+    await h.click(h.one("confirm-pause"));
+    expect(h.one("quiet-button").disabled).toBe(true);
+    giveUp();
+    await settle();
+    expect(h.one("state-error").textContent).toBe("The switch got no answer from the server. Try again.");
+    expect(h.one("quiet-button").disabled).toBe(false);
+    expect(h.one("quiet-button").textContent).toBe("Pause GPU sampling");
+  });
+
+  test("someone who may no longer use it loses the open question and the open menu", async () => {
+    const lost = { summaries: [reply(200, answer()), reply(200, answer({ mayQuiet: false }))] };
+    const asked = harness(lost);
+    await asked.open();
+    await asked.click(asked.one("quiet-button"));
+    expect(asked.one("confirm").hidden).toBe(false);
+    await asked.advance(5000);
+    expect(asked.one("confirm").hidden).toBe(true);
+    // Also a press that was already on its way changes nothing.
+    await asked.click(asked.one("confirm-pause"));
+    expect(asked.state.quiet).toEqual([]);
+
+    const menu = harness(lost);
+    await menu.open();
+    await menu.click(menu.one("more"));
+    await menu.advance(5000);
+    expect(menu.one("quiet").dataset.menu).toBe("closed");
+    expect(menu.one("more").getAttribute("aria-expanded")).toBe("false");
   });
 
   test("a summary asked for before the switch does not turn it back", async () => {
@@ -885,6 +1045,72 @@ describe("states", () => {
     });
     await empty.open();
     expect(new Set(chartNotes(empty))).toEqual(new Set(["No data in this range"]));
+  });
+
+  test("a new range that cannot be read takes the lines of the old one away", async () => {
+    const h = harness({
+      history: (keys, rangeS) =>
+        rangeS === 900
+          ? reply(200, { t: [10, 20], stepS: 6, series: keys.map((key) => ({ key, avg: [1, 2] })) })
+          : reply(500, {}),
+    });
+    await h.open();
+    h.chartOf("host.cpu").onCursor(10, 0);
+    await h.click(h.rangeButton("24 h"));
+    const nowS = h.state.nowMs / 1000;
+    for (const { inputs } of h.state.charts) {
+      expect(inputs.at(-1).t).toEqual([nowS - 86_400, nowS]);
+      expect(inputs.at(-1).series.flatMap(({ values }) => values).every((value) => value === null)).toBe(true);
+    }
+    expect(new Set(chartNotes(h))).toEqual(new Set(["The history could not be read. Trying again."]));
+    expect(new Set(h.all("legend-value").map((el) => el.textContent))).toEqual(new Set(["n/a"]));
+    expect(h.one("resolution").textContent).toBe("2 min averages");
+    expect(h.one("view").dataset.waiting).toBe("false");
+    // The empty charts have no moment to point at.
+    h.chartOf("host.cpu").onCursor(nowS, 1);
+    expect(h.one("time").textContent).toBe("Values now");
+    h.state.asked.length = 0;
+    await h.advance(5000);
+    expect(h.state.asked.map(([rangeS]) => rangeS)).toEqual([86_400]);
+    // The next range that fails gets its own empty time axis.
+    await h.click(h.rangeButton("7 d"));
+    const laterS = h.state.nowMs / 1000;
+    expect(h.chartOf("host.cpu").inputs.at(-1).t).toEqual([laterS - 604_800, laterS]);
+  });
+
+  test("a failed refresh of the same range keeps its lines", async () => {
+    const h = harness({
+      history: (keys, _rangeS, count) =>
+        count > 1
+          ? reply(500, {})
+          : reply(200, { t: [10, 20], stepS: 6, series: keys.map((key) => ({ key, avg: [1, 2] })) }),
+    });
+    await h.open();
+    await h.advance(5000);
+    expect(h.state.asked.length).toBe(2);
+    expect(h.chartOf("host.load").inputs.at(-1).series[0].values).toEqual([1, 2]);
+    expect(chartNotes(h)).toEqual(Array(7).fill(""));
+  });
+
+  test("an answer without a line for a panel is no data; loading is said only before an answer", async () => {
+    const h = harness({
+      history: (keys, _rangeS, count) =>
+        count > 1
+          ? new Promise(() => {})
+          : reply(200, { t: [10, 20], stepS: 6, series: SERVER_KEYS.map((key) => ({ key, avg: [1, 2] })) }),
+    });
+    await h.open();
+    const noData = [...Array(4).fill("No data in this range"), "", "", ""];
+    expect(chartNotes(h)).toEqual(noData);
+    // Asking again does not make the answer it has unknown.
+    await h.advance(5000);
+    expect(h.state.asked.length).toBe(2);
+    expect(chartNotes(h)).toEqual(noData);
+    // Other lines have no answer yet.
+    h.one("mode").value = "summary";
+    h.one("mode").fire("change");
+    await settle();
+    expect(chartNotes(h)).toEqual([...Array(4).fill("Loading"), "", "", ""]);
   });
 
   test("a screen reader hears a change of state, not every reading", async () => {
