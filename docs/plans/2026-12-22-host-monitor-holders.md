@@ -38,6 +38,9 @@ Design: [2026-12-22-host-monitor-holders-design.md](2026-12-22-host-monitor-hold
   comes from its flag or is "not known". An explicit model flag wins.
 - **An engine is recognised only at the start of a command line**, not from the same words among another
   program's arguments.
+- **A model is shown only when it looks like a model id**: names joined by "/", an optional ":tag"; for a path or
+  an address, its last part. Anything else is "not known". The price: a model named with other characters is not
+  shown.
 - **A row of the process list that cannot be read makes the whole list "not known".** Dropping the row would show
   a busy card as free.
 - **"Free" is said only for a card whose own figures agree**: under a gigabyte in use and no busy share. Otherwise

@@ -723,9 +723,10 @@ describe("who holds the cards", () => {
     h.start();
     await h.answer("a warning\n" + MAP_ANSWER);
     // The last row counts without a line break too.
-    await h.answer("WARNING: something, or, other, thing\nGPU-aaaa, 42, 1, x\nGPU-bbbb, 43, 1, x");
+    await h.answer("WARNING: something, or, other\nGPU-aaaa, 42, 1, x\nGPU-bbbb, 43, 1, x");
     expect(h.seen[0]!.list).toHaveLength(2);
-    for (const broken of ["GPU-aaaa, [N/A], 1, x\n", "GPU-aaaa,\n", "GPU-aaaa , [N/A], 1, x\n", "[N/A], [N/A], 1, x\n", "GPU-aaaa, 0, 1, x\n", "GPU-aaaa, 42\n", `GPU-aaaa, 42, 1, ${"x".repeat(9_000)}`]) {
+    for (const broken of ["GPU-aaaa, [N/A], 1, x\n", "GPU-aaaa,\n", "GPU-aaaa , [N/A], 1, x\n", "[N/A], [N/A], 1, x\n", "GPU-aaaa, 0, 1, x\n",
+      "0, [N/A], 512, worker\n", "one, two, three, four\n", "GPU-aaaa\n", "GPU-aaaa, 43, 12abc, x\n", "GPU-aaaa, 43, -1, x\n", "GPU-aaaa, 42\n", `GPU-aaaa, 42, 1, ${"x".repeat(9_000)}`]) {
       await h.advance(EVERY);
       await h.answer("GPU-aaaa, 42, 1, x\n" + broken);
       expect(h.seen.at(-1)).toBeNull();

@@ -234,6 +234,17 @@ describe("engines", () => {
     ]) {
       expect([line, words(line)]).toEqual([line, null]);
     }
+    // A word is compared whole, with its spaces, and a flag is no program.
+    for (const argv of [
+      ["python", "vllm helper.py", "serve", "PRIVATE"],
+      ["vllm helper", "serve", "PRIVATE"],
+      ["python helper", "-m", "sglang.launch_server", "--model-path", "PRIVATE"],
+      ["python", "--path=/opt/vllm", "serve", "PRIVATE"],
+      ["-/vllm", "serve", "PRIVATE"],
+      ["llama-server helper", "-m", "PRIVATE"],
+    ]) {
+      expect([argv, engineOf(argv)]).toEqual([argv, null]);
+    }
     for (const line of [
       "/opt/env/bin/python3.12 -u -OO -Xdev -m sglang.launch_server --model-path example-model",
       "python3.12 /opt/env/bin/vllm serve example-model",
@@ -253,7 +264,7 @@ describe("engines", () => {
 
   test("a long value is cut, one with control characters is dropped", () => {
     expect(
-      engineOf(["vllm", "serve", "m".repeat(200), "--dtype", "a\nb", "--served-model-name", "x".repeat(97)]),
+      engineOf(["vllm", "serve", "m".repeat(96), "--dtype", "a\nb", "--served-model-name", "x".repeat(97)]),
     ).toEqual({
       engine: "vLLM",
       model: "m".repeat(96),
@@ -276,10 +287,38 @@ describe("engines", () => {
     ["https://host.example/models/example-model/#PRIVATE", "example-model"],
     ["https://user:PRI/VATE@host.example", null],
     ["https://host.example/a\nb", null],
+    ["https:host/example-model?token=x/PRIVATE", "example-model"],
+    ["https:user:word@host", null],
+    ["s3:user:word@bucket", null],
+    ["https://user:12/PRIVATE@host", null],
+    ["//host/example-model?token=x", "example-model"],
+    ["//user:word@host/example-model", "example-model"],
+    ["//host?token=x/PRIVATE", null],
+    ["/models/example-model?token=x/PRIVATE", "example-model"],
+    ["example-org/example-model?token=x/PRIVATE", "example-org/example-model"],
+    ["example-model#x/PRIVATE", "example-model"],
+    ["?token=PRIVATE", null],
+    ["example-org/example-model:tag", "example-org/example-model:tag"],
+    ["example:7b", "example:7b"],
+    ["/data/models/example-model-q4.gguf", "example-model-q4.gguf"],
+    ["hf://example-org/example-model", "example-model"],
+    // Only a plain model id is shown, whatever else the value may be.
+    ["user:word@host", null],
+    ["example-model@PRIVATE", null],
+    ["/models/key=PRIVATE", null],
+    ["example model", null],
+    [" example-model", null],
+    ["'example-model'", null],
+    ["key=PRIVATE", null],
+    ["a:b:c", null],
+    ["example-org//example-model", null],
+    ["https://host.example/example%20model", null],
+    ["m".repeat(97), null],
     ["/", null],
     ["example-org/example-model", "example-org/example-model"],
   ])("the model %p is shown as %p", (value, shown) => {
     expect(engineOf(["vllm", "serve", value])!.model).toBe(shown);
+    expect(engineOf(["vllm", "serve", "--model", value])!.model).toBe(shown);
   });
 });
 

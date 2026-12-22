@@ -102,25 +102,26 @@ function cardPositions(lines: string[]): Map<string, number> {
 type CardProcessRow = Omit<CardProcess, "gpuIndex"> & { card: string };
 
 /**
- * The rows of --query-compute-apps. A line with three commas and a number in
- * its second field is a row, and so is one that begins like a row, with a device
- * id or "[N/A]"; the others are warnings. A row that cannot be read makes the
- * whole list useless, because a card would look free that is not.
+ * The rows of --query-compute-apps. A line with three commas is a row, and so is
+ * one that begins like a row, with a device id or "[N/A]"; the others are
+ * warnings. A row that cannot be read makes the whole list useless, because a
+ * card would look free that is not.
  */
 function cardProcesses(lines: string[]): CardProcessRow[] {
   return lines
     .map((line) => line.trim())
-    .filter(
-      (line) => /^[^,]*,\s*\d+\s*,[^,]*,/.test(line) || /^([A-Z]+-[^\s,]+\s*,|\[)/.test(line),
-    )
+    .filter((line) => /^([^,]*,){3}|^(GPU|MIG)-|^\[/.test(line))
     .map((line) => {
       // The name comes last and is kept as it is: it may hold commas of its own.
       const [, card, pid, memory, name] = /^([^,]*),\s*([1-9]\d*)\s*,([^,]*),([^]*)$/.exec(line) ?? [];
-      if (name === undefined) throw new ListFailure("unreadable answer");
+      const used = memory?.trim() ?? "";
+      if (name === undefined || !(NOT_REPORTED.has(used) || /^\d+(\.\d+)?$/.test(used))) {
+        throw new ListFailure("unreadable answer");
+      }
       return {
         card: card!.trim(),
         pid: Number(pid),
-        memoryUsedBytes: mebibytesOrNull(memory!.trim()),
+        memoryUsedBytes: mebibytesOrNull(used),
         name: name.trim() || null,
       };
     });

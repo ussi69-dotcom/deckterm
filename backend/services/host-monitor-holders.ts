@@ -146,28 +146,44 @@ function driverProgramName(name: string | null): string | null {
   return name === null || /^(\[|\.\.\.)/.test(name) ? null : programName(name.split(",", 1)[0]);
 }
 
+const lastSegment = (path: string) => path.split("/").filter(Boolean).at(-1);
+
+/** One name, or names joined by "/", and perhaps a ":tag". */
+const MODEL_ID =
+  /^[A-Za-z0-9][A-Za-z0-9._+-]*(\/[A-Za-z0-9][A-Za-z0-9._+-]*)*(:[A-Za-z0-9][A-Za-z0-9._+-]*)?$/;
+
 /**
- * A model that is a path or an address is shown by its last part only; of an
- * address never the person, the query or the fragment, which can carry a key.
+ * The model as it may be shown: a plain model id, or null. Of a path or an
+ * address only the last part counts, and never a query or a fragment, which
+ * can carry a key.
  */
 function modelName(value: string | undefined): string | null {
-  // Before the address is parsed: parsing removes some control characters.
-  if (value === undefined || shown(value) === null) return null;
-  let path = value.trim();
-  if (/^[a-z][a-z0-9+.-]*:[\\/]/i.test(path)) {
+  const name = value?.split(/[?#]/, 1)[0];
+  // Before an address is parsed: parsing removes some control characters.
+  if (!name || shown(name) === null) return null;
+  let model: string | undefined = name;
+  if (/^([a-z0-9+.-]+:.*\/|\/\/)/i.test(name)) {
     try {
-      path = new URL(path).pathname;
+      model = lastSegment(new URL(name.startsWith("//") ? `http:${name}` : name).pathname);
     } catch {
       return null;
     }
-  } else if (!/^(\/|\.\.?\/|~)/.test(path)) {
-    return shown(path);
+  } else if (/^(\/|\.\.?\/|~)/.test(name)) {
+    model = lastSegment(name);
   }
-  return shown(path.split("/").filter(Boolean).at(-1));
+  return model && model.length <= MAX_VALUE_CHARS && MODEL_ID.test(model) ? model : null;
 }
 
 /** "-1" is a value, not a flag. */
 const isFlag = (arg: string) => arg.startsWith("-") && !/^-\d/.test(arg);
+
+/**
+ * What a word of a command line starts, whole: a program is recognised by its
+ * full name, spaces included. A flag starts nothing.
+ */
+function startedName(word: string | undefined): string | undefined {
+  return word?.startsWith("-") ? undefined : word?.split("/").at(-1);
+}
 
 /** Flags of the interpreter that take no further word. */
 const PYTHON_FLAG = /^-([bBdEiIOPqsSuvx]+|[XW].+)$/;
@@ -178,10 +194,10 @@ const PYTHON_FLAG = /^-([bBdEiIOPqsSuvx]+|[XW].+)$/;
  * arguments, and what follows them may be anything.
  */
 function argumentsOf(engine: Engine, argv: string[]): string[] | null {
-  const python = /^python(3(\.\d+)?)?$/.test(programName(argv[0]) ?? "");
+  const python = /^python(3(\.\d+)?)?$/.test(startedName(argv[0]) ?? "");
   for (const start of engine.startedAs) {
     if ("program" in start) {
-      if (programName(argv[0]) === start.program) return argv.slice(1);
+      if (startedName(argv[0]) === start.program) return argv.slice(1);
     } else if ("module" in start) {
       if (!python) continue;
       let at = 1;
@@ -190,7 +206,7 @@ function argumentsOf(engine: Engine, argv: string[]): string[] | null {
     } else {
       const [program, command] = start.command;
       const at = python ? 1 : 0;
-      if (programName(argv[at]) === program && argv[at + 1] === command) return argv.slice(at + 2);
+      if (startedName(argv[at]) === program && argv[at + 1] === command) return argv.slice(at + 2);
     }
   }
   return null;

@@ -55,7 +55,9 @@ An engine is recognised only where a command line **starts** it (the program its
 interpreter that runs it), never from the same words further along among another program's
 arguments. A model without a flag is taken only from the one place the engine's own usage gives
 it, right after the command; in any other order the model comes from its flag or is "n/a". A
-model given as an address is shown by the last part of its path, never by anything of its query.
+model is shown only when it is a plain model id (names joined by "/", with an optional ":tag"),
+or the last part of a path or of an address when that part is one; nothing behind a "?" or a
+"#" is ever shown, and anything else reads "n/a".
 
 What is never shown or stored:
 
