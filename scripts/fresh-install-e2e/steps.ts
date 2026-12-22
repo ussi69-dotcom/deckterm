@@ -1010,6 +1010,67 @@ export function listIsolationSteps(): string[] {
   return lines;
 }
 
+// ── Per-user isolation added later (job fresh-install-isolation-later) ──────
+//
+// A sixth CI job walks, on its own clean machine, the order of the install
+// guide's section 7, "Add it to a server installed without it": a plain
+// install with company sign-in and WITHOUT --isolation, the first owner, a
+// terminal the owner opens; then the installer with --isolation from the
+// running release (it changes nothing and prints the root step for isolation
+// of that release, the switch and the guide's line), the root-owned copy and
+// the root step as printed, the installer again (no root step needed), the
+// switch and the restart it prints, and a colleague's terminal under their own
+// Unix account. It runs the same privileged test file as the isolation job
+// (isolation.e2e.test.ts, FRESH_INSTALL_E2E=isolation-later) and reuses its
+// step bodies; the upgrade and rollback of that job are not repeated.
+
+/** The added-later job's own timeout (ci.yml): its step limits (720 s), the
+ *  preflight (45 s) and the job set-up (120 s), 885 s, fit inside it. */
+export const ISOLATION_LATER_JOB_LIMIT_SECONDS = 15 * 60;
+/** The closing step: it stays last whatever a later round appends. */
+export const ISOLATION_LATER_CLOSING_STEP = "L99";
+
+export const ISOLATION_LATER_PHASES: Phase[] = [
+  { id: "L01", title: "the service account is created", expectedSeconds: 1, limitSeconds: 20 },
+  { id: "L02", title: "Bun is installed with the documented command and the version of .bun-version", expectedSeconds: 2, limitSeconds: 30 },
+  { id: "L03", title: "the commit is unpacked from git archive into the account's home", expectedSeconds: 1, limitSeconds: 20 },
+  { id: "L04", title: "the sign-in key and certificate are made with the guide's openssl command, and the stand-in issuer starts", expectedSeconds: 1, limitSeconds: 20 },
+  { id: "L05", title: "install.sh with company sign-in and WITHOUT --isolation stops before changing anything and prints the plain root step: copy the one root script to /root and run that copy", expectedSeconds: 1, limitSeconds: 20 },
+  { id: "L06", title: "the printed plain root step runs as root, exactly the two printed lines: lingering is on and the account's own systemd answers", expectedSeconds: 5, limitSeconds: 90 },
+  { id: "L07", title: "install.sh with the same options installs and starts DeckTerm with company sign-in, /api/health names the release, the settings file does not switch isolation on, and the installer names no isolation switch", expectedSeconds: 8, limitSeconds: 100 },
+  { id: "L08", title: "the test-only preload that sends Entra's address to the stand-in is added through a drop-in and the service restarts with it", expectedSeconds: 1, limitSeconds: 30 },
+  { id: "L09", title: "the first person signs in at the stand-in issuer and becomes the owner with the setup token the printed command shows", expectedSeconds: 1, limitSeconds: 20 },
+  { id: "L10", title: "the owner opens a terminal, whose shell runs under the service account; then the installer with --isolation from the running release exits 1, says nothing was changed, prints the root step for isolation of the running release, then the switch line without a number and the guide's line, and leaves the settings file as it was", expectedSeconds: 3, limitSeconds: 30 },
+  { id: "L11", title: "the root-owned copy is made as printed: the folder, the release archive and SHA256SUMS built with scripts/build-release.ts (by the CI user, standing in for the build as root the printed sentence asks for) and copied in as root, then checked and unpacked as root under the archive's printed name", expectedSeconds: 3, limitSeconds: 40 },
+  { id: "L12", title: "the printed root step runs as root from that copy: lingering is on, the account's own systemd answers and the root helper's own check passes", expectedSeconds: 1, limitSeconds: 75 },
+  { id: "L13", title: "the installer with --isolation again exits 0: nothing was changed, the root helper is the running release's copy so no root step is needed, then the switch line and the guide's line; the settings file is as it was", expectedSeconds: 1, limitSeconds: 20 },
+  { id: "L14", title: "isolation is switched on with the command the installer named, which names the owner's open terminal's folder and writes DECKTERM_OS_ISOLATION=1 alone; the restart it prints starts DeckTerm with the root helper and isolation on, ends that terminal with its shell, and run again the switch says Nothing to do", expectedSeconds: 8, limitSeconds: 90 },
+  { id: "L15", title: "a colleague's Unix account is made as section 7 says: a private group, the group deckterm-users, a home closed to others", expectedSeconds: 1, limitSeconds: 20 },
+  { id: "L16", title: "the colleague signs in and is shown their object ID; the owner adds them by it, links their Unix account and gives their home folder through the Users panel's routes; they sign in again", expectedSeconds: 2, limitSeconds: 30 },
+  { id: "L17", title: "the colleague's terminal runs under their own Unix account, as root sees the shell and as id -u prints it inside, never under the service account", expectedSeconds: 4, limitSeconds: 45 },
+  { id: "L99", title: "the job log, the kept outputs, the root helper's log and the journal hold no setup token, no session cookie and no line of the private key", expectedSeconds: 1, limitSeconds: 20 },
+];
+
+export function isolationLaterPhase(id: string): Phase {
+  const found = ISOLATION_LATER_PHASES.find((p) => p.id === id);
+  if (!found) throw new Error("unknown step " + id + " of the isolation-added-later pass");
+  return found;
+}
+
+export function listIsolationLaterSteps(): string[] {
+  const all = [PREFLIGHT, ...ISOLATION_LATER_PHASES];
+  const lines = all.map(
+    (p) => p.id.padEnd(3) + " " + String(p.expectedSeconds).padStart(3) + " s (limit " + String(p.limitSeconds).padStart(3) + " s)  " + p.title,
+  );
+  const expected = all.reduce((sum, p) => sum + p.expectedSeconds, 0);
+  const limit = all.reduce((sum, p) => sum + p.limitSeconds, 0);
+  lines.push(
+    "per-user isolation added to an install without it (job fresh-install-isolation-later): about " + Math.ceil(expected / 60) + " min expected; at most " + Math.ceil(limit / 60) +
+      " min of step limits, plus about " + JOB_OVERHEAD_SECONDS / 60 + " min of job set-up, inside the job's " + ISOLATION_LATER_JOB_LIMIT_SECONDS / 60 + " min",
+  );
+  return lines;
+}
+
 // What the installer prints for the root step with --isolation. These
 // sentences are copies: steps.test.ts checks each against scripts/install.ts
 // (ISOLATION_ROOT_COPY, CHECKOUT_COPY_SENTENCE, ROOT_OWNED_RELEASE_EXAMPLE),
@@ -1135,6 +1196,53 @@ export function isolationSwitchLine(output: string): { command: string; script: 
   if (!line) throw new Error('the installer printed no "Per-user isolation: once the first owner exists, run bash ..." line after the install');
   const match = ISOLATION_SWITCH.exec(line)!;
   return { command: match[1]!, script: match[2]! };
+}
+
+// What the installer prints with --isolation on an installed server whose
+// settings file does not switch isolation on (scripts/install.ts,
+// isolationAddedLater). Copies: steps.test.ts checks each against the
+// installer's own output, so a changed sentence fails the unit run instead of
+// the CI machine.
+
+/** The first line: installed, and nothing was changed. */
+export function installedNothingChangedLine(user: string): string {
+  return "DeckTerm is already installed for " + user + " (~/apps/deckterm/shared/install.json); nothing was changed.";
+}
+const ADDED_LATER_OFF = "Per-user isolation is not switched on in this install (DECKTERM_OS_ISOLATION=1 is not in ~/apps/deckterm/shared/.env)";
+/** The second line when the root step is left for an administrator. */
+export function addedLaterRootStepLine(release: string): string {
+  return (
+    ADDED_LATER_OFF + ". To add it, an administrator first runs the root step below, which installs the root helper from the running release " + release +
+    "; then this account switches isolation on with the command after it."
+  );
+}
+/** The second line when the root helper is the running release's copy. */
+export function addedLaterFitsLine(release: string): string {
+  return ADDED_LATER_OFF + ", and the root helper on this server is the running release " + release + "'s copy, so no root step is needed.";
+}
+/** The heading above the root step there, and the reason for a server that
+ *  has no root helper yet. */
+export const ROOT_STEP_FIRST_HEADING = "The root step has to run first, once, as root. It is needed because:";
+export const HELPER_MISSING_REASON = "  - the launch broker for per-user isolation is not installed";
+/** The last line: the install guide's section. */
+export const ADDED_LATER_GUIDE_LINE =
+  'Before you switch it on, read docs/install-dedicated-server.md, section 7, "Add it to a server installed without it": what to check first, and what the switch does to the terminals open now.';
+/** The switch line as printed there: the line of a finished install with
+ *  --isolation, without its number. */
+const ADDED_LATER_SWITCH = (() => {
+  const source = ISOLATION_SWITCH.source.replace("^\\s*\\d+\\. ", "^");
+  if (source === ISOLATION_SWITCH.source) throw new Error("the numbered switch line's pattern no longer starts as expected");
+  return new RegExp(source);
+})();
+
+/** The switch line the installer prints on an installed server without
+ *  isolation (no number in front). Only that exact shape is accepted, so the
+ *  job runs nothing else. */
+export function addedLaterSwitchLine(output: string): { command: string; script: string; line: string } {
+  const line = outputLines(output).find((l) => ADDED_LATER_SWITCH.test(l));
+  if (!line) throw new Error('the installer printed no "Per-user isolation: once the first owner exists, run bash ..." line (without a number) on the installed server');
+  const match = ADDED_LATER_SWITCH.exec(line)!;
+  return { command: match[1]!, script: match[2]!, line };
 }
 
 /** The setting the isolation switch writes, and nothing else. */
@@ -1599,4 +1707,6 @@ if (import.meta.main) {
   console.log(listGuideSteps().join("\n"));
   console.log("");
   console.log(listIsolationSteps().join("\n"));
+  console.log("");
+  console.log(listIsolationLaterSteps().join("\n"));
 }
