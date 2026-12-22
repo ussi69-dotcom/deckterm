@@ -35,6 +35,12 @@ Design: [2026-12-22-access-add-colleague-design.md](2026-12-22-access-add-collea
 - `web/users-admin.test.js`: the form, the payload without an issuer, the early refusal, the sentences.
 - `scripts/build-assets.test.ts`, `bun x tsc --noEmit`, `bun run typecheck:scripts`.
 
+## Looked at in a browser
+
+- On a private instance: the form and a real add with no issuer in the request (the row is stored under the
+  configured team name); with forced answers for a person without an account: the card at desktop and phone
+  width, Copy, Reload, and the sentence when they try to open a terminal.
+
 ## Not proven yet
 
-- The card and the form were not looked at in a browser; the browser suite was not run for this change.
+- The browser suite was not run for this change, and the card was not seen behind a real Cloudflare Access.

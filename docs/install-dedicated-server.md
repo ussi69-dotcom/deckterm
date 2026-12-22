@@ -462,8 +462,10 @@ organization, the `sub` value of the Access token. DeckTerm recognises the
 person by this ID, never by the e-mail. Cloudflare's documentation of the
 application token says a person gets a different ID when they are removed from
 the Zero Trust organization and added again, or when they sign in through
-another organization. They then see the "no account yet" page again: add the
-new ID, and turn the old row off (**Disable**) in Settings → Users.
+another organization. To DeckTerm the new ID is a person it does not know: they
+see the card again. Add the new ID as in step 2; the new row starts without the
+folders and the Unix account link of the old one. Turn the old row off
+(**Disable**) in Settings → Users.
 
 Whoever's ID you add gets the account, so take the ID from the person over a
 channel you trust.

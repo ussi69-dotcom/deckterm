@@ -11,7 +11,7 @@ A person who passed Cloudflare Access but had no DeckTerm account saw the normal
 or a folder was refused with the sentences for a member who has not been given a folder yet, which assume an
 account. Nothing showed them the ID the owner needs to add them, although the status answer already held it. In
 Settings, Users the owner's "Invite user" form asked for a provider, an issuer (the Access team name, typed by hand;
-the page does not know it) and a subject. Three of the form's refusals had no sentence of their own.
+the page does not know it) and a subject. Four of the form's refusals had no sentence of their own.
 
 Company sign-in already does this well: an unknown person gets a "not invited" page with their object ID and a Copy
 button, and the owner's form is "Add a person" with no issuer field. This change brings Cloudflare Access mode to the
