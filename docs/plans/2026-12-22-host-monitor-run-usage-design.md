@@ -69,6 +69,14 @@ route and no new right: who may read the runs reads this.
 - The server's own power (processors, fans, power supplies) is not in these figures: they are the
   cards' power as the driver reports it, a one-second average with an error of a few watts.
 - The figures of a short run are those of the minutes it touched.
+- A holder's process starts before it holds memory on a card, so a run's own start lies before
+  the monitor's first sight of it. That head counts like any other time the history does not
+  cover: the energy reads "at least" only when it makes the cover fall under 90 %.
+- Covered time is counted in whole seconds, on the server and in the page alike.
+- For a run that is still going the figures are worked out at most once a minute.
+- A row of the history is weighted by the sample interval that held in its minute; the monitor
+  keeps the times at which its interval was changed. The one row in which a change falls, and a
+  row in which sampling began or stopped, can weigh a little wrong.
 - What a run achieved for that energy (requests, tokens) needs the engines' own figures.
 
 ## Tests

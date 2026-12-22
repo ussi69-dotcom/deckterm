@@ -1665,6 +1665,61 @@ describe("runs over time", () => {
           }
         });
 
+        describe("a holder that comes back is a new run", () => {
+          const listing = (...ids) => reply(200, answer({ holders: { atMs: START_MS, list: ids.map((id) => ({ ...holding(id), startedAtS: null })) } }));
+          const both = listing("c:one", "c:zero");
+          const without = listing("c:zero");
+          const energy = (page) => used(page).map(([, text]) => text);
+          // The first answer tells of two runs, every later one what is given.
+          const first = (rangeS) => runsReply(rangeS, [runOf({ usage: usage({ energyWh: 1500 }) }), runOf({ id: "c:zero", usage: usage() })]);
+
+          test("it has no figures until the runs were asked for again", async () => {
+            const again = (rangeS) => runsReply(rangeS, [runOf({ usage: usage({ energyWh: 7 }) }), runOf({ id: "c:zero", usage: usage() })]);
+            const page = withRuns((rangeS, count) => (count === 1 ? first : again)(rangeS), { summaries: [both, without, both] });
+            await page.open();
+            expect(energy(page)).toEqual(["1.50 kWh", "192 Wh"]);
+            await page.advance(5000);
+            expect(energy(page)).toEqual(["192 Wh"]);
+            await page.advance(5000);
+            // The other one stayed, and keeps its figures.
+            expect(energy(page)).toEqual(["n/a", "192 Wh"]);
+            await page.advance(5000);
+            expect(energy(page)).toEqual(["7 Wh", "192 Wh"]);
+          });
+
+          test("an answer that was asked for before it came back does not count", async () => {
+            let release;
+            const slow = new Promise((resolve) => {
+              release = resolve;
+            });
+            const page = withRuns((rangeS, count) => (count === 2 ? slow : first(rangeS)), { summaries: [both, both, both, both, without, both] });
+            await page.open();
+            await page.advance(15_000);
+            expect(energy(page)).toEqual(["1.50 kWh", "192 Wh"]);
+            await page.advance(5000);
+            await page.advance(5000);
+            release(first(900));
+            await settle();
+            expect(energy(page)).toEqual(["n/a", "192 Wh"]);
+          });
+
+          test("a list that is not known is one without it", async () => {
+            const page = withRuns(first, { summaries: [both, reply(200, answer({ holders: null })), both] });
+            await page.open();
+            await page.advance(10_000);
+            expect(heads(page)).toEqual(plain);
+          });
+
+          test("one that stays keeps its figures from summary to summary", async () => {
+            const page = withRuns((rangeS, count) => (count === 1 ? first(rangeS) : new Promise(() => {})), { summaries: [both] });
+            await page.open();
+            for (let i = 0; i < 6; i += 1) {
+              await page.advance(5000);
+              expect(energy(page)).toEqual(["1.50 kWh", "192 Wh"]);
+            }
+          });
+        });
+
         test("figures that are not refreshed any more are not \"so far\"", async () => {
           const page = withRuns((rangeS, count) => (count === 1 ? runsReply(rangeS, [runOf({ usage: usage() })]) : reply(500, {})), { summaries });
           await page.open();

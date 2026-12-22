@@ -1167,6 +1167,27 @@ describe("what the cards of a run did", () => {
     expect(energy(3_546, 2_160)).toBe(160);
   });
 
+  test("a card that is named twice counts once", () => {
+    expect(hostRunUsage(history(), [0, 0, 1], S0, S0 + 120)).toEqual(
+      hostRunUsage(history(), [0, 1], S0, S0 + 120),
+    );
+  });
+
+  test("an interval that does not divide a minute loses no energy at the edges", () => {
+    const store = createHostMonitorStore({
+      dir: null,
+      intervalMs: 45_000,
+      now: () => T0 + 600_000,
+    });
+    for (let ms = 0; ms < 600_000; ms += 45_000) store.record(T0 + ms, { "gpu.0.power": 360 });
+    expect(hostRunUsage(store, [0], S0 + 30, S0 + 210)).toMatchObject({
+      powerW: 360,
+      energyWh: 18,
+      coveredS: 180,
+      lengthS: 180,
+    });
+  });
+
   test("covered is the least-covered card, by its power: under nine tenths some energy is missing", () => {
     const covered = (cards: number[], seconds: Record<string, number>) => {
       const figuresIn = () =>
@@ -1179,9 +1200,8 @@ describe("what the cards of a run did", () => {
     expect(covered([0], { "gpu.0.power": 60, "gpu.0.util": 100 })).toBe(60);
     // Never rounded up to the nine tenths.
     expect(covered([0], { "gpu.0.power": 89.9 })).toBe(89);
-    // No card reports power: what is known of the least-known card.
-    expect(covered([0, 1], { "gpu.0.util": 100, "gpu.1.util": 40, "gpu.1.temp": 70 })).toBe(70);
-    expect(covered([0, 1], { "gpu.0.util": 100 })).toBe(0);
+    // No card reports power: nothing is known of the energy, whatever else is.
+    expect(covered([0, 1], { "gpu.0.util": 100, "gpu.1.util": 100, "gpu.1.temp": 70 })).toBe(0);
     expect(covered([0, 1], {})).toBe(0);
   });
 

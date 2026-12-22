@@ -94,10 +94,13 @@ const readToolbar = (order: string[]) => {
   const whole = (el: HTMLElement, figure: Element) => {
     if (!inside(el, figure.getBoundingClientRect())) return false;
     for (let up = el.parentElement; up; up = up.parentElement) {
-      if (getComputedStyle(up).overflowX !== "visible" && !inside(el, up.getBoundingClientRect())) return false;
+      const style = getComputedStyle(up);
+      const cuts = style.overflowX !== "visible" || style.overflowY !== "visible";
+      if (cuts && !inside(el, up.getBoundingClientRect())) return false;
     }
     if (!inside(el, { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight })) return false;
-    return el.scrollWidth <= el.clientWidth + 1;
+    // Neither too wide nor too tall for its own box (a line cut off from below reads as nothing).
+    return el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1;
   };
 
   const shown = parts.filter((figure) => figure.getClientRects().length > 0);

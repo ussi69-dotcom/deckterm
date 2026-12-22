@@ -211,6 +211,12 @@
     let runsAskedRangeS;
     // When the newest answer came, and the timer for the moment it gets old.
     let runsAnsweredAtMs;
+    // The summaries so far; the one since which each holder has been listed
+    // without a break, by id; and how many there were when the newest answer
+    // about the runs was asked for. A holder that came back is another run.
+    let summariesTaken;
+    let listedSince;
+    let runsAskedAfter;
     // The run under the pointer and the one with the focus, by key, or null.
     let hoveredRun;
     let focusedRun;
@@ -245,6 +251,9 @@
       runsAskedAtMs = -Infinity;
       runsAskedRangeS = null;
       runsAnsweredAtMs = -Infinity;
+      summariesTaken = 0;
+      listedSince = new Map();
+      runsAskedAfter = 0;
       hoveredRun = null;
       focusedRun = null;
       runStop = null;
@@ -288,6 +297,8 @@
     // Says whether it names a card that was not known before.
     function takeSummary(next) {
       summary = next;
+      summariesTaken += 1;
+      noteHolders();
       const before = seen.size;
       for (const gpu of next.gpus || []) {
         const { live } = data.tiles({ gpus: [gpu] })[0];
@@ -300,6 +311,12 @@
       drawReading();
       drawHistory();
       return seen.size !== before;
+    }
+
+    // A list that is not known lists nobody.
+    function noteHolders() {
+      const list = summary.holders?.list ?? [];
+      listedSince = new Map(list.map(({ id }) => [id, listedSince.get(id) ?? summariesTaken]));
     }
 
     async function askHistory() {
@@ -349,6 +366,7 @@
       const askedRangeS = rangeS;
       runsAskedAtMs = now();
       runsAskedRangeS = askedRangeS;
+      const askedAfter = summariesTaken;
       const answers = await runsRequest.send((signal) => [fetchRuns(askedRangeS, { signal })]);
       if (!answers || !ui) return;
       if (refused(answers)) return finish(REFUSED_TEXT);
@@ -361,6 +379,7 @@
         runs = body;
         runsRangeS = askedRangeS;
         runsAnsweredAtMs = now();
+        runsAskedAfter = askedAfter;
       }
       drawRuns();
       waitForOldRuns();
@@ -443,6 +462,7 @@
         summary = { ...summary, quiet: body.quiet, quietState, quietSinceMs };
         // Only a confirmed stop: any other reader may still be reading.
         if (body.quiet && quietState === "on") summary = withoutReadings(summary);
+        noteHolders();
         summaryRequest.drop();
         void askSummary();
       }
@@ -1064,10 +1084,11 @@
     }
 
     // What the cards of each holder did so far, from its run that is still
-    // going: only while the answer about the runs is a fresh one.
+    // going: only while the answer about the runs is a fresh one, and only for
+    // a holder that has been listed since before it was asked for.
     function drawHolderUsage() {
       const fresh = runs !== null && !noRuns && runsHoldForMs() >= 0;
-      const used = data.holderUsage(summary?.holders, fresh ? runs : null);
+      const used = data.holderUsage(summary?.holders, fresh ? runs : null, (id) => listedSince.get(id) <= runsAskedAfter);
       showUsage(ui.holders, [ui.holderHeads, ...ui.rows.values()], used !== null);
       if (!used) return;
       for (const [id, row] of ui.rows) {

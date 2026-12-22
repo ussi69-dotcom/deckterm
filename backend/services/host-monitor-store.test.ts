@@ -285,17 +285,17 @@ describe("the figures of a stretch", () => {
     const { store, at } = memoryStore();
     fill(store, 0, 15 * MINUTE, 10);
     fill(store, 15 * MINUTE, 30 * MINUTE, 50);
-    fill(store, 30 * MINUTE, 35 * MINUTE, 90);
-    const whole = { avg: (15 * 10 + 15 * 50 + 5 * 90) / 35, max: 90, coveredS: 2_100 };
+    fill(store, 30 * MINUTE, 45 * MINUTE, 90);
+    const whole = { avg: 50, max: 90, coveredS: 2_700 };
     const figures = () => {
-      const { avg, ...rest } = store.figuresIn(["a"], S0, S0 + 2_100).get("a")!;
+      const { avg, ...rest } = store.figuresIn(["a"], S0, S0 + 2_700).get("a")!;
       return { avg: Math.round(avg * 1e6) / 1e6, ...rest };
     };
     const expected = { ...whole, avg: Math.round(whole.avg * 1e6) / 1e6 };
-    at(T0 + 35 * MINUTE);
+    at(T0 + 45 * MINUTE);
     expect(figures()).toEqual(expected);
     // Ten minutes, and then all of them, are older than 48 hours: before and after they went.
-    for (const age of [10 * MINUTE, 40 * MINUTE]) {
+    for (const age of [10 * MINUTE, 50 * MINUTE]) {
       at(T0 + 2 * DAY + age);
       expect(figures()).toEqual(expected);
       expect(store.prune()).toBeGreaterThan(0);
@@ -322,20 +322,80 @@ describe("the figures of a stretch", () => {
     // Two of its samples fell into the first minute.
     expect(covered(60)).toBe(60);
     expect(covered(1)).toBe(1);
+    // Half of the first minute's two samples and half of the last one's: nothing is lost at the edges.
+    expect(store.figuresIn(["a"], S0 + 30, S0 + 210).get("a")).toEqual({
+      avg: 1,
+      max: 1,
+      coveredS: 180,
+    });
   });
 
-  test("rows written with a shorter interval do not outweigh the others", () => {
-    const every = (intervalMs: number) =>
-      createHostMonitorStore({ dir, intervalMs, now: () => T0 + 2 * MINUTE });
-    const before = every(1_000);
-    for (let i = 0; i < 60; i++) before.record(T0 + i * 1_000, { a: 0 });
-    before.close();
-    const after = every(5_000);
-    fill(after, MINUTE, 2 * MINUTE, 100);
-    const { avg, coveredS } = after.figuresIn(["a"], S0, S0 + 120).get("a")!;
-    expect(avg).toBeGreaterThan(45);
-    expect(coveredS).toBe(120);
-    after.close();
+  test("the same with a sample every seven seconds", () => {
+    const store = createHostMonitorStore({ dir: null, intervalMs: 7_000, now: () => T0 + HOUR });
+    for (let ms = 0; ms < HOUR; ms += 7_000) store.record(T0 + ms, { a: 1 });
+    for (const [fromS, toS] of [
+      [0, 420],
+      [30, 450],
+      [420, 1_260],
+    ] as const) {
+      const { coveredS } = store.figuresIn(["a"], S0 + fromS, S0 + toS).get("a")!;
+      expect([fromS, coveredS]).toEqual([fromS, toS - fromS]);
+    }
+  });
+
+  describe("after the interval was changed", () => {
+    /** One minute of samples per interval, one after another: 0, 100, 0, ... Then a minute without any. */
+    function minutesWith(...intervals: number[]) {
+      let now = T0;
+      const open = (intervalMs: number) =>
+        createHostMonitorStore({ dir, intervalMs, now: () => now });
+      intervals.forEach((intervalMs, minute) => {
+        now = T0 + minute * MINUTE;
+        const store = open(intervalMs);
+        for (let ms = 0; ms < MINUTE; ms += intervalMs) {
+          store.record(now + ms, { a: minute % 2 === 0 ? 0 : 100 });
+        }
+        store.close();
+      });
+      now = T0 + (intervals.length + 1) * MINUTE;
+      return (intervalMs: number) => {
+        const store = open(intervalMs);
+        const figures = store.figuresIn(["a"], S0, now / 1000).get("a");
+        store.close();
+        return figures;
+      };
+    }
+
+    test.each([
+      [5_000, 1_000],
+      [1_000, 5_000],
+    ])("every row has the weight of its own interval: %p, then %p", (first, second) => {
+      const figures = minutesWith(first, second);
+      expect(figures(second)).toEqual({ avg: 50, max: 100, coveredS: 120 });
+      // Opened with the first one again: what is there keeps its weight.
+      expect(figures(first)).toEqual({ avg: 50, max: 100, coveredS: 120 });
+    });
+
+    test("there and back again", () => {
+      expect(minutesWith(5_000, 1_000, 5_000, 1_000)(1_000)).toEqual({
+        avg: 50,
+        max: 100,
+        coveredS: 240,
+      });
+    });
+
+    test.each([
+      ["a file that does not know its intervals", "DELETE FROM state"],
+      ["a list that cannot be read", "UPDATE state SET value = '[{\"sinceS\":1}]'"],
+      ["no list at all", "UPDATE state SET value = '{broken'"],
+    ])("%s takes the interval it is opened with", (_name, change) => {
+      const figures = minutesWith(5_000, 5_000);
+      const db = new Database(join(dir, HOST_MONITOR_FILE));
+      db.run(change);
+      db.close();
+      expect(figures(5_000)).toEqual({ avg: 50, max: 100, coveredS: 120 });
+      expect(figures(1_000)).toEqual({ avg: 50, max: 100, coveredS: 120 });
+    });
   });
 });
 
@@ -421,6 +481,10 @@ describe("runs", () => {
     const first = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
     expect(first.lastListAtMs()).toBeNull();
     const ended = { ...run("c:a", S0 - 100, S0 - 50), usage: USAGE };
+    const odd = {
+      ...run("c:odd", S0 - 100, S0 - 50),
+      usage: { ...USAGE, coveredS: USAGE.lengthS + 1 },
+    };
     const open = run("c:b", S0 - 60, null);
     first.saveRuns({
       runs: [run("c:a", S0 - 100, null), open],
@@ -428,12 +492,16 @@ describe("runs", () => {
       listAtMs: T0 - 1,
     });
     // The same run again takes the place of its row.
-    first.saveRuns({ runs: [ended], unread: [], listAtMs: T0 });
+    first.saveRuns({ runs: [ended, odd], unread: [], listAtMs: T0 });
     first.close();
     const second = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
     expect(second.lastListAtMs()).toBe(T0);
     expect(second.openRuns()).toEqual([open]);
-    expect(second.runsIn(S0 - 3600, S0, 10)).toEqual([ended, open]);
+    expect(second.runsIn(S0 - 3600, S0, 10)).toEqual([
+      ended,
+      { ...odd, usage: null },
+      open,
+    ]);
     expect(second.unreadIn(S0 - 3600, S0)).toEqual([{ fromS: S0 - 90, toS: S0 - 50 }]);
     second.close();
   });
@@ -591,6 +659,13 @@ describe("runs", () => {
       "json_set(facts, '$.usage.hottestC', json('{}'))",
       "json_set(facts, '$.usage.coveredS', null)",
       "json_set(facts, '$.usage.lengthS', -1)",
+      "json_set(facts, '$.usage.coveredS', 51)",
+      "json_set(facts, '$.usage.coveredS', -1)",
+      ...["utilPercent", "powerW", "energyWh", "hottestC"].flatMap((figure) => [
+        `json_set(facts, '$.usage.${figure}', -1)`,
+        // Read as an infinite number.
+        `json_set(facts, '$.usage.${figure}', json('1e999'))`,
+      ]),
     ]) {
       expect([change, answerAfter(change)]).toEqual([change, [{ ...ended, usage: null }]]);
     }

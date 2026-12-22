@@ -270,7 +270,8 @@ export function hostRunUsage(
   fromS: number,
   toS: number,
 ): HostRunUsage {
-  const keysOf = (figure: string) => cards.map((index) => `gpu.${index}.${figure}`);
+  const own = [...new Set(cards)];
+  const keysOf = (figure: string) => own.map((index) => `gpu.${index}.${figure}`);
   const found = store.figuresIn(["util", "power", "temp"].flatMap(keysOf), fromS, toS);
   const known = (figure: string) => keysOf(figure).flatMap((key) => found.get(key) ?? []);
   const tidy = (value: number | null) => (value === null ? null : Math.round(value * 100) / 100);
@@ -283,17 +284,15 @@ export function hostRunUsage(
   // it says that the energy of some card is not all there.
   const poweredS = (coveredS: number) =>
     Math.floor(coveredS) * 100 >= lengthS * COVERED_PERCENT ? lengthS : coveredS;
-  // By the power, which the energy is made of; by any figure when no card reports it.
-  const telling = power.length > 0 ? ["power"] : ["util", "temp"];
-  const coveredOf = (index: number) =>
-    Math.max(...telling.map((figure) => found.get(`gpu.${index}.${figure}`)?.coveredS ?? 0));
+  // The least-covered card, by the power, which the energy is made of.
+  const powerCoverS = keysOf("power").map((key) => found.get(key)?.coveredS ?? 0);
   const busyS = sumOf(util.map(({ avg, coveredS }) => avg * coveredS));
   return {
     utilPercent: tidy(busyS === null ? null : busyS / sumOf(util.map((card) => card.coveredS))!),
     powerW: tidy(sumOf(power.map(({ avg }) => avg))),
     energyWh: tidy(sumOf(power.map(({ avg, coveredS }) => (avg * poweredS(coveredS)) / 3600))),
     hottestC: temp.length === 0 ? null : Math.max(...temp.map(({ max }) => max)),
-    coveredS: cards.length === 0 ? 0 : Math.floor(Math.min(...cards.map(coveredOf))),
+    coveredS: own.length === 0 ? 0 : Math.floor(Math.min(...powerCoverS)),
     lengthS,
   };
 }

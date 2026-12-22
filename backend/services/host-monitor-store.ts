@@ -45,6 +45,7 @@ const TIERS = [MINUTES, QUARTERS];
 const RUNS_KEEP_S = QUARTERS.keepS;
 const MAX_RUNS = 5_000;
 const LAST_LIST_KEY = "holdersListAtMs";
+const INTERVALS_KEY = "sampleIntervals";
 
 /** One series over a stretch: its mean and highest figure, and how many seconds have one. */
 export type StretchFigures = { avg: number; max: number; coveredS: number };
@@ -104,16 +105,18 @@ const isCard = (value: unknown): value is number => Number.isInteger(value) && N
 const isSetting = (value: any): value is HostRun["settings"][number] =>
   isText(value?.name) && isText(value?.value);
 
-const isSeconds = (value: unknown): value is number =>
-  Number.isFinite(value) && Number(value) >= 0;
+const isAmount = (value: unknown): value is number => Number.isFinite(value) && Number(value) >= 0;
+const isAmountOrNull = (value: unknown): value is number | null =>
+  value === null || isAmount(value);
 
 /** What a run used, or null when the row has none (an older file) or it does not fit. */
 function usageOf(facts: any): HostRunUsage | null {
   if (typeof facts !== "object" || facts === null) return null;
   const { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS } = facts;
   const fits =
-    [utilPercent, powerW, energyWh, hottestC].every(isFigureOrNull) &&
-    [coveredS, lengthS].every(isSeconds);
+    [utilPercent, powerW, energyWh, hottestC].every(isAmountOrNull) &&
+    [coveredS, lengthS].every(isAmount) &&
+    coveredS <= lengthS;
   return fits ? { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS } : null;
 }
 
@@ -163,6 +166,25 @@ function runOf(row: RunRow): HostRun | null {
 }
 
 const runsOf = (rows: RunRow[]) => rows.map(runOf).filter((run) => run !== null);
+
+/** From when on the samples came this far apart. */
+type IntervalSince = { sinceS: number; intervalMs: number };
+
+/** The saved intervals, oldest first; none when there is no list or it does not fit. */
+function intervalsOf(saved: string | undefined): IntervalSince[] {
+  try {
+    const list = JSON.parse(saved ?? "[]");
+    const fits =
+      Array.isArray(list) &&
+      list.every(
+        (entry) =>
+          isAmount(entry?.sinceS) && isAmount(entry.intervalMs) && entry.intervalMs > 0,
+      );
+    return fits ? list : [];
+  } catch {
+    return [];
+  }
+}
 
 type RawSeries = { at: number[]; values: number[] };
 type Columns = {
@@ -343,6 +365,31 @@ export function createHostMonitorStore({
   const putState = db.query<unknown, [string, string]>(
     "INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)",
   );
+  const getState = db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?");
+
+  /**
+   * The intervals the rows were sampled with, this one last: a row's samples
+   * stand for the interval of their time, not for today's.
+   */
+  function knownIntervals(): IntervalSince[] {
+    const saved = intervalsOf(getState.get(INTERVALS_KEY)?.value);
+    if (saved.at(-1)?.intervalMs === intervalMs) return saved;
+    const sinceS = Math.floor(now() / 1000);
+    // What lies ahead of a clock that was set back is no history, and what ended
+    // before the oldest row is not needed. The first one stands for all older rows.
+    const before = saved
+      .filter((entry, i) => i === 0 || entry.sinceS < sinceS)
+      .filter((_, i, list) => (list[i + 1]?.sinceS ?? sinceS) > sinceS - QUARTERS.keepS);
+    const intervals = [...before, { sinceS, intervalMs }];
+    try {
+      putState.run(INTERVALS_KEY, JSON.stringify(intervals));
+    } catch {
+      // A file that cannot be written now is still read; the next start tries again.
+    }
+    return intervals;
+  }
+  const intervals = knownIntervals();
+
   const putRun = db.query<unknown, [string, number, number, number | null, number, string]>(
     `INSERT OR REPLACE INTO runs (id, first_seen_s, last_seen_s, ended_at_s, ended_unseen, facts)
      VALUES (?, ?, ?, ?, ?, ?)`,
@@ -462,27 +509,33 @@ export function createHostMonitorStore({
   }
 
   /**
-   * One series between two moments, from one tier. A row covers its samples'
-   * intervals, and at an edge no more than the part of it that lies inside.
-   * Elsewhere one interval more than the row is long is let through: with an
-   * interval that does not divide a minute, one row has a sample too many and
-   * the next one too few. Rows of a shorter interval are held down by the same.
+   * One series between two moments, from one tier; one part per interval it was
+   * sampled with. A row covers its samples' intervals, and of them the share of
+   * the row that lies inside; a row that is still being written is as long as
+   * the time that has passed in it. That may be more than the row is long: with
+   * an interval that does not divide a minute, one row has a sample too many and
+   * the next one too few.
    */
   function tierFigures({ table, bucketS }: Tier, id: number, fromS: number, toS: number) {
-    const row = db
-      .query<
-        { covered: number | null; total: number; max: number },
-        [number, number, number, number, number]
-      >(
-        `SELECT sum(covers) AS covered, sum(avg * covers) AS total, max(max) AS max FROM (
-           SELECT avg, max, min(count * ?5,
-             CASE WHEN bucket < ?2 OR bucket + ?4 > ?3
-               THEN min(bucket + ?4, ?3) - max(bucket, ?2)
-               ELSE ?4 + ?5 END) AS covers
-           FROM ${table} WHERE series_id = ?1 AND bucket > ?2 - ?4 AND bucket < ?3)`,
-      )
-      .get(id, fromS, toS, bucketS, intervalMs / 1000)!;
-    return row.covered === null ? null : { ...row, covered: row.covered };
+    const select = db.query<
+      { covered: number | null; total: number; max: number },
+      [number, number, number, number, number, number, number, number]
+    >(
+      `SELECT sum(covers) AS covered, sum(avg * covers) AS total, max(max) AS max FROM (
+         SELECT avg, max, count * ?5 * (min(bucket + ?4, ?3) - max(bucket, ?2))
+           / (min(bucket + ?4, ?6) - bucket + 0.0) AS covers
+         FROM ${table} WHERE series_id = ?1 AND bucket >= ?7 AND bucket < ?8)`,
+    );
+    const passedS = Math.max(toS, Math.floor(now() / 1000));
+    return intervals.flatMap((entry, i) => {
+      // The first one also stands for all that is older.
+      const rowsFromS = Math.max(fromS - bucketS + 1, i === 0 ? 0 : entry.sinceS);
+      const rowsToS = Math.min(toS, intervals[i + 1]?.sinceS ?? toS);
+      if (rowsFromS >= rowsToS) return [];
+      const everyS = entry.intervalMs / 1000;
+      const row = select.get(id, fromS, toS, bucketS, everyS, passedS, rowsFromS, rowsToS)!;
+      return row.covered === null ? [] : [{ ...row, covered: row.covered }];
+    });
   }
 
   return {
@@ -535,15 +588,16 @@ export function createHostMonitorStore({
         const id = ids.get(key);
         if (id === undefined) continue;
         const parts = [
-          borderS > fromS ? tierFigures(QUARTERS, id, fromS, borderS) : null,
-          toS > borderS ? tierFigures(MINUTES, id, borderS, toS) : null,
-        ].filter((part) => part !== null);
+          ...(borderS > fromS ? tierFigures(QUARTERS, id, fromS, borderS) : []),
+          ...(toS > borderS ? tierFigures(MINUTES, id, borderS, toS) : []),
+        ];
         if (parts.length === 0) continue;
         const covered = parts.reduce((sum, part) => sum + part.covered, 0);
         found.set(key, {
           avg: parts.reduce((sum, part) => sum + part.total, 0) / covered,
           max: Math.max(...parts.map((part) => part.max)),
-          coveredS: Math.min(toS - fromS, covered),
+          // In whole milliseconds, so that a sum of shares is not a hair too small.
+          coveredS: Math.min(toS - fromS, Math.round(covered * 1000) / 1000),
         });
       }
       return found;
@@ -576,9 +630,7 @@ export function createHostMonitorStore({
     seriesCount: () => ids.size,
     ignoredCount: () => ignored,
 
-    readState: (key) =>
-      db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?").get(key)
-        ?.value ?? null,
+    readState: (key) => getState.get(key)?.value ?? null,
 
     writeState(key, value) {
       // Unlike a sample, a state must also survive a power cut: FULL syncs the
@@ -633,9 +685,7 @@ export function createHostMonitorStore({
         .all(fromS, toS),
 
     lastListAtMs: () => {
-      const row = db
-        .query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?")
-        .get(LAST_LIST_KEY);
+      const row = getState.get(LAST_LIST_KEY);
       return row ? Number(row.value) : null;
     },
 

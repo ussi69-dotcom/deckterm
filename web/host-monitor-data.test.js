@@ -1176,6 +1176,19 @@ describe("what a holder has used so far", () => {
     expect(used.get("p:two")).toEqual({ busy: "n/a", energy: "n/a", text: "" });
   });
 
+  test("a start that moved since the run began takes no figures away", () => {
+    // A container goes on when its oldest process ends; the run keeps its first start.
+    const later = holders(holder({ id: "c:one", startedAtS: at(14, 26) }));
+    expect(holderUsage(later, answerOf([going({ startedAtS: at(14, 18) })])).get("c:one").energy).toBe("192 Wh");
+  });
+
+  test("a holder that is not among those to tell has no figures", () => {
+    const both = answerOf([going(), going({ id: "p:two" })]);
+    const used = holderUsage(list, both, (id) => id === "p:two");
+    expect([used.get("c:one").energy, used.get("p:two").energy]).toEqual(["n/a", "192 Wh"]);
+    expect(holderUsage(list, both, () => false)).toBeNull();
+  });
+
   test("nothing at all where no holder has a figure", () => {
     const answers = [null, answerOf([]), answerOf([run({ usage: usage() })]), answerOf([going({ usage: undefined })]), answerOf([going({ usage: null })])];
     for (const answer of answers) expect(holderUsage(list, answer)).toBeNull();

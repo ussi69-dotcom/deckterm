@@ -593,7 +593,7 @@ describe("what a run used", () => {
     expect(h.runs()).toMatchObject([{ endedAtS: S0 + 15, usage: null }]);
   });
 
-  test("a run that is still going: with every answer, up to now, and never written", () => {
+  test("a run that is still going: for the answers, up to now, and never written", () => {
     const h = counted();
     h.list(0, holder());
     h.list(MINUTE - EVERY, holder());
@@ -601,10 +601,58 @@ describe("what a run used", () => {
     expect(h.asked).toEqual([]);
     h.at(70_000);
     expect(h.runs()).toMatchObject([{ endedAtS: null, usage: usage(70) }]);
-    h.at(80_000);
-    expect(h.runs()).toMatchObject([{ usage: usage(80) }]);
+    h.list(MINUTE + 3 * EVERY, holder());
+    h.at(130_000);
+    expect(h.runs()).toMatchObject([{ usage: usage(130) }]);
     h.restart("clean");
-    expect(h.saves.flatMap((saved) => saved.runs.map((run) => run.usage))).toEqual([null, null]);
+    expect(h.saves.flatMap((saved) => saved.runs.map((run) => run.usage))).toEqual([
+      null,
+      null,
+      null,
+    ]);
+  });
+
+  test("a run that is still going: at most once a minute, and afresh at its end", () => {
+    const h = counted();
+    h.list(0, holder(), holder({ id: "c:two" }));
+    h.at(10_000);
+    h.runs();
+    expect(h.asked).toEqual([
+      ["c:one", 10],
+      ["c:two", 10],
+    ]);
+    h.list(40_000, holder(), holder({ id: "c:two" }));
+    h.at(69_000);
+    expect(h.runs()).toMatchObject([{ usage: usage(10) }, { usage: usage(10) }]);
+    expect(h.asked).toHaveLength(2);
+    h.at(70_000);
+    h.runs();
+    expect(h.asked.slice(2)).toEqual([
+      ["c:one", 70],
+      ["c:two", 70],
+    ]);
+    h.list(75_000, holder());
+    expect(h.asked.slice(4)).toEqual([["c:two", 75]]);
+    expect(h.runs()).toMatchObject([
+      { id: "c:one", usage: usage(70) },
+      { id: "c:two", usage: usage(75) },
+    ]);
+    // The clock was set back: what was worked out ahead of it is not waited for.
+    h.at(30_000);
+    h.runs();
+    expect(h.asked.slice(5)).toEqual([["c:one", 30]]);
+  });
+
+  test("a failure is not repeated with every answer either", () => {
+    let asked = 0;
+    const h = setup(() => {
+      asked++;
+      throw new Error("cannot read");
+    });
+    h.list(0, holder());
+    h.runs();
+    h.runs();
+    expect(asked).toBe(1);
   });
 
   test("while nobody reads the holders it stays at the last list", () => {
@@ -613,7 +661,7 @@ describe("what a run used", () => {
     h.list(15_000, holder());
     h.at(15_000 + 3 * EVERY);
     expect(h.runs()).toMatchObject([{ usage: usage(60) }]);
-    h.at(15_000 + 3 * EVERY + 1_000);
+    h.at(15_000 + 3 * EVERY + MINUTE);
     expect(h.runs()).toMatchObject([{ usage: usage(15) }]);
   });
 

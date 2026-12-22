@@ -23,6 +23,8 @@ import type {
 /** Without a list for longer than this many intervals, nobody knows who held the cards. */
 const UNREAD_INTERVALS = 3;
 const WRITE_EVERY_MS = 60_000;
+/** How long an answer tells again what a run that is still going has used so far. */
+const USAGE_EVERY_MS = 60_000;
 /** The most runs, and the most unread stretches, one answer carries. */
 const MAX_RUNS = 200;
 const MAX_UNREAD = 200;
@@ -141,6 +143,8 @@ export function createHostRunsRecord({
     open.set(run.id, { ...run, lastSeenS: Math.max(run.lastSeenS, secondsOf(lastListMs)) });
     openInFile.add(keyOf(run));
   }
+  /** What the open runs used so far, by their key, and when that was worked out. */
+  const usedSoFar = new Map<string, { atMs: number; usage: HostRunUsage | null }>();
   /** What must be written at once and is not in the file yet. */
   const unsaved = new Map<string, HostRun>();
   let unsavedUnread: HostRuns["unknown"] = [];
@@ -159,6 +163,17 @@ export function createHostRunsRecord({
       // Not known, then.
     }
     return { ...run, usage };
+  }
+
+  /** The same for a run that is still going, worked out at most once a minute. */
+  function withUsageSoFar(run: HostRun, nowMs: number, untilS: number): HostRun {
+    const last = usedSoFar.get(keyOf(run));
+    if (last && nowMs >= last.atMs && nowMs - last.atMs < USAGE_EVERY_MS) {
+      return { ...run, usage: last.usage };
+    }
+    const used = withUsage(run, untilS);
+    usedSoFar.set(keyOf(run), { atMs: nowMs, usage: used.usage });
+    return used;
   }
 
   /**
@@ -231,6 +246,7 @@ export function createHostRunsRecord({
       for (const [id, run] of open) {
         if (here.has(id)) continue;
         open.delete(id);
+        usedSoFar.delete(keyOf(run));
         const endedAtS = Math.max(run.lastSeenS, atS);
         unsaved.set(
           keyOf(run),
@@ -290,7 +306,7 @@ export function createHostRunsRecord({
         toS,
         runs: byEnd
           .slice(0, MAX_RUNS)
-          .map((run) => (run.endedAtS === null ? withUsage(run, knownUntilS) : run))
+          .map((run) => (run.endedAtS === null ? withUsageSoFar(run, nowMs, knownUntilS) : run))
           .sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1)),
         truncated: byEnd.length > MAX_RUNS,
         unknown: fewer(

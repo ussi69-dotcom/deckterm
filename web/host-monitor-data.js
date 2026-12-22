@@ -821,11 +821,13 @@
   }
 
   // What the holders' cards did since their runs began, by the holder's id; null
-  // when there is no figure for any of them.
-  function holderUsage(holders, answer) {
+  // when there is no figure for any of them. The id may belong to an earlier
+  // run: told(id) says whether the answer can know this holder. The starts are
+  // not compared: a holder's moves when its oldest process ends, its run's stays.
+  function holderUsage(holders, answer, told = () => true) {
     const going = new Map(
       runsOf(answer)
-        .filter(({ endedAtS, usage }) => known(endedAtS) === null && usage)
+        .filter(({ id, endedAtS, usage }) => known(endedAtS) === null && usage && told(id))
         .map((run) => [run.id, usageOf(run)]),
     );
     const list = holdersOf(holders);
