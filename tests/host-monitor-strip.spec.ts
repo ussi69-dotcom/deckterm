@@ -13,6 +13,7 @@ const LIVE = {
   enabled: true,
   provider: "nvidia-smi",
   quiet: false,
+  quietState: "off",
   quietSinceMs: null as number | null,
   intervalMs: 5000,
   atMs: 1_000_000,
@@ -184,21 +185,89 @@ test.describe("GPU group in the toolbar", () => {
     expect(shown).toEqual([["gpus.util", 4]]);
   });
 
-  test("a paused monitor says so", async ({ page }) => {
-    answer = { json: { ...LIVE, quiet: true, quietSinceMs: 1_000_000 } };
+  for (const [quietState, state, word, tooltip] of [
+    ["on", "paused", "paused", /^Paused: nothing reads the cards\./],
+    ["stopping", "pausing", "pausing", /^Pausing: the card reader was told to stop and has not ended yet\./],
+    ["failed", "failed", "cannot stop", /^Cannot stop: .* may still be reading the cards\./],
+  ] as const) {
+    test(`the quiet switch, reader ${quietState}: the group says "${word}"`, async ({ page }) => {
+      answer = { json: { ...LIVE, quiet: true, quietState, quietSinceMs: 1_000_000 } };
+      await open(page);
+      await expect(group(page)).toHaveAttribute("data-state", state);
+      await expect(group(page).locator(".host-gpu-mark:visible")).toHaveText([word]);
+      await expect(figures(page).first()).toHaveAttribute("title", tooltip);
+      if (state !== "paused") {
+        await expect(figures(page).first()).not.toHaveAttribute("title", /nothing reads/);
+      }
+      // Only a reader that cannot be stopped changes the outline.
+      const [outline, error] = await group(page).evaluate((el) => {
+        const probe = document.createElement("i");
+        probe.style.color = "var(--error)";
+        el.append(probe);
+        const colours = [getComputedStyle(el).borderTopColor, getComputedStyle(probe).color];
+        probe.remove();
+        return colours;
+      });
+      expect(outline === error).toBe(state === "failed");
+    });
+  }
+
+  test("known cards without a reading wait, with empty tracks", async ({ page }) => {
+    answer = {
+      json: {
+        ...LIVE,
+        atMs: null,
+        gpus: LIVE.gpus.map((gpu) => ({
+          ...gpu,
+          utilPercent: null,
+          memoryUsedBytes: null,
+          powerW: null,
+          tempC: null,
+          tempLimitC: null,
+        })),
+        totals: {
+          count: 4,
+          utilPercent: null,
+          busyCount: null,
+          memoryUsedBytes: null,
+          memoryTotalBytes: null,
+          powerW: null,
+          powerLimitW: null,
+          hottestC: null,
+          hottestIndex: null,
+        },
+      },
+    };
     await open(page);
-    await expect(group(page)).toHaveAttribute("data-state", "paused");
-    await expect(
-      group(page).locator(".host-gpu-mark", { hasText: "paused" }),
-    ).toBeVisible();
-    await expect(figures(page).first()).toHaveAttribute(
-      "title",
-      /^Paused: nothing reads the cards\./,
-    );
+    await expect(group(page)).toHaveAttribute("data-state", "waiting");
+    await expect(figures(page).locator(".host-gpu-value")).toHaveText(["n/a", "n/a", "n/a", "n/a"]);
+    await expect(group(page).locator(".host-gpu-bar")).toHaveCount(4);
+    await expect(group(page).locator(".host-gpu-bar.unknown")).toHaveCount(0);
+    await expect(figures(page).first()).toHaveAttribute("title", /^Waiting for the first reading\./);
+  });
+
+  test("example figures keep a mark at the tightest tier", async ({ page }) => {
+    answer = { json: { ...LIVE, provider: "synthetic" } };
+    await open(page);
+    const mark = group(page).locator(".host-gpu-demo");
+    await expect(mark).toBeVisible();
+    await expect(mark).toHaveText("demo");
+    const tightest = await page.evaluate(() => {
+      const toolbar = document.querySelector(".toolbar") as HTMLElement;
+      toolbar.dataset.tabDensity = "icon-only";
+      toolbar.dataset.chips = "busy";
+      const demo = document.querySelector("#host-gpu-stats .host-gpu-demo") as HTMLElement;
+      return { text: demo.innerText, width: demo.getBoundingClientRect().width, title: demo.title };
+    });
+    expect(tightest.text).toBe("d");
+    expect(tightest.width).toBeGreaterThan(8);
+    expect(tightest.title).toContain("example data");
   });
 
   for (const [name, no] of [
     ["a refusal (HTTP 403)", { status: 403, json: { error: "Forbidden" } }],
+    ["an ended sign-in (HTTP 401)", { status: 401, json: { error: "Unauthorized" } }],
+    ["a host without a card source", { json: { ...LIVE, provider: "none", gpus: [] } }],
     ["a monitor that is off", { json: { enabled: false } }],
   ] as const) {
     test(name + " hides the group, takes no room and ends the requests", async ({ page }) => {

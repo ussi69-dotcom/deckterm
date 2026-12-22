@@ -13,6 +13,8 @@ const answer = (overrides = {}) => ({
   enabled: true,
   provider: "nvidia-smi",
   quiet: false,
+  quietState: "off",
+  atMs: 1_000_000,
   intervalMs: 5000,
   stale: false,
   error: null,
@@ -166,6 +168,8 @@ describe("asking the server", () => {
 describe("when the server says no", () => {
   for (const [name, reply] of [
     ["HTTP 403", refused(403)],
+    ["HTTP 401", refused(401)],
+    ['provider "none"', ok(answer({ provider: "none", gpus: [] }))],
     ["enabled: false", ok({ enabled: false })],
   ]) {
     test(name + " ends the polling for good", async () => {
@@ -228,7 +232,7 @@ class FakeElement {
     this.style = {};
     this.listeners = {};
     this.className = "";
-    this.textContent = "";
+    this.text = "";
     this.title = "";
     this.hidden = false;
     this.classList = {
@@ -239,6 +243,12 @@ class FakeElement {
         this.className = names.join(" ");
       },
     };
+  }
+  get textContent() {
+    return this.children.length ? this.children.map((child) => child.textContent).join("") : this.text;
+  }
+  set textContent(value) {
+    this.text = value;
   }
   append(...nodes) {
     this.children.push(...nodes);
@@ -356,11 +366,13 @@ describe("the strip", () => {
     expect(prevented).toBe(1);
   });
 
-  test("paused, example and stale answers are marked in words", async () => {
-    const { root, strip, tick } = stripHarness([
-      ok(answer({ quiet: true })),
+  test("every state but live, and example data, are marked in words", async () => {
+    const { root, strip, tick, changes } = stripHarness([
+      ok(answer({ quiet: true, quietState: "on" })),
       ok(answer({ provider: "synthetic" })),
       ok(answer({ stale: true })),
+      ok(answer({ quiet: true, quietState: "stopping" })),
+      ok(answer({ quiet: true, quietState: "failed" })),
     ]);
     const marks = () =>
       root
@@ -374,6 +386,44 @@ describe("the strip", () => {
     expect([root.dataset.state, marks()]).toEqual(["live", ["demo"]]);
     await tick();
     expect([root.dataset.state, marks()]).toEqual(["stale", ["stale"]]);
+    await tick();
+    expect([root.dataset.state, marks()]).toEqual(["pausing", ["pausing"]]);
+    await tick();
+    expect([root.dataset.state, marks()]).toEqual(["failed", ["cannot stop"]]);
+    // Each has another width.
+    expect(changes()).toBe(5);
+  });
+
+  test("the example mark keeps its first letter when its word is hidden, and explains itself", async () => {
+    const { root, strip } = stripHarness([ok(answer({ provider: "synthetic" }))]);
+    strip.start();
+    await settle();
+    const demo = root.find("host-gpu-demo")[0];
+    expect(demo.children.map((part) => [part.className, part.textContent])).toEqual([
+      ["", "d"],
+      ["host-gpu-demo-rest", "emo"],
+    ]);
+    expect(demo.title).toBe("These figures are example data, not real cards.");
+  });
+
+  test("before the first reading every card has an empty track, not a dotted one", async () => {
+    const unread = answer({ atMs: null, totals: { count: 4 } });
+    unread.gpus = unread.gpus.map((gpu) => ({
+      ...gpu,
+      utilPercent: null,
+      memoryUsedBytes: null,
+      powerW: null,
+      tempC: null,
+    }));
+    const { root, strip } = stripHarness([ok(unread)]);
+    strip.start();
+    await settle();
+    expect(root.hidden).toBe(false);
+    expect(root.dataset.state).toBe("waiting");
+    expect(root.find("host-gpu-value").map((value) => value.textContent)).toEqual(Array(4).fill("n/a"));
+    const tracks = root.find("host-gpu-bar");
+    expect(tracks.map((track) => track.classList.contains("unknown"))).toEqual(Array(4).fill(false));
+    expect(root.find("host-gpu-fill").map((fill) => fill.style.height)).toEqual(Array(4).fill("0%"));
   });
 
   test("two missed polls change nothing, the third marks the last figures stale", async () => {
@@ -390,8 +440,8 @@ describe("the strip", () => {
     expect(buttons()[0].title).toStartWith("The server did not answer the last 3 requests.");
   });
 
-  test("the monitor switched off, or a refusal, hides a group that was shown", async () => {
-    for (const last of [ok({ enabled: false }), refused(403)]) {
+  test("the monitor switched off, a refusal, or an ended sign-in hides a group that was shown", async () => {
+    for (const last of [ok({ enabled: false }), refused(403), refused(401)]) {
       const { root, strip, tick, changes, state } = stripHarness([ok(answer()), last]);
       strip.start();
       await settle();
@@ -493,5 +543,16 @@ describe("the page wires it", () => {
     expect(css).toMatch(/\.host-gpu-stats \{[^}]*border: 1px solid var\(--border\);/);
     expect(css).toMatch(/\.host-gpu-figure \+ \.host-gpu-figure \{ border-left: 1px solid/);
     expect(css).toMatch(/\.host-gpu-figure\.warning::before \{ position: absolute;/);
+  });
+
+  test("a reader that cannot be stopped reads the error colour, and the example mark is never hidden", () => {
+    expect(css).toMatch(/\.host-gpu-stats\[data-state="failed"\] \{ border-color: var\(--error\); \}/);
+    // Whatever hides a mark in a tier must leave the example mark out.
+    const hiding = css.match(/[^{}]+\{ display: none; \}/g).join(" ");
+    const selectors = hiding.split(/,|\{ display: none; \}/).map((s) => s.trim());
+    const hidesMark = selectors.filter((s) => /\.host-gpu-(mark|demo)$/.test(s) || /\.host-gpu-mark:/.test(s));
+    expect(hidesMark).toEqual([
+      '.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-mark:not(.host-gpu-demo)',
+    ]);
   });
 });

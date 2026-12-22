@@ -54,8 +54,10 @@
   // Asks every 10 s while the page is visible, one request at a time.
   //   onUpdate(summary, missedPolls): after every request, with the last good
   //     answer (null before the first) and how many failed since then;
-  //   onEnd(): the monitor is off or not for this person (HTTP 403). Nothing
-  //     is asked again until the page is loaded anew.
+  //   onEnd(): there is nothing to show this person: the monitor is off, the
+  //     host has no card source (it cannot get one while the server runs),
+  //     the person may not read it (HTTP 403) or is signed out (HTTP 401).
+  //     Nothing is asked again until the page is loaded anew.
   function createSummaryPoll({
     fetchSummary,
     onUpdate,
@@ -86,14 +88,14 @@
       let refused = false;
       try {
         const res = await fetchSummary();
-        refused = res.status === 403;
+        refused = res.status === 401 || res.status === 403;
         if (res.ok) answer = await res.json();
       } catch {
         // No answer, or not one the page can read: a missed poll.
       }
       if (pending !== request) return;
       pending = null;
-      if (refused || answer?.enabled === false) {
+      if (refused || answer?.enabled === false || answer?.provider === "none") {
         ended = true;
         stop();
         onEnd?.();
@@ -170,7 +172,8 @@
       return entry;
     }
 
-    function drawBars(container, shares) {
+    // read: false before the first reading, when every track is just empty.
+    function drawBars(container, shares, read) {
       if (container.children.length !== shares.length) {
         container.replaceChildren(
           ...shares.map(() => {
@@ -182,7 +185,7 @@
       }
       shares.forEach((share, index) => {
         const track = container.children[index];
-        track.classList.toggle("unknown", share === null);
+        track.classList.toggle("unknown", read && share === null);
         track.children[0].style.height = `${share ?? 0}%`;
       });
     }
@@ -190,8 +193,14 @@
     function build(view) {
       root.append(...view.figures.map((figure) => createFigure(figure).button));
       stateMark = element("span", "host-gpu-mark");
-      demoMark = element("span", "host-gpu-mark");
-      demoMark.textContent = "demo";
+      // The first letter stays where the tightest tier hides the rest.
+      demoMark = element("span", "host-gpu-mark host-gpu-demo");
+      const letter = element("span", "");
+      letter.textContent = "d";
+      const rest = element("span", "host-gpu-demo-rest");
+      rest.textContent = "emo";
+      demoMark.append(letter, rest);
+      demoMark.title = format.EXAMPLE_NOTE;
       root.append(stateMark, demoMark);
     }
 
@@ -206,11 +215,11 @@
         button.setAttribute("aria-label", tooltip);
         button.classList.toggle("warning", figure.level === "warning");
         button.classList.toggle("danger", figure.level === "danger");
-        if (bars) drawBars(bars, figure.bars);
+        if (bars) drawBars(bars, figure.bars, view.read);
       }
       root.dataset.state = view.state;
-      stateMark.hidden = view.state === "live";
-      stateMark.textContent = view.state === "live" ? "" : view.state;
+      stateMark.hidden = !view.mark;
+      stateMark.textContent = view.mark || "";
       demoMark.hidden = !view.synthetic;
     }
 

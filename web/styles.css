@@ -4152,7 +4152,8 @@ body.touch-input-mode .xterm .composition-view.active {
   color: inherit;
 }
 
-/* "paused", "stale" and "demo" in words, inside the outline. */
+/* The state ("paused", "cannot stop", "stale") and "demo" in words, inside the
+   outline. */
 .host-gpu-mark {
   align-self: center;
   padding-right: 5px;
@@ -4177,10 +4178,20 @@ body.touch-input-mode .xterm .composition-view.active {
   opacity: 0.6;
 }
 
+/* The reader could not be stopped: somebody asked for quiet and may not have
+   it, so the whole group says so, at every tier. */
+.host-gpu-stats[data-state="failed"] {
+  border-color: var(--error);
+}
+
+.host-gpu-stats[data-state="failed"] .host-gpu-mark:not(.host-gpu-demo) {
+  color: var(--error);
+}
+
 /* While the group is shown, the room inside the density tier decides what the
    chips keep (data-chips: labels, units, values, busy-labels, busy; the
-   steps are described in web/host-monitor.js). Without the group the tier rules above
-   hold. */
+   steps are described in web/host-monitor.js). Without the group the tier
+   rules above hold. */
 .toolbar[data-chips="units"] .server-stats .stat-label,
 .toolbar[data-chips="busy-labels"] .server-stats .stat-label {
   display: inline;
@@ -4192,12 +4203,21 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* The tightest tier keeps the bars and the busy share, at its last step without
-   the caption; the tooltip still says when the group is paused, stale or an
-   example. */
+   the caption and the state's word (the tooltip says it). Example figures must
+   never pass for real ones, so their mark stays, as a "d" in a small frame. */
 .toolbar[data-tab-density="icon-only"] .host-gpu-figure:not([data-series="gpus.util"]),
 .toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-label,
-.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-mark {
+.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-mark:not(.host-gpu-demo),
+.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-demo-rest {
   display: none;
+}
+
+.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-demo {
+  margin-right: 4px;
+  padding: 0 3px;
+  border: 1px dotted var(--muted);
+  border-radius: var(--radius-sm);
+  line-height: 1.2;
 }
 
 .status-dot {
