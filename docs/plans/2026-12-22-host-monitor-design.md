@@ -1,0 +1,159 @@
+# Host monitor: what the server and its GPUs are doing, at a glance and over time: design
+
+Date: 22 December 2026. Delivery record: `2026-12-22-host-monitor.md`.
+
+## What this is
+
+DeckTerm shows three small figures in the desktop toolbar: CPU, RAM and disk, each a number from
+`GET /api/stats`, with no history and nothing to click. On a server with GPUs that is too little:
+whoever runs models there wants to see, without typing a command, whether the cards are busy, how
+much memory they hold, how hot they are and how much power they draw, and how that changed over the
+last minutes and days.
+
+The **host monitor** adds that in slices:
+
+1. this slice: one sampler on the server, a short history, routes under `/api/host`, a GPU group
+   in the toolbar strip, and a switch that stops every query of the cards;
+2. the Monitor window (a sheet on phones): one detail view for every figure, with charts over a
+   chosen time range;
+3. later slices: who holds the cards, the inference engines and their containers (read-only),
+   alerts.
+
+A host without cards, and every server where the monitor is not switched on, looks and behaves as
+before.
+
+## What it reuses
+
+Nothing is installed on the server and no second product runs beside DeckTerm.
+
+| Part | Built on | Why |
+|---|---|---|
+| Card figures | `nvidia-smi`, which the driver installs, in its own repeat mode | no new right, package or port; one process for all cards |
+| Server figures | the operating system's counters (`/proc`, `os`) | readable by the service account |
+| History | SQLite through `bun:sqlite`, DeckTerm's store already | no new dependency |
+| Charts (slice 2) | uPlot, vendored through the asset build | small, no `eval`, fits the page's content security policy |
+| Raw live view | the terminal itself: `htop`, `nvidia-smi dmon`, `nvtop` where installed | DeckTerm already is a terminal |
+
+Layouts of comparable overviews (a four-card grid, a history page with a time range, an engine
+list) informed the screens; no code was copied.
+
+## Decisions
+
+**Off unless switched on.** `DECKTERM_HOST_MONITOR` is `off` (the default), `auto` or
+`synthetic`. With `off` no timer runs, no file is created and `/api/host/summary` answers
+`{"enabled": false}`. `auto` samples the server's own counters and, where `nvidia-smi`
+answers, the cards. A server that measures GPU workloads should decide for itself whether a
+second reader of the cards may run, so the default never starts one. (A later slice can offer the
+switch in Setup when it finds cards.)
+
+**One sampler for all viewers.** A page never causes a query. The server samples every
+`DECKTERM_HOST_MONITOR_INTERVAL_MS` (default 5000, from 1000 to 60000) and pages read the newest
+sample from memory. Ten open tabs cost the cards exactly as much as none.
+
+**The quiet switch.** An owner or administrator can stop the card reader with one click
+(`POST /api/host/quiet`), for example while a benchmark runs that must not share the cards'
+management interface with anyone. While quiet, the reader process is stopped, not idle: nothing
+queries the cards. History shows a gap, the strip says "paused", and the server's own counters
+keep being sampled (they do not touch the cards). The switch survives a restart and every flip
+is an audit row.
+
+**"Not reported" is not zero.** Cards differ in what they report (fan speed and memory
+temperature are often missing). Every figure may be null; null is drawn as "n/a" or as a gap,
+never as 0. A reading above a limit is shown as it is: a card may draw a little more than its
+power limit for a moment, and running at the limit is normal for some workloads.
+
+**Busy is not load.** The cards' "utilisation" only says that something ran during the sample
+window, and "memory used" is often reserved up front by an inference engine. The strip therefore
+shows both, side by side, and the wording says "busy" and "memory held".
+
+**Synthetic provider.** `synthetic` produces four example cards whose figures follow a fixed
+function of time (idle, loading a model, serving, cooling down). It exists so that the monitor can
+be developed, tested and shown on a machine without cards, so that browser tests have fixed data,
+and so that development never has to query real cards. It is plainly labelled in the page.
+
+**Who may read it.** The new routes are not open to every signed-in person the way `/api/stats`
+is: per-card figures show what other people run. They use the same decision as Setup
+(`decideSetupAccess`): a bootstrapped server lets owners and administrators in; a development
+instance and the single-person tunnel mode let their one person in. A refusal is audited, an
+allowed read is not (the page polls). `/api/stats` is unchanged, so everyone keeps CPU, RAM and
+disk.
+
+**History in a file of its own.** `host-monitor.sqlite` in the state folder, not a table in
+`deckterm.db`: history is disposable, grows steadily, and does not belong in every state backup
+and release trial. Losing the file loses charts, nothing else; the server recreates it.
+
+| Tier | Step | Kept | Where |
+|---|---|---|---|
+| raw | the sample interval | 1 hour | memory |
+| minutes | 1 minute (min, average, max) | 48 hours | the file |
+| quarters | 15 minutes (min, average, max) | 30 days | the file |
+
+Each sample updates its minute and its quarter in one transaction, so a crash loses at most one
+sample. Old rows are deleted in small batches. At most 256 series are recorded.
+
+## Shapes
+
+`backend/services/host-monitor-types.ts` is the contract: `GpuReading`, `HostReading`, the
+`GpuProvider` interface, `HostSummary` (the strip's answer) and `HostHistory` (aligned columns
+for charts). Series keys are plain: `gpu.<index>.util|mem|power|temp`, `gpus.util|mem|power|temp`
+for all cards together, `host.cpu|mem|load`.
+
+| Route | Answer | Who |
+|---|---|---|
+| `GET /api/host/summary` | the newest sample, totals, the switch, whether data is stale | the Setup decision |
+| `GET /api/host/history?keys=…&rangeS=…` | aligned columns for the named series | the Setup decision |
+| `POST /api/host/quiet` `{"quiet": true}` | the new state | the Setup decision, audited |
+
+## The card reader
+
+`nvidia-smi --query-gpu=… --format=csv,noheader,nounits -lms <interval>` runs as one child
+process for as long as the monitor is on and not quiet. One long-lived process costs a fraction of
+starting the tool for every sample. Rules:
+
+- a fixed program path, arguments as a list (never a shell), an environment reduced to `PATH`
+  and locale, standard input closed;
+- lines are parsed field by field; `[N/A]`, `[Not Supported]` and an empty field read as null;
+  a line that does not parse is dropped and counted, never guessed;
+- the lines of one sample arrive together: the reader delivers a sample when the cards' lines
+  stop for a moment;
+- if the process exits it is started again with a growing pause (1 s to 60 s), and the strip
+  shows "no answer" in the meantime;
+- only fields every driver answers quickly are asked for. No XML output, no per-process
+  accounting and no profiling query in this slice.
+
+## The strip
+
+The GPU group sits beside CPU, RAM and disk, on desktop only (the strip is hidden on phones; the
+Monitor sheet is their entry point in slice 2):
+
+- **busy**: mean of the cards, with one thin bar per card so that "one card at 100 %" and "all at
+  25 %" look different;
+- **memory held**: used of total, all cards;
+- **hottest card**, and how close it is to slowing down;
+- **power**: all cards together.
+
+Each figure is a button; in this slice it explains itself in a tooltip, in slice 2 it opens its
+detail view. When the newest sample is older than three intervals the group is dimmed and says
+so; when the switch is on it says "paused". The group follows the toolbar's density tiers like
+the existing chips and yields before the workspace tabs do.
+
+## Limits of this design
+
+- The busy share comes from the driver's own sampling window, not from DeckTerm's interval.
+- A second reader of the cards' management interface slows a concurrent one slightly; the quiet
+  switch is the answer where that matters.
+- The monitor shows the host DeckTerm runs on, not a fleet.
+- With operating-system isolation on, the monitor still runs as the service account and shows the
+  whole host to those who may read it.
+
+## Tests
+
+- Parser: real-shaped lines, `[N/A]` fields, a short line, a non-numeric field, per-sample grouping.
+- Synthetic provider: the same time gives the same figures; figures stay inside their bounds.
+- Store: minute and quarter roll-up, gaps stay gaps, retention, the series cap, a reopened file
+  keeps its history.
+- Service: off means no timer and no file; quiet stops the provider and survives a restart; a
+  stale sample is reported as stale; a failing provider never throws into the server.
+- Routes: off answers `{"enabled": false}`; a member is refused and audited; an administrator
+  reads; a development instance reads; the quiet switch writes its audit row.
+- Page: the strip's wording and levels as a pure module; a browser test with fixed answers.
