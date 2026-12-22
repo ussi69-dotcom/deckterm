@@ -1039,12 +1039,14 @@ Then, in this order:
 1. Run the installer again with `--isolation`, as the service account, for
    example the running release's copy:
    `bash ~/apps/deckterm/current/scripts/install.sh --isolation`. It changes
-   nothing. It refuses what isolation cannot work with; otherwise it prints the
-   root step for isolation, built for the running release, when the root helper
-   is missing or is not that release's copy, and then the command that switches
-   isolation on.
-2. An administrator runs that root step from a root-owned copy of the running
-   release, as step 2 above says.
+   nothing. When it refuses, put right what it names and run it again.
+   Otherwise it prints the command that switches isolation on and, before it,
+   the root step for isolation built for the running release, when one is
+   needed: the root helper is missing, is not that release's copy (a newer
+   kept release's copy still serves it), or names no account in its settings
+   file.
+2. When it printed a root step, an administrator runs it from a root-owned
+   copy of the running release, as step 2 above says.
 3. Switch isolation on as step 4 above says.
 4. Give every person their own Unix account and link it, as step 5 above says.
 

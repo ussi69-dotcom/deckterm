@@ -1749,6 +1749,21 @@ describe("per-user isolation added later", () => {
     );
   });
 
+  test("a helper settings file that names nobody and nothing to compare with: no promise that the root step is not needed", () => {
+    for (const f of [server(null, {}, "unknown"), server({ state: "release-unreadable" }, {}, "unknown")]) {
+      const plan = planInstall(f, flags({ isolation: true }));
+      expect(plan.status).toBe("nothing-to-do");
+      const lines = formatPlan(plan, f);
+      expect(lines).toEqual([
+        INSTALLED,
+        OFF + "; the installer could not compare the root helper on this server with the running release's copy, so the switch below checks it itself.",
+        SWITCH,
+        GUIDE,
+      ]);
+      expect(lines.join("\n")).not.toContain("no root step is needed");
+    }
+  });
+
   test("the publish mode cloudflare-tunnel: refused with the new machine's sentence", () => {
     const f = server({ state: "fits" }, { settings: { PORT: "4173", DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" } });
     expect(print(f, flags({ isolation: true }))).toEqual(["DeckTerm installer: refused, nothing was changed (1 problem):", "  - " + H1.ISOLATION_TUNNEL_REFUSAL]);
