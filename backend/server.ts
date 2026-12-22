@@ -13320,12 +13320,18 @@ export function createWebApp(
   // The strip polls the summary for every signed-in person. Someone who may
   // not read it gets the answer of a server without the monitor: no audit row
   // per poll and nothing told, as GET /api/operators answers an empty list.
+  // That answer ends the page's polling for good, so before the first owner
+  // exists the route answers 503 instead: whoever is setting DeckTerm up is
+  // asked about again by the next poll.
   app.get("/api/host/summary", async (c) => {
     const monitor = activeHostMonitor;
     if (!monitor || monitor.mode === "off") return c.json({ enabled: false });
     const access = await hostMonitorAccess(c);
     if (!access.ok) {
       if (access.status === 401) return c.json(access.body, 401);
+      if (access.reason === "bootstrap_required") {
+        return c.json({ error: "DeckTerm setup is not finished" }, 503);
+      }
       return c.json({ enabled: false });
     }
     return c.json(monitor.summary({ mayQuiet: true }));

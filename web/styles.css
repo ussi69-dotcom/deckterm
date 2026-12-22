@@ -3964,6 +3964,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .server-stats {
   display: flex;
+  justify-content: flex-end;
   gap: 6px;
   font-size: var(--type-micro-size);
   color: var(--text-secondary);
@@ -4003,25 +4004,80 @@ body.touch-input-mode .xterm .composition-view.active {
   color: inherit;
 }
 
-/* The load chips follow the toolbar density tiers (syncDesktopToolbarDensity
-   counts them in the width budget): from "tight" on they drop the CPU/RAM/
-   DISK text and keep the value; the chip tooltip keeps the exact numbers. */
-.toolbar[data-tab-density="tight"] .server-stats,
-.toolbar[data-tab-density="icon-only"] .server-stats {
-  gap: 4px;
-}
-
-.toolbar[data-tab-density="tight"] .server-stats .stat-label,
-.toolbar[data-tab-density="icon-only"] .server-stats .stat-label {
+/* What is shown carries its label at every density tier. A chip or GPU figure
+   the toolbar has no room for (toolbar-layout.js planStripFigures decides,
+   fitServerStats in app.js applies) goes as a whole, without a gap. */
+.server-stats [data-no-room] {
   display: none;
 }
 
-.toolbar[data-tab-density="tight"] .server-stats .stat {
-  padding: 3px 6px;
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"], [data-chips="plain"]) .server-stats {
+  gap: 8px;
 }
 
-.toolbar[data-tab-density="icon-only"] .server-stats .stat {
+/* From "tight" on the chips are words and numbers without a box each: two of
+   them then fit where three bare numbers did. The roomier tiers drop the boxes
+   only where that shows one more figure (data-chips="plain",
+   toolbar-layout.js planLoadStrip); the GPU group keeps its outline. */
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"], [data-chips="plain"]) .server-stats .stat {
+  gap: 3px;
+  padding: 4px 0;
+  background: transparent;
+  border: 0;
+}
+
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"], [data-chips="plain"]) .server-stats .stat-label,
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"]) .host-gpu-label {
+  letter-spacing: 0;
+}
+
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"], [data-chips="plain"]) .server-stats .stat-value {
+  text-align: left;
+}
+
+/* Without a box there is no corner: the sign stands above the gap after the
+   number, clear of both chips. */
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"], [data-chips="plain"]) .server-stats .stat.warning::before {
+  top: -8px;
+  right: -6px;
+}
+
+/* More than four cards: thinner bars, so that the busy share alone never takes
+   more than the room of the three chips. */
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"]) .host-gpu-bars:has(> :nth-child(5)) {
+  gap: 1px;
+  max-width: 32px;
+}
+
+/* While the toolbar is measured every number is as wide as "99%". */
+.toolbar[data-measuring] .server-stats .stat-value {
+  width: 3ch;
+}
+
+/* The yardstick for the strip's room, set only while syncDesktopToolbarDensity
+   measures and never painted: three chips that give up their labels from
+   "tight" on, and no GPU group. The group leaves the flow but stays rendered,
+   so a figure with the focus keeps it. */
+.toolbar[data-chips="bare"]:is([data-tab-density="tight"], [data-tab-density="icon-only"]) .server-stats {
+  gap: 4px;
+}
+
+.toolbar[data-chips="bare"]:is([data-tab-density="tight"], [data-tab-density="icon-only"]) .server-stats .stat-label {
+  display: none;
+}
+
+.toolbar[data-chips="bare"][data-tab-density="tight"] .server-stats .stat {
+  padding: 3px 6px;
+  border: 1px solid transparent;
+}
+
+.toolbar[data-chips="bare"][data-tab-density="icon-only"] .server-stats .stat {
   padding: 3px 5px;
+  border: 1px solid transparent;
+}
+
+.toolbar[data-chips="bare"] .host-gpu-stats {
+  position: absolute;
 }
 
 .server-stats .stat.warning {
@@ -4050,12 +4106,11 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* The GPU group (web/host-monitor.js): one outline around four figures, each a
-   button, with thin dividers between them. It is a child of .server-stats, so
-   the toolbar's width budget counts it. */
+   button, with thin dividers between them. It shares the room of the load
+   chips, so the toolbar is as tight with it as without. */
 .host-gpu-stats {
   display: flex;
   align-items: stretch;
-  margin-left: var(--space-2);
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -4063,6 +4118,11 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .host-gpu-stats[hidden] {
   display: none;
+}
+
+/* Set apart from the chips, when there is one before it. */
+.server-stats .stat:not([data-no-room]) ~ .host-gpu-stats {
+  margin-left: var(--space-2);
 }
 
 .host-gpu-figure {
@@ -4106,6 +4166,12 @@ body.touch-input-mode .xterm .composition-view.active {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   text-align: right;
+}
+
+/* The quiet switch's state in place of the busy share ("GPU cannot stop"). */
+.host-gpu-word {
+  font-family: inherit;
+  white-space: nowrap;
 }
 
 /* The busy share stays beside its bars. */
@@ -4164,8 +4230,7 @@ body.touch-input-mode .xterm .composition-view.active {
   color: inherit;
 }
 
-/* The state ("paused", "cannot stop", "stale") and "demo" in words, inside the
-   outline. */
+/* Another state ("stale", "waiting") and "demo" in words, inside the outline. */
 .host-gpu-mark {
   align-self: center;
   padding-right: 5px;
@@ -4196,40 +4261,8 @@ body.touch-input-mode .xterm .composition-view.active {
   border-color: var(--error);
 }
 
-.host-gpu-stats[data-state="failed"] .host-gpu-mark:not(.host-gpu-demo) {
+.host-gpu-stats[data-state="failed"] .host-gpu-word {
   color: var(--error);
-}
-
-/* While the group is shown, the room inside the density tier decides what the
-   chips keep (data-chips: labels, units, values, busy-labels, busy; the
-   steps are described in web/host-monitor.js). Without the group the tier
-   rules above hold. */
-.toolbar[data-chips="units"] .server-stats .stat-label,
-.toolbar[data-chips="busy-labels"] .server-stats .stat-label {
-  display: inline;
-}
-
-.toolbar:is([data-chips="units"], [data-chips="values"]) .host-gpu-figure:not([data-series="gpus.util"]) .host-gpu-label,
-.toolbar:is([data-chips="busy-labels"], [data-chips="busy"]) .host-gpu-figure:not([data-series="gpus.util"]) {
-  display: none;
-}
-
-/* The tightest tier keeps the bars and the busy share, at its last step without
-   the caption and the state's word (the tooltip says it). Example figures must
-   never pass for real ones, so their mark stays, as a "d" in a small frame. */
-.toolbar[data-tab-density="icon-only"] .host-gpu-figure:not([data-series="gpus.util"]),
-.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-label,
-.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-mark:not(.host-gpu-demo),
-.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-demo-rest {
-  display: none;
-}
-
-.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-demo {
-  margin-right: 4px;
-  padding: 0 3px;
-  border: 1px dotted var(--muted);
-  border-radius: var(--radius-sm);
-  line-height: 1.2;
 }
 
 /* ===== MONITOR SURFACE: the ways in and the frame around the view =====

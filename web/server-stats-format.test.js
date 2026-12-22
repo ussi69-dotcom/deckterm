@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { describeServerStats, statLevel } from "./server-stats-format";
+import { describeServerStats, notShownLine, statLevel } from "./server-stats-format";
 
 const GB = 1024 * 1024 * 1024;
 
@@ -46,4 +46,15 @@ test("describeServerStats: disk warns later than CPU/RAM; missing data shows --"
   expect(empty.map((c) => c.value)).toEqual(["--%", "--%", "--%"]);
   expect(empty.every((c) => c.level === "")).toBe(true);
   expect(empty[0].title).toBe("CPU: no data yet");
+});
+
+test("notShownLine: one short line with the values that have no room", () => {
+  expect(
+    notShownLine([
+      { label: "RAM", value: "2%" },
+      { label: "Disk", value: "51%" },
+    ]),
+  ).toBe("Not shown here: RAM 2%, Disk 51%.");
+  expect(notShownLine([])).toBe("");
+  expect(notShownLine()).toBe("");
 });

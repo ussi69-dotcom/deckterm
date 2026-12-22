@@ -2,13 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import FeatureGuide from "./feature-guide";
 import PaletteProviders from "./palette-providers";
-import {
-  CHIP_STEPS_BY_TIER,
-  createChipLinks,
-  createHostMonitorStrip,
-  createSummaryPoll,
-  pickChipStep,
-} from "./host-monitor";
+import { createChipLinks, createHostMonitorStrip, createSummaryPoll } from "./host-monitor";
+import ServerStatsFormat from "./server-stats-format";
+import ToolbarLayout from "./toolbar-layout";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -221,6 +217,23 @@ describe("when nobody answers", () => {
     ]);
     expect(state.ended).toBe(0);
   });
+
+  // A page opened while DeckTerm has no owner yet (HTTP 503).
+  test("a server whose setup is not finished is asked again", async () => {
+    const { state, poll, tick } = pollHarness([refused(503), refused(503), ok(answer())]);
+    poll.start();
+    await settle();
+    await tick();
+    await tick();
+    expect(state.requests).toBe(3);
+    expect(state.ended).toBe(0);
+    expect(new Set(state.delays)).toEqual(new Set([10000]));
+    expect(state.updates).toEqual([
+      [null, 1],
+      [null, 2],
+      ["nvidia-smi", 0],
+    ]);
+  });
 });
 
 // Just enough of a page for the strip: elements with children, classes,
@@ -386,11 +399,11 @@ describe("the strip", () => {
       ok(answer({ quiet: true, quietState: "failed" })),
       ok(answer({ quiet: true, quietState: undefined })),
     ]);
-    const marks = () =>
-      root
-        .find("host-gpu-mark")
-        .filter((mark) => !mark.hidden)
-        .map((mark) => mark.textContent);
+    // The switch's word stands in the busy figure, the others beside the figures.
+    const marks = () => [
+      ...root.find("host-gpu-word"),
+      ...root.find("host-gpu-mark").filter((mark) => !mark.hidden),
+    ].map((mark) => mark.textContent);
     strip.start();
     await settle();
     expect([root.dataset.state, marks()]).toEqual(["paused", ["paused"]]);
@@ -408,16 +421,75 @@ describe("the strip", () => {
     expect(changes()).toBe(6);
   });
 
-  test("the example mark keeps its first letter when its word is hidden, and explains itself", async () => {
-    const { root, strip } = stripHarness([ok(answer({ provider: "synthetic" }))]);
+  // The toolbar never leaves out the busy figure, so neither the word in it.
+  test("while the switch is not off its word stands where the busy share was, and the bars may go", async () => {
+    const { root, strip, buttons, tick } = stripHarness([
+      ok(answer()),
+      ok(answer({ quiet: true, quietState: "on" })),
+      ok(answer({ quiet: true, quietState: "stopping" })),
+      ok(answer({ quiet: true, quietState: "failed" })),
+      ok(answer({ quiet: true, quietState: undefined })),
+      ok(answer({ stale: true })),
+    ]);
+    const busy = () => {
+      const value = buttons()[0].find("host-gpu-value")[0];
+      const bars = buttons()[0].find("host-gpu-bars")[0];
+      return [
+        value.textContent,
+        value.classList.contains("host-gpu-word"),
+        value.style.minWidth,
+        bars.dataset.mark,
+        root.find("host-gpu-mark")[0].hidden,
+      ];
+    };
+    const plain = (stateHidden) => ["33%", false, "4ch", undefined, stateHidden];
+    const word = (text) => [text, true, "", "bars", true];
     strip.start();
     await settle();
-    const demo = root.find("host-gpu-demo")[0];
-    expect(demo.children.map((part) => [part.className, part.textContent])).toEqual([
-      ["", "d"],
-      ["host-gpu-demo-rest", "emo"],
+    expect(busy()).toEqual(plain(true));
+    for (const text of ["paused", "pausing", "cannot stop", "pausing"]) {
+      await tick();
+      expect(busy()).toEqual(word(text));
+      // The other figures keep their values, and the title the busy share.
+      expect(buttons()[1].find("host-gpu-value")[0].textContent).toBe("48/192G");
+      expect(buttons()[0].title).toContain("Busy share 33 %");
+    }
+    await tick();
+    expect(busy()).toEqual(plain(false));
+  });
+
+  // The toolbar shows a mark whole or not at all, so what it says is in the
+  // group's own name and title too.
+  test("the marks are whole words, and the group says the same in its name", async () => {
+    const { root, strip, tick } = stripHarness([
+      ok(answer({ provider: "synthetic" })),
+      ok(answer({ provider: "synthetic", quiet: true, quietState: "on" })),
+      ok(answer()),
     ]);
-    expect(demo.title).toBe("These figures are example data, not real cards.");
+    const said = () => [root.attributes["aria-label"], root.title];
+    const note = "These figures are example data, not real cards.";
+    strip.start();
+    await settle();
+    const [state, demo] = root.find("host-gpu-mark");
+    expect([demo.children, demo.textContent, demo.dataset.mark]).toEqual([[], "demo", "demo"]);
+    expect(state.dataset.mark).toBe("state");
+    expect(said()).toEqual(["GPU cards, example data", note]);
+    await tick();
+    expect(said()).toEqual(["GPU cards, paused, example data", note]);
+    await tick();
+    expect(said()).toEqual(["GPU cards", ""]);
+  });
+
+  test("a page opened before setup is finished shows the group once the server answers", async () => {
+    const { root, strip, state, told, tick } = stripHarness([refused(503), ok(answer())]);
+    strip.start();
+    await settle();
+    expect(root.hidden).toBe(true);
+    expect(told).toEqual([]);
+    expect(state.timer).not.toBeNull();
+    await tick();
+    expect(root.hidden).toBe(false);
+    expect(told).toEqual([true]);
   });
 
   test("before the first reading every card has an empty track, not a dotted one", async () => {
@@ -576,43 +648,6 @@ describe("the CPU and RAM chips as ways in", () => {
   });
 });
 
-describe("how the chips give way", () => {
-  // Widths measured at a 1440 px window, with the "demo" mark.
-  const TIGHT = { units: 866, values: 773, "busy-labels": 714, busy: 621 };
-  const pick = (availableWidth, previousStep) =>
-    pickChipStep({ availableWidth, widths: TIGHT, previousStep });
-
-  test("the roomiest step that fits, and the last one when none does", () => {
-    expect(pick(900)).toBe("units");
-    expect(pick(779)).toBe("values");
-    expect(pick(740)).toBe("busy-labels");
-    expect(pick(700)).toBe("busy");
-    expect(pick(100)).toBe("busy");
-  });
-
-  test("a step up needs a few pixels more, a step down none", () => {
-    expect(pick(774, "busy-labels")).toBe("busy-labels");
-    expect(pick(777, "busy-labels")).toBe("values");
-    expect(pick(774, "values")).toBe("values");
-    expect(pick(772, "values")).toBe("busy-labels");
-  });
-
-  test("without the GPU group there are no steps to pick from", () => {
-    expect(pickChipStep({ availableWidth: 900, widths: undefined })).toBeNull();
-  });
-
-  // The toolbar picks a tier by its last step, so these widths must fall from
-  // tier to tier; the load chips lose their labels in the tight tiers only.
-  test("the roomy tiers keep every figure, the tightest only the busy share", () => {
-    expect(CHIP_STEPS_BY_TIER).toEqual({
-      normal: ["labels", "units"],
-      compact: ["labels", "units"],
-      tight: ["units", "values", "busy-labels", "busy"],
-      "icon-only": ["busy-labels", "busy"],
-    });
-  });
-});
-
 describe("the page wires it", () => {
   const read = (name) => readFileSync(new URL("./" + name, import.meta.url), "utf8");
   const css = read("styles.css").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ");
@@ -629,25 +664,48 @@ describe("the page wires it", () => {
     expect(css).toContain(".host-gpu-stats[hidden] { display: none; }");
   });
 
-  // The group is a child of #server-stats, whose width the toolbar's budget
-  // measures at every density tier; a change only has to ask for a new pass.
-  test("the group counts in the toolbar's width budget and shrinks with its tiers", () => {
+  // The room is what the three chips take as the plain tiers draw them, so the
+  // tier, the brand and the tabs are settled before the group is looked at.
+  test("the group has no say in the toolbar's tier, and only then shares out the room", () => {
     const app = read("app.js");
     const wire = app.slice(app.indexOf("function startHostMonitorStrip("));
     const body = wire.slice(0, wire.indexOf("\n}\n"));
     expect(body).toContain('fetch("/api/host/summary"');
     expect(body).toContain("scheduleDesktopToolbarDensitySync");
     expect(body).toContain("visibilitychange");
-    expect(css).toContain(
-      '.toolbar[data-tab-density="icon-only"] .host-gpu-figure:not([data-series="gpus.util"])',
-    );
-    const method = (start) => app.slice(app.indexOf(start), app.indexOf("\n  }\n", app.indexOf(start)));
-    const measure = method("  measureDesktopActionWidthsByTier(root) {");
-    expect(measure).toContain("CHIP_STEPS_BY_TIER");
-    // Without the group no step is left behind, so the chips follow the tier.
-    expect(measure).toContain("if (!chipSteps) delete toolbar.dataset.chips;");
-    const sync = method("  syncDesktopToolbarDensity() {");
-    expect(sync.indexOf("pickChipStep")).toBeGreaterThan(sync.indexOf("toolbar.dataset.tabDensity = density"));
+    const from = app.indexOf("  syncDesktopToolbarDensity() {");
+    const sync = app.slice(from, app.indexOf("\n  }\n", from));
+    const order = [
+      'toolbar.dataset.chips = "bare"',
+      "measureDesktopActionWidthsByTier(",
+      "planToolbarBrand",
+      "syncDesktopTabLayout();\n    const tabCopyFitChanged",
+      "this.fitServerStats(",
+    ].map((part) => sync.indexOf(part));
+    expect(order[0]).toBeGreaterThan(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    // Out of the flow while the room is measured, but never unfocusable.
+    expect(css).toContain('.toolbar[data-chips="bare"] .host-gpu-stats { position: absolute; }');
+  });
+
+  test("a label is hidden only while the toolbar is measured", () => {
+    const rules = css.match(/[^{}]+\{[^{}]*display: none;[^{}]*\}/g);
+    const hiding = rules.filter((rule) => /\.(stat-label|host-gpu-label)\b/.test(rule.split("{")[0]));
+    expect(hiding.length).toBe(1);
+    expect(hiding[0].trim()).toStartWith('.toolbar[data-chips="bare"]:is(');
+    expect(css).toContain(".server-stats [data-no-room] { display: none; }");
+  });
+
+  // Tier, tabs, figures and boxes are worked out with every number three
+  // characters wide, so a load that goes from 9 % to 100 % changes none of them.
+  test("the toolbar is measured with numbers of one width", () => {
+    expect(css).toContain(".toolbar[data-measuring] .server-stats .stat-value { width: 3ch; }");
+    const app = read("app.js");
+    const from = app.indexOf("  syncDesktopToolbarDensity() {");
+    const sync = app.slice(from, app.indexOf("\n  }\n", from));
+    const set = sync.indexOf('toolbar.dataset.measuring = ""');
+    expect(set).toBeGreaterThan(-1);
+    expect(set).toBeLessThan(sync.indexOf("measureDesktopActionWidthsByTier("));
   });
 
   test("one outline around the group, and a warning sign out of the flow", () => {
@@ -656,15 +714,11 @@ describe("the page wires it", () => {
     expect(css).toMatch(/\.host-gpu-figure\.warning::before \{ position: absolute;/);
   });
 
-  test("a reader that cannot be stopped reads the error colour, and the example mark is never hidden", () => {
+  test("a reader that cannot be stopped reads the error colour, and no tier cuts or hides a mark", () => {
     expect(css).toMatch(/\.host-gpu-stats\[data-state="failed"\] \{ border-color: var\(--error\); \}/);
-    // Whatever hides a mark in a tier must leave the example mark out.
     const hiding = css.match(/[^{}]+\{ display: none; \}/g).join(" ");
     const selectors = hiding.split(/,|\{ display: none; \}/).map((s) => s.trim());
-    const hidesMark = selectors.filter((s) => /\.host-gpu-(mark|demo)$/.test(s) || /\.host-gpu-mark:/.test(s));
-    expect(hidesMark).toEqual([
-      '.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-mark:not(.host-gpu-demo)',
-    ]);
+    expect(selectors.filter((s) => /\.host-gpu-(mark|demo)/.test(s))).toEqual([".host-gpu-mark[hidden]"]);
   });
 });
 
@@ -681,6 +735,148 @@ function appMethods(names, globals = {}) {
   const keys = Object.keys(globals);
   return new Function(...keys, "return ({" + sources.join(",\n") + "});")(...keys.map((key) => globals[key]));
 }
+
+// The strip as the toolbar's pass sees it: elements of given widths. A chip or
+// figure with data-no-room, and the group while the room is measured, take none.
+describe("sharing out the strip's room", () => {
+  const FULL = { "stat-cpu": 60, "stat-ram": 60, "stat-disk": 66, "gpus.util": 90, "gpus.mem": 90, "gpus.temp": 60, "gpus.power": 66 };
+  // What a chip saves without its box.
+  const BOX = 16;
+
+  // word: the switch's state stands in the busy figure, whose bars may go.
+  function toolbarHarness({ group = true, word = false } = {}) {
+    const doc = {
+      createElement: (tag) => new FakeElement(tag, doc),
+      getElementById: (id) => (id === "server-stats" ? stats : id === "host-gpu-stats" ? root : null),
+    };
+    const make = (key, label, value) => {
+      const el = doc.createElement("span");
+      el.className = key.startsWith("stat-") ? "stat" : "host-gpu-figure";
+      if (key.startsWith("stat-")) el.id = key;
+      else el.dataset.series = key;
+      el.title = label + " in full";
+      el.hasAttribute = (name) => name in el.attributes;
+      const box = () => (el.id && toolbar.dataset.chips === "plain" ? BOX : 0);
+      el.getBoundingClientRect = () => ({ width: el.hasAttribute("data-no-room") ? 0 : FULL[key] - box() });
+      el.querySelector = (selector) => ({ textContent: selector.includes("label") ? label : value });
+      return el;
+    };
+    const chips = [make("stat-cpu", "CPU", "2%"), make("stat-ram", "RAM", "3%"), make("stat-disk", "Disk", "51%")];
+    const figures = group
+      ? [
+          make("gpus.util", "GPU", "25%"),
+          make("gpus.mem", "VRAM", "43/192G"),
+          make("gpus.temp", "TEMP", "70°C"),
+          make("gpus.power", "PWR", "600W"),
+        ]
+      : [];
+    const bars = doc.createElement("span");
+    bars.className = "host-gpu-bars";
+    bars.dataset.mark = "bars";
+    bars.hasAttribute = (name) => name in bars.attributes;
+    bars.getBoundingClientRect = () => ({ width: 18 });
+    const sum = (els) => els.reduce((total, el) => total + el.getBoundingClientRect().width, 0);
+    const root = doc.createElement("div");
+    root.hidden = !group;
+    root.getBoundingClientRect = () => ({ width: group ? sum(figures) + 2 : 0 });
+    const stats = doc.createElement("div");
+    stats.querySelectorAll = () => [...chips, ...figures, ...(word ? [bars] : [])];
+    const toolbar = { dataset: { tabDensity: "tight", chips: "bare" } };
+    let bare = 113;
+    stats.getBoundingClientRect = () => ({ width: toolbar.dataset.chips === "bare" ? bare : 999 });
+    // One number: three characters, one for each of the three chips to grow by.
+    stats.querySelector = () => ({ getBoundingClientRect: () => ({ width: 21 }) });
+    const manager = Object.assign(
+      appMethods(["stripFigures", "clearServerStatsFit", "measureServerStats", "fitServerStats", "nameHiddenFigures"], {
+        document: doc,
+        window: { ToolbarLayout, ServerStatsFormat },
+        getComputedStyle: (el) => (el === root ? { marginLeft: "8px" } : { columnGap: "4px" }),
+      }),
+      { toolbar },
+    );
+    const all = [...chips, ...figures];
+    const fit = (room, free = 0) => {
+      manager.clearServerStatsFit();
+      toolbar.dataset.chips = "bare";
+      toolbar.dataset.measuring = "";
+      bare = room;
+      manager.fitServerStats(free);
+      return all.filter((el) => !el.hasAttribute("data-no-room")).map((el) => el.id || el.dataset.series);
+    };
+    return { manager, toolbar, stats, all, bars, fit };
+  }
+
+  test("the busy figure with the switch's word gives up its bars, never the word", () => {
+    const { fit, bars, all } = toolbarHarness({ word: true });
+    const barsShown = () => !bars.hasAttribute("data-no-room");
+    // 90 wide with 18 of bars and their gap of 4, in an outline of 2.
+    expect([fit(92), barsShown()]).toEqual([["gpus.util"], true]);
+    expect([fit(91), barsShown()]).toEqual([["gpus.util"], false]);
+    expect([fit(10), barsShown()]).toEqual([["gpus.util"], false]);
+    expect([fit(164), barsShown()]).toEqual([["stat-cpu", "gpus.util"], true]);
+    // Bars are no figure: no tooltip names them.
+    expect(all[3].title).not.toContain("undefined");
+    expect(bars.title).toBe("");
+  });
+
+  test("the shown figures fit the chips' room and the free room of the tabs", () => {
+    const { fit, stats, toolbar } = toolbarHarness();
+    expect(fit(113)).toEqual(["gpus.util"]);
+    // The strip keeps the room it was given, so nothing beside it moves.
+    expect(stats.style.minWidth).toBe("113px");
+    expect(toolbar.dataset.chips).toBeUndefined();
+    expect(fit(113, 72)).toEqual(["stat-cpu", "gpus.util"]);
+    expect(fit(216, 400)).toHaveLength(7);
+    // The same room gives the same figures, whatever was shown before.
+    expect(fit(113)).toEqual(["gpus.util"]);
+  });
+
+  test("without the group the chips give way from the last", () => {
+    const { fit } = toolbarHarness({ group: false });
+    expect(fit(194)).toEqual(["stat-cpu", "stat-ram", "stat-disk"]);
+    expect(fit(130)).toEqual(["stat-cpu", "stat-ram"]);
+    expect(fit(80)).toEqual(["stat-cpu"]);
+  });
+
+  test("the chips drop their boxes only for one more figure, and take them back", () => {
+    const { fit, toolbar } = toolbarHarness({ group: false });
+    const look = () => [toolbar.dataset.chips, "measuring" in toolbar.dataset];
+    expect([fit(194).length, look()]).toEqual([3, [undefined, false]]);
+    expect([fit(193).length, look()]).toEqual([3, ["plain", false]]);
+    expect([fit(130).length, look()]).toEqual([2, [undefined, false]]);
+    expect([fit(110).length, look()]).toEqual([2, ["plain", false]]);
+    expect([fit(80).length, look()]).toEqual([1, [undefined, false]]);
+    expect([fit(194).length, look()]).toEqual([3, [undefined, false]]);
+  });
+
+  test("the title of what is shown names what is not, with the values of now", () => {
+    const { manager, fit, all } = toolbarHarness();
+    fit(113, 142);
+    const [cpu, ram, disk, busy] = all;
+    const line = "Not shown here: Disk 51%, VRAM 43/192G, TEMP 70°C, PWR 600W.";
+    for (const el of [cpu, ram, busy]) expect(el.title.split("\n").slice(1)).toEqual([line]);
+    expect(cpu.title).toBe("CPU in full\n" + line);
+    expect(disk.title).toBe("Disk in full");
+    // A new reading writes the plain title again; the line comes back once.
+    cpu.title = "CPU: 4% busy";
+    manager.nameHiddenFigures();
+    manager.nameHiddenFigures();
+    expect(cpu.title).toBe("CPU: 4% busy\n" + line);
+    // Room for everything: no line.
+    fit(216, 400);
+    expect(all.map((el) => el.title.includes("\n"))).toEqual(all.map(() => false));
+  });
+
+  test("a phone's toolbar gives every figure back", () => {
+    const { manager, fit, all, stats, toolbar } = toolbarHarness();
+    fit(113);
+    manager.clearServerStatsFit();
+    expect(all.some((el) => el.hasAttribute("data-no-room"))).toBe(false);
+    expect(all.some((el) => el.title.includes("\n"))).toBe(false);
+    expect(stats.style.minWidth).toBe("");
+    expect(toolbar.dataset.chips).toBeUndefined();
+  });
+});
 
 describe("the Monitor's window and sheet", () => {
   function pageHarness({ windowed = true, hasView = true } = {}) {

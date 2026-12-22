@@ -5,6 +5,9 @@ import {
   getDesktopTabReserveWidth,
   sumTierWidths,
   planToolbarBrand,
+  getFreeTabStripWidth,
+  planStripFigures,
+  planLoadStrip,
   getToolbarStatusIndicator,
   normalizeTabOrder,
   getTabInsertionIndex,
@@ -201,6 +204,232 @@ describe("planToolbarBrand", () => {
     );
     // The name no longer hides with the mark.
     expect(css).not.toContain('.toolbar[data-brand="hidden"] .toolbar-instance');
+  });
+});
+
+describe("getFreeTabStripWidth", () => {
+  const free = (tabsWidth, tabCount, tabWidth, rowCount = 1) =>
+    getFreeTabStripWidth({ tabsWidth, tabCount, tabWidth, rowCount });
+
+  test("what one row of tabs leaves empty", () => {
+    expect(free(485, 1, 280)).toBe(205);
+    expect(free(661, 4, 160)).toBe(661 - 4 * 160 - 3 * 4);
+    expect(free(172, 1, 172)).toBe(0);
+  });
+
+  test("nothing where the tabs fill, wrap or overflow the strip", () => {
+    expect(free(407, 4, 201, 2)).toBe(0);
+    expect(free(167, 4, 96)).toBe(0);
+  });
+
+  test("a strip without tabs keeps its smallest width", () => {
+    expect(free(500, 0, 160)).toBe(360);
+    expect(free(140, 0, 160)).toBe(0);
+  });
+
+  test("an unknown width frees nothing", () => {
+    expect(free(NaN, 1, 280)).toBe(0);
+    expect(free(485, 1, undefined)).toBe(0);
+    expect(getFreeTabStripWidth()).toBe(0);
+  });
+});
+
+describe("planStripFigures", () => {
+  // Widths near the ones measured in the browser with four cards.
+  const CHIPS = { "stat-cpu": 48, "stat-ram": 48, "stat-disk": 52 };
+  const GROUP = { "gpus.util": 91, "gpus.mem": 104, "gpus.temp": 74, "gpus.power": 74 };
+  const plan = (room, widths = { ...CHIPS, ...GROUP }) =>
+    planStripFigures({ room, widths, chipGap: 8, groupLead: 4, groupEdge: 2 });
+  // The order in which figures leave: the last of these goes first.
+  const ORDER = ["gpus.util", "stat-cpu", "stat-ram", "stat-disk", "gpus.mem", "gpus.temp", "gpus.power"];
+  const ALL = 48 + 48 + 52 + 3 * 8 + 4 + 2 + 91 + 104 + 74 + 74;
+
+  test("everything shows while it fits, to the pixel", () => {
+    expect(plan(ALL)).toEqual({ shown: ORDER, width: ALL });
+    expect(plan(ALL - 1).shown).toEqual(ORDER.slice(0, -1));
+  });
+
+  test("figures leave one at a time in their order, and never come back in a narrower room", () => {
+    let count = ORDER.length;
+    const seen = new Set();
+    for (let room = ALL + 20; room >= 0; room -= 1) {
+      const { shown, width } = plan(room);
+      expect(shown).toEqual(ORDER.slice(0, shown.length));
+      expect(shown.length).toBeLessThanOrEqual(count);
+      if (shown.length > 1) expect(width).toBeLessThanOrEqual(room);
+      count = shown.length;
+      seen.add(count);
+    }
+    expect([...seen]).toEqual([7, 6, 5, 4, 3, 2, 1]);
+  });
+
+  test("the busy share stays on a host with cards, CPU on one without", () => {
+    expect(plan(0).shown).toEqual(["gpus.util"]);
+    expect(plan(0, CHIPS).shown).toEqual(["stat-cpu"]);
+  });
+
+  test("without the group the chips have the room to themselves", () => {
+    expect(plan(164, CHIPS)).toEqual({ shown: ["stat-cpu", "stat-ram", "stat-disk"], width: 164 });
+    expect(plan(107, CHIPS)).toEqual({ shown: ["stat-cpu", "stat-ram"], width: 104 });
+  });
+
+  test("the group alone needs no gap before it", () => {
+    expect(plan(100).width).toBe(93);
+    expect(plan(93 + 12 + 48)).toEqual({ shown: ["gpus.util", "stat-cpu"], width: 153 });
+    expect(plan(93 + 12 + 47).shown).toEqual(["gpus.util"]);
+  });
+
+  test("a mark goes in whole right after the busy share, or not at all", () => {
+    const marked = { ...CHIPS, ...GROUP, state: 40, demo: 32 };
+    expect(plan(93, marked).shown).toEqual(["gpus.util"]);
+    expect(plan(93 + 40, marked).shown).toEqual(["gpus.util", "state"]);
+    expect(plan(93 + 72, marked).shown).toEqual(["gpus.util", "state", "demo"]);
+    expect(plan(93 + 72 + 60, marked).shown).toEqual(["gpus.util", "state", "demo", "stat-cpu"]);
+  });
+
+  // Measured in a 1440 px window with one tab, an instance name and real cards:
+  // the strip has the room of the three chips and nothing more, because the tab
+  // fills its own. RAM is 30 px short there without any mark in the group.
+  test("a 1440 px window with the chips' boxes: CPU and the busy share, and RAM from 246 px on", () => {
+    const widths = {
+      "stat-cpu": 66.2,
+      "stat-ram": 68,
+      "stat-disk": 69.9,
+      "gpus.util": 89.8,
+      "gpus.mem": 106,
+      "gpus.temp": 76.2,
+      "gpus.power": 77.7,
+    };
+    const at = (room, extra = {}) =>
+      planStripFigures({
+        room,
+        widths: { ...widths, ...extra },
+        chipGap: 6,
+        groupLead: 8,
+        groupEdge: 2,
+      }).shown;
+    expect(at(216.2)).toEqual(["gpus.util", "stat-cpu"]);
+    expect(at(216.2, { demo: 32.5 })).toEqual(["gpus.util", "demo", "stat-cpu"]);
+    expect(at(245)).toEqual(["gpus.util", "stat-cpu"]);
+    expect(at(246)).toEqual(["gpus.util", "stat-cpu", "stat-ram"]);
+  });
+
+  // While the quiet switch is not off, the busy figure holds its state in words
+  // ("GPU cannot stop") and its bars are a part of their own.
+  test("the switch's word stays at the least room; its bars give way after every figure", () => {
+    const word = { ...CHIPS, ...GROUP, "gpus.util": 96, bars: 22, demo: 32 };
+    expect(plan(0, word).shown).toEqual(["gpus.util"]);
+    expect(plan(107, word)).toEqual({ shown: ["gpus.util"], width: 98 });
+    expect(plan(98 + 22, word)).toEqual({ shown: ["gpus.util", "bars"], width: 120 });
+    expect(plan(120 + 32 + 60, word).shown).toEqual(["gpus.util", "bars", "demo", "stat-cpu"]);
+    for (let room = 0; room <= 900; room += 1) expect(plan(room, word).shown[0]).toBe("gpus.util");
+  });
+
+  test("a part without a width is not there, and an unknown room hides nothing", () => {
+    expect(plan(1000, { ...CHIPS, "gpus.util": 91, demo: 0, state: NaN }).shown).toEqual([
+      "gpus.util",
+      "stat-cpu",
+      "stat-ram",
+      "stat-disk",
+    ]);
+    expect(plan(NaN).shown).toEqual(ORDER);
+    expect(planStripFigures()).toEqual({ shown: [], width: 0 });
+  });
+
+  test("a rounding error of the browser's widths costs no figure", () => {
+    expect(plan(ALL - 0.05).shown).toEqual(ORDER);
+  });
+});
+
+describe("planLoadStrip", () => {
+  // Measured at the "normal" tier with four real cards: the chips in their
+  // boxes and without them. The group is the same in both.
+  const GROUP = { "gpus.util": 89.8, "gpus.mem": 106, "gpus.temp": 76.2, "gpus.power": 77.7 };
+  const boxed = {
+    widths: { "stat-cpu": 66.2, "stat-ram": 68, "stat-disk": 69.9, ...GROUP },
+    chipGap: 6,
+    groupLead: 8,
+    groupEdge: 2,
+  };
+  const plain = {
+    widths: { "stat-cpu": 47.2, "stat-ram": 49.1, "stat-disk": 50.8, ...GROUP },
+    chipGap: 8,
+    groupLead: 8,
+    groupEdge: 2,
+  };
+  const at = (chipsRoom, freeRoom = 0, extra = {}) =>
+    planLoadStrip({
+      chipsRoom,
+      freeRoom,
+      freeReserve: 21,
+      boxed: { ...boxed, widths: { ...boxed.widths, ...extra } },
+      plain: { ...plain, widths: { ...plain.widths, ...extra } },
+    });
+
+  test("without their boxes the chips make room for one more figure at 1440 px", () => {
+    expect(at(216.2)).toEqual({
+      shown: ["gpus.util", "stat-cpu", "stat-ram"],
+      width: expect.closeTo(212.1, 5),
+      boxes: false,
+    });
+  });
+
+  test("the example mark takes the room of that figure, so the boxes stay", () => {
+    const { shown, boxes } = at(216.2, 0, { demo: 32.5 });
+    expect([shown, boxes]).toEqual([["gpus.util", "demo", "stat-cpu"], true]);
+  });
+
+  test("the boxes stay where they cost no figure", () => {
+    expect(at(1000).boxes).toBe(true);
+    expect(at(1000).shown).toHaveLength(7);
+    // One figure either way; a mark or the bars alone are no figure.
+    expect(at(92).boxes).toBe(true);
+    expect(at(125, 0, { demo: 32.5 }).boxes).toBe(true);
+    const chips = ["stat-cpu", "stat-ram", "stat-disk"];
+    const only = (look) => ({
+      chipGap: look.chipGap,
+      widths: Object.fromEntries(chips.map((chip) => [chip, look.widths[chip]])),
+    });
+    // Without the group the three chips have exactly their own room.
+    expect(
+      planLoadStrip({ chipsRoom: 216.1, boxed: only(boxed), plain: only(plain) }),
+    ).toMatchObject({ shown: chips, boxes: true });
+  });
+
+  test("never fewer figures than with the boxes, and the plan fits", () => {
+    for (let room = 92; room < 700; room += 1) {
+      const chosen = at(room);
+      const withBoxes = planStripFigures({ ...boxed, room }).shown;
+      expect(chosen.shown.length).toBeGreaterThanOrEqual(withBoxes.length);
+      expect(chosen.boxes).toBe(chosen.shown.length === withBoxes.length);
+      expect(chosen.width).toBeLessThanOrEqual(room + 0.1);
+    }
+  });
+
+  test("the plan at a threshold is the same on every call, growing and shrinking across it", () => {
+    // The room at which RAM comes in without the boxes, and with them.
+    for (const [threshold, before, after] of [
+      [212.1, { count: 2, boxes: true }, { count: 3, boxes: false }],
+      [246, { count: 3, boxes: false }, { count: 3, boxes: true }],
+    ]) {
+      const seen = (room) => {
+        const { shown, boxes } = at(room);
+        return { count: shown.length, boxes };
+      };
+      for (let call = 0; call < 5; call += 1) expect(seen(threshold)).toEqual(after);
+      const rooms = [threshold - 2, threshold - 0.2, threshold, threshold + 2];
+      const growing = rooms.map(seen);
+      const shrinking = [...rooms].reverse().map(seen).reverse();
+      expect(growing).toEqual([before, before, after, after]);
+      expect(shrinking).toEqual(growing);
+    }
+  });
+
+  test("of the tabs' free room it leaves what the numbers may still grow by", () => {
+    expect(at(200, 21).shown).toEqual(at(200).shown);
+    expect(at(200, 21 + 12.1).shown).toEqual(["gpus.util", "stat-cpu", "stat-ram"]);
+    expect(at(200, 21 + 12).shown).toEqual(["gpus.util", "stat-cpu", "stat-ram"]);
+    expect(at(200, 21 + 11).shown).toEqual(["gpus.util", "stat-cpu"]);
   });
 });
 

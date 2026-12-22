@@ -269,11 +269,21 @@ describe("before the first owner exists", () => {
     expect(body).toEqual(HISTORY);
   });
 
-  test("without the development mode the summary looks like a server without the monitor", async () => {
+  // Not the answer of a server without the monitor: the page would stop asking
+  // for good, seconds before its reader becomes the first owner.
+  test("without the development mode the summary asks to be asked again, with no audit row", async () => {
+    const { status, body, audit } = await getSummary();
+    expect(status).toBe(503);
+    expect(body).toEqual({ error: "DeckTerm setup is not finished" });
+    expect(audit).toEqual([]);
+    expect(fake.calls.summary).toEqual([]);
+  });
+
+  test("a monitor that is off says so before there is an owner too", async () => {
+    useFake("off");
     const { status, body } = await getSummary();
     expect(status).toBe(200);
     expect(body).toEqual({ enabled: false });
-    expect(fake.calls.summary).toEqual([]);
   });
 
   test("without the development mode the history is refused: bootstrap_required", async () => {

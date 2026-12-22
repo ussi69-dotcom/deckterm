@@ -85,8 +85,11 @@ is: per-card figures show what other people run. They use the same decision as S
 instance and the single-person tunnel mode let their one person in. A refused history read and a
 refused flip of the switch are audited; an allowed read is not (the page polls). The summary is
 asked by every page, so a person who may not read it gets the answer of a server without the
-monitor, `{"enabled": false}`, with no audit row per poll and nothing told. `/api/stats` is
-unchanged, so everyone keeps CPU, RAM and disk.
+monitor, `{"enabled": false}`, with no audit row per poll and nothing told. One refusal is
+different: while the server's setup is not finished (no owner exists yet), the summary answers
+HTTP 503. The page takes that as a missed poll and asks again, where `{"enabled": false}` ends
+its asking for good: the page that is open during the first sign-in would otherwise never show
+the group. `/api/stats` is unchanged, so everyone keeps CPU, RAM and disk.
 
 **History in a file of its own.** `host-monitor.sqlite` in the state folder (the synthetic
 provider records into `host-monitor-synthetic.sqlite`, so example figures never mix with real
@@ -145,8 +148,19 @@ Monitor sheet is their entry point in slice 2):
 
 Each figure is a button; in this slice it explains itself in a tooltip, in slice 2 it opens its
 detail view. When the newest sample is older than three intervals the group is dimmed and says
-so; when the switch is on it says "paused". The group follows the toolbar's density tiers like
-the existing chips and yields before the workspace tabs do.
+so; when the switch is on it says "paused".
+
+**Room.** The group never makes the toolbar tighter. The toolbar is laid out as if only the three
+load chips were there; the chips and the group then share the room the chips have, and tab-strip
+space that no tab uses. A figure that is shown always carries its label. When room is short,
+figures give way one at a time: power, temperature and memory of the cards, then Disk, RAM and
+CPU; the busy figure with its bars and the caption "GPU" is the last to stay on a host with
+cards. Before a figure goes, the load chips give up their boxes when that lets one more figure
+show; the plan is one pure function of the room and of widths reserved for the longest value,
+so changing numbers never change it. What is hidden is named with its value in the tooltip of what is shown, and the Monitor has
+all of it. The state of the quiet switch ("paused", "pausing", "cannot stop") comes before every
+figure and is readable at every width. The mark of example figures is the whole word "demo" or
+not shown; the group's title and accessible name then say it.
 
 ## Limits of this design
 

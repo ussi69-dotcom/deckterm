@@ -51,6 +51,40 @@ const figures = (page: Page) => group(page).locator('[data-action="monitor"]');
 const askAgain = (page: Page) =>
   page.evaluate(() => (window as any).hostMonitorStrip.refresh());
 
+// The order in which figures get room; the last one shown is the first to go.
+const WITH_GROUP = ["GPU", "CPU", "RAM", "Disk", "VRAM", "TEMP", "PWR"];
+const WITHOUT_GROUP = ["CPU", "RAM", "Disk"];
+
+// What the toolbar shows: the visible figures in the order above, those of them
+// without a visible label, and everything beside the strip that must not move.
+const toolbarNow = (page: Page, order: string[]) =>
+  page.evaluate((order) => {
+    const visible = (el: Element) => el.getClientRects().length > 0;
+    const widthOf = (selector: string) =>
+      document.querySelector(selector)!.getBoundingClientRect().width;
+    const shown = [
+      ...document.querySelectorAll("#server-stats .stat, #server-stats .host-gpu-figure"),
+    ].filter(visible);
+    const label = (figure: Element) => figure.querySelector(".stat-label, .host-gpu-label")!;
+    return {
+      figures: shown
+        .map((figure) => label(figure).textContent!)
+        .sort((a, b) => order.indexOf(a) - order.indexOf(b)),
+      unlabelled: shown.filter((figure) => !visible(label(figure))).length,
+      titles: shown.map((figure) => (figure as HTMLElement).title),
+      beside: {
+        tier: (document.querySelector(".toolbar") as HTMLElement).dataset.tabDensity,
+        actions: [...document.querySelectorAll("#desktop-primary-actions .toolbar-action-btn")].map(
+          (button) => (button as HTMLElement).innerText.trim(),
+        ),
+        tab: widthOf("#terminals-tabs .tab"),
+        folder: widthOf(".dir-input"),
+        actionBar: widthOf("#desktop-primary-actions"),
+        ide: document.getElementById("ide-toggle-btn")!.getBoundingClientRect().width,
+      },
+    };
+  }, order);
+
 const chipsWidth = (page: Page) =>
   page.locator("#server-stats").evaluate((el) => el.getBoundingClientRect().width);
 
@@ -140,19 +174,80 @@ test.describe("GPU group in the toolbar", () => {
     expect(await measure()).toEqual(calm);
   });
 
-  test("labels show where the row has the room, and the GPU caption stays when they go", async ({ page }) => {
+  test("figures give way one at a time and keep their labels; the rest of the toolbar never notices the group", async ({ page }) => {
     await open(page);
     await expect(group(page)).toBeVisible();
-    const labels = () =>
-      page
-        .locator("#server-stats .stat-label:visible, #server-stats .host-gpu-label:visible")
-        .allTextContents();
-    await expect.poll(labels).toEqual(["CPU", "RAM", "Disk", "GPU", "VRAM", "TEMP", "PWR"]);
-    // Narrower: the captions go one group at a time, "GPU" with the last.
-    for (const width of [1440, 1280]) {
+    await page.waitForTimeout(400);
+    expect((await toolbarNow(page, WITH_GROUP)).figures).toEqual(WITH_GROUP);
+
+    const widths = [1240, 1440, 1700];
+    const walk = async (order: string[]) => {
+      const seen = [];
+      // Both walks start from the same width: a tier near its boundary stays.
+      await resizeWindow(page, 1920, 900);
+      await page.waitForTimeout(400);
+      for (const width of widths) {
+        await resizeWindow(page, width, 900);
+        await page.waitForTimeout(400);
+        const now = await toolbarNow(page, order);
+        expect(now.unlabelled).toBe(0);
+        // The first ones of the order, without a hole.
+        expect(now.figures).toEqual(order.slice(0, now.figures.length));
+        // Each title names what is not there.
+        const missing = order.slice(now.figures.length);
+        for (const title of now.titles) {
+          const line = title.split("\n")[1] ?? "";
+          for (const label of missing) expect(line).toContain(label + " ");
+          if (missing.length === 0) expect(line).toBe("");
+        }
+        seen.push(now);
+      }
+      return seen;
+    };
+
+    const withGroup = await walk(WITH_GROUP);
+    expect(withGroup[0].figures).toEqual(["GPU"]);
+    // Without their boxes the chips have room for one more.
+    expect(withGroup[1].figures).toEqual(["GPU", "CPU", "RAM"]);
+    expect(withGroup[2].figures.slice(0, 4)).toEqual(["GPU", "CPU", "RAM", "Disk"]);
+
+    answer = { json: { enabled: false } };
+    await askAgain(page);
+    await expect(group(page)).toBeHidden();
+    const without = await walk(WITHOUT_GROUP);
+    expect(without.map((now) => now.figures)).toEqual([
+      ["CPU", "RAM"],
+      ["CPU", "RAM", "Disk"],
+      ["CPU", "RAM", "Disk"],
+    ]);
+    expect(withGroup.map((now) => now.beside)).toEqual(without.map((now) => now.beside));
+  });
+
+  test("the chips' look and what is shown do not change with the numbers", async ({ page }) => {
+    let load = { cpu: { usage: 2 }, memory: { percent: 3 }, disk: { percent: 51 } };
+    await page.route(
+      (url) => url.pathname === "/api/stats",
+      (route) => route.fulfill({ json: load }),
+    );
+    await open(page);
+    await expect(group(page)).toBeVisible();
+    // The page asks for the load, draws it, and lays the toolbar out anew.
+    const look = async () => {
+      await page.evaluate(async () => {
+        await (window as any).statsManager.fetchStats();
+        (window as any).terminalManager.syncDesktopToolbarDensity();
+      });
+      const { figures, beside } = await toolbarNow(page, WITH_GROUP);
+      const chips = await page.locator(".toolbar").getAttribute("data-chips");
+      return { figures, chips, tier: beside.tier };
+    };
+    for (const width of [1240, 1366, 1440, 1536, 1700]) {
       await resizeWindow(page, width, 900);
-      await expect.poll(labels).not.toContain("VRAM");
-      await expect.poll(labels).toContain("GPU");
+      await page.waitForTimeout(400);
+      load = { cpu: { usage: 2 }, memory: { percent: 3 }, disk: { percent: 51 } };
+      const calm = await look();
+      load = { cpu: { usage: 100 }, memory: { percent: 100 }, disk: { percent: 100 } };
+      expect(await look()).toEqual(calm);
     }
   });
 
@@ -168,21 +263,21 @@ test.describe("GPU group in the toolbar", () => {
     expect(await page.evaluate(() => (window as any).__opened)).toEqual(["gpus.util"]);
   });
 
-  test("the tightest toolbar keeps only the busy figure with its bars", async ({ page }) => {
+  test("the tightest toolbar keeps the busy figure with its label and bars, and nothing hidden takes the focus", async ({ page }) => {
     await open(page);
     await expect(figures(page).first()).toBeVisible();
-    // Set and read in one step: the toolbar's own pass may choose another tier.
-    const shown = await page.evaluate(() => {
-      const toolbar = document.querySelector(".toolbar") as HTMLElement;
-      toolbar.dataset.tabDensity = "icon-only";
-      return [...document.querySelectorAll<HTMLElement>("#host-gpu-stats .host-gpu-figure")]
-        .filter((figure) => figure.getBoundingClientRect().width > 0)
-        .map((figure) => [
-          figure.dataset.series,
-          figure.querySelectorAll(".host-gpu-bar").length,
-        ]);
+    await resizeWindow(page, 1000, 900);
+    await expect(page.locator(".toolbar")).toHaveAttribute("data-tab-density", "icon-only");
+    await expect(page.locator("#stat-cpu")).toBeHidden();
+    await expect(group(page).locator(".host-gpu-figure:visible")).toHaveCount(1);
+    await expect(group(page).locator(".host-gpu-label:visible")).toHaveText(["GPU"]);
+    await expect(group(page).locator(".host-gpu-bar:visible")).toHaveCount(4);
+    const focused = await page.evaluate(() => {
+      const cpu = document.getElementById("stat-cpu") as HTMLElement;
+      cpu.focus();
+      return document.activeElement === cpu;
     });
-    expect(shown).toEqual([["gpus.util", 4]]);
+    expect(focused).toBe(false);
   });
 
   for (const [quietState, state, word, tooltip] of [
@@ -196,7 +291,9 @@ test.describe("GPU group in the toolbar", () => {
       answer = { json: { ...LIVE, quiet: true, quietState, quietSinceMs: 1_000_000 } };
       await open(page);
       await expect(group(page)).toHaveAttribute("data-state", state);
-      await expect(group(page).locator(".host-gpu-mark:visible")).toHaveText([word]);
+      const said = figures(page).first().locator(".host-gpu-word");
+      await expect(said).toHaveText(word);
+      await expect(group(page).locator(".host-gpu-mark:visible")).toHaveCount(0);
       await expect(figures(page).first()).toHaveAttribute("title", tooltip);
       if (state !== "paused") {
         await expect(figures(page).first()).not.toHaveAttribute("title", /nothing reads/);
@@ -211,6 +308,27 @@ test.describe("GPU group in the toolbar", () => {
         return colours;
       });
       expect(outline === error).toBe(state === "failed");
+
+      // At every width the word is there in one piece, before any load chip.
+      for (const width of [1240, 1000]) {
+        await resizeWindow(page, width, 900);
+        await page.waitForTimeout(400);
+        await expect(said).toBeVisible();
+        await expect(said).toHaveText(word);
+        await expect(figures(page).first().locator(".host-gpu-label")).toBeVisible();
+        await expect(page.locator("#stat-cpu")).toBeHidden();
+        const inside = await said.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const outer = el.closest("#host-gpu-stats")!.getBoundingClientRect();
+          return (
+            el.scrollWidth <= el.clientWidth + 1 &&
+            box.left >= outer.left &&
+            box.right <= outer.right &&
+            outer.right <= window.innerWidth
+          );
+        });
+        expect(inside).toBe(true);
+      }
     });
   }
 
@@ -248,22 +366,17 @@ test.describe("GPU group in the toolbar", () => {
     await expect(figures(page).first()).toHaveAttribute("title", /^Waiting for the first reading\./);
   });
 
-  test("example figures keep a mark at the tightest tier", async ({ page }) => {
+  test("the example mark is the whole word or not there, and the group says it either way", async ({ page }) => {
     answer = { json: { ...LIVE, provider: "synthetic" } };
     await open(page);
     const mark = group(page).locator(".host-gpu-demo");
     await expect(mark).toBeVisible();
     await expect(mark).toHaveText("demo");
-    const tightest = await page.evaluate(() => {
-      const toolbar = document.querySelector(".toolbar") as HTMLElement;
-      toolbar.dataset.tabDensity = "icon-only";
-      toolbar.dataset.chips = "busy";
-      const demo = document.querySelector("#host-gpu-stats .host-gpu-demo") as HTMLElement;
-      return { text: demo.innerText, width: demo.getBoundingClientRect().width, title: demo.title };
-    });
-    expect(tightest.text).toBe("d");
-    expect(tightest.width).toBeGreaterThan(8);
-    expect(tightest.title).toContain("example data");
+    await resizeWindow(page, 1000, 900);
+    await expect(mark).toBeHidden();
+    await expect(figures(page).first()).toBeVisible();
+    await expect(group(page)).toHaveAttribute("aria-label", "GPU cards, example data");
+    await expect(group(page)).toHaveAttribute("title", /example data/);
   });
 
   for (const [name, no] of [

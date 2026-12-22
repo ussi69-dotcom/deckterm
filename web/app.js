@@ -3176,11 +3176,19 @@ function hostMonitorSignal(signal) {
 }
 
 // The GPU group beside the load chips (web/host-monitor.js). It sits inside
-// #server-stats, so the toolbar's width budget measures it with them; when
-// its width changes the budget is worked out again. It also learns whether
-// this person has the Monitor: only then is the action offered, and are the
-// CPU and RAM chips ways into it (Disk has no history).
+// #server-stats and shares the room of the chips; when its width changes the
+// room is shared out again. A new reading writes the tooltips of the chips and
+// the figures anew, so those that are shown name the ones without room again.
+// It also learns whether this person has the Monitor: only then is the action
+// offered, and are the CPU and RAM chips ways into it (Disk has no history).
 function startHostMonitorStrip(manager) {
+  const stats = document.getElementById("server-stats");
+  if (stats && manager) {
+    new MutationObserver(() => manager.nameHiddenFigures()).observe(stats, {
+      subtree: true,
+      attributeFilter: ["title"],
+    });
+  }
   const root = document.getElementById("host-gpu-stats");
   const create = window.HostMonitor?.createHostMonitorStrip;
   if (!root || !create) return null;
@@ -8129,9 +8137,8 @@ class TerminalManager {
   }
 
   // Width of every density-elastic toolbar group (primary actions, IDE
-  // toggle, server-load chips with the GPU group) at each tier, measured by
-  // applying the tier and reading the layout. Actions use scrollWidth (their
-  // bar clips).
+  // toggle, server-load chips) at each tier, measured by applying the tier and
+  // reading the layout. Actions use scrollWidth (their bar clips).
   measureDesktopActionWidthsByTier(root) {
     const toolbar = this.toolbar;
     if (!root || !toolbar) return null;
@@ -8151,37 +8158,14 @@ class TerminalManager {
         ? Math.ceil(element.getBoundingClientRect().width || 0)
         : 0;
     const groups = { actions: {}, ide: {}, stats: {} };
-    // While the GPU group is shown, the chips give way in steps of their own
-    // inside each tier (web/host-monitor.js); the last one is the tier's
-    // width. Without the group they follow the tier alone.
-    const chipSteps =
-      widthOf(document.getElementById("host-gpu-stats")) > 0
-        ? window.HostMonitor?.CHIP_STEPS_BY_TIER
-        : null;
-    if (!chipSteps) delete toolbar.dataset.chips;
-    const previousChips = toolbar.dataset.chips || "";
-    const chips = {};
 
     tiers.forEach((tier) => {
       root.dataset.density = tier;
       toolbar.dataset.tabDensity = tier;
       groups.actions[tier] = Math.ceil(root.scrollWidth);
       groups.ide[tier] = widthOf(ideButton);
-      if (!chipSteps) {
-        groups.stats[tier] = widthOf(stats);
-        return;
-      }
-      chips[tier] = {};
-      for (const step of chipSteps[tier]) {
-        toolbar.dataset.chips = step;
-        groups.stats[tier] = widthOf(stats);
-        chips[tier][step] =
-          groups.actions[tier] + groups.ide[tier] + groups.stats[tier];
-      }
+      groups.stats[tier] = widthOf(stats);
     });
-
-    if (previousChips) toolbar.dataset.chips = previousChips;
-    else delete toolbar.dataset.chips;
 
     root.dataset.density = previousDensity;
     if (previousTabDensity) {
@@ -8199,8 +8183,126 @@ class TerminalManager {
       Math.ceil(root.getBoundingClientRect().width || 0) +
       widthOf(ideButton) +
       widthOf(stats);
-    if (chipSteps) widthsByTier.chips = chips;
     return widthsByTier;
+  }
+
+  // The parts of the load strip that take room: the three chips and, while the
+  // GPU group is shown, its figures and marks, and the bars of the busy figure
+  // when they may go without it (web/host-monitor.js marks them then).
+  stripFigures() {
+    const noGroup = document.getElementById("host-gpu-stats")?.hidden !== false;
+    const parts =
+      document
+        .getElementById("server-stats")
+        ?.querySelectorAll(
+          ".stat, .host-gpu-figure, .host-gpu-mark, .host-gpu-bars[data-mark]",
+        ) || [];
+    return Array.from(parts)
+      .filter((el) => !noGroup || el.classList.contains("stat"))
+      .map((el) => ({ el, part: el.dataset.series || el.dataset.mark || el.id }));
+  }
+
+  // Every part of the strip shown, as before it was shared out.
+  clearServerStatsFit() {
+    delete this.toolbar.dataset.chips;
+    delete this.toolbar.dataset.measuring;
+    const stats = document.getElementById("server-stats");
+    if (stats) stats.style.minWidth = "";
+    // Also in a group that is hidden by now.
+    for (const el of stats?.querySelectorAll("[data-no-room]") || []) {
+      el.removeAttribute("data-no-room");
+    }
+    this.nameHiddenFigures();
+  }
+
+  // The strip's parts and the gaps between them as they are drawn right now.
+  measureServerStats(stats) {
+    const widthOf = (el) => el?.getBoundingClientRect().width || 0;
+    const group = document.getElementById("host-gpu-stats");
+    const figures = this.stripFigures().map((figure) => ({
+      ...figure,
+      width: widthOf(figure.el),
+    }));
+    const inGroup = figures.filter(
+      ({ el, part }) => part !== "bars" && !el.classList.contains("stat"),
+    );
+    const widths = Object.fromEntries(figures.map(({ part, width }) => [part, width]));
+    // The bars are measured inside the busy figure: with their gap they are the
+    // part of its width that can go.
+    if (widths.bars) {
+      const busy = figures.find(({ part }) => part === "gpus.util");
+      widths.bars += parseFloat(getComputedStyle(busy.el).columnGap) || 0;
+      widths["gpus.util"] -= widths.bars;
+    }
+    return {
+      widths,
+      chipGap: parseFloat(getComputedStyle(stats).columnGap) || 0,
+      groupLead: group ? parseFloat(getComputedStyle(group).marginLeft) || 0 : 0,
+      groupEdge:
+        inGroup.length > 0
+          ? widthOf(group) - inGroup.reduce((sum, { width }) => sum + width, 0)
+          : 0,
+    };
+  }
+
+  // Shares out the room of the load strip once tier, brand and tabs are
+  // settled. The room is what the three chips take as the tier's own rules
+  // draw them (data-chips="bare", still set here) and freeRoom, the part of
+  // the tab strip no tab uses. The strip never gets narrower than those chips,
+  // so what is beside it stays where it is whatever the strip shows. The chips
+  // are measured once with their boxes and once without (data-chips="plain");
+  // toolbar-layout.js planLoadStrip decides, this measures and applies.
+  fitServerStats(freeRoom) {
+    const toolbar = this.toolbar;
+    const stats = document.getElementById("server-stats");
+    if (!stats) return;
+    const widthOf = (el) => el?.getBoundingClientRect().width || 0;
+    const chipsRoom = widthOf(stats);
+    // A number is measured three characters wide and "100%" has four, so the
+    // three chips can grow by three characters: the width of one number.
+    const freeReserve = widthOf(stats.querySelector(".stat-value"));
+    delete toolbar.dataset.chips;
+    const boxed = this.measureServerStats(stats);
+    toolbar.dataset.chips = "plain";
+    const plain = this.measureServerStats(stats);
+    const plan = window.ToolbarLayout?.planLoadStrip?.({
+      chipsRoom,
+      freeRoom,
+      freeReserve,
+      boxed,
+      plain,
+    });
+    if (!plan || plan.boxes) delete toolbar.dataset.chips;
+    delete toolbar.dataset.measuring;
+    if (!plan) return;
+    for (const { el, part } of this.stripFigures()) {
+      if (boxed.widths[part] > 0 && !plan.shown.includes(part)) {
+        el.setAttribute("data-no-room", "");
+      }
+    }
+    stats.style.minWidth = `${chipsRoom}px`;
+    this.nameHiddenFigures();
+  }
+
+  // A figure without room is not lost: the tooltip of each one that is shown
+  // ends with a line that names it with its value. Safe to repeat: the line
+  // is written only where it differs.
+  nameHiddenFigures() {
+    const text = (el, selector) => el.querySelector(selector)?.textContent || "";
+    const figures = this.stripFigures().filter(({ el }) => !el.dataset.mark);
+    const hidden = figures.filter(({ el }) => el.hasAttribute("data-no-room"));
+    const line =
+      window.ServerStatsFormat?.notShownLine?.(
+        hidden.map(({ el }) => ({
+          label: text(el, ".stat-label, .host-gpu-label"),
+          value: text(el, ".stat-value, .host-gpu-value"),
+        })),
+      ) || "";
+    for (const { el } of figures) {
+      const own = el.title.split("\n")[0];
+      const title = line && !el.hasAttribute("data-no-room") ? `${own}\n${line}` : own;
+      if (el.title !== title) el.title = title;
+    }
   }
 
   getDesktopTabLayout() {
@@ -8476,11 +8578,10 @@ class TerminalManager {
 
     if (this.getActiveChromeMode() !== "desktop") {
       delete toolbar.dataset.tabDensity;
-      delete toolbar.dataset.chips;
       delete toolbar.dataset.brand;
       delete toolbar.dataset.instance;
+      this.clearServerStatsFit();
       this.lastDesktopDensityTier = null;
-      this.lastChipStep = null;
       this.syncDesktopTabLayout();
       this.syncToolbarOverlayOffset();
       return;
@@ -8491,6 +8592,14 @@ class TerminalManager {
     // what gave way last time (no flip-flop at a boundary).
     if (toolbar.dataset.brand) delete toolbar.dataset.brand;
     if (toolbar.dataset.instance) delete toolbar.dataset.instance;
+    // The same for the load strip: until fitServerStats() below it is the
+    // three chips as the tier's plain rules draw them, without the GPU group,
+    // so the group never changes the tier, the brand or the tabs.
+    this.clearServerStatsFit();
+    toolbar.dataset.chips = "bare";
+    // Its numbers count three characters each, whatever they are now, so no
+    // change of digits moves a tier, a tab or a figure.
+    toolbar.dataset.measuring = "";
 
     // Budget: the elastic groups (actions, IDE toggle, server-load chips)
     // plus the tab strip share one width; the tabs keep their reserve and
@@ -8532,16 +8641,6 @@ class TerminalManager {
     if (nextDensity) this.lastDesktopDensityTier = nextDensity;
     actionBar.dataset.density = density;
     toolbar.dataset.tabDensity = density;
-
-    // The room left inside the tier decides which chip labels show.
-    const chipStep = window.HostMonitor?.pickChipStep?.({
-      availableWidth,
-      widths: widthsByTier?.chips?.[density],
-      previousStep:
-        this.lastChipStep?.density === density ? this.lastChipStep.step : null,
-    });
-    if (chipStep) toolbar.dataset.chips = chipStep;
-    this.lastChipStep = chipStep ? { density, step: chipStep } : null;
 
     // When the strip is still short of its reserve at the chosen tier, the
     // brand group gives way: the mark first, then the instance name shrinks,
@@ -8586,6 +8685,13 @@ class TerminalManager {
 
     const tabLayoutChanged = this.syncDesktopTabLayout();
     const tabCopyFitChanged = this.syncDesktopTabCopyFits();
+    this.fitServerStats(
+      window.ToolbarLayout?.getFreeTabStripWidth?.({
+        ...this.getDesktopTabLayout(),
+        tabsWidth: Math.floor(this.tabs?.getBoundingClientRect().width || 0),
+        tabCount,
+      }) || 0,
+    );
     if (tabLayoutChanged || tabCopyFitChanged) {
       requestAnimationFrame(() => {
         const active = this.getActiveTerminal();

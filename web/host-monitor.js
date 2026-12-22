@@ -10,39 +10,9 @@
   // Missed polls in a row before the figures on screen are called stale.
   const STALE_AFTER_MISSES = 3;
   const OPEN_EVENT = "deckterm:host-monitor-open";
-
-  // How the load chips and the GPU group give way while the group is shown
-  // (.toolbar[data-chips], drawn by styles.css), roomiest first:
-  //   labels: every figure has its label;
-  //   units:  CPU, RAM, Disk and GPU keep theirs, the other GPU figures are
-  //           told apart by their units;
-  //   values: CPU, RAM and Disk lose theirs too;
-  //   busy-labels: of the GPU group only the bars and the busy share remain,
-  //           which gives CPU, RAM and Disk their labels back;
-  //   busy:   the same without those labels.
-  const CHIP_STEPS = ["labels", "units", "values", "busy-labels", "busy"];
-  // The steps each density tier of the toolbar may use. A tier is chosen by
-  // the width of its last step, so the group gives way before the names of
-  // the actions do, and the tabs keep their reserve before either.
-  const CHIP_STEPS_BY_TIER = {
-    normal: ["labels", "units"],
-    compact: ["labels", "units"],
-    tight: ["units", "values", "busy-labels", "busy"],
-    "icon-only": ["busy-labels", "busy"],
-  };
-
-  // The roomiest step that fits. widths: the toolbar's elastic width at each
-  // step of the chosen tier. A step up from previousStep must clear the width
-  // by upgradeMargin, so a pixel of rounding does not make it flicker.
-  function pickChipStep({ availableWidth, widths, previousStep = null, upgradeMargin = 4 }) {
-    const steps = CHIP_STEPS.filter((step) => Number.isFinite(widths?.[step]));
-    const previous = CHIP_STEPS.indexOf(previousStep);
-    for (const step of steps) {
-      const margin = CHIP_STEPS.indexOf(step) < previous ? upgradeMargin : 0;
-      if (availableWidth >= widths[step] + margin) return step;
-    }
-    return steps.at(-1) || null;
-  }
+  // The states of the quiet switch while it is not off. Somebody may measure by
+  // them, so their word always has room: it takes the place of the busy share.
+  const SWITCH_STATES = ["paused", "pausing", "failed"];
 
   function resolveFormat() {
     if (typeof window !== "undefined" && window.HostMonitorFormat) {
@@ -205,34 +175,44 @@
     function build(view) {
       root.append(...view.figures.map((figure) => createFigure(figure).button));
       stateMark = element("span", "host-gpu-mark");
-      // The first letter stays where the tightest tier hides the rest.
+      stateMark.dataset.mark = "state";
       demoMark = element("span", "host-gpu-mark host-gpu-demo");
-      const letter = element("span", "");
-      letter.textContent = "d";
-      const rest = element("span", "host-gpu-demo-rest");
-      rest.textContent = "emo";
-      demoMark.append(letter, rest);
-      demoMark.title = format.EXAMPLE_NOTE;
+      demoMark.dataset.mark = "demo";
+      demoMark.textContent = "demo";
       root.append(stateMark, demoMark);
     }
 
     function draw(view) {
       if (buttons.size === 0) build(view);
+      const switched = SWITCH_STATES.includes(view.state);
       for (const figure of view.figures) {
         const { button, value, bars } = buttons.get(figure.id);
-        value.textContent = figure.value;
-        value.style.minWidth = `${figure.chars}ch`;
+        const word = switched && Boolean(bars);
+        value.textContent = word ? view.mark : figure.value;
+        value.style.minWidth = word ? "" : `${figure.chars}ch`;
+        value.classList.toggle("host-gpu-word", word);
         const tooltip = format.figureTooltip(view, figure);
         button.title = tooltip;
         button.setAttribute("aria-label", tooltip);
         button.classList.toggle("warning", figure.level === "warning");
         button.classList.toggle("danger", figure.level === "danger");
-        if (bars) drawBars(bars, figure.bars, view.read);
+        if (bars) {
+          drawBars(bars, figure.bars, view.read);
+          // Beside a word the toolbar may leave the bars out.
+          if (word) bars.dataset.mark = "bars";
+          else delete bars.dataset.mark;
+        }
       }
       root.dataset.state = view.state;
-      stateMark.hidden = !view.mark;
+      stateMark.hidden = !view.mark || switched;
       stateMark.textContent = view.mark || "";
       demoMark.hidden = !view.synthetic;
+      // The toolbar may have no room for a mark: the group itself says it too.
+      root.setAttribute(
+        "aria-label",
+        ["GPU cards", view.mark, view.synthetic && "example data"].filter(Boolean).join(", "),
+      );
+      root.title = view.synthetic ? format.EXAMPLE_NOTE : "";
     }
 
     function show(view) {
@@ -316,8 +296,6 @@
     createHostMonitorStrip,
     createChipLinks,
     createSummaryPoll,
-    CHIP_STEPS_BY_TIER,
-    pickChipStep,
   };
 
   if (typeof window !== "undefined") {
