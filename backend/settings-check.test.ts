@@ -8,6 +8,7 @@ import {
   checkSettings,
   effectivePerPersonTerminalCap,
   numberSettingOrDefault,
+  readChoiceSetting,
   readNumberSetting,
   type NumberSetting,
 } from "./settings-check";
@@ -121,6 +122,40 @@ describe("switches and lists", () => {
   });
 });
 
+describe("the host monitor's settings", () => {
+  test("DECKTERM_HOST_MONITOR takes off, auto or synthetic and nothing else", () => {
+    const setting = SETTINGS.find((s) => s.name === "DECKTERM_HOST_MONITOR")!;
+    for (const value of ["off", "auto", "synthetic", " auto ", ""]) {
+      expect([value, checkSetting(setting, { DECKTERM_HOST_MONITOR: value })]).toEqual([value, null]);
+    }
+    for (const value of ["1", "0", "on", "true", "AUTO", "auto,synthetic"]) {
+      expect([value, checkSetting(setting, { DECKTERM_HOST_MONITOR: value })]).toEqual([
+        value,
+        expect.stringContaining("which is none of off, auto, synthetic."),
+      ]);
+    }
+  });
+
+  test("its refusal names the setting and lists the accepted words", () => {
+    expect(formatStartupProblems(checkSettings({ DECKTERM_HOST_MONITOR: "on" }))).toBe(
+      [
+        "DeckTerm did not start: 1 configuration problem. Fix it and start again.",
+        '- DECKTERM_HOST_MONITOR: DECKTERM_HOST_MONITOR is "on", which is none of off, auto, synthetic. Fix: Write one of off, auto, synthetic, or remove the line to use the default (off).',
+      ].join("\n"),
+    );
+  });
+
+  test("DECKTERM_HOST_MONITOR_INTERVAL_MS is 1000 to 60000, by default 5000", () => {
+    const name = "DECKTERM_HOST_MONITOR_INTERVAL_MS";
+    for (const value of ["1000", "60000"]) expect(checkSettings({ [name]: value })).toEqual([]);
+    for (const value of ["999", "60001"]) {
+      expect(checkSettings({ [name]: value }).map((p) => [p.level, p.key])).toEqual([["error", name]]);
+    }
+    expect(numberSettingOrDefault({}, name)).toBe(5000);
+    expect(numberSettingOrDefault({ [name]: "1000" }, name)).toBe(1000);
+  });
+});
+
 describe("the refusal line", () => {
   test("names the setting, the value's problem and the accepted form, in the start-up check's words", () => {
     const problems = checkSettings({ OPENCODE_WEB_MAX_TERMINALS: "2O" });
@@ -171,6 +206,20 @@ describe("readers never return NaN or no limit", () => {
     expect(numberSettingOrDefault({ OPENCODE_WEB_MAX_TERMINALS: "2O" }, "OPENCODE_WEB_MAX_TERMINALS")).toBe(40);
     expect(numberSettingOrDefault({ DECKTERM_ISOLATION_GLOBAL_CAP: "x" }, "DECKTERM_ISOLATION_GLOBAL_CAP")).toBe(64);
     expect(numberSettingOrDefault({}, "SCROLLBACK_MAX_BYTES")).toBe(1024 * 1024);
+  });
+
+  test("a choice setting reads as its word, and unset, empty or refused as the default", () => {
+    const read = (env: Record<string, string>) => readChoiceSetting(env, "DECKTERM_HOST_MONITOR");
+    expect(read({})).toBe("off");
+    expect(read({ DECKTERM_HOST_MONITOR: "" })).toBe("off");
+    expect(read({ DECKTERM_HOST_MONITOR: "on" })).toBe("off");
+    expect(read({ DECKTERM_HOST_MONITOR: " auto " })).toBe("auto");
+    expect(read({ DECKTERM_HOST_MONITOR: "synthetic" })).toBe("synthetic");
+  });
+
+  test("reading a setting that is not a choice as one throws", () => {
+    expect(() => readChoiceSetting({}, "TMUX_BACKEND")).toThrow("not a checked choice setting: TMUX_BACKEND");
+    expect(() => readChoiceSetting({}, "DECKTERM_NO_SUCH_SETTING")).toThrow("not a checked choice setting");
   });
 
   test("dependent defaults follow the setting they depend on", () => {

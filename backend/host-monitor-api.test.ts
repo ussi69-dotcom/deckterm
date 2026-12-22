@@ -1,0 +1,495 @@
+import { ApiRequest } from "./test-support/api-request";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setUserDisabled, setUserRole } from "./services/foundation-state";
+import type { HostMonitor, HostMonitorMode } from "./services/host-monitor";
+import type { HostHistory, HostSummary } from "./services/host-monitor-types";
+
+// The routes of the host monitor (GET /api/host/summary, GET
+// /api/host/history, POST /api/host/quiet): who may read, what is audited and
+// what reaches the monitor. The monitor is a small fake, so no timer, file or
+// card is involved; the real one has its own tests
+// (services/host-monitor.test.ts).
+//
+// Foundation state is a module-level singleton in server.ts, so this file runs
+// as its own `bun test` invocation. The harness has one HTTP-reachable login,
+// the legacy_dev actor "anonymous": the first tests run before a first owner
+// exists, then that login becomes the owner, and the tests change its role and
+// its on/off state to act as someone else.
+
+let workDir: string;
+let stateDir: string;
+let app: { fetch: (req: Request) => Response | Promise<Response> };
+let setHostMonitorForTests: (monitor: HostMonitor | null) => void;
+
+const PRESERVED_ENV = [
+  "DECKTERM_STATE_DIR",
+  "ALLOWED_FILE_ROOTS",
+  "CF_ACCESS_TEAM_NAME",
+  "CF_ACCESS_REQUIRED",
+  "CF_ACCESS_AUD",
+  "DECKTERM_BOOTSTRAP_ADMIN_EMAIL",
+  "DECKTERM_PUBLISH_MODE",
+  "DECKTERM_LEGACY_NO_BOOTSTRAP",
+  "DECKTERM_OS_ISOLATION",
+  "DECKTERM_RUNTIME_ENV",
+  "TMUX_BACKEND",
+] as const;
+const previousEnv: Record<string, string | undefined> = {};
+
+const HISTORY: HostHistory = {
+  t: [1_000, 1_005],
+  stepS: 5,
+  series: [{ key: "gpus.util", kind: "percent", top: 100, limit: null, avg: [40, null] }],
+};
+
+function summaryWith(mayQuiet: boolean): HostSummary {
+  return {
+    enabled: true,
+    provider: "synthetic",
+    quiet: false,
+    quietSinceMs: null,
+    intervalMs: 5_000,
+    atMs: 1_000_000,
+    stale: false,
+    error: null,
+    gpus: [
+      {
+        index: 0,
+        name: "Example GPU 48GB",
+        utilPercent: 40,
+        memoryUsedBytes: 12,
+        memoryTotalBytes: 48,
+        powerW: 150,
+        powerLimitW: 300,
+        tempC: 55,
+        tempLimitC: 90,
+      },
+    ],
+    totals: {
+      count: 1,
+      utilPercent: 40,
+      busyCount: 1,
+      memoryUsedBytes: 12,
+      memoryTotalBytes: 48,
+      powerW: 150,
+      powerLimitW: 300,
+      hottestC: 55,
+      hottestIndex: 0,
+    },
+    host: { cpuPercent: 10, memoryUsedBytes: 1, memoryTotalBytes: 4, load1: 0.5 },
+    mayQuiet,
+  };
+}
+
+const QUIET_RESULT = { quiet: true, quietSinceMs: 1_234_567 };
+
+/** A monitor with fixed answers that records what the routes ask of it. */
+function fakeMonitor(
+  mode: HostMonitorMode = "synthetic",
+  setQuietAnswer: () => ReturnType<HostMonitor["setQuiet"]> = async () => QUIET_RESULT,
+) {
+  const calls = {
+    summary: [] as Array<{ mayQuiet: boolean }>,
+    history: [] as Array<{ keys: string[]; rangeS: number }>,
+    setQuiet: [] as boolean[],
+  };
+  const monitor: HostMonitor = {
+    mode,
+    start: async () => {},
+    stop: async () => {},
+    summary: (opts) => {
+      calls.summary.push(opts);
+      return summaryWith(opts.mayQuiet);
+    },
+    history: (keys, rangeS) => {
+      calls.history.push({ keys, rangeS });
+      return HISTORY;
+    },
+    setQuiet: (quiet) => {
+      calls.setQuiet.push(quiet);
+      return setQuietAnswer();
+    },
+  };
+  return { monitor, calls };
+}
+
+let fake: ReturnType<typeof fakeMonitor>;
+
+function useFake(...args: Parameters<typeof fakeMonitor>) {
+  fake = fakeMonitor(...args);
+  setHostMonitorForTests(fake.monitor);
+}
+
+function withDb<T>(fn: (db: Database) => T): T {
+  const db = new Database(join(stateDir, "deckterm.db"));
+  try {
+    return fn(db);
+  } finally {
+    db.close();
+  }
+}
+
+type AuditRow = {
+  actor: string | null;
+  action: string;
+  decision: string;
+  reason: string | null;
+  resourceType: string;
+  data: unknown;
+};
+
+function lastAuditRowid(): number {
+  return withDb(
+    (db) =>
+      (db.query("SELECT coalesce(max(rowid), 0) AS n FROM audit_events").get() as { n: number }).n,
+  );
+}
+
+/** Every audit row written since `rowid`, whatever its action. */
+function auditSince(rowid: number): AuditRow[] {
+  return withDb((db) =>
+    (
+      db
+        .query(
+          `SELECT actor_user_id AS actor, action, decision, reason,
+                  resource_type AS resourceType, data_json AS data
+           FROM audit_events WHERE rowid > ? ORDER BY rowid`,
+        )
+        .all(rowid) as Array<AuditRow & { data: string }>
+    ).map((row) => ({ ...row, data: JSON.parse(row.data) })),
+  );
+}
+
+/** One request: its status, its body and the audit rows it left. */
+async function call(request: Request): Promise<{ status: number; body: any; audit: AuditRow[] }> {
+  const before = lastAuditRowid();
+  const res = await app.fetch(request);
+  return { status: res.status, body: await res.json(), audit: auditSince(before) };
+}
+
+const getSummary = () => call(new ApiRequest("http://deckterm.test/api/host/summary"));
+const getHistory = (query = "?keys=gpus.util&rangeS=3600") =>
+  call(new ApiRequest(`http://deckterm.test/api/host/history${query}`));
+const quietInit = (body: string) => ({
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body,
+});
+const postQuiet = (body: string = JSON.stringify({ quiet: true })) =>
+  call(new ApiRequest("http://deckterm.test/api/host/quiet", quietInit(body)));
+
+async function actingAs(change: { role?: "admin" | "member"; disabled?: boolean }, run: () => Promise<void>) {
+  withDb((db) => {
+    if (change.role) setUserRole(db, { userId: "anonymous", role: change.role });
+    if (change.disabled) setUserDisabled(db, { userId: "anonymous", disabled: true });
+  });
+  try {
+    await run();
+  } finally {
+    withDb((db) => {
+      setUserDisabled(db, { userId: "anonymous", disabled: false });
+      setUserRole(db, { userId: "anonymous", role: "owner" });
+    });
+  }
+}
+
+beforeAll(async () => {
+  for (const key of PRESERVED_ENV) previousEnv[key] = process.env[key];
+  workDir = await mkdtemp(join(tmpdir(), "dk-host-api-"));
+  stateDir = join(workDir, "state");
+  const allowedRoot = join(workDir, "root");
+  await mkdir(allowedRoot);
+
+  process.env.DECKTERM_STATE_DIR = stateDir;
+  process.env.ALLOWED_FILE_ROOTS = allowedRoot;
+  delete process.env.CF_ACCESS_TEAM_NAME;
+  process.env.CF_ACCESS_REQUIRED = "0";
+  delete process.env.CF_ACCESS_AUD;
+  delete process.env.DECKTERM_BOOTSTRAP_ADMIN_EMAIL;
+  delete process.env.DECKTERM_PUBLISH_MODE;
+  delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
+  delete process.env.DECKTERM_OS_ISOLATION;
+  process.env.DECKTERM_RUNTIME_ENV = "development";
+  process.env.TMUX_BACKEND = "0";
+
+  const server = await import("./server");
+  setHostMonitorForTests = server.setHostMonitorForTests;
+  app = server.createWebApp();
+  // Opens the foundation state, so that its database exists for the counts.
+  await app.fetch(new ApiRequest("http://deckterm.test/api/foundation/status"));
+});
+
+beforeEach(() => useFake());
+
+afterEach(() => {
+  setHostMonitorForTests(null);
+  delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
+});
+
+afterAll(async () => {
+  await rm(workDir, { recursive: true, force: true });
+  for (const key of PRESERVED_ENV) {
+    if (previousEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = previousEnv[key];
+  }
+});
+
+describe("before the first owner exists", () => {
+  test("the development mode reads the summary", async () => {
+    process.env.DECKTERM_LEGACY_NO_BOOTSTRAP = "1";
+    const { status, body } = await getSummary();
+    expect(status).toBe(200);
+    expect(body).toEqual(summaryWith(true));
+  });
+
+  test("the development mode reads the history", async () => {
+    process.env.DECKTERM_LEGACY_NO_BOOTSTRAP = "1";
+    const { status, body } = await getHistory();
+    expect(status).toBe(200);
+    expect(body).toEqual(HISTORY);
+  });
+
+  test("without the development mode the summary looks like a server without the monitor", async () => {
+    const { status, body } = await getSummary();
+    expect(status).toBe(200);
+    expect(body).toEqual({ enabled: false });
+    expect(fake.calls.summary).toEqual([]);
+  });
+
+  test("without the development mode the history is refused: bootstrap_required", async () => {
+    const { status, body } = await getHistory();
+    expect(status).toBe(403);
+    expect(body.reason).toBe("bootstrap_required");
+    expect(fake.calls.history).toEqual([]);
+  });
+});
+
+describe("with an owner", () => {
+  beforeAll(async () => {
+    const token = (await readFile(join(stateDir, "bootstrap-token"), "utf8")).trim();
+    const res = await app.fetch(
+      new ApiRequest("http://deckterm.test/api/bootstrap", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token }),
+      }),
+    );
+    if (res.status !== 200) throw new Error(`bootstrap failed: ${res.status}`);
+  });
+
+  describe.each([
+    ["no monitor", () => setHostMonitorForTests(null)],
+    ["a monitor that is off", () => useFake("off")],
+  ] as const)("%s", (_name, arrange) => {
+    beforeEach(() => arrange());
+
+    test("the summary answers only that it is not enabled", async () => {
+      const { status, body } = await getSummary();
+      expect(status).toBe(200);
+      expect(body).toEqual({ enabled: false });
+    });
+
+    test("the history answers 404", async () => {
+      expect((await getHistory()).status).toBe(404);
+    });
+
+    test("the quiet switch answers 404 and flips nothing", async () => {
+      expect((await postQuiet()).status).toBe(404);
+      expect(fake.calls.setQuiet).toEqual([]);
+    });
+  });
+
+  describe("who may read", () => {
+    test("the owner reads the summary, may flip the switch, and leaves no audit row", async () => {
+      const { status, body, audit } = await getSummary();
+      expect(status).toBe(200);
+      expect(body).toEqual(summaryWith(true));
+      expect(fake.calls.summary).toEqual([{ mayQuiet: true }]);
+      expect(audit).toEqual([]);
+    });
+
+    test("the owner reads the history and leaves no audit row", async () => {
+      const { status, body, audit } = await getHistory();
+      expect(status).toBe(200);
+      expect(body).toEqual(HISTORY);
+      expect(audit).toEqual([]);
+    });
+
+    test("an administrator reads the summary and may flip the switch", async () => {
+      await actingAs({ role: "admin" }, async () => {
+        const { status, body } = await getSummary();
+        expect(status).toBe(200);
+        expect(body).toEqual(summaryWith(true));
+      });
+    });
+
+    test("an administrator reads the history", async () => {
+      await actingAs({ role: "admin" }, async () => {
+        const { status, body } = await getHistory();
+        expect(status).toBe(200);
+        expect(body).toEqual(HISTORY);
+      });
+    });
+
+    test("a member's summary looks like a server without the monitor, with no audit row", async () => {
+      await actingAs({ role: "member" }, async () => {
+        const { status, body, audit } = await getSummary();
+        expect(status).toBe(200);
+        expect(body).toEqual({ enabled: false });
+        expect(audit).toEqual([]);
+        expect(fake.calls.summary).toEqual([]);
+      });
+    });
+
+    test("a member is refused the history, with one audit row", async () => {
+      await actingAs({ role: "member" }, async () => {
+        const { status, body, audit } = await getHistory();
+        expect(status).toBe(403);
+        expect(body.reason).toBe("missing_role");
+        expect(audit).toEqual([
+          {
+            actor: "anonymous",
+            action: "host.read",
+            decision: "deny",
+            reason: "missing_role",
+            resourceType: "host",
+            data: {},
+          },
+        ]);
+        expect(fake.calls.history).toEqual([]);
+      });
+    });
+
+    test("a member is refused the quiet switch, with one audit row", async () => {
+      await actingAs({ role: "member" }, async () => {
+        const { status, body, audit } = await postQuiet();
+        expect(status).toBe(403);
+        expect(body.reason).toBe("missing_role");
+        expect(audit).toEqual([
+          {
+            actor: "anonymous",
+            action: "host.quiet",
+            decision: "deny",
+            reason: "missing_role",
+            resourceType: "host",
+            data: { quiet: true },
+          },
+        ]);
+        expect(fake.calls.setQuiet).toEqual([]);
+      });
+    });
+
+    test("a turned-off administrator is told nothing by the summary", async () => {
+      await actingAs({ role: "admin", disabled: true }, async () => {
+        const { status, body } = await getSummary();
+        expect(status).toBe(200);
+        expect(body).toEqual({ enabled: false });
+        expect(fake.calls.summary).toEqual([]);
+      });
+    });
+
+    test("a turned-off administrator is refused the history and the quiet switch", async () => {
+      await actingAs({ role: "admin", disabled: true }, async () => {
+        for (const [action, refused] of [
+          ["host.read", await getHistory()],
+          ["host.quiet", await postQuiet()],
+        ] as const) {
+          expect(refused.status).toBe(403);
+          expect(refused.body.reason).toBe("user_disabled");
+          expect(refused.audit.map((row) => [row.action, row.decision, row.reason])).toEqual([
+            [action, "deny", "user_disabled"],
+          ]);
+        }
+        expect(fake.calls.history).toEqual([]);
+        expect(fake.calls.setQuiet).toEqual([]);
+      });
+    });
+  });
+
+  describe("the quiet switch", () => {
+    test("the owner flips it once, gets the monitor's answer and leaves one audit row", async () => {
+      const { status, body, audit } = await postQuiet();
+      expect(status).toBe(200);
+      expect(body).toEqual(QUIET_RESULT);
+      expect(fake.calls.setQuiet).toEqual([true]);
+      expect(audit).toEqual([
+        {
+          actor: "anonymous",
+          action: "host.quiet",
+          decision: "allow",
+          reason: null,
+          resourceType: "host",
+          data: { quiet: true, settled: true },
+        },
+      ]);
+    });
+
+    test("switching it back passes false on", async () => {
+      const { status, audit } = await postQuiet(JSON.stringify({ quiet: false }));
+      expect(status).toBe(200);
+      expect(fake.calls.setQuiet).toEqual([false]);
+      expect(audit.map((row) => row.data)).toEqual([{ quiet: false, settled: true }]);
+    });
+
+    test.each(["{}", '{"quiet":"true"}', '{"quiet":1}', "null", "[]", "not json", ""])(
+      "a body without a true or false answers 400 and flips nothing: %p",
+      async (body) => {
+        const { status, audit } = await postQuiet(body);
+        expect(status).toBe(400);
+        expect(fake.calls.setQuiet).toEqual([]);
+        expect(audit).toEqual([]);
+      },
+    );
+
+    test("a request without the page's X-DeckTerm-Request header is refused", async () => {
+      // The native Request adds no marker, unlike ApiRequest.
+      const { status, body } = await call(
+        new Request("http://deckterm.test/api/host/quiet", quietInit('{"quiet":true}')),
+      );
+      expect(status).toBe(403);
+      expect(body.error).toContain("X-DeckTerm-Request");
+      expect(fake.calls.setQuiet).toEqual([]);
+    });
+
+    test("a card reader that never stops does not hold the answer: the summary after 3 s, audited", async () => {
+      useFake("synthetic", () => new Promise(() => {}));
+      const startedAt = performance.now();
+      const { status, body, audit } = await postQuiet();
+      const waitedMs = performance.now() - startedAt;
+      expect(waitedMs).toBeGreaterThan(2_500);
+      expect(waitedMs).toBeLessThan(4_000);
+      expect(status).toBe(200);
+      expect(body).toEqual(summaryWith(true));
+      expect(fake.calls.setQuiet).toEqual([true]);
+      expect(audit.map((row) => [row.action, row.decision, row.data])).toEqual([
+        ["host.quiet", "allow", { quiet: true, settled: false }],
+      ]);
+    }, 10_000);
+  });
+
+  describe("the history query", () => {
+    test.each([
+      ["", "invalid_keys"],
+      ["?keys=&rangeS=3600", "invalid_keys"],
+      ["?keys=GPU%200&rangeS=3600", "invalid_keys"],
+      ["?keys=gpus.util&rangeS=59", "invalid_range"],
+      ["?keys=gpus.util&rangeS=2592001", "invalid_range"],
+      ["?keys=gpus.util&rangeS=1h", "invalid_range"],
+    ])("%p answers 400 %s and asks the monitor nothing", async (query, error) => {
+      const { status, body } = await getHistory(query);
+      expect(status).toBe(400);
+      expect(body).toEqual({ error });
+      expect(fake.calls.history).toEqual([]);
+    });
+
+    test.each([60, 2_592_000])("the keys and a range of %p seconds reach the monitor", async (rangeS) => {
+      const { status } = await getHistory(`?keys=gpus.util,host.cpu&rangeS=${rangeS}`);
+      expect(status).toBe(200);
+      expect(fake.calls.history).toEqual([{ keys: ["gpus.util", "host.cpu"], rangeS }]);
+    });
+  });
+});

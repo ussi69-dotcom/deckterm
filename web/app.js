@@ -3158,6 +3158,27 @@ class StatsManager {
   }
 }
 
+// The GPU group beside the load chips (web/host-monitor.js). It sits inside
+// #server-stats, so the toolbar's width budget measures it with them; when
+// its width changes the budget is worked out again.
+function startHostMonitorStrip(manager) {
+  const root = document.getElementById("host-gpu-stats");
+  const create = window.HostMonitor?.createHostMonitorStrip;
+  if (!root || !create) return null;
+  const strip = create({
+    root,
+    // Given up before the next poll is due, so a request that hangs counts
+    // as missed instead of holding up the ones after it.
+    fetchSummary: () =>
+      fetch("/api/host/summary", { signal: AbortSignal.timeout?.(9000) }),
+    isHidden: () => document.hidden,
+    onChange: () => manager?.scheduleDesktopToolbarDensitySync?.(),
+  });
+  document.addEventListener("visibilitychange", () => strip.refresh());
+  strip.start();
+  return strip;
+}
+
 // =============================================================================
 // CLIPBOARD MANAGER - OSC52 + History
 // =============================================================================
@@ -8050,8 +8071,9 @@ class TerminalManager {
   }
 
   // Width of every density-elastic toolbar group (primary actions, IDE
-  // toggle, server-load chips) at each tier, measured by applying the tier
-  // and reading the layout. Actions use scrollWidth (their bar clips).
+  // toggle, server-load chips with the GPU group) at each tier, measured by
+  // applying the tier and reading the layout. Actions use scrollWidth (their
+  // bar clips).
   measureDesktopActionWidthsByTier(root) {
     const toolbar = this.toolbar;
     if (!root || !toolbar) return null;
@@ -8071,14 +8093,37 @@ class TerminalManager {
         ? Math.ceil(element.getBoundingClientRect().width || 0)
         : 0;
     const groups = { actions: {}, ide: {}, stats: {} };
+    // While the GPU group is shown, the chips give way in steps of their own
+    // inside each tier (web/host-monitor.js); the last one is the tier's
+    // width. Without the group they follow the tier alone.
+    const chipSteps =
+      widthOf(document.getElementById("host-gpu-stats")) > 0
+        ? window.HostMonitor?.CHIP_STEPS_BY_TIER
+        : null;
+    if (!chipSteps) delete toolbar.dataset.chips;
+    const previousChips = toolbar.dataset.chips || "";
+    const chips = {};
 
     tiers.forEach((tier) => {
       root.dataset.density = tier;
       toolbar.dataset.tabDensity = tier;
       groups.actions[tier] = Math.ceil(root.scrollWidth);
       groups.ide[tier] = widthOf(ideButton);
-      groups.stats[tier] = widthOf(stats);
+      if (!chipSteps) {
+        groups.stats[tier] = widthOf(stats);
+        return;
+      }
+      chips[tier] = {};
+      for (const step of chipSteps[tier]) {
+        toolbar.dataset.chips = step;
+        groups.stats[tier] = widthOf(stats);
+        chips[tier][step] =
+          groups.actions[tier] + groups.ide[tier] + groups.stats[tier];
+      }
     });
+
+    if (previousChips) toolbar.dataset.chips = previousChips;
+    else delete toolbar.dataset.chips;
 
     root.dataset.density = previousDensity;
     if (previousTabDensity) {
@@ -8096,6 +8141,7 @@ class TerminalManager {
       Math.ceil(root.getBoundingClientRect().width || 0) +
       widthOf(ideButton) +
       widthOf(stats);
+    if (chipSteps) widthsByTier.chips = chips;
     return widthsByTier;
   }
 
@@ -8372,9 +8418,11 @@ class TerminalManager {
 
     if (this.getActiveChromeMode() !== "desktop") {
       delete toolbar.dataset.tabDensity;
+      delete toolbar.dataset.chips;
       delete toolbar.dataset.brand;
       delete toolbar.dataset.instance;
       this.lastDesktopDensityTier = null;
+      this.lastChipStep = null;
       this.syncDesktopTabLayout();
       this.syncToolbarOverlayOffset();
       return;
@@ -8426,6 +8474,16 @@ class TerminalManager {
     if (nextDensity) this.lastDesktopDensityTier = nextDensity;
     actionBar.dataset.density = density;
     toolbar.dataset.tabDensity = density;
+
+    // The room left inside the tier decides which chip labels show.
+    const chipStep = window.HostMonitor?.pickChipStep?.({
+      availableWidth,
+      widths: widthsByTier?.chips?.[density],
+      previousStep:
+        this.lastChipStep?.density === density ? this.lastChipStep.step : null,
+    });
+    if (chipStep) toolbar.dataset.chips = chipStep;
+    this.lastChipStep = chipStep ? { density, step: chipStep } : null;
 
     // When the strip is still short of its reserve at the chosen tier, the
     // brand group gives way: the mark first, then the instance name shrinks,
@@ -21695,5 +21753,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   window.terminalManager = new TerminalManager();
   window.statsManager = new StatsManager();
+  window.hostMonitorStrip = startHostMonitorStrip(window.terminalManager);
   window.gitManager = new GitManager();
 });

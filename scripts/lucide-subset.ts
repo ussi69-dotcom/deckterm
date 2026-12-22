@@ -137,6 +137,7 @@ export const NOT_ICON_WORDS: Readonly<Record<string, string>> = {
   key: "a word in comments",
   lock: "a file extension (file-type map)",
   merge: "a Git status section",
+  monitor: "an action id of the GPU figures (host-monitor.js)",
   "more-horizontal": "a key of the text fallbacks used only when Lucide failed to load (app.js)",
   mouse: "a pointer type",
   option: "an HTML element and ARIA role",

@@ -74,9 +74,11 @@ and so that development never has to query real cards. It is plainly labelled in
 **Who may read it.** The new routes are not open to every signed-in person the way `/api/stats`
 is: per-card figures show what other people run. They use the same decision as Setup
 (`decideSetupAccess`): a bootstrapped server lets owners and administrators in; a development
-instance and the single-person tunnel mode let their one person in. A refusal is audited, an
-allowed read is not (the page polls). `/api/stats` is unchanged, so everyone keeps CPU, RAM and
-disk.
+instance and the single-person tunnel mode let their one person in. A refused history read and a
+refused flip of the switch are audited; an allowed read is not (the page polls). The summary is
+asked by every page, so a person who may not read it gets the answer of a server without the
+monitor, `{"enabled": false}`, with no audit row per poll and nothing told. `/api/stats` is
+unchanged, so everyone keeps CPU, RAM and disk.
 
 **History in a file of its own.** `host-monitor.sqlite` in the state folder, not a table in
 `deckterm.db`: history is disposable, grows steadily, and does not belong in every state backup
@@ -154,6 +156,7 @@ the existing chips and yields before the workspace tabs do.
   keeps its history.
 - Service: off means no timer and no file; quiet stops the provider and survives a restart; a
   stale sample is reported as stale; a failing provider never throws into the server.
-- Routes: off answers `{"enabled": false}`; a member is refused and audited; an administrator
-  reads; a development instance reads; the quiet switch writes its audit row.
+- Routes: off answers `{"enabled": false}`; a member gets that same answer from the summary and
+  an audited refusal from the history and the switch; an administrator reads; a development
+  instance reads; the quiet switch writes its audit row.
 - Page: the strip's wording and levels as a pure module; a browser test with fixed answers.

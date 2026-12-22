@@ -1,0 +1,334 @@
+// The history of the host monitor (design: docs/plans/2026-12-22-host-monitor-design.md).
+//
+// Three tiers: the last hour sample by sample in memory, and in a SQLite file
+// of its own one row per minute for 48 hours and one row per quarter of an hour
+// for 30 days, each with the lowest, the mean and the highest figure. A sample
+// updates its minute and its quarter in one transaction, so a crash loses at
+// most one sample. The file is disposable: without it only charts are missing.
+//
+// A figure that was not reported is not stored, so a gap stays a gap.
+
+import { Database } from "bun:sqlite";
+import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
+import { join } from "node:path";
+import type { HostHistory, HostSeriesInfo } from "./host-monitor-types";
+
+export const HOST_MONITOR_FILE = "host-monitor.sqlite";
+/** The most rows one prune() deletes; a full batch means there may be more. */
+export const PRUNE_BATCH_ROWS = 5_000;
+
+const RAW_KEEP_MS = 3_600_000;
+/** One sample a second for an hour, the shortest interval there is. */
+const RAW_MAX_SAMPLES = 3_600;
+const MAX_SERIES = 256;
+const MAX_STEPS = 720;
+
+type Tier = { table: "minutes" | "quarters"; bucketS: number; keepS: number };
+const MINUTES: Tier = { table: "minutes", bucketS: 60, keepS: 48 * 3_600 };
+const QUARTERS: Tier = { table: "quarters", bucketS: 900, keepS: 30 * 86_400 };
+const TIERS = [MINUTES, QUARTERS];
+
+export type HostMonitorStore = {
+  /** Records one moment; a null is not stored. */
+  record(atMs: number, values: Record<string, number | null>): void;
+  query(
+    keys: string[],
+    rangeS: number,
+    info: (key: string) => HostSeriesInfo,
+  ): HostHistory;
+  /** Deletes up to PRUNE_BATCH_ROWS outdated rows and says how many it deleted. */
+  prune(): number;
+  close(): void;
+  seriesCount(): number;
+  /** Figures left out because there were 256 series already. */
+  ignoredCount(): number;
+  /** A small fact kept beside the history, such as the quiet switch. */
+  readState(key: string): string | null;
+  writeState(key: string, value: string | null): void;
+};
+
+type RawSeries = { at: number[]; values: number[] };
+type Columns = {
+  avg: Array<number | null>;
+  min?: Array<number | null>;
+  max?: Array<number | null>;
+};
+
+function openDatabase(dir: string | null): Database {
+  if (dir === null) return new Database(":memory:");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = join(dir, HOST_MONITOR_FILE);
+  // SQLite gives its -wal and -shm files the mode of the database file.
+  closeSync(openSync(path, "a", 0o600));
+  chmodSync(path, 0o600);
+  return new Database(path);
+}
+
+function prepareSchema(db: Database): void {
+  db.exec("PRAGMA journal_mode = WAL");
+  db.exec("PRAGMA synchronous = NORMAL");
+  db.exec("PRAGMA busy_timeout = 1000");
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS series (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE)",
+  );
+  for (const { table } of TIERS) {
+    db.exec(`CREATE TABLE IF NOT EXISTS ${table} (
+      series_id INTEGER NOT NULL,
+      bucket INTEGER NOT NULL,
+      min REAL NOT NULL,
+      avg REAL NOT NULL,
+      max REAL NOT NULL,
+      count INTEGER NOT NULL,
+      PRIMARY KEY (series_id, bucket)
+    ) WITHOUT ROWID`);
+  }
+  db.exec("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+}
+
+/** Two decimals are finer than any figure here and keep the answers small. */
+const tidy = (value: number) => Math.round(value * 100) / 100;
+
+/** The start of every step, in seconds, the last one holding now. */
+function stepsUntil(nowMs: number, rangeS: number, stepS: number): number[] {
+  const last = Math.floor(nowMs / 1000 / stepS) * stepS;
+  const count = Math.max(1, Math.min(MAX_STEPS, Math.ceil(rangeS / stepS)));
+  return Array.from({ length: count }, (_, i) => last - (count - 1 - i) * stepS);
+}
+
+/** The usual time between two samples, in seconds, or 1 when it is not known yet. */
+function usualGapS(series: RawSeries[]): number {
+  const longest = series.reduce<number[]>((a, b) => (b.at.length > a.length ? b.at : a), []);
+  const recent = longest.slice(-50);
+  const gaps = recent.slice(1).map((at, i) => at - recent[i]!);
+  if (gaps.length === 0) return 1;
+  gaps.sort((a, b) => a - b);
+  return Math.max(1, Math.round(gaps[Math.floor(gaps.length / 2)]! / 1000));
+}
+
+/**
+ * One raw series on the steps t. Samples come a little earlier or later than
+ * the step, so now and then two fall into one step and none into the next. An
+ * empty step therefore takes the sample just before it, when that is less than
+ * half a step away; a longer silence stays a gap.
+ */
+function rawColumn(series: RawSeries | undefined, t: number[], stepS: number): Array<number | null> {
+  if (!series) return t.map(() => null);
+  const { at, values } = series;
+  let next = 0;
+  return t.map((startS) => {
+    const start = startS * 1000;
+    const end = start + stepS * 1000;
+    while (next < at.length && at[next]! < start) next++;
+    const before = next - 1;
+    let sum = 0;
+    let count = 0;
+    for (; next < at.length && at[next]! < end; next++) {
+      sum += values[next]!;
+      count++;
+    }
+    if (count > 0) return tidy(sum / count);
+    return before >= 0 && start - at[before]! < stepS * 500 ? tidy(values[before]!) : null;
+  });
+}
+
+export function createHostMonitorStore({
+  dir,
+  now = Date.now,
+}: {
+  /** The folder of the file; null keeps everything in memory. */
+  dir: string | null;
+  now?: () => number;
+}): HostMonitorStore {
+  const db = openDatabase(dir);
+  const ids = new Map<string, number>();
+  try {
+    prepareSchema(db);
+    for (const row of db.query<{ id: number; key: string }, []>("SELECT id, key FROM series").all()) {
+      ids.set(row.key, row.id);
+    }
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  const raw = new Map<string, RawSeries>();
+  let ignored = 0;
+  let closed = false;
+
+  const addSeries = db.query<{ id: number }, [string]>(
+    "INSERT INTO series (key) VALUES (?) RETURNING id",
+  );
+  const upserts = TIERS.map(({ table, bucketS }) => ({
+    bucketS,
+    statement: db.query<unknown, [number, number, number, number, number]>(
+      `INSERT INTO ${table} (series_id, bucket, min, avg, max, count) VALUES (?, ?, ?, ?, ?, 1)
+       ON CONFLICT (series_id, bucket) DO UPDATE SET
+         min = min(min, excluded.min),
+         avg = avg + (excluded.avg - avg) / (count + 1),
+         max = max(max, excluded.max),
+         count = count + 1`,
+    ),
+  }));
+
+  const writeSample = db.transaction((atS: number, entries: Array<[string, number]>) => {
+    for (const [key, value] of entries) {
+      let id = ids.get(key);
+      if (id === undefined) {
+        id = addSeries.get(key)!.id;
+        ids.set(key, id);
+      }
+      for (const { bucketS, statement } of upserts) {
+        statement.run(id, Math.floor(atS / bucketS) * bucketS, value, value, value);
+      }
+    }
+  });
+
+  function remember(atMs: number, key: string, value: number): void {
+    let series = raw.get(key);
+    if (!series) raw.set(key, (series = { at: [], values: [] }));
+    // The clock was set back: what lies ahead of it now is no history.
+    while (series.at.length > 0 && series.at.at(-1)! > atMs) {
+      series.at.pop();
+      series.values.pop();
+    }
+    series.at.push(atMs);
+    series.values.push(value);
+  }
+
+  function forgetOld(atMs: number): void {
+    for (const { at, values } of raw.values()) {
+      while (at.length > RAW_MAX_SAMPLES + 1 || (at.length > 0 && at[0]! < atMs - RAW_KEEP_MS)) {
+        at.shift();
+        values.shift();
+      }
+    }
+  }
+
+  /** Does the file know these series from before the raw samples begin? */
+  function minutesReachFurther(keys: string[], fromS: number, rawFromMs: number): boolean {
+    const beforeS = Math.min(
+      Math.floor(rawFromMs / 60_000) * 60,
+      Math.floor(now() / 1000) + 1,
+    );
+    const find = db.query<unknown, [number, number, number]>(
+      "SELECT 1 FROM minutes WHERE series_id = ? AND bucket >= ? AND bucket < ? LIMIT 1",
+    );
+    return keys.some((key) => {
+      const id = ids.get(key);
+      return id !== undefined && find.get(id, fromS, beforeS) !== null;
+    });
+  }
+
+  function rawHistory(keys: string[], rangeS: number) {
+    const series = keys.flatMap((key) => raw.get(key) ?? []);
+    const stepS = Math.max(Math.ceil(rangeS / MAX_STEPS), usualGapS(series));
+    const t = stepsUntil(now(), rangeS, stepS);
+    const rawFromMs = Math.min(...series.map(({ at }) => at[0] ?? Infinity), Infinity);
+    if (minutesReachFurther(keys, t[0]!, rawFromMs)) return null;
+    const columns = keys.map((key): Columns => ({ avg: rawColumn(raw.get(key), t, stepS) }));
+    return { t, stepS, columns };
+  }
+
+  function tierHistory({ table, bucketS }: Tier, keys: string[], rangeS: number) {
+    const stepS = bucketS * Math.ceil(rangeS / bucketS / MAX_STEPS);
+    const t = stepsUntil(now(), rangeS, stepS);
+    const first = t[0]!;
+    const select = db.query<
+      { step: number; min: number; avg: number; max: number },
+      [number, number, number, number]
+    >(
+      `SELECT CAST((bucket - ?1) / ?2 AS INTEGER) AS step,
+              min(min) AS min, sum(avg * count) / sum(count) AS avg, max(max) AS max
+       FROM ${table} WHERE series_id = ?3 AND bucket >= ?1 AND bucket < ?4 GROUP BY 1`,
+    );
+    const columns = keys.map((key): Columns => {
+      const avg: Array<number | null> = t.map(() => null);
+      const min = [...avg];
+      const max = [...avg];
+      const id = ids.get(key);
+      if (id !== undefined) {
+        for (const row of select.all(first, stepS, id, first + t.length * stepS)) {
+          avg[row.step] = tidy(row.avg);
+          min[row.step] = tidy(row.min);
+          max[row.step] = tidy(row.max);
+        }
+      }
+      return { avg, min, max };
+    });
+    return { t, stepS, columns };
+  }
+
+  return {
+    record(atMs, values) {
+      const entries: Array<[string, number]> = [];
+      let fresh = 0;
+      for (const [key, value] of Object.entries(values)) {
+        if (value === null || !Number.isFinite(value)) continue;
+        if (!ids.has(key)) {
+          if (ids.size + fresh >= MAX_SERIES) {
+            ignored++;
+            continue;
+          }
+          fresh++;
+        }
+        entries.push([key, value]);
+      }
+      for (const [key, value] of entries) remember(atMs, key, value);
+      forgetOld(atMs);
+      if (entries.length === 0) return;
+      const known = new Set(ids.keys());
+      try {
+        writeSample(Math.floor(atMs / 1000), entries);
+      } catch (err) {
+        // The transaction took the new series back, so their ids are void.
+        for (const key of [...ids.keys()]) if (!known.has(key)) ids.delete(key);
+        throw err;
+      }
+    },
+
+    query(keys, rangeS, info) {
+      const { t, stepS, columns } =
+        (rangeS <= RAW_KEEP_MS / 1000 ? rawHistory(keys, rangeS) : null) ??
+        tierHistory(rangeS <= MINUTES.keepS ? MINUTES : QUARTERS, keys, rangeS);
+      return {
+        t,
+        stepS,
+        series: keys.map((key, i) => ({ ...info(key), ...columns[i]! })),
+      };
+    },
+
+    prune() {
+      let left = PRUNE_BATCH_ROWS;
+      for (const { table, keepS } of TIERS) {
+        const outdated = db.query<unknown, [number, number, number]>(
+          `DELETE FROM ${table} WHERE series_id = ?1 AND bucket IN
+             (SELECT bucket FROM ${table} WHERE series_id = ?1 AND bucket < ?2 ORDER BY bucket LIMIT ?3)`,
+        );
+        const before = Math.floor(now() / 1000) - keepS;
+        for (const id of ids.values()) {
+          if (left <= 0) break;
+          left -= outdated.run(id, before, left).changes;
+        }
+      }
+      return PRUNE_BATCH_ROWS - left;
+    },
+
+    close() {
+      if (closed) return;
+      closed = true;
+      raw.clear();
+      db.close();
+    },
+
+    seriesCount: () => ids.size,
+    ignoredCount: () => ignored,
+
+    readState: (key) =>
+      db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?").get(key)
+        ?.value ?? null,
+
+    writeState(key, value) {
+      if (value === null) db.query("DELETE FROM state WHERE key = ?").run(key);
+      else db.query("INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)").run(key, value);
+    },
+  };
+}

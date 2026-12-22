@@ -201,6 +201,15 @@
               ><span class="stat-label">Disk</span
               ><span class="stat-value">--%</span></span
             >
+            <!-- The GPU group (web/host-monitor.js): stays empty and hidden on
+                 a host without the monitor. -->
+            <div
+              id="host-gpu-stats"
+              class="host-gpu-stats"
+              role="group"
+              aria-label="GPU cards"
+              hidden
+            ></div>
           </div>
         </div>
       </header>
@@ -974,6 +983,8 @@
     <script src="/html-escape.js?v=20260617a"></script>
     <script src="/format-bytes.js?v=20260829a"></script>
     <script src="/server-stats-format.js?v=20261012a"></script>
+    <script src="/host-monitor-format.js?v=20261222a"></script>
+    <script src="/host-monitor.js?v=20261222a"></script>
     <script src="/access-denied.js?v=20260611a"></script>
     <script src="/git-error.js?v=20260611a"></script>
     <script src="/git-scm.js?v=20260705e"></script>

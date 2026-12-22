@@ -56,7 +56,17 @@ export type ListSetting = {
   meaning: string;
 };
 
-export type Setting = NumberSetting | SwitchSetting | ListSetting;
+/** One word out of a few. */
+export type ChoiceSetting = {
+  kind: "choice";
+  name: string;
+  allowed: readonly string[];
+  /** The value when the setting is unset or empty. */
+  default: string;
+  meaning: string;
+};
+
+export type Setting = NumberSetting | SwitchSetting | ListSetting | ChoiceSetting;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -293,6 +303,22 @@ export const SETTINGS: readonly Setting[] = [
     defaultText: "codex,claude",
     meaning: "agents tasks may use",
   },
+  {
+    kind: "choice",
+    name: "DECKTERM_HOST_MONITOR",
+    allowed: ["off", "auto", "synthetic"],
+    default: "off",
+    meaning:
+      "the host monitor: off, the server's own figures and its GPUs (auto), or example figures (synthetic)",
+  },
+  int(
+    "DECKTERM_HOST_MONITOR_INTERVAL_MS",
+    1_000,
+    60_000,
+    5_000,
+    "5000",
+    "time between two samples of the host monitor, in milliseconds",
+  ),
 ];
 
 /**
@@ -354,6 +380,8 @@ function fixText(setting: Setting, env: Env): string {
       return `Write 1 to switch it on, or 0 (or nothing) to leave it off.`;
     case "list":
       return `Write one or more of ${setting.allowed.join(", ")}, separated by commas, or remove the line to use the default (${setting.defaultText}).`;
+    case "choice":
+      return `Write one of ${setting.allowed.join(", ")}, or remove the line to use the default (${setting.default}).`;
     default:
       return `Write ${formText(setting, env)}, or remove the line to use the default (${setting.defaultText}).`;
   }
@@ -382,6 +410,10 @@ export function checkSetting(setting: Setting, env: Env): string | null {
         return `${setting.name} names ${unknown.length === 1 ? "an entry" : "entries"} DeckTerm does not know: ${unknown.map(shownValue).join(", ")}.`;
       }
       return items.length === 0 ? `${setting.name} lists nothing.` : null;
+    }
+    case "choice": {
+      if (setting.allowed.includes(raw.trim())) return null;
+      return `${setting.name} is ${shownValue(raw)}, which is none of ${setting.allowed.join(", ")}.`;
     }
     default: {
       const parsed = parseNumber(setting, raw, env);
@@ -426,6 +458,19 @@ export function readNumberSetting(env: Env, name: string): number | null {
     }
   }
   return bound(setting.default, env) as number | null;
+}
+
+/**
+ * The value of a choice setting: the word in `env` when it is one of the
+ * accepted ones, otherwise (unset, empty or refused) the default.
+ */
+export function readChoiceSetting(env: Env, name: string): string {
+  const setting = BY_NAME.get(name);
+  if (!setting || setting.kind !== "choice") {
+    throw new Error(`not a checked choice setting: ${name}`);
+  }
+  const raw = (env[name] ?? "").trim();
+  return setting.allowed.includes(raw) ? raw : setting.default;
 }
 
 /** readNumberSetting for a setting that always has a default. */

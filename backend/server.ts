@@ -77,6 +77,7 @@ import { logFailure } from "./failure-log";
 import {
   effectivePerPersonTerminalCap,
   numberSettingOrDefault,
+  readChoiceSetting,
 } from "./settings-check";
 import { createPipeLogTrimmer, pipeLogKeepBytes } from "./services/pipe-log-trim";
 import {
@@ -179,6 +180,12 @@ import {
 } from "./services/brokered-sync-pace";
 import { readProcessOwnerUid } from "./services/proc-owner";
 import { createCpuUsageMeter } from "./services/cpu-usage";
+import {
+  createHostMonitor,
+  parseHostHistoryQuery,
+  type HostMonitor,
+  type HostMonitorMode,
+} from "./services/host-monitor";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
 import {
   readSettings,
@@ -951,6 +958,29 @@ const webBuildFingerprint = createBuildFingerprint({
   ttlMs: 5000,
 });
 const hostCpuUsage = createCpuUsageMeter({ readCpus: () => cpus() });
+
+// The host monitor (docs/plans/2026-12-22-host-monitor-design.md): one per
+// process, made at start-up and off unless DECKTERM_HOST_MONITOR switches it
+// on. It is null until the server starts, and in tests that build only the
+// routes; the routes answer that like "off".
+let activeHostMonitor: HostMonitor | null = null;
+
+/** Tests of the routes put their own monitor here (null takes it away). */
+export function setHostMonitorForTests(monitor: HostMonitor | null): void {
+  activeHostMonitor = monitor;
+}
+
+// Stopping the card reader waits until its process is gone. A process stuck
+// in the driver may outlive the kill, so nobody waits longer than this.
+const HOST_MONITOR_STOP_WAIT_MS = 3_000;
+
+function withinHostMonitorWait<T>(work: Promise<T>): Promise<T | "timeout"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<"timeout">((done) => {
+    timer = setTimeout(() => done("timeout"), HOST_MONITOR_STOP_WAIT_MS);
+  });
+  return Promise.race([work, limit]).finally(() => clearTimeout(timer));
+}
 declare module "hono" {
   interface ContextVariableMap {
     // Set when the static handler already chose this response's
@@ -4210,6 +4240,74 @@ function setupAccessFacts(
       identityConflict,
       user: user ? { role: user.role, disabled: user.disabled } : null,
     },
+  };
+}
+
+// Who may read the host monitor and flip its quiet switch: the Setup decision
+// (services/setup-access.ts). Per-card figures show what other people run, so
+// these routes are not open to every signed-in person the way /api/stats is;
+// a development instance and the single-person tunnel mode keep working.
+// The caller writes the audit rows: a refusal of a deliberate call and every
+// flip of the switch are audited, an allowed read is not (the page polls).
+async function hostMonitorAccess(c: any): Promise<
+  | { ok: true; state: FoundationState; auditActorId: string }
+  | {
+      ok: false;
+      status: 401 | 403;
+      body: any;
+      state: FoundationState;
+      reason: string;
+      auditActorId: string | null;
+    }
+> {
+  const state = await getFoundationState();
+  let actor: DeckTermActor;
+  try {
+    actor = getCurrentActor(c);
+  } catch (err) {
+    if (err instanceof UnauthorizedRequestError) {
+      return {
+        ok: false,
+        status: err.status,
+        body:
+          err.status === 401
+            ? { error: err.message }
+            : { error: err.message, reason: err.reason },
+        state,
+        reason: "unauthenticated",
+        auditActorId: null,
+      };
+    }
+    throw err;
+  }
+  const { facts, personId } = setupAccessFacts(state, actor);
+  const decision = decideSetupAccess(facts);
+  const auditActorId =
+    decision.reason === "role_admin" ||
+    decision.reason === "missing_role" ||
+    decision.reason === "user_disabled"
+      ? personId
+      : actor.id;
+  if (decision.allow) return { ok: true, state, auditActorId };
+  return {
+    ok: false,
+    status: 403,
+    body: foundationGateJson({
+      message:
+        decision.reason === "bootstrap_required"
+          ? "DeckTerm bootstrap required"
+          : decision.reason === "user_disabled"
+            ? "DeckTerm account disabled"
+            : decision.reason === "identity_conflict"
+              ? "DeckTerm identity resolution conflict"
+              : "DeckTerm admin role required",
+      reason: decision.reason,
+      resourceType: "host",
+      resourceId: "*",
+    }),
+    state,
+    reason: decision.reason,
+    auditActorId,
   };
 }
 
@@ -13220,6 +13318,88 @@ export function createWebApp(
     });
   });
 
+  // The host monitor (docs/plans/2026-12-22-host-monitor-design.md). No route
+  // here ever causes a query of the cards: they answer from what the one
+  // sampler last read.
+  //
+  // The strip polls the summary for every signed-in person. Someone who may
+  // not read it gets the answer of a server without the monitor: no audit row
+  // per poll and nothing told, as GET /api/operators answers an empty list.
+  app.get("/api/host/summary", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") return c.json({ enabled: false });
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      if (access.status === 401) return c.json(access.body, 401);
+      return c.json({ enabled: false });
+    }
+    return c.json(monitor.summary({ mayQuiet: true }));
+  });
+
+  app.get("/api/host/history", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.read",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+      });
+      return c.json(access.body, access.status);
+    }
+    const query = parseHostHistoryQuery(
+      c.req.query("keys"),
+      c.req.query("rangeS"),
+    );
+    if (!query.ok) return c.json({ error: query.error }, 400);
+    return c.json(monitor.history(query.keys, query.rangeS));
+  });
+
+  // The quiet switch: on, nothing queries the cards until it is flipped back.
+  app.post("/api/host/quiet", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const body = await c.req.json().catch(() => null);
+    const quiet = body && typeof body === "object" ? body.quiet : undefined;
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.quiet",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+        data: typeof quiet === "boolean" ? { quiet } : {},
+      });
+      return c.json(access.body, access.status);
+    }
+    if (typeof quiet !== "boolean") {
+      return c.json({ error: "Send {\"quiet\": true} or {\"quiet\": false}." }, 400);
+    }
+    const result = await withinHostMonitorWait(monitor.setQuiet(quiet));
+    writeAuditEvent(access.state.db, {
+      actorUserId: access.auditActorId,
+      action: "host.quiet",
+      resourceType: "host",
+      resourceId: null,
+      decision: "allow",
+      data: { quiet, settled: result !== "timeout" },
+    });
+    // The switch is set before the reader's process is gone; a reader that
+    // takes longer than the wait is reported by the summary, not here.
+    if (result === "timeout") return c.json(monitor.summary({ mayQuiet: true }));
+    return c.json(result);
+  });
+
   app.get("/api/onboarding/doctor", async (c) => {
     // The checks run child processes one after another (services/
     // slow-answers.ts). This route has no permission check of its own: every
@@ -21340,6 +21520,27 @@ async function startOwnedWebServer(
     }, HEALTH_JOURNAL_INTERVAL_MS),
   );
 
+  // The host monitor: its sampler and card reader run only when
+  // DECKTERM_HOST_MONITOR switches them on ("off" starts nothing).
+  const hostMonitor = createHostMonitor({
+    mode: readChoiceSetting(process.env, "DECKTERM_HOST_MONITOR") as HostMonitorMode,
+    intervalMs: numberSettingOrDefault(
+      process.env,
+      "DECKTERM_HOST_MONITOR_INTERVAL_MS",
+    ),
+    stateDir: DECKTERM_STATE_DIR,
+  });
+  activeHostMonitor = hostMonitor;
+  void hostMonitor
+    .start()
+    .catch((err) => logFailure("host-monitor", "the host monitor did not start", err));
+  const stopHostMonitor = () => {
+    if (activeHostMonitor === hostMonitor) activeHostMonitor = null;
+    void withinHostMonitorWait(hostMonitor.stop()).catch((err) =>
+      logFailure("host-monitor", "the host monitor did not stop cleanly", err),
+    );
+  };
+
   // Deliberate service shutdown (deploy/restart), a graceful stop (audit
   // item R2). Tmux-backed sessions survive the restart (state-dir-scoped
   // socket + KillMode=process), so we only detach, and the people's shells
@@ -21388,6 +21589,9 @@ async function startOwnedWebServer(
       `[shutdown] ${signal}: detaching ${terminals.size} terminal(s) (${TMUX_BACKEND ? "tmux sessions preserved" : "raw sessions ended"}); waiting up to ${shutdownGraceMs} ms for requests and writes in flight`,
     );
     for (const timer of lifecycleTimers) clearTimeout(timer);
+    // Ends the card reader's process: it would otherwise outlive a service
+    // whose unit kills only the main process.
+    stopHostMonitor();
     try {
       void Promise.resolve(stopListening(false)).catch(() => {});
     } catch {
@@ -21428,6 +21632,7 @@ async function startOwnedWebServer(
     setBoundRuntime(null);
     removeRuntimeFileSync(DECKTERM_STATE_DIR);
     for (const timer of lifecycleTimers) clearTimeout(timer);
+    stopHostMonitor();
     process.off("SIGINT", onInt);
     process.off("SIGTERM", onTerm);
     // A draining server retains ownership until process exit. Do not let a new

@@ -3503,6 +3503,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-status-badge.warning::before,
 .setup-check.warning span::before,
 .server-stats .stat.warning::before,
+.host-gpu-figure.warning::before,
 .size-warning::before,
 .session-row small.session-termination-countdown::before,
 .users-admin-badge.warn::before,
@@ -4034,6 +4035,169 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .server-stats .stat.danger {
   color: var(--accent-red);
+}
+
+/* The GPU group (web/host-monitor.js): one outline around four figures, each a
+   button, with thin dividers between them. It is a child of .server-stats, so
+   the toolbar's width budget counts it. */
+.host-gpu-stats {
+  display: flex;
+  align-items: stretch;
+  margin-left: var(--space-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.host-gpu-stats[hidden] {
+  display: none;
+}
+
+.host-gpu-figure {
+  position: relative;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  margin: 0;
+  padding: 3px 5px;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.host-gpu-figure + .host-gpu-figure {
+  border-left: 1px solid var(--border);
+  border-radius: 0;
+}
+
+.host-gpu-figure:hover {
+  background: var(--surface-3);
+}
+
+.host-gpu-figure:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.host-gpu-label {
+  color: var(--muted);
+  font-size: var(--type-micro-size);
+  font-weight: var(--weight-strong);
+  letter-spacing: 0.06em;
+}
+
+/* web/host-monitor.js gives each value the room of its widest usual text. */
+.host-gpu-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* The busy share stays beside its bars. */
+.host-gpu-bars + .host-gpu-value {
+  text-align: left;
+}
+
+/* One track per card with the busy share rising in it. The fill is the text
+   colour: a busy card is the normal state, so no state colour marks it. */
+.host-gpu-bars {
+  display: inline-flex;
+  align-self: center;
+  gap: 2px;
+}
+
+.host-gpu-bar {
+  display: flex;
+  align-items: flex-end;
+  width: 3px;
+  height: 14px;
+  background: var(--border);
+}
+
+.host-gpu-fill {
+  width: 100%;
+  background: var(--text);
+}
+
+/* A card that does not report its share: a dotted line, not an empty track. */
+.host-gpu-bar.unknown {
+  background: repeating-linear-gradient(var(--muted) 0 1px, transparent 1px 3px);
+}
+
+.host-gpu-figure.warning {
+  color: var(--text);
+}
+
+/* The sign sits on the outline above the figure's corner, out of the flow like
+   a load chip's, and clear of the number. */
+.host-gpu-figure.warning::before {
+  position: absolute;
+  top: -8px;
+  right: -5px;
+  margin-right: 0;
+  background: var(--bg-secondary);
+  line-height: 1;
+  pointer-events: none;
+}
+
+.host-gpu-figure.danger {
+  color: var(--error);
+}
+
+.host-gpu-figure.warning .host-gpu-label,
+.host-gpu-figure.danger .host-gpu-label {
+  color: inherit;
+}
+
+/* "paused", "stale" and "demo" in words, inside the outline. */
+.host-gpu-mark {
+  align-self: center;
+  padding-right: 5px;
+  color: var(--muted);
+  font-size: var(--type-micro-size);
+}
+
+.host-gpu-mark[hidden] {
+  display: none;
+}
+
+/* Paused is a choice: the figures step back. Stale is a fault: they fade. */
+.host-gpu-stats[data-state="paused"] .host-gpu-figure {
+  color: var(--muted);
+}
+
+.host-gpu-stats[data-state="paused"] .host-gpu-fill {
+  background: var(--muted);
+}
+
+.host-gpu-stats[data-state="stale"] .host-gpu-figure {
+  opacity: 0.6;
+}
+
+/* While the group is shown, the room inside the density tier decides what the
+   chips keep (data-chips: labels, units, values, busy-labels, busy; the
+   steps are described in web/host-monitor.js). Without the group the tier rules above
+   hold. */
+.toolbar[data-chips="units"] .server-stats .stat-label,
+.toolbar[data-chips="busy-labels"] .server-stats .stat-label {
+  display: inline;
+}
+
+.toolbar:is([data-chips="units"], [data-chips="values"]) .host-gpu-figure:not([data-series="gpus.util"]) .host-gpu-label,
+.toolbar:is([data-chips="busy-labels"], [data-chips="busy"]) .host-gpu-figure:not([data-series="gpus.util"]) {
+  display: none;
+}
+
+/* The tightest tier keeps the bars and the busy share, at its last step without
+   the caption; the tooltip still says when the group is paused, stale or an
+   example. */
+.toolbar[data-tab-density="icon-only"] .host-gpu-figure:not([data-series="gpus.util"]),
+.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-label,
+.toolbar[data-tab-density="icon-only"][data-chips="busy"] .host-gpu-mark {
+  display: none;
 }
 
 .status-dot {

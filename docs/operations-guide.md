@@ -412,6 +412,8 @@ the default. A switch also tolerates `false`, `no` and `off` (any letter case) a
 | `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS` | switch | `1` on; `0` or empty off | off | let cloudflare-tunnel bind an address that is not loopback |
 | `DECKTERM_LEGACY_NO_BOOTSTRAP` | switch | `1` on; `0` or empty off | off | switch database authorization off (development, CI and tests only) |
 | `DECKTERM_TASK_PROVIDERS` | list | one or more of `codex`, `claude`, comma-separated | `codex,claude` | agents tasks may use |
+| `DECKTERM_HOST_MONITOR` | choice | one of `off`, `auto`, `synthetic` | `off` | the host monitor: off, the server's own figures and its GPUs (auto), or example figures (synthetic) |
+| `DECKTERM_HOST_MONITOR_INTERVAL_MS` | whole number | 1000 to 60000 | 5000 | time between two samples of the host monitor, in milliseconds |
 
 ## Known operational notes
 

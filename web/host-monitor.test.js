@@ -1,0 +1,497 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import {
+  CHIP_STEPS_BY_TIER,
+  createHostMonitorStrip,
+  createSummaryPoll,
+  pickChipStep,
+} from "./host-monitor";
+
+const GIB = 1024 * 1024 * 1024;
+
+const answer = (overrides = {}) => ({
+  enabled: true,
+  provider: "nvidia-smi",
+  quiet: false,
+  intervalMs: 5000,
+  stale: false,
+  error: null,
+  gpus: [100, 0, 0, null].map((utilPercent, index) => ({
+    index,
+    name: "Example GPU 48GB",
+    utilPercent,
+    memoryUsedBytes: 12 * GIB,
+    memoryTotalBytes: 48 * GIB,
+    powerW: 100,
+    powerLimitW: 600,
+    tempC: 50 + index,
+    tempLimitC: 90,
+  })),
+  totals: {
+    count: 4,
+    utilPercent: 33,
+    busyCount: 1,
+    memoryUsedBytes: 48 * GIB,
+    memoryTotalBytes: 192 * GIB,
+    powerW: 400,
+    powerLimitW: 2400,
+    hottestC: 53,
+    hottestIndex: 3,
+  },
+  ...overrides,
+});
+
+const ok = (body) => ({ ok: true, status: 200, json: async () => body });
+const refused = (status) => ({ ok: false, status, json: async () => ({}) });
+const settle = async () => {
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+};
+
+// One pending timer at a time, fired by hand; replies are taken in order and
+// the last one repeats. A reply may be an Error or a promise.
+function harness(replies) {
+  const state = { hidden: false, timer: null, delays: [], requests: 0, updates: [], ended: 0 };
+  let nextId = 0;
+  const options = {
+    fetchSummary: async () => {
+      const reply = replies[Math.min(state.requests, replies.length - 1)];
+      state.requests += 1;
+      if (reply instanceof Error) throw reply;
+      return reply;
+    },
+    setTimer: (fn, ms) => {
+      nextId += 1;
+      state.timer = { id: nextId, fn };
+      state.delays.push(ms);
+      return nextId;
+    },
+    clearTimer: (id) => {
+      if (state.timer?.id === id) state.timer = null;
+    },
+    isHidden: () => state.hidden,
+  };
+  const tick = async () => {
+    const due = state.timer;
+    state.timer = null;
+    due?.fn();
+    await settle();
+  };
+  return { state, options, tick };
+}
+
+function pollHarness(replies) {
+  const h = harness(replies);
+  const poll = createSummaryPoll({
+    ...h.options,
+    onUpdate: (summary, missed) => h.state.updates.push([summary?.provider ?? null, missed]),
+    onEnd: () => {
+      h.state.ended += 1;
+    },
+  });
+  return { ...h, poll };
+}
+
+describe("asking the server", () => {
+  test("asks at once and then every 10 s", async () => {
+    const { state, poll, tick } = pollHarness([ok(answer())]);
+    poll.start();
+    await settle();
+    expect(state.requests).toBe(1);
+    await tick();
+    await tick();
+    expect(state.requests).toBe(3);
+    expect(new Set(state.delays)).toEqual(new Set([10000]));
+    // A second start changes nothing.
+    poll.start();
+    await settle();
+    expect(state.requests).toBe(3);
+  });
+
+  test("a hidden page asks nothing, and once when it is visible again", async () => {
+    const { state, poll, tick } = pollHarness([ok(answer())]);
+    state.hidden = true;
+    poll.start();
+    await tick();
+    await tick();
+    poll.refresh();
+    await settle();
+    expect(state.requests).toBe(0);
+    state.hidden = false;
+    poll.refresh();
+    await settle();
+    expect(state.requests).toBe(1);
+  });
+
+  test("requests never overlap", async () => {
+    let release;
+    const slow = new Promise((resolve) => {
+      release = resolve;
+    });
+    const { state, poll, tick } = pollHarness([slow, ok(answer())]);
+    poll.start();
+    await tick();
+    poll.refresh();
+    await settle();
+    expect(state.requests).toBe(1);
+    release(ok(answer()));
+    await settle();
+    await tick();
+    expect(state.requests).toBe(2);
+  });
+
+  test("stop ends the timer and drops an answer that is still on its way", async () => {
+    let release;
+    const slow = new Promise((resolve) => {
+      release = resolve;
+    });
+    const { state, poll } = pollHarness([slow, ok(answer())]);
+    poll.start();
+    await settle();
+    poll.stop();
+    expect(state.timer).toBeNull();
+    release(ok(answer()));
+    await settle();
+    expect(state.updates).toEqual([]);
+    poll.refresh();
+    await settle();
+    expect(state.requests).toBe(1);
+    // Unlike a refusal, a stop is not for good.
+    poll.start();
+    await settle();
+    expect(state.requests).toBe(2);
+    expect(state.updates.length).toBe(1);
+  });
+});
+
+describe("when the server says no", () => {
+  for (const [name, reply] of [
+    ["HTTP 403", refused(403)],
+    ["enabled: false", ok({ enabled: false })],
+  ]) {
+    test(name + " ends the polling for good", async () => {
+      const { state, poll, tick } = pollHarness([reply, ok(answer())]);
+      poll.start();
+      await settle();
+      expect(state.ended).toBe(1);
+      expect(state.timer).toBeNull();
+      await tick();
+      poll.refresh();
+      poll.start();
+      await settle();
+      expect(state.requests).toBe(1);
+      expect(state.updates).toEqual([]);
+    });
+  }
+});
+
+describe("when nobody answers", () => {
+  test("the last answer stays, and each missed poll is counted until one succeeds", async () => {
+    const broken = {
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new Error("not JSON");
+      },
+    };
+    const { state, poll, tick } = pollHarness([
+      ok(answer()),
+      new Error("offline"),
+      refused(502),
+      broken,
+      ok(null),
+      ok(answer()),
+    ]);
+    poll.start();
+    await settle();
+    for (let i = 0; i < 5; i += 1) await tick();
+    expect(state.updates).toEqual([
+      ["nvidia-smi", 0],
+      ["nvidia-smi", 1],
+      ["nvidia-smi", 2],
+      ["nvidia-smi", 3],
+      ["nvidia-smi", 4],
+      ["nvidia-smi", 0],
+    ]);
+    expect(state.ended).toBe(0);
+  });
+});
+
+// Just enough of a page for the strip: elements with children, classes,
+// attributes, a style and listeners.
+class FakeElement {
+  constructor(tagName, ownerDocument) {
+    this.tagName = tagName;
+    this.ownerDocument = ownerDocument;
+    this.children = [];
+    this.dataset = {};
+    this.attributes = {};
+    this.style = {};
+    this.listeners = {};
+    this.className = "";
+    this.textContent = "";
+    this.title = "";
+    this.hidden = false;
+    this.classList = {
+      contains: (name) => this.className.split(" ").includes(name),
+      toggle: (name, on) => {
+        const names = this.className.split(" ").filter((n) => n && n !== name);
+        if (on) names.push(name);
+        this.className = names.join(" ");
+      },
+    };
+  }
+  append(...nodes) {
+    this.children.push(...nodes);
+  }
+  replaceChildren(...nodes) {
+    this.children = nodes;
+  }
+  setAttribute(name, value) {
+    this.attributes[name] = value;
+  }
+  addEventListener(type, fn) {
+    this.listeners[type] = fn;
+  }
+  find(className) {
+    return this.children.flatMap((child) => [
+      ...(child.classList.contains(className) ? [child] : []),
+      ...child.find(className),
+    ]);
+  }
+}
+
+function stripHarness(replies) {
+  const h = harness(replies);
+  const events = [];
+  const doc = {
+    createElement: (tag) => new FakeElement(tag, doc),
+    dispatchEvent: (event) => events.push([event.type, event.detail]),
+  };
+  const root = doc.createElement("div");
+  root.hidden = true;
+  let changes = 0;
+  const strip = createHostMonitorStrip({
+    ...h.options,
+    root,
+    onChange: () => {
+      changes += 1;
+    },
+  });
+  const buttons = () => root.find("host-gpu-figure");
+  return { ...h, root, strip, events, buttons, changes: () => changes };
+}
+
+describe("the strip", () => {
+  test("shows four figures as buttons, the busy one with a bar per card", async () => {
+    const { root, strip, buttons, changes } = stripHarness([ok(answer())]);
+    strip.start();
+    expect(root.hidden).toBe(true);
+    await settle();
+    expect(root.hidden).toBe(false);
+    expect(root.dataset.state).toBe("live");
+    expect(changes()).toBe(1);
+    expect(
+      buttons().map((b) => [
+        b.tagName,
+        b.type,
+        b.dataset.action,
+        b.dataset.series,
+        b.find("host-gpu-label")[0].textContent,
+        b.find("host-gpu-value")[0].textContent,
+      ]),
+    ).toEqual([
+      ["button", "button", "monitor", "gpus.util", "GPU", "33%"],
+      ["button", "button", "monitor", "gpus.mem", "VRAM", "48/192G"],
+      ["button", "button", "monitor", "gpus.temp", "TEMP", "53°C"],
+      ["button", "button", "monitor", "gpus.power", "PWR", "400W"],
+    ]);
+    // The caption, then the bars, then the number.
+    expect(buttons()[0].children.map((child) => child.className)).toEqual([
+      "host-gpu-label",
+      "host-gpu-bars",
+      "host-gpu-value",
+    ]);
+    const bars = root.find("host-gpu-bar");
+    expect(root.find("host-gpu-fill").map((fill) => fill.style.height)).toEqual(["100%", "0%", "0%", "0%"]);
+    expect(bars.map((bar) => bar.classList.contains("unknown"))).toEqual([false, false, false, true]);
+    expect(buttons()[0].attributes["aria-label"]).toBe(buttons()[0].title);
+    // Each number has the room of its widest usual text.
+    expect(root.find("host-gpu-value").map((value) => value.style.minWidth)).toEqual(["4ch", "8ch", "4ch", "5ch"]);
+    expect(root.find("host-gpu-mark").every((mark) => mark.hidden)).toBe(true);
+  });
+
+  test("a new answer updates the same buttons; the page hears only of a changed width", async () => {
+    const hot = answer({ totals: { ...answer().totals, utilPercent: 100, powerW: 1130, hottestC: 88, hottestIndex: 9 } });
+    const { strip, buttons, tick, changes } = stripHarness([
+      ok(answer()),
+      ok(hot),
+      ok({ ...hot, gpus: hot.gpus.slice(0, 2) }),
+    ]);
+    strip.start();
+    await settle();
+    const before = buttons();
+    await tick();
+    expect(buttons()).toEqual(before);
+    expect(buttons()[0]).toBe(before[0]);
+    expect(buttons()[2].classList.contains("warning")).toBe(true);
+    expect(changes()).toBe(1);
+    await tick();
+    expect(changes()).toBe(2);
+  });
+
+  test("a click tells the page which history the figure belongs to", async () => {
+    const { strip, buttons, events } = stripHarness([ok(answer())]);
+    strip.start();
+    await settle();
+    buttons()[3].listeners.click();
+    expect(events).toEqual([["deckterm:host-monitor-open", { series: "gpus.power" }]]);
+  });
+
+  test("a press keeps the keyboard in the terminal", async () => {
+    const { strip, buttons } = stripHarness([ok(answer())]);
+    strip.start();
+    await settle();
+    let prevented = 0;
+    buttons()[0].listeners.mousedown({ preventDefault: () => (prevented += 1) });
+    expect(prevented).toBe(1);
+  });
+
+  test("paused, example and stale answers are marked in words", async () => {
+    const { root, strip, tick } = stripHarness([
+      ok(answer({ quiet: true })),
+      ok(answer({ provider: "synthetic" })),
+      ok(answer({ stale: true })),
+    ]);
+    const marks = () =>
+      root
+        .find("host-gpu-mark")
+        .filter((mark) => !mark.hidden)
+        .map((mark) => mark.textContent);
+    strip.start();
+    await settle();
+    expect([root.dataset.state, marks()]).toEqual(["paused", ["paused"]]);
+    await tick();
+    expect([root.dataset.state, marks()]).toEqual(["live", ["demo"]]);
+    await tick();
+    expect([root.dataset.state, marks()]).toEqual(["stale", ["stale"]]);
+  });
+
+  test("two missed polls change nothing, the third marks the last figures stale", async () => {
+    const { root, strip, buttons, tick } = stripHarness([ok(answer()), new Error("offline")]);
+    strip.start();
+    await settle();
+    await tick();
+    await tick();
+    expect(root.dataset.state).toBe("live");
+    await tick();
+    expect(root.dataset.state).toBe("stale");
+    expect(root.hidden).toBe(false);
+    expect(buttons()[0].find("host-gpu-value")[0].textContent).toBe("33%");
+    expect(buttons()[0].title).toStartWith("The server did not answer the last 3 requests.");
+  });
+
+  test("the monitor switched off, or a refusal, hides a group that was shown", async () => {
+    for (const last of [ok({ enabled: false }), refused(403)]) {
+      const { root, strip, tick, changes, state } = stripHarness([ok(answer()), last]);
+      strip.start();
+      await settle();
+      expect(root.hidden).toBe(false);
+      await tick();
+      expect(root.hidden).toBe(true);
+      expect(changes()).toBe(2);
+      expect(state.timer).toBeNull();
+    }
+  });
+
+  test("a host without the monitor or without cards never shows or moves anything", async () => {
+    for (const first of [ok({ enabled: false }), refused(403), new Error("offline"), ok(answer({ gpus: [] }))]) {
+      const { root, strip, changes } = stripHarness([first]);
+      strip.start();
+      await settle();
+      expect(root.hidden).toBe(true);
+      expect(root.children).toEqual([]);
+      expect(changes()).toBe(0);
+    }
+  });
+});
+
+describe("how the chips give way", () => {
+  // Widths measured at a 1440 px window, with the "demo" mark.
+  const TIGHT = { units: 866, values: 773, "busy-labels": 714, busy: 621 };
+  const pick = (availableWidth, previousStep) =>
+    pickChipStep({ availableWidth, widths: TIGHT, previousStep });
+
+  test("the roomiest step that fits, and the last one when none does", () => {
+    expect(pick(900)).toBe("units");
+    expect(pick(779)).toBe("values");
+    expect(pick(740)).toBe("busy-labels");
+    expect(pick(700)).toBe("busy");
+    expect(pick(100)).toBe("busy");
+  });
+
+  test("a step up needs a few pixels more, a step down none", () => {
+    expect(pick(774, "busy-labels")).toBe("busy-labels");
+    expect(pick(777, "busy-labels")).toBe("values");
+    expect(pick(774, "values")).toBe("values");
+    expect(pick(772, "values")).toBe("busy-labels");
+  });
+
+  test("without the GPU group there are no steps to pick from", () => {
+    expect(pickChipStep({ availableWidth: 900, widths: undefined })).toBeNull();
+  });
+
+  // The toolbar picks a tier by its last step, so these widths must fall from
+  // tier to tier; the load chips lose their labels in the tight tiers only.
+  test("the roomy tiers keep every figure, the tightest only the busy share", () => {
+    expect(CHIP_STEPS_BY_TIER).toEqual({
+      normal: ["labels", "units"],
+      compact: ["labels", "units"],
+      tight: ["units", "values", "busy-labels", "busy"],
+      "icon-only": ["busy-labels", "busy"],
+    });
+  });
+});
+
+describe("the page wires it", () => {
+  const read = (name) => readFileSync(new URL("./" + name, import.meta.url), "utf8");
+  const css = read("styles.css").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ");
+
+  test("an empty hidden container inside the load chips, and both scripts before app.js", () => {
+    const html = read("index.html");
+    const chips = html.slice(html.indexOf('id="server-stats"'), html.indexOf("</header>"));
+    expect(chips).toMatch(/<div\s+id="host-gpu-stats"[^>]*\shidden\s*><\/div>/);
+    const at = (src) => html.indexOf('<script src="/' + src);
+    expect(at("host-monitor-format.js")).toBeGreaterThan(-1);
+    expect(at("host-monitor-format.js")).toBeLessThan(at("host-monitor.js"));
+    expect(at("host-monitor.js")).toBeLessThan(at("app.js"));
+    // display: flex would show a hidden container.
+    expect(css).toContain(".host-gpu-stats[hidden] { display: none; }");
+  });
+
+  // The group is a child of #server-stats, whose width the toolbar's budget
+  // measures at every density tier; a change only has to ask for a new pass.
+  test("the group counts in the toolbar's width budget and shrinks with its tiers", () => {
+    const app = read("app.js");
+    const wire = app.slice(app.indexOf("function startHostMonitorStrip("));
+    const body = wire.slice(0, wire.indexOf("\n}\n"));
+    expect(body).toContain('fetch("/api/host/summary"');
+    expect(body).toContain("scheduleDesktopToolbarDensitySync");
+    expect(body).toContain("visibilitychange");
+    expect(css).toContain(
+      '.toolbar[data-tab-density="icon-only"] .host-gpu-figure:not([data-series="gpus.util"])',
+    );
+    const method = (start) => app.slice(app.indexOf(start), app.indexOf("\n  }\n", app.indexOf(start)));
+    const measure = method("  measureDesktopActionWidthsByTier(root) {");
+    expect(measure).toContain("CHIP_STEPS_BY_TIER");
+    // Without the group no step is left behind, so the chips follow the tier.
+    expect(measure).toContain("if (!chipSteps) delete toolbar.dataset.chips;");
+    const sync = method("  syncDesktopToolbarDensity() {");
+    expect(sync.indexOf("pickChipStep")).toBeGreaterThan(sync.indexOf("toolbar.dataset.tabDensity = density"));
+  });
+
+  test("one outline around the group, and a warning sign out of the flow", () => {
+    expect(css).toMatch(/\.host-gpu-stats \{[^}]*border: 1px solid var\(--border\);/);
+    expect(css).toMatch(/\.host-gpu-figure \+ \.host-gpu-figure \{ border-left: 1px solid/);
+    expect(css).toMatch(/\.host-gpu-figure\.warning::before \{ position: absolute;/);
+  });
+});

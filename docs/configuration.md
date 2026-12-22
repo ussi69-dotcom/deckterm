@@ -97,6 +97,19 @@ form; switches take only `1` or `0`. The bounds are in
 | `DECKTERM_VAPID_PUBLIC_KEY`, `DECKTERM_VAPID_PRIVATE_KEY`, `DECKTERM_VAPID_SUBJECT` | unset | Key pair and contact for background push notifications (`docs/operations-guide.md`). |
 | `DECKTERM_PUSH_EXTRA_HOSTS` | unset | More hosts a push subscription may be on, separated by commas (`push.example.com`; a leading `*.` covers every name below, as in `*.push.example.com`). DeckTerm sends notifications only to the browsers' push services (`fcm.googleapis.com`, `jmt17.google.com`, `updates.push.services.mozilla.com`, names below `push.apple.com` and below `notify.windows.com`) and to the hosts listed here, over https on port 443; a subscription on any other host is refused. An entry that is not a host name is ignored, with a warning at start-up; a name with letters outside ASCII goes in its `xn--` form. |
 
+## Host monitor
+
+What the server and its GPUs are doing, in the toolbar strip and over time
+(`docs/plans/2026-12-22-host-monitor-design.md`).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DECKTERM_HOST_MONITOR` | `off` | `off`: nothing is sampled and the page shows no GPU figures. `auto`: one sampler reads the server's own counters and, where `nvidia-smi` answers, the cards, and keeps a history in `host-monitor.sqlite` in the state folder. `synthetic`: example figures of four example cards, for development and tests; never on a server whose figures matter. Owners and administrators read it; a development instance and the single-person tunnel mode let their one person read it. |
+| `DECKTERM_HOST_MONITOR_INTERVAL_MS` | `5000` | Time between two samples, from 1000 to 60000. Pages never cause a query of their own, so the number of open tabs does not matter. |
+
+An owner or administrator can pause the card reader (`POST /api/host/quiet`): while paused, nothing queries the
+cards, the server's own counters keep being sampled, and the pause survives a restart.
+
 Legacy compatibility note:
 
 - The OpenCode proxy routes were removed in June 2026 (OpenCode is not part of the DeckTerm workflow). The `OPENCODE_WEB_*` env var names remain for deployment compatibility: they configure DeckTerm itself (debug logging, terminal caps, rate limits), not OpenCode.
