@@ -33,6 +33,12 @@ Design: [2026-12-22-host-monitor-run-usage-design.md](2026-12-22-host-monitor-ru
 - **"Covered" is the least-covered card's**, by its power figures, so "at least" is said exactly when some card's
   energy is partial.
 - **Rows are weighted by the time they cover**, so energy equals mean power times covered time.
+- **The minute still being written covers no more than the time that has passed in it.** Its newest sample stands
+  for time that has not come yet; counted in full it would fill a gap that lies before it.
+- **An open run's figures never reach past what is known of it.** When the holders stop being read, what was worked
+  out past their last list is dropped at once, not after its minute.
+- **A stored usage with a busy share over 100 % or with only one of power and energy does not fit** and reads as
+  none; its run is kept.
 - **Watt-hours under 1000, kilowatt-hours from there.**
 - **A run that began before the monitor first saw it** is told "at least": its figures start at the first sight
   while its duration counts from its own start.

@@ -143,8 +143,11 @@ export function createHostRunsRecord({
     open.set(run.id, { ...run, lastSeenS: Math.max(run.lastSeenS, secondsOf(lastListMs)) });
     openInFile.add(keyOf(run));
   }
-  /** What the open runs used so far, by their key, and when that was worked out. */
-  const usedSoFar = new Map<string, { atMs: number; usage: HostRunUsage | null }>();
+  /** What the open runs used so far, by their key, when that was worked out and until when. */
+  const usedSoFar = new Map<
+    string,
+    { atMs: number; untilS: number; usage: HostRunUsage | null }
+  >();
   /** What must be written at once and is not in the file yet. */
   const unsaved = new Map<string, HostRun>();
   let unsavedUnread: HostRuns["unknown"] = [];
@@ -165,14 +168,17 @@ export function createHostRunsRecord({
     return { ...run, usage };
   }
 
-  /** The same for a run that is still going, worked out at most once a minute. */
+  /**
+   * The same for a run that is still going, worked out at most once a minute.
+   * What reaches past the stretch that is known now is not kept: the holders
+   * were not read since, and the run is told only until their last list.
+   */
   function withUsageSoFar(run: HostRun, nowMs: number, untilS: number): HostRun {
     const last = usedSoFar.get(keyOf(run));
-    if (last && nowMs >= last.atMs && nowMs - last.atMs < USAGE_EVERY_MS) {
-      return { ...run, usage: last.usage };
-    }
+    const fresh = last && nowMs >= last.atMs && nowMs - last.atMs < USAGE_EVERY_MS;
+    if (last && fresh && last.untilS <= untilS) return { ...run, usage: last.usage };
     const used = withUsage(run, untilS);
-    usedSoFar.set(keyOf(run), { atMs: nowMs, usage: used.usage });
+    usedSoFar.set(keyOf(run), { atMs: nowMs, untilS, usage: used.usage });
     return used;
   }
 

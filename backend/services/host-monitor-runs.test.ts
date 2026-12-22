@@ -661,7 +661,14 @@ describe("what a run used", () => {
     h.list(15_000, holder());
     h.at(15_000 + 3 * EVERY);
     expect(h.runs()).toMatchObject([{ usage: usage(60) }]);
-    h.at(15_000 + 3 * EVERY + MINUTE);
+    // A second later the stretch counts as unread: what was worked out past the last list goes at once.
+    h.at(15_000 + 3 * EVERY + 1_000);
+    expect(h.runs()).toMatchObject([{ usage: usage(15) }]);
+    expect(h.asked).toHaveLength(2);
+    h.at(15_000 + 3 * EVERY + 2_000);
+    h.runs();
+    expect(h.asked).toHaveLength(2);
+    h.at(15_000 + 3 * EVERY + MINUTE + 1_000);
     expect(h.runs()).toMatchObject([{ usage: usage(15) }]);
   });
 

@@ -281,6 +281,26 @@ describe("the figures of a stretch", () => {
     expect(store.figuresIn(["a"], S0, S0 + 20).get("a")).toEqual({ avg: 10, max: 10, coveredS: 20 });
   });
 
+  test("the minute that is still running covers no more than the time that has passed in it", () => {
+    // The first figure comes a minute into the stretch, with a sample every minute.
+    let now = T0 + 61_000;
+    const store = createHostMonitorStore({ dir: null, intervalMs: MINUTE, now: () => now });
+    store.record(T0 + MINUTE, { a: 360 });
+    expect(store.figuresIn(["a"], S0, S0 + 61).get("a")).toEqual({ avg: 360, max: 360, coveredS: 1 });
+    // The same row once its minute is over: the sample stands for all of it.
+    now = T0 + 2 * MINUTE;
+    expect(store.figuresIn(["a"], S0, S0 + 120).get("a")).toEqual({ avg: 360, max: 360, coveredS: 60 });
+    // With the usual interval the running minute is short of nothing.
+    const usual = memoryStore();
+    fill(usual.store, 0, 62_000, 10);
+    usual.at(T0 + 62_000);
+    expect(usual.store.figuresIn(["a"], S0 + 30, S0 + 62).get("a")).toEqual({
+      avg: 10,
+      max: 10,
+      coveredS: 32,
+    });
+  });
+
   test("what the minutes no longer reach comes from the quarters, and nothing counts twice", () => {
     const { store, at } = memoryStore();
     fill(store, 0, 15 * MINUTE, 10);
@@ -661,6 +681,10 @@ describe("runs", () => {
       "json_set(facts, '$.usage.lengthS', -1)",
       "json_set(facts, '$.usage.coveredS', 51)",
       "json_set(facts, '$.usage.coveredS', -1)",
+      // A share over the whole, and energy without power or power without energy.
+      "json_set(facts, '$.usage.utilPercent', 100.5)",
+      "json_set(facts, '$.usage.powerW', null)",
+      "json_set(facts, '$.usage.energyWh', null)",
       ...["utilPercent", "powerW", "energyWh", "hottestC"].flatMap((figure) => [
         `json_set(facts, '$.usage.${figure}', -1)`,
         // Read as an infinite number.

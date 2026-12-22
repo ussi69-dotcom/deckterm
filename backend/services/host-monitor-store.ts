@@ -116,7 +116,10 @@ function usageOf(facts: any): HostRunUsage | null {
   const fits =
     [utilPercent, powerW, energyWh, hottestC].every(isAmountOrNull) &&
     [coveredS, lengthS].every(isAmount) &&
-    coveredS <= lengthS;
+    coveredS <= lengthS &&
+    // A share of the whole, and energy is power over time: one is not there without the other.
+    (utilPercent ?? 0) <= 100 &&
+    (powerW === null) === (energyWh === null);
   return fits ? { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS } : null;
 }
 
@@ -511,10 +514,11 @@ export function createHostMonitorStore({
   /**
    * One series between two moments, from one tier; one part per interval it was
    * sampled with. A row covers its samples' intervals, and of them the share of
-   * the row that lies inside; a row that is still being written is as long as
-   * the time that has passed in it. That may be more than the row is long: with
-   * an interval that does not divide a minute, one row has a sample too many and
-   * the next one too few.
+   * the row that lies inside. That may be more than the row is long: with an
+   * interval that does not divide a minute, one row has a sample too many and
+   * the next one too few. A row that is still being written is as long as the
+   * time that has passed in it and covers no more than that: its newest sample
+   * stands for time that has not come yet.
    */
   function tierFigures({ table, bucketS }: Tier, id: number, fromS: number, toS: number) {
     const select = db.query<
@@ -522,8 +526,10 @@ export function createHostMonitorStore({
       [number, number, number, number, number, number, number, number]
     >(
       `SELECT sum(covers) AS covered, sum(avg * covers) AS total, max(max) AS max FROM (
-         SELECT avg, max, count * ?5 * (min(bucket + ?4, ?3) - max(bucket, ?2))
-           / (min(bucket + ?4, ?6) - bucket + 0.0) AS covers
+         SELECT avg, max,
+           CASE WHEN bucket + ?4 > ?6 THEN min(count * ?5, ?6 - bucket) ELSE count * ?5 END
+             * (min(bucket + ?4, ?3) - max(bucket, ?2))
+             / (min(bucket + ?4, ?6) - bucket + 0.0) AS covers
          FROM ${table} WHERE series_id = ?1 AND bucket >= ?7 AND bucket < ?8)`,
     );
     const passedS = Math.max(toS, Math.floor(now() / 1000));
