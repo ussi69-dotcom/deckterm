@@ -24,8 +24,9 @@ same shape.
   that they need an account first, not that they lack a folder.
 - The owner's form in Settings, Users is "Add a person": the ID from Cloudflare Access, e-mail, display name, role,
   and the existing folder and Unix account choices. No provider and no issuer field.
-- The form's refusals `subject_required`, `issuer_not_configured`, `issuer_mismatch` and `provider_not_supported`
-  have plain sentences, next to the company form's own (`ERROR_SENTENCES` in `web/users-admin.js`).
+- The form's refusals `subject_required`, `subject_invalid`, `subject_is_email` (the form's own check, for a pasted
+  e-mail address), `issuer_not_configured`, `issuer_mismatch` and `provider_not_supported` have plain sentences,
+  next to the company form's own (`ERROR_SENTENCES` in `web/users-admin.js`).
 - The install guide has section 1.8, "Add a colleague".
 
 ## Decisions and why

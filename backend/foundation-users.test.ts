@@ -328,7 +328,7 @@ test("POST /api/users refuses an ID that breaks the rule with 400 subject_invali
   const usersBefore = countRows("users", "1 = 1");
   const identitiesBefore = countRows("auth_identities", "1 = 1");
   const tooLong = "L".repeat(500);
-  for (const subject of [
+  const subjects = [
     tooLong,
     "x".repeat(129),
     "two words",
@@ -336,7 +336,8 @@ test("POST /api/users refuses an ID that breaks the rule with 400 subject_invali
     "line\nbreak",
     "bell\u0007",
     "caf\u00e9",
-  ]) {
+  ];
+  for (const subject of subjects) {
     const { res, body } = await invite("member", subject);
     expect(res.status).toBe(400);
     expect(body.reason).toBe("subject_invalid");
@@ -358,10 +359,9 @@ test("POST /api/users refuses an ID that breaks the rule with 400 subject_invali
     expect(typeof data.subject).toBe("string");
     expect(data.subject.length).toBeLessThanOrEqual(128);
   }
-  const longRow = rows
-    .map((row) => JSON.parse(String(row.data_json)))
-    .find((data) => data.subject.startsWith("L"));
-  expect(longRow.subject).toBe("L".repeat(128));
+  // Each refusal has its own row, with its own ID cut to 128 characters.
+  const audited = rows.map((row) => String(JSON.parse(String(row.data_json)).subject)).sort();
+  expect(audited).toEqual(subjects.map((subject) => subject.slice(0, 128)).sort());
 });
 
 test("POST /api/users accepts an ID of 128 characters", async () => {
