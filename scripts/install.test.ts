@@ -1406,9 +1406,10 @@ describe("a root helper that differs from the release's copy", () => {
     expect(printed(installed(true, { state: "fits" }), flags())).toBe(NOTHING_TO_DO);
     expect(printed(installed(false, { state: "fits" }), flags())).toBe(NOTHING_TO_DO);
     expect(printed(installed(false, differs("deckterm-fs-helper")), flags())).toBe(NOTHING_TO_DO);
-    // --isolation on the command line of a server that does not use it: no helper nothing uses.
-    expect(printed(installed(false, differs("deckterm-fs-helper")), flags({ isolation: true }))).toBe(NOTHING_TO_DO);
-    expect(printed(installed(false, { state: "missing" }), flags({ isolation: true }))).toBe(NOTHING_TO_DO);
+    // --isolation on the command line of a server that does not use it: the
+    // way to add it ("per-user isolation added later" below).
+    expect(planInstall(installed(false, differs("deckterm-fs-helper")), flags({ isolation: true })).status).toBe("root-step-needed");
+    expect(planInstall(installed(false, { state: "missing" }), flags({ isolation: true })).status).toBe("root-step-needed");
   });
 
   test("installed with isolation on: a missing helper, a checkout as the running release, and no running release to compare with", () => {
@@ -1479,9 +1480,11 @@ describe("the root helper, round 3", () => {
       expect(plan.status).toBe("refused");
       expect(formatPlan(plan, f)).toEqual(["DeckTerm installer: refused, nothing was changed (1 problem):", "  - " + H1.HELPER_OTHER_ACCOUNT_INSTALLED]);
     }
-    // Isolation off: nothing uses the helper, Nothing to do as before.
+    // Isolation off: nothing uses the helper, Nothing to do as before; with
+    // --isolation (isolation added later) the new machine's refusal.
     const off = facts({ settings: { PORT: "4173" }, helper: { owner: "other", source: { state: "fits" }, running: running(differs("deckterm-broker")) } }, installedParts);
-    expect(planInstall(off, flags({ isolation: true })).status).toBe("nothing-to-do");
+    expect(planInstall(off, flags()).status).toBe("nothing-to-do");
+    expect(refusals(planInstall(off, flags({ isolation: true })))).toEqual([H1.HELPER_OTHER_ACCOUNT_NEW]);
   });
 
   test("this release's copy cannot be read: a refusal on a new machine with --isolation, Nothing to do on an installed server", () => {
@@ -1552,9 +1555,11 @@ describe("the root helper, round 4", () => {
     }
     const inst = installedWith({ state: "differs", differing: ["deckterm-broker"] }, "unreadable");
     expect(formatPlan(planInstall(inst, flags()), inst)).toEqual(["DeckTerm installer: refused, nothing was changed (1 problem):", "  - " + H1.HELPER_SETTINGS_UNREADABLE]);
-    // Isolation off: nothing uses the helper.
+    // Isolation off: nothing uses the helper; with --isolation (isolation
+    // added later) the same refusal.
     const off = facts({ settings: { PORT: "4173" }, helper: { owner: "unreadable", source: { state: "fits" }, running: at({ state: "fits" }) } }, installedParts);
-    expect(planInstall(off, flags({ isolation: true })).status).toBe("nothing-to-do");
+    expect(planInstall(off, flags()).status).toBe("nothing-to-do");
+    expect(refusals(planInstall(off, flags({ isolation: true })))).toEqual([H1.HELPER_SETTINGS_UNREADABLE]);
   });
 
   test("installed, the helper is an older kept release's copy: a plain order, the restart, no condition", () => {
@@ -1603,5 +1608,241 @@ describe("the root helper, round 4", () => {
     expect(text).toContain(
       "(On a server without internet access, or for a release that is not published on GitHub, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)",
     );
+  });
+});
+
+// Per-user isolation added later (docs/plans/2026-12-22-isolation-added-later.md):
+// a run with --isolation on an installed server whose settings file does not
+// switch isolation on shows the way and changes nothing.
+describe("per-user isolation added later", () => {
+  const installedParts = { installRecord: true, settingsFile: true, currentLink: true, unitFile: true };
+  const plainSettings = { PORT: "4173", DECKTERM_PUBLISH_MODE: "cloudflare-access" };
+  type Helper = NonNullable<InstallFacts["helper"]>;
+  const differs = (...names: string[]) => ({ state: "differs" as const, differing: names });
+  /** An installed server without isolation; the helper compared with the
+   *  running release 2.0.0 (published), and fitting this tree's copy. */
+  const server = (state: Helper["source"] | null, over: Partial<InstallFacts> = {}, owner: Helper["owner"] = "this") =>
+    facts(
+      {
+        settings: plainSettings,
+        helper: { owner, source: { state: "fits" }, running: state ? { state, releaseId: "2.0.0", published: true } : null },
+        ...over,
+      },
+      installedParts,
+    );
+  const print = (f: InstallFacts, fl: InstallFlags) => formatPlan(planInstall(f, fl), f);
+  const NOTHING_TO_DO = [
+    "Nothing to do: DeckTerm is already installed for svc (~/apps/deckterm/shared/install.json).",
+    "To change a setting, edit ~/apps/deckterm/shared/.env and run systemctl --user restart deckterm.service.",
+    "To remove it: bash scripts/install.sh --uninstall.",
+  ];
+  const INSTALLED = "DeckTerm is already installed for svc (~/apps/deckterm/shared/install.json); nothing was changed.";
+  const OFF = "Per-user isolation is not switched on in this install (DECKTERM_OS_ISOLATION=1 is not in ~/apps/deckterm/shared/.env)";
+  const SWITCH =
+    "Per-user isolation: once the first owner exists, run bash ~/apps/deckterm/current/scripts/isolation-on.sh as this account. It checks what DeckTerm checks at start-up with isolation on, writes DECKTERM_OS_ISOLATION=1 and prints the restart (DeckTerm refuses isolation while nobody owns the server).";
+  const GUIDE =
+    'Before you switch it on, read docs/install-dedicated-server.md, section 7, "Add it to a server installed without it": what to check first, and what the switch does to the terminals open now.';
+  const NNP_DROP_IN = HOME + "/.config/systemd/user/deckterm.service.d/hardening.conf";
+  /** The root step for isolation of the running release 2.0.0, for one reason. */
+  const rootStepLines = (why: string[]) => [
+    "The root step has to run first, once, as root. It is needed because:",
+    ...why.map((w) => "  - " + w),
+    "It does exactly this, and nothing else:",
+    "  - install the distribution packages tmux curl rsync",
+    "  - loginctl enable-linger svc",
+    "  - write /etc/needrestart/conf.d/deckterm.conf (its text is inside the script)",
+    "  - run scripts/broker/install-broker.sh --service-user svc (per-user isolation)",
+    "Before you run it: " + ISOLATION_ROOT_COPY + ". The commands, for an administrator:",
+    "  sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm",
+    "  cd /usr/local/src/deckterm",
+    "  sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v2.0.0/deckterm-2.0.0.tar.gz",
+    "  sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v2.0.0/SHA256SUMS",
+    "  sudo sha256sum -c SHA256SUMS",
+    "  sudo tar -xzf deckterm-2.0.0.tar.gz --strip-components=1",
+    "(On a server without internet access, or for a release that is not published on GitHub, copy the release archive and its SHA256SUMS file into that folder as root instead of the two downloads.)",
+    "Read the script first, then run:",
+    "  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user svc --isolation",
+    "(from that root-owned copy; --sudo cannot run this one, because only a person can make the copy).",
+  ];
+  const LEFT =
+    OFF +
+    ". To add it, an administrator first runs the root step below, which installs the root helper from the running release 2.0.0; then this account switches isolation on with the command after it.";
+
+  test("the helper is missing: installed, the root step for the running release, then the switch and the guide's section; nothing to run as part of the plan", () => {
+    const f = server({ state: "missing" });
+    const plan = planInstall(f, flags({ isolation: true }));
+    if (plan.status !== "root-step-needed") throw new Error("expected the root step, got " + plan.status);
+    expect(plan.rootStep.argv).toEqual(["bash", "/usr/local/src/deckterm/scripts/install-root.sh", "--user", "svc", "--isolation"]);
+    expect(plan.rootStep.note).toBe(ISOLATION_ROOT_COPY);
+    expect(plan.conditional).toBeUndefined();
+    expect(formatPlan(plan, f)).toEqual([INSTALLED, LEFT, ...rootStepLines(["the launch broker for per-user isolation is not installed"]), SWITCH, GUIDE]);
+    // The switch line is the one a new install with --isolation ends with, and
+    // the guide's section is named by its heading.
+    expect(SWITCH).toBe(H1.isolationSwitchStep());
+    expect(GUIDE).toBe(H1.ISOLATION_ADDED_LATER_GUIDE);
+    const guide = readFileSync(join(repoRoot, "docs", "install-dedicated-server.md"), "utf8");
+    expect(guide).toContain("\n### Add it to a server installed without it\n");
+    // Machine reasons the root step also fixes come first, as on a new machine.
+    const noLinger = planInstall(server({ state: "missing" }, { linger: false }), flags({ isolation: true }));
+    expect(noLinger.status === "root-step-needed" && noLinger.rootStep.missing).toEqual([
+      "lingering is off for svc (the service would stop at logout and not start at boot)",
+      "the launch broker for per-user isolation is not installed",
+    ]);
+  });
+
+  test("the helper differs from the running release's copy: the same order, plain (the switch refuses such a helper), for the running release and not this tree's", () => {
+    const f = server(differs("deckterm-broker", "deckterm-capture"));
+    const plan = planInstall(f, flags({ isolation: true }));
+    if (plan.status !== "root-step-needed") throw new Error("expected the root step, got " + plan.status);
+    expect(plan.conditional).toBeUndefined();
+    expect(formatPlan(plan, f)).toEqual([
+      INSTALLED,
+      LEFT,
+      ...rootStepLines(["the root helper installed on this server differs from the copy in the running release 2.0.0 (deckterm-broker, deckterm-capture) and is no kept release's copy"]),
+      SWITCH,
+      GUIDE,
+    ]);
+    expect(formatPlan(plan, f).join("\n")).not.toContain("1.0.0-abcdef123456");
+    // An older kept release's copy names that release.
+    const older = server({ ...differs("deckterm-broker"), kept: { release: "1.9.0", relation: "older" } });
+    const olderPlan = planInstall(older, flags({ isolation: true }));
+    expect(olderPlan.status === "root-step-needed" && olderPlan.rootStep.missing).toEqual([
+      "the root helper installed on this server is release 1.9.0's copy, older than the copy in the running release 2.0.0 (deckterm-broker)",
+    ]);
+    // The running release decides, not the tree the installer runs from.
+    const treeDiffers = server({ state: "fits" }, { helper: { owner: "this", source: differs("deckterm-broker"), running: { state: { state: "fits" }, releaseId: "2.0.0", published: true } } });
+    expect(planInstall(treeDiffers, flags({ isolation: true })).status).toBe("nothing-to-do");
+  });
+
+  test("the helper fits the running release: Nothing for an administrator, the switch and the guide's section only", () => {
+    const f = server({ state: "fits" });
+    const plan = planInstall(f, flags({ isolation: true }));
+    expect(plan.status).toBe("nothing-to-do");
+    expect(formatPlan(plan, f)).toEqual([INSTALLED, OFF + ", and the root helper on this server is the running release 2.0.0's copy, so no root step is needed.", SWITCH, GUIDE]);
+    // --sudo changes nothing then: no root step is needed.
+    expect(print(f, flags({ isolation: true, sudo: true }))).toEqual(formatPlan(plan, f));
+    // A newer kept release's copy still serves this release.
+    const newer = server({ ...differs("deckterm-broker"), kept: { release: "2.1.0", relation: "newer" } });
+    expect(print(newer, flags({ isolation: true }))).toEqual([
+      INSTALLED,
+      OFF + ", and the root helper on this server is release 2.1.0's copy, newer than the running release 2.0.0's (deckterm-broker); it still serves this release, so no root step is needed.",
+      SWITCH,
+      GUIDE,
+    ]);
+    // Nothing to compare with (no running release, or its copy cannot be read): the switch checks it.
+    for (const f2 of [server(null), server({ state: "release-unreadable" })]) {
+      expect(print(f2, flags({ isolation: true }))).toEqual([
+        INSTALLED,
+        OFF + "; the installer could not compare the root helper on this server with the running release's copy, so the switch below checks it itself.",
+        SWITCH,
+        GUIDE,
+      ]);
+    }
+  });
+
+  test("programs that fit but a helper settings file that names nobody: the root step, which writes it", () => {
+    const f = server({ state: "fits" }, {}, "unknown");
+    const plan = planInstall(f, flags({ isolation: true }));
+    expect(plan.status === "root-step-needed" && plan.rootStep.missing).toEqual([H1.HELPER_SERVES_NOBODY]);
+    expect(H1.HELPER_SERVES_NOBODY).toBe(
+      "the root helper's programs are installed, but its settings file (/etc/deckterm/broker.json) is missing or not the one its installer writes, so it serves nobody yet",
+    );
+  });
+
+  test("a helper settings file that names nobody and nothing to compare with: no promise that the root step is not needed", () => {
+    for (const f of [server(null, {}, "unknown"), server({ state: "release-unreadable" }, {}, "unknown")]) {
+      const plan = planInstall(f, flags({ isolation: true }));
+      expect(plan.status).toBe("nothing-to-do");
+      const lines = formatPlan(plan, f);
+      expect(lines).toEqual([
+        INSTALLED,
+        OFF + "; the installer could not compare the root helper on this server with the running release's copy, so the switch below checks it itself.",
+        SWITCH,
+        GUIDE,
+      ]);
+      expect(lines.join("\n")).not.toContain("no root step is needed");
+    }
+  });
+
+  test("the publish mode cloudflare-tunnel: refused with the new machine's sentence", () => {
+    const f = server({ state: "fits" }, { settings: { PORT: "4173", DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" } });
+    expect(print(f, flags({ isolation: true }))).toEqual(["DeckTerm installer: refused, nothing was changed (1 problem):", "  - " + H1.ISOLATION_TUNNEL_REFUSAL]);
+    expect(H1.ISOLATION_TUNNEL_REFUSAL).toBe("cloudflare-tunnel cannot be used with per-user isolation; use cloudflare-access");
+    // A new machine refuses the same combination with the same sentence.
+    const fresh = planInstall(facts({ helper: HELPER_FITS }), flags({ publishMode: "cloudflare-tunnel", cfTeam: undefined, cfAud: undefined, singleTenant: true, isolation: true }));
+    expect(refusals(fresh)).toContain(H1.ISOLATION_TUNNEL_REFUSAL);
+  });
+
+  test("a drop-in that sets NoNewPrivileges: refused with the new machine's sentence", () => {
+    const f = server({ state: "fits" }, { noNewPrivilegesDropIns: [NNP_DROP_IN] });
+    const line =
+      "per-user isolation needs sudo from the service, but a drop-in sets NoNewPrivileges for deckterm.service: ~/.config/systemd/user/deckterm.service.d/hardening.conf. Remove that line or choose no isolation";
+    expect(print(f, flags({ isolation: true }))).toEqual(["DeckTerm installer: refused, nothing was changed (1 problem):", "  - " + line]);
+    expect(refusals(planInstall(facts({ helper: HELPER_FITS, noNewPrivilegesDropIns: [NNP_DROP_IN] }), flags({ isolation: true })))).toContain(line);
+  });
+
+  test("a root helper of another account: refused, no root step, whatever the programs' state", () => {
+    for (const state of [{ state: "missing" as const }, { state: "fits" as const }, differs("deckterm-broker")]) {
+      const plan = planInstall(server(state, {}, "other"), flags({ isolation: true }));
+      expect(plan.status).toBe("refused");
+      expect(refusals(plan)).toEqual([H1.HELPER_OTHER_ACCOUNT_NEW]);
+      expect(plan.status === "refused" && plan.rootStep).toBeNull();
+    }
+  });
+
+  test("a helper settings file that cannot be read: refused, no root step", () => {
+    for (const state of [{ state: "missing" as const }, { state: "fits" as const }, differs("deckterm-broker")]) {
+      const f = server(state, {}, "unreadable");
+      const plan = planInstall(f, flags({ isolation: true }));
+      expect(formatPlan(plan, f)).toEqual(["DeckTerm installer: refused, nothing was changed (1 problem):", "  - " + H1.HELPER_SETTINGS_UNREADABLE]);
+      expect(plan.status === "refused" && plan.rootStep).toBeNull();
+    }
+  });
+
+  test("--sudo with a root step needed: refused with the new machine's sentence, the root step printed for a person", () => {
+    const f = server({ state: "missing" });
+    const plan = planInstall(f, flags({ isolation: true, sudo: true }));
+    expect(refusals(plan)).toEqual([H1.ISOLATION_SUDO_REFUSAL]);
+    expect(H1.ISOLATION_SUDO_REFUSAL).toBe("--sudo cannot run this root step: " + ISOLATION_ROOT_COPY + ". Run it yourself from that copy, then run this installer again without --sudo");
+    expect(formatPlan(plan, f)).toEqual(["DeckTerm installer: refused, nothing was changed (1 problem):", "  - " + H1.ISOLATION_SUDO_REFUSAL, ...rootStepLines(["the launch broker for per-user isolation is not installed"])]);
+    expect(refusals(planInstall(facts(), flags({ isolation: true, sudo: true })))).toContain(H1.ISOLATION_SUDO_REFUSAL);
+  });
+
+  test("every refusal at once", () => {
+    const f = server({ state: "missing" }, { settings: { PORT: "4173", DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" }, noNewPrivilegesDropIns: [NNP_DROP_IN] }, "other");
+    const plan = planInstall(f, flags({ isolation: true, sudo: true }));
+    expect(refusals(plan)).toHaveLength(3);
+    expect(refusals(plan)[0]).toBe(H1.ISOLATION_TUNNEL_REFUSAL);
+    expect(refusals(plan)[1]).toContain("NoNewPrivileges");
+    expect(refusals(plan)[2]).toBe(H1.HELPER_OTHER_ACCOUNT_NEW);
+  });
+
+  test("the same servers without --isolation print exactly today's three Nothing to do lines", () => {
+    const servers = [
+      server({ state: "missing" }),
+      server(differs("deckterm-broker")),
+      server({ state: "fits" }),
+      server(null),
+      server({ state: "fits" }, {}, "unknown"),
+      server({ state: "fits" }, {}, "other"),
+      server({ state: "fits" }, {}, "unreadable"),
+      server({ state: "fits" }, { settings: { PORT: "4173", DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" } }),
+      server({ state: "fits" }, { noNewPrivilegesDropIns: [NNP_DROP_IN] }),
+    ];
+    for (const f of servers) {
+      expect(print(f, flags())).toEqual(NOTHING_TO_DO);
+      expect(print(f, flags({ sudo: true }))).toEqual(NOTHING_TO_DO);
+    }
+  });
+
+  test("a settings file that switches isolation on, or that cannot be read: as before", () => {
+    // Isolation on: the command-line option does not count, the settings file decides.
+    const on = server(differs("deckterm-broker"), { settings: { ...plainSettings, DECKTERM_OS_ISOLATION: "1" } });
+    expect(print(on, flags({ isolation: true }))).toEqual(print(on, flags()));
+    expect(print(on, flags()).at(-1)).toBe(H1.INSTALLED_AFTER_ROOT_STEP);
+    const onFits = server({ state: "fits" }, { settings: { ...plainSettings, DECKTERM_OS_ISOLATION: "1" } });
+    expect(print(onFits, flags({ isolation: true }))).toEqual(NOTHING_TO_DO);
+    // A settings file that exists but could not be read: the installer cannot tell, so as before.
+    expect(print(server({ state: "missing" }, { settings: null }), flags({ isolation: true }))).toEqual(NOTHING_TO_DO);
   });
 });

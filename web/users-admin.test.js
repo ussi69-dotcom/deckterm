@@ -690,8 +690,60 @@ test("Cloudflare Access mode: Add a person by the ID from Cloudflare Access, no 
   expect(shown).not.toContain(">subject_required<");
 });
 
+test("adding a person in Cloudflare Access mode: the page checks the ID like the server, and refuses a pasted e-mail", async () => {
+  const uuid = "1f6b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+  // A UUID builds the same payload as before.
+  expect(buildAccessInvitePayload({ subject: ` ${uuid} `, role: "member" })).toEqual({
+    ok: true,
+    payload: { provider: "cloudflare_access", subject: uuid, email: undefined, displayName: undefined, role: "member" },
+  });
+  // 128 characters are accepted, 129 are not.
+  expect(buildAccessInvitePayload({ subject: "x".repeat(128) }).ok).toBe(true);
+  expect(buildAccessInvitePayload({ subject: "x".repeat(129) })).toEqual({ ok: false, reason: "subject_invalid" });
+  // A space, a tab, a line break, a control character or a non-ASCII letter.
+  for (const subject of ["ab cd", "ab\tcd", "ab\ncd", "ab\u0001cd", "ab\u007fcd", "caf\u00e9"]) {
+    expect(buildAccessInvitePayload({ subject })).toEqual({ ok: false, reason: "subject_invalid" });
+  }
+  // An "@" is the pasted e-mail, checked before the general rule.
+  expect(buildAccessInvitePayload({ subject: "person@example.com" })).toEqual({
+    ok: false,
+    reason: "subject_is_email",
+  });
+  expect(buildAccessInvitePayload({ subject: "a b@example.com" })).toEqual({
+    ok: false,
+    reason: "subject_is_email",
+  });
+
+  // Refused before anything is sent, shown as a sentence like the others.
+  for (const [subject, reason, words] of [
+    ["person@example.com", "subject_is_email", "That is an e-mail address, not the ID."],
+    ["not an id", "subject_invalid", "That is not an ID from Cloudflare Access."],
+  ]) {
+    const refused = recordingFetch();
+    const controller = new UsersAdminController({
+      fetchImpl: refused.fetchImpl,
+      currentUser: { id: "anonymous", role: "owner", disabled: false },
+    });
+    await controller.handleInvite(inviteForm({ subject, role: "member" }));
+    expect(refused.calls).toEqual([]);
+    expect(controller.error).toBe(reason);
+    const shown = usersAdminHtml(
+      buildUsersView({ currentUser: { id: "anonymous", role: "owner", disabled: false } }),
+      { error: controller.error },
+    );
+    expect(shown).toContain(words);
+    expect(shown).not.toContain(`>${reason}<`);
+  }
+});
+
 test("the refusals of adding a person in Cloudflare Access mode have sentences", () => {
   expect(describeUsersError("subject_required")).toBe("Enter the person's ID.");
+  expect(describeUsersError("subject_invalid")).toBe(
+    "That is not an ID from Cloudflare Access. The ID is one word of at most 128 characters, without spaces; copy it from the person's 'You do not have a DeckTerm account yet' card.",
+  );
+  expect(describeUsersError("subject_is_email")).toBe(
+    "That is an e-mail address, not the ID. DeckTerm recognises a person by the ID on their 'You do not have a DeckTerm account yet' card; ask them to copy it from there.",
+  );
   expect(describeUsersError("issuer_not_configured")).toBe(
     "This server has no Cloudflare Access team name set (CF_ACCESS_TEAM_NAME), so it cannot add people. An administrator of the server sets it in the settings file and restarts DeckTerm.",
   );

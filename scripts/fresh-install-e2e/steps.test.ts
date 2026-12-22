@@ -14,7 +14,7 @@ import { redirectedEntraUrl } from "./entra-redirect-preload";
 import { uncoveredTests } from "../check-test-census";
 import { brokerVersionDoctorCheck } from "../../backend/onboarding-doctor";
 import { notInvitedPageHtml } from "../../backend/services/oidc-routes";
-import { CHECKOUT_COPY_SENTENCE, INSTALLED_AFTER_ROOT_STEP, ISOLATION_ON_COMMAND, ISOLATION_ROOT_COPY, ROOT_OWNED_RELEASE_EXAMPLE } from "../install";
+import { CHECKOUT_COPY_SENTENCE, INSTALLED_AFTER_ROOT_STEP, ISOLATION_ADDED_LATER_GUIDE, ISOLATION_ON_COMMAND, ISOLATION_ROOT_COPY, ROOT_OWNED_RELEASE_EXAMPLE } from "../install";
 import { DETACHED_PROGRAMS_LINE, NO_OWNER_REFUSAL, REFUSED_LEAD, RESTART_LEAD, nothingToDoLine, openTerminalLines, switchedOnLine, terminalsLine } from "../isolation-on";
 import { ROOT_HELPER_PROGRAMS } from "../root-helper-check";
 import {
@@ -1412,5 +1412,155 @@ describe("the first upgrade of the company install (rounds 2 and 3)", () => {
     expect(u22).not.toContain("WORKAROUND");
     expect(u22.indexOf('"isolation-doctor-before-restart.txt"')).toBeLessThan(u22.indexOf("await as(restart.argv"));
     expect(u22.indexOf("await as(restart.argv")).toBeLessThan(u22.indexOf('"isolation-doctor-after-restart.txt"'));
+  });
+});
+
+// Per-user isolation added to an install made without it (job
+// fresh-install-isolation-later): the same privileged file, steps L01 to L99.
+describe("per-user isolation added later", () => {
+  const tenant = "5d0c9e3a-7b21-4f6e-9a8d-2c4b6e8f0a13";
+  const client = "b7e1a2c3-4d5f-4061-8a7b-9c0d1e2f3a4b";
+  const keyFile = HOME + "/" + S.SIGN_IN_FILES_FOLDER + "/" + S.SIGN_IN_KEY_FILE;
+  const certFile = HOME + "/" + S.SIGN_IN_FILES_FOLDER + "/" + S.SIGN_IN_CERT_FILE;
+  const plainArgs = () => S.signinInstallerArgs({ origin: PUBLIC_ORIGIN, tenant, client, keyFile, certFile });
+  const checked = { companySignIn: { problems: [] }, packageVersion: "1.0.0-rc.3" } as Partial<InstallFacts>;
+  const installedParts = { installRecord: true, settingsFile: true, currentLink: true, unitFile: true };
+  type Helper = NonNullable<InstallFacts["helper"]>;
+  /** The installed company server without isolation, its running release a
+   *  checkout's (the pass installs from git archive of the commit). */
+  const server = (state: Helper["source"], owner: Helper["owner"]) =>
+    freshFacts(
+      {
+        ...afterRootStep,
+        ...checked,
+        settings: { PORT: "4173", DECKTERM_PUBLISH_MODE: "nginx", DECKTERM_OIDC_REQUIRED: "1" },
+        helper: { owner, source: { state: "fits" }, running: { state, releaseId: "1.0.0-rc.3", published: false } },
+      },
+      installedParts,
+    );
+  const source = readFileSync(join(import.meta.dir, "isolation.e2e.test.ts"), "utf8");
+
+  test("its steps L01 to L17 and the closing L99, each named once, inside its own job's 15 minutes", () => {
+    const ids = S.ISOLATION_LATER_PHASES.map((p) => p.id);
+    expect(ids).toEqual([...Array.from({ length: 17 }, (_, i) => "L" + String(i + 1).padStart(2, "0")), S.ISOLATION_LATER_CLOSING_STEP]);
+    expect(ids.at(-1)).toBe("L99");
+    expect(new Set(S.ISOLATION_LATER_PHASES.map((p) => p.title)).size).toBe(S.ISOLATION_LATER_PHASES.length);
+    for (const p of S.ISOLATION_LATER_PHASES) expect(p.expectedSeconds).toBeLessThanOrEqual(p.limitSeconds);
+    const limits = [PREFLIGHT, ...S.ISOLATION_LATER_PHASES].reduce((sum, p) => sum + p.limitSeconds, 0);
+    expect(limits).toBe(765);
+    expect(limits + JOB_OVERHEAD_SECONDS).toBeLessThanOrEqual(S.ISOLATION_LATER_JOB_LIMIT_SECONDS);
+    expect(S.listIsolationLaterSteps().at(-1)).toContain("fresh-install-isolation-later");
+    expect(S.listIsolationLaterSteps().at(-1)).toContain("inside the job's 15 min");
+    expect(() => S.isolationLaterPhase("L98")).toThrow();
+    // No other pass uses the letter L, and the new pass uses no U or I.
+    const others = [...PHASES, ...S.SIGNIN_PHASES, ...S.RESTORE_PHASES, ...S.GUIDE_PHASES, ...S.ISOLATION_PHASES].map((p) => p.id);
+    expect(others.some((id) => id.startsWith("L"))).toBe(false);
+    expect(ids.some((id) => id.startsWith("U") || id.startsWith("I"))).toBe(false);
+  });
+
+  test("the privileged isolation test defines every L step once, in order, armed only by its own mark; the U steps are as they were", () => {
+    expect([...source.matchAll(/^laterStep\(\n?\s*"(L\d{2})"/gm)].map((m) => m[1])).toEqual(S.ISOLATION_LATER_PHASES.map((p) => p.id));
+    expect([...source.matchAll(/^step\(\n?\s*"(U\d{2})"/gm)].map((m) => m[1])).toEqual(S.ISOLATION_PHASES.map((p) => p.id));
+    expect(source).toContain('process.env.FRESH_INSTALL_E2E === "isolation-later"');
+    // Each pass defines only its own steps.
+    expect(source).toContain('if (SCENARIO !== "isolation") return;');
+    expect(source).toContain('if (SCENARIO !== "isolation-later") return;');
+  });
+
+  test("a sixth CI job runs run.sh --isolation-later on its own machine, with the isolation job's runner, set-up and dependency", () => {
+    const ci = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+    const jobOf = (name: string) => {
+      const start = ci.indexOf("\n  " + name + ":\n");
+      expect(start).toBeGreaterThan(0);
+      const rest = ci.slice(start + 1);
+      const next = rest.slice(1).search(/\n {2}[a-z][\w-]*:\n/);
+      return next < 0 ? rest : rest.slice(0, next + 1);
+    };
+    const job = jobOf("fresh-install-isolation-later");
+    expect(job).toContain("needs: unit");
+    expect(job).toContain("runs-on: ubuntu-24.04");
+    expect(job).toContain("timeout-minutes: " + S.ISOLATION_LATER_JOB_LIMIT_SECONDS / 60);
+    expect(job).toContain("run: bash scripts/fresh-install-e2e/run.sh --isolation-later");
+    expect(job).toContain("if: failure()");
+    expect(job).not.toContain("apt-get");
+    // The same pinned actions and Bun as the isolation job.
+    const uses = (text: string) => text.split("\n").filter((l) => /^\s+(uses|bun-version):/.test(l)).map((l) => l.trim());
+    expect(uses(job)).toEqual(uses(jobOf("fresh-install-isolation")));
+  });
+
+  test("run.sh --isolation-later outside CI refuses as the other passes do; an extra argument gets the usage line", () => {
+    const env = { PATH: "/usr/bin:/bin", HOME: "/nonexistent", LANG: "C.UTF-8" };
+    const later = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--isolation-later"], { env });
+    expect(later.exitCode).toBe(1);
+    expect(later.stderr.toString()).toContain("throwaway GitHub-hosted machine");
+    const bogus = Bun.spawnSync(["bash", join(import.meta.dir, "run.sh"), "--isolation-later", "--extra"], { env });
+    expect(bogus.exitCode).toBe(2);
+    expect(bogus.stderr.toString()).toContain("--isolation-later");
+  });
+
+  test("the first install without --isolation: the plain root step the pass runs, and after it an install that names no switch", () => {
+    const before = freshFacts(checked);
+    const out = printed(planInstall(before, parseArgs(plainArgs())), before);
+    expect(refusalLines(out).every((line) => NO_USER_MANAGER_YET.test(line))).toBe(true);
+    expect(printedRootStep(out).user).toBe(SERVICE_ACCOUNT);
+    expect(out).not.toContain("install-broker.sh");
+    expect(() => S.printedIsolationRootStep(out)).toThrow();
+    const after = freshFacts({ ...afterRootStep, ...checked });
+    const plan = planInstall(after, parseArgs(plainArgs()));
+    expect(plan.status).toBe("ready");
+    const done = printed(plan, after);
+    expect(done).toContain("installed and running with company sign-in");
+    expect(printedTokenCommand(done)).toBe(tokenCommand(layoutFor(HOME), HOME));
+    expect(done).not.toContain("isolation-on.sh");
+  });
+
+  test("the installer with --isolation on the installed server: the lines L10 reads, the root step of the running release, the unnumbered switch line, the guide's line", () => {
+    const f = server({ state: "missing" }, "unknown");
+    const plan = planInstall(f, parseArgs(["--isolation"]));
+    expect(plan.status).toBe("root-step-needed");
+    const out = printed(plan, f);
+    const lines = S.outputLines(out).filter((l) => l !== "");
+    expect(lines.slice(0, 4)).toEqual([
+      S.installedNothingChangedLine(SERVICE_ACCOUNT),
+      S.addedLaterRootStepLine("1.0.0-rc.3"),
+      S.ROOT_STEP_FIRST_HEADING,
+      S.HELPER_MISSING_REASON,
+    ]);
+    expect(S.installedNothingChangedLine(SERVICE_ACCOUNT).startsWith(S.installedLead(SERVICE_ACCOUNT))).toBe(true);
+    const rs = S.printedIsolationRootStep(out);
+    expect(rs.archive).toBe("deckterm-1.0.0-rc.3.tar.gz");
+    expect(rs.runLine).toBe("sudo bash " + ROOT_OWNED_RELEASE_EXAMPLE + "/scripts/install-root.sh --user " + SERVICE_ACCOUNT + " --isolation");
+    const sw = S.addedLaterSwitchLine(out);
+    expect({ command: sw.command, script: sw.script }).toEqual({ command: ISOLATION_ON_COMMAND, script: "~/apps/deckterm/current/scripts/isolation-on.sh" });
+    expect(lines.slice(-2)).toEqual([sw.line, S.ADDED_LATER_GUIDE_LINE]);
+    expect(S.ADDED_LATER_GUIDE_LINE).toBe(ISOLATION_ADDED_LATER_GUIDE);
+    // The numbered reader of a new install's last lines does not take it.
+    expect(() => S.isolationSwitchLine(out)).toThrow("Per-user isolation");
+    expect(out).not.toContain(INSTALLED_AFTER_ROOT_STEP);
+  });
+
+  test("after the root step: the four lines L13 reads, and no root step", () => {
+    const f = server({ state: "fits" }, "this");
+    const plan = planInstall(f, parseArgs(["--isolation"]));
+    expect(plan.status).toBe("nothing-to-do");
+    const out = printed(plan, f);
+    expect(S.outputLines(out).filter((l) => l !== "")).toEqual([
+      S.installedNothingChangedLine(SERVICE_ACCOUNT),
+      S.addedLaterFitsLine("1.0.0-rc.3"),
+      S.addedLaterSwitchLine(out).line,
+      S.ADDED_LATER_GUIDE_LINE,
+    ]);
+    expect(out).not.toContain("The root step");
+  });
+
+  test("a switch line of any other shape is never run", () => {
+    const f = server({ state: "missing" }, "unknown");
+    const out = printed(planInstall(f, parseArgs(["--isolation"])), f);
+    const line = S.addedLaterSwitchLine(out).line;
+    expect(() => S.addedLaterSwitchLine(out.replace("isolation-on.sh as this account", "isolation-on.sh; id as this account"))).toThrow("without a number");
+    expect(() => S.addedLaterSwitchLine(out.replace("~/apps/deckterm/current/scripts/isolation-on.sh", "/tmp/isolation-on.sh"))).toThrow("without a number");
+    // The numbered line of a new install is not the added-later line.
+    expect(() => S.addedLaterSwitchLine("  3. " + line)).toThrow("without a number");
+    expect(S.isolationSwitchLine("  3. " + line).command).toBe(ISOLATION_ON_COMMAND);
   });
 });

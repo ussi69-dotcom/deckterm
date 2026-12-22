@@ -9,6 +9,11 @@
 //
 // Outcomes:
 //   "gone"    — terminal no longer in the catalog → dead overlay.
+//   "signin"  — the catalog answered 401 and the caller says that 401 means
+//               the sign-in ended on this open page (`signInEnded`: the
+//               answer was written by Cloudflare Access in front of DeckTerm,
+//               or this page's sign-in happens there). Stop; the overlay and
+//               the page's one notice say "Your sign-in has ended".
 //   "blocked" — access is locked: catalog returned 401/403, or the terminal is
 //               present but the server isn't bootstrapped (the WS-attach gate
 //               rejects permanently — if a bypass were active the socket would
@@ -21,8 +26,10 @@ function classifyReconnectFailure({
   terminalInCatalog,
   terminalEnded,
   bootstrapped,
+  signInEnded = false,
 }) {
   if (!catalogOk) {
+    if (catalogStatus === 401 && signInEnded) return "signin";
     if (catalogStatus === 401 || catalogStatus === 403) return "blocked";
     return "retry";
   }

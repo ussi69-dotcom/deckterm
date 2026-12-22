@@ -7,6 +7,21 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.17] - 2026-12-22
+
+### Added
+
+- Per-user isolation can be added to a server that was installed without it. `bash scripts/install.sh --isolation` on such a server no longer answers "Nothing to do": it changes nothing, refuses what isolation cannot work with, and prints what is left, the root step for isolation of the running release when the root helper does not fit it, then the command that switches isolation on. The install guide's section 7 has the order in "Add it to a server installed without it". Without `--isolation` the installer answers as before.
+
+### Fixed
+
+- Cloudflare Access: when a sign-in ended while a DeckTerm page was open, the page said nothing. Its background checks failed quietly, Files and Git showed general errors, and a terminal whose connection dropped ended in "Connection lost". The page now shows "Your sign-in has ended" with one action, "Reload page", which leads through Cloudflare's sign-in and back. The terminals keep running on the server, a terminal that is still connected goes on working, and a terminal that cannot reconnect because the sign-in ended says so instead of trying ten times. The notice can be closed; it comes back when something you ask for is refused. For this, the page's requests to the server now carry the header `X-Requested-With: XMLHttpRequest`, which Cloudflare Access answers with 401 instead of a redirect a page cannot follow; DeckTerm itself does not read it. Install guide, section 1.5.
+
+### Changed
+
+- Settings, Users in Cloudflare Access mode: "Add a person" and `POST /api/users` refuse an ID that cannot be one from Cloudflare Access. The ID must be 1 to 128 printable ASCII characters without a space; anything else is refused with `subject_invalid` and nothing is stored. The form also refuses an ID with an `@` in it, an e-mail address pasted by mistake, before it sends anything (`subject_is_email`). The audit row of a refused ID keeps at most its first 128 characters. People already on the list, and signing in, are unchanged. The install guide's section 1.8 says what to do with the Unix account link when a person's ID changed on a server with per-user isolation.
+- The install guide says, in section 1.5, why the public address may not open from inside the server's own network and whose matter that is, and in section 1.6 that `--owner-email` is compared exactly, capital letters included, and how to correct a different spelling.
+
 ## [1.0.0-rc.16] - 2026-12-22
 
 ### Security

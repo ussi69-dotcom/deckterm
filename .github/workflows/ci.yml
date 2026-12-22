@@ -360,3 +360,45 @@ jobs:
           name: fresh-install-isolation-logs-${{ github.run_id }}
           if-no-files-found: ignore
           path: /tmp/deckterm-fresh-install-e2e.*/*.txt
+
+  # Per-user isolation added to a server installed without it, end to end, on
+  # its own fresh VM: the company install with company sign-in WITHOUT
+  # --isolation, the first owner and a terminal the owner opens; then, in the
+  # order of docs/install-dedicated-server.md section 7 ("Add it to a server
+  # installed without it"), the installer with --isolation from the running
+  # release (it changes nothing and prints the root step for isolation), the
+  # root-owned copy and the root step exactly as printed, the installer again,
+  # the isolation switch and the restart it prints (the terminal opened before
+  # it ends), and a colleague's terminal under their own Unix account. It runs
+  # the step bodies of fresh-install-isolation; the upgrade and rollback are not
+  # repeated. 15 minutes: the step limits, the preflight and the set-up. Steps:
+  # bash scripts/fresh-install-e2e/run.sh --list
+  fresh-install-isolation-later:
+    needs: unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Install root dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run the test of per-user isolation added later
+        run: bash scripts/fresh-install-e2e/run.sh --isolation-later
+
+      # The kept outputs hold no setup token, no session cookie and no line of
+      # the private key (step L99 checks; every kept file is redacted).
+      - name: Upload fresh-install-isolation-later logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fresh-install-isolation-later-logs-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: /tmp/deckterm-fresh-install-e2e.*/*.txt

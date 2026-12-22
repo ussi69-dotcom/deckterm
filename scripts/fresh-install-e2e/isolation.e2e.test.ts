@@ -45,9 +45,21 @@
  * the tools' final words: the installed helper is named as an older (after
  * the upgrade) or newer (after the rollback) kept release's copy. A later round appends its steps after U23 and before U99.
  *
+ * The same file holds a second pass, the job fresh-install-isolation-later
+ * (FRESH_INSTALL_E2E=isolation-later, steps L01 to L99): per-user isolation
+ * added to a server installed without it (section 7, "Add it to a server
+ * installed without it"). A plain install with company sign-in, the first
+ * owner and a terminal the owner opens; then the installer with --isolation
+ * from the running release, which changes nothing and prints the root step for
+ * isolation; the root-owned copy and the root step as printed; the installer
+ * again; the switch and its restart; a colleague's terminal under their own
+ * account. Its steps call the step bodies of this pass (as functions named
+ * after what they do); the upgrade and rollback are not repeated. Each pass
+ * defines only its own steps.
+ *
  * Not part of test:unit (the test census skips *.e2e.test.ts here). Start it
- * only through scripts/fresh-install-e2e/run.sh --isolation, which refuses to
- * run outside CI.
+ * only through scripts/fresh-install-e2e/run.sh --isolation (or
+ * --isolation-later), which refuses to run outside CI.
  */
 
 import { afterAll, beforeAll, test } from "bun:test";
@@ -105,6 +117,16 @@ import {
   installedRestart,
   installerPointer,
   isolationPhase,
+  isolationLaterPhase,
+  addedLaterFitsLine,
+  addedLaterRootStepLine,
+  addedLaterSwitchLine,
+  installedNothingChangedLine,
+  printedRootStep,
+  ADDED_LATER_GUIDE_LINE,
+  HELPER_MISSING_REASON,
+  ROOT_STEP_FIRST_HEADING,
+  type Phase,
   isolationSwitchLine,
   isolationOnRefusals,
   isolationOnRestart,
@@ -152,11 +174,21 @@ import {
 
 const REPO_ROOT = join(import.meta.dir, "..", "..");
 const LOG_DIR = process.env.FRESH_INSTALL_E2E_LOG_DIR ?? "";
-// Armed only by run.sh --isolation on a GitHub-hosted machine.
+// Which pass this run is: run.sh --isolation (an install with --isolation,
+// steps U01 to U99) or run.sh --isolation-later (isolation added to an
+// install without it, steps L01 to L99). Only that pass's steps are defined.
+const SCENARIO: "isolation" | "isolation-later" = process.env.FRESH_INSTALL_E2E === "isolation-later" ? "isolation-later" : "isolation";
+// Armed only by run.sh --isolation or --isolation-later on a GitHub-hosted machine.
 const ARMED =
   process.env.GITHUB_ACTIONS === "true" &&
-  process.env.FRESH_INSTALL_E2E === "isolation" &&
+  (process.env.FRESH_INSTALL_E2E === "isolation" || process.env.FRESH_INSTALL_E2E === "isolation-later") &&
   LOG_DIR.startsWith("/");
+/** The step of this pass that reads or makes a thing a later step needs,
+ *  named in that step's message when it is missing. */
+const STEP_OF =
+  SCENARIO === "isolation"
+    ? { key: "U04", isolationRootStep: "U05", install: "U08", switchLine: "U08", owner: "U10" }
+    : { key: "L04", isolationRootStep: "L10", install: "L07", switchLine: "L10", owner: "L09" };
 const UNIT = "deckterm.service";
 // Made up for this run: lower-case GUIDs, as Entra writes them.
 const TENANT = crypto.randomUUID();
@@ -193,7 +225,12 @@ let token: string | null = null;
 let keyLines: string[] = [];
 let journalSince = "";
 let rootStep: IsolationRootStep | null = null;
-let isolationSwitch: ReturnType<typeof isolationSwitchLine> | null = null;
+type IsolationSwitchLine = { command: string; script: string };
+let isolationSwitch: IsolationSwitchLine | null = null;
+/** The added-later pass: the plain root step L05 read, and the terminal the
+ *  owner opened under the service account in L10. */
+let plainRootStep: ReturnType<typeof printedRootStep> | null = null;
+let serviceTerminal: ServiceAccountTerminal | null = null;
 const ownerJar = new Map<string, string>();
 /** Round 2: the stand-in next release (U18), the installer command the
  *  upgrade pointed to (U19) and the root step it printed (U20). */
@@ -302,13 +339,14 @@ function home(...parts: string[]): string {
 const keyFile = () => home(SIGN_IN_FILES_FOLDER, SIGN_IN_KEY_FILE);
 const certFile = () => home(SIGN_IN_FILES_FOLDER, SIGN_IN_CERT_FILE);
 
-/** The guide's company sign-in command (8.0) with --isolation (section 7). */
-function args(): string[] {
-  return [...signinInstallerArgs({ origin: PUBLIC_ORIGIN, tenant: TENANT, client: CLIENT, keyFile: keyFile(), certFile: certFile() }), "--isolation"];
+/** The guide's company sign-in command (8.0) with --isolation (section 7),
+ *  or without it (the added-later pass's first install). */
+function args(isolation = true): string[] {
+  return [...signinInstallerArgs({ origin: PUBLIC_ORIGIN, tenant: TENANT, client: CLIENT, keyFile: keyFile(), certFile: certFile() }), ...(isolation ? ["--isolation"] : [])];
 }
 
-async function installerRun(name: string, timeoutMs = 60_000): Promise<Ran> {
-  const r = await as(["bash", "scripts/install.sh", ...args()], { cwd: source, timeoutMs });
+async function installerRun(name: string, timeoutMs = 60_000, isolation = true): Promise<Ran> {
+  const r = await as(["bash", "scripts/install.sh", ...args(isolation)], { cwd: source, timeoutMs });
   installerOutputs.push(r.out);
   keep(name, r.out);
   return r;
@@ -580,14 +618,25 @@ async function runningRelease(): Promise<string> {
   return String(health.release);
 }
 
+/** One step of the install with --isolation (U01 to U99): defined only in that pass. */
 function step(id: string, body: () => Promise<void>, opts: { always?: boolean } = {}): void {
-  const p = isolationPhase(id);
+  if (SCENARIO !== "isolation") return;
+  defineStep(isolationPhase(id), body, opts);
+}
+
+/** One step of the added-later pass (L01 to L99): defined only in that pass. */
+function laterStep(id: string, body: () => Promise<void>, opts: { always?: boolean } = {}): void {
+  if (SCENARIO !== "isolation-later") return;
+  defineStep(isolationLaterPhase(id), body, opts);
+}
+
+function defineStep(p: Phase, body: () => Promise<void>, opts: { always?: boolean }): void {
   const name = stepName(p);
   test(
     name,
     async () => {
       if (!ARMED) {
-        throw new Error("not run: start this test only through scripts/fresh-install-e2e/run.sh --isolation on a throwaway CI machine");
+        throw new Error("not run: start this test only through scripts/fresh-install-e2e/run.sh --" + SCENARIO + " on a throwaway CI machine");
       }
       // A closing step (always) runs even after an earlier step broke: it
       // looks for secrets in whatever the run has produced so far.
@@ -629,7 +678,10 @@ afterAll(async () => {
 
 // ── The steps ──────────────────────────────────────────────────────────────
 
-step("U01", async () => {
+step("U01", () => createServiceAccount());
+
+/** U01 and L01: the service account, with the guide's command. */
+async function createServiceAccount(): Promise<void> {
   const existing = await run(["getent", "passwd", SERVICE_ACCOUNT], { quiet: true });
   check(existing.code !== 0, "an account named " + SERVICE_ACCOUNT + " exists already: this test needs a fresh machine");
   // The guide's command (1.1).
@@ -638,17 +690,23 @@ step("U01", async () => {
   const entry = (await run(["getent", "passwd", SERVICE_ACCOUNT], { quiet: true })).out.trim().split(":");
   account = { name: SERVICE_ACCOUNT, uid: Number(entry[2]), home: entry[5] ?? "" };
   check(Number.isInteger(account.uid) && account.uid > 0 && account.home.startsWith("/"), "the new account has no usable uid or home");
-});
+}
 
-step("U02", async () => {
+step("U02", () => installBun());
+
+/** U02 and L02: Bun, with the documented command and the version of .bun-version. */
+async function installBun(): Promise<void> {
   const pinned = readFileSync(join(REPO_ROOT, ".bun-version"), "utf8").trim();
   const r = await as(["bash", "-c", documentedBunCommand(pinned)], { cwd: me().home, timeoutMs: 25_000 });
   check(r.code === 0, failed("the documented Bun command", r));
   const version = await as([home(".bun", "bin", "bun"), "--version"], { quiet: true });
   check(version.out.trim() === pinned, "~/.bun/bin/bun reports " + JSON.stringify(version.out.trim()) + ", .bun-version pins " + pinned);
-});
+}
 
-step("U03", async () => {
+step("U03", () => unpackCommit());
+
+/** U03 and L03: the commit, from git archive, in the account's home. */
+async function unpackCommit(): Promise<void> {
   source = home("deckterm");
   check((await as(["mkdir", source], { quiet: true })).code === 0, "could not create " + source);
   const draft = join(scratch, "source.tar");
@@ -661,9 +719,12 @@ step("U03", async () => {
   check(unpacked.code === 0, failed("tar -x as the account", unpacked));
   await as(["rm", "-f", handed], { quiet: true });
   check((await as(["test", "-f", join(source, "scripts", "install.sh")], { quiet: true })).code === 0, "install.sh not found in the unpacked commit");
-});
+}
 
-step("U04", async () => {
+step("U04", () => makeKeyAndStartStandIn());
+
+/** U04 and L04: the sign-in key and certificate, and the stand-in issuer. */
+async function makeKeyAndStartStandIn(): Promise<void> {
   // The administrator's part (install guide 8.3), as the service account.
   const made = await as(["bash", "-c", signInKeyCommands()], { cwd: me().home, quiet: true, timeoutMs: 15_000 });
   check(made.code === 0, "the guide's openssl command failed (exit " + made.code + "; its output is withheld)");
@@ -684,14 +745,21 @@ step("U04", async () => {
     port: await findFreePort(),
   });
   say("the stand-in issuer for " + ENTRA_ORIGIN + " listens on " + standIn.url);
-});
+}
 
-step("U05", async () => {
-  const r = await installerRun("isolation-1-before-root-step.txt", 15_000);
+/** U05 and L05: install.sh stopped before the root step, changed nothing,
+ *  and refused nothing but the account's own systemd, which the root step
+ *  starts. */
+function stoppedBeforeRootStep(r: Ran): void {
   check(r.code === 1, failed("install.sh should stop before the root step with exit 1, but it did not", r));
   check(r.out.includes("nothing was changed"), "install.sh did not say that nothing was changed; its last lines:\n" + lastLines(r.out));
   const unexpected = refusalLines(r.out).filter((line) => !NO_USER_MANAGER_YET.test(line));
   check(unexpected.length === 0, "install.sh refused for other reasons than the missing root step: " + unexpected.join(" | "));
+}
+
+step("U05", async () => {
+  const r = await installerRun("isolation-1-before-root-step.txt", 15_000);
+  stoppedBeforeRootStep(r);
   rootStep = printedIsolationRootStep(r.out);
   check(rootStep.user === SERVICE_ACCOUNT, "the printed root step names the account " + rootStep.user);
   say(
@@ -701,9 +769,12 @@ step("U05", async () => {
   await nothingInstalled();
 });
 
-step("U06", async () => {
+step("U06", () => makeRootOwnedCopy());
+
+/** U06 and L11: the root-owned copy of the release, made exactly as the installer printed it. */
+async function makeRootOwnedCopy(): Promise<void> {
   const rs = rootStep;
-  check(rs, "step U05 read no root step");
+  check(rs, "step " + STEP_OF.isolationRootStep + " read no root step");
   // 1. The printed line that makes the root-owned folder.
   const folder = await run(["bash", "-c", rs.folderLine], { label: "as the administrator: " + rs.folderLine });
   check(folder.code === 0, failed("the printed line " + JSON.stringify(rs.folderLine), folder));
@@ -759,16 +830,10 @@ step("U06", async () => {
   const way = foldersOnTheWay(join(rs.folder, "scripts", "broker"));
   await run(["sudo", "-n", "stat", "-c", "%a %u:%g %U:%G %n", rs.script, ...way], { label: "owner and mode of the root step's script and of every folder from scripts/broker up to /" });
   await run(["sudo", "-n", "find", join(rs.folder, "scripts", "broker"), "-printf", "%m %u:%g %p\n"], { label: "owner and mode of everything in scripts/broker" });
-});
+}
 
-step("U07", async () => {
-  const rs = rootStep;
-  check(rs, "step U05 read no root step");
-  const r = await run(["bash", "-c", rs.runLine], { timeoutMs: 60_000, label: "as the administrator: " + rs.runLine });
-  keep("isolation-root-step.txt", r.out);
-  check(r.code === 0, failed("the printed root-step line " + JSON.stringify(rs.runLine), r));
-  check(r.out.includes("Installing the launch broker for per-user isolation."), "the root step did not install the root helper; its last lines:\n" + lastLines(r.out));
-  check(r.out.includes("Root step done for " + SERVICE_ACCOUNT + "."), "the root step did not end with \"Root step done for " + SERVICE_ACCOUNT + ".\"");
+/** After a root step: lingering is on and the account's own systemd answers. */
+async function lingeringAndOwnSystemd(): Promise<void> {
   const linger = await run(["loginctl", "show-user", SERVICE_ACCOUNT, "--property=Linger", "--value"], { quiet: true });
   check(linger.out.trim() === "yes", "lingering is not on for " + SERVICE_ACCOUNT + " after the root step");
   const deadline = Date.now() + 25_000;
@@ -778,6 +843,20 @@ step("U07", async () => {
     check(Date.now() < deadline, "the account's own systemd did not answer within 25 s after the root step turned lingering on");
     await Bun.sleep(1000);
   }
+}
+
+step("U07", () => runIsolationRootStep());
+
+/** U07 and L12: the printed root step for isolation, run as root from that copy. */
+async function runIsolationRootStep(): Promise<void> {
+  const rs = rootStep;
+  check(rs, "step " + STEP_OF.isolationRootStep + " read no root step");
+  const r = await run(["bash", "-c", rs.runLine], { timeoutMs: 60_000, label: "as the administrator: " + rs.runLine });
+  keep("isolation-root-step.txt", r.out);
+  check(r.code === 0, failed("the printed root-step line " + JSON.stringify(rs.runLine), r));
+  check(r.out.includes("Installing the launch broker for per-user isolation."), "the root step did not install the root helper; its last lines:\n" + lastLines(r.out));
+  check(r.out.includes("Root step done for " + SERVICE_ACCOUNT + "."), "the root step did not end with \"Root step done for " + SERVICE_ACCOUNT + ".\"");
+  await lingeringAndOwnSystemd();
   // Section 7's check of the root helper, with -n (CI has no password prompt).
   const helper = await run(["sudo", "-n", ROOT_HELPER, "check"], { label: "as the administrator: " + GUIDE_HELPER_CHECK + " (run with sudo -n)" });
   check(helper.code === 0 && /^ok$/m.test(helper.out), failed("the root helper's own check " + JSON.stringify(GUIDE_HELPER_CHECK), helper));
@@ -789,15 +868,21 @@ step("U07", async () => {
   await run(["sudo", "-n", "stat", "-c", "%a %U:%G %n", ROOT_HELPER, "/etc/deckterm/broker.json", "/etc/sudoers.d/deckterm-broker"], { label: "the root helper's installed files" });
   await as(["sudo", "-n", "-l"], { label: "as " + SERVICE_ACCOUNT + ": sudo -n -l (the rule the root step wrote)" });
   await as(["sudo", "-n", ROOT_HELPER, "check"], { label: "as " + SERVICE_ACCOUNT + ": sudo -n " + ROOT_HELPER + " check (what DeckTerm runs at start-up)" });
-});
+}
 
-step("U08", async () => {
-  const r = await installerRun("isolation-2-install.txt", 55_000);
+/** U08 and L07: install.sh installed and started DeckTerm with company
+ *  sign-in; the record, the unit, /api/health and the settings it wrote. With
+ *  --isolation it names the isolation switch (read here); without, it names none. */
+async function checkCompanyInstall(r: Ran, isolation: boolean): Promise<void> {
   check(r.code === 0, failed("install.sh with the same options", r));
   check(r.out.includes("installed and running with company sign-in"), "install.sh did not report a running install with company sign-in; its last lines:\n" + lastLines(r.out));
   tokenCommand = printedTokenCommand(r.out);
-  isolationSwitch = isolationSwitchLine(r.out);
-  check(isolationSwitch.script === "~/apps/deckterm/current/scripts/isolation-on.sh", "the installer names the isolation switch " + isolationSwitch.script + ", not the running release's scripts/isolation-on.sh");
+  if (isolation) {
+    isolationSwitch = isolationSwitchLine(r.out);
+    check(isolationSwitch.script === "~/apps/deckterm/current/scripts/isolation-on.sh", "the installer names the isolation switch " + isolationSwitch.script + ", not the running release's scripts/isolation-on.sh");
+  } else {
+    check(!r.out.includes("isolation-on.sh"), "install.sh without --isolation named the isolation switch; its last lines:\n" + lastLines(r.out));
+  }
   const record = await as(["cat", home("apps", "deckterm", "shared", "install.json")], { quiet: true });
   let parsed: unknown = null;
   try {
@@ -834,6 +919,12 @@ step("U08", async () => {
   for (const name of ["DECKTERM_OS_ISOLATION", "DECKTERM_LEGACY_NO_BOOTSTRAP", "DECKTERM_RUNTIME_ENV", "DECKTERM_TRUSTED_TEAM"]) {
     check(!(name in settings), "the settings file sets " + name + " right after the install");
   }
+}
+
+step("U08", async () => {
+  const r = await installerRun("isolation-2-install.txt", 55_000);
+  await checkCompanyInstall(r, true);
+  check(isolationSwitch, "install.sh printed no isolation line");
   // The isolation switch the installer names (U11 runs it), before anyone
   // owns the server: one refusal, the no-owner sentence, and the settings
   // file exactly as it was. Every other check it runs (the unit, the
@@ -919,7 +1010,10 @@ step("U08", async () => {
   check(after.commands.length === 1 && after.sessions.length === 0, "after the site drop-in was removed the helper call left " + after.commands.length + " sudo line(s) and " + after.sessions.length + " pam_unix(sudo:session) line(s), not one and none");
 });
 
-step("U09", async () => {
+step("U09", () => addTestOnlyPreload());
+
+/** U09 and L08: the test-only preload, through a test-only drop-in. */
+async function addTestOnlyPreload(): Promise<void> {
   if (!standIn) throw new Error("the stand-in issuer is not running");
   // TEST SCAFFOLDING, not part of the guide or of anything the installer or a
   // release ships: the service's requests to Entra go to the stand-in.
@@ -943,9 +1037,12 @@ step("U09", async () => {
   check(restart.code === 0, failed("restarting " + UNIT + " with the drop-in", restart));
   check((await unitProperty("Environment")).includes("DECKTERM_E2E_ENTRA_TO="), "the drop-in is not in effect");
   await healthy("DeckTerm with the test-only drop-in", 15_000);
-});
+}
 
-step("U10", async () => {
+step("U10", () => becomeOwner());
+
+/** U10 and L09: the first person signs in and becomes the owner with the setup token. */
+async function becomeOwner(): Promise<void> {
   if (!standIn) throw new Error("the stand-in issuer is not running");
   const walk = await walkSignIn({ base: baseUrl, publicOrigin: PUBLIC_ORIGIN, standIn, person: OWNER, jar: ownerJar });
   rememberSession(ownerJar);
@@ -953,7 +1050,7 @@ step("U10", async () => {
   check((walk.landing ?? "").startsWith("/signin"), "before setup the callback sent the browser to " + JSON.stringify(walk.landing) + ", not the sign-in page with the setup form");
   check(standIn.issuer.clientAssertions.length > 0, "the stand-in saw no signed client assertion from DeckTerm");
   // The command the installer printed (1.6), through a pseudo-terminal.
-  check(tokenCommand, "install.sh printed no token command in step U08");
+  check(tokenCommand, "install.sh printed no token command in step " + STEP_OF.install);
   const r = await as(["script", "-q", "-e", "-c", tokenCommand, "/dev/null"], { cwd: me().home, quiet: true });
   check(r.code === 0, "the printed token command exited " + r.code + " (its output is withheld: it may hold the token)");
   token = shownToken(r.out);
@@ -963,11 +1060,23 @@ step("U10", async () => {
   check(res.status === 200 && body.ok === true, "the token did not make the signed-in person the owner: " + res.status + " " + String(body.error ?? ""));
   const who = await jsonOf(await apiAs(ownerJar, "GET", "/api/auth/me"));
   check(who.role === "owner", "after setup /api/auth/me answered role " + String(who.role));
-});
+}
 
 step("U11", async () => {
+  const before = await beforeSwitch();
+  const terminal = await openServiceAccountTerminal();
+  await switchOn(before, terminal);
+});
+
+type BeforeSwitch = { sw: IsolationSwitchLine; settingsFile: string; beforeText: string };
+type ServiceAccountTerminal = { ownerTerminal: string; inside: NonNullable<ReturnType<typeof readIdentity>> };
+
+/** U11 and L14, first part: the switch line was read, the settings file does
+ *  not switch isolation on yet, and the facts that decide whether DeckTerm
+ *  reaches its root helper are printed. */
+async function beforeSwitch(): Promise<BeforeSwitch> {
   const sw = isolationSwitch;
-  check(sw, "step U08 read no isolation line from the installer");
+  check(sw, "step " + STEP_OF.switchLine + " read no isolation line from the installer");
   const settingsFile = home("apps", "deckterm", "shared", ".env");
   const beforeText = (await as(["cat", settingsFile], { quiet: true })).out;
   const before = parseEnvFile(beforeText).values;
@@ -976,6 +1085,11 @@ step("U11", async () => {
   // user service, printed before the restart that needs them.
   await showUnitFacts();
   await as(["sudo", "-n", ROOT_HELPER, "check"], { label: "as " + SERVICE_ACCOUNT + ": sudo -n " + ROOT_HELPER + " check" });
+  return { sw, settingsFile, beforeText };
+}
+
+/** U11 and L10: a terminal the owner opens while isolation is off. */
+async function openServiceAccountTerminal(): Promise<ServiceAccountTerminal> {
   // A terminal the owner opens while isolation is still off: its shell runs
   // under the service account, in DeckTerm's shared tmux server.
   const opened = await apiAs(ownerJar, "POST", "/api/terminals", { cwd: me().home, cols: 80, rows: 24 });
@@ -990,6 +1104,14 @@ step("U11", async () => {
   check(inside.uid === me().uid, "before the switch the owner's shell says uid " + inside.uid + ", not the service account's " + me().uid);
   const shellBefore = await processOwner(inside.pid);
   check(shellBefore?.uid === me().uid, "as root, the owner's shell " + inside.pid + " belongs to " + JSON.stringify(shellBefore?.line ?? null) + ", not the service account");
+  return { ownerTerminal, inside };
+}
+
+/** U11 and L14: the switch the installer named, the restart it prints, and
+ *  what the restart does: isolation on, the terminal opened before it gone. */
+async function switchOn(pre: BeforeSwitch, terminal: ServiceAccountTerminal): Promise<void> {
+  const { sw, settingsFile, beforeText } = pre;
+  const { ownerTerminal, inside } = terminal;
   // The command the installer's last line names (install guide 7, step 4),
   // as the service account: it checks what start-up checks, writes the one
   // line through the Setup panel's write and prints the restart.
@@ -1057,11 +1179,14 @@ step("U11", async () => {
   check(again.code === 0, failed(sw.command + " run again with isolation on should say Nothing to do and exit 0, but it did not", again));
   check(outputLines(again.out)[0] === ISOLATION_ON_NOTHING_TO_DO, "run again, the isolation switch said " + JSON.stringify(outputLines(again.out)[0] ?? null) + ", not " + JSON.stringify(ISOLATION_ON_NOTHING_TO_DO));
   check((await as(["cat", settingsFile], { quiet: true })).out === written, "the isolation switch run again changed the settings file");
-});
+}
 
-step("U12", async () => {
+step("U12", () => makeColleagueAccounts());
+
+/** U12 and L15: the colleagues' Unix accounts, as section 7 says. */
+async function makeColleagueAccounts(list: Colleague[] = colleagues): Promise<void> {
   await run(["grep", "-E", "^(USERGROUPS_ENAB|HOME_MODE|UMASK)", "/etc/login.defs"], { label: "what useradd does here (/etc/login.defs)" });
-  for (const c of colleagues) {
+  for (const c of list) {
     const existing = await run(["getent", "passwd", c.unix], { quiet: true });
     check(existing.code !== 0, "an account named " + c.unix + " exists already: this test needs a fresh machine");
     for (const argv of colleagueAccountCommands(c.unix)) {
@@ -1079,10 +1204,13 @@ step("U12", async () => {
     const stat = await run(["sudo", "-n", "stat", "-c", "%a %U:%G", c.home], { label: "the home of " + c.unix });
     check(stat.out.trim() === "700 " + c.unix + ":" + c.unix, "the home of " + c.unix + " is " + JSON.stringify(stat.out.trim()) + ", not 700 and its own");
   }
-});
+}
 
-step("U13", async () => {
-  for (const c of colleagues) {
+step("U13", () => addAndLinkColleagues());
+
+/** U13 and L16: each colleague signs in, is added, linked and given their home, and signs in again. */
+async function addAndLinkColleagues(list: Colleague[] = colleagues): Promise<void> {
+  for (const c of list) {
     // 8.7, step 1: the colleague signs in; DeckTerm does not know them yet.
     const first = await signIn(c.person, c.jar);
     check(first.status === 403, "colleague " + c.label + "'s first sign-in answered " + first.status + " (landing " + JSON.stringify(first.landing) + "), not the page for a person nobody added");
@@ -1121,10 +1249,13 @@ step("U13", async () => {
     const who = await jsonOf(await apiAs(c.jar, "GET", "/api/auth/me"));
     check(who.role === "member", "colleague " + c.label + " is signed in with role " + String(who.role) + ", not member");
   }
-});
+}
 
-step("U14", async () => {
-  for (const c of colleagues) {
+step("U14", () => openColleagueTerminals());
+
+/** U14 and L17: each colleague's terminal runs under their own Unix account. */
+async function openColleagueTerminals(list: Colleague[] = colleagues): Promise<void> {
+  for (const c of list) {
     const res = await apiAs(c.jar, "POST", "/api/terminals", { cwd: c.home, cols: 80, rows: 24 });
     const body = await jsonOf(res);
     check(res.status === 200 && typeof body.id === "string", "colleague " + c.label + " opening a terminal in their home answered " + res.status + " " + JSON.stringify(body.reason ?? body.error ?? null));
@@ -1147,7 +1278,7 @@ step("U14", async () => {
     await run(["sudo", "-n", "ps", "-o", "pid=,uid=,user=,cmd=", "-u", String(c.uid)], { label: "as root: every process of " + c.unix });
     await run(["sudo", "-n", "systemctl", "status", "--no-pager", "--lines=0", "deckterm-tmuxsrv-" + c.uid + ".scope"], { label: "as root: the tmux unit of " + c.unix });
   }
-});
+}
 
 step("U15", async () => {
   const [a, b] = colleagues as [Colleague, Colleague];
@@ -1502,30 +1633,171 @@ step("U23", async () => {
   await wallHolds("the rollback");
 });
 
-step(
-  "U99",
-  async () => {
-    // After an earlier break it looks for whatever the run has produced.
-    check(token || keyLines.length > 0, "neither a setup token (U10) nor the key (U04) was read, so there is nothing to look for yet");
-    if (!token) say("no setup token was read (U10 did not run), so only the key and the session cookies are looked for");
-    const sources: Array<[string, string]> = [["the job log so far", readFileSync(join(LOG_DIR, "job.log"), "utf8")]];
-    for (const name of readdirSync(LOG_DIR).filter((n) => n.endsWith(".txt")).sort()) sources.push([name, readFileSync(join(LOG_DIR, name), "utf8")]);
-    sources.push(["the installer's output as printed", installerOutputs.join("\n")]);
-    const system = await run(["sudo", "-n", "journalctl", "--no-pager", "-o", "json", "--since", journalSince], { quiet: true, timeoutMs: 8_000 });
-    check(system.code === 0, "journalctl failed (exit " + system.code + ")");
-    sources.push(["the journal (every unit and account, since the job began)", journalMessages(system.out).join("\n")]);
-    const own = await as(["journalctl", "--user", "--no-pager", "-o", "json"], { quiet: true, timeoutMs: 8_000 });
-    sources.push(["the account's own journal (journalctl --user)", journalMessages(own.out).join("\n")]);
-    const helperLog = await run(["sudo", "-n", "cat", "/var/log/deckterm-broker.log"], { quiet: true });
-    sources.push(["the root helper's log", helperLog.out]);
-    say("looked for the token, the key and " + sessionValues.length + " session cookie(s) in: " + sources.map(([name, text]) => name + " (" + text.length + " characters)").join(", "));
-    const cookies = sessionValues.map((value, i): [string, string] => ["session cookie " + (i + 1), value]);
-    const leaks = sources.flatMap(([name, text]) => [
-      ...(token ? secretTraces(text, token).map((trace) => name + " holds " + trace) : []),
-      ...(keyLines.some((line) => text.includes(line)) ? [name + " holds a line of the private key"] : []),
-      ...valueTraces(text, cookies).map((what) => name + " holds " + what),
-    ]);
-    check(leaks.length === 0, "a secret leaked: " + leaks.join("; "));
-  },
-  { always: true },
-);
+step("U99", () => noSecretLeaked(), { always: true });
+
+/** U99 and L99: no secret in the job log, the kept outputs, the installer's
+ *  output, the journals or the root helper's log. */
+async function noSecretLeaked(): Promise<void> {
+  // After an earlier break it looks for whatever the run has produced.
+  check(token || keyLines.length > 0, "neither a setup token (" + STEP_OF.owner + ") nor the key (" + STEP_OF.key + ") was read, so there is nothing to look for yet");
+  if (!token) say("no setup token was read (" + STEP_OF.owner + " did not run), so only the key and the session cookies are looked for");
+  const sources: Array<[string, string]> = [["the job log so far", readFileSync(join(LOG_DIR, "job.log"), "utf8")]];
+  for (const name of readdirSync(LOG_DIR).filter((n) => n.endsWith(".txt")).sort()) sources.push([name, readFileSync(join(LOG_DIR, name), "utf8")]);
+  sources.push(["the installer's output as printed", installerOutputs.join("\n")]);
+  const system = await run(["sudo", "-n", "journalctl", "--no-pager", "-o", "json", "--since", journalSince], { quiet: true, timeoutMs: 8_000 });
+  check(system.code === 0, "journalctl failed (exit " + system.code + ")");
+  sources.push(["the journal (every unit and account, since the job began)", journalMessages(system.out).join("\n")]);
+  const own = await as(["journalctl", "--user", "--no-pager", "-o", "json"], { quiet: true, timeoutMs: 8_000 });
+  sources.push(["the account's own journal (journalctl --user)", journalMessages(own.out).join("\n")]);
+  const helperLog = await run(["sudo", "-n", "cat", "/var/log/deckterm-broker.log"], { quiet: true });
+  sources.push(["the root helper's log", helperLog.out]);
+  say("looked for the token, the key and " + sessionValues.length + " session cookie(s) in: " + sources.map(([name, text]) => name + " (" + text.length + " characters)").join(", "));
+  const cookies = sessionValues.map((value, i): [string, string] => ["session cookie " + (i + 1), value]);
+  const leaks = sources.flatMap(([name, text]) => [
+    ...(token ? secretTraces(text, token).map((trace) => name + " holds " + trace) : []),
+    ...(keyLines.some((line) => text.includes(line)) ? [name + " holds a line of the private key"] : []),
+    ...valueTraces(text, cookies).map((what) => name + " holds " + what),
+  ]);
+  check(leaks.length === 0, "a secret leaked: " + leaks.join("; "));
+}
+
+// ── The added-later pass (job fresh-install-isolation-later) ──────────────
+//
+// Per-user isolation added to a server installed without it, in the order
+// of section 7, "Add it to a server installed without it". The steps call the
+// bodies of the steps above; what is new here is the order and the
+// installer's answer on an installed server.
+
+/** The installer with --isolation from the running release, as the guide's
+ *  section runs it (and as upgrade.sh names it), as the service account. */
+async function installedIsolationRun(name: string): Promise<Ran> {
+  const installer = home("apps", "deckterm", "current", "scripts", "install.sh");
+  const r = await as(["bash", installer, "--isolation"], {
+    cwd: me().home,
+    timeoutMs: 15_000,
+    label: "as " + SERVICE_ACCOUNT + ": bash ~/apps/deckterm/current/scripts/install.sh --isolation",
+  });
+  installerOutputs.push(r.out);
+  keep(name, r.out);
+  return r;
+}
+
+/** The settings file's text and mode, to show that a run changed nothing. */
+async function settingsSnapshot(): Promise<{ text: string; mode: string }> {
+  const settingsFile = home("apps", "deckterm", "shared", ".env");
+  return {
+    text: (await as(["cat", settingsFile], { quiet: true })).out,
+    mode: (await as(["stat", "-c", "%a", settingsFile], { quiet: true })).out.trim(),
+  };
+}
+
+laterStep("L01", () => createServiceAccount());
+laterStep("L02", () => installBun());
+laterStep("L03", () => unpackCommit());
+laterStep("L04", () => makeKeyAndStartStandIn());
+
+laterStep("L05", async () => {
+  const r = await installerRun("later-1-before-root-step.txt", 15_000, false);
+  stoppedBeforeRootStep(r);
+  // Without --isolation: the plain root step, the one root script copied
+  // into /root and that copy run; nothing of the root helper.
+  plainRootStep = printedRootStep(r.out);
+  check(plainRootStep.user === SERVICE_ACCOUNT, "the printed root step names the account " + plainRootStep.user);
+  check(plainRootStep.script === join(source, "scripts", "install-root.sh"), "the printed root step copies " + plainRootStep.script + ", not this tree's script");
+  check(!r.out.includes("install-broker.sh"), "install.sh without --isolation printed a root step that installs the root helper; its last lines:\n" + lastLines(r.out));
+  say("the installer printed, for the administrator:\n" + plainRootStep.lines.map((l) => "    " + l).join("\n"));
+  await nothingInstalled();
+});
+
+laterStep("L06", async () => {
+  const root = plainRootStep;
+  check(root, "step L05 read no root step");
+  // Exactly the two printed lines, as an administrator types them.
+  for (const line of root.lines) {
+    const r = await run(["bash", "-c", line], { timeoutMs: 60_000, label: "as the administrator: " + line });
+    check(r.code === 0, failed("the printed root-step line " + JSON.stringify(line), r));
+  }
+  await lingeringAndOwnSystemd();
+});
+
+laterStep("L07", async () => {
+  const r = await installerRun("later-2-install.txt", 55_000, false);
+  await checkCompanyInstall(r, false);
+});
+
+laterStep("L08", () => addTestOnlyPreload());
+laterStep("L09", () => becomeOwner());
+
+laterStep("L10", async () => {
+  // A terminal the owner opens while isolation is off: its shell runs under
+  // the service account. The switch (L14) must name it and its restart end it.
+  serviceTerminal = await openServiceAccountTerminal();
+  const before = await settingsSnapshot();
+  const release = await runningRelease();
+  const r = await installedIsolationRun("later-3-installer-isolation.txt");
+  check(r.code === 1, failed("on the installed server the installer with --isolation should stop with exit 1 and the root step for isolation, but it did not", r));
+  const lines = outputLines(r.out).filter((l) => l !== "");
+  const first = lines.slice(0, 6).map((l) => "    " + l).join("\n");
+  const expectedHead = [installedNothingChangedLine(SERVICE_ACCOUNT), addedLaterRootStepLine(release), ROOT_STEP_FIRST_HEADING];
+  expectedHead.forEach((expected, i) => {
+    check(lines[i] === expected, "the installer's line " + (i + 1) + " is " + JSON.stringify(lines[i] ?? null) + ", not " + JSON.stringify(expected) + "; its first lines:\n" + first);
+  });
+  // The reasons under the heading, up to the list of what the step does.
+  const doesAt = lines.indexOf("It does exactly this, and nothing else:");
+  const reasons = doesAt > 3 ? lines.slice(3, doesAt) : [];
+  check(reasons.includes(HELPER_MISSING_REASON), "the installer's reasons for the root step are " + JSON.stringify(reasons) + ", without " + JSON.stringify(HELPER_MISSING_REASON) + "; its first lines:\n" + first);
+  if (reasons.length > 1) say("the installer names other reasons beside the root helper: " + reasons.filter((l) => l !== HELPER_MISSING_REASON).join(" | "));
+  // The root step for isolation of the running release, read as U05 reads it.
+  rootStep = printedIsolationRootStep(r.out);
+  check(rootStep.user === SERVICE_ACCOUNT, "the printed root step names the account " + rootStep.user);
+  check(rootStep.archive === "deckterm-" + release + ".tar.gz", "the printed unpack line names " + rootStep.archive + ", not the archive of the running release " + release);
+  // Then the switch line without a number, and the guide's line, last.
+  const sw = addedLaterSwitchLine(r.out);
+  check(sw.script === "~/apps/deckterm/current/scripts/isolation-on.sh", "the installer names the isolation switch " + sw.script + ", not the running release's scripts/isolation-on.sh");
+  check(lines.at(-2) === sw.line && lines.at(-1) === ADDED_LATER_GUIDE_LINE, "the installer's last two lines are not the switch line and the guide's line; they are:\n" + lines.slice(-2).map((l) => "    " + l).join("\n"));
+  isolationSwitch = { command: sw.command, script: sw.script };
+  // Nothing changed: the settings file as it was, and no root helper.
+  const after = await settingsSnapshot();
+  check(after.text === before.text, "the installer with --isolation changed the settings file");
+  check(after.mode === before.mode, "the installer with --isolation changed the settings file's mode (" + before.mode + " before, " + after.mode + " after)");
+  check((await run(["sudo", "-n", "test", "-e", ROOT_HELPER], { quiet: true })).code !== 0, "a root helper is installed at " + ROOT_HELPER + " although no root step for isolation has run");
+  say(
+    "the installer printed, for the administrator:\n" +
+      [rootStep.folderLine, rootStep.cdLine, rootStep.checkLine, rootStep.unpackLine, rootStep.runLine].map((l) => "    " + l).join("\n") +
+      "\nand for this account: " + sw.command,
+  );
+});
+
+laterStep("L11", () => makeRootOwnedCopy());
+laterStep("L12", () => runIsolationRootStep());
+
+laterStep("L13", async () => {
+  const before = await settingsSnapshot();
+  const release = await runningRelease();
+  const r = await installedIsolationRun("later-4-installer-isolation-again.txt");
+  check(r.code === 0, failed("after the root step the installer with --isolation should exit 0 (no root step needed), but it did not", r));
+  const sw = addedLaterSwitchLine(r.out);
+  check(sw.command === isolationSwitch?.command, "the installer now names the switch " + JSON.stringify(sw.command) + ", not the one of step L10");
+  const lines = outputLines(r.out).filter((l) => l !== "");
+  const expected = [installedNothingChangedLine(SERVICE_ACCOUNT), addedLaterFitsLine(release), sw.line, ADDED_LATER_GUIDE_LINE];
+  check(
+    lines.length === expected.length && expected.every((line, i) => lines[i] === line),
+    "the installer printed:\n" + lines.map((l) => "    " + l).join("\n") + "\nnot these four lines:\n" + expected.map((l) => "    " + l).join("\n"),
+  );
+  const after = await settingsSnapshot();
+  check(after.text === before.text && after.mode === before.mode, "the installer with --isolation run again changed the settings file");
+});
+
+laterStep("L14", async () => {
+  const terminal = serviceTerminal;
+  check(terminal, "step L10 opened no terminal under the service account");
+  const before = await beforeSwitch();
+  await switchOn(before, terminal);
+});
+
+// One colleague is enough to show a terminal under a linked account.
+laterStep("L15", () => makeColleagueAccounts([colleagues[0]!]));
+laterStep("L16", () => addAndLinkColleagues([colleagues[0]!]));
+laterStep("L17", () => openColleagueTerminals([colleagues[0]!]));
+
+laterStep("L99", () => noSecretLeaked(), { always: true });

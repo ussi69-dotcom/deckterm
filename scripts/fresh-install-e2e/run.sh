@@ -23,6 +23,11 @@
 #                                                  first command to a colleague's terminal
 #                                                  under their own account
 #                                                  (isolation.e2e.test.ts), on its own machine
+#   bash scripts/fresh-install-e2e/run.sh --isolation-later CI only: per-user isolation
+#                                                  added to a company install made without
+#                                                  it, in the order of the guide's section 7
+#                                                  (isolation.e2e.test.ts, steps L01-L99),
+#                                                  on its own machine
 #   bash scripts/fresh-install-e2e/run.sh --list   prints the steps and their time
 #                                                  budgets; changes nothing
 #
@@ -50,9 +55,12 @@ elif [[ "${1:-}" == "--guide" && $# -eq 1 ]]; then
 elif [[ "${1:-}" == "--isolation" && $# -eq 1 ]]; then
   pass=isolation
   shift
+elif [[ "${1:-}" == "--isolation-later" && $# -eq 1 ]]; then
+  pass=isolation-later
+  shift
 fi
 if [[ $# -ne 0 ]]; then
-  echo "usage: bash scripts/fresh-install-e2e/run.sh [--signin | --restore | --guide | --isolation | --list]" >&2
+  echo "usage: bash scripts/fresh-install-e2e/run.sh [--signin | --restore | --guide | --isolation | --isolation-later | --list]" >&2
   exit 2
 fi
 
@@ -80,7 +88,7 @@ if getent passwd deckterm >/dev/null; then
   die "an account named deckterm exists already: this test needs a fresh machine"
 fi
 say "systemd state: $(systemctl is-system-running 2>/dev/null || true)"
-if [[ "$pass" == "isolation" ]]; then
+if [[ "$pass" == "isolation" || "$pass" == "isolation-later" ]]; then
   # The root step with --isolation installs the root helper (python3, visudo),
   # and the root helper starts each person's programs with sudo systemd-run
   # --scope: a host without them is a host problem, not an installer problem.
@@ -143,6 +151,11 @@ fi
 if [[ "$pass" == "isolation" ]]; then
   say "U01-U17, U99 the company install with per-user isolation, step by step"
   export FRESH_INSTALL_E2E=isolation FRESH_INSTALL_E2E_LOG_DIR="$LOG_DIR"
+  exec bun test --timeout 300000 ./scripts/fresh-install-e2e/isolation.e2e.test.ts
+fi
+if [[ "$pass" == "isolation-later" ]]; then
+  say "L01-L17, L99 per-user isolation added to a company install made without it, step by step"
+  export FRESH_INSTALL_E2E=isolation-later FRESH_INSTALL_E2E_LOG_DIR="$LOG_DIR"
   exec bun test --timeout 300000 ./scripts/fresh-install-e2e/isolation.e2e.test.ts
 fi
 say "01-21 the documented install, step by step"

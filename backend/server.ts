@@ -149,6 +149,10 @@ import {
   type OidcSignInClient,
 } from "./services/oidc-routes";
 import { createOidcClient } from "./services/oidc-client";
+import {
+  ACCESS_SUBJECT_MAX_LENGTH,
+  checkAccessSubject,
+} from "./services/access-subject";
 import { createSigninLimits } from "./services/signin-limits";
 import { lookupSession } from "./services/auth-sessions";
 import {
@@ -11892,7 +11896,11 @@ export function createWebApp(
         : "";
     const auditIdentity = oidcConfig
       ? { provider, issuer: oidcConfig.issuer, objectId: objectId.slice(0, 64) }
-      : { provider, issuer, subject };
+      : {
+          provider,
+          issuer,
+          subject: subject.slice(0, ACCESS_SUBJECT_MAX_LENGTH),
+        };
 
     const deny = (reason: string, status: 400 | 409 = 400) => {
       writeAuditEvent(state.db, {
@@ -11927,8 +11935,14 @@ export function createWebApp(
       if (provider !== "cloudflare_access") {
         return deny("provider_not_supported");
       }
-      if (!subject) {
+      // The ID the owner typed (services/access-subject.ts): 1 to 128
+      // printable ASCII characters without a space. Creation only.
+      const subjectCheck = checkAccessSubject(subject);
+      if (subjectCheck === "required") {
         return deny("subject_required");
+      }
+      if (subjectCheck === "invalid") {
+        return deny("subject_invalid");
       }
       // The issuer is the configured team name, as for company sign-in: a
       // request may leave it out, and one that names another team is refused.

@@ -310,6 +310,73 @@ test("POST /api/users rejects an empty subject", async () => {
   expect(body.reason).toBe("subject_required");
 });
 
+// The ID rule (services/access-subject.ts): 1 to 128 printable ASCII
+// characters without a space, checked when the owner adds a person.
+function countRows(table: "users" | "auth_identities", where: string, ...params: unknown[]): number {
+  const db = new Database(join(stateDir, "deckterm.db"), { readonly: true });
+  try {
+    const row = db
+      .query(`select count(*) as n from ${table} where ${where}`)
+      .get(...(params as any[])) as { n: number };
+    return row.n;
+  } finally {
+    db.close();
+  }
+}
+
+test("POST /api/users refuses an ID that breaks the rule with 400 subject_invalid, stores nothing and audits at most 128 characters", async () => {
+  const usersBefore = countRows("users", "1 = 1");
+  const identitiesBefore = countRows("auth_identities", "1 = 1");
+  const tooLong = "L".repeat(500);
+  const subjects = [
+    tooLong,
+    "x".repeat(129),
+    "two words",
+    "tab\there",
+    "line\nbreak",
+    "bell\u0007",
+    "caf\u00e9",
+  ];
+  for (const subject of subjects) {
+    const { res, body } = await invite("member", subject);
+    expect(res.status).toBe(400);
+    expect(body.reason).toBe("subject_invalid");
+    expect(countRows("auth_identities", "provider_subject = ?", subject)).toBe(0);
+  }
+  expect(countRows("users", "1 = 1")).toBe(usersBefore);
+  expect(countRows("auth_identities", "1 = 1")).toBe(identitiesBefore);
+
+  const rows = queryAudit(
+    "action = ? and decision = ? and reason = ?",
+    "users.create",
+    "deny",
+    "subject_invalid",
+  );
+  expect(rows.length).toBe(7);
+  for (const row of rows) {
+    expect(String(row.data_json)).not.toContain("L".repeat(129));
+    const data = JSON.parse(String(row.data_json));
+    expect(typeof data.subject).toBe("string");
+    expect(data.subject.length).toBeLessThanOrEqual(128);
+  }
+  // Each refusal has its own row, with its own ID cut to 128 characters.
+  const audited = rows.map((row) => String(JSON.parse(String(row.data_json)).subject)).sort();
+  expect(audited).toEqual(subjects.map((subject) => subject.slice(0, 128)).sort());
+});
+
+test("POST /api/users accepts an ID of 128 characters", async () => {
+  const subject = "s".repeat(128);
+  const { res, body } = await invite("member", subject);
+  expect(res.status).toBe(200);
+  expect(countRows("auth_identities", "user_id = ? and provider_subject = ?", body.user.id, subject)).toBe(1);
+});
+
+test("POST /api/users accepts an ID with @ (only the page refuses a pasted e-mail)", async () => {
+  const { res, body } = await invite("member", "person-with-at@example.com");
+  expect(res.status).toBe(200);
+  expect(body.user.role).toBe("member");
+});
+
 test("POST /api/users rejects a mismatched issuer", async () => {
   const { res, body } = await invite("member", "wrong-issuer-subject", {
     issuer: "not-the-configured-team",

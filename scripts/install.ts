@@ -514,8 +514,11 @@ export type InstallPlan =
   | { status: "refused"; refusals: string[]; rootStep: RootStep | null }
   | { status: "nothing-to-do"; lines: string[] }
   /** installed: on a server that is already installed, the lines printed
-   *  before the root step (what is left for an administrator). */
-  | { status: "root-step-needed"; rootStep: RootStep; installed?: string[]; conditional?: boolean }
+   *  before the root step (what is left for an administrator). after: on
+   *  such a server that does not use isolation yet, run with --isolation, the
+   *  lines printed after the root step (the switch) in place of the restart
+   *  line; the heading above the root step then says "first". */
+  | { status: "root-step-needed"; rootStep: RootStep; installed?: string[]; conditional?: boolean; after?: string[] }
   | {
       status: "ready";
       mode: InstallFlags["mode"];
@@ -1192,6 +1195,29 @@ export const HELPER_OTHER_ACCOUNT_INSTALLED =
 /** This release's copy of the helper cannot be read (review P2-4). */
 export const HELPER_RELEASE_UNREADABLE =
   "this release's copy of the root helper (scripts/broker/deckterm-broker, deckterm-capture and deckterm-fs-helper in the folder you install from) cannot be read, so the installer cannot tell whether the root helper on this server is this release's; make those three files readable, or use an unpacked published release";
+/** --isolation with the publish mode cloudflare-tunnel: under isolation
+ *  DeckTerm does not accept a tunnel's sign-in (isTrustedActorSourceForIsolation). */
+export const ISOLATION_TUNNEL_REFUSAL = "cloudflare-tunnel cannot be used with per-user isolation; use cloudflare-access";
+/** --sudo with a root step for isolation: only a person can make the
+ *  root-owned copy it runs from. */
+export const ISOLATION_SUDO_REFUSAL =
+  "--sudo cannot run this root step: " + ISOLATION_ROOT_COPY + ". Run it yourself from that copy, then run this installer again without --sudo";
+/** --isolation with drop-ins of the unit that set NoNewPrivileges. */
+function noNewPrivilegesRefusal(facts: InstallFacts): string {
+  return (
+    "per-user isolation needs sudo from the service, but a drop-in sets NoNewPrivileges for " + UNIT_NAME + ": " +
+    facts.noNewPrivilegesDropIns.map((path) => tilde(path, facts.home)).join(", ") + ". Remove that line or choose no isolation"
+  );
+}
+/** A root helper whose programs fit but whose settings file is missing or
+ *  not what its installer writes: it serves nobody yet (the sentence of
+ *  scripts/isolation-on.ts, which refuses such a helper). */
+export const HELPER_SERVES_NOBODY =
+  "the root helper's programs are installed, but its settings file (/etc/deckterm/broker.json) is missing or not the one its installer writes, so it serves nobody yet";
+/** The last line of a run with --isolation on an installed server that does
+ *  not use isolation yet: where the guide says what to check first. */
+export const ISOLATION_ADDED_LATER_GUIDE =
+  'Before you switch it on, read docs/install-dedicated-server.md, section 7, "Add it to a server installed without it": what to check first, and what the switch does to the terminals open now.';
 
 /** Whose helper it is (unknown when the facts do not say). */
 function helperOwnerOf(facts: InstallFacts): RootHelperOwner {
@@ -1202,6 +1228,49 @@ function helperOwnerOf(facts: InstallFacts): RootHelperOwner {
  *  do not say). */
 function helperOf(facts: InstallFacts): RootHelperState {
   return facts.helper?.source ?? { state: "missing" };
+}
+
+type RunningRelease = NonNullable<HelperFacts["running"]>;
+
+/** How the plans name the running release. */
+function runningReleaseName(running: RunningRelease): string {
+  return running.releaseId === null ? "the running release" : "the running release " + running.releaseId;
+}
+
+/** The root step for isolation built for the running release: the copy lines
+ *  name it; for one that is not published, its archive carries its own id as
+ *  the name. */
+function runningReleaseRootStep(facts: InstallFacts, running: RunningRelease, missing: string[]): RootStep {
+  return rootStepFor({ ...facts, releaseId: running.releaseId, publishedRelease: running.published, packageVersion: running.releaseId }, true, missing);
+}
+
+/** Why the root helper does not fit the running release: missing, an older
+ *  kept release's copy, or no kept release's copy (older: that release).
+ *  null: it fits, it is a newer kept release's copy (which still serves this
+ *  release, re-check P1-2), or the running release's own copy cannot be read. */
+function runningHelperMisfit(running: RunningRelease): { why: string; older: string | null } | null {
+  const state = running.state;
+  if (state.state === "missing") return { why: HELPER_MISSING, older: null };
+  if (state.state !== "differs" || state.kept?.relation === "newer") return null;
+  const release = runningReleaseName(running);
+  const older = state.kept?.relation === "older" ? state.kept.release : null;
+  return {
+    older,
+    why:
+      older !== null
+        ? "the root helper installed on this server is release " + older + "'s copy, older than the copy in " + release + " (" + helperNames(state.differing) + ")"
+        : "the root helper installed on this server differs from the copy in " + release + " (" + helperNames(state.differing) + ") and is no kept release's copy",
+  };
+}
+
+/** The line about a root helper that is a newer kept release's copy. */
+function newerHelperLine(running: RunningRelease): string | null {
+  const state = running.state;
+  if (state.state !== "differs" || state.kept?.relation !== "newer") return null;
+  return (
+    "The root helper installed on this server is release " + state.kept.release + "'s copy, newer than " + runningReleaseName(running) + "'s (" + helperNames(state.differing) +
+    "); it still serves this release, so nothing is needed (the Setup panel's doctor reports files that differ; that needs no action)."
+  );
 }
 
 /**
@@ -1222,38 +1291,19 @@ function installedHelperLeftover(facts: InstallFacts, layout: Layout, machineMis
   if (helperOwnerOf(facts) === "other") return { status: "refused", refusals: [HELPER_OTHER_ACCOUNT_INSTALLED], rootStep: null };
   if (helperOwnerOf(facts) === "unreadable") return { status: "refused", refusals: [HELPER_SETTINGS_UNREADABLE], rootStep: null };
   const running = facts.helper?.running ?? null;
-  // Fits, or the running release's own copy cannot be read: nothing to say.
-  if (!running || running.state.state === "fits" || running.state.state === "release-unreadable") return null;
+  if (!running) return null;
   const t = (path: string) => tilde(path, facts.home);
-  const release = running.releaseId === null ? "the running release" : "the running release " + running.releaseId;
+  const release = runningReleaseName(running);
   const state = running.state;
   // The installed helper IS a newer kept release's copy (after a rollback):
   // it still serves this release, nothing is ordered (re-check P1-2).
-  if (state.state === "differs" && state.kept?.relation === "newer") {
-    return {
-      status: "nothing-to-do",
-      lines: [
-        nothingToDo[0]!,
-        "The root helper installed on this server is release " + state.kept.release + "'s copy, newer than " + release + "'s (" + helperNames(state.differing) +
-          "); it still serves this release, so nothing is needed (the Setup panel's doctor reports files that differ; that needs no action).",
-        ...nothingToDo.slice(1),
-      ],
-    };
-  }
-  const older = state.state === "differs" && state.kept?.relation === "older" ? state.kept.release : null;
-  const why =
-    state.state === "missing"
-      ? HELPER_MISSING
-      : older !== null
-        ? "the root helper installed on this server is release " + older + "'s copy, older than the copy in " + release + " (" + helperNames(state.differing) + ")"
-        : "the root helper installed on this server differs from the copy in " + release + " (" + helperNames(state.differing) + ") and is no kept release's copy";
-  // The copy lines name the running release; for one that is not published,
-  // its archive carries its own id as the name.
-  const rootStep = rootStepFor(
-    { ...facts, releaseId: running.releaseId, publishedRelease: running.published, packageVersion: running.releaseId },
-    true,
-    [...machineMissing, why],
-  );
+  const newer = newerHelperLine(running);
+  if (newer !== null) return { status: "nothing-to-do", lines: [nothingToDo[0]!, newer, ...nothingToDo.slice(1)] };
+  // Fits, or the running release's own copy cannot be read: nothing to say.
+  const misfit = runningHelperMisfit(running);
+  if (!misfit) return null;
+  const { why, older } = misfit;
+  const rootStep = runningReleaseRootStep(facts, running, [...machineMissing, why]);
   return {
     status: "root-step-needed",
     rootStep,
@@ -1283,6 +1333,66 @@ function installedHelperLeftover(facts: InstallFacts, layout: Layout, machineMis
                 "nothing is needed. Otherwise (the usual case) run the root step below. DeckTerm's own check reports the same difference in the Setup panel's doctor and in its log.",
             ],
   };
+}
+
+/**
+ * Per-user isolation added later: a run with --isolation on an installed
+ * server whose settings file does not switch isolation on. It changes
+ * nothing. It refuses what isolation cannot work with (a tunnel's sign-in, a
+ * NoNewPrivileges drop-in, a root helper of another account or one whose
+ * settings file cannot be read, --sudo for the root step); otherwise it shows
+ * the way: the root step for isolation built for the RUNNING release, as
+ * installedHelperLeftover builds it, when the helper does not fit that
+ * release (exit 1, as every root step left for an administrator), then the
+ * switch (scripts/isolation-on.sh) and the guide's section; when the helper
+ * fits, the switch and the guide's section only (exit 0, as "Nothing to do").
+ */
+function isolationAddedLater(facts: InstallFacts, flags: InstallFlags, layout: Layout, machineMissing: string[]): InstallPlan {
+  const t = (path: string) => tilde(path, facts.home);
+  const refusals: string[] = [];
+  if (facts.settings?.DECKTERM_PUBLISH_MODE === "cloudflare-tunnel") refusals.push(ISOLATION_TUNNEL_REFUSAL);
+  if (facts.noNewPrivilegesDropIns.length > 0) refusals.push(noNewPrivilegesRefusal(facts));
+  const owner = helperOwnerOf(facts);
+  // As on a new machine: no root step that would rewrite settings another
+  // account's DeckTerm may use.
+  if (owner === "other") refusals.push(HELPER_OTHER_ACCOUNT_NEW);
+  else if (owner === "unreadable") refusals.push(HELPER_SETTINGS_UNREADABLE);
+  const running = owner === "other" || owner === "unreadable" ? null : (facts.helper?.running ?? null);
+  const misfit = running ? runningHelperMisfit(running) : null;
+  // Programs that fit (or a newer kept release's) whose settings file names
+  // nobody: the switch refuses such a helper, so the root step writes it.
+  const unclaimed = running !== null && misfit === null && owner === "unknown" && (running.state.state === "fits" || newerHelperLine(running) !== null);
+  const why = misfit?.why ?? (unclaimed ? HELPER_SERVES_NOBODY : null);
+  const rootStep = running && why !== null ? runningReleaseRootStep(facts, running, [...machineMissing, why]) : null;
+  if (rootStep && flags.sudo) refusals.push(ISOLATION_SUDO_REFUSAL);
+  if (refusals.length > 0) return { status: "refused", refusals, rootStep };
+
+  const installed = "DeckTerm is already installed for " + facts.user + " (" + t(layout.installRecord) + "); nothing was changed.";
+  const off = "Per-user isolation is not switched on in this install (DECKTERM_OS_ISOLATION=1 is not in " + t(layout.settingsFile) + ")";
+  if (running && rootStep) {
+    return {
+      status: "root-step-needed",
+      rootStep,
+      installed: [
+        installed,
+        off + ". To add it, an administrator first runs the root step below, which installs the root helper from " + runningReleaseName(running) +
+          "; then this account switches isolation on with the command after it.",
+      ],
+      after: [isolationSwitchStep(), ISOLATION_ADDED_LATER_GUIDE],
+    };
+  }
+  let helper: string;
+  if (running === null || running.state.state === "release-unreadable") {
+    helper = "; the installer could not compare the root helper on this server with the running release's copy, so the switch below checks it itself.";
+  } else {
+    const newer = running.state.state === "differs" && running.state.kept?.relation === "newer" ? running.state : null;
+    helper = newer
+      ? ", and the root helper on this server is release " + newer.kept!.release + "'s copy, newer than " + runningReleaseName(running) + "'s (" + helperNames(newer.differing) +
+        "); it still serves this release, so no root step is needed."
+      : ", and the root helper on this server is " + (running.releaseId === null ? "the running release's" : "the running release " + running.releaseId + "'s") +
+        " copy, so no root step is needed.";
+  }
+  return { status: "nothing-to-do", lines: [installed, off + helper, isolationSwitchStep(), ISOLATION_ADDED_LATER_GUIDE] };
 }
 
 // ── The plan ─────────────────────────────────────────────────────────────
@@ -1374,12 +1484,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   if (inside(facts.sourceDir, layout.deployRoot) && flags.mode === "install") {
     refuse("run the installer from a checkout or an unpacked release outside " + t(layout.deployRoot));
   }
-  if (flags.isolation && facts.noNewPrivilegesDropIns.length > 0) {
-    refuse(
-      "per-user isolation needs sudo from the service, but a drop-in sets NoNewPrivileges for " + UNIT_NAME + ": " +
-        facts.noNewPrivilegesDropIns.map(t).join(", ") + ". Remove that line or choose no isolation",
-    );
-  }
+  if (flags.isolation && facts.noNewPrivilegesDropIns.length > 0) refuse(noNewPrivilegesRefusal(facts));
 
   // The root step: what it would fix is not a refusal of its own.
   const rootMissing: string[] = [];
@@ -1423,7 +1528,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
   };
   // The installer cannot make a root-owned copy of the release; a person does.
   if (rootStep && flags.isolation && flags.sudo) {
-    refuse("--sudo cannot run this root step: " + ISOLATION_ROOT_COPY + ". Run it yourself from that copy, then run this installer again without --sudo");
+    refuse(ISOLATION_SUDO_REFUSAL);
   }
 
   if (flags.mode === "adopt") {
@@ -1442,6 +1547,11 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
       "To change a setting, edit " + t(layout.settingsFile) + " and run systemctl --user restart " + UNIT_NAME + ".",
       "To remove it: bash scripts/install.sh --uninstall.",
     ];
+    // A run with --isolation on a server that does not use it yet: the way
+    // to add it (a settings file that cannot be read: as before).
+    if (flags.isolation && facts.settings !== null && facts.settings.DECKTERM_OS_ISOLATION !== "1") {
+      return isolationAddedLater(facts, flags, layout, machineMissing);
+    }
     const leftover = installedHelperLeftover(facts, layout, machineMissing, nothingToDo);
     if (leftover) return leftover;
     return { status: "nothing-to-do", lines: nothingToDo };
@@ -1520,7 +1630,7 @@ export function planInstall(facts: InstallFacts, flags: InstallFlags, now: Date 
     if (!flags.singleTenant) {
       refuse("cloudflare-tunnel trusts an e-mail header the tunnel adds, so it is for one person only: add --single-tenant to choose it, or use cloudflare-access");
     }
-    if (flags.isolation) refuse("cloudflare-tunnel cannot be used with per-user isolation; use cloudflare-access");
+    if (flags.isolation) refuse(ISOLATION_TUNNEL_REFUSAL);
   }
 
   if (flags.publicOrigin === undefined) {
@@ -2224,8 +2334,8 @@ export function formatPlan(plan: InstallPlan, facts: InstallFacts, guided = fals
     case "root-step-needed":
       if (plan.installed) {
         lines.push(...plan.installed);
-        root(plan.rootStep, plan.conditional ? "conditional" : "again");
-        lines.push(INSTALLED_AFTER_ROOT_STEP);
+        root(plan.rootStep, plan.after ? "first" : plan.conditional ? "conditional" : "again");
+        lines.push(...(plan.after ?? [INSTALLED_AFTER_ROOT_STEP]));
         break;
       }
       lines.push("DeckTerm installer: the machine is not ready yet, nothing was changed.");

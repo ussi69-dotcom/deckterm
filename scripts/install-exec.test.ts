@@ -2169,16 +2169,35 @@ describe("an installed server that uses per-user isolation", () => {
     expect(publishedLines.join("\n")).toContain("/releases/download/v" + REPO_VERSION + "/deckterm-" + REPO_VERSION + ".tar.gz");
   });
 
-  test("a helper that fits, or an install without isolation: Nothing to do, exit 0", async () => {
+  test("a helper that fits, or an install without isolation: Nothing to do, exit 0; --isolation on an install without it shows the way", async () => {
     const fits = await installedWithHelper(true);
     const lines: string[] = [];
     expect(await runInstaller([...ARGS, "--isolation"], deps(fits.p, lines, fits.over))).toBe(0);
     expect(lines[0]).toStartWith("Nothing to do");
     const off = await installedWithHelper(false);
     writeFileSync(join(off.helperDir, "deckterm-broker"), "# another deckterm-broker\n");
+    const before = snapshot(off.p.home);
+    // Without --isolation nothing uses the helper: Nothing to do, exit 0.
     const offLines: string[] = [];
-    expect(await runInstaller([...ARGS, "--isolation"], deps(off.p, offLines, off.over))).toBe(0);
+    expect(await runInstaller(ARGS, deps(off.p, offLines, off.over))).toBe(0);
     expect(offLines[0]).toStartWith("Nothing to do");
+    // With --isolation (isolation added later): the root step for the running
+    // release, then the switch; exit 1 as every root step left for an
+    // administrator, nothing written, nothing run as root.
+    const addLines: string[] = [];
+    expect(await runInstaller([...ARGS, "--isolation"], deps(off.p, addLines, off.over))).toBe(1);
+    expect(addLines[0]).toBe("DeckTerm is already installed for " + USER + " (~/apps/deckterm/shared/install.json); nothing was changed.");
+    expect(addLines).toContain("  sudo bash /usr/local/src/deckterm/scripts/install-root.sh --user " + USER + " --isolation");
+    expect(addLines.slice(-2)).toEqual([Inst.isolationSwitchStep(), Inst.ISOLATION_ADDED_LATER_GUIDE]);
+    expect(await runInstaller([...ARGS, "--isolation", "--sudo"], deps(off.p, [], off.over))).toBe(1);
+    expect(snapshot(off.p.home)).toEqual(before);
+    expect(readLog(off.p, "sudo.log")).toBe("");
+    // A helper that fits the running release: the switch only, exit 0.
+    const offFits = await installedWithHelper(false);
+    const fitLines: string[] = [];
+    expect(await runInstaller([...ARGS, "--isolation"], deps(offFits.p, fitLines, offFits.over))).toBe(0);
+    expect(fitLines[0]).toBe("DeckTerm is already installed for " + USER + " (~/apps/deckterm/shared/install.json); nothing was changed.");
+    expect(fitLines.slice(-2)).toEqual([Inst.isolationSwitchStep(), Inst.ISOLATION_ADDED_LATER_GUIDE]);
   });
 
   test("brokerPath alone stands for the programs' folder and the settings file in it, so such a test never reads the real ones", async () => {

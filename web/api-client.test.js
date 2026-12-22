@@ -1,8 +1,13 @@
 import { test, expect } from "bun:test";
 import {
+  ACCESS_SIGNIN_ENDED_EVENT,
   ACTIVITY_HEADER,
   ACTIVITY_WINDOW_MS,
+  REQUESTED_WITH_HEADER,
+  REQUESTED_WITH_VALUE,
   SIGNIN_REQUIRED_EVENT,
+  UNAUTHORIZED_EVENT,
+  answeredByAccess,
   installApiClient,
 } from "./api-client.js";
 
@@ -214,7 +219,7 @@ test("the marker header is unchanged", async () => {
   expect(page.headers().has("X-DeckTerm-Request")).toBe(false);
 });
 
-test("a 401 signin_required answer is announced; other answers are not", async () => {
+test("a 401 signin_required answer is announced as that; any other 401 as unauthorized; other statuses not at all", async () => {
   const json = (status, body) => () =>
     new Response(JSON.stringify(body), {
       status,
@@ -234,13 +239,148 @@ test("a 401 signin_required answer is announced; other answers are not", async (
 
   for (const answer of [
     json(401, { reason: "cloudflare_access_required" }),
+    json(401, { error: "Unauthorized" }),
     () => new Response("Unauthorized", { status: 401 }),
+  ]) {
+    const page = fakePage({ answer });
+    await page.win.fetch("/api/terminals");
+    await Bun.sleep(0);
+    expect(page.announced).toEqual([UNAUTHORIZED_EVENT]);
+  }
+  for (const answer of [
     json(403, { reason: "signin_required" }),
     json(200, { reason: "signin_required" }),
+    () => new Response("busy", { status: 503 }),
   ]) {
     const page = fakePage({ answer });
     await page.win.fetch("/api/terminals");
     await Bun.sleep(0);
     expect(page.announced).toEqual([]);
   }
+});
+
+// Sign-in in front of DeckTerm
+// (docs/plans/2026-12-22-edge-signin-ended-design.md): the header that makes
+// Cloudflare Access answer 401 instead of a redirect, and how its answer is
+// told apart from the server's own.
+const ACCESS_CHALLENGE =
+  'Cloudflare-Access resource_metadata="https://deckterm.example.test/.well-known/cloudflare-access-protected-resource/api/terminals"';
+const accessAnswer = (extraHeaders = {}, status = 401) => () =>
+  new Response("<html><body>401 Unauthorized</body></html>", {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=UTF-8",
+      "WWW-Authenticate": ACCESS_CHALLENGE,
+      ...extraHeaders,
+    },
+  });
+
+test("every same-origin /api/ request says a page sent it; nothing else does", async () => {
+  expect(REQUESTED_WITH_HEADER).toBe("X-Requested-With");
+  expect(REQUESTED_WITH_VALUE).toBe("XMLHttpRequest");
+  const page = fakePage();
+  // Reads and writes alike, with and without recent input.
+  for (const method of ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]) {
+    await page.win.fetch("/api/terminals", { method });
+    expect(page.headers().get(REQUESTED_WITH_HEADER)).toBe(REQUESTED_WITH_VALUE);
+  }
+  await page.win.fetch("/api/health");
+  expect(page.headers().get(REQUESTED_WITH_HEADER)).toBe(REQUESTED_WITH_VALUE);
+  page.input("keydown", true);
+  await page.win.fetch("/api/terminals");
+  expect(page.headers().get(REQUESTED_WITH_HEADER)).toBe(REQUESTED_WITH_VALUE);
+  // The caller's own headers stay, on an init and on a Request object.
+  await page.win.fetch("/api/files", { headers: { Accept: "text/plain" } });
+  expect(page.headers().get("Accept")).toBe("text/plain");
+  expect(page.headers().get(REQUESTED_WITH_HEADER)).toBe(REQUESTED_WITH_VALUE);
+  await page.win.fetch(
+    new Request(`${ORIGIN}/api/settings`, { headers: { "If-None-Match": "x" } }),
+  );
+  expect(page.headers().get("If-None-Match")).toBe("x");
+  expect(page.headers().get(REQUESTED_WITH_HEADER)).toBe(REQUESTED_WITH_VALUE);
+  // A read without recent input still carries neither of the other two.
+  const quiet = fakePage();
+  await quiet.win.fetch("/api/terminals");
+  expect(quiet.headers().has("X-DeckTerm-Request")).toBe(false);
+  expect(quiet.headers().has(ACTIVITY_HEADER)).toBe(false);
+  // Pages, the sign-in routes, a terminal's refusal check and other origins
+  // are passed on untouched.
+  for (const [target, init] of [
+    ["/", undefined],
+    ["/auth/login", { method: "POST" }],
+    ["/ws/terminals/t1?clientId=c", { method: "POST" }],
+    ["/apiary", undefined],
+    ["https://other.example.test/api/x", undefined],
+  ]) {
+    await quiet.win.fetch(target, init);
+    expect(quiet.headers().has(REQUESTED_WITH_HEADER)).toBe(false);
+    expect(quiet.calls.at(-1).init).toBe(init);
+  }
+});
+
+test("a 401 that Cloudflare Access wrote is announced at once, before the caller reads it", async () => {
+  const page = fakePage({ answer: accessAnswer() });
+  const response = await page.win.fetch("/api/terminals");
+  // No waiting: the event is out when the caller gets the answer.
+  expect(page.announced).toEqual([ACCESS_SIGNIN_ENDED_EVENT]);
+  expect(response.status).toBe(401);
+  expect(await response.text()).toContain("401 Unauthorized");
+  await Bun.sleep(0);
+  expect(page.announced).toEqual([ACCESS_SIGNIN_ENDED_EVENT]);
+  // Once per answer, also for a write.
+  await page.win.fetch("/api/settings", { method: "PUT", body: "{}" });
+  expect(page.announced).toEqual([
+    ACCESS_SIGNIN_ENDED_EVENT,
+    ACCESS_SIGNIN_ENDED_EVENT,
+  ]);
+  // The page can ask the same question about an answer it fetched itself.
+  expect(page.win.ApiClient.answeredByAccess(response)).toBe(true);
+});
+
+test("which answers count as written by Cloudflare Access", () => {
+  expect(answeredByAccess(accessAnswer()())).toBe(true);
+  // Any letter case, with or without parameters.
+  for (const challenge of ["cloudflare-access", "CLOUDFLARE-ACCESS realm=x", " Cloudflare-Access"]) {
+    expect(
+      answeredByAccess(accessAnswer({ "WWW-Authenticate": challenge })()),
+    ).toBe(true);
+  }
+  // Not a 401, another scheme, a name that only starts the same, no header.
+  expect(answeredByAccess(accessAnswer({}, 403)())).toBe(false);
+  expect(answeredByAccess(accessAnswer({}, 302)())).toBe(false);
+  for (const challenge of ["Bearer", 'Basic realm="x"', "Cloudflare-AccessX", "X Cloudflare-Access"]) {
+    expect(
+      answeredByAccess(accessAnswer({ "WWW-Authenticate": challenge })()),
+    ).toBe(false);
+  }
+  expect(answeredByAccess(new Response("Unauthorized", { status: 401 }))).toBe(false);
+  // A JSON body is the server's own answer, whatever headers came with it.
+  expect(
+    answeredByAccess(accessAnswer({ "Content-Type": "application/json" })()),
+  ).toBe(false);
+  // Nothing to look at.
+  expect(answeredByAccess(null)).toBe(false);
+  expect(answeredByAccess({ status: 401 })).toBe(false);
+});
+
+test("the server's own JSON answer wins over the header of Cloudflare Access", async () => {
+  const withBody = (body) => () =>
+    new Response(JSON.stringify(body), {
+      status: 401,
+      headers: {
+        "Content-Type": "application/json",
+        "WWW-Authenticate": ACCESS_CHALLENGE,
+      },
+    });
+  const company = fakePage({
+    answer: withBody({ error: "Sign-in required", reason: "signin_required" }),
+  });
+  await company.win.fetch("/api/terminals");
+  await Bun.sleep(0);
+  expect(company.announced).toEqual([SIGNIN_REQUIRED_EVENT]);
+
+  const other = fakePage({ answer: withBody({ error: "Unauthorized" }) });
+  await other.win.fetch("/api/terminals");
+  await Bun.sleep(0);
+  expect(other.announced).toEqual([UNAUTHORIZED_EVENT]);
 });

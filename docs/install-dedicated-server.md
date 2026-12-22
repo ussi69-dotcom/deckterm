@@ -144,12 +144,12 @@ downloaded files and the unpacked folder; the service runs its own copy in
 
 ```bash
 cd ~
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.16/deckterm-1.0.0-rc.16.tar.gz
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.16/SHA256SUMS
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.17/deckterm-1.0.0-rc.17.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.17/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
-`sha256sum -c` must print `deckterm-1.0.0-rc.16.tar.gz: OK`: the archive arrived
+`sha256sum -c` must print `deckterm-1.0.0-rc.17.tar.gz: OK`: the archive arrived
 whole. These lines name one release by its version. The releases so far are
 release candidates (pre-releases), which GitHub's "latest release" link does
 not show; https://github.com/ussi69-dotcom/deckterm/releases lists every
@@ -159,15 +159,15 @@ additionally proves which workflow of the repository built the archive, from
 which tag, with the same options `upgrade.sh` uses (section 4):
 
 ```bash
-gh attestation verify deckterm-1.0.0-rc.16.tar.gz --repo ussi69-dotcom/deckterm \
+gh attestation verify deckterm-1.0.0-rc.17.tar.gz --repo ussi69-dotcom/deckterm \
   --signer-workflow ussi69-dotcom/deckterm/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.0-rc.16 --deny-self-hosted-runners
+  --source-ref refs/tags/v1.0.0-rc.17 --deny-self-hosted-runners
 ```
 
 **Unpack it and start the guided installer:**
 
 ```bash
-tar -xzf deckterm-1.0.0-rc.16.tar.gz && cd deckterm-1.0.0-rc.16
+tar -xzf deckterm-1.0.0-rc.17.tar.gz && cd deckterm-1.0.0-rc.17
 bash scripts/install.sh --guide
 ```
 
@@ -367,6 +367,31 @@ and both use a Cloudflare Tunnel:
   because neither sends an e-mail. It cannot be combined with per-user
   isolation.
 
+**From inside the server's own network.** In both modes every browser reaches
+DeckTerm through Cloudflare, also a browser on the same network as the server.
+Some company networks answer names with a DNS server of their own that does not
+know the public name, or do not let a workstation reach Cloudflare; the public
+address then opens from home and not from the office. That is a matter for the
+people who run that network: inside, the name must resolve as it does outside,
+and a workstation must reach Cloudflare on port 443. No DeckTerm setting changes
+it. Pointing the name at the server's own address does not help: DeckTerm
+listens only on `127.0.0.1`, nothing on the server answers HTTPS for that name,
+and a browser that did not come through Cloudflare carries no sign-in, so
+DeckTerm answers 401. An SSH port forward to DeckTerm's port gets the same 401.
+A way in that stays inside the network is company sign-in behind your own
+reverse proxy (section 8); one DeckTerm uses exactly one sign-in method, so
+that is another install, not an addition to this one.
+
+**When a Cloudflare sign-in ends.** How long a sign-in lasts is the session
+duration of the Access application, not a DeckTerm setting. When it ends while
+a DeckTerm page is open, the page shows "Your sign-in has ended" with one
+action, "Reload page"; the reload leads through Cloudflare's sign-in and back.
+The terminals and the programs in them keep running on the server. A terminal
+that is connected at that moment can go on working until its connection drops;
+everything else the page asks the server for (files, git, a new terminal, a
+reconnect) is refused until the reload. The notice can be closed, and comes
+back when something you ask for is refused.
+
 For company sign-in behind your own reverse proxy (nginx), see section 8.
 
 ### 1.6 Become the owner: the first-run card and the setup token
@@ -403,6 +428,14 @@ The token rules:
 With `--owner-email <address>` (Cloudflare Access only) no token is used: the
 person who signs in with that address sees "Finish setup as <address>" on the
 card and becomes the owner with one click.
+
+DeckTerm compares that address with the e-mail in Cloudflare's token character
+by character, capital letters included, so write it exactly as your identity
+provider spells it. When the card says "You are signed in as … Only … can
+finish setup" and the two addresses are the same mailbox in another spelling,
+set `DECKTERM_BOOTSTRAP_ADMIN_EMAIL` in the settings file to the spelling after
+"signed in as" and restart DeckTerm (section 2). The setting is read only while
+the server has no owner.
 
 ### 1.7 Check that it works
 
@@ -467,6 +500,13 @@ see the card again. Add the new ID as in step 2; the new row starts without the
 folders and the Unix account link of the old one. Turn the old row off
 (**Disable**) in Settings → Users.
 
+With per-user isolation (section 7), one Unix account is linked to one person
+at a time, and the old row keeps its link even when it is disabled. So first
+choose **Remove link** under **Unix account** on the old row (only the owner
+can): it ends that person's sessions under the account and takes away the
+right to use its home folder. Then link the account to the new row. The saved
+settings stay with the old row too: DeckTerm keeps them per row.
+
 Whoever's ID you add gets the account, so take the ID from the person over a
 channel you trust.
 
@@ -483,7 +523,7 @@ and prints the command they make (1.2); `--guide` takes no other option.
 | `--port <port>` | The local port. Without it, the first free port from 4173 to 4199. A port in use is refused. |
 | `--state-dir <absolute folder>` | The state folder. Default `~/.deckterm`. It must be new or empty. |
 | `--allowed-roots <folder,folder>` | Folders the Files and Git panels may use. Default: the home folder. |
-| `--owner-email <address>` | Cloudflare Access only: that account finishes setup with one click, no token. |
+| `--owner-email <address>` | Cloudflare Access only: that account finishes setup with one click, no token. Spelled exactly as your identity provider gives it (1.6). |
 | `--with-backup` | Installs the daily backup timer (section 3). |
 | `--isolation` | Per-user isolation: adds the root helper to the root step (section 7). |
 | `--sudo` | Runs the two printed root-step lines with `sudo`, after showing them. |
@@ -898,10 +938,10 @@ which features are unavailable under it, and what survives a restart:
    ```bash
    sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm
    cd /usr/local/src/deckterm
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.16/deckterm-1.0.0-rc.16.tar.gz
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.16/SHA256SUMS
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.17/deckterm-1.0.0-rc.17.tar.gz
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.17/SHA256SUMS
    sudo sha256sum -c SHA256SUMS
-   sudo tar -xzf deckterm-1.0.0-rc.16.tar.gz --strip-components=1
+   sudo tar -xzf deckterm-1.0.0-rc.17.tar.gz --strip-components=1
    ```
 
    On a server without internet access, copy the release archive and its
@@ -988,6 +1028,44 @@ which features are unavailable under it, and what survives a restart:
 
 Run only one DeckTerm with isolation on per machine: the root helper names each
 person's tmux unit by their user id, not by DeckTerm instance.
+
+### Add it to a server installed without it
+
+A server that was installed without `--isolation` can get it later. Check
+first:
+
+- DeckTerm runs under an account of its own. A person's Unix account may not be
+  the service account or a member of its group (step 5 above), so where
+  DeckTerm runs under someone's personal account, that person needs another
+  Unix account for their own terminals.
+- The publish mode (`DECKTERM_PUBLISH_MODE` in `~/apps/deckterm/shared/.env`)
+  is not `cloudflare-tunnel`: with isolation on, DeckTerm refuses to open
+  terminals or files for anyone signed in through the tunnel.
+- Neither the unit nor a drop-in sets `NoNewPrivileges=true`: the root helper
+  is reached through `sudo`.
+- No other DeckTerm on this machine uses isolation (the paragraph above).
+- The restart that switches isolation on ends every terminal open under the
+  service account, with the programs in it (step 4 above).
+- Files and folders made in DeckTerm so far belong to the service account,
+  because without isolation every shell runs as that account. Afterwards each
+  person reaches them only as their own account's Unix permissions allow;
+  "Before the first colleague" below says how to set up groups and folders.
+
+Then, in this order:
+
+1. Run the installer again with `--isolation`, as the service account, for
+   example the running release's copy:
+   `bash ~/apps/deckterm/current/scripts/install.sh --isolation`. It changes
+   nothing. When it refuses, put right what it names and run it again.
+   Otherwise it prints the command that switches isolation on and, before it,
+   the root step for isolation built for the running release, when one is
+   needed: the root helper is missing, is not that release's copy (a newer
+   kept release's copy still serves it), or names no account in its settings
+   file.
+2. When it printed a root step, an administrator runs it from a root-owned
+   copy of the running release, as step 2 above says.
+3. Switch isolation on as step 4 above says.
+4. Give every person their own Unix account and link it, as step 5 above says.
 
 ### Before the first colleague: Unix permissions are the wall
 

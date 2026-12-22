@@ -743,6 +743,73 @@ function describeSignInFailure(payload) {
   };
 }
 
+// The sign-in ended on an open page: the one page notice (app.js,
+// showSignInEnded; docs/plans/2026-12-22-edge-signin-ended-design.md).
+// Company sign-in has a sign-in page of its own, and its server closes every
+// terminal socket of the ended sign-in, so the notice stays until used.
+// Everywhere else the sign-in happens in front of DeckTerm (Cloudflare
+// Access): a reload of the page leads through it and back, and a terminal
+// that is still connected keeps working, so that notice can be closed (on a
+// phone it lies over the top rows of the terminal).
+function signInEndedNotice({ companySignIn = false } = {}) {
+  if (companySignIn) {
+    return {
+      title: "Your sign-in has ended",
+      body: "Your terminals keep running on the server. Sign in again to go on where you left off.",
+      actionLabel: "Sign in again",
+      action: "signin",
+      dismissible: false,
+    };
+  }
+  return {
+    title: "Your sign-in has ended",
+    body: "Your terminals keep running on the server. Reload the page to sign in again and go on where you left off.",
+    actionLabel: "Reload page",
+    action: "reload",
+    dismissible: true,
+  };
+}
+
+// Whether the notice goes up now: once per page. After the person closed it,
+// only for something that would otherwise go unexplained (`again`: a request
+// of theirs was refused, or a terminal just stopped for the sign-in), never
+// for a refused poll in the background.
+function raisesSignInNotice({ shown = false, closed = false, again = false } = {}) {
+  if (shown !== true) return true;
+  return closed === true && again === true;
+}
+
+// Whether the person of a status answer signed in in front of DeckTerm, at
+// Cloudflare's edge: an Access token the server verified, or the e-mail
+// header of the one-person tunnel mode.
+function isEdgeSignInSource(source) {
+  return source === "cloudflare_access" || source === "cloudflare_tunnel";
+}
+
+// Whether a 401 answer to an API call means "the sign-in ended on this open
+// page" (web/api-client.js names the three kinds):
+//   "access"          - Cloudflare Access wrote it: yes, in every mode.
+//   "signin_required" - company sign-in's own answer: yes.
+//   "unauthorized"    - any other 401: only where this page's person signed
+//                       in at the edge (`edgeSignIn`, from an earlier status
+//                       answer). There every 401 says that the request named
+//                       nobody the server accepts, and a reload is the first
+//                       cure. Elsewhere it is a server that cannot sign anyone
+//                       in, which the "could not sign you in" sentence says.
+function endsSignIn({ kind, edgeSignIn = false } = {}) {
+  if (kind === "access" || kind === "signin_required") return true;
+  return kind === "unauthorized" && edgeSignIn === true;
+}
+
+// Whether the one notice already speaks for a 401 on this page, so that a
+// refusal toast, or the launcher's card after a status refresh, must not say
+// it a second time in other words: the notice is up, or the next event will
+// raise it (`edgeSignIn`). On a page that has just loaded neither holds, and
+// a 401 keeps the "could not sign you in" sentence with its reason.
+function signInNoticeCovers401({ signInEnded = false, edgeSignIn = false } = {}) {
+  return signInEnded === true || edgeSignIn === true;
+}
+
 // 429 from terminal creation: either the short-term rate limit (wait, then
 // retry) or a terminal cap (retrying cannot help until a terminal is closed).
 function describeTooMany(payload) {
@@ -880,6 +947,11 @@ function refusalText(payload, { status, scope = "", fallback = "" } = {}) {
 const AccessDenied = {
   clearCallerMaySetup,
   describeAccessDenied,
+  endsSignIn,
+  isEdgeSignInSource,
+  raisesSignInNotice,
+  signInEndedNotice,
+  signInNoticeCovers401,
   planRefusalNotice,
   refusalText,
   knownRefusalReasons,
@@ -909,6 +981,11 @@ if (typeof exports !== "undefined") {
   exports.setCallerNotInvited = setCallerNotInvited;
   exports.setupOverlayOffersSetup = setupOverlayOffersSetup;
   exports.describeAccessDenied = describeAccessDenied;
+  exports.endsSignIn = endsSignIn;
+  exports.isEdgeSignInSource = isEdgeSignInSource;
+  exports.raisesSignInNotice = raisesSignInNotice;
+  exports.signInEndedNotice = signInEndedNotice;
+  exports.signInNoticeCovers401 = signInNoticeCovers401;
   exports.planRefusalNotice = planRefusalNotice;
   exports.refusalText = refusalText;
   exports.knownRefusalReasons = knownRefusalReasons;
