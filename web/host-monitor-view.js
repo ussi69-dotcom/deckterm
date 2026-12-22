@@ -35,14 +35,28 @@
     hottestIndex: null,
   };
 
+  // The columns of the holders' table: the part of a row and its header.
+  const HOLDER_COLUMNS = [
+    ["who", "Holder"],
+    ["model", "Model"],
+    ["cards", "Cards"],
+    ["memory", "Memory"],
+    ["account", "Account"],
+    ["container", "Container"],
+    ["running", "Running"],
+    ["settings", "Settings"],
+  ];
+
   // A summary as the server gives it once the reader has stopped: names,
   // capacities and power limits stay, and so do the server's own figures.
+  // Who holds the cards is not known then; a server that never said stays so.
   function withoutReadings(summary) {
     return {
       ...summary,
       atMs: null,
       gpus: (summary.gpus || []).map((gpu) => ({ ...gpu, ...NO_FIGURES })),
       totals: { ...summary.totals, ...NO_TOTALS },
+      holders: summary.holders === undefined ? undefined : null,
     };
   }
 
@@ -135,6 +149,8 @@
     let mode;
     let rangeS;
     let highlighted;
+    // The holder whose row is pointed at, by id, or null.
+    let pointedHolder;
     // The step under the shared cursor, or null.
     let cursor;
     let enlarged;
@@ -152,6 +168,7 @@
       mode = "cards";
       rangeS = data.RANGES.find((range) => range.initial).seconds;
       highlighted = null;
+      pointedHolder = null;
       cursor = null;
       enlarged = null;
       shownState = "";
@@ -464,8 +481,43 @@
       return ui.server;
     }
 
+    // Built like a table and told so: the layout is a grid, which would take
+    // the meaning of a table away.
+    function tablePart(tag, name, role) {
+      const el = element(tag, name);
+      el.setAttribute("role", role);
+      return el;
+    }
+
+    function buildHolders() {
+      ui.holders = element("section", "holders");
+      ui.holders.hidden = true;
+      ui.holders.setAttribute("role", "group");
+      ui.holders.setAttribute("aria-label", "Who holds the cards");
+      const header = element("div", "holders-header");
+      ui.holdersNote = element("span", "holders-note");
+      header.append(element("h3", "holders-title", "Holders"), ui.holdersNote);
+      const table = tablePart("table", "holders-table", "table");
+      table.setAttribute("aria-label", "Holders");
+      const head = tablePart("thead", "holders-head", "rowgroup");
+      const names = tablePart("tr", "holders-names", "row");
+      names.append(
+        ...HOLDER_COLUMNS.map(([part, label]) => {
+          const cell = tablePart("th", "holder-head", "columnheader");
+          cell.dataset.part = part;
+          cell.textContent = label;
+          return cell;
+        }),
+      );
+      head.append(names);
+      ui.holderList = tablePart("tbody", "holders-list", "rowgroup");
+      table.append(head, ui.holderList);
+      ui.holders.append(header, table);
+      return ui.holders;
+    }
+
     function build() {
-      ui = { panels: new Map(), tiles: new Map(), error: "" };
+      ui = { panels: new Map(), tiles: new Map(), rows: new Map(), error: "" };
       ui.view = element("div", "view");
       const bar = element("div", "bar");
       bar.append(buildStatus(), buildQuiet(), buildControls(), buildConfirm());
@@ -475,7 +527,7 @@
       const charts = element("div", "charts");
       charts.append(ui.gpuPanels, buildServer());
       const content = element("div", "content");
-      content.append(ui.tileRow, charts);
+      content.append(ui.tileRow, buildHolders(), charts);
       ui.view.append(bar, content);
       ui.view.addEventListener("keydown", onKeydown);
       ui.view.addEventListener("click", (event) => {
@@ -531,8 +583,10 @@
       }
       ui.view.dataset.cards = none ? "none" : "some";
       ui.mode.hidden = none;
+      drawHolders();
       drawPlaces();
       drawTiles();
+      drawMarks();
       drawValues();
     }
 
@@ -541,6 +595,7 @@
       const none = ui.view.dataset.cards === "none";
       const serverEnlarged = enlarged !== null && data.isServerPanel(data.panelForSeries(enlarged));
       ui.tileRow.hidden = none || enlarged !== null;
+      ui.holders.hidden = ui.tileRow.hidden || ui.rows.size === 0;
       ui.gpuPanels.hidden = none || serverEnlarged;
       ui.server.hidden = enlarged !== null && !serverEnlarged;
       for (const [series, { el }] of ui.panels) el.hidden = enlarged !== null && enlarged !== series;
@@ -568,26 +623,30 @@
       const busyBar = bar("busy-bar");
       busyBar.fill.style.background = `var(${token})`;
       const memoryBar = bar("memory-bar");
-      const row = (label) => {
+      const row = (label, name = "tile-value") => {
         const line = element("span", "tile-row");
-        const value = element("span", "tile-value");
+        const value = element("span", name);
         line.append(element("span", "tile-name", label), value);
         return { line, value };
       };
       const memory = row("Memory");
       const temperature = row("Temp");
       const power = row("Power");
+      const held = row("Held by", "tile-holder");
+      held.line.classList.toggle("host-monitor-tile-held", true);
       const degrees = element("span", "tile-figure");
       tile.slows = element("span", "tile-limit");
       temperature.value.append(degrees, tile.slows);
       tile.note = element("span", "tile-note");
-      el.append(head, busyBar.track, memory.line, memoryBar.track, temperature.line, power.line, tile.note);
+      el.append(head, busyBar.track, memory.line, memoryBar.track, temperature.line, power.line, held.line, tile.note);
       Object.assign(tile, {
         busyFill: busyBar.fill,
         memoryFill: memoryBar.fill,
         memory: memory.value,
         temperature: degrees,
         power: power.value,
+        held: held.line,
+        holder: held.value,
       });
       return tile;
     }
@@ -617,11 +676,18 @@
       for (const tile of data.tiles({ gpus })) {
         const shown = ui.tiles.get(tile.index);
         const note = tileNote(tile, reported.has(tile.index), line);
+        const holder = data.holderLine(summary?.holders, tile.index, {
+          missing: !reported.has(tile.index),
+          memoryUsedBytes: reported.get(tile.index)?.memoryUsedBytes,
+        });
         write(shown.busy, tile.busy.text);
         write(shown.memory, tile.memory.text);
         write(shown.temperature, tile.temperature.text);
         write(shown.slows, tile.temperature.limit);
         write(shown.power, tile.power.text);
+        shown.held.hidden = holder === null;
+        write(shown.holder, holder?.text ?? "");
+        shown.holder.title = holder?.title ?? "";
         write(shown.note, note || tile.name);
         shown.busyFill.style.width = `${tile.busy.share ?? 0}%`;
         shown.memoryFill.style.width = `${tile.memory.share ?? 0}%`;
@@ -632,9 +698,111 @@
         shown.el.setAttribute(
           "aria-label",
           `${tile.label}: busy ${tile.busy.text}, memory ${tile.memory.text}, ` +
-            `temperature ${tile.temperature.text}${slows}, power ${tile.power.text}.${note ? ` ${note}.` : ""}`,
+            `temperature ${tile.temperature.text}${slows}, power ${tile.power.text}${holder ? `, ${holder.spoken}` : ""}.${note ? ` ${note}.` : ""}`,
         );
       }
+    }
+
+    function buildHolderRow(id) {
+      const el = tablePart("tr", "holder", "row");
+      el.tabIndex = 0;
+      const point = (next) => () => {
+        pointedHolder = next;
+        drawMarks();
+      };
+      el.addEventListener("mouseenter", point(id));
+      el.addEventListener("mouseleave", point(null));
+      el.addEventListener("focus", point(id));
+      el.addEventListener("blur", point(null));
+      const row = { el, indexes: [], cardMemory: [], shownCards: "", shownSettings: "[]" };
+      for (const [part, label] of HOLDER_COLUMNS) {
+        const cell = tablePart("td", `holder-${part}`, "cell");
+        cell.dataset.part = part;
+        // The header of the column, for the narrow window's cards.
+        cell.dataset.label = label;
+        row[part] = cell;
+        el.append(cell);
+      }
+      row.name = element("span", "holder-name");
+      row.own = element("span", "holder-own", "you");
+      row.own.title = "The account DeckTerm runs as";
+      row.account.append(row.name, row.own);
+      return row;
+    }
+
+    // Cards and settings get new elements only when they are other ones.
+    function drawHolderCards(row, held) {
+      const indexes = held.map(({ index }) => index);
+      if (indexes.join() !== row.shownCards) {
+        row.shownCards = indexes.join();
+        row.indexes = indexes;
+        row.cardMemory = held.map(() => element("span", "holder-card-memory"));
+        row.cards.replaceChildren(
+          ...held.map(({ mark, token, label }, place) => {
+            const el = element("span", "holder-card");
+            const sign = element("span", "mark", mark);
+            sign.style.color = `var(${token})`;
+            el.append(sign, element("span", "holder-card-label", label), row.cardMemory[place]);
+            return el;
+          }),
+        );
+      }
+      held.forEach(({ memory }, place) => write(row.cardMemory[place], memory));
+    }
+
+    function drawHolderSettings(row, settings) {
+      const next = JSON.stringify(settings);
+      if (next === row.shownSettings) return;
+      row.shownSettings = next;
+      row.settings.replaceChildren(
+        ...settings.map(({ name, value }) => {
+          const el = element("span", "holder-setting");
+          el.title = `${name} ${value}`;
+          el.append(element("span", "holder-setting-name", name), element("span", "holder-setting-value", value));
+          return el;
+        }),
+      );
+    }
+
+    // A row stays the same element for as long as its holder lives, and only a
+    // change of order moves one: a moved row would lose the keyboard's focus.
+    function drawHolders() {
+      const holders = summary?.holders;
+      const next = data.holderRows(holders);
+      const ids = new Set(next.map(({ id }) => id));
+      for (const [id, { el }] of ui.rows) {
+        if (ids.has(id)) continue;
+        el.remove();
+        ui.rows.delete(id);
+        // Nothing says that the pointer left a row that is gone.
+        if (pointedHolder === id) pointedHolder = null;
+      }
+      next.forEach((holder, place) => {
+        const row = ui.rows.get(holder.id) ?? buildHolderRow(holder.id);
+        ui.rows.set(holder.id, row);
+        const there = ui.holderList.children[place];
+        if (there !== row.el) ui.holderList.insertBefore(row.el, there ?? null);
+        for (const part of ["who", "model", "memory", "container", "running"]) write(row[part], holder[part]);
+        write(row.name, holder.account);
+        // What a narrow column cuts.
+        row.who.title = holder.who;
+        row.model.title = holder.model;
+        row.name.title = holder.account;
+        row.own.hidden = !holder.own;
+        drawHolderCards(row, holder.cards);
+        drawHolderSettings(row, holder.settings);
+      });
+      // Old figures say so in the tiles; the list does it here.
+      const old = ui.view.dataset.state === "stale" && next.length > 0;
+      write(ui.holdersNote, old ? `Last read ${data.clockText(holders.atMs)}` : "");
+    }
+
+    // A card that is pointed at marks its holders' rows, and a row the tiles
+    // of its cards.
+    function drawMarks() {
+      const pointed = ui.rows.get(pointedHolder)?.indexes ?? [];
+      for (const [index, { el }] of ui.tiles) el.dataset.lit = String(pointed.includes(index));
+      for (const { el, indexes } of ui.rows.values()) el.dataset.lit = String(indexes.includes(highlighted));
     }
 
     // The value now in every panel's header and in the server's row.
@@ -795,6 +963,7 @@
     function setHighlight(index) {
       if (index === highlighted) return;
       highlighted = index;
+      drawMarks();
       if (!history) return;
       for (const entry of ui.panels.values()) {
         if (data.isServerPanel(entry.panel)) continue;

@@ -13,6 +13,9 @@
   const NOT_REPORTED = "n/a";
   // The most keys one history request may name.
   const KEYS_PER_REQUEST = 16;
+  // From here on, memory in use on a card without a listed process is not the
+  // driver's own share any more: such a card is not called free.
+  const UNEXPLAINED_MEMORY_BYTES = GIB;
   // Missed polls in a row before the figures on screen are called old, as in
   // the toolbar's GPU group.
   const STALE_AFTER_MISSES = 3;
@@ -570,6 +573,100 @@
       .sort((a, b) => a.index - b.index);
   }
 
+  // ---------------------------------------------------------------- holders
+
+  // The summary's holders field: absent from a server that does not say, null
+  // when it is not known, else { atMs, list }; an empty list means free cards.
+  const holdersOf = (holders) => (Array.isArray(holders?.list) ? holders.list : []);
+  const cardsHeld = (holder) => (Array.isArray(holder.cards) ? holder.cards : []);
+
+  function holderName(holder) {
+    const unnamed = holder.container ? `Container ${holder.container}` : "Container";
+    return holder.engine || holder.program || (holder.kind === "container" ? unnamed : "Process");
+  }
+
+  // "example-org/example-model" is "example-model" where there is little room.
+  const shortModel = (model) => model?.replace(/\/+$/, "").split("/").pop() || model;
+
+  function holderText(holder, { short = false } = {}) {
+    const name = holderName(holder);
+    // A container's id says which one; an account beside it would only be cut.
+    if (!holder.engine && !holder.program && holder.kind === "container") return name;
+    const model = short ? shortModel(holder.model) : holder.model;
+    const detail = holder.engine ? model : holder.account;
+    return detail ? `${name} · ${detail}` : name;
+  }
+
+  // The line in a card's tile, its full text and the words for a screen reader;
+  // null when the server does not say. missing: the card is not in the reading,
+  // so a list without it does not make it free. memoryUsedBytes: what the card
+  // itself reports, or null.
+  function holderLine(holders, index, { missing = false, memoryUsedBytes = null } = {}) {
+    if (holders === undefined) return null;
+    const own = holdersOf(holders).filter((holder) => cardsHeld(holder).some((held) => held.index === index));
+    if (own.length === 0) {
+      if (holders === null || missing) {
+        return { text: NOT_REPORTED, title: "", spoken: `held by ${NOT_REPORTED}` };
+      }
+      if (known(memoryUsedBytes) !== null && memoryUsedBytes >= UNEXPLAINED_MEMORY_BYTES) {
+        return {
+          text: "No process listed",
+          title: "The driver reports memory in use on this card but names no process.",
+          spoken: "memory in use, but the driver names no process",
+        };
+      }
+      return { text: "Free", title: "", spoken: "free" };
+    }
+    const all = own.map((holder) => holderText(holder)).join("; ");
+    if (own.length === 1) return { text: holderText(own[0], { short: true }), title: all, spoken: `held by ${all}` };
+    const text = `${own.length} holders`;
+    return { text, title: `${text}: ${all}`, spoken: `held by ${all}` };
+  }
+
+  // "12 min", "3 h 5 min", "2 d 4 h": the two largest units.
+  function runningText(seconds) {
+    if (known(seconds) === null) return NOT_REPORTED;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 1) return "under 1 min";
+    const hours = Math.floor(minutes / 60);
+    const pair = (large, largeUnit, small, smallUnit) =>
+      small > 0 ? `${large} ${largeUnit} ${small} ${smallUnit}` : `${large} ${largeUnit}`;
+    if (hours < 1) return `${minutes} min`;
+    if (hours < 24) return pair(hours, "h", minutes % 60, "min");
+    return pair(Math.floor(hours / 24), "d", hours % 24, "h");
+  }
+
+  // One per holder, in the order of their first card, so that a row keeps its
+  // place whatever the order of the answer.
+  function holderRows(holders) {
+    return holdersOf(holders)
+      .map((holder) => {
+        const held = cardsHeld(holder);
+        const sizes = held.map(({ memoryUsedBytes }) => known(memoryUsedBytes));
+        const complete = sizes.length > 0 && !sizes.includes(null);
+        const noContainer = holder.kind === "container" ? NOT_REPORTED : "–";
+        // Both times are the server's: the browser's clock may differ.
+        const startedAtS = known(holder.startedAtS);
+        return {
+          id: holder.id,
+          who: holderName(holder),
+          model: holder.model || NOT_REPORTED,
+          cards: held.map(({ index, memoryUsedBytes }) => {
+            const { mark, token } = cardStyle(index);
+            return { index, label: `GPU ${index}`, mark, token, memory: bytesText(memoryUsedBytes) };
+          }),
+          // A sum without one of its cards would be too small.
+          memory: bytesText(complete ? sizes.reduce((sum, size) => sum + size, 0) : null),
+          account: holder.account || NOT_REPORTED,
+          own: Boolean(holder.own && holder.account),
+          container: holder.container || noContainer,
+          running: runningText(startedAtS === null ? null : holders.atMs / 1000 - startedAtS),
+          settings: (holder.settings || []).map(({ name, value }) => ({ name, value })),
+        };
+      })
+      .sort((a, b) => (a.cards[0]?.index ?? Infinity) - (b.cards[0]?.index ?? Infinity) || (a.id < b.id ? -1 : 1));
+  }
+
   const HostMonitorData = {
     CARD_STYLES,
     PANELS,
@@ -581,6 +678,8 @@
     chartInput,
     chunk,
     clockText,
+    holderLine,
+    holderRows,
     isServerPanel,
     keysFor,
     legendFor,

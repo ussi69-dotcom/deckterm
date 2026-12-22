@@ -7,11 +7,16 @@
 // answers quickly are asked for, and nothing that identifies a card: no serial
 // number, no device id.
 //
-// stop() is a promise to the quiet switch: when it resolves, the child is gone
-// and nothing starts it again.
+// Who holds the cards is a second, rarer question: short runs of the same
+// program, one at a time. Its rows name a card by its device id only, so the
+// ids are read once to find the cards' positions, and stay in this file.
+//
+// stop() is a promise to the quiet switch: when it resolves, every child is
+// gone and nothing starts one again.
 
 import { existsSync } from "node:fs";
-import type { GpuProvider, GpuReading } from "./host-monitor-types";
+import { holdersOf, type CardProcess, type HolderSystem } from "./host-monitor-holders";
+import type { GpuProvider, GpuReading, HostHolders } from "./host-monitor-types";
 
 export const NVIDIA_QUERY_FIELDS: readonly string[] = [
   "index",
@@ -39,11 +44,18 @@ const RESTART_MAX_MS = 60_000;
 /** A child whose samples span this long ran well: the pauses start over. */
 const STABLE_RUN_MS = 30_000;
 const KILL_AFTER_MS = 1_000;
+/** How long one question about the processes may take. */
+const HOLDERS_LIMIT_MS = 5_000;
 /** Far longer than any line of a card; what is longer is not one. */
 const MAX_LINE_CHARS = 4_096;
 
 function numberOrNull(field: string): number | null {
   return /^-?\d+(\.\d+)?$/.test(field) ? Number(field) : null;
+}
+
+function mebibytesOrNull(field: string): number | null {
+  const value = numberOrNull(field);
+  return value === null ? null : value * MIB;
 }
 
 /**
@@ -60,21 +72,54 @@ export function parseNvidiaCsvLine(
   const [index, name, util, memoryUsed, memoryTotal, power, powerLimit, temp, margin = ""] =
     fields as [string, string, string, string, string, string, string, string, string?];
   if (!/^\d{1,4}$/.test(index)) return null;
-  const mebibytes = (field: string) => {
-    const value = numberOrNull(field);
-    return value === null ? null : value * MIB;
-  };
   return {
     index: Number(index),
     name: NOT_REPORTED.has(name) ? null : name,
     utilPercent: numberOrNull(util),
-    memoryUsedBytes: mebibytes(memoryUsed),
-    memoryTotalBytes: mebibytes(memoryTotal),
+    memoryUsedBytes: mebibytesOrNull(memoryUsed),
+    memoryTotalBytes: mebibytesOrNull(memoryTotal),
     powerW: numberOrNull(power),
     powerLimitW: numberOrNull(powerLimit),
     tempC: numberOrNull(temp),
     tempMarginC: numberOrNull(margin),
   };
+}
+
+/** Why the process list is not known this time, in a few plain words. */
+class ListFailure extends Error {}
+
+/** The cards' positions by device id, from --query-gpu=index,uuid. */
+function cardPositions(lines: string[]): Map<string, number> {
+  const positions = new Map<string, number>();
+  for (const line of lines) {
+    const [, index, id] = /^(\d{1,4}),\s*([A-Z]+-\S+)$/.exec(line.trim()) ?? [];
+    if (id !== undefined) positions.set(id, Number(index));
+  }
+  if (positions.size === 0) throw new ListFailure("no cards");
+  return positions;
+}
+
+type CardProcessRow = Omit<CardProcess, "gpuIndex"> & { card: string };
+
+/**
+ * The rows of --query-compute-apps. A line that does not begin with one word
+ * and a comma is a warning; one that does and cannot be read makes the whole
+ * list useless, because a card would look free that is not.
+ */
+function cardProcesses(lines: string[]): CardProcessRow[] {
+  return lines
+    .filter((line) => /^[^\s,]+,/.test(line))
+    .map((line) => {
+      // The name comes last and may hold commas of its own.
+      const [card, pid, memory, ...name] = line.split(",").map((field) => field.trim());
+      if (name.length === 0 || !/^[1-9]\d*$/.test(pid!)) throw new ListFailure("unreadable answer");
+      return {
+        card: card!,
+        pid: Number(pid),
+        memoryUsedBytes: mebibytesOrNull(memory!),
+        name: name.join(",") || null,
+      };
+    });
 }
 
 /** Where the driver installs the program; no search along PATH. */
@@ -101,6 +146,13 @@ export type SpawnFn = (
   },
 ) => NvidiaSmiChild;
 
+const CHILD_OPTIONS: Parameters<SpawnFn>[1] = {
+  env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
+  stdin: "ignore",
+  stdout: "pipe",
+  stderr: "ignore",
+};
+
 const spawnChild: SpawnFn = (argv, options) => {
   const proc = Bun.spawn(argv, options);
   return {
@@ -110,18 +162,21 @@ const spawnChild: SpawnFn = (argv, options) => {
   };
 };
 
-/** Calls onLine for every line; onTooLong once for each one that is no line of a card. */
+/**
+ * Calls onLine for every line; onTooLong once for each one that is no line of a
+ * card. Resolves with what came after the last line break.
+ */
 async function readLines(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   onLine: (line: string) => void,
   onTooLong: () => void,
-): Promise<void> {
+): Promise<string> {
   const decoder = new TextDecoder();
   let rest = "";
   let skipping = false;
   for (;;) {
     const { done, value } = await reader.read();
-    if (done) return;
+    if (done) return rest;
     const parts = (rest + decoder.decode(value, { stream: true })).split("\n");
     rest = parts.pop()!;
     for (const part of parts) {
@@ -151,9 +206,12 @@ export function createNvidiaSmiProvider({
   },
   clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
   now = Date.now,
+  system,
 }: {
   binary?: string;
   spawn?: SpawnFn;
+  /** Where the facts about a card's processes are read. */
+  system?: HolderSystem;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
   now?: () => number;
@@ -167,7 +225,7 @@ export function createNvidiaSmiProvider({
   let fields = NVIDIA_QUERY_FIELDS;
   let fullQueryWorked = false;
   let saidWithoutMargin = false;
-  let run: { stop: () => Promise<void> } | null = null;
+  let run: { stop: () => Promise<unknown> } | null = null;
   // Set while a stopped child is still going away: the next one waits for it.
   let stopping: Promise<void> | null = null;
 
@@ -237,12 +295,7 @@ export function createNvidiaSmiProvider({
       if (stopped) return;
       let started: NvidiaSmiChild;
       try {
-        started = spawn(argv(), {
-          env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
-          stdin: "ignore",
-          stdout: "pipe",
-          stderr: "ignore",
-        });
+        started = spawn(argv(), CHILD_OPTIONS);
       } catch {
         failed("cannot start");
         return;
@@ -291,14 +344,6 @@ export function createNvidiaSmiProvider({
       }
     }
 
-    const kill = (signal: "SIGTERM" | "SIGKILL") => {
-      try {
-        child?.kill(signal);
-      } catch {
-        // Already gone.
-      }
-    };
-
     return {
       launch,
       async stop(): Promise<void> {
@@ -306,12 +351,175 @@ export function createNvidiaSmiProvider({
         if (restartTimer !== null) clearTimer(restartTimer);
         restartTimer = null;
         cancelSampleTimer();
-        if (!child) return;
-        kill("SIGTERM");
-        const killTimer = setTimer(() => kill("SIGKILL"), KILL_AFTER_MS);
-        await gone;
-        clearTimer(killTimer);
+        if (child) await endChild(child, gone);
       },
+    };
+  }
+
+  function kill(child: NvidiaSmiChild, signal: "SIGTERM" | "SIGKILL"): void {
+    try {
+      child.kill(signal);
+    } catch {
+      // Already gone.
+    }
+  }
+
+  /** Has sent the signal when it returns; resolves when the child is gone. */
+  async function endChild(child: NvidiaSmiChild, gone: Promise<void>): Promise<void> {
+    kill(child, "SIGTERM");
+    const killTimer = setTimer(() => kill(child, "SIGKILL"), KILL_AFTER_MS);
+    await gone;
+    clearTimer(killTimer);
+  }
+
+  /** Asks who holds the cards, again and again: the next turn begins everyMs after the last has ended. */
+  function createHoldersRun(
+    everyMs: number,
+    onHolders: (holders: HostHolders | null) => void,
+    onError: (reason: string) => void,
+  ) {
+    let stopped = false;
+    let child: NvidiaSmiChild | null = null;
+    let gone: Promise<void> = Promise.resolve();
+    let turnTimer: unknown = null;
+    let limitTimer: unknown = null;
+    let positions: Map<string, number> | null = null;
+    // Reading the facts about the processes; it cannot be ended from here.
+    let reading: Promise<unknown> = Promise.resolve();
+
+    const cancelLimit = () => {
+      if (limitTimer !== null) clearTimer(limitTimer);
+      limitTimer = null;
+    };
+
+    function withinLimit<T>(work: Promise<T>): Promise<T> {
+      return new Promise<T>((resolve, reject) => {
+        limitTimer = setTimer(() => {
+          limitTimer = null;
+          reject(new ListFailure("timeout"));
+        }, HOLDERS_LIMIT_MS);
+        work.then(resolve, reject);
+      }).finally(cancelLimit);
+    }
+
+    /** One short run of the program: its lines, when it ended well. */
+    async function ask(...args: string[]): Promise<string[]> {
+      if (stopped) throw new ListFailure("stopped");
+      let started: NvidiaSmiChild;
+      try {
+        started = spawn([binary, ...args], CHILD_OPTIONS);
+      } catch {
+        throw new ListFailure("cannot start");
+      }
+      child = started;
+      gone = new Promise((resolve) => {
+        started.exited.then(
+          () => {
+            child = null;
+            resolve();
+          },
+          () => {
+            // As above: an end that nobody can confirm is none.
+          },
+        );
+      });
+      const lines: string[] = [];
+      let tooLong = false;
+      const reader = started.stdout.getReader();
+      const read = readLines(
+        reader,
+        (line) => lines.push(line),
+        () => {
+          tooLong = true;
+        },
+      );
+      // Looked at only after a good end; a pipe that breaks before is no surprise.
+      read.catch(() => {});
+      try {
+        const rest = await withinLimit(
+          started.exited.then((code) => {
+            if (code !== 0) throw new ListFailure("exited");
+            return read;
+          }),
+        );
+        lines.push(rest);
+      } catch (err) {
+        if (child === started && !stopped) kill(started, "SIGKILL");
+        throw err;
+      } finally {
+        reader.cancel().catch(() => {});
+      }
+      if (tooLong) throw new ListFailure("unreadable answer");
+      return lines;
+    }
+
+    const askPositions = async () =>
+      cardPositions(await ask("--query-gpu=index,uuid", "--format=csv,noheader"));
+
+    async function readHolders(): Promise<HostHolders> {
+      positions ??= await askPositions();
+      const rows = cardProcesses(
+        await ask(
+          "--query-compute-apps=gpu_uuid,pid,used_memory,process_name",
+          "--format=csv,noheader,nounits",
+        ),
+      );
+      const atMs = now();
+      // A card that was not there before.
+      if (rows.some((row) => !positions!.has(row.card))) positions = await askPositions();
+      const known = rows.map(({ card, ...row }) => {
+        const gpuIndex = positions!.get(card);
+        if (gpuIndex === undefined) throw new ListFailure("unknown card");
+        return { gpuIndex, ...row };
+      });
+      const facts = holdersOf(known, system);
+      reading = facts.catch(() => {});
+      return { atMs, list: await withinLimit(facts) };
+    }
+
+    async function turn(): Promise<void> {
+      turnTimer = null;
+      if (stopped) return;
+      let holders: HostHolders | null = null;
+      let reason = "";
+      try {
+        holders = await readHolders();
+      } catch (err) {
+        reason = err instanceof ListFailure ? err.message : "no answer";
+      }
+      if (stopped) return;
+      // Never two at once: what hangs is waited for, also after it was given up.
+      void Promise.all([gone, reading]).then(() => {
+        if (!stopped) turnTimer = setTimer(() => void turn(), everyMs);
+      });
+      if (!holders) onError(`process list: ${reason}`);
+      onHolders(holders);
+    }
+
+    return {
+      launch: () => void turn(),
+      async stop(): Promise<void> {
+        stopped = true;
+        if (turnTimer !== null) clearTimer(turnTimer);
+        turnTimer = null;
+        cancelLimit();
+        if (child) await endChild(child, gone);
+      },
+    };
+  }
+
+  function createRuns(opts: Parameters<GpuProvider["start"]>[0]) {
+    const { holdersEveryMs, onHolders, onError } = opts;
+    const runs = [
+      createRun(opts),
+      ...(holdersEveryMs !== undefined && onHolders
+        ? [createHoldersRun(holdersEveryMs, onHolders, onError)]
+        : []),
+    ];
+    return {
+      launch: () => runs.forEach((each) => each.launch()),
+      // Every run is told to end before anything is awaited.
+      stop: () => Promise.all(runs.map((each) => each.stop())),
     };
   }
 
@@ -329,7 +537,7 @@ export function createNvidiaSmiProvider({
     id: "nvidia-smi",
     start(opts) {
       void stop();
-      const next = createRun(opts);
+      const next = createRuns(opts);
       run = next;
       if (stopping) void stopping.then(next.launch);
       else next.launch();

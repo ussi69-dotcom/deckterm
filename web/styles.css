@@ -4547,6 +4547,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 /* Before the first card is known: the place the tiles will take. */
 .host-monitor-tiles:not([data-count]) {
+  min-height: 156px;
   grid-template-columns: minmax(0, 1fr);
   place-items: center;
   border: 1px solid var(--border);
@@ -4660,7 +4661,19 @@ body.touch-input-mode .xterm .composition-view.active {
   display: none;
 }
 
-/* Also keeps the line where a later slice says who holds the card. */
+/* Who holds the card: one line, cut before it could widen the tile. */
+.host-monitor-tile-holder {
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-monitor-tile-held .host-monitor-tile-name {
+  flex: 0 0 auto;
+}
+
 .host-monitor-tile-note {
   min-height: 14px;
   margin-top: auto;
@@ -4674,11 +4687,12 @@ body.touch-input-mode .xterm .composition-view.active {
 
 /* Old figures step back, the time beside them does not. */
 .host-monitor-tile[data-live="false"] .host-monitor-tile-busy,
-.host-monitor-tile[data-live="false"] .host-monitor-tile-value {
+.host-monitor-tile[data-live="false"] .host-monitor-tile-value,
+.host-monitor-tile[data-live="false"] .host-monitor-tile-holder {
   color: var(--muted);
 }
 
-.host-monitor-view[data-state="stale"] :is(.host-monitor-tile-head, .host-monitor-tile-row, .host-monitor-busy-bar, .host-monitor-memory-bar, .host-monitor-panel-value, .host-monitor-server-value) {
+.host-monitor-view[data-state="stale"] :is(.host-monitor-tile-head, .host-monitor-tile-row, .host-monitor-busy-bar, .host-monitor-memory-bar, .host-monitor-panel-value, .host-monitor-server-value, .host-monitor-holders-table) {
   opacity: 0.6;
 }
 
@@ -5080,6 +5094,256 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 }
 /* ===== end HOST MONITOR ===== */
+
+/* ===== HOST MONITOR: who holds the cards (web/host-monitor-view.js) =====
+   A table by its elements and roles, a grid by its layout: every row has the
+   same tracks, so the columns line up and no text can widen them. From wide to
+   narrow: settings in a column of their own from 1280 px, on a second line
+   below that, and each holder as a card below 720 px. */
+.host-monitor-holders {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 6px 0 0;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-holders-header {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: 0 var(--space-3);
+}
+
+.host-monitor-holders-title {
+  margin: 0;
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-holders-note {
+  color: var(--muted);
+}
+
+.host-monitor-holders-table,
+.host-monitor-holders-head,
+.host-monitor-holders-list {
+  display: block;
+}
+
+.host-monitor-holders-names,
+.host-monitor-holder {
+  display: grid;
+  grid-template-columns: minmax(72px, 2fr) minmax(0, 5fr) 116px 56px 80px 88px 76px;
+  gap: 4px var(--space-3);
+  align-items: baseline;
+  padding: 5px var(--space-3);
+}
+
+.host-monitor-holder {
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-holder:last-child {
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+}
+
+.host-monitor-holders-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-monitor-holders-table th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-holders-table [data-part="memory"] {
+  text-align: right;
+}
+
+.host-monitor-holder-who {
+  font-weight: var(--weight-strong);
+}
+
+/* The settings name themselves. */
+.host-monitor-holders-table th[data-part="settings"] {
+  display: none;
+}
+
+.host-monitor-holders-table .host-monitor-holder-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.host-monitor-holder-card {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.host-monitor-holder-card-memory {
+  margin-left: auto;
+}
+
+.host-monitor-holders-table .host-monitor-holder-account {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.host-monitor-holder-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.host-monitor-holder-own {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: var(--type-micro-size);
+}
+
+.host-monitor-holders-table .host-monitor-holder-settings {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 2 / -1;
+  gap: 2px var(--space-3);
+}
+
+.host-monitor-holders-table .host-monitor-holder-settings:empty {
+  display: none;
+}
+
+.host-monitor-holder-setting {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.host-monitor-holder-setting-name {
+  margin-right: 5px;
+  color: var(--muted);
+}
+
+/* The card's tile and the holder's row point at each other. */
+.host-monitor-holder:hover,
+.host-monitor-holder[data-lit="true"] {
+  background: var(--surface-3);
+}
+
+.host-monitor-tile[data-lit="true"]:not([aria-pressed="true"]) {
+  background: var(--surface-3);
+  border-color: var(--secondary);
+}
+
+.host-monitor-holder:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+@container host-monitor (min-width: 1280px) {
+  .host-monitor-holders-names,
+  .host-monitor-holder {
+    grid-template-columns: minmax(96px, 2fr) minmax(0, 4fr) 116px 56px 96px 88px 76px minmax(0, 7fr);
+    column-gap: var(--space-4);
+  }
+
+  .host-monitor-holders-table th[data-part="settings"] {
+    display: block;
+  }
+
+  .host-monitor-holders-table .host-monitor-holder-settings {
+    grid-column: auto;
+  }
+}
+
+@container host-monitor (max-width: 719px) {
+  /* Read out, never seen: every figure of a card carries its own label. */
+  .host-monitor-holders-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .host-monitor-holders {
+    padding: 0;
+    background: transparent;
+    border: 0;
+  }
+
+  .host-monitor-holders-header {
+    padding: 0 0 var(--space-1);
+  }
+
+  .host-monitor-holders-list {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .host-monitor-holder,
+  .host-monitor-holder:last-child {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px var(--space-4);
+    padding: 8px 10px;
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+
+  .host-monitor-holder:hover,
+  .host-monitor-holder[data-lit="true"] {
+    background: var(--surface-3);
+  }
+
+  .host-monitor-holders-table td:is([data-part="who"], [data-part="model"], [data-part="settings"]) {
+    grid-column: 1 / -1;
+  }
+
+  .host-monitor-holders-table td[data-part="who"] {
+    font-size: var(--type-small-size);
+  }
+
+  .host-monitor-holders-table td[data-part="memory"] {
+    text-align: left;
+  }
+
+  .host-monitor-holders-table td:not([data-part="who"], [data-part="settings"])::before {
+    display: block;
+    color: var(--muted);
+    content: attr(data-label);
+  }
+
+  .host-monitor-holders-table .host-monitor-holder-account {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
+  .host-monitor-holders-table .host-monitor-holder-account::before {
+    flex: 1 0 100%;
+  }
+
+  .host-monitor-holders-table .host-monitor-holder-cards {
+    gap: 0;
+  }
+
+  .host-monitor-holder-card-memory {
+    margin-left: 0;
+  }
+}
+/* ===== end HOST MONITOR holders ===== */
 
 .status-dot {
   font-size: var(--type-caption-size);

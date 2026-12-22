@@ -1,5 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import type { GpuReading } from "./host-monitor-types";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { GpuReading, HostHolders } from "./host-monitor-types";
 import {
   NVIDIA_QUERY_FIELDS,
   createNvidiaSmiProvider,
@@ -8,7 +11,8 @@ import {
   type SpawnFn,
 } from "./host-monitor-nvidia";
 
-// The real program is never run here: every provider gets a fake spawn.
+// The real program is never run here: every provider gets a fake spawn, or a
+// small script in the program's place.
 
 const MIB = 1024 ** 2;
 const LINE_0 = "0, Example GPU 48GB, 0, 0, 48000, 34.53, 300.00, 25, 60";
@@ -481,5 +485,374 @@ describe("the card reader process", () => {
     await stopping;
     await settle();
     expect(h.children).toHaveLength(2);
+  });
+});
+
+describe("who holds the cards", () => {
+  const EVERY = 15_000;
+  const MAP = ["/opt/example/reader", "--query-gpu=index,uuid", "--format=csv,noheader"];
+  const LIST = [
+    "/opt/example/reader",
+    "--query-compute-apps=gpu_uuid,pid,used_memory,process_name",
+    "--format=csv,noheader,nounits",
+  ];
+  const MAP_ANSWER = "0, GPU-aaaa\n1, GPU-bbbb\n";
+
+  let folder: string;
+  beforeEach(() => {
+    folder = mkdtempSync(join(tmpdir(), "nvidia-holders-"));
+  });
+  afterEach(() => rmSync(folder, { recursive: true, force: true }));
+
+  /** The provider with stand-in children; h.runs are the short ones, without the repeating reader. */
+  function holdersHarness({ deaf = false, failStarts = 0 } = {}) {
+    let now = 1_000_000;
+    let nextId = 1;
+    const timers = new Map<number, { at: number; fn: () => void }>();
+    const runs: Array<{
+      argv: string[];
+      options: Parameters<SpawnFn>[1];
+      signals: string[];
+      answer: (text: string, code?: number) => void;
+      exit: (code?: number) => void;
+    }> = [];
+    const reader = { signals: [] as string[], exit: () => {} };
+    const spawn: SpawnFn = (argv, options) => {
+      const repeating = argv.includes("-lms");
+      if (!repeating && failStarts-- > 0) throw new Error("no such file");
+      let controller!: ReadableStreamDefaultController<Uint8Array>;
+      const stdout = new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c;
+        },
+      });
+      let exit!: (code?: number) => void;
+      const exited = new Promise<unknown>((resolve) => {
+        exit = (code = 143) => resolve(code);
+      });
+      const signals: string[] = [];
+      if (repeating) Object.assign(reader, { signals, exit });
+      else {
+        runs.push({
+          argv,
+          options,
+          signals,
+          exit,
+          answer: (text, code = 0) => {
+            if (text) controller.enqueue(new TextEncoder().encode(text));
+            controller.close();
+            exit(code);
+          },
+        });
+      }
+      return {
+        stdout,
+        exited,
+        kill: (signal) => {
+          signals.push(signal);
+          if (!deaf) exit();
+        },
+      };
+    };
+    const provider = createNvidiaSmiProvider({
+      binary: "/opt/example/reader",
+      spawn,
+      system: {
+        procRoot: join(folder, "proc"),
+        cgroupRoot: join(folder, "cgroup"),
+        passwdPath: join(folder, "passwd"),
+      },
+      now: () => now,
+      setTimer: (fn, ms) => {
+        timers.set(nextId, { at: now + ms, fn });
+        return nextId++;
+      },
+      clearTimer: (id) => {
+        timers.delete(id as number);
+      },
+    });
+    /** What came: a list, or null; and the reasons. */
+    const seen: Array<HostHolders | null> = [];
+    const errors: string[] = [];
+    const start = (over: Partial<Parameters<typeof provider.start>[0]> = {}) =>
+      provider.start({
+        intervalMs: 5_000,
+        onReading: () => {},
+        onError: (reason) => errors.push(reason),
+        holdersEveryMs: EVERY,
+        onHolders: (holders) => seen.push(holders),
+        ...over,
+      });
+    const advance = async (ms: number) => {
+      await settle();
+      now += ms;
+      for (const [id, timer] of [...timers]) {
+        if (timer.at > now) continue;
+        timers.delete(id);
+        timer.fn();
+      }
+      await settle();
+    };
+    /** Waits for something that hangs on real file reads. */
+    const until = async (done: () => boolean) => {
+      for (let i = 0; i < 2_000 && !done(); i++) await Bun.sleep(1);
+      expect(done()).toBe(true);
+    };
+    /** Answers the newest run and waits for what follows from it: a run or a word. */
+    const answer = async (text: string, code?: number) => {
+      const before = runs.length + seen.length;
+      runs.at(-1)!.answer(text, code);
+      await until(() => runs.length + seen.length > before);
+      await settle();
+    };
+    return { provider, runs, reader, timers, seen, errors, start, advance, until, answer };
+  }
+
+  test("nobody asked: no second query of the cards", async () => {
+    const h = holdersHarness();
+    h.start({ onHolders: undefined });
+    h.start({ holdersEveryMs: undefined });
+    await h.advance(60_000);
+    expect(h.runs).toEqual([]);
+  });
+
+  test("two short runs at first, then one every time, never two at once", async () => {
+    const h = holdersHarness();
+    h.start();
+    expect(h.runs.map((run) => run.argv)).toEqual([MAP]);
+    expect(h.runs[0]!.options).toEqual({
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    await h.answer(MAP_ANSWER);
+    expect(h.runs.map((run) => run.argv)).toEqual([MAP, LIST]);
+    await h.answer(
+      "GPU-bbbb, 42, 40800, /opt/env/bin/python3\nGPU-aaaa, 41, [N/A], [Not Found]\nGPU-aaaa, 42, 100, a, b\n",
+    );
+    expect(h.errors).toEqual([]);
+    expect(h.seen).toHaveLength(1);
+    expect(h.seen[0]!.atMs).toBe(1_000_000);
+    expect(h.seen[0]!.list.map(({ id, program, cards }) => ({ id, program, cards }))).toEqual([
+      {
+        id: "p:41:?",
+        program: null,
+        cards: [{ index: 0, memoryUsedBytes: null, processes: 1 }],
+      },
+      {
+        id: "p:42:?",
+        program: "python3",
+        cards: [
+          { index: 0, memoryUsedBytes: 100 * MIB, processes: 1 },
+          { index: 1, memoryUsedBytes: 40_800 * MIB, processes: 1 },
+        ],
+      },
+    ]);
+    // No device id leaves the reader.
+    expect(JSON.stringify(h.seen)).not.toContain("GPU-");
+
+    await h.advance(EVERY - 1);
+    expect(h.runs).toHaveLength(2);
+    await h.advance(1);
+    expect(h.runs.map((run) => run.argv)).toEqual([MAP, LIST, LIST]);
+    // No rows are an answer: the cards are free.
+    await h.answer("");
+    expect(h.seen[1]).toEqual({ atMs: 1_000_000 + EVERY, list: [] });
+    await h.provider.stop();
+  });
+
+  test("the facts about a process are read from the folders given", async () => {
+    mkdirSync(join(folder, "proc/42"), { recursive: true });
+    writeFileSync(join(folder, "proc/42/cmdline"), "ollama\0serve\0");
+    const h = holdersHarness();
+    h.start();
+    await h.answer(MAP_ANSWER);
+    await h.answer("GPU-aaaa, 42, 1, x\n");
+    expect(h.seen[0]!.list[0]).toMatchObject({ engine: "Ollama", program: "ollama" });
+    await h.provider.stop();
+  });
+
+  test("an unknown card has the positions read again; if that does not help, nothing is known", async () => {
+    const h = holdersHarness();
+    h.start();
+    await h.answer("0, GPU-aaaa\n");
+    await h.answer("GPU-bbbb, 42, 1, x\n");
+    expect(h.runs.map((run) => run.argv)).toEqual([MAP, LIST, MAP]);
+    await h.answer(MAP_ANSWER);
+    expect(h.seen[0]!.list[0]!.cards[0]!.index).toBe(1);
+
+    for (const id of ["GPU-cccc", "[N/A]"]) {
+      await h.advance(EVERY);
+      await h.answer(`${id}, 42, 1, x\n`);
+      await h.answer(MAP_ANSWER);
+      expect(h.seen.at(-1)).toBeNull();
+      expect(h.errors.at(-1)).toBe("process list: unknown card");
+    }
+    await h.provider.stop();
+  });
+
+  test("a run that fails gives a reason and null, and the next one is tried in its time", async () => {
+    const h = holdersHarness({ failStarts: 1 });
+    h.start();
+    await h.until(() => h.seen.length === 1);
+    await h.advance(EVERY);
+    await h.answer("", 9);
+    await h.advance(EVERY);
+    await h.answer(MAP_ANSWER);
+    // What it printed before it failed does not count.
+    await h.answer("GPU-aaaa, 42, 1, x\n", 15);
+    await h.advance(EVERY);
+    await h.answer("");
+    expect(h.seen).toEqual([null, null, null, { atMs: 1_000_000 + 3 * EVERY, list: [] }]);
+    expect(h.errors).toEqual([
+      "process list: cannot start",
+      "process list: exited",
+      "process list: exited",
+    ]);
+    await h.provider.stop();
+  });
+
+  test("a warning between the rows is skipped, a broken row makes the list unknown", async () => {
+    const h = holdersHarness();
+    h.start();
+    await h.answer("a warning\n" + MAP_ANSWER);
+    // The last row counts without a line break too.
+    await h.answer("WARNING: something\nGPU-aaaa, 42, 1, x\nGPU-bbbb, 43, 1, x");
+    expect(h.seen[0]!.list).toHaveLength(2);
+    for (const broken of ["GPU-aaaa, [N/A], 1, x\n", "GPU-aaaa,\n", "GPU-aaaa, 42\n", `GPU-aaaa, 42, 1, ${"x".repeat(9_000)}`]) {
+      await h.advance(EVERY);
+      await h.answer("GPU-aaaa, 42, 1, x\n" + broken);
+      expect(h.seen.at(-1)).toBeNull();
+      expect(h.errors.at(-1)).toBe("process list: unreadable answer");
+    }
+    await h.provider.stop();
+  });
+
+  test("no cards in the answer is not an empty list", async () => {
+    const h = holdersHarness();
+    h.start();
+    await h.answer("No devices were found\n");
+    expect(h.seen).toEqual([null]);
+    expect(h.errors).toEqual(["process list: no cards"]);
+    await h.provider.stop();
+  });
+
+  test("a run that hangs is killed after five seconds, and none starts before it is gone", async () => {
+    const h = holdersHarness({ deaf: true });
+    h.start();
+    await h.advance(4_999);
+    expect(h.runs[0]!.signals).toEqual([]);
+    await h.advance(1);
+    expect(h.runs[0]!.signals).toEqual(["SIGKILL"]);
+    expect(h.seen).toEqual([null]);
+    expect(h.errors).toEqual(["process list: timeout"]);
+    await h.advance(10 * EVERY);
+    expect(h.runs).toHaveLength(1);
+    h.runs[0]!.exit();
+    await h.advance(0);
+    await h.advance(EVERY);
+    expect(h.runs).toHaveLength(2);
+    expect(h.seen).toEqual([null]);
+  });
+
+  test("stop ends both children at once, waits for both, and nothing follows", async () => {
+    const h = holdersHarness({ deaf: true });
+    h.start();
+    let gone = false;
+    const stopping = h.provider.stop().then(() => {
+      gone = true;
+    });
+    expect(h.reader.signals).toEqual(["SIGTERM"]);
+    expect(h.runs[0]!.signals).toEqual(["SIGTERM"]);
+    h.reader.exit();
+    await settle();
+    expect(gone).toBe(false);
+    await h.advance(1_000);
+    expect(h.runs[0]!.signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(gone).toBe(false);
+    // It had its answer ready: too late.
+    h.runs[0]!.answer(MAP_ANSWER);
+    await stopping;
+    expect(h.timers.size).toBe(0);
+    await h.advance(10 * EVERY);
+    expect(h.runs).toHaveLength(1);
+    expect(h.seen).toEqual([]);
+    expect(h.errors).toEqual([]);
+  });
+
+  test("a stop between two runs, or from inside a delivery, is final", async () => {
+    const between = holdersHarness();
+    between.start();
+    await between.answer(MAP_ANSWER);
+    await between.answer("");
+    await between.provider.stop();
+    expect(between.timers.size).toBe(0);
+    await between.advance(EVERY);
+    expect(between.runs).toHaveLength(2);
+
+    const inside = holdersHarness();
+    let words = 0;
+    inside.start({
+      onHolders: () => {
+        words++;
+        void inside.provider.stop();
+      },
+    });
+    await inside.answer(MAP_ANSWER);
+    inside.runs.at(-1)!.answer("");
+    await inside.until(() => words === 1);
+    await inside.advance(EVERY);
+    expect(inside.runs).toHaveLength(2);
+    expect(inside.timers.size).toBe(0);
+  });
+
+  test("a start during a stop reads the list only when the old run is gone", async () => {
+    const h = holdersHarness({ deaf: true });
+    h.start();
+    const stopping = h.provider.stop();
+    h.start();
+    h.reader.exit();
+    await settle();
+    expect(h.runs).toHaveLength(1);
+    h.runs[0]!.exit();
+    await stopping;
+    await settle();
+    expect(h.runs).toHaveLength(2);
+  });
+
+  test("with a real child: a script in the program's place", async () => {
+    const script = join(folder, "reader");
+    writeFileSync(
+      script,
+      `#!/bin/sh
+case "$*" in
+  *-lms*) exec sleep 60 ;;
+  *index,uuid*) echo "0, GPU-aaaa" ;;
+  *compute-apps*) echo "GPU-aaaa, 4242, 512, /opt/env/bin/python3" ;;
+esac
+`,
+    );
+    chmodSync(script, 0o755);
+    const provider = createNvidiaSmiProvider({
+      binary: script,
+      system: { procRoot: folder, cgroupRoot: folder, passwdPath: join(folder, "passwd") },
+    });
+    const holders = await new Promise<HostHolders | null>((resolve) =>
+      provider.start({
+        intervalMs: 5_000,
+        onReading: () => {},
+        onError: () => {},
+        holdersEveryMs: EVERY,
+        onHolders: resolve,
+      }),
+    );
+    await provider.stop();
+    expect(holders!.list).toHaveLength(1);
+    expect(holders!.list[0]).toMatchObject({
+      id: "p:4242:?",
+      program: "python3",
+      cards: [{ index: 0, memoryUsedBytes: 512 * MIB, processes: 1 }],
+    });
   });
 });

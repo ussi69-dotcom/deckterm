@@ -32,7 +32,7 @@ const summary = () => ({
     index,
     name: "Example GPU 48GB",
     utilPercent,
-    memoryUsedBytes: (index === 0 ? 40 : 1) * GIB,
+    memoryUsedBytes: (index === 0 ? 40 : 0.5) * GIB,
     memoryTotalBytes: 48 * GIB,
     powerW: index === 0 ? 450 : 50,
     powerLimitW: 600,
@@ -43,7 +43,7 @@ const summary = () => ({
     count: 4,
     utilPercent: 25,
     busyCount: 1,
-    memoryUsedBytes: 43 * GIB,
+    memoryUsedBytes: 41.5 * GIB,
     memoryTotalBytes: 192 * GIB,
     powerW: 600,
     powerLimitW: 2400,
@@ -57,6 +57,64 @@ const summary = () => ({
     load1: 1.5,
   },
   mayQuiet: true,
+});
+
+// Two containers with engines and one plain process, as in the example data.
+const START_S = Math.floor(Date.now() / 1000);
+const exampleHolders = () => ({
+  atMs: Date.now(),
+  list: [
+    {
+      id: "c:example-one",
+      kind: "container",
+      container: "3f2a9c1d7b4e",
+      account: "root",
+      own: false,
+      startedAtS: START_S - 11_100,
+      engine: "vLLM",
+      model: "example-org/example-model-70b",
+      program: "python3",
+      settings: [
+        { name: "tensor-parallel-size", value: "2" },
+        { name: "max-model-len", value: "32768" },
+        { name: "gpu-memory-utilization", value: "0.90" },
+        { name: "port", value: "8000" },
+      ],
+      cards: [
+        { index: 0, memoryUsedBytes: 41 * GIB, processes: 1 },
+        { index: 1, memoryUsedBytes: 41 * GIB, processes: 1 },
+      ],
+    },
+    {
+      id: "c:example-two",
+      kind: "container",
+      container: "8b51e07ac2d9",
+      account: "root",
+      own: false,
+      startedAtS: START_S - 720,
+      engine: "llama.cpp",
+      model: "example-model-q4.gguf",
+      program: "llama-server",
+      settings: [
+        { name: "ctx-size", value: "8192" },
+        { name: "port", value: "8001" },
+      ],
+      cards: [{ index: 2, memoryUsedBytes: 22 * GIB, processes: 1 }],
+    },
+    {
+      id: "p:example-three",
+      kind: "process",
+      container: null,
+      account: "demo",
+      own: true,
+      startedAtS: null,
+      engine: null,
+      model: null,
+      program: "python",
+      settings: [],
+      cards: [{ index: 3, memoryUsedBytes: 6 * GIB, processes: 1 }],
+    },
+  ],
 });
 
 const history = (keys: string[], rangeS: number) => {
@@ -86,12 +144,15 @@ const panel = (page: Page, series: string) =>
 
 test.describe("the Monitor", () => {
   let offered = true;
+  // Who holds the cards; undefined: a server that does not send the field.
+  let holders: ReturnType<typeof exampleHolders> | null | undefined;
   let summaries = 0;
   let asked: { keys: string[]; rangeS: number }[] = [];
   let quiet: { body: unknown; header: string | undefined }[] = [];
 
   test.beforeEach(async ({ page }) => {
     offered = true;
+    holders = undefined;
     summaries = 0;
     asked = [];
     quiet = [];
@@ -99,7 +160,7 @@ test.describe("the Monitor", () => {
       (url) => url.pathname === "/api/host/summary",
       (route) => {
         summaries += 1;
-        return route.fulfill({ json: offered ? summary() : { enabled: false } });
+        return route.fulfill({ json: offered ? { ...summary(), holders } : { enabled: false } });
       },
     );
     await page.route(
@@ -216,6 +277,75 @@ test.describe("the Monitor", () => {
       expect(quiet[0].header).toBeTruthy();
     });
 
+    test("the tiles say who holds each card, and the table lists every holder once", async ({ page }) => {
+      holders = exampleHolders();
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const lines = surface(page).locator(".host-monitor-tile-holder");
+      await expect(lines).toHaveText([
+        "vLLM · example-model-70b",
+        "vLLM · example-model-70b",
+        "llama.cpp · example-model-q4.gguf",
+        "python · demo",
+      ]);
+      await expect(lines.first()).toHaveAttribute("title", "vLLM · example-org/example-model-70b");
+
+      const table = surface(page).getByRole("table", { name: "Holders" });
+      await expect(table).toBeVisible();
+      await expect(table.getByRole("columnheader").first()).toBeVisible();
+      const rows = surface(page).locator(".host-monitor-holder");
+      await expect(rows).toHaveCount(3);
+      const cell = (row: number, part: string) => rows.nth(row).locator(`[data-part="${part}"]`);
+      await expect(cell(0, "who")).toHaveText("vLLM");
+      await expect(cell(0, "model")).toHaveText("example-org/example-model-70b");
+      await expect(cell(0, "cards").locator(".host-monitor-holder-card")).toHaveCount(2);
+      await expect(cell(0, "memory")).toHaveText("82 GiB");
+      await expect(cell(0, "container")).toHaveText("3f2a9c1d7b4e");
+      await expect(cell(0, "running")).toHaveText("3 h 5 min");
+      await expect(cell(0, "settings").locator(".host-monitor-holder-setting")).toHaveCount(4);
+      await expect(cell(0, "account").locator(".host-monitor-holder-own")).toBeHidden();
+      await expect(cell(2, "account").locator(".host-monitor-holder-own")).toBeVisible();
+      await expect(cell(2, "container")).toHaveText("–");
+      await expect(cell(2, "running")).toHaveText("n/a");
+
+      // Both ways: a tile marks its holder's row, a row its cards' tiles.
+      const tiles = surface(page).locator(".host-monitor-tile");
+      await tiles.nth(1).hover();
+      await expect(rows.nth(0)).toHaveAttribute("data-lit", "true");
+      await expect(rows.nth(1)).toHaveAttribute("data-lit", "false");
+      await rows.nth(1).hover();
+      await expect(tiles.nth(2)).toHaveAttribute("data-lit", "true");
+      await expect(tiles.nth(1)).toHaveAttribute("data-lit", "false");
+
+      // Nothing in it is wider than the window.
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+    });
+
+    test("free cards and cards nobody knows about have no table", async ({ page }) => {
+      holders = { atMs: Date.now(), list: [] };
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const lines = surface(page).locator(".host-monitor-tile-holder");
+      const section = surface(page).locator(".host-monitor-holders");
+      // The first card reports 40 GiB in use, which no process accounts for.
+      await expect(lines).toHaveText(["No process listed", "Free", "Free", "Free"]);
+      await expect(section).toBeHidden();
+      holders = null;
+      await expect(lines).toHaveText(["n/a", "n/a", "n/a", "n/a"]);
+      await expect(section).toBeHidden();
+      holders = exampleHolders();
+      await expect(section).toBeVisible();
+    });
+
+    test("a server that does not say who holds the cards gets no line about it", async ({ page }) => {
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await expect(surface(page).locator(".host-monitor-tile")).toHaveCount(4);
+      await expect(surface(page).locator(".host-monitor-tile-held").first()).toBeHidden();
+      await expect(surface(page).locator(".host-monitor-holders")).toBeHidden();
+    });
+
     for (const [name, close] of [
       ["the title bar's button", (page: Page) => surfaceWindow(page).locator(".surface-window-close").click()],
       ["Escape", (page: Page) => page.keyboard.press("Escape")],
@@ -301,6 +431,13 @@ test.describe("the Monitor", () => {
       // The view reaches down to the sheet's own edge.
       expect(Math.abs(places.shell.bottom - places.view.bottom)).toBeLessThan(3);
       expect(places.pageWidth).toBe(390);
+
+      // The holders are cards there, inside the width of the screen.
+      holders = exampleHolders();
+      const held = surface(page).locator(".host-monitor-holder");
+      await expect(held).toHaveCount(3);
+      const widths = await held.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().width));
+      expect(Math.max(...widths)).toBeLessThanOrEqual(390);
 
       // A phone has the ranges as a menu.
       await surface(page).locator(".host-monitor-range-menu").selectOption("3600");

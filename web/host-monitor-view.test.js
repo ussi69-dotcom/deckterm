@@ -103,6 +103,15 @@ class FakeElement {
     this.children = [];
     this.append(...nodes);
   }
+  remove() {
+    this.parent.children = this.parent.children.filter((child) => child !== this);
+    this.parent = null;
+  }
+  insertBefore(node, next) {
+    if (node.parent) node.remove();
+    node.parent = this;
+    this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, node);
+  }
   setAttribute(name, value) {
     this.attributes[name] = String(value);
   }
@@ -561,6 +570,236 @@ describe("cards, summary and one card", () => {
     await advance(5000);
     expect(chartOf("gpus.util").inputs.at(-1).highlight).toBe("gpu.1.util");
     for (const series of SERVER_KEYS) expect(chartOf(series).inputs.at(-1).highlight).toBeNull();
+  });
+});
+
+describe("who holds the cards", () => {
+  const engine = (overrides = {}) => ({
+    id: "c:one",
+    kind: "container",
+    container: "3f2a9c1d7b4e",
+    account: "root",
+    own: false,
+    startedAtS: START_MS / 1000 - 720,
+    engine: "vLLM",
+    model: "example-org/example-model-70b",
+    program: "python3",
+    settings: [{ name: "port", value: "8000" }],
+    cards: [
+      { index: 0, memoryUsedBytes: 41 * GIB, processes: 1 },
+      { index: 1, memoryUsedBytes: 40 * GIB, processes: 1 },
+    ],
+    ...overrides,
+  });
+  const script = (overrides = {}) =>
+    engine({
+      id: "p:two",
+      kind: "process",
+      container: null,
+      account: "demo",
+      own: true,
+      engine: null,
+      model: null,
+      program: "python",
+      settings: [],
+      cards: [{ index: 2, memoryUsedBytes: 6 * GIB, processes: 1 }],
+      ...overrides,
+    });
+  // What the driver itself keeps on a card nobody uses.
+  const gpus = range(4, (index) => card(index, { memoryUsedBytes: 0.4 * GIB }));
+  const held = (...list) => reply(200, answer({ gpus, holders: { atMs: START_MS, list } }));
+  const notKnown = reply(200, answer({ gpus, holders: null }));
+  const lines = ({ all }) => all("tile-holder").map((el) => el.textContent);
+  const rowsOf = ({ all }) => all("holder");
+  const seenText = (el) => (el.children.length ? el.children.filter(({ hidden }) => !hidden).map(seenText).join("") : el.textContent);
+  const cells = (row) => row.children.map(seenText);
+  const lit = (elements) => elements.map((el) => el.dataset.lit === "true");
+
+  test("a line in every tile and a row per holder", async () => {
+    const page = harness({ summaries: [held(engine(), script())] });
+    await page.open();
+    expect(lines(page)).toEqual(["vLLM · example-model-70b", "vLLM · example-model-70b", "python · demo", "Free"]);
+    expect(page.all("tile-holder")[0].title).toBe("vLLM · example-org/example-model-70b");
+    expect(page.all("tile")[0].getAttribute("aria-label")).toContain("held by vLLM · example-org/example-model-70b.");
+    expect(page.all("tile")[3].getAttribute("aria-label")).toContain(", free.");
+    expect(page.one("holders").hidden).toBe(false);
+    expect(page.all("holder-head").map((el) => el.textContent)).toEqual([
+      "Holder", "Model", "Cards", "Memory", "Account", "Container", "Running", "Settings",
+    ]);
+    expect(rowsOf(page).map(cells)).toEqual([
+      ["vLLM", "example-org/example-model-70b", "●GPU 041 GiB■GPU 140 GiB", "81 GiB", "root", "3f2a9c1d7b4e", "12 min", "port8000"],
+      ["python", "n/a", "▲GPU 26 GiB", "6 GiB", "demoyou", "–", "12 min", ""],
+    ]);
+    expect(page.all("holder-own").map((el) => el.hidden)).toEqual([true, false]);
+    // The full name where the cell cuts it.
+    expect(page.all("holder-model")[0].title).toBe("example-org/example-model-70b");
+  });
+
+  test("a server that does not send the field: no line and no table", async () => {
+    const page = harness();
+    await page.open();
+    expect(page.all("tile-held").map((el) => el.hidden)).toEqual([true, true]);
+    expect(page.all("tile")[0].getAttribute("aria-label")).not.toContain("held");
+    expect(page.one("holders").hidden).toBe(true);
+  });
+
+  test("not known: n/a in the tiles; nobody: Free; no table for either", async () => {
+    for (const [summaryReply, text] of [[notKnown, "n/a"], [held(), "Free"]]) {
+      const page = harness({ summaries: [summaryReply] });
+      await page.open();
+      expect(lines(page)).toEqual([text, text, text, text]);
+      expect(page.all("tile-held").some((el) => el.hidden)).toBe(false);
+      expect(page.one("holders").hidden).toBe(true);
+    }
+  });
+
+  test("memory in use without a process: the tile says so instead of Free", async () => {
+    const used = [card(0, { memoryUsedBytes: 44 * GIB }), gpus[1]];
+    const page = harness({ summaries: [reply(200, answer({ gpus: used, holders: { atMs: START_MS, list: [] } }))] });
+    await page.open();
+    expect(lines(page)).toEqual(["No process listed", "Free"]);
+    expect(page.all("tile-holder")[0].title).toBe("The driver reports memory in use on this card but names no process.");
+    expect(page.all("tile")[0].getAttribute("aria-label")).toContain(", memory in use, but the driver names no process.");
+  });
+
+  test("a refresh keeps the rows and changes only their text", async () => {
+    const later = engine({ cards: [{ index: 0, memoryUsedBytes: 43 * GIB, processes: 1 }, { index: 1, memoryUsedBytes: 40 * GIB, processes: 1 }] });
+    const page = harness({ summaries: [held(engine(), script()), held(script(), later)] });
+    await page.open();
+    const before = rowsOf(page);
+    const parts = before[0].children.flatMap((cell) => [cell, ...cell.children]);
+    await page.advance(5000);
+    expect(rowsOf(page)).toEqual(before);
+    expect(rowsOf(page).every((row, i) => row === before[i])).toBe(true);
+    expect(before[0].children.flatMap((cell) => [cell, ...cell.children]).every((el, i) => el === parts[i])).toBe(true);
+    expect(page.all("holder-card-memory").map((el) => el.textContent)).toEqual(["43 GiB", "40 GiB", "6 GiB"]);
+  });
+
+  test("cards and settings that change are drawn again", async () => {
+    const moved = engine({
+      settings: [{ name: "port", value: "8001" }],
+      cards: [{ index: 3, memoryUsedBytes: 5 * GIB, processes: 1 }],
+    });
+    const page = harness({ summaries: [held(engine()), held(moved)] });
+    await page.open();
+    await page.advance(5000);
+    expect(cells(rowsOf(page)[0])[2]).toBe("◆GPU 35 GiB");
+    expect(cells(rowsOf(page)[0])[7]).toBe("port8001");
+    expect(lines(page)[0]).toBe("Free");
+  });
+
+  test("a holder that ended loses its row and frees its card; the others stay in place", async () => {
+    const page = harness({ summaries: [held(engine(), script()), held(script()), held()] });
+    await page.open();
+    const kept = rowsOf(page)[1];
+    rowsOf(page)[0].fire("mouseenter");
+    expect(lit(page.all("tile"))).toEqual([true, true, false, false]);
+    await page.advance(5000);
+    expect(rowsOf(page)).toHaveLength(1);
+    expect(rowsOf(page)[0]).toBe(kept);
+    expect(lines(page)).toEqual(["Free", "Free", "python · demo", "Free"]);
+    // No page says "the pointer left" for a row that is gone.
+    expect(lit(page.all("tile"))).toEqual([false, false, false, false]);
+    await page.advance(5000);
+    expect(page.one("holders").hidden).toBe(true);
+  });
+
+  test("a new holder takes its place without moving the others", async () => {
+    const page = harness({ summaries: [held(script()), held(engine(), script())] });
+    await page.open();
+    const [kept] = rowsOf(page);
+    await page.advance(5000);
+    expect(rowsOf(page).map((row) => cells(row)[0])).toEqual(["vLLM", "python"]);
+    expect(rowsOf(page)[1]).toBe(kept);
+  });
+
+  test("a tile points at its holders' rows, by hover and by focus", async () => {
+    const shared = script({ cards: [{ index: 1, memoryUsedBytes: GIB, processes: 1 }] });
+    const page = harness({ summaries: [held(engine(), shared)], history: () => new Promise(() => {}) });
+    await page.open();
+    const tiles = page.all("tile");
+    const seen = () => lit(rowsOf(page));
+    expect(page.all("tile-holder")[1].textContent).toBe("2 holders");
+    tiles[0].fire("mouseenter");
+    expect(seen()).toEqual([true, false]);
+    // A refresh leaves it.
+    await page.advance(5000);
+    expect(seen()).toEqual([true, false]);
+    tiles[0].fire("mouseleave");
+    expect(seen()).toEqual([false, false]);
+    tiles[1].focus();
+    expect(seen()).toEqual([true, true]);
+    tiles[1].fire("blur", {}, false);
+    tiles[3].fire("mouseenter");
+    expect(seen()).toEqual([false, false]);
+  });
+
+  test("a row points at its cards' tiles, by hover and by focus", async () => {
+    const page = harness({ summaries: [held(engine(), script())] });
+    await page.open();
+    const [first, second] = rowsOf(page);
+    const seen = () => lit(page.all("tile"));
+    first.fire("mouseenter");
+    expect(seen()).toEqual([true, true, false, false]);
+    first.fire("mouseleave");
+    expect(seen()).toEqual([false, false, false, false]);
+    expect(second.tabIndex).toBe(0);
+    second.focus();
+    expect(seen()).toEqual([false, false, true, false]);
+    second.fire("blur", {}, false);
+    expect(seen()).toEqual([false, false, false, false]);
+  });
+
+  test("a confirmed pause takes the list away before the next summary comes", async () => {
+    const page = harness({
+      summaries: [held(engine()), new Promise(() => {})],
+      quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })],
+    });
+    await page.open();
+    await page.click(page.one("quiet-button"));
+    await page.click(page.one("confirm-pause"));
+    expect(lines(page)).toEqual(["n/a", "n/a", "n/a", "n/a"]);
+    expect(page.one("holders").hidden).toBe(true);
+  });
+
+  test("a pause on a server that does not send the field adds no line", async () => {
+    const page = harness({
+      summaries: [reply(200, answer()), new Promise(() => {})],
+      quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })],
+    });
+    await page.open();
+    await page.click(page.one("quiet-button"));
+    await page.click(page.one("confirm-pause"));
+    expect(page.all("tile-held").map((el) => el.hidden)).toEqual([true, true]);
+  });
+
+  test("a card missing from the reading is not called free", async () => {
+    const fewer = reply(200, answer({ gpus: gpus.slice(0, 3), holders: { atMs: START_MS, list: [] } }));
+    const page = harness({ summaries: [held(), fewer] });
+    await page.open();
+    await page.advance(5000);
+    expect(lines(page)).toEqual(["Free", "Free", "Free", "n/a"]);
+  });
+
+  test("an old list says when it was read", async () => {
+    const page = harness({ summaries: [held(engine()), new Error("no answer")] });
+    await page.open();
+    expect(page.one("holders-note").textContent).toBe("");
+    await page.advance(15_000);
+    expect(page.one("view").dataset.state).toBe("stale");
+    expect(page.one("holders").hidden).toBe(false);
+    expect(page.one("holders-note").textContent).toMatch(/^Last read \d\d:\d\d:\d\d$/);
+  });
+
+  test("an enlarged panel hides the table with the tiles", async () => {
+    const page = harness({ summaries: [held(engine())] });
+    await page.open();
+    const enlarge = page.panel("gpus.power").find("host-monitor-enlarge")[0];
+    await page.click(enlarge);
+    await page.advance(5000);
+    expect(page.one("holders").hidden).toBe(true);
+    await page.click(enlarge);
+    expect(page.one("holders").hidden).toBe(false);
   });
 });
 

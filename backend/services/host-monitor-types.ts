@@ -57,6 +57,14 @@ export interface GpuProvider {
     intervalMs: number;
     onReading: (gpus: GpuReading[], atMs: number) => void;
     onError: (reason: string) => void;
+    /**
+     * Who holds the cards, delivered about every holdersEveryMs when both are
+     * given. It is a second, rarer query of the cards and ends with stop()
+     * like the first. null: the list could not be read this time (the reason
+     * went to onError); the last known list is then no longer true.
+     */
+    holdersEveryMs?: number;
+    onHolders?: (holders: HostHolders | null) => void;
   }): void;
   /**
    * Stops at once: when it resolves, nothing queries the cards. It rejects when
@@ -64,6 +72,58 @@ export interface GpuProvider {
    */
   stop(): Promise<void>;
 }
+
+/**
+ * Who holds memory on the cards right now: a container's processes together,
+ * or one process outside a container. Built from the driver's process list and
+ * from what the operating system lets any account read about a process.
+ *
+ * What never gets into it: a whole command line, an environment, a flag
+ * outside the fixed list below, a device id. A value is cut at 96 characters.
+ */
+export type HostHolder = {
+  /**
+   * The same for as long as the holder lives, and different after a restart
+   * of it: built from the container id, or from the process id and its start
+   * time. Opaque to the page.
+   */
+  id: string;
+  kind: "container" | "process";
+  /** The first 12 characters of the container id, or null outside a container. */
+  container: string | null;
+  /**
+   * The account the holder's processes run as: its name, or its number when
+   * the host has no name for it. Null when it cannot be read.
+   */
+  account: string | null;
+  /** True when that account is the one this server runs as. */
+  own: boolean;
+  /** When the oldest of its processes started, in seconds since the epoch, or null. */
+  startedAtS: number | null;
+  /** The inference engine recognised from the command line ("vLLM", "llama.cpp", ...), or null. */
+  engine: string | null;
+  /** The model the engine was started with, as its command line names it, or null. */
+  model: string | null;
+  /** The program's own name (no path, no arguments), or null. */
+  program: string | null;
+  /** Start settings from a fixed list of flags per engine, in the order of that list. */
+  settings: Array<{ name: string; value: string }>;
+  /** The cards it holds memory on, by position, ascending. */
+  cards: Array<{
+    index: number;
+    /** Memory held on that card by all its processes; null when the driver does not say. */
+    memoryUsedBytes: number | null;
+    /** How many of its processes the driver lists on that card. */
+    processes: number;
+  }>;
+};
+
+/** The holders at one moment, as a provider delivers them and as the summary carries them. */
+export type HostHolders = {
+  /** When the process list was read. */
+  atMs: number;
+  list: HostHolder[];
+};
 
 /** What a series measures; the page picks the unit and the wording from it. */
 export type HostSeriesKind = "percent" | "bytes" | "watts" | "celsius" | "load";
@@ -144,6 +204,13 @@ export type HostSummary =
         hottestIndex: number | null;
       };
       host: HostReading;
+      /**
+       * Who holds the cards, or null when that is not known: before the first
+       * read, while the reader is stopped, after a read that failed, when the
+       * list is older than three of its intervals, or on a host without cards.
+       * An empty list is an answer: nothing holds memory on any card.
+       */
+      holders: HostHolders | null;
       /** May this caller flip the quiet switch (owner or administrator)? */
       mayQuiet: boolean;
     };

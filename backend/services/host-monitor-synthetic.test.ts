@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import type { GpuReading } from "./host-monitor-types";
+import type { GpuReading, HostHolders } from "./host-monitor-types";
 import {
   SYNTHETIC_CYCLE_MS,
   createSyntheticGpuProvider,
   syntheticGpuReadings,
+  syntheticHolders,
 } from "./host-monitor-synthetic";
 
 const GIB = 1024 ** 3;
@@ -90,6 +91,97 @@ describe("synthetic card figures", () => {
   });
 });
 
+describe("example holders", () => {
+  test("two containers and one process hold what the example figures say", () => {
+    const at = START + 10 * MINUTE;
+    const memory = syntheticGpuReadings(at).map((gpu) => gpu.memoryUsedBytes);
+    const startedAtS = (START + 3 * MINUTE) / 1000;
+    const onCard = (index: number) => ({ index, memoryUsedBytes: memory[index]!, processes: 1 });
+    expect(syntheticHolders(at)).toEqual([
+      {
+        id: expect.stringMatching(/^c:[0-9a-f]{64}$/),
+        kind: "container",
+        container: expect.stringMatching(/^[0-9a-f]{12}$/),
+        account: "root",
+        own: false,
+        startedAtS,
+        engine: "vLLM",
+        model: "example-org/example-model-70b",
+        program: "vllm",
+        settings: [
+          { name: "tensor-parallel-size", value: "2" },
+          { name: "max-model-len", value: "32768" },
+          { name: "gpu-memory-utilization", value: "0.90" },
+          { name: "port", value: "8000" },
+        ],
+        cards: [onCard(0), onCard(1)],
+      },
+      {
+        id: expect.stringMatching(/^c:[0-9a-f]{64}$/),
+        kind: "container",
+        container: expect.stringMatching(/^[0-9a-f]{12}$/),
+        account: "root",
+        own: false,
+        startedAtS,
+        engine: "llama.cpp",
+        model: "example-model-q4.gguf",
+        program: "llama-server",
+        settings: [
+          { name: "ctx-size", value: "8192" },
+          { name: "n-gpu-layers", value: "99" },
+          { name: "parallel", value: "4" },
+          { name: "port", value: "8001" },
+        ],
+        cards: [onCard(2)],
+      },
+      {
+        id: expect.stringMatching(/^p:\d+:\d+$/),
+        kind: "process",
+        container: null,
+        account: "demo",
+        own: true,
+        startedAtS,
+        engine: null,
+        model: null,
+        program: "python",
+        settings: [],
+        cards: [onCard(3)],
+      },
+    ]);
+    for (const { id, container } of syntheticHolders(at)) {
+      if (container) expect(id.slice(2, 14)).toBe(container);
+    }
+  });
+
+  test("a card has a holder exactly while it holds more than when it idles", () => {
+    const idle = syntheticGpuReadings(START).map((gpu) => gpu.memoryUsedBytes!);
+    for (let at = START; at < START + SYNTHETIC_CYCLE_MS; at += 1_000) {
+      const busy = syntheticGpuReadings(at).filter((gpu) => gpu.memoryUsedBytes! > idle[gpu.index]!);
+      const held = syntheticHolders(at).flatMap((holder) => holder.cards);
+      expect(held.map((card) => [card.index, card.memoryUsedBytes])).toEqual(
+        busy.map((gpu) => [gpu.index, gpu.memoryUsedBytes]),
+      );
+    }
+    expect(syntheticHolders(START + 1 * MINUTE)).toEqual([]);
+    expect(syntheticHolders(START + 17 * MINUTE)).toEqual([]);
+  });
+
+  test("the same holders keep their ids; the next cycle starts them later", () => {
+    const [early, late, next] = [4, 15, 30].map((minute) => syntheticHolders(START + minute * MINUTE));
+    expect(late!.map((holder) => holder.id)).toEqual(early!.map((holder) => holder.id));
+    expect(next![0]!.startedAtS! - early![0]!.startedAtS!).toBe(SYNTHETIC_CYCLE_MS / 1000);
+  });
+
+  test("fewer or more cards than four", () => {
+    const at = START + 10 * MINUTE;
+    const cardsOf = (cards: number) =>
+      syntheticHolders(at, cards).map((holder) => holder.cards.map((card) => card.index));
+    expect(cardsOf(1)).toEqual([[0]]);
+    expect(cardsOf(6)).toEqual([[0, 1, 4, 5], [2], [3]]);
+    expect(cardsOf(0)).toEqual([]);
+  });
+});
+
 describe("synthetic provider", () => {
   function harness() {
     let now = START;
@@ -150,6 +242,40 @@ describe("synthetic provider", () => {
       onReading: () => void h.provider.stop(),
       onError: () => {},
     });
+    expect(h.timers.size).toBe(0);
+  });
+
+  test("holders come at once and then in their own rhythm, until the stop", async () => {
+    const h = harness();
+    const readings: number[] = [];
+    const holders: Array<HostHolders | null> = [];
+    h.provider.start({
+      intervalMs: 5_000,
+      onReading: (_gpus, at) => readings.push(at),
+      onError: () => {},
+      holdersEveryMs: 15_000,
+      onHolders: (seen) => holders.push(seen),
+    });
+    expect(holders).toEqual([{ atMs: START, list: syntheticHolders(START, 2) }]);
+    expect([...h.timers.values()].map((timer) => timer.ms)).toEqual([5_000, 15_000]);
+    h.fire();
+    expect(readings).toHaveLength(2);
+    expect(holders).toHaveLength(2);
+    await h.provider.stop();
+    expect(h.timers.size).toBe(0);
+  });
+
+  test("a stop from inside a reading lets no holders follow", () => {
+    const h = harness();
+    let count = 0;
+    h.provider.start({
+      intervalMs: 5_000,
+      onReading: () => void h.provider.stop(),
+      onError: () => {},
+      holdersEveryMs: 15_000,
+      onHolders: () => count++,
+    });
+    expect(count).toBe(0);
     expect(h.timers.size).toBe(0);
   });
 });

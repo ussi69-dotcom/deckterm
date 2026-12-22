@@ -5,7 +5,8 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setUserDisabled, setUserRole } from "./services/foundation-state";
-import type { HostMonitor, HostMonitorMode } from "./services/host-monitor";
+import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
+import { SYNTHETIC_CYCLE_MS, syntheticHolders } from "./services/host-monitor-synthetic";
 import type { HostHistory, HostQuietResult, HostSummary } from "./services/host-monitor-types";
 
 // The routes of the host monitor (GET /api/host/summary, GET
@@ -82,6 +83,7 @@ function summaryWith(mayQuiet: boolean): HostSummary {
       hottestIndex: 0,
     },
     host: { cpuPercent: 10, memoryUsedBytes: 1, memoryTotalBytes: 4, load1: 0.5 },
+    holders: { atMs: 1_000_000, list: [] },
     mayQuiet,
   };
 }
@@ -324,6 +326,35 @@ describe("with an owner", () => {
       expect(body).toEqual(summaryWith(true));
       expect(fake.calls.summary).toEqual([{ mayQuiet: true }]);
       expect(audit).toEqual([]);
+    });
+
+    test("who holds the cards is told to those who may read, and to nobody else", async () => {
+      // The real monitor with its example provider, in the busy part of a cycle.
+      const at = SYNTHETIC_CYCLE_MS * 1_000 + 10 * 60_000;
+      const monitor = createHostMonitor({
+        mode: "synthetic",
+        intervalMs: 5_000,
+        stateDir: await mkdtemp(join(workDir, "monitor-")),
+        now: () => at,
+      });
+      await monitor.start();
+      setHostMonitorForTests(monitor);
+      try {
+        const holders = { atMs: at, list: syntheticHolders(at) };
+        expect(holders.list.map((holder) => holder.engine)).toEqual(["vLLM", "llama.cpp", null]);
+        expect((await getSummary()).body.holders).toEqual(holders);
+        await actingAs({ role: "admin" }, async () => {
+          expect((await getSummary()).body.holders).toEqual(holders);
+        });
+        await actingAs({ role: "member" }, async () => {
+          expect((await getSummary()).body).toEqual({ enabled: false });
+        });
+        await actingAs({ role: "admin", disabled: true }, async () => {
+          expect((await getSummary()).body).toEqual({ enabled: false });
+        });
+      } finally {
+        await monitor.stop();
+      }
     });
 
     test("the owner reads the history and leaves no audit row", async () => {

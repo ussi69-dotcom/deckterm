@@ -33,6 +33,7 @@ import type {
   GpuProvider,
   GpuReading,
   HostHistory,
+  HostHolders,
   HostQuietResult,
   HostReading,
   HostSeriesInfo,
@@ -68,6 +69,8 @@ const PRUNE_EVERY_MS = 3_600_000;
 /** Enough for an hour of 256 series; more waits for the next hour. */
 const PRUNE_MAX_BATCHES = 8;
 const STALE_INTERVALS = 3;
+/** Who holds the cards is asked for at most this often: every time is a query of its own. */
+const HOLDERS_MIN_INTERVAL_MS = 15_000;
 const QUIET_STATE_KEY = "quietSinceMs";
 const CARDS_STATE_KEY = "cards";
 const LOG_TAG = "host-monitor";
@@ -375,6 +378,8 @@ export function createHostMonitor({
   let repeats: unknown[] = [];
   const latest: Latest = { gpus: [], host: null };
   let gpusAtMs: number | null = null;
+  const holdersEveryMs = Math.max(HOLDERS_MIN_INTERVAL_MS, intervalMs);
+  let holders: HostHolders | null = null;
   let savedCards: string | null = null;
   let error: string | null = null;
   let quietSinceMs: number | null = null;
@@ -443,7 +448,14 @@ export function createHostMonitor({
   function dropReading(): void {
     latest.gpus = latest.gpus.map(withoutReading);
     gpusAtMs = null;
+    holders = null;
     expectedSinceMs = now();
+  }
+
+  /** The newest list while it can be true: from a running reader, and not too old. */
+  function currentHolders(): HostHolders | null {
+    if (phase !== "running" || !holders) return null;
+    return now() - holders.atMs > STALE_INTERVALS * holdersEveryMs ? null : holders;
   }
 
   function startProvider(cards: GpuProvider): void {
@@ -467,6 +479,10 @@ export function createHostMonitor({
           if (!current()) return;
           error = reason;
           logFailure(LOG_TAG, `card reader: ${reason}`);
+        },
+        holdersEveryMs,
+        onHolders: (newest) => {
+          if (current()) holders = newest;
         },
       });
     } catch (err) {
@@ -653,6 +669,7 @@ export function createHostMonitor({
         })),
         totals: totalsOf(latest.gpus),
         host: latest.host ?? NO_HOST_READING,
+        holders: currentHolders(),
         mayQuiet,
       };
     },

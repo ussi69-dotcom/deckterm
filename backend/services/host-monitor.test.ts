@@ -5,6 +5,8 @@ import { join } from "node:path";
 import type {
   GpuProvider,
   GpuReading,
+  HostHolder,
+  HostHolders,
   HostReading,
   HostSummary,
   QuietState,
@@ -21,7 +23,7 @@ import {
   HOST_MONITOR_SYNTHETIC_FILE,
   createHostMonitorStore,
 } from "./host-monitor-store";
-import { syntheticGpuReadings } from "./host-monitor-synthetic";
+import { syntheticGpuReadings, syntheticHolders } from "./host-monitor-synthetic";
 
 // "auto" is only ever used here with a provider of the test's own (or null),
 // so that no test looks for a real card.
@@ -113,6 +115,8 @@ function fakeProvider() {
     // Also after stop: a late delivery must be ignored by the monitor itself.
     deliver: (gpus: GpuReading[], at: number) => run!.onReading(gpus, at),
     fail: (reason: string) => run!.onError(reason),
+    holdersEveryMs: () => run!.holdersEveryMs,
+    deliverHolders: (holders: HostHolders | null) => run!.onHolders!(holders),
   };
 }
 
@@ -784,6 +788,132 @@ describe("the quiet switch", () => {
     expect(real.summary()).toMatchObject({ quiet: false, gpus: [] });
     expect(real.monitor.history(["gpus.util"], 172_800).series[0]!.avg.some((v) => v !== null)).toBe(false);
     await real.monitor.stop();
+  });
+});
+
+describe("who holds the cards", () => {
+  const holder: HostHolder = {
+    id: "p:42:4200",
+    kind: "process",
+    container: null,
+    account: "demo",
+    own: true,
+    startedAtS: 1_700_000_000,
+    engine: null,
+    model: null,
+    program: "python",
+    settings: [],
+    cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
+  };
+  const listAt = (atMs: number, list: HostHolder[] = [holder]): HostHolders => ({ atMs, list });
+
+  test("asked for every 15 seconds, or with every sample when those are rarer", async () => {
+    for (const [intervalMs, every] of [
+      [1_000, 15_000],
+      [5_000, 15_000],
+      [60_000, 60_000],
+    ] as const) {
+      const fake = fakeProvider();
+      const h = setup({ gpuProvider: fake.provider, intervalMs });
+      await h.monitor.start();
+      expect(fake.holdersEveryMs()).toBe(every);
+      await h.monitor.stop();
+    }
+  });
+
+  test("not known before the first list; the newest one counts, an empty one too", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    fake.deliver([card(0)], T0);
+    expect(h.summary().holders).toBeNull();
+    fake.deliverHolders(listAt(T0));
+    expect(h.summary().holders).toEqual(listAt(T0));
+    fake.deliverHolders(listAt(T0 + 1, []));
+    expect(h.summary().holders).toEqual(listAt(T0 + 1, []));
+    await h.monitor.stop();
+    expect(h.summary().holders).toBeNull();
+  });
+
+  test("not known after a read that failed, until the next list", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    fake.deliverHolders(listAt(T0));
+    fake.fail("process list: timeout");
+    fake.deliverHolders(null);
+    expect(h.summary()).toMatchObject({ holders: null, error: "process list: timeout" });
+    fake.deliverHolders(listAt(T0 + 1));
+    expect(h.summary().holders).toEqual(listAt(T0 + 1));
+    await h.monitor.stop();
+  });
+
+  test("a list older than three of its intervals is no longer true", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    fake.deliverHolders(listAt(T0));
+    h.clock.advance(45_000);
+    expect(h.summary().holders).not.toBeNull();
+    h.clock.advance(1);
+    expect(h.summary().holders).toBeNull();
+    await h.monitor.stop();
+  });
+
+  test("not known from the moment a pause is asked for until the reader answers again", async () => {
+    const fake = fakeProvider();
+    let end!: { ok: () => void; broken: () => void };
+    fake.provider.stop = () =>
+      new Promise((resolve, reject) => {
+        end = { ok: resolve, broken: () => reject(new Error("broken stop")) };
+      });
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    fake.deliverHolders(listAt(T0));
+
+    const pausing = h.monitor.setQuiet(true);
+    expect(h.summary()).toMatchObject({ quietState: "stopping", holders: null });
+    fake.deliverHolders(listAt(T0));
+    expect(h.summary().holders).toBeNull();
+    end.broken();
+    expect((await pausing).quietState).toBe("failed");
+    expect(h.summary().holders).toBeNull();
+    const again = h.monitor.setQuiet(true);
+    end.ok();
+    expect((await again).quietState).toBe("on");
+    expect(h.summary().holders).toBeNull();
+
+    // Resumed: the list from before the pause does not come back.
+    await h.monitor.setQuiet(false);
+    expect(h.summary().holders).toBeNull();
+    fake.deliverHolders(listAt(T0));
+    expect(h.summary().holders).not.toBeNull();
+    const stopping = h.monitor.stop();
+    expect(h.summary().holders).toBeNull();
+    end.ok();
+    await stopping;
+  });
+
+  test("a host without cards has no list", async () => {
+    const h = setup();
+    await h.monitor.start();
+    h.clock.advance(60_000);
+    expect(h.summary().holders).toBeNull();
+    await h.monitor.stop();
+  });
+
+  test("the example provider's holders reach the summary", async () => {
+    const h = setup({ mode: "synthetic", gpuProvider: undefined });
+    await h.monitor.start();
+    // T0 is the start of a cycle.
+    h.clock.advance(10 * 60_000);
+    const at = T0 + 10 * 60_000;
+    expect(h.summary().holders).toEqual({ atMs: at, list: syntheticHolders(at) });
+    expect(h.summary().holders!.list).toHaveLength(3);
+    h.clock.advance(7 * 60_000);
+    expect(h.summary().holders!.list).toEqual([]);
+    await h.monitor.stop();
+    expect(h.clock.timers.size).toBe(0);
   });
 });
 

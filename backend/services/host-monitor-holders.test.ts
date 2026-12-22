@@ -1,0 +1,407 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { containerIn, engineOf, holdersOf, type CardProcess } from "./host-monitor-holders";
+
+// Every process here is a fixture in a temporary folder; the real process
+// table is never read.
+
+const GIB = 1024 ** 3;
+const BOOT_S = 1_700_000_000;
+const ID_A = "a1b2c3d4e5f6".padEnd(64, "0");
+const ID_B = "b1b2c3d4e5f6".padEnd(64, "1");
+
+let root: string;
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "holders-"));
+  // The boot time stands far behind the start of the file on a large server.
+  put("proc/stat", `cpu 1 2 3\nintr ${"0 ".repeat(20_000)}\nctxt 5\nbtime ${BOOT_S}\n`);
+  put("passwd", "root:x:0:0:root:/root:/bin/sh\ndemo:x:1000:1000::/home/demo:/bin/sh\n");
+});
+afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+function put(path: string, text: string) {
+  mkdirSync(dirname(join(root, path)), { recursive: true });
+  writeFileSync(join(root, path), text);
+}
+
+function addProcess(
+  pid: number,
+  {
+    argv = ["python"],
+    uid = 1000,
+    ppid = 1,
+    ticks = 100 * pid,
+    cgroup = "/user.slice",
+    comm = "python",
+  }: Partial<{
+    argv: string[];
+    uid: number;
+    ppid: number;
+    ticks: number;
+    cgroup: string;
+    comm: string;
+  }> = {},
+) {
+  put(`proc/${pid}/cmdline`, argv.map((arg) => `${arg}\0`).join(""));
+  put(`proc/${pid}/status`, `Name:\t${comm}\nPPid:\t${ppid}\nUid:\t${uid}\t7\t7\t7\n`);
+  const between = Array.from({ length: 18 }, (_, i) => i + 1).join(" ");
+  put(`proc/${pid}/stat`, `${pid} (${comm}) S ${between} ${ticks} 0 0\n`);
+  put(`proc/${pid}/cgroup`, `0::${cgroup}\n`);
+}
+
+const row = (gpuIndex: number, pid: number, over: Partial<CardProcess> = {}): CardProcess => ({
+  gpuIndex,
+  pid,
+  memoryUsedBytes: 2 * GIB,
+  name: null,
+  ...over,
+});
+
+const read = (rows: CardProcess[]) =>
+  holdersOf(rows, {
+    procRoot: join(root, "proc"),
+    cgroupRoot: join(root, "cgroup"),
+    passwdPath: join(root, "passwd"),
+    ownUid: 1000,
+  });
+
+describe("the container of a process", () => {
+  test.each([
+    [`0::/system.slice/docker-${ID_A}.scope`, `/system.slice/docker-${ID_A}.scope`],
+    [`0::/docker/${ID_A}`, `/docker/${ID_A}`],
+    [`0::/machine.slice/libpod-${ID_A}.scope/container`, `/machine.slice/libpod-${ID_A}.scope/container`],
+    [`0::/kubepods.slice/cri-containerd-${ID_A}.scope`, `/kubepods.slice/cri-containerd-${ID_A}.scope`],
+    [`0::/kubepods.slice/crio-${ID_A}.scope`, `/kubepods.slice/crio-${ID_A}.scope`],
+    [`12:cpu,cpuacct:/docker/${ID_A}\n1:name=systemd:/docker/${ID_A}`, `/cpu,cpuacct/docker/${ID_A}`],
+    [`1:name=systemd:/docker/${ID_A}\n0::/`, `/systemd/docker/${ID_A}`],
+    [`4:memory:/docker/${ID_A}\n0::/docker/${ID_A}`, `/docker/${ID_A}`],
+  ])("%p", (text, folder) => {
+    expect(containerIn(`${text}\n`)).toEqual({ id: ID_A, folder });
+  });
+
+  test("a container inside a container: the inner one", () => {
+    expect(containerIn(`0::/docker/${ID_A}/docker/${ID_B}\n`)?.id).toBe(ID_B);
+  });
+
+  test.each([
+    "0::/user.slice/user-1000.slice/session-3.scope",
+    "0::/",
+    "",
+    `0::/docker/${ID_A.slice(1)}`,
+    `0::/machine.slice/libpod-conmon-${ID_A}.scope`,
+  ])("none in %p", (text) => {
+    expect(containerIn(text)).toBeNull();
+  });
+});
+
+describe("engines", () => {
+  const words = (line: string) => engineOf(line.split(" "));
+
+  test("vLLM as a command, also behind its interpreter", () => {
+    const expected = {
+      engine: "vLLM",
+      model: "example-org/example-model",
+      settings: [
+        { name: "tensor-parallel-size", value: "2" },
+        { name: "gpu-memory-utilization", value: "0.90" },
+        { name: "port", value: "8000" },
+      ],
+    };
+    const args =
+      "serve example-org/example-model --port 8000 --gpu-memory-utilization=0.90 --tensor-parallel-size 2";
+    expect(words(`vllm ${args}`)).toEqual(expected);
+    expect(words(`/usr/bin/python3 /usr/local/bin/vllm ${args}`)).toEqual(expected);
+  });
+
+  test("vLLM and SGLang as modules", () => {
+    expect(
+      words("python -m vllm.entrypoints.openai.api_server --model example-org/example-model --dtype auto"),
+    ).toEqual({
+      engine: "vLLM",
+      model: "example-org/example-model",
+      settings: [{ name: "dtype", value: "auto" }],
+    });
+    expect(
+      words("python3 -m sglang.launch_server --model-path example-org/example-model --tp-size 4 --mem-fraction-static 0.8"),
+    ).toEqual({
+      engine: "SGLang",
+      model: "example-org/example-model",
+      settings: [
+        { name: "tp", value: "4" },
+        { name: "mem-fraction-static", value: "0.8" },
+      ],
+    });
+    expect(words("python3 -m sglang.launch_server --model example-org/example-model")!.model).toBe(
+      "example-org/example-model",
+    );
+  });
+
+  test("llama.cpp: short and long spellings have one name, a number may be negative", () => {
+    expect(words("/opt/llama/llama-server -m /models/example-model-q4.gguf -c 8192 -ngl -1 -np 4 --batch-size 512")).toEqual({
+      engine: "llama.cpp",
+      model: "example-model-q4.gguf",
+      settings: [
+        { name: "ctx-size", value: "8192" },
+        { name: "n-gpu-layers", value: "-1" },
+        { name: "parallel", value: "4" },
+        { name: "batch-size", value: "512" },
+      ],
+    });
+  });
+
+  test("TGI, Ollama and Triton", () => {
+    expect(words("text-generation-launcher --model-id example-org/example-model --num-shard 2")).toEqual({
+      engine: "TGI",
+      model: "example-org/example-model",
+      settings: [{ name: "num-shard", value: "2" }],
+    });
+    expect(words("/usr/bin/ollama runner --model /x --port 1")).toEqual({
+      engine: "Ollama",
+      model: null,
+      settings: [],
+    });
+    expect(words("tritonserver --model-repository /x")).toEqual({
+      engine: "Triton",
+      model: null,
+      settings: [],
+    });
+  });
+
+  test("another program is no engine", () => {
+    for (const line of ["python train.py --model x", "vllm bench x", "bash -c llama-server", ""]) {
+      expect(words(line)).toBeNull();
+    }
+    expect(engineOf([])).toBeNull();
+  });
+
+  test("a flag outside the list is never reported, whatever stands beside it", () => {
+    const secret = "example-secret";
+    for (const line of [
+      `vllm serve example-org/example-model --api-key ${secret} --port 8000`,
+      `vllm serve --api-key ${secret} --port 8000 example-org/example-model`,
+      `vllm serve --api-key ${secret} ${secret}2 --port 8000 example-org/example-model`,
+      `vllm serve --api-key=${secret} example-org/example-model --port=8000`,
+    ]) {
+      expect(words(line)).toEqual({
+        engine: "vLLM",
+        model: "example-org/example-model",
+        settings: [{ name: "port", value: "8000" }],
+      });
+    }
+    // Which of the two is the model cannot be told, so neither is shown.
+    expect(words(`vllm serve --api-key ${secret} example-org/example-model`)!.model).toBeNull();
+  });
+
+  test("a flag without its value is left out, the last of two counts", () => {
+    expect(words("vllm serve m --quantization --dtype --port 1 --port 2")!.settings).toEqual([
+      { name: "port", value: "2" },
+    ]);
+    expect(engineOf(["vllm", "serve", "m", "--dtype", "", "--quantization="])!.settings).toEqual([]);
+    expect(words("vllm serve m --port")!.settings).toEqual([]);
+  });
+
+  test("a long value is cut, one with control characters is dropped", () => {
+    expect(
+      engineOf(["vllm", "serve", "m".repeat(200), "--dtype", "a\nb", "--served-model-name", "x".repeat(97)]),
+    ).toEqual({
+      engine: "vLLM",
+      model: "m".repeat(96),
+      settings: [{ name: "served-model-name", value: "x".repeat(96) }],
+    });
+    expect(engineOf(["vllm", "serve", "a\u001b[31m"])!.model).toBeNull();
+  });
+
+  test.each([
+    ["/data/models/example-model/", "example-model"],
+    ["./example-model", "example-model"],
+    ["../models/example-model", "example-model"],
+    ["~/models/example-model", "example-model"],
+    ["s3://user:word@bucket/example-model?token=abc", "example-model"],
+    ["https://user:word@host.example", null],
+    ["/", null],
+    ["example-org/example-model", "example-org/example-model"],
+  ])("the model %p is shown as %p", (value, shown) => {
+    expect(engineOf(["vllm", "serve", value])!.model).toBe(shown);
+  });
+});
+
+describe("a process outside a container", () => {
+  test("is one holder with all its cards", async () => {
+    addProcess(4242, { argv: ["/opt/env/bin/python3", "train.py", "--token", "abc"], ticks: 12_345 });
+    expect(await read([row(3, 4242), row(1, 4242, { memoryUsedBytes: null })])).toEqual([
+      {
+        id: "p:4242:12345",
+        kind: "process",
+        container: null,
+        account: "demo",
+        own: true,
+        startedAtS: BOOT_S + 123,
+        engine: null,
+        model: null,
+        program: "python3",
+        settings: [],
+        cards: [
+          { index: 1, memoryUsedBytes: null, processes: 1 },
+          { index: 3, memoryUsedBytes: 2 * GIB, processes: 1 },
+        ],
+      },
+    ]);
+  });
+
+  test("a name with spaces and parentheses does not shift the start time", async () => {
+    addProcess(7, { comm: "a) S 1 (b c", ticks: 500 });
+    expect((await read([row(0, 7)]))[0]).toMatchObject({ id: "p:7:500", startedAtS: BOOT_S + 5 });
+  });
+
+  test("the engine of a renamed worker comes from its parent, of the same account", async () => {
+    addProcess(50, { argv: ["vllm", "serve", "example-org/example-model"] });
+    addProcess(51, { argv: ["python", "-c", "spawn"], ppid: 50 });
+    addProcess(52, { argv: ["VLLM::Worker_TP0"], ppid: 51 });
+    const [holder] = await read([row(0, 52)]);
+    expect(holder).toMatchObject({
+      engine: "vLLM",
+      model: "example-org/example-model",
+      program: "VLLM::Worker_TP0",
+      startedAtS: BOOT_S + 52,
+    });
+
+    addProcess(51, { ppid: 50, uid: 0 });
+    expect((await read([row(0, 52)]))[0]!.engine).toBeNull();
+  });
+
+  test("no further up than three parents", async () => {
+    addProcess(60, { argv: ["ollama", "serve"] });
+    for (const pid of [61, 62, 63, 64]) addProcess(pid, { ppid: pid - 1 });
+    expect((await read([row(0, 63)]))[0]!.engine).toBe("Ollama");
+    expect((await read([row(0, 64)]))[0]!.engine).toBeNull();
+  });
+
+  test("an account without a name is its number, and not this server's own", async () => {
+    addProcess(5, { uid: 4321 });
+    expect((await read([row(0, 5)]))[0]).toMatchObject({ account: "4321", own: false });
+  });
+
+  test("a process that has ended keeps its cards; the rest is not known", async () => {
+    expect(await read([row(2, 99, { name: "/usr/bin/python3" }), row(0, 98)])).toEqual([
+      {
+        id: "p:98:?",
+        kind: "process",
+        container: null,
+        account: null,
+        own: false,
+        startedAtS: null,
+        engine: null,
+        model: null,
+        program: null,
+        settings: [],
+        cards: [{ index: 0, memoryUsedBytes: 2 * GIB, processes: 1 }],
+      },
+      expect.objectContaining({ id: "p:99:?", program: "python3" }),
+    ]);
+  });
+
+  test("a program name carries no argument, also when the title is one long word", async () => {
+    addProcess(8, { argv: ["/opt/app/tool --key=abc/def"] });
+    expect((await read([row(0, 8)]))[0]!.program).toBe("tool");
+    const named = async (name: string) => (await read([row(0, 97, { name })]))[0]!.program;
+    expect(await named("/opt/app/tool --key=abc/def")).toBe("tool");
+    expect(await named("...bc/def --shared-files")).toBeNull();
+  });
+
+  test("a command line is read up to 16 KB; the argument cut there is left out", async () => {
+    const head = ["vllm", "serve", "example-model", "--port", "80", "--other"];
+    const used = head.join(" ").length + 1;
+    const tail = "--max-num-seqs\0";
+    const filler = "x".repeat(16 * 1024 - used - 1 - tail.length - 2);
+    addProcess(9, { argv: [...head, filler, "--max-num-seqs", "256"] });
+    expect((await read([row(0, 9)]))[0]!.settings).toEqual([{ name: "port", value: "80" }]);
+  });
+
+  test("files that do not hold what they should give null, not an exception", async () => {
+    for (const name of ["cmdline", "status", "stat", "cgroup"]) put(`proc/11/${name}`, "\0?) x\n");
+    put("proc/stat", "nothing");
+    rmSync(join(root, "passwd"));
+    addProcess(12);
+    const [broken, fine] = await read([row(0, 11), row(1, 12)]);
+    expect(broken).toMatchObject({ id: "p:11:?", account: null, startedAtS: null });
+    expect(fine).toMatchObject({ id: "p:12:1200", account: "1000", own: true, startedAtS: null });
+  });
+});
+
+describe("a container", () => {
+  const cgroup = `/system.slice/docker-${ID_A}.scope`;
+
+  test("its processes are one holder; engine and age come from the whole group", async () => {
+    addProcess(100, { argv: ["/bin/sh", "start.sh"], uid: 0, ticks: 1_000, cgroup });
+    addProcess(101, {
+      argv: ["python3", "/usr/bin/vllm", "serve", "example-org/example-model", "--tensor-parallel-size", "2"],
+      uid: 0,
+      ticks: 2_000,
+      cgroup,
+    });
+    addProcess(102, { argv: ["vllm", "serve", "a-later-one"], uid: 0, ticks: 9_000, cgroup });
+    addProcess(110, { argv: ["VLLM::Worker_TP0", ""], uid: 0, ticks: 3_000, cgroup });
+    addProcess(111, { argv: ["VLLM::Worker_TP1", ""], uid: 0, ticks: 3_100, cgroup });
+    put(`cgroup${cgroup}/cgroup.procs`, "111\n110\n102\n101\n100\n0\n");
+    expect(
+      await read([row(1, 111), row(0, 110), row(1, 110, { memoryUsedBytes: null })]),
+    ).toEqual([
+      {
+        id: `c:${ID_A}`,
+        kind: "container",
+        container: "a1b2c3d4e5f6",
+        account: "root",
+        own: false,
+        startedAtS: BOOT_S + 10,
+        engine: "vLLM",
+        model: "example-org/example-model",
+        program: "VLLM::Worker_TP0",
+        settings: [{ name: "tensor-parallel-size", value: "2" }],
+        cards: [
+          { index: 0, memoryUsedBytes: 2 * GIB, processes: 1 },
+          { index: 1, memoryUsedBytes: 2 * GIB, processes: 2 },
+        ],
+      },
+    ]);
+  });
+
+  test("a group that cannot be read leaves the listed processes", async () => {
+    addProcess(110, { argv: ["llama-server", "-m", "/models/example.gguf"], cgroup });
+    expect((await read([row(0, 110)]))[0]).toMatchObject({
+      kind: "container",
+      engine: "llama.cpp",
+      model: "example.gguf",
+      program: "llama-server",
+    });
+  });
+
+  test("the program of a listed process that cannot be read is the oldest process's", async () => {
+    addProcess(100, { argv: ["/opt/app/server"], cgroup });
+    addProcess(101, { cgroup });
+    put(`cgroup${cgroup}/cgroup.procs`, "100\n101\n");
+    rmSync(join(root, "proc/101/cmdline"));
+    expect((await read([row(0, 101, { name: "worker" })]))[0]!.program).toBe("server");
+  });
+
+  test("at most 64 of its processes are read", async () => {
+    addProcess(500, { cgroup });
+    for (let pid = 1000; pid < 1063; pid++) addProcess(pid, { cgroup });
+    addProcess(2000, { argv: ["ollama"], cgroup });
+    const pids = [2000, 500, ...Array.from({ length: 63 }, (_, i) => 1000 + i)];
+    put(`cgroup${cgroup}/cgroup.procs`, pids.join("\n"));
+    expect((await read([row(0, 500)]))[0]!.engine).toBeNull();
+    put(`cgroup${cgroup}/cgroup.procs`, pids.slice(0, 64).join("\n"));
+    expect((await read([row(0, 500)]))[0]!.engine).toBe("Ollama");
+  });
+});
+
+test("holders come by their lowest card, then by id; no rows are no holders", async () => {
+  addProcess(30);
+  addProcess(20);
+  addProcess(10, { cgroup: `/docker/${ID_B}` });
+  const holders = await read([row(3, 10), row(2, 30), row(0, 30), row(0, 20)]);
+  expect(holders.map((holder) => holder.id)).toEqual(["p:20:2000", "p:30:3000", `c:${ID_B}`]);
+  expect(await read([])).toEqual([]);
+});

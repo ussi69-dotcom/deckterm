@@ -10,6 +10,8 @@ import {
   chunk,
   keysFor,
   clockText,
+  holderLine,
+  holderRows,
   legendFor,
   limitsFor,
   mergeHistories,
@@ -581,6 +583,196 @@ describe("tiles", () => {
     expect(eight.map((tile) => tile.mark).join("")).toBe("●■▲◆✚×▼⬡");
     expect(tiles(null)).toEqual([]);
     expect(tiles(summary({ provider: "none", gpus: [] }))).toEqual([]);
+  });
+});
+
+// The list of the example provider's busy phase.
+const holder = (overrides = {}) => ({
+  id: "c:3f2a9c1d7b4e",
+  kind: "container",
+  container: "3f2a9c1d7b4e",
+  account: "root",
+  own: false,
+  startedAtS: 1_000_000 - 11_100,
+  engine: "vLLM",
+  model: "example-org/example-model-70b",
+  program: "python3",
+  settings: [
+    { name: "tensor-parallel-size", value: "2" },
+    { name: "port", value: "8000" },
+  ],
+  cards: [
+    { index: 0, memoryUsedBytes: 41 * GIB, processes: 1 },
+    { index: 1, memoryUsedBytes: 40.5 * GIB, processes: 1 },
+  ],
+  ...overrides,
+});
+const plain = (overrides = {}) =>
+  holder({
+    id: "p:4242:77",
+    kind: "process",
+    container: null,
+    account: "demo",
+    own: true,
+    engine: null,
+    model: null,
+    program: "python",
+    settings: [],
+    cards: [{ index: 3, memoryUsedBytes: 6 * GIB, processes: 1 }],
+    ...overrides,
+  });
+const holders = (...list) => ({ atMs: 1_000_000_000, list });
+
+describe("who holds a card, in a tile's line", () => {
+  const text = (value, index = 0, options) => holderLine(value, index, options)?.text;
+
+  test("no line from a server that does not say, n/a when it does not know", () => {
+    expect(holderLine(undefined, 0)).toBeNull();
+    expect(holderLine(null, 0)).toEqual({ text: "n/a", title: "", spoken: "held by n/a" });
+  });
+
+  test("free only when the list is known and nobody in it has the card", () => {
+    expect(holderLine(holders(), 0)).toEqual({ text: "Free", title: "", spoken: "free" });
+    expect(text(holders(holder()), 2)).toBe("Free");
+    expect(text(holders(holder()), 1)).toBe("vLLM · example-model-70b");
+  });
+
+  test("memory in use that no listed process holds is not called free", () => {
+    const withMemory = (memoryUsedBytes) => holderLine(holders(), 0, { memoryUsedBytes });
+    for (const little of [null, 0, GIB - 1]) expect(withMemory(little).text).toBe("Free");
+    for (const much of [GIB, 44 * GIB]) {
+      expect(withMemory(much)).toEqual({
+        text: "No process listed",
+        title: "The driver reports memory in use on this card but names no process.",
+        spoken: "memory in use, but the driver names no process",
+      });
+    }
+    // A listed holder and a list that is not known come first.
+    expect(text(holders(holder()), 0, { memoryUsedBytes: 44 * GIB })).toBe("vLLM · example-model-70b");
+    expect(text(null, 0, { memoryUsedBytes: 44 * GIB })).toBe("n/a");
+  });
+
+  test("the tile names the model without what stands before its last slash", () => {
+    const line = (model) => holderLine(holders(holder({ model })), 0);
+    expect(line("/data/models/example-model/")).toMatchObject({
+      text: "vLLM · example-model",
+      title: "vLLM · /data/models/example-model/",
+    });
+    expect(line("example-model-q4.gguf").text).toBe("vLLM · example-model-q4.gguf");
+    expect(line("/").text).toBe("vLLM · /");
+  });
+
+  test("a card that is missing from the reading is not called free", () => {
+    expect(text(holders(), 0, { missing: true })).toBe("n/a");
+    expect(text(holders(holder()), 0, { missing: true })).toBe("vLLM · example-model-70b");
+  });
+
+  test("what is known of the holder: engine, program, container", () => {
+    const of = (value) => text(holders({ ...value, cards: [{ index: 0, memoryUsedBytes: 1, processes: 1 }] }));
+    expect(of(holder({ model: null }))).toBe("vLLM");
+    expect(of(plain())).toBe("python · demo");
+    expect(of(plain({ account: null }))).toBe("python");
+    expect(of(holder({ engine: null, model: null }))).toBe("python3 · root");
+    expect(of(holder({ engine: null, model: null, program: null }))).toBe("Container 3f2a9c1d7b4e");
+    expect(of(plain({ program: null }))).toBe("Process · demo");
+    expect(of(plain({ program: null, account: null }))).toBe("Process");
+  });
+
+  test("the title and the spoken line are the full text", () => {
+    expect(holderLine(holders(holder()), 0)).toEqual({
+      text: "vLLM · example-model-70b",
+      title: "vLLM · example-org/example-model-70b",
+      spoken: "held by vLLM · example-org/example-model-70b",
+    });
+  });
+
+  test("several on one card are counted, and named in the title", () => {
+    const shared = holders(holder(), plain({ cards: [{ index: 0, memoryUsedBytes: null, processes: 2 }] }));
+    expect(holderLine(shared, 0)).toEqual({
+      text: "2 holders",
+      title: "2 holders: vLLM · example-org/example-model-70b; python · demo",
+      spoken: "held by vLLM · example-org/example-model-70b; python · demo",
+    });
+    expect(text(shared, 1)).toBe("vLLM · example-model-70b");
+  });
+});
+
+describe("the rows of the holders' table", () => {
+  test("none when the list is absent, not known or empty", () => {
+    expect([undefined, null, holders()].map((value) => holderRows(value))).toEqual([[], [], []]);
+  });
+
+  test("a container on two cards, with everything known", () => {
+    expect(holderRows(holders(holder()))).toEqual([
+      {
+        id: "c:3f2a9c1d7b4e",
+        who: "vLLM",
+        model: "example-org/example-model-70b",
+        cards: [
+          { index: 0, label: "GPU 0", mark: "●", token: "--chart-gpu-0", memory: "41 GiB" },
+          { index: 1, label: "GPU 1", mark: "■", token: "--chart-gpu-1", memory: "41 GiB" },
+        ],
+        memory: "82 GiB",
+        account: "root",
+        own: false,
+        container: "3f2a9c1d7b4e",
+        running: "3 h 5 min",
+        settings: [
+          { name: "tensor-parallel-size", value: "2" },
+          { name: "port", value: "8000" },
+        ],
+      },
+    ]);
+  });
+
+  test("a plain process has no container; what is not known is n/a", () => {
+    expect(holderRows(holders(plain()))[0]).toMatchObject({
+      who: "python",
+      model: "n/a",
+      account: "demo",
+      own: true,
+      container: "–",
+      memory: "6 GiB",
+      settings: [],
+    });
+    const unknown = plain({ program: null, account: null, own: false, startedAtS: null });
+    expect(holderRows(holders(unknown))[0]).toMatchObject({ who: "Process", account: "n/a", running: "n/a" });
+    const bare = holder({ engine: null, program: null, model: null });
+    expect(holderRows(holders(bare))[0].who).toBe("Container 3f2a9c1d7b4e");
+  });
+
+  test("memory of one card not reported: no total that would be too small", () => {
+    const cards = [
+      { index: 0, memoryUsedBytes: 41 * GIB, processes: 1 },
+      { index: 1, memoryUsedBytes: null, processes: 1 },
+    ];
+    const [row] = holderRows(holders(holder({ cards })));
+    expect(row.cards.map(({ memory }) => memory)).toEqual(["41 GiB", "n/a"]);
+    expect(row.memory).toBe("n/a");
+  });
+
+  test("the running time in plain words, by the server's own clock", () => {
+    const running = (seconds) => holderRows(holders(plain({ startedAtS: 1_000_000 - seconds })))[0].running;
+    expect([-2, 0, 59, 60, 720, 3600, 11_100, 86_399, 86_400, 187_200].map(running)).toEqual([
+      "under 1 min",
+      "under 1 min",
+      "under 1 min",
+      "1 min",
+      "12 min",
+      "1 h",
+      "3 h 5 min",
+      "23 h 59 min",
+      "1 d",
+      "2 d 4 h",
+    ]);
+  });
+
+  test("in the order of their first card, whatever the order of the answer", () => {
+    const second = holder({ id: "c:b", cards: [{ index: 0, memoryUsedBytes: 1, processes: 1 }] });
+    const first = holder({ id: "c:a", cards: [{ index: 0, memoryUsedBytes: 1, processes: 1 }] });
+    const ids = (...list) => holderRows(holders(...list)).map(({ id }) => id);
+    expect(ids(plain(), second, first)).toEqual(["c:a", "c:b", "p:4242:77"]);
+    expect(ids(first, plain(), second)).toEqual(["c:a", "c:b", "p:4242:77"]);
   });
 });
 

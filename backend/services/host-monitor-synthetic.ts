@@ -5,7 +5,7 @@
 // gives the same figures, so tests and browser tests have fixed data, and the
 // monitor can be developed and shown on a machine without cards.
 
-import type { GpuProvider, GpuReading } from "./host-monitor-types";
+import type { GpuProvider, GpuReading, HostHolder } from "./host-monitor-types";
 
 export const SYNTHETIC_CYCLE_MS = 20 * 60_000;
 
@@ -43,10 +43,15 @@ function jitter(second: number, card: number, figure: number): number {
 const clamp = (value: number, low: number, high: number) =>
   Math.min(high, Math.max(low, value));
 
+const idleMibOf = (card: number) => 320 + 20 * (card % SERVING.length);
+
+const cycleMsOf = (atMs: number) =>
+  ((atMs % SYNTHETIC_CYCLE_MS) + SYNTHETIC_CYCLE_MS) % SYNTHETIC_CYCLE_MS;
+
 /** What a card would show without jitter, at a moment of the cycle. */
 function baseFigures(cycleMs: number, card: number) {
   const serving = SERVING[card % SERVING.length]!;
-  const idleMib = 320 + 20 * (card % SERVING.length);
+  const idleMib = idleMibOf(card);
   if (cycleMs < LOAD_FROM_MS) {
     return { util: 0, memoryMib: idleMib, powerW: 30, tempC: IDLE_C };
   }
@@ -80,7 +85,7 @@ function baseFigures(cycleMs: number, card: number) {
 /** The example cards at one moment: the same time gives the same figures. */
 export function syntheticGpuReadings(atMs: number, cards = 4): GpuReading[] {
   const second = Math.floor(atMs / 1000);
-  const cycleMs = ((atMs % SYNTHETIC_CYCLE_MS) + SYNTHETIC_CYCLE_MS) % SYNTHETIC_CYCLE_MS;
+  const cycleMs = cycleMsOf(atMs);
   return Array.from({ length: Math.max(0, Math.floor(cards)) }, (_, index) => {
     const base = baseFigures(cycleMs, index);
     const busy = base.util > 0;
@@ -101,6 +106,73 @@ export function syntheticGpuReadings(atMs: number, cards = 4): GpuReading[] {
   });
 }
 
+const EXAMPLE_HOLDERS: Array<Omit<HostHolder, "startedAtS" | "cards"> & { cards: number[] }> = [
+  {
+    id: `c:${"0a1b2c3d4e5f".padEnd(64, "0")}`,
+    kind: "container",
+    container: "0a1b2c3d4e5f",
+    account: "root",
+    own: false,
+    engine: "vLLM",
+    model: "example-org/example-model-70b",
+    program: "vllm",
+    settings: [
+      { name: "tensor-parallel-size", value: "2" },
+      { name: "max-model-len", value: "32768" },
+      { name: "gpu-memory-utilization", value: "0.90" },
+      { name: "port", value: "8000" },
+    ],
+    cards: [0, 1],
+  },
+  {
+    id: `c:${"1b2c3d4e5f60".padEnd(64, "0")}`,
+    kind: "container",
+    container: "1b2c3d4e5f60",
+    account: "root",
+    own: false,
+    engine: "llama.cpp",
+    model: "example-model-q4.gguf",
+    program: "llama-server",
+    settings: [
+      { name: "ctx-size", value: "8192" },
+      { name: "n-gpu-layers", value: "99" },
+      { name: "parallel", value: "4" },
+      { name: "port", value: "8001" },
+    ],
+    cards: [2],
+  },
+  {
+    id: "p:4242:424200",
+    kind: "process",
+    container: null,
+    account: "demo",
+    own: true,
+    engine: null,
+    model: null,
+    program: "python",
+    settings: [],
+    cards: [3],
+  },
+];
+
+/**
+ * Who holds the example cards at one moment: a card has a holder while its
+ * figures show more memory than when it idles. Further cards repeat the four.
+ */
+export function syntheticHolders(atMs: number, cards = 4): HostHolder[] {
+  const held = syntheticGpuReadings(atMs, cards).filter(
+    (gpu) => gpu.memoryUsedBytes! > idleMibOf(gpu.index) * MIB,
+  );
+  const startedAtS = Math.floor((atMs - cycleMsOf(atMs) + LOAD_FROM_MS) / 1000);
+  return EXAMPLE_HOLDERS.map((example) => ({
+    ...example,
+    startedAtS,
+    cards: held
+      .filter((gpu) => example.cards.includes(gpu.index % SERVING.length))
+      .map((gpu) => ({ index: gpu.index, memoryUsedBytes: gpu.memoryUsedBytes, processes: 1 })),
+  })).filter((holder) => holder.cards.length > 0);
+}
+
 export function createSyntheticGpuProvider({
   cards = 4,
   now = Date.now,
@@ -116,24 +188,34 @@ export function createSyntheticGpuProvider({
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
 } = {}): GpuProvider {
-  let timer: unknown = null;
+  // One timer for the readings and one for the holders, of the newest start only.
+  let run = 0;
+  const timers = new Map<() => void, unknown>();
 
   const cancel = () => {
-    if (timer !== null) clearTimer(timer);
-    timer = null;
+    run++;
+    for (const timer of timers.values()) clearTimer(timer);
+    timers.clear();
   };
 
   return {
     id: "synthetic",
-    start({ intervalMs, onReading }) {
+    start({ intervalMs, onReading, holdersEveryMs, onHolders }) {
       cancel();
-      const deliver = () => {
-        // The next one is set first, so that a stop from inside onReading holds.
-        timer = setTimer(deliver, intervalMs);
-        const atMs = now();
-        onReading(syntheticGpuReadings(atMs, cards), atMs);
+      const mine = run;
+      const repeat = (everyMs: number, deliver: (atMs: number) => void) => {
+        const turn = () => {
+          if (run !== mine) return;
+          // The next one is set first, so that a stop from inside a delivery holds.
+          timers.set(turn, setTimer(turn, everyMs));
+          deliver(now());
+        };
+        turn();
       };
-      deliver();
+      repeat(intervalMs, (atMs) => onReading(syntheticGpuReadings(atMs, cards), atMs));
+      if (holdersEveryMs !== undefined && onHolders) {
+        repeat(holdersEveryMs, (atMs) => onHolders({ atMs, list: syntheticHolders(atMs, cards) }));
+      }
     },
     async stop() {
       cancel();

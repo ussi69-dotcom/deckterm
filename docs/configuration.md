@@ -118,6 +118,13 @@ the CPU or RAM chip): one tile per card and charts of the recorded history from 
 (`docs/plans/2026-12-22-host-monitor-view-design.md`). It reads only what the sampler recorded and never causes a
 query of the cards. On a server without cards it shows the server's own charts.
 
+The summary also says **who holds the cards**: each container or single process that holds memory on a card, with its
+account, age and program and, for a known inference engine, the model and a fixed list of start settings
+(`docs/plans/2026-12-22-host-monitor-holders-design.md`). No other argument of a command line is shown. The list is a
+second query of the cards: one short run of `nvidia-smi` at most every 15 seconds, or once per sample when samples are
+rarer (one more run after a start and when a card appears, to find the cards' positions). A pause stops it with the
+rest. While it is not known, the summary says so (`holders` is `null`); an empty list means the cards are free.
+
 Legacy compatibility note:
 
 - The OpenCode proxy routes were removed in June 2026 (OpenCode is not part of the DeckTerm workflow). The `OPENCODE_WEB_*` env var names remain for deployment compatibility: they configure DeckTerm itself (debug logging, terminal caps, rate limits), not OpenCode.
