@@ -6612,6 +6612,7 @@ class TerminalManager {
     this.settingsStore =
       window.SettingsStore?.createSettingsStore?.({
         onOwnerChanged: () => this.showSettingsOwnerChanged(),
+        onSettingsFull: () => this.showSettingsFull(),
       }) || null;
     // Load server-side settings, then run the one-time legacy-localStorage
     // migration BEFORE any consumer reads, so canonical keys are populated and
@@ -9800,6 +9801,17 @@ class TerminalManager {
       title: "This page needs a reload",
       body: "This browser is now signed in as another person, or your account was changed since this page opened, so this page no longer saves your changes. Reload the page to go on.",
       actions: [{ label: "Reload", run: () => window.location.reload() }],
+    });
+  }
+
+  // The server refused a settings write because this person's store is full
+  // (web/settings-store.js drops that change; the key keeps one toast).
+  showSettingsFull() {
+    this.notify({
+      key: "settings-full",
+      kind: "warning",
+      title:
+        "Your settings are full, so this change was not saved. Remove saved commands or recent folders you no longer need.",
     });
   }
 

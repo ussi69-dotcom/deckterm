@@ -46,6 +46,14 @@
 // changed in between is refused (409 settings_changed); the flush reads and
 // applies again, at most three attempts, then fails and keeps the steps for
 // the next flush (a limit: three other writers would have to land in between).
+//
+// A full store: the server bounds what one owner holds in total and refuses a
+// write that would grow past it (400 settings_full). That flush's changes are
+// dropped, not kept for the next flush (sent again, they would be refused
+// again and take every later change down with them): its ordinary values are
+// not put back, its list steps leave the queue and the cached lists go back
+// to the server's values. `onSettingsFull` is called once per refused flush,
+// and the flush rejects with an error whose code is "settings_full".
 
 const SETTINGS_CACHE_STORAGE_KEY = "deckterm.settings.cache.v1";
 const PERSON_PRIVATE_SETTINGS_KEYS = Object.freeze([
@@ -55,6 +63,7 @@ const PERSON_PRIVATE_SETTINGS_KEYS = Object.freeze([
 const SETTINGS_FLUSH_DEBOUNCE_MS = 250;
 const SETTINGS_CONFLICT_ATTEMPTS = 3;
 const SETTINGS_OWNER_CHANGED = "settings_owner_changed";
+const SETTINGS_FULL = "settings_full";
 // The background load tries after a first load without a usable answer.
 const SETTINGS_RETRY_DELAYS_MS = Object.freeze([
   5000, 15000, 30000, 60000, 60000, 60000, 60000, 60000, 60000, 60000,
@@ -72,6 +81,12 @@ function settingsOwnerChangedError() {
   return error;
 }
 
+function settingsFullError() {
+  const error = new Error("Your settings are full, so this change was not saved.");
+  error.code = SETTINGS_FULL;
+  return error;
+}
+
 function isSettingsRefusal(status) {
   return status === 401 || status === 403;
 }
@@ -82,6 +97,7 @@ function createSettingsStore({
   scheduler = null,
   debounceMs = SETTINGS_FLUSH_DEBOUNCE_MS,
   onOwnerChanged = null,
+  onSettingsFull = null,
 } = {}) {
   const schedule = scheduler
     ? scheduler.schedule.bind(scheduler)
@@ -360,6 +376,33 @@ function createSettingsStore({
     }
   }
 
+  // A flush refused because the store is full: its list steps leave the queue
+  // (steps queued while it was in flight stay) and the cached list goes back
+  // to the server's value with those later steps on top. Its ordinary values
+  // are simply not put back.
+  function dropRefusedSteps(gen, steps, serverSettings) {
+    if (ownerChanged) return;
+    for (const key of Object.keys(steps)) {
+      if (isPersonPrivateSetting(key) && generation !== gen) continue;
+      const done = steps[key];
+      const remaining = (queue[key] || []).filter((step) => !done.includes(step));
+      if (remaining.length) queue[key] = remaining;
+      else delete queue[key];
+      if (Object.prototype.hasOwnProperty.call(pending, key)) continue;
+      putInCache(key, applySteps(remaining, serverSettings[key]));
+    }
+    if (Object.keys(steps).length) writeStorageCache();
+  }
+
+  function notifySettingsFull() {
+    if (typeof onSettingsFull !== "function") return;
+    try {
+      onSettingsFull();
+    } catch {
+      // The page's notice must never break the store.
+    }
+  }
+
   async function performFlush() {
     if (ownerChanged) throw settingsOwnerChangedError();
     const gen = generation;
@@ -380,6 +423,8 @@ function createSettingsStore({
       throw new Error("Settings sync is unavailable");
     }
     let entries = {};
+    // The server's values of the listed keys at the flush's last read.
+    let serverSettings = {};
     try {
       for (let attempt = 1; ; attempt += 1) {
         entries = { ...plain };
@@ -392,6 +437,7 @@ function createSettingsStore({
           }
           if (!read.body) throw new Error(`Settings sync failed: HTTP ${read.status}`);
           if (!acceptOwner(read.body.owner)) throw settingsOwnerChangedError();
+          serverSettings = read.body.settings;
           forgetOldGenerationLists(gen, steps, entries);
           for (const key of Object.keys(steps)) {
             entries[key] = applySteps(steps[key], read.body.settings[key]) ?? null;
@@ -425,8 +471,9 @@ function createSettingsStore({
           dropListChanges();
           throw new Error(`Settings sync refused: HTTP ${status}`);
         }
-        if (status === 409) {
+        if (status === 400 || status === 409) {
           const reason = await refusalReason(response);
+          if (status === 400 && reason === SETTINGS_FULL) throw settingsFullError();
           if (reason === SETTINGS_OWNER_CHANGED) {
             markOwnerChanged();
             throw settingsOwnerChangedError();
@@ -442,7 +489,12 @@ function createSettingsStore({
         throw new Error(`Settings sync failed: HTTP ${status}`);
       }
     } catch (error) {
-      requeue(plain);
+      if (error?.code === SETTINGS_FULL) {
+        dropRefusedSteps(gen, steps, serverSettings);
+        notifySettingsFull();
+      } else {
+        requeue(plain);
+      }
       throw error;
     }
     if (ownerChanged) return;
@@ -653,6 +705,7 @@ const SettingsStore = {
   SETTINGS_CACHE_STORAGE_KEY,
   PERSON_PRIVATE_SETTINGS_KEYS,
   SETTINGS_OWNER_CHANGED,
+  SETTINGS_FULL,
   SETTINGS_RETRY_DELAYS_MS,
 };
 

@@ -1149,6 +1149,15 @@ test("status says notInvited only to a Cloudflare Access person without an accou
   });
   expect(stranger.auth.user).toBeNull();
   expect(stranger.auth.notInvited).toBe(true);
+  // The stranger learns no root's name or path and not the configured owner
+  // e-mail (the e-mail rule itself: services/account-notice.test.ts).
+  expect(Array.isArray(stranger.roots)).toBe(true);
+  expect(stranger.roots.length).toBeGreaterThan(0);
+  for (const root of stranger.roots) {
+    expect(root.name).toBeNull();
+    expect(root.path).toBeNull();
+  }
+  expect(stranger.bootstrap.expectedEmail).toBeNull();
 
   const owner = await read(ownerSub);
   expect(owner.auth.user).not.toBeNull();

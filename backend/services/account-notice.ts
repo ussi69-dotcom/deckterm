@@ -26,6 +26,19 @@ export type AccountNoticeFacts = {
   user: { disabled: boolean } | null;
 };
 
+/**
+ * The configured owner e-mail (bootstrap.expectedEmail) as GET
+ * /api/foundation/status gives it: null to a caller that gets the account
+ * notice. Such a caller signed in but has no DeckTerm account, so the owner's
+ * address is nothing they need; every other caller gets it as stored.
+ */
+export function statusExpectedEmail(
+  expectedEmail: string | null,
+  notInvited: boolean,
+): string | null {
+  return notInvited ? null : expectedEmail;
+}
+
 export function needsAccountNotice(facts: AccountNoticeFacts): boolean {
   if (facts.actorSource !== "cloudflare_access") return false;
   if (facts.legacyBypass) return false;

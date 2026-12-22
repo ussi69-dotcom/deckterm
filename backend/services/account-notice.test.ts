@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   needsAccountNotice,
+  statusExpectedEmail,
   type AccountNoticeFacts,
 } from "./account-notice";
 
@@ -36,5 +37,20 @@ const NO_NOTICE: Array<[string, Partial<AccountNoticeFacts>]> = [
 for (const [name, change] of NO_NOTICE) {
   test(`no notice for ${name}`, () => {
     expect(needsAccountNotice({ ...NOT_INVITED, ...change })).toBe(false);
+  });
+}
+
+// GET /api/foundation/status gives the configured owner e-mail to every
+// caller except one that gets the account notice.
+const EXPECTED_EMAIL_CASES: Array<[string, string | null, boolean, string | null]> = [
+  ["a caller with the notice, e-mail configured", "owner@example.test", true, null],
+  ["a caller with the notice, no e-mail configured", null, true, null],
+  ["any other caller, e-mail configured", "owner@example.test", false, "owner@example.test"],
+  ["any other caller, no e-mail configured", null, false, null],
+];
+
+for (const [name, stored, notInvited, answer] of EXPECTED_EMAIL_CASES) {
+  test(`status expectedEmail for ${name}`, () => {
+    expect(statusExpectedEmail(stored, notInvited)).toBe(answer);
   });
 }

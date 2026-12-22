@@ -17,6 +17,8 @@ import {
   readSettings,
   readSettingsRows,
   resolveSettingsOwner,
+  SETTINGS_MAX_KEYS_PER_OWNER,
+  SETTINGS_MAX_TOTAL_BYTES_PER_OWNER,
   settingsVersions,
   settingsOwnerTag,
   validatePersonListSetting,
@@ -371,5 +373,164 @@ test("a write whose expected list version is stale writes none of its keys, for 
       writeSettings(db, owner, { "dock.height": 3 }, new Date(), { "palette.savedCommands": version }),
     ).toEqual({ ok: true });
     expect(readSettings(db, owner)["dock.height"]).toBe(3);
+  }
+});
+
+// The total bound per owner: what one person (or one login with no person)
+// may hold over all requests, checked inside the write's transaction.
+
+function boundOwners(db: Database) {
+  addUser(db, "bound-owner@example.com");
+  const person = resolveSettingsOwner(db, tunnel("bound-owner@example.com"), {});
+  expect(person.kind).toBe("person");
+  const login = { kind: "login" as const, loginKey: "bound-nobody@example.com" };
+  return [person, login] as const;
+}
+
+// A string whose JSON text is exactly `length` characters long.
+function textOfLength(length: number): string {
+  return "x".repeat(length - 2);
+}
+
+function storeSize(db: Database, owner: ReturnType<typeof boundOwners>[number]) {
+  const rows = readSettingsRows(db, owner);
+  return {
+    keys: rows.length,
+    bytes: rows.reduce((sum, row) => sum + row.value_json.length, 0),
+  };
+}
+
+test("an owner holds at most the key bound; a replace or a swap that does not grow is still written", async () => {
+  const db = await freshDb();
+  for (const owner of boundOwners(db)) {
+    const full: Record<string, unknown> = {};
+    for (let i = 0; i < SETTINGS_MAX_KEYS_PER_OWNER; i += 1) full[`k.${i}`] = 1;
+    expect(writeSettings(db, owner, full)).toEqual({ ok: true });
+    expect(storeSize(db, owner).keys).toBe(SETTINGS_MAX_KEYS_PER_OWNER);
+
+    expect(writeSettings(db, owner, { "k.extra": 1 })).toEqual({
+      ok: false,
+      reason: "settings_full",
+    });
+    // Nothing of a refused write is stored, also not its other keys.
+    expect(writeSettings(db, owner, { "k.0": 2, "k.extra": 1 })).toEqual({
+      ok: false,
+      reason: "settings_full",
+    });
+    let settings = readSettings(db, owner);
+    expect(settings["k.extra"]).toBeUndefined();
+    expect(settings["k.0"]).toBe(1);
+
+    // At the bound: a replace of the same size, and a delete plus an add.
+    expect(writeSettings(db, owner, { "k.0": 2 })).toEqual({ ok: true });
+    expect(writeSettings(db, owner, { "k.1": null, "k.swap": 3 })).toEqual({ ok: true });
+    settings = readSettings(db, owner);
+    expect(settings["k.0"]).toBe(2);
+    expect(settings["k.1"]).toBeUndefined();
+    expect(settings["k.swap"]).toBe(3);
+    expect(storeSize(db, owner).keys).toBe(SETTINGS_MAX_KEYS_PER_OWNER);
+  }
+});
+
+test("an owner holds at most the byte bound, counted as the JSON text of every value", async () => {
+  const db = await freshDb();
+  for (const owner of boundOwners(db)) {
+    const piece = 16_000;
+    const pieces = Math.floor(SETTINGS_MAX_TOTAL_BYTES_PER_OWNER / piece);
+    for (let i = 0; i < pieces; i += 1) {
+      expect(writeSettings(db, owner, { [`big.${i}`]: textOfLength(piece) })).toEqual({ ok: true });
+    }
+    // Exactly at the bound is allowed.
+    const rest = SETTINGS_MAX_TOTAL_BYTES_PER_OWNER - pieces * piece;
+    expect(writeSettings(db, owner, { "big.rest": textOfLength(rest) })).toEqual({ ok: true });
+    expect(storeSize(db, owner).bytes).toBe(SETTINGS_MAX_TOTAL_BYTES_PER_OWNER);
+
+    // One more character is not, as a new key or as a longer value.
+    expect(writeSettings(db, owner, { "tiny.key": 1 })).toEqual({ ok: false, reason: "settings_full" });
+    expect(writeSettings(db, owner, { "big.0": textOfLength(piece + 1) })).toEqual({
+      ok: false,
+      reason: "settings_full",
+    });
+    expect(readSettings(db, owner)["tiny.key"]).toBeUndefined();
+    expect(storeSize(db, owner).bytes).toBe(SETTINGS_MAX_TOTAL_BYTES_PER_OWNER);
+
+    // A replace of the same size is written.
+    const replaced = "y".repeat(piece - 2);
+    expect(writeSettings(db, owner, { "big.0": replaced })).toEqual({ ok: true });
+    expect(readSettings(db, owner)["big.0"]).toBe(replaced);
+  }
+});
+
+test("an owner over the bound can delete and shrink but not grow", async () => {
+  const db = await freshDb();
+  // Stores filled before the bound existed: the login's own rows, and a
+  // person's rows carried over from their login (setup-token owner: the
+  // login key is the person id).
+  addUser(db, "over-owner@example.com");
+  const over = SETTINGS_MAX_KEYS_PER_OWNER + 10;
+  db.transaction(() => {
+    for (let i = 0; i < over; i += 1) {
+      oldRow(db, "over-owner@example.com", `old.${i}`, textOfLength(100), OLD);
+      oldRow(db, "over-nobody@example.com", `old.${i}`, textOfLength(100), OLD);
+    }
+  })();
+  const person = resolveSettingsOwner(db, tunnel("over-owner@example.com"), {});
+  expect(person.kind).toBe("person");
+  const login = { kind: "login" as const, loginKey: "over-nobody@example.com" };
+  for (const owner of [person, login]) {
+    expect(storeSize(db, owner).keys).toBe(over);
+    const before = readSettings(db, owner);
+
+    // Growing: a new key, a longer value, or a swap that adds bytes.
+    for (const growing of [
+      { "new.key": 1 },
+      { "old.0": textOfLength(101) },
+      { "old.1": null, "new.longer": textOfLength(200) },
+    ]) {
+      expect(writeSettings(db, owner, growing)).toEqual({ ok: false, reason: "settings_full" });
+      expect(readSettings(db, owner)).toEqual(before);
+    }
+
+    // Deleting and shrinking are written, though the store stays over.
+    expect(writeSettings(db, owner, { "old.2": null })).toEqual({ ok: true });
+    expect(writeSettings(db, owner, { "old.3": textOfLength(10) })).toEqual({ ok: true });
+    expect(writeSettings(db, owner, { "old.4": null, "new.small": 1 })).toEqual({ ok: true });
+    const after = readSettings(db, owner);
+    expect(after["old.2"]).toBeUndefined();
+    expect(after["old.3"]).toBe(textOfLength(10));
+    expect(after["new.small"]).toBe(1);
+    expect(storeSize(db, owner).keys).toBe(over - 1);
+  }
+  // The person's carried-over login rows stay as they were.
+  expect(Object.keys(oldRows(db, "over-owner@example.com")).length).toBe(over);
+});
+
+test("a write refused by the bound leaves a list's version unchanged", async () => {
+  const db = await freshDb();
+  for (const owner of boundOwners(db)) {
+    const full: Record<string, unknown> = {
+      "palette.savedCommands": [{ name: "a", command: "x" }],
+    };
+    for (let i = 1; i < SETTINGS_MAX_KEYS_PER_OWNER; i += 1) full[`k.${i}`] = 1;
+    expect(writeSettings(db, owner, full)).toEqual({ ok: true });
+    const version = settingsVersions(readSettingsRows(db, owner))["palette.savedCommands"];
+    expect(typeof version).toBe("string");
+
+    const refused = writeSettings(
+      db,
+      owner,
+      {
+        "palette.savedCommands": [
+          { name: "a", command: "x" },
+          { name: "b", command: "y" },
+        ],
+        "k.extra": 1,
+      },
+      new Date(),
+      { "palette.savedCommands": version },
+    );
+    expect(refused).toEqual({ ok: false, reason: "settings_full" });
+    expect(settingsVersions(readSettingsRows(db, owner))["palette.savedCommands"]).toBe(version);
+    expect(readSettings(db, owner)["palette.savedCommands"]).toEqual([{ name: "a", command: "x" }]);
   }
 });

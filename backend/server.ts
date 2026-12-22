@@ -123,7 +123,10 @@ import {
   decideSetupAccess,
   type SetupAccessFacts,
 } from "./services/setup-access";
-import { needsAccountNotice } from "./services/account-notice";
+import {
+  needsAccountNotice,
+  statusExpectedEmail,
+} from "./services/account-notice";
 import {
   browserRequestAllowed,
   configuredBrowserBoundary,
@@ -8095,7 +8098,8 @@ async function getFoundationStatus(
     bootstrap: {
       bootstrapped: state.bootstrap.bootstrapped,
       mode: state.bootstrap.mode,
-      expectedEmail: state.bootstrap.expectedEmail,
+      // Never to a signed-in person without an account (account-notice.ts).
+      expectedEmail: statusExpectedEmail(state.bootstrap.expectedEmail, notInvited),
       // Path only (the token file itself is 0600): lets the Setup panel tell
       // a first-time operator where the one-time token lives.
       // Company sign-in (slice O5b): never to a signed-in person waiting
@@ -18321,7 +18325,9 @@ export function createWebApp(
   // signed in on this browser since) is refused with 409
   // settings_owner_changed. `expect`: { list key: version | null } from the
   // page's last read; a list changed since is refused with 409
-  // settings_changed. Either way nothing of the request is written.
+  // settings_changed. A write that would grow the owner's store past its
+  // total bound (services/person-settings.ts) is refused with 400
+  // settings_full. Either way nothing of the request is written.
   app.put("/api/settings", async (c) => {
     // Refuse an unauthenticated request (401) before its body is read.
     getCurrentActor(c);
@@ -18395,6 +18401,11 @@ export function createWebApp(
       new Date(),
       (expectValue as Record<string, string | null> | undefined) ?? {},
     );
+    if (!written.ok && written.reason === "settings_full") {
+      // The total bound per owner (services/person-settings.ts): this write
+      // would grow a store that is already at, or would pass, its bound.
+      return c.json({ error: "settings store full", reason: "settings_full" }, 400);
+    }
     if (!written.ok) {
       return c.json(
         {

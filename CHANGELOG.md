@@ -7,6 +7,11 @@ release candidate.
 
 ## [Unreleased]
 
+### Security
+
+- What one person keeps in their settings (`PUT /api/settings`) is now bounded in total: at most 200 keys and 256 KiB of JSON text. A write that would grow the settings past that is refused with 400 `settings_full` and saves nothing, and the page says once that the settings are full; deleting and shrinking always work. Before, only one request was bounded, so many requests could store without limit.
+- `GET /api/foundation/status` no longer gives the configured owner e-mail (`bootstrap.expectedEmail`) to a person who signed in through Cloudflare Access but has no DeckTerm account. Every other caller gets the same answer as before.
+
 ### Added
 
 - Cloudflare Access mode: a person who passes Cloudflare Access but has no DeckTerm account now sees a card in the empty workspace, "You do not have a DeckTerm account yet", with their e-mail, their ID and a Copy button, and a Reload button. Opening a terminal or a folder tells them that they need an account first, instead of saying that they have not been given a folder. They send the ID to the owner. Company sign-in is unchanged.
