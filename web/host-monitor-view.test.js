@@ -2476,6 +2476,318 @@ describe("states", () => {
   });
 });
 
+describe("the engines' own figures", () => {
+  const NOW_S = START_MS / 1000;
+  const holding = (id, port, index, overrides = {}) => ({
+    id,
+    kind: "container",
+    container: "3f2a9c1d7b4e",
+    account: "root",
+    own: false,
+    startedAtS: NOW_S - 720,
+    engine: "vLLM",
+    model: "example-org/example-model-70b",
+    program: "python3",
+    settings: [{ name: "port", value: "8999" }],
+    enginePort: port,
+    cards: [{ index, memoryUsedBytes: 41 * GIB, processes: 1 }],
+    ...overrides,
+  });
+  const figures = (overrides = {}) => ({
+    holderId: "c:one",
+    port: 8000,
+    atMs: START_MS,
+    requestsRunning: 6,
+    requestsWaiting: 2,
+    tokensOutPerS: 150,
+    tokensInPerS: 1240,
+    firstTokenS: 0.3,
+    cachePercent: 37,
+    ...overrides,
+  });
+  const LINE = "6 running · 2 waiting · 150 tokens/s out · 1,240 tokens/s in · first token 0.30 s · cache 37%";
+  const list = [holding("c:one", 8000, 1), holding("c:two", 8001, 0, { engine: "llama.cpp", model: "small.gguf" })];
+  const told = (engines, overrides = {}) =>
+    reply(200, answer({ holders: { atMs: START_MS, list }, engines, ...overrides }));
+  const part = (row, name) => row.children.find((cell) => cell.dataset.part === name);
+  const lines = ({ all }) => all("holder").map((row) => (part(row, "engine").hidden ? null : part(row, "engine").textContent));
+  const PANEL = "engines.out";
+  const noteOf = (page) => page.panel(PANEL).find("host-monitor-chart-note")[0];
+  const labels = (page) => page.panel(PANEL).find("host-monitor-legend-label").map((el) => el.textContent);
+  const valueOf = (page) => page.panel(PANEL).find("host-monitor-panel-value")[0].textContent;
+  const run = (port, overrides = {}) => ({
+    ...holding("c:old", port, 0),
+    cards: [0],
+    startedAtS: null,
+    firstSeenS: NOW_S - 800,
+    lastSeenS: NOW_S - 550,
+    endedAtS: NOW_S - 540,
+    endedUnseen: false,
+    peakMemoryBytes: 40 * GIB,
+    ...overrides,
+  });
+  const runsReply = (rangeS, runs) =>
+    reply(200, { fromS: NOW_S - rangeS, toS: NOW_S, runs, truncated: false, unknown: [] });
+
+  describe("the line under a holder", () => {
+    test("only where the holder has an entry; a refresh writes into the same place", async () => {
+      const page = harness({ summaries: [told([figures()]), told([figures({ requestsWaiting: 0 })]), told([])] });
+      await page.open();
+      // In the order of the cards: the second holder has the first card.
+      expect(lines(page)).toEqual([null, LINE]);
+      const cell = part(page.all("holder")[1], "engine");
+      expect(cell.title).toContain("while requests wait it looks better than it is");
+      await page.advance(5000);
+      expect(part(page.all("holder")[1], "engine")).toBe(cell);
+      expect(cell.textContent).toStartWith("6 running · 0 waiting · ");
+      await page.advance(5000);
+      expect(lines(page)).toEqual([null, null]);
+    });
+
+    test("nothing known of the engine: a sentence, and n/a at the panel", async () => {
+      const none = { requestsRunning: null, requestsWaiting: null, tokensOutPerS: null, tokensInPerS: null, firstTokenS: null, cachePercent: null };
+      const page = harness({ summaries: [told([figures(none)])] });
+      await page.open();
+      expect(lines(page)).toEqual([null, "The engine's figures are not known right now."]);
+      expect(valueOf(page)).toBe("n/a");
+    });
+  });
+
+  test("engines not read, or a server that does not know them: nothing of them anywhere", async () => {
+    for (const engines of [null, undefined]) {
+      const page = harness({ summaries: [told(engines)], runs: (rangeS) => runsReply(rangeS, [run(9000)]) });
+      await page.open();
+      expect(lines(page)).toEqual([null, null]);
+      expect(page.all("holder-head").find((el) => el.dataset.part === "engine").hidden).toBe(true);
+      expect([page.all("panel").length, page.state.charts.length, page.panel(PANEL)]).toEqual([7, 7, undefined]);
+      expect(page.state.asked).toEqual([[900, [...cardKeys(0, 1), ...SERVER_KEYS]]]);
+    }
+  });
+
+  describe("the panel", () => {
+    test("behind Power, with a line per engine and the sum now", async () => {
+      const page = harness({ summaries: [told([figures(), figures({ holderId: "c:two", port: 8001 })])] });
+      await page.open();
+      expect(page.one("gpu-panels").children.map((el) => el.dataset.series)).toEqual([
+        "gpus.util", "gpus.mem", "gpus.temp", "gpus.power", PANEL,
+      ]);
+      expect(page.state.asked).toEqual([
+        [900, [...cardKeys(0, 1), ...SERVER_KEYS, "engine.8000.out", "engine.8001.out"]],
+      ]);
+      expect(labels(page)).toEqual(["vLLM · example-model-70b", "llama.cpp · small.gguf"]);
+      expect(page.chartOf(PANEL).inputs.at(-1).series.map(({ color }) => color)).toEqual(["--chart-gpu-1", "--chart-gpu-0"]);
+      expect(valueOf(page)).toBe("Total 300 tokens/s");
+      expect(noteOf(page).hidden).toBe(true);
+      page.view.close();
+      expect(page.state.charts.length).toBe(8);
+      expect(page.state.charts.every((chart) => chart.destroyed)).toBe(true);
+    });
+
+    test("without a line it says that no engine reported, once that is known", async () => {
+      const silent = (keys) => reply(200, { t: [1, 2], stepS: 6, series: keys.map((key) => ({ key, avg: key.startsWith("engine") ? [null, null] : [1, 2] })) });
+      const page = harness({ summaries: [told([figures()])], history: silent });
+      await page.open();
+      expect(noteOf(page).textContent).toBe("No engine reported in this range");
+      expect(labels(page)).toEqual([]);
+      const none = harness({ summaries: [told([])] });
+      await none.open();
+      expect(noteOf(none).textContent).toBe("No engine reported in this range");
+      const waiting = harness({ summaries: [told([])], runs: () => new Promise(() => {}) });
+      await waiting.open();
+      expect(noteOf(waiting).textContent).toBe("Loading");
+    });
+
+    test("stays as it is whatever cards the others show", async () => {
+      const page = harness({ summaries: [told([figures()])] });
+      await page.open();
+      page.all("tile")[0].fire("mouseenter");
+      expect(page.chartOf(PANEL).highlights).toEqual([]);
+      await page.click(page.all("tile")[0]);
+      expect(page.state.asked.at(-1)[1]).toEqual([...cardKeys(0), ...SERVER_KEYS, "engine.8000.out"]);
+      expect(labels(page)).toEqual(["vLLM · example-model-70b"]);
+      expect(valueOf(page)).toBe("150 tokens/s");
+    });
+
+    test("another holder on the port gives the line its name and its look", async () => {
+      const next = [holding("c:new", 8000, 0, { model: "example-org/new-model" })];
+      const page = harness({
+        summaries: [told([figures()]), told([figures({ holderId: "c:new" })], { holders: { atMs: START_MS, list: next } }), told([], { holders: { atMs: START_MS, list: [] } })],
+      });
+      await page.open();
+      await page.advance(5000);
+      expect(labels(page)).toEqual(["vLLM · new-model"]);
+      expect(page.panel(PANEL).find("host-monitor-mark")[0].style.color).toBe("var(--chart-gpu-0)");
+      // The engine is gone, and so is its port from what is asked for.
+      await page.advance(5000);
+      expect(labels(page)).toEqual([]);
+    });
+
+    test("a port that several engines had says how many, and names them in the title", async () => {
+      const page = harness({
+        summaries: [told([figures()])],
+        runs: (rangeS) => (rangeS === 900 ? runsReply(rangeS, [run(8000, { model: "example-org/old-model" })]) : reply(500, {})),
+      });
+      await page.open();
+      expect(labels(page)).toEqual(["port 8000 · 2 engines"]);
+      const [label] = page.panel(PANEL).find("host-monitor-legend-label");
+      expect(label.title).toBe("vLLM · example-org/example-model-70b; vLLM · example-org/old-model");
+      expect(page.chartOf(PANEL).inputs.at(-1).series[0].label).toBe("port 8000 · 2 engines");
+      // The runs of another range say nothing of this one.
+      await page.click(page.rangeButton("1 h"));
+      expect(labels(page)).toEqual(["vLLM · example-model-70b"]);
+    });
+
+    test("the legend shows the pattern of each line, and the other panels keep their marks", async () => {
+      const same = [holding("c:one", 8000, 1), holding("c:two", 8001, 1, { model: "example-org/small-model" })];
+      const page = harness({
+        summaries: [told([figures(), figures({ holderId: "c:two", port: 8001 })], { holders: { atMs: START_MS, list: same } })],
+      });
+      await page.open();
+      const samples = page.panel(PANEL).find("host-monitor-legend-sample");
+      expect(samples.map(({ style }) => [style.color, style.background])).toEqual([
+        ["var(--chart-gpu-1)", "repeating-linear-gradient(90deg, currentColor 0px 9px, transparent 9px 13px)"],
+        ["var(--chart-gpu-1)", "repeating-linear-gradient(90deg, currentColor 0px 3px, transparent 3px 6px)"],
+      ]);
+      expect(page.chartOf(PANEL).inputs.at(-1).series.map(({ dash }) => dash)).toEqual([[9, 4], [3, 3]]);
+      expect(page.panel("gpus.util").find("host-monitor-legend-sample")).toEqual([]);
+    });
+
+    test("a pause leaves it, an answer without engines takes it away", async () => {
+      const page = harness({
+        summaries: [told([figures()]), reply(200, paused({ holders: null, engines: null })), told(null)],
+      });
+      await page.open();
+      await page.click(page.panel(PANEL).find("host-monitor-enlarge")[0]);
+      await page.advance(5000);
+      expect(page.panel(PANEL).hidden).toBe(false);
+      expect(valueOf(page)).toBe("n/a");
+      const chart = page.chartOf(PANEL);
+      await page.advance(5000);
+      expect(page.panel(PANEL)).toBeUndefined();
+      expect(chart.destroyed).toBe(true);
+      // It was the enlarged one, with the keyboard on its button.
+      expect(page.one("view").dataset.enlarged).toBe("false");
+      expect(page.panel("gpus.power").contains(page.doc.activeElement)).toBe(true);
+    });
+
+    test("a confirmed pause leaves no rate from before", async () => {
+      const page = harness({
+        summaries: [told([figures()]), new Promise(() => {})],
+        quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })],
+      });
+      await page.open();
+      await page.click(page.one("quiet-button"));
+      await page.click(page.one("confirm-pause"));
+      expect(valueOf(page)).toBe("n/a");
+    });
+  });
+
+  describe("engines that ran earlier", () => {
+    test("the history of a new range waits for its runs, so that no request is made twice", async () => {
+      const order = [];
+      const page = harness({
+        summaries: [told([figures()])],
+        runs: (rangeS) => {
+          order.push("runs");
+          return runsReply(rangeS, [run(rangeS === 900 ? 9000 : 9001)]);
+        },
+        history: (keys) => {
+          order.push(keys.filter((key) => key.startsWith("engine")).join());
+          return reply(200, { t: [1, 2], stepS: 6, series: keys.map((key) => ({ key, avg: [1, 2] })) });
+        },
+      });
+      await page.open();
+      await page.click(page.rangeButton("30 d"));
+      expect(order).toEqual(["runs", "engine.8000.out,engine.9000.out", "runs", "engine.8000.out,engine.9001.out"]);
+      // The run that is gone names its port's line.
+      expect(labels(page)).toEqual(["vLLM · example-model-70b, port 8000", "vLLM · example-model-70b, port 9001"]);
+      // Not more often than without engines.
+      await page.advance(290_000);
+      expect(order.length).toBe(4);
+    });
+
+    test("runs that fail or do not answer hold nothing up for longer than an interval", async () => {
+      const failing = harness({ summaries: [told([figures()])], runs: () => reply(500, {}) });
+      await failing.open();
+      expect(failing.state.asked.length).toBe(1);
+      const silent = harness({ summaries: [told([figures()])], runs: () => new Promise(() => {}) });
+      await silent.open();
+      expect(silent.state.asked.length).toBe(0);
+      await silent.advance(5000);
+      expect(silent.state.asked.map(([, keys]) => keys.at(-1))).toEqual(["engine.8000.out"]);
+    });
+
+    test("a Monitor that was closed meanwhile asks nothing, also when it is open again", async () => {
+      let release;
+      const slow = new Promise((resolve) => {
+        release = resolve;
+      });
+      const page = harness({
+        summaries: [told([figures()]), new Promise(() => {})],
+        runs: (rangeS, count) => (count === 1 ? slow : runsReply(rangeS, [])),
+      });
+      await page.open();
+      page.view.close();
+      await page.open();
+      release(runsReply(900, []));
+      await settle();
+      expect(page.state.asked).toEqual([]);
+    });
+
+    test("a page that was hidden meanwhile asks when it is seen again", async () => {
+      let release;
+      const slow = new Promise((resolve) => {
+        release = resolve;
+      });
+      const page = harness({ summaries: [told([figures()])], runs: () => slow });
+      await page.open();
+      page.state.hidden = true;
+      release(runsReply(900, []));
+      await settle();
+      expect(page.state.asked.length).toBe(0);
+      page.state.hidden = false;
+      page.view.wake();
+      await settle();
+      expect(page.state.asked.length).toBe(1);
+    });
+  });
+
+  describe("what an earlier run wrote", () => {
+    const usage = (overrides = {}) => ({
+      utilPercent: 87, powerW: 640, energyWh: 187.5, hottestC: 78, coveredS: 8000, lengthS: 8000,
+      tokensOut: 1_200_000, tokensOutPerS: 150, ...overrides,
+    });
+    const heads = ({ all }) => all("earlier-cell").filter(({ hidden }) => !hidden).map((el) => el.textContent);
+    const withRuns = (...runs) => harness({ runs: (rangeS) => runsReply(rangeS, runs) });
+
+    test("one more column and a sentence, with n/a and nothing for a run without it", async () => {
+      const page = withRuns(run(9000, { usage: usage() }), run(9000, { id: "c:older", endedAtS: NOW_S - 600, usage: usage({ tokensOut: null, tokensOutPerS: null }) }));
+      await page.open();
+      expect(heads(page).slice(6, 10)).toEqual(["Most memory", "Busy", "Energy", "Tokens/s"]);
+      expect(page.one("earlier").dataset.tokens).toBe("true");
+      const rows = page.all("earlier-run");
+      expect(rows.map((row) => part(row, "tokens").textContent)).toEqual(["150", "n/a"]);
+      const sentence = "1.2 M tokens, 150 tokens/s on average, 6.4 k tokens per Wh";
+      expect(rows[0].title).toContain(`hottest 78 °C. Wrote ${sentence}.`);
+      // The card on a phone has no title: it says it in a place of its own.
+      expect(rows.map((row) => [part(row, "wrote").hidden, part(row, "wrote").textContent])).toEqual([[false, sentence], [true, ""]]);
+      rows[0].fire("mouseenter");
+      expect(page.one("run-text").textContent).toContain(`188 Wh. Wrote ${sentence}.`);
+    });
+
+    test("no such column when no run of the answer has it", async () => {
+      for (const value of [undefined, null, usage({ tokensOut: null, tokensOutPerS: null }), usage({ tokensOut: undefined, tokensOutPerS: undefined })]) {
+        const page = withRuns(run(9000, { usage: value }));
+        await page.open();
+        expect(heads(page)).not.toContain("Tokens/s");
+        expect(page.one("earlier").dataset.tokens).toBe("false");
+        const [row] = page.all("earlier-run");
+        expect([part(row, "tokens").hidden, part(row, "wrote").hidden]).toEqual([true, true]);
+      }
+    });
+  });
+});
+
 test("resize hands the new size to every chart", async () => {
   const { state, view, open } = harness();
   view.resize();

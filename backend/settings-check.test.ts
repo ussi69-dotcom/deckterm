@@ -145,6 +145,24 @@ describe("the host monitor's settings", () => {
     );
   });
 
+  test("DECKTERM_HOST_MONITOR_ENGINES takes off or auto, is off by default and never follows the monitor", () => {
+    const name = "DECKTERM_HOST_MONITOR_ENGINES";
+    const setting = SETTINGS.find((s) => s.name === name)!;
+    for (const value of ["off", "auto", " auto ", ""]) {
+      expect([value, checkSetting(setting, { [name]: value })]).toEqual([value, null]);
+    }
+    for (const value of ["1", "on", "true", "AUTO", "synthetic", "a-key-in-the-wrong-line"]) {
+      expect([value, checkSetting(setting, { [name]: value })]).toEqual([
+        value,
+        expect.stringContaining("which is none of off, auto."),
+      ]);
+    }
+    expect(readChoiceSetting({}, name)).toBe("off");
+    expect(readChoiceSetting({ DECKTERM_HOST_MONITOR: "auto" }, name)).toBe("off");
+    expect(readChoiceSetting({ [name]: " auto " }, name)).toBe("auto");
+    expect(readChoiceSetting({ [name]: "on" }, name)).toBe("off");
+  });
+
   test("DECKTERM_HOST_MONITOR_INTERVAL_MS is 1000 to 60000, by default 5000", () => {
     const name = "DECKTERM_HOST_MONITOR_INTERVAL_MS";
     for (const value of ["1000", "60000"]) expect(checkSettings({ [name]: value })).toEqual([]);

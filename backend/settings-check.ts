@@ -319,6 +319,14 @@ export const SETTINGS: readonly Setting[] = [
     "5000",
     "time between two samples of the host monitor, in milliseconds",
   ),
+  {
+    kind: "choice",
+    name: "DECKTERM_HOST_MONITOR_ENGINES",
+    allowed: ["off", "auto"],
+    default: "off",
+    meaning:
+      "whether the host monitor asks the inference engines on the cards for their own figures (auto) or asks no engine anything (off)",
+  },
 ];
 
 /**

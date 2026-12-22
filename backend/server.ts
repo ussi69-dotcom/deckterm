@@ -186,6 +186,7 @@ import {
   parseHostRangeS,
   quietNotSavedText,
   type HostMonitor,
+  type HostMonitorEngines,
   type HostMonitorMode,
 } from "./services/host-monitor";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
@@ -21557,6 +21558,10 @@ async function startOwnedWebServer(
       "DECKTERM_HOST_MONITOR_INTERVAL_MS",
     ),
     stateDir: DECKTERM_STATE_DIR,
+    engines: readChoiceSetting(
+      process.env,
+      "DECKTERM_HOST_MONITOR_ENGINES",
+    ) as HostMonitorEngines,
     stopWaitMs: HOST_MONITOR_STOP_WAIT_MS,
   });
   activeHostMonitor = hostMonitor;

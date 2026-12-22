@@ -5,7 +5,14 @@
 // gives the same figures, so tests and browser tests have fixed data, and the
 // monitor can be developed and shown on a machine without cards.
 
-import type { GpuProvider, GpuReading, HostHolder } from "./host-monitor-types";
+import { enginePortOf } from "./host-monitor-engines";
+import type {
+  GpuProvider,
+  GpuReading,
+  HostEngineFigures,
+  HostHolder,
+  HostHolders,
+} from "./host-monitor-types";
 
 export const SYNTHETIC_CYCLE_MS = 20 * 60_000;
 
@@ -127,6 +134,7 @@ const EXAMPLE_HOLDERS: ExampleHolder[] = [
       { name: "gpu-memory-utilization", value: "0.90" },
       { name: "port", value: "8000" },
     ],
+    enginePort: 8000,
     cards: [0, 1],
   },
   {
@@ -143,6 +151,7 @@ const EXAMPLE_HOLDERS: ExampleHolder[] = [
       { name: "parallel", value: "4" },
       { name: "port", value: "8001" },
     ],
+    enginePort: 8001,
     cards: [2],
   },
   {
@@ -154,6 +163,7 @@ const EXAMPLE_HOLDERS: ExampleHolder[] = [
     model: null,
     program: "python",
     settings: [],
+    enginePort: null,
     cards: [3],
   },
 ];
@@ -183,6 +193,42 @@ export function syntheticHolders(atMs: number, cards = 4): HostHolder[] {
         .map((gpu) => ({ index: gpu.index, memoryUsedBytes: gpu.memoryUsedBytes, processes: 1 })),
     };
   }).filter((holder) => holder.cards.length > 0);
+}
+
+/**
+ * What the engines among the example holders would say on their pages. Nothing is
+ * asked: like the cards' figures these are a fixed function of time. Only an
+ * engine that is read on a real server has any, and only while it serves.
+ */
+export function syntheticEngineFigures({ atMs, list }: HostHolders): HostEngineFigures[] {
+  const cycleMs = cycleMsOf(atMs);
+  if (cycleMs < SERVE_FROM_MS || cycleMs >= COOL_FROM_MS) return [];
+  const second = Math.floor(atMs / 1000);
+  // From 0 at both ends of the serving time to 1 in its middle.
+  const peak = Math.sin((Math.PI * (cycleMs - SERVE_FROM_MS)) / (COOL_FROM_MS - SERVE_FROM_MS));
+  return list.flatMap((holder) => {
+    const port = enginePortOf(holder);
+    if (port === null || holder.cards.length === 0) return [];
+    const indexes = holder.cards.map((card) => card.index);
+    const gpus = syntheticGpuReadings(atMs, Math.max(...indexes) + 1);
+    const busy = indexes.reduce((sum, index) => sum + gpus[index]!.utilPercent!, 0) / indexes.length;
+    const about = (value: number, spread: number, figure: number) =>
+      Math.round((value + spread * jitter(second, port, figure)) * 100) / 100;
+    const requestsWaiting = Math.max(0, Math.round(about(20 * (peak - 0.8), 1, 0)));
+    return [
+      {
+        holderId: holder.id,
+        port,
+        atMs,
+        requestsRunning: Math.round(about(busy / 4, 1, 1)),
+        requestsWaiting,
+        tokensOutPerS: 24 * busy,
+        tokensInPerS: about(70 * busy, 4 * busy, 2),
+        firstTokenS: about(0.25 + 0.1 * requestsWaiting, 0.03, 3),
+        cachePercent: about(30 + 45 * peak, 2, 4),
+      },
+    ];
+  });
 }
 
 export function createSyntheticGpuProvider({

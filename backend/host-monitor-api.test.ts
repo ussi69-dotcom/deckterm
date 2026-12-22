@@ -6,7 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setUserDisabled, setUserRole } from "./services/foundation-state";
 import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
-import { SYNTHETIC_CYCLE_MS, syntheticHolders } from "./services/host-monitor-synthetic";
+import {
+  SYNTHETIC_CYCLE_MS,
+  syntheticEngineFigures,
+  syntheticHolders,
+} from "./services/host-monitor-synthetic";
 import type {
   HostHistory,
   HostQuietResult,
@@ -97,6 +101,7 @@ function summaryWith(mayQuiet: boolean): HostSummary {
     },
     host: { cpuPercent: 10, memoryUsedBytes: 1, memoryTotalBytes: 4, load1: 0.5 },
     holders: { atMs: 1_000_000, list: [] },
+    engines: [],
     mayQuiet,
   };
 }
@@ -366,7 +371,7 @@ describe("with an owner", () => {
       expect(audit).toEqual([]);
     });
 
-    test("who holds the cards is told to those who may read, and to nobody else", async () => {
+    test("who holds the cards and what their engines do is told to those who may read, and to nobody else", async () => {
       // The real monitor with its example provider, in the busy part of a cycle.
       const at = SYNTHETIC_CYCLE_MS * 1_000 + 10 * 60_000;
       const monitor = createHostMonitor({
@@ -380,9 +385,11 @@ describe("with an owner", () => {
       try {
         const holders = { atMs: at, list: syntheticHolders(at) };
         expect(holders.list.map((holder) => holder.engine)).toEqual(["vLLM", "llama.cpp", null]);
-        expect((await getSummary()).body.holders).toEqual(holders);
+        const engines = syntheticEngineFigures(holders);
+        expect(engines).toHaveLength(1);
+        expect((await getSummary()).body).toMatchObject({ holders, engines });
         await actingAs({ role: "admin" }, async () => {
-          expect((await getSummary()).body.holders).toEqual(holders);
+          expect((await getSummary()).body).toMatchObject({ holders, engines });
         });
         await actingAs({ role: "member" }, async () => {
           expect((await getSummary()).body).toEqual({ enabled: false });

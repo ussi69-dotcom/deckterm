@@ -3,6 +3,7 @@ import type { GpuReading, HostHolders } from "./host-monitor-types";
 import {
   SYNTHETIC_CYCLE_MS,
   createSyntheticGpuProvider,
+  syntheticEngineFigures,
   syntheticGpuReadings,
   syntheticHolders,
 } from "./host-monitor-synthetic";
@@ -114,6 +115,7 @@ describe("example holders", () => {
           { name: "gpu-memory-utilization", value: "0.90" },
           { name: "port", value: "8000" },
         ],
+        enginePort: 8000,
         cards: [onCard(0), onCard(1)],
       },
       {
@@ -132,6 +134,7 @@ describe("example holders", () => {
           { name: "parallel", value: "4" },
           { name: "port", value: "8001" },
         ],
+        enginePort: 8001,
         cards: [onCard(2)],
       },
       {
@@ -145,6 +148,7 @@ describe("example holders", () => {
         model: null,
         program: "python",
         settings: [],
+        enginePort: null,
         cards: [onCard(3)],
       },
     ]);
@@ -193,6 +197,54 @@ describe("example holders", () => {
     expect(cardsOf(1)).toEqual([[0]]);
     expect(cardsOf(6)).toEqual([[0, 1, 4, 5], [2], [3]]);
     expect(cardsOf(0)).toEqual([]);
+  });
+});
+
+describe("example figures of the engines", () => {
+  const figuresAt = (at: number, cards = 4) =>
+    syntheticEngineFigures({ atMs: at, list: syntheticHolders(at, cards) });
+
+  test("only the example of an engine that is read has them, while it serves", () => {
+    const at = START + 10 * MINUTE;
+    expect(figuresAt(at)).toEqual([
+      {
+        holderId: syntheticHolders(at)[0]!.id,
+        port: 8000,
+        atMs: at,
+        requestsRunning: expect.any(Number),
+        requestsWaiting: expect.any(Number),
+        tokensOutPerS: expect.any(Number),
+        tokensInPerS: expect.any(Number),
+        firstTokenS: expect.any(Number),
+        cachePercent: expect.any(Number),
+      },
+    ]);
+    expect(figuresAt(at)).toEqual(figuresAt(at));
+    expect(figuresAt(at + 15_000)).not.toEqual(figuresAt(at));
+    // Idle, loading its model, gone: no page.
+    for (const minute of [1, 4, 17]) expect(figuresAt(START + minute * MINUTE)).toEqual([]);
+    expect(syntheticEngineFigures({ atMs: at, list: [] })).toEqual([]);
+  });
+
+  test("the tokens follow the busy share of its cards; a few requests wait at the peak, none at the ends", () => {
+    const waiting: number[] = [];
+    for (let at = START + 5 * MINUTE; at < START + 16 * MINUTE; at += 1_000) {
+      const [figures] = figuresAt(at);
+      const [first, second] = syntheticGpuReadings(at);
+      const busy = (first!.utilPercent! + second!.utilPercent!) / 2;
+      expect(figures!.tokensOutPerS! / busy).toBeCloseTo(24, 5);
+      expect(figures!.tokensInPerS!).toBeGreaterThan(figures!.tokensOutPerS!);
+      expect(figures!.requestsRunning!).toBeGreaterThan(0);
+      expect(Number.isInteger(figures!.requestsRunning)).toBe(true);
+      expect(figures!.firstTokenS!).toBeGreaterThan(0.1);
+      expect(figures!.firstTokenS!).toBeLessThan(2);
+      expect(figures!.cachePercent!).toBeGreaterThan(0);
+      expect(figures!.cachePercent!).toBeLessThan(100);
+      waiting.push(figures!.requestsWaiting!);
+    }
+    expect(new Set([...waiting.slice(0, 120), ...waiting.slice(-120)])).toEqual(new Set([0]));
+    expect(Math.min(...waiting.slice(300, 360))).toBeGreaterThan(0);
+    expect(Math.max(...waiting)).toBeLessThan(10);
   });
 });
 

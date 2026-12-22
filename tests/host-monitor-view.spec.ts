@@ -80,6 +80,7 @@ const exampleHolders = () => ({
         { name: "gpu-memory-utilization", value: "0.90" },
         { name: "port", value: "8000" },
       ],
+      enginePort: 8000 as number | null,
       cards: [
         { index: 0, memoryUsedBytes: 41 * GIB, processes: 1 },
         { index: 1, memoryUsedBytes: 41 * GIB, processes: 1 },
@@ -99,6 +100,7 @@ const exampleHolders = () => ({
         { name: "ctx-size", value: "8192" },
         { name: "port", value: "8001" },
       ],
+      enginePort: 8001,
       cards: [{ index: 2, memoryUsedBytes: 22 * GIB, processes: 1 }],
     },
     {
@@ -112,9 +114,24 @@ const exampleHolders = () => ({
       model: null,
       program: "python",
       settings: [],
+      enginePort: null,
       cards: [{ index: 3, memoryUsedBytes: 6 * GIB, processes: 1 }],
     },
   ],
+});
+
+// What the first engine says of itself.
+const exampleFigures = (overrides = {}) => ({
+  holderId: "c:example-one",
+  port: 8000,
+  atMs: Date.now(),
+  requestsRunning: 6 as number | null,
+  requestsWaiting: 2 as number | null,
+  tokensOutPerS: 150 as number | null,
+  tokensInPerS: 1240 as number | null,
+  firstTokenS: 0.3 as number | null,
+  cachePercent: 37 as number | null,
+  ...overrides,
 });
 
 // Over the last `rangeS` seconds: a run on two cards that is still held, two in
@@ -127,6 +144,9 @@ type Usage = {
   hottestC: number | null;
   coveredS: number;
   lengthS: number;
+  // Not sent by a server from before the engines' figures.
+  tokensOut?: number | null;
+  tokensOutPerS?: number | null;
 };
 const exampleUsage = (overrides: Partial<Usage> = {}): Usage => ({
   utilPercent: 86.6,
@@ -149,7 +169,8 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
     engine: "vLLM",
     model: "example-org/example-model-70b",
     program: "python3",
-    settings: [] as { name: string; value: string }[],
+    settings: [],
+    enginePort: null as number | null,
     cards,
     startedAtS: null as number | null,
     firstSeenS: at(from),
@@ -204,6 +225,10 @@ test.describe("the Monitor", () => {
   let offered = true;
   // Who holds the cards; undefined: a server that does not send the field.
   let holders: ReturnType<typeof exampleHolders> | null | undefined;
+  // The engines' own figures; null: not read on this server; undefined: not sent.
+  let engines: ReturnType<typeof exampleFigures>[] | null | undefined;
+  // The history keys the server has nothing for.
+  let silent: RegExp | null = null;
   // What a test changes in the summary's own fields.
   let cards: Partial<ReturnType<typeof summary>>;
   // The answer about the runs; null: a server without the route.
@@ -216,6 +241,8 @@ test.describe("the Monitor", () => {
   test.beforeEach(async ({ page }) => {
     offered = true;
     holders = undefined;
+    engines = undefined;
+    silent = null;
     cards = {};
     runs = null;
     askedRuns = [];
@@ -226,7 +253,7 @@ test.describe("the Monitor", () => {
       (url) => url.pathname === "/api/host/summary",
       (route) => {
         summaries += 1;
-        return route.fulfill({ json: offered ? { ...summary(), ...cards, holders } : { enabled: false } });
+        return route.fulfill({ json: offered ? { ...summary(), ...cards, holders, engines } : { enabled: false } });
       },
     );
     await page.route(
@@ -236,7 +263,11 @@ test.describe("the Monitor", () => {
         const keys = (query.get("keys") || "").split(",");
         const rangeS = Number(query.get("rangeS"));
         asked.push({ keys, rangeS });
-        return route.fulfill({ json: history(keys, rangeS) });
+        const answer = history(keys, rangeS);
+        const series = answer.series.map((line) =>
+          silent?.test(line.key) ? { ...line, avg: line.avg.map(() => null) } : line,
+        );
+        return route.fulfill({ json: { ...answer, series } });
       },
     );
     await page.route(
@@ -621,6 +652,136 @@ test.describe("the Monitor", () => {
       await expect(surface(page).locator(".host-monitor-run-text")).not.toContainText("whole card's");
     });
 
+    test.describe("the engines' own figures", () => {
+      const line = (page: Page, row: number) =>
+        surface(page).locator(".host-monitor-holder").nth(row).locator('[data-part="engine"]');
+      const tokens = (page: Page) => panel(page, "engines.out");
+
+      test("a line under the holder, and a panel behind Power with a line per engine", async ({ page }) => {
+        holders = exampleHolders();
+        engines = [exampleFigures()];
+        await open(page);
+        await figure(page, "gpus.util").click();
+        await expect(line(page, 0)).toHaveText(
+          "6 running · 2 waiting · 150 tokens/s out · 1,240 tokens/s in · first token 0.30 s · cache 37%",
+        );
+        await expect(line(page, 0)).toHaveAttribute("title", /while requests wait it looks better than it is/);
+        await expect(line(page, 1)).toBeHidden();
+
+        await expect(surface(page).locator(".host-monitor-gpu-panels .host-monitor-panel")).toHaveCount(5);
+        await expect(surface(page).locator(".host-monitor-gpu-panels .host-monitor-panel-title").nth(4)).toHaveText("Tokens per second");
+        await expect(tokens(page).locator(".host-monitor-panel-value")).toHaveText("150 tokens/s");
+        await expect(tokens(page).locator(".host-monitor-legend-label")).toHaveText(["vLLM · example-model-70b"]);
+        await expect(tokens(page).locator("canvas")).toHaveCount(1);
+        await expect.poll(() => asked.some(({ keys }) => keys.includes("engine.8000.out"))).toBe(true);
+        expect(asked.every(({ keys }) => keys.length <= 16)).toBe(true);
+        // It has the whole row.
+        const power = (await panel(page, "gpus.power").boundingBox())!;
+        const wide = (await tokens(page).boundingBox())!;
+        expect(wide.width).toBeGreaterThan(power.width * 1.9);
+        expect(wide.y).toBeGreaterThan(power.y + power.height - 1);
+        const view = surface(page).locator(".host-monitor-view");
+        expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+      });
+
+      test("figures nobody knows, and a range without an engine", async ({ page }) => {
+        holders = exampleHolders();
+        const none = { requestsRunning: null, requestsWaiting: null, tokensOutPerS: null, tokensInPerS: null };
+        engines = [exampleFigures({ ...none, firstTokenS: null, cachePercent: null })];
+        silent = /^engine\./;
+        await open(page);
+        await figure(page, "gpus.util").click();
+        await expect(line(page, 0)).toHaveText("The engine's figures are not known right now.");
+        await expect(tokens(page).locator(".host-monitor-panel-value")).toHaveText("n/a");
+        await expect(tokens(page).locator(".host-monitor-chart-note")).toHaveText("No engine reported in this range");
+        await expect(tokens(page).locator(".host-monitor-legend-entry")).toHaveCount(0);
+      });
+
+      for (const [name, value] of [
+        ["engines are not read", null],
+        ["the server is from before them", undefined],
+      ] as const) {
+        test(`nothing of them when ${name}`, async ({ page }) => {
+          holders = exampleHolders();
+          engines = value;
+          runs = (rangeS) => {
+            const answer = exampleRuns(rangeS);
+            for (const run of answer.runs) run.enginePort = 8000;
+            return answer;
+          };
+          await open(page);
+          await figure(page, "gpus.util").click();
+          await expect(surface(page).locator(".host-monitor-holder")).toHaveCount(3);
+          for (const row of [0, 1, 2]) await expect(line(page, row)).toBeHidden();
+          await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(7);
+          await surface(page).locator(".host-monitor-runs-toggle").click();
+          const table = surface(page).getByRole("table", { name: "Earlier runs" });
+          await expect(table.getByRole("columnheader", { name: "Tokens/s" })).toHaveCount(0);
+          await expect.poll(() => asked.length).toBeGreaterThan(2);
+          expect(asked.flatMap(({ keys }) => keys).filter((key) => key.startsWith("engine"))).toEqual([]);
+        });
+      }
+
+      test("what an earlier run wrote: one more column, and a sentence in its text", async ({ page }) => {
+        holders = exampleHolders();
+        engines = [exampleFigures()];
+        runs = (rangeS) => {
+          const answer = exampleRuns(rangeS);
+          const [, first, ended] = answer.runs;
+          first.enginePort = 9000;
+          // 780 seconds at 150 tokens a second.
+          first.usage = exampleUsage({ tokensOut: 117_000, tokensOutPerS: 150 });
+          ended.usage = exampleUsage({ tokensOut: null, tokensOutPerS: null });
+          return answer;
+        };
+        await open(page);
+        await figure(page, "gpus.util").click();
+        await surface(page).locator(".host-monitor-runs-toggle").click();
+        const table = surface(page).getByRole("table", { name: "Earlier runs" });
+        await expect(table.getByRole("columnheader").last()).toHaveText("Tokens/s");
+        const rows = surface(page).locator(".host-monitor-earlier-run");
+        await expect(rows.nth(0).locator('[data-part="tokens"]')).toHaveText("150");
+        await expect(rows.nth(1).locator('[data-part="tokens"]')).toHaveText("n/a");
+        const sentence = "Wrote 117 k tokens, 150 tokens/s on average, 609 tokens per Wh.";
+        await expect(rows.nth(0)).toHaveAttribute("title", new RegExp(sentence));
+        await expect(rows.nth(1)).not.toHaveAttribute("title", /Wrote/);
+        await rows.nth(0).hover();
+        await expect(surface(page).locator(".host-monitor-run-text")).toContainText(sentence);
+        // Its engine is gone from the holders, its line is not.
+        await expect(tokens(page).locator(".host-monitor-legend-label")).toHaveText([
+          "vLLM · example-model-70b, port 8000",
+          "vLLM · example-model-70b, port 9000",
+        ]);
+      });
+
+      test("a port that several engines had, and two lines of one colour", async ({ page }) => {
+        holders = exampleHolders();
+        // Both on the first card.
+        holders.list[1].cards[0].index = 0;
+        engines = [exampleFigures(), exampleFigures({ holderId: "c:example-two", port: 8001 })];
+        runs = (rangeS) => {
+          const answer = exampleRuns(rangeS);
+          const [, first] = answer.runs;
+          first.enginePort = 8000;
+          first.model = "example-org/old-model";
+          return answer;
+        };
+        await open(page);
+        await figure(page, "gpus.util").click();
+        const names = tokens(page).locator(".host-monitor-legend-label");
+        await expect(names).toHaveText(["port 8000 · 2 engines", "llama.cpp · example-model-q4.gguf"]);
+        await expect(names.first()).toHaveAttribute(
+          "title",
+          "vLLM · example-org/example-model-70b; vLLM · example-org/old-model",
+        );
+        const looks = await tokens(page)
+          .locator(".host-monitor-legend-sample")
+          .evaluateAll((els) => els.map((el) => [getComputedStyle(el).color, getComputedStyle(el).backgroundImage]));
+        expect(looks[0][0]).toBe(looks[1][0]);
+        expect(looks[0][1]).not.toBe(looks[1][1]);
+      });
+    });
+
     test("another range asks for its runs, and an empty one says so", async ({ page }) => {
       runs = (rangeS) => ({ ...exampleRuns(rangeS), ...(rangeS === 900 ? {} : { runs: [], unknown: [] }) });
       await open(page);
@@ -748,8 +909,10 @@ test.describe("the Monitor", () => {
 
       // The holders are cards there, inside the width of the screen.
       holders = exampleHolders();
+      engines = [exampleFigures()];
       const held = surface(page).locator(".host-monitor-holder");
       await expect(held).toHaveCount(3);
+      await expect(held.nth(0).locator('[data-part="engine"]')).toContainText("6 running · 2 waiting");
       const widths = await held.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().width));
       expect(Math.max(...widths)).toBeLessThanOrEqual(390);
 

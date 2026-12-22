@@ -47,8 +47,8 @@ const endOf = (run: HostRun) => run.endedAtS ?? Number.MAX_SAFE_INTEGER;
 
 /** What is written down of a holder: these fields and no others. */
 function described(holder: HostHolder) {
-  const { id, kind, container, account, own, engine, model, program, settings } = holder;
-  return { id, kind, container, account, own, engine, model, program, settings };
+  const { id, kind, container, account, own, engine, model, program, settings, enginePort } = holder;
+  return { id, kind, container, account, own, engine, model, program, settings, enginePort };
 }
 
 /** Its memory on all cards that report it, or null when none does. */
@@ -99,6 +99,8 @@ function goOn(run: HostRun, holder: HostHolder, atS: number): HostRun {
   return {
     ...run,
     ...described(holder),
+    // One list without it does not make unknown under which port its figures are.
+    enginePort: holder.enginePort ?? run.enginePort,
     cards: [...cards].sort((a, b) => a - b),
     // The first start it reported: later its oldest process may be another one.
     startedAtS: run.startedAtS ?? holder.startedAtS,

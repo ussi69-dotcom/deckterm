@@ -8,7 +8,9 @@
 // interval and for history as often as the range has new points. The server
 // answers from what it recorded; nothing here causes a query of the cards.
 // With the history it asks which runs held the cards (design:
-// docs/plans/2026-12-22-host-monitor-runs-design.md).
+// docs/plans/2026-12-22-host-monitor-runs-design.md). The engines' own figures
+// come with these answers (design:
+// docs/plans/2026-12-22-host-monitor-engines-design.md).
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported object below.
@@ -73,6 +75,8 @@
     ["busy", "Busy"],
     ["energy", "Energy so far"],
     ["settings", "Settings"],
+    // A line under the row, only for a holder whose engine is read.
+    ["engine", "Engine"],
   ];
 
   // The same for the table of earlier runs.
@@ -86,19 +90,23 @@
     ["memory", "Most memory"],
     ["busy", "Busy"],
     ["energy", "Energy"],
-    // These three only on the cards of a narrow window; a wide row has them in
-    // its title.
+    ["tokens", "Tokens/s"],
+    // These only on the cards of a narrow window; a wide row has them in its
+    // title.
     ["power", "Mean power"],
     ["hottest", "Hottest"],
     ["covered", "Figures for"],
+    ["wrote", "Wrote"],
   ];
 
   // The columns that are there only when there are such figures.
   const USAGE_PARTS = ["busy", "energy", "power", "hottest", "covered"];
+  const TOKEN_PARTS = ["tokens", "wrote"];
 
   // A summary as the server gives it once the reader has stopped: names,
   // capacities and power limits stay, and so do the server's own figures.
-  // Who holds the cards is not known then; a server that never said stays so.
+  // Who holds the cards and what their engines do is not known then; a server
+  // that never said stays so.
   function withoutReadings(summary) {
     return {
       ...summary,
@@ -106,6 +114,7 @@
       gpus: (summary.gpus || []).map((gpu) => ({ ...gpu, ...NO_FIGURES })),
       totals: { ...summary.totals, ...NO_TOTALS },
       holders: summary.holders === undefined ? undefined : null,
+      engines: summary.engines === undefined ? undefined : null,
     };
   }
 
@@ -202,6 +211,9 @@
     let historyKeys;
     let historyFailed;
     let historyAskedAtMs;
+    // Counts the times the history was asked for: an older one that still waits
+    // for the runs gives way.
+    let historyTurn = 0;
     // The newest answer about the runs, and the range it is for.
     let runs;
     let runsRangeS;
@@ -223,6 +235,8 @@
     // The segment that is the band's one stop for the Tab key: { index, key,
     // left, width } of its lane, its run and its place; null before the first.
     let runStop;
+    // Whether this server reads engines, as far as it has said.
+    let readsEngines;
     // The list of earlier runs: whether it is open, and how many rows it has.
     let earlierOpen;
     let runRowsShown;
@@ -257,6 +271,7 @@
       hoveredRun = null;
       focusedRun = null;
       runStop = null;
+      readsEngines = false;
       earlierOpen = false;
       runRowsShown = RUN_ROWS;
       mode = "cards";
@@ -272,7 +287,8 @@
 
     const intervalMs = () => summary?.intervalMs || DEFAULT_INTERVAL_MS;
     const cards = () => [...seen.keys()].sort((a, b) => a - b);
-    const keysNow = () => data.keysFor({ mode, cards: cards() });
+    const keysNow = () =>
+      data.keysFor({ mode, cards: cards(), ports: readsEngines ? data.enginePorts(summary, runs) : null });
     const refused = (answers) => answers.some(({ status }) => status === 401 || status === 403);
 
     async function askSummary() {
@@ -307,6 +323,8 @@
       }
       // Somebody else switched it: the question has no object any more.
       if (Boolean(next.quiet) === ui.askedQuiet) ui.confirm.hidden = true;
+      readsEngines = data.readsEngines(next, readsEngines);
+      placeEnginePanel();
       if (seen.size !== before) drawModes();
       drawReading();
       drawHistory();
@@ -320,12 +338,28 @@
     }
 
     async function askHistory() {
+      historyTurn += 1;
+      const turn = historyTurn;
       if (isHidden()) {
         historyAskedAtMs = -Infinity;
         return;
       }
       historyAskedAtMs = now();
-      if (runsDue()) void askRuns();
+      if (runsDue()) {
+        const asking = askRuns();
+        // The runs of a new range name the engines that are gone by now: with
+        // them known first, one request brings the lines of all.
+        if (readsEngines && runsRangeS !== rangeS) {
+          historyRequest.drop();
+          drawWaiting();
+          await asking;
+          if (!ui || turn !== historyTurn) return;
+          if (isHidden()) {
+            historyAskedAtMs = -Infinity;
+            return;
+          }
+        }
+      }
       const askedRangeS = rangeS;
       const askedKeys = Object.values(keysNow()).flat();
       const asking = historyRequest.send((signal) =>
@@ -625,6 +659,32 @@
       return controls;
     }
 
+    function startChart(entry) {
+      entry.chart = createChart({
+        el: entry.chartBox,
+        onCursor: (_time, index) => moveCursor(entry, index),
+      });
+    }
+
+    // The engines' panel is there only while the server reads engines.
+    function placeEnginePanel() {
+      const { series } = data.ENGINE_PANEL;
+      const entry = ui.panels.get(series);
+      if (readsEngines === Boolean(entry)) return;
+      if (readsEngines) {
+        const el = buildPanel(data.ENGINE_PANEL);
+        ui.gpuPanels.append(el);
+        startChart(ui.panels.get(series));
+        drawIcons(el);
+        return;
+      }
+      if (enlarged === series) setEnlarged(null, { focus: false });
+      if (entry.el.contains(doc.activeElement)) ui.panels.get("gpus.power").enlarge.focus({ preventScroll: true });
+      ui.panels.delete(series);
+      entry.chart.destroy();
+      entry.el.remove();
+    }
+
     function buildPanel(panel) {
       const el = element("section", "panel");
       el.dataset.series = panel.series;
@@ -830,12 +890,7 @@
         if (!ui?.quiet.contains(event.target)) closeMenu();
       });
       root.replaceChildren(ui.view);
-      for (const entry of ui.panels.values()) {
-        entry.chart = createChart({
-          el: entry.chartBox,
-          onCursor: (_time, index) => moveCursor(entry, index),
-        });
-      }
+      for (const entry of ui.panels.values()) startChart(entry);
       drawIcons(ui.view);
     }
 
@@ -1068,7 +1123,12 @@
         row.own.hidden = !holder.own;
         drawHolderCards(row, holder.cards);
         drawHolderSettings(row, holder.settings);
+        const line = data.engineLine(summary.engines, holder.id);
+        row.engine.hidden = line === null;
+        write(row.engine, line?.text ?? "");
+        row.engine.title = line?.title ?? "";
       });
+      ui.holderHeads.engine.hidden = rows.every(({ engine }) => engine.hidden);
       drawHolderUsage();
       // Old figures say so in the tiles; the list does it here.
       const old = ui.view.dataset.state === "stale" && next.length > 0;
@@ -1142,7 +1202,11 @@
       ui.view.dataset.waitingRuns = String(answer !== null && runsRangeS !== rangeS);
       ui.runTexts.clear();
       drawBand(drawn && data.runBand(answer, drawn));
-      drawEarlier(drawn ? data.runRows(answer, drawn) : [], { truncated: answer?.truncated, usage: data.tellsUsage(answer) });
+      drawEarlier(drawn ? data.runRows(answer, drawn) : [], {
+        truncated: answer?.truncated,
+        usage: data.tellsUsage(answer),
+        tokens: data.tellsTokens(answer),
+      });
       drawHolderUsage();
       // Nothing says that the pointer or the focus left a run that is gone.
       if (!ui.runTexts.has(hoveredRun)) hoveredRun = null;
@@ -1298,9 +1362,9 @@
       return row;
     }
 
-    // truncated: older runs than these are not in the answer. usage: whether the
-    // answer says what a run used.
-    function drawEarlier(all, { truncated = false, usage = false }) {
+    // truncated: older runs than these are not in the answer. usage, tokens:
+    // whether the answer says what a run used and what its engine wrote.
+    function drawEarlier(all, { truncated = false, usage = false, tokens = false }) {
       write(ui.runsToggleText, `Earlier runs (${all.length}${truncated ? "+" : ""})`);
       ui.earlierKeys = all.map(({ key }) => key);
       // Newer runs do not push the row with the focus off the list.
@@ -1312,7 +1376,7 @@
       const rows = arrange(ui.earlierList, ui.earlierRows, next.map(({ key }) => key), buildEarlierRow);
       next.forEach((run, place) => {
         const row = rows[place];
-        for (const part of ["who", "model", "started", "ended", "duration", "memory", ...USAGE_PARTS]) write(row[part], run[part]);
+        for (const part of ["who", "model", "started", "ended", "duration", "memory", ...USAGE_PARTS, ...TOKEN_PARTS]) write(row[part], run[part]);
         const indexes = run.cards.map(({ index }) => index).join();
         if (indexes !== row.shownCards) {
           row.shownCards = indexes;
@@ -1322,9 +1386,15 @@
         ui.runTexts.set(run.key, run.line);
       });
       showUsage(ui.earlier, [ui.earlierHeads, ...rows], usage);
-      // Most runs are covered: only the others say how far.
-      next.forEach(({ covered }, place) => {
+      ui.earlier.dataset.tokens = String(tokens);
+      for (const row of [ui.earlierHeads, ...rows]) {
+        for (const part of TOKEN_PARTS) row[part].hidden = !tokens;
+      }
+      // Most runs are covered: only the others say how far. And not every run
+      // has an engine that was read.
+      next.forEach(({ covered, wrote }, place) => {
         if (covered === "") rows[place].covered.hidden = true;
+        if (wrote === "") rows[place].wrote.hidden = true;
       });
       ui.runsSentence = usage ? `${RUNS_SENTENCE} ${USAGE_SENTENCE}` : RUNS_SENTENCE;
       ui.moreRuns.hidden = all.length <= next.length;
@@ -1419,14 +1489,16 @@
     function drawChart(entry) {
       if (!history) return;
       const keys = keysNow()[entry.panel.series];
-      if (keys.length === 0) return;
+      // Without cards their panels are hidden; without engines theirs is empty.
+      if (keys.length === 0 && entry.panel !== data.ENGINE_PANEL) return;
       const input = data.chartInput(entry.panel, {
         keys,
         history,
         summary,
+        runs: shownRuns(),
         mode,
-        // Only the GPU panels have a line per card.
-        highlighted: data.isServerPanel(entry.panel) ? null : highlighted,
+        // Only the cards' panels have a line per card.
+        highlighted: data.isCardPanel(entry.panel) ? highlighted : null,
         top: entry.top,
       });
       entry.top = input.top;
@@ -1445,22 +1517,33 @@
 
     function drawLegend(entry) {
       const keys = keysNow()[entry.panel.series];
-      const items = data.legendFor(entry.panel, { keys, history, index: cursor });
-      if (items.length !== entry.lines.size || items.some(({ key }) => !entry.lines.has(key))) {
+      const items = data.legendFor(entry.panel, { keys, history, index: cursor, summary, runs: shownRuns() });
+      // An engine's line takes its name and its look from who is on its port.
+      const looks = ({ label, title, token, sample }) => JSON.stringify([label, title, token, sample]);
+      const same = (item) => entry.lines.get(item.key)?.looks === looks(item);
+      if (items.length !== entry.lines.size || !items.every(same)) {
         entry.lines.clear();
         entry.legend.replaceChildren(
-          ...items.map(({ key, card, mark, token, label }) => {
+          ...items.map((item) => {
+            const { key, card, mark, token, label, title, sample } = item;
             const el = element("span", "legend-entry");
-            const sign = element("span", "mark", mark);
-            sign.style.color = `var(${token})`;
+            const signs = [];
+            if (mark) signs.push(element("span", "mark", mark));
+            if (sample) {
+              signs.push(element("span", "legend-sample"));
+              signs.at(-1).style.background = sample;
+            }
+            for (const sign of signs) sign.style.color = `var(${token})`;
+            const name = element("span", "legend-label", label);
+            name.title = title;
             const value = element("span", "legend-value");
             const span = element("span", "legend-span");
-            el.append(sign, element("span", "legend-label", label), value, span);
+            el.append(...signs, name, value, span);
             if (card !== null) {
               el.addEventListener("mouseenter", () => setHighlight(card));
               el.addEventListener("mouseleave", () => setHighlight(null));
             }
-            entry.lines.set(key, { value, span });
+            entry.lines.set(key, { looks: looks(item), value, span });
             return el;
           }),
         );
@@ -1478,12 +1561,14 @@
       const drawn = (history?.series || []).some(
         ({ key, avg }) => keys.includes(key) && avg.some((value) => value !== null),
       );
-      const answered = historyRangeS === rangeS && keys.every((key) => historyKeys.includes(key));
+      // Which engines ran in the range is known by its runs.
+      const named = panel !== data.ENGINE_PANEL || noRuns || runsRangeS === rangeS;
+      const answered = named && historyRangeS === rangeS && keys.every((key) => historyKeys.includes(key));
       let text = "";
       if (!drawn) {
         // The newest try counts: an older answer with nothing in it is no longer what is known.
         if (historyFailed && !historyRequest.busy()) text = "The history could not be read. Trying again.";
-        else if (answered) text = "No data in this range";
+        else if (answered) text = panel.nothing ?? "No data in this range";
         else text = "Loading";
       }
       write(note, text);
@@ -1513,11 +1598,11 @@
     }
 
     // The top of an automatic axis only grows, until other lines are drawn.
-    // server: whether the server's panels get other lines too.
+    // server: whether all panels get other lines, or only the cards'.
     function startAxes({ server = true } = {}) {
       cursor = null;
       for (const entry of ui.panels.values()) {
-        if (server || !data.isServerPanel(entry.panel)) entry.top = null;
+        if (server || data.isCardPanel(entry.panel)) entry.top = null;
       }
     }
 
@@ -1545,7 +1630,7 @@
       drawMarks();
       if (!history) return;
       for (const entry of ui.panels.values()) {
-        if (data.isServerPanel(entry.panel)) continue;
+        if (!data.isCardPanel(entry.panel)) continue;
         // Cards with limits of their own: the highlighted one's is drawn.
         if (drawLimit(entry)) drawChart(entry);
         else entry.chart.highlight(index === null ? null : data.cardKey(entry.panel, index));
@@ -1648,6 +1733,7 @@
     // ------------------------------------------------------- opening, closing
 
     function stop() {
+      historyTurn += 1;
       if (pollTimer !== null) clearTimer(pollTimer);
       if (calledTimer !== null) clearTimer(calledTimer);
       if (runsTimer !== null) clearTimer(runsTimer);

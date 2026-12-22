@@ -96,6 +96,38 @@
     return `${Math.max(1, Math.round(value * 10)) / 10} Wh`;
   });
   const loadText = orMissing((value) => value.toFixed(2));
+  // Whole numbers with their thousands apart, the same in every browser.
+  const grouped = (value) => Math.round(value).toLocaleString("en-US");
+  const countText = orMissing(grouped);
+  const rateNumber = orMissing((value) => (value > 0 && value < 0.5 ? "under 1" : grouped(value)));
+  const rateText = orMissing((value) => `${rateNumber(value)} tokens/s`);
+  const secondsText = orMissing((value) => `${value.toFixed(value < 9.995 ? 2 : 1)} s`);
+
+  // The format of every kind of series (HostSeriesKind).
+  const FORMATS = {
+    percent: percentText,
+    bytes: bytesText,
+    watts: wattsText,
+    celsius: degreesText,
+    load: loadText,
+    tokens: rateText,
+    requests: countText,
+    seconds: secondsText,
+  };
+
+  // An amount of tokens: "950", "12.4 k", "1.2 M".
+  function amountText(value) {
+    if (value < 9.95) return String(Math.round(value * 10) / 10);
+    if (value < 999.5) return String(Math.round(value));
+    const units = ["k", "M", "B"];
+    let size = value / 1000;
+    let place = 0;
+    while (size >= 999.95 && place < units.length - 1) {
+      size /= 1000;
+      place += 1;
+    }
+    return `${Math.round(size * 10) / 10} ${units[place]}`;
+  }
 
   // "12 / 48 GiB", "12 GiB" without a total, "n/a" without either.
   function memoryPair(used, total) {
@@ -178,8 +210,8 @@
 
   // The keys of every panel, by its series. mode: "cards" (a line per card),
   // "summary" (one line for all) or the index of one card. cards: the indexes
-  // this host has.
-  function keysFor({ mode, cards }) {
+  // this host has. ports: the engines' (enginePorts), when engines are read.
+  function keysFor({ mode, cards, ports = null }) {
     const shown = mode === "cards" ? cards : [mode];
     const keysOf = (panel) => {
       if (isServerPanel(panel)) return [panel.series];
@@ -187,7 +219,9 @@
       if (mode === "summary") return [panel.series];
       return shown.map((index) => cardKey(panel, index));
     };
-    return Object.fromEntries(PANELS.map((panel) => [panel.series, keysOf(panel)]));
+    const keys = Object.fromEntries(PANELS.map((panel) => [panel.series, keysOf(panel)]));
+    if (ports) keys[ENGINE_PANEL.series] = ports.map((port) => `engine.${port}.out`);
+    return keys;
   }
 
   function chunk(keys, size = KEYS_PER_REQUEST) {
@@ -348,12 +382,35 @@
     },
   ];
 
-  const isServerPanel = (panel) => Boolean(panel.now);
-  const panelForSeries = (series) => PANELS.find((panel) => panel.series === series) ?? null;
+  // The engines' own panel, there only while the server reads engines. Its
+  // lines are the engines', whichever cards the others show.
+  const ENGINE_PANEL = {
+    series: "engines.out",
+    title: "Tokens per second",
+    sentence: "What each engine wrote, by its own count.",
+    format: FORMATS.tokens,
+    // Without the unit: in front of another rate, and on the axis under the title.
+    number: rateNumber,
+    axis: (value) => (Math.round(value * 100) / 100).toLocaleString("en-US"),
+    nothing: "No engine reported in this range",
+    // The sum; an engine that is not known may have written more.
+    now: ({ engines }) => {
+      const rates = enginesOf(engines).map(({ tokensOutPerS }) => known(tokensOutPerS));
+      const reported = rates.filter((rate) => rate !== null);
+      if (reported.length === 0) return NOT_REPORTED;
+      const text = FORMATS.tokens(reported.reduce((sum, rate) => sum + rate, 0));
+      if (reported.length < rates.length) return `At least ${text}`;
+      return rates.length > 1 ? `Total ${text}` : text;
+    },
+  };
+
+  const isServerPanel = (panel) => panel.series.startsWith("host.");
+  const isCardPanel = (panel) => panel.series.startsWith("gpus.");
+  const panelForSeries = (series) => [...PANELS, ENGINE_PANEL].find((panel) => panel.series === series) ?? null;
 
   function valueNow(panel, summary, mode) {
     if (!summary) return NOT_REPORTED;
-    if (isServerPanel(panel)) return panel.now(summary);
+    if (panel.now) return panel.now(summary);
     if (typeof mode === "number") return `GPU ${mode} · ${panel.one(cardOf(summary, mode))}`;
     const several = cardsOf(summary).length > 1;
     const text = panel.all(summary, several);
@@ -409,7 +466,7 @@
   // The temperature axis starts here, not at zero: no card is that cold.
   const COLDEST_C = 20;
   // The top of an automatic axis with nothing to draw.
-  const EMPTY_TOPS = { "gpus.temp": 100, "gpus.power": 100, "gpus.mem": GIB, "host.mem": GIB, "host.load": 1 };
+  const EMPTY_TOPS = { "gpus.temp": 100, "gpus.power": 100, "gpus.mem": GIB, "host.mem": GIB, "host.load": 1, "engines.out": 10 };
 
   // max null: the top follows the values, with room above them and the limit.
   function axisFor(panel, { summary, mode }) {
@@ -429,27 +486,39 @@
     return key.startsWith("gpus.") ? SUMMARY_STYLE : SERVER_STYLE;
   }
 
-  // index: the step under the cursor, or null for the newest values. span: the
-  // lowest and highest value of that step where it covers several samples.
-  function legendFor(panel, { keys, history, index = null }) {
+  // The lines of a panel: key, name, look and card (null: not a card's own).
+  // title: the name in full, sample: the pattern for the legend, where the mark
+  // does not say it; both only of the engines' lines.
+  function linesOf(panel, { keys, history, summary, runs }) {
+    if (panel === ENGINE_PANEL) return engineLines({ keys, history, summary, runs });
     return keys.map((key) => {
       const card = /^gpu\.(\d+)\./.exec(key);
+      let label = "Server";
+      if (card) label = `GPU ${card[1]}`;
+      else if (key.startsWith("gpus.")) label = `All cards, ${panel.together}`;
+      return { key, card: card ? Number(card[1]) : null, label, style: styleOf(key) };
+    });
+  }
+
+  // index: the step under the cursor, or null for the newest values. span: the
+  // lowest and highest value of that step where it covers several samples.
+  // summary, runs: for the names of the engines.
+  function legendFor(panel, { keys, history, index = null, summary = null, runs = null }) {
+    return linesOf(panel, { keys, history, summary, runs }).map(({ key, card, label, style, title = "", sample = "" }) => {
       const row = index ?? newestIndex(history, key);
       const line = lineOf(history, key);
       const low = panel.format(row === null ? null : line?.min?.[row]);
       const high = panel.format(row === null ? null : line?.max?.[row]);
-      const { mark, token } = styleOf(key);
-      let label = "Server";
-      if (card) label = `GPU ${card[1]}`;
-      else if (key.startsWith("gpus.")) label = `All cards, ${panel.together}`;
       return {
         key,
-        card: card ? Number(card[1]) : null,
-        mark,
-        token,
+        card,
+        mark: style.mark,
+        token: style.token,
         label,
+        title,
+        sample,
         text: panel.format(row === null ? null : valueAt(history, key, row)),
-        span: low === high ? "" : `${low} to ${high}`,
+        span: low === high ? "" : `${panel.number?.(line.min[row]) ?? low} to ${high}`,
       };
     });
   }
@@ -473,7 +542,7 @@
   // What createChart().setData() of web/host-chart.js takes for one panel.
   // top: the top its automatic axis had so far, which only grows; the result
   // holds the next one.
-  function chartInput(panel, { keys, history, summary, mode, highlighted = null, top = null }) {
+  function chartInput(panel, { keys, history, summary, runs = null, mode, highlighted = null, top = null }) {
     // Memory is drawn in GiB, so that the axis is labelled at round GiB.
     const unit = panel.format === bytesText ? GIB : 1;
     const scaled = (values) => values?.map((value) => (known(value) === null ? null : value / unit));
@@ -483,13 +552,12 @@
     const nothing = history.t.map(() => null);
     return {
       t: history.t,
-      series: legendFor(panel, { keys, history }).map(({ key, label, token }) => {
+      series: linesOf(panel, { keys, history, summary, runs }).map(({ key, label, style: { token, dash, width } }) => {
         const line = lineOf(history, key);
-        const { dash, width } = styleOf(key);
         const drawn = { key, label, color: token, dash, width, values: scaled(line?.avg ?? nothing) };
         return line?.min && line?.max ? { ...drawn, min: scaled(line.min), max: scaled(line.max) } : drawn;
       }),
-      format: (value) => panel.format(value * unit),
+      format: panel.axis ?? ((value) => panel.format(value * unit)),
       yMin,
       yMax: yMax / unit,
       top: nextTop,
@@ -687,6 +755,142 @@
       .sort((a, b) => (a.cards[0]?.index ?? Infinity) - (b.cards[0]?.index ?? Infinity) || (a.id < b.id ? -1 : 1));
   }
 
+  // ---------------------------------------------------------------- engines
+
+  // The summary's engines field, by holder and port: absent from a server that
+  // knows nothing of it, null when engines are not read and when the holders
+  // are not known.
+  const enginesOf = (engines) => (Array.isArray(engines) ? engines : []);
+  const ENGINE_KEY = /^engine\.(\d+)\./;
+  const HIGHEST_PORT = 65_535;
+  // The ports of one history request.
+  const MAX_PORTS = KEYS_PER_REQUEST;
+  // The engines of one port that a title names.
+  const MAX_NAMED = 5;
+  const ENGINE_UNKNOWN_TEXT = "The engine's figures are not known right now.";
+  const ENGINE_TITLE =
+    "The engine's own figures. Tokens per second and the time to first token are means since the read before. " +
+    "The time to first token counts only requests that got one: while requests wait it looks better than it is.";
+
+  // Whether this server reads engines. before: what was known until now, which
+  // stays while a summary without a list of holders cannot say it.
+  function readsEngines({ engines, holders }, before = false) {
+    return Array.isArray(engines) || (before && engines === null && holders === null);
+  }
+
+  // The port on the server behind which the engine of a holder or a run is; null
+  // when it is not known. Its port setting may be one of a container's own network.
+  function portOf({ enginePort }) {
+    return Number.isInteger(enginePort) && enginePort >= 1 && enginePort <= HIGHEST_PORT ? enginePort : null;
+  }
+
+  // The ports to ask the history for: the engines' of now and those of the
+  // range's runs, the newest first when there are too many.
+  function enginePorts(summary, answer) {
+    const now = enginesOf(summary?.engines).map(({ port }) => port);
+    const before = runsOf(answer).map(portOf).reverse();
+    const ports = [...new Set([...now, ...before])].filter((port) => port !== null);
+    return ports.slice(0, MAX_PORTS).sort((a, b) => a - b);
+  }
+
+  // Who is on a port now: the holder whose page was read there, else one whose
+  // engine is behind it.
+  function holderOnPort(summary, port) {
+    const list = holdersOf(summary?.holders);
+    const read = enginesOf(summary?.engines).find((figures) => figures.port === port);
+    return list.find(({ id }) => id === read?.holderId) ?? list.find((holder) => portOf(holder) === port) ?? null;
+  }
+
+  // Who was on a port in the range of the runs, and is on it now: each engine and
+  // model once, the newest first. now: holderOnPort.
+  function enginesOnPort(answer, port, now) {
+    const runs = runsOf(answer)
+      .filter((run) => portOf(run) === port)
+      .sort((a, b) => (known(b.endedAtS) ?? Infinity) - (known(a.endedAtS) ?? Infinity) || b.firstSeenS - a.firstSeenS);
+    const seen = new Map();
+    for (const holder of now ? [now, ...runs] : runs) {
+      const full = holderText(holder);
+      if (!seen.has(full)) seen.set(full, holderText(holder, { short: true }));
+    }
+    return { short: [...seen.values()], full: [...seen.keys()] };
+  }
+
+  // The patterns of the set, from a line's own on.
+  function patternsFrom(dash) {
+    const set = [[], LONG_DASH, SHORT_DASH, DASH_DOT];
+    const own = set.indexOf(dash);
+    return own > 0 ? [...set.slice(own), ...set.slice(0, own)] : set;
+  }
+
+  // A pattern as a CSS background, in the lengths it has in the chart.
+  function dashSample(dash) {
+    if (dash.length === 0) return "currentColor";
+    let at = 0;
+    const stops = dash.map((length, place) => {
+      const from = at;
+      at += length;
+      return `${place % 2 === 0 ? "currentColor" : "transparent"} ${from}px ${at}px`;
+    });
+    return `repeating-linear-gradient(90deg, ${stops.join(", ")})`;
+  }
+
+  // One line per port that has something in the history. It is named after who
+  // was on the port in the range, and looks like the first card of the holder
+  // that is on it now; of lines of one colour each has a pattern of its own.
+  function engineLines({ keys, history, summary, runs }) {
+    const drawn = new Map();
+    const lines = keys
+      .filter((key) => lineOf(history, key)?.avg.some((value) => known(value) !== null))
+      .map((key) => {
+        const port = Number(ENGINE_KEY.exec(key)[1]);
+        const holder = holderOnPort(summary, port);
+        const [first] = holder ? cardsHeld(holder) : [];
+        const look = first ? cardStyle(first.index) : { ...SERVER_STYLE, mark: "" };
+        const place = drawn.get(look.token) ?? 0;
+        drawn.set(look.token, place + 1);
+        const patterns = patternsFrom(look.dash);
+        const dash = patterns[place % patterns.length];
+        const { short, full } = enginesOnPort(runs, port, holder);
+        const more = full.length - MAX_NAMED;
+        // An answer that was cut may lack older ones.
+        const count = `${full.length}${runs?.truncated ? "+" : ""} engines`;
+        return {
+          key,
+          card: null,
+          port: `port ${port}`,
+          name: short.length > 1 ? `port ${port} · ${count}` : (short[0] ?? null),
+          title: full.slice(0, MAX_NAMED).join("; ") + (more > 0 ? ` and ${more} more` : ""),
+          style: { ...look, dash },
+          sample: dashSample(dash),
+        };
+      });
+    return lines.map(({ port, name, ...line }) => {
+      const alone = lines.filter((other) => other.name === name).length === 1;
+      const named = alone ? name : `${name}, ${port}`;
+      return { ...line, label: name === null ? port : named };
+    });
+  }
+
+  // What an engine says about itself, under its holder's row; null without a
+  // line. title: how to read it.
+  function engineLine(engines, holderId) {
+    const figures = enginesOf(engines).find((entry) => entry.holderId === holderId);
+    if (!figures) return null;
+    const { requestsRunning, requestsWaiting, tokensOutPerS, tokensInPerS, firstTokenS, cachePercent } = figures;
+    const said = (value, text) => (known(value) === null ? [] : [text]);
+    // Always both: without the queue the time to first token misleads.
+    const requests = [`${FORMATS.requests(requestsRunning)} running`, `${FORMATS.requests(requestsWaiting)} waiting`];
+    const parts = [
+      ...(known(requestsRunning) === null && known(requestsWaiting) === null ? [] : requests),
+      ...said(tokensOutPerS, `${FORMATS.tokens(tokensOutPerS)} out`),
+      ...said(tokensInPerS, `${FORMATS.tokens(tokensInPerS)} in`),
+      ...said(firstTokenS, `first token ${FORMATS.seconds(firstTokenS)}`),
+      ...said(cachePercent, `cache ${FORMATS.percent(cachePercent)}`),
+    ];
+    if (parts.length === 0) return { text: ENGINE_UNKNOWN_TEXT, title: "" };
+    return { text: parts.join(" · "), title: ENGINE_TITLE };
+  }
+
   // ---------------------------------------------------------------- runs
 
   // HostRuns, the answer of /api/host/runs: a run is a holder from the first
@@ -804,7 +1008,29 @@
       power: wattsText(usage?.powerW),
       hottest: degreesText(usage?.hottestC),
       covered,
+      tokens: rateNumber(usage?.tokensOutPerS),
+      wrote: wroteText(usage, covered),
     };
+  }
+
+  const tellsTokens = (answer) => runsOf(answer).some(({ usage }) => known(usage?.tokensOutPerS) !== null);
+
+  // What the engine of a run wrote; empty when that is not known. covered: not
+  // empty when the energy is only a part.
+  function wroteText(usage, covered) {
+    const tokens = known(usage?.tokensOut);
+    if (tokens === null) return "";
+    const rate = known(usage.tokensOutPerS);
+    // The time the engine's figures are for, which may be less than the cards'.
+    const countedS = rate > 0 ? tokens / rate : null;
+    const partly = countedS !== null && countedS < COVERED_SHARE * usage.lengthS;
+    const parts = [`${partly ? "at least " : ""}${amountText(tokens)} tokens`];
+    if (rate !== null) parts.push(`${rateText(rate)} on average`);
+    // Only tokens and energy of the same time belong together.
+    if (countedS !== null && !partly && !covered && positive(usage.energyWh) !== null) {
+      parts.push(`${amountText(tokens / usage.energyWh)} tokens per Wh`);
+    }
+    return parts.join(", ");
   }
 
   // "Its cards", because a card that was shared did not work for this run alone.
@@ -859,6 +1085,8 @@
     // Before the rest, which a line that is too long may lose.
     const used = usageText(usageOf(run), { full });
     if (used) sentences.push(used);
+    const { wrote } = usageFigures(usageOf(run));
+    if (wrote) sentences.push(`Wrote ${wrote}.`);
     if (firstSeen) sentences.push(`First seen ${firstSeen}.`);
     if (run.firstSeenS < range.fromS) sentences.push("Began before this range.");
     return sentences.join(" ");
@@ -955,6 +1183,8 @@
 
   const HostMonitorData = {
     CARD_STYLES,
+    ENGINE_PANEL,
+    FORMATS,
     PANELS,
     RANGES,
     SUMMARY_STYLE,
@@ -965,9 +1195,12 @@
     chartInput,
     chunk,
     clockText,
+    engineLine,
+    enginePorts,
     holderLine,
     holderRows,
     holderUsage,
+    isCardPanel,
     isServerPanel,
     keysFor,
     legendFor,
@@ -977,12 +1210,14 @@
     nearestInTime,
     newestValue,
     panelForSeries,
+    readsEngines,
     resolutionText,
     runBand,
     runRows,
     shareOfRange,
     stateLine,
     styleOf,
+    tellsTokens,
     tellsUsage,
     tierFor,
     tiles,

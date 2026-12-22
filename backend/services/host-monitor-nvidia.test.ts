@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { HolderSystem } from "./host-monitor-holders";
 import type { GpuReading, HostHolders } from "./host-monitor-types";
 import {
   NVIDIA_QUERY_FIELDS,
@@ -863,25 +864,38 @@ esac
 `,
     );
     chmodSync(script, 0o755);
-    const provider = createNvidiaSmiProvider({
-      binary: script,
-      system: { procRoot: folder, cgroupRoot: folder, passwdPath: join(folder, "passwd") },
-    });
-    const holders = await new Promise<HostHolders | null>((resolve) =>
-      provider.start({
-        intervalMs: 5_000,
-        onReading: () => {},
-        onError: () => {},
-        holdersEveryMs: EVERY,
-        onHolders: resolve,
-      }),
-    );
-    await provider.stop();
-    expect(holders!.list).toHaveLength(1);
-    expect(holders!.list[0]).toMatchObject({
+    const holdersOnce = async (system: HolderSystem = {}) => {
+      const provider = createNvidiaSmiProvider({
+        binary: script,
+        system: { procRoot: folder, cgroupRoot: folder, passwdPath: join(folder, "passwd"), ...system },
+      });
+      const holders = await new Promise<HostHolders | null>((resolve) =>
+        provider.start({
+          intervalMs: 5_000,
+          onReading: () => {},
+          onError: () => {},
+          holdersEveryMs: EVERY,
+          onHolders: resolve,
+        }),
+      );
+      await provider.stop();
+      return holders!.list;
+    };
+    const list = await holdersOnce();
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({
       id: "p:4242:?",
       program: "python3",
       cards: [{ index: 0, memoryUsedBytes: 512 * MIB, processes: 1 }],
     });
+
+    // The engines' ports on this server come only when they are asked for.
+    for (const of of ["4242", "self"]) {
+      mkdirSync(join(folder, of, "net"), { recursive: true });
+      writeFileSync(join(folder, of, "net/fib_trie"), "  |-- 192.0.2.10\n     /32 host LOCAL\n");
+    }
+    writeFileSync(join(folder, "4242/cmdline"), "vllm\0serve\0example-model\0");
+    expect(await holdersOnce()).toMatchObject([{ engine: "vLLM", enginePort: null }]);
+    expect(await holdersOnce({ enginePorts: true })).toMatchObject([{ engine: "vLLM", enginePort: 8000 }]);
   });
 });

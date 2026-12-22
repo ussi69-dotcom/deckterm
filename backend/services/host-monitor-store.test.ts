@@ -154,6 +154,54 @@ describe("the raw hour", () => {
   });
 });
 
+describe("a series with a rarer rhythm than the samples", () => {
+  /** "rare" comes every 15 seconds, everything else every 5. */
+  function rareStore() {
+    let now = T0;
+    const store = createHostMonitorStore({
+      dir: null,
+      intervalMs: 5_000,
+      now: () => now,
+      everyMsOf: (key) => (key === "rare" ? 15_000 : 5_000),
+    });
+    return {
+      store,
+      at: (ms: number) => {
+        now = ms;
+      },
+    };
+  }
+
+  test("is a line without holes, and a gap in it stays a gap", () => {
+    const { store, at } = rareStore();
+    // A reader comes a little later than its interval says.
+    for (let ms = 0; ms <= 10 * 15_700; ms += 15_700) store.record(T0 + ms, { rare: ms });
+    at(T0 + 10 * 15_700);
+    const line = () => store.query(["rare"], 120, info).series[0]!.avg;
+    expect(line()).toHaveLength(20);
+    expect(line()).not.toContain(null);
+    expect(line().at(-1)).toBe(10 * 15_700);
+    // Then nothing: its last figure stands for one interval of its own.
+    at(T0 + 10 * 15_700 + 60_000);
+    const after = line();
+    const last = after.lastIndexOf(10 * 15_700);
+    expect(after.slice(last + 1).length).toBeGreaterThanOrEqual(6);
+    expect(new Set(after.slice(last + 1))).toEqual(new Set([null]));
+    expect(after.filter((value) => value === 10 * 15_700).length).toBeLessThanOrEqual(3);
+  });
+
+  test("covers its own interval with every sample", () => {
+    const { store, at } = rareStore();
+    for (let ms = 0; ms < 120_000; ms += 5_000) {
+      store.record(T0 + ms, { often: 1, rare: ms % 15_000 === 0 ? 7 : null });
+    }
+    at(T0 + 120_000);
+    const figures = store.figuresIn(["often", "rare"], T0 / 1000, T0 / 1000 + 120);
+    expect(figures.get("often")!.coveredS).toBe(120);
+    expect(figures.get("rare")).toEqual({ avg: 7, max: 7, coveredS: 120 });
+  });
+});
+
 describe("minutes and quarters", () => {
   test("a minute holds the lowest, the mean and the highest of its samples", () => {
     const { store, at } = memoryStore();
@@ -477,6 +525,7 @@ describe("runs", () => {
     model: "example-org/example-model",
     program: "vllm",
     settings: [{ name: "port", value: "8000" }],
+    enginePort: 18_000,
     cards: [0, 1],
     startedAtS: null,
     firstSeenS,
@@ -493,6 +542,8 @@ describe("runs", () => {
     hottestC: null,
     coveredS: 45,
     lengthS: 50,
+    tokensOut: 4_500,
+    tokensOutPerS: 100,
   };
   const save = (store: ReturnType<typeof createHostMonitorStore>, ...runs: HostRun[]) =>
     store.saveRuns({ runs, unread: [], listAtMs: T0 });
@@ -644,6 +695,10 @@ describe("runs", () => {
         ["cards", "json('[0.5]')"],
         ["startedAtS", "'today'"],
         ["peakMemoryBytes", "'much'"],
+        ["enginePort", "'18000'"],
+        ["enginePort", "0"],
+        ["enginePort", "80.5"],
+        ["enginePort", "65536"],
       ].map(([key, value]) => `json_set(facts, '$.${key}', ${value})`),
       "json_remove(facts, '$.account')",
     ])("is skipped, and the good ones beside it are not: %p", (change) => {
@@ -655,6 +710,20 @@ describe("runs", () => {
       expect(ids(2)).toEqual(["c:good", "c:open"]);
       store.close();
     });
+  });
+
+  test("a run of a file from before the port on this server stays one, and its port is not known", () => {
+    const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    const ended = { ...run("c:a", S0 - 100, S0 - 50), usage: USAGE };
+    const open = { ...run("c:b", S0 - 60, null), enginePort: null };
+    save(store, ended, open);
+    expect(store.runsIn(S0 - 100, S0, 10)).toEqual([ended, open]);
+    const db = new Database(join(dir, HOST_MONITOR_FILE));
+    db.run("UPDATE runs SET facts = json_remove(facts, '$.enginePort')");
+    db.close();
+    expect(store.runsIn(S0 - 100, S0, 10)).toEqual([{ ...ended, enginePort: null }, open]);
+    expect(store.openRuns()).toEqual([open]);
+    store.close();
   });
 
   test("a run of a file from before the usage has none, and one that does not fit is dropped, not its run", () => {
@@ -690,9 +759,15 @@ describe("runs", () => {
         // Read as an infinite number.
         `json_set(facts, '$.usage.${figure}', json('1e999'))`,
       ]),
+      "json_set(facts, '$.usage.tokensOut', '4500')",
+      "json_set(facts, '$.usage.tokensOutPerS', json('[]'))",
     ]) {
       expect([change, answerAfter(change)]).toEqual([change, [{ ...ended, usage: null }]]);
     }
+    // A row from before the engines' figures keeps the others.
+    expect(answerAfter("json_remove(facts, '$.usage.tokensOut', '$.usage.tokensOutPerS')")).toEqual([
+      { ...ended, usage: { ...USAGE, tokensOut: null, tokensOutPerS: null } },
+    ]);
     store.close();
   });
 

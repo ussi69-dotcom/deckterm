@@ -7,8 +7,12 @@
 //
 // A command line can carry a key. So only the values of the flags listed below
 // leave this file, with the model and the program's own name.
+//
+// Where engines are read, a holder also says its engine's port on this server
+// (design: docs/plans/2026-12-22-host-monitor-engines-design.md, "Where an
+// engine's page is"). Only that number leaves: no address, no forwarder.
 
-import { open } from "node:fs/promises";
+import { open, readdir } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type { HostHolder } from "./host-monitor-types";
 
@@ -28,12 +32,16 @@ export type HolderSystem = {
   passwdPath?: string;
   /** The account this server runs as. */
   ownUid?: number | null;
+  /** Tell each engine's port on this server? Otherwise nothing is read for it. */
+  enginePorts?: boolean;
 };
 
 export type EngineStart = {
   engine: string;
   model: string | null;
   settings: HostHolder["settings"];
+  /** The port it listens on, in the network of its own process; null when that is not known. */
+  port: number | null;
 };
 
 type Engine = {
@@ -50,6 +58,12 @@ type Engine = {
   modelArgument?: true;
   /** The settings shown, in this order: every spelling, the first one gives the name. */
   flags: string[][];
+  /** Where it listens without a --port. Left out where nobody confirmed one. */
+  defaultPort?: number;
+  /** Flags that name a file which may set the port: without a --port it is then not known. */
+  portMayBeIn?: string[];
+  /** Flags with which it listens on something other than its port. */
+  noPortWith?: string[];
 };
 
 const ENGINES: Engine[] = [
@@ -70,6 +84,9 @@ const ENGINES: Engine[] = [
       ["--kv-cache-dtype"],
       ["--port"],
     ],
+    defaultPort: 8000,
+    portMayBeIn: ["--config"],
+    noPortWith: ["--uds"],
   },
   {
     name: "SGLang",
@@ -84,6 +101,8 @@ const ENGINES: Engine[] = [
       ["--dtype"],
       ["--port"],
     ],
+    defaultPort: 30_000,
+    portMayBeIn: ["--config"],
   },
   {
     name: "llama.cpp",
@@ -121,6 +140,12 @@ const MAX_COMMAND_LINE_BYTES = 16 * 1024;
 const READ_PART_BYTES = 16 * 1024;
 /** For files whose length grows with the server: /proc/stat, the accounts, a group's processes. */
 const MAX_FILE_BYTES = 1024 * 1024;
+/** How many processes are looked at in search of port forwarders, how many of them at once, and how many forwarders are kept. */
+const MAX_PROCESSES = 16 * 1024;
+const PROCESSES_AT_ONCE = 32;
+const MAX_FORWARDERS = 1_024;
+/** The kernel keeps 15 characters of a process's name. */
+const MAX_NAME_BYTES = 64;
 /** Clock ticks per second in /proc, the same on every Linux this runs on. */
 const TICKS_PER_S = 100;
 
@@ -212,14 +237,27 @@ function argumentsOf(engine: Engine, argv: string[]): string[] | null {
   return null;
 }
 
-/** The engine a command line starts, with its model and the listed settings; null for any other program. */
-export function engineOf(argv: string[]): EngineStart | null {
+/** A port as a command line gives it: a whole number from 1 to 65535, or null. */
+function portFrom(value: string | undefined): number | null {
+  const port = /^[1-9]\d{0,4}$/.test(value ?? "") ? Number(value) : 0;
+  return port >= 1 && port <= 65_535 ? port : null;
+}
+
+/**
+ * The engine a command line starts, with its model, the listed settings and
+ * the port it listens on; null for any other program. cut: more may have
+ * followed, so that a flag that is not there says nothing.
+ */
+export function engineOf(argv: string[], { cut = false } = {}): EngineStart | null {
   for (const engine of ENGINES) {
     const args = argumentsOf(engine, argv);
     if (!args) continue;
     const known = [engine.model, ...engine.flags];
     // By the first spelling of each flag; given twice, the last one counts.
     const values = new Map<string, string>();
+    let portGiven = false;
+    let portElsewhere = false;
+    let noPort = false;
     // Only the very first argument: further on, a bare word may be the value of
     // a flag that is not listed (a key, even several).
     const argument =
@@ -230,8 +268,11 @@ export function engineOf(argv: string[]): EngineStart | null {
       if (!isFlag(arg)) continue;
       const equals = arg.indexOf("=");
       const spelling = equals < 0 ? arg : arg.slice(0, equals);
+      if (engine.portMayBeIn?.includes(spelling)) portElsewhere = true;
+      if (engine.noPortWith?.includes(spelling)) noPort = true;
       const flag = known.find((spellings) => spellings.includes(spelling))?.[0];
       if (flag === undefined) continue;
+      if (flag === "--port") portGiven = true;
       if (equals >= 0) values.set(flag, arg.slice(equals + 1));
       else if (i + 1 < args.length && !isFlag(args[i + 1]!)) values.set(flag, args[++i]!);
     }
@@ -242,6 +283,12 @@ export function engineOf(argv: string[]): EngineStart | null {
         const value = shown(values.get(flag!));
         return value === null ? [] : [{ name: flag!.replace(/^-+/, ""), value }];
       }),
+      // The default only when nothing else can have set the port.
+      port: noPort
+        ? null
+        : portGiven || portElsewhere || cut
+          ? portFrom(values.get("--port"))
+          : (engine.defaultPort ?? null),
     };
   }
   return null;
@@ -281,6 +328,39 @@ export function containerIn(text: string): Container | null {
     return { id, folder: root + segments.slice(0, at + 1).join("/"), group: root + path };
   }
   return null;
+}
+
+/**
+ * The IPv4 addresses that are a network's own, without the loopback's, from
+ * its table as /proc/<pid>/net/fib_trie prints it: an address on one line and
+ * what it is on the lines below.
+ */
+export function addressesIn(table: string): Set<string> {
+  const own = new Set<string>();
+  let address: string | undefined;
+  for (const line of table.split("\n")) {
+    if (line.includes("|--")) address = /^\s*\|-- (\d{1,3}(?:\.\d{1,3}){3})$/.exec(line)?.[1];
+    else if (address && !address.startsWith("127.") && /^\s*\/32 host LOCAL\b/.test(line)) own.add(address);
+  }
+  return own;
+}
+
+/** Where a container runtime's port forwarder listens on this server, and what it leads to. */
+type Forwarder = { hostPort: number; address: string; port: number };
+
+/** What a forwarder's command line says; null unless it forwards TCP from this server's local address. */
+function forwarderOf(argv: string[]): Forwarder | null {
+  const flags = new Map<string, string>();
+  for (let i = 1; i < argv.length; i++) {
+    const value = argv[i + 1];
+    if (argv[i]!.startsWith("-") && value !== undefined && !value.startsWith("-")) flags.set(argv[i++]!, value);
+  }
+  const hostPort = portFrom(flags.get("-host-port"));
+  const address = flags.get("-container-ip");
+  const port = portFrom(flags.get("-container-port"));
+  const local = ["127.0.0.1", "0.0.0.0"].includes(flags.get("-host-ip") ?? "");
+  if (flags.get("-proto") !== "tcp" || !local || !hostPort || !address || !port) return null;
+  return { hostPort, address, port };
 }
 
 /**
@@ -328,10 +408,50 @@ function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgrou
     if (!text) once.set(path, (text = readStart(path, maxBytes)));
     return text;
   };
-  const ofProcess = (pid: number, name: string, maxBytes?: number) =>
+  const ofProcess = (pid: number | "self", name: string, maxBytes?: number) =>
     read(join(procRoot, String(pid), name), maxBytes);
 
+  /** The command line's words, none when it cannot be read; cut: there may be more of them. */
+  async function commandLine(pid: number): Promise<{ argv: string[]; cut: boolean }> {
+    const text = await ofProcess(pid, "cmdline", MAX_COMMAND_LINE_BYTES);
+    if (!text) return { argv: [], cut: false };
+    const argv = text.split("\0");
+    // Behind the last NUL is nothing, or an argument that the limit may have cut.
+    const cut = Buffer.byteLength(text) >= MAX_COMMAND_LINE_BYTES;
+    if (argv.length > 1 && (argv.at(-1) === "" || cut)) argv.pop();
+    return { argv, cut };
+  }
+  const uid = async (pid: number) => numberOf("Uid:", await ofProcess(pid, "status"));
+
+  /** A forwarder is a process of the system account: anyone can take its name. */
+  async function forwarderAt(pid: number): Promise<Forwarder | null> {
+    const name = await readStart(join(procRoot, String(pid), "comm"), MAX_NAME_BYTES);
+    if (name !== "docker-proxy\n" || (await uid(pid)) !== 0) return null;
+    return forwarderOf((await commandLine(pid)).argv);
+  }
+
+  async function findForwarders(): Promise<Forwarder[]> {
+    const names = await readdir(procRoot).catch(() => []);
+    const pids = names.filter((name) => /^[1-9]\d*$/.test(name)).slice(0, MAX_PROCESSES).map(Number);
+    const found: Forwarder[] = [];
+    for (let at = 0; at < pids.length && found.length < MAX_FORWARDERS; at += PROCESSES_AT_ONCE) {
+      const some = await Promise.all(pids.slice(at, at + PROCESSES_AT_ONCE).map(forwarderAt));
+      found.push(...some.filter((each) => each !== null));
+    }
+    return found.slice(0, MAX_FORWARDERS);
+  }
+  let forwarders: Promise<Forwarder[]> | undefined;
+
   return {
+    commandLine,
+    uid,
+    /** Those that lead from this server into a container; looked for once, and only when asked for. */
+    forwarders: () => (forwarders ??= findForwarders()),
+    /** The own addresses of the network a process lives in; null when they cannot be read whole. */
+    async addresses(pid: number | "self"): Promise<Set<string> | null> {
+      const table = await ofProcess(pid, "net/fib_trie");
+      return table === null || Buffer.byteLength(table) >= MAX_FILE_BYTES ? null : addressesIn(table);
+    },
     async container(pid: number) {
       return containerIn((await ofProcess(pid, "cgroup")) ?? "");
     },
@@ -341,19 +461,6 @@ function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgrou
       if (!resolve(path).startsWith(resolve(cgroupRoot) + sep)) return [];
       const text = (await read(path)) ?? "";
       return text.split("\n").filter((line) => /^[1-9]\d*$/.test(line)).map(Number);
-    },
-    /** The command line's words; none when it cannot be read. */
-    async argv(pid: number): Promise<string[]> {
-      const text = await ofProcess(pid, "cmdline", MAX_COMMAND_LINE_BYTES);
-      if (!text) return [];
-      const words = text.split("\0");
-      // Behind the last NUL is nothing, or an argument that the limit may have cut.
-      const cut = Buffer.byteLength(text) >= MAX_COMMAND_LINE_BYTES;
-      if (words.length > 1 && (words.at(-1) === "" || cut)) words.pop();
-      return words;
-    },
-    async uid(pid: number) {
-      return numberOf("Uid:", await ofProcess(pid, "status"));
     },
     async parent(pid: number) {
       return numberOf("PPid:", await ofProcess(pid, "status"));
@@ -375,17 +482,47 @@ function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgrou
 
 type ProcessReader = ReturnType<typeof createProcessReader>;
 
+/** An engine and the process whose command line started it. */
+type FoundEngine = EngineStart & { pid: number };
+
+async function engineAt(processes: ProcessReader, pid: number): Promise<FoundEngine | null> {
+  const { argv, cut } = await processes.commandLine(pid);
+  const engine = engineOf(argv, { cut });
+  return engine && { ...engine, pid };
+}
+
 /** The engine of a process outside a container: its own command line, then its parents'. */
-async function engineAbove(processes: ProcessReader, pid: number): Promise<EngineStart | null> {
+async function engineAbove(processes: ProcessReader, pid: number): Promise<FoundEngine | null> {
   const uid = await processes.uid(pid);
   let at = pid;
   for (let up = 0; ; up++) {
-    const engine = engineOf(await processes.argv(at));
+    const engine = await engineAt(processes, at);
     if (engine || up === MAX_ANCESTORS) return engine;
     const parent = await processes.parent(at);
     if (!parent || uid === null || (await processes.uid(parent)) !== uid) return null;
     at = parent;
   }
+}
+
+/**
+ * The port on this server that leads to an engine's own. With the server's own
+ * addresses the engine shares its network, and the port is the same one. Else
+ * it is where a forwarder listens for the engine's address and port, the
+ * lowest of several. Null when neither can be told.
+ */
+async function portOnServer(
+  processes: ProcessReader,
+  { pid, port }: FoundEngine,
+): Promise<number | null> {
+  if (port === null) return null;
+  const server = await processes.addresses("self");
+  const own = await processes.addresses(pid);
+  if (!server?.size || !own?.size) return null;
+  if (own.size === server.size && [...own].every((address) => server.has(address))) return port;
+  const hostPorts = (await processes.forwarders())
+    .filter((each) => each.port === port && own.has(each.address))
+    .map((each) => each.hostPort);
+  return hostPorts.length === 0 ? null : Math.min(...hostPorts);
 }
 
 async function firstOf<T, R>(items: T[], read: (item: T) => Promise<R | null>): Promise<R | null> {
@@ -419,6 +556,7 @@ export async function holdersOf(
     cgroupRoot = "/sys/fs/cgroup",
     passwdPath = "/etc/passwd",
     ownUid = process.getuid?.() ?? null,
+    enginePorts = false,
   }: HolderSystem = {},
 ): Promise<HostHolder[]> {
   if (rows.length === 0) return [];
@@ -470,11 +608,11 @@ export async function holdersOf(
     const ticks = all[0]!.ticks;
     const uid = await firstOf(holding, ({ pid }) => processes.uid(pid));
     const started = container
-      ? await firstOf(all, async ({ pid }) => engineOf(await processes.argv(pid)))
+      ? await firstOf(all, ({ pid }) => engineAt(processes, pid))
       : await engineAbove(processes, listed[0]!);
     const program =
       (await firstOf([...holding, ...all], async ({ pid }) =>
-        programName((await processes.argv(pid))[0]),
+        programName((await processes.commandLine(pid)).argv[0]),
       )) ?? rows.map((row) => driverProgramName(row.name)).find((name) => name !== null);
     return {
       id: container ? containerKey(container) : `p:${listed[0]}:${ticks ?? "?"}`,
@@ -487,6 +625,7 @@ export async function holdersOf(
       model: started?.model ?? null,
       program: program ?? null,
       settings: started?.settings ?? [],
+      enginePort: enginePorts && started ? await portOnServer(processes, started) : null,
       cards: cardsOf(rows),
     };
   }

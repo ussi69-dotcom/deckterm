@@ -4970,6 +4970,32 @@ body.touch-input-mode .xterm .composition-view.active {
   display: inline;
 }
 
+/* The engines' panel stands alone in its row, and its lines have long names. */
+.host-monitor-panel[data-series="engines.out"] {
+  grid-column: 1 / -1;
+}
+
+.host-monitor-panel[data-series="engines.out"] .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
+}
+
+/* With the span of an averaged step beside the value. */
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel[data-series="engines.out"] .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(400px, 100%), 1fr));
+}
+
+/* The line as the chart draws it; at this width no pattern ends in a stub. */
+.host-monitor-legend-sample {
+  flex: 0 0 23px;
+  align-self: center;
+  height: 2px;
+}
+
+.host-monitor-panel[data-series="engines.out"] .host-monitor-legend-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 @container host-monitor (min-width: 1280px) {
   .host-monitor-status {
     order: 1;
@@ -5217,7 +5243,7 @@ body.touch-input-mode .xterm .composition-view.active {
   font-weight: inherit;
 }
 
-:is(.host-monitor-holders-table, .host-monitor-earlier-table) :is([data-part="memory"], [data-part="busy"], [data-part="energy"]) {
+:is(.host-monitor-holders-table, .host-monitor-earlier-table) :is([data-part="memory"], [data-part="busy"], [data-part="energy"], [data-part="tokens"]) {
   text-align: right;
 }
 
@@ -5280,6 +5306,16 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .host-monitor-holders-table .host-monitor-holder-settings:empty {
   display: none;
+}
+
+/* What the engine says of itself: a line of its own that names its figures. */
+.host-monitor-holders-table th[data-part="engine"] {
+  display: none;
+}
+
+.host-monitor-holders-table .host-monitor-holder-engine {
+  grid-column: 2 / -1;
+  white-space: normal;
 }
 
 .host-monitor-holder-setting {
@@ -5396,7 +5432,7 @@ body.touch-input-mode .xterm .composition-view.active {
     background: var(--surface-3);
   }
 
-  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:is([data-part="who"], [data-part="model"], [data-part="settings"]) {
+  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:is([data-part="who"], [data-part="model"], [data-part="settings"], [data-part="engine"], [data-part="wrote"]) {
     grid-column: 1 / -1;
   }
 
@@ -5404,11 +5440,11 @@ body.touch-input-mode .xterm .composition-view.active {
     font-size: var(--type-small-size);
   }
 
-  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:is([data-part="memory"], [data-part="busy"], [data-part="energy"]) {
+  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:is([data-part="memory"], [data-part="busy"], [data-part="energy"], [data-part="tokens"]) {
     text-align: left;
   }
 
-  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:not([data-part="who"], [data-part="settings"])::before {
+  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:not([data-part="who"], [data-part="settings"], [data-part="engine"])::before {
     display: block;
     color: var(--muted);
     content: attr(data-label);
@@ -5445,7 +5481,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 /* These have no column: they are in the row's title, and on a narrow window's
    card, which has no title to show. */
-.host-monitor-earlier-table :is([data-part="power"], [data-part="hottest"], [data-part="covered"]) {
+.host-monitor-earlier-table :is([data-part="power"], [data-part="hottest"], [data-part="covered"], [data-part="wrote"]) {
   display: none;
 }
 
@@ -5683,12 +5719,26 @@ body.touch-input-mode .xterm .composition-view.active {
     grid-template-columns: minmax(58px, 2fr) minmax(0, 6fr) 56px 78px 108px 100px 76px 34px 100px;
     column-gap: 10px;
   }
+
+  .host-monitor-earlier[data-tokens="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
+    grid-template-columns: minmax(58px, 2fr) minmax(0, 6fr) 56px 78px 108px 100px 76px 34px 100px 52px;
+  }
 }
 
 @container host-monitor (min-width: 720px) and (max-width: 899px) {
   .host-monitor-earlier[data-usage="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
     grid-template-columns: minmax(0, 1fr) 56px 78px 108px 100px 76px 34px 100px;
     column-gap: var(--space-2);
+  }
+
+  /* No room for one more: under the energy, at the end of the model's line. */
+  .host-monitor-earlier[data-tokens="true"] :is(th, td)[data-part="model"] {
+    grid-column: 1 / -2;
+  }
+
+  .host-monitor-earlier-table :is(th, td)[data-part="tokens"] {
+    grid-row: 2;
+    grid-column: -2 / -1;
   }
 }
 
@@ -5706,6 +5756,10 @@ body.touch-input-mode .xterm .composition-view.active {
   .host-monitor-earlier[data-usage="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
     grid-template-columns: minmax(96px, 2fr) minmax(0, 6fr) minmax(116px, 2fr) 100px 128px 120px 80px 48px 110px;
     column-gap: var(--space-4);
+  }
+
+  .host-monitor-earlier[data-tokens="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
+    grid-template-columns: minmax(96px, 2fr) minmax(0, 6fr) minmax(116px, 2fr) 100px 128px 120px 80px 48px 110px 56px;
   }
 }
 
@@ -5728,7 +5782,7 @@ body.touch-input-mode .xterm .composition-view.active {
     white-space: normal;
   }
 
-  .host-monitor-earlier-table td:is([data-part="power"], [data-part="hottest"], [data-part="covered"]):not([hidden]) {
+  .host-monitor-earlier-table td:is([data-part="power"], [data-part="hottest"], [data-part="covered"], [data-part="wrote"]):not([hidden]) {
     display: block;
   }
 

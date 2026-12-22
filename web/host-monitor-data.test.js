@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   CARD_STYLES,
+  ENGINE_PANEL,
+  FORMATS,
   PANELS,
   RANGES,
   SUMMARY_STYLE,
@@ -11,6 +13,8 @@ import {
   chunk,
   keysFor,
   clockText,
+  engineLine,
+  enginePorts,
   holderLine,
   holderRows,
   holderUsage,
@@ -21,11 +25,13 @@ import {
   newestValue,
   panelForSeries,
   nearestInTime,
+  readsEngines,
   resolutionText,
   runBand,
   runRows,
   shareOfRange,
   stateLine,
+  tellsTokens,
   tellsUsage,
   tierFor,
   tiles,
@@ -608,6 +614,7 @@ const holder = (overrides = {}) => ({
     { name: "tensor-parallel-size", value: "2" },
     { name: "port", value: "8000" },
   ],
+  enginePort: 8000,
   cards: [
     { index: 0, memoryUsedBytes: 41 * GIB, processes: 1 },
     { index: 1, memoryUsedBytes: 40.5 * GIB, processes: 1 },
@@ -625,6 +632,7 @@ const plain = (overrides = {}) =>
     model: null,
     program: "python",
     settings: [],
+    enginePort: null,
     cards: [{ index: 3, memoryUsedBytes: 6 * GIB, processes: 1 }],
     ...overrides,
   });
@@ -813,6 +821,7 @@ const run = (overrides = {}) => ({
   model: "example-org/example-model-70b",
   program: "python3",
   settings: [],
+  enginePort: null,
   cards: [0],
   startedAtS: null,
   firstSeenS: at(14, 18),
@@ -1217,5 +1226,363 @@ describe("whether something runs on the cards", () => {
       expect(now(list, 0, null)).toBe("unknown");
     }
     expect(cardsNow(null)).toBe("unknown");
+  });
+});
+
+// ------------------------------------------------- the engines' own figures
+
+const figures = (overrides = {}) => ({
+  holderId: "c:one",
+  port: 8000,
+  atMs: 1_000_000_000,
+  requestsRunning: 6,
+  requestsWaiting: 2,
+  tokensOutPerS: 150.2,
+  tokensInPerS: 1240,
+  firstTokenS: 0.3,
+  cachePercent: 37.4,
+  ...overrides,
+});
+const NO_ENGINE_FIGURES = {
+  requestsRunning: null,
+  requestsWaiting: null,
+  tokensOutPerS: null,
+  tokensInPerS: null,
+  firstTokenS: null,
+  cachePercent: null,
+};
+
+test("a format for every kind of series", () => {
+  expect(Object.keys(FORMATS)).toEqual(["percent", "bytes", "watts", "celsius", "load", "tokens", "requests", "seconds"]);
+  for (const format of Object.values(FORMATS)) expect([format(null), format(undefined)]).toEqual(["n/a", "n/a"]);
+  expect([0, 0.3, 149.6, 1240, 12_400, 1_234_567].map(FORMATS.tokens)).toEqual([
+    "0 tokens/s", "under 1 tokens/s", "150 tokens/s", "1,240 tokens/s", "12,400 tokens/s", "1,234,567 tokens/s",
+  ]);
+  expect([0, 6, 1200].map(FORMATS.requests)).toEqual(["0", "6", "1,200"]);
+  expect([0.3, 1.256, 9.994, 9.996, 12.34].map(FORMATS.seconds)).toEqual(["0.30 s", "1.26 s", "9.99 s", "10.0 s", "12.3 s"]);
+});
+
+describe("an engine's line under its holder", () => {
+  const text = (overrides) => engineLine([figures(overrides)], "c:one").text;
+
+  test("all figures, with the waiting requests before the time to first token", () => {
+    expect(text()).toBe(
+      "6 running · 2 waiting · 150 tokens/s out · 1,240 tokens/s in · first token 0.30 s · cache 37%",
+    );
+    expect(engineLine([figures()], "c:one").title).toContain("while requests wait it looks better than it is");
+  });
+
+  test("a figure that is not known is left out, a zero is not", () => {
+    // The first read of a page: no rates yet.
+    expect(text({ tokensOutPerS: null, tokensInPerS: null, firstTokenS: null })).toBe("6 running · 2 waiting · cache 37%");
+    expect(text({ requestsRunning: 0, requestsWaiting: 0, tokensOutPerS: 0, tokensInPerS: 0, firstTokenS: null, cachePercent: 0 })).toBe(
+      "0 running · 0 waiting · 0 tokens/s out · 0 tokens/s in · cache 0%",
+    );
+    expect(text({ requestsRunning: null, requestsWaiting: null, firstTokenS: null })).toBe(
+      "150 tokens/s out · 1,240 tokens/s in · cache 37%",
+    );
+  });
+
+  test("running and waiting are both named when one of them is known", () => {
+    expect(text({ ...NO_ENGINE_FIGURES, requestsRunning: 6, firstTokenS: 0.3 })).toBe("6 running · n/a waiting · first token 0.30 s");
+    expect(text({ ...NO_ENGINE_FIGURES, requestsWaiting: 2 })).toBe("n/a running · 2 waiting");
+  });
+
+  test("nothing known: one plain sentence", () => {
+    expect(engineLine([figures(NO_ENGINE_FIGURES)], "c:one")).toEqual({
+      text: "The engine's figures are not known right now.",
+      title: "",
+    });
+  });
+
+  test("no line for a holder without an entry, nor where engines are not read or not told of", () => {
+    expect(engineLine([figures()], "c:two")).toBeNull();
+    for (const none of [[], null, undefined]) expect(engineLine(none, "c:one")).toBeNull();
+  });
+});
+
+describe("the engines' panel", () => {
+  const vllm = holder({ id: "c:one", enginePort: 8000, cards: [{ index: 1, memoryUsedBytes: GIB, processes: 1 }] });
+  const other = holder({
+    id: "c:two",
+    model: "example-org/another-model-8b",
+    enginePort: 8001,
+    cards: [{ index: 2, memoryUsedBytes: GIB, processes: 1 }],
+  });
+  const reading = (engines, list = [vllm, other]) => summary({ holders: holders(...list), engines });
+  const both = reading([figures(), figures({ holderId: "c:two", port: 8001, tokensOutPerS: 1200 })]);
+
+  test("whether the server reads engines; what is not known changes nothing", () => {
+    expect(readsEngines(reading([]))).toBe(true);
+    expect(readsEngines(reading(null), true)).toBe(false);
+    expect(readsEngines(summary(), true)).toBe(false);
+    // Without a list of holders the server cannot say it.
+    const paused = summary({ holders: null, engines: null });
+    expect([readsEngines(paused, true), readsEngines(paused, false), readsEngines(paused)]).toEqual([true, false, false]);
+  });
+
+  test("beside the seven, never one of them", () => {
+    expect([ENGINE_PANEL.title, ENGINE_PANEL.series]).toEqual(["Tokens per second", "engines.out"]);
+    expect(ENGINE_PANEL.sentence).toEndWith(".");
+    expect(PANELS).not.toContain(ENGINE_PANEL);
+    expect(panelForSeries("engines.out")).toBe(ENGINE_PANEL);
+  });
+
+  test("the ports of the engines now and of the runs with a port, each once", () => {
+    const runs = answerOf([run({ enginePort: 9000 }), run({ enginePort: 8000 }), run()]);
+    expect(enginePorts(both, runs)).toEqual([8000, 8001, 9000]);
+    expect(enginePorts(both, null)).toEqual([8000, 8001]);
+    expect(enginePorts(summary({ engines: null }), runs)).toEqual([8000, 9000]);
+    expect(enginePorts(null, null)).toEqual([]);
+  });
+
+  test("a port is a whole number from 1 to 65535; anything else is none", () => {
+    for (const enginePort of [null, 0, -1, 80.5, 65_536, NaN, "8000", "8000,gpu.0.util", [8000], {}]) {
+      expect([enginePort, enginePorts(null, answerOf([run({ enginePort })]))]).toEqual([enginePort, []]);
+    }
+    expect(enginePorts(null, answerOf([run({ enginePort: 1 }), run({ enginePort: 65_535 })]))).toEqual([1, 65_535]);
+  });
+
+  test("the port setting says nothing of this server: an answer without the field has no port", () => {
+    const settings = [{ name: "port", value: "8000" }];
+    const older = ({ enginePort, ...rest }) => ({ ...rest, settings });
+    expect(enginePorts(null, answerOf([older(run()), run({ settings })]))).toEqual([]);
+    expect(legend(reading([], [older(vllm)]))[0].label).toBe("port 8000");
+    expect(legend(reading([], [vllm]), { runs: answerOf([older(run({ model: "org/a" }))]) })[0].label).toBe("vLLM · example-model-70b");
+    // The holder's row still shows what the command line said.
+    expect(holderRows(holders({ ...vllm, settings, enginePort: 18_000 }))[0].settings).toEqual(settings);
+  });
+
+  test("never more ports than fill one request: those of now, then the newest runs'", () => {
+    const many = answerOf(Array.from({ length: 40 }, (_, i) => run({ enginePort: 9000 + i })));
+    const ports = enginePorts(both, many);
+    expect(ports).toHaveLength(16);
+    expect(ports.slice(0, 3)).toEqual([8000, 8001, 9026]);
+    expect(ports.at(-1)).toBe(9039);
+  });
+
+  test("its keys are asked for behind the others, and only with ports", () => {
+    const keys = keysFor({ mode: 0, cards: [0], ports: [8000, 8001] });
+    expect(keys["engines.out"]).toEqual(["engine.8000.out", "engine.8001.out"]);
+    expect(Object.values(keys).flat().slice(-3)).toEqual(["host.load", "engine.8000.out", "engine.8001.out"]);
+    expect(keysFor({ mode: 0, cards: [0], ports: [] })["engines.out"]).toEqual([]);
+    expect(keysFor({ mode: 0, cards: [0] })).not.toHaveProperty(["engines.out"]);
+  });
+
+  test("the sum now; with an engine that is not known at least that much", () => {
+    const now = (...engines) => valueNow(ENGINE_PANEL, summary({ engines }), 1);
+    const known = figures();
+    const unknown = figures({ holderId: "c:two", port: 8001, tokensOutPerS: null });
+    expect(now(known)).toBe("150 tokens/s");
+    expect(valueNow(ENGINE_PANEL, both, "cards")).toBe("Total 1,350 tokens/s");
+    expect(now(known, unknown)).toBe("At least 150 tokens/s");
+    expect([now(unknown), now()]).toEqual(["n/a", "n/a"]);
+    expect([valueNow(ENGINE_PANEL, null, "cards"), valueNow(ENGINE_PANEL, summary({ engines: null }), "cards")]).toEqual(["n/a", "n/a"]);
+  });
+
+  const history = {
+    t: [0, 60],
+    stepS: 60,
+    series: [
+      { key: "engine.8000.out", kind: "tokens", avg: [100, 150], min: [90, 140], max: [110, 160] },
+      { key: "engine.8001.out", kind: "tokens", avg: [1000, null] },
+      { key: "engine.9000.out", kind: "tokens", avg: [50, null] },
+      { key: "engine.9001.out", kind: "tokens", avg: [null, null] },
+    ],
+  };
+  const keys = ["engine.8000.out", "engine.8001.out", "engine.9000.out", "engine.9001.out", "engine.9002.out"];
+  const legend = (s, options = {}) => legendFor(ENGINE_PANEL, { keys, history, summary: s, ...options });
+
+  test("a line per port with something in the range, by its holder's name and first card", () => {
+    expect(legend(both, { index: 0 }).map(({ mark, token, label, text, span }) => [mark, token, label, text, span])).toEqual([
+      ["■", "--chart-gpu-1", "vLLM · example-model-70b", "100 tokens/s", "90 to 110 tokens/s"],
+      ["▲", "--chart-gpu-2", "vLLM · another-model-8b", "1,000 tokens/s", ""],
+      ["", "--chart-summary", "port 9000", "50 tokens/s", ""],
+    ]);
+    expect(legend(both).map(({ card }) => card)).toEqual([null, null, null]);
+    expect(legend(null).map(({ label }) => label)).toEqual(["port 8000", "port 8001", "port 9000"]);
+    expect(legendFor(ENGINE_PANEL, { keys, history: null, summary: both })).toEqual([]);
+  });
+
+  test("the holder whose page was read on the port comes before another that has it", () => {
+    const names = (engines) => legend(reading(engines, [holder({ id: "c:zero", engine: "llama.cpp", enginePort: 8000 }), vllm]))[0].label;
+    expect(names([figures()])).toBe("vLLM · example-model-70b");
+    expect(names([])).toBe("llama.cpp · example-model-70b");
+  });
+
+  test("two engines of one name are told apart by their ports", () => {
+    const twin = { ...other, model: vllm.model };
+    expect(legend(reading([figures()], [vllm, twin])).map(({ label }) => label)).toEqual([
+      "vLLM · example-model-70b, port 8000",
+      "vLLM · example-model-70b, port 8001",
+      "port 9000",
+    ]);
+  });
+
+  describe("who was on a port in the range", () => {
+    const old = (model, minute, more = {}) =>
+      run({ model, enginePort: 8000, firstSeenS: at(14, minute - 1), lastSeenS: at(14, minute), endedAtS: at(14, minute), ...more });
+    const named = (s, ...runs) => {
+      const [{ label, title }] = legend(s, { runs: answerOf(runs) });
+      return [label, title];
+    };
+    const free = reading([], []);
+    const one = reading([figures()], [vllm]);
+
+    test("one engine and model: its name, whether it is there now, is gone or was started again", () => {
+      const name = ["vLLM · example-model-70b", "vLLM · example-org/example-model-70b"];
+      expect(named(one)).toEqual(name);
+      expect(named(free, old(vllm.model, 20))).toEqual(name);
+      expect(named(one, old(vllm.model, 18), old(vllm.model, 20), run({ ...held, enginePort: 8000 }))).toEqual(name);
+      // Runs on other ports, or without one, say nothing of this one.
+      expect(named(one, old("other", 20, { enginePort: 8001 }), old("other", 20, { enginePort: null }))).toEqual(name);
+    });
+
+    test("several: how many, and all of them in the title, the newest first", () => {
+      expect(named(one, old("org/a", 16), old("org/b", 20, { engine: "SGLang" }), old("org/a", 18))).toEqual([
+        "port 8000 · 3 engines",
+        "vLLM · example-org/example-model-70b; SGLang · org/b; vLLM · org/a",
+      ]);
+      // One that is still held is newer than any that ended.
+      expect(named(free, old("org/a", 16, held), old("org/b", 20))).toEqual(["port 8000 · 2 engines", "vLLM · org/a; vLLM · org/b"]);
+      // The same short name from two places is still two models.
+      expect(named(free, old("one/a", 16), old("two/a", 20))[0]).toBe("port 8000 · 2 engines");
+    });
+
+    test("at most five in the title, and how many more", () => {
+      const runs = (count) => Array.from({ length: count }, (_, i) => old(`m${i}`, 16 + i));
+      expect(named(free, ...runs(5))).toEqual(["port 8000 · 5 engines", "vLLM · m4; vLLM · m3; vLLM · m2; vLLM · m1; vLLM · m0"]);
+      expect(named(free, ...runs(7))).toEqual([
+        "port 8000 · 7 engines",
+        "vLLM · m6; vLLM · m5; vLLM · m4; vLLM · m3; vLLM · m2 and 2 more",
+      ]);
+    });
+
+    test("a cut answer may lack some of them", () => {
+      const runs = answerOf([old("org/a", 16), old("org/b", 20)], { truncated: true });
+      expect(legend(free, { runs })[0].label).toBe("port 8000 · 2+ engines");
+    });
+
+    test("nobody known: the port alone, without a title", () => {
+      expect(named(free)).toEqual(["port 8000", ""]);
+    });
+
+    test("the value beside the name stays the newest reading", () => {
+      expect(legend(one, { runs: answerOf([old("org/a", 16)]) })[0].text).toBe("150 tokens/s");
+    });
+
+    test("the chart's lines have the same names", () => {
+      const input = chartInput(ENGINE_PANEL, { keys, history, summary: one, runs: answerOf([old("org/a", 16)]), mode: "cards" });
+      expect(input.series[0].label).toBe("port 8000 · 2 engines");
+    });
+  });
+
+  describe("lines that would look the same", () => {
+    const LONG = [9, 4];
+    const SHORT = [3, 3];
+    const MIXED = [9, 3, 2, 3];
+    const looks = (s, count = 5) => {
+      const own = Array.from({ length: count }, (_, i) => `engine.${8000 + i}.out`);
+      const drawn = { t: [0], stepS: 6, series: own.map((key) => line(key, [1])) };
+      const { series } = chartInput(ENGINE_PANEL, { keys: own, history: drawn, summary: s, mode: "cards" });
+      const shown = legendFor(ENGINE_PANEL, { keys: own, history: drawn, summary: s });
+      expect(shown.map(({ token }) => token)).toEqual(series.map(({ color }) => color));
+      return { lines: series.map(({ color, dash }) => [color, dash]), samples: shown.map(({ sample }) => sample) };
+    };
+    const onCard = (index, number) =>
+      holder({ id: `c:${number}`, enginePort: number, cards: [{ index, memoryUsedBytes: GIB, processes: 1 }] });
+
+    test("get the patterns of the set in the order of their ports, the first keeps the card's", () => {
+      const s = reading([], [onCard(1, 8000), onCard(2, 8001), onCard(1, 8002), onCard(1, 8003)]);
+      expect(looks(s).lines).toEqual([
+        ["--chart-gpu-1", LONG],
+        ["--chart-gpu-2", SHORT],
+        ["--chart-gpu-1", SHORT],
+        ["--chart-gpu-1", MIXED],
+        ["--chart-summary", []],
+      ]);
+    });
+
+    test("ports without a holder too; the set begins again after four", () => {
+      expect(looks(null).lines.map(([, dash]) => dash)).toEqual([[], LONG, SHORT, MIXED, []]);
+      expect(new Set(looks(null).lines.map(([color]) => color))).toEqual(new Set(["--chart-summary"]));
+    });
+
+    test("the legend shows each line's own pattern, in the lengths of the chart", () => {
+      expect(looks(null).samples.slice(0, 4)).toEqual([
+        "currentColor",
+        "repeating-linear-gradient(90deg, currentColor 0px 9px, transparent 9px 13px)",
+        "repeating-linear-gradient(90deg, currentColor 0px 3px, transparent 3px 6px)",
+        "repeating-linear-gradient(90deg, currentColor 0px 9px, transparent 9px 12px, currentColor 12px 14px, transparent 14px 17px)",
+      ]);
+      // The other panels' marks say it already.
+      expect(legendFor(panelForSeries("host.cpu"), { keys: ["host.cpu"], history: null })[0].sample).toBe("");
+    });
+  });
+
+  test("what its chart is given", () => {
+    const chart = (more = {}) => chartInput(ENGINE_PANEL, { keys, history, summary: both, mode: "cards", ...more });
+    const { format, series, ...input } = chart();
+    expect(series.map(({ color, dash, width }) => [color, dash, width])).toEqual([
+      ["--chart-gpu-1", [9, 4], 1.5],
+      ["--chart-gpu-2", [3, 3], 1.5],
+      ["--chart-summary", [], 1.5],
+    ]);
+    expect(series[0]).toMatchObject({ values: [100, 150], min: [90, 140], max: [110, 160] });
+    expect(input).toMatchObject({ yMin: 0, yMax: 1100, top: 1100, limits: [], highlight: null });
+    // The title says the unit; a step below one keeps its fraction.
+    expect([0, 2.5, 1500].map(format)).toEqual(["0", "2.5", "1,500"]);
+    expect(chart({ keys: [] })).toMatchObject({ series: [], yMax: 10, top: null });
+  });
+});
+
+describe("what a run wrote", () => {
+  // 1.2 M tokens in 8000 s.
+  const wrote = (overrides = {}) =>
+    usage({ energyWh: 187.5, coveredS: 8000, lengthS: 8000, tokensOut: 1_200_000, tokensOutPerS: 150, ...overrides });
+  const row = (value, more = {}) => runRows(answerOf([run({ usage: value, ...more })]), { rangeS: 900 })[0];
+  const SENTENCE = "Wrote 1.2 M tokens, 150 tokens/s on average, 6.4 k tokens per Wh.";
+
+  test("a sentence behind what its cards did, and the mean for the column", () => {
+    expect(row(wrote())).toMatchObject({ tokens: "150", wrote: SENTENCE.slice(6, -1) });
+    expect(row(wrote()).text).toEndWith(`hottest 78 °C. ${SENTENCE}`);
+    expect(row(wrote()).line).toEndWith(`188 Wh. ${SENTENCE}`);
+    expect(bandOf([run({ usage: wrote() })]).lanes[0].segments[0].text).toBe(row(wrote()).line);
+  });
+
+  test("how much: whole numbers, then thousands and millions with one decimal", () => {
+    const amount = (tokensOut) => row(wrote({ tokensOut, tokensOutPerS: null })).wrote;
+    expect([0, 1, 950, 999.6, 12_400, 999_960, 1_234_567, 2_500_000_000].map(amount)).toEqual([
+      "0 tokens", "1 tokens", "950 tokens", "1 k tokens", "12.4 k tokens", "1 M tokens", "1.2 M tokens", "2.5 B tokens",
+    ]);
+    expect(row(wrote({ tokensOutPerS: 1240 })).tokens).toBe("1,240");
+    expect(row(wrote({ tokensOut: 100, tokensOutPerS: 0.0125, energyWh: 187.5 })).wrote).toBe(
+      "100 tokens, under 1 tokens/s on average, 0.5 tokens per Wh",
+    );
+  });
+
+  test("not known: n/a in the column and nothing in the sentence", () => {
+    for (const none of [null, usage(), wrote({ tokensOut: null, tokensOutPerS: null })]) {
+      expect(row(none)).toMatchObject({ tokens: "n/a", wrote: "" });
+      expect(row(none).text).not.toContain("Wrote");
+    }
+  });
+
+  test("per watt-hour only when both figures are for the whole run", () => {
+    const without = "1.2 M tokens, 150 tokens/s on average";
+    expect(row(wrote({ energyWh: null })).wrote).toBe(without);
+    expect(row(wrote({ energyWh: 0 })).wrote).toBe(without);
+    expect(row(wrote({ coveredS: 4000 }))).toMatchObject({ energy: "at least 188 Wh", wrote: without });
+    // The engine's figures began later than the cards': more was written.
+    expect(row(wrote({ lengthS: 16_000, coveredS: 16_000 })).wrote).toBe(`at least ${without}`);
+    expect(row(wrote({ tokensOut: 0, tokensOutPerS: 0 })).wrote).toBe("0 tokens, 0 tokens/s on average");
+  });
+
+  test("whether any run of the answer has it", () => {
+    expect(tellsTokens(answerOf([run({ usage: null }), run({ usage: wrote() })]))).toBe(true);
+    expect(tellsTokens(answerOf([run({ usage: wrote({ tokensOut: 0, tokensOutPerS: 0 }) })]))).toBe(true);
+    for (const none of [null, answerOf([]), answerOf([run(), run({ usage: usage() }), run({ usage: null })])]) {
+      expect(tellsTokens(none)).toBe(false);
+    }
   });
 });

@@ -108,6 +108,13 @@ export type HostHolder = {
   program: string | null;
   /** Start settings from a fixed list of flags per engine, in the order of that list. */
   settings: Array<{ name: string; value: string }>;
+  /**
+   * The port on this server's local address behind which the engine's own port
+   * is, when the process table says so. Not its port setting: a container may
+   * have a network of its own. Null when it cannot be told, for a holder that
+   * is no engine, and where engines are not read.
+   */
+  enginePort: number | null;
   /** The cards it holds memory on, by position, ascending. */
   cards: Array<{
     index: number;
@@ -148,6 +155,39 @@ export type HostRunUsage = {
   coveredS: number;
   /** From its first sight to its end, to its last sight when it ended unseen, or to now. */
   lengthS: number;
+  /**
+   * What its engine wrote meanwhile, from the engine's own figures: the tokens
+   * over the time those figures cover, and their mean per second. Null when
+   * the engine's figures were not read or not recorded for that time.
+   */
+  tokensOut: number | null;
+  tokensOutPerS: number | null;
+};
+
+/**
+ * What an engine says about itself on its page of figures (design:
+ * docs/plans/2026-12-22-host-monitor-engines-design.md). Numbers only: nothing
+ * else of the page is kept. A figure that is not known is null, never 0.
+ */
+export type HostEngineFigures = {
+  /** The holder these figures belong to, and the port on this server its page was read on. */
+  holderId: string;
+  port: number;
+  /** When the page was read. */
+  atMs: number;
+  requestsRunning: number | null;
+  requestsWaiting: number | null;
+  /**
+   * Tokens written and read per second over the time between the last two
+   * reads. Null on the first read and when the engine was started again in
+   * between.
+   */
+  tokensOutPerS: number | null;
+  tokensInPerS: number | null;
+  /** Mean time to first token, in seconds, of the requests whose first token came in that time; null when none did. */
+  firstTokenS: number | null;
+  /** KV-cache in use, in percent. */
+  cachePercent: number | null;
 };
 
 /**
@@ -156,11 +196,20 @@ export type HostRunUsage = {
  * is asked of a container runtime or a scheduler.
  *
  * The descriptive fields are the holder's as last seen (see HostHolder for
- * what may be in them and what never is).
+ * what may be in them and what never is); enginePort is the last one known.
  */
 export type HostRun = Pick<
   HostHolder,
-  "id" | "kind" | "container" | "account" | "own" | "engine" | "model" | "program" | "settings"
+  | "id"
+  | "kind"
+  | "container"
+  | "account"
+  | "own"
+  | "engine"
+  | "model"
+  | "program"
+  | "settings"
+  | "enginePort"
 > & {
   /** Every card it held memory on at some time, by position, ascending. */
   cards: number[];
@@ -210,13 +259,26 @@ export type HostRuns = {
 };
 
 /** What a series measures; the page picks the unit and the wording from it. */
-export type HostSeriesKind = "percent" | "bytes" | "watts" | "celsius" | "load";
+export type HostSeriesKind =
+  | "percent"
+  | "bytes"
+  | "watts"
+  | "celsius"
+  | "load"
+  /** Tokens per second. */
+  | "tokens"
+  /** A number of requests. */
+  | "requests"
+  | "seconds";
 
 /**
  * One line of history. Keys are stable and plain:
  *   gpu.<index>.util | gpu.<index>.mem | gpu.<index>.power | gpu.<index>.temp
  *   gpus.util (mean of the cards) | gpus.mem | gpus.power (sums) | gpus.temp (the hottest)
  *   host.cpu | host.mem | host.load
+ *   engine.<port>.out | engine.<port>.in (tokens per second) | engine.<port>.running |
+ *   engine.<port>.waiting (requests) | engine.<port>.first (seconds) | engine.<port>.cache (percent)
+ *   (<port>: the engine's port on this server, HostHolder's enginePort)
  */
 export type HostSeriesInfo = {
   key: string;
@@ -295,6 +357,14 @@ export type HostSummary =
        * An empty list is an answer: nothing holds memory on any card.
        */
       holders: HostHolders | null;
+      /**
+       * The engines' own figures, for the holders whose page was read at the
+       * newest list. Null when engines are not read on this server, and
+       * whenever holders is null. A holder without an entry has no figures:
+       * its engine is not one that is read, its port on this server is not
+       * known, or its page could not be read.
+       */
+      engines: HostEngineFigures[] | null;
       /** May this caller flip the quiet switch (owner or administrator)? */
       mayQuiet: boolean;
     };

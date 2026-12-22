@@ -13,7 +13,9 @@
 // next start; whether it could be written down is part of every answer.
 //
 // Every list of holders also goes into the record of runs (host-monitor-runs.ts),
-// which is kept in the same file.
+// which is kept in the same file. Where the setting allows it, the engines among
+// them are then asked for their own figures (host-monitor-engines.ts), under the
+// same switch.
 //
 // Nothing a provider, the store or a host read throws reaches the caller; it
 // is logged, and the figure is missing.
@@ -23,6 +25,12 @@ import * as os from "node:os";
 import { join } from "node:path";
 import { logFailure as logFailureLine, type FailureLogger } from "../failure-log";
 import { cpuUsagePercentBetween, sampleCpuTimes, type CpuTimes } from "./cpu-usage";
+import {
+  createEngineReader,
+  enginePortOf,
+  type EngineReader,
+  type FetchEnginePage,
+} from "./host-monitor-engines";
 import { createNvidiaSmiProvider, findNvidiaSmi } from "./host-monitor-nvidia";
 import { createHostRunsRecord, type HostRunsRecord } from "./host-monitor-runs";
 import {
@@ -32,10 +40,11 @@ import {
   createHostMonitorStore,
   type HostMonitorStore,
 } from "./host-monitor-store";
-import { createSyntheticGpuProvider } from "./host-monitor-synthetic";
+import { createSyntheticGpuProvider, syntheticEngineFigures } from "./host-monitor-synthetic";
 import type {
   GpuProvider,
   GpuReading,
+  HostEngineFigures,
   HostHistory,
   HostHolders,
   HostQuietResult,
@@ -49,6 +58,8 @@ import type {
 } from "./host-monitor-types";
 
 export type HostMonitorMode = "off" | "auto" | "synthetic";
+/** "auto": the pages of the engines that hold real cards are read. */
+export type HostMonitorEngines = "off" | "auto";
 
 export type HostMonitor = {
   readonly mode: HostMonitorMode;
@@ -217,12 +228,32 @@ function hostSeries(host: HostReading): Record<string, number | null> {
   };
 }
 
+/** The figures of one round, by the port of their engine. */
+function engineSeries(figures: HostEngineFigures[]): Record<string, number | null> {
+  const values: Record<string, number | null> = {};
+  for (const each of figures) {
+    values[`engine.${each.port}.out`] = each.tokensOutPerS;
+    values[`engine.${each.port}.in`] = each.tokensInPerS;
+    values[`engine.${each.port}.running`] = each.requestsRunning;
+    values[`engine.${each.port}.waiting`] = each.requestsWaiting;
+    values[`engine.${each.port}.first`] = each.firstTokenS;
+    values[`engine.${each.port}.cache`] = each.cachePercent;
+  }
+  return values;
+}
+
 const KIND_BY_ENDING: Record<string, HostSeriesKind> = {
   util: "percent",
   cpu: "percent",
   mem: "bytes",
   power: "watts",
   temp: "celsius",
+  out: "tokens",
+  in: "tokens",
+  running: "requests",
+  waiting: "requests",
+  first: "seconds",
+  cache: "percent",
 };
 
 /**
@@ -260,25 +291,32 @@ export function hostSeriesInfo(key: string, latest: Latest): HostSeriesInfo {
 const COVERED_PERCENT = 90;
 
 /**
- * What the cards of a run did between two moments, from the history. The
- * figures are the cards' own, whoever else held them. Two decimals are finer
- * than any of them.
+ * What the cards of a run did between two moments, and what the engine on
+ * enginePort wrote meanwhile, from the history. The cards' figures are their
+ * own, whoever else held them. Two decimals are finer than any of them.
  */
 export function hostRunUsage(
   store: Pick<HostMonitorStore, "figuresIn">,
   cards: number[],
   fromS: number,
   toS: number,
+  enginePort: number | null = null,
 ): HostRunUsage {
   const own = [...new Set(cards)];
   const keysOf = (figure: string) => own.map((index) => `gpu.${index}.${figure}`);
-  const found = store.figuresIn(["util", "power", "temp"].flatMap(keysOf), fromS, toS);
+  const tokensKey = `engine.${enginePort}.out`;
+  const found = store.figuresIn(
+    [...["util", "power", "temp"].flatMap(keysOf), ...(enginePort === null ? [] : [tokensKey])],
+    fromS,
+    toS,
+  );
   const known = (figure: string) => keysOf(figure).flatMap((key) => found.get(key) ?? []);
   const tidy = (value: number | null) => (value === null ? null : Math.round(value * 100) / 100);
 
   const util = known("util");
   const power = known("power");
   const temp = known("temp");
+  const tokens = enginePort === null ? undefined : found.get(tokensKey);
   const lengthS = Math.max(0, toS - fromS);
   // Decided in whole seconds, as coveredS is told: under this share of the length
   // it says that the energy of some card is not all there.
@@ -294,6 +332,8 @@ export function hostRunUsage(
     hottestC: temp.length === 0 ? null : Math.max(...temp.map(({ max }) => max)),
     coveredS: own.length === 0 ? 0 : Math.floor(Math.min(...powerCoverS)),
     lengthS,
+    tokensOut: tokens ? Math.round(tokens.avg * tokens.coveredS) : null,
+    tokensOutPerS: tidy(tokens?.avg ?? null),
   };
 }
 
@@ -395,6 +435,15 @@ export function createHostMonitor({
   clearRepeat = (timer) => clearInterval(timer as ReturnType<typeof setInterval>),
   stopWaitMs = 3_000,
   gpuProvider,
+  engines = "off",
+  createCardReader = ({ enginePorts }) => {
+    const binary = findNvidiaSmi();
+    return binary
+      ? createNvidiaSmiProvider({ binary, now, setTimer, clearTimer, system: { enginePorts } })
+      : null;
+  },
+  fetchEnginePage,
+  engineClock,
   readHost = createHostReader(),
   logFailure = logFailureLine,
   createStore = createHostMonitorStore,
@@ -411,14 +460,21 @@ export function createHostMonitor({
   stopWaitMs?: number;
   /** Left out: what the mode asks for. Null: no cards. */
   gpuProvider?: GpuProvider | null;
+  /** May the engines' pages be read? The example provider has figures of its own either way. */
+  engines?: HostMonitorEngines;
+  /** The reader of real cards, or null when there is none here. enginePorts: does it tell the engines' ports? */
+  createCardReader?: (opts: { enginePorts: boolean }) => GpuProvider | null;
+  fetchEnginePage?: FetchEnginePage;
+  /** For the time between two reads of a page: a clock that does not jump. */
+  engineClock?: () => number;
   readHost?: () => HostReading;
   logFailure?: FailureLogger;
   createStore?: typeof createHostMonitorStore;
 }): HostMonitor {
   function defaultProvider(): GpuProvider | null {
     if (mode === "synthetic") return createSyntheticGpuProvider({ now, setTimer, clearTimer });
-    const binary = mode === "auto" ? findNvidiaSmi() : null;
-    return binary ? createNvidiaSmiProvider({ binary, now, setTimer, clearTimer }) : null;
+    // Where engines are not read, nothing is read to find their pages either.
+    return mode === "auto" ? createCardReader({ enginePorts: engines === "auto" }) : null;
   }
   const provider = gpuProvider === undefined ? defaultProvider() : gpuProvider;
   // Unlike a sampling timer, these keep the process alive: the server's exit
@@ -439,6 +495,11 @@ export function createHostMonitor({
   let gpusAtMs: number | null = null;
   const holdersEveryMs = Math.max(HOLDERS_MIN_INTERVAL_MS, intervalMs);
   let holders: HostHolders | null = null;
+  const readsEngines = engines === "auto" && provider?.id === "nvidia-smi";
+  /** Lives as long as one run of the provider. */
+  let engineReader: EngineReader | null = null;
+  /** The newest round of figures; whether they still count: currentEngines. */
+  let engineFigures: HostEngineFigures[] = [];
   let runsRecord: HostRunsRecord | null = null;
   let savedCards: string | null = null;
   let error: string | null = null;
@@ -509,6 +570,7 @@ export function createHostMonitor({
     latest.gpus = latest.gpus.map(withoutReading);
     gpusAtMs = null;
     holders = null;
+    engineFigures = [];
     expectedSinceMs = now();
   }
 
@@ -518,12 +580,39 @@ export function createHostMonitor({
     return now() - holders.atMs > STALE_INTERVALS * holdersEveryMs ? null : holders;
   }
 
+  /** The figures of the holders that are known now, each while it can be true. */
+  function currentEngines(): HostEngineFigures[] | null {
+    const known = currentHolders();
+    if (!known || (!readsEngines && provider?.id !== "synthetic")) return null;
+    const here = new Set(known.list.map((holder) => holder.id));
+    return engineFigures.filter(
+      ({ holderId, atMs }) =>
+        here.has(holderId) && now() - atMs <= STALE_INTERVALS * holdersEveryMs,
+    );
+  }
+
+  function takeEngineFigures(figures: HostEngineFigures[]): void {
+    engineFigures = figures;
+    if (figures.length === 0) return;
+    record(Math.max(...figures.map((each) => each.atMs)), engineSeries(figures));
+  }
+
   function startProvider(cards: GpuProvider): void {
     phase = "running";
     dropReading();
     const run = ++providerRun;
     // A late word of a run that was asked to stop does not count.
     const current = () => phase === "running" && run === providerRun;
+    // A new one every time, so that no rate reaches over a pause.
+    const reader = readsEngines
+      ? createEngineReader({
+          fetchPage: fetchEnginePage,
+          now,
+          clock: engineClock,
+          maxWindowMs: STALE_INTERVALS * holdersEveryMs,
+        })
+      : null;
+    engineReader = reader;
     try {
       cards.start({
         intervalMs,
@@ -544,8 +633,19 @@ export function createHostMonitor({
         onHolders: (newest) => {
           if (!current()) return;
           holders = newest;
-          // A list that could not be read says nothing about any run.
-          if (newest) attempt("the runs were not recorded", () => runsRecord?.record(newest));
+          if (!newest) {
+            // Such a list says nothing about any run, and no engine is asked after it.
+            engineFigures = [];
+            return;
+          }
+          attempt("the runs were not recorded", () => runsRecord?.record(newest));
+          if (cards.id === "synthetic") return takeEngineFigures(syntheticEngineFigures(newest));
+          reader?.read(newest.list).then(
+            (figures) => {
+              if (figures && current()) takeEngineFigures(figures);
+            },
+            (err) => logFailure(LOG_TAG, "the engines' figures could not be read", err),
+          );
         },
       });
     } catch (err) {
@@ -570,6 +670,8 @@ export function createHostMonitor({
 
   function stopProvider(cards: GpuProvider): void {
     phase = "stopping";
+    engineReader?.stop();
+    engineReader = null;
     let ending: Promise<void>;
     try {
       ending = cards.stop();
@@ -657,9 +759,14 @@ export function createHostMonitor({
     return written ?? false;
   }
 
+  /** The engines' figures come with the lists of holders, not with every sample. */
+  // The engines are read with the holders, so their figures come as far apart as the lists.
+  const everyMsOf = (key: string, sampledEveryMs: number) =>
+    key.startsWith("engine.") ? Math.max(HOLDERS_MIN_INTERVAL_MS, sampledEveryMs) : sampledEveryMs;
+
   function openStore(): void {
     try {
-      store = createStore({ dir: stateDir, file, intervalMs, now });
+      store = createStore({ dir: stateDir, file, intervalMs, everyMsOf, now });
       const since = store.readState(QUIET_STATE_KEY);
       quietSinceMs = since === null ? null : Number(since) || now();
       storeIsFile = true;
@@ -674,7 +781,7 @@ export function createHostMonitor({
       }
       attempt("the open history could not be closed", () => store?.close());
       storeIsFile = false;
-      store = attempt("no history at all", () => createStore({ dir: null, intervalMs, now })) ?? null;
+      store = attempt("no history at all", () => createStore({ dir: null, intervalMs, everyMsOf, now })) ?? null;
     }
   }
 
@@ -687,9 +794,9 @@ export function createHostMonitor({
           store: opened,
           holdersEveryMs,
           now,
-          usageOf: ({ cards, firstSeenS }, untilS) =>
+          usageOf: (run, untilS) =>
             attempt("what a run used could not be worked out", () =>
-              hostRunUsage(opened, cards, firstSeenS, untilS),
+              hostRunUsage(opened, run.cards, run.firstSeenS, untilS, enginePortOf(run)),
             ) ?? null,
         }),
       ) ?? null;
@@ -753,6 +860,7 @@ export function createHostMonitor({
         totals: totalsOf(latest.gpus),
         host: latest.host ?? NO_HOST_READING,
         holders: currentHolders(),
+        engines: currentEngines(),
         mayQuiet,
       };
     },

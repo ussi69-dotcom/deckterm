@@ -102,6 +102,8 @@ const isTextOrNull = (value: unknown): value is string | null => value === null 
 const isFigureOrNull = (value: unknown): value is number | null =>
   value === null || Number.isFinite(value);
 const isCard = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 0;
+const isPortOrNull = (value: unknown): value is number | null =>
+  value === null || (Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 65_535);
 const isSetting = (value: any): value is HostRun["settings"][number] =>
   isText(value?.name) && isText(value?.value);
 
@@ -113,14 +115,18 @@ const isAmountOrNull = (value: unknown): value is number | null =>
 function usageOf(facts: any): HostRunUsage | null {
   if (typeof facts !== "object" || facts === null) return null;
   const { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS } = facts;
+  // A row from before the engines' figures were read has none of these two.
+  const { tokensOut = null, tokensOutPerS = null } = facts;
   const fits =
-    [utilPercent, powerW, energyWh, hottestC].every(isAmountOrNull) &&
+    [utilPercent, powerW, energyWh, hottestC, tokensOut, tokensOutPerS].every(isAmountOrNull) &&
     [coveredS, lengthS].every(isAmount) &&
     coveredS <= lengthS &&
     // A share of the whole, and energy is power over time: one is not there without the other.
     (utilPercent ?? 0) <= 100 &&
     (powerW === null) === (energyWh === null);
-  return fits ? { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS } : null;
+  return fits
+    ? { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS, tokensOut, tokensOutPerS }
+    : null;
 }
 
 /** A row as a run, field by field: nothing else in it gets any further. Null when it does not fit. */
@@ -134,12 +140,15 @@ function runOf(row: RunRow): HostRun | null {
   if (typeof facts !== "object" || facts === null) return null;
   const { kind, container, account, own, engine, model, program } = facts;
   const { settings, cards, startedAtS, peakMemoryBytes } = facts;
+  // A row from before the engines' ports on this server were told has none.
+  const { enginePort = null } = facts;
   if (
     (kind !== "container" && kind !== "process") ||
     ![container, account, engine, model, program].every(isTextOrNull) ||
     typeof own !== "boolean" ||
     !Array.isArray(settings) ||
     !settings.every(isSetting) ||
+    !isPortOrNull(enginePort) ||
     !Array.isArray(cards) ||
     !cards.every(isCard) ||
     !isFigureOrNull(startedAtS) ||
@@ -157,6 +166,7 @@ function runOf(row: RunRow): HostRun | null {
     model,
     program,
     settings: settings.map(({ name, value }) => ({ name, value })),
+    enginePort,
     cards,
     startedAtS,
     firstSeenS: row.firstSeenS,
@@ -309,10 +319,34 @@ function rawColumn(
   return column;
 }
 
+/**
+ * The column of a series that is recorded more rarely than the others: every
+ * figure also stands in the empty steps after it, for as long as the next one may
+ * take. Otherwise its line would be single points with holes between them.
+ */
+function carriedColumn(
+  column: Array<number | null>,
+  series: RawSeries | undefined,
+  t: number[],
+  everyMs: number,
+): Array<number | null> {
+  if (!series) return column;
+  const { at, values } = series;
+  const holdMs = Math.round(rawStepS(everyMs) * 1000);
+  let next = 0;
+  return column.map((value, step) => {
+    const start = Math.round(t[step]! * 1000);
+    while (next < at.length && at[next]! <= start) next++;
+    if (value !== null || next === 0 || start - at[next - 1]! > holdMs) return value;
+    return tidy(values[next - 1]!);
+  });
+}
+
 export function createHostMonitorStore({
   dir,
   file = HOST_MONITOR_FILE,
   intervalMs,
+  everyMsOf = (_key, sampledEveryMs) => sampledEveryMs,
   now = Date.now,
 }: {
   /** The folder of the file; null keeps everything in memory. */
@@ -320,6 +354,11 @@ export function createHostMonitorStore({
   file?: string;
   /** The configured time between two samples; the step of the raw hour follows it. */
   intervalMs: number;
+  /**
+   * The time between two samples of a series while the samples came that far
+   * apart, where it is longer than that.
+   */
+  everyMsOf?: (key: string, sampledEveryMs: number) => number;
   now?: () => number;
 }): HostMonitorStore {
   const db = openDatabase(dir, file);
@@ -478,7 +517,11 @@ export function createHostMonitorStore({
     const t = stepsUntil(now(), rangeS, stepS);
     const rawFromMs = Math.min(...series.map(({ at }) => at[0] ?? Infinity), Infinity);
     if (minutesReachFurther(keys, t[0]!, rawFromMs)) return null;
-    const columns = keys.map((key): Columns => ({ avg: rawColumn(raw.get(key), t, stepS, show) }));
+    const columns = keys.map((key): Columns => {
+      const column = rawColumn(raw.get(key), t, stepS, show);
+      const everyMs = everyMsOf(key, intervalMs);
+      return { avg: everyMs > intervalMs ? carriedColumn(column, raw.get(key), t, everyMs) : column };
+    });
     return { t, stepS, columns };
   }
 
@@ -520,7 +563,13 @@ export function createHostMonitorStore({
    * time that has passed in it and covers no more than that: its newest sample
    * stands for time that has not come yet.
    */
-  function tierFigures({ table, bucketS }: Tier, id: number, fromS: number, toS: number) {
+  function tierFigures(
+    { table, bucketS }: Tier,
+    key: string,
+    id: number,
+    fromS: number,
+    toS: number,
+  ) {
     const select = db.query<
       { covered: number | null; total: number; max: number },
       [number, number, number, number, number, number, number, number]
@@ -538,7 +587,7 @@ export function createHostMonitorStore({
       const rowsFromS = Math.max(fromS - bucketS + 1, i === 0 ? 0 : entry.sinceS);
       const rowsToS = Math.min(toS, intervals[i + 1]?.sinceS ?? toS);
       if (rowsFromS >= rowsToS) return [];
-      const everyS = entry.intervalMs / 1000;
+      const everyS = everyMsOf(key, entry.intervalMs) / 1000;
       const row = select.get(id, fromS, toS, bucketS, everyS, passedS, rowsFromS, rowsToS)!;
       return row.covered === null ? [] : [{ ...row, covered: row.covered }];
     });
@@ -594,8 +643,8 @@ export function createHostMonitorStore({
         const id = ids.get(key);
         if (id === undefined) continue;
         const parts = [
-          ...(borderS > fromS ? tierFigures(QUARTERS, id, fromS, borderS) : []),
-          ...(toS > borderS ? tierFigures(MINUTES, id, borderS, toS) : []),
+          ...(borderS > fromS ? tierFigures(QUARTERS, key, id, fromS, borderS) : []),
+          ...(toS > borderS ? tierFigures(MINUTES, key, id, borderS, toS) : []),
         ];
         if (parts.length === 0) continue;
         const covered = parts.reduce((sum, part) => sum + part.covered, 0);

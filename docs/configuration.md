@@ -106,6 +106,7 @@ What the server and its GPUs are doing, in the toolbar strip and over time
 |---|---|---|
 | `DECKTERM_HOST_MONITOR` | `off` | `off`: nothing is sampled and the page shows no GPU figures. `auto`: one sampler reads the server's own counters and, where `nvidia-smi` answers, the cards, and keeps a history in `host-monitor.sqlite` in the state folder. `synthetic`: example figures of four example cards, for development and tests, kept apart in `host-monitor-synthetic.sqlite`; never on a server whose figures matter. Owners and administrators read it; a development instance and the single-person tunnel mode let their one person read it. |
 | `DECKTERM_HOST_MONITOR_INTERVAL_MS` | `5000` | Time between two samples, from 1000 to 60000. Pages never cause a query of their own, so the number of open tabs does not matter. |
+| `DECKTERM_HOST_MONITOR_ENGINES` | `off` | `off`: no inference engine is ever asked for anything. `auto`: while the monitor reads real cards (`DECKTERM_HOST_MONITOR=auto`), the page of figures of every vLLM and SGLang engine that holds them is read, see below. It is off by default and separate from `DECKTERM_HOST_MONITOR`: switching the monitor on never makes it ask an engine. Any other value is a configuration problem: the server says so and does not start. |
 
 An owner or administrator can pause the card reader (`POST /api/host/quiet`): while paused, nothing queries the
 cards, the server's own counters keep being sampled, and the pause survives a restart. The answer and the summary
@@ -132,6 +133,22 @@ holders were not read (`unknown`: a pause, a restart, failed reads, the time bef
 those who may read the history. The record is in the same file as the history and causes no query of the cards. A run is
 kept for 30 days after its end, at most 5000 of them; its times are exact to one interval of the list, and a run
 shorter than that can be missed.
+
+With `DECKTERM_HOST_MONITOR_ENGINES=auto` the monitor also shows **what the engines do**: requests running and
+waiting, tokens per second written and read, the mean time to the first token and the share of the KV-cache in use
+(`docs/plans/2026-12-22-host-monitor-engines-design.md`). Right after each list of holders it sends one
+`GET http://127.0.0.1:<port>/metrics` to each vLLM and SGLang engine whose port on this server it can tell, with no key
+and no cookie, for at most 2 seconds and 2 MiB, never through a proxy and never following a redirect. An engine that
+shares the server's network is asked on its own port (its `--port`, or its default: vLLM 8000, SGLang 30000). For one
+in a container with a network of its own it is the port on which Docker's port forwarder (a `docker-proxy` process)
+listens for it on the local address or on all addresses; both are read from the process table, never from the container
+runtime. Only the wanted numbers are kept, no text of the page. SGLang has that page only when it was started with `--enable-metrics`. A pause
+stops these requests with the rest and abandons one that is under way. An engine has no figures when its page cannot be
+read, when its port on this server cannot be told (a container without a published port, one published only on another
+address or over IPv6, a runtime without that forwarder, a `--port` that is no port number, a settings file (`--config`) without a `--port`,
+a socket file in place of a port), when two holders have the
+same port and are not the processes of one engine (nobody knows then whose page it is), or when SGLang runs a pipeline
+of more than one stage. The example provider has example figures of its own and never sends a request.
 
 Legacy compatibility note:
 

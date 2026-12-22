@@ -29,6 +29,7 @@ const holder = (over: Partial<HostHolder> = {}): HostHolder => ({
   model: "example-org/example-model",
   program: "vllm",
   settings: [{ name: "port", value: "8000" }],
+  enginePort: 18_000,
   cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
   ...over,
 });
@@ -123,6 +124,7 @@ describe("a run", () => {
         model: "example-org/example-model",
         program: "vllm",
         settings: [{ name: "port", value: "8000" }],
+        enginePort: 18_000,
         cards: [0],
         startedAtS: S0 - 100,
         firstSeenS: S0,
@@ -171,6 +173,22 @@ describe("a run", () => {
     // Its oldest process went, the run is the same.
     h.list(30_000, holder({ startedAtS: S0 + 20, settings: [] }));
     expect(h.runs()).toMatchObject([{ startedAtS: S0 - 100, settings: [] }]);
+  });
+
+  test("keeps the newest port of its engine that was known, also over a restart of the server", () => {
+    const h = setup();
+    // The port forwarder of a container starts a moment after its first process.
+    h.list(0, holder({ enginePort: null }));
+    expect(h.runs()).toMatchObject([{ enginePort: null }]);
+    h.list(15_000, holder());
+    expect(h.runs()).toMatchObject([{ enginePort: 18_000 }]);
+    h.restart("crash");
+    expect(h.runs()).toMatchObject([{ enginePort: 18_000 }]);
+    h.list(30_000, holder({ enginePort: null }));
+    expect(h.runs()).toMatchObject([{ enginePort: 18_000 }]);
+    h.list(45_000, holder({ enginePort: 18_001 }));
+    h.list(60_000);
+    expect(h.runs()).toMatchObject([{ enginePort: 18_001, endedAtS: S0 + 60 }]);
   });
 
   test("keeps nothing of a holder outside the known fields", () => {
@@ -531,6 +549,8 @@ describe("what a run used", () => {
     hottestC: 70,
     coveredS: lengthS,
     lengthS,
+    tokensOut: 20 * lengthS,
+    tokensOutPerS: 20,
   });
   /** Tells every run's length, and remembers what it was asked. */
   function counted() {

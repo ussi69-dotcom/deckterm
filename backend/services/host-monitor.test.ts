@@ -25,7 +25,11 @@ import {
   HOST_MONITOR_SYNTHETIC_FILE,
   createHostMonitorStore,
 } from "./host-monitor-store";
-import { syntheticGpuReadings, syntheticHolders } from "./host-monitor-synthetic";
+import {
+  syntheticEngineFigures,
+  syntheticGpuReadings,
+  syntheticHolders,
+} from "./host-monitor-synthetic";
 
 // "auto" is only ever used here with a provider of the test's own (or null),
 // so that no test looks for a real card.
@@ -805,6 +809,7 @@ describe("who holds the cards", () => {
     model: null,
     program: "python",
     settings: [],
+    enginePort: null,
     cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
   };
   const listAt = (atMs: number, list: HostHolder[] = [holder]): HostHolders => ({ atMs, list });
@@ -919,6 +924,325 @@ describe("who holds the cards", () => {
   });
 });
 
+describe("the engines' own figures", () => {
+  const S0 = T0 / 1000;
+  const holder = (id: string, port: number, over: Partial<HostHolder> = {}): HostHolder => ({
+    id,
+    kind: "container",
+    container: id.slice(2),
+    account: "root",
+    own: false,
+    startedAtS: S0 - 60,
+    engine: "vLLM",
+    model: "example-org/example-model",
+    program: "vllm",
+    // The port inside its container: nobody asks that one.
+    settings: [{ name: "port", value: "8999" }],
+    enginePort: port,
+    cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
+    ...over,
+  });
+  const page = (tokens: number) =>
+    ["num_requests_running 4", "num_requests_waiting 1", "kv_cache_usage_perc 0.5", `generation_tokens_total ${tokens}`]
+      .map((line) => `vllm:${line}\n`)
+      .join("");
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  /** Pages with 100 tokens a second, by the test's clock; held back while hold is true. */
+  function engines(over: Partial<Parameters<typeof createHostMonitor>[0]> = {}) {
+    const fake = fakeProvider();
+    const requests: Array<{ port: number; signal: AbortSignal; answer: () => void }> = [];
+    const state = { hold: false, broken: false };
+    const h = setup({
+      gpuProvider: fake.provider,
+      engines: "auto",
+      engineClock: () => h.clock.deps.now() - T0,
+      fetchEnginePage: (port, signal) => {
+        const text = page((h.clock.deps.now() - T0) / 10);
+        return new Promise((resolve, reject) => {
+          const answer = () => (state.broken ? reject(new Error("broken")) : resolve(text));
+          requests.push({ port, signal, answer });
+          if (!state.hold) answer();
+        });
+      },
+      ...over,
+    });
+    const deliver = async (...list: HostHolder[]) => {
+      fake.deliverHolders({ atMs: h.clock.deps.now(), list });
+      await settle();
+    };
+    return { ...h, fake, requests, state, deliver };
+  }
+
+  test("off unless it is asked for: no request, and the summary says that nothing is read", async () => {
+    for (const over of [{ engines: undefined }, { engines: "off" as const }]) {
+      const h = engines(over);
+      await h.monitor.start();
+      await h.deliver(holder("c:a", 8000));
+      expect(h.summary().holders).not.toBeNull();
+      expect(h.summary().engines).toBeNull();
+      expect(h.requests).toEqual([]);
+      await h.monitor.stop();
+    }
+  });
+
+  test("the reader of real cards tells the engines' ports exactly when the engines are read", async () => {
+    for (const [engines, enginePorts] of [["auto", true], ["off", false], [undefined, false]] as const) {
+      const asked: unknown[] = [];
+      const h = setup({
+        gpuProvider: undefined,
+        engines,
+        createCardReader: (opts) => {
+          asked.push(opts.enginePorts);
+          return null;
+        },
+      });
+      expect(asked).toEqual([enginePorts]);
+      expect(h.summary().provider).toBe("none");
+    }
+    // The example provider reads no process at all.
+    setup({
+      mode: "synthetic",
+      gpuProvider: undefined,
+      engines: "auto",
+      createCardReader: () => {
+        throw new Error("no reader of real cards here");
+      },
+    });
+  });
+
+  test("an engine whose port on this server is not known is not asked, whatever its command line says", async () => {
+    const h = engines();
+    await h.monitor.start();
+    await h.deliver({ ...holder("c:a", 8000), enginePort: null });
+    expect(h.requests).toEqual([]);
+    expect(h.summary().engines).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("read right after each list, and at no other time", async () => {
+    const h = engines();
+    await h.monitor.start();
+    expect(h.summary().engines).toBeNull();
+    h.clock.advance(60_000);
+    expect(h.requests).toEqual([]);
+    await h.deliver(holder("c:a", 8000), holder("c:b", 8001, { engine: "llama.cpp" }));
+    expect(h.requests.map(({ port }) => port)).toEqual([8000]);
+    const first = {
+      holderId: "c:a",
+      port: 8000,
+      atMs: T0 + 60_000,
+      requestsRunning: 4,
+      requestsWaiting: 1,
+      tokensOutPerS: null,
+      tokensInPerS: null,
+      firstTokenS: null,
+      cachePercent: 50,
+    };
+    expect(h.summary().engines).toEqual([first]);
+    h.clock.advance(15_000);
+    expect(h.requests).toHaveLength(1);
+    await h.deliver(holder("c:a", 8000));
+    expect(h.summary().engines).toEqual([{ ...first, atMs: T0 + 75_000, tokensOutPerS: 100 }]);
+    await h.monitor.stop();
+    expect(h.summary().engines).toBeNull();
+  });
+
+  test("not known while the holders are not; none where no engine has a page", async () => {
+    const h = engines();
+    await h.monitor.start();
+    await h.deliver();
+    expect(h.summary().engines).toEqual([]);
+    await h.deliver(holder("c:a", 8000));
+    expect(h.summary().engines).toHaveLength(1);
+    h.fake.deliverHolders(null);
+    expect(h.summary().engines).toBeNull();
+    expect(h.requests).toHaveLength(1);
+    // The next list does not bring the old figures back.
+    h.state.hold = true;
+    await h.deliver(holder("c:a", 8000));
+    expect(h.summary().engines).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("during a round the figures of the last one stand, of those who are still there and not for ever", async () => {
+    const h = engines();
+    await h.monitor.start();
+    await h.deliver(holder("c:a", 8000), holder("c:b", 8001));
+    h.state.hold = true;
+    h.clock.advance(15_000);
+    await h.deliver(holder("c:b", 8001));
+    expect(h.summary().engines).toMatchObject([{ holderId: "c:b", atMs: T0 }]);
+    h.clock.advance(15_000);
+    await h.deliver(holder("c:b", 8001));
+    // The round has not ended: no second request to that engine.
+    expect(h.requests).toHaveLength(3);
+    h.clock.advance(15_001);
+    await h.deliver(holder("c:b", 8001));
+    expect(h.summary().engines).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("a page that fails takes its engine's figures away and reaches nobody", async () => {
+    const h = engines();
+    await h.monitor.start();
+    await h.deliver(holder("c:a", 8000));
+    h.state.broken = true;
+    h.clock.advance(15_000);
+    await h.deliver(holder("c:a", 8000));
+    expect(h.summary()).toMatchObject({ engines: [], error: null });
+    expect(h.summary().holders!.list).toHaveLength(1);
+    expect(h.failures).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("never asked in any state of the pause but off, and a request in flight is abandoned at once", async () => {
+    let end!: { ok: () => void; broken: () => void };
+    const h = engines();
+    h.fake.provider.stop = () =>
+      new Promise((resolve, reject) => {
+        end = { ok: resolve, broken: () => reject(new Error("broken stop")) };
+      });
+    await h.monitor.start();
+    h.state.hold = true;
+    await h.deliver(holder("c:a", 8000));
+    expect(h.requests).toHaveLength(1);
+    expect(h.requests[0]!.signal.aborted).toBe(false);
+
+    const pausing = h.monitor.setQuiet(true);
+    expect(h.requests[0]!.signal.aborted).toBe(true);
+    expect(h.summary()).toMatchObject({ quietState: "stopping", engines: null });
+    await h.deliver(holder("c:a", 8000));
+    end.broken();
+    expect((await pausing).quietState).toBe("failed");
+    await h.deliver(holder("c:a", 8000));
+    expect(h.summary().engines).toBeNull();
+    const again = h.monitor.setQuiet(true);
+    end.ok();
+    expect((await again).quietState).toBe("on");
+    await h.deliver(holder("c:a", 8000));
+    h.clock.advance(600_000);
+    // An answer that comes after all is not taken.
+    h.requests[0]!.answer();
+    await settle();
+    expect(h.summary().engines).toBeNull();
+    expect(h.requests).toHaveLength(1);
+    expect(h.monitor.history(["engine.8000.running"], 3600).series[0]!.avg.every((value) => value === null)).toBe(true);
+
+    // Resumed: a first read, with no rate over the pause.
+    h.state.hold = false;
+    await h.monitor.setQuiet(false);
+    expect(h.requests).toHaveLength(1);
+    await h.deliver(holder("c:a", 8000));
+    expect(h.requests).toHaveLength(2);
+    expect(h.summary().engines).toMatchObject([{ requestsRunning: 4, tokensOutPerS: null }]);
+
+    // The monitor's own stop abandons them too.
+    h.state.hold = true;
+    await h.deliver(holder("c:a", 8000));
+    const stopping = h.monitor.stop();
+    expect(h.requests[2]!.signal.aborted).toBe(true);
+    end.ok();
+    await stopping;
+    await h.deliver(holder("c:a", 8000));
+    expect(h.requests).toHaveLength(3);
+  });
+
+  test("a monitor that starts paused asks nothing", async () => {
+    const h = engines();
+    await h.monitor.start();
+    await h.monitor.setQuiet(true);
+    await h.monitor.stop();
+    const next = h.build();
+    await next.start();
+    h.clock.advance(60_000);
+    await settle();
+    expect(h.requests).toEqual([]);
+    await next.stop();
+  });
+
+  test("every round goes into the history, and a run is told what its engine wrote", async () => {
+    const h = engines();
+    await h.monitor.start();
+    for (let i = 0; i < 21; i++) {
+      h.fake.deliver([card(0)], h.clock.deps.now());
+      await h.deliver(holder("c:a", 8000), holder("c:b", 8001, { engine: "llama.cpp" }));
+      h.clock.advance(15_000);
+    }
+    const keys = ["out", "in", "running", "waiting", "first", "cache"].map((figure) => `engine.8000.${figure}`);
+    const { series } = h.monitor.history(keys, 240);
+    expect(series.map(({ kind, avg }) => [kind, [...new Set(avg)]])).toEqual([
+      ["tokens", [100]],
+      ["tokens", [null]],
+      ["requests", [4]],
+      ["requests", [1]],
+      ["seconds", [null]],
+      ["percent", [50]],
+    ]);
+    expect(h.monitor.history(["engine.8001.running"], 240).series[0]!.avg.every((value) => value === null)).toBe(true);
+
+    await h.deliver();
+    const [run, other] = h.monitor.runs(3600).runs;
+    // 315 seconds, and no rate from the first read.
+    expect(run!.usage!.lengthS).toBe(315);
+    expect(run!.usage!.tokensOutPerS).toBe(100);
+    expect(run!.usage!.tokensOut).toBeGreaterThanOrEqual(29_000);
+    expect(run!.usage!.tokensOut).toBeLessThanOrEqual(31_500);
+    expect(other!.usage).toMatchObject({ tokensOut: null, tokensOutPerS: null });
+    await h.monitor.stop();
+  });
+
+  test("a history that cannot be written is logged, and the figures are there", async () => {
+    const h = engines({
+      createStore: (opts) => {
+        const store = createHostMonitorStore({ ...opts, dir: null });
+        return {
+          ...store,
+          record: (atMs, values) => {
+            if ("engine.8000.out" in values) throw new Error("disk full");
+            store.record(atMs, values);
+          },
+        };
+      },
+    });
+    await h.monitor.start();
+    await h.deliver(holder("c:a", 8000));
+    expect(h.summary().engines).toHaveLength(1);
+    expect(h.failures).toEqual(["host-monitor: a sample was not recorded"]);
+    await h.monitor.stop();
+  });
+
+  test("the example provider has figures of its own and never asks, whatever the setting says", async () => {
+    for (const engines of ["off", "auto"] as const) {
+      const asked: number[] = [];
+      const h = setup({
+        mode: "synthetic",
+        gpuProvider: undefined,
+        engines,
+        stateDir: join(stateDir, engines),
+        fetchEnginePage: async (port) => {
+          asked.push(port);
+          return page(1);
+        },
+      });
+      await h.monitor.start();
+      expect(h.summary().engines).toEqual([]);
+      h.clock.advance(10 * 60_000);
+      await settle();
+      const at = T0 + 10 * 60_000;
+      const figures = syntheticEngineFigures({ atMs: at, list: syntheticHolders(at) });
+      expect(figures).toHaveLength(1);
+      expect(h.summary().engines).toEqual(figures);
+      const { avg } = h.monitor.history(["engine.8000.out"], 240).series[0]!;
+      expect(avg).not.toContain(null);
+      h.clock.advance(7 * 60_000);
+      expect(h.summary().engines).toEqual([]);
+      await h.monitor.stop();
+      expect(asked).toEqual([]);
+    }
+  });
+});
+
 describe("runs over time", () => {
   const S0 = T0 / 1000;
   const holder = (id: string): HostHolder => ({
@@ -932,6 +1256,7 @@ describe("runs over time", () => {
     model: "example-org/example-model",
     program: "vllm",
     settings: [],
+    enginePort: null,
     cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
   });
   /** One list every 15 seconds for as long as it says, the clock going with it. */
@@ -1048,6 +1373,14 @@ describe("runs over time", () => {
     expect(usage!.hottestC).toBeGreaterThan(70);
     // One that is still going has them so far.
     expect(runs.at(-1)!.usage!.energyWh).toBeGreaterThan(0);
+    // What its engine wrote while it served, eleven of its thirteen minutes. The
+    // example whose engine is never read has no tokens.
+    expect(usage!.tokensOutPerS).toBeGreaterThan(1_800);
+    expect(usage!.tokensOutPerS).toBeLessThan(2_400);
+    expect(usage!.tokensOut! / usage!.tokensOutPerS!).toBeGreaterThan(640);
+    expect(usage!.tokensOut! / usage!.tokensOutPerS!).toBeLessThan(680);
+    const other = runs.find((run) => run.engine === "llama.cpp")!;
+    expect(other.usage).toMatchObject({ tokensOut: null, tokensOutPerS: null });
     await h.monitor.stop();
     expect(existsSync(join(stateDir, HOST_MONITOR_FILE))).toBe(false);
   });
@@ -1135,6 +1468,8 @@ describe("what the cards of a run did", () => {
       hottestC: 75,
       coveredS: 60,
       lengthS: 120,
+      tokensOut: null,
+      tokensOutPerS: null,
     });
   });
 
@@ -1146,6 +1481,8 @@ describe("what the cards of a run did", () => {
       hottestC: null,
       coveredS: 60,
       lengthS: 120,
+      tokensOut: null,
+      tokensOutPerS: null,
     });
   });
 
@@ -1212,6 +1549,8 @@ describe("what the cards of a run did", () => {
       energyWh: null,
       hottestC: null,
       coveredS: 0,
+      tokensOut: null,
+      tokensOutPerS: null,
     };
     const usage = (cards: number[], fromS: number, toS: number) =>
       hostRunUsage(history(), cards, S0 + fromS, S0 + toS);
@@ -1220,6 +1559,20 @@ describe("what the cards of a run did", () => {
     expect(usage([0], -300, -200)).toEqual({ ...nothing, lengthS: 100 });
     expect(usage([0], 60, 60)).toEqual({ ...nothing, lengthS: 0 });
     expect(usage([0], 60, 0)).toEqual({ ...nothing, lengthS: 0 });
+  });
+
+  test("the tokens of its engine's port: their mean per second, times the seconds that are covered", () => {
+    const figuresIn = (keys: string[]) =>
+      new Map(
+        keys.flatMap((key) =>
+          key === "engine.8000.out" ? [[key, { avg: 33.336, max: 90, coveredS: 90 }]] : [],
+        ),
+      );
+    const usage = (port?: number | null) => hostRunUsage({ figuresIn }, [0], S0, S0 + 120, port);
+    expect(usage(8000)).toMatchObject({ tokensOut: 3000, tokensOutPerS: 33.34, lengthS: 120 });
+    for (const port of [8001, null, undefined]) {
+      expect(usage(port)).toMatchObject({ tokensOut: null, tokensOutPerS: null });
+    }
   });
 });
 
@@ -1484,6 +1837,12 @@ test("what a series measures, its top and the line worth drawing", () => {
   expect(facts("host.cpu")).toEqual(["percent", 100, null]);
   expect(facts("host.mem")).toEqual(["bytes", 64 * GIB, null]);
   expect(facts("host.load")).toEqual(["load", null, null]);
+  expect(facts("engine.8000.out")).toEqual(["tokens", null, null]);
+  expect(facts("engine.8000.in")).toEqual(["tokens", null, null]);
+  expect(facts("engine.8000.running")).toEqual(["requests", null, null]);
+  expect(facts("engine.8000.waiting")).toEqual(["requests", null, null]);
+  expect(facts("engine.8000.first")).toEqual(["seconds", null, null]);
+  expect(facts("engine.8000.cache")).toEqual(["percent", 100, null]);
   // A card that is not there: the kind is known, the rest is not.
   expect(facts("gpu.9.mem")).toEqual(["bytes", null, null]);
   expect(hostSeriesInfo("host.mem", { gpus: [], host: null }).top).toBeNull();

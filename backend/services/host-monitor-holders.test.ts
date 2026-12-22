@@ -2,7 +2,14 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { containerIn, engineOf, holdersOf, type CardProcess } from "./host-monitor-holders";
+import {
+  addressesIn,
+  containerIn,
+  engineOf,
+  holdersOf,
+  type CardProcess,
+  type HolderSystem,
+} from "./host-monitor-holders";
 
 // Every process here is a fixture in a temporary folder; the real process
 // table is never read.
@@ -59,12 +66,13 @@ const row = (gpuIndex: number, pid: number, over: Partial<CardProcess> = {}): Ca
   ...over,
 });
 
-const read = (rows: CardProcess[]) =>
+const read = (rows: CardProcess[], over: HolderSystem = {}) =>
   holdersOf(rows, {
     procRoot: join(root, "proc"),
     cgroupRoot: join(root, "cgroup"),
     passwdPath: join(root, "passwd"),
     ownUid: 1000,
+    ...over,
   });
 
 describe("the container of a process", () => {
@@ -118,6 +126,7 @@ describe("engines", () => {
         { name: "gpu-memory-utilization", value: "0.90" },
         { name: "port", value: "8000" },
       ],
+      port: 8000,
     };
     const args =
       "serve example-org/example-model --port 8000 --gpu-memory-utilization=0.90 --tensor-parallel-size 2";
@@ -132,6 +141,7 @@ describe("engines", () => {
       engine: "vLLM",
       model: "example-org/example-model",
       settings: [{ name: "dtype", value: "auto" }],
+      port: 8000,
     });
     expect(
       words("python3 -m sglang.launch_server --model-path example-org/example-model --tp-size 4 --mem-fraction-static 0.8"),
@@ -142,6 +152,7 @@ describe("engines", () => {
         { name: "tp", value: "4" },
         { name: "mem-fraction-static", value: "0.8" },
       ],
+      port: 30_000,
     });
     expect(words("python3 -m sglang.launch_server --model example-org/example-model")!.model).toBe(
       "example-org/example-model",
@@ -158,6 +169,7 @@ describe("engines", () => {
         { name: "parallel", value: "4" },
         { name: "batch-size", value: "512" },
       ],
+      port: null,
     });
   });
 
@@ -166,16 +178,19 @@ describe("engines", () => {
       engine: "TGI",
       model: "example-org/example-model",
       settings: [{ name: "num-shard", value: "2" }],
+      port: null,
     });
     expect(words("/usr/bin/ollama runner --model /x --port 1")).toEqual({
       engine: "Ollama",
       model: null,
       settings: [],
+      port: null,
     });
     expect(words("tritonserver --model-repository /x")).toEqual({
       engine: "Triton",
       model: null,
       settings: [],
+      port: null,
     });
   });
 
@@ -197,6 +212,7 @@ describe("engines", () => {
         engine: "vLLM",
         model: "example-org/example-model",
         settings: [{ name: "port", value: "8000" }],
+        port: 8000,
       });
     }
     // Which bare word is the model cannot be told, so none is shown.
@@ -216,6 +232,7 @@ describe("engines", () => {
       engine: "vLLM",
       model: "one",
       settings: [{ name: "port", value: "1" }],
+      port: 1,
     });
   });
 
@@ -269,8 +286,42 @@ describe("engines", () => {
       engine: "vLLM",
       model: "m".repeat(96),
       settings: [{ name: "served-model-name", value: "x".repeat(96) }],
+      port: 8000,
     });
     expect(engineOf(["vllm", "serve", "a\u001b[31m"])!.model).toBeNull();
+  });
+
+  test("the port an engine listens on: its flag's, else its default; not known when the flag says no port", () => {
+    expect(words("vllm serve m --port 65535")!.port).toBe(65_535);
+    expect(words("vllm serve m --port 1 --port 2")!.port).toBe(2);
+    for (const value of ["0", "65536", "-1", "8000.5", "8e3", "080", " 80", "80/x", "", "a\nb"]) {
+      expect([value, engineOf(["vllm", "serve", "m", "--port", value])!.port]).toEqual([value, null]);
+    }
+    for (const line of ["vllm serve m --port", "vllm serve m --port --dtype auto", "vllm serve m --port="]) {
+      expect([line, words(line)!.port]).toEqual([line, null]);
+    }
+    // Nobody confirmed a default of the others.
+    expect(words("llama-server -m m.gguf")!.port).toBeNull();
+    expect(words("llama-server -m m.gguf --port 8080")!.port).toBe(8080);
+    expect(words("text-generation-launcher --model-id m")!.port).toBeNull();
+  });
+
+  test("a port that may stand elsewhere is not known: a settings file without --port, a socket file with or without it", () => {
+    expect(words("vllm serve m --config serve.yaml")!.port).toBeNull();
+    expect(words("vllm serve m --config=serve.yaml")!.port).toBeNull();
+    expect(words("vllm serve m --config serve.yaml --port 8003")!.port).toBe(8003);
+    expect(words("vllm serve m --port 8003 --config serve.yaml")!.port).toBe(8003);
+    expect(words("vllm serve m --uds /run/engine.sock")!.port).toBeNull();
+    expect(words("vllm serve m --uds /run/engine.sock --port 8003")!.port).toBeNull();
+    expect(words("python3 -m sglang.launch_server --model-path m --config serve.yaml")!.port).toBeNull();
+    expect(words("python3 -m sglang.launch_server --model-path m --config serve.yaml --port 30001")!.port).toBe(30_001);
+    // Of an engine without such a flag the word says nothing.
+    expect(words("llama-server -m m.gguf --port 8080 --uds x")!.port).toBe(8080);
+  });
+
+  test("of a command line that was cut the default is no answer: the flag may stand behind the cut", () => {
+    expect(engineOf(["vllm", "serve", "m"], { cut: true })!.port).toBeNull();
+    expect(engineOf(["vllm", "serve", "m", "--port", "80"], { cut: true })!.port).toBe(80);
   });
 
   test.each([
@@ -337,6 +388,7 @@ describe("a process outside a container", () => {
         model: null,
         program: "python3",
         settings: [],
+        enginePort: null,
         cards: [
           { index: 1, memoryUsedBytes: null, processes: 1 },
           { index: 3, memoryUsedBytes: 2 * GIB, processes: 1 },
@@ -391,6 +443,7 @@ describe("a process outside a container", () => {
         model: null,
         program: null,
         settings: [],
+        enginePort: null,
         cards: [{ index: 0, memoryUsedBytes: 2 * GIB, processes: 1 }],
       },
       expect.objectContaining({ id: "p:99:?", program: "python3" }),
@@ -475,6 +528,7 @@ describe("a container", () => {
         model: "example-org/example-model",
         program: "VLLM::Worker_TP0",
         settings: [{ name: "tensor-parallel-size", value: "2" }],
+        enginePort: null,
         cards: [
           { index: 0, memoryUsedBytes: 2 * GIB, processes: 1 },
           // One of the two is not known, so the sum is not either.
@@ -557,6 +611,247 @@ describe("a container", () => {
     expect((await read([row(0, 500)]))[0]!.engine).toBeNull();
     put(`cgroup${cgroup}/cgroup.procs`, pids.slice(0, 64).join("\n"));
     expect((await read([row(0, 500)]))[0]!.engine).toBe("Ollama");
+  });
+});
+
+describe("the port of an engine on this server", () => {
+  const SERVER = ["192.0.2.10", "198.51.100.1"];
+  const INSIDE = ["198.51.100.2"];
+  const cgroup = `/system.slice/docker-${ID_A}.scope`;
+  const ENGINE = ["vllm", "serve", "example-model"];
+
+  /** A network's table as the kernel prints it: each address twice, with the routes and the loopback around it. */
+  const tableOf = (addresses: string[]) => {
+    const leaves = addresses.map(
+      (address) => `           |-- ${address}\n              /32 host LOCAL\n`,
+    );
+    const part = [
+      "  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n",
+      "     +-- 198.51.100.0/24 2 0 2\n        |-- 198.51.100.0\n           /24 link UNICAST\n",
+      ...leaves,
+      "        |-- 198.51.100.255\n           /32 link BROADCAST\n",
+      "     +-- 127.0.0.0/8 2 0 2\n        |-- 127.0.0.0\n           /8 host LOCAL\n",
+      "        |-- 127.0.0.1\n           /32 host LOCAL\n        |-- 127.0.0.53\n           /32 host LOCAL\n",
+    ].join("");
+    return `Main:\n${part}Local:\n${part}`;
+  };
+  const network = (of: number | "self", addresses: string[]) =>
+    put(`proc/${of}/net/fib_trie`, tableOf(addresses));
+
+  type Flags = Record<string, string | null>;
+  /** A port forwarder; a flag that is null is left out. */
+  function addForwarder(
+    pid: number,
+    flags: Flags = {},
+    { uid = 0, comm = "docker-proxy", argv }: { uid?: number; comm?: string; argv?: string[] } = {},
+  ) {
+    const all: Flags = {
+      proto: "tcp",
+      "host-ip": "127.0.0.1",
+      "host-port": "18000",
+      "container-ip": INSIDE[0]!,
+      "container-port": "8000",
+      ...flags,
+    };
+    const pairs = Object.entries(all).flatMap(([name, value]) => (value === null ? [] : [`-${name}`, value]));
+    addProcess(pid, { argv: argv ?? ["/usr/bin/docker-proxy", ...pairs, "-use-listen-fd"], uid, comm });
+    put(`proc/${pid}/comm`, `${comm}\n`);
+  }
+  /** An engine whose first process is its container's first, and a renamed worker that holds the card. */
+  function addContainer(argv = ENGINE, { pid = 100, id = ID_A, addresses = INSIDE } = {}) {
+    const group = cgroup.replace(ID_A, id);
+    addProcess(pid, { argv, uid: 0, cgroup: group, comm: "vllm" });
+    addProcess(pid + 1, { argv: ["VLLM::Worker_TP0", ""], uid: 0, ppid: pid, cgroup: group, comm: "worker" });
+    put(`cgroup${group}/cgroup.procs`, `${pid}\n${pid + 1}\n`);
+    network(pid, addresses);
+  }
+  const portsOf = async (rows: CardProcess[], over: HolderSystem = {}) =>
+    (await read(rows, { enginePorts: true, ...over })).map((holder) => holder.enginePort);
+  const portOf = async () => (await portsOf([row(0, 101)]))[0];
+
+  beforeEach(() => network("self", SERVER));
+
+  test("the addresses of a network, without the loopback, each once", () => {
+    expect([...addressesIn(tableOf(SERVER))].sort()).toEqual([...SERVER].sort());
+    expect([...addressesIn("")]).toEqual([]);
+    expect([...addressesIn("|-- 192.0.2.300x\n   /32 host LOCAL\n   /32 host LOCAL\n")]).toEqual([]);
+    // The server's or its neighbour's: only the entries that are its own count.
+    expect([...addressesIn("|-- 192.0.2.1\n   /32 link UNICAST\n|-- 192.0.2.2\n   /32 host LOCAL\n")]).toEqual(["192.0.2.2"]);
+  });
+
+  test("on the server's network it is the engine's own: from its flag, or its default", async () => {
+    // The order of the addresses says nothing.
+    network(100, [...SERVER].reverse());
+    addProcess(100, { argv: [...ENGINE, "--port", "9000"] });
+    addProcess(101, { argv: ["VLLM::Worker_TP0"], ppid: 100 });
+    // Somebody else's forwarder is no matter here.
+    addForwarder(300, { "container-port": "9000", "container-ip": SERVER[0]! });
+    expect(await portOf()).toBe(9000);
+    addProcess(100, { argv: ENGINE });
+    expect(await portOf()).toBe(8000);
+    addProcess(100, { argv: ["python3", "-m", "sglang.launch_server", "--model-path", "example-model"] });
+    expect(await portOf()).toBe(30_000);
+    addProcess(100, { argv: ["llama-server", "-m", "example.gguf", "--port", "8080"] });
+    expect(await portOf()).toBe(8080);
+    for (const argv of [["llama-server", "-m", "example.gguf"], [...ENGINE, "--port", "0"], [...ENGINE, "--port"], ["python", "train.py"]]) {
+      addProcess(100, { argv });
+      expect([argv, await portOf()]).toEqual([argv, null]);
+    }
+  });
+
+  test("a container on the server's network: the engine's own as well", async () => {
+    addContainer([...ENGINE, "--port", "9000"], { addresses: SERVER });
+    expect(await portOf()).toBe(9000);
+  });
+
+  test("a container with a network of its own: the port its forwarder has on the server", async () => {
+    addContainer();
+    addForwarder(300);
+    expect(await portsOf([row(0, 101)])).toEqual([18_000]);
+    // Also where it listens on every address, and with its flags in another order.
+    addForwarder(300, { "host-ip": "0.0.0.0", "host-port": "8000" });
+    expect(await portOf()).toBe(8000);
+    addForwarder(300, {}, {
+      argv: "/usr/bin/docker-proxy -use-listen-fd -container-port 8000 -host-port 65535 -container-ip 198.51.100.2 -host-ip 127.0.0.1 -proto tcp".split(" "),
+    });
+    expect(await portOf()).toBe(65_535);
+    // The engine's own port is the one inside.
+    addContainer([...ENGINE, "--port", "9000"]);
+    expect(await portOf()).toBeNull();
+    addForwarder(300, { "container-port": "9000" });
+    expect(await portOf()).toBe(18_000);
+  });
+
+  test("of several forwarders that fit the lowest port, whoever comes first", async () => {
+    addContainer();
+    addForwarder(300, { "host-port": "18001" });
+    addForwarder(301, { "host-port": "9100", "host-ip": "0.0.0.0" });
+    addForwarder(302, { "host-port": "18002" });
+    // Lower ones that do not fit.
+    addForwarder(303, { "host-port": "80", "container-port": "80" });
+    addForwarder(304, { "host-port": "81", "container-ip": "198.51.100.3" });
+    expect(await portOf()).toBe(9100);
+  });
+
+  test("any address of its network will do", async () => {
+    addContainer(ENGINE, { addresses: ["203.0.113.5", "198.51.100.2"] });
+    addForwarder(300);
+    expect(await portOf()).toBe(18_000);
+  });
+
+  test("not known without a forwarder that fits", async () => {
+    addContainer();
+    expect(await portOf()).toBeNull();
+    const others: Array<[Flags, Parameters<typeof addForwarder>[2]?]> = [
+      [{ "container-ip": "198.51.100.3" }],
+      [{ "container-port": "8001" }],
+      [{ proto: "udp" }],
+      [{ "host-ip": "192.0.2.10" }],
+      [{ "host-ip": "::" }],
+      ...["0", "65536", "080", "x", "", "8000-8010"].map((port): [Flags] => [{ "host-port": port }]),
+      [{ "container-port": "8000x" }],
+      ...["proto", "host-ip", "host-port", "container-ip", "container-port"].map((flag): [Flags] => [{ [flag]: null }]),
+      [{}, { uid: 1000 }],
+      [{}, { comm: "docker-proxy2" }],
+      [{}, { comm: "proxy" }],
+      [{}, { comm: "docker-proxy\nx" }],
+      [{}, { argv: [] }],
+      [{}, { argv: ["/usr/bin/docker-proxy -proto tcp -host-ip 127.0.0.1 -host-port 1 -container-ip 198.51.100.2 -container-port 8000"] }],
+    ];
+    for (const [flags, more] of others) {
+      addForwarder(300, flags, more);
+      expect([flags, more, await portOf()]).toEqual([flags, more, null]);
+    }
+    addForwarder(300);
+    expect(await portOf()).toBe(18_000);
+    // One that has ended meanwhile, and one whose account cannot be read.
+    rmSync(join(root, "proc/300/cmdline"));
+    expect(await portOf()).toBeNull();
+    addForwarder(300);
+    rmSync(join(root, "proc/300/status"));
+    expect(await portOf()).toBeNull();
+  });
+
+  test("not known while a network cannot be read, says nothing of the server's own, or is cut", async () => {
+    addContainer(ENGINE, { addresses: SERVER });
+    addForwarder(300, { "container-ip": SERVER[0]! });
+    expect(await portOf()).toBe(8000);
+    const filler = " ".repeat(1023) + "\n";
+    for (const of of ["100", "self"]) {
+      const path = `proc/${of}/net/fib_trie`;
+      rmSync(join(root, path));
+      expect([of, await portOf()]).toEqual([of, null]);
+      put(path, tableOf(SERVER) + filler.repeat(1024));
+      expect([of, await portOf()]).toEqual([of, null]);
+      put(path, tableOf([]));
+      expect([of, await portOf()]).toEqual([of, null]);
+      put(path, tableOf(SERVER));
+    }
+    // No address on either side is not "the same network".
+    network(100, []);
+    network("self", []);
+    expect(await portOf()).toBeNull();
+  });
+
+  test("the network is that of the engine's own process, not of the one that holds the card", async () => {
+    addContainer();
+    addForwarder(300);
+    network(101, SERVER);
+    expect(await portOf()).toBe(18_000);
+  });
+
+  test("two containers, each with its own forwarder; a plain program has none", async () => {
+    addContainer();
+    addContainer(ENGINE, { pid: 200, id: ID_B, addresses: ["198.51.100.3"] });
+    addProcess(400);
+    network(400, SERVER);
+    addForwarder(300);
+    addForwarder(301, { "container-ip": "198.51.100.3", "host-port": "18001" });
+    expect(await portsOf([row(0, 101), row(1, 201), row(2, 400)])).toEqual([18_000, 18_001, null]);
+  });
+
+  test("nothing but the number leaves: no address, no word of the forwarder", async () => {
+    addContainer();
+    addForwarder(300);
+    const [holder] = await read([row(0, 101)], { enginePorts: true });
+    expect(holder!.enginePort).toBe(18_000);
+    expect(JSON.stringify(holder)).not.toMatch(/172\.17|docker-proxy|192\.0/);
+    const [without] = await read([row(0, 101)]);
+    expect(holder).toEqual({ ...without!, enginePort: 18_000 });
+  });
+
+  test("unless it is asked for, it is not known and none of those files is opened", async () => {
+    addContainer();
+    addContainer(ENGINE, { pid: 200, id: ID_B, addresses: SERVER });
+    addForwarder(300);
+    const rows = [row(0, 101), row(1, 201)];
+    expect(await portsOf(rows)).toEqual([18_000, 8000]);
+    // A pipe without a writer in the place of each: whoever opens one hangs.
+    for (const path of ["100/net/fib_trie", "200/net/fib_trie", "self/net/fib_trie", "300/comm", "300/cmdline", "300/status"]) {
+      rmSync(join(root, "proc", path));
+      expect(Bun.spawnSync(["mkfifo", join(root, "proc", path)]).exitCode).toBe(0);
+    }
+    for (const over of [{}, { enginePorts: false }]) {
+      expect((await read(rows, over)).map((holder) => holder.enginePort)).toEqual([null, null]);
+    }
+  });
+
+  test("the forwarders are looked for only when a holder needs one", async () => {
+    addContainer(ENGINE, { addresses: SERVER });
+    addProcess(400);
+    addForwarder(300);
+    rmSync(join(root, "proc/300/comm"));
+    expect(Bun.spawnSync(["mkfifo", join(root, "proc/300/comm")]).exitCode).toBe(0);
+    expect(await portsOf([row(0, 101), row(1, 400)])).toEqual([8000, null]);
+    // Nor for an engine whose own port is not known.
+    addContainer([...ENGINE, "--port", "x"]);
+    expect(await portOf()).toBeNull();
+  });
+
+  test("a command line that was cut names no default port", async () => {
+    addProcess(100, { argv: [...ENGINE, "--other", "x".repeat(16 * 1024), "--port", "9000"] });
+    network(100, SERVER);
+    expect(await portsOf([row(0, 100)])).toEqual([null]);
   });
 });
 
