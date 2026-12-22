@@ -14,7 +14,7 @@
   // The most keys one history request may name.
   const KEYS_PER_REQUEST = 16;
   // From here on, memory in use on a card without a listed process is not the
-  // driver's own share any more: such a card is not called free.
+  // driver's own share any more.
   const UNEXPLAINED_MEMORY_BYTES = GIB;
   // Missed polls in a row before the figures on screen are called old, as in
   // the toolbar's GPU group.
@@ -599,20 +599,21 @@
 
   // The line in a card's tile, its full text and the words for a screen reader;
   // null when the server does not say. missing: the card is not in the reading,
-  // so a list without it does not make it free. memoryUsedBytes: what the card
-  // itself reports, or null.
-  function holderLine(holders, index, { missing = false, memoryUsedBytes = null } = {}) {
+  // so a list without it does not make it free. memoryUsedBytes, utilPercent:
+  // what the card itself reports, or null. The list is read less often than
+  // these figures, so a card they show in use is not called free either.
+  function holderLine(holders, index, { missing = false, memoryUsedBytes = null, utilPercent = null } = {}) {
     if (holders === undefined) return null;
     const own = holdersOf(holders).filter((holder) => cardsHeld(holder).some((held) => held.index === index));
     if (own.length === 0) {
       if (holders === null || missing) {
         return { text: NOT_REPORTED, title: "", spoken: `held by ${NOT_REPORTED}` };
       }
-      if (known(memoryUsedBytes) !== null && memoryUsedBytes >= UNEXPLAINED_MEMORY_BYTES) {
+      if ((known(memoryUsedBytes) ?? 0) >= UNEXPLAINED_MEMORY_BYTES || (known(utilPercent) ?? 0) > 0) {
         return {
           text: "No process listed",
-          title: "The driver reports memory in use on this card but names no process.",
-          spoken: "memory in use, but the driver names no process",
+          title: "This card is in use, but no process is listed for it.",
+          spoken: "in use, but no process is listed",
         };
       }
       return { text: "Free", title: "", spoken: "free" };

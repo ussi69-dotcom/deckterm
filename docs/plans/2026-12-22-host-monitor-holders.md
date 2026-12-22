@@ -33,12 +33,18 @@ Design: [2026-12-22-host-monitor-holders-design.md](2026-12-22-host-monitor-hold
 
 ## Decided while building
 
-- **A bare word after a flag that is not in the list is never taken for the model.** In `vllm serve --some-flag
-  VALUE model` the value could be a key, so the model is then "not known" instead of a guess.
+- **A model without a flag is taken only right after the command** (`vllm serve model ...`). In any other
+  order a bare word could be the value of a flag that is not in the list, a key for example, so the model then
+  comes from its flag or is "not known". An explicit model flag wins.
+- **An engine is recognised only at the start of a command line**, not from the same words among another
+  program's arguments.
 - **A row of the process list that cannot be read makes the whole list "not known".** Dropping the row would show
   a busy card as free.
-- **"Free" is said only for a card that also reports almost no memory in use.** With a gigabyte or more in use and
-  no process named by the driver, the tile says "No process listed".
+- **"Free" is said only for a card whose own figures agree**: under a gigabyte in use and no busy share. Otherwise
+  the tile says "No process listed", because the list is read less often than the figures.
+- **A card's memory is "not known" when one of the holder's processes on it does not report its share**; a partial
+  sum would be too small.
+- **Two control groups that carry the same container id are two holders.**
 - **The tile shows a model without its prefix** (what stands before the last "/"); the table has the full name.
 - **Settings have a column of their own only on a wide window**, and sit on a second line of the row otherwise.
 - **The example holders keep their ids through every cycle**, although a real holder gets a new one when it is

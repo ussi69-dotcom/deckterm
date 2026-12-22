@@ -606,7 +606,7 @@ describe("who holds the cards", () => {
       ...overrides,
     });
   // What the driver itself keeps on a card nobody uses.
-  const gpus = range(4, (index) => card(index, { memoryUsedBytes: 0.4 * GIB }));
+  const gpus = range(4, (index) => card(index, { utilPercent: 0, memoryUsedBytes: 0.4 * GIB }));
   const held = (...list) => reply(200, answer({ gpus, holders: { atMs: START_MS, list } }));
   const notKnown = reply(200, answer({ gpus, holders: null }));
   const lines = ({ all }) => all("tile-holder").map((el) => el.textContent);
@@ -653,13 +653,13 @@ describe("who holds the cards", () => {
     }
   });
 
-  test("memory in use without a process: the tile says so instead of Free", async () => {
-    const used = [card(0, { memoryUsedBytes: 44 * GIB }), gpus[1]];
+  test("memory in use or a busy card without a process: the tile says so instead of Free", async () => {
+    const used = [{ ...gpus[0], memoryUsedBytes: 44 * GIB }, gpus[1], { ...gpus[2], utilPercent: 95 }];
     const page = harness({ summaries: [reply(200, answer({ gpus: used, holders: { atMs: START_MS, list: [] } }))] });
     await page.open();
-    expect(lines(page)).toEqual(["No process listed", "Free"]);
-    expect(page.all("tile-holder")[0].title).toBe("The driver reports memory in use on this card but names no process.");
-    expect(page.all("tile")[0].getAttribute("aria-label")).toContain(", memory in use, but the driver names no process.");
+    expect(lines(page)).toEqual(["No process listed", "Free", "No process listed"]);
+    expect(page.all("tile-holder")[2].title).toBe("This card is in use, but no process is listed for it.");
+    expect(page.all("tile")[2].getAttribute("aria-label")).toContain(", in use, but no process is listed.");
   });
 
   test("a refresh keeps the rows and changes only their text", async () => {

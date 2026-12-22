@@ -679,6 +679,7 @@
         const holder = data.holderLine(summary?.holders, tile.index, {
           missing: !reported.has(tile.index),
           memoryUsedBytes: reported.get(tile.index)?.memoryUsedBytes,
+          utilPercent: reported.get(tile.index)?.utilPercent,
         });
         write(shown.busy, tile.busy.text);
         write(shown.memory, tile.memory.text);

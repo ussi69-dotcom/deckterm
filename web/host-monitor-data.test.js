@@ -637,19 +637,24 @@ describe("who holds a card, in a tile's line", () => {
     expect(text(holders(holder()), 1)).toBe("vLLM · example-model-70b");
   });
 
-  test("memory in use that no listed process holds is not called free", () => {
-    const withMemory = (memoryUsedBytes) => holderLine(holders(), 0, { memoryUsedBytes });
-    for (const little of [null, 0, GIB - 1]) expect(withMemory(little).text).toBe("Free");
-    for (const much of [GIB, 44 * GIB]) {
-      expect(withMemory(much)).toEqual({
+  test("a card in use that no listed process holds is not called free", () => {
+    const reports = (memoryUsedBytes, utilPercent) => holderLine(holders(), 0, { memoryUsedBytes, utilPercent });
+    for (const memory of [undefined, null, 0, GIB - 1]) {
+      for (const busy of [undefined, null, 0]) expect(reports(memory, busy).text).toBe("Free");
+    }
+    // Memory alone, both, and busy alone: the list is read less often than the
+    // figures, so it may be older than the work.
+    for (const [memory, busy] of [[GIB, 0], [44 * GIB, null], [44 * GIB, 95], [GIB / 2, 95], [null, 1]]) {
+      expect(reports(memory, busy)).toEqual({
         text: "No process listed",
-        title: "The driver reports memory in use on this card but names no process.",
-        spoken: "memory in use, but the driver names no process",
+        title: "This card is in use, but no process is listed for it.",
+        spoken: "in use, but no process is listed",
       });
     }
     // A listed holder and a list that is not known come first.
-    expect(text(holders(holder()), 0, { memoryUsedBytes: 44 * GIB })).toBe("vLLM · example-model-70b");
-    expect(text(null, 0, { memoryUsedBytes: 44 * GIB })).toBe("n/a");
+    const inUse = { memoryUsedBytes: 44 * GIB, utilPercent: 95 };
+    expect(text(holders(holder()), 0, inUse)).toBe("vLLM · example-model-70b");
+    expect(text(null, 0, inUse)).toBe("n/a");
   });
 
   test("the tile names the model without what stands before its last slash", () => {

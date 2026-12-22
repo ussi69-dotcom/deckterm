@@ -517,6 +517,8 @@ describe("who holds the cards", () => {
       exit: (code?: number) => void;
     }> = [];
     const reader = { signals: [] as string[], exit: () => {} };
+    /** How often the reading of facts about processes began. */
+    const facts = { begun: 0 };
     const spawn: SpawnFn = (argv, options) => {
       const repeating = argv.includes("-lms");
       if (!repeating && failStarts-- > 0) throw new Error("no such file");
@@ -558,7 +560,10 @@ describe("who holds the cards", () => {
       binary: "/opt/example/reader",
       spawn,
       system: {
-        procRoot: join(folder, "proc"),
+        get procRoot() {
+          facts.begun++;
+          return join(folder, "proc");
+        },
         cgroupRoot: join(folder, "cgroup"),
         passwdPath: join(folder, "passwd"),
       },
@@ -605,7 +610,7 @@ describe("who holds the cards", () => {
       await until(() => runs.length + seen.length > before);
       await settle();
     };
-    return { provider, runs, reader, timers, seen, errors, start, advance, until, answer };
+    return { provider, runs, reader, facts, timers, seen, errors, start, advance, until, answer };
   }
 
   test("nobody asked: no second query of the cards", async () => {
@@ -682,7 +687,7 @@ describe("who holds the cards", () => {
     await h.answer(MAP_ANSWER);
     expect(h.seen[0]!.list[0]!.cards[0]!.index).toBe(1);
 
-    for (const id of ["GPU-cccc", "[N/A]"]) {
+    for (const id of ["GPU-cccc", "[N/A]", "[Not Supported]", "two words", ""]) {
       await h.advance(EVERY);
       await h.answer(`${id}, 42, 1, x\n`);
       await h.answer(MAP_ANSWER);
@@ -718,9 +723,9 @@ describe("who holds the cards", () => {
     h.start();
     await h.answer("a warning\n" + MAP_ANSWER);
     // The last row counts without a line break too.
-    await h.answer("WARNING: something\nGPU-aaaa, 42, 1, x\nGPU-bbbb, 43, 1, x");
+    await h.answer("WARNING: something, or, other, thing\nGPU-aaaa, 42, 1, x\nGPU-bbbb, 43, 1, x");
     expect(h.seen[0]!.list).toHaveLength(2);
-    for (const broken of ["GPU-aaaa, [N/A], 1, x\n", "GPU-aaaa,\n", "GPU-aaaa, 42\n", `GPU-aaaa, 42, 1, ${"x".repeat(9_000)}`]) {
+    for (const broken of ["GPU-aaaa, [N/A], 1, x\n", "GPU-aaaa,\n", "GPU-aaaa , [N/A], 1, x\n", "[N/A], [N/A], 1, x\n", "GPU-aaaa, 0, 1, x\n", "GPU-aaaa, 42\n", `GPU-aaaa, 42, 1, ${"x".repeat(9_000)}`]) {
       await h.advance(EVERY);
       await h.answer("GPU-aaaa, 42, 1, x\n" + broken);
       expect(h.seen.at(-1)).toBeNull();
@@ -779,6 +784,29 @@ describe("who holds the cards", () => {
     expect(h.runs).toHaveLength(1);
     expect(h.seen).toEqual([]);
     expect(h.errors).toEqual([]);
+  });
+
+  test("a stop just after the list came back begins no read of the processes", async () => {
+    const h = holdersHarness();
+    h.start();
+    await h.answer(MAP_ANSWER);
+    h.runs.at(-1)!.answer("GPU-aaaa, 42, 1, x\n");
+    await h.provider.stop();
+    await settle();
+    expect(h.facts.begun).toBe(0);
+    expect(h.seen).toEqual([]);
+  });
+
+  test("the name keeps its commas, and only the program is taken from it", async () => {
+    const h = holdersHarness();
+    h.start();
+    await h.answer(MAP_ANSWER);
+    await h.answer("GPU-aaaa, 42, 512, /bin/tool, --token=PRIVATE\nGPU-bbbb , 43, 512, worker\n");
+    expect(h.seen[0]!.list.map(({ program, cards }) => [program, cards[0]!.index])).toEqual([
+      ["tool", 0],
+      ["worker", 1],
+    ]);
+    await h.provider.stop();
   });
 
   test("a stop between two runs, or from inside a delivery, is final", async () => {

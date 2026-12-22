@@ -77,12 +77,15 @@ describe("the container of a process", () => {
     [`12:cpu,cpuacct:/docker/${ID_A}\n1:name=systemd:/docker/${ID_A}`, `/cpu,cpuacct/docker/${ID_A}`],
     [`1:name=systemd:/docker/${ID_A}\n0::/`, `/systemd/docker/${ID_A}`],
     [`4:memory:/docker/${ID_A}\n0::/docker/${ID_A}`, `/docker/${ID_A}`],
-  ])("%p", (text, folder) => {
-    expect(containerIn(`${text}\n`)).toEqual({ id: ID_A, folder });
+  ])("%p", (text, group) => {
+    // The container's own folder ends with its id; the process may be further down.
+    const folder = group.replace(/\/container$/, "");
+    expect(containerIn(`${text}\n`)).toEqual({ id: ID_A, folder, group });
   });
 
   test("a container inside a container: the inner one", () => {
-    expect(containerIn(`0::/docker/${ID_A}/docker/${ID_B}\n`)?.id).toBe(ID_B);
+    const folder = `/docker/${ID_A}/docker/${ID_B}`;
+    expect(containerIn(`0::${folder}/app\n`)).toEqual({ id: ID_B, folder, group: `${folder}/app` });
   });
 
   test.each([
@@ -91,6 +94,13 @@ describe("the container of a process", () => {
     "",
     `0::/docker/${ID_A.slice(1)}`,
     `0::/machine.slice/libpod-conmon-${ID_A}.scope`,
+    `0::/../docker/${ID_A}`,
+    `0::/docker/${ID_A}/../x`,
+    `0::/docker//${ID_A}`,
+    `0::docker/${ID_A}`,
+    `1:name=..:/docker/${ID_A}`,
+    `1:name=:/docker/${ID_A}`,
+    `1:a/../..:/docker/${ID_A}`,
   ])("none in %p", (text) => {
     expect(containerIn(text)).toBeNull();
   });
@@ -180,9 +190,8 @@ describe("engines", () => {
     const secret = "example-secret";
     for (const line of [
       `vllm serve example-org/example-model --api-key ${secret} --port 8000`,
-      `vllm serve --api-key ${secret} --port 8000 example-org/example-model`,
-      `vllm serve --api-key ${secret} ${secret}2 --port 8000 example-org/example-model`,
-      `vllm serve --api-key=${secret} example-org/example-model --port=8000`,
+      `vllm serve --api-key=${secret} ${secret}2 --model=example-org/example-model --port 8000`,
+      `vllm serve --api-key ${secret} ${secret}2 --model example-org/example-model --port=8000`,
     ]) {
       expect(words(line)).toEqual({
         engine: "vLLM",
@@ -190,8 +199,48 @@ describe("engines", () => {
         settings: [{ name: "port", value: "8000" }],
       });
     }
-    // Which of the two is the model cannot be told, so neither is shown.
-    expect(words(`vllm serve --api-key ${secret} example-org/example-model`)!.model).toBeNull();
+    // Which bare word is the model cannot be told, so none is shown.
+    for (const line of [
+      `vllm serve --api-key ${secret} example-org/example-model`,
+      `vllm serve --api-key=${secret} ${secret}2`,
+      "vllm serve --port 8000 example-org/example-model",
+      "vllm serve -- example-org/example-model",
+    ]) {
+      expect(words(line)!.model).toBeNull();
+    }
+  });
+
+  test("a model flag counts more than the bare argument; nothing counts after --", () => {
+    expect(words("vllm serve one --model two")!.model).toBe("two");
+    expect(words("vllm serve one --port 1 -- --model two --port 2")).toEqual({
+      engine: "vLLM",
+      model: "one",
+      settings: [{ name: "port", value: "1" }],
+    });
+  });
+
+  test("an engine is recognised only where a command line starts it", () => {
+    for (const line of [
+      "python train.py --labels vllm serve PRIVATE",
+      "python train.py -m sglang.launch_server --model-path PRIVATE",
+      "python -c code -m sglang.launch_server --model-path PRIVATE",
+      "python -ccode -m sglang.launch_server --model-path PRIVATE",
+      "python -mother -m sglang.launch_server --model-path PRIVATE",
+      "python sglang.launch_server --model-path PRIVATE",
+      "tool -m sglang.launch_server --model-path PRIVATE",
+      "tool vllm serve PRIVATE",
+      "python-tool vllm serve PRIVATE",
+      "tool llama-server -m PRIVATE",
+    ]) {
+      expect([line, words(line)]).toEqual([line, null]);
+    }
+    for (const line of [
+      "/opt/env/bin/python3.12 -u -OO -Xdev -m sglang.launch_server --model-path example-model",
+      "python3.12 /opt/env/bin/vllm serve example-model",
+      "/opt/env/bin/vllm serve example-model",
+    ]) {
+      expect([line, words(line)?.model]).toEqual([line, "example-model"]);
+    }
   });
 
   test("a flag without its value is left out, the last of two counts", () => {
@@ -220,6 +269,13 @@ describe("engines", () => {
     ["~/models/example-model", "example-model"],
     ["s3://user:word@bucket/example-model?token=abc", "example-model"],
     ["https://user:word@host.example", null],
+    ["https://host.example?token=prefix/PRIVATE", null],
+    ["https://host.example#prefix/PRIVATE", null],
+    ["s3://bucket?token=prefix/PRIVATE", null],
+    ["https:/host.example/example-model?token=PRIVATE", "example-model"],
+    ["https://host.example/models/example-model/#PRIVATE", "example-model"],
+    ["https://user:PRI/VATE@host.example", null],
+    ["https://host.example/a\nb", null],
     ["/", null],
     ["example-org/example-model", "example-org/example-model"],
   ])("the model %p is shown as %p", (value, shown) => {
@@ -308,6 +364,27 @@ describe("a process outside a container", () => {
     const named = async (name: string) => (await read([row(0, 97, { name })]))[0]!.program;
     expect(await named("/opt/app/tool --key=abc/def")).toBe("tool");
     expect(await named("...bc/def --shared-files")).toBeNull();
+    expect(await named("/bin/tool,--token=abc/PRIVATE")).toBe("tool");
+  });
+
+  test("a process name cannot forge the account or the parent", async () => {
+    addProcess(20, { argv: ["ollama"] });
+    for (const end of ["\u2028", "\u2029", "\r"]) {
+      addProcess(21, { comm: `x${end}Uid:\t0${end}PPid:\t20`, ppid: 1 });
+      expect((await read([row(0, 21)]))[0]).toMatchObject({ account: "demo", own: true, engine: null });
+    }
+  });
+
+  test("a control group outside the reader's own view is not followed", async () => {
+    addProcess(22, { cgroup: `/../docker/${ID_A}` });
+    addProcess(23, { argv: ["ollama"] });
+    put(`docker/${ID_A}/cgroup.procs`, "23\n");
+    expect((await read([row(0, 22)]))[0]).toMatchObject({
+      id: "p:22:2200",
+      kind: "process",
+      container: null,
+      engine: null,
+    });
   });
 
   test("a command line is read up to 16 KB; the argument cut there is left out", async () => {
@@ -361,9 +438,56 @@ describe("a container", () => {
         settings: [{ name: "tensor-parallel-size", value: "2" }],
         cards: [
           { index: 0, memoryUsedBytes: 2 * GIB, processes: 1 },
-          { index: 1, memoryUsedBytes: 2 * GIB, processes: 2 },
+          // One of the two is not known, so the sum is not either.
+          { index: 1, memoryUsedBytes: null, processes: 2 },
         ],
       },
+    ]);
+  });
+
+  test("nested control groups of one container are one holder", async () => {
+    addProcess(40, { argv: ["worker"], cgroup: `${cgroup}/workers` });
+    addProcess(41, { argv: ["helper"], cgroup: `${cgroup}/app` });
+    addProcess(42, { argv: ["vllm", "serve", "example-model"], cgroup: `${cgroup}/app` });
+    addProcess(39, { argv: ["/sbin/init"], cgroup });
+    put(`cgroup${cgroup}/workers/cgroup.procs`, "40\n");
+    put(`cgroup${cgroup}/app/cgroup.procs`, "41\n42\n");
+    put(`cgroup${cgroup}/cgroup.procs`, "39\n");
+    const holders = await read([row(0, 40), row(1, 41)]);
+    expect(holders).toHaveLength(1);
+    expect(holders[0]).toMatchObject({
+      id: `c:${ID_A}`,
+      engine: "vLLM",
+      model: "example-model",
+      program: "worker",
+      startedAtS: BOOT_S + 39,
+      cards: [{ index: 0 }, { index: 1 }],
+    });
+  });
+
+  test("a process in the container's own folder is found from a nested group", async () => {
+    addProcess(40, { argv: ["worker"], cgroup: `${cgroup}/workers` });
+    addProcess(41, { argv: ["ollama"], cgroup });
+    put(`cgroup${cgroup}/cgroup.procs`, "41\n");
+    expect((await read([row(0, 40)]))[0]!.engine).toBe("Ollama");
+  });
+
+  test("two containers' folders with the same id are two holders with ids of their own", async () => {
+    addProcess(30, { argv: ["ollama"], cgroup: `/b/docker/${ID_A}` });
+    addProcess(31, { argv: ["tritonserver"], cgroup: `/a/docker/${ID_A}` });
+    addProcess(32, { argv: ["tritonserver"], cgroup: `/a/docker/${ID_A}/nested` });
+    const holders = await read([row(0, 30), row(1, 31), row(1, 32)]);
+    expect(holders.map(({ id, container, engine }) => [id, container, engine])).toEqual([
+      [`c:${ID_A}#2`, "a1b2c3d4e5f6", "Ollama"],
+      [`c:${ID_A}`, "a1b2c3d4e5f6", "Triton"],
+    ]);
+  });
+
+  test("the memory of several processes on one card is their sum", async () => {
+    addProcess(110, { cgroup });
+    addProcess(111, { cgroup });
+    expect((await read([row(0, 110), row(0, 111)]))[0]!.cards).toEqual([
+      { index: 0, memoryUsedBytes: 4 * GIB, processes: 2 },
     ]);
   });
 

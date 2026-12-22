@@ -51,6 +51,12 @@ was started with and the values of a **fixed list of flags** per engine: the one
 how the cards are used (parallelism, context length, share of memory, data type, batch limits,
 the port it listens on).
 
+An engine is recognised only where a command line **starts** it (the program itself, or an
+interpreter that runs it), never from the same words further along among another program's
+arguments. A model without a flag is taken only from the one place the engine's own usage gives
+it, right after the command; in any other order the model comes from its flag or is "n/a". A
+model given as an address is shown by the last part of its path, never by anything of its query.
+
 What is never shown or stored:
 
 - a whole command line or an argument that is not in that list (a command line can carry a key);
@@ -81,8 +87,9 @@ one plain process), so the page, the tests and every picture work without a card
 
 - **Tile**: one line under Power. "Free" when nothing holds memory on the card; the holder's
   engine and model, or program and account, when one does; "2 holders" when several share the
-  card; "n/a" when it is not known. A card that reports a gigabyte or more in use while the
-  driver names no process says "No process listed", never "Free". The tile has little room, so
+  card; "n/a" when it is not known. "Free" needs the card's own figures to agree: a card that
+  reports a gigabyte or more in use, or any busy share, while the driver names no process says
+  "No process listed" (the list is read less often than the figures). The tile has little room, so
   it shows a model without what stands before its last "/"; the full name is in the table and in
   the line's tooltip. Hovering or focusing a tile highlights its holder's row.
 - **Holders table** below the tiles, only while there is at least one holder: who (engine, or
@@ -106,6 +113,13 @@ the summary they already read; no new route.
 - Per-process busy share is not reported by the driver's process list; the table shows memory.
 - Engines are recognised from their command lines; one started through an unknown wrapper is
   shown by its program name.
+- In a container with nested control groups, an engine whose main process sits in a group where
+  the driver lists no process (and not in the container's own group) is not recognised; the
+  holder then shows its program name.
+- A process id that another process takes over between two reads of one list is not detected;
+  the wrong facts then last until the next list.
+- A read of the process table that never returns ends the refreshes; the page then says that
+  who holds the cards is not known.
 
 ## Tests
 

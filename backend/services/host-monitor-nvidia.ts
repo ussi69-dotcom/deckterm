@@ -102,22 +102,26 @@ function cardPositions(lines: string[]): Map<string, number> {
 type CardProcessRow = Omit<CardProcess, "gpuIndex"> & { card: string };
 
 /**
- * The rows of --query-compute-apps. A line that does not begin with one word
- * and a comma is a warning; one that does and cannot be read makes the whole
- * list useless, because a card would look free that is not.
+ * The rows of --query-compute-apps. A line with three commas and a number in
+ * its second field is a row, and so is one that begins like a row, with a device
+ * id or "[N/A]"; the others are warnings. A row that cannot be read makes the
+ * whole list useless, because a card would look free that is not.
  */
 function cardProcesses(lines: string[]): CardProcessRow[] {
   return lines
-    .filter((line) => /^[^\s,]+,/.test(line))
+    .map((line) => line.trim())
+    .filter(
+      (line) => /^[^,]*,\s*\d+\s*,[^,]*,/.test(line) || /^([A-Z]+-[^\s,]+\s*,|\[)/.test(line),
+    )
     .map((line) => {
-      // The name comes last and may hold commas of its own.
-      const [card, pid, memory, ...name] = line.split(",").map((field) => field.trim());
-      if (name.length === 0 || !/^[1-9]\d*$/.test(pid!)) throw new ListFailure("unreadable answer");
+      // The name comes last and is kept as it is: it may hold commas of its own.
+      const [, card, pid, memory, name] = /^([^,]*),\s*([1-9]\d*)\s*,([^,]*),([^]*)$/.exec(line) ?? [];
+      if (name === undefined) throw new ListFailure("unreadable answer");
       return {
-        card: card!,
+        card: card!.trim(),
         pid: Number(pid),
-        memoryUsedBytes: mebibytesOrNull(memory!),
-        name: name.join(",") || null,
+        memoryUsedBytes: mebibytesOrNull(memory!.trim()),
+        name: name.trim() || null,
       };
     });
 }
@@ -472,6 +476,7 @@ export function createNvidiaSmiProvider({
         if (gpuIndex === undefined) throw new ListFailure("unknown card");
         return { gpuIndex, ...row };
       });
+      if (stopped) throw new ListFailure("stopped");
       const facts = holdersOf(known, system);
       reading = facts.catch(() => {});
       return { atMs, list: await withinLimit(facts) };
@@ -489,6 +494,8 @@ export function createNvidiaSmiProvider({
       }
       if (stopped) return;
       // Never two at once: what hangs is waited for, also after it was given up.
+      // A read of /proc that never returns so ends the refreshes, on purpose:
+      // each further one could hang as well. The list is then not known.
       void Promise.all([gone, reading]).then(() => {
         if (!stopped) turnTimer = setTimer(() => void turn(), everyMs);
       });

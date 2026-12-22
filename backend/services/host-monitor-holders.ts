@@ -9,7 +9,7 @@
 // leave this file, with the model and the program's own name.
 
 import { open } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { HostHolder } from "./host-monitor-types";
 
 /** One row of the driver's list: a process that holds memory on a card. */
@@ -39,14 +39,14 @@ export type EngineStart = {
 type Engine = {
   name: string;
   /**
-   * Any of these is the engine; its arguments are the ones that follow.
-   * program: the base name of the first word. module: an argument (python -m).
-   * command: two words, also behind an interpreter.
+   * Any of these at the start of a command line is the engine; its arguments
+   * are the ones that follow. program: the base name of the first word.
+   * module: python -m. command: two words, also behind python.
    */
   startedAs: Array<{ program: string } | { module: string } | { command: [string, string] }>;
   /** Flags that name the model, all spellings. */
   model: string[];
-  /** The model may also be the command's argument without a flag. */
+  /** The model may also be the first argument, without a flag. */
   modelArgument?: true;
   /** The settings shown, in this order: every spelling, the first one gives the name. */
   flags: string[][];
@@ -138,37 +138,60 @@ function programName(word: string | null | undefined): string | null {
   return shown(word?.split(/\s/, 1)[0]?.split("/").at(-1));
 }
 
-/** The driver's own name for a process; "[Not Found]" and names cut at the front say nothing. */
+/**
+ * The driver's own name for a process, which may carry arguments: cut at the
+ * first comma too. "[Not Found]" and names cut at the front say nothing.
+ */
 function driverProgramName(name: string | null): string | null {
-  return name === null || /^(\[|\.\.\.)/.test(name) ? null : programName(name);
+  return name === null || /^(\[|\.\.\.)/.test(name) ? null : programName(name.split(",", 1)[0]);
 }
 
-/** A model that is a path or an address is shown by its last part only. */
+/**
+ * A model that is a path or an address is shown by its last part only; of an
+ * address never the person, the query or the fragment, which can carry a key.
+ */
 function modelName(value: string | undefined): string | null {
-  if (value === undefined) return null;
-  const address = /^[a-z][a-z0-9+.-]*:\/\/[^/]*([^?#]*)/i.exec(value);
-  const path = address ? address[1]! : value;
-  if (!address && !/^(\/|\.\.?\/|~)/.test(path)) return shown(path);
+  // Before the address is parsed: parsing removes some control characters.
+  if (value === undefined || shown(value) === null) return null;
+  let path = value.trim();
+  if (/^[a-z][a-z0-9+.-]*:[\\/]/i.test(path)) {
+    try {
+      path = new URL(path).pathname;
+    } catch {
+      return null;
+    }
+  } else if (!/^(\/|\.\.?\/|~)/.test(path)) {
+    return shown(path);
+  }
   return shown(path.split("/").filter(Boolean).at(-1));
 }
 
 /** "-1" is a value, not a flag. */
 const isFlag = (arg: string) => arg.startsWith("-") && !/^-\d/.test(arg);
 
-/** The arguments of the engine, or null when the command line does not start it. */
+/** Flags of the interpreter that take no further word. */
+const PYTHON_FLAG = /^-([bBdEiIOPqsSuvx]+|[XW].+)$/;
+
+/**
+ * The arguments of the engine, or null when the command line does not start
+ * it. Only its start counts: further on, the same words are another program's
+ * arguments, and what follows them may be anything.
+ */
 function argumentsOf(engine: Engine, argv: string[]): string[] | null {
+  const python = /^python(3(\.\d+)?)?$/.test(programName(argv[0]) ?? "");
   for (const start of engine.startedAs) {
-    let last = -1;
     if ("program" in start) {
-      if (programName(argv[0]) === start.program) last = 0;
+      if (programName(argv[0]) === start.program) return argv.slice(1);
     } else if ("module" in start) {
-      last = argv.indexOf(start.module);
+      if (!python) continue;
+      let at = 1;
+      while (PYTHON_FLAG.test(argv[at] ?? "")) at++;
+      if (argv[at] === "-m" && argv[at + 1] === start.module) return argv.slice(at + 2);
     } else {
       const [program, command] = start.command;
-      const at = argv.findIndex((arg, i) => programName(arg) === program && argv[i + 1] === command);
-      if (at >= 0) last = at + 1;
+      const at = python ? 1 : 0;
+      if (programName(argv[at]) === program && argv[at + 1] === command) return argv.slice(at + 2);
     }
-    if (last >= 0) return argv.slice(last + 1);
   }
   return null;
 }
@@ -181,27 +204,24 @@ export function engineOf(argv: string[]): EngineStart | null {
     const known = [engine.model, ...engine.flags];
     // By the first spelling of each flag; given twice, the last one counts.
     const values = new Map<string, string>();
-    let argument: string | undefined;
-    // After a flag that is not listed, a bare word may be its value (a key,
-    // even several): it is never taken for the model.
-    let mayBeModel = engine.modelArgument === true;
+    // Only the very first argument: further on, a bare word may be the value of
+    // a flag that is not listed (a key, even several).
+    const argument =
+      engine.modelArgument && args[0] !== undefined && !isFlag(args[0]) ? args[0] : undefined;
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!;
-      if (!isFlag(arg)) {
-        if (mayBeModel) argument ??= arg;
-        continue;
-      }
+      if (arg === "--") break;
+      if (!isFlag(arg)) continue;
       const equals = arg.indexOf("=");
       const spelling = equals < 0 ? arg : arg.slice(0, equals);
       const flag = known.find((spellings) => spellings.includes(spelling))?.[0];
-      mayBeModel = engine.modelArgument === true && (flag !== undefined || equals >= 0);
       if (flag === undefined) continue;
       if (equals >= 0) values.set(flag, arg.slice(equals + 1));
       else if (i + 1 < args.length && !isFlag(args[i + 1]!)) values.set(flag, args[++i]!);
     }
     return {
       engine: engine.name,
-      model: modelName(argument ?? values.get(engine.model[0] ?? "")),
+      model: modelName(values.get(engine.model[0] ?? "") ?? argument),
       settings: engine.flags.flatMap(([flag]) => {
         const value = shown(values.get(flag!));
         return value === null ? [] : [{ name: flag!.replace(/^-+/, ""), value }];
@@ -214,11 +234,20 @@ export function engineOf(argv: string[]): EngineStart | null {
 const CONTAINER_SEGMENT =
   /^(?:(?:docker|libpod|cri-containerd|crio)-)?([0-9a-f]{64})(?:\.scope)?$/;
 
+type Container = {
+  id: string;
+  /** The container's own folder, below the control groups' root: up to the id. */
+  folder: string;
+  /** The process's control group: that folder, or one nested in it. */
+  group: string;
+};
+
 /**
- * The container in /proc/<pid>/cgroup: its id, and the folder of the process's
- * control group below the control groups' root. Null outside a container.
+ * The container in /proc/<pid>/cgroup. Null outside a container, and
+ * for a path that leads out of that root: the kernel prints ".." for a group
+ * outside the reader's own view.
  */
-export function containerIn(text: string): { id: string; folder: string } | null {
+export function containerIn(text: string): Container | null {
   const groups = text.split("\n").flatMap((line) => {
     const [, controllers, path] = /^\d+:([^:]*):(.*)$/.exec(line) ?? [];
     return path === undefined ? [] : [{ controllers: controllers!, path }];
@@ -226,12 +255,14 @@ export function containerIn(text: string): { id: string; folder: string } | null
   // Version 2 has one line without a controller; version 1 has a folder for each.
   groups.sort((a, b) => Number(a.controllers !== "") - Number(b.controllers !== ""));
   for (const { controllers, path } of groups) {
-    const id = path
-      .split("/")
-      .map((segment) => CONTAINER_SEGMENT.exec(segment)?.[1])
-      .findLast((found) => found !== undefined);
+    const root = controllers ? `/${controllers.replace(/^name=/, "")}` : "";
+    const [first, ...others] = `${root}${path}`.split("/");
+    if (first !== "" || others.some((segment) => ["", ".", ".."].includes(segment))) continue;
+    const segments = path.split("/");
+    const at = segments.findLastIndex((segment) => CONTAINER_SEGMENT.test(segment));
+    const id = CONTAINER_SEGMENT.exec(segments[at] ?? "")?.[1];
     if (!id) continue;
-    return { id, folder: controllers ? `/${controllers.replace(/^name=/, "")}${path}` : path };
+    return { id, folder: root + segments.slice(0, at + 1).join("/"), group: root + path };
   }
   return null;
 }
@@ -262,10 +293,15 @@ async function readStart(path: string, maxBytes: number): Promise<string | null>
   }
 }
 
-/** A number that a pattern finds in a text, or null. */
-function numberIn(text: string | null, pattern: RegExp): number | null {
-  const found = text === null ? null : pattern.exec(text)?.[1];
-  return found === undefined || found === null ? null : Number(found);
+/**
+ * The number behind a field's name at the start of a line, or null. Lines end
+ * at "\n" only: a process chooses its own name, and a pattern would also take
+ * other characters in it for the end of a line.
+ */
+function numberOf(field: string, text: string | null): number | null {
+  const line = text?.split("\n").find((each) => each.startsWith(field));
+  const found = line === undefined ? undefined : /^\s+(\d+)/.exec(line.slice(field.length))?.[1];
+  return found === undefined ? null : Number(found);
 }
 
 /** Reads one moment of the process table; every file at most once. */
@@ -284,7 +320,10 @@ function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgrou
       return containerIn((await ofProcess(pid, "cgroup")) ?? "");
     },
     async groupPids(folder: string): Promise<number[]> {
-      const text = (await read(join(cgroupRoot, folder, "cgroup.procs"))) ?? "";
+      const path = join(cgroupRoot, folder, "cgroup.procs");
+      // containerIn has refused such a folder already; nothing outside is ever opened.
+      if (!resolve(path).startsWith(resolve(cgroupRoot) + sep)) return [];
+      const text = (await read(path)) ?? "";
       return text.split("\n").filter((line) => /^[1-9]\d*$/.test(line)).map(Number);
     },
     /** The command line's words; none when it cannot be read. */
@@ -298,10 +337,10 @@ function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgrou
       return words;
     },
     async uid(pid: number) {
-      return numberIn(await ofProcess(pid, "status"), /^Uid:\s+(\d+)/m);
+      return numberOf("Uid:", await ofProcess(pid, "status"));
     },
     async parent(pid: number) {
-      return numberIn(await ofProcess(pid, "status"), /^PPid:\s+(\d+)/m);
+      return numberOf("PPid:", await ofProcess(pid, "status"));
     },
     /** Clock ticks from the boot to the start of the process. */
     async startTicks(pid: number): Promise<number | null> {
@@ -313,7 +352,7 @@ function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgrou
       return field !== undefined && /^\d+$/.test(field) ? Number(field) : null;
     },
     async bootS() {
-      return numberIn(await read(join(procRoot, "stat")), /^btime (\d+)$/m);
+      return numberOf("btime", await read(join(procRoot, "stat")));
     },
   };
 }
@@ -344,8 +383,12 @@ async function firstOf<T, R>(items: T[], read: (item: T) => Promise<R | null>): 
 function cardsOf(rows: CardProcess[]): HostHolder["cards"] {
   const cards = new Map<number, HostHolder["cards"][number]>();
   for (const { gpuIndex, memoryUsedBytes } of rows) {
-    const card = cards.get(gpuIndex) ?? { index: gpuIndex, memoryUsedBytes: null, processes: 0 };
-    if (memoryUsedBytes !== null) card.memoryUsedBytes = (card.memoryUsedBytes ?? 0) + memoryUsedBytes;
+    const card = cards.get(gpuIndex) ?? { index: gpuIndex, memoryUsedBytes: 0, processes: 0 };
+    // One figure that is missing makes the sum unknown, not smaller.
+    card.memoryUsedBytes =
+      card.memoryUsedBytes === null || memoryUsedBytes === null
+        ? null
+        : card.memoryUsedBytes + memoryUsedBytes;
     card.processes++;
     cards.set(gpuIndex, card);
   }
@@ -371,14 +414,26 @@ export async function holdersOf(
     if (name && uid && !accounts.has(uid)) accounts.set(uid, name);
   }
 
-  type Group = { container: { id: string; folder: string } | null; rows: CardProcess[] };
+  type Group = { container: Container | null; rows: CardProcess[]; folders: Set<string> };
   const groups = new Map<string, Group>();
   for (const row of rows) {
     const container = await processes.container(row.pid);
-    const key = container ? container.id : String(row.pid);
-    const group = groups.get(key) ?? { container, rows: [] };
+    // By the container's own folder: its processes may sit in groups nested
+    // below it, and two folders may carry the same id.
+    const key = container ? container.folder : String(row.pid);
+    const group = groups.get(key) ?? { container, rows: [], folders: new Set() };
     group.rows.push(row);
+    if (container) group.folders.add(container.folder).add(container.group);
     groups.set(key, group);
+  }
+
+  /** The container's id; when several folders carry it, "#2" and so on, by their folders. */
+  function containerKey({ id, folder }: Container): string {
+    const same = [...groups.values()].flatMap(({ container }) =>
+      container?.id === id ? [container.folder] : [],
+    );
+    const place = same.sort().indexOf(folder);
+    return place > 0 ? `c:${id}#${place + 1}` : `c:${id}`;
   }
 
   /** Oldest first; those whose start is not known come last. */
@@ -388,9 +443,10 @@ export async function holdersOf(
     return aged.sort((a, b) => (a.ticks ?? Infinity) - (b.ticks ?? Infinity) || a.pid - b.pid);
   }
 
-  async function holderOf({ container, rows }: Group): Promise<HostHolder> {
+  async function holderOf({ container, rows, folders }: Group): Promise<HostHolder> {
     const listed = [...new Set(rows.map((row) => row.pid))];
-    const others = container ? await processes.groupPids(container.folder) : [];
+    const others: number[] = [];
+    for (const folder of folders) others.push(...(await processes.groupPids(folder)));
     // The lowest numbers first: a container's first process is usually among them.
     others.sort((a, b) => a - b);
     const all = await byAge([...new Set([...listed, ...others])].slice(0, MAX_CONTAINER_PROCESSES));
@@ -405,7 +461,7 @@ export async function holdersOf(
         programName((await processes.argv(pid))[0]),
       )) ?? rows.map((row) => driverProgramName(row.name)).find((name) => name !== null);
     return {
-      id: container ? `c:${container.id}` : `p:${listed[0]}:${ticks ?? "?"}`,
+      id: container ? containerKey(container) : `p:${listed[0]}:${ticks ?? "?"}`,
       kind: container ? "container" : "process",
       container: container ? container.id.slice(0, 12) : null,
       account: uid === null ? null : (shown(accounts.get(String(uid))) ?? String(uid)),
