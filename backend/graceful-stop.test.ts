@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,9 @@ import { join } from "node:path";
 //     restarting", lets a request in flight finish, and exits 0 within
 //     DECKTERM_SHUTDOWN_GRACE_MS; tmux sessions and their rows survive;
 //   - a request that never finishes holds the exit only up to the bound;
-//   - a second signal exits at once.
+//   - a second signal exits at once;
+//   - the host monitor's card reader is told to end and its end is awaited, at
+//     most 3 s.
 // The child's state folder is pinned to a folder of this test that does not
 // exist yet (Bun's .env auto-load would otherwise fill it in from the
 // checkout's settings file).
@@ -58,7 +60,13 @@ type Child = {
   output: () => string;
 };
 
-async function startChild(opts: { tmux: boolean; graceMs: number }): Promise<Child> {
+async function startChild(opts: {
+  tmux: boolean;
+  graceMs: number;
+  /** Runs the host monitor with a stand-in reader that needs this long to end
+   *  (null: it never does). No real card reader is involved. */
+  readerEndsAfterMs?: number | null;
+}): Promise<Child> {
   const dir = mkdtempSync(join(tmpdir(), "dk-stop-"));
   dirs.push(dir);
   const stateDir = join(dir, "state");
@@ -67,8 +75,12 @@ async function startChild(opts: { tmux: boolean; graceMs: number }): Promise<Chi
   const port = await freePort();
   const tmuxSocket = join(stateDir, "tmux", `deckterm_gs${port}.sock`);
   if (opts.tmux) sockets.push(tmuxSocket);
+  const withReader = opts.readerEndsAfterMs !== undefined;
+  const preload = join(dir, "stand-in-reader.ts");
+  if (withReader) writeFileSync(preload, standInReader(opts.readerEndsAfterMs ?? null));
   // --no-env-file: a checkout's .env must not add settings to this child.
-  const child = Bun.spawn(["bun", "--no-env-file", "run", "backend/index.ts"], {
+  const start = withReader ? ["--preload", preload] : ["run"];
+  const child = Bun.spawn(["bun", "--no-env-file", ...start, "backend/index.ts"], {
     cwd: repo,
     env: {
       HOME: process.env.HOME,
@@ -90,6 +102,7 @@ async function startChild(opts: { tmux: boolean; graceMs: number }): Promise<Chi
       DECKTERM_OS_ISOLATION: "0",
       DECKTERM_RETENTION_DISABLED: "1",
       DECKTERM_SHUTDOWN_GRACE_MS: String(opts.graceMs),
+      DECKTERM_HOST_MONITOR: withReader ? "synthetic" : "off",
     },
     stdin: "ignore",
     stdout: "pipe",
@@ -116,6 +129,31 @@ async function startChild(opts: { tmux: boolean; graceMs: number }): Promise<Chi
     await Bun.sleep(100);
   }
   return { child, port, stateDir, workRoot, tmuxSocket, output: () => text };
+}
+
+/** Replaces the example cards in the child by a reader that ends slowly and says so. */
+function standInReader(endsAfterMs: number | null): string {
+  const contents = `
+    export const createSyntheticGpuProvider = () => ({
+      id: "synthetic",
+      start() { console.log("[reader] started"); },
+      stop() {
+        console.log("[reader] asked to end");
+        return new Promise((resolve) => {
+          if (${endsAfterMs} === null) return;
+          setTimeout(() => { console.log("[reader] ended"); resolve(); }, ${endsAfterMs});
+        });
+      },
+    });`;
+  return `Bun.plugin({
+    name: "stand-in-reader",
+    setup(build) {
+      build.onLoad({ filter: /host-monitor-synthetic\\.ts$/ }, () => ({
+        loader: "ts",
+        contents: ${JSON.stringify(contents)},
+      }));
+    },
+  });\n`;
 }
 
 /** Writes the head of a PUT /api/settings and part of its body; the rest is
@@ -256,4 +294,36 @@ test("a second signal while waiting exits at once", async () => {
   expect(h.output()).toContain("[shutdown] second SIGINT: stopping at once");
   expect(existsSync(join(h.stateDir, "runtime.json"))).toBe(false);
   request.destroy();
+}, 60_000);
+
+test("the exit waits until the card reader has ended", async () => {
+  const h = await startChild({ tmux: false, graceMs: 5000, readerEndsAfterMs: 1200 });
+  expect(h.output()).toContain("[reader] started");
+  const sentAt = Date.now();
+  h.child.kill("SIGTERM");
+  expect(await exitWithin(h.child, 6000)).toBe(0);
+  expect(Date.now() - sentAt).toBeGreaterThanOrEqual(1100);
+  expect(h.output()).toContain("[reader] ended");
+}, 60_000);
+
+test("a card reader that never ends holds the exit for 3 s, not longer", async () => {
+  const h = await startChild({ tmux: false, graceMs: 1000, readerEndsAfterMs: null });
+  const sentAt = Date.now();
+  h.child.kill("SIGTERM");
+  expect(await exitWithin(h.child, 8000)).toBe(0);
+  const took = Date.now() - sentAt;
+  expect(took).toBeGreaterThanOrEqual(2900);
+  expect(took).toBeLessThan(5000);
+  expect(h.output()).toContain("the card reader had not ended after 3000 ms");
+}, 60_000);
+
+test("a second signal while the card reader ends exits at once; the reader was already told", async () => {
+  const h = await startChild({ tmux: false, graceMs: 1000, readerEndsAfterMs: null });
+  h.child.kill("SIGTERM");
+  await Bun.sleep(300);
+  expect(h.output()).toContain("[reader] asked to end");
+  const secondAt = Date.now();
+  h.child.kill("SIGTERM");
+  expect(await exitWithin(h.child, 3000)).toBe(1);
+  expect(Date.now() - secondAt).toBeLessThan(2000);
 }, 60_000);

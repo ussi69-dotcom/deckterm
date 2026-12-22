@@ -36,6 +36,8 @@ const MIB = 1024 ** 2;
 const SAMPLE_END_MS = 150;
 const RESTART_FIRST_MS = 1_000;
 const RESTART_MAX_MS = 60_000;
+/** A child whose samples span this long ran well: the pauses start over. */
+const STABLE_RUN_MS = 30_000;
 const KILL_AFTER_MS = 1_000;
 /** Far longer than any line of a card; what is longer is not one. */
 const MAX_LINE_CHARS = 4_096;
@@ -186,6 +188,7 @@ export function createNvidiaSmiProvider({
     let gone: Promise<void> = Promise.resolve();
     let restartTimer: unknown = null;
     let failures = 0;
+    let firstSampleAtMs: number | null = null;
     let sample: GpuReading[] = [];
     let sampleAtMs = 0;
     let sampleTimer: unknown = null;
@@ -200,7 +203,8 @@ export function createNvidiaSmiProvider({
       const gpus = sample;
       sample = [];
       if (stopped || gpus.length === 0) return;
-      failures = 0;
+      firstSampleAtMs ??= sampleAtMs;
+      if (sampleAtMs - firstSampleAtMs >= STABLE_RUN_MS) failures = 0;
       if (fields === NVIDIA_QUERY_FIELDS) fullQueryWorked = true;
       onReading(gpus, sampleAtMs);
     };
@@ -244,6 +248,7 @@ export function createNvidiaSmiProvider({
         return;
       }
       child = started;
+      firstSampleAtMs = null;
       const reader = started.stdout.getReader();
       let ended = false;
       readLines(
@@ -257,19 +262,29 @@ export function createNvidiaSmiProvider({
       ).catch(() => {
         // A broken pipe: the exit below says what happened.
       });
-      gone = started.exited
-        .catch(() => {})
-        .then(() => {
-          ended = true;
-          child = null;
-          // Perhaps only some of the cards: half a sample is not delivered.
-          cancelSampleTimer();
-          sample = [];
-          reader.cancel().catch(() => {});
-          if (stopped) return;
-          if (!fullQueryWorked) fields = FIELDS_WITHOUT_MARGIN;
-          failed("exited");
-        });
+      const onExit = () => {
+        ended = true;
+        child = null;
+        // Perhaps only some of the cards: half a sample is not delivered.
+        cancelSampleTimer();
+        sample = [];
+        reader.cancel().catch(() => {});
+        if (stopped) return;
+        if (!fullQueryWorked) fields = FIELDS_WITHOUT_MARGIN;
+        failed("exited");
+      };
+      gone = new Promise((resolve) => {
+        started.exited.then(
+          () => {
+            onExit();
+            resolve();
+          },
+          () => {
+            // Nobody can say whether it ended, so nobody says it did: a stop
+            // stays pending, and no second reader starts beside it.
+          },
+        );
+      });
       if (fields === FIELDS_WITHOUT_MARGIN && !saidWithoutMargin) {
         saidWithoutMargin = true;
         onError("reader restarted without the slow-down temperature");

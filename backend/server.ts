@@ -971,7 +971,8 @@ export function setHostMonitorForTests(monitor: HostMonitor | null): void {
 }
 
 // Stopping the card reader waits until its process is gone. A process stuck
-// in the driver may outlive the kill, so nobody waits longer than this.
+// in the driver may outlive the kill, so nobody waits longer than this: not the
+// quiet switch (its answer then says "stopping") and not the server's exit.
 const HOST_MONITOR_STOP_WAIT_MS = 3_000;
 
 function withinHostMonitorWait<T>(work: Promise<T>): Promise<T | "timeout"> {
@@ -4274,7 +4275,7 @@ async function hostMonitorAccess(c: any): Promise<
             ? { error: err.message }
             : { error: err.message, reason: err.reason },
         state,
-        reason: "unauthenticated",
+        reason: err.status === 403 ? err.reason : "unauthenticated",
         auditActorId: null,
       };
     }
@@ -13385,18 +13386,22 @@ export function createWebApp(
     if (typeof quiet !== "boolean") {
       return c.json({ error: "Send {\"quiet\": true} or {\"quiet\": false}." }, 400);
     }
-    const result = await withinHostMonitorWait(monitor.setQuiet(quiet));
+    const result = await monitor.setQuiet(quiet);
+    // The state as it really is now: "stopping" and "failed" are no pause yet.
     writeAuditEvent(access.state.db, {
       actorUserId: access.auditActorId,
       action: "host.quiet",
       resourceType: "host",
       resourceId: null,
       decision: "allow",
-      data: { quiet, settled: result !== "timeout" },
+      data: { quiet, quietState: result.quietState, saved: result.saved },
     });
-    // The switch is set before the reader's process is gone; a reader that
-    // takes longer than the wait is reported by the summary, not here.
-    if (result === "timeout") return c.json(monitor.summary({ mayQuiet: true }));
+    if (!result.saved) {
+      const error = quiet
+        ? "The pause is in force but could not be saved: it will not survive a restart."
+        : "The pause has ended but that could not be saved: after a restart the pause may be back.";
+      return c.json({ error, ...result }, 500);
+    }
     return c.json(result);
   });
 
@@ -21529,16 +21534,27 @@ async function startOwnedWebServer(
       "DECKTERM_HOST_MONITOR_INTERVAL_MS",
     ),
     stateDir: DECKTERM_STATE_DIR,
+    stopWaitMs: HOST_MONITOR_STOP_WAIT_MS,
   });
   activeHostMonitor = hostMonitor;
   void hostMonitor
     .start()
     .catch((err) => logFailure("host-monitor", "the host monitor did not start", err));
-  const stopHostMonitor = () => {
+  // Tells the card reader to end before it returns; resolves when the reader has
+  // ended, at the latest after HOST_MONITOR_STOP_WAIT_MS, and never rejects.
+  const stopHostMonitor = async (): Promise<void> => {
     if (activeHostMonitor === hostMonitor) activeHostMonitor = null;
-    void withinHostMonitorWait(hostMonitor.stop()).catch((err) =>
-      logFailure("host-monitor", "the host monitor did not stop cleanly", err),
-    );
+    try {
+      const outcome = await withinHostMonitorWait(hostMonitor.stop());
+      if (outcome === "timeout") {
+        logFailure(
+          "host-monitor",
+          `the card reader had not ended after ${HOST_MONITOR_STOP_WAIT_MS} ms`,
+        );
+      }
+    } catch (err) {
+      logFailure("host-monitor", "the host monitor did not stop cleanly", err);
+    }
   };
 
   // Deliberate service shutdown (deploy/restart), a graceful stop (audit
@@ -21561,8 +21577,9 @@ async function startOwnedWebServer(
   //   4. wait for requests in flight and the queued database writes (audit
   //      rows, the session catalogue, agent resume rows, task transitions),
   //      at most DECKTERM_SHUTDOWN_GRACE_MS (default 5000, below the unit's
-  //      TimeoutStopSec=10), then remove runtime.json, release the state
-  //      folder and exit 0.
+  //      TimeoutStopSec=10), and beside that for the host monitor's card reader
+  //      to end, at most HOST_MONITOR_STOP_WAIT_MS; then remove runtime.json,
+  //      release the state folder and exit 0.
   // A second SIGTERM or SIGINT while waiting exits at once (exit code 1).
   const shutdownState = await getFoundationState();
   const stopListening = server.stop.bind(server);
@@ -21590,8 +21607,8 @@ async function startOwnedWebServer(
     );
     for (const timer of lifecycleTimers) clearTimeout(timer);
     // Ends the card reader's process: it would otherwise outlive a service
-    // whose unit kills only the main process.
-    stopHostMonitor();
+    // whose unit kills only the main process. The exit below waits for it.
+    const readerStopped = stopHostMonitor();
     try {
       void Promise.resolve(stopListening(false)).catch(() => {});
     } catch {
@@ -21615,7 +21632,10 @@ async function startOwnedWebServer(
         term.proc.kill();
       } catch {}
     }
-    void drainForShutdown(() => server.pendingRequests, shutdownGraceMs).then((outcome) => {
+    void Promise.all([
+      drainForShutdown(() => server.pendingRequests, shutdownGraceMs),
+      readerStopped,
+    ]).then(([outcome]) => {
       console.log(
         `[shutdown] told ${notified} open page(s) to reconnect; ${outcome}; exiting after ${Date.now() - startedAt} ms`,
       );
@@ -21628,11 +21648,12 @@ async function startOwnedWebServer(
   process.on("SIGTERM", onTerm);
   const stop = server.stop.bind(server);
   server.stop = async (force) => {
+    const readerStopped = stopHostMonitor();
     await stop(force);
     setBoundRuntime(null);
     removeRuntimeFileSync(DECKTERM_STATE_DIR);
     for (const timer of lifecycleTimers) clearTimeout(timer);
-    stopHostMonitor();
+    await readerStopped;
     process.off("SIGINT", onInt);
     process.off("SIGTERM", onTerm);
     // A draining server retains ownership until process exit. Do not let a new

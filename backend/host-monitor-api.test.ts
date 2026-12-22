@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setUserDisabled, setUserRole } from "./services/foundation-state";
 import type { HostMonitor, HostMonitorMode } from "./services/host-monitor";
-import type { HostHistory, HostSummary } from "./services/host-monitor-types";
+import type { HostHistory, HostQuietResult, HostSummary } from "./services/host-monitor-types";
 
 // The routes of the host monitor (GET /api/host/summary, GET
 // /api/host/history, POST /api/host/quiet): who may read, what is audited and
@@ -51,6 +51,7 @@ function summaryWith(mayQuiet: boolean): HostSummary {
     enabled: true,
     provider: "synthetic",
     quiet: false,
+    quietState: "off",
     quietSinceMs: null,
     intervalMs: 5_000,
     atMs: 1_000_000,
@@ -85,7 +86,18 @@ function summaryWith(mayQuiet: boolean): HostSummary {
   };
 }
 
-const QUIET_RESULT = { quiet: true, quietSinceMs: 1_234_567 };
+const QUIET_RESULT: HostQuietResult = {
+  quiet: true,
+  quietState: "on",
+  quietSinceMs: 1_234_567,
+  saved: true,
+};
+const RESUMED: HostQuietResult = {
+  quiet: false,
+  quietState: "off",
+  quietSinceMs: null,
+  saved: true,
+};
 
 /** A monitor with fixed answers that records what the routes ask of it. */
 function fakeMonitor(
@@ -410,6 +422,22 @@ describe("with an owner", () => {
     });
   });
 
+  test("a refusal keeps its own reason in the answer and in the audit row", async () => {
+    // A test-run cookie that does not parse: 403, and not for want of a sign-in.
+    const headers = { "content-type": "application/json", cookie: "deckterm_e2e_run=invalid" };
+    for (const [action, refused] of [
+      ["host.read", await call(new ApiRequest("http://deckterm.test/api/host/history?keys=gpus.util", { headers }))],
+      ["host.quiet", await call(new ApiRequest("http://deckterm.test/api/host/quiet", { ...quietInit('{"quiet":true}'), headers }))],
+    ] as const) {
+      expect(refused.status).toBe(403);
+      expect(refused.body.reason).toBe("e2e_run_cookie_invalid");
+      expect(refused.audit.map((row) => [row.actor, row.action, row.decision, row.reason])).toEqual([
+        [null, action, "deny", "e2e_run_cookie_invalid"],
+      ]);
+    }
+    expect(fake.calls.setQuiet).toEqual([]);
+  });
+
   describe("the quiet switch", () => {
     test("the owner flips it once, gets the monitor's answer and leaves one audit row", async () => {
       const { status, body, audit } = await postQuiet();
@@ -423,16 +451,20 @@ describe("with an owner", () => {
           decision: "allow",
           reason: null,
           resourceType: "host",
-          data: { quiet: true, settled: true },
+          data: { quiet: true, quietState: "on", saved: true },
         },
       ]);
     });
 
     test("switching it back passes false on", async () => {
-      const { status, audit } = await postQuiet(JSON.stringify({ quiet: false }));
+      useFake("synthetic", async () => RESUMED);
+      const { status, body, audit } = await postQuiet(JSON.stringify({ quiet: false }));
       expect(status).toBe(200);
+      expect(body).toEqual(RESUMED);
       expect(fake.calls.setQuiet).toEqual([false]);
-      expect(audit.map((row) => row.data)).toEqual([{ quiet: false, settled: true }]);
+      expect(audit.map((row) => row.data)).toEqual([
+        { quiet: false, quietState: "off", saved: true },
+      ]);
     });
 
     test.each(["{}", '{"quiet":"true"}', '{"quiet":1}', "null", "[]", "not json", ""])(
@@ -455,20 +487,43 @@ describe("with an owner", () => {
       expect(fake.calls.setQuiet).toEqual([]);
     });
 
-    test("a card reader that never stops does not hold the answer: the summary after 3 s, audited", async () => {
-      useFake("synthetic", () => new Promise(() => {}));
-      const startedAt = performance.now();
-      const { status, body, audit } = await postQuiet();
-      const waitedMs = performance.now() - startedAt;
-      expect(waitedMs).toBeGreaterThan(2_500);
-      expect(waitedMs).toBeLessThan(4_000);
-      expect(status).toBe(200);
-      expect(body).toEqual(summaryWith(true));
-      expect(fake.calls.setQuiet).toEqual([true]);
+    // How long the monitor waits for the reader's end is its own matter
+    // (services/host-monitor.test.ts); the route passes on what it was told.
+    test.each(["stopping", "failed"] as const)(
+      "a pause whose reader has not ended is answered and audited as it is: %s",
+      async (quietState) => {
+        useFake("synthetic", async () => ({ ...QUIET_RESULT, quietState }));
+        const { status, body, audit } = await postQuiet();
+        expect(status).toBe(200);
+        expect(body).toEqual({ ...QUIET_RESULT, quietState });
+        expect(audit.map((row) => [row.action, row.decision, row.data])).toEqual([
+          ["host.quiet", "allow", { quiet: true, quietState, saved: true }],
+        ]);
+      },
+    );
+
+    test.each([
+      [
+        QUIET_RESULT,
+        "The pause is in force but could not be saved: it will not survive a restart.",
+      ],
+      [
+        RESUMED,
+        "The pause has ended but that could not be saved: after a restart the pause may be back.",
+      ],
+    ])("a state that could not be saved answers 500 with the state, audited: %p", async (result, error) => {
+      useFake("synthetic", async () => ({ ...result, saved: false }));
+      const { status, body, audit } = await postQuiet(JSON.stringify({ quiet: result.quiet }));
+      expect(status).toBe(500);
+      expect(body).toEqual({ error, ...result, saved: false });
       expect(audit.map((row) => [row.action, row.decision, row.data])).toEqual([
-        ["host.quiet", "allow", { quiet: true, settled: false }],
+        [
+          "host.quiet",
+          "allow",
+          { quiet: result.quiet, quietState: result.quietState, saved: false },
+        ],
       ]);
-    }, 10_000);
+    });
   });
 
   describe("the history query", () => {

@@ -28,7 +28,7 @@ afterEach(() => {
 
 function memoryStore() {
   let now = T0;
-  const store = createHostMonitorStore({ dir: null, now: () => now });
+  const store = createHostMonitorStore({ dir: null, intervalMs: 5_000, now: () => now });
   return {
     store,
     at: (ms: number) => {
@@ -38,15 +38,15 @@ function memoryStore() {
 }
 
 describe("the raw hour", () => {
-  test("gives one entry per sample, without min and max", () => {
+  test("a full hour has a value in every step, without min and max", () => {
     const { store, at } = memoryStore();
     for (let i = 0; i <= 720; i++) store.record(T0 + i * 5_000, { a: i % 100 });
     at(T0 + HOUR);
     const history = store.query(["a"], 3600, info);
-    expect(history.stepS).toBe(5);
-    expect(history.t).toHaveLength(720);
+    expect(history.stepS).toBe(6);
+    expect(history.t).toHaveLength(600);
     expect(history.t.at(-1)).toBe((T0 + HOUR) / 1000);
-    expect(history.t[1]! - history.t[0]!).toBe(5);
+    expect(history.t[1]! - history.t[0]!).toBe(6);
     const [a] = history.series;
     expect(a!.avg.at(-1)).toBe(20);
     expect(a!.avg.every((value) => value !== null)).toBe(true);
@@ -55,21 +55,82 @@ describe("the raw hour", () => {
     expect(a).toMatchObject(info("a"));
   });
 
-  test("a short range steps by the sample interval, not finer", () => {
+  test("of two samples in one step the later one is shown", () => {
     const { store, at } = memoryStore();
     for (let i = 0; i <= 60; i++) store.record(T0 + i * 5_000, { a: i });
     at(T0 + 300_000);
     const history = store.query(["a"], 60, info);
-    expect(history.stepS).toBe(5);
-    expect(history.series[0]!.avg).toEqual([49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60]);
+    expect(history.stepS).toBe(6);
+    // The step at 270 s holds the samples 54 (270 s) and 55 (275 s).
+    expect(history.series[0]!.avg).toEqual([50, 51, 52, 53, 55, 56, 57, 58, 59, 60]);
   });
 
-  test("samples a little apart from the step leave no false gap", () => {
+  test("a long pause does not stretch the step", () => {
     const { store, at } = memoryStore();
-    for (let i = 0; i <= 400; i++) store.record(T0 + i * 5_060, { a: 1 });
-    at(T0 + 400 * 5_060);
-    const history = store.query(["a"], 1800, info);
-    expect(history.series[0]!.avg).not.toContain(null);
+    store.record(T0, { a: 1 });
+    store.record(T0 + 600_000, { a: 2 });
+    at(T0 + 600_000);
+    const history = store.query(["a"], 900, info);
+    expect(history.stepS).toBe(6);
+    expect(history.series[0]!.avg.filter((value) => value !== null)).toEqual([1, 2]);
+  });
+
+  test("a reader a little slower than its interval leaves no step empty", () => {
+    const { store, at } = memoryStore();
+    // The interval is 5 s, and one query takes 80 ms.
+    const count = Math.floor(600_000 / 5_080);
+    for (let i = 0; i <= count; i++) store.record(T0 + i * 5_080, { a: i });
+    at(T0 + count * 5_080);
+    const { stepS, series } = store.query(["a"], 590, info);
+    expect(stepS).toBe(6);
+    expect(series[0]!.avg.length).toBeGreaterThan(95);
+    expect(series[0]!.avg).not.toContain(null);
+  });
+
+  test.each([
+    [1_000, 1.2],
+    [2_500, 3],
+    [5_000, 6],
+    [60_000, 61],
+  ])("with a sample every %p ms the step is %p s", (intervalMs, stepS) => {
+    const now = T0 + 20 * intervalMs;
+    const store = createHostMonitorStore({ dir: null, intervalMs, now: () => now });
+    for (let i = 0; i <= 20; i++) store.record(T0 + i * intervalMs, { a: 1 });
+    const history = store.query(["a"], Math.max(60, (15 * intervalMs) / 1000), info);
+    expect(history.stepS).toBe(stepS);
+    expect(history.t[1]! - history.t[0]!).toBeCloseTo(stepS, 5);
+    expect(history.series[0]!.avg.slice(-12)).toEqual(Array(12).fill(1));
+  });
+
+  test("a step that a long range makes wider shows the mean of its samples", () => {
+    const store = createHostMonitorStore({ dir: null, intervalMs: 1_000, now: () => T0 + 4_000 });
+    for (let i = 0; i <= 4; i++) store.record(T0 + i * 1_000, { a: i });
+    const history = store.query(["a"], 3600, info);
+    expect(history.stepS).toBe(5);
+    expect(history.series[0]!.avg.at(-1)).toBe(2);
+  });
+
+  test("the step follows the configured interval", () => {
+    const store = createHostMonitorStore({ dir: null, intervalMs: 20_000, now: () => T0 + 60_000 });
+    for (let i = 0; i <= 3; i++) store.record(T0 + i * 20_000, { a: i });
+    const history = store.query(["a"], 84, info);
+    expect(history.stepS).toBe(21);
+    expect(history.series[0]!.avg).toEqual([0, 1, 2, 3]);
+  });
+
+  test("a sample that came a little early fills the empty step after it, and only that one", () => {
+    const { store, at } = memoryStore();
+    // Two samples in the step at 12 s, none in the steps at 18 and 24 s.
+    [0, 6_000, 12_000, 17_900, 31_000].forEach((ms, i) => store.record(T0 + ms, { a: i }));
+    at(T0 + 31_000);
+    expect(store.query(["a"], 60, info).series[0]!.avg.slice(-6)).toEqual([0, 1, 2, 3, null, 4]);
+  });
+
+  test("a sample that is a step's only one is not shown a second time", () => {
+    const { store, at } = memoryStore();
+    [0, 6_000, 17_900, 31_000].forEach((ms, i) => store.record(T0 + ms, { a: i }));
+    at(T0 + 31_000);
+    expect(store.query(["a"], 60, info).series[0]!.avg.slice(-6)).toEqual([0, 1, 2, null, null, 3]);
   });
 
   test("a gap stays a gap, and null is not zero", () => {
@@ -80,7 +141,7 @@ describe("the raw hour", () => {
     }
     at(T0 + 300_000);
     const [a, b] = store.query(["a", "b"], 300, info).series;
-    expect(a!.avg.filter((value) => value === null).length).toBeGreaterThanOrEqual(18);
+    expect(a!.avg.filter((value) => value === null).length).toBe(16);
     expect(a!.avg.at(-1)).toBe(0);
     expect(b!.avg).not.toContain(null);
   });
@@ -176,7 +237,7 @@ test("at most 256 series are kept; further ones are ignored and counted", () => 
 describe("retention", () => {
   test("old rows go, at most 5000 at a time, newer ones stay", () => {
     let now = T0;
-    const store = createHostMonitorStore({ dir, now: () => now });
+    const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => now });
     const values: Record<string, number> = {};
     for (let i = 0; i < 100; i++) values[`s${i}`] = i;
     // 60 minutes of 100 series: 6000 minute rows, 400 quarter rows.
@@ -208,13 +269,13 @@ describe("retention", () => {
 describe("the file", () => {
   test("a reopened file keeps its history, its series and its state", () => {
     const now = T0 + 120_000;
-    const first = createHostMonitorStore({ dir, now: () => now });
+    const first = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => now });
     first.record(T0, { a: 10 });
     first.record(T0 + 60_000, { a: 30 });
     first.writeState("x", "1");
     first.close();
 
-    const second = createHostMonitorStore({ dir, now: () => now });
+    const second = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => now });
     expect(second.seriesCount()).toBe(1);
     expect(second.readState("x")).toBe("1");
     second.writeState("x", null);
@@ -228,7 +289,7 @@ describe("the file", () => {
   });
 
   test("only the service account may read it", () => {
-    const store = createHostMonitorStore({ dir: join(dir, "state"), now: () => T0 });
+    const store = createHostMonitorStore({ dir: join(dir, "state"), intervalMs: 5_000, now: () => T0 });
     store.record(T0, { a: 1 });
     const names = readdirSync(join(dir, "state"));
     expect(names).toContain(HOST_MONITOR_FILE);
@@ -239,7 +300,7 @@ describe("the file", () => {
   });
 
   test("closing twice is harmless", () => {
-    const store = createHostMonitorStore({ dir, now: () => T0 });
+    const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
     store.close();
     expect(() => store.close()).not.toThrow();
   });

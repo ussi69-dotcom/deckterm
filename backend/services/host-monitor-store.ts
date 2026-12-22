@@ -14,6 +14,8 @@ import { join } from "node:path";
 import type { HostHistory, HostSeriesInfo } from "./host-monitor-types";
 
 export const HOST_MONITOR_FILE = "host-monitor.sqlite";
+/** The example cards record here, never beside real figures. */
+export const HOST_MONITOR_SYNTHETIC_FILE = "host-monitor-synthetic.sqlite";
 /** The most rows one prune() deletes; a full batch means there may be more. */
 export const PRUNE_BATCH_ROWS = 5_000;
 
@@ -54,10 +56,10 @@ type Columns = {
   max?: Array<number | null>;
 };
 
-function openDatabase(dir: string | null): Database {
+function openDatabase(dir: string | null, file: string): Database {
   if (dir === null) return new Database(":memory:");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = join(dir, HOST_MONITOR_FILE);
+  const path = join(dir, file);
   // SQLite gives its -wal and -shm files the mode of the database file.
   closeSync(openSync(path, "a", 0o600));
   chmodSync(path, 0o600);
@@ -90,56 +92,85 @@ const tidy = (value: number) => Math.round(value * 100) / 100;
 
 /** The start of every step, in seconds, the last one holding now. */
 function stepsUntil(nowMs: number, rangeS: number, stepS: number): number[] {
-  const last = Math.floor(nowMs / 1000 / stepS) * stepS;
-  const count = Math.max(1, Math.min(MAX_STEPS, Math.ceil(rangeS / stepS)));
-  return Array.from({ length: count }, (_, i) => last - (count - 1 - i) * stepS);
-}
-
-/** The usual time between two samples, in seconds, or 1 when it is not known yet. */
-function usualGapS(series: RawSeries[]): number {
-  const longest = series.reduce<number[]>((a, b) => (b.at.length > a.length ? b.at : a), []);
-  const recent = longest.slice(-50);
-  const gaps = recent.slice(1).map((at, i) => at - recent[i]!);
-  if (gaps.length === 0) return 1;
-  gaps.sort((a, b) => a - b);
-  return Math.max(1, Math.round(gaps[Math.floor(gaps.length / 2)]! / 1000));
+  // Counted in milliseconds: a raw step may be a fraction of a second.
+  const stepMs = Math.round(stepS * 1000);
+  const last = Math.floor(nowMs / stepMs) * stepMs;
+  const count = Math.max(1, Math.min(MAX_STEPS, Math.ceil((rangeS * 1000) / stepMs)));
+  return Array.from({ length: count }, (_, i) => (last - (count - 1 - i) * stepMs) / 1000);
 }
 
 /**
- * One raw series on the steps t. Samples come a little earlier or later than
- * the step, so now and then two fall into one step and none into the next. An
- * empty step therefore takes the sample just before it, when that is less than
- * half a step away; a longer silence stays a gap.
+ * The finest step of the raw hour, in seconds: the sample interval and a fifth
+ * of it, at most one second more. The card reader sleeps the interval between
+ * two queries, so its samples come a little further apart than the interval; a
+ * step of exactly the interval would be empty now and then.
  */
-function rawColumn(series: RawSeries | undefined, t: number[], stepS: number): Array<number | null> {
+function rawStepS(intervalMs: number): number {
+  return Math.round(intervalMs + Math.min(1000, intervalMs / 5)) / 1000;
+}
+
+/**
+ * One raw series on the steps t. A sample belongs to the step it falls into, and
+ * to no other: a pause must not be bridged by showing a figure twice. When two
+ * fall into one step and none into the next, the later one moves over, if it
+ * came less than half a step early. Otherwise a step shows its latest sample, or
+ * the mean of its samples when a long range made the steps wider.
+ */
+function rawColumn(
+  series: RawSeries | undefined,
+  t: number[],
+  stepS: number,
+  show: "latest" | "mean",
+): Array<number | null> {
   if (!series) return t.map(() => null);
   const { at, values } = series;
+  const column: Array<number | null> = [];
   let next = 0;
-  return t.map((startS) => {
-    const start = startS * 1000;
-    const end = start + stepS * 1000;
-    while (next < at.length && at[next]! < start) next++;
-    const before = next - 1;
-    let sum = 0;
-    let count = 0;
-    for (; next < at.length && at[next]! < end; next++) {
-      sum += values[next]!;
-      count++;
+  const stepMs = Math.round(stepS * 1000);
+  while (next < at.length && at[next]! < Math.round(t[0]! * 1000)) next++;
+  // The samples of the step before that may move: all but its only one. Before
+  // the first step nothing was shown, so the last sample there is free.
+  let before = { from: next - 1, to: next, free: next > 0 };
+  const shown = (from: number, to: number) => {
+    if (show === "latest") return tidy(values[to - 1]!);
+    const own = values.slice(from, to);
+    return tidy(own.reduce((a, b) => a + b, 0) / own.length);
+  };
+  for (const startS of t) {
+    const start = Math.round(startS * 1000);
+    const from = next;
+    while (next < at.length && at[next]! < start + stepMs) next++;
+    if (next > from) {
+      column.push(shown(from, next));
+      before = { from, to: next, free: next - from > 1 };
+      continue;
     }
-    if (count > 0) return tidy(sum / count);
-    return before >= 0 && start - at[before]! < stepS * 500 ? tidy(values[before]!) : null;
-  });
+    const last = before.to - 1;
+    if (before.free && start - at[last]! < stepMs / 2) {
+      if (column.length > 0) column[column.length - 1] = shown(before.from, last);
+      column.push(tidy(values[last]!));
+    } else {
+      column.push(null);
+    }
+    before = { ...before, free: false };
+  }
+  return column;
 }
 
 export function createHostMonitorStore({
   dir,
+  file = HOST_MONITOR_FILE,
+  intervalMs,
   now = Date.now,
 }: {
   /** The folder of the file; null keeps everything in memory. */
   dir: string | null;
+  file?: string;
+  /** The configured time between two samples; the step of the raw hour follows it. */
+  intervalMs: number;
   now?: () => number;
 }): HostMonitorStore {
-  const db = openDatabase(dir);
+  const db = openDatabase(dir, file);
   const ids = new Map<string, number>();
   try {
     prepareSchema(db);
@@ -220,11 +251,13 @@ export function createHostMonitorStore({
 
   function rawHistory(keys: string[], rangeS: number) {
     const series = keys.flatMap((key) => raw.get(key) ?? []);
-    const stepS = Math.max(Math.ceil(rangeS / MAX_STEPS), usualGapS(series));
+    const finestS = rawStepS(intervalMs);
+    const stepS = Math.max(Math.ceil(rangeS / MAX_STEPS), finestS);
+    const show = stepS > finestS ? "mean" : "latest";
     const t = stepsUntil(now(), rangeS, stepS);
     const rawFromMs = Math.min(...series.map(({ at }) => at[0] ?? Infinity), Infinity);
     if (minutesReachFurther(keys, t[0]!, rawFromMs)) return null;
-    const columns = keys.map((key): Columns => ({ avg: rawColumn(raw.get(key), t, stepS) }));
+    const columns = keys.map((key): Columns => ({ avg: rawColumn(raw.get(key), t, stepS, show) }));
     return { t, stepS, columns };
   }
 
@@ -327,8 +360,15 @@ export function createHostMonitorStore({
         ?.value ?? null,
 
     writeState(key, value) {
-      if (value === null) db.query("DELETE FROM state WHERE key = ?").run(key);
-      else db.query("INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)").run(key, value);
+      // Unlike a sample, a state must also survive a power cut: FULL syncs the
+      // file before the write returns.
+      db.exec("PRAGMA synchronous = FULL");
+      try {
+        if (value === null) db.query("DELETE FROM state WHERE key = ?").run(key);
+        else db.query("INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)").run(key, value);
+      } finally {
+        db.exec("PRAGMA synchronous = NORMAL");
+      }
     },
   };
 }

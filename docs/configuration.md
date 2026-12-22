@@ -104,11 +104,14 @@ What the server and its GPUs are doing, in the toolbar strip and over time
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DECKTERM_HOST_MONITOR` | `off` | `off`: nothing is sampled and the page shows no GPU figures. `auto`: one sampler reads the server's own counters and, where `nvidia-smi` answers, the cards, and keeps a history in `host-monitor.sqlite` in the state folder. `synthetic`: example figures of four example cards, for development and tests; never on a server whose figures matter. Owners and administrators read it; a development instance and the single-person tunnel mode let their one person read it. |
+| `DECKTERM_HOST_MONITOR` | `off` | `off`: nothing is sampled and the page shows no GPU figures. `auto`: one sampler reads the server's own counters and, where `nvidia-smi` answers, the cards, and keeps a history in `host-monitor.sqlite` in the state folder. `synthetic`: example figures of four example cards, for development and tests, kept apart in `host-monitor-synthetic.sqlite`; never on a server whose figures matter. Owners and administrators read it; a development instance and the single-person tunnel mode let their one person read it. |
 | `DECKTERM_HOST_MONITOR_INTERVAL_MS` | `5000` | Time between two samples, from 1000 to 60000. Pages never cause a query of their own, so the number of open tabs does not matter. |
 
 An owner or administrator can pause the card reader (`POST /api/host/quiet`): while paused, nothing queries the
-cards, the server's own counters keep being sampled, and the pause survives a restart.
+cards, the server's own counters keep being sampled, and the pause survives a restart. The answer and the summary
+say where the switch stands: `off`, `stopping` (the reader was told to end and has not ended yet), `on` (the stop
+is confirmed) or `failed` (the reader could not be stopped and may still run). A pause that could not be written
+down is answered with an error, because it would not survive a restart.
 
 Legacy compatibility note:
 

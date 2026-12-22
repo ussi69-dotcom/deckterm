@@ -9,7 +9,11 @@ import {
   hostSeriesInfo,
   parseHostHistoryQuery,
 } from "./host-monitor";
-import { HOST_MONITOR_FILE, createHostMonitorStore } from "./host-monitor-store";
+import {
+  HOST_MONITOR_FILE,
+  HOST_MONITOR_SYNTHETIC_FILE,
+  createHostMonitorStore,
+} from "./host-monitor-store";
 import { syntheticGpuReadings } from "./host-monitor-synthetic";
 
 // "auto" is only ever used here with a provider of the test's own (or null),
@@ -140,7 +144,12 @@ describe("off", () => {
     expect(h.clock.timers.size).toBe(0);
     expect(existsSync(dir)).toBe(false);
     expect(h.monitor.summary({ mayQuiet: true })).toEqual({ enabled: false });
-    expect(await h.monitor.setQuiet(true)).toEqual({ quiet: false, quietSinceMs: null });
+    expect(await h.monitor.setQuiet(true)).toEqual({
+      quiet: false,
+      quietState: "off",
+      quietSinceMs: null,
+      saved: false,
+    });
     expect(h.monitor.history(["host.cpu"], 3600).t).toEqual([]);
     await h.monitor.stop();
     expect(fake.calls).toEqual([]);
@@ -159,6 +168,7 @@ describe("synthetic, end to end", () => {
     expect(summary).toMatchObject({
       provider: "synthetic",
       quiet: false,
+      quietState: "off",
       quietSinceMs: null,
       intervalMs: INTERVAL,
       atMs: at,
@@ -176,7 +186,7 @@ describe("synthetic, end to end", () => {
     expect(summary.totals.hottestC).toBe(Math.max(...gpus.map((gpu) => gpu.tempC!)));
 
     const history = h.monitor.history(["gpu.0.util", "gpus.power", "host.cpu"], 600);
-    expect(history.stepS).toBe(5);
+    expect(history.stepS).toBe(6);
     expect(history.series.map((series) => [series.kind, series.limit])).toEqual([
       ["percent", null],
       ["watts", 1200],
@@ -184,7 +194,9 @@ describe("synthetic, end to end", () => {
     ]);
     expect(history.series[0]!.avg.at(-1)).toBe(gpus[0]!.utilPercent);
     expect(history.series[2]!.avg.at(-1)).toBe(12);
-    expect(existsSync(join(stateDir, HOST_MONITOR_FILE))).toBe(true);
+    // Example figures never get into the file of the real cards.
+    expect(existsSync(join(stateDir, HOST_MONITOR_SYNTHETIC_FILE))).toBe(true);
+    expect(existsSync(join(stateDir, HOST_MONITOR_FILE))).toBe(false);
 
     await h.monitor.stop();
     expect(h.clock.timers.size).toBe(0);
@@ -199,7 +211,7 @@ describe("synthetic, end to end", () => {
 });
 
 describe("totals", () => {
-  test("only reported figures count; one card's limit is where it slows down", async () => {
+  test("a sum and its limit are over the same cards, those that report both", async () => {
     const fake = fakeProvider();
     const h = setup({ gpuProvider: fake.provider });
     await h.monitor.start();
@@ -217,9 +229,9 @@ describe("totals", () => {
       utilPercent: 45,
       busyCount: 1,
       memoryUsedBytes: 20 * GIB,
-      memoryTotalBytes: 144 * GIB,
+      memoryTotalBytes: 96 * GIB,
       powerW: 200,
-      powerLimitW: 900,
+      powerLimitW: 600,
       hottestC: 70,
       hottestIndex: 0,
     });
@@ -230,6 +242,26 @@ describe("totals", () => {
     ]);
     const history = h.monitor.history(["gpus.util", "gpus.mem", "gpus.temp", "gpu.1.power"], 60);
     expect(history.series.map((series) => series.avg.at(-1))).toEqual([45, 20 * GIB, 70, null]);
+    await h.monitor.stop();
+  });
+
+  test("when no card reports both, neither sum is there", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    fake.deliver(
+      [
+        card(0, { powerLimitW: null, memoryUsedBytes: null }),
+        card(1, { powerW: null, memoryTotalBytes: null }),
+      ],
+      T0,
+    );
+    expect(h.summary().totals).toMatchObject({
+      memoryUsedBytes: null,
+      memoryTotalBytes: null,
+      powerW: null,
+      powerLimitW: null,
+    });
     await h.monitor.stop();
   });
 
@@ -272,7 +304,12 @@ describe("the quiet switch", () => {
     fake.deliver([card(0)], T0);
     h.clock.advance(INTERVAL);
     const quietAt = T0 + INTERVAL;
-    expect(await h.monitor.setQuiet(true)).toEqual({ quiet: true, quietSinceMs: quietAt });
+    expect(await h.monitor.setQuiet(true)).toEqual({
+      quiet: true,
+      quietState: "on",
+      quietSinceMs: quietAt,
+      saved: true,
+    });
     expect(fake.calls).toEqual(["start", "stop"]);
 
     // A delivery that was already under way is not taken.
@@ -282,6 +319,7 @@ describe("the quiet switch", () => {
     expect(reads).toBe(before + 10);
     expect(h.summary()).toMatchObject({
       quiet: true,
+      quietState: "on",
       quietSinceMs: quietAt,
       stale: false,
       atMs: T0,
@@ -289,10 +327,53 @@ describe("the quiet switch", () => {
 
     // A second "pause" keeps the first moment.
     expect((await h.monitor.setQuiet(true)).quietSinceMs).toBe(quietAt);
-    expect(await h.monitor.setQuiet(false)).toEqual({ quiet: false, quietSinceMs: null });
+    expect(await h.monitor.setQuiet(false)).toEqual({
+      quiet: false,
+      quietState: "off",
+      quietSinceMs: null,
+      saved: true,
+    });
     expect(fake.calls).toEqual(["start", "stop", "start"]);
-    // The old reading is old because of the switch, not because the cards fell silent.
+    await h.monitor.stop();
+  });
+
+  test("after a resume the old figures are gone until the reader answers", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    fake.deliver([card(0)], T0);
+    await h.monitor.setQuiet(true);
+    h.clock.advance(3_600_000);
+    await h.monitor.setQuiet(false);
+    const resumed = h.summary();
+    expect(resumed).toMatchObject({ atMs: null, stale: false });
+    expect(resumed.gpus).toEqual([
+      {
+        index: 0,
+        name: "Example GPU 48GB",
+        utilPercent: null,
+        memoryUsedBytes: null,
+        memoryTotalBytes: 48 * GIB,
+        powerW: null,
+        powerLimitW: 300,
+        tempC: null,
+        tempLimitC: null,
+      },
+    ]);
+    h.clock.advance(3 * INTERVAL);
     expect(h.summary().stale).toBe(false);
+    h.clock.advance(1);
+    expect(h.summary()).toMatchObject({ atMs: null, stale: true });
+    const at = T0 + 3_600_000 + 3 * INTERVAL + 1;
+    fake.deliver([card(0)], at);
+    expect(h.summary()).toMatchObject({ atMs: at, stale: false });
+    expect(h.summary().gpus[0]!.utilPercent).toBe(50);
+
+    // The same when the whole monitor starts again.
+    await h.monitor.stop();
+    await h.monitor.start();
+    expect(h.summary()).toMatchObject({ atMs: null, stale: false });
+    expect(h.summary().gpus[0]).toMatchObject({ utilPercent: null, memoryTotalBytes: 48 * GIB });
     await h.monitor.stop();
   });
 
@@ -345,12 +426,22 @@ describe("the quiet switch", () => {
       utilPercent: null,
       busyCount: null,
       memoryUsedBytes: null,
-      memoryTotalBytes: 96 * GIB,
+      memoryTotalBytes: null,
       powerW: null,
-      powerLimitW: 250,
+      powerLimitW: null,
       hottestC: null,
       hottestIndex: null,
     });
+
+    // A chart of the past still has its top and its line.
+    expect(
+      second.monitor
+        .history(["gpus.mem", "gpus.power"], 60)
+        .series.map((series) => [series.top, series.limit]),
+    ).toEqual([
+      [96 * GIB, null],
+      [null, 250],
+    ]);
 
     // Resumed: the same until the reader answers.
     await second.monitor.setQuiet(false);
@@ -374,7 +465,7 @@ describe("the quiet switch", () => {
   });
 
   test("a remembered list that does not parse is ignored", async () => {
-    const store = createHostMonitorStore({ dir: stateDir });
+    const store = createHostMonitorStore({ dir: stateDir, intervalMs: INTERVAL });
     store.writeState("cards", "{broken");
     store.close();
     const h = setup({ gpuProvider: fakeProvider().provider });
@@ -383,79 +474,174 @@ describe("the quiet switch", () => {
     await h.monitor.stop();
   });
 
-  test("a flip back while the provider still stops starts it only afterwards", async () => {
+  /** A provider whose stop ends only when the test says so. */
+  function lateProvider() {
     const fake = fakeProvider();
-    let finish!: () => void;
+    const ends: Array<{ ok: () => void; broken: () => void }> = [];
     fake.provider.stop = () => {
       fake.calls.push("stop");
-      return new Promise((resolve) => {
-        finish = () => {
-          fake.calls.push("gone");
-          resolve();
-        };
+      return new Promise((resolve, reject) => {
+        ends.push({
+          ok: () => {
+            fake.calls.push("gone");
+            resolve();
+          },
+          broken: () => reject(new Error("broken stop")),
+        });
       });
     };
-    const h = setup({ gpuProvider: fake.provider });
-    await h.monitor.start();
-    const pausing = h.monitor.setQuiet(true);
-    await Promise.resolve();
-    const resuming = h.monitor.setQuiet(false);
-    await Promise.resolve();
-    finish();
-    await pausing;
-    await resuming;
-    expect(fake.calls).toEqual(["start", "stop", "gone", "start"]);
-    const stopping = h.monitor.stop();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    finish();
-    await stopping;
-  });
+    return { ...fake, end: () => ends.shift()! };
+  }
 
-  test("a stop that hangs shows until the reader has ended", async () => {
-    const fake = fakeProvider();
-    let end!: { ok: () => void; broken: () => void };
-    fake.provider.stop = () =>
-      new Promise((resolve, reject) => {
-        end = { ok: resolve, broken: () => reject(new Error("broken stop")) };
-      });
-    const underWay = () => new Promise((resolve) => setTimeout(resolve, 0));
+  test("stopping, stopped and failed are told apart", async () => {
+    const fake = lateProvider();
     const h = setup({ gpuProvider: fake.provider });
     await h.monitor.start();
     fake.fail("exited");
+    expect(h.summary()).toMatchObject({ quiet: false, quietState: "off", error: "exited" });
 
     const pausing = h.monitor.setQuiet(true);
-    await underWay();
-    expect(h.summary()).toMatchObject({ quiet: true, error: "still stopping" });
-    h.clock.advance(10 * INTERVAL);
-    expect(h.summary().error).toBe("still stopping");
-    end.ok();
-    await pausing;
-    expect(h.summary()).toMatchObject({ quiet: true, error: null });
+    expect(h.summary()).toMatchObject({
+      quiet: true,
+      quietState: "stopping",
+      error: "still stopping",
+    });
+    fake.end().ok();
+    expect(await pausing).toMatchObject({ quiet: true, quietState: "on", saved: true });
+    expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", error: null });
 
-    // Resumed while the old reader is still there: it says so as well.
     await h.monitor.setQuiet(false);
-    const again = h.monitor.setQuiet(true);
-    await underWay();
-    const resuming = h.monitor.setQuiet(false);
-    expect(h.summary()).toMatchObject({ quiet: false, error: "still stopping" });
-    end.ok();
-    await Promise.all([again, resuming]);
-    expect(h.summary().error).toBeNull();
-
-    // A stop that fails in the end leaves its own reason.
     const failing = h.monitor.setQuiet(true);
-    await underWay();
-    end.broken();
-    await failing;
-    expect(h.summary().error).toBe("cannot stop");
+    fake.end().broken();
+    expect(await failing).toMatchObject({ quiet: true, quietState: "failed", saved: true });
+    expect(h.summary()).toMatchObject({ quiet: true, quietState: "failed", error: "cannot stop" });
+    expect(h.failures.at(-1)).toBe("host-monitor: the card reader could not be stopped");
 
-    await h.monitor.setQuiet(false);
+    // Asking once more tries once more.
+    const again = h.monitor.setQuiet(true);
+    expect(h.summary().quietState).toBe("stopping");
+    fake.end().ok();
+    expect(await again).toMatchObject({ quietState: "on" });
+    expect(h.summary().error).toBeNull();
+    await h.monitor.stop();
+  });
+
+  test("the answer waits for the reader's end only so long, and then says stopping", async () => {
+    const fake = lateProvider();
+    const h = setup({ gpuProvider: fake.provider, stopWaitMs: 3_000 });
+    await h.monitor.start();
+    const timers = h.clock.timers.size;
+    let answer: unknown = null;
+    const pausing = h.monitor.setQuiet(true).then((result) => {
+      answer = result;
+    });
+    h.clock.advance(2_999);
+    await Promise.resolve();
+    expect(answer).toBeNull();
+    h.clock.advance(1);
+    await pausing;
+    expect(answer).toEqual({
+      quiet: true,
+      quietState: "stopping",
+      quietSinceMs: T0,
+      saved: true,
+    });
+    expect(h.clock.timers.size).toBe(timers);
+    // It ends after all: now, and only now, the pause is confirmed.
+    fake.end().ok();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.summary()).toMatchObject({ quietState: "on", error: null });
+    await h.monitor.stop();
+  });
+
+  test("many flips during one stop share it, and only the newest wish is carried out", async () => {
+    const fake = lateProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    const flips = [];
+    for (let i = 0; i <= 50; i++) flips.push(h.monitor.setQuiet(i % 2 === 0));
+    expect(fake.calls).toEqual(["start", "stop"]);
+    flips.push(h.monitor.setQuiet(false));
+    // Resumed, but the old reader is still there and its end is awaited.
+    expect(h.summary()).toMatchObject({
+      quiet: false,
+      quietState: "off",
+      stale: false,
+      error: "still stopping",
+    });
+    fake.end().ok();
+    const results = await Promise.all(flips);
+    expect(fake.calls).toEqual(["start", "stop", "gone", "start"]);
+    expect(results.at(-1)).toMatchObject({ quiet: false, quietState: "off", saved: true });
+    expect(h.summary().error).toBeNull();
     const stopping = h.monitor.stop();
-    await underWay();
+    fake.end().ok();
+    await stopping;
+  });
+
+  test("a stop of the monitor asks the reader at once and waits for its end", async () => {
+    const fake = lateProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    let ended = false;
+    const stopping = h.monitor.stop().then(() => {
+      ended = true;
+    });
+    // Before anything was awaited: an exit right now has already sent the kill.
+    expect(fake.calls).toEqual(["start", "stop"]);
+    expect(h.clock.timers.size).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(ended).toBe(false);
     expect(h.summary().error).toBe("still stopping");
-    end.ok();
+    fake.end().ok();
     await stopping;
     expect(h.summary().error).toBeNull();
+  });
+
+  test("a stop of the monitor during a pause that hangs waits for the same stop", async () => {
+    const fake = lateProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    const pausing = h.monitor.setQuiet(true);
+    const stopping = h.monitor.stop();
+    expect(fake.calls).toEqual(["start", "stop"]);
+    fake.end().ok();
+    await Promise.all([pausing, stopping]);
+    expect(fake.calls).toEqual(["start", "stop", "gone"]);
+  });
+
+  test("a state that was not saved is told, and asking again repairs it", async () => {
+    const fake = fakeProvider();
+    let broken = true;
+    const createStore: typeof createHostMonitorStore = (opts) => {
+      const store = createHostMonitorStore(opts);
+      return {
+        ...store,
+        writeState: (key, value) => {
+          if (broken) throw new Error("disk full");
+          store.writeState(key, value);
+        },
+      };
+    };
+    const h = setup({ gpuProvider: fake.provider, createStore });
+    await h.monitor.start();
+    expect(await h.monitor.setQuiet(true)).toEqual({
+      quiet: true,
+      quietState: "on",
+      quietSinceMs: T0,
+      saved: false,
+    });
+    // In force all the same.
+    expect(fake.calls).toEqual(["start", "stop"]);
+    broken = false;
+    h.clock.advance(1_000);
+    expect(await h.monitor.setQuiet(true)).toMatchObject({ quietSinceMs: T0, saved: true });
+    await h.monitor.stop();
+
+    const next = setup({ gpuProvider: fake.provider });
+    await next.monitor.start();
+    expect(next.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: T0 });
+    await next.monitor.stop();
   });
 
   test("a file that cannot be read keeps the cards paused, and the server runs on", async () => {
@@ -468,9 +654,22 @@ describe("the quiet switch", () => {
     expect(h.summary().error).not.toBeNull();
     expect(h.failures).toHaveLength(1);
     expect(h.monitor.history(["host.cpu"], 60).series[0]!.avg.at(-1)).toBe(12);
-    await h.monitor.setQuiet(false);
+    // Kept in memory only, so no answer may claim that it was written down.
+    expect(await h.monitor.setQuiet(false)).toMatchObject({ quiet: false, saved: false });
     expect(fake.calls).toEqual(["start"]);
     await h.monitor.stop();
+  });
+
+  test("the example cards and the real ones have a switch and a history of their own", async () => {
+    const example = setup({ mode: "synthetic", gpuProvider: undefined });
+    await example.monitor.start();
+    await example.monitor.setQuiet(true);
+    await example.monitor.stop();
+    const real = setup({ gpuProvider: fakeProvider().provider });
+    await real.monitor.start();
+    expect(real.summary()).toMatchObject({ quiet: false, gpus: [] });
+    expect(real.monitor.history(["gpus.util"], 172_800).series[0]!.avg.some((v) => v !== null)).toBe(false);
+    await real.monitor.stop();
   });
 });
 
@@ -521,7 +720,7 @@ describe("when something fails", () => {
     const h = setup({ gpuProvider: provider });
     await h.monitor.start();
     expect(h.summary().error).toBe("cannot start");
-    expect((await h.monitor.setQuiet(true)).quiet).toBe(true);
+    expect(await h.monitor.setQuiet(true)).toMatchObject({ quiet: true, quietState: "failed" });
     await h.monitor.setQuiet(false);
     await h.monitor.stop();
     expect(h.failures.length).toBeGreaterThan(0);

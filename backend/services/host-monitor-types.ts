@@ -80,6 +80,23 @@ export type HostSeriesInfo = {
   limit: number | null;
 };
 
+/**
+ * Where the quiet switch stands. Only "on" promises that nothing queries the
+ * cards: "stopping" means the reader was told to end and has not ended yet,
+ * "failed" that it could not be stopped (it may still run).
+ */
+export type QuietState = "off" | "stopping" | "on" | "failed";
+
+/** The answer of POST /api/host/quiet and of the monitor's setQuiet. */
+export type HostQuietResult = {
+  /** What was asked for and is now in force in this process. */
+  quiet: boolean;
+  quietState: QuietState;
+  quietSinceMs: number | null;
+  /** False when the state could not be written down: it would not survive a restart. */
+  saved: boolean;
+};
+
 /** GET /api/host/summary. With enabled false nothing but that field is present. */
 export type HostSummary =
   | { enabled: false }
@@ -87,8 +104,9 @@ export type HostSummary =
       enabled: true;
       /** "none": the monitor runs but found no card source on this host. */
       provider: GpuProviderId | "none";
-      /** The quiet switch: while true nothing queries the cards and history has a gap. */
+      /** The quiet switch as it was asked for. Whether the reader has really stopped: quietState. */
       quiet: boolean;
+      quietState: QuietState;
       quietSinceMs: number | null;
       intervalMs: number;
       /** When the newest card reading was taken; null before the first. */

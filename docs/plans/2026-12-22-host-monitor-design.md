@@ -57,6 +57,14 @@ queries the cards. History shows a gap, the strip says "paused", and the server'
 keep being sampled (they do not touch the cards). The switch survives a restart and every flip
 is an audit row.
 
+"Paused" is a promise, so it is said only for a stop that is confirmed. The switch has four
+states: `off`; `stopping`, from the request until the reader's process has really ended; `on`;
+and `failed`, when the reader could not be stopped and may still run. The page words them apart
+("pausing", "paused", "cannot stop"). The state is written down on every request; a request whose
+state could not be written is answered with an error, because that pause would be gone after a
+restart. When the server stops, it waits for the reader to end (a few seconds at most), so the
+reader does not outlive it.
+
 **"Not reported" is not zero.** Cards differ in what they report (fan speed and memory
 temperature are often missing). Every figure may be null; null is drawn as "n/a" or as a gap,
 never as 0. A reading above a limit is shown as it is: a card may draw a little more than its
@@ -80,8 +88,9 @@ asked by every page, so a person who may not read it gets the answer of a server
 monitor, `{"enabled": false}`, with no audit row per poll and nothing told. `/api/stats` is
 unchanged, so everyone keeps CPU, RAM and disk.
 
-**History in a file of its own.** `host-monitor.sqlite` in the state folder, not a table in
-`deckterm.db`: history is disposable, grows steadily, and does not belong in every state backup
+**History in a file of its own.** `host-monitor.sqlite` in the state folder (the synthetic
+provider records into `host-monitor-synthetic.sqlite`, so example figures never mix with real
+ones), not a table in `deckterm.db`: history is disposable, grows steadily, and does not belong in every state backup
 and release trial. Losing the file loses charts, nothing else; the server recreates it.
 
 | Tier | Step | Kept | Where |

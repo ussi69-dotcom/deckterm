@@ -6,9 +6,11 @@
 // history() answer from memory and from the store. Off, it does nothing: no
 // timer, no file.
 //
-// The quiet switch stops the provider, not only the recording: while it is on
-// nothing queries the cards. It is kept beside the history and read back at
-// the next start.
+// The quiet switch stops the provider, not only the recording. What was asked
+// for (quiet) and what is known (quietState) are kept apart: only when the
+// provider's stop has ended does the state say "on", the promise that nothing
+// queries the cards. The switch is kept beside the history and read back at the
+// next start; whether it could be written down is part of every answer.
 //
 // Nothing a provider, the store or a host read throws reaches the caller; it
 // is logged, and the figure is missing.
@@ -21,6 +23,7 @@ import { cpuUsagePercentBetween, sampleCpuTimes, type CpuTimes } from "./cpu-usa
 import { createNvidiaSmiProvider, findNvidiaSmi } from "./host-monitor-nvidia";
 import {
   HOST_MONITOR_FILE,
+  HOST_MONITOR_SYNTHETIC_FILE,
   PRUNE_BATCH_ROWS,
   createHostMonitorStore,
   type HostMonitorStore,
@@ -30,10 +33,12 @@ import type {
   GpuProvider,
   GpuReading,
   HostHistory,
+  HostQuietResult,
   HostReading,
   HostSeriesInfo,
   HostSeriesKind,
   HostSummary,
+  QuietState,
 } from "./host-monitor-types";
 
 export type HostMonitorMode = "off" | "auto" | "synthetic";
@@ -42,12 +47,18 @@ export type HostMonitor = {
   readonly mode: HostMonitorMode;
   /** With mode "off" this does nothing at all. */
   start(): Promise<void>;
-  /** Stops the provider and the timers and closes the store. */
+  /**
+   * Asks the provider to end before anything else, stops the timers, closes the
+   * store and resolves when the provider has ended (which may be never).
+   */
   stop(): Promise<void>;
   summary(opts: { mayQuiet: boolean }): HostSummary;
   history(keys: string[], rangeS: number): HostHistory;
-  /** Resolves once nothing queries the cards any more (or the reader runs again). */
-  setQuiet(quiet: boolean): Promise<{ quiet: boolean; quietSinceMs: number | null }>;
+  /**
+   * Resolves when the reader has ended (or runs again), at the latest after
+   * stopWaitMs; quietState says how far it came.
+   */
+  setQuiet(quiet: boolean): Promise<HostQuietResult>;
 };
 
 const PRUNE_EVERY_MS = 3_600_000;
@@ -81,12 +92,32 @@ function meanOf(values: number[]): number | null {
   return sum === null ? null : sum / values.length;
 }
 
+/**
+ * A sum of readings and the sum of their limits, over the cards that report
+ * both: a sum over two cards must not sit beside the limit of one.
+ */
+function sumsOfBoth(
+  gpus: GpuReading[],
+  value: (gpu: GpuReading) => number | null,
+  limit: (gpu: GpuReading) => number | null,
+): { value: number | null; limit: number | null } {
+  const both = gpus.filter((gpu) => value(gpu) !== null && limit(gpu) !== null);
+  return { value: sumOf(reported(both, value)), limit: sumOf(reported(both, limit)) };
+}
+
+const memorySums = (gpus: GpuReading[]) =>
+  sumsOfBoth(gpus, (gpu) => gpu.memoryUsedBytes, (gpu) => gpu.memoryTotalBytes);
+const powerSums = (gpus: GpuReading[]) =>
+  sumsOfBoth(gpus, (gpu) => gpu.powerW, (gpu) => gpu.powerLimitW);
+
 function tempLimitOf({ tempC, tempMarginC }: GpuReading): number | null {
   return tempC === null || tempMarginC === null ? null : tempC + tempMarginC;
 }
 
 function totalsOf(gpus: GpuReading[]): Extract<HostSummary, { enabled: true }>["totals"] {
   const utils = reported(gpus, (gpu) => gpu.utilPercent);
+  const memory = memorySums(gpus);
+  const power = powerSums(gpus);
   let hottest: GpuReading | null = null;
   for (const gpu of gpus) {
     if (gpu.tempC !== null && (hottest === null || gpu.tempC > hottest.tempC!)) hottest = gpu;
@@ -95,10 +126,10 @@ function totalsOf(gpus: GpuReading[]): Extract<HostSummary, { enabled: true }>["
     count: gpus.length,
     utilPercent: meanOf(utils),
     busyCount: utils.length === 0 ? null : utils.filter((util) => util >= 1).length,
-    memoryUsedBytes: sumOf(reported(gpus, (gpu) => gpu.memoryUsedBytes)),
-    memoryTotalBytes: sumOf(reported(gpus, (gpu) => gpu.memoryTotalBytes)),
-    powerW: sumOf(reported(gpus, (gpu) => gpu.powerW)),
-    powerLimitW: sumOf(reported(gpus, (gpu) => gpu.powerLimitW)),
+    memoryUsedBytes: memory.value,
+    memoryTotalBytes: memory.limit,
+    powerW: power.value,
+    powerLimitW: power.limit,
     hottestC: hottest?.tempC ?? null,
     hottestIndex: hottest?.index ?? null,
   };
@@ -118,14 +149,14 @@ function rememberedCards(source: string, gpus: GpuReading[]): string {
   return JSON.stringify({ source, cards });
 }
 
-/** The remembered cards with every live figure null; none from another source. */
-function cardsWithoutReading(source: string, saved: string): GpuReading[] {
-  const value = JSON.parse(saved) as {
-    source: string;
-    cards: Array<Pick<GpuReading, "index" | "name" | "memoryTotalBytes" | "powerLimitW">>;
-  };
-  if (value.source !== source) return [];
-  return value.cards.map(({ index, name, memoryTotalBytes, powerLimitW }) => ({
+/** A card with what stays true of it, and every live figure null. */
+function withoutReading({
+  index,
+  name,
+  memoryTotalBytes,
+  powerLimitW,
+}: Pick<GpuReading, "index" | "name" | "memoryTotalBytes" | "powerLimitW">): GpuReading {
+  return {
     index,
     name,
     utilPercent: null,
@@ -135,7 +166,17 @@ function cardsWithoutReading(source: string, saved: string): GpuReading[] {
     powerLimitW,
     tempC: null,
     tempMarginC: null,
-  }));
+  };
+}
+
+/** The remembered cards; none from another source. */
+function cardsWithoutReading(source: string, saved: string): GpuReading[] {
+  const value = JSON.parse(saved) as {
+    source: string;
+    cards: Array<Pick<GpuReading, "index" | "name" | "memoryTotalBytes" | "powerLimitW">>;
+  };
+  if (value.source !== source) return [];
+  return value.cards.map(withoutReading);
 }
 
 function gpuSeries(gpus: GpuReading[]): Record<string, number | null> {
@@ -170,7 +211,10 @@ const KIND_BY_ENDING: Record<string, HostSeriesKind> = {
   temp: "celsius",
 };
 
-/** What a series measures; top and limit come from the newest reading. */
+/**
+ * What a series measures; top and limit come from the newest reading, or from
+ * the remembered cards while there is none.
+ */
 export function hostSeriesInfo(key: string, latest: Latest): HostSeriesInfo {
   const kind = KIND_BY_ENDING[key.slice(key.lastIndexOf(".") + 1)] ?? "load";
   const index = /^gpu\.(\d+)\./.exec(key)?.[1];
@@ -184,9 +228,9 @@ export function hostSeriesInfo(key: string, latest: Latest): HostSeriesInfo {
   } else if (kind === "bytes") {
     top = key.startsWith("host.")
       ? (latest.host?.memoryTotalBytes ?? null)
-      : sumOf(reported(cards, (gpu) => gpu.memoryTotalBytes));
+      : (memorySums(cards).limit ?? sumOf(reported(cards, (gpu) => gpu.memoryTotalBytes)));
   } else if (kind === "watts") {
-    limit = sumOf(reported(cards, (gpu) => gpu.powerLimitW));
+    limit = powerSums(cards).limit ?? sumOf(reported(cards, (gpu) => gpu.powerLimitW));
   } else if (kind === "celsius") {
     const limits = reported(cards, tempLimitOf);
     limit = limits.length === 0 ? null : Math.min(...limits);
@@ -253,14 +297,19 @@ export function createHostMonitor({
   intervalMs,
   stateDir,
   now = Date.now,
-  setTimer,
-  clearTimer,
+  setTimer = (fn, ms) => {
+    const timer = setTimeout(fn, ms);
+    timer.unref();
+    return timer;
+  },
+  clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
   setRepeat = (fn, ms) => {
     const timer = setInterval(fn, ms);
     timer.unref();
     return timer;
   },
   clearRepeat = (timer) => clearInterval(timer as ReturnType<typeof setInterval>),
+  stopWaitMs = 3_000,
   gpuProvider,
   readHost = createHostReader(),
   logFailure = logFailureLine,
@@ -270,11 +319,12 @@ export function createHostMonitor({
   intervalMs: number;
   stateDir: string;
   now?: () => number;
-  /** The timers handed to the provider the monitor makes itself. */
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
   setRepeat?: (fn: () => void, ms: number) => unknown;
   clearRepeat?: (timer: unknown) => void;
+  /** How long setQuiet waits for the reader's end before it answers "stopping". */
+  stopWaitMs?: number;
   /** Left out: what the mode asks for. Null: no cards. */
   gpuProvider?: GpuProvider | null;
   readHost?: () => HostReading;
@@ -287,23 +337,30 @@ export function createHostMonitor({
     return binary ? createNvidiaSmiProvider({ binary, now, setTimer, clearTimer }) : null;
   }
   const provider = gpuProvider === undefined ? defaultProvider() : gpuProvider;
+  // Example figures never mix with real ones: each source has its own file, and
+  // with it its own switch and its own remembered cards.
+  const file = mode === "synthetic" ? HOST_MONITOR_SYNTHETIC_FILE : HOST_MONITOR_FILE;
 
   let running = false;
   let store: HostMonitorStore | null = null;
+  /** False while the history is kept in memory only: nothing written survives. */
+  let storeIsFile = false;
   let repeats: unknown[] = [];
   const latest: Latest = { gpus: [], host: null };
   let gpusAtMs: number | null = null;
   let savedCards: string | null = null;
   let error: string | null = null;
   let quietSinceMs: number | null = null;
-  // Since when readings are expected: a reading from before a pause is old
-  // because of the switch, not because the cards fell silent.
+  // Since when readings are expected: silence during a pause is the switch's
+  // doing, not the cards'.
   let expectedSinceMs = 0;
-  let providerRuns = false;
-  // Set while the provider was asked to stop and has not ended yet: until then
-  // it may still query the cards, and the summary must not look like a pause.
-  let stopPending = false;
-  let providerWork: Promise<void> = Promise.resolve();
+  // What is known of the provider. "stopping": asked to end, not ended yet;
+  // "failed": its stop threw, so it may still run.
+  let phase: "idle" | "running" | "stopping" | "failed" = "idle";
+  let providerRun = 0;
+  // Those who wait for the stop in flight. There is one stop at a time, however
+  // many ask for it.
+  const waiting = new Set<() => void>();
 
   /** Runs one step whose failure is logged and otherwise has no effect. */
   function attempt<T>(what: string, step: () => T): T | undefined {
@@ -355,13 +412,24 @@ export function createHostMonitor({
     });
   }
 
-  function startProvider(cards: GpuProvider): void {
+  /** From here on the last reading is an old one: only what stays true is kept. */
+  function dropReading(): void {
+    latest.gpus = latest.gpus.map(withoutReading);
+    gpusAtMs = null;
     expectedSinceMs = now();
+  }
+
+  function startProvider(cards: GpuProvider): void {
+    phase = "running";
+    dropReading();
+    const run = ++providerRun;
+    // A late word of a run that was asked to stop does not count.
+    const current = () => phase === "running" && run === providerRun;
     try {
       cards.start({
         intervalMs,
         onReading: (gpus, atMs) => {
-          if (!running || quietSinceMs !== null) return;
+          if (!current()) return;
           latest.gpus = [...gpus].sort((a, b) => a.index - b.index);
           gpusAtMs = atMs;
           error = null;
@@ -369,7 +437,7 @@ export function createHostMonitor({
           rememberCards(cards.id);
         },
         onError: (reason) => {
-          if (!running || quietSinceMs !== null) return;
+          if (!current()) return;
           error = reason;
           logFailure(LOG_TAG, `card reader: ${reason}`);
         },
@@ -380,46 +448,99 @@ export function createHostMonitor({
     }
   }
 
-  /** Brings the provider to what is wanted now, one start or stop after another. */
-  function settleProvider(): Promise<void> {
-    providerWork = providerWork.then(async () => {
-      const wanted = running && quietSinceMs === null;
-      if (!provider || wanted === providerRuns) return;
-      providerRuns = wanted;
-      if (wanted) {
-        startProvider(provider);
-        return;
-      }
-      stopPending = true;
-      try {
-        await provider.stop();
-      } catch (err) {
-        error = "cannot stop";
+  /**
+   * Brings the provider to what is wanted now, and tells it so before it
+   * returns. During a stop nothing is queued: when the stop ends, what is wanted
+   * then counts.
+   */
+  function settleProvider(): void {
+    if (!provider || phase === "stopping") return;
+    if (running && quietSinceMs === null) {
+      if (phase !== "running") startProvider(provider);
+    } else if (phase !== "idle") {
+      stopProvider(provider);
+    }
+  }
+
+  function stopProvider(cards: GpuProvider): void {
+    phase = "stopping";
+    let ending: Promise<void>;
+    try {
+      ending = cards.stop();
+    } catch (err) {
+      ending = Promise.reject(err);
+    }
+    const ended = (next: "idle" | "failed") => {
+      phase = next;
+      // Someone may have resumed meanwhile. A stop that failed is not repeated
+      // here: the next request does that.
+      if (running && quietSinceMs === null) settleProvider();
+      for (const done of [...waiting]) done();
+    };
+    ending.then(
+      () => ended("idle"),
+      (err) => {
         logFailure(LOG_TAG, "the card reader could not be stopped", err);
-      } finally {
-        stopPending = false;
-      }
+        ended("failed");
+      },
+    );
+  }
+
+  /** Resolves when the stop in flight has ended, or after limitMs. */
+  function untilStopped(limitMs: number | null): Promise<void> {
+    if (phase !== "stopping") return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer: unknown = null;
+      const done = () => {
+        waiting.delete(done);
+        if (timer !== null) clearTimer(timer);
+        resolve();
+      };
+      waiting.add(done);
+      if (limitMs !== null) timer = setTimer(done, limitMs);
     });
-    return providerWork;
+  }
+
+  function quietState(): QuietState {
+    if (quietSinceMs === null) return "off";
+    return phase === "stopping" || phase === "failed" ? phase : "on";
+  }
+
+  /** Why there is no fresh reading; a reader that did not end comes first. */
+  function currentError(): string | null {
+    if (phase === "stopping") return "still stopping";
+    return phase === "failed" ? "cannot stop" : error;
+  }
+
+  /** Writes the switch down; true only when it is in the file. */
+  function saveQuiet(): boolean {
+    const value = quietSinceMs === null ? null : String(quietSinceMs);
+    const written = attempt("the quiet switch was not saved", () => {
+      if (!store) return false;
+      store.writeState(QUIET_STATE_KEY, value);
+      return storeIsFile;
+    });
+    return written ?? false;
   }
 
   function openStore(): void {
     try {
-      store = createStore({ dir: stateDir, now });
+      store = createStore({ dir: stateDir, file, intervalMs, now });
       const since = store.readState(QUIET_STATE_KEY);
-      quietSinceMs = since === null ? null : Number(since);
+      quietSinceMs = since === null ? null : Number(since) || now();
+      storeIsFile = true;
     } catch (err) {
       logFailure(LOG_TAG, "the history file cannot be used; history is kept in memory only", err);
       // The file may have said "quiet", and starting the reader could disturb
       // what the switch was set for. So the cards stay paused until someone
       // resumes them.
-      if (existsSync(join(stateDir, HOST_MONITOR_FILE))) {
+      if (existsSync(join(stateDir, file))) {
         quietSinceMs = now();
         error = "the saved switch cannot be read";
       }
       attempt("the open history could not be closed", () => store?.close());
-      store = null;
-      store = attempt("no history at all", () => createStore({ dir: null, now })) ?? null;
+      storeIsFile = false;
+      store = attempt("no history at all", () => createStore({ dir: null, intervalMs, now })) ?? null;
     }
   }
 
@@ -435,18 +556,22 @@ export function createHostMonitor({
       prune();
       sampleHost();
       repeats = [setRepeat(sampleHost, intervalMs), setRepeat(prune, PRUNE_EVERY_MS)];
-      await settleProvider();
+      expectedSinceMs = now();
+      settleProvider();
     },
 
     async stop() {
-      if (!running) return;
+      if (!running) return untilStopped(null);
       running = false;
+      // First of all, and before anything is awaited: a process that exits right
+      // after this call has already sent its reader the signal.
+      settleProvider();
       for (const timer of repeats) clearRepeat(timer);
       repeats = [];
       const closing = store;
       store = null;
       attempt("the history file was not closed", () => closing?.close());
-      await settleProvider();
+      await untilStopped(null);
     },
 
     summary({ mayQuiet }) {
@@ -457,11 +582,12 @@ export function createHostMonitor({
         enabled: true,
         provider: provider?.id ?? "none",
         quiet,
+        quietState: quietState(),
         quietSinceMs,
         intervalMs,
         atMs: gpusAtMs,
         stale: running && provider !== null && !quiet && now() - newest > STALE_INTERVALS * intervalMs,
-        error: stopPending ? "still stopping" : error,
+        error: currentError(),
         gpus: latest.gpus.map(({ tempMarginC, ...gpu }) => ({
           ...gpu,
           tempLimitC: tempLimitOf({ ...gpu, tempMarginC }),
@@ -484,14 +610,19 @@ export function createHostMonitor({
     },
 
     async setQuiet(quiet) {
-      if (running && quiet !== (quietSinceMs !== null)) {
-        quietSinceMs = quiet ? now() : null;
-        error = null;
-        const saved = quietSinceMs === null ? null : String(quietSinceMs);
-        attempt("the quiet switch was not saved", () => store?.writeState(QUIET_STATE_KEY, saved));
+      let saved = false;
+      if (running) {
+        if (quiet !== (quietSinceMs !== null)) {
+          quietSinceMs = quiet ? now() : null;
+          error = null;
+          if (!quiet) dropReading();
+        }
+        // Written on every call, so that asking again repairs a failed write.
+        saved = saveQuiet();
+        settleProvider();
+        await untilStopped(stopWaitMs);
       }
-      await settleProvider();
-      return { quiet: quietSinceMs !== null, quietSinceMs };
+      return { quiet: quietSinceMs !== null, quietState: quietState(), quietSinceMs, saved };
     },
   };
 }

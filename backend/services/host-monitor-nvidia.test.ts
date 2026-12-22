@@ -273,14 +273,39 @@ describe("the card reader process", () => {
     expect(pauses).toEqual([1, 2, 4, 8, 16, 32, 60, 60].map((s) => s * 1_000));
     expect(h.errors.filter((reason) => reason === "exited")).toHaveLength(8);
 
-    // A delivered sample ends the growing. (No child delivered one so far, so
-    // this one was not asked for the margin.)
-    h.children.at(-1)!.write(LINE_0.slice(0, LINE_0.lastIndexOf(",")) + "\n");
-    await h.advance(150);
-    expect(h.samples).toHaveLength(1);
-    h.children.at(-1)!.exit();
-    await settle();
-    expect([...h.timers.values()][0]!.ms).toBe(1_000);
+  });
+
+  test("only a stable run ends the growing: one sample and an exit does not", async () => {
+    const h = harness();
+    h.start();
+    const sample = async () => {
+      h.children.at(-1)!.write(LINE_0 + "\n");
+      await h.advance(150);
+    };
+    const exitAndPause = async () => {
+      h.children.at(-1)!.exit();
+      await settle();
+      const pause = [...h.timers.values()][0]!.ms;
+      await h.advance(pause);
+      return pause;
+    };
+    const pauses: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      await sample();
+      pauses.push(await exitAndPause());
+    }
+    expect(pauses).toEqual([1_000, 2_000, 4_000, 8_000]);
+    expect(h.samples).toHaveLength(4);
+
+    // Samples over 29 seconds are not enough, over 30 they are.
+    await sample();
+    await h.advance(28_850);
+    await sample();
+    expect(await exitAndPause()).toBe(16_000);
+    await sample();
+    await h.advance(29_850);
+    await sample();
+    expect(await exitAndPause()).toBe(1_000);
   });
 
   const WITHOUT_MARGIN = "reader restarted without the slow-down temperature";
@@ -309,7 +334,7 @@ describe("the card reader process", () => {
 
     // Remembered over another exit and over a stop, and said only once.
     h.children[1]!.exit();
-    await h.advance(1_000);
+    await h.advance(2_000);
     await h.provider.stop();
     h.start();
     expect(h.children.map(queryOf).slice(2)).toEqual([SHORT_QUERY, SHORT_QUERY]);
@@ -403,6 +428,36 @@ describe("the card reader process", () => {
     await h.advance(1);
     await stopping;
     expect(h.children[0]!.signals).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+
+  test("stop has sent the signal before it returns", () => {
+    const h = harness({ ignoreTerm: true });
+    h.start();
+    void h.provider.stop();
+    expect(h.children[0]!.signals).toEqual(["SIGTERM"]);
+  });
+
+  test("an end that cannot be confirmed does not count as one", async () => {
+    let started = 0;
+    const provider = createNvidiaSmiProvider({
+      binary: "/opt/example/reader",
+      spawn: () => {
+        started++;
+        return {
+          stdout: new ReadableStream<Uint8Array>(),
+          exited: Promise.reject(new Error("no answer about the child")),
+          kill: () => {},
+        };
+      },
+    });
+    provider.start({ intervalMs: 5_000, onReading: () => {}, onError: () => {} });
+    let ended = false;
+    void provider.stop().then(() => {
+      ended = true;
+    });
+    await settle();
+    expect(ended).toBe(false);
+    expect(started).toBe(1);
   });
 
   test("stop during the pause cancels the next start", async () => {
