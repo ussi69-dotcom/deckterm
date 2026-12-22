@@ -71,8 +71,10 @@ The ranges are those of the history.
   the right edge. An unread stretch is hatched in a neutral tone over the lanes, also over a
   run that was seen before and after it; a run that ended unseen ends at its last sight. Two
   runs on one card at the same time lie below each other in its lane. The band follows the
-  range of the charts and their refresh; the moment under the charts' cursor is a line across
-  the lanes. The band is one stop for the Tab key; the arrow keys move between its segments.
+  range of the charts and their refresh: the runs are asked with the history, at most every 15
+  seconds while the range stays and at once for another range (the answer comes from the record
+  and causes no query of the cards). The moment under the charts' cursor is a line across the
+  lanes. The band is one stop for the Tab key; the arrow keys move between its segments.
 - **"Earlier runs".** A line under the band with the number of ended runs in the range; opened,
   it lists them newest first: who, model, cards, started, ended, duration, the most memory
   held. Ten rows, then "Show more". Choosing an ended run in the band opens the list and
@@ -96,6 +98,10 @@ lane are told apart by their labels and by a gap between segments, not by colour
   the engines' own figures and a decision of the host's owner.
 - The band shows which run held a card, not how much of the card's busy share was its own when
   several holders shared the card.
+- A run is drawn on every card it held memory on at some time, for its whole length. A holder that
+  moved from one card to another is shown on both; when it took or left a card is not recorded.
+- While the file cannot be written, the record goes on in memory and is written when it can be
+  again; of more than a thousand runs that ended in that time the oldest are lost.
 - The example provider's runs repeat with its cycle.
 
 ## Tests

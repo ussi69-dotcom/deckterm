@@ -960,13 +960,72 @@ describe("runs over time", () => {
       expect(long.state.askedRuns).toEqual([900, 604_800, 604_800]);
     });
 
-    test("a failed refresh keeps the band it has", async () => {
-      const page = withRuns((rangeS, count) => (count === 1 ? runsReply(rangeS, [runOf()]) : reply(500, {})));
-      await page.open();
-      await page.advance(15_000);
-      expect(page.state.askedRuns.length).toBe(2);
-      expect(segments(page, 0)).toHaveLength(1);
-      expect(message(page)).toBe("");
+    describe("while the history goes on without them", () => {
+      const nowS = (page) => Math.floor(page.state.nowMs / 1000);
+      // History and runs that end now, as the server's do. later(count): the
+      // answer to the second and any further request for the runs.
+      const going = (later) => {
+        const page = withRuns((rangeS, count) => (count === 1 ? good(rangeS) : later(rangeS, count)), {
+          history: (keys, rangeS) =>
+            reply(200, {
+              t: [nowS(page) - rangeS, nowS(page)],
+              stepS: 6,
+              series: keys.map((key) => ({ key, avg: [1, 2] })),
+            }),
+        });
+        const good = (rangeS) =>
+          reply(200, { fromS: nowS(page) - rangeS, toS: nowS(page), runs: [runOf()], truncated: false, unknown: [] });
+        return { page, good };
+      };
+      const failed = "The runs could not be read. Trying again.";
+      const state = (page) => [segments(page, 0)[0].dataset.state, page.one("runs-key").hidden];
+      const line = (page) => page.one("run-text").textContent;
+
+      test("the last answer stays, says that it is old, and draws no run past what it knows", async () => {
+        let broken = true;
+        const { page, good } = going((rangeS) => (broken ? reply(500, {}) : good(rangeS)));
+        await page.open();
+        const sentence = line(page);
+        await page.advance(15_000);
+        expect(line(page)).toBe(failed);
+        expect(message(page)).toBe("");
+        await page.advance(25_000);
+        expect(state(page)).toEqual(["running", true]);
+        await page.advance(20_000);
+        expect(state(page)).toEqual(["unread", false]);
+        expect(segments(page, 0)[0].title).toMatch(/nothing was read since\.$/);
+        // The run's own text comes after it, not in its place.
+        segments(page, 0)[0].fire("mouseenter");
+        expect(line(page)).toBe(`${failed} ${segments(page, 0)[0].title}`);
+        segments(page, 0)[0].fire("mouseleave");
+        expect(line(page)).toBe(failed);
+        broken = false;
+        await page.advance(15_000);
+        expect(state(page)).toEqual(["running", true]);
+        expect(line(page)).toBe(sentence);
+      });
+
+      test("the same when no answer comes at all", async () => {
+        const { page } = going(() => new Promise(() => {}));
+        await page.open();
+        await page.advance(40_000);
+        expect(state(page)).toEqual(["running", true]);
+        await page.advance(20_000);
+        expect(state(page)).toEqual(["unread", false]);
+      });
+
+      test("a long range waits for the answer on its way before it calls the time unread", async () => {
+        let release;
+        const { page, good } = going((rangeS, count) => (count === 2 ? good(rangeS) : new Promise((resolve) => (release = resolve))));
+        await page.open();
+        await page.click(page.rangeButton("24 h"));
+        await page.advance(60_000);
+        expect(page.state.askedRuns.length).toBe(3);
+        expect(state(page)).toEqual(["running", true]);
+        release(reply(500, {}));
+        await settle();
+        expect(state(page)).toEqual(["unread", false]);
+      });
     });
 
     test("not on a server without cards", async () => {
@@ -1048,8 +1107,17 @@ describe("runs over time", () => {
     test("an answer that was cut says so", async () => {
       const page = withRuns((rangeS) => runsReply(rangeS, [ended()], { truncated: true }));
       await page.open();
-      expect(page.one("runs-note").textContent).toBe("Older runs are not shown");
+      expect(message(page)).toBe("Not every run of this range is shown: choose a shorter range.");
+      expect(page.one("run-lanes").hidden).toBe(false);
       expect(toggle(page)).toBe("Earlier runs (1+)");
+    });
+
+    test("a cut answer never says that there was no run", async () => {
+      const page = withRuns((rangeS) => runsReply(rangeS, [ended()], { truncated: true }));
+      await page.open();
+      await page.click(page.all("tile")[0]);
+      expect(message(page)).toBe("Not every run of this range is shown: choose a shorter range.");
+      expect(page.one("run-lanes").hidden).toBe(true);
     });
 
     test("a refresh keeps the elements and moves them", async () => {
@@ -1196,10 +1264,100 @@ describe("runs over time", () => {
       expect(idle.doc.activeElement).toBeNull();
     });
 
+    describe("the keyboard is never left without a place", () => {
+      // The second answer is another one.
+      const changing = (first, second) => withRuns((rangeS, count) => runsReply(rangeS, count === 1 ? first : second), four);
+      const place = (page) => page.doc.activeElement.className.replace("host-monitor-", "");
+      const running = runOf({ id: "g", cards: [0], firstSeenS: NOW_S - 200 });
+
+      test("the last segment goes: to the line of earlier runs, else to the band", async () => {
+        // Ended, but on a card that has no lane.
+        const elsewhere = ended({ id: "h", cards: [7] });
+        for (const [second, to] of [[[elsewhere], "runs-toggle"], [[], "run-band"]]) {
+          const page = changing([running, elsewhere], second);
+          await page.open();
+          all(page)[0].focus();
+          await page.advance(15_000);
+          expect(place(page)).toBe(to);
+          expect(page.one(to).hidden).toBe(false);
+        }
+        const page = changing([running], []);
+        await page.open();
+        const band = page.one("run-band");
+        expect(band.tabIndex).toBe(-1);
+        // The one line that is left is inside it.
+        expect(band.contains(page.one("runs-message"))).toBe(true);
+      });
+
+      test("its lane goes with the card that is chosen, or the range is another one", async () => {
+        const page = changing([running], [running]);
+        await page.open();
+        all(page)[0].focus();
+        page.one("mode").value = "1";
+        page.one("mode").fire("change");
+        await settle();
+        expect(place(page)).toBe("run-band");
+
+        const other = withRuns((rangeS) => (rangeS === 900 ? runsReply(rangeS, [running]) : new Promise(() => {})), four);
+        await other.open();
+        all(other)[0].focus();
+        other.rangeButton("1 h").fire("click");
+        await settle();
+        expect(message(other)).toBe("Loading");
+        expect(place(other)).toBe("run-band");
+      });
+
+      test("nothing takes the focus that was elsewhere", async () => {
+        const page = changing([running], []);
+        await page.open();
+        page.one("mode").focus();
+        await page.advance(15_000);
+        expect(place(page)).toBe("mode");
+      });
+
+      test("newer rows do not push the focused one off the list", async () => {
+        const many = manyEnded(12);
+        const page = changing(many.slice(0, 10), many);
+        await page.open();
+        await openList(page);
+        const last = rowsOf(page)[9];
+        last.focus();
+        await page.advance(15_000);
+        expect(page.doc.activeElement).toBe(last);
+        expect(rowsOf(page)[11]).toBe(last);
+        expect(page.one("more-runs").hidden).toBe(true);
+        // Left again, it is a row like the others.
+        last.fire("blur", {}, false);
+        page.one("mode").focus();
+        await page.advance(15_000);
+        expect(rowsOf(page)).toHaveLength(10);
+      });
+
+      test("the run of the focused row goes: to the line above it", async () => {
+        const page = changing(list, list.slice(1));
+        await page.open();
+        await openList(page);
+        // "a" is the last but one to have ended.
+        const row = rowsOf(page).find((el) => el.title.includes("GPU 0") && el === rowsOf(page)[4]);
+        row.focus();
+        await page.advance(15_000);
+        expect(place(page)).toBe("runs-toggle");
+        expect(lit(rowsOf(page)).includes(true)).toBe(false);
+      });
+
+      test("the line itself goes with the last ended run", async () => {
+        const page = changing([running, ended()], [running]);
+        await page.open();
+        page.one("runs-toggle").focus();
+        await page.advance(15_000);
+        expect(place(page)).toBe("run-band");
+      });
+    });
+
     test("the band and its lanes say what they are", async () => {
       const page = withRuns(list, four);
       await page.open();
-      const band = page.one("run-list");
+      const band = page.one("run-band");
       expect([band.getAttribute("role"), band.getAttribute("aria-label")]).toEqual(["group", "Runs per card"]);
       expect(all(page).every((el) => el.getAttribute("aria-label") === el.title && el.title !== "")).toBe(true);
     });

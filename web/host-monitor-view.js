@@ -179,7 +179,8 @@
     // The newest answer about the runs, and the range it is for.
     let runs;
     let runsRangeS;
-    let runsFailed;
+    // The range of the newest request when that failed, else null.
+    let runsFailedRangeS;
     let runsAskedAtMs;
     let runsAskedRangeS;
     // The run under the pointer and the one with the focus, by key, or null.
@@ -212,7 +213,7 @@
       historyAskedAtMs = -Infinity;
       runs = null;
       runsRangeS = null;
-      runsFailed = false;
+      runsFailedRangeS = null;
       runsAskedAtMs = -Infinity;
       runsAskedRangeS = null;
       hoveredRun = null;
@@ -323,8 +324,9 @@
       if (refused(answers)) return finish(REFUSED_TEXT);
       const [{ ok, status, body }] = answers;
       noRuns = status === 404;
-      runsFailed = !ok || !Array.isArray(body?.runs);
-      if (!runsFailed) {
+      const failed = !ok || !Array.isArray(body?.runs);
+      runsFailedRangeS = failed ? askedRangeS : null;
+      if (!failed) {
         runs = body;
         runsRangeS = askedRangeS;
       }
@@ -361,7 +363,7 @@
       if (!summaryRequest.busy()) void askSummary();
       if (summary && !historyRequest.busy() && historyDue()) void askHistory();
       // The history of a long range is asked for too rarely to try again with it.
-      if (runsFailed && runsDue()) void askRuns();
+      if (runsFailedRangeS !== null && runsDue()) void askRuns();
     }
 
     const mayQuiet = () => Boolean(summary?.mayQuiet) && summary.provider !== "none";
@@ -613,10 +615,9 @@
       el.setAttribute("role", "group");
       el.setAttribute("aria-label", label);
       const header = element("div", `${name}-header`);
-      const note = element("span", `${name}-note`);
-      header.append(element("h3", `${name}-title`, title), note);
+      header.append(element("h3", `${name}-title`, title));
       el.append(header);
-      return { el, header, note };
+      return { el, header };
     }
 
     // name: of the parts of the table; cell: of the cells in its head.
@@ -655,9 +656,11 @@
     }
 
     function buildHolders() {
-      const { el, note } = buildSection("holders", "Holders", "Who holds the cards");
+      const { el, header } = buildSection("holders", "Holders", "Who holds the cards");
+      ui.holdersNote = element("span", "holders-note");
+      header.append(ui.holdersNote);
       const { table, list } = buildTable("holders", "holder-head", "Holders", HOLDER_COLUMNS);
-      Object.assign(ui, { holders: el, holdersNote: note, holderList: list });
+      Object.assign(ui, { holders: el, holderList: list });
       el.append(table);
       return el;
     }
@@ -683,16 +686,20 @@
     // The band: a lane per card on the time of the charts, with a segment per
     // run, and the line under the charts' cursor over all of them.
     function buildRuns() {
-      const { el, header, note } = buildSection("runs", "Runs", "Runs on the cards over time");
+      const { el, header } = buildSection("runs", "Runs", "Runs on the cards over time");
+      ui.runs = el;
       ui.runsKey = element("span", "runs-key", "Not read");
       header.append(ui.runsKey);
+      // Plain groups: the arrow keys work here without a role that promises
+      // more. This one takes the focus when the last segment goes (keepFocus).
+      ui.runBand = element("div", "run-band");
+      ui.runBand.setAttribute("role", "group");
+      ui.runBand.setAttribute("aria-label", "Runs per card");
+      ui.runBand.tabIndex = -1;
+      ui.runBand.addEventListener("keydown", onRunKey);
       ui.runsMessage = element("p", "runs-message");
       ui.runLanes = element("div", "run-lanes");
       ui.laneList = element("div", "run-list");
-      // Plain groups: the arrow keys work here without a role that promises more.
-      ui.laneList.setAttribute("role", "group");
-      ui.laneList.setAttribute("aria-label", "Runs per card");
-      ui.laneList.addEventListener("keydown", onRunKey);
       const over = element("div", "run-over");
       over.setAttribute("aria-hidden", "true");
       ui.runCursor = element("span", "run-cursor");
@@ -705,8 +712,8 @@
       const plot = element("div", "run-plot");
       plot.append(ui.laneList, over);
       ui.runLanes.append(plot, edges, ui.runText);
-      Object.assign(ui, { runs: el, runsNote: note });
-      el.append(ui.runsMessage, ui.runLanes, ...buildEarlier());
+      ui.runBand.append(ui.runsMessage, ui.runLanes);
+      el.append(ui.runBand, ...buildEarlier());
       return el;
     }
 
@@ -806,7 +813,7 @@
       ui.runsToggle.setAttribute("aria-expanded", String(earlierOpen));
       ui.earlier.hidden = ui.runsToggle.hidden || !earlierOpen;
       // Nothing before the first answer: the server may not know the runs.
-      ui.runs.hidden = ui.tileRow.hidden || noRuns || (runs === null && !runsFailed);
+      ui.runs.hidden = ui.tileRow.hidden || noRuns || (runs === null && runsFailedRangeS === null);
       ui.gpuPanels.hidden = none || serverEnlarged;
       ui.server.hidden = enlarged !== null && !serverEnlarged;
       for (const [series, { el }] of ui.panels) el.hidden = enlarged !== null && enlarged !== series;
@@ -994,11 +1001,19 @@
     const shownRuns = () => (runs && (runsRangeS === rangeS || runsRangeS === historyRangeS) ? runs : null);
 
     // The charts' own time, so that a moment has one place in both. The answer
-    // may be a little newer: the last step of an average began earlier.
+    // may be a little newer: the last step of an average began earlier. It may
+    // also be older by one refresh of a long range, for the moment in which the
+    // next one is on its way: until that comes the band ends where the answer
+    // still holds, so that no stretch is called unread and taken back at once.
     function runRange(answer) {
       const t = historyRangeS === runsRangeS ? history.t : [];
       const { fromS, toS } = answer;
-      return { rangeS: runsRangeS, ...(t.length > 1 ? { fromS: t[0], toS: Math.max(t.at(-1), toS) } : { fromS, toS }) };
+      if (t.length < 2) return { rangeS: runsRangeS, fromS, toS };
+      const holdsUntilS = toS + data.RUNS_HOLD_S;
+      const refreshS = data.tierFor(runsRangeS, intervalMs()).refreshMs / 1000;
+      const coming = runsRequest.busy() && runsFailedRangeS === null && t.at(-1) <= holdsUntilS + refreshS;
+      const edgeS = coming ? Math.min(t.at(-1), holdsUntilS) : t.at(-1);
+      return { rangeS: runsRangeS, fromS: t[0], toS: Math.max(edgeS, toS) };
     }
 
     function pointAtRun(el, key) {
@@ -1014,6 +1029,7 @@
     }
 
     function drawRuns() {
+      const focused = ui.runs.contains(doc.activeElement);
       const answer = shownRuns();
       const drawn = answer ? { ...runRange(answer), cards: typeof mode === "number" ? [mode] : cards() } : null;
       ui.view.dataset.waitingRuns = String(answer !== null && runsRangeS !== rangeS);
@@ -1023,20 +1039,32 @@
       // Nothing says that the pointer or the focus left a run that is gone.
       if (!ui.runTexts.has(hoveredRun)) hoveredRun = null;
       if (!ui.runTexts.has(focusedRun)) focusedRun = null;
+      drawPlaces();
+      if (focused) keepFocus();
       drawRunMarks();
       drawRunCursor();
-      drawPlaces();
+    }
+
+    // The keyboard was in this panel, and what it was on is gone or hidden: it
+    // goes to the line of earlier runs, or to the band when there is none.
+    function keepFocus() {
+      const at = doc.activeElement;
+      const hidden = [ui.runLanes, ui.runsToggle, ui.earlier, ui.moreRuns].some((part) => part.hidden && part.contains(at));
+      if (ui.runs.contains(at) && !hidden) return;
+      // Not every browser says that the focus left an element that is removed.
+      focusedRun = null;
+      (ui.runsToggle.hidden ? ui.runBand : ui.runsToggle).focus({ preventScroll: true });
     }
 
     // band null: there is no answer for this range.
     function drawBand(band) {
-      const waiting = runsFailed && !runsRequest.busy() ? RUNS_FAILED_TEXT : "Loading";
-      const message = band ? band.empty : waiting;
+      const waiting = runsFailedRangeS === rangeS ? RUNS_FAILED_TEXT : "Loading";
+      const instead = band ? band.empty : waiting;
+      const message = instead || band.note;
       write(ui.runsMessage, message);
       ui.runsMessage.hidden = message === "";
-      ui.runLanes.hidden = message !== "";
+      ui.runLanes.hidden = instead !== "";
       ui.runsKey.hidden = !band?.unread;
-      write(ui.runsNote, band?.note ?? "");
       if (!band) return;
       write(ui.runEdges[0], band.fromText);
       write(ui.runEdges[1], band.toText);
@@ -1157,7 +1185,12 @@
     function drawEarlier(all, truncated) {
       write(ui.runsToggleText, `Earlier runs (${all.length}${truncated ? "+" : ""})`);
       ui.earlierKeys = all.map(({ key }) => key);
-      const next = all.slice(0, runRowsShown);
+      // Newer runs do not push the row with the focus off the list.
+      const focusedRow = all.findIndex(({ key }) => {
+        const row = ui.earlierRows.get(key);
+        return row !== undefined && row.el === doc.activeElement;
+      });
+      const next = all.slice(0, Math.max(runRowsShown, focusedRow + 1));
       const rows = arrange(ui.earlierList, ui.earlierRows, next.map(({ key }) => key), buildEarlierRow);
       next.forEach((run, place) => {
         const row = rows[place];
@@ -1211,7 +1244,11 @@
       for (const list of lists) {
         for (const [key, { el }] of list) el.dataset.lit = String(key === pointedRun);
       }
-      write(ui.runText, ui.runTexts.get(pointedRun) ?? RUNS_SENTENCE);
+      // That the runs are old counts for each of them.
+      const failed = runsFailedRangeS === null ? "" : RUNS_FAILED_TEXT;
+      ui.runs.dataset.failed = String(failed !== "");
+      const text = ui.runTexts.get(pointedRun) ?? (failed ? "" : RUNS_SENTENCE);
+      write(ui.runText, [failed, text].filter(Boolean).join(" "));
     }
 
     function drawRunCursor() {

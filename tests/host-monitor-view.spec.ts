@@ -515,6 +515,21 @@ test.describe("the Monitor", () => {
       await expect(band.locator(".host-monitor-runs-toggle")).toBeHidden();
     });
 
+    test("an answer that was cut never says that there was no run", async ({ page }) => {
+      runs = (rangeS) => ({ ...exampleRuns(rangeS), unknown: [], runs: exampleRuns(rangeS).runs.slice(2, 3), truncated: true });
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const band = surface(page).getByRole("group", { name: "Runs per card" });
+      const cut = "Not every run of this range is shown: choose a shorter range.";
+      await expect(band.locator(".host-monitor-runs-message")).toHaveText(cut);
+      await expect(band.locator(".host-monitor-run-track")).toHaveCount(4);
+      await expect(surface(page).locator(".host-monitor-runs-toggle")).toHaveText("Earlier runs (1+)");
+      // A card that has none of them.
+      await surface(page).locator(".host-monitor-mode").selectOption("0");
+      await expect(band.locator(".host-monitor-runs-message")).toHaveText(cut);
+      await expect(band.locator(".host-monitor-run-lanes")).toBeHidden();
+    });
+
     test("a server without the runs is asked once and shows nothing of them", async ({ page }) => {
       await open(page);
       await figure(page, "gpus.util").click();

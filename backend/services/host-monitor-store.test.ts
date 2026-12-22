@@ -369,6 +369,78 @@ describe("runs", () => {
     expect(left.slice(0, 2)).toEqual(["c:open", "c:2"]);
   });
 
+  test("an unread stretch written again keeps its later end", () => {
+    const { store } = memoryStore();
+    const saved = (toS: number) =>
+      store.saveRuns({ runs: [], unread: [{ fromS: S0, toS }], listAtMs: T0 });
+    saved(S0 + 100);
+    saved(S0 + 50);
+    expect(store.unreadIn(S0, S0 + 200)).toEqual([{ fromS: S0, toS: S0 + 100 }]);
+    saved(S0 + 150);
+    expect(store.unreadIn(S0, S0 + 200)).toEqual([{ fromS: S0, toS: S0 + 150 }]);
+  });
+
+  describe("a row of another shape", () => {
+    /** A good ended run and a good open one, each beside one whose facts are changed. */
+    function withFacts(change: string) {
+      const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+      save(
+        store,
+        run("c:good", S0 - 50, S0 - 40),
+        run("c:odd", S0 - 50, S0 - 30),
+        run("c:open", S0 - 50, null),
+        run("c:odd-open", S0 - 50, null),
+      );
+      const db = new Database(join(dir, HOST_MONITOR_FILE));
+      db.run(`UPDATE runs SET facts = ${change} WHERE id LIKE 'c:odd%'`);
+      db.close();
+      return store;
+    }
+
+    test("a key that is not a run's reaches no answer", () => {
+      const store = withFacts(
+        `json_set(facts, '$.commandLine', 'secret', '$.endedAtS', 1, '$.settings[0].extra', 'secret')`,
+      );
+      const { openRuns, runsIn } = store;
+      expect(openRuns()).toContainEqual(run("c:odd-open", S0 - 50, null));
+      expect(runsIn(S0 - 100, S0, 10)).toContainEqual(run("c:odd", S0 - 50, S0 - 30));
+      expect(JSON.stringify([openRuns(), runsIn(S0 - 100, S0, 10)])).not.toContain("secret");
+      store.close();
+    });
+
+    test.each([
+      "'{broken'",
+      "'null'",
+      "'[]'",
+      ...[
+        ["kind", "'pod'"],
+        ["container", "7"],
+        ["account", "json('{}')"],
+        ["own", "1"],
+        ["engine", "json('[]')"],
+        ["model", "json('true')"],
+        ["program", "1"],
+        ["settings", "'none'"],
+        ["settings", "json('[{\"name\":\"port\"}]')"],
+        ["settings", "json('[null]')"],
+        ["cards", "'0,1'"],
+        ["cards", "json('[0,-1]')"],
+        ["cards", "json('[0.5]')"],
+        ["startedAtS", "'today'"],
+        ["peakMemoryBytes", "'much'"],
+      ].map(([key, value]) => `json_set(facts, '$.${key}', ${value})`),
+      "json_remove(facts, '$.account')",
+    ])("is skipped, and the good ones beside it are not: %p", (change) => {
+      const store = withFacts(change);
+      expect(store.openRuns().map((found) => found.id)).toEqual(["c:open"]);
+      const ids = (limit: number) => store.runsIn(S0 - 100, S0, limit).map((found) => found.id);
+      expect(ids(10)).toEqual(["c:good", "c:open"]);
+      // Nor does it take the place of a good one.
+      expect(ids(2)).toEqual(["c:good", "c:open"]);
+      store.close();
+    });
+  });
+
   test("what is saved together is saved whole or not at all", () => {
     const { store } = memoryStore();
     const broken = { ...run("c:b", S0, null), firstSeenS: null as unknown as number };

@@ -20,6 +20,8 @@ const WRITE_EVERY_MS = 60_000;
 /** The most runs, and the most unread stretches, one answer carries. */
 const MAX_RUNS = 200;
 const MAX_UNREAD = 200;
+/** The most ended runs that wait for a file that cannot be written. */
+const MAX_WAITING = 1_000;
 
 export type HostRunsRecord = {
   /** Takes the next list. Throws when it cannot be written; it is then written with a later one. */
@@ -30,7 +32,7 @@ export type HostRunsRecord = {
 };
 
 const secondsOf = (ms: number) => Math.floor(ms / 1000);
-const keyOf = (run: HostRun) => `${run.firstSeenS} ${run.id}`;
+const keyOf = (run: Pick<HostRun, "id" | "firstSeenS">) => `${run.firstSeenS} ${run.id}`;
 
 /** A run that is still going ends after all others. */
 const endOf = (run: HostRun) => run.endedAtS ?? Number.MAX_SAFE_INTEGER;
@@ -51,7 +53,8 @@ function memoryOf({ cards }: HostHolder): number | null {
  * The stretches oldest first, at most `most` of them. Stretches that touch are
  * one. When there are still more, those with the shortest reads between them
  * are told as one: first reads too short for any band to show (a 2000th of the
- * range), then twice as long, until they fit. None is dropped.
+ * range), then twice as long, until they fit. None is dropped. A range of 0
+ * joins no more than it must.
  */
 function fewer(stretches: HostRuns["unknown"], rangeS: number, most: number): HostRuns["unknown"] {
   let left = [...stretches].sort((a, b) => a.fromS - b.fromS);
@@ -109,16 +112,24 @@ export function createHostRunsRecord({
 }: {
   store: Pick<
     HostMonitorStore,
-    "openRuns" | "runsIn" | "unreadIn" | "lastListAtMs" | "saveRuns"
+    "openRuns" | "hasRun" | "runsIn" | "unreadIn" | "lastListAtMs" | "saveRuns"
   >;
   /** The time between two lists as it was asked of the provider. */
   holdersEveryMs: number;
   now?: () => number;
 }): HostRunsRecord {
-  /** The runs still going, by the id of their holder. */
-  const open = new Map(store.openRuns().map((run) => [run.id, run]));
   // Before the first list ever nobody was read either: that stretch began at 0.
   let lastListMs = store.lastListAtMs() ?? 0;
+  /** The runs still going, by the id of their holder. */
+  const open = new Map<string, HostRun>();
+  /** The runs that have no end in the file. */
+  const openInFile = new Set<string>();
+  for (const run of store.openRuns()) {
+    // An end is written at once, together with the time of its list: a run that
+    // is open in the file was still in the last list whose time is there.
+    open.set(run.id, { ...run, lastSeenS: Math.max(run.lastSeenS, secondsOf(lastListMs)) });
+    openInFile.add(keyOf(run));
+  }
   /** What must be written at once and is not in the file yet. */
   const unsaved = new Map<string, HostRun>();
   let unsavedUnread: HostRuns["unknown"] = [];
@@ -127,6 +138,30 @@ export function createHostRunsRecord({
   let behind = false;
 
   const isGap = (untilMs: number) => untilMs - lastListMs > UNREAD_INTERVALS * holdersEveryMs;
+
+  /**
+   * The first second from atS on in which no run of this holder began: after
+   * the clock was set back, a new run must not take the place of an ended one.
+   */
+  function freeSecond(id: string, atS: number): number {
+    let firstSeenS = atS;
+    while (unsaved.has(keyOf({ id, firstSeenS })) || store.hasRun(id, firstSeenS)) firstSeenS++;
+    return firstSeenS;
+  }
+
+  /**
+   * Bounds what waits while the file cannot be written: the runs that ended
+   * first go. One that the file has open stays, or it would be open for ever.
+   */
+  function dropOldest(): void {
+    const ended = [...unsaved].filter(([, run]) => run.endedAtS !== null);
+    if (ended.length <= MAX_WAITING) return;
+    ended
+      .filter(([key]) => !openInFile.has(key))
+      .sort(([, a], [, b]) => endOf(a) - endOf(b))
+      .slice(0, ended.length - MAX_WAITING)
+      .forEach(([key]) => unsaved.delete(key));
+  }
 
   function save(all: boolean): void {
     // The time of the list goes with every write, in the same transaction: a gap
@@ -138,6 +173,10 @@ export function createHostRunsRecord({
       unread: unsavedUnread,
       listAtMs: lastListMs,
     });
+    for (const [key, run] of runs) {
+      if (run.endedAtS === null) openInFile.add(key);
+      else openInFile.delete(key);
+    }
     unsaved.clear();
     unsavedUnread = [];
     if (all) {
@@ -150,7 +189,10 @@ export function createHostRunsRecord({
     record({ atMs, list }) {
       const atS = secondsOf(atMs);
       const afterGap = isGap(atMs);
-      if (afterGap) unsavedUnread.push({ fromS: secondsOf(lastListMs), toS: atS });
+      if (afterGap) {
+        const gap = { fromS: secondsOf(lastListMs), toS: atS };
+        unsavedUnread = fewer([...unsavedUnread, gap], 0, MAX_UNREAD);
+      }
       lastListMs = atMs;
       behind = true;
 
@@ -166,12 +208,16 @@ export function createHostRunsRecord({
       }
       for (const holder of list) {
         const before = open.get(holder.id);
-        const run = before ? goOn(before, holder, atS) : begin(holder, atS);
+        const run = before
+          ? goOn(before, holder, atS)
+          : begin(holder, freeSecond(holder.id, atS));
         open.set(holder.id, run);
         if (!before || changed(before, run) || unsaved.has(keyOf(run))) {
           unsaved.set(keyOf(run), run);
         }
       }
+
+      dropOldest();
 
       const due =
         allSavedMs === null || atMs < allSavedMs || atMs - allSavedMs >= WRITE_EVERY_MS;
@@ -187,10 +233,13 @@ export function createHostRunsRecord({
         store.runsIn(fromS, toS, MAX_RUNS + 1).map((run) => [keyOf(run), run]),
       );
       // The file may be behind; what is known here counts.
-      for (const run of [...unsaved.values(), ...open.values()]) {
-        if (run.firstSeenS <= toS && (run.endedAtS ?? toS) >= fromS) found.set(keyOf(run), run);
+      for (const run of unsaved.values()) {
+        if (run.firstSeenS <= toS && endOf(run) >= fromS) found.set(keyOf(run), run);
         else found.delete(keyOf(run));
       }
+      // One that is still going holds its cards now, also when the clock was set
+      // back behind its first sight.
+      for (const run of open.values()) found.set(keyOf(run), run);
       // Too many: those that ended first go. A run that is still going stays,
       // however long ago it began, or its card would look free.
       const byEnd = [...found.values()].sort(

@@ -5159,8 +5159,7 @@ body.touch-input-mode .xterm .composition-view.active {
   font-weight: var(--weight-strong);
 }
 
-.host-monitor-holders-note,
-.host-monitor-runs-note {
+.host-monitor-holders-note {
   color: var(--muted);
 }
 
@@ -5630,6 +5629,16 @@ body.touch-input-mode .xterm .composition-view.active {
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The failure stands before a run's own text: both have to be readable. */
+.host-monitor-runs[data-failed="true"] .host-monitor-run-text {
+  white-space: normal;
+}
+
+.host-monitor-run-band:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 /* Runs of the range before, until the new ones are here. */

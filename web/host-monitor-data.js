@@ -677,9 +677,10 @@
   const runsOf = (answer) => (Array.isArray(answer?.runs) ? answer.runs : []);
   // The holder's id alone may come back after a stretch nobody saw.
   const runKey = ({ id, firstSeenS }) => `${id}@${firstSeenS}`;
-  // An answer this much older than the end of the band says nothing about the
-  // time since; below that it is only waiting for its next refresh.
-  const OLD_ANSWER_S = 60;
+  // For this long after an answer its open runs are taken to go on: the next
+  // answer is on its way. Later nobody knows, and the page must not say so.
+  const RUNS_HOLD_S = 45;
+  const CUT_TEXT = "Not every run of this range is shown: choose a shorter range.";
 
   function shareOfRange(atS, { fromS, toS }) {
     const share = ((atS - fromS) / (toS - fromS)) * 100;
@@ -710,20 +711,22 @@
       toS: toS >= answer.toS ? range.toS : toS,
     }));
     const covered = stretches.some(({ toS }) => toS === range.toS);
-    if (!covered && range.toS - answer.toS > OLD_ANSWER_S) stretches.push({ fromS: answer.toS, toS: range.toS });
+    if (!covered && range.toS - answer.toS > RUNS_HOLD_S) stretches.push({ fromS: answer.toS, toS: range.toS });
     return stretches;
   }
 
   // How a run ended, and until when it is known to have held its cards:
   //   "running": still held; "ended": found gone; "unseen": gone while nothing
   //   was read; "unread": nothing is read now, so nobody knows.
+  // An end never lies before the beginning, also after the server's clock was
+  // set back.
   function endOfRun(run, answer, range) {
     if (known(run.endedAtS) !== null) {
       return run.endedUnseen ? { state: "unseen", toS: run.lastSeenS } : { state: "ended", toS: run.endedAtS };
     }
     const unread = unreadStretches(answer, range).find(({ toS }) => toS === range.toS);
-    if (unread) return { state: "unread", toS: Math.max(run.lastSeenS, unread.fromS) };
-    return { state: "running", toS: range.toS };
+    if (unread) return { state: "unread", toS: Math.max(run.lastSeenS, unread.fromS, run.firstSeenS) };
+    return { state: "running", toS: Math.max(range.toS, run.firstSeenS) };
   }
 
   // What the band's text and the table say of a run's times. It began when its
@@ -734,9 +737,11 @@
     const beganS = Math.min(known(run.startedAtS) ?? run.firstSeenS, run.firstSeenS);
     // The end nobody saw came some time after the last sight.
     const least = state === "unseen" || state === "unread";
+    // Of a run that began after the end of the range no length is known.
+    const ahead = known(run.endedAtS) === null && beganS > range.toS;
     const seconds = (least ? run.lastSeenS : toS) - beganS;
-    let length = runningText(seconds);
-    if (least) length = seconds > 0 ? `at least ${seconds < 60 ? duration(seconds) : length}` : NOT_REPORTED;
+    let length = ahead ? NOT_REPORTED : runningText(seconds);
+    if (least && !ahead) length = seconds > 0 ? `at least ${seconds < 60 ? duration(seconds) : length}` : NOT_REPORTED;
     return {
       state,
       toS,
@@ -785,11 +790,14 @@
       const segments = runs.flatMap((run) => {
         if (!run.cards.includes(index)) return [];
         const end = endOfRun(run, answer, range);
-        const place = placeInRange(run.firstSeenS, end.toS, range);
+        const open = known(run.endedAtS) === null;
+        // An open run is there now, whatever the clock says of its beginning.
+        const place = open && run.firstSeenS > toS ? { left: 100, width: 0 } : placeInRange(run.firstSeenS, end.toS, range);
         if (!place) return [];
         const free = rowEnds.findIndex((endS) => endS <= run.firstSeenS);
         const row = free === -1 ? rowEnds.length : free;
-        rowEnds[row] = end.toS;
+        // Nothing follows a run that has not ended.
+        rowEnds[row] = open ? Infinity : end.toS;
         return [
           {
             key: runKey(run),
@@ -804,17 +812,19 @@
       });
       return { ...namedCard(index), rows: Math.max(1, rowEnds.length), segments, unread };
     });
+    const note = answer.truncated ? CUT_TEXT : "";
     let empty = "";
     if (unread.length === 0 && lanes.every(({ segments }) => segments.length === 0)) {
       const elsewhere = runs.length > 0 && lanes.length === 1;
-      empty = elsewhere ? `No run on ${lanes[0].label} in this range` : "No run in this range";
+      empty = note || (elsewhere ? `No run on ${lanes[0].label} in this range` : "No run in this range");
     }
     return {
       lanes,
       fromText: whenText(fromS, range),
       toText: whenText(toS, range),
       unread: unread.length > 0,
-      note: answer.truncated ? "Older runs are not shown" : "",
+      // Said beside the runs there are; empty is said in place of the lanes.
+      note,
       empty,
     };
   }
@@ -853,6 +863,7 @@
     CARD_STYLES,
     PANELS,
     RANGES,
+    RUNS_HOLD_S,
     SUMMARY_STYLE,
     axisFor,
     cardKey,

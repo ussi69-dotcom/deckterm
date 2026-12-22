@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostHolder } from "./host-monitor-types";
 import { createHostRunsRecord } from "./host-monitor-runs";
-import { createHostMonitorStore, type HostMonitorStore } from "./host-monitor-store";
+import {
+  HOST_MONITOR_FILE,
+  createHostMonitorStore,
+  type HostMonitorStore,
+} from "./host-monitor-store";
 
 const T0 = 1_800_000_000_000;
 const S0 = T0 / 1000;
@@ -52,6 +57,8 @@ function setup() {
   let nowMs = T0;
   let broken = false;
   const saves: Saved[] = [];
+  /** How much each write wanted to write, those that failed too. */
+  const tries: Array<{ runs: number; unread: number }> = [];
   const now = () => nowMs;
   const open = () => {
     const real = createHostMonitorStore({ dir, intervalMs: 5_000, now });
@@ -59,6 +66,7 @@ function setup() {
     const store: HostMonitorStore = {
       ...real,
       saveRuns: (saved) => {
+        tries.push({ runs: saved.runs.length, unread: saved.unread.length });
         if (broken) throw new Error("disk full");
         saves.push(saved);
         real.saveRuns(saved);
@@ -69,6 +77,8 @@ function setup() {
   let current = open();
   return {
     saves,
+    tries,
+    openInFile: () => current.store.openRuns().map((run) => run.id),
     at: (ms: number) => {
       nowMs = T0 + ms;
     },
@@ -190,6 +200,48 @@ describe("a run", () => {
     h.at(60_000);
     expect(h.runs()).toMatchObject([{ firstSeenS: S0, lastSeenS: S0 + 15, endedAtS: S0 + 15 }]);
   });
+
+  test("that begins again at the same second, after the clock was set back, leaves the ended one alone", () => {
+    for (const broken of [false, true]) {
+      const h = setup();
+      const id = `c:${broken}`;
+      const list = (ms: number, ...held: HostHolder[]) => {
+        if (broken) expect(() => h.list(ms, ...held)).toThrow("disk full");
+        else h.list(ms, ...held);
+      };
+      h.breakWrites(broken);
+      list(0, holder({ id }));
+      list(15_000);
+      list(0, holder({ id }));
+      list(15_000);
+      list(0, holder({ id }));
+      const expected = [
+        [S0, S0 + 15],
+        [S0 + 1, S0 + 15],
+        [S0 + 2, null],
+      ];
+      const found = () =>
+        h.runs().filter((run) => run.id === id).map((run) => [run.firstSeenS, run.endedAtS]);
+      h.at(20_000);
+      expect(found()).toEqual(expected);
+      h.breakWrites(false);
+      h.restart("clean");
+      expect(found()).toEqual(expected);
+      // For the second round: this one is over.
+      h.list(30_000);
+    }
+  });
+
+  test("that is still going is answered also while the clock is behind its first sight", () => {
+    const h = setup();
+    for (let ms = 0; ms < MINUTE; ms += EVERY) h.list(ms);
+    h.list(MINUTE, holder(), holder({ id: "c:two" }));
+    h.list(30_000, holder());
+    const answer = h.query(30);
+    expect(answer).toMatchObject({ toS: S0 + 30, unknown: [] });
+    // The one that ended lies ahead of the range; the open one holds a card now.
+    expect(answer.runs).toMatchObject([{ id: "c:one", firstSeenS: S0 + 60, endedAtS: null }]);
+  });
 });
 
 describe("stretches without a list", () => {
@@ -294,6 +346,39 @@ describe("a restart of the server", () => {
       unknown: [{ fromS: S0 + 60, toS: S0 + 300 }],
     });
   });
+
+  test("after a crash an open run was last seen in the last list that was written", () => {
+    const h = setup();
+    h.list(0, holder());
+    // Written for the new run: the time of the list, but not that the other went on.
+    h.list(30_000, holder(), holder({ id: "c:two" }));
+    h.restart("crash");
+    expect(h.runs()[0]).toMatchObject({ id: "c:one", lastSeenS: S0 + 30, endedAtS: null });
+    h.list(100_000);
+    const { runs, unknown } = h.query(100);
+    expect(runs[0]).toMatchObject({
+      id: "c:one",
+      lastSeenS: S0 + 30,
+      endedAtS: S0 + 100,
+      endedUnseen: true,
+    });
+    expect(unknown).toEqual([{ fromS: S0 + 30, toS: S0 + 100 }]);
+  });
+
+  test("a row that cannot be read is left out, and its holder begins a new run", () => {
+    const h = setup();
+    h.list(0, holder(), holder({ id: "c:two" }));
+    const db = new Database(join(dir, HOST_MONITOR_FILE));
+    db.run("UPDATE runs SET facts = json_set(facts, '$.cards', 'all') WHERE id = 'c:two'");
+    db.close();
+    h.restart("crash");
+    expect(h.runs().map((run) => run.id)).toEqual(["c:one"]);
+    h.list(0, holder(), holder({ id: "c:two" }));
+    expect(h.runs().map((run) => [run.id, run.firstSeenS])).toEqual([
+      ["c:one", S0],
+      ["c:two", S0 + 1],
+    ]);
+  });
 });
 
 describe("what is written", () => {
@@ -379,6 +464,42 @@ describe("what is written", () => {
     h.list(5 * MINUTE + 2 * EVERY);
     h.restart("crash");
     expect(h.query(330)).toMatchObject(expected);
+  });
+
+  test("what waits for a file that cannot be written stays bounded, and the file ends consistent", () => {
+    const h = setup();
+    const going = holder({ id: "c:going" });
+    h.list(0, going, holder({ id: "c:ends" }));
+    h.breakWrites(true);
+    // Every list has a new holder, and every other list comes after a gap.
+    let ms = 0;
+    for (let i = 0; i < 3_000; i++) {
+      ms += i % 2 === 0 ? EVERY : 4 * EVERY;
+      expect(() => h.list(ms, going, holder({ id: `c:${i}` }))).toThrow("disk full");
+    }
+    expect(h.tries).toHaveLength(3_001);
+    // 1000 that ended, and the two that are open.
+    expect(Math.max(...h.tries.map((tried) => tried.runs))).toBeLessThanOrEqual(1_002);
+    expect(Math.max(...h.tries.map((tried) => tried.unread))).toBeLessThanOrEqual(200);
+    const answer = h.query(30 * 86_400);
+    expect(answer.runs.filter((run) => run.endedAtS === null).map((run) => run.id)).toEqual([
+      "c:going",
+      "c:2999",
+    ]);
+    expect(answer.runs.at(-2)!.id).toBe("c:2998");
+
+    h.breakWrites(false);
+    h.list(ms + EVERY, going);
+    h.restart("crash");
+    // The end of the run that the file knew as open was the first of all, and is kept.
+    expect(h.openInFile()).toEqual(["c:going"]);
+    const db = new Database(join(dir, HOST_MONITOR_FILE), { readonly: true });
+    expect(db.query("SELECT ended_at_s AS at FROM runs WHERE id = 'c:ends'").get()).toEqual({
+      at: S0 + 15,
+    });
+    expect(db.query("SELECT count(*) AS n FROM runs").get()).toEqual({ n: 1_001 });
+    db.close();
+    expect(h.query(30 * 86_400).runs.at(-1)!.id).toBe("c:2999");
   });
 });
 

@@ -57,15 +57,17 @@ export type HostMonitorStore = {
   /** A small fact kept beside the history, such as the quiet switch. */
   readState(key: string): string | null;
   writeState(key: string, value: string | null): void;
-  /** The runs without an end. */
+  /** The runs without an end. Here and in runsIn a row that is not a run's is left out. */
   openRuns(): HostRun[];
+  /** Is there a row of this holder that began in this second? */
+  hasRun(id: string, firstSeenS: number): boolean;
   /** The runs that overlap a range, oldest first; of more than limit those that ended last. */
   runsIn(fromS: number, toS: number, limit: number): HostRun[];
   /** The unread stretches that overlap a range, whole, oldest first. */
   unreadIn(fromS: number, toS: number): HostRuns["unknown"];
   /** When the last saved list of holders was read, or null before the first. */
   lastListAtMs(): number | null;
-  /** Writes these together or not at all. A run that is there already is replaced. */
+  /** Writes these together or not at all. A run that is there already is replaced, a stretch keeps its later end. */
   saveRuns(saved: { runs: HostRun[]; unread: HostRuns["unknown"]; listAtMs: number }): void;
 };
 
@@ -80,9 +82,59 @@ type RunRow = {
 const RUN_COLUMNS = `id, first_seen_s AS firstSeenS, last_seen_s AS lastSeenS,
   ended_at_s AS endedAtS, ended_unseen AS endedUnseen, facts`;
 
-function runOf({ facts, endedUnseen, ...row }: RunRow): HostRun {
-  return { ...JSON.parse(facts), ...row, endedUnseen: endedUnseen === 1 };
+const isText = (value: unknown): value is string => typeof value === "string";
+const isTextOrNull = (value: unknown): value is string | null => value === null || isText(value);
+const isFigureOrNull = (value: unknown): value is number | null =>
+  value === null || Number.isFinite(value);
+const isCard = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 0;
+const isSetting = (value: any): value is HostRun["settings"][number] =>
+  isText(value?.name) && isText(value?.value);
+
+/** A row as a run, field by field: nothing else in it gets any further. Null when it does not fit. */
+function runOf(row: RunRow): HostRun | null {
+  let facts: any;
+  try {
+    facts = JSON.parse(row.facts);
+  } catch {
+    return null;
+  }
+  if (typeof facts !== "object" || facts === null) return null;
+  const { kind, container, account, own, engine, model, program } = facts;
+  const { settings, cards, startedAtS, peakMemoryBytes } = facts;
+  if (
+    (kind !== "container" && kind !== "process") ||
+    ![container, account, engine, model, program].every(isTextOrNull) ||
+    typeof own !== "boolean" ||
+    !Array.isArray(settings) ||
+    !settings.every(isSetting) ||
+    !Array.isArray(cards) ||
+    !cards.every(isCard) ||
+    !isFigureOrNull(startedAtS) ||
+    !isFigureOrNull(peakMemoryBytes)
+  ) {
+    return null;
+  }
+  return {
+    id: row.id,
+    kind,
+    container,
+    account,
+    own,
+    engine,
+    model,
+    program,
+    settings: settings.map(({ name, value }) => ({ name, value })),
+    cards,
+    startedAtS,
+    firstSeenS: row.firstSeenS,
+    lastSeenS: row.lastSeenS,
+    endedAtS: row.endedAtS,
+    endedUnseen: row.endedUnseen === 1,
+    peakMemoryBytes,
+  };
 }
+
+const runsOf = (rows: RunRow[]) => rows.map(runOf).filter((run) => run !== null);
 
 type RawSeries = { at: number[]; values: number[] };
 type Columns = {
@@ -268,7 +320,8 @@ export function createHostMonitorStore({
      VALUES (?, ?, ?, ?, ?, ?)`,
   );
   const putUnread = db.query<unknown, [number, number]>(
-    "INSERT OR REPLACE INTO unread (from_s, to_s) VALUES (?, ?)",
+    `INSERT INTO unread (from_s, to_s) VALUES (?, ?)
+     ON CONFLICT (from_s) DO UPDATE SET to_s = max(to_s, excluded.to_s)`,
   );
   const saveRuns = db.transaction(
     ({ runs, unread, listAtMs }: Parameters<HostMonitorStore["saveRuns"]>[0]) => {
@@ -463,24 +516,37 @@ export function createHostMonitorStore({
     },
 
     openRuns: () =>
-      db
-        .query<RunRow, []>(
-          `SELECT ${RUN_COLUMNS} FROM runs WHERE ended_at_s IS NULL ORDER BY first_seen_s, id`,
-        )
-        .all()
-        .map(runOf),
+      runsOf(
+        db
+          .query<RunRow, []>(
+            `SELECT ${RUN_COLUMNS} FROM runs WHERE ended_at_s IS NULL ORDER BY first_seen_s, id`,
+          )
+          .all(),
+      ),
 
-    runsIn: (fromS, toS, limit) =>
+    hasRun: (id, firstSeenS) =>
       db
-        .query<RunRow, [number, number, number]>(
-          `SELECT * FROM (
-             SELECT ${RUN_COLUMNS} FROM runs
-             WHERE first_seen_s <= ?2 AND (ended_at_s IS NULL OR ended_at_s >= ?1)
-             ORDER BY ended_at_s IS NULL DESC, ended_at_s DESC, first_seen_s DESC LIMIT ?3
-           ) ORDER BY firstSeenS, id`,
-        )
-        .all(fromS, toS, limit)
-        .map(runOf),
+        .query<unknown, [string, number]>("SELECT 1 FROM runs WHERE id = ? AND first_seen_s = ?")
+        .get(id, firstSeenS) !== null,
+
+    runsIn(fromS, toS, limit) {
+      const page = db.query<RunRow, [number, number, number, number]>(
+        `SELECT ${RUN_COLUMNS} FROM runs
+         WHERE first_seen_s <= ?2 AND (ended_at_s IS NULL OR ended_at_s >= ?1)
+         ORDER BY ended_at_s IS NULL DESC, ended_at_s DESC, first_seen_s DESC, id
+         LIMIT ?3 OFFSET ?4`,
+      );
+      // A row that is left out does not count, so the next page may be needed.
+      const found: HostRun[] = [];
+      for (let offset = 0; found.length < limit; offset += limit) {
+        const rows = page.all(fromS, toS, limit, offset);
+        found.push(...runsOf(rows));
+        if (rows.length < limit) break;
+      }
+      return found
+        .slice(0, limit)
+        .sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1));
+    },
 
     unreadIn: (fromS, toS) =>
       db
