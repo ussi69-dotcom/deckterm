@@ -490,6 +490,13 @@ see the card again. Add the new ID as in step 2; the new row starts without the
 folders and the Unix account link of the old one. Turn the old row off
 (**Disable**) in Settings → Users.
 
+With per-user isolation (section 7), one Unix account is linked to one person
+at a time, and the old row keeps its link even when it is disabled. So first
+choose **Remove link** under **Unix account** on the old row (only the owner
+can): it ends that person's sessions under the account and takes away the
+right to use its home folder. Then link the account to the new row. The saved
+settings stay with the old row too: DeckTerm keeps them per row.
+
 Whoever's ID you add gets the account, so take the ID from the person over a
 channel you trust.
 

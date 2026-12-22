@@ -13,6 +13,7 @@ release candidate.
 
 ### Changed
 
+- Settings, Users in Cloudflare Access mode: "Add a person" and `POST /api/users` refuse an ID that cannot be one from Cloudflare Access. The ID must be 1 to 128 printable ASCII characters without a space; anything else is refused with `subject_invalid` and nothing is stored. The form also refuses an ID with an `@` in it, an e-mail address pasted by mistake, before it sends anything (`subject_is_email`). The audit row of a refused ID keeps at most its first 128 characters. People already on the list, and signing in, are unchanged. The install guide's section 1.8 says what to do with the Unix account link when a person's ID changed on a server with per-user isolation.
 - The install guide says, in section 1.5, why the public address may not open from inside the server's own network and whose matter that is, and in section 1.6 that `--owner-email` is compared exactly, capital letters included, and how to correct a different spelling.
 
 ## [1.0.0-rc.16] - 2026-12-22
