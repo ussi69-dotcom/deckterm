@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createEngineReader } from "./host-monitor-engines";
 import {
   addressesIn,
   containerIn,
@@ -144,7 +145,7 @@ describe("engines", () => {
       port: 8000,
     });
     expect(
-      words("python3 -m sglang.launch_server --model-path example-org/example-model --tp-size 4 --mem-fraction-static 0.8"),
+      words("python3 -m sglang.launch_server --model-path example-org/example-model --tp-size 4 --mem-fraction-static 0.8 --enable-metrics"),
     ).toEqual({
       engine: "SGLang",
       model: "example-org/example-model",
@@ -313,15 +314,29 @@ describe("engines", () => {
     expect(words("vllm serve m --port 8003 --config serve.yaml")!.port).toBe(8003);
     expect(words("vllm serve m --uds /run/engine.sock")!.port).toBeNull();
     expect(words("vllm serve m --uds /run/engine.sock --port 8003")!.port).toBeNull();
-    expect(words("python3 -m sglang.launch_server --model-path m --config serve.yaml")!.port).toBeNull();
-    expect(words("python3 -m sglang.launch_server --model-path m --config serve.yaml --port 30001")!.port).toBe(30_001);
+    const sglang = "python3 -m sglang.launch_server --model-path m --enable-metrics --config serve.yaml";
+    expect(words(sglang)!.port).toBeNull();
+    expect(words(`${sglang} --port 30001`)!.port).toBe(30_001);
     // Of an engine without such a flag the word says nothing.
     expect(words("llama-server -m m.gguf --port 8080 --uds x")!.port).toBe(8080);
   });
 
-  test("of a command line that was cut the default is no answer: the flag may stand behind the cut", () => {
+  test("a command line that was cut names no port: another one, or a socket file, may stand behind the cut", () => {
     expect(engineOf(["vllm", "serve", "m"], { cut: true })!.port).toBeNull();
-    expect(engineOf(["vllm", "serve", "m", "--port", "80"], { cut: true })!.port).toBe(80);
+    expect(engineOf(["vllm", "serve", "m", "--port", "80"], { cut: true })!.port).toBeNull();
+    // Its settings say what the line said, no more.
+    expect(engineOf(["vllm", "serve", "m", "--port", "80"], { cut: true })!.settings).toEqual([{ name: "port", value: "80" }]);
+  });
+
+  test("SGLang has a page to ask only with its metrics switch", () => {
+    const sglang = "python3 -m sglang.launch_server --model-path m";
+    for (const without of [sglang, `${sglang} --port 30001`, `${sglang} -- --enable-metrics`, `${sglang} --enable-metrics-for-all`]) {
+      expect([without, words(without)!.port]).toEqual([without, null]);
+    }
+    expect(words(`${sglang} --enable-metrics`)!.port).toBe(30_000);
+    expect(words(`${sglang} --enable-metrics --port 30001`)!.port).toBe(30_001);
+    // vLLM needs none.
+    expect(words("vllm serve m")!.port).toBe(8000);
   });
 
   test.each([
@@ -619,6 +634,7 @@ describe("the port of an engine on this server", () => {
   const INSIDE = ["198.51.100.2"];
   const cgroup = `/system.slice/docker-${ID_A}.scope`;
   const ENGINE = ["vllm", "serve", "example-model"];
+  const SGLANG = ["python3", "-m", "sglang.launch_server", "--model-path", "example-model"];
 
   /** A network's table as the kernel prints it: each address twice, with the routes and the loopback around it. */
   const tableOf = (addresses: string[]) => {
@@ -689,7 +705,7 @@ describe("the port of an engine on this server", () => {
     expect(await portOf()).toBe(9000);
     addProcess(100, { argv: ENGINE });
     expect(await portOf()).toBe(8000);
-    addProcess(100, { argv: ["python3", "-m", "sglang.launch_server", "--model-path", "example-model"] });
+    addProcess(100, { argv: [...SGLANG, "--enable-metrics"] });
     expect(await portOf()).toBe(30_000);
     addProcess(100, { argv: ["llama-server", "-m", "example.gguf", "--port", "8080"] });
     expect(await portOf()).toBe(8080);
@@ -848,10 +864,43 @@ describe("the port of an engine on this server", () => {
     expect(await portOf()).toBeNull();
   });
 
-  test("a command line that was cut names no default port", async () => {
-    addProcess(100, { argv: [...ENGINE, "--other", "x".repeat(16 * 1024), "--port", "9000"] });
+  test("a command line that was cut names no port, whether or not one stands before the cut", async () => {
     network(100, SERVER);
-    expect(await portsOf([row(0, 100)])).toEqual([null]);
+    const filler = ["--other", "x".repeat(16 * 1024)];
+    for (const argv of [[...ENGINE, ...filler, "--port", "9000"], [...ENGINE, "--port", "9000", ...filler, "--uds", "/run/x"]]) {
+      addProcess(100, { argv });
+      expect(await portsOf([row(0, 100)])).toEqual([null]);
+    }
+  });
+
+  test("a forwarder whose command line was cut is none: a flag behind the cut may say otherwise", async () => {
+    addContainer();
+    addForwarder(300);
+    expect(await portOf()).toBe(18_000);
+    const flags = "-proto tcp -host-ip 127.0.0.1 -host-port 18000 -container-ip 198.51.100.2 -container-port 8000".split(" ");
+    addForwarder(300, {}, { argv: ["/usr/bin/docker-proxy", ...flags, "-x", "y".repeat(16 * 1024), "-host-port", "18001"] });
+    expect(await portOf()).toBeNull();
+  });
+
+  test("an SGLang without its metrics switch has no port to ask, and is never asked", async () => {
+    network(100, SERVER);
+    const asked: number[] = [];
+    const reader = createEngineReader({
+      fetchPage: async (port) => {
+        asked.push(port);
+        return null;
+      },
+    });
+    const askedOf = async (argv: string[]) => {
+      asked.length = 0;
+      addProcess(100, { argv });
+      const holders = await read([row(0, 100)], { enginePorts: true });
+      expect(holders[0]!.engine).toBe("SGLang");
+      await reader.read(holders);
+      return [holders[0]!.enginePort, [...asked]];
+    };
+    expect(await askedOf([...SGLANG, "--port", "30001"])).toEqual([null, []]);
+    expect(await askedOf([...SGLANG, "--port", "30001", "--enable-metrics"])).toEqual([30_001, [30_001]]);
   });
 });
 

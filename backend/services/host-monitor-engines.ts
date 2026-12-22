@@ -83,6 +83,8 @@ const MAX_LINE_CHARS = 8 * 1024;
 const MAX_SERIES = 1_024;
 const PAGE_TIMEOUT_MS = 2_000;
 const MAX_AT_ONCE = 8;
+/** Less than the time between two lists of holders, so that a round ends before the next one is due. */
+const ROUND_MS = 10_000;
 
 const LABEL = /\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:[^"\\]|\\.)*)"\s*(,|(?=\}))/y;
 
@@ -104,18 +106,51 @@ function splitLine(line: string, nameEnd: number): { labels: Map<string, string>
   }
 }
 
+/** Where the digits that begin at `from` end. */
+function digitsEnd(word: string, from: number): number {
+  let at = from;
+  while (word.charAt(at) >= "0" && word.charAt(at) <= "9") at++;
+  return at;
+}
+
+/**
+ * Is it a number as the page writes one: digits, perhaps with a point and an
+ * exponent, never negative? Read once from its start to its end, without a
+ * pattern: one that goes back and tries again takes many seconds for a page of
+ * long lines.
+ */
+function isNumber(word: string): boolean {
+  const from = word.startsWith("+") ? 1 : 0;
+  let at = digitsEnd(word, from);
+  let digits = at - from;
+  if (word.charAt(at) === ".") {
+    const end = digitsEnd(word, at + 1);
+    digits += end - at - 1;
+    at = end;
+  }
+  if (digits === 0) return false;
+  if (word.charAt(at).toLowerCase() === "e") {
+    const sign = ["+", "-"].includes(word.charAt(at + 1)) ? 1 : 0;
+    const exponent = at + 1 + sign;
+    at = digitsEnd(word, exponent);
+    if (at === exponent) return false;
+  }
+  return at === word.length;
+}
+
 /** The number a line has behind its labels; NaN for anything that no figure here can be. */
 function valueOf(rest: string): number {
   const word = rest.trimStart().split(/\s/, 1)[0]!;
-  return /^\+?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(word) ? Number(word) : NaN;
+  return isNumber(word) ? Number(word) : NaN;
 }
 
 /**
  * The wanted numbers of an engine's page, in either form of the text format.
  * Null for a page that is not this engine's, was cut or is too large: a sum
  * over a part of the series would be too low. A wanted line without a usable
- * number is NaN, which makes its figure unknown for the same reason. The type
- * lines are not needed, and their names differ between the two forms.
+ * number is NaN, which makes its figure unknown for the same reason. Of several
+ * reporters of one series the highest number counts: the others are behind. The
+ * type lines are not needed, and their names differ between the two forms.
  */
 export function parsePage(text: string, engine: string): EnginePage | null {
   const table = ENGINES.get(engine);
@@ -156,7 +191,9 @@ export function parsePage(text: string, engine: string): EnginePage | null {
       const labels = [...parts.labels].filter(([label]) => !reporters.includes(label)).sort();
       const key = Bun.hash(JSON.stringify(labels)).toString(36);
       if (!page[figure].has(key) && ++series > MAX_SERIES) return null;
-      page[figure].set(key, valueOf(parts.rest));
+      const value = valueOf(parts.rest);
+      // With one that is not a number the highest is none either.
+      page[figure].set(key, Math.max(value, page[figure].get(key) ?? value));
     }
   }
   return known ? page : null;
@@ -200,6 +237,7 @@ export function figuresOf(
     firstTokenS: null,
     // Several engines behind one page have a cache each: the fullest.
     cachePercent: cache,
+    tokensOutTotal: sumOf([...page.out.values()]),
   };
   if (!previous || clockMs <= previous.clockMs || startedAgain(previous.page, page)) return figures;
   const passedS = (clockMs - previous.clockMs) / 1000;
@@ -275,38 +313,48 @@ export type FetchEnginePage = (port: number, signal: AbortSignal) => Promise<str
 
 export type EngineReader = {
   /**
-   * Reads the pages of these holders' engines, once each. Those without a
-   * figure are left out. Null when nothing was asked, because the round before
-   * has not ended, and after a stop.
+   * Reads the pages of these holders' engines, once each; what was not read
+   * when the round's time is over is left out, like a page without a figure.
+   * Null when nothing was asked, because the round before has not ended, and
+   * after a stop.
    */
   read(holders: HostHolder[]): Promise<HostEngineFigures[] | null>;
   /** Abandons what is in flight; nothing is asked after it. */
   stop(): void;
 };
 
+/** A page to ask for, and the holders it speaks for, by their ids in a fixed order. */
+type PageToAsk = { port: number; engine: string; holderIds: string[] };
+
 /**
- * The ports to ask, each with the holders its page speaks for. Processes outside
- * a container with one engine and one port are the parts of that engine. Of any
- * others with one port only one can have it, and nobody knows which.
+ * The ports to ask. Processes outside a container with one engine and one port
+ * are the parts of that engine. Of any others with one port only one can have
+ * it, and nobody knows which; that may be an engine that must not be asked.
  */
-function pagesToAsk(holders: HostHolder[]): Array<{ port: number; engine: string; of: HostHolder[] }> {
+function pagesToAsk(holders: HostHolder[]): PageToAsk[] {
   const byPort = new Map<number, HostHolder[]>();
   for (const holder of holders) {
-    const port = enginePortOf(holder);
+    const port = holder.enginePort;
     if (port !== null) byPort.set(port, [...(byPort.get(port) ?? []), holder]);
   }
-  return [...byPort].flatMap(([port, of]) => {
-    const engine = of[0]!.engine!;
-    const one = of.length === 1 || of.every((each) => each.kind === "process" && each.engine === engine);
-    return one ? [{ port, engine, of }] : [];
+  return [...byPort].flatMap(([port, on]) => {
+    const { engine } = on[0]!;
+    const one = on.length === 1 || on.every((each) => each.kind === "process" && each.engine === engine);
+    if (!one || engine === null || enginePortOf(on[0]!) === null) return [];
+    return [{ port, engine, holderIds: on.map((holder) => holder.id).sort() }];
   });
 }
+
+/** Does a page speak for the same engine and the same holders as before? */
+const isSamePage = (a: PageToAsk, b: PageToAsk) =>
+  a.port === b.port && a.engine === b.engine && a.holderIds.join("\n") === b.holderIds.join("\n");
 
 export function createEngineReader({
   fetchPage = fetchEnginePage,
   now = Date.now,
   clock = () => performance.now(),
   maxWindowMs = Infinity,
+  roundMs = ROUND_MS,
 }: {
   fetchPage?: FetchEnginePage;
   /** The time of day, told with the figures. */
@@ -315,17 +363,17 @@ export function createEngineReader({
   clock?: () => number;
   /** A previous read older than this gives no rate: its mean would not be about now. */
   maxWindowMs?: number;
+  /** How long one round may take. */
+  roundMs?: number;
 } = {}): EngineReader {
-  const stopping = new AbortController();
-  const { signal } = stopping;
-  const stopped = new Promise<null>((resolve) => {
-    signal.addEventListener("abort", () => resolve(null));
-  });
-  let reading = false;
-  /** The last good read of each holder's page. */
-  const last = new Map<string, EngineRead>();
+  let stopped = false;
+  /** Ends the round that is under way. Each has its own: nothing piles up on the reader. */
+  let round: AbortController | null = null;
+  /** The last good read of each port's page, and whom it spoke for. */
+  const last = new Map<number, EngineRead & { of: PageToAsk }>();
 
-  async function readPage({ port, engine, of }: ReturnType<typeof pagesToAsk>[number]) {
+  async function readPage(of: PageToAsk, signal: AbortSignal): Promise<HostEngineFigures[]> {
+    const { port, engine, holderIds } = of;
     let text: string | null = null;
     try {
       text = await fetchPage(port, signal);
@@ -337,39 +385,49 @@ export function createEngineReader({
     const atMs = now();
     const page = text === null ? null : parsePage(text, engine);
     if (!page) return [];
-    return of.map(({ id }): HostEngineFigures => {
-      const before = last.get(id);
-      const previous = before && clockMs - before.clockMs <= maxWindowMs ? before : null;
-      last.set(id, { page, clockMs });
-      return { holderId: id, port, atMs, ...figuresOf(previous, { page, clockMs }) };
-    });
+    const before = last.get(port);
+    const previous = before && clockMs - before.clockMs <= maxWindowMs ? before : null;
+    last.set(port, { page, clockMs, of });
+    // Worked out once for the page, and told to each holder on it.
+    const figures = figuresOf(previous, { page, clockMs });
+    return holderIds.map((holderId) => ({ holderId, port, atMs, ...figures }));
   }
 
-  async function round(holders: HostHolder[]): Promise<HostEngineFigures[]> {
-    const here = new Set(holders.map((holder) => holder.id));
-    for (const id of last.keys()) if (!here.has(id)) last.delete(id);
-    const pages = pagesToAsk(holders);
-    const found: HostEngineFigures[][] = pages.map(() => []);
+  /** Reads the pages into found, each into its place, until all are read or the signal ends it. */
+  async function readPages(pages: PageToAsk[], found: HostEngineFigures[][], signal: AbortSignal) {
     let next = 0;
     const work = async () => {
       while (next < pages.length && !signal.aborted) {
         const place = next++;
-        found[place] = await readPage(pages[place]!);
+        found[place] = await readPage(pages[place]!, signal);
       }
     };
     await Promise.all(Array.from({ length: Math.min(MAX_AT_ONCE, pages.length) }, work));
-    return found.flat();
   }
 
   return {
     async read(holders) {
-      if (reading || signal.aborted) return null;
-      reading = true;
-      const ended = round(holders).finally(() => {
-        reading = false;
-      });
-      return Promise.race([ended, stopped]);
+      if (round || stopped) return null;
+      const own = (round = new AbortController());
+      const { signal } = own;
+      const ended = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
+      const limit = setTimeout(() => own.abort(), roundMs);
+      const pages = pagesToAsk(holders);
+      // A read before counts only while the same holders are on that port.
+      for (const [port, { of }] of last) if (!pages.some((page) => isSamePage(page, of))) last.delete(port);
+      const found: HostEngineFigures[][] = pages.map(() => []);
+      try {
+        // Not waiting for a request that does not let go.
+        await Promise.race([readPages(pages, found, signal), ended]);
+      } finally {
+        clearTimeout(limit);
+        round = null;
+      }
+      return stopped ? null : found.flat();
     },
-    stop: () => stopping.abort(),
+    stop() {
+      stopped = true;
+      round?.abort();
+    },
   };
 }

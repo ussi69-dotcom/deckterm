@@ -1140,6 +1140,14 @@ describe("what a run used", () => {
     expect(row(usage({ energyWh: null, coveredS: 540, lengthS: 780 })).energy).toBe("n/a");
   });
 
+  test("an end nobody saw: the energy is at least what it was at the last sight, the busy share stays", () => {
+    const unseen = (value) => runRows(answerOf([run({ usage: value, lastSeenS: at(14, 21), endedUnseen: true })]), { rangeS: 900 })[0];
+    expect(unseen(usage())).toMatchObject({ busy: "87%", energy: "at least 192 Wh", covered: "", duration: "at least 3 min" });
+    expect(unseen(usage()).line).toEndWith("Its cards: busy 87% on average, at least 192 Wh.");
+    expect(unseen(usage({ energyWh: null })).energy).toBe("n/a");
+    expect(unseen(null).energy).toBe("n/a");
+  });
+
   test("a run that began before the monitor saw it used more than the figures say", () => {
     const early = (startedAtS) => runRows(answerOf([run({ usage: usage(), startedAtS })]), { rangeS: 900 })[0];
     // The duration beside it counts from there too.
@@ -1377,6 +1385,12 @@ describe("the engines' panel", () => {
     expect(valueNow(ENGINE_PANEL, both, "cards")).toBe("Total 1,350 tokens/s");
     expect(now(known, unknown)).toBe("At least 150 tokens/s");
     expect([now(unknown), now()]).toEqual(["n/a", "n/a"]);
+    // Processes that share a page are told one rate, which counts once.
+    const alike = figures({ holderId: "p:two" });
+    expect(now(known, alike)).toBe("150 tokens/s");
+    expect(now(known, alike, figures({ holderId: "c:three", port: 8001, tokensOutPerS: 1200 }))).toBe("Total 1,350 tokens/s");
+    expect(now(known, alike, unknown, { ...unknown, holderId: "p:four" })).toBe("At least 150 tokens/s");
+    expect(now(unknown, { ...unknown, holderId: "p:four" })).toBe("n/a");
     expect([valueNow(ENGINE_PANEL, null, "cards"), valueNow(ENGINE_PANEL, summary({ engines: null }), "cards")]).toEqual(["n/a", "n/a"]);
   });
 
@@ -1539,7 +1553,10 @@ describe("the engines' panel", () => {
 describe("what a run wrote", () => {
   // 1.2 M tokens in 8000 s.
   const wrote = (overrides = {}) =>
-    usage({ energyWh: 187.5, coveredS: 8000, lengthS: 8000, tokensOut: 1_200_000, tokensOutPerS: 150, ...overrides });
+    usage({
+      energyWh: 187.5, coveredS: 8000, lengthS: 8000,
+      tokensOut: 1_200_000, tokensOutPerS: 150, tokensOutAtS: at(14, 23, 45), ...overrides,
+    });
   const row = (value, more = {}) => runRows(answerOf([run({ usage: value, ...more })]), { rangeS: 900 })[0];
   const SENTENCE = "Wrote 1.2 M tokens, 150 tokens/s on average, 6.4 k tokens per Wh.";
 
@@ -1551,7 +1568,7 @@ describe("what a run wrote", () => {
   });
 
   test("how much: whole numbers, then thousands and millions with one decimal", () => {
-    const amount = (tokensOut) => row(wrote({ tokensOut, tokensOutPerS: null })).wrote;
+    const amount = (tokensOut) => row(wrote({ tokensOut, tokensOutPerS: null, energyWh: null })).wrote;
     expect([0, 1, 950, 999.6, 12_400, 999_960, 1_234_567, 2_500_000_000].map(amount)).toEqual([
       "0 tokens", "1 tokens", "950 tokens", "1 k tokens", "12.4 k tokens", "1 M tokens", "1.2 M tokens", "2.5 B tokens",
     ]);
@@ -1561,6 +1578,17 @@ describe("what a run wrote", () => {
     );
   });
 
+  test("two lists are as long as the server's lists are apart", () => {
+    const least = "at least 1.2 M tokens, 150 tokens/s on average";
+    const whole = SENTENCE.slice(6, -1);
+    const told = (tokensOutAtS, listEveryS) =>
+      runRows({ ...answerOf([run({ usage: wrote({ tokensOutAtS }) })]), listEveryS }, { rangeS: 900 })[0].wrote;
+    // A minute between two lists: a count two minutes old is the newest there can be.
+    expect([told(at(14, 22), 60), told(at(14, 21, 59), 60)]).toEqual([whole, least]);
+    // An answer that does not say it, or says nonsense: 15 seconds.
+    expect([told(at(14, 23, 29), undefined), told(at(14, 23, 29), 0), told(at(14, 23, 30), null)]).toEqual([least, least, whole]);
+  });
+
   test("not known: n/a in the column and nothing in the sentence", () => {
     for (const none of [null, usage(), wrote({ tokensOut: null, tokensOutPerS: null })]) {
       expect(row(none)).toMatchObject({ tokens: "n/a", wrote: "" });
@@ -1568,19 +1596,41 @@ describe("what a run wrote", () => {
     }
   });
 
-  test("per watt-hour only when both figures are for the whole run", () => {
+  test("at least that much when the count is older than two lists at the end, or nobody saw the end", () => {
+    const least = "at least 1.2 M tokens, 150 tokens/s on average";
+    const whole = SENTENCE.slice(6, -1);
+    const told = (tokensOutAtS, more) => row(wrote({ tokensOutAtS }), more).wrote;
+    expect([at(14, 24), at(14, 23, 30)].map((atS) => told(atS))).toEqual([whole, whole]);
+    // A row from before its time was kept has a count of unknown age.
+    expect([at(14, 23, 29), at(14, 18), null, undefined].map((atS) => told(atS))).toEqual(Array(4).fill(least));
+    expect(told(at(14, 24), { endedUnseen: true })).toBe(least);
+    // The length of its history says nothing of the count: an engine loads its model first.
+    expect(row(wrote({ lengthS: 16_000, coveredS: 16_000 })).wrote).toBe(whole);
+  });
+
+  test("a run that is still going is never judged by the time of its count", () => {
+    const text = (tokensOutAtS) => bandOf([run({ ...held, usage: wrote({ tokensOutAtS }) })]).lanes[0].segments[0].text;
+    for (const atS of [TO_S - 5, at(14, 18), null]) expect(text(atS)).toEndWith(SENTENCE);
+  });
+
+  test("without a rate the count stands alone, and a rate without a count is only in the column", () => {
+    expect(row(wrote({ tokensOutPerS: null }))).toMatchObject({ tokens: "n/a", wrote: "1.2 M tokens, 6.4 k tokens per Wh" });
+    expect(row(wrote({ tokensOut: null, tokensOutAtS: null }))).toMatchObject({ tokens: "150", wrote: "" });
+  });
+
+  test("per watt-hour only when neither of the two is a part", () => {
     const without = "1.2 M tokens, 150 tokens/s on average";
     expect(row(wrote({ energyWh: null })).wrote).toBe(without);
     expect(row(wrote({ energyWh: 0 })).wrote).toBe(without);
     expect(row(wrote({ coveredS: 4000 }))).toMatchObject({ energy: "at least 188 Wh", wrote: without });
-    // The engine's figures began later than the cards': more was written.
-    expect(row(wrote({ lengthS: 16_000, coveredS: 16_000 })).wrote).toBe(`at least ${without}`);
-    expect(row(wrote({ tokensOut: 0, tokensOutPerS: 0 })).wrote).toBe("0 tokens, 0 tokens/s on average");
+    expect(row(wrote({ tokensOut: 0, tokensOutPerS: 0 })).wrote).toBe("0 tokens, 0 tokens/s on average, 0 tokens per Wh");
   });
 
   test("whether any run of the answer has it", () => {
     expect(tellsTokens(answerOf([run({ usage: null }), run({ usage: wrote() })]))).toBe(true);
     expect(tellsTokens(answerOf([run({ usage: wrote({ tokensOut: 0, tokensOutPerS: 0 }) })]))).toBe(true);
+    // A run whose page was read once has a count and no rate.
+    expect(tellsTokens(answerOf([run({ usage: wrote({ tokensOutPerS: null }) })]))).toBe(true);
     for (const none of [null, answerOf([]), answerOf([run(), run({ usage: usage() }), run({ usage: null })])]) {
       expect(tellsTokens(none)).toBe(false);
     }

@@ -40,7 +40,10 @@ export type EngineStart = {
   engine: string;
   model: string | null;
   settings: HostHolder["settings"];
-  /** The port it listens on, in the network of its own process; null when that is not known. */
+  /**
+   * The port its page of figures is on, in the network of its own process: the
+   * one it listens on. Null when that is not known, or when it has no such page.
+   */
   port: number | null;
 };
 
@@ -64,6 +67,8 @@ type Engine = {
   portMayBeIn?: string[];
   /** Flags with which it listens on something other than its port. */
   noPortWith?: string[];
+  /** Its page of figures is there only with one of these flags. */
+  pageOnlyWith?: string[];
 };
 
 const ENGINES: Engine[] = [
@@ -103,6 +108,7 @@ const ENGINES: Engine[] = [
     ],
     defaultPort: 30_000,
     portMayBeIn: ["--config"],
+    pageOnlyWith: ["--enable-metrics"],
   },
   {
     name: "llama.cpp",
@@ -245,8 +251,8 @@ function portFrom(value: string | undefined): number | null {
 
 /**
  * The engine a command line starts, with its model, the listed settings and
- * the port it listens on; null for any other program. cut: more may have
- * followed, so that a flag that is not there says nothing.
+ * the port of its page; null for any other program. cut: more may have
+ * followed, another port or a socket file too, so the port is not known.
  */
 export function engineOf(argv: string[], { cut = false } = {}): EngineStart | null {
   for (const engine of ENGINES) {
@@ -257,7 +263,8 @@ export function engineOf(argv: string[], { cut = false } = {}): EngineStart | nu
     const values = new Map<string, string>();
     let portGiven = false;
     let portElsewhere = false;
-    let noPort = false;
+    let noPort = cut;
+    let hasPage = !engine.pageOnlyWith;
     // Only the very first argument: further on, a bare word may be the value of
     // a flag that is not listed (a key, even several).
     const argument =
@@ -270,6 +277,7 @@ export function engineOf(argv: string[], { cut = false } = {}): EngineStart | nu
       const spelling = equals < 0 ? arg : arg.slice(0, equals);
       if (engine.portMayBeIn?.includes(spelling)) portElsewhere = true;
       if (engine.noPortWith?.includes(spelling)) noPort = true;
+      if (engine.pageOnlyWith?.includes(spelling)) hasPage = true;
       const flag = known.find((spellings) => spellings.includes(spelling))?.[0];
       if (flag === undefined) continue;
       if (flag === "--port") portGiven = true;
@@ -284,9 +292,9 @@ export function engineOf(argv: string[], { cut = false } = {}): EngineStart | nu
         return value === null ? [] : [{ name: flag!.replace(/^-+/, ""), value }];
       }),
       // The default only when nothing else can have set the port.
-      port: noPort
+      port: noPort || !hasPage
         ? null
-        : portGiven || portElsewhere || cut
+        : portGiven || portElsewhere
           ? portFrom(values.get("--port"))
           : (engine.defaultPort ?? null),
     };
@@ -427,7 +435,9 @@ function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgrou
   async function forwarderAt(pid: number): Promise<Forwarder | null> {
     const name = await readStart(join(procRoot, String(pid), "comm"), MAX_NAME_BYTES);
     if (name !== "docker-proxy\n" || (await uid(pid)) !== 0) return null;
-    return forwarderOf((await commandLine(pid)).argv);
+    const { argv, cut } = await commandLine(pid);
+    // Behind the cut a flag may stand again, and the last one counts.
+    return cut ? null : forwarderOf(argv);
   }
 
   async function findForwarders(): Promise<Forwarder[]> {

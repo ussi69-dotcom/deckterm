@@ -393,9 +393,11 @@
     number: rateNumber,
     axis: (value) => (Math.round(value * 100) / 100).toLocaleString("en-US"),
     nothing: "No engine reported in this range",
-    // The sum; an engine that is not known may have written more.
+    // The sum; an engine that is not known may have written more. Holders that
+    // share a page are each told its rate: it counts once for their port.
     now: ({ engines }) => {
-      const rates = enginesOf(engines).map(({ tokensOutPerS }) => known(tokensOutPerS));
+      const byPort = new Map(enginesOf(engines).map(({ port, tokensOutPerS }) => [port, known(tokensOutPerS)]));
+      const rates = [...byPort.values()];
       const reported = rates.filter((rate) => rate !== null);
       if (reported.length === 0) return NOT_REPORTED;
       const text = FORMATS.tokens(reported.reduce((sum, rate) => sum + rate, 0));
@@ -999,45 +1001,61 @@
     return { ...run.usage, lengthS: run.usage.lengthS + missedS };
   }
 
-  function usageFigures(usage) {
+  function usageFigures(run, answer = null) {
+    const usage = run ? usageOf(run) : null;
     const covered = coveredText(usage ?? {});
+    // Of a run whose end nobody saw the figures reach only to its last sight.
+    const partly = covered !== "" || Boolean(run?.endedUnseen);
     const energy = energyText(usage?.energyWh);
     return {
       busy: percentText(usage?.utilPercent),
-      energy: covered && energy !== NOT_REPORTED ? `at least ${energy}` : energy,
+      energy: partly && energy !== NOT_REPORTED ? `at least ${energy}` : energy,
       power: wattsText(usage?.powerW),
       hottest: degreesText(usage?.hottestC),
       covered,
       tokens: rateNumber(usage?.tokensOutPerS),
-      wrote: wroteText(usage, covered),
+      wrote: wroteText(run, { partOfEnergy: partly, answer }),
     };
   }
 
-  const tellsTokens = (answer) => runsOf(answer).some(({ usage }) => known(usage?.tokensOutPerS) !== null);
+  const tellsTokens = (answer) =>
+    runsOf(answer).some(({ usage }) => known(usage?.tokensOutPerS) !== null || known(usage?.tokensOut) !== null);
 
-  // What the engine of a run wrote; empty when that is not known. covered: not
-  // empty when the energy is only a part.
-  function wroteText(usage, covered) {
-    const tokens = known(usage?.tokensOut);
+  // The time between two lists of holders where an answer does not say it.
+  const LIST_EVERY_S = 15;
+
+  // Whether the engine of a run may have written more than its last count says:
+  // a count read more than two lists before the run's end may lack what came
+  // after it. One that is still going is not judged. answer: the runs' answer,
+  // which says how far apart the lists are.
+  function mayHaveWrittenMore({ endedAtS, endedUnseen, usage }, answer) {
+    if (known(endedAtS) === null) return false;
+    const toldAtS = known(usage.tokensOutAtS);
+    const twoLists = 2 * (positive(answer?.listEveryS) ?? LIST_EVERY_S);
+    return Boolean(endedUnseen) || toldAtS === null || endedAtS - toldAtS > twoLists;
+  }
+
+  // What the engine of a run wrote, by its own count; empty when that is not
+  // known. partOfEnergy: the energy of its cards is not all there.
+  function wroteText(run, { partOfEnergy, answer = null }) {
+    const tokens = known(run?.usage?.tokensOut);
     if (tokens === null) return "";
-    const rate = known(usage.tokensOutPerS);
-    // The time the engine's figures are for, which may be less than the cards'.
-    const countedS = rate > 0 ? tokens / rate : null;
-    const partly = countedS !== null && countedS < COVERED_SHARE * usage.lengthS;
+    const { tokensOutPerS, energyWh } = run.usage;
+    const partly = mayHaveWrittenMore(run, answer);
     const parts = [`${partly ? "at least " : ""}${amountText(tokens)} tokens`];
-    if (rate !== null) parts.push(`${rateText(rate)} on average`);
-    // Only tokens and energy of the same time belong together.
-    if (countedS !== null && !partly && !covered && positive(usage.energyWh) !== null) {
-      parts.push(`${amountText(tokens / usage.energyWh)} tokens per Wh`);
+    if (known(tokensOutPerS) !== null) parts.push(`${rateText(tokensOutPerS)} on average`);
+    // A part of one over the whole of the other would say nothing.
+    if (!partly && !partOfEnergy && positive(energyWh) !== null) {
+      parts.push(`${amountText(tokens / energyWh)} tokens per Wh`);
     }
     return parts.join(", ");
   }
 
   // "Its cards", because a card that was shared did not work for this run alone.
   // full: with the figures that have no column.
-  function usageText(usage, { full = false, subject = "Its cards" } = {}) {
-    if (!usage) return full && usage === null ? `${subject}: ${NOT_REPORTED}.` : "";
-    const { busy, energy, power, hottest, covered } = usageFigures(usage);
+  function usageText(run, { full = false, subject = "Its cards" } = {}) {
+    if (!run?.usage) return full && run?.usage === null ? `${subject}: ${NOT_REPORTED}.` : "";
+    const { busy, energy, power, hottest, covered } = usageFigures(run);
     const parts = [
       `busy ${busy}${busy === NOT_REPORTED ? "" : " on average"}`,
       energy === NOT_REPORTED ? `energy ${energy}` : energy,
@@ -1054,7 +1072,7 @@
     const going = new Map(
       runsOf(answer)
         .filter(({ id, endedAtS, usage }) => known(endedAtS) === null && usage && told(id))
-        .map((run) => [run.id, usageOf(run)]),
+        .map((run) => [run.id, run]),
     );
     const list = holdersOf(holders);
     if (!list.some(({ id }) => going.has(id))) return null;
@@ -1083,9 +1101,9 @@
     }[state];
     const sentences = [`${holderText(run)} on ${listed(run.cards.map((index) => `GPU ${index}`))}.`, times];
     // Before the rest, which a line that is too long may lose.
-    const used = usageText(usageOf(run), { full });
+    const used = usageText(run, { full });
     if (used) sentences.push(used);
-    const { wrote } = usageFigures(usageOf(run));
+    const { wrote } = usageFigures(run, answer);
     if (wrote) sentences.push(`Wrote ${wrote}.`);
     if (firstSeen) sentences.push(`First seen ${firstSeen}.`);
     if (run.firstSeenS < range.fromS) sentences.push("Began before this range.");
@@ -1173,7 +1191,7 @@
           ended: state === "unseen" ? `after ${ended}` : ended,
           duration: length,
           memory: bytesText(run.peakMemoryBytes),
-          ...usageFigures(usageOf(run)),
+          ...usageFigures(run, answer),
           text: runText(run, answer, range, { full: true }),
           // What the band says of it.
           line: runText(run, answer, range),

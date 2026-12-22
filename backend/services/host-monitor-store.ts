@@ -115,18 +115,19 @@ const isAmountOrNull = (value: unknown): value is number | null =>
 function usageOf(facts: any): HostRunUsage | null {
   if (typeof facts !== "object" || facts === null) return null;
   const { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS } = facts;
-  // A row from before the engines' figures were read has none of these two.
-  const { tokensOut = null, tokensOutPerS = null } = facts;
+  // A row from before the engines' figures were read has none of these.
+  const { tokensOut = null, tokensOutPerS = null, tokensOutAtS = null } = facts;
+  const tokens = { tokensOut, tokensOutPerS, tokensOutAtS };
   const fits =
-    [utilPercent, powerW, energyWh, hottestC, tokensOut, tokensOutPerS].every(isAmountOrNull) &&
+    [utilPercent, powerW, energyWh, hottestC, ...Object.values(tokens)].every(isAmountOrNull) &&
     [coveredS, lengthS].every(isAmount) &&
     coveredS <= lengthS &&
     // A share of the whole, and energy is power over time: one is not there without the other.
     (utilPercent ?? 0) <= 100 &&
-    (powerW === null) === (energyWh === null);
-  return fits
-    ? { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS, tokensOut, tokensOutPerS }
-    : null;
+    (powerW === null) === (energyWh === null) &&
+    // A count may be without its time (an older row), a time not without its count.
+    (tokensOutAtS === null || tokensOut !== null);
+  return fits ? { utilPercent, powerW, energyWh, hottestC, coveredS, lengthS, ...tokens } : null;
 }
 
 /** A row as a run, field by field: nothing else in it gets any further. Null when it does not fit. */

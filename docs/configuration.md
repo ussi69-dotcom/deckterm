@@ -142,13 +142,19 @@ and no cookie, for at most 2 seconds and 2 MiB, never through a proxy and never 
 shares the server's network is asked on its own port (its `--port`, or its default: vLLM 8000, SGLang 30000). For one
 in a container with a network of its own it is the port on which Docker's port forwarder (a `docker-proxy` process)
 listens for it on the local address or on all addresses; both are read from the process table, never from the container
-runtime. Only the wanted numbers are kept, no text of the page. SGLang has that page only when it was started with `--enable-metrics`. A pause
-stops these requests with the rest and abandons one that is under way. An engine has no figures when its page cannot be
+runtime. Only the wanted numbers are kept, no text of the page. SGLang has that page only when it was started with
+`--enable-metrics`: without that switch in its command line it is not asked at all. All requests after one list
+together take at most 10 seconds; what is under way then is abandoned. A pause stops these requests with the rest and
+abandons one that is under way. An engine has no figures when its page cannot be
 read, when its port on this server cannot be told (a container without a published port, one published only on another
 address or over IPv6, a runtime without that forwarder, a `--port` that is no port number, a settings file (`--config`) without a `--port`,
-a socket file in place of a port), when two holders have the
-same port and are not the processes of one engine (nobody knows then whose page it is), or when SGLang runs a pipeline
-of more than one stage. The example provider has example figures of its own and never sends a request.
+a socket file in place of a port, a command line longer than the 16 KB that are read), when two holders have the
+same port and are not the processes of one engine (nobody knows then whose page it is, and nobody on that port is
+asked), or when SGLang runs a pipeline
+of more than one stage. A run also keeps what its engine wrote: the engine's own count of tokens since its start, as
+last read during the run (with what was counted before, when the engine was started again inside the same holder). The
+page says "at least" when that read was more than 30 seconds before the run's end or nobody saw the end. The example
+provider has example figures of its own and never sends a request.
 
 Legacy compatibility note:
 

@@ -29,6 +29,9 @@ const SLOWDOWN_C = 90;
 const IDLE_C = 35;
 const LOADED_C = 42;
 
+/** What the example engine writes in a second for every percent its cards are busy. */
+const TOKENS_PER_PERCENT = 24;
+
 // The cards differ while they serve, so that "one card at 100 %" and "all at
 // 25 %" can be told apart on the page. Further cards repeat these four.
 const SERVING = [
@@ -204,6 +207,7 @@ export function syntheticEngineFigures({ atMs, list }: HostHolders): HostEngineF
   const cycleMs = cycleMsOf(atMs);
   if (cycleMs < SERVE_FROM_MS || cycleMs >= COOL_FROM_MS) return [];
   const second = Math.floor(atMs / 1000);
+  const servedS = Math.floor((cycleMs - SERVE_FROM_MS) / 1000);
   // From 0 at both ends of the serving time to 1 in its middle.
   const peak = Math.sin((Math.PI * (cycleMs - SERVE_FROM_MS)) / (COOL_FROM_MS - SERVE_FROM_MS));
   return list.flatMap((holder) => {
@@ -211,7 +215,11 @@ export function syntheticEngineFigures({ atMs, list }: HostHolders): HostEngineF
     if (port === null || holder.cards.length === 0) return [];
     const indexes = holder.cards.map((card) => card.index);
     const gpus = syntheticGpuReadings(atMs, Math.max(...indexes) + 1);
-    const busy = indexes.reduce((sum, index) => sum + gpus[index]!.utilPercent!, 0) / indexes.length;
+    const meanOf = (utilOf: (index: number) => number) =>
+      indexes.reduce((sum, index) => sum + utilOf(index), 0) / indexes.length;
+    const busy = meanOf((index) => gpus[index]!.utilPercent!);
+    // Without the jitter, so that the count depends on the moment alone.
+    const steady = meanOf((index) => SERVING[index % SERVING.length]!.util);
     const about = (value: number, spread: number, figure: number) =>
       Math.round((value + spread * jitter(second, port, figure)) * 100) / 100;
     const requestsWaiting = Math.max(0, Math.round(about(20 * (peak - 0.8), 1, 0)));
@@ -222,10 +230,11 @@ export function syntheticEngineFigures({ atMs, list }: HostHolders): HostEngineF
         atMs,
         requestsRunning: Math.round(about(busy / 4, 1, 1)),
         requestsWaiting,
-        tokensOutPerS: 24 * busy,
+        tokensOutPerS: TOKENS_PER_PERCENT * busy,
         tokensInPerS: about(70 * busy, 4 * busy, 2),
         firstTokenS: about(0.25 + 0.1 * requestsWaiting, 0.03, 3),
         cachePercent: about(30 + 45 * peak, 2, 4),
+        tokensOutTotal: Math.round(TOKENS_PER_PERCENT * steady * servedS),
       },
     ];
   });

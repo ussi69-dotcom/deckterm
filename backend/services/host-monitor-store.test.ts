@@ -544,6 +544,7 @@ describe("runs", () => {
     lengthS: 50,
     tokensOut: 4_500,
     tokensOutPerS: 100,
+    tokensOutAtS: S0 - 55,
   };
   const save = (store: ReturnType<typeof createHostMonitorStore>, ...runs: HostRun[]) =>
     store.saveRuns({ runs, unread: [], listAtMs: T0 });
@@ -761,12 +762,20 @@ describe("runs", () => {
       ]),
       "json_set(facts, '$.usage.tokensOut', '4500')",
       "json_set(facts, '$.usage.tokensOutPerS', json('[]'))",
+      "json_set(facts, '$.usage.tokensOutAtS', 'now')",
+      "json_set(facts, '$.usage.tokensOutAtS', -1)",
+      // A time without a count.
+      "json_set(facts, '$.usage.tokensOut', null)",
     ]) {
       expect([change, answerAfter(change)]).toEqual([change, [{ ...ended, usage: null }]]);
     }
     // A row from before the engines' figures keeps the others.
-    expect(answerAfter("json_remove(facts, '$.usage.tokensOut', '$.usage.tokensOutPerS')")).toEqual([
-      { ...ended, usage: { ...USAGE, tokensOut: null, tokensOutPerS: null } },
+    expect(answerAfter("json_remove(facts, '$.usage.tokensOut', '$.usage.tokensOutPerS', '$.usage.tokensOutAtS')")).toEqual([
+      { ...ended, usage: { ...USAGE, tokensOut: null, tokensOutPerS: null, tokensOutAtS: null } },
+    ]);
+    // One with a count from before its time was kept: the count is known, its time is not.
+    expect(answerAfter("json_remove(facts, '$.usage.tokensOutAtS')")).toEqual([
+      { ...ended, usage: { ...USAGE, tokensOutAtS: null } },
     ]);
     store.close();
   });

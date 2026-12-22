@@ -1038,12 +1038,15 @@ describe("the engines' own figures", () => {
       tokensInPerS: null,
       firstTokenS: null,
       cachePercent: 50,
+      tokensOutTotal: 6_000,
     };
     expect(h.summary().engines).toEqual([first]);
     h.clock.advance(15_000);
     expect(h.requests).toHaveLength(1);
     await h.deliver(holder("c:a", 8000));
-    expect(h.summary().engines).toEqual([{ ...first, atMs: T0 + 75_000, tokensOutPerS: 100 }]);
+    expect(h.summary().engines).toEqual([
+      { ...first, atMs: T0 + 75_000, tokensOutPerS: 100, tokensOutTotal: 7_500 },
+    ]);
     await h.monitor.stop();
     expect(h.summary().engines).toBeNull();
   });
@@ -1080,6 +1083,61 @@ describe("the engines' own figures", () => {
     h.clock.advance(15_001);
     await h.deliver(holder("c:b", 8001));
     expect(h.summary().engines).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("what a round brings for a holder that has gone meanwhile is neither told nor recorded", async () => {
+    const h = engines();
+    await h.monitor.start();
+    h.clock.advance(15_000);
+    h.state.hold = true;
+    await h.deliver(holder("c:a", 8000), holder("c:b", 8001));
+    h.clock.advance(1_000);
+    await h.deliver(holder("c:b", 8001));
+    for (const { answer } of h.requests) answer();
+    await settle();
+    expect(h.summary().engines).toMatchObject([{ holderId: "c:b", requestsRunning: 4 }]);
+    const { series } = h.monitor.history(["engine.8000.running", "engine.8001.running"], 60);
+    expect(series.map(({ avg }) => avg.some((value) => value !== null))).toEqual([false, true]);
+    expect(h.monitor.runs(60).runs.map(({ id, usage }) => [id, usage!.tokensOut])).toEqual([
+      ["c:a", null],
+      ["c:b", 1_500],
+    ]);
+    // Nor when the newest list could not be read.
+    h.clock.advance(15_000);
+    await h.deliver(holder("c:b", 8001));
+    h.fake.deliverHolders(null);
+    h.requests.at(-1)!.answer();
+    await settle();
+    await h.deliver(holder("c:b", 8001));
+    expect(h.summary().engines).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("two processes of one engine: both are told its figures, and the history has its rate once", async () => {
+    const h = engines();
+    const process = (id: string) => holder(id, 8000, { kind: "process", container: null });
+    await h.monitor.start();
+    const rates = () => h.summary().engines!.map((each) => [each.holderId, each.tokensOutPerS]);
+    const recorded = () => {
+      const { avg } = h.monitor.history(["engine.8000.out"], 300).series[0]!;
+      return new Set(avg.filter((value) => value !== null));
+    };
+    const next = async (...ids: string[]) => {
+      await h.deliver(...ids.map(process));
+      h.clock.advance(15_000);
+    };
+    await next("p:1:1", "p:2:1");
+    await next("p:1:1", "p:2:1");
+    expect(rates()).toEqual([["p:1:1", 100], ["p:2:1", 100]]);
+    expect(recorded()).toEqual(new Set([100]));
+    expect(h.requests).toHaveLength(2);
+    // One that joins has no rate, and neither has the page: a first read for all of them.
+    await next("p:1:1", "p:2:1", "p:3:1");
+    expect(rates().map(([, rate]) => rate)).toEqual([null, null, null]);
+    await next("p:1:1", "p:2:1", "p:3:1");
+    expect(rates().map(([, rate]) => rate)).toEqual([100, 100, 100]);
+    expect(recorded()).toEqual(new Set([100]));
     await h.monitor.stop();
   });
 
@@ -1148,16 +1206,32 @@ describe("the engines' own figures", () => {
     expect(h.requests).toHaveLength(3);
   });
 
-  test("a monitor that starts paused asks nothing", async () => {
+  test.each([
+    ["a monitor that starts paused asks nothing", true, { quietState: "on", calls: [], asked: [] }],
+    ["the same one without the pause does", false, { quietState: "off", calls: ["start"], asked: [8000] }],
+  ])("%s", async (_name, paused, expected) => {
     const h = engines();
+    // A reader that has a list with an engine at once, should it ever be started.
+    const { start } = h.fake.provider;
+    h.fake.provider.start = (opts) => {
+      start(opts);
+      opts.onHolders!({ atMs: h.clock.deps.now(), list: [holder("c:a", 8000)] });
+    };
     await h.monitor.start();
-    await h.monitor.setQuiet(true);
+    await h.monitor.setQuiet(paused);
     await h.monitor.stop();
+    await settle();
+    h.requests.length = 0;
+    h.fake.calls.length = 0;
     const next = h.build();
     await next.start();
-    h.clock.advance(60_000);
+    h.clock.advance(15_000);
     await settle();
-    expect(h.requests).toEqual([]);
+    expect({
+      quietState: on(next.summary({ mayQuiet: true })).quietState,
+      calls: h.fake.calls,
+      asked: h.requests.map(({ port }) => port),
+    }).toEqual({ ...expected, quietState: expected.quietState as QuietState });
     await next.stop();
   });
 
@@ -1186,9 +1260,9 @@ describe("the engines' own figures", () => {
     // 315 seconds, and no rate from the first read.
     expect(run!.usage!.lengthS).toBe(315);
     expect(run!.usage!.tokensOutPerS).toBe(100);
-    expect(run!.usage!.tokensOut).toBeGreaterThanOrEqual(29_000);
-    expect(run!.usage!.tokensOut).toBeLessThanOrEqual(31_500);
-    expect(other!.usage).toMatchObject({ tokensOut: null, tokensOutPerS: null });
+    // The engine's own count at the last list the run was in.
+    expect(run!.usage).toMatchObject({ tokensOut: 30_000, tokensOutAtS: S0 + 300 });
+    expect(other!.usage).toMatchObject({ tokensOut: null, tokensOutPerS: null, tokensOutAtS: null });
     await h.monitor.stop();
   });
 
@@ -1325,6 +1399,7 @@ describe("runs over time", () => {
       toS: S0 + 105,
       runs: [],
       truncated: false,
+      listEveryS: 15,
       unknown: [{ fromS: S0 + 45, toS: S0 + 105 }],
     });
     await h.monitor.start();
@@ -1377,10 +1452,12 @@ describe("runs over time", () => {
     // example whose engine is never read has no tokens.
     expect(usage!.tokensOutPerS).toBeGreaterThan(1_800);
     expect(usage!.tokensOutPerS).toBeLessThan(2_400);
-    expect(usage!.tokensOut! / usage!.tokensOutPerS!).toBeGreaterThan(640);
+    expect(usage!.tokensOut! / usage!.tokensOutPerS!).toBeGreaterThan(620);
     expect(usage!.tokensOut! / usage!.tokensOutPerS!).toBeLessThan(680);
+    // Told until its end, so that the page need not say "at least".
+    expect(first!.endedAtS! - usage!.tokensOutAtS!).toBeLessThanOrEqual(30);
     const other = runs.find((run) => run.engine === "llama.cpp")!;
-    expect(other.usage).toMatchObject({ tokensOut: null, tokensOutPerS: null });
+    expect(other.usage).toMatchObject({ tokensOut: null, tokensOutPerS: null, tokensOutAtS: null });
     await h.monitor.stop();
     expect(existsSync(join(stateDir, HOST_MONITOR_FILE))).toBe(false);
   });
@@ -1468,7 +1545,6 @@ describe("what the cards of a run did", () => {
       hottestC: 75,
       coveredS: 60,
       lengthS: 120,
-      tokensOut: null,
       tokensOutPerS: null,
     });
   });
@@ -1481,7 +1557,6 @@ describe("what the cards of a run did", () => {
       hottestC: null,
       coveredS: 60,
       lengthS: 120,
-      tokensOut: null,
       tokensOutPerS: null,
     });
   });
@@ -1549,7 +1624,6 @@ describe("what the cards of a run did", () => {
       energyWh: null,
       hottestC: null,
       coveredS: 0,
-      tokensOut: null,
       tokensOutPerS: null,
     };
     const usage = (cards: number[], fromS: number, toS: number) =>
@@ -1561,7 +1635,7 @@ describe("what the cards of a run did", () => {
     expect(usage([0], 60, 0)).toEqual({ ...nothing, lengthS: 0 });
   });
 
-  test("the tokens of its engine's port: their mean per second, times the seconds that are covered", () => {
+  test("of its engine's port the mean of the rates; the count is not the history's to tell", () => {
     const figuresIn = (keys: string[]) =>
       new Map(
         keys.flatMap((key) =>
@@ -1569,10 +1643,9 @@ describe("what the cards of a run did", () => {
         ),
       );
     const usage = (port?: number | null) => hostRunUsage({ figuresIn }, [0], S0, S0 + 120, port);
-    expect(usage(8000)).toMatchObject({ tokensOut: 3000, tokensOutPerS: 33.34, lengthS: 120 });
-    for (const port of [8001, null, undefined]) {
-      expect(usage(port)).toMatchObject({ tokensOut: null, tokensOutPerS: null });
-    }
+    expect(usage(8000)).toMatchObject({ tokensOutPerS: 33.34, lengthS: 120 });
+    expect(usage(8000)).not.toHaveProperty("tokensOut");
+    for (const port of [8001, null, undefined]) expect(usage(port)).toMatchObject({ tokensOutPerS: null });
   });
 });
 

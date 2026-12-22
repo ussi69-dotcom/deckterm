@@ -3,8 +3,8 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HostHolder, HostRun, HostRunUsage } from "./host-monitor-types";
-import { createHostRunsRecord } from "./host-monitor-runs";
+import type { HostEngineFigures, HostHolder, HostRun, HostRunUsage } from "./host-monitor-types";
+import { createHostRunsRecord, type HostHistoryUsage } from "./host-monitor-runs";
 import {
   HOST_MONITOR_FILE,
   createHostMonitorStore,
@@ -54,7 +54,7 @@ afterEach(() => {
 type Saved = Parameters<HostMonitorStore["saveRuns"]>[0];
 
 /** The record on a file of its own and a clock that the lists move. */
-function setup(usageOf?: (run: HostRun, untilS: number) => HostRunUsage | null) {
+function setup(usageOf?: (run: HostRun, untilS: number) => HostHistoryUsage | null) {
   let nowMs = T0;
   let broken = false;
   let blind = false;
@@ -91,6 +91,24 @@ function setup(usageOf?: (run: HostRun, untilS: number) => HostRunUsage | null) 
     list(ms: number, ...list: HostHolder[]) {
       nowMs = T0 + ms;
       current.record.record({ atMs: nowMs, list });
+    },
+    /** A round of the engines' figures: what each holder's engine has written so far. */
+    told(ms: number, counts: Record<string, number | null>) {
+      const figures = Object.entries(counts).map(
+        ([holderId, tokensOutTotal]): HostEngineFigures => ({
+          holderId,
+          port: 18_000,
+          atMs: T0 + ms,
+          requestsRunning: 1,
+          requestsWaiting: 0,
+          tokensOutPerS: null,
+          tokensInPerS: null,
+          firstTokenS: null,
+          cachePercent: null,
+          tokensOutTotal,
+        }),
+      );
+      current.record.takeFigures(figures);
     },
     query: (rangeS = HOUR_S) => current.record.query(rangeS),
     runs: (rangeS = HOUR_S) => current.record.query(rangeS).runs,
@@ -326,6 +344,7 @@ describe("stretches without a list", () => {
       toS: S0 + 600,
       runs: [],
       truncated: false,
+      listEveryS: 15,
       unknown: [{ fromS: S0 + 300, toS: S0 + 600 }],
     });
     for (let ms = 10 * MINUTE; ms <= 12 * MINUTE; ms += EVERY) h.list(ms);
@@ -542,22 +561,27 @@ describe("what is written", () => {
 });
 
 describe("what a run used", () => {
-  const usage = (lengthS: number): HostRunUsage => ({
+  const fromHistory = (lengthS: number): HostHistoryUsage => ({
     utilPercent: 50,
     powerW: 300,
     energyWh: 1.25,
     hottestC: 70,
     coveredS: lengthS,
     lengthS,
-    tokensOut: 20 * lengthS,
     tokensOutPerS: 20,
+  });
+  /** With its engine's count, when one was told. */
+  const usage = (lengthS: number, tokensOut: number | null = null, toldMs = 0): HostRunUsage => ({
+    ...fromHistory(lengthS),
+    tokensOut,
+    tokensOutAtS: tokensOut === null ? null : S0 + toldMs / 1000,
   });
   /** Tells every run's length, and remembers what it was asked. */
   function counted() {
     const asked: Array<[id: string, untilS: number]> = [];
     const h = setup((run, untilS) => {
       asked.push([run.id, untilS - S0]);
-      return usage(untilS - run.firstSeenS);
+      return fromHistory(untilS - run.firstSeenS);
     });
     return { ...h, asked };
   }
@@ -690,6 +714,68 @@ describe("what a run used", () => {
     expect(h.asked).toHaveLength(2);
     h.at(15_000 + 3 * EVERY + MINUTE + 1_000);
     expect(h.runs()).toMatchObject([{ usage: usage(15) }]);
+  });
+
+  describe("the tokens its engine wrote", () => {
+    test("are the newest count that was told, with when that was, and are written with the end", () => {
+      const h = counted();
+      h.list(0, holder(), holder({ id: "c:two" }));
+      h.told(1_000, { "c:one": 1_000 });
+      h.list(15_000, holder(), holder({ id: "c:two" }));
+      h.told(16_000, { "c:one": 2_500 });
+      expect(h.runs()).toMatchObject([{ usage: usage(15, 2_500, 16_000) }, { usage: usage(15) }]);
+      h.list(30_000);
+      const ended = [
+        { id: "c:one", endedAtS: S0 + 30, usage: usage(30, 2_500, 16_000) },
+        { id: "c:two", endedAtS: S0 + 30, usage: usage(30) },
+      ];
+      expect(h.runs()).toMatchObject(ended);
+      // What comes for a run that has ended is not taken.
+      h.told(31_000, { "c:one": 9_000 });
+      h.restart("crash");
+      expect(h.runs()).toMatchObject(ended);
+    });
+
+    test("go on from what was counted when the engine was started again", () => {
+      const h = counted();
+      h.list(0, holder());
+      for (const [i, count] of [1_000, 2_500, 40, 100, 100, 30].entries()) h.told(1_000 * i, { "c:one": count });
+      h.list(15_000);
+      expect(h.runs()).toMatchObject([{ usage: usage(15, 2_630, 5_000) }]);
+    });
+
+    test("a read without a count changes neither the count nor its time", () => {
+      const h = counted();
+      h.list(0, holder());
+      h.told(1_000, { "c:one": 0 });
+      h.told(2_000, { "c:one": null });
+      h.told(3_000, { "c:other": 7 });
+      h.list(15_000);
+      expect(h.runs()).toMatchObject([{ usage: usage(15, 0, 1_000) }]);
+    });
+
+    test("after a restart of the server the next read tells the count again; only what came before a restart of the engine is lost", () => {
+      const h = counted();
+      h.list(0, holder(), holder({ id: "c:two" }));
+      h.told(1_000, { "c:one": 2_500, "c:two": 10 });
+      h.told(2_000, { "c:one": 40, "c:two": 20 });
+      h.restart("clean");
+      h.list(15_000, holder(), holder({ id: "c:two" }));
+      h.told(16_000, { "c:one": 100 });
+      h.list(30_000);
+      expect(h.runs()).toMatchObject([{ usage: usage(30, 100, 16_000) }, { usage: usage(30) }]);
+    });
+
+    test("a new run of the same holder counts for itself", () => {
+      const h = counted();
+      h.list(0, holder());
+      h.told(1_000, { "c:one": 2_500 });
+      h.list(15_000);
+      h.list(30_000, holder());
+      h.told(31_000, { "c:one": 40 });
+      h.list(45_000);
+      expect(h.runs()).toMatchObject([{ usage: usage(15, 2_500, 1_000) }, { usage: usage(15, 40, 31_000) }]);
+    });
   });
 
   test("a run from before the usage was kept has none, and is not worked out later", () => {

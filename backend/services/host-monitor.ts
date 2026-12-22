@@ -32,7 +32,11 @@ import {
   type FetchEnginePage,
 } from "./host-monitor-engines";
 import { createNvidiaSmiProvider, findNvidiaSmi } from "./host-monitor-nvidia";
-import { createHostRunsRecord, type HostRunsRecord } from "./host-monitor-runs";
+import {
+  createHostRunsRecord,
+  type HostHistoryUsage,
+  type HostRunsRecord,
+} from "./host-monitor-runs";
 import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
@@ -50,7 +54,6 @@ import type {
   HostQuietResult,
   HostReading,
   HostRuns,
-  HostRunUsage,
   HostSeriesInfo,
   HostSeriesKind,
   HostSummary,
@@ -228,10 +231,10 @@ function hostSeries(host: HostReading): Record<string, number | null> {
   };
 }
 
-/** The figures of one round, by the port of their engine. */
+/** The figures of one round, once for each port: holders that share a page have the same. */
 function engineSeries(figures: HostEngineFigures[]): Record<string, number | null> {
   const values: Record<string, number | null> = {};
-  for (const each of figures) {
+  for (const each of new Map(figures.map((one) => [one.port, one])).values()) {
     values[`engine.${each.port}.out`] = each.tokensOutPerS;
     values[`engine.${each.port}.in`] = each.tokensInPerS;
     values[`engine.${each.port}.running`] = each.requestsRunning;
@@ -291,7 +294,7 @@ export function hostSeriesInfo(key: string, latest: Latest): HostSeriesInfo {
 const COVERED_PERCENT = 90;
 
 /**
- * What the cards of a run did between two moments, and what the engine on
+ * What the cards of a run did between two moments, and how fast the engine on
  * enginePort wrote meanwhile, from the history. The cards' figures are their
  * own, whoever else held them. Two decimals are finer than any of them.
  */
@@ -301,7 +304,7 @@ export function hostRunUsage(
   fromS: number,
   toS: number,
   enginePort: number | null = null,
-): HostRunUsage {
+): HostHistoryUsage {
   const own = [...new Set(cards)];
   const keysOf = (figure: string) => own.map((index) => `gpu.${index}.${figure}`);
   const tokensKey = `engine.${enginePort}.out`;
@@ -332,7 +335,6 @@ export function hostRunUsage(
     hottestC: temp.length === 0 ? null : Math.max(...temp.map(({ max }) => max)),
     coveredS: own.length === 0 ? 0 : Math.floor(Math.min(...powerCoverS)),
     lengthS,
-    tokensOut: tokens ? Math.round(tokens.avg * tokens.coveredS) : null,
     tokensOutPerS: tidy(tokens?.avg ?? null),
   };
 }
@@ -591,10 +593,14 @@ export function createHostMonitor({
     );
   }
 
+  /** Those of the holders in the newest list: one may have gone during the round. */
   function takeEngineFigures(figures: HostEngineFigures[]): void {
-    engineFigures = figures;
-    if (figures.length === 0) return;
-    record(Math.max(...figures.map((each) => each.atMs)), engineSeries(figures));
+    const here = new Set(holders?.list.map((holder) => holder.id));
+    const own = figures.filter(({ holderId }) => here.has(holderId));
+    engineFigures = own;
+    if (own.length === 0) return;
+    record(Math.max(...own.map((each) => each.atMs)), engineSeries(own));
+    attempt("what the engines wrote was not taken into the runs", () => runsRecord?.takeFigures(own));
   }
 
   function startProvider(cards: GpuProvider): void {
@@ -882,7 +888,7 @@ export function createHostMonitor({
       // Without the record nothing is known of the range, which is not "no run".
       const toS = Math.floor(now() / 1000);
       const fromS = toS - rangeS;
-      return { fromS, toS, runs: [], truncated: false, unknown: [{ fromS, toS }] };
+      return { fromS, toS, runs: [], truncated: false, listEveryS: Math.round(holdersEveryMs / 1000), unknown: [{ fromS, toS }] };
     },
 
     async setQuiet(quiet) {

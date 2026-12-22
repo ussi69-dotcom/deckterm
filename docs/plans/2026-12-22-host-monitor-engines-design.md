@@ -42,6 +42,12 @@ that engine's prefix (`vllm:`, `sglang:`), or nothing is taken from it.
   a time.
 - Never more often than the list of holders (15 seconds, or the sample interval when longer), and
   only right after a list that names the engine.
+- A round never outlasts the time to the next list: after 10 seconds nothing more is asked in it
+  and what is under way is abandoned. What was read by then counts.
+- SGLang is asked only when its command line has `--enable-metrics`: without it there is no page.
+- A page is worked out once, whoever shares it: its figures are told to each holder on its port,
+  recorded once under that port, and counted once where engines are added up. The read before,
+  for the rates, is the page's: it counts only while the same holders are on that port.
 - **Under the quiet switch**: no request while the reader is paused or being paused; a request in
   flight is abandoned when the pause begins.
 - Only numbers are taken: the wanted figures by name. No label value of the page is shown or
@@ -76,9 +82,10 @@ server**, from the process table alone:
 The container runtime is never asked. Nothing new leaves the list of holders but that one number.
 Where engines are not read, none of this is read either.
 
-Two holders with the same port on this server: processes outside a container with the same engine
-are the parts of one engine; in every other case nobody knows whose page it is, and it is not
-read.
+Holders are put together by their port on this server before anything else, whatever their
+engine: processes outside a container with the same engine and the same port are the parts of one
+engine; in every other case of two holders on one port nobody knows whose page it is, and nobody on
+that port is asked, not even when only one of them is an engine that is read.
 
 A local process can put any port into its command line and so make the monitor ask that local
 port for `/metrics`. The request is fixed (a GET of that one path with no body and no secret),
@@ -98,6 +105,7 @@ mean time to first token of the requests whose first token came in that time.
 | Tokens in per second | difference of `vllm:prompt_tokens_total` | difference of `sglang:realtime_tokens_total` with mode prefill_compute |
 | Time to first token, mean | differences of sum and count of `vllm:time_to_first_token_seconds` | the same of `sglang:time_to_first_token_seconds` |
 | KV-cache in use | `vllm:kv_cache_usage_perc` times 100 | `sglang:token_usage` times 100 |
+| Tokens written since the engine started | sum of `vllm:generation_tokens_total` | sum of `sglang:realtime_tokens_total` with mode decode |
 
 Rules of the arithmetic:
 
@@ -113,13 +121,33 @@ Rules of the arithmetic:
 The mean time to first token covers only requests that got their first token; under a growing
 queue it looks better than it is. The page therefore always shows the waiting requests beside it.
 
+## What a run wrote
+
+The counter of written tokens counts from the engine's start, so the newest read of it is
+everything the engine has written so far. **A run's tokens are that count**, the engine's own,
+not arithmetic over the history: the newest count read while the run's holder was on the page's
+port. When the count went down (the engine was started again inside the same holder), what was
+counted before is added to what comes after. A run whose engine's page was never read has no
+count.
+
+- The count is exact up to its last read. When that read was more than two lists before the run's
+  end, or the end was not seen, the engine may have written more: the page says "at least".
+- A holder that shares its engine's page with others (the processes of one engine outside a
+  container) is told the whole engine's count, as each holder of a shared card is told the whole
+  card's.
+- A run's **mean tokens per second** is the mean of the recorded rates over the time they cover:
+  how fast it wrote while it was read, not its count over its whole length (an engine loads its
+  model first).
+- **Tokens per watt-hour** is the count over the energy of the run's cards, and is shown only when
+  neither of the two is "at least".
+
 ## Where it shows
 
 - **Holders**: a line under the holder's row: requests running and waiting, tokens per second
   out (and in), the mean time to first token, the KV-cache share.
 - **Charts**: one more panel, "Tokens per second", a line per engine over the chosen range.
-- **Runs**: what a run produced: the tokens it wrote, its mean tokens per second, and tokens per
-  watt-hour (its tokens over its cards' energy, when both are known for the same time).
+- **Runs**: what a run wrote (previous section): its tokens, its mean tokens per second, and its
+  tokens per watt-hour.
 
 ## History
 
@@ -139,6 +167,14 @@ provider has example figures of its own and never asks anything, whatever this s
   port) are not read. A published port is found only where the runtime forwards it with a process
   that names both ends (Docker's port forwarder), and only over IPv4; with another runtime, or with
   that forwarder switched off, a container's engine is not read.
+- An engine that is never read and names no port is on a port nobody knows (the default of such an
+  engine differs between its versions), so it cannot stand in the way of asking that port. Two
+  engines cannot listen on one port of one network; the case needs one of them to have failed.
+- A minute of history in which one engine left a port and another took it holds the mean of both:
+  the line of rates, and a run's mean tokens per second, can be off for that minute. A run's count
+  of tokens is not affected.
+- A rate read after a failed read is a mean over a longer time but stands in the history for one
+  interval: the mean tokens per second of a run with such gaps leans on the reads that worked.
 - The rates are means over one window; a peak between two reads is not seen, and exact
   percentiles cannot be had from two reads.
 - With SGLang's pipeline-parallel mode it is not known whether each stage repeats the same token

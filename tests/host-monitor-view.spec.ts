@@ -131,6 +131,7 @@ const exampleFigures = (overrides = {}) => ({
   tokensInPerS: 1240 as number | null,
   firstTokenS: 0.3 as number | null,
   cachePercent: 37 as number | null,
+  tokensOutTotal: 1_200_000 as number | null,
   ...overrides,
 });
 
@@ -147,6 +148,7 @@ type Usage = {
   // Not sent by a server from before the engines' figures.
   tokensOut?: number | null;
   tokensOutPerS?: number | null;
+  tokensOutAtS?: number | null;
 };
 const exampleUsage = (overrides: Partial<Usage> = {}): Usage => ({
   utilPercent: 86.6,
@@ -729,9 +731,9 @@ test.describe("the Monitor", () => {
           const answer = exampleRuns(rangeS);
           const [, first, ended] = answer.runs;
           first.enginePort = 9000;
-          // 780 seconds at 150 tokens a second.
-          first.usage = exampleUsage({ tokensOut: 117_000, tokensOutPerS: 150 });
-          ended.usage = exampleUsage({ tokensOut: null, tokensOutPerS: null });
+          // Its engine's count was read one list before its end.
+          first.usage = exampleUsage({ tokensOut: 117_000, tokensOutPerS: 150, tokensOutAtS: first.endedAtS! - 15 });
+          ended.usage = exampleUsage({ tokensOut: null, tokensOutPerS: null, tokensOutAtS: null });
           return answer;
         };
         await open(page);

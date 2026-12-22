@@ -10,9 +10,15 @@
 // once a minute, and so is the time of the last list while nothing changes.
 // Answers do not wait for that, and a clean stop writes the rest (flush). After
 // a crash up to a minute is missing, and the gap is told as that much longer.
+//
+// What a run's engine wrote is the engine's own count, told after a list
+// (design: docs/plans/2026-12-22-host-monitor-engines-design.md, "What a run
+// wrote"). It is kept in memory until the run's end is written: after a restart
+// of the server the engine's next page tells it again.
 
 import type { HostMonitorStore } from "./host-monitor-store";
 import type {
+  HostEngineFigures,
   HostHolder,
   HostHolders,
   HostRun,
@@ -31,9 +37,14 @@ const MAX_UNREAD = 200;
 /** The most ended runs that wait for a file that cannot be written. */
 const MAX_WAITING = 1_000;
 
+/** What the history says of a run. How many tokens its engine wrote is not there. */
+export type HostHistoryUsage = Omit<HostRunUsage, "tokensOut" | "tokensOutAtS">;
+
 export type HostRunsRecord = {
   /** Takes the next list. Throws when it cannot be written; it is then written with a later one. */
   record(holders: HostHolders): void;
+  /** Takes a round of the engines' figures, for the runs that are still going. */
+  takeFigures(figures: HostEngineFigures[]): void;
   query(rangeS: number): HostRuns;
   /** Writes what the file does not have yet: the last word before the store closes. */
   flush(): void;
@@ -131,7 +142,7 @@ export function createHostRunsRecord({
   holdersEveryMs: number;
   now?: () => number;
   /** What a run's cards did from its first sight until then; null when that is not known. */
-  usageOf?: (run: HostRun, untilS: number) => HostRunUsage | null;
+  usageOf?: (run: HostRun, untilS: number) => HostHistoryUsage | null;
 }): HostRunsRecord {
   // Before the first list ever nobody was read either: that stretch began at 0.
   let lastListMs = store.lastListAtMs() ?? 0;
@@ -145,6 +156,12 @@ export function createHostRunsRecord({
     open.set(run.id, { ...run, lastSeenS: Math.max(run.lastSeenS, secondsOf(lastListMs)) });
     openInFile.add(keyOf(run));
   }
+  /**
+   * What the engines of the open runs wrote, by the id of their holder. An
+   * engine counts from its start: base is what it had counted before it was
+   * started again under the same holder.
+   */
+  const written = new Map<string, { base: number; newest: number; atS: number }>();
   /** What the open runs used so far, by their key, when that was worked out and until when. */
   const usedSoFar = new Map<
     string,
@@ -159,15 +176,20 @@ export function createHostRunsRecord({
 
   const isGap = (untilMs: number) => untilMs - lastListMs > UNREAD_INTERVALS * holdersEveryMs;
 
-  /** The run with what it used until then. A run is kept also when that fails. */
+  /** An open run with what it used until then. A run is kept also when that fails. */
   function withUsage(run: HostRun, untilS: number): HostRun {
-    let usage: HostRunUsage | null = null;
+    let usage: HostHistoryUsage | null = null;
     try {
       usage = usageOf(run, untilS);
     } catch {
       // Not known, then.
     }
-    return { ...run, usage };
+    const count = written.get(run.id);
+    const tokens = {
+      tokensOut: count ? count.base + count.newest : null,
+      tokensOutAtS: count?.atS ?? null,
+    };
+    return { ...run, usage: usage && { ...usage, ...tokens } };
   }
 
   /**
@@ -264,6 +286,7 @@ export function createHostRunsRecord({
             afterGap ? run.lastSeenS : endedAtS,
           ),
         );
+        written.delete(id);
       }
       for (const holder of list) {
         const before = open.get(holder.id);
@@ -281,6 +304,18 @@ export function createHostRunsRecord({
       const due =
         allSavedMs === null || atMs < allSavedMs || atMs - allSavedMs >= WRITE_EVERY_MS;
       if (due || unsaved.size > 0 || unsavedUnread.length > 0) save(due);
+    },
+
+    takeFigures(figures) {
+      for (const { holderId, tokensOutTotal, atMs } of figures) {
+        if (tokensOutTotal === null || !open.has(holderId)) continue;
+        const { base, newest } = written.get(holderId) ?? { base: 0, newest: 0 };
+        written.set(holderId, {
+          base: tokensOutTotal < newest ? base + newest : base,
+          newest: tokensOutTotal,
+          atS: secondsOf(atMs),
+        });
+      }
     },
 
     query(rangeS) {
@@ -317,6 +352,7 @@ export function createHostRunsRecord({
           .map((run) => (run.endedAtS === null ? withUsageSoFar(run, nowMs, knownUntilS) : run))
           .sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1)),
         truncated: byEnd.length > MAX_RUNS,
+        listEveryS: Math.round(holdersEveryMs / 1000),
         unknown: fewer(
           unread
             .map((stretch) => ({

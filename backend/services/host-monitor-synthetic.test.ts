@@ -217,6 +217,7 @@ describe("example figures of the engines", () => {
         tokensInPerS: expect.any(Number),
         firstTokenS: expect.any(Number),
         cachePercent: expect.any(Number),
+        tokensOutTotal: expect.any(Number),
       },
     ]);
     expect(figuresAt(at)).toEqual(figuresAt(at));
@@ -246,6 +247,24 @@ describe("example figures of the engines", () => {
     expect(Math.min(...waiting.slice(300, 360))).toBeGreaterThan(0);
     expect(Math.max(...waiting)).toBeLessThan(10);
   });
+});
+
+test("the example engine's count grows with its rate, from nothing, and anew with every cycle", () => {
+  const figuresAt = (at: number) => syntheticEngineFigures({ atMs: at, list: syntheticHolders(at) })[0]!;
+  const from = START + 5 * MINUTE;
+  let written = 0;
+  for (let s = 0; s < 11 * 60; s++) {
+    const { tokensOutTotal, tokensOutPerS } = figuresAt(from + s * 1_000);
+    expect(Number.isInteger(tokensOutTotal)).toBe(true);
+    // Within a second or two of what the rates add up to.
+    expect(Math.abs(tokensOutTotal! - written)).toBeLessThan(0.02 * written + 5_000);
+    written += tokensOutPerS!;
+  }
+  const count = (at: number) => figuresAt(at).tokensOutTotal!;
+  expect(count(from)).toBe(0);
+  expect(count(from + 15_000)).toBeGreaterThan(count(from));
+  expect(count(from + 60_000)).toBe(4 * count(from + 15_000));
+  expect(count(from + 60_000 + 20 * MINUTE)).toBe(count(from + 60_000));
 });
 
 describe("synthetic provider", () => {

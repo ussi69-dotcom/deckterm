@@ -112,7 +112,8 @@ export type HostHolder = {
    * The port on this server's local address behind which the engine's own port
    * is, when the process table says so. Not its port setting: a container may
    * have a network of its own. Null when it cannot be told, for a holder that
-   * is no engine, and where engines are not read.
+   * is no engine, for an SGLang started without its metrics switch (it has no
+   * page of figures, so there is no port to ask), and where engines are not read.
    */
   enginePort: number | null;
   /** The cards it holds memory on, by position, ascending. */
@@ -156,11 +157,18 @@ export type HostRunUsage = {
   /** From its first sight to its end, to its last sight when it ended unseen, or to now. */
   lengthS: number;
   /**
-   * What its engine wrote meanwhile, from the engine's own figures: the tokens
-   * over the time those figures cover, and their mean per second. Null when
-   * the engine's figures were not read or not recorded for that time.
+   * The tokens its engine had written when that was last read, by the engine's
+   * own count since its start; what was counted before a restart of the engine
+   * is added. Null when no count was ever read.
    */
   tokensOut: number | null;
+  /**
+   * When that count was last read, in seconds since the epoch: the engine may
+   * have written more since. Null without a count, and for a run recorded
+   * before this was kept.
+   */
+  tokensOutAtS: number | null;
+  /** The mean of its engine's recorded rates over the time they cover; null when there are none. */
   tokensOutPerS: number | null;
 };
 
@@ -170,7 +178,10 @@ export type HostRunUsage = {
  * else of the page is kept. A figure that is not known is null, never 0.
  */
 export type HostEngineFigures = {
-  /** The holder these figures belong to, and the port on this server its page was read on. */
+  /**
+   * The holder these figures are told to, and the port on this server its page
+   * was read on. Holders that share a page are each told the whole page's.
+   */
   holderId: string;
   port: number;
   /** When the page was read. */
@@ -188,6 +199,8 @@ export type HostEngineFigures = {
   firstTokenS: number | null;
   /** KV-cache in use, in percent. */
   cachePercent: number | null;
+  /** The tokens written since the engine started, by its own count at this read. */
+  tokensOutTotal: number | null;
 };
 
 /**
@@ -250,6 +263,8 @@ export type HostRuns = {
   runs: HostRun[];
   /** True when more runs overlap the range than one answer carries; the newest are kept. */
   truncated: boolean;
+  /** The time between two lists of holders, in seconds: what "two lists ago" is on this server. */
+  listEveryS: number;
   /**
    * Stretches of the range without a list of holders (longer than three of its
    * intervals), oldest first. At most 200: of more, those with the shortest
