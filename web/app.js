@@ -6612,6 +6612,8 @@ class TerminalManager {
     this.settingsStore =
       window.SettingsStore?.createSettingsStore?.({
         onOwnerChanged: () => this.showSettingsOwnerChanged(),
+        onSettingsFull: () => this.showSettingsFull(),
+        onWriteRefused: (message) => this.showSettingsRefused(message),
       }) || null;
     // Load server-side settings, then run the one-time legacy-localStorage
     // migration BEFORE any consumer reads, so canonical keys are populated and
@@ -7226,6 +7228,7 @@ class TerminalManager {
         onOpenFirstTerminal: () => void this.openFirstTerminalAfterSetup(),
         onReload: () => window.location.reload(),
         onCopyCommand: (text) => void this.clipboardManager?.copyToClipboard(text),
+        onCopyText: (text) => api.copyText(text, navigator.clipboard),
       },
     );
     const tokenInput = root.querySelector("#launcher-setup-token");
@@ -9799,6 +9802,30 @@ class TerminalManager {
       title: "This page needs a reload",
       body: "This browser is now signed in as another person, or your account was changed since this page opened, so this page no longer saves your changes. Reload the page to go on.",
       actions: [{ label: "Reload", run: () => window.location.reload() }],
+    });
+  }
+
+  // The server refused a settings write because this person's store is full
+  // (web/settings-store.js drops that change; the key keeps one toast).
+  showSettingsFull() {
+    this.notify({
+      key: "settings-full",
+      kind: "warning",
+      title: "Your settings are full",
+      body: "This change was not saved. Remove saved commands or recent folders you no longer need.",
+    });
+  }
+
+  // The server refused a settings write for another reason (a value too
+  // large, a malformed list; web/settings-store.js drops that change). The
+  // server's sentence names internal keys, so it goes to the console only.
+  showSettingsRefused(message) {
+    console.warn("Settings change refused by the server:", String(message ?? ""));
+    this.notify({
+      key: "settings-refused",
+      kind: "warning",
+      title: "A setting was not saved",
+      body: "The server refused this change, so it was not saved. Reload the page to see what is saved.",
     });
   }
 
@@ -14906,9 +14933,16 @@ class TerminalManager {
 
   // M8b: whether a folder refusal offers Open Setup follows the server's
   // own onboarding decision, answered as auth.maySetup (web/access-denied.js).
+  // The same answer's auth.notInvited (a person who passed Cloudflare Access
+  // but has no DeckTerm account) turns the folder refusals into the sentence
+  // that asks them to send their ID to the owner.
   noteSetupAccess(status) {
     const mayOf = window.AccessDenied?.maySetupFromStatus;
     window.AccessDenied?.setCallerMaySetup?.(mayOf ? mayOf(status) : false);
+    const notInvitedOf = window.AccessDenied?.notInvitedFromStatus;
+    window.AccessDenied?.setCallerNotInvited?.(
+      notInvitedOf ? notInvitedOf(status) : false,
+    );
   }
 
   // Per-user isolation (plan slice I12): the features the server lists as

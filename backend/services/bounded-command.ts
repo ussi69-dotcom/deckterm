@@ -199,6 +199,16 @@ export type GroupCommandResult = {
   pgid: number;
 };
 
+/** The command was not started: Bun.spawn threw (the folder to start in is
+ *  gone, the program is not on PATH). No process ran and nothing was read.
+ *  The message is that of Bun's error, which is the cause. */
+export class CommandStartError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "CommandStartError";
+  }
+}
+
 type SpawnedGroup = {
   pid: number;
   exited: Promise<number>;
@@ -281,8 +291,15 @@ export async function runCommandGroup(
     stderr: "pipe",
     detached: true,
   } as const;
-  // A failure to start throws, as Bun.spawn did before.
-  const proc: SpawnedGroup = spawn ? spawn(argv, options) : Bun.spawn(argv, options);
+  // A failure to start throws, as Bun.spawn did before: now a
+  // CommandStartError with Bun's error as its cause, so that a caller can tell
+  // "never started" from an error while the output was read.
+  let proc: SpawnedGroup;
+  try {
+    proc = spawn ? spawn(argv, options) : Bun.spawn(argv, options);
+  } catch (error) {
+    throw new CommandStartError(error);
+  }
   const pgid = proc.pid;
 
   const leader = {

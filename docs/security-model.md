@@ -134,6 +134,14 @@ to (`resolveUserForActor`), and by the login only where no person resolves:
   is the person's own id or the row was written after the login was linked to the person
   (design: `docs/plans/2026-12-12-one-identity-key-design.md`).
 
+What one person (or one login with no person) keeps in settings is bounded in total, over all
+requests, not only per request: at most 200 keys and 256 KiB of JSON text (the summed length of
+each value's JSON text in characters, the unit of the 16 KiB bound on one value). A write that would leave more
+than that and holds more keys or more text than before is refused with 400 `settings_full` and
+writes nothing; a write that deletes or shrinks is always taken, so a store over the bound can be
+made smaller. The page drops the refused change and says once that the settings are full
+(`docs/plans/2026-12-22-settings-store-bounds.md`).
+
 Still kept per browser, so shared by everyone who uses one browser profile: the palette's
 recently used entries, the phone compose history, the tab order and the toolbar layout. The
 settings page keeps an offline copy of the settings in the browser; it never holds the saved

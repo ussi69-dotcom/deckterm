@@ -160,7 +160,7 @@ test("an unknown icon name leaves its placeholder in place, as the full set does
 test("the page loads the subset and the full icon set is no longer shipped", () => {
   const html = readFileSync(join(repositoryRoot, "web/index.html"), "utf8");
   expect(html.match(/\/assets\/lucide-[^"]+/g)).toEqual([`/assets/${subsetName}`]);
-  expect(subsetName).toMatch(/^lucide-1\.91\.0-subset-[0-9a-f]{12}\.js$/);
+  expect(subsetName).toMatch(/^lucide-1\.94\.0-subset-[0-9a-f]{12}\.js$/);
   const shipped = readdirSync(join(repositoryRoot, "web/assets")).filter((name) => name.startsWith("lucide"));
   expect(shipped).toEqual([subsetName]);
 });

@@ -36,6 +36,7 @@ import {
   unlinkAnswerSeconds,
 } from "./services/slow-answers";
 import {
+  CommandStartError,
   GROUP_OUTPUT_MAX_BYTES,
   runCommandGroup,
   type GroupCommandResult,
@@ -122,6 +123,10 @@ import {
   decideSetupAccess,
   type SetupAccessFacts,
 } from "./services/setup-access";
+import {
+  needsAccountNotice,
+  statusExpectedEmail,
+} from "./services/account-notice";
 import {
   browserRequestAllowed,
   configuredBrowserBoundary,
@@ -7174,6 +7179,8 @@ export function setChangeFailedRetryMsForTests(ms: number): void {
 let gitNetworkTimeoutMs = 30_000;
 // Tests: told the process group of each direct git call as it starts.
 let gitGroupObserver: ((pgid: number) => void) | undefined;
+// Tests: a stand-in for the start of each direct git call.
+let gitSpawnForTests: Parameters<typeof runCommandGroup>[1]["spawn"];
 /** For tests: a shorter limit for network git, and an observer of the
  *  process group of each direct git call. */
 /**
@@ -7217,9 +7224,11 @@ export function gitCallResult(
 export function setGitCallSeamsForTests(seams: {
   networkTimeoutMs?: number;
   onGitGroup?: (pgid: number) => void;
+  spawn?: Parameters<typeof runCommandGroup>[1]["spawn"];
 }): void {
   if (seams.networkTimeoutMs !== undefined) gitNetworkTimeoutMs = seams.networkTimeoutMs;
   gitGroupObserver = seams.onGitGroup;
+  gitSpawnForTests = seams.spawn;
 }
 
 /**
@@ -8019,6 +8028,7 @@ async function getFoundationStatus(
   // capability-checking path, this is just "do we know who you are yet."
   let user: { id: string; role: FoundationUserRole; disabled: boolean } | null =
     null;
+  let identityConflict = false;
   try {
     const canonical = resolveCanonicalOwnerId(state, actor);
     if (canonical.user) {
@@ -8030,7 +8040,19 @@ async function getFoundationStatus(
     }
   } catch (err) {
     if (!(err instanceof IdentityConflictError)) throw err;
+    identityConflict = true;
   }
+  // A verified Cloudflare Access sign-in that found no person
+  // (services/account-notice.ts): the page shows the caller their own ID to
+  // send to the owner. Absent in every other state.
+  const notInvited = needsAccountNotice({
+    actorSource: actor.source,
+    legacyBypass: isFoundationLegacyBypassEnabled(),
+    edgeTunnel: isEdgeProtectedTunnelMode(process.env),
+    bootstrapped: state.bootstrap.bootstrapped,
+    identityConflict,
+    user,
+  });
   return {
     runtime: {
       environment:
@@ -8071,11 +8093,13 @@ async function getFoundationStatus(
       cloudflareAccessRequired: CF_ACCESS_REQUIRED,
       cloudflareAccessTeamConfigured: Boolean(CF_ACCESS_TEAM_NAME),
       cloudflareAccessAudienceConfigured: Boolean(CF_ACCESS_AUD),
+      ...(notInvited ? { notInvited: true } : {}),
     },
     bootstrap: {
       bootstrapped: state.bootstrap.bootstrapped,
       mode: state.bootstrap.mode,
-      expectedEmail: state.bootstrap.expectedEmail,
+      // Never to a signed-in person without an account (account-notice.ts).
+      expectedEmail: statusExpectedEmail(state.bootstrap.expectedEmail, notInvited),
       // Path only (the token file itself is 0600): lets the Setup panel tell
       // a first-time operator where the one-time token lives.
       // Company sign-in (slice O5b): never to a signed-in person waiting
@@ -11906,14 +11930,16 @@ export function createWebApp(
       if (!subject) {
         return deny("subject_required");
       }
+      // The issuer is the configured team name, as for company sign-in: a
+      // request may leave it out, and one that names another team is refused.
       const configuredIssuer = process.env.CF_ACCESS_TEAM_NAME?.trim() || "";
       if (!configuredIssuer) {
         return deny("issuer_not_configured");
       }
-      if (!issuer || issuer !== configuredIssuer) {
+      if (issuer && issuer !== configuredIssuer) {
         return deny("issuer_mismatch");
       }
-      invite = { provider, issuer, subject };
+      invite = { provider, issuer: configuredIssuer, subject };
     }
     if (!requestedRole) {
       return deny("invalid_role");
@@ -18073,22 +18099,44 @@ export function createWebApp(
     // most about 2 s later; before, git alone got SIGTERM and a surviving
     // helper kept its stderr open, so the call never answered
     // (services/bounded-command.ts, runCommandGroup).
-    const result = await runCommandGroup(
-      ["git", ...hardened.argv],
-      {
-        cwd,
-        // Git writes keep the user's repo hooks: user code, so no service
-        // secrets (terminal-env.ts).
-        env: {
-          ...sanitizeTerminalEnv(process.env),
-          GIT_TERMINAL_PROMPT: "0",
-          ...hardened.env,
-          ...extraEnv,
+    let result: GroupCommandResult;
+    try {
+      result = await runCommandGroup(
+        ["git", ...hardened.argv],
+        {
+          cwd,
+          // Git writes keep the user's repo hooks: user code, so no service
+          // secrets (terminal-env.ts).
+          env: {
+            ...sanitizeTerminalEnv(process.env),
+            GIT_TERMINAL_PROMPT: "0",
+            ...hardened.env,
+            ...extraEnv,
+          },
+          timeoutMs,
+          onStart: gitGroupObserver,
+          ...(gitSpawnForTests ? { spawn: gitSpawnForTests } : {}),
         },
-        timeoutMs,
-        onStart: gitGroupObserver,
-      },
-    );
+      );
+    } catch (error) {
+      // git was never started. When the folder to start it in is gone (it was
+      // there when the route checked the path, and a terminal removed or
+      // renamed it since), that is a failed git call for the person, answered
+      // as the routes answer one, and no server error. Any other failure to
+      // start, and an error while the output was read, stays an error.
+      if (
+        error instanceof CommandStartError &&
+        !(await stat(cwd).then((entry) => entry.isDirectory(), () => false))
+      ) {
+        return {
+          ok: false,
+          output: "",
+          stderr: "git was not run: the folder no longer exists",
+          code: 128,
+        };
+      }
+      throw error;
+    }
     const { ok, stderr } = gitCallResult(result, timeoutMs);
     return { ok, output: result.stdout, stderr, code: result.code };
   }
@@ -18277,7 +18325,9 @@ export function createWebApp(
   // signed in on this browser since) is refused with 409
   // settings_owner_changed. `expect`: { list key: version | null } from the
   // page's last read; a list changed since is refused with 409
-  // settings_changed. Either way nothing of the request is written.
+  // settings_changed. A write that would grow the owner's store past its
+  // total bound (services/person-settings.ts) is refused with 400
+  // settings_full. Either way nothing of the request is written.
   app.put("/api/settings", async (c) => {
     // Refuse an unauthenticated request (401) before its body is read.
     getCurrentActor(c);
@@ -18351,6 +18401,11 @@ export function createWebApp(
       new Date(),
       (expectValue as Record<string, string | null> | undefined) ?? {},
     );
+    if (!written.ok && written.reason === "settings_full") {
+      // The total bound per owner (services/person-settings.ts): this write
+      // would grow a store that is already at, or would pass, its bound.
+      return c.json({ error: "settings store full", reason: "settings_full" }, 400);
+    }
     if (!written.ok) {
       return c.json(
         {

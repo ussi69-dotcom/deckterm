@@ -24,6 +24,12 @@
 #     of its terminals);
 #   - a short temporary folder (the path of a tmux socket must stay under 100
 #     characters) with a state folder in it that does not exist yet.
+# It refuses to start when the bun on PATH is not the version this checkout
+# names in .bun-version, or when there is none: a test can pass on one version
+# of Bun and fail on another, and a run on another version says nothing about
+# the release. DECKTERM_GATE_ANY_BUN=1 runs on the bun of PATH whatever its
+# version, for a trial of a version before .bun-version names it.
+#
 # Afterwards it fails when the tests' home holds a .deckterm folder: a test
 # then started DeckTerm without naming a state folder.
 #
@@ -61,6 +67,23 @@ mkdir -p -- "$gate_home"
 chmod 700 -- "$gate_home"
 if [[ -e "$gate_home/.deckterm" ]]; then
   refuse "$gate_home/.deckterm exists: an earlier test run started DeckTerm without naming a state folder. Look at what is in it, remove it, and run again."
+fi
+
+# The Bun of the run must be the one this checkout names. The question goes to
+# the same bun, found the same way, as the tests are started with below.
+pinned=""
+if [[ -f "$REPO_ROOT/.bun-version" ]]; then
+  pinned="$(tr -d '[:space:]' <"$REPO_ROOT/.bun-version")"
+fi
+bun_path="$(command -v bun || true)"
+[[ -n "$bun_path" ]] || refuse "there is no bun on PATH. Put the folder of the Bun that .bun-version names first on PATH."
+bun_version="$(env -i HOME="$gate_home" LANG=C.UTF-8 PATH="$PATH" bun --version 2>/dev/null | tr -d '[:space:]' || true)"
+if [[ "${DECKTERM_GATE_ANY_BUN:-}" == "1" ]]; then
+  say "DECKTERM_GATE_ANY_BUN=1: the tests run on Bun ${bun_version:-of an unknown version} ($bun_path); .bun-version names ${pinned:-nothing}"
+elif [[ ! "$pinned" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  refuse "this checkout has no valid .bun-version file, so the version of Bun cannot be checked. Restore the file, or set DECKTERM_GATE_ANY_BUN=1 to run on the bun of PATH."
+elif [[ "$bun_version" != "$pinned" ]]; then
+  refuse "the tests expect Bun $pinned (.bun-version), but the bun on PATH is ${bun_version:-of an unknown version} ($bun_path). Put the folder of a Bun $pinned first on PATH and run again. DECKTERM_GATE_ANY_BUN=1 runs on this one anyway, for a trial of another version."
 fi
 
 work="$(mktemp -d /tmp/dk.XXXXXX)"

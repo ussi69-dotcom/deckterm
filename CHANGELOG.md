@@ -7,6 +7,32 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.16] - 2026-12-22
+
+### Security
+
+- What one person keeps in their settings (`PUT /api/settings`) is now bounded in total: at most 200 keys and 256 KiB of JSON text. A write that would grow the settings past that is refused with 400 `settings_full` and saves nothing, and the page says once that the settings are full; deleting and shrinking always work. Before, only one request was bounded, so many requests could store without limit.
+- `GET /api/foundation/status` no longer gives the configured owner e-mail (`bootstrap.expectedEmail`) to a person who signed in through Cloudflare Access but has no DeckTerm account. Every other caller gets the same answer as before.
+
+### Added
+
+- Cloudflare Access mode: a person who passes Cloudflare Access but has no DeckTerm account now sees a card in the empty workspace, "You do not have a DeckTerm account yet", with their e-mail, their ID and a Copy button, and a Reload button. Opening a terminal or a folder tells them that they need an account first, instead of saying that they have not been given a folder. They send the ID to the owner. Company sign-in is unchanged.
+- The install guide has a new section 1.8, "Add a colleague", for installs that use Cloudflare Access.
+
+### Fixed
+
+- A setting the server refuses (for example a value that is too large) used to stop every later setting from being saved until the page was reloaded, and the page said nothing. Now only that one change is dropped, the page says once that a setting was not saved, and later changes are saved.
+- A folder that is removed or renamed in the moment between the check of its path and the start of git gave the Git panel a server error (500). The call now fails like any other git call, with the message "git was not run: the folder no longer exists".
+
+### Changed
+
+- Settings, Users in Cloudflare Access mode: the "Invite user" form is now "Add a person", with the ID from Cloudflare Access, e-mail, display name and role, like the form of company sign-in. It has no provider and no issuer field, and its refusals read as sentences. `POST /api/users` no longer needs the issuer: without one, the person is added under the configured team name (`CF_ACCESS_TEAM_NAME`). A request that names another team is still refused.
+- Two libraries the page ships are updated: the icon set (Lucide 1.91 to 1.94) and the file editor's YAML mode (`@codemirror/lang-yaml` 6.1.3 to 6.1.4, with its parser `@lezer/yaml` 1.0 to 1.1). Every icon the page uses is drawn exactly as before, and the one line that changed in the icon library's own code concerns attributes the page does not pass. The editor bundle is rebuilt with Bun 1.4.5.
+- The lock that keeps a second DeckTerm process or maintenance command off a state folder now holds on to itself until it is released or the process ends. Before, it lived only as long as the caller kept the handle it was given; the server and every command of DeckTerm did keep it.
+- `scripts/upgrade.sh` reads the Bun version the new release names (`.bun-version`, out of the checked archive) and refuses, before it unpacks anything, when the Bun in `~/.bun` is another version or the archive names none: the new release would be tried and started with the installed one. It says which Bun to install first; `--with-installed-bun` upgrades with the installed Bun anyway. An upgrade is run by the release that is running, so the check works for upgrades that start from this release or a later one; until then the order is in the install guide, section 4.
+- `scripts/rollback.sh` says, after a rollback, when the Bun in `~/.bun` is not the version the release it went back to names (`.bun-version`). A rollback does not change Bun, so the older release may run on a newer Bun that was installed for the release it replaced. The command names both versions and the way to put the named one back; when the rollback does not finish and the two differ, it names them before `Next:`. The lines only inform: they never stop a rollback or change its exit status. A rollback is run by the release that is running, so the lines appear for rollbacks that start from this release or a later one.
+- `tests/unit-gate.sh` refuses to start when the `bun` on `PATH` is not the version `.bun-version` names, or when there is none, and says which version it found and where. A test can pass on one version of Bun and fail on another. `DECKTERM_GATE_ANY_BUN=1` runs on the `bun` of `PATH` anyway, for a trial of another version.
+
 ## [1.0.0-rc.15] - 2026-12-20
 
 ### Security

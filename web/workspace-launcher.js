@@ -5,8 +5,10 @@
 // terminal there) and a few key shortcuts.
 //
 // Before this server has an owner it shows a two-step setup card instead
-// (planLauncherSetup), and when the server cannot sign the visitor in it says
-// so rather than offering a terminal that cannot open.
+// (planLauncherSetup), when the server cannot sign the visitor in it says
+// so rather than offering a terminal that cannot open, and a person who passed
+// Cloudflare Access but has no DeckTerm account sees their own ID to send to
+// the owner.
 //
 // The plan* helpers are pure and unit-tested; renderWorkspaceLauncher builds
 // the DOM from their output (browser-only). TerminalManager in app.js owns
@@ -210,6 +212,44 @@
     return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   }
 
+  // The words of web/signin.js for a refused copy, so both pages say the same.
+  const COPY_FAILED = "Copy did not work. Select the ID and copy it.";
+
+  /** Copies text with the given clipboard; true when it worked. */
+  async function copyText(text, clipboard) {
+    if (!clipboard || typeof clipboard.writeText !== "function") return false;
+    try {
+      await clipboard.writeText(String(text));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // A person who passed Cloudflare Access but has no DeckTerm account: the
+  // server says so as auth.notInvited (backend/services/account-notice.ts).
+  // The card shows only values of the person's own verified token, their
+  // e-mail and their ID, so they can send the ID to the owner.
+  function planNotInvited(status) {
+    const actor =
+      status.auth?.actor && typeof status.auth.actor === "object"
+        ? status.auth.actor
+        : {};
+    const email = typeof actor.email === "string" ? actor.email.trim() : "";
+    const id = typeof actor.id === "string" ? actor.id : "";
+    const passed = email
+      ? `You passed Cloudflare Access as ${email}`
+      : "You passed Cloudflare Access";
+    return {
+      kind: "not-invited",
+      title: "You do not have a DeckTerm account yet",
+      text: `${passed}, but the DeckTerm owner has not added you yet. Send them your ID; once they add you, reload this page.`,
+      accountId: id,
+      steps: [],
+      action: { id: "reload", label: "Reload page" },
+    };
+  }
+
   // `status`: the GET /api/foundation/status payload, or { httpStatus, reason }
   // when that request failed. Options:
   // - refused: a terminal request was just refused with bootstrap_required;
@@ -275,6 +315,9 @@
       };
     }
 
+    if (bootstrap.bootstrapped === true && status.auth?.notInvited === true) {
+      return planNotInvited(status);
+    }
     if (bootstrap.bootstrapped !== false) return null;
     if (!refused) {
       const source = status.auth?.actor?.source;
@@ -395,7 +438,9 @@
 
   // model.setup (from planLauncherSetup) replaces the whole card; its
   // handlers: { onFinishSetup(token), onOpenFirstTerminal(), onReload(),
-  // onCopyCommand(text) } (no Copy button without the last one).
+  // onCopyCommand(text), onCopyText(text) } (no Copy button for the command
+  // without onCopyCommand; none for the ID without onCopyText, which resolves
+  // true when the copy worked).
   function renderLauncherSetup(root, doc, setup, handlers, el) {
     const card = el("div", "launcher-card launcher-setup");
     card.appendChild(renderLauncherBrand(el));
@@ -405,6 +450,30 @@
       header.appendChild(el("p", "launcher-subtitle", setup.text));
     }
     card.appendChild(header);
+
+    if (setup.accountId) {
+      const row = el("div", "launcher-setup-command-row");
+      const code = el("code", "launcher-setup-command launcher-account-id", setup.accountId);
+      code.id = "launcher-account-id";
+      row.appendChild(code);
+      // A refused copy speaks here, beside the button, as on the sign-in page.
+      const note = el("p", "launcher-setup-note", "");
+      note.id = "launcher-copy-id-note";
+      note.setAttribute("aria-live", "polite");
+      if (handlers.onCopyText) {
+        const copy = el("button", "btn btn-secondary", "Copy");
+        copy.type = "button";
+        copy.id = "launcher-copy-id";
+        copy.setAttribute("aria-label", "Copy your ID");
+        copy.addEventListener("click", async () => {
+          const copied = await handlers.onCopyText(setup.accountId);
+          note.textContent = copied ? "" : COPY_FAILED;
+          copy.textContent = copied ? "Copied" : "Copy";
+        });
+        row.appendChild(copy);
+      }
+      card.append(row, note);
+    }
 
     if (setup.steps?.length) {
       const list = el("ol", "launcher-setup-steps");
@@ -658,6 +727,8 @@
     newTerminalHint,
     planLauncherSetup,
     renderWorkspaceLauncher,
+    copyText,
+    COPY_FAILED,
   };
 
   if (typeof window !== "undefined") {

@@ -18,6 +18,9 @@ function describeAccessDenied(payload, context = {}) {
   // Anywhere else (Files, Git, Search) the same refusal says the folder
   // cannot be used yet, in the same plain words.
   if (isMissingFolder(payload)) {
+    // A person who passed Cloudflare Access but has no DeckTerm account was
+    // not "not given a folder": they need an account first.
+    if (callerNotInvited) return NO_ACCOUNT;
     return context?.scope === "terminal-create" ? NO_FOLDER : NO_FOLDER_USE;
   }
   const account = describeAccountRefusal(payload.reason);
@@ -165,6 +168,24 @@ function clearCallerMaySetup() {
 function maySetupFromStatus(status) {
   const auth = status && typeof status === "object" ? status.auth : null;
   return Boolean(auth && typeof auth === "object" && auth.maySetup === true);
+}
+
+// A person who passed Cloudflare Access but has no DeckTerm account. GET
+// /api/foundation/status answers it as `auth.notInvited` only in that one
+// state (backend/services/account-notice.ts); the page keeps it here so the
+// folder refusals ask for an account instead of a folder. The server's
+// refusal reasons stay as they are; only the sentence changes.
+let callerNotInvited = false;
+
+function setCallerNotInvited(value) {
+  callerNotInvited = value === true;
+}
+
+// auth.notInvited from a GET /api/foundation/status answer; anything else
+// (an older server, a 401 answer, a failed read) is false.
+function notInvitedFromStatus(status) {
+  const auth = status && typeof status === "object" ? status.auth : null;
+  return Boolean(auth && typeof auth === "object" && auth.notInvited === true);
 }
 
 function callerMayOpenSetup() {
@@ -505,6 +526,13 @@ const NO_FOLDER_USE = Object.freeze({
   showSetupCta: false,
   action: null,
   code: "no_folder",
+});
+
+const NO_ACCOUNT = Object.freeze({
+  text: "You do not have a DeckTerm account yet. Send your ID to the DeckTerm owner; once they add you, reload this page.",
+  showSetupCta: false,
+  action: null,
+  code: "no_account",
 });
 
 const NO_FOLDER = Object.freeze({
@@ -856,7 +884,9 @@ const AccessDenied = {
   refusalText,
   knownRefusalReasons,
   maySetupFromStatus,
+  notInvitedFromStatus,
   setCallerMaySetup,
+  setCallerNotInvited,
   setupOverlayOffersSetup,
   setUnavailableSurfaces,
   unavailableSurface,
@@ -874,7 +904,9 @@ if (typeof module !== "undefined" && module.exports) {
 if (typeof exports !== "undefined") {
   exports.clearCallerMaySetup = clearCallerMaySetup;
   exports.maySetupFromStatus = maySetupFromStatus;
+  exports.notInvitedFromStatus = notInvitedFromStatus;
   exports.setCallerMaySetup = setCallerMaySetup;
+  exports.setCallerNotInvited = setCallerNotInvited;
   exports.setupOverlayOffersSetup = setupOverlayOffersSetup;
   exports.describeAccessDenied = describeAccessDenied;
   exports.planRefusalNotice = planRefusalNotice;

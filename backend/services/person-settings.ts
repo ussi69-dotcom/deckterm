@@ -225,7 +225,9 @@ export function validateSettingsExpect(expectValue: unknown): string | null {
   return null;
 }
 
-export type WriteSettingsResult = { ok: true } | { ok: false; reason: "settings_changed" };
+export type WriteSettingsResult =
+  | { ok: true }
+  | { ok: false; reason: "settings_changed" | "settings_full" };
 
 /**
  * Merges entries into the owner's settings (null deletes a key). A person's
@@ -236,6 +238,14 @@ export type WriteSettingsResult = { ok: true } | { ok: false; reason: "settings_
  * list's version differs, nothing of this call is written and the result is
  * `settings_changed`. The compare and the writes run in one synchronous
  * transaction, so no other write can come between them.
+ *
+ * The total bound per owner (SETTINGS_MAX_KEYS_PER_OWNER keys and
+ * SETTINGS_MAX_TOTAL_BYTES_PER_OWNER of JSON text): when what the owner would
+ * hold after this call is over either bound and holds more keys or more bytes
+ * than now, nothing of this call is written and the result is
+ * `settings_full`. A call that leaves no more keys and no more bytes than
+ * before is always written, so an owner over the bound can still delete and
+ * shrink. Checked in the same transaction, after the compare.
  */
 export function writeSettings(
   db: Database,
@@ -260,15 +270,39 @@ export function writeSettings(
        updated_at = excluded.updated_at`,
   );
   const remove = db.query(`DELETE FROM ${table} WHERE ${idColumn} = ? AND key = ?`);
+  const allRows = db.query(`SELECT key, value_json FROM ${table} WHERE ${idColumn} = ?`);
+  // Each entry's JSON text, or null for a delete.
+  const written: Array<[string, string | null]> = Object.entries(entries).map(
+    ([key, value]) => [key, value === null ? null : JSON.stringify(value)],
+  );
   return db.transaction((): WriteSettingsResult => {
     for (const [key, expected] of Object.entries(expectVersions)) {
       const row = current.get(id, key) as { value_json: string } | null;
       const actual = row ? versionOf(row.value_json) : null;
       if (actual !== expected) return { ok: false, reason: "settings_changed" };
     }
-    for (const [key, value] of Object.entries(entries)) {
-      if (value === null) remove.run(id, key);
-      else upsert.run(id, key, JSON.stringify(value), timestamp);
+    // Stored and new values are measured alike: the length of their JSON text.
+    const sizes = new Map<string, number>();
+    for (const row of allRows.all(id) as Array<{ key: string; value_json: string }>) {
+      sizes.set(row.key, row.value_json.length);
+    }
+    const keysBefore = sizes.size;
+    let bytesBefore = 0;
+    for (const size of sizes.values()) bytesBefore += size;
+    for (const [key, valueJson] of written) {
+      if (valueJson === null) sizes.delete(key);
+      else sizes.set(key, valueJson.length);
+    }
+    let bytesAfter = 0;
+    for (const size of sizes.values()) bytesAfter += size;
+    const overBound =
+      sizes.size > SETTINGS_MAX_KEYS_PER_OWNER ||
+      bytesAfter > SETTINGS_MAX_TOTAL_BYTES_PER_OWNER;
+    const grows = sizes.size > keysBefore || bytesAfter > bytesBefore;
+    if (overBound && grows) return { ok: false, reason: "settings_full" };
+    for (const [key, valueJson] of written) {
+      if (valueJson === null) remove.run(id, key);
+      else upsert.run(id, key, valueJson, timestamp);
     }
     return { ok: true };
   })();
@@ -285,6 +319,13 @@ export function writeSettings(
 /** The largest value one settings key may hold, as JSON text (PUT
  * /api/settings refuses more; the page's list bounds use the same number). */
 export const SETTINGS_MAX_VALUE_BYTES = 16 * 1024;
+
+/** What one owner (a person, or a login with no person) may hold in total,
+ * over all requests: keys, and the summed JSON text of their values, counted
+ * like SETTINGS_MAX_VALUE_BYTES. A write that would leave more and grows the
+ * store is refused (writeSettings); deleting and shrinking always work. */
+export const SETTINGS_MAX_KEYS_PER_OWNER = 200;
+export const SETTINGS_MAX_TOTAL_BYTES_PER_OWNER = 256 * 1024;
 
 export const SAVED_COMMANDS_SETTING = "palette.savedCommands";
 export const RECENT_FOLDERS_SETTING = "workspace.recentFolders";

@@ -392,7 +392,11 @@ The command prints each step as it goes:
 4. It reads the list of names in the archive before unpacking anything, and refuses a link, a device or any other
    special file, an absolute path, a path with `..`, anything outside the one top folder `deckterm-<version>/`, and
    an archive without its `MANIFEST.sha256` (the list of every file with its SHA-256). It also takes the SHA-256 of
-   that manifest straight from the checked archive.
+   that manifest straight from the checked archive. Then it reads the archive's `.bun-version` and refuses when the
+   Bun in `~/.bun` is not exactly the version the release names, or when the archive has no such file with one
+   version number: the driver tries the new release with that Bun and the service starts it. Install the named Bun
+   first (install guide, section 4), then run the command again; `--with-installed-bun` upgrades with the installed
+   Bun anyway, and the doctor then warns as long as the two differ.
 5. It unpacks the archive into `~/apps/deckterm/incoming/<version>`.
 6. It hands over to the release driver of the release that is running now (never the new release's own copy),
    with `REQUIRE_RELEASE_MANIFEST=1` and the manifest's SHA-256. The driver checks every file against the
@@ -473,5 +477,9 @@ only those. A rollback does not change the root helper either: when its settings
 differs from the copy of the release now running, the command says after `Done` which kept release's copy it is: a newer
 one's (the usual case) still serves this release and needs no action, although the Setup doctor reports files that
 differ; an older one's needs the root step again and then a restart of DeckTerm; the copy of no kept release gets the
-upgrade's condition; a comparison that cannot run says `Not checked:` and why. When the rollback does not finish it adds, before `Next:`, the same "Where the reason is" line as the upgrade, with
+upgrade's condition; a comparison that cannot run says `Not checked:` and why. A rollback does not change Bun
+either: the service starts the one in `~/.bun`, and when that is not the version the release now running names in
+`.bun-version`, the command says so after `Done` with both versions and the way to put the named one back (install
+guide, section 5); when it cannot compare the two it says `Not checked:` and why, and when the rollback does not
+finish and the two differ it names both before `Next:`. When the rollback does not finish it adds, before `Next:`, the same "Where the reason is" line as the upgrade, with
 `journalctl --user -u deckterm.service -n 200 --no-pager` for a release that did not start or did not answer.

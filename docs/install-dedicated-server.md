@@ -144,12 +144,12 @@ downloaded files and the unpacked folder; the service runs its own copy in
 
 ```bash
 cd ~
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.15/deckterm-1.0.0-rc.15.tar.gz
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.15/SHA256SUMS
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.16/deckterm-1.0.0-rc.16.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.16/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
-`sha256sum -c` must print `deckterm-1.0.0-rc.15.tar.gz: OK`: the archive arrived
+`sha256sum -c` must print `deckterm-1.0.0-rc.16.tar.gz: OK`: the archive arrived
 whole. These lines name one release by its version. The releases so far are
 release candidates (pre-releases), which GitHub's "latest release" link does
 not show; https://github.com/ussi69-dotcom/deckterm/releases lists every
@@ -159,15 +159,15 @@ additionally proves which workflow of the repository built the archive, from
 which tag, with the same options `upgrade.sh` uses (section 4):
 
 ```bash
-gh attestation verify deckterm-1.0.0-rc.15.tar.gz --repo ussi69-dotcom/deckterm \
+gh attestation verify deckterm-1.0.0-rc.16.tar.gz --repo ussi69-dotcom/deckterm \
   --signer-workflow ussi69-dotcom/deckterm/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.0-rc.15 --deny-self-hosted-runners
+  --source-ref refs/tags/v1.0.0-rc.16 --deny-self-hosted-runners
 ```
 
 **Unpack it and start the guided installer:**
 
 ```bash
-tar -xzf deckterm-1.0.0-rc.15.tar.gz && cd deckterm-1.0.0-rc.15
+tar -xzf deckterm-1.0.0-rc.16.tar.gz && cd deckterm-1.0.0-rc.16
 bash scripts/install.sh --guide
 ```
 
@@ -432,6 +432,44 @@ From the public address, check that:
   the WebSocket passes the tunnel);
 - the Files and Git panels open only folders under `ALLOWED_FILE_ROOTS`.
 
+### 1.8 Add a colleague
+
+This section is for installs that use Cloudflare Access (1.5). With company
+sign-in, see 8.7.
+
+Passing Cloudflare Access and having a DeckTerm account are two separate
+things. The Access application's policy decides who reaches DeckTerm at all
+(1.5); DeckTerm's own list in Settings → Users decides who may work in it.
+
+1. The colleague opens DeckTerm and passes Cloudflare Access. Because DeckTerm
+   has no account for them, they see "You do not have a DeckTerm account yet"
+   with their e-mail, their **ID** and a **Copy** button. They send you the ID.
+2. You (the owner, or an admin for the member role) open **Settings → Users**,
+   fill in **Add a person**: ID from Cloudflare Access (required), e-mail and
+   display name (shown only, never used to recognise the person), and the role
+   (`member`; only the owner can add an `admin`). Choose **Add person**.
+3. The colleague reloads the page and is in.
+
+DeckTerm refuses step 2 with "This server keeps everyone under one Unix account,
+so it does not add more people" (`team_requires_isolation`) while per-user
+isolation is off and no trusted team is declared. The two answers are the same
+as in 8.7: per-user isolation (section 7), or a declared trusted team
+(`DECKTERM_TRUSTED_TEAM=1`). 8.7 says what each one means. The list "What a
+newly added person can do at once" in 8.7 applies unchanged.
+
+What the ID is: the person's user ID in your Cloudflare Zero Trust
+organization, the `sub` value of the Access token. DeckTerm recognises the
+person by this ID, never by the e-mail. Cloudflare's documentation of the
+application token says a person gets a different ID when they are removed from
+the Zero Trust organization and added again, or when they sign in through
+another organization. To DeckTerm the new ID is a person it does not know: they
+see the card again. Add the new ID as in step 2; the new row starts without the
+folders and the Unix account link of the old one. Turn the old row off
+(**Disable**) in Settings → Users.
+
+Whoever's ID you add gets the account, so take the ID from the person over a
+channel you trust.
+
 ### Installer options
 
 `bash scripts/install.sh --guide` asks for these values one question at a time
@@ -680,6 +718,12 @@ version (without internet access: the steps of section 9.5), then run
 `upgrade.sh`. Bun's install script and the steps of 9.5 put the new program in
 place by renaming it, so the running service keeps its old one until it
 restarts, and the upgrade's own restart starts the new release on the new Bun.
+When the running release is newer than `1.0.0-rc.15`, its `upgrade.sh` checks
+this itself: before it unpacks anything it reads the new release's
+`.bun-version` and refuses when the Bun in `~/.bun` is another version, naming
+the one to install. `--with-installed-bun` upgrades with the installed Bun
+anyway. The `upgrade.sh` of `1.0.0-rc.15` and of earlier releases does not
+check.
 If you upgraded first, update Bun afterwards and restart DeckTerm as the service
 account (`systemctl --user restart deckterm.service`; people's terminals stay).
 `bash ~/apps/deckterm/current/scripts/doctor.sh` warns as long as the `bun` it
@@ -760,6 +804,23 @@ finish it says where the reason is, as the upgrade does (the lines above, or
 `journalctl --user -u deckterm.service -n 200 --no-pager` when the release did not
 start or did not answer).
 
+**A rollback does not change Bun.** The service starts the Bun in `~/.bun`, so
+after a rollback the older release runs on the Bun that is installed. That may
+be a newer one, installed for the release you left (section 4, "When a release
+names a newer Bun"), while a release is tested on exactly the Bun it names in
+`.bun-version`. When the two differ, `rollback.sh` says so after "Done", with
+both versions, and `bash ~/apps/deckterm/current/scripts/doctor.sh` warns as
+long as they differ. To run the older release on the Bun it names, install that
+version as the service account with the command of section 1.1 (without
+internet access: the steps of section 9.5), then restart DeckTerm
+(`systemctl --user restart deckterm.service`; people's terminals stay): the
+running service keeps the Bun it was started with until then. When the rollback
+does not finish and the two differ, it names both versions before "Next:". When
+the comparison cannot run it says "Not checked:" and why. These lines only
+inform: they never stop a rollback. A rollback is run by the release that is
+running, and the `rollback.sh` of `1.0.0-rc.15` and of earlier releases says
+nothing about Bun.
+
 ## 6. Remove DeckTerm
 
 ```bash
@@ -837,10 +898,10 @@ which features are unavailable under it, and what survives a restart:
    ```bash
    sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm
    cd /usr/local/src/deckterm
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.15/deckterm-1.0.0-rc.15.tar.gz
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.15/SHA256SUMS
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.16/deckterm-1.0.0-rc.16.tar.gz
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.16/SHA256SUMS
    sudo sha256sum -c SHA256SUMS
-   sudo tar -xzf deckterm-1.0.0-rc.15.tar.gz --strip-components=1
+   sudo tar -xzf deckterm-1.0.0-rc.16.tar.gz --strip-components=1
    ```
 
    On a server without internet access, copy the release archive and its

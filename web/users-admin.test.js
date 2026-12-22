@@ -528,6 +528,7 @@ test("renderSessionsSection builds the list as text nodes, with End, Refresh and
 import {
   UsersAdminController,
   buildOidcInvitePayload,
+  buildAccessInvitePayload,
   inviteFormHtml,
   isObjectId,
 } from "./users-admin.js";
@@ -620,7 +621,7 @@ test("OIDC mode shows the object ID form and rejects a non-GUID", async () => {
   expect(adding.error).toBe(null);
 });
 
-test("Cloudflare mode form unchanged", async () => {
+test("Cloudflare Access mode: Add a person by the ID from Cloudflare Access, no provider or issuer field", async () => {
   const owner = { id: "owner-1", role: "owner", disabled: false };
   const before = buildUsersView({ currentUser: owner, users: [] });
   expect(before.inviteProvider).toBe("cloudflare_access");
@@ -630,11 +631,35 @@ test("Cloudflare mode form unchanged", async () => {
     expect(inviteFormHtml(model)).toBe(inviteFormHtml(before));
   }
   const html = inviteFormHtml(before);
-  expect(html).toContain('name="provider" class="users-admin-input" value="cloudflare_access" readonly');
-  expect(html).toContain('name="issuer"');
-  expect(html).toContain('name="subject"');
+  expect(html).toContain("Add a person");
+  expect(html).toContain('data-invite-provider="cloudflare_access"');
+  expect(html).toContain("ID from Cloudflare Access");
+  expect(html).toMatch(/<input type="text" name="subject"[^>]* required \/>/);
+  expect(html).toContain('name="email"');
+  expect(html).toContain('name="displayName"');
+  expect(html).toContain('name="role"');
+  expect(html).toContain(
+    "The person sees this ID on the page DeckTerm shows them after they pass Cloudflare Access, with a Copy button.",
+  );
+  expect(html).toContain(">Add person</button>");
+  expect(html).not.toContain('name="provider"');
+  expect(html).not.toContain('name="issuer"');
   expect(html).not.toContain('name="objectId"');
-  expect(html).toContain("Invite user");
+  expect(html).not.toContain("Invite user");
+  // The role choice follows the same owner rule as before.
+  expect(html).toContain('<option value="admin">admin</option>');
+  const asAdmin = inviteFormHtml(
+    buildUsersView({ currentUser: { id: "a", role: "admin", disabled: false } }),
+  );
+  expect(asAdmin).not.toContain('<option value="admin">admin</option>');
+
+  expect(buildAccessInvitePayload({ subject: "  " })).toEqual({ ok: false, reason: "subject_required" });
+  expect(
+    buildAccessInvitePayload({ subject: " sub-1 ", email: " a@example.com ", displayName: "", role: "admin" }),
+  ).toEqual({
+    ok: true,
+    payload: { provider: "cloudflare_access", subject: "sub-1", email: "a@example.com", displayName: undefined, role: "admin" },
+  });
 
   const { calls, fetchImpl } = recordingFetch();
   const controller = new UsersAdminController({
@@ -643,13 +668,41 @@ test("Cloudflare mode form unchanged", async () => {
     document: { contains: () => true },
   });
   await controller.handleInvite(
-    inviteForm({ issuer: " team ", subject: " sub-1 ", email: "", displayName: "", role: "member" }),
+    inviteForm({ subject: " sub-1 ", email: "", displayName: "", role: "member" }),
   );
   expect(calls[0]).toEqual({
     path: "/api/users",
     method: "POST",
-    body: { provider: "cloudflare_access", issuer: "team", subject: "sub-1", role: "member" },
+    body: { provider: "cloudflare_access", subject: "sub-1", role: "member" },
   });
+
+  // An empty ID is refused before anything is sent, in plain words.
+  const refused = recordingFetch();
+  const empty = new UsersAdminController({
+    fetchImpl: refused.fetchImpl,
+    currentUser: owner,
+  });
+  await empty.handleInvite(inviteForm({ subject: "  ", role: "member" }));
+  expect(refused.calls).toEqual([]);
+  expect(empty.error).toBe("subject_required");
+  const shown = usersAdminHtml(before, { error: empty.error });
+  expect(shown).toMatch(/Enter the person(&#39;|&#x27;|')s ID\./);
+  expect(shown).not.toContain(">subject_required<");
+});
+
+test("the refusals of adding a person in Cloudflare Access mode have sentences", () => {
+  expect(describeUsersError("subject_required")).toBe("Enter the person's ID.");
+  expect(describeUsersError("issuer_not_configured")).toBe(
+    "This server has no Cloudflare Access team name set (CF_ACCESS_TEAM_NAME), so it cannot add people. An administrator of the server sets it in the settings file and restarts DeckTerm.",
+  );
+  expect(describeUsersError("issuer_mismatch")).toBe(
+    "The request named another Cloudflare Access team than this server uses. Reload the page and try again.",
+  );
+  expect(describeUsersError("provider_not_supported")).toBe(
+    "This server does not add people this way. Reload the page and try again.",
+  );
+  // identity_exists keeps its shared sentence (web/access-denied.js).
+  expect(describeUsersError("identity_exists")).toBe("This person is already on the list.");
 });
 
 // ── Slice U1: Unix account links, folders in words, adding a person in one
@@ -1024,7 +1077,7 @@ test("Add a person gives a folder and links the Unix account in the same step; a
   });
   await plain.refresh();
   await plain.handleInvite(
-    inviteForm({ issuer: "team", subject: "sub-9", email: "new@example.com", displayName: "New One", role: "member", rootId: "root_projects" }),
+    inviteForm({ subject: "sub-9", email: "new@example.com", displayName: "New One", role: "member", rootId: "root_projects" }),
   );
   expect(plain.error).toContain("New One was added.");
   expect(plain.error).toContain("The folder projects was not given:");
@@ -1042,7 +1095,7 @@ test("Add a person gives a folder and links the Unix account in the same step; a
   await done.refresh();
   const mappingPosts = calls.filter((c) => c.method === "POST" && c.path === "/api/os-mappings").length;
   await done.handleInvite(
-    inviteForm({ issuer: "team", subject: "sub-10", email: "", displayName: "New One", role: "member", rootId: "root_projects", osUsername: "ignored" }),
+    inviteForm({ subject: "sub-10", email: "", displayName: "New One", role: "member", rootId: "root_projects", osUsername: "ignored" }),
   );
   expect(done.error).toBe(null);
   // Isolation off: an account name in the form is never sent.

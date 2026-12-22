@@ -12,7 +12,7 @@ import {
 // Audit row M6 over HTTP: GET/PUT /api/settings are keyed by the person the
 // login resolves to, carry a login's old rows over once, keep a login with no
 // person on its old rows, return an opaque owner tag, and bound the saved
-// commands and recent folders lists.
+// commands and recent folders lists, and the total bound per owner.
 //
 // Foundation state is a module-level singleton in server.ts, so this file runs
 // as its own chained `bun test` invocation. Cloudflare tunnel mode: the login
@@ -289,5 +289,45 @@ test("a PUT that names another owner, or changes a list someone else changed sin
     { settings: { "dock.height": 1 }, owner: 7 },
   ]) {
     expect((await put("owner@example.com", bad)).status).toBe(400);
+  }
+});
+
+test("a store at its total bound refuses a write that grows it with 400 settings_full and keeps nothing of it", async () => {
+  // A login with no person (user_settings) and a person (person_settings),
+  // each filled to the key bound with direct rows.
+  const now = new Date().toISOString();
+  withDb((db) => {
+    db.transaction(() => {
+      const login = db.query(
+        "INSERT INTO user_settings (user_id, key, value_json, updated_at) VALUES ('full@example.com', ?, '1', ?)",
+      );
+      const person = db.query(
+        "INSERT OR IGNORE INTO person_settings (person_id, key, value_json, updated_at) VALUES (?, ?, '1', ?)",
+      );
+      for (let i = 0; i < 200; i += 1) {
+        login.run(`fill.${i}`, now);
+        person.run(memberId, `fill.${i}`, now);
+      }
+      // The member already holds a few keys: drop fill rows down to 200 keys.
+      const held = (
+        db.query("SELECT COUNT(*) AS n FROM person_settings WHERE person_id = ?").get(memberId) as { n: number }
+      ).n;
+      for (let i = 0; i < held - 200; i += 1) {
+        db.query("DELETE FROM person_settings WHERE person_id = ? AND key = ?").run(memberId, `fill.${i}`);
+      }
+    })();
+  });
+  for (const email of ["full@example.com", "member@example.com"]) {
+    expect(Object.keys((await getAs(email)).settings).length).toBe(200);
+    const refused = await putAs(email, { "one.more": 1 });
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual({ error: "settings store full", reason: "settings_full" });
+    const after = (await getAs(email)).settings;
+    expect(after["one.more"]).toBeUndefined();
+    expect(Object.keys(after).length).toBe(200);
+    // Deleting still works, and then the key fits.
+    expect((await putAs(email, { "fill.199": null })).status).toBe(200);
+    expect((await putAs(email, { "one.more": 1 })).status).toBe(200);
+    expect((await getAs(email)).settings["one.more"]).toBe(1);
   }
 });

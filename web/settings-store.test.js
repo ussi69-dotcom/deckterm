@@ -594,3 +594,168 @@ test("reidentify drops what was pending and restarts a store that had stopped", 
   await store.flush();
   expect(server.accounts["tag-person"]["dock.height"]).toBe(5);
 });
+
+test("a write refused because the store is full is dropped, not sent again, and the page is told once", async () => {
+  const puts = [];
+  let full = true;
+  const notices = [];
+  const scheduler = createFakeScheduler();
+  const server = { "palette.savedCommands": [{ name: "a", command: "x" }] };
+  const store = createSettingsStore({
+    fetchImpl: async (_url, options = {}) => {
+      if (options.method !== "PUT") {
+        return new Response(JSON.stringify({ settings: { ...server }, owner: "o1", versions: {} }));
+      }
+      const body = JSON.parse(options.body);
+      puts.push(body.settings);
+      if (full) {
+        return new Response(
+          JSON.stringify({ error: "settings store full", reason: "settings_full" }),
+          { status: 400 },
+        );
+      }
+      Object.assign(server, body.settings);
+      return new Response(JSON.stringify({ settings: { ...server }, owner: "o1" }));
+    },
+    storage: createFakeStorage(),
+    scheduler,
+    onSettingsFull: () => notices.push("full"),
+  });
+  await store.load();
+  store.set("dock.height", 40);
+  expect(
+    store.setRebased(
+      "palette.savedCommands",
+      [{ name: "a", command: "x" }, { name: "b", command: "y" }],
+      (list) => [...(list || []), { name: "b", command: "y" }],
+    ),
+  ).toBe(true);
+
+  const error = await store.flush().then(() => null, (e) => e);
+  expect(error?.code).toBe("settings_full");
+  expect(notices).toEqual(["full"]);
+  expect(puts).toHaveLength(1);
+  // The refused list change is gone from the page's copy too.
+  expect(store.get("palette.savedCommands")).toEqual([{ name: "a", command: "x" }]);
+
+  // Nothing is retried on its own, and the next change goes alone.
+  await scheduler.runAll();
+  expect(puts).toHaveLength(1);
+  full = false;
+  store.set("dock.enabled", true);
+  await scheduler.runAll();
+  expect(puts).toEqual([
+    {
+      "dock.height": 40,
+      "palette.savedCommands": [{ name: "a", command: "x" }, { name: "b", command: "y" }],
+    },
+    { "dock.enabled": true },
+  ]);
+  expect(notices).toEqual(["full"]);
+  expect(server["palette.savedCommands"]).toEqual([{ name: "a", command: "x" }]);
+});
+
+test("a write DeckTerm refuses with an error sentence is dropped, not sent again, and the page is told once", async () => {
+  const puts = [];
+  let refuse = true;
+  const full = [];
+  const refused = [];
+  const scheduler = createFakeScheduler();
+  const server = { "palette.savedCommands": [{ name: "a", command: "x" }] };
+  const store = createSettingsStore({
+    fetchImpl: async (_url, options = {}) => {
+      if (options.method !== "PUT") {
+        return new Response(JSON.stringify({ settings: { ...server }, owner: "o1", versions: {} }));
+      }
+      const body = JSON.parse(options.body);
+      puts.push(body.settings);
+      if (refuse) {
+        return new Response(
+          JSON.stringify({ error: "settings value too large: dock.height" }),
+          { status: 400 },
+        );
+      }
+      Object.assign(server, body.settings);
+      return new Response(JSON.stringify({ settings: { ...server }, owner: "o1" }));
+    },
+    storage: createFakeStorage(),
+    scheduler,
+    onSettingsFull: () => full.push("full"),
+    onWriteRefused: (message) => refused.push(message),
+  });
+  await store.load();
+  store.set("dock.height", 40);
+  expect(
+    store.setRebased(
+      "palette.savedCommands",
+      [{ name: "a", command: "x" }, { name: "b", command: "y" }],
+      (list) => [...(list || []), { name: "b", command: "y" }],
+    ),
+  ).toBe(true);
+
+  const error = await store.flush().then(() => null, (e) => e);
+  expect(error?.code).toBe("settings_refused");
+  expect(refused).toEqual(["settings value too large: dock.height"]);
+  expect(full).toEqual([]);
+  expect(puts).toHaveLength(1);
+  // The refused list change is gone from the page's copy too.
+  expect(store.get("palette.savedCommands")).toEqual([{ name: "a", command: "x" }]);
+
+  // Nothing is retried on its own, and the next change goes alone and is saved.
+  await scheduler.runAll();
+  expect(puts).toHaveLength(1);
+  refuse = false;
+  store.set("dock.enabled", true);
+  await scheduler.runAll();
+  expect(puts).toEqual([
+    {
+      "dock.height": 40,
+      "palette.savedCommands": [{ name: "a", command: "x" }, { name: "b", command: "y" }],
+    },
+    { "dock.enabled": true },
+  ]);
+  expect(server["dock.enabled"]).toBe(true);
+  expect(server["dock.height"]).toBeUndefined();
+  expect(refused).toHaveLength(1);
+});
+
+test("the server's sentence handed to the page is text of at most 200 characters", async () => {
+  const refused = [];
+  const store = createSettingsStore({
+    fetchImpl: async (_url, options = {}) => {
+      if (options.method !== "PUT") return new Response(JSON.stringify({ settings: {} }));
+      return new Response(JSON.stringify({ error: "x".repeat(500) }), { status: 400 });
+    },
+    storage: createFakeStorage(),
+    scheduler: createFakeScheduler(),
+    onWriteRefused: (message) => refused.push(message),
+  });
+  await store.load();
+  store.set("dock.height", 40);
+  await expect(store.flush()).rejects.toMatchObject({ code: "settings_refused" });
+  expect(refused).toEqual(["x".repeat(200)]);
+});
+
+test("a 400 without DeckTerm's error body is no refusal: no notice, and the values stay for the next try as before", async () => {
+  const puts = [];
+  const notices = [];
+  const store = createSettingsStore({
+    fetchImpl: async (_url, options = {}) => {
+      if (options.method !== "PUT") return new Response(JSON.stringify({ settings: {} }));
+      puts.push(JSON.parse(options.body).settings);
+      if (puts.length === 1) return new Response("<html>Bad Request</html>", { status: 400 });
+      return new Response(JSON.stringify({ message: "not ours" }), { status: 400 });
+    },
+    storage: createFakeStorage(),
+    scheduler: createFakeScheduler(),
+    onSettingsFull: () => notices.push("full"),
+    onWriteRefused: () => notices.push("refused"),
+  });
+  await store.load();
+  store.set("dock.height", 40);
+  await expect(store.flush()).rejects.toThrow("HTTP 400");
+  store.set("dock.enabled", true);
+  await expect(store.flush()).rejects.toThrow("HTTP 400");
+  expect(puts).toEqual([{ "dock.height": 40 }, { "dock.height": 40, "dock.enabled": true }]);
+  expect(notices).toEqual([]);
+});

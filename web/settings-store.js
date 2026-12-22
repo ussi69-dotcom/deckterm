@@ -46,6 +46,23 @@
 // changed in between is refused (409 settings_changed); the flush reads and
 // applies again, at most three attempts, then fails and keeps the steps for
 // the next flush (a limit: three other writers would have to land in between).
+//
+// A full store: the server bounds what one owner holds in total and refuses a
+// write that would grow past it (400 settings_full). That flush's changes are
+// dropped, not kept for the next flush (sent again, they would be refused
+// again and take every later change down with them): its ordinary values are
+// not put back, its list steps leave the queue and the cached lists go back
+// to the server's values. `onSettingsFull` is called once per refused flush,
+// and the flush rejects with an error whose code is "settings_full".
+//
+// Any other refused write: the server answers 400 with a JSON body that has
+// an `error` sentence (a value too large, a malformed list, a reserved key,
+// too many keys). That refusal is final as well, so the flush's changes are
+// dropped in the same way, `onWriteRefused(message)` is called once with the
+// server's sentence (text, at most 200 characters) and the flush rejects with
+// an error whose code is "settings_refused". A later change is saved as
+// usual. A 400 without such a body (an answer of something in front of
+// DeckTerm) is a failure like any other: the batch stays for the next flush.
 
 const SETTINGS_CACHE_STORAGE_KEY = "deckterm.settings.cache.v1";
 const PERSON_PRIVATE_SETTINGS_KEYS = Object.freeze([
@@ -55,6 +72,10 @@ const PERSON_PRIVATE_SETTINGS_KEYS = Object.freeze([
 const SETTINGS_FLUSH_DEBOUNCE_MS = 250;
 const SETTINGS_CONFLICT_ATTEMPTS = 3;
 const SETTINGS_OWNER_CHANGED = "settings_owner_changed";
+const SETTINGS_FULL = "settings_full";
+const SETTINGS_REFUSED = "settings_refused";
+// The longest server sentence handed to onWriteRefused.
+const SETTINGS_REFUSED_MESSAGE_MAX = 200;
 // The background load tries after a first load without a usable answer.
 const SETTINGS_RETRY_DELAYS_MS = Object.freeze([
   5000, 15000, 30000, 60000, 60000, 60000, 60000, 60000, 60000, 60000,
@@ -72,6 +93,19 @@ function settingsOwnerChangedError() {
   return error;
 }
 
+function settingsFullError() {
+  const error = new Error("Your settings are full, so this change was not saved.");
+  error.code = SETTINGS_FULL;
+  return error;
+}
+
+function settingsRefusedError(message) {
+  const error = new Error("The server refused this settings change, so it was not saved.");
+  error.code = SETTINGS_REFUSED;
+  error.serverMessage = message;
+  return error;
+}
+
 function isSettingsRefusal(status) {
   return status === 401 || status === 403;
 }
@@ -82,6 +116,8 @@ function createSettingsStore({
   scheduler = null,
   debounceMs = SETTINGS_FLUSH_DEBOUNCE_MS,
   onOwnerChanged = null,
+  onSettingsFull = null,
+  onWriteRefused = null,
 } = {}) {
   const schedule = scheduler
     ? scheduler.schedule.bind(scheduler)
@@ -334,11 +370,17 @@ function createSettingsStore({
   }
 
   async function refusalReason(response) {
+    const body = await refusalBody(response);
+    return body && typeof body.reason === "string" ? body.reason : "";
+  }
+
+  // The JSON body of a refused answer, or null when it is not a JSON object.
+  async function refusalBody(response) {
     try {
       const body = await response.json();
-      return body && typeof body.reason === "string" ? body.reason : "";
+      return body && typeof body === "object" && !Array.isArray(body) ? body : null;
     } catch {
-      return "";
+      return null;
     }
   }
 
@@ -357,6 +399,42 @@ function createSettingsStore({
     for (const key of PERSON_PRIVATE_SETTINGS_KEYS) {
       delete steps[key];
       delete entries[key];
+    }
+  }
+
+  // A flush refused for good (a full store or another 400 of DeckTerm): its
+  // list steps leave the queue (steps queued while it was in flight stay) and
+  // the cached list goes back to the server's value with those later steps on
+  // top. Its ordinary values are simply not put back.
+  function dropRefusedSteps(gen, steps, serverSettings) {
+    if (ownerChanged) return;
+    for (const key of Object.keys(steps)) {
+      if (isPersonPrivateSetting(key) && generation !== gen) continue;
+      const done = steps[key];
+      const remaining = (queue[key] || []).filter((step) => !done.includes(step));
+      if (remaining.length) queue[key] = remaining;
+      else delete queue[key];
+      if (Object.prototype.hasOwnProperty.call(pending, key)) continue;
+      putInCache(key, applySteps(remaining, serverSettings[key]));
+    }
+    if (Object.keys(steps).length) writeStorageCache();
+  }
+
+  function notifySettingsFull() {
+    if (typeof onSettingsFull !== "function") return;
+    try {
+      onSettingsFull();
+    } catch {
+      // The page's notice must never break the store.
+    }
+  }
+
+  function notifyWriteRefused(message) {
+    if (typeof onWriteRefused !== "function") return;
+    try {
+      onWriteRefused(message);
+    } catch {
+      // The page's notice must never break the store.
     }
   }
 
@@ -380,6 +458,8 @@ function createSettingsStore({
       throw new Error("Settings sync is unavailable");
     }
     let entries = {};
+    // The server's values of the listed keys at the flush's last read.
+    let serverSettings = {};
     try {
       for (let attempt = 1; ; attempt += 1) {
         entries = { ...plain };
@@ -392,6 +472,7 @@ function createSettingsStore({
           }
           if (!read.body) throw new Error(`Settings sync failed: HTTP ${read.status}`);
           if (!acceptOwner(read.body.owner)) throw settingsOwnerChangedError();
+          serverSettings = read.body.settings;
           forgetOldGenerationLists(gen, steps, entries);
           for (const key of Object.keys(steps)) {
             entries[key] = applySteps(steps[key], read.body.settings[key]) ?? null;
@@ -425,6 +506,17 @@ function createSettingsStore({
           dropListChanges();
           throw new Error(`Settings sync refused: HTTP ${status}`);
         }
+        if (status === 400) {
+          // DeckTerm's own refusal is a JSON body with an error sentence;
+          // sent again, the same batch would be refused again.
+          const refusal = await refusalBody(response);
+          if (refusal?.reason === SETTINGS_FULL) throw settingsFullError();
+          if (refusal && typeof refusal.error === "string") {
+            throw settingsRefusedError(
+              String(refusal.error).slice(0, SETTINGS_REFUSED_MESSAGE_MAX),
+            );
+          }
+        }
         if (status === 409) {
           const reason = await refusalReason(response);
           if (reason === SETTINGS_OWNER_CHANGED) {
@@ -442,7 +534,15 @@ function createSettingsStore({
         throw new Error(`Settings sync failed: HTTP ${status}`);
       }
     } catch (error) {
-      requeue(plain);
+      if (error?.code === SETTINGS_FULL) {
+        dropRefusedSteps(gen, steps, serverSettings);
+        notifySettingsFull();
+      } else if (error?.code === SETTINGS_REFUSED) {
+        dropRefusedSteps(gen, steps, serverSettings);
+        notifyWriteRefused(error.serverMessage);
+      } else {
+        requeue(plain);
+      }
       throw error;
     }
     if (ownerChanged) return;
@@ -653,6 +753,8 @@ const SettingsStore = {
   SETTINGS_CACHE_STORAGE_KEY,
   PERSON_PRIVATE_SETTINGS_KEYS,
   SETTINGS_OWNER_CHANGED,
+  SETTINGS_FULL,
+  SETTINGS_REFUSED,
   SETTINGS_RETRY_DELAYS_MS,
 };
 

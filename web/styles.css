@@ -1421,6 +1421,12 @@ body {
   word-break: break-all;
 }
 
+/* The ID of a person without an account: wide enough to stay on one line, so
+   on a narrow screen the Copy button moves below it instead of breaking it. */
+.launcher-setup-command.launcher-account-id {
+  flex-basis: 19rem;
+}
+
 .launcher-setup-command-row .btn {
   flex: 0 0 auto;
   height: 32px;

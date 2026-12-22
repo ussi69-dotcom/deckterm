@@ -1,5 +1,5 @@
 /**
- * @license lucide v1.91.0 - ISC
+ * @license lucide v1.94.0 - ISC
  *
  * This source code is licensed under the ISC license.
  * See the LICENSE file in the root directory of this source tree.
@@ -117,7 +117,7 @@
       );
     }
     const elementAttrs = getAttrs(element);
-    const ariaProps = hasA11yProp(elementAttrs) ? {} : { "aria-hidden": "true" };
+    const ariaProps = hasA11yProp(elementAttrs) || hasA11yProp(attrs) ? {} : { "aria-hidden": "true" };
     const iconAttrs = {
       ...defaultAttributes,
       "data-lucide": iconName,
@@ -142,8 +142,8 @@
     return element.parentNode?.replaceChild(svgElement, element);
   };
 
-  // DeckTerm keeps 87 of the 2505 icon names (aliases included) of
-  // Lucide 1.91.0: the ones listed in scripts/lucide-subset.ts. Made by
+  // DeckTerm keeps 87 of the 2520 icon names (aliases included) of
+  // Lucide 1.94.0: the ones listed in scripts/lucide-subset.ts. Made by
   // scripts/build-assets.ts; the code above and the icons below are Lucide's own.
 
   const Archive = [
@@ -633,6 +633,14 @@
     ["path", { d: "m9 12 2 2 4-4" }]
   ];
 
+  const SkipForward = [
+    ["path", { d: "M21 4v16" }],
+    [
+      "path",
+      { d: "M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z" }
+    ]
+  ];
+
   const SlidersHorizontal = [
     ["path", { d: "M10 5H3" }],
     ["path", { d: "M12 19H3" }],
@@ -643,14 +651,6 @@
     ["path", { d: "M21 5h-7" }],
     ["path", { d: "M8 10v4" }],
     ["path", { d: "M8 12H3" }]
-  ];
-
-  const SkipForward = [
-    ["path", { d: "M21 4v16" }],
-    [
-      "path",
-      { d: "M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z" }
-    ]
   ];
 
   const Sparkles = [
