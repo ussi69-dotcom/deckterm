@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Changed
+
+- The install guide says, in section 1.5, why the public address may not open from inside the server's own network and whose matter that is, and in section 1.6 that `--owner-email` is compared exactly, capital letters included, and how to correct a different spelling.
+
 ## [1.0.0-rc.16] - 2026-12-22
 
 ### Security

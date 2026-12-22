@@ -367,6 +367,21 @@ and both use a Cloudflare Tunnel:
   because neither sends an e-mail. It cannot be combined with per-user
   isolation.
 
+**From inside the server's own network.** In both modes every browser reaches
+DeckTerm through Cloudflare, also a browser on the same network as the server.
+Some company networks answer names with a DNS server of their own that does not
+know the public name, or do not let a workstation reach Cloudflare; the public
+address then opens from home and not from the office. That is a matter for the
+people who run that network: inside, the name must resolve as it does outside,
+and a workstation must reach Cloudflare on port 443. No DeckTerm setting changes
+it. Pointing the name at the server's own address does not help: DeckTerm
+listens only on `127.0.0.1`, nothing on the server answers HTTPS for that name,
+and a browser that did not come through Cloudflare carries no sign-in, so
+DeckTerm answers 401. An SSH port forward to DeckTerm's port gets the same 401.
+A way in that stays inside the network is company sign-in behind your own
+reverse proxy (section 8); one DeckTerm uses exactly one sign-in method, so
+that is another install, not an addition to this one.
+
 For company sign-in behind your own reverse proxy (nginx), see section 8.
 
 ### 1.6 Become the owner: the first-run card and the setup token
@@ -403,6 +418,14 @@ The token rules:
 With `--owner-email <address>` (Cloudflare Access only) no token is used: the
 person who signs in with that address sees "Finish setup as <address>" on the
 card and becomes the owner with one click.
+
+DeckTerm compares that address with the e-mail in Cloudflare's token character
+by character, capital letters included, so write it exactly as your identity
+provider spells it. When the card says "You are signed in as … Only … can
+finish setup" and the two addresses are the same mailbox in another spelling,
+set `DECKTERM_BOOTSTRAP_ADMIN_EMAIL` in the settings file to the spelling after
+"signed in as" and restart DeckTerm (section 2). The setting is read only while
+the server has no owner.
 
 ### 1.7 Check that it works
 
@@ -483,7 +506,7 @@ and prints the command they make (1.2); `--guide` takes no other option.
 | `--port <port>` | The local port. Without it, the first free port from 4173 to 4199. A port in use is refused. |
 | `--state-dir <absolute folder>` | The state folder. Default `~/.deckterm`. It must be new or empty. |
 | `--allowed-roots <folder,folder>` | Folders the Files and Git panels may use. Default: the home folder. |
-| `--owner-email <address>` | Cloudflare Access only: that account finishes setup with one click, no token. |
+| `--owner-email <address>` | Cloudflare Access only: that account finishes setup with one click, no token. Spelled exactly as your identity provider gives it (1.6). |
 | `--with-backup` | Installs the daily backup timer (section 3). |
 | `--isolation` | Per-user isolation: adds the root helper to the root step (section 7). |
 | `--sudo` | Runs the two printed root-step lines with `sudo`, after showing them. |
