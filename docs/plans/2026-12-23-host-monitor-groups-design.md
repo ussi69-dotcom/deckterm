@@ -169,7 +169,9 @@ runs, only for the families the history has, and are not stored.
 With an interval above 20 seconds these figures come more rarely than once a minute. In the minutes, too, a figure then
 stands in the empty steps after it, up to the step in which the next one is planned; otherwise the line would be points.
 When that next one does not come, the gap begins at its step. How long that is follows from the interval the row was
-recorded with, not from today's.
+recorded with, not from today's. The stored rows do not keep the second of their reading, so a series whose interval is
+not a whole number of steps is carried up to the step in which its next reading may fall; a reading that failed can then
+show the earlier figure for one step more.
 
 ## The setting
 

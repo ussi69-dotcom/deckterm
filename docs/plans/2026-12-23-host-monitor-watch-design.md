@@ -167,6 +167,7 @@ down. So every cycle of 20 minutes has one concern of about two minutes, and the
 - There is no notification outside the open page. The existing push service could carry the same events later.
 - The counters of a card's own errors are not read.
 - An event shorter than the samples its rule asks for is not seen.
+- A stored event whose facts cannot be read is left out of the list.
 - A card that was taken out on purpose is told as gone for 7 days after it was last seen: the monitor cannot know that it is
   not to come back. A card that goes missing while the reader does not run for longer than that is never told.
 - "Nothing needs a look" does not wait for the two minutes of the rule for engines after a start.

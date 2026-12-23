@@ -1080,7 +1080,7 @@ describe("runs", () => {
 describe("events", () => {
   const S0 = T0 / 1000;
 
-  test.each(["null", "5", "no json"])("a row whose facts are %p breaks no list: what it tells without them stays, the rest is left out", (facts) => {
+  test.each(["null", "5", "[]", "no json"])("a row whose facts are %p is left out, whatever its kind, and breaks no list", (facts) => {
     const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
     const good: HostConcern = {
       id: "good",
@@ -1093,15 +1093,33 @@ describe("events", () => {
     };
     store.saveEvents({ concerns: [good], happenings: [] });
     const db = new Database(join(dir, HOST_MONITOR_FILE));
-    const kinds = ["card-hot", "card-gone", "volume-full", "engine-waiting", "run-began", "run-ended", "another-kind", "reader-silent"];
+    const kinds = ["card-hot", "card-gone", "volume-full", "engine-waiting", "run-began", "run-ended", "another-kind", "reader-silent", "memory-low"];
     for (const kind of kinds) db.run("INSERT INTO events VALUES (?, ?, ?, NULL, ?)", [kind, kind, S0 - 30, facts]);
     db.close();
-    // The reader is the only one of these that needs no subject.
-    const silent: HostConcern = { ...good, id: "reader-silent", kind: "reader-silent", subject: {}, beganAtS: S0 - 30 };
-    expect(store.openConcerns()).toEqual([good, silent]);
-    const { concerns, happenings } = store.eventsIn(S0 - 3_600, S0, 100);
-    expect(concerns.map(({ id }) => id).sort()).toEqual(["good", "reader-silent"]);
-    expect(happenings).toEqual([]);
+    expect(store.openConcerns()).toEqual([good]);
+    expect(store.eventsIn(S0 - 3_600, S0, 100)).toEqual({ concerns: [good], happenings: [] });
+    store.close();
+  });
+
+  test("a closed concern whose facts are broken text is not told as one whose end was seen: it is left out, the others stay", () => {
+    const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    const silent = (id: string, endedAtS: number): HostConcern => ({
+      id,
+      kind: "reader-silent",
+      subject: {},
+      beganAtS: endedAtS - 60,
+      endedAtS,
+      endedUnseen: true,
+      figure: null,
+    });
+    const [older, odd, newer] = [silent("older", S0 - 600), silent("odd", S0 - 400), silent("newer", S0 - 200)];
+    store.saveEvents({ concerns: [older, odd, newer], happenings: [] });
+    const db = new Database(join(dir, HOST_MONITOR_FILE));
+    db.run("UPDATE events SET facts = '{broken' WHERE id = 'odd'");
+    db.close();
+    const { concerns } = store.eventsIn(S0 - 3_600, S0, 100);
+    expect(concerns.map(({ id }) => id).sort()).toEqual(["newer", "older"]);
+    expect(concerns.every(({ endedUnseen }) => endedUnseen)).toBe(true);
     store.close();
   });
 });

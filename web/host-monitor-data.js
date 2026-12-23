@@ -1684,13 +1684,15 @@
 
   // The requests that wait at the concern's own engine now. Another one may have its
   // port by now, and holders that share a page are each told its figures. Figures
-  // that name no holder are its own when the port's holder has its engine and model.
+  // that name no holder are its own only when the port has one holder and that is the
+  // concern's, still with its engine and model.
   function queueNow({ holderId, port, name, model }, summary) {
     const isOwn = (figures) => {
       if (figures.port !== port) return false;
       if (figures.holderId) return figures.holderId === holderId;
-      const holder = holdersOf(summary.holders).find(({ enginePort }) => enginePort === port);
-      return holder !== undefined && holder.engine === name && holder.model === model;
+      const [holder, ...others] = holdersOf(summary.holders).filter(({ enginePort }) => enginePort === port);
+      if (holder === undefined || others.length > 0) return false;
+      return holder.id === holderId && holder.engine === name && holder.model === model;
     };
     return known(enginesOf(summary?.engines).find(isOwn)?.requestsWaiting);
   }

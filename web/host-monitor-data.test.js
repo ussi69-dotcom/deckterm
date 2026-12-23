@@ -2156,6 +2156,27 @@ describe("what needs a look", () => {
     expect(now([nameless])).toBe(worst);
   });
 
+  describe("figures that name no holder", () => {
+    const waiting = concern("engine-waiting", { engine }, 20);
+    const holder = (id, overrides = {}) => ({
+      id, enginePort: 8000, engine: engine.name, model: engine.model, cards: [], ...overrides,
+    });
+    const now = (requestsWaiting, list) =>
+      concernText(waiting, summary({ engines: [{ port: 8000, requestsWaiting }], holders: { atMs: 1, list } }));
+    const worst = "vLLM · example-model has up to 20 requests waiting and writes nothing";
+
+    test("another holder on the port with the same engine and model: its queue is not the concern's", () => {
+      expect(now(0, [holder("c:one", { enginePort: null }), holder("c:two")])).toBe(worst);
+    });
+
+    test("two holders on the port: whose queue it is is not known, whatever their order", () => {
+      const unknown = holder("c:two", { model: null });
+      const own = holder("c:one");
+      expect(now(12, [unknown, own])).toBe(worst);
+      expect(now(12, [own, unknown])).toBe(worst);
+    });
+  });
+
   test("an engine of which no figure comes any more: that is said too, and that its page does not answer only when it was asked", () => {
     const silent = (figure, more = {}) => concern("engine-waiting", { engine }, figure, { noFigures: "unanswered", ...more });
     const text = "vLLM · example-model had up to 20 requests waiting and wrote nothing, and its figures page no longer answers";

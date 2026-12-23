@@ -257,21 +257,23 @@ function runBriefOf(run: any): HostHappening["run"] | null {
   return { ...told, ...times, usage: usageOf(usage) };
 }
 
-/** An event's facts; none when they cannot be read, so that one bad row never breaks a list. */
+/** An event's facts; null when they cannot be read: no JSON, or no object. */
 function factsOf(text: string): any {
   try {
-    return JSON.parse(text) ?? {};
+    const facts = JSON.parse(text);
+    return typeof facts === "object" && !Array.isArray(facts) ? facts : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
-/** The rows as events, field by field; one that does not fit is left out. */
+/** The rows as events, field by field; one that does not fit or cannot be read is left out. */
 function eventsOf(rows: EventRow[]): HostEventRows {
   const concerns: HostConcern[] = [];
   const happenings: HostHappening[] = [];
   for (const { id, kind, beganAtS, endedAtS, facts: text } of rows) {
     const facts = factsOf(text);
+    if (facts === null) continue;
     if (kind === "run-began" || kind === "run-ended") {
       const run = runBriefOf(facts.run);
       if (run) happenings.push({ id, kind, atS: beganAtS, unseen: facts.unseen === true, run });
