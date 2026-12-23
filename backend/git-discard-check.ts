@@ -200,20 +200,19 @@ export async function checkDiscard(
     };
   }
 
-  // A .git folder counts when it holds what git asks of a repository, and a
-  // .git file or link (a second work tree, a submodule) always. A repository
-  // deeper in an untracked folder is not looked for: git clean keeps it and
+  // A .git folder counts as soon as it holds HEAD: its objects and refs may
+  // lie elsewhere, where a file "commondir" in it points. A .git file or link
+  // (a second work tree, a submodule) always counts, a pipe or the like never,
+  // as git sees it. What HEAD or the file say is not read, so a few folders
+  // that git would remove are refused too. A repository deeper in an untracked folder is not looked for: git clean keeps it and
   // removes what is around it.
   const nested: string[] = [];
   for (const path of asked.untracked ?? []) {
     if (!path.endsWith("/")) continue; // a file
     const folder = path.slice(0, -1);
     const dotGit = (await entriesOf(folder)).get(".git");
-    if (dotGit === undefined) continue;
-    if (dotGit === "dir") {
-      const inside = await entriesOf(`${folder}/.git`);
-      if (!["HEAD", "objects", "refs"].every((name) => inside.has(name))) continue;
-    }
+    if (dotGit === undefined || dotGit === "other") continue;
+    if (dotGit === "dir" && !(await entriesOf(`${folder}/.git`)).has("HEAD")) continue;
     nested.push(path);
   }
   if (nested.length > 0) {

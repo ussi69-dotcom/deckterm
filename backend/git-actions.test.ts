@@ -946,6 +946,33 @@ test("discard is refused for an untracked folder that is a repository of its own
   expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
 });
 
+test("discard is refused for an untracked folder whose .git folder shares another one's objects", async () => {
+  // As in a second work tree: HEAD here, the rest where commondir points.
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("nested-shared", ["a.txt"]);
+  await mkdir(join(top, "shared/.git"), { recursive: true });
+  await writeFile(join(top, "shared/.git/HEAD"), "ref: refs/heads/main\n");
+  await writeFile(join(top, "shared/.git/commondir"), "../../.git\n");
+  await writeFile(join(top, "shared/mine.txt"), "mine\n");
+  const data = await refusedDiscard(top, ["shared/"]);
+  expect({ reason: data.reason, paths: data.paths }).toEqual({
+    reason: "nested_repository",
+    paths: ["shared/"],
+  });
+  expect(await readFile(join(top, "shared/mine.txt"), "utf8")).toBe("mine\n");
+});
+
+test("discard still removes an untracked folder whose .git is a pipe", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("nested-pipe", ["a.txt"]);
+  await mkdir(join(top, "piped"));
+  await writeFile(join(top, "piped/file.txt"), "fresh\n");
+  expect(await Bun.spawn(["mkfifo", join(top, "piped/.git")]).exited).toBe(0);
+  const res = await post("/api/git/discard", { cwd: top, paths: ["piped/"], confirm: true });
+  expect(res.status).toBe(200);
+  expect(await kindAt(join(top, "piped"))).toBe("nothing");
+});
+
 test("discard still removes an untracked folder whose .git folder is no repository", async () => {
   const { mkdir } = await import("node:fs/promises");
   const top = await patternRepo("nested-none", ["a.txt"]);
@@ -964,16 +991,21 @@ test("checkDiscard finds a repository among the untracked folders, the same with
   await git(top, "init", "repo");
   await mkdir(join(top, "tree"));
   await writeFile(join(top, "tree/.git"), "gitdir: ../repo/.git\n");
+  // A .git folder counts as soon as it holds HEAD, a pipe never does.
+  await mkdir(join(top, "head/.git"), { recursive: true });
+  await writeFile(join(top, "head/.git/HEAD"), "x");
+  await mkdir(join(top, "piped"));
+  expect(await Bun.spawn(["mkfifo", join(top, "piped/.git")]).exited).toBe(0);
   await writeFile(join(top, "file"), "x");
   for (const fx of executors) {
     const refusal = await checkDiscard(fx, allowedRoot, "nested-rule", {
       tracked: [],
-      untracked: ["file", "gone/", "plain/", "repo/", "tree/"],
+      untracked: ["file", "gone/", "head/", "piped/", "plain/", "repo/", "tree/"],
     });
     expect({ brokered: fx.brokered, reason: refusal?.reason, paths: refusal?.paths }).toEqual({
       brokered: fx.brokered,
       reason: "nested_repository",
-      paths: ["repo/", "tree/"],
+      paths: ["head/", "repo/", "tree/"],
     });
   }
 });
