@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HostConcern, HostRun, HostRunUsage, HostSeriesInfo } from "./host-monitor-types";
+import type { HostConcern, HostRun, HostRunSteady, HostRunUsage, HostSeriesInfo } from "./host-monitor-types";
 import { HOST_MONITOR_FILE, createHostMonitorStore } from "./host-monitor-store";
 
 // A full hour, so that minute, quarter and merged steps all start here.
@@ -681,6 +681,59 @@ describe("the figures of a stretch", () => {
   });
 });
 
+describe("the means of whole minutes", () => {
+  const S0 = T0 / 1000;
+  const MINUTE = 60_000;
+  /** A sample every 5 seconds from one moment until before another: the minute's number, times ten for b. */
+  const fill = (store: ReturnType<typeof createHostMonitorStore>, fromMs: number, toMs: number) => {
+    for (let ms = fromMs; ms < toMs; ms += 5_000) {
+      const minute = Math.floor(ms / MINUTE);
+      store.record(T0 + ms, { a: minute + (ms % MINUTE < 30_000 ? 0 : 1), b: minute * 10 });
+    }
+  };
+  const read = (store: ReturnType<typeof createHostMonitorStore>, keys: string[], fromS: number, toS: number) => {
+    const { fromS: firstS, means } = store.minutesIn(keys, S0 + fromS, S0 + toS);
+    // A mean is kept up sample by sample and can be a hair off.
+    const tidy = (value: number | null) => value && Math.round(value * 1e6) / 1e6;
+    return { fromS: firstS - S0, means: Object.fromEntries([...means].map(([key, column]) => [key, column.map(tidy)])) };
+  };
+
+  test("a minute that the stretch cuts at either end is left out", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, 6 * MINUTE);
+    at(T0 + 6 * MINUTE);
+    expect(read(store, ["a", "b"], 10, 290)).toEqual({ fromS: 60, means: { a: [1.5, 2.5, 3.5], b: [10, 20, 30] } });
+    expect(read(store, ["b"], 60, 240)).toEqual({ fromS: 60, means: { b: [10, 20, 30] } });
+    // No whole minute in it, or backwards.
+    expect(read(store, ["b"], 70, 130).means).toEqual({ b: [] });
+    expect(read(store, ["b"], 240, 60).means).toEqual({ b: [] });
+  });
+
+  test("a minute without a row is null, never 0, and so is all of an unknown series, which is not created", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, MINUTE);
+    fill(store, 3 * MINUTE, 4 * MINUTE);
+    at(T0 + 5 * MINUTE);
+    expect(read(store, ["b", "unknown"], 0, 300).means).toEqual({
+      b: [0, null, null, 30, null],
+      unknown: [null, null, null, null, null],
+    });
+    expect(store.seriesCount()).toBe(2);
+  });
+
+  test("begins where the minutes are all still kept, on a full quarter, as the figures of a stretch do", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, 40 * MINUTE);
+    // The rows are there until they are pruned; what they say is no longer taken.
+    at(T0 + 2 * DAY + 20 * MINUTE);
+    const { fromS, means } = read(store, ["b"], 0, 40 * 60);
+    expect(fromS).toBe(30 * 60);
+    expect(means.b).toEqual([300, 310, 320, 330, 340, 350, 360, 370, 380, 390]);
+    at(T0 + 5 * DAY);
+    expect(read(store, ["b"], 0, 40 * 60).means).toEqual({ b: [] });
+  });
+});
+
 test("the keys of a kind of series, the oldest first, also from a reopened file", () => {
   const open = () => createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
   const first = open();
@@ -815,7 +868,18 @@ describe("runs", () => {
     endedUnseen: endedAtS !== null,
     peakMemoryBytes: null,
     usage: null,
+    steady: null,
   });
+  const STEADY: HostRunSteady = {
+    fromS: S0 - 960,
+    toS: S0 - 600,
+    utilPercent: 90.5,
+    powerW: 570,
+    hottestC: 71,
+    coveredS: 355,
+    tokensOutPerS: 1_840.5,
+    tokensCoveredS: 345,
+  };
   const USAGE: HostRunUsage = {
     utilPercent: 60.5,
     powerW: 400,
@@ -833,7 +897,7 @@ describe("runs", () => {
   test("a reopened file keeps the runs, the unread stretches and the time of the last list", () => {
     const first = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
     expect(first.lastListAtMs()).toBeNull();
-    const ended = { ...run("c:a", S0 - 100, S0 - 50), usage: USAGE };
+    const ended = { ...run("c:a", S0 - 100, S0 - 50), usage: USAGE, steady: STEADY };
     const odd = {
       ...run("c:odd", S0 - 100, S0 - 50),
       usage: { ...USAGE, coveredS: USAGE.lengthS + 1 },
@@ -1064,6 +1128,115 @@ describe("runs", () => {
       { ...ended, usage: { ...USAGE, tokensOutMore: true } },
     ]);
     store.close();
+  });
+
+  test("a run without a steady part, or with one that does not fit, stays a run and has none", () => {
+    const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    const ended = { ...run("c:a", S0 - 1_100, S0 - 50), usage: USAGE, steady: STEADY };
+    const answerAfter = (change: string) => {
+      save(store, ended);
+      const db = new Database(join(dir, HOST_MONITOR_FILE));
+      db.run(`UPDATE runs SET facts = ${change}`);
+      db.close();
+      return store.runsIn(S0 - 100, S0, 10);
+    };
+    expect(answerAfter("json_set(facts, '$.steady.extra', 'secret')")).toEqual([ended]);
+    for (const change of [
+      "json_remove(facts, '$.steady')",
+      "json_set(facts, '$.steady', null)",
+      "json_set(facts, '$.steady', 'all of it')",
+      "json_set(facts, '$.steady', json('[]'))",
+      "json_set(facts, '$.steady.utilPercent', 100.5)",
+      `json_set(facts, '$.steady.toS', ${STEADY.fromS})`,
+      "json_set(facts, '$.steady.coveredS', 361)",
+      "json_set(facts, '$.steady.tokensCoveredS', 361)",
+      // A rate and the time it covers are not there without each other.
+      "json_set(facts, '$.steady.tokensOutPerS', null)",
+      "json_set(facts, '$.steady.tokensCoveredS', null)",
+      ...["fromS", "toS", "coveredS", "tokensCoveredS"].map((key) => `json_set(facts, '$.steady.${key}', 0.5)`),
+      ...["fromS", "toS", "coveredS"].map((key) => `json_set(facts, '$.steady.${key}', null)`),
+      ...Object.keys(STEADY).flatMap((key) => [
+        `json_remove(facts, '$.steady.${key}')`,
+        `json_set(facts, '$.steady.${key}', '300')`,
+        `json_set(facts, '$.steady.${key}', -1)`,
+        `json_set(facts, '$.steady.${key}', json('1e999'))`,
+      ]),
+    ]) {
+      expect([change, answerAfter(change)]).toEqual([change, [{ ...ended, steady: null }]]);
+    }
+    for (const figure of ["utilPercent", "powerW", "hottestC"]) {
+      expect(answerAfter(`json_set(facts, '$.steady.${figure}', null)`)).toEqual([
+        { ...ended, steady: { ...STEADY, [figure]: null } },
+      ]);
+    }
+    expect(answerAfter("json_set(facts, '$.steady.tokensOutPerS', null, '$.steady.tokensCoveredS', null)")).toEqual([
+      { ...ended, steady: { ...STEADY, tokensOutPerS: null, tokensCoveredS: null } },
+    ]);
+    store.close();
+  });
+
+  test("a label in the row is told, one that is no text is not", () => {
+    const { store } = memoryStore();
+    const labelled = { ...run("c:a", S0 - 100, S0 - 50), label: "variant two" };
+    const emptied = { ...run("c:b", S0 - 90, null), label: null };
+    save(store, labelled, emptied, { ...run("c:c", S0 - 80, S0 - 50), label: 7 as unknown as string });
+    const found = store.runsIn(S0 - 100, S0, 10);
+    expect(found).toEqual([labelled, emptied, run("c:c", S0 - 80, S0 - 50)]);
+    expect(found[2]).not.toHaveProperty("label");
+    expect(store.openRuns()).toEqual([emptied]);
+  });
+
+  describe("those that say nothing of a steady part", () => {
+    /** As a run was written before there was one. */
+    const older = (id: string, firstSeenS: number, endedAtS: number | null): HostRun => {
+      const { steady, ...rest } = run(id, firstSeenS, endedAtS);
+      return rest;
+    };
+    const DAY_S = DAY / 1000;
+
+    test("are found while minutes are kept, those that ended last first; not an open one, nor one that has none", () => {
+      const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+      save(
+        store,
+        older("c:gone", S0 - 2 * DAY_S - 600, S0 - 2 * DAY_S - 1),
+        older("c:first", S0 - 2 * DAY_S - 600, S0 - 2 * DAY_S + 1),
+        older("c:last", S0 - 700, S0 - 10),
+        older("c:broken", S0 - 700, S0 - 20),
+        older("c:odd", S0 - 700, S0 - 20),
+        older("c:open", S0 - 700, null),
+        run("c:none", S0 - 700, S0 - 5),
+        { ...run("c:has", S0 - 1_100, S0 - 5), steady: STEADY },
+      );
+      const db = new Database(join(dir, HOST_MONITOR_FILE));
+      db.run("UPDATE runs SET facts = '{broken' WHERE id = 'c:broken'");
+      db.run("UPDATE runs SET facts = json_set(facts, '$.cards', 'all') WHERE id = 'c:odd'");
+      db.close();
+      expect(store.runsWithoutSteady(10)).toEqual([
+        run("c:last", S0 - 700, S0 - 10),
+        run("c:first", S0 - 2 * DAY_S - 600, S0 - 2 * DAY_S + 1),
+      ]);
+      expect(store.runsWithoutSteady(1).map(({ id }) => id)).toEqual(["c:last"]);
+      store.close();
+    });
+
+    test("get it, or that there is none, and nothing else in their rows changes", () => {
+      const { store } = memoryStore();
+      const [one, two, other] = ["c:one", "c:two", "c:other"].map((id) => ({ ...older(id, S0 - 1_100, S0 - 10), usage: USAGE }));
+      save(store, one!, two!, other!);
+      store.saveSteady([
+        { id: "c:one", firstSeenS: S0 - 1_100, steady: STEADY },
+        { id: "c:two", firstSeenS: S0 - 1_100, steady: null },
+        // Pruned meanwhile, or never there.
+        { id: "c:other", firstSeenS: S0 - 1_099, steady: STEADY },
+      ]);
+      expect(store.runsIn(S0 - 100, S0, 10)).toEqual([
+        { ...one!, steady: STEADY },
+        { ...other!, steady: null },
+        { ...two!, steady: null },
+      ]);
+      expect(store.runsWithoutSteady(10).map(({ id }) => id)).toEqual(["c:other"]);
+      expect(store.lastListAtMs()).toBe(T0);
+    });
   });
 
   test("what is saved together is saved whole or not at all", () => {

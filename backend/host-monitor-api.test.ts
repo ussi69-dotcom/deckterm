@@ -637,6 +637,19 @@ describe("with an owner", () => {
           ["llama.cpp", [2], true],
           [null, [3], true],
         ]);
+        // Each with its steady part, in the minutes in which the example serves; null while it goes on.
+        const servesFromS = SYNTHETIC_CYCLE_MS + 5 * 60;
+        const figures = { fromS: servesFromS + 60, toS: servesFromS + 600, coveredS: 540, utilPercent: expect.any(Number) };
+        const steady = { ...figures, powerW: expect.any(Number), hottestC: expect.any(Number) };
+        const [engine, other] = [{ tokensOutPerS: expect.any(Number), tokensCoveredS: 540 }, { tokensOutPerS: null, tokensCoveredS: null }];
+        expect(body.runs.map((run: any) => run.steady)).toEqual([
+          { ...steady, ...engine },
+          { ...steady, ...other },
+          { ...steady, ...other },
+          null,
+          null,
+          null,
+        ]);
       };
       try {
         await owners();

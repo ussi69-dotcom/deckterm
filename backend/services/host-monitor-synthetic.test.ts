@@ -127,6 +127,7 @@ describe("example holders", () => {
           { name: "tensor-parallel-size", value: "2" },
           { name: "max-model-len", value: "32768" },
           { name: "gpu-memory-utilization", value: "0.90" },
+          { name: "max-num-seqs", value: "128" },
           { name: "port", value: "8000" },
         ],
         enginePort: 8000,
@@ -282,7 +283,83 @@ test("the example engine's count grows with its rate, from nothing, and anew wit
   expect(count(from)).toBe(0);
   expect(count(from + 15_000)).toBeGreaterThan(count(from));
   expect(count(from + 60_000)).toBe(4 * count(from + 15_000));
-  expect(count(from + 60_000 + 20 * MINUTE)).toBe(count(from + 60_000));
+  // In the next cycle it begins at nothing again, and grows by that cycle's own rate.
+  expect(count(from + 20 * MINUTE)).toBe(0);
+  expect(count(from + 60_000 + 20 * MINUTE) / count(from + 60_000)).toBeCloseTo(1, 0);
+});
+
+describe("one cycle beside another", () => {
+  const CYCLES = 40;
+  /** The mean over the serving time of a cycle. */
+  const meanOf = (cycle: number, figure: (at: number) => number) => {
+    const from = START + cycle * SYNTHETIC_CYCLE_MS;
+    let sum = 0;
+    for (let s = 6 * 60; s < 15 * 60; s += 15) sum += figure(from + s * 1_000);
+    return sum / 36;
+  };
+  const engineAt = (at: number) => syntheticEngineFigures({ atMs: at, list: syntheticHolders(at) })[0]!;
+  const cycles = Array.from({ length: CYCLES }, (_, cycle) => {
+    const settings = syntheticHolders(START + cycle * SYNTHETIC_CYCLE_MS + 10 * MINUTE)[0]!.settings;
+    return {
+      setting: settings.find(({ name }) => name === "max-num-seqs")?.value ?? "not set",
+      others: settings.filter(({ name }) => name !== "max-num-seqs"),
+      tokens: meanOf(cycle, (at) => engineAt(at).tokensOutPerS!),
+      powerW: meanOf(cycle, (at) => syntheticGpuReadings(at).reduce((sum, gpu) => sum + gpu.powerW!, 0)),
+    };
+  });
+  const middle = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+
+  test("the example engine is started with one of two values of one setting, mixed in time, each as often", () => {
+    const settings = cycles.map(({ setting }) => setting);
+    expect(new Set(settings)).toEqual(new Set(["128", "256"]));
+    expect(settings.filter((setting) => setting === "128")).toHaveLength(CYCLES / 2);
+    // The same order again, and not simply in turns.
+    expect(settings.slice(10, 20)).toEqual(settings.slice(0, 10));
+    const changes = settings.slice(1, 10).filter((setting, i) => setting !== settings[i]).length;
+    expect(changes).toBeGreaterThan(3);
+    expect(changes).toBeLessThan(9);
+    expect(new Set(cycles.map(({ others }) => JSON.stringify(others))).size).toBe(1);
+    // The setting stands for as long as the engine does.
+    for (const minute of [4, 15.9]) {
+      expect(syntheticHolders(START + SYNTHETIC_CYCLE_MS + minute * MINUTE)[0]!.settings).toContainEqual({
+        name: "max-num-seqs",
+        value: settings[1]!,
+      });
+    }
+  });
+
+  test("the cycles of one value scatter a little, and one cycle in ten is well apart", () => {
+    const apart = cycles.map(({ setting, tokens, powerW }) => {
+      const same = cycles.filter((cycle) => cycle.setting === setting);
+      const [ofTokens, ofPower] = [tokens / middle(same.map((c) => c.tokens)), powerW / middle(same.map((c) => c.powerW))];
+      for (const share of [ofTokens, ofPower]) expect(Math.abs(share - 1)).toBeLessThan(0.25);
+      if (ofTokens < 0.9 && ofPower < 0.95) return true;
+      for (const share of [ofTokens, ofPower]) expect(Math.abs(share - 1)).toBeLessThan(0.03);
+      return false;
+    });
+    expect(apart.filter(Boolean)).toHaveLength(CYCLES / 10);
+    expect(new Set(cycles.slice(0, 10).map(({ tokens }) => tokens)).size).toBe(10);
+  });
+
+  test("the count of tokens follows the same factor as the rate, in every cycle", () => {
+    for (let cycle = 0; cycle < 10; cycle++) {
+      const from = START + cycle * SYNTHETIC_CYCLE_MS + 5 * MINUTE;
+      let written = 0;
+      for (let s = 0; s < 600; s++) written += engineAt(from + s * 1_000).tokensOutPerS!;
+      expect(engineAt(from + 600_000).tokensOutTotal! / written).toBeCloseTo(1, 2);
+    }
+  });
+
+  test("the power stays within what the example cards can draw", () => {
+    for (let cycle = 0; cycle < 10; cycle++) {
+      for (let s = 5 * 60; s < 16 * 60; s += 5) {
+        for (const gpu of syntheticGpuReadings(START + cycle * SYNTHETIC_CYCLE_MS + s * 1_000)) {
+          expect(gpu.powerW!).toBeLessThan(315);
+          expect(gpu.powerW!).toBeGreaterThan(80);
+        }
+      }
+    }
+  });
 });
 
 describe("example disks and network", () => {

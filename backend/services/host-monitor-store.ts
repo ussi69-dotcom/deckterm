@@ -24,6 +24,7 @@ import type {
   HostHistory,
   HostRun,
   HostRuns,
+  HostRunSteady,
   HostRunUsage,
   HostSeriesInfo,
 } from "./host-monitor-types";
@@ -56,6 +57,8 @@ const INTERVALS_KEY = "sampleIntervals";
 /** Recorded with every sample of the server, whatever else can be read. */
 const SERVER_KEY = "host.mem";
 
+/** Whole minutes in a row from fromS on: of every series that was asked for the mean of each, null where it has none. */
+export type MinuteMeans = { fromS: number; means: Map<string, Array<number | null>> };
 /** One series over a stretch: its mean and highest figure, and how many seconds have one. */
 export type StretchFigures = { avg: number; max: number; coveredS: number };
 
@@ -75,6 +78,11 @@ export type HostMonitorStore = {
    */
   figuresIn(keys: string[], fromS: number, toS: number, untilS?: number): Map<string, StretchFigures>;
   /**
+   * The whole minutes between two moments, from the rows of a minute alone: only
+   * those that figuresIn takes from these rows too, so none after 48 hours.
+   */
+  minutesIn(keys: string[], fromS: number, toS: number): MinuteMeans;
+  /**
    * Deletes up to PRUNE_BATCH_ROWS outdated rows and says how many it deleted. A
    * series with nothing left then gives its place back.
    */
@@ -92,6 +100,13 @@ export type HostMonitorStore = {
   openRuns(): HostRun[];
   /** Is there a row of this holder that began in this second? */
   hasRun(id: string, firstSeenS: number): boolean;
+  /**
+   * The runs that say nothing of a steady part, not even that they have none, and that
+   * ended while minutes are kept: at most limit, those that ended last first.
+   */
+  runsWithoutSteady(limit: number): HostRun[];
+  /** Writes these together or not at all, each into the row of its run; nothing else in the row changes. */
+  saveSteady(found: Array<Pick<HostRun, "id" | "firstSeenS"> & { steady: HostRunSteady | null }>): void;
   /** The runs that overlap a range, oldest first; of more than limit those that ended last. */
   runsIn(fromS: number, toS: number, limit: number): HostRun[];
   /** The unread stretches that overlap a range, whole, oldest first. */
@@ -140,6 +155,7 @@ const isSetting = (value: any): value is HostRun["settings"][number] =>
   isText(value?.name) && isText(value?.value);
 
 const isAmount = (value: unknown): value is number => Number.isFinite(value) && Number(value) >= 0;
+const isCount = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 0;
 const isAmountOrNull = (value: unknown): value is number | null =>
   value === null || isAmount(value);
 
@@ -165,6 +181,23 @@ function usageOf(facts: any): HostRunUsage | null {
   return { ...cards, tokensOut, tokensOutMore, tokensOutPerS };
 }
 
+/** A run's steady part, or null when the row has none or it does not fit. */
+function steadyOf(facts: any): HostRunSteady | null {
+  if (typeof facts !== "object" || facts === null) return null;
+  const { fromS, toS, utilPercent, powerW, hottestC, coveredS, tokensOutPerS, tokensCoveredS } = facts;
+  const fits =
+    [fromS, toS, coveredS, tokensCoveredS ?? 0].every(isCount) &&
+    [utilPercent, powerW, hottestC, tokensOutPerS].every(isAmountOrNull) &&
+    (utilPercent ?? 0) <= 100 &&
+    fromS < toS &&
+    Math.max(coveredS, tokensCoveredS ?? 0) <= toS - fromS &&
+    // A rate and the time it covers are not there without each other.
+    tokensCoveredS !== undefined &&
+    (tokensOutPerS === null) === (tokensCoveredS === null);
+  if (!fits) return null;
+  return { fromS, toS, utilPercent, powerW, hottestC, coveredS, tokensOutPerS, tokensCoveredS };
+}
+
 /** A row as a run, field by field: nothing else in it gets any further. Null when it does not fit. */
 function runOf(row: RunRow): HostRun | null {
   let facts: any;
@@ -177,7 +210,7 @@ function runOf(row: RunRow): HostRun | null {
   const { kind, container, account, own, engine, model, program } = facts;
   const { settings, cards, startedAtS, peakMemoryBytes } = facts;
   // A row from before the engines' ports on this server were told has none.
-  const { enginePort = null, beganUnseen } = facts;
+  const { enginePort = null, beganUnseen, label } = facts;
   if (
     (kind !== "container" && kind !== "process") ||
     ![container, account, engine, model, program].every(isTextOrNull) ||
@@ -212,13 +245,13 @@ function runOf(row: RunRow): HostRun | null {
     ...(beganUnseen === true && { beganUnseen }),
     peakMemoryBytes,
     usage: usageOf(facts.usage),
+    steady: steadyOf(facts.steady),
+    ...(isTextOrNull(label) && { label }),
   };
 }
 
 type EventRow = { id: string; kind: string; beganAtS: number; endedAtS: number | null; facts: string };
 const EVENT_COLUMNS = "id, kind, began_at_s AS beganAtS, ended_at_s AS endedAtS, facts";
-
-const isCount = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 0;
 
 /** What a concern of each kind is about, field by field; null when it does not fit. */
 const SUBJECTS: Record<HostConcernKind, (subject: any) => HostConcern["subject"] | null> = {
@@ -346,7 +379,7 @@ function prepareSchema(db: Database): void {
   }
   db.exec("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
   // facts: what nothing is searched by, as JSON (the holder's description, its
-  // cards, its own start, the most memory, what it used).
+  // cards, its own start, the most memory, what it used, its steady part).
   db.exec(`CREATE TABLE IF NOT EXISTS runs (
     id TEXT NOT NULL,
     first_seen_s INTEGER NOT NULL,
@@ -578,6 +611,13 @@ export function createHostMonitorStore({
     },
   );
 
+  const putSteady = db.query<unknown, [string, string, number]>(
+    "UPDATE runs SET facts = json_set(facts, '$.steady', json(?)) WHERE id = ? AND first_seen_s = ?",
+  );
+  const saveSteady = db.transaction((found: Parameters<HostMonitorStore["saveSteady"]>[0]) => {
+    for (const { id, firstSeenS, steady } of found) putSteady.run(JSON.stringify(steady), id, firstSeenS);
+  });
+
   const putEvent = db.query<unknown, [string, string, number, number | null, string]>(
     "INSERT OR REPLACE INTO events (id, kind, began_at_s, ended_at_s, facts) VALUES (?, ?, ?, ?, ?)",
   );
@@ -780,6 +820,9 @@ export function createHostMonitorStore({
     });
   }
 
+  /** The first full quarter whose minutes are all still there. */
+  const minutesFromS = () => Math.ceil((now() / 1000 - MINUTES.keepS) / QUARTERS.bucketS) * QUARTERS.bucketS;
+
   return {
     record(atMs, values) {
       const entries: Array<[string, number]> = [];
@@ -822,10 +865,7 @@ export function createHostMonitorStore({
     figuresIn(keys, fromS, toS, untilS = Math.floor(now() / 1000)) {
       const found = new Map<string, StretchFigures>();
       if (!(fromS < toS)) return found;
-      // The first full quarter whose minutes are all still there.
-      const minutesFromS =
-        Math.ceil((now() / 1000 - MINUTES.keepS) / QUARTERS.bucketS) * QUARTERS.bucketS;
-      const borderS = Math.min(toS, Math.max(fromS, minutesFromS));
+      const borderS = Math.min(toS, Math.max(fromS, minutesFromS()));
       for (const key of keys) {
         const id = ids.get(key);
         if (id === undefined) continue;
@@ -843,6 +883,26 @@ export function createHostMonitorStore({
         });
       }
       return found;
+    },
+
+    minutesIn(keys, fromS, toS) {
+      const { table, bucketS } = MINUTES;
+      const firstS = Math.max(Math.ceil(fromS / bucketS) * bucketS, minutesFromS());
+      const count = Math.max(0, Math.floor(toS / bucketS) - firstS / bucketS);
+      const select = db.query<{ bucket: number; avg: number }, [number, number, number]>(
+        `SELECT bucket, avg FROM ${table} WHERE series_id = ? AND bucket >= ? AND bucket < ?`,
+      );
+      const means = keys.map((key): [string, Array<number | null>] => {
+        const column: Array<number | null> = Array(count).fill(null);
+        const id = ids.get(key);
+        if (id !== undefined) {
+          for (const { bucket, avg } of select.all(id, firstS, firstS + count * bucketS)) {
+            column[(bucket - firstS) / bucketS] = avg;
+          }
+        }
+        return [key, column];
+      });
+      return { fromS: firstS, means: new Map(means) };
     },
 
     prune() {
@@ -907,6 +967,20 @@ export function createHostMonitorStore({
       db
         .query<unknown, [string, number]>("SELECT 1 FROM runs WHERE id = ? AND first_seen_s = ?")
         .get(id, firstSeenS) !== null,
+
+    runsWithoutSteady: (limit) =>
+      runsOf(
+        db
+          .query<RunRow, [number, number]>(
+            // A row whose facts are broken text must not fail the others.
+            `SELECT ${RUN_COLUMNS} FROM runs
+             WHERE ended_at_s > ? AND CASE WHEN json_valid(facts) THEN json_type(facts, '$.steady') IS NULL ELSE 0 END
+             ORDER BY ended_at_s DESC, first_seen_s DESC, id LIMIT ?`,
+          )
+          .all(Math.floor(now() / 1000) - MINUTES.keepS, limit),
+      ),
+
+    saveSteady: (found) => saveSteady(found),
 
     runsIn(fromS, toS, limit) {
       const page = db.query<RunRow, [number, number, number, number]>(

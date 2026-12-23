@@ -23,6 +23,7 @@ import type {
   HostHolders,
   HostRun,
   HostRuns,
+  HostRunSteady,
   HostRunUsage,
 } from "./host-monitor-types";
 
@@ -56,6 +57,10 @@ export type HostRunsRecord = {
 
 const secondsOf = (ms: number) => Math.floor(ms / 1000);
 const keyOf = (run: Pick<HostRun, "id" | "firstSeenS">) => `${run.firstSeenS} ${run.id}`;
+
+/** Until when a run that ended was there for certain: after a stretch without a list nobody knows when it ended. */
+export const knownUntilS = ({ endedAtS, endedUnseen, lastSeenS }: Pick<HostRun, "endedAtS" | "endedUnseen" | "lastSeenS">) =>
+  endedAtS === null || endedUnseen ? lastSeenS : endedAtS;
 
 /** A run that is still going ends after all others. */
 const endOf = (run: HostRun) => run.endedAtS ?? Number.MAX_SAFE_INTEGER;
@@ -106,6 +111,7 @@ function begin(holder: HostHolder, atS: number, unseen: boolean): HostRun {
     peakMemoryBytes: memoryOf(holder),
     // Until its end it is worked out for the answers only.
     usage: null,
+    steady: null,
   };
 }
 
@@ -138,6 +144,7 @@ export function createHostRunsRecord({
   holdersEveryMs,
   now = Date.now,
   usageOf = () => null,
+  steadyOf = () => null,
   onChange = () => {},
 }: {
   store: Pick<
@@ -149,6 +156,8 @@ export function createHostRunsRecord({
   now?: () => number;
   /** What a run's cards did from its first sight until then; null when that is not known. */
   usageOf?: (run: HostRun, untilS: number) => HostHistoryUsage | null;
+  /** The steady part of a run that ended; null without one, and when that is not known. */
+  steadyOf?: (run: HostRun, untilS: number) => HostRunSteady | null;
   /**
    * Told of every run that is seen for the first time or found gone. Not of those
    * that are new in the first list: they were there before anybody looked.
@@ -186,7 +195,7 @@ export function createHostRunsRecord({
 
   const isGap = (untilMs: number) => untilMs - lastListMs > UNREAD_INTERVALS * holdersEveryMs;
 
-  /** An open run with what it used until then. A run is kept also when that fails. */
+  /** A run with what it used until then. A run is kept also when that fails. */
   function withUsage(run: HostRun, untilS: number): HostRun {
     let usage: HostHistoryUsage | null = null;
     try {
@@ -203,8 +212,20 @@ export function createHostRunsRecord({
     return { ...run, usage: usage && { ...usage, ...tokens } };
   }
 
+  /** A run with all that is worked out at its end, once and for all: its minutes are not kept for as long as it is. */
+  function withItsEnd(run: HostRun): HostRun {
+    const untilS = knownUntilS(run);
+    let steady: HostRunSteady | null = null;
+    try {
+      steady = steadyOf(run, untilS);
+    } catch {
+      // Not known, then.
+    }
+    return { ...withUsage(run, untilS), steady };
+  }
+
   /**
-   * The same for a run that is still going, worked out at most once a minute.
+   * What a run that is still going used so far, worked out at most once a minute.
    * What reaches past the stretch that is known now is not kept: the holders
    * were not read since, and the run is told only until their last list.
    */
@@ -306,11 +327,7 @@ export function createHostRunsRecord({
         open.delete(id);
         usedSoFar.delete(keyOf(run));
         const endedAtS = Math.max(run.lastSeenS, atS);
-        // After a gap nobody knows when it ended: up to its last sight it was there.
-        const ended = withUsage(
-          { ...run, endedAtS, endedUnseen: afterGap },
-          afterGap ? run.lastSeenS : endedAtS,
-        );
+        const ended = withItsEnd({ ...run, endedAtS, endedUnseen: afterGap });
         unsaved.set(keyOf(run), ended);
         written.delete(id);
         onChange("run-ended", ended, afterGap);

@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HostEngineFigures, HostHolder, HostRun, HostRunUsage } from "./host-monitor-types";
+import type { HostEngineFigures, HostHolder, HostRun, HostRunSteady, HostRunUsage } from "./host-monitor-types";
 import { createHostRunsRecord, type HostHistoryUsage } from "./host-monitor-runs";
 import {
   HOST_MONITOR_FILE,
@@ -55,7 +55,11 @@ afterEach(() => {
 type Saved = Parameters<HostMonitorStore["saveRuns"]>[0];
 
 /** The record on a file of its own and a clock that the lists move. */
-function setup(usageOf?: (run: HostRun, untilS: number) => HostHistoryUsage | null, holdersEveryMs = EVERY) {
+function setup(
+  usageOf?: (run: HostRun, untilS: number) => HostHistoryUsage | null,
+  holdersEveryMs = EVERY,
+  steadyOf?: (run: HostRun, untilS: number) => HostRunSteady | null,
+) {
   let nowMs = T0;
   let broken = false;
   let blind = false;
@@ -79,7 +83,7 @@ function setup(usageOf?: (run: HostRun, untilS: number) => HostHistoryUsage | nu
         real.saveRuns(saved);
       },
     };
-    return { store, record: createHostRunsRecord({ store, holdersEveryMs, now, usageOf }) };
+    return { store, record: createHostRunsRecord({ store, holdersEveryMs, now, usageOf, steadyOf }) };
   };
   let current = open();
   return {
@@ -159,6 +163,7 @@ describe("a run", () => {
         endedUnseen: false,
         peakMemoryBytes: 10 * GIB,
         usage: null,
+        steady: null,
       },
     ]);
     h.list(15_000, holder());
@@ -859,6 +864,85 @@ describe("what a run used", () => {
     h.restart("crash");
     expect(h.runs()).toMatchObject([{ id: "c:one", endedAtS: S0 + 15, usage: null }]);
     expect(h.asked).toHaveLength(1);
+  });
+});
+
+describe("the steady part of a run", () => {
+  const part = (toS: number): HostRunSteady => ({
+    fromS: S0,
+    toS,
+    utilPercent: 90,
+    powerW: 570,
+    hottestC: 71,
+    coveredS: toS - S0,
+    tokensOutPerS: null,
+    tokensCoveredS: null,
+  });
+  function counted() {
+    const asked: Array<[id: string, untilS: number]> = [];
+    const h = setup(undefined, undefined, (run, untilS) => {
+      asked.push([run.id, untilS - S0]);
+      return part(untilS);
+    });
+    return { ...h, asked };
+  }
+
+  test("is asked for once, when the end is written down, and kept with the run", () => {
+    const h = counted();
+    h.list(0, holder(), holder({ id: "c:two" }));
+    h.list(15_000, holder(), holder({ id: "c:two" }));
+    // Not while it goes on, whoever asks for the runs.
+    expect(h.runs()).toMatchObject([{ steady: null }, { steady: null }]);
+    expect(h.asked).toEqual([]);
+    h.list(30_000, holder({ id: "c:two" }));
+    h.list(45_000, holder({ id: "c:two" }));
+    const expected = [
+      { id: "c:one", endedAtS: S0 + 30, steady: part(S0 + 30) },
+      { id: "c:two", endedAtS: null, steady: null },
+    ];
+    expect(h.runs()).toMatchObject(expected);
+    h.restart("crash");
+    expect(h.runs()).toMatchObject(expected);
+    expect(h.asked).toEqual([["c:one", 30]]);
+  });
+
+  test("of a run that ended unseen: until its last sight", () => {
+    const h = counted();
+    h.list(0, holder());
+    h.list(15_000, holder());
+    h.list(10 * MINUTE);
+    expect(h.asked).toEqual([["c:one", 15]]);
+    expect(h.runs()).toMatchObject([{ endedUnseen: true, steady: part(S0 + 15) }]);
+  });
+
+  test.each([
+    ["there is none", () => null],
+    [
+      "it cannot be worked out",
+      () => {
+        throw new Error("cannot read");
+      },
+    ],
+  ])("when %s the run is kept without it, and says so in the file", (_name, steadyOf) => {
+    const h = setup(undefined, undefined, steadyOf);
+    h.list(0, holder());
+    h.list(15_000);
+    h.restart("crash");
+    expect(h.runs()).toMatchObject([{ endedAtS: S0 + 15, steady: null }]);
+    expect(h.saves.at(-1)!.runs[0]).toHaveProperty("steady", null);
+  });
+
+  test("a label that was stored with a run that is still going stays with it until its end", () => {
+    const h = setup();
+    h.list(0, holder());
+    const db = new Database(join(dir, HOST_MONITOR_FILE));
+    db.run("UPDATE runs SET facts = json_set(facts, '$.label', 'variant two')");
+    db.close();
+    h.restart("crash");
+    h.list(15_000, holder());
+    h.list(30_000);
+    h.restart("crash");
+    expect(h.runs()).toMatchObject([{ endedAtS: S0 + 30, label: "variant two" }]);
   });
 });
 

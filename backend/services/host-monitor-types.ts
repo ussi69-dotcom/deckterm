@@ -277,6 +277,30 @@ export type HostRunUsage = {
 };
 
 /**
+ * What the cards and the engine of a run did in its steady part, the time that can be
+ * compared with that of another run: without its loading and its waiting (design:
+ * docs/plans/2026-12-23-host-monitor-compare-design.md). From the same history and by
+ * the same arithmetic as HostRunUsage. A figure that is not known is null, never 0.
+ */
+export type HostRunSteady = {
+  /** Full minutes, in seconds since the epoch. */
+  fromS: number;
+  toS: number;
+  utilPercent: number | null;
+  /** Its cards' mean power, added up, in watts. */
+  powerW: number | null;
+  hottestC: number | null;
+  /** The seconds with power figures, on its least-covered card. */
+  coveredS: number;
+  /**
+   * The mean of its engine's recorded rates and the seconds they cover. Both null when
+   * there are none, as where the engines are not read.
+   */
+  tokensOutPerS: number | null;
+  tokensCoveredS: number | null;
+};
+
+/**
  * What an engine says about itself on its page of figures (design:
  * docs/plans/2026-12-22-host-monitor-engines-design.md). Numbers only: nothing
  * else of the page is kept. A figure that is not known is null, never 0.
@@ -366,6 +390,15 @@ export type HostRun = Pick<
    * the monitor kept this, and when the history could not be read.
    */
   usage: HostRunUsage | null;
+  /**
+   * Its steady part. Worked out once at its end and kept, or at a later start for a
+   * run recorded before the monitor kept this, while its minutes are still there. Null
+   * without such a part, for a run that is still going, for one of more than 24 hours
+   * and when the history could not be read. Every run that is answered has the field.
+   */
+  steady?: HostRunSteady | null;
+  /** What somebody called the run, to tell it from others with the same settings. Nothing sets it yet. */
+  label?: string | null;
 };
 
 /**

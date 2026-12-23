@@ -10,6 +10,7 @@ import type {
   HostHolder,
   HostHolders,
   HostReading,
+  HostRun,
   HostSummary,
   HostVolume,
   HostVolumes,
@@ -19,12 +20,14 @@ import {
   createHostMonitor,
   createHostReader,
   hostEnergy,
+  hostRunSteady,
   hostRunUsage,
   hostSeriesInfo,
   parseHostEnergyQuery,
   parseHostHistoryQuery,
   parseHostRangeS,
   quietNotSavedText,
+  steadyPart,
 } from "./host-monitor";
 import { createFlowReader } from "./host-monitor-disks";
 import { createGroupReader, groupFamily, type GroupReader, type GroupReading } from "./host-monitor-groups";
@@ -2342,6 +2345,14 @@ describe("runs over time", () => {
     expect(usage!.tokensOutMore).toBe(false);
     const other = runs.find((run) => run.engine === "llama.cpp")!;
     expect(other.usage).toMatchObject({ tokensOut: null, tokensOutPerS: null, tokensOutMore: false });
+    // The eleven minutes in which it served, without the first and the last of them.
+    const { steady } = first!;
+    expect(steady).toMatchObject({ fromS: S0 + 6 * 60, toS: S0 + 15 * 60, coveredS: 540, tokensCoveredS: 540 });
+    expect(steady!.utilPercent!).toBeGreaterThan(usage!.utilPercent!);
+    expect(steady!.powerW!).toBeGreaterThan(usage!.powerW!);
+    expect(steady!.tokensOutPerS!).toBeGreaterThan(1_800);
+    expect(other.steady).toMatchObject({ fromS: S0 + 6 * 60, toS: S0 + 15 * 60, tokensOutPerS: null, tokensCoveredS: null });
+    expect(runs.slice(-3).map((run) => run.steady)).toEqual([null, null, null]);
     await h.monitor.stop();
     expect(existsSync(join(stateDir, HOST_MONITOR_FILE))).toBe(false);
   });
@@ -2365,6 +2376,154 @@ describe("runs over time", () => {
     expect(new Set(h.failures)).toEqual(
       new Set(["host-monitor: what a run used could not be worked out"]),
     );
+    await h.monitor.stop();
+  });
+
+  describe("the steady part of runs that were recorded before there was one", () => {
+    const MINUTE_S = 60;
+    /** A run on card 0 as it was written then. */
+    const older = (id: string, firstSeenS: number, endedAtS: number | null, over: Partial<HostRun> = {}): HostRun => {
+      const { cards, startedAtS, enginePage, ...described } = holder(id);
+      const times = { firstSeenS, lastSeenS: endedAtS ?? firstSeenS, endedAtS, endedUnseen: false };
+      return { ...described, startedAtS, ...times, cards: [0], peakMemoryBytes: null, usage: null, ...over };
+    };
+    /** A file with a card that worked from half an hour ago until a quarter of an hour ago, and these runs. */
+    function fileWith(...runs: HostRun[]) {
+      const store = createHostMonitorStore({ dir: stateDir, intervalMs: INTERVAL, now: () => T0 });
+      for (let s = S0 - 30 * MINUTE_S; s < S0 - 15 * MINUTE_S; s += INTERVAL / 1000) {
+        store.record(s * 1000, { "gpu.0.util": 90, "gpu.0.power": 300, "gpu.0.temp": 70 });
+      }
+      store.saveRuns({ runs, unread: [], listAtMs: T0 });
+      store.close();
+    }
+    const partFor = (fromS: number, toS: number) => ({
+      ...{ fromS, toS, utilPercent: 90, powerW: 300, hottestC: 70, coveredS: toS - fromS },
+      ...{ tokensOutPerS: null, tokensCoveredS: null },
+    });
+    /** The monitor on that file, telling what it writes and how often the minutes are read. */
+    function watched(over: Partial<ReturnType<typeof createHostMonitorStore>> = {}) {
+      const saved: string[][] = [];
+      let reads = 0;
+      const h = setup({
+        createStore: (opts) => {
+          const store = createHostMonitorStore(opts);
+          return {
+            ...store,
+            minutesIn: (...args) => {
+              reads++;
+              return store.minutesIn(...args);
+            },
+            saveSteady: (found) => {
+              saved.push(found.map(({ id }) => id));
+              store.saveSteady(found);
+            },
+            ...over,
+          };
+        },
+      });
+      const steady = () => Object.fromEntries(h.monitor.runs(7 * 86_400).runs.map((run) => [run.id, run.steady]));
+      return { ...h, saved, steady, reads: () => reads };
+    }
+
+    test("is worked out once, after a start, for those whose minutes are still kept", async () => {
+      const [fromS, toS] = [S0 - 30 * MINUTE_S, S0 - 15 * MINUTE_S];
+      fileWith(
+        older("c:seen", fromS, toS),
+        // Its end was not seen: what is known of it ends with its last sight.
+        older("c:unseen", fromS, S0 - 60, { endedUnseen: true, lastSeenS: S0 - 20 * MINUTE_S }),
+        older("c:short", fromS, fromS + 5 * MINUTE_S),
+        older("c:gone", S0 - 50 * 3_600, S0 - 49 * 3_600),
+        older("c:open", fromS, null),
+        // It was asked already, and had none.
+        older("c:none", fromS, toS, { steady: null }),
+      );
+      const expected = {
+        "c:seen": partFor(fromS + 60, toS - 60),
+        "c:unseen": partFor(fromS + 60, S0 - 21 * MINUTE_S),
+        "c:short": null,
+        "c:gone": null,
+        "c:open": null,
+        "c:none": null,
+      };
+      const h = watched();
+      await h.monitor.start();
+      // The start did not wait for it.
+      expect([h.saved, h.reads()]).toEqual([[], 0]);
+      expect(h.steady()).toMatchObject({ "c:seen": null });
+      h.clock.advance(1_000);
+      expect(h.steady()).toEqual(expected);
+      expect(h.saved).toEqual([["c:unseen", "c:seen", "c:short"]]);
+      expect(h.reads()).toBe(3);
+      expect(h.clock.timers.size).toBe(2);
+      await h.monitor.stop();
+
+      const again = watched();
+      await again.monitor.start();
+      again.clock.advance(1_000);
+      expect([again.saved, again.reads()]).toEqual([[], 0]);
+      expect(again.steady()).toEqual(expected);
+      expect(again.failures).toEqual([]);
+      await again.monitor.stop();
+    });
+
+    test("at most 200 at a start, a few at a time; a stop ends it, and the next start goes on", async () => {
+      fileWith(...Array.from({ length: 230 }, (_, i) => older(`c:${i}`, S0 - 1_800, S0 - 900 + i)));
+      const h = watched();
+      await h.monitor.start();
+      for (let ms = 0; ms < 60_000 && h.saved.length < 3; ms += 10) h.clock.advance(10);
+      await h.monitor.stop();
+      expect(h.clock.timers.size).toBe(0);
+      expect(h.saved).toHaveLength(3);
+      // Those that ended last come first.
+      expect(h.saved[0]![0]).toBe("c:229");
+      const before = h.saved.flat();
+      expect(before.length).toBeLessThanOrEqual(30);
+
+      await h.monitor.start();
+      h.clock.advance(60_000);
+      const after = h.saved.flat().slice(before.length);
+      expect(after).toHaveLength(200);
+      expect(new Set([...before, ...after]).size).toBe(before.length + 200);
+      expect(Math.max(...h.saved.map((ids) => ids.length))).toBeLessThanOrEqual(10);
+      await h.monitor.stop();
+    });
+
+    test("when the minutes cannot be read it is left for the next start, and logged once", async () => {
+      fileWith(...Array.from({ length: 30 }, (_, i) => older(`c:${i}`, S0 - 1_800, S0 - 900)));
+      const h = watched({
+        minutesIn: () => {
+          throw new Error("cannot read");
+        },
+      });
+      await h.monitor.start();
+      h.clock.advance(60_000);
+      expect(h.failures).toEqual(["host-monitor: the steady part of earlier runs could not be worked out"]);
+      expect(h.monitor.runs(3_600).runs).toHaveLength(30);
+      await h.monitor.stop();
+      const next = watched();
+      await next.monitor.start();
+      next.clock.advance(60_000);
+      expect(next.steady()["c:7"]).toEqual(partFor(S0 - 1_740, S0 - 960));
+      await next.monitor.stop();
+    });
+  });
+
+  test("minutes that cannot be read leave a run without a steady part, and with its end and its usage", async () => {
+    const fake = fakeProvider();
+    const h = setup({
+      gpuProvider: fake.provider,
+      createStore: (opts) => ({
+        ...createHostMonitorStore({ ...opts, dir: null }),
+        minutesIn: () => {
+          throw new Error("cannot read");
+        },
+      }),
+    });
+    await h.monitor.start();
+    deliverFor(h, fake, 15_000, [holder("c:one")]);
+    deliverFor(h, fake, 15_000, []);
+    expect(h.monitor.runs(60).runs).toMatchObject([{ endedAtS: S0 + 30, usage: { lengthS: 15 }, steady: null }]);
+    expect(h.failures).toEqual(["host-monitor: the steady part of a run could not be worked out"]);
     await h.monitor.stop();
   });
 
@@ -2738,6 +2897,9 @@ describe("what needs a look", () => {
       ["run-ended", null],
     ]);
     expect(happenings[3]!.run.usage?.energyWh).toBeGreaterThan(0);
+    // The run itself has a steady part; the events do not carry it.
+    expect(h.monitor.runs(1_800).runs[0]!.steady).toMatchObject({ coveredS: expect.any(Number) });
+    for (const { run } of happenings) expect(run).not.toHaveProperty("steady");
     await h.monitor.stop();
   });
 
@@ -2938,6 +3100,160 @@ describe("what the cards of a run did", () => {
     expect(usage(8000)).toMatchObject({ tokensOutPerS: 33.34, lengthS: 120 });
     expect(usage(8000)).not.toHaveProperty("tokensOut");
     for (const port of [8001, null, undefined]) expect(usage(port)).toMatchObject({ tokensOutPerS: null });
+  });
+});
+
+describe("the steady part of a run", () => {
+  const S0 = T0 / 1000;
+  /** The first minute of the part and the one after its last, counted from the first minute given. */
+  const partOf = (...powerW: Array<number | null>) => {
+    const part = steadyPart({ fromS: S0, powerW });
+    return part && [(part.fromS - S0) / 60, (part.toS - S0) / 60];
+  };
+  const times = <T>(count: number, value: T): T[] => Array(count).fill(value);
+
+  test("loading is not in it, nor the minutes in which the load came and went", () => {
+    expect(partOf(75, 75, ...times(11, 300))).toEqual([3, 12]);
+    // Two minutes at a third of the power, then a flat line.
+    expect(partOf(410, 405, ...times(17, 1_210))).toEqual([3, 18]);
+    expect(partOf(...times(12, 300), 40, 35, 30)).toEqual([1, 11]);
+  });
+
+  test("a flat line is steady all the time, whatever its height", () => {
+    expect(partOf(...times(20, 300))).toEqual([1, 19]);
+    expect(partOf(...times(20, 0))).toEqual([1, 19]);
+  });
+
+  test("at least five minutes must be left", () => {
+    expect(partOf(...times(6, 300))).toBeNull();
+    expect(partOf(...times(7, 300))).toEqual([1, 6]);
+  });
+
+  test("two minutes in a row that do not work, or are not known, stay inside; three end it", () => {
+    for (const pause of [40, null]) {
+      expect(partOf(...times(5, 300), pause, pause, ...times(5, 300))).toEqual([1, 11]);
+      // The longer side counts, and of two equal ones the later.
+      expect(partOf(...times(8, 300), ...times(3, pause), ...times(7, 300))).toEqual([1, 7]);
+      expect(partOf(...times(7, 300), ...times(3, pause), ...times(8, 300))).toEqual([11, 17]);
+      expect(partOf(...times(7, 300), ...times(3, pause), ...times(7, 300))).toEqual([11, 16]);
+      expect(partOf(...times(6, 300), ...times(3, pause), ...times(6, 300))).toBeNull();
+    }
+    expect(partOf(...times(5, 300), 40, null, 40, ...times(5, 300))).toBeNull();
+    // Short ones one after the other are each short.
+    expect(partOf(300, 40, 40, 300, null, 40, 300, 40, null, 300)).toEqual([1, 9]);
+  });
+
+  test("a minute works from three quarters of the bar on", () => {
+    expect(partOf(...times(3, 224), ...times(20, 300))).toEqual([4, 22]);
+    expect(partOf(...times(3, 225), ...times(20, 300))).toEqual([1, 22]);
+  });
+
+  test("one minute at the top does not set the bar, while the engine loads or later", () => {
+    expect(partOf(100, 700, 100, 100, 100, ...times(11, 300))).toEqual([6, 15]);
+    expect(partOf(...times(9, 300), 700, ...times(9, 300))).toEqual([1, 18]);
+    // In ten known minutes nine tenths lie at or below the ninth; the minutes that are not known do not count.
+    expect(partOf(...times(5, 300), 700, null, ...times(4, 300))).toEqual([1, 10]);
+  });
+
+  test("power that moves by a third all the time, with one spike and one dip, is steady", () => {
+    const powerW = [
+      180, 200, 355, 430, 380, 360, 440, 395, 350, 425, 370, 410, 365, 435, 390, 420, 355, 90, 400, 445, 375, 360, 600,
+      415, 385, 350, 430, 405, 370, 440, 360, 395, 425, 380, 210,
+    ];
+    expect(powerW).toHaveLength(35);
+    // By the highest minute nothing would be left: it alone reaches three quarters of itself.
+    expect(powerW.filter((watts) => watts >= 0.75 * 600)).toEqual([600]);
+    expect(partOf(...powerW)).toEqual([3, 33]);
+  });
+
+  test("where nothing is known there is none", () => {
+    expect(partOf()).toBeNull();
+    expect(partOf(...times(20, null))).toBeNull();
+  });
+
+  describe("with its figures", () => {
+    const run = { cards: [0, 1], firstSeenS: S0 - 20, engine: "vLLM", enginePort: 8000 };
+    /** Two cards that load for two minutes and then work for eleven, and their engine's rate every 15 seconds. */
+    function history({ nowMs = T0 + 14 * 60_000, lacks = -1 } = {}) {
+      let now = T0 + 14 * 60_000;
+      const store = createHostMonitorStore({
+        dir: null,
+        intervalMs: INTERVAL,
+        everyMsOf: (key, sampledEveryMs) => (key.startsWith("engine.") ? 15_000 : sampledEveryMs),
+        now: () => now,
+      });
+      for (let s = 0; s < 13 * 60; s += INTERVAL / 1000) {
+        const minute = Math.floor(s / 60);
+        const works = minute >= 2;
+        store.record(T0 + s * 1000, {
+          "gpu.0.util": works ? 95 : 8,
+          "gpu.0.power": works ? 300 : 75,
+          "gpu.0.temp": minute === 1 ? 88 : s === 300 ? 72 : 60,
+          "gpu.1.util": works ? 85 : 8,
+          "gpu.1.power": minute === lacks ? null : works ? 270 : 75,
+          "gpu.1.temp": 58,
+          "engine.8000.out": works && s % 15 === 0 ? 1_800 + minute : null,
+        });
+      }
+      now = nowMs;
+      return store;
+    }
+    const endS = S0 + 13 * 60 + 15;
+
+    test("those of the part alone, by the arithmetic of what a run used", () => {
+      const store = history();
+      const steady = hostRunSteady(store, run, endS)!;
+      expect(steady).toEqual({
+        fromS: S0 + 180,
+        toS: S0 + 720,
+        utilPercent: 90,
+        powerW: 570,
+        // Not the 88 degrees of the loading.
+        hottestC: 72,
+        coveredS: 540,
+        tokensOutPerS: 1_807,
+        tokensCoveredS: 540,
+      });
+      const { utilPercent, powerW, hottestC, coveredS, tokensOutPerS } = hostRunUsage(store, [0, 1], S0 + 180, S0 + 720, 8000);
+      expect(steady).toMatchObject({ utilPercent, powerW, hottestC, coveredS, tokensOutPerS });
+    });
+
+    test("an engine that is not read has neither a rate nor a time for it", () => {
+      for (const engine of [{ enginePort: null }, { engine: "llama.cpp" }, { enginePort: 8001 }]) {
+        expect(hostRunSteady(history(), { ...run, ...engine }, endS)).toMatchObject({
+          powerW: 570,
+          tokensOutPerS: null,
+          tokensCoveredS: null,
+        });
+      }
+    });
+
+    test("a minute that one card lacks is not known, and is missing in the time that was read", () => {
+      expect(hostRunSteady(history({ lacks: 7 }), run, endS)).toMatchObject({ fromS: S0 + 180, toS: S0 + 720, coveredS: 480 });
+      // A card of which nothing was read: no minute is known.
+      expect(hostRunSteady(history(), { ...run, cards: [0, 1, 2] }, endS)).toBeNull();
+      expect(hostRunSteady(history(), { ...run, cards: [] }, endS)).toBeNull();
+    });
+
+    test("a run of more than 24 hours has none, and its minutes are not even read", () => {
+      const asked: number[] = [];
+      const store = history();
+      const told: typeof store = {
+        ...store,
+        minutesIn: (keys, fromS, toS) => {
+          asked.push(toS - fromS);
+          return store.minutesIn(keys, fromS, toS);
+        },
+      };
+      expect(hostRunSteady(told, { ...run, firstSeenS: endS - 86_401 }, endS)).toBeNull();
+      expect(asked).toEqual([]);
+      expect(hostRunSteady(told, { ...run, firstSeenS: endS - 86_400 }, endS)).not.toBeNull();
+      expect(asked).toEqual([86_400]);
+    });
+
+    test("none once its minutes are no longer kept", () => {
+      expect(hostRunSteady(history({ nowMs: T0 + 3 * 86_400_000 }), run, endS)).toBeNull();
+    });
   });
 });
 

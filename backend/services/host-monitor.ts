@@ -52,6 +52,7 @@ import {
 import { createNvidiaSmiProvider, findNvidiaSmi } from "./host-monitor-nvidia";
 import {
   createHostRunsRecord,
+  knownUntilS,
   type HostHistoryUsage,
   type HostRunsRecord,
 } from "./host-monitor-runs";
@@ -87,7 +88,9 @@ import type {
   HostHolders,
   HostQuietResult,
   HostReading,
+  HostRun,
   HostRuns,
+  HostRunSteady,
   HostSeriesInfo,
   HostSeriesKind,
   HostSummary,
@@ -135,6 +138,13 @@ const STOP_RETRY_MS = 250;
 const PRUNE_EVERY_MS = 3_600_000;
 /** Enough for an hour of 256 series; more waits for the next hour. */
 const PRUNE_MAX_BATCHES = 8;
+/**
+ * At a start the steady part is worked out for so many runs that were recorded without
+ * one: a few at a time, with a pause after each few, so that nothing waits for them.
+ */
+const STEADY_FILL_RUNS = 200;
+const STEADY_FILL_BATCH = 5;
+const STEADY_FILL_PAUSE_MS = 50;
 const STALE_INTERVALS = 3;
 /** Who holds the cards is asked for at most this often: every time is a query of its own. */
 const HOLDERS_MIN_INTERVAL_MS = 15_000;
@@ -440,6 +450,18 @@ export function hostRunUsage(
   toS: number,
   enginePort: number | null = null,
 ): HostHistoryUsage {
+  const { tokensCoveredS, ...usage } = cardsAndEngineIn(store, cards, fromS, toS, enginePort);
+  return usage;
+}
+
+/** The arithmetic of a run's usage and of its steady part; tokensCoveredS: the seconds the engine's rates cover. */
+function cardsAndEngineIn(
+  store: Pick<HostMonitorStore, "figuresIn">,
+  cards: number[],
+  fromS: number,
+  toS: number,
+  enginePort: number | null,
+): HostHistoryUsage & { tokensCoveredS: number | null } {
   const own = [...new Set(cards)];
   const keysOf = (figure: string) => own.map((index) => `gpu.${index}.${figure}`);
   const tokensKey = `engine.${enginePort}.out`;
@@ -467,7 +489,83 @@ export function hostRunUsage(
     coveredS: own.length === 0 ? 0 : Math.floor(Math.min(...powerCoverS)),
     lengthS,
     tokensOutPerS: tidy(tokens?.avg ?? null),
+    tokensCoveredS: tokens ? Math.floor(tokens.coveredS) : null,
   };
+}
+
+/** A minute works when its power is at least three quarters of the bar's. */
+const WORKING_SHARE = 0.75;
+/** So many minutes in a row that do not work, or are not known, are a short stall. */
+const STALL_MINUTES = 2;
+/** A shorter part says too little. */
+const STEADY_MIN_MINUTES = 5;
+/** What runs for longer is a service and no trial. */
+const STEADY_MAX_RUN_S = 86_400;
+
+/**
+ * The time of a run that can be compared with that of another, without its loading
+ * and its waiting; null when there is none (design:
+ * docs/plans/2026-12-23-host-monitor-compare-design.md). powerW: what its cards drew
+ * together in every minute from fromS on, null where that is not known.
+ *
+ * It is the longest stretch that begins and ends with a working minute and has no
+ * more than a short stall in it, of two equal ones the later, without its first and
+ * its last minute, in which the load came and went. The bar is not the highest
+ * minute but the one that nine tenths of the known ones do not exceed: a single
+ * spike must not make the ordinary minutes look idle.
+ */
+export function steadyPart({
+  fromS,
+  powerW,
+}: {
+  fromS: number;
+  powerW: Array<number | null>;
+}): { fromS: number; toS: number } | null {
+  const known = powerW.filter((watts) => watts !== null).sort((a, b) => a - b);
+  if (known.length === 0) return null;
+  const leastW = WORKING_SHARE * known[Math.ceil((known.length * 9) / 10) - 1]!;
+  let first = 0;
+  let last = -Infinity;
+  let longest = { first: 0, last: -1 };
+  for (const [minute, watts] of powerW.entries()) {
+    if (watts === null || watts < leastW) continue;
+    if (minute - last - 1 > STALL_MINUTES) first = minute;
+    last = minute;
+    if (last - first >= longest.last - longest.first) longest = { first, last };
+  }
+  const minutes = longest.last - longest.first - 1;
+  if (minutes < STEADY_MIN_MINUTES) return null;
+  return { fromS: fromS + (longest.first + 1) * 60, toS: fromS + longest.last * 60 };
+}
+
+/** The steady part of a run that is known until then, with its figures; null when it has none. */
+export function hostRunSteady(
+  store: Pick<HostMonitorStore, "minutesIn" | "figuresIn">,
+  run: Pick<HostRun, "cards" | "firstSeenS" | "engine" | "enginePort">,
+  untilS: number,
+): HostRunSteady | null {
+  if (untilS - run.firstSeenS > STEADY_MAX_RUN_S) return null;
+  const { fromS, means } = store.minutesIn(
+    run.cards.map((index) => `gpu.${index}.power`),
+    run.firstSeenS,
+    untilS,
+  );
+  const lines = [...means.values()];
+  // Of a minute that one card lacks the power of all is not known.
+  const powerW = (lines[0] ?? []).map((_, minute) => {
+    const watts = lines.map((line) => line[minute]!).filter((mean) => mean !== null);
+    return watts.length === lines.length ? sumOf(watts) : null;
+  });
+  const part = steadyPart({ fromS, powerW });
+  if (!part) return null;
+  const { utilPercent, powerW: meanW, hottestC, coveredS, tokensOutPerS, tokensCoveredS } = cardsAndEngineIn(
+    store,
+    run.cards,
+    part.fromS,
+    part.toS,
+    enginePortOf(run),
+  );
+  return { ...part, utilPercent, powerW: meanW, hottestC, coveredS, tokensOutPerS, tokensCoveredS };
 }
 
 /**
@@ -724,6 +822,14 @@ export function createHostMonitor({
   const setWait = setTimer ?? ((fn: () => void, ms: number): unknown => setTimeout(fn, ms));
   const clearWait =
     clearTimer ?? ((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>));
+  // For what may be left undone: this one does not keep the process alive.
+  const setIdle =
+    setTimer ??
+    ((fn: () => void, ms: number): unknown => {
+      const timer = setTimeout(fn, ms);
+      timer.unref();
+      return timer;
+    });
   // Example figures never mix with real ones: each source has its own file, and
   // with it its own switch and its own remembered cards.
   const file = mode === "synthetic" ? HOST_MONITOR_SYNTHETIC_FILE : HOST_MONITOR_FILE;
@@ -733,6 +839,8 @@ export function createHostMonitor({
   /** False while the history is kept in memory only: nothing written survives. */
   let storeIsFile = false;
   let repeats: unknown[] = [];
+  /** The next few of the runs that are asked for their steady part after a start. */
+  let steadyFill: unknown = null;
   const latest: Latest = { gpus: [], host: null };
   let gpusAtMs: number | null = null;
   /** The newest read of the filesystems; whether it still counts: currentVolumes. */
@@ -1185,9 +1293,34 @@ export function createHostMonitor({
             attempt("what a run used could not be worked out", () =>
               hostRunUsage(opened, run.cards, run.firstSeenS, untilS, enginePortOf(run)),
             ) ?? null,
+          steadyOf: (run, untilS) =>
+            attempt("the steady part of a run could not be worked out", () => hostRunSteady(opened, run, untilS)) ?? null,
           onChange: (kind, run, unseen) => tellWatch((each) => each.takeRun(kind, run, unseen)),
         }),
       ) ?? null;
+  }
+
+  /**
+   * The runs that were recorded before there was a steady part get theirs while their
+   * minutes are kept, and those without one get that written down: each is asked once.
+   * What fails is left for the next start.
+   */
+  function fillSteady(): void {
+    const left = attempt("the earlier runs could not be read", () => store?.runsWithoutSteady(STEADY_FILL_RUNS)) ?? [];
+    const next = () => {
+      if (left.length === 0) return;
+      steadyFill = setIdle(() => {
+        steadyFill = null;
+        const filled = attempt("the steady part of earlier runs could not be worked out", () => {
+          const batch = left.splice(0, STEADY_FILL_BATCH);
+          const history = store!;
+          history.saveSteady(batch.map((run) => ({ ...run, steady: hostRunSteady(history, run, knownUntilS(run)) })));
+          return true;
+        });
+        if (filled) next();
+      }, STEADY_FILL_PAUSE_MS);
+    };
+    next();
   }
 
   /** After the cards are recalled: one that was there before may be gone now. */
@@ -1218,6 +1351,7 @@ export function createHostMonitor({
       recallCards();
       openWatch();
       prune();
+      fillSteady();
       // A new one: its first rate must not be a mean over the time it stood still.
       if (mode === "auto") {
         flowsOfRun = readFlows ?? createFlows({ intervalMs });
@@ -1244,6 +1378,8 @@ export function createHostMonitor({
       settleProvider();
       for (const timer of repeats) clearRepeat(timer);
       repeats = [];
+      if (steadyFill !== null) clearWait(steadyFill);
+      steadyFill = null;
       dropVolumes();
       dropGroups();
       attempt("the last of the runs was not saved", () => runsRecord?.flush());

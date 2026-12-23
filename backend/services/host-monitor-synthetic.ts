@@ -4,7 +4,8 @@
 // The figures are a fixed function of time: a cycle of 20 minutes in which the
 // cards idle, load a model, serve it and cool down. The same moment always
 // gives the same figures, so tests and browser tests have fixed data, and the
-// monitor can be developed and shown on a machine without cards.
+// monitor can be developed and shown on a machine without cards. The cycles differ a
+// little, in a fixed order of ten, so that runs can be compared with each other.
 
 import { volumeId } from "./host-monitor-disks";
 import { enginePortOf } from "./host-monitor-engines";
@@ -52,6 +53,26 @@ const SERVING = [
   { util: 25, powerW: 115, tempC: 54 },
 ] as const;
 
+/**
+ * What differs from one cycle to the next, over and over in this order: how many
+ * requests the vLLM example may take at once, as if two settings were tried in turns
+ * mixed in time, and the factors of what it writes and reads and of what the cards
+ * draw while they serve. The runs of one setting scatter a little, and one cycle in
+ * ten is well apart.
+ */
+const CYCLE_KINDS = [
+  { maxNumSeqs: "128", tokens: 1, power: 1 },
+  { maxNumSeqs: "256", tokens: 1.042, power: 1.006 },
+  { maxNumSeqs: "256", tokens: 1.049, power: 1.009 },
+  { maxNumSeqs: "128", tokens: 0.994, power: 0.997 },
+  { maxNumSeqs: "256", tokens: 1.037, power: 1.004 },
+  { maxNumSeqs: "128", tokens: 1.006, power: 1.002 },
+  { maxNumSeqs: "128", tokens: 0.82, power: 0.88 },
+  { maxNumSeqs: "256", tokens: 1.045, power: 1.007 },
+  { maxNumSeqs: "128", tokens: 0.998, power: 0.999 },
+  { maxNumSeqs: "256", tokens: 1.052, power: 1.01 },
+] as const;
+
 /** A fixed pseudo-random number from -1 to 1 for a second, a card and a figure. */
 function jitter(second: number, card: number, figure: number): number {
   let h = (second % 0x7fffffff) ^ Math.imul(card + 1, 0x9e3779b1) ^ Math.imul(figure + 1, 0x85ebca6b);
@@ -69,12 +90,15 @@ const idleMibOf = (card: number) => 320 + 20 * (card % SERVING.length);
 const cycleMsOf = (atMs: number) =>
   ((atMs % SYNTHETIC_CYCLE_MS) + SYNTHETIC_CYCLE_MS) % SYNTHETIC_CYCLE_MS;
 
+const cycleNumberOf = (atMs: number) => Math.floor(atMs / SYNTHETIC_CYCLE_MS);
+const cycleKindOf = (atMs: number) => CYCLE_KINDS.at(cycleNumberOf(atMs) % CYCLE_KINDS.length)!;
+
 /** How much hotter than usual a card is once the time has come. */
 const extraHeatOf = (card: number) =>
   card % SERVING.length === 0 ? HOT_C - SERVING[0].tempC : 0;
 
-/** What a card would show without jitter, at a moment of the cycle. */
-function baseFigures(cycleMs: number, card: number) {
+/** What a card would show without jitter, at a moment of the cycle; powerFactor: that of the cycle. */
+function baseFigures(cycleMs: number, card: number, powerFactor: number) {
   const serving = SERVING[card % SERVING.length]!;
   const idleMib = idleMibOf(card);
   if (cycleMs < LOAD_FROM_MS) {
@@ -94,7 +118,7 @@ function baseFigures(cycleMs: number, card: number) {
     return {
       util: serving.util,
       memoryMib: MEMORY_HELD_MIB,
-      powerW: serving.powerW,
+      powerW: serving.powerW * powerFactor,
       tempC:
         LOADED_C +
         (serving.tempC - LOADED_C) * (1 - Math.exp(-5 * part)) +
@@ -114,8 +138,9 @@ function baseFigures(cycleMs: number, card: number) {
 export function syntheticGpuReadings(atMs: number, cards = 4): GpuReading[] {
   const second = Math.floor(atMs / 1000);
   const cycleMs = cycleMsOf(atMs);
+  const { power } = cycleKindOf(atMs);
   return Array.from({ length: Math.max(0, Math.floor(cards)) }, (_, index) => {
-    const base = baseFigures(cycleMs, index);
+    const base = baseFigures(cycleMs, index, power);
     const busy = base.util > 0;
     const util = busy ? clamp(Math.round(base.util + 6 * jitter(second, index, 0)), 0, 100) : 0;
     const powerW = base.powerW + (base.powerW > 100 ? 10 : 1.5) * jitter(second, index, 1);
@@ -153,6 +178,8 @@ const EXAMPLE_HOLDERS: ExampleHolder[] = [
       { name: "tensor-parallel-size", value: "2" },
       { name: "max-model-len", value: "32768" },
       { name: "gpu-memory-utilization", value: "0.90" },
+      // Another one with every cycle, see CYCLE_KINDS.
+      { name: "max-num-seqs", value: "128" },
       { name: "port", value: "8000" },
     ],
     enginePort: 8000,
@@ -196,14 +223,15 @@ const EXAMPLE_HOLDERS: ExampleHolder[] = [
  * Who holds the example cards at one moment: a card has a holder while its
  * figures show more memory than when it idles. Further cards repeat the four.
  * Every cycle has containers and a process of its own, as if they were started
- * anew: their ids carry the number of the cycle.
+ * anew: their ids carry the number of the cycle, and one setting is the cycle's own.
  */
 export function syntheticHolders(atMs: number, cards = 4): HostHolder[] {
   const held = syntheticGpuReadings(atMs, cards).filter(
     (gpu) => gpu.memoryUsedBytes! > idleMibOf(gpu.index) * MIB,
   );
   const startedAtS = Math.floor((atMs - cycleMsOf(atMs) + LOAD_FROM_MS) / 1000);
-  const cycle = Math.floor(atMs / SYNTHETIC_CYCLE_MS);
+  const cycle = cycleNumberOf(atMs);
+  const { maxNumSeqs } = cycleKindOf(atMs);
   return EXAMPLE_HOLDERS.map(({ containerPrefix, ...example }) => {
     const container =
       containerPrefix && containerPrefix + (cycle >>> 0).toString(16).padStart(8, "0");
@@ -212,6 +240,7 @@ export function syntheticHolders(atMs: number, cards = 4): HostHolder[] {
       id: container ? `c:${container.padEnd(64, "0")}` : `p:4242:${startedAtS}`,
       container,
       startedAtS,
+      settings: example.settings.map(({ name, value }) => ({ name, value: name === "max-num-seqs" ? maxNumSeqs : value })),
       cards: held
         .filter((gpu) => example.cards.includes(gpu.index % SERVING.length))
         .map((gpu) => ({ index: gpu.index, memoryUsedBytes: gpu.memoryUsedBytes, processes: 1 })),
@@ -228,6 +257,7 @@ export function syntheticEngineFigures({ atMs, list }: HostHolders): HostEngineF
   const cycleMs = cycleMsOf(atMs);
   if (cycleMs < SERVE_FROM_MS || cycleMs >= COOL_FROM_MS) return [];
   const second = Math.floor(atMs / 1000);
+  const { tokens } = cycleKindOf(atMs);
   const servedS = Math.floor((cycleMs - SERVE_FROM_MS) / 1000);
   // From 0 at both ends of the serving time to 1 in its middle.
   const peak = Math.sin((Math.PI * (cycleMs - SERVE_FROM_MS)) / (COOL_FROM_MS - SERVE_FROM_MS));
@@ -251,11 +281,11 @@ export function syntheticEngineFigures({ atMs, list }: HostHolders): HostEngineF
         atMs,
         requestsRunning: Math.round(about(busy / 4, 1, 1)),
         requestsWaiting,
-        tokensOutPerS: TOKENS_PER_PERCENT * busy,
-        tokensInPerS: about(70 * busy, 4 * busy, 2),
+        tokensOutPerS: TOKENS_PER_PERCENT * tokens * busy,
+        tokensInPerS: about(70 * tokens * busy, 4 * busy, 2),
         firstTokenS: about(0.25 + 0.1 * requestsWaiting, 0.03, 3),
         cachePercent: about(30 + 45 * peak, 2, 4),
-        tokensOutTotal: Math.round(TOKENS_PER_PERCENT * steady * servedS),
+        tokensOutTotal: Math.round(TOKENS_PER_PERCENT * tokens * steady * servedS),
         // Nothing is read, so there is no read before.
         tokensOutGrowth: null,
       },

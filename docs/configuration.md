@@ -145,7 +145,12 @@ an hour by default) answers with the runs that overlap the range, at most 200, a
 holders were not read (`unknown`: a pause, a restart, failed reads, the time before the record began); it is open to
 those who may read the history. The record is in the same file as the history and causes no query of the cards. A run is
 kept for 30 days after its end, at most 5000 of them; its times are exact to one interval of the list, and a run
-shorter than that can be missed.
+shorter than that can be missed. An ended run also has its steady part (`steady`,
+`docs/plans/2026-12-23-host-monitor-compare-design.md`): the longest time in which its cards worked without a break of more
+than two minutes, without its first and its last minute, with the mean busy share, the mean power, the highest temperature and
+the mean tokens per second of that time, so that runs can be compared without their loading and their waiting. It is worked out
+once, at the run's end, or after a start for runs of the last 48 hours that have none yet; it is `null` for a run that is still
+going, for one without five such minutes and for one of more than 24 hours.
 
 The Monitor's first line says **what needs a look** now, and its "Events" what did in the chosen range
 (`docs/plans/2026-12-23-host-monitor-watch-design.md`): a card within 5 degrees of the temperature at which it slows
