@@ -19645,7 +19645,8 @@ export function createWebApp(
       (rawStatus === "??" ? untracked : tracked).push(path);
     }
     // git restore removes what sits in the way of a file it writes back, so
-    // the route looks first, as the person, and refuses the whole request.
+    // the route looks first, as the person, and refuses the whole request; an
+    // untracked repository, which git clean would silently keep, is refused too.
     // Something that appears in the way between this look and git's own work
     // is still lost.
     let refusal: DiscardRefusal | null;
@@ -19654,7 +19655,10 @@ export function createWebApp(
         getFsExecutor(g.git.ctx),
         g.git.root,
         g.git.reldir,
-        { tracked: entries.filter(({ rawStatus }) => rawStatus !== "??") },
+        {
+          tracked: entries.filter(({ rawStatus }) => rawStatus !== "??"),
+          untracked,
+        },
       );
     } catch (err) {
       return fsErrorResponse(c, err, "Discard refused");

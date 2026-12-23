@@ -641,6 +641,59 @@ test("checkDiscard finds what is in the way, the same with and without per-user 
   expect(new Set(ops)).toEqual(new Set(["list"]));
 });
 
+test("discard is refused for an untracked folder that is a repository of its own", async () => {
+  // `git clean -f` leaves such a folder where it is and exits 0.
+  const top = await patternRepo("nested-discard", ["a.txt"]);
+  await changeFiles(top, ["a.txt"]);
+  await git(top, "init", "-b", "main", "nested");
+  await writeFile(join(top, "nested/mine.txt"), "mine\n");
+  // A second work tree has a .git file in place of the .git folder.
+  await git(top, "worktree", "add", "-b", "second", "tree");
+  const status = await getGit("/api/git/status", { cwd: top });
+  const listed = ((await status.json()) as any).files.map((f: any) => f.path);
+  expect(listed.sort()).toEqual(["a.txt", "nested/", "tree/"]);
+  const data = await refusedDiscard(top, ["a.txt", "nested/", "tree/"]);
+  expect(data.reason).toBe("nested_repository");
+  expect(data.paths).toEqual(["nested/", "tree/"]);
+  expect(data.message).toBe(
+    '"nested" is a Git repository of its own, so Discard does not remove it. Delete it in Files if you no longer need it.',
+  );
+  expect(await readFile(join(top, "nested/mine.txt"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+});
+
+test("discard still removes an untracked folder whose .git folder is no repository", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("nested-none", ["a.txt"]);
+  await mkdir(join(top, "plain/.git"), { recursive: true });
+  await writeFile(join(top, "plain/file.txt"), "fresh\n");
+  const res = await post("/api/git/discard", { cwd: top, paths: ["plain/"], confirm: true });
+  expect(res.status).toBe(200);
+  expect(await kindAt(join(top, "plain"))).toBe("nothing");
+});
+
+test("checkDiscard finds a repository among the untracked folders, the same with and without per-user isolation", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const { checkDiscard, executors } = await discardChecks();
+  const top = join(allowedRoot, "nested-rule");
+  await mkdir(join(top, "plain/.git"), { recursive: true });
+  await git(top, "init", "repo");
+  await mkdir(join(top, "tree"));
+  await writeFile(join(top, "tree/.git"), "gitdir: ../repo/.git\n");
+  await writeFile(join(top, "file"), "x");
+  for (const fx of executors) {
+    const refusal = await checkDiscard(fx, allowedRoot, "nested-rule", {
+      tracked: [],
+      untracked: ["file", "gone/", "plain/", "repo/", "tree/"],
+    });
+    expect({ brokered: fx.brokered, reason: refusal?.reason, paths: refusal?.paths }).toEqual({
+      brokered: fx.brokered,
+      reason: "nested_repository",
+      paths: ["repo/", "tree/"],
+    });
+  }
+});
+
 test("commit --amend rewrites the last message", async () => {
   await writeFile(join(repo, "a.txt"), "three\n");
   await post("/api/git/stage", { cwd: repo, paths: ["a.txt"] });

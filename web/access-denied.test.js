@@ -754,6 +754,7 @@ const PINNED_VARIABLE_REASONS = [
   "git_state_folder",
   // git-discard-check.ts, answered by the discard route.
   "path_in_the_way",
+  "nested_repository",
   // The Unix account link routes: reactivate (drift, ineligible:<rule>) and
   // unlink (`reason: failure`).
   "drift",
@@ -779,6 +780,7 @@ const NOT_EXPLAINED_HERE = {
   // The same: "Discard refused: "docs" is a file now ...". What the page
   // shows is checked in web/git-error.test.js.
   path_in_the_way: "server sentence",
+  nested_repository: "server sentence",
   // Test runs only (the Playwright actor namespace).
   e2e_run_actor: "tests only",
   e2e_run_cookie_invalid: "tests only",

@@ -7,11 +7,13 @@ import { FsExecError, type DirEntry, type FsExecutor } from "./services/fs-execu
  * or in the place of a folder above that file, and says nothing: a file of
  * the person's own named "docs" is gone once docs/guide.md is restored, and so
  * is a folder with all its files (ignored ones too) in the place of a tracked
- * file. So the route asks here first and refuses the whole request.
+ * file. `git clean -f` is the opposite: it leaves an untracked folder that is
+ * a repository of its own where it is and exits 0, as if it had removed it.
+ * So the route asks here first and refuses the whole request.
  */
 export type DiscardRefusal = {
-  reason: "path_in_the_way";
-  /** What blocks, as git status writes it: a folder ends with a slash. */
+  reason: "path_in_the_way" | "nested_repository";
+  /** What the refusal is about, as git status writes it: a folder ends with a slash. */
   paths: string[];
   /** One sentence for the person; it names the first of the paths. */
   message: string;
@@ -45,6 +47,7 @@ export async function checkDiscard(
   top: string,
   asked: {
     tracked: Array<{ rawStatus: string; path: string }>;
+    untracked?: string[];
   },
 ): Promise<DiscardRefusal | null> {
   const listed = new Map<string, Map<string, Kind>>();
@@ -111,6 +114,30 @@ export async function checkDiscard(
       reason: "path_in_the_way",
       paths: [...blocking.keys()],
       message: `${first} Move or delete it, then discard again.`,
+    };
+  }
+
+  // A .git folder counts when it holds what git asks of a repository, and a
+  // .git file or link (a second work tree, a submodule) always. A repository
+  // deeper in an untracked folder is not looked for: git clean keeps it and
+  // removes what is around it.
+  const nested: string[] = [];
+  for (const path of asked.untracked ?? []) {
+    if (!path.endsWith("/")) continue; // a file
+    const folder = path.slice(0, -1);
+    const dotGit = (await entriesOf(folder)).get(".git");
+    if (dotGit === undefined) continue;
+    if (dotGit === "dir") {
+      const inside = await entriesOf(`${folder}/.git`);
+      if (!["HEAD", "objects", "refs"].every((name) => inside.has(name))) continue;
+    }
+    nested.push(path);
+  }
+  if (nested.length > 0) {
+    return {
+      reason: "nested_repository",
+      paths: nested,
+      message: `"${nested[0].slice(0, -1)}" is a Git repository of its own, so Discard does not remove it. Delete it in Files if you no longer need it.`,
     };
   }
   return null;
