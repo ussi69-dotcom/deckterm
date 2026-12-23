@@ -650,6 +650,7 @@ import {
   GIT_TOP_UNKNOWN_REASON,
   hardenGitInvocation,
 } from "./git-readonly";
+import { checkDiscard, type DiscardRefusal } from "./git-discard-check";
 import {
   TMUX_REATTACH_BACKOFF_MS,
   planTmuxReattach,
@@ -19639,10 +19640,26 @@ export function createWebApp(
     const tracked: string[] = [];
     // A rename record contributes only its new path: the old one is gone
     // from the index, so `restore --worktree` would reject it.
-    for (const { rawStatus, path } of parseGitStatusPorcelainZ(status.output)
-      .entries) {
+    const { entries } = parseGitStatusPorcelainZ(status.output);
+    for (const { rawStatus, path } of entries) {
       (rawStatus === "??" ? untracked : tracked).push(path);
     }
+    // git restore removes what sits in the way of a file it writes back, so
+    // the route looks first, as the person, and refuses the whole request.
+    // Something that appears in the way between this look and git's own work
+    // is still lost.
+    let refusal: DiscardRefusal | null;
+    try {
+      refusal = await checkDiscard(
+        getFsExecutor(g.git.ctx),
+        g.git.root,
+        g.git.reldir,
+        { tracked: entries.filter(({ rawStatus }) => rawStatus !== "??") },
+      );
+    } catch (err) {
+      return fsErrorResponse(c, err, "Discard refused");
+    }
+    if (refusal) return c.json({ error: "Discard refused", ...refusal }, 409);
     // The counts come from the status read above, before anything changes.
     const discardChange = await beginPanelChange(c, "git.discard", g.rootId, {
       tracked: tracked.length,

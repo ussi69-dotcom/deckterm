@@ -84,6 +84,17 @@ test("a Git panel path call refused for its top folder shows the server's senten
   ).toBe(`Git restore failed: ${message}`);
 });
 
+test("a refused discard shows the server's sentence about what is in the way", () => {
+  const message =
+    '"docs" is a file now, where the folder of "docs/guide.md" has to be. Move or delete it, then discard again.';
+  expect(
+    formatGitError(
+      { error: "Discard refused", reason: "path_in_the_way", paths: ["docs"], message },
+      "Discard failed",
+    ),
+  ).toBe(`Discard refused: ${message}`);
+});
+
 
 // M8: a bare code in `error` (the 429 of a busy root helper) never reaches
 // the person; with the status, a busy server and an ended sign-in are

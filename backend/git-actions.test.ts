@@ -366,6 +366,281 @@ test("discard restores tracked files and deletes untracked ones", async () => {
   expect(await Bun.file(join(repo, "untracked.txt")).exists()).toBe(false);
 });
 
+// `git restore` removes what sits in the place of a file it writes back, or in
+// the place of a folder above it, and exits 0. The route looks first.
+
+// A discard that must be refused: 409 and no audit row of a change. Returns
+// the answer.
+async function refusedDiscard(top: string, paths: string[]): Promise<any> {
+  const changes = () =>
+    queryAudit("action = ? and reason = ?", "git.discard", "change").length;
+  const before = changes();
+  const res = await post("/api/git/discard", { cwd: top, paths, confirm: true });
+  const data = (await res.json()) as any;
+  expect({ status: res.status, error: data.error }).toEqual({
+    status: 409,
+    error: "Discard refused",
+  });
+  expect(changes()).toBe(before);
+  return data;
+}
+
+// What sits at a path itself, without following a link.
+async function kindAt(path: string): Promise<string> {
+  const { lstat } = await import("node:fs/promises");
+  try {
+    const st = await lstat(path);
+    if (st.isDirectory()) return "folder";
+    if (st.isSymbolicLink()) return "link";
+    return st.isFile() ? "file" : "other";
+  } catch {
+    return "nothing";
+  }
+}
+
+// A repository whose folder docs (with the tracked docs/guide.md) was moved to
+// "<name>-moved" beside it.
+async function movedDocsRepo(name: string): Promise<string> {
+  const { rename } = await import("node:fs/promises");
+  const top = await patternRepo(name, ["docs/guide.md", "other.txt"]);
+  await rename(join(top, "docs"), join(allowedRoot, `${name}-moved`));
+  return top;
+}
+
+test("discard is refused when a file sits in the place of the tracked file's folder", async () => {
+  const top = await movedDocsRepo("way-file");
+  await writeFile(join(top, "docs"), "text of its own\n");
+  const data = await refusedDiscard(top, ["docs/guide.md"]);
+  expect(data.reason).toBe("path_in_the_way");
+  expect(data.paths).toEqual(["docs"]);
+  expect(data.message).toBe(
+    '"docs" is a file now, where the folder of "docs/guide.md" has to be. Move or delete it, then discard again.',
+  );
+  // Still the file with its text, so docs/guide.md was not restored either.
+  expect(await readFile(join(top, "docs"), "utf8")).toBe("text of its own\n");
+});
+
+test("discard with one blocked path leaves the other paths of the request alone too", async () => {
+  const top = await movedDocsRepo("way-whole");
+  await writeFile(join(top, "docs"), "text of its own\n");
+  await writeFile(join(top, "other.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  const data = await refusedDiscard(top, ["other.txt", "fresh.txt", "docs/guide.md"]);
+  expect(data.paths).toEqual(["docs"]);
+  expect(await readFile(join(top, "docs"), "utf8")).toBe("text of its own\n");
+  expect(await readFile(join(top, "other.txt"), "utf8")).toBe("changed\n");
+  expect(await readFile(join(top, "fresh.txt"), "utf8")).toBe("fresh\n");
+});
+
+test("discard is refused when a folder with files sits in the place of the tracked file", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("way-folder", ["notes.txt", "deep/notes.txt"]);
+  for (const name of ["notes.txt", "deep/notes.txt"]) {
+    await rm(join(top, name));
+    await mkdir(join(top, name));
+    await writeFile(join(top, name, "mine.txt"), "mine\n");
+  }
+  const data = await refusedDiscard(top, ["notes.txt", "deep/notes.txt"]);
+  expect(data.reason).toBe("path_in_the_way");
+  expect([...data.paths].sort()).toEqual(["deep/notes.txt/", "notes.txt/"]);
+  expect(data.message).toMatch(
+    /^"(deep\/)?notes\.txt" is a folder with something in it now, where a file has to be\. Move or delete it, then discard again\.$/,
+  );
+  for (const name of ["notes.txt", "deep/notes.txt"]) {
+    expect(await readFile(join(top, name, "mine.txt"), "utf8")).toBe("mine\n");
+  }
+});
+
+test("discard is refused when a repository with commits sits in the place of the tracked file", async () => {
+  // git lists the tracked file as changed in type then, not as deleted.
+  const top = await patternRepo("way-repository", ["notes.txt"]);
+  await rm(join(top, "notes.txt"));
+  await git(top, "init", "-b", "main", "notes.txt");
+  const nested = join(top, "notes.txt");
+  await git(nested, "config", "user.email", "test@deckterm.local");
+  await git(nested, "config", "user.name", "DeckTerm Test");
+  await git(nested, "commit", "--allow-empty", "-m", "nested");
+  expect(await git(top, "status", "--porcelain", "--", "notes.txt")).toBe(
+    " T notes.txt\n",
+  );
+  const data = await refusedDiscard(top, ["notes.txt"]);
+  expect(data.paths).toEqual(["notes.txt/"]);
+  expect(await git(nested, "log", "--format=%s")).toBe("nested\n");
+});
+
+test("discard is refused when a link sits in the place of the tracked file's folder", async () => {
+  const { symlink } = await import("node:fs/promises");
+  const top = await movedDocsRepo("way-link");
+  await symlink(join(allowedRoot, "way-link-moved"), join(top, "docs"));
+  const data = await refusedDiscard(top, ["docs/guide.md"]);
+  expect(data.reason).toBe("path_in_the_way");
+  expect(data.paths).toEqual(["docs"]);
+  expect(data.message).toContain('"docs" is a symbolic link now');
+  expect(await kindAt(join(top, "docs"))).toBe("link");
+});
+
+test("discard still restores where nothing would be lost", async () => {
+  const { mkdir, symlink } = await import("node:fs/promises");
+  const top = await patternRepo("way-free", [
+    "gone/deep/file.txt",
+    "kept/file.txt",
+    "empty.txt",
+    "link.txt",
+  ]);
+  // The folder is missing, the file is changed, an empty folder sits in the
+  // place of a file, a link replaced a file (the change being discarded).
+  await rm(join(top, "gone"), { recursive: true });
+  await writeFile(join(top, "kept/file.txt"), "changed\n");
+  await rm(join(top, "empty.txt"));
+  await mkdir(join(top, "empty.txt"));
+  await rm(join(top, "link.txt"));
+  await symlink("kept", join(top, "link.txt"));
+  await mkdir(join(top, "fresh"));
+  await writeFile(join(top, "fresh/file.txt"), "fresh\n");
+  const tracked = ["empty.txt", "gone/deep/file.txt", "kept/file.txt", "link.txt"];
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: [...tracked, "fresh/file.txt"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  for (const name of tracked) {
+    expect(await kindAt(join(top, name))).toBe("file");
+    expect(await readFile(join(top, name), "utf8")).toBe("committed\n");
+  }
+  expect(await kindAt(join(top, "fresh/file.txt"))).toBe("nothing");
+});
+
+test("discard still restores a submodule's pointer when its folder is there or missing", async () => {
+  const { rename } = await import("node:fs/promises");
+  const top = await patternRepo("way-submodule", ["a.txt"]);
+  await git(top, "init", "-b", "main", "sub");
+  const sub = join(top, "sub");
+  await git(sub, "config", "user.email", "test@deckterm.local");
+  await git(sub, "config", "user.name", "DeckTerm Test");
+  await writeFile(join(sub, "s.txt"), "committed\n");
+  await git(sub, "add", ".");
+  await git(sub, "commit", "-m", "sub");
+  await git(top, "add", "sub");
+  await git(top, "commit", "-m", "add sub");
+  await writeFile(join(sub, "s.txt"), "changed\n");
+  const discard = () =>
+    post("/api/git/discard", { cwd: top, paths: ["sub"], confirm: true });
+  expect((await discard()).status).toBe(200);
+  expect(await readFile(join(sub, "s.txt"), "utf8")).toBe("changed\n");
+  await rename(sub, join(allowedRoot, "way-submodule-moved"));
+  expect((await discard()).status).toBe(200);
+  expect(await kindAt(sub)).toBe("folder");
+});
+
+test("discard is refused when the look at a folder is not possible", async () => {
+  if (process.getuid?.() === 0) return; // root may look everywhere
+  const { chmod } = await import("node:fs/promises");
+  const top = await patternRepo("way-unreadable", ["docs/guide.md"]);
+  await rm(join(top, "docs/guide.md"));
+  // Entering and writing stay allowed, listing does not.
+  await chmod(join(top, "docs"), 0o300);
+  try {
+    const res = await post("/api/git/discard", {
+      cwd: top,
+      paths: ["docs/guide.md"],
+      confirm: true,
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "Discard refused", reason: "permission" });
+    expect(await kindAt(join(top, "docs/guide.md"))).toBe("nothing");
+  } finally {
+    await chmod(join(top, "docs"), 0o700);
+  }
+});
+
+// The rule itself, through the direct executor and through the one of per-user
+// isolation. The latter's requests are answered here by the real file helper,
+// run as the test's own account in place of the root helper.
+async function discardChecks() {
+  const { checkDiscard } = await import("./git-discard-check");
+  const { getFsExecutor } = await import("./services/fs-executor");
+  const helper = join(import.meta.dir, "..", "scripts", "broker", "deckterm-fs-helper");
+  const ops: string[] = [];
+  const brokerExecFn = (async (opts: { stdin: string }) => {
+    ops.push(JSON.parse(opts.stdin).op);
+    const proc = Bun.spawn(["python3", helper], {
+      stdin: Buffer.from(opts.stdin),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { stdout, stderr, code };
+  }) as unknown as typeof import("./services/broker-client").brokerExec;
+  const executors = [
+    getFsExecutor({ kind: "legacy" }),
+    getFsExecutor(
+      { kind: "brokered", uid: 1, gid: 1, osUsername: "ada" },
+      { brokerExecFn },
+    ),
+  ];
+  return { checkDiscard, executors, ops };
+}
+
+test("checkDiscard finds what is in the way, the same with and without per-user isolation", async () => {
+  const { mkdir, symlink } = await import("node:fs/promises");
+  const { checkDiscard, executors, ops } = await discardChecks();
+  const top = join(allowedRoot, "way-rule");
+  await mkdir(join(top, "real/below"), { recursive: true });
+  await mkdir(join(top, "real/empty"));
+  await writeFile(join(top, "real/file"), "x");
+  await writeFile(join(top, "real/below/x"), "x");
+  await symlink("real", join(top, "link"));
+  const cases: Array<[rawStatus: string, path: string, blocking: string[]]> = [
+    // A folder part that is a file or a link, at any depth.
+    [" D", "real/file/a", ["real/file"]],
+    [" D", "real/file/a/b", ["real/file"]],
+    [" D", "link/below/a", ["link"]],
+    ["AD", "link/a", ["link"]],
+    // Missing folder parts, or a free place in a real folder.
+    [" D", "gone/a/b", []],
+    [" D", "real/a", []],
+    [" M", "real/file", []],
+    // A folder at the path itself: only in the place of a file.
+    [" D", "real/below", ["real/below/"]],
+    ["MD", "real/below", ["real/below/"]],
+    [" T", "real/below", ["real/below/"]],
+    [" D", "real/empty", []],
+    [" M", "real/below", []],
+    // A link at the path itself is the change being discarded.
+    [" T", "link", []],
+    // Nothing git would write back: gone from the index, or unmerged.
+    ["D ", "real/below", []],
+    ["UD", "real/file/a", []],
+    ["DD", "real/file/a", []],
+    ["AA", "real/file/a", []],
+  ];
+  for (const fx of executors) {
+    for (const [rawStatus, path, blocking] of cases) {
+      const refusal = await checkDiscard(fx, allowedRoot, "way-rule", {
+        tracked: [{ rawStatus, path }],
+      });
+      expect({
+        brokered: fx.brokered,
+        rawStatus,
+        path,
+        blocking: refusal?.paths ?? [],
+      }).toEqual({ brokered: fx.brokered, rawStatus, path, blocking });
+      expect(refusal?.reason).toBe(blocking.length ? "path_in_the_way" : undefined);
+    }
+    // Two files below one blocking file name it once.
+    const twice = await checkDiscard(fx, allowedRoot, "way-rule", {
+      tracked: ["real/file/a", "real/file/b"].map((path) => ({ rawStatus: " D", path })),
+    });
+    expect(twice?.paths).toEqual(["real/file"]);
+  }
+  expect(new Set(ops)).toEqual(new Set(["list"]));
+});
+
 test("commit --amend rewrites the last message", async () => {
   await writeFile(join(repo, "a.txt"), "three\n");
   await post("/api/git/stage", { cwd: repo, paths: ["a.txt"] });
