@@ -540,6 +540,55 @@ test("log lists the history of a file whose name holds two dots, and still refus
   }
 });
 
+test("log answers a failed git call as a failure, not as an empty history", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = join(allowedRoot, "history-broken");
+  await git(allowedRoot, "init", "-b", "main", "history-broken");
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  await writeFile(join(top, "a.txt"), "x\n");
+  await git(top, "add", "a.txt");
+  await git(top, "commit", "-m", "one");
+  const plain = join(allowedRoot, "history-no-repository");
+  await mkdir(plain);
+  const expectFailure = async (cwd: string, message: string) => {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/log?cwd=${encodeURIComponent(cwd)}`,
+      ),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as any;
+    expect(body.error).toBe("Git log failed");
+    expect(body.message).toContain(message);
+    expect(body.commits).toBeUndefined();
+  };
+  // The branch names a commit that is not there.
+  const branchFile = join(top, ".git", "refs", "heads", "main");
+  await writeFile(branchFile, `${"1".repeat(40)}\n`);
+  await expectFailure(top, "bad object HEAD");
+  // The branch file does not hold a commit at all: git status still answers
+  // there, and it does not say that there are no commits.
+  await writeFile(branchFile, "damaged\n");
+  await expectFailure(top, "appears to be broken");
+  await expectFailure(plain, "not a git repository");
+});
+
+test("log in a repository with no commit yet is an empty history", async () => {
+  const top = join(allowedRoot, "history-fresh");
+  await git(allowedRoot, "init", "-b", "main", "history-fresh");
+  await writeFile(join(top, "a.txt"), "x\n");
+  for (const params of [{ cwd: top }, { cwd: top, path: "a.txt" }]) {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/log?${new URLSearchParams(params as Record<string, string>)}`,
+      ),
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ commits: [], cwd: top });
+  }
+});
+
 test("show resolves INDEX (staged) content", async () => {
   await writeFile(join(repo, "a.txt"), "staged-content\n");
   await post("/api/git/stage", { cwd: repo, paths: ["a.txt"] });

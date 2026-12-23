@@ -18065,6 +18065,20 @@ export function createWebApp(
     return runGit(at, args, undefined, GIT_PROBE_ENV);
   }
 
+  // Whether git says that the current branch has no commit yet. Asked through
+  // the header of the porcelain status, which git never translates and which
+  // the root helper allows. A branch that is there but damaged gets another
+  // header or a failed status, and so reads as false.
+  async function gitHasNoCommitYet(git: GitCwd): Promise<boolean> {
+    const status = await runGit(
+      git,
+      ["status", "--porcelain", "-b"],
+      undefined,
+      GIT_PROBE_ENV,
+    );
+    return status.ok && status.output.startsWith("## No commits yet on ");
+  }
+
   // The optional top folder a path call names (`gitTop`, see gitCwdAtTop):
   // absent or null is "not given"; any other value but a string is refused.
   function readSeenGitTop(
@@ -19322,7 +19336,16 @@ export function createWebApp(
         "--",
       ];
       if (path) args.push(...gitPathspecs(g.git.ctx.kind, [path]));
-      const { output } = await runGit(g.git, args);
+      const { ok, output, stderr } = await runGit(g.git, args);
+      if (!ok) {
+        // git log fails in a repository that has no commit yet; that is an
+        // empty history. Any other failure is answered as one.
+        if (await gitHasNoCommitYet(g.git)) return c.json({ commits: [], cwd });
+        return c.json(
+          { error: "Git log failed", message: stderr.trim() || "git failed" },
+          400,
+        );
+      }
 
       const commits = output
         .trim()
