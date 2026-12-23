@@ -650,7 +650,11 @@ import {
   GIT_TOP_UNKNOWN_REASON,
   hardenGitInvocation,
 } from "./git-readonly";
-import { checkDiscard, type DiscardRefusal } from "./git-discard-check";
+import {
+  checkDiscard,
+  entriesToDiscard,
+  type DiscardRefusal,
+} from "./git-discard-check";
 import {
   TMUX_REATTACH_BACKOFF_MS,
   planTmuxReattach,
@@ -19640,7 +19644,12 @@ export function createWebApp(
     const tracked: string[] = [];
     // A rename record contributes only its new path: the old one is gone
     // from the index, so `restore --worktree` would reject it.
-    const { entries } = parseGitStatusPorcelainZ(status.output);
+    // An untracked file asked for by its own path is only removed: the
+    // tracked files that status lists below its name are not touched.
+    const entries = entriesToDiscard(
+      paths,
+      parseGitStatusPorcelainZ(status.output).entries,
+    );
     for (const { rawStatus, path } of entries) {
       (rawStatus === "??" ? untracked : tracked).push(path);
     }

@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { FsExecError, type DirEntry, type FsExecutor } from "./services/fs-executor";
 
 /**
@@ -28,6 +29,42 @@ type Kind = DirEntry["kind"];
  */
 function canBeRestored(rawStatus: string): boolean {
   return rawStatus[0] !== "D" && rawStatus !== "AA" && !rawStatus.includes("U");
+}
+
+/**
+ * The status entries a discard acts on. A requested path that is exactly an
+ * untracked file or link means "remove this one": git also lists the tracked
+ * entries below that path (docs/guide.md for a file named docs that sits in
+ * the folder's place), but nobody asked to restore those. They stay only when
+ * another requested path names them or a folder above them. A path that
+ * cannot be compared with the listed ones (an absolute one, or one that leads
+ * out of the top folder) counts as naming everything, so nothing is left out.
+ */
+export function entriesToDiscard<Entry extends { rawStatus: string; path: string }>(
+  requested: string[],
+  entries: Entry[],
+): Entry[] {
+  // Status ends an untracked folder with a slash.
+  const files = new Set(
+    entries
+      .filter(({ rawStatus, path }) => rawStatus === "??" && !path.endsWith("/"))
+      .map(({ path }) => path),
+  );
+  const alone = requested.filter((path) => files.has(path));
+  if (alone.length === 0) return entries;
+  const others = requested
+    .filter((path) => !files.has(path))
+    .map((path) => posix.normalize(path).replace(/\/+$/, ""));
+  // An absolute path of slashes only is "" here.
+  if (others.some((path) => path === "" || /^(\/|\.$|\.\.(\/|$))/.test(path))) {
+    return entries;
+  }
+  return entries.filter(
+    ({ rawStatus, path }) =>
+      rawStatus === "??" ||
+      !alone.some((file) => path.startsWith(`${file}/`)) ||
+      others.some((other) => path === other || path.startsWith(`${other}/`)),
+  );
 }
 
 /**

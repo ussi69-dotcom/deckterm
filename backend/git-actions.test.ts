@@ -554,6 +554,119 @@ test("discard is refused when the look at a folder is not possible", async () =>
   }
 });
 
+test("discard of an untracked file in the place of a tracked folder removes only that file", async () => {
+  const top = await movedDocsRepo("way-remove");
+  await writeFile(join(top, "docs"), "text of its own\n");
+  // The panel sends the path as status listed it.
+  const status = await getGit("/api/git/status", { cwd: top });
+  const listed = ((await status.json()) as any).files.filter((f: any) => f.status === "??");
+  expect(listed.map((f: any) => f.path)).toEqual(["docs"]);
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: [listed[0].path],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({
+    ok: true,
+    discarded: { tracked: [], untracked: ["docs"] },
+  });
+  expect(await kindAt(join(top, "docs"))).toBe("nothing");
+  expect(await git(top, "status", "--porcelain")).toBe(" D docs/guide.md\n");
+  // Nothing is in the way any more.
+  const restored = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["docs/guide.md"],
+    confirm: true,
+  });
+  expect(restored.status).toBe(200);
+  expect(await readFile(join(top, "docs/guide.md"), "utf8")).toBe("committed\n");
+});
+
+test("discard of an untracked link in the place of a tracked folder removes only the link", async () => {
+  const { symlink } = await import("node:fs/promises");
+  const top = await movedDocsRepo("way-remove-link");
+  const target = join(allowedRoot, "way-remove-link-moved");
+  await symlink(target, join(top, "docs"));
+  await writeFile(join(top, "other.txt"), "changed\n");
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["docs", "other.txt"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as any).discarded).toEqual({
+    tracked: ["other.txt"],
+    untracked: ["docs"],
+  });
+  expect(await kindAt(join(top, "docs"))).toBe("nothing");
+  expect(await readFile(join(target, "guide.md"), "utf8")).toBe("committed\n");
+  expect(await readFile(join(top, "other.txt"), "utf8")).toBe("committed\n");
+});
+
+test("discard of a blocking file together with what it blocks is still refused as a whole", async () => {
+  const top = await movedDocsRepo("way-both");
+  await writeFile(join(top, "docs"), "text of its own\n");
+  await writeFile(join(top, "other.txt"), "changed\n");
+  for (const paths of [["docs", "docs/guide.md"], ["."], ["docs", "."]]) {
+    const data = await refusedDiscard(top, paths);
+    expect({ paths, reason: data.reason, blocking: data.paths }).toEqual({
+      paths,
+      reason: "path_in_the_way",
+      blocking: ["docs"],
+    });
+    expect(await readFile(join(top, "docs"), "utf8")).toBe("text of its own\n");
+    expect(await readFile(join(top, "other.txt"), "utf8")).toBe("changed\n");
+  }
+});
+
+test("discard of an untracked folder by its path removes the files in it, as before", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("way-untracked-folder", ["a.txt"]);
+  for (const path of ["fresh", "fresh/"]) {
+    await mkdir(join(top, "fresh/deep"), { recursive: true });
+    await writeFile(join(top, "fresh/deep/file.txt"), "fresh\n");
+    const res = await post("/api/git/discard", { cwd: top, paths: [path], confirm: true });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).discarded).toEqual({
+      tracked: [],
+      untracked: ["fresh/"],
+    });
+    expect(await kindAt(join(top, "fresh"))).toBe("nothing");
+  }
+});
+
+test("entriesToDiscard leaves out only what lies below an untracked file asked for by itself", async () => {
+  const { entriesToDiscard } = await import("./git-discard-check");
+  const entries = [
+    { rawStatus: " D", path: "docs/guide.md" },
+    { rawStatus: " D", path: "docs/deep/a.md" },
+    { rawStatus: " M", path: "docs2/b.md" },
+    { rawStatus: "??", path: "docs" },
+  ];
+  const kept = (paths: string[], from = entries) =>
+    entriesToDiscard(paths, from).map((entry) => entry.path);
+  const all = entries.map((entry) => entry.path);
+  expect(kept(["docs", "docs2"])).toEqual(["docs2/b.md", "docs"]);
+  // Another path of the request names an entry, or a folder above it.
+  expect(kept(["docs", "docs/guide.md", "docs2"])).toEqual(["docs/guide.md", "docs2/b.md", "docs"]);
+  expect(kept(["docs", "./docs//deep/", "docs2"])).toEqual(["docs/deep/a.md", "docs2/b.md", "docs"]);
+  for (const other of [".", "./", "docs/", "/somewhere/repo/docs", "../repo"]) {
+    expect({ other, kept: kept(["docs", other]) }).toEqual({ other, kept: all });
+  }
+  // A folder is no file, and a tracked entry of the very same path stays.
+  const folder = [
+    { rawStatus: "D ", path: "fresh" },
+    { rawStatus: "??", path: "fresh/" },
+  ];
+  expect(kept(["fresh"], folder)).toEqual(["fresh", "fresh/"]);
+  const same = [
+    { rawStatus: "D ", path: "notes.txt" },
+    { rawStatus: "??", path: "notes.txt" },
+  ];
+  expect(kept(["notes.txt"], same)).toEqual(["notes.txt", "notes.txt"]);
+});
+
 // The rule itself, through the direct executor and through the one of per-user
 // isolation. The latter's requests are answered here by the real file helper,
 // run as the test's own account in place of the root helper.
