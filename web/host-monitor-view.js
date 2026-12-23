@@ -340,8 +340,6 @@
     // the newest answer that names them: their lines stay while it cannot say.
     let extras;
     let volumes;
-    // The kinds of sensors that were seen since opening.
-    let sensorKinds;
     // Which of data.GROUP_PANELS is shown, and the families the history has.
     let groupChoice;
     let families;
@@ -409,7 +407,6 @@
       readsEngines = false;
       extras = [];
       volumes = [];
-      sensorKinds = [];
       groupChoice = "processors";
       families = [];
       calledSeries = null;
@@ -442,7 +439,6 @@
         ports: readsEngines ? data.enginePorts(summary, runs) : null,
         extras,
         volumes,
-        kinds: sensorKinds,
         groups: summary?.groups ? { panel: groupsPanel(), families } : null,
       });
     // The lines that a later summary may bring.
@@ -491,7 +487,6 @@
       readsEngines = data.readsEngines(next, readsEngines);
       extras = data.extraPanels(next);
       volumes = next.volumes?.list ?? volumes;
-      sensorKinds = data.sensorKinds(next, sensorKinds);
       placePanel(data.ENGINE_PANEL, readsEngines, ui.gpuPanels, "gpus.power");
       for (const panel of data.EXTRA_PANELS) placePanel(panel, extras.includes(panel), ui.extraPanels, "host.load");
       families = next.groups?.recorded.map(({ family }) => family) ?? families;
@@ -967,6 +962,12 @@
       leavePlace(entry.el, neighbour);
       dropPanel(entry);
       entry.el.remove();
+    }
+
+    // The cards' tiles and the holders are only hidden; the first chart there is gets
+    // the keyboard then.
+    function leaveCards(el) {
+      leavePlace(el, ui.view.dataset.cards === "none" ? "host.cpu" : "gpus.util");
     }
 
     // What an element that goes for good takes with it: the enlarged chart in it, and
@@ -1574,8 +1575,13 @@
     function drawPlaces() {
       const none = ui.view.dataset.cards === "none";
       const serverEnlarged = enlarged !== null && data.isServerPanel(data.panelForSeries(enlarged));
-      ui.tileRow.hidden = none || enlarged !== null;
-      ui.holders.hidden = ui.tileRow.hidden || ui.rows.size === 0;
+      const noTiles = none || enlarged !== null;
+      const noHolders = noTiles || ui.rows.size === 0;
+      // Before they are hidden: a browser may take the focus away with that.
+      if (noTiles) leaveCards(ui.tileRow);
+      if (noHolders) leaveCards(ui.holders);
+      ui.tileRow.hidden = noTiles;
+      ui.holders.hidden = noHolders;
       ui.compareToggle.hidden = ui.compared === null;
       ui.compareToggle.setAttribute("aria-expanded", String(compareOpen));
       ui.compare.hidden = ui.compareToggle.hidden || !compareOpen;
@@ -1749,6 +1755,8 @@
     function drawHolders() {
       const holders = summary?.holders;
       const next = data.holderRows(holders);
+      // The list goes with its last row, which may have the keyboard.
+      if (next.length === 0) leaveCards(ui.holders);
       const rows = arrange(ui.holderList, ui.rows, next.map(({ id }) => id), buildHolderRow);
       // Nothing says that the pointer left a row that is gone.
       if (!ui.rows.has(pointedHolder)) pointedHolder = null;

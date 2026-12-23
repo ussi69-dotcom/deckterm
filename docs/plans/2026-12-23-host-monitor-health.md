@@ -60,7 +60,7 @@ What was built:
   "Who uses the server". From top to bottom: a sentence per software array and one for the memory's errors, the table
   "Temperatures" (now, the limit, how far it is), and two charts, "Temperatures" and "Pressure", side by side and below
   720 px one under the other. It is there only while the summary carries `health`; without it none of its lines is asked for.
-- **Its texts and figures** are pure functions in `web/host-monitor-data.js`: `healthFacts`, `sensorRows`, `sensorKinds` and
+- **Its texts and figures** are pure functions in `web/host-monitor-data.js`: `healthFacts`, `sensorRows` and
   `HEALTH_PANELS`, beside the panels that were there.
 - **Five more kinds of concern** have their sentences for the first line and for "Events". On the first line the sentence of
   every kind the page knows is a button that leads to its part, with the outline of a toolbar figure's jump and the
@@ -71,7 +71,8 @@ Decisions:
 - **Each kind names its part** in `CONCERN_TEXTS` (`panel`): the five new ones this panel; a hot card, a card that is gone and
   a silent reader the cards' tiles; a full filesystem "Disk space"; low memory "Server memory"; an engine that waits
   "Holders". Where the part is not there or is hidden, the sentence is plain text. The keyboard goes to the button of a
-  chart's panel, and to the tiles, the holders and this panel themselves.
+  chart's panel, and to the tiles, the holders and this panel themselves. When the tiles or the holders are
+  hidden while the keyboard is in them, it goes on to the first chart there is.
 - **"In order" is said only of an array known to run with all its devices.** One that runs without a known count of missing
   devices is "running": RAID 0 and linear can miss none and read "RAID 0, 4 devices, running"; at another level the count
   that is not known stays "n/a of 2 devices". One that does not run is "not running" whatever the count is, and the state is
@@ -80,10 +81,11 @@ Decisions:
 - **Every line of the two charts has a colour of its own** from the cards' set and keeps its dash as a second sign; the legend
   shows both. A line's look goes by its place among all lines its chart can have, so a kind of sensor keeps it when
   another one comes or goes.
-- **A row is marked by the rule of the concern**: at most 5 °C under its limit, with a sign, strong text and the word "close";
+- **A row is marked by the rule of the concern**: at most 5 °C under its limit, by the figures the summary carries, with a sign, strong text and the word "close";
   at or past it the row says "reached". The rest is rounded up to whole degrees.
-- **The temperature chart has a line only for a kind with a sensor.** A kind that was seen keeps its line while its sensor cannot
-  be read. Chips of no known kind are in the table and in no chart, as they have no series.
+- **All three kinds of temperatures and all five of pressure are asked for while the panel is there**, whichever sensors there are
+  now, so a device that is gone still has its line in the range. A line the answer brings without any value is left out of
+  the chart and its legend. Chips of no known kind are in the table and in no chart, as they have no series.
 - **The pressure axis ends at 10 % at least and at 100 % at most**: a fraction of a percent does not fill the chart. Below ten a
   figure has one decimal, and a trace reads "under 0.1%".
 - **An unknown part**: arrays or memory errors that are null read "n/a"; no array at all is not mentioned; a reading marked

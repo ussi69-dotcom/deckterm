@@ -47,7 +47,6 @@ import {
   resolutionText,
   runBand,
   runRows,
-  sensorKinds,
   sensorRows,
   shareOfRange,
   stateLine,
@@ -2115,6 +2114,7 @@ describe("the server's health", () => {
       },
     });
   const texts = (overrides) => healthFacts(told(overrides)).map(({ text }) => text);
+  const TEMP_KEYS = ["health.temp.cpu", "health.temp.nvme", "health.temp.nic"];
   const PRESSURE_KEYS = [
     "health.pressure.cpu.some", "health.pressure.memory.some", "health.pressure.memory.full", "health.pressure.io.some", "health.pressure.io.full",
   ];
@@ -2137,21 +2137,25 @@ describe("the server's health", () => {
     );
   });
 
-  test("their keys: a line per kind that has a sensor, and five of the pressure", () => {
-    const keys = (kinds) => {
-      const all = keysFor({ mode: "cards", cards: [], extras: HEALTH_PANELS, kinds });
-      return [all["host.health.temp"], all["host.health.pressure"]];
-    };
-    expect(keys(["cpu", "nvme"])).toEqual([["health.temp.cpu", "health.temp.nvme"], PRESSURE_KEYS]);
-    expect(keys([])[0]).toEqual([]);
+  test("their keys: all three kinds of sensors, whichever there are now, and five of the pressure", () => {
+    const all = keysFor({ mode: "cards", cards: [], extras: HEALTH_PANELS });
+    expect([all["host.health.temp"], all["host.health.pressure"]]).toEqual([TEMP_KEYS, PRESSURE_KEYS]);
     expect(keysFor({ mode: "cards", cards: [0] })).not.toHaveProperty(["host.health.temp"]);
   });
 
-  test("a kind that was seen keeps its line while its sensor cannot be read", () => {
-    expect(sensorKinds(told())).toEqual(["cpu", "nvme"]);
-    expect(sensorKinds(told({ temperatures: [sensor("nic-0", "nic", "Network card 1", 55)] }), ["nvme"])).toEqual(["nvme", "nic"]);
-    expect(sensorKinds(summary({ health: null }), ["cpu"])).toEqual(["cpu"]);
-    expect(sensorKinds(summary())).toEqual([]);
+  test("a line for what has a value in the range, also of a kind that is gone now; none for the rest", () => {
+    const shown = (panel, keys, series) => {
+      const options = { keys, history: { t: [0, 60], stepS: 60, series }, summary: told({ temperatures: SENSORS.slice(0, 2) }), mode: "cards" };
+      const legend = legendFor(panel, options);
+      expect(chartInput(panel, options).series.map(({ key }) => key)).toEqual(legend.map(({ key }) => key));
+      return legend.map(({ label, text }) => [label, text]);
+    };
+    const temps = [line("health.temp.cpu", [50, 55]), line("health.temp.nvme", [40, null]), line("health.temp.nic", [null, null])];
+    expect(shown(TEMPS, TEMP_KEYS, temps)).toEqual([["Hottest processor", "65 °C"], ["Hottest NVMe device", "n/a"]]);
+    // Zero is a value.
+    const waited = PRESSURE_KEYS.map((key, place) => line(key, place === 1 ? [0, 0] : [null, null]));
+    expect(shown(PRESSURE, PRESSURE_KEYS, waited)).toEqual([["Memory, some", "0.4%"]]);
+    expect(shown(TEMPS, TEMP_KEYS, TEMP_KEYS.map((key) => line(key, [null, null])))).toEqual([]);
   });
 
   test("an array in one sentence: how many of its devices, and what it does", () => {
@@ -2223,6 +2227,9 @@ describe("the server's health", () => {
     const near = (celsius, limitC) => rows(sensor("a", "cpu", "CPU 1", celsius, limitC)).map(({ room, near: close }) => [room, close])[0];
     expect(near(85, 90)).toEqual(["close, 5 °C left", true]);
     expect(near(84.9, 90)).toEqual(["6 °C left", false]);
+    // By the figures the summary carries, as the server does: they are rounded there.
+    expect(near(75, 80)).toEqual(["close, 5 °C left", true]);
+    expect(near(74.9, 80)).toEqual(["6 °C left", false]);
     expect(near(89.8, 90)).toEqual(["close, 1 °C left", true]);
     expect(near(90, 90)).toEqual(["reached", true]);
     expect(near(95, 90)).toEqual(["reached", true]);

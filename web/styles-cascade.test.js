@@ -1226,19 +1226,48 @@ test("the room for what stays on top belongs to what is scrolled to, never to th
   expect(margins.flatMap(({ selectors }) => selectors).filter((selector) => /monitor-(bar|look$|range|quiet|confirm|mode)/.test(selector))).toEqual([]);
 });
 
+// The room above a part of the Monitor's content when it is scrolled to, from every
+// rule that fits it: the heaviest selector wins, and of two as heavy the later one.
+// parts: its classes and attributes, written as in a selector.
+function roomAbove(parts) {
+  const around = [".host-monitor-view", ".host-monitor-content"];
+  const simple = /\.[\w-]+|\[[^\]]+\]|^[a-z]+/g;
+  const fits = (compound, own) => {
+    const without = [...compound.matchAll(/:not\(([^)]*)\)/g)].map(([, inner]) => inner);
+    const wanted = compound.replace(/:not\([^)]*\)/g, "").match(simple) ?? [];
+    return wanted.every((part) => own.includes(part)) && !without.some((inner) => fits(inner, own));
+  };
+  let best = { weight: -1, room: undefined };
+  for (const { media, selectors, decls } of rules) {
+    const room = decls["scroll-margin-top"] ?? decls["scroll-margin"]?.split(" 0 ")[0];
+    if (media !== null || room === undefined) continue;
+    for (const selector of selectors) {
+      const compounds = selector.split(" ");
+      const own = compounds.pop();
+      if (!fits(own, parts) || !compounds.every((compound) => fits(compound, around))) continue;
+      // What is in :not() counts as well; an element's name only breaks a tie of the rest.
+      const weight = (selector.match(/\.[\w-]+|\[[^\]]+\]/g) ?? []).length + (/^[a-z]/.test(own) ? 0.1 : 0);
+      if (weight >= best.weight) best = { weight, room };
+    }
+  }
+  return best.room;
+}
+
 test("the cards and the holders: a jump to them ends as at a panel, with the same outline", () => {
+  const room = roomAbove([".host-monitor-panel"]);
+  expect(room).toBe("calc(var(--host-monitor-top, 96px) + var(--space-3))");
+  // What takes the focus and is no part to jump to has the bare height.
+  expect(roomAbove([".host-monitor-holder", "[tabindex]"])).toBe("var(--host-monitor-top, 96px)");
+  expect(roomAbove([".host-monitor-look-list", "[tabindex]"])).toBeUndefined();
   for (const part of [".host-monitor-tiles", ".host-monitor-holders"]) {
-    expect(resolve(`.host-monitor-content ${part}`, "scroll-margin-top")).toBe(resolve(".host-monitor-panel", "scroll-margin").split(" 0 ")[0]);
+    expect({ part, room: roomAbove([part, "[tabindex]"]) }).toEqual({ part, room });
     expect(resolve(`${part}.is-called`, "outline")).toBe(resolve(".host-monitor-panel.is-called", "outline"));
   }
 });
 
 test("the server's health: a jump ends as at every panel, and its sentence on top scrolls nothing", () => {
-  const panel = '.host-monitor-panel[data-series="host.health"]';
-  expect(resolve(`.host-monitor-content ${panel}`, "scroll-margin-top")).toBe(
-    resolve(".host-monitor-panel", "scroll-margin").split(" 0 ")[0],
-  );
-  expect(resolve(".host-monitor-content .host-monitor-look-open", "scroll-margin-top")).toBe("0");
+  expect(roomAbove([".host-monitor-panel", '[data-series="host.health"]', "[tabindex]"])).toBe(roomAbove([".host-monitor-panel"]));
+  expect(roomAbove(["button", ".host-monitor-look-open"])).toBe("0");
   const narrow = containerRules("host-monitor").filter(({ maxWidth }) => maxWidth === 719);
   const at = (selector, prop) => narrow.filter((rule) => rule.selectors.includes(selector) && prop in rule.decls).at(-1)?.decls[prop];
   expect(at(".host-monitor-look-open", "min-height")).toBe("44px");

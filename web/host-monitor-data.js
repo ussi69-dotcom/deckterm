@@ -261,10 +261,9 @@
   // "summary" (one line for all) or the index of one card. cards: the indexes
   // this host has. ports: the engines' (enginePorts), when engines are read.
   // extras: the panels of extraPanels; volumes: the filesystems with a line.
-  // kinds: the kinds of sensors with a line (sensorKinds).
   // groups: { panel, families }, the chosen one of GROUP_PANELS and the families
   // the history has, when the server says who uses it.
-  function keysFor({ mode, cards, ports = null, extras = [], volumes = [], kinds = [], groups = null }) {
+  function keysFor({ mode, cards, ports = null, extras = [], volumes = [], groups = null }) {
     const shown = mode === "cards" ? cards : [mode];
     const keysOf = (panel) => {
       if (isServerPanel(panel)) return [panel.series];
@@ -273,7 +272,7 @@
       return shown.map((index) => cardKey(panel, index));
     };
     const keys = Object.fromEntries(PANELS.map((panel) => [panel.series, keysOf(panel)]));
-    for (const panel of extras) keys[panel.series] = panel.keys(volumes, kinds);
+    for (const panel of extras) keys[panel.series] = panel.keys(volumes);
     if (groups) keys[groups.panel.series] = groups.panel.keys(groups.families);
     if (ports) keys[ENGINE_PANEL.series] = ports.map((port) => `engine.${port}.out`);
     return keys;
@@ -343,6 +342,12 @@
   }
 
   const lineOf = (history, key) => history?.series.find((line) => line.key === key) ?? null;
+
+  // Did the answer bring the line without any value?
+  function isEmptyLine(history, key) {
+    const line = lineOf(history, key);
+    return line !== null && line.avg.every((value) => known(value) === null);
+  }
 
   function valueAt(history, key, index) {
     return known(lineOf(history, key)?.avg[index]);
@@ -528,8 +533,9 @@
     }),
   ];
 
-  // The part of the server's health, and its two charts. A line per kind of sensor
-  // that has one of its own in the history: the hottest of that kind.
+  // The part of the server's health, and its two charts. A line per kind of sensor:
+  // the hottest of that kind. Every line is asked for, as a kind that is gone now may
+  // have been there in the range; one without a value in it is not drawn.
   const HEALTH_SERIES = "host.health";
   // Two parts that are no panel: the cards' tiles, and the holders with their engines.
   const CARDS_PLACE = "cards";
@@ -546,12 +552,6 @@
   function hottestOf(summary, kinds) {
     const told = sensorsNow(summary).filter(({ kind, celsius }) => kinds.includes(kind) && known(celsius) !== null);
     return told.reduce((most, sensor) => (most === null || sensor.celsius > most.celsius ? sensor : most), null);
-  }
-
-  // The kinds with a line: those of now and, while a sensor cannot be read, those before.
-  function sensorKinds(summary, before = []) {
-    const now = sensorsNow(summary).map(({ kind }) => kind);
-    return SENSOR_LINES.map(({ kind }) => kind).filter((kind) => now.includes(kind) || before.includes(kind));
   }
 
   const PRESSURE_LINES = [
@@ -579,7 +579,7 @@
       emptyTop: 100,
       ownColours: true,
       labels: labelsOf(SENSOR_LINES.map((line) => ({ ...line, key: sensorKey(line) }))),
-      keys: (_volumes, kinds) => SENSOR_LINES.filter(({ kind }) => kinds.includes(kind)).map(sensorKey),
+      keys: () => SENSOR_LINES.map(sensorKey),
       told: toldHealth,
       now: (summary) => {
         const hottest = hottestOf(summary, SENSOR_LINES.map(({ kind }) => kind));
@@ -749,7 +749,8 @@
   // HEALTH_PANELS and of GROUP_PANELS.
   function linesOf(panel, { keys, history, summary, runs, volumes }) {
     if (panel === ENGINE_PANEL) return engineLines({ keys, history, summary, runs });
-    if (EXTRA_AND_HEALTH.includes(panel)) return extraLines(panel, { keys, volumes });
+    if (HEALTH_PANELS.includes(panel)) return extraLines(panel, { keys: keys.filter((key) => !isEmptyLine(history, key)), volumes });
+    if (EXTRA_PANELS.includes(panel)) return extraLines(panel, { keys, volumes });
     if (Object.values(GROUP_PANELS).includes(panel)) return groupLines({ keys, history, summary });
     return keys.map((key) => {
       const card = /^gpu\.(\d+)\./.exec(key);
@@ -1214,7 +1215,8 @@
     return facts;
   }
 
-  // This close to its limit a sensor is marked; the server calls it a concern then.
+  // This close to its limit a sensor is marked; the server calls it a concern then. By
+  // the figures of the summary as they are, which both go by.
   const CLOSE_C = 5;
   const isClose = ({ celsius, limitC }) => known(celsius) !== null && known(limitC) !== null && celsius >= limitC - CLOSE_C;
 
@@ -2524,7 +2526,6 @@
     resolutionText,
     runBand,
     runRows,
-    sensorKinds,
     sensorRows,
     shareOfRange,
     stateLine,

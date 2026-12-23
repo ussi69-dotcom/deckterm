@@ -3781,8 +3781,8 @@ describe("the server's health", () => {
   // Of the requests from that one on: they are too many keys for one request.
   const askedFrom = (page, first = 0) => page.state.asked.slice(first).flatMap(([, keys]) => keys).filter((key) => key.startsWith("health."));
   const KEYS = [
-    "health.temp.cpu", "health.temp.nvme", "health.pressure.cpu.some", "health.pressure.memory.some", "health.pressure.memory.full",
-    "health.pressure.io.some", "health.pressure.io.full",
+    "health.temp.cpu", "health.temp.nvme", "health.temp.nic", "health.pressure.cpu.some", "health.pressure.memory.some",
+    "health.pressure.memory.full", "health.pressure.io.some", "health.pressure.io.full",
   ];
   const enlarge = (page, series) => page.panel(series).find("host-monitor-enlarge")[0];
 
@@ -3802,8 +3802,8 @@ describe("the server's health", () => {
     expect(page.all("sensor").map((el) => el.dataset.near)).toEqual(["false", "true"]);
     expect(page.one("sensors-table").getAttribute("aria-label")).toBe("Temperatures");
     expect(askedFrom(page)).toEqual(KEYS);
-    expect(page.chartOf(TEMP).inputs.at(-1).series.map(({ key }) => key)).toEqual(KEYS.slice(0, 2));
-    expect(page.chartOf(PRESSURE).inputs.at(-1).series.map(({ key }) => key)).toEqual(KEYS.slice(2));
+    expect(page.chartOf(TEMP).inputs.at(-1).series.map(({ key }) => key)).toEqual(KEYS.slice(0, 3));
+    expect(page.chartOf(PRESSURE).inputs.at(-1).series.map(({ key }) => key)).toEqual(KEYS.slice(3));
     const value = (series) => page.panel(series).find("host-monitor-panel-value")[0].textContent;
     expect([value(TEMP), value(PRESSURE)]).toEqual(["Hottest 81 °C · NVMe nvme1", "Highest 12% · Processors"]);
     expect(page.panel(PRESSURE).find("host-monitor-sentence")[0].textContent).toStartWith("Pressure is the share of the time");
@@ -3845,18 +3845,32 @@ describe("the server's health", () => {
     expect(first.find("host-monitor-health-mark")[0].getAttribute("aria-hidden")).toBe("true");
     expect(marks()).toEqual(["true", "false", "false"]);
     expect(rows(page)).toEqual([["CPU 1", "n/a", "100 °C", "n/a"]]);
-    // The line of the device whose sensor is gone stays, its value is not known.
+    // The lines stay, the values of now are not known.
     const values = page.panel(TEMP).find("host-monitor-legend-value").map((el) => el.textContent);
-    expect(values).toEqual(["n/a", "n/a"]);
+    expect(values).toEqual(["n/a", "n/a", "n/a"]);
     expect(page.panel(PRESSURE).find("host-monitor-panel-value")[0].textContent).toBe("n/a");
   });
 
   test("a server without a sensor has no table, and its chart says why it is empty", async () => {
-    const page = harness({ summaries: [told(health({ temperatures: [], arrays: [] }))] });
+    const history = (keys) =>
+      reply(200, { t: [NOW_S - 6, NOW_S], stepS: 6, series: keys.map((key) => ({ key, avg: key.startsWith("health.temp.") ? [null, null] : [1, 2] })) });
+    const page = harness({ summaries: [told(health({ temperatures: [], arrays: [] }))], history });
     await page.open();
     expect(facts(page)).toEqual(["No memory errors since the server started"]);
     expect(page.one("sensors-table").hidden).toBe(true);
     expect(page.panel(TEMP).find("host-monitor-chart-note")[0].textContent).toBe("No sensor reported in this range");
+  });
+
+  test("a kind of sensor that is gone now keeps its line of the range; one that never had a value has none", async () => {
+    const values = { "health.temp.nvme": [80, null, null], "health.temp.nic": [null, null, null] };
+    const history = (keys) =>
+      reply(200, { t: [NOW_S - 12, NOW_S - 6, NOW_S], stepS: 6, series: keys.map((key) => ({ key, avg: values[key] ?? [1, 2, 3] })) });
+    const page = harness({ summaries: [told(health({ temperatures: [CPU] }))], history });
+    await page.open();
+    expect(askedFrom(page)).toEqual(KEYS);
+    expect(page.chartOf(TEMP).inputs.at(-1).series.map(({ key }) => key)).toEqual(KEYS.slice(0, 2));
+    const legend = ["label", "value"].map((part) => page.panel(TEMP).find("host-monitor-legend-" + part).map((el) => el.textContent));
+    expect(legend).toEqual([["Hottest processor", "Hottest NVMe device"], ["61 °C", "n/a"]]);
   });
 
   test("lines the last request did not have are asked for with the summary that brings them, whatever the range", async () => {
@@ -3868,11 +3882,9 @@ describe("the server's health", () => {
     expect(askedFrom(page)).toEqual([]);
     await page.advance(5000);
     expect(askedFrom(page)).toEqual(KEYS);
-    const before = page.state.asked.length;
-    await page.advance(5000);
-    expect(askedFrom(page, before)).toEqual(["health.temp.cpu", "health.temp.nvme", "health.temp.nic", ...KEYS.slice(2)]);
+    // A sensor that comes later has its line among them.
     const asked = page.state.asked.length;
-    await page.advance(20_000);
+    await page.advance(25_000);
     expect(page.state.asked.length).toBe(asked);
   });
 
@@ -4019,6 +4031,36 @@ describe("the server's health", () => {
         expect(items(page)).toHaveLength(kinds.length);
         // Only the server's memory has its chart on every server.
         expect(links(page).map((el) => el.textContent)).toEqual([items(page)[4]]);
+      });
+
+      test("the holders take the keyboard along when they go: it is at the first chart then", async () => {
+        const at = (own) => told(null, { holders: own, watch: { atMs: START_MS, concerns: concerns.slice(-1) } });
+        for (const after of [{ atMs: START_MS, list: [] }, null]) {
+          for (const inRow of [false, true]) {
+            const page = harness({ summaries: [at(holders), at(holders), at(after)] });
+            await page.open();
+            await page.click(links(page)[0]);
+            if (inRow) page.all("holder")[0].focus();
+            const held = page.doc.activeElement;
+            expect(page.one("holders").contains(held)).toBe(true);
+            await page.advance(5000);
+            expect(page.doc.activeElement).toBe(held);
+            await page.advance(5000);
+            expect(page.one("holders").hidden).toBe(true);
+            expect(page.doc.activeElement).toBe(enlarge(page, "gpus.util"));
+          }
+        }
+      });
+
+      test("so do the tiles of a server that turns out to have no card", async () => {
+        const at = (provider) => told(null, { provider, gpus: [], watch: { atMs: START_MS, concerns: concerns.slice(2, 3) } });
+        const page = harness({ summaries: [at("nvidia-smi"), at("none")] });
+        await page.open();
+        await page.click(links(page)[0]);
+        expect(page.doc.activeElement).toBe(page.one("tiles"));
+        await page.advance(5000);
+        expect(page.one("tiles").hidden).toBe(true);
+        expect(page.doc.activeElement).toBe(enlarge(page, "host.cpu"));
       });
 
       test("a list of holders that comes and goes makes the sentence a button and text again", async () => {

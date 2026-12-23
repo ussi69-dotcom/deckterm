@@ -5898,9 +5898,10 @@ body.touch-input-mode .xterm .composition-view.active {
   grid-column: 1 / -1;
 }
 
-/* These take the focus, and are still parts that a jump leads to. */
-.host-monitor-content .host-monitor-tiles,
-.host-monitor-content .host-monitor-holders,
+/* These take the focus, and are still parts that a jump leads to: each selector is as
+   heavy as the one for what has a tabindex, and stands behind it. */
+.host-monitor-content .host-monitor-tiles[tabindex],
+.host-monitor-content .host-monitor-holders[tabindex],
 .host-monitor-content .host-monitor-panel[data-series="host.health"] {
   scroll-margin-top: calc(var(--host-monitor-top, 96px) + var(--space-3));
 }
