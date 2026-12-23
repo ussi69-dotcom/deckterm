@@ -38,6 +38,14 @@ Design: [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-
 - **An engine that is listed and whose figures are not known keeps its concern**, however long. Ending it after some lists would say
   "Nothing needs a look" of an engine that hangs so completely that its page does not answer either. The sentence says that the page does
   not answer only when it was asked: the reader of the pages tells whom it asked in vain (`unanswered`).
+- **A wait that is no concern yet has its engine's name too.** It starts anew with another engine or model and goes with its holder, so
+  that nobody is told as waiting for the time of the one before, and no wait is kept for a container that is gone.
+- **What a concern learns about its engine is written at once**, not with the next minute's worst figures: a crash in that minute left the
+  model unknown in the file, and another model in the same container then took the concern over.
+- **After a pause of the cards' reader the first answer ends as unseen what is over by then**, for the engines as for the cards: their
+  lists come from the same reader.
+- **A card that is given up is not hot any more either.** That end is unseen; only the end of being gone has the mark of its own.
+- **What waits is bounded before anything is written**, so that no failing write keeps the bound from being applied.
 - **A concern keeps the name it began with.** Taking it from the newest list would say of a new engine what was true of the old one.
 - **A missing card stays in the monitor's list of cards for 7 days**, with the time it was last seen. A list rewritten from every answer
   forgot a lost card with the next restart, and the line then said that nothing needs a look. The list stays readable by the code before it.

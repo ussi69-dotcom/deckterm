@@ -42,7 +42,8 @@ held, and its end the first reading at which the weaker rule did.
 
 **What is not known changes nothing.** A figure that is null neither begins nor ends a concern, nor does it break a row
 of samples. An engine whose rate is not known is not an engine that writes nothing. Readings that lie further apart than
-three of their intervals are not in a row.
+three of their intervals are not in a row. A figure that is known in a reading by which the rule cannot decide still counts for the
+worst: 25 waiting requests are 25, also when the rate of that reading is not known.
 
 **An engine is known by its holder**, and a concern never outlives the engine it is about:
 
@@ -50,6 +51,8 @@ three of their intervals are not in a row.
   model it began with; only what was not known then is filled in.
 - When a list that was read has no such holder, or has it with another engine or another known model, the concern is over at once,
   under its old name. A container can live on and start something else.
+- The two minutes before a concern belong to one engine and model in the same way: with another one the wait starts anew, and
+  with the holder it is forgotten.
 - When three lists in a row have the holder without any engine, the concern is over since the first of them: the engine was ended and
   another program of its container keeps the card. One or two are no end, because the engine's command line may only not have been
   read, and an engine that hangs completely would never raise the concern again. A list that names the engine begins the count
@@ -73,7 +76,8 @@ the cards in its file, each with the time it was last seen. A card the reader no
 restart changes nothing: a concern that was told goes on as the same one, and one that was not told yet, because the server
 stopped after one or two answers without the card, is told after three answers from the start on. With the first answer
 without it 7 days or more after it was last seen, the card is dropped from the list and its concern ends: "GPU 1 was gone
-and is no longer expected" (`noLongerExpected`). A card that comes back later counts as new.
+and is no longer expected" (`noLongerExpected`). A card that comes back later counts as new. A card that is told as gone or is
+dropped is no longer told as hot: that concern ends as ended unseen, because how hot it is nobody knows.
 
 While the cards stay the same their time is written once an hour; a card that goes missing or comes back is written at once.
 In a list from before the times were kept every card counts as seen at the start. A concern about a card the list does not
@@ -95,14 +99,15 @@ One table, `events`, in the history file (`host-monitor.sqlite`, the example's i
 database. A concern is a row from its beginning, with no end while it holds; a happening is a row with one time.
 
 - **At most 2000 rows.** Those that ended first go; one that still holds is never removed.
-- **What changed is written at once.** A worst figure that only got worse is written at most once a minute, and with a
+- **What changed is written at once**, also what a concern learns about its engine (the engine, the model, the port): after a crash
+  the file must say which one it is about. A worst figure that only got worse is written at most once a minute, and with a
   clean stop.
 - **A restart.** The rows without an end are read back. One that has not met its ending rule goes on as the same row. One
   that has, at the first reading that says something of it, is closed as **ended unseen**: it ended while nothing was
-  read, and nobody knows when. The same holds after a pause, and for what is not read any more: cards on a server that has
+  read, and nobody knows when. The same holds after a pause of the cards' reader, however short, for the cards and the engines, and for what is not read any more: cards on a server that has
   none now, an engine where engines are no longer read.
 - **A write that fails** never stops the sampler. What could not be written is kept in memory, is in the answers, and is
-  tried again with every sample of the server; of more than a thousand that ended the oldest are lost.
+  tried again with every sample of the server; of more than a thousand that ended the oldest are lost, whichever write it is that fails.
 - **The time without samples** is told with every answer, so that it never reads as "nothing happened". It is taken from the
   history: a minute without a row of the server's memory had no sample. That is exact to a minute up to 48 hours and to a
   quarter of an hour beyond.
@@ -179,6 +184,9 @@ down. So every cycle of 20 minutes has one concern of about two minutes, and the
   one needs figures that show requests waiting again for two minutes.
 - Holders that share one engine's page are told as one engine. When the one it is told of ends, a concern that goes on begins anew.
 - A restart shorter than a minute, or a stretch without samples shorter than a quarter of an hour on ranges over 48 hours, may not be told.
+- A clock that is set while the reader is silent starts the count of silent samples anew, so that concern comes that many samples later.
+- Stretches in which the monitor did not sample are found with the sampling interval of today, so after the interval was made longer a
+  short gap of the older history is no longer named.
 - In a browser without scroll anchoring the content below can move by the line's height when a concern begins or ends while somebody
   reads further down.
 

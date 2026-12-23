@@ -12,7 +12,7 @@ import type {
   HostVolume,
 } from "./host-monitor-types";
 import { HOST_MONITOR_FILE, createHostMonitorStore, type HostMonitorStore } from "./host-monitor-store";
-import { WATCH_RULES, createHostWatch } from "./host-monitor-watch";
+import { WATCH_RULES, createHostWatch, createWatchRules } from "./host-monitor-watch";
 
 const T0 = 1_800_000_000_000;
 const S0 = T0 / 1000;
@@ -119,6 +119,10 @@ function setup(cards: number[] = []) {
         saves++;
         real.saveEvents(saved);
       },
+      writeState: (key, value) => {
+        if (broken) throw new Error("disk full");
+        real.writeState(key, value);
+      },
     };
     return { store, watch: createHostWatch({ store, intervalMs: EVERY, holdersEveryMs: LISTS, cards: remembered, now }) };
   };
@@ -129,6 +133,9 @@ function setup(cards: number[] = []) {
     store: () => current.store,
     saves: () => saves,
     cards: (ms: number, ...gpus: GpuReading[]) => current.watch.takeCards(set(ms), gpus),
+    /** An answer with which a card is given up. */
+    giveUp: (ms: number, index: number, ...gpus: GpuReading[]) => current.watch.takeCards(set(ms), gpus, [index]),
+    startCards: () => current.watch.startCards(),
     /** free: the share of the memory that is free; expected: is the cards' reader to answer? */
     server: (ms: number, free: number | null = 50, expected = false) =>
       current.watch.takeServer(
@@ -276,6 +283,50 @@ describe("a card that is gone", () => {
     expect(h.kinds()).toEqual(["card-gone"]);
     expect(h.query().concerns[0]).toMatchObject({ kind: "card-hot", endedUnseen: true });
   });
+
+  test("nor when it was hot before a restart and is gone after it", () => {
+    const h = setup([0, 1]);
+    for (let i = 0; i < 3; i++) h.cards(i * EVERY, at(0, 50), at(1, 88));
+    h.restart();
+    for (let i = 0; i < 3; i++) h.cards(MINUTE + i * EVERY, at(0, 50));
+    expect(h.kinds()).toEqual(["card-gone"]);
+    expect(h.query().concerns[0]).toMatchObject({ kind: "card-hot", endedAtS: S0 + 70, endedUnseen: true });
+  });
+
+  test("one that is given up is not hot for good either", () => {
+    const h = setup([0, 1]);
+    for (let i = 0; i < 3; i++) h.cards(i * EVERY, at(0, 50), at(1, 88));
+    const [hot] = h.now();
+    expect(hot).toMatchObject({ kind: "card-hot", subject: { card: 1 } });
+    // The reader was paused for a week, and its first answer does not have the card.
+    h.giveUp(7 * 24 * 60 * MINUTE, 1, at(0, 50));
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns).toEqual([{ ...hot!, endedAtS: S0 + 7 * 86_400, endedUnseen: true }]);
+    expect(h.store().openConcerns()).toEqual([]);
+  });
+
+  test("one that came back during a pause of the reader ended unseen, however short the pause", () => {
+    const h = setup();
+    h.cards(0, at(0, 50), at(1, 50));
+    for (let i = 1; i < 4; i++) h.cards(i * EVERY, at(0, 50));
+    expect(h.kinds()).toEqual(["card-gone"]);
+    h.startCards();
+    h.cards(25_000, at(0, 50), at(1, 50));
+    expect(h.query().concerns).toEqual([
+      expect.objectContaining({ kind: "card-gone", endedAtS: S0 + 25, endedUnseen: true }),
+    ]);
+  });
+
+  test("nor did anybody see when one cooled down during such a pause", () => {
+    const h = setup();
+    for (let i = 0; i < 3; i++) h.cards(i * EVERY, at(0, 88));
+    expect(h.kinds()).toEqual(["card-hot"]);
+    h.startCards();
+    h.cards(20_000, at(0, 50));
+    expect(h.query().concerns).toEqual([
+      expect.objectContaining({ kind: "card-hot", endedAtS: S0 + 20, endedUnseen: true }),
+    ]);
+  });
 });
 
 describe("a reader that is silent", () => {
@@ -404,6 +455,64 @@ describe("an engine that has requests waiting and writes nothing", () => {
     expect(h.now()).toHaveLength(1);
     h.engine(51 * LISTS, 0, null);
     expect(h.now()).toEqual([]);
+  });
+
+  test("the most that waited counts also when the rate of that reading is not known", () => {
+    const h = setup();
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
+    h.engine(9 * LISTS, 25, null);
+    expect(h.now()[0]!.figure).toBe(25);
+    h.engine(10 * LISTS, 0, null);
+    expect(h.query().concerns).toEqual([expect.objectContaining({ endedAtS: S0 + 150, figure: 25 })]);
+    // The same before it is a concern.
+    for (let i = 20; i < 29; i++) h.engine(i * LISTS, i === 23 ? 30 : 4, i === 23 ? null : 0);
+    expect(h.now()).toEqual([expect.objectContaining({ beganAtS: S0 + 300, figure: 30 })]);
+  });
+
+  test("holders that wait and go before it is a concern leave nothing behind", () => {
+    const rules = createWatchRules({ intervalMs: EVERY, holdersEveryMs: LISTS });
+    for (let i = 0; i < 50; i++) {
+      const each = holder({ id: `c:${i}` });
+      expect(rules.engines(T0 + i * LISTS, [{ ...figures(i * LISTS, 4, 0), holderId: each.id }], [each], [])).toEqual([]);
+      expect(rules.pendingCount()).toBe(1);
+    }
+    rules.engines(T0 + 50 * LISTS, [], [], []);
+    expect(rules.pendingCount()).toBe(0);
+  });
+
+  const anotherModel = holder({ model: "example-org/another-model" });
+  test.each([
+    ["another model", [holder()], anotherModel],
+    ["another engine", [holder()], holder({ engine: "SGLang", model: null })],
+    ["another model than one that was known only later", [holder({ model: null }), holder()], anotherModel],
+  ])("%s in the same container waits anew", (_name, first, other) => {
+    const h = setup();
+    for (let i = 0; i < 8; i++) h.engine(i * LISTS, 4, 0, [first[Math.min(i, first.length - 1)]!]);
+    for (let i = 8; i < 16; i++) {
+      h.engine(i * LISTS, 4, 0, [other]);
+      expect(h.now()).toEqual([]);
+    }
+    h.engine(16 * LISTS, 4, 0, [other]);
+    expect(h.now()).toEqual([
+      expect.objectContaining({
+        beganAtS: S0 + 120,
+        subject: { engine: { holderId: "c:one", port: 8_000, name: other.engine, model: other.model } },
+      }),
+    ]);
+  });
+
+  test("a wait keeps what was known of its engine when the list that makes it a concern does not say it", () => {
+    const h = setup();
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0, [i < 8 ? holder() : holder({ model: null })]);
+    expect(h.now()[0]!.subject.engine!.model).toBe("example-org/example-model");
+  });
+
+  test("one that ended during a pause of the reader ended unseen, however short the pause", () => {
+    const h = setup();
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
+    h.startCards();
+    h.engine(9 * LISTS, 0, null);
+    expect(h.query().concerns).toEqual([expect.objectContaining({ endedAtS: S0 + 135, endedUnseen: true })]);
   });
 
   test("a time in which it was not read is not counted", () => {
@@ -624,6 +733,27 @@ describe("an engine that has requests waiting and writes nothing", () => {
     expect(h.store().openConcerns()[0]!.subject.engine!.model).toBe("example-org/example-model");
   });
 
+  test("that is written at once: after a crash another model does not take the concern over", () => {
+    const h = setup();
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0, [holder({ model: null })]);
+    h.server(9 * LISTS - 1);
+    h.lists(9 * LISTS, holder({ enginePort: 8_001 }));
+    const [stored] = h.store().openConcerns();
+    expect(stored!.subject.engine).toEqual({
+      holderId: "c:one",
+      port: 8_001,
+      name: "vLLM",
+      model: "example-org/example-model",
+    });
+    const saves = h.saves();
+    h.lists(10 * LISTS, holder({ enginePort: 8_001 }));
+    expect(h.saves()).toBe(saves);
+    h.restart("crash");
+    h.lists(11 * LISTS, anotherModel);
+    expect(h.now()).toEqual([]);
+    expect(h.store().openConcerns()).toEqual([]);
+  });
+
   test("two holders of one page are one engine", () => {
     const h = setup();
     const both = [holder(), holder({ id: "c:two" })];
@@ -802,6 +932,24 @@ describe("the record", () => {
     h.server(10_000);
     expect(h.store().openConcerns()).toHaveLength(1);
     expect(h.query().happenings).toHaveLength(1);
+  });
+
+  test("while no write works at all, only the newest thousand wait", () => {
+    const h = setup();
+    h.breakWrites(true);
+    for (let i = 0; i < 10_000; i++) {
+      expect(() => h.run("run-began", run({ firstSeenS: S0 + i }))).toThrow("disk full");
+    }
+    const waitingIn = (fromS: number, toS: number) => {
+      h.at(toS * 1_000);
+      return h.query(toS - fromS).happenings.length;
+    };
+    expect(waitingIn(0, 8_999)).toBe(0);
+    expect(waitingIn(9_000, 9_499)).toBe(500);
+    expect(waitingIn(9_500, 9_999)).toBe(500);
+    h.breakWrites(false);
+    h.server(10_000_000);
+    expect(waitingIn(9_000, 9_499)).toBe(500);
   });
 
   test("a figure that got worse is written at most once a minute, and with a clean stop", () => {

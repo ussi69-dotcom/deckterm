@@ -98,7 +98,9 @@ type Held = {
   /** After the newest list the engine's page was asked and did not come. */
   unanswered?: boolean;
 };
-type Row = { sinceMs: number; lastMs: number; count: number; figure: number | null };
+/** Readings in a row that have not become a concern yet, and of what. */
+type Row = { kind: HostConcernKind; subject: Subject; sinceMs: number; lastMs: number; count: number; figure: number | null };
+type Engine = NonNullable<Subject["engine"]>;
 
 /** An engine is known by its holder: its port, name and model may not be known for a while. */
 const keyOf = (kind: HostConcernKind, { card, volume, engine }: Subject) =>
@@ -109,7 +111,7 @@ function worse(kind: HostConcernKind, a: number | null, b: number | null): numbe
   return kind === "memory-low" ? Math.min(a, b) : Math.max(a, b);
 }
 
-/** The rules: every method is given one reading and answers what began or ended by it. */
+/** The rules: every method is given one reading and answers what began, ended or is better known by it. */
 export function createWatchRules({
   before = [],
   cards = [],
@@ -157,10 +159,16 @@ export function createWatchRules({
   }
 
   function observe({ kind, subject, atMs, verdict, figure = null, everyMs, beginSamples = 1, beginAfterMs = 0, endSamples }: Observation): HostConcern[] {
-    if (verdict === "unknown") return [];
     const key = keyOf(kind, subject);
     const apartMs = ROW_INTERVALS * everyMs;
     const entry = held.get(key);
+    if (verdict === "unknown") {
+      // The rule cannot decide by it, but its figure may be the worst.
+      const started = pending.get(key);
+      if (entry) entry.concern = { ...entry.concern, figure: worse(kind, entry.concern.figure, figure) };
+      if (started) started.figure = worse(kind, started.figure, figure);
+      return [];
+    }
     if (entry) {
       const unwatched = entry.seenMs === null || atMs - entry.seenMs > apartMs;
       entry.seenMs = atMs;
@@ -182,7 +190,7 @@ export function createWatchRules({
     }
     let row = pending.get(key);
     if (!row || atMs < row.lastMs || atMs - row.lastMs > apartMs) {
-      row = { sinceMs: atMs, lastMs: atMs, count: 0, figure: null };
+      row = { kind, subject, sinceMs: atMs, lastMs: atMs, count: 0, figure: null };
       pending.set(key, row);
     }
     row.lastMs = atMs;
@@ -190,7 +198,7 @@ export function createWatchRules({
     row.figure = worse(kind, row.figure, figure);
     if (row.count < beginSamples || atMs - row.sinceMs < beginAfterMs) return [];
     pending.delete(key);
-    return [begin(kind, subject, row.sinceMs, atMs, row.figure)];
+    return [begin(kind, row.subject, row.sinceMs, atMs, row.figure)];
   }
 
   function hotVerdict({ tempC, tempMarginC }: GpuReading): Verdict {
@@ -207,6 +215,25 @@ export function createWatchRules({
 
   /** Not when one of the two is not known. */
   const isAnother = (before: string | null, now: string | null) => before !== null && now !== null && before !== now;
+
+  /** Is this list's holder there, and not with another engine or model? */
+  const stillHas = (before: Engine, holder: HostHolder | undefined): holder is HostHolder =>
+    holder !== undefined && !isAnother(before.name, holder.engine) && !isAnother(before.model, holder.model);
+
+  /** What a list does not say of an engine stays as it was last known; what it is called stays as it began. */
+  const engineAfter = (before: Engine, holder: HostHolder): Engine => ({
+    holderId: before.holderId,
+    port: holder.enginePort ?? before.port,
+    name: before.name ?? holder.engine,
+    model: before.model ?? holder.model,
+  });
+
+  /** How hot a card is that is not read any more, nobody knows. */
+  function endHot(card: number, atMs: number): HostConcern[] {
+    const hot = keyOf("card-hot", { card });
+    pending.delete(hot);
+    return held.has(hot) ? [end(hot, atMs, true)] : [];
+  }
 
   const ofKind = (kind: HostConcernKind) =>
     [...held].filter(([, { concern }]) => concern.kind === kind);
@@ -232,6 +259,7 @@ export function createWatchRules({
         const gone = keyOf("card-gone", { card });
         pending.delete(gone);
         if (held.has(gone)) changed.push({ ...end(gone, atMs, false), noLongerExpected: true });
+        changed.push(...endHot(card, atMs));
       }
       const here = new Set(gpus.map(({ index }) => index));
       for (const index of here) known.add(index);
@@ -246,10 +274,7 @@ export function createWatchRules({
         });
         if (!gone) continue;
         changed.push(gone);
-        // How hot a card is that is gone, nobody knows.
-        const hot = keyOf("card-hot", { card });
-        pending.delete(hot);
-        if (gone.endedAtS === null && held.has(hot)) changed.push(end(hot, atMs, true));
+        if (gone.endedAtS === null) changed.push(...endHot(card, atMs));
       }
       for (const gpu of gpus) {
         const { beginSamples, endSamples } = WATCH_RULES["card-hot"];
@@ -267,6 +292,16 @@ export function createWatchRules({
         );
       }
       return changed;
+    },
+
+    /**
+     * The cards' reader starts anew, and with it the lists of the holders: of what ended
+     * since its last answer nobody saw the moment, however short the pause was.
+     */
+    readerStarts(): void {
+      for (const kind of ["card-hot", "card-gone", "engine-waiting"] as const) {
+        for (const [, entry] of ofKind(kind)) entry.seenMs = null;
+      }
     },
 
     /**
@@ -336,12 +371,20 @@ export function createWatchRules({
       const listed = new Map(holders.map((holder) => [holder.id, holder]));
       const keyOfHolder = (holderId: string) =>
         keyOf(rule.kind, { engine: { holderId, port: 0, name: null, model: null } });
+      // A wait that is no concern yet belongs to one engine too, and goes with its holder.
+      for (const [key, row] of pending) {
+        if (row.kind !== rule.kind) continue;
+        const before = row.subject.engine!;
+        const holder = listed.get(before.holderId);
+        if (stillHas(before, holder)) row.subject = { engine: engineAfter(before, holder) };
+        else pending.delete(key);
+      }
       // Nothing waits at an engine that is gone, or whose holder has another one now.
       for (const [key, entry] of ofKind("engine-waiting")) {
         const { subject } = entry.concern;
         const before = subject.engine!;
         const holder = listed.get(before.holderId);
-        if (!holder || isAnother(before.name, holder.engine) || isAnother(before.model, holder.model)) {
+        if (!stillHas(before, holder)) {
           changed.push(...observe({ ...rule, subject, atMs, verdict: "good" }));
           continue;
         }
@@ -360,16 +403,12 @@ export function createWatchRules({
           }
         }
         entry.unanswered = unanswered.includes(before.holderId);
-        // Until its figures say something, below. What the list does not say of it
-        // stays as it was last known; what it is called stays as it began.
+        // Until its figures say something, below.
         entry.absent++;
-        const engine = {
-          holderId: before.holderId,
-          port: holder.enginePort ?? before.port,
-          name: before.name ?? holder.engine,
-          model: before.model ?? holder.model,
-        };
-        held.set(key, { ...entry, concern: { ...entry.concern, subject: { engine } } });
+        const engine = engineAfter(before, holder);
+        entry.concern = { ...entry.concern, subject: { engine } };
+        // Written at once: after a crash the file must know which engine it is about.
+        if ((["port", "name", "model"] as const).some((fact) => engine[fact] !== before[fact])) changed.push(entry.concern);
       }
       // Holders that share a page have the same figures: they count for the one that
       // was followed before, else for the first.
@@ -399,6 +438,9 @@ export function createWatchRules({
     },
 
     held: holding,
+
+    /** How many rows of readings have not become a concern yet. */
+    pendingCount: () => pending.size,
 
     /** The same as it is told: of an engine also that no figure of it comes any more, and why. */
     told(): HostConcern[] {
@@ -513,12 +555,13 @@ export function createHostWatch({
   }
 
   function save(): void {
+    // Before any write: each of them may be the one that fails.
+    dropOldest();
     if (!sinceSaved) {
       store.writeState(SINCE_STATE_KEY, String(sinceMs));
       sinceSaved = true;
     }
     if (unsaved.size === 0 && waiting.length === 0) return;
-    dropOldest();
     store.saveEvents({ concerns: [...unsaved.values()], happenings: waiting });
     for (const concern of unsaved.values()) {
       if (concern.endedAtS === null) openInFile.set(concern.id, stateOf(concern));
@@ -528,7 +571,7 @@ export function createHostWatch({
     waiting = [];
   }
 
-  /** What got worse, or is known better, since it was written. */
+  /** What got worse since it was written. */
   function noteFigures(): void {
     for (const concern of rules.held()) {
       if (unsaved.has(concern.id) || openInFile.get(concern.id) !== stateOf(concern)) {
@@ -569,6 +612,7 @@ export function createHostWatch({
       take(atMs, rules.cards(atMs, gpus, givenUp));
     },
     startCards() {
+      rules.readerStarts();
       readerExpected = true;
       cardAnswers = 0;
       cardsMs = -Infinity;
