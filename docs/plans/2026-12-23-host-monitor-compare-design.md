@@ -90,7 +90,7 @@ engine loads or waits. The busy share does not fall as clearly.
    sum over the run's cards; without a row for every card the minute is not known.
 2. A minute is a **working** one when its power is at least three quarters of the bar. The bar is the higher of two: the minute
    that nine tenths of the run's known minutes do not exceed (their 90th percentile), and the seventh-highest known minute. Seven
-   minutes are the fewest that a part that counts can span (points 4 and 5), so what seven minutes reach is work and no spike,
+   minutes are the fewest that a part that counts can span (points 4 and 5), so what at least seven minutes reach is work and no spike,
    however long the engine waited besides.
 3. Take the longest stretch that begins and ends with a working minute and in which no more than two minutes in a row are not
    working or not known; of two equal ones the later.
@@ -120,7 +120,7 @@ compared.
 | `host-monitor.ts` | `hostRunSteady(store, run, untilS)`: finds the part, then calls `figuresIn` for it as `hostRunUsage` does. The part begins and ends at full minutes, so no row is cut and the weighing stays as it is |
 | `host-monitor-runs.ts` | asks for it once, when a run's end is written down, and keeps it with the run |
 | `host-monitor.ts` | `fillSteady()`: after a start, the same for the runs that were recorded before |
-| `host-monitor-runs.ts` | `shared`, for every steady part in an answer: did another run hold one of the run's cards meanwhile. Worked out with the answer, never stored |
+| `host-monitor-runs.ts` | `shared`, for every steady part in an answer: did another run hold one of the run's cards meanwhile. Worked out with the first answer that has the part and then kept in memory, never stored |
 
 It is worked out **at the run's end and kept**, because the rows of a minute are gone after 48 hours, and in a quarter of an hour
 a run of 13 minutes cannot be found. The cost is one read of at most 1440 rows per card and run. When it fails, the run is kept
@@ -164,8 +164,8 @@ For each configuration:
 - **Middle**: the median; with an even number the mean of the two in the middle. Rejected: the mean, which one bad run of five
   moves by a fifth of its distance.
 - **Lowest to highest**: the two runs at the ends, not an interval that was worked out.
-- **Spread**: highest minus lowest, divided by the middle, in percent; for busy and hottest the plain difference. "n/a" when the
-  middle is 0. Rejected: a standard deviation, which for five runs looks more exact than it is.
+- **Spread**: highest minus lowest, divided by the middle, in percent; for busy and hottest the plain difference. In percent it is "n/a" when the
+  middle is 0; a plain difference is told then as well. Rejected: a standard deviation, which for five runs looks more exact than it is.
 
 **Which runs count.** Every ended run of the group is listed; one that does not count for the chosen figure says why:
 
@@ -181,8 +181,8 @@ For each configuration:
 A shared card is marked and not left out: where a small service always sits on one of the cards, nothing could be compared
 otherwise.
 
-**One run apart.** From five counted runs on, the lowest or the highest is called "apart" when the spread without it would be at
-most a third of what it is. It can only be one of the two. It is still counted: a person decides what it means. It is not marked
+**One run apart.** From five counted runs on, the lowest or the highest is called "apart" when the distance from the lowest to the
+highest without it would be at most a third of what it is with it (the plain distance in the figure's own unit, whatever the middle is). It can only be one of the two. It is still counted: a person decides what it means. It is not marked
 when the spread is under 2 (percent, points or degrees). This happens by chance as well: with five runs scattered evenly in about
 one group of thirteen.
 
@@ -236,10 +236,12 @@ of `host-monitor-data.js`. `drawRunMarks` lights one run today and must take sev
 
 **No new route.** `GET /api/host/runs` carries `steady` with every run, some 200 bytes each. Who may read the runs reads this.
 
-**Whether a run shared a card is worked out by the server**, with each answer and from the whole record, those still going
+**Whether a run shared a card is worked out by the server**, from the whole record, those still going
 included. The runs of an answer are not enough for it: one that ended before the range can have been on the same card during the
-steady part of one that reaches into it, and an answer is cut at 200 runs. It is one read of the record, from the
-beginning of the earliest steady part in the answer to the end of the latest, and none when no run has such a part. A run was
+steady part of one that reaches into it, and an answer is cut at 200 runs. What was found is kept in memory for each run and its
+part, as a run that begins later cannot have been there. So an answer needs one read of the record at most, from the beginning of
+the earliest steady part that is not known yet to the end of the latest, and none when all are known. What is known of a part is
+worked out anew when a run with a first sight before the part's end is new, as after the clock was set back, or gains a card. A run was
 there from its first sight to its end, as when the runs of a range are looked for; one that ended at the moment the part begins,
 or began at the moment it ends, does not count. The page only reads the field; a steady part without it, from an older server,
 is taken as not shared.
@@ -258,8 +260,9 @@ there.
 - The steady part is a rule and not the person's own measured window. It is exact to a minute, and its figures differ from those
   of the tool that sent the load. Warm-up at full load counts as steady, a run with long pauses in its load has only its longest
   stretch, and one whose engine only waited all the time has a steady part too, an idle one.
-- A run that worked for less time than a part that counts, for example six minutes in two hours, is described by its waiting: the
-  steady part is nearly the whole run. The page shows how long the part is.
+- A run with fewer than seven minutes at working power, for example six minutes in two hours, or two bursts of three minutes with
+  a short pause between them and then a wait of about an hour, is described by its waiting: the steady part is nearly the whole
+  run. The page shows how long the part is.
 - In a run of more than about an hour seven minutes set the bar wherever they lie. When they are more than a third above the
   ordinary ones, the ordinary ones do not count as working, and the run has a short steady part or none.
 - Runs that ended more than 48 hours before the first start with this slice have no steady part. One of which only the first

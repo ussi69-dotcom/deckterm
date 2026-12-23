@@ -495,6 +495,8 @@ function cardsAndEngineIn(
 
 /** A minute works when its power is at least three quarters of the bar's. */
 const WORKING_SHARE = 0.75;
+/** A minute exactly at the limit works, also when the product is rounded up; far less than a reading can tell. */
+const ROUNDING = 1e-9;
 /** So many minutes in a row that do not work, or are not known, are a short stall. */
 const STALL_MINUTES = 2;
 /** A shorter part says too little. */
@@ -529,7 +531,7 @@ export function steadyPart({
   if (known.length === 0) return null;
   // In ascending order the higher of the two is the one further on.
   const bar = Math.max(Math.ceil((known.length * 9) / 10) - 1, known.length - SPANNED_MINUTES);
-  const leastW = WORKING_SHARE * known[bar]!;
+  const leastW = (WORKING_SHARE - ROUNDING) * known[bar]!;
   let first = 0;
   let last = -Infinity;
   let longest = { first: 0, last: -1 };

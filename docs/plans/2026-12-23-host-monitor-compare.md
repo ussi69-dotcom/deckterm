@@ -11,12 +11,13 @@ compared. The page's half has a part of its own.
    the run stays. `runsWithoutSteady` finds the ended runs whose row says nothing of one, `saveSteady` writes it into their rows
    and changes nothing else there. A label that is stored with a run is passed through; nothing stores one.
 2. **`backend/services/host-monitor.ts`.** `steadyPart` is the rule, a pure function over the power per minute. Its bar is the higher
-   of the 90th percentile and the seventh-highest minute, so the work is found however long the run waited besides. `hostRunSteady` finds
+   of the 90th percentile and the seventh-highest minute, so work that at least seven minutes reach is found however long the run waited besides. `hostRunSteady` finds
    the part of a run and takes its figures by the arithmetic of what a run used, in one place for both. `fillSteady` does the same
    after a start for the runs that were recorded before.
 3. **`backend/services/host-monitor-runs.ts`.** The record asks for the steady part once, when a run's end is written down, and keeps
    the run also when that fails. For an answer it works out whether another run of the whole record held one of the run's cards
-   during the steady part (`shared`), with one read for all runs of the answer.
+   during the steady part (`shared`), with one read at most for all runs of the answer, and keeps that in memory: the next answer
+   reads only for the parts that are new to it.
 4. **`backend/services/host-monitor-types.ts`.** `HostRunSteady`, and `steady` and `label` of a run, as they are stored;
    `HostRunSteadyAnswer` and `HostRunAnswer`, as they are answered, with `shared`. `GET /api/host/runs` carries them without a change
    of the route.
@@ -32,6 +33,11 @@ compared. The page's half has a part of its own.
   Seven is not a number of its own: it is the least length of a part and the two minutes at its ends.
 - **`shared` is never stored**, and the types tell the stored part and the answered one apart. Another run was there from its first
   sight to its end, the end being the first list without it also when it ended unseen, as for the runs of a range.
+- **What is known of `shared` is kept by the run and by the two ends of its part**, so a part that is filled in later is worked out
+  by itself. It is dropped for the parts that a run reaches into which is new or gains a card, and as a whole when it is more than
+  the 5,000 runs that the record keeps.
+- **A minute exactly at three quarters of the bar works.** The comparison leaves room for one part in a thousand million, as the
+  product of two such figures is not always the figure as it is written. No figure is rounded.
 - **A run of more than 24 hours is told by its length in seconds**, before any minute is read.
 - **`minutesIn` goes back only as far as `figuresIn` takes the rows of a minute**, to the first full quarter of an hour within 48
   hours, also when older rows are not deleted yet. So the figures of a part never come from the coarser rows.
@@ -52,7 +58,8 @@ compared. The page's half has a part of its own.
   of waiting after the work; a card that lacks a minute;
   24 hours; the runs from before, over a stop, a second start and a failure; the example provider's runs; the events.
 - `backend/services/host-monitor-runs.test.ts`: once at a seen and an unseen end, never while a run goes on, kept over a restart;
-  `shared` with every case of the design, one read for all runs, nothing of it in the file.
+  `shared` with every case of the design, one read for all runs, none for what is known, what is worked out anew, nothing of it in
+  the file.
 - `backend/services/host-monitor-synthetic.test.ts`: the two settings, the scatter, the cycle that is apart, the count and the rate.
 - `backend/host-monitor-api.test.ts`: the fields in the answer, `shared` for a short and a long range.
 

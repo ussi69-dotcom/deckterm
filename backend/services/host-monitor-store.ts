@@ -49,7 +49,8 @@ const TIERS = [MINUTES, QUARTERS];
 
 /** Runs and unread stretches stay this long after their end, like the coarsest tier. */
 const RUNS_KEEP_S = QUARTERS.keepS;
-const MAX_RUNS = 5_000;
+/** The most runs the record keeps. */
+export const MAX_RUNS = 5_000;
 /** The events have no age limit of their own: the ranges end after 30 days. */
 const MAX_EVENTS = 2_000;
 const LAST_LIST_KEY = "holdersListAtMs";

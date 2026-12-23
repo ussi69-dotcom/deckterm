@@ -16,7 +16,7 @@
 // wrote"). It is kept in memory until the run's end is written: after a restart
 // of the server the engine's next page tells it again.
 
-import type { HostMonitorStore } from "./host-monitor-store";
+import { MAX_RUNS as MAX_KEPT_RUNS, type HostMonitorStore } from "./host-monitor-store";
 import type {
   HostEngineFigures,
   HostHolder,
@@ -147,6 +147,7 @@ export function createHostRunsRecord({
   usageOf = () => null,
   steadyOf = () => null,
   onChange = () => {},
+  mostKnown = MAX_KEPT_RUNS,
 }: {
   store: Pick<
     HostMonitorStore,
@@ -165,6 +166,8 @@ export function createHostRunsRecord({
    * unseen: the holders were not read when it happened.
    */
   onChange?: (kind: "run-began" | "run-ended", run: HostRun, unseen: boolean) => void;
+  /** Of how many steady parts it is kept in memory whether they were shared. */
+  mostKnown?: number;
 }): HostRunsRecord {
   // Before the first list ever nobody was read either: that stretch began at 0.
   let lastListMs = store.lastListAtMs() ?? 0;
@@ -185,6 +188,8 @@ export function createHostRunsRecord({
     string,
     { atMs: number; untilS: number; usage: HostRunUsage | null }
   >();
+  /** Whether the steady part of a run that ended was shared, by the run and its part, and when the part ends. */
+  const knownShared = new Map<string, { toS: number; shared: boolean }>();
   /** What must be written at once and is not in the file yet. */
   const unsaved = new Map<string, HostRun>();
   let unsavedUnread: HostRuns["unknown"] = [];
@@ -327,12 +332,23 @@ export function createHostRunsRecord({
   }
 
   /**
+   * After a run is new or has gained a card: the parts that ended after its first sight
+   * may be shared with it. A new run reaches into none, unless the clock was set back.
+   */
+  function forgetShared(run: HostRun): void {
+    for (const [key, { toS }] of knownShared) if (run.firstSeenS < toS) knownShared.delete(key);
+  }
+
+  /**
    * Runs as they are answered: each steady part says whether another run of the whole
-   * record, not only of the range that was asked, held one of its cards meanwhile. One
-   * read of the store for all of them.
+   * record, not only of the range that was asked, held one of its cards meanwhile. That
+   * is kept: one read of the store for all parts that are not known yet, or none.
    */
   function answered(runs: HostRun[]): HostRunAnswer[] {
-    const parts = runs.flatMap(({ steady }) => steady ?? []);
+    const partKeyOf = (run: HostRun, { fromS, toS }: HostRunSteady) => `${fromS} ${toS} ${keyOf(run)}`;
+    const parts = runs.flatMap((run) =>
+      run.steady && !knownShared.has(partKeyOf(run, run.steady)) ? [run.steady] : [],
+    );
     const others =
       parts.length === 0
         ? []
@@ -340,21 +356,27 @@ export function createHostRunsRecord({
             ...runsIn(
               Math.min(...parts.map((part) => part.fromS)),
               Math.max(...parts.map((part) => part.toS)),
-              Number.MAX_SAFE_INTEGER,
+              MAX_KEPT_RUNS,
             ).values(),
           ];
-    return runs.map((run) => {
+    const answers = runs.map((run) => {
       const { steady } = run;
       if (!steady) return { ...run, steady: null };
-      const shared = others.some(
-        (other) =>
-          other.firstSeenS < steady.toS &&
-          endOf(other) > steady.fromS &&
-          other.cards.some((card) => run.cards.includes(card)) &&
-          keyOf(other) !== keyOf(run),
-      );
+      const key = partKeyOf(run, steady);
+      const shared =
+        knownShared.get(key)?.shared ??
+        others.some(
+          (other) =>
+            other.firstSeenS < steady.toS &&
+            endOf(other) > steady.fromS &&
+            other.cards.some((card) => run.cards.includes(card)) &&
+            keyOf(other) !== keyOf(run),
+        );
+      knownShared.set(key, { toS: steady.toS, shared });
       return { ...run, steady: { ...steady, shared } };
     });
+    if (knownShared.size > mostKnown) knownShared.clear();
+    return answers;
   }
 
   return {
@@ -387,6 +409,7 @@ export function createHostRunsRecord({
           ? goOn(before, holder, atS)
           : begin(holder, freeSecond(holder.id, atS), afterGap);
         open.set(holder.id, run);
+        if (run.cards.length !== before?.cards.length) forgetShared(run);
         if (!before || changed(before, run) || unsaved.has(keyOf(run))) {
           unsaved.set(keyOf(run), run);
         }

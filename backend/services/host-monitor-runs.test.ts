@@ -59,6 +59,7 @@ function setup(
   usageOf?: (run: HostRun, untilS: number) => HostHistoryUsage | null,
   holdersEveryMs = EVERY,
   steadyOf?: (run: HostRun, untilS: number) => HostRunSteady | null,
+  mostKnown?: number,
 ) {
   let nowMs = T0;
   let broken = false;
@@ -89,7 +90,7 @@ function setup(
         real.saveRuns(saved);
       },
     };
-    return { store, record: createHostRunsRecord({ store, holdersEveryMs, now, usageOf, steadyOf }) };
+    return { store, record: createHostRunsRecord({ store, holdersEveryMs, now, usageOf, steadyOf, mostKnown }) };
   };
   let current = open();
   return {
@@ -97,6 +98,9 @@ function setup(
     read,
     tries,
     openInFile: () => current.store.openRuns().map((run) => run.id),
+    /** A steady part that is written into the file later, as after a start. */
+    fill: (id: string, firstSeenS: number, steady: HostRunSteady) =>
+      current.store.saveSteady([{ id, firstSeenS, steady }]),
     at: (ms: number) => {
       nowMs = T0 + ms;
     },
@@ -1014,6 +1018,77 @@ describe("the steady part of a run", () => {
       db.close();
       expect(rows).toHaveLength(30);
       for (const { facts } of rows) expect(facts).not.toContain("shared");
+    });
+
+    describe("is worked out once for a run that ended", () => {
+      /** The stretches that an answer read of the record, and what it says of each run that has a part. */
+      const answer = (h: ReturnType<typeof setup>) => {
+        const before = h.read.length;
+        const runs = h.runs(2 * HOUR_S);
+        const shared = runs.flatMap(({ id, steady }) => (steady ? [[id, steady.shared]] : []));
+        return { reads: h.read.slice(before + 1), shared };
+      };
+      const PART_READ: [fromS: number, toS: number] = [PART.fromS, PART.toS];
+
+      test("and the next answer reads nothing more for it", () => {
+        const h = hour({ "c:brief": [20, 25, 1], "c:going": [30, 99, 0] }, 61);
+        expect(answer(h)).toEqual({ reads: [PART_READ], shared: [["c:one", true]] });
+        expect(answer(h)).toEqual({ reads: [], shared: [["c:one", true]] });
+        h.list(62 * MINUTE, holder({ id: "c:going" }));
+        expect(answer(h)).toEqual({ reads: [], shared: [["c:one", true]] });
+      });
+
+      test("and one that ends between two answers is worked out in the second, over its own part", () => {
+        const h = setup(undefined, MINUTE, (run, untilS) => ({ ...part(untilS), fromS: run.firstSeenS, coveredS: 60 }));
+        const at = (minute: number, ...ids: string[]) => h.list(minute * MINUTE, ...ids.map((id) => holder({ id })));
+        at(0, "c:first");
+        at(1, "c:second");
+        expect(answer(h)).toEqual({ reads: [[S0, S0 + 60]], shared: [["c:first", false]] });
+        at(2, "c:second", "c:third");
+        at(3, "c:third");
+        const shared = [["c:first", false], ["c:second", true]];
+        expect(answer(h)).toEqual({ reads: [[S0 + 60, S0 + 180]], shared });
+        expect(answer(h)).toEqual({ reads: [], shared });
+      });
+
+      test("but a part that is filled in later, or is another one, is worked out anew", () => {
+        const h = setup(undefined, MINUTE);
+        h.list(0, holder());
+        h.list(MINUTE, holder(), holder({ id: "c:two" }));
+        h.list(2 * MINUTE, holder());
+        h.list(3 * MINUTE);
+        expect(answer(h)).toEqual({ reads: [], shared: [] });
+        const filled = (fromS: number, toS: number) => h.fill("c:one", S0, { ...part(toS), fromS, toS, coveredS: 60 });
+        filled(S0, S0 + 60);
+        expect(answer(h)).toEqual({ reads: [[S0, S0 + 60]], shared: [["c:one", false]] });
+        filled(S0, S0 + 120);
+        expect(answer(h)).toEqual({ reads: [[S0, S0 + 120]], shared: [["c:one", true]] });
+      });
+
+      test("and anew when a run that was there meanwhile gains a card", () => {
+        const h = hour({ "c:other": [0, 99, 2] });
+        expect(answer(h).shared).toEqual([["c:one", false]]);
+        h.list(61 * MINUTE, holder({ id: "c:other", cards: cards([0, 1], [2, 1]) }));
+        expect(answer(h)).toEqual({ reads: [PART_READ], shared: [["c:one", true]] });
+      });
+
+      test("and anew when the clock was set back and a run begins inside the part", () => {
+        const h = hour({});
+        expect(answer(h).shared).toEqual([["c:one", false]]);
+        h.list(30 * MINUTE, holder({ id: "c:new" }));
+        expect(answer(h)).toEqual({ reads: [PART_READ], shared: [["c:one", true]] });
+      });
+
+      test.each([[2, 0], [1, 1]])("and all of it is dropped when more than %i are known", (mostKnown, reads) => {
+        const steadyOf = (run: HostRun, untilS: number) => ({ ...part(untilS), fromS: run.firstSeenS, coveredS: 60 });
+        const h = setup(undefined, MINUTE, steadyOf, mostKnown);
+        h.list(0, holder({ id: "c:first" }));
+        h.list(MINUTE, holder({ id: "c:second" }));
+        h.list(2 * MINUTE);
+        const shared = [["c:first", false], ["c:second", false]];
+        expect(answer(h)).toMatchObject({ shared });
+        expect(answer(h)).toEqual({ reads: Array(reads).fill([S0, S0 + 120]), shared });
+      });
     });
   });
 

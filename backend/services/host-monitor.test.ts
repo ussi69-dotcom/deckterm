@@ -3149,6 +3149,12 @@ describe("the steady part of a run", () => {
     expect(partOf(...times(3, 225), ...times(20, 300))).toEqual([1, 22]);
   });
 
+  test("a minute exactly at three quarters of the bar works, also when the product is rounded up", () => {
+    expect(0.75 * 200.8).toBeGreaterThan(150.6);
+    expect(partOf(150.6, 180, 185, 190, 195, 198, 200.8)).toEqual([1, 6]);
+    expect(partOf(150.5, 180, 185, 190, 195, 198, 200.8)).toBeNull();
+  });
+
   test("one minute at the top does not set the bar, while the engine loads or later", () => {
     expect(partOf(100, 700, 100, 100, 100, ...times(11, 300))).toEqual([6, 15]);
     expect(partOf(...times(9, 300), 700, ...times(9, 300))).toEqual([1, 18]);
