@@ -226,6 +226,17 @@ function createSingleSave({ send, needsAnother }) {
   };
 }
 
+// Does an editor hold text that leaving the page would lose? `modalDirty` is
+// the modal's unsaved flag; `tabHandles` are the handles of the open tabs, some
+// of which (a diff, the task board) have no isDirty and never count.
+function hasUnsavedEditorText(modalDirty, tabHandles) {
+  if (modalDirty) return true;
+  for (const handle of tabHandles || []) {
+    if (typeof handle?.isDirty === "function" && handle.isDirty()) return true;
+  }
+  return false;
+}
+
 // ── Save onto a file that changed on disk (audit item R6) ────────────────────
 // A save carries the time of the version the editor opened (expectedMtimeMs);
 // the server refuses it (409) when the file changed since. The editor then
@@ -1198,6 +1209,7 @@ const FileEditorModule = {
   suggestedCopyName,
   diskVersionSha256,
   editorFailureText,
+  hasUnsavedEditorText,
   FileEditor,
 };
 
@@ -1221,5 +1233,6 @@ if (typeof exports !== "undefined") {
   exports.suggestedCopyName = suggestedCopyName;
   exports.diskVersionSha256 = diskVersionSha256;
   exports.editorFailureText = editorFailureText;
+  exports.hasUnsavedEditorText = hasUnsavedEditorText;
   exports.FileEditor = FileEditor;
 }

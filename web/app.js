@@ -6879,6 +6879,17 @@ class TerminalManager {
         this.recordPaletteFileOpen(path);
         this.handleExplorerOpenFile(path, intent);
       };
+      // A reload or a closed browser tab would drop unsaved editor text, so the
+      // browser asks first. With nothing unsaved the page is left as usual.
+      window.addEventListener("beforeunload", (event) => {
+        const unsaved = window.FileEditorModule.hasUnsavedEditorText(
+          this.fileEditor.dirty,
+          this.editorTabHandles?.values(),
+        );
+        if (!unsaved) return;
+        event.preventDefault();
+        event.returnValue = "";
+      });
     }
     platformDetector.onChange(() => {
       this.renderActionSurfaces();

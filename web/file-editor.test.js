@@ -230,6 +230,7 @@ const {
   saveConflictRequest,
   suggestedCopyName,
   FileEditor,
+  hasUnsavedEditorText,
 } = require("./file-editor");
 
 test("the conflict offers keep mine, use the disk version and save as a new file; without a disk version, no 'use disk'", () => {
@@ -691,6 +692,26 @@ test("modal: a save of text that did not change clears the unsaved flag and says
   await saving;
   expect(editor.dirty).toBe(false);
   expect(statuses.at(-1)).toBe("Saved ✓");
+});
+
+// Leaving the page: the browser asks only while an editor holds unsaved text.
+test("hasUnsavedEditorText is false when nothing is unsaved", () => {
+  const clean = { isDirty: () => false };
+  expect(hasUnsavedEditorText(false, [])).toBe(false);
+  expect(hasUnsavedEditorText(false, new Map([["a", clean]]).values())).toBe(false);
+  // Before the first editor or tab exists there is nothing to ask.
+  expect(hasUnsavedEditorText(undefined, undefined)).toBe(false);
+});
+
+test("hasUnsavedEditorText is true for unsaved text in the modal or in one tab among saved ones", () => {
+  const clean = { isDirty: () => false };
+  expect(hasUnsavedEditorText(true, [clean])).toBe(true);
+  expect(hasUnsavedEditorText(false, [clean, { isDirty: () => true }, clean])).toBe(true);
+});
+
+test("hasUnsavedEditorText ignores tabs that cannot hold unsaved text", () => {
+  expect(hasUnsavedEditorText(false, [{ refresh() {} }, null])).toBe(false);
+  expect(hasUnsavedEditorText(false, [{ refresh() {} }, { isDirty: () => true }])).toBe(true);
 });
 
 // The same rules hold for both editors: a save function, the view and the flag.
