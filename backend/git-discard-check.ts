@@ -115,6 +115,25 @@ export async function checkDiscard(
     return entries;
   };
 
+  // The listed names of a folder by their folded form. Made once per folder,
+  // at the first name that is not listed as it is written, so that many such
+  // names in one large folder cost one pass over its listing, not one each.
+  const foldedOf = new Map<string, Map<string, string[]>>();
+  const spellingsOf = async (folder: string, part: string): Promise<string[]> => {
+    let folded = foldedOf.get(folder);
+    if (!folded) {
+      folded = new Map();
+      for (const name of (await entriesOf(folder)).keys()) {
+        const key = foldName(name);
+        const same = folded.get(key);
+        if (same) same.push(name);
+        else folded.set(key, [name]);
+      }
+      foldedOf.set(folder, folded);
+    }
+    return folded.get(foldName(part)) ?? [];
+  };
+
   const found = new Map<string, string[]>();
   // The listed names that `part` in `folder` can mean: itself, otherwise
   // the other spellings when the disk takes one of them for it.
@@ -124,8 +143,7 @@ export async function checkDiscard(
     const place = folder ? `${folder}/${part}` : part;
     let names = found.get(place);
     if (!names) {
-      const folded = foldName(part);
-      names = [...entries.keys()].filter((name) => foldName(name) === folded);
+      names = await spellingsOf(folder, part);
       if (names.length > 0) {
         try {
           await fx.statPath(root, fromRoot(place));
