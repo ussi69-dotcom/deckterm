@@ -2815,14 +2815,14 @@ describe("runs compared", () => {
       const compared = compare([trial(0)], { figure: "tokens" });
       expect([compared.figure, names(compared)]).toEqual(["power", ["power", "busy", "hottest"]]);
       expect(compared.sentences).toContain(
-        "No run here has tokens per second for its steady part (the engines' own figures are off, or were not read then): power and busy share alone do not say which configuration is faster.",
+        "No run here has tokens per second for its steady part (that takes a steady part, and the engines' own figures read while it lasted): power and busy share alone do not say which configuration is faster.",
       );
     });
 
     test("the same is said of runs that are too short for a steady part", () => {
       const compared = compare([trial(0, null)]);
       expect(compared.sentences).toContain(
-        "No run here has tokens per second for its steady part (the engines' own figures are off, or were not read then): power and busy share alone do not say which configuration is faster.",
+        "No run here has tokens per second for its steady part (that takes a steady part, and the engines' own figures read while it lasted): power and busy share alone do not say which configuration is faster.",
       );
     });
 

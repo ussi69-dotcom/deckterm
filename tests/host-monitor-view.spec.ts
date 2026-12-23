@@ -963,7 +963,7 @@ test.describe("the Monitor", () => {
         await expect(choice.getByRole("radio")).toHaveText(["Mean power", "Busy", "Hottest"]);
         await expect(choice.getByRole("radio", { name: "Mean power" })).toBeChecked();
         await expect(compare(page)).toContainText(
-          "No run here has tokens per second for its steady part (the engines' own figures are off, or were not read then): power and busy share alone do not say which configuration is faster.",
+          "No run here has tokens per second for its steady part (that takes a steady part, and the engines' own figures read while it lasted): power and busy share alone do not say which configuration is faster.",
         );
         await expect(cell(page, 0, "middle")).toHaveText("1,004 W");
       });

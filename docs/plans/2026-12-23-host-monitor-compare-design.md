@@ -273,6 +273,8 @@ there.
 - A spread grows with the number of runs: that of eight is not to be held against that of three.
 - Tokens per second need the engines' own figures, which are off by default, and only vLLM and SGLang are read. A rate covers the
   time since the read before, so the first one can reach 15 seconds back before the steady part.
+- Whether a steady part was shared is told from the runs the record still holds. Once the other run has left the record (30 days
+  after its end, or as the oldest of more than 5,000), a start of the server can turn the answer into not shared.
 - On a shared card the figures are not the run's alone. An engine that was started again inside its container without leaving the
   cards for a whole list is one run.
 - The reference nobody chose can become another one when its first run leaves the range.

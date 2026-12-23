@@ -1528,7 +1528,7 @@
   };
 
   const NO_TOKENS_TEXT =
-    "No run here has tokens per second for its steady part (the engines' own figures are off, or were not read then): power and busy share alone do not say which configuration is faster.";
+    "No run here has tokens per second for its steady part (that takes a steady part, and the engines' own figures read while it lasted): power and busy share alone do not say which configuration is faster.";
   const STEADY_TEXT =
     "Every figure is of a run's steady part: its longest stretch at working power, without the minutes at both ends.";
   const CHANCE_TEXT =
