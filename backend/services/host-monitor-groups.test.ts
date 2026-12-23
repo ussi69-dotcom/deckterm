@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { opendir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -165,8 +166,112 @@ describe("which groups there are", () => {
     expect([full.groups.length, full.truncated]).toEqual([MAX_GROUPS, false]);
     group("init.scope");
     const cut = (await reader().read(T0))!;
-    expect([cut.groups.length, cut.truncated]).toEqual([512, true]);
+    expect([cut.groups.length, cut.truncated, cut.unread]).toEqual([512, true, []]);
     expect([cut.groups[0]!.label, cut.groups.at(-1)!.label]).toEqual(["dev", name(510)]);
+  });
+});
+
+describe("the listing of a folder", () => {
+  /** A folder with these names, and then so many that are no groups; it tells how far it was read. */
+  function folderOf(names: string[], more: number) {
+    const told = { read: 0, closed: 0 };
+    const open = async () => {
+      told.read = 0;
+      return {
+        read: async () => {
+          const at = told.read++;
+          return at < names.length + more ? { name: names[at] ?? `plain${at}`, isDirectory: () => true } : null;
+        },
+        close: async () => void told.closed++,
+      };
+    };
+    return { told, open };
+  }
+
+  test("4096 entries are the whole folder; of one with more no further ones are read", async () => {
+    group("system.slice/web.service");
+    for (const [more, truncated] of [[4_095, false], [4_096, true], [Infinity, true]] as const) {
+      const { told, open } = folderOf(["web.service"], more);
+      const h = reader({ openFolder: (path) => (path.endsWith("system.slice") ? open() : opendir(path)) });
+      const { groups, ...reading } = await h.after(0);
+      expect([more, reading.truncated, groups.map(({ label }) => label)]).toEqual([more, truncated, ["web.service"]]);
+      expect(told.read).toBeLessThanOrEqual(4_097);
+      expect(told.closed).toBe(1);
+      // With all of it read the rest is known at the second read, else not. A cut is no failure.
+      const second = await h.after(EVERY);
+      expect([second.restProcessorsBusy, second.unread]).toEqual([truncated ? null : 0, []]);
+    }
+  });
+
+  test("after a listing that was cut nothing of that folder is taken for new, but of the others", async () => {
+    const { open } = folderOf(["web.service"], Infinity);
+    group("user.slice/user-1000.slice");
+    group("system.slice/web.service");
+    let cut = true;
+    const h = reader({ openFolder: (path) => (cut && path.endsWith("system.slice") ? open() : opendir(path)) });
+    await h.after(0);
+    cut = false;
+    group("system.slice/web.service", { usec: 15_000_000 });
+    group("system.slice/hidden.service", { usec: 1_500_000 });
+    group("user.slice/user-1001.slice", { usec: 1_500_000 });
+    whole(60_000_000);
+    const second = await h.after(EVERY);
+    expect(["web.service", "hidden.service", "lab"].map((label) => busyOf(second, label))).toEqual([1, null, 0.1]);
+    expect([second.truncated, second.restProcessorsBusy]).toEqual([false, null]);
+    whole(75_000_000);
+    expect((await h.after(EVERY)).restProcessorsBusy).toBe(1);
+  });
+
+  test("one that is there and cannot be listed: the rest is not known, then nor until its groups are known again", async () => {
+    group("user.slice/user-1000.slice");
+    const refused = () => Object.assign(new Error("no"), { code: "EACCES" });
+    const broken = [
+      () => Promise.reject(refused()),
+      // After its first entry.
+      async () => {
+        const { read, ...folder } = await folderOf(["web.service"], 0).open();
+        let first = true;
+        return { ...folder, read: () => (first ? ((first = false), read()) : Promise.reject(refused())) };
+      },
+    ];
+    for (const open of broken) {
+      let fails = false;
+      const h = reader({ openFolder: (path) => (fails && path.endsWith("system.slice") ? open() : opendir(path)) });
+      let usec = 0;
+      const next = async () => {
+        usec += 15_000_000;
+        group("system.slice/web.service", { usec });
+        whole(3 * usec);
+        return await h.after(EVERY);
+      };
+      await next();
+      expect((await next()).restProcessorsBusy).toBe(2);
+      fails = true;
+      const without = await next();
+      expect(without.groups.map(({ label }) => label)).toEqual(["dev"]);
+      expect([busyOf(without, "dev"), without.restProcessorsBusy, without.truncated]).toEqual([0, null, false]);
+      // Whose groups are missing cannot be told.
+      expect(without.unread).toBeNull();
+      fails = false;
+      const back = await next();
+      expect([busyOf(back, "web.service"), back.restProcessorsBusy, back.unread]).toEqual([null, null, []]);
+      const known = await next();
+      expect([busyOf(known, "web.service"), known.restProcessorsBusy]).toEqual([1, 2]);
+    }
+  });
+
+  test("without the list of the top there is no read, and the next one is a mean over both", async () => {
+    group("system.slice/web.service");
+    let fails = false;
+    const h = reader({ openFolder: (path) => (fails && path === root ? Promise.reject(new Error("no")) : opendir(path)) });
+    await h.after(0);
+    fails = true;
+    expect(await h.after(EVERY)).toBeNull();
+    fails = false;
+    group("system.slice/web.service", { usec: 15_000_000 });
+    whole(60_000_000);
+    const next = await h.after(EVERY);
+    expect([busyOf(next, "web.service"), next.restProcessorsBusy]).toEqual([0.5, 1.5]);
   });
 });
 
@@ -314,6 +419,11 @@ describe("processors in use", () => {
     rmSync(join(root, "cpu.stat"));
     const without = await h.after(EVERY);
     expect([busyOf(without, "web.service"), without.restProcessorsBusy]).toEqual([0, null]);
+    // Its next figure would be of a longer time than the groups'.
+    whole(33_000_000);
+    expect((await h.after(EVERY)).restProcessorsBusy).toBeNull();
+    whole(48_000_000);
+    expect((await h.after(EVERY)).restProcessorsBusy).toBe(1);
   });
 
   test("over no time, and over more than ten intervals, nothing is known", async () => {
@@ -343,9 +453,32 @@ describe("processors in use", () => {
       else put("system.slice/web.service/cpu.stat", broken);
       expect((await h.after(EVERY)).groups.map(({ label }) => label)).toEqual(["ssh.service"]);
     }
-    // The count of before stands: a mean over the longer time.
-    group("system.slice/web.service", { usec: 9_000_000 });
-    expect(busyOf(await h.after(EVERY), "web.service")).toBeCloseTo(0.1, 9);
+  });
+
+  test("a group whose count cannot be read: no rest at that read nor at the next, and its next figure is no mean over both", async () => {
+    group("system.slice/web.service");
+    group("system.slice/ssh.service");
+    const h = reader();
+    let usec = 0;
+    const next = async (counted = true) => {
+      usec += 15_000_000;
+      group("system.slice/web.service", { usec });
+      if (!counted) rmSync(join(root, "system.slice/web.service/cpu.stat"));
+      whole(3 * usec);
+      return await h.after(EVERY);
+    };
+    await next();
+    expect((await next()).restProcessorsBusy).toBe(2);
+    const without = await next(false);
+    expect([without.groups.map(({ label }) => label), busyOf(without, "ssh.service"), without.restProcessorsBusy]).toEqual([
+      ["ssh.service"], 0, null,
+    ]);
+    expect(without.unread).toEqual(["unit-web-service"]);
+    // It was listed, so it is not new either.
+    const back = await next();
+    expect([busyOf(back, "web.service"), back.restProcessorsBusy, back.unread]).toEqual([null, null, []]);
+    const known = await next();
+    expect([busyOf(known, "web.service"), known.restProcessorsBusy]).toEqual([1, 2]);
   });
 });
 
@@ -367,10 +500,30 @@ describe("the family of a group", () => {
     const jobs = ["job-20260101T000000Z.service", "job-20260102T113015Z.service"].map((name) => groupFamily("service", name));
     expect(new Set(jobs).size).toBe(1);
     // The hash is of the name without what changes.
-    expect(jobs[0]).toBe(`unit-job-xtxz-service_${hash("job-xTxZ.service")}`);
+    expect(jobs[0]).toBe(`unit-job-t-z-service_${hash("job-*T*Z.service")}`);
     const runs = ["run-r0a1b2c3d4e5f.scope", "run-rfedcba9876543210.scope"].map((name) => groupFamily("service", name));
-    expect(runs).toEqual(["unit-run-rx-scope", "unit-run-rx-scope"]);
-    expect(groupFamily("service", "web1.service")).not.toBe(groupFamily("service", "web2.service"));
+    const run = `unit-run-r-scope_${hash("run-r*.scope")}`;
+    expect(runs).toEqual([run, run]);
+  });
+
+  test("an id as a whole, and a number of any length: units that differ in nothing else are one line", () => {
+    const one = (names: string[], pattern: string, slug: string) =>
+      expect(names.map((name) => groupFamily("service", name))).toEqual(names.map(() => `unit-${slug}_${hash(pattern)}`));
+    one(
+      ["job-f81d4fae-7dec-11d0-a765-00a0c91e6bf6.service", "job-0b5e7a1c-abcd-4eef-beef-ffffffffffff.service", "job-F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6.service"],
+      "job-*.service",
+      "job-service",
+    );
+    one(["run-u12.service", "run-u7.service", "run-u12345.service"], "run-u*.service", "run-u-service");
+    one(["web1.service", "web2.service"], "web*.service", "web-service");
+    one(["a1-b22.service", "a30-b4.service"], "a*-b*.service", "a-b-service");
+  });
+
+  test("a family with something replaced is never that of a real name", () => {
+    const family = (name: string) => groupFamily("service", name);
+    expect(family("job-x.service")).toBe("unit-job-x-service");
+    expect(family("job-2024.service")).toBe(`unit-job-service_${hash("job-*.service")}`);
+    expect(new Set(["job-x.service", "job-2024.service", "job.service", "job-.service"].map(family)).size).toBe(4);
   });
 
   test("names that look alike are told apart; none is too long for a key of the history", () => {
@@ -450,6 +603,34 @@ describe("the bounds of a read", () => {
     expect(busyOf(await h.after(EVERY), "web.service")).toBeCloseTo(1, 9);
   });
 
+  test("a slow listing ends the read: nothing further is listed or read", async () => {
+    group("user.slice/user-1000.slice");
+    group("system.slice/web.service");
+    const held = heldTimers();
+    const folders: string[] = [];
+    let counts = 0;
+    let release = () => {};
+    const h = reader({
+      ...held.deps,
+      readFile: (path, maxBytes) => {
+        if (path.endsWith("cpu.stat")) counts++;
+        return readStart(path, maxBytes);
+      },
+      openFolder: async (path) => {
+        folders.push(path.slice(dir.length + 1));
+        if (path.endsWith("user.slice")) await new Promise<void>((resolve) => (release = resolve));
+        return await opendir(path);
+      },
+    });
+    const first = h.read(T0);
+    await settle();
+    held.timers.values().next().value!.fn();
+    expect(await first).toBeNull();
+    release();
+    await settle();
+    expect([folders, counts]).toEqual([["cgroup", "cgroup/user.slice"], 0]);
+  });
+
   test("a read in time leaves no timer", async () => {
     const held = heldTimers();
     expect(await reader(held.deps).read(T0)).not.toBeNull();
@@ -469,20 +650,41 @@ describe("the bounds of a read", () => {
     expect((await h.read(T0))!.groups[0]!.label).toBe("1000");
   });
 
-  test("many groups are read in batches, not all files at once", async () => {
+  test("16 groups are read at a time, with 48 files open at most", async () => {
     for (let i = 0; i < 200; i++) group(`system.slice/web${i}.service`);
-    let open = 0;
-    let most = 0;
+    const open: string[] = [];
+    let mostFiles = 0;
+    let mostGroups = 0;
     const h = reader({
       readFile: async (path, maxBytes) => {
-        most = Math.max(most, ++open);
+        open.push(path);
+        mostFiles = Math.max(mostFiles, open.length);
+        mostGroups = Math.max(mostGroups, new Set(open.map((each) => dirname(each))).size);
         const text = await readStart(path, maxBytes);
-        open--;
+        open.splice(open.indexOf(path), 1);
         return text;
       },
     });
     expect((await h.read(T0))!.groups).toHaveLength(200);
-    expect(most).toBeLessThanOrEqual(100);
+    expect([mostGroups, mostFiles]).toEqual([16, 48]);
+  });
+
+  test("an account keeps its name when the account file cannot be read; before the first read it is the number", async () => {
+    group("user.slice/user-1000.slice");
+    let fails = true;
+    const h = reader({
+      readFile: (path, maxBytes) => (fails && path.endsWith("passwd") ? Promise.resolve(null) : readStart(path, maxBytes)),
+    });
+    const named = async () => (await h.after(EVERY)).groups.map(({ label, family }) => [label, family]);
+    expect(await named()).toEqual([["1000", "account-1000"]]);
+    fails = false;
+    expect(await named()).toEqual([["dev", "account-dev"]]);
+    fails = true;
+    expect(await named()).toEqual([["dev", "account-dev"]]);
+    // One that was read and no longer names it does count.
+    fails = false;
+    writeFileSync(join(dir, "passwd"), "root:x:0:0::/root:/bin/sh\n");
+    expect(await named()).toEqual([["1000", "account-1000"]]);
   });
 });
 
@@ -498,12 +700,13 @@ const made = (label: string, processorsBusy: number | null, memoryBytes: number 
   tasks: 1,
   ...over,
 });
-const readingOf = (groups: HostGroup[]): GroupReading => ({
+const readingOf = (groups: HostGroup[], unread: string[] | null = []): GroupReading => ({
   atMs: T0,
   processors: 64,
   groups,
   restProcessorsBusy: 0.5,
   truncated: false,
+  unread,
 });
 
 describe("the list of the summary", () => {
@@ -533,6 +736,20 @@ describe("the list of the summary", () => {
     expect(toldGroups(readingOf([]))).toMatchObject({ list: [], more: null });
   });
 
+  test("when a listed group or a folder could not be read, the others' sums are not known: it could be one of them", () => {
+    const groups = [made("web", 1, GIB), made("a", 0, MIB), made("b", 0, MIB)];
+    expect(toldGroups(readingOf(groups)).more).toEqual({ count: 2, processorsBusy: 0, memoryBytes: 2 * MIB });
+    for (const unread of [["containers"], null]) {
+      const told = toldGroups(readingOf(groups, unread));
+      expect(told.more).toEqual({ count: 2, processorsBusy: null, memoryBytes: null });
+      expect(told.list.map(({ label }) => label)).toEqual(["web"]);
+      // The reader's own note is not told.
+      expect(told).not.toHaveProperty("unread");
+    }
+    // Of a cut read the sums are of what was read.
+    expect(toldGroups({ ...readingOf(groups), truncated: true }).more).toMatchObject({ processorsBusy: 0, memoryBytes: 2 * MIB });
+  });
+
   test("the 14 busiest, then the 6 of the others that hold the most memory, in one order", () => {
     const busy = Array.from({ length: 20 }, (_, i) => made(`web${i}`, 20 - i, (i + 1) * MIB));
     const idle = Array.from({ length: 5 }, (_, i) => made(`store${i}`, 0, (10 + i) * GIB));
@@ -554,7 +771,7 @@ describe("the history of the families", () => {
 
   test("begins at 0.05 processors or 512 MiB and goes on down to 0.01 or 256 MiB", () => {
     const seriesOf = createFamilyRecord();
-    const at = (busy: number | null, memory: number | null) => cpu(seriesOf([made("web", busy, memory)], []));
+    const at = (busy: number | null, memory: number | null) => cpu(seriesOf([made("web", busy, memory)], [], 0));
     expect(at(0.049, 512 * MIB - 1)).toEqual([]);
     expect(at(0.05, 0)).toEqual(["unit-web"]);
     expect(at(0.01, 0)).toEqual(["unit-web"]);
@@ -572,19 +789,48 @@ describe("the history of the families", () => {
     const box = (label: string, busy: number | null, memory: number | null) =>
       made(label, busy, memory, { kind: "container", family: "containers" });
     const seriesOf = createFamilyRecord();
-    expect(seriesOf([box("a", 0.03, GIB), box("b", 0.04, 2 * GIB)], [])).toEqual({
+    expect(seriesOf([box("a", 0.03, GIB), box("b", 0.04, 2 * GIB)], [], 0)).toEqual({
       "group.containers.cpu": 0.07,
       "group.containers.mem": 3 * GIB,
     });
-    expect(seriesOf([box("a", 2, GIB), box("b", null, GIB)], [])).toEqual({
+    expect(seriesOf([box("a", 2, GIB), box("b", null, GIB)], [], 0)).toEqual({
       "group.containers.cpu": null,
       "group.containers.mem": 2 * GIB,
     });
   });
 
+  test("a family with a group that could not be read is not written at that read, and goes on at the next", () => {
+    const box = (label: string, busy: number, memory = 0) => made(label, busy, memory, { kind: "container", family: "containers" });
+    const seriesOf = createFamilyRecord();
+    const at = (groups: HostGroup[], unread: string[] | null = []) => Object.keys(seriesOf(groups, [], 0, unread)).sort();
+    const both = ["group.containers.cpu", "group.containers.mem"];
+    const web = ["group.unit-web.cpu", "group.unit-web.mem"];
+    expect(at([box("a", 2), box("b", 1), made("web", 1)])).toEqual([...both, ...web]);
+    expect(at([box("a", 2), made("web", 1)], ["containers"])).toEqual(web);
+    // 0.02 is enough to go on, not to begin.
+    expect(at([box("a", 0.01), box("b", 0.01), made("web", 1)])).toEqual([...both, ...web]);
+    // The same when none of its groups could be read, and for all when a folder could not be listed.
+    expect(at([made("web", 1)], ["containers"])).toEqual(web);
+    expect(at([box("a", 5), made("web", 1)], null)).toEqual([]);
+    expect(at([box("a", 0.02), made("web", 0.02)])).toEqual([...both, ...web]);
+    // One that was not written does not become so by it.
+    const fresh = createFamilyRecord();
+    for (const unread of [["containers"], null]) expect(fresh([box("a", 5)], [], 0, unread)).toEqual({});
+    expect(fresh([box("a", 0.02)], [], 0, [])).toEqual({});
+  });
+
+  test("one that is left out for a read keeps its place among the 16", () => {
+    const groups = Array.from({ length: 16 }, (_, i) => made(`w${i}`, 2));
+    const seriesOf = createFamilyRecord();
+    expect(cpu(seriesOf(groups, [], 0, []))).toHaveLength(16);
+    const others = groups.slice(1);
+    expect(cpu(seriesOf([...others, made("new", 1)], [], 0, ["unit-w0"]))).toEqual(others.map(({ family }) => family));
+    expect(cpu(seriesOf(groups, [], 0, []))).toHaveLength(16);
+  });
+
   test("at most 16 a read, by processors and then memory", () => {
     const groups = Array.from({ length: 20 }, (_, i) => made(`w${i}`, i < 10 ? 1 : 2, i * GIB));
-    expect(cpu(createFamilyRecord()(groups, []))).toEqual(
+    expect(cpu(createFamilyRecord()(groups, [], 0))).toEqual(
       [19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4].map((i) => `unit-w${i}`),
     );
   });
@@ -592,9 +838,32 @@ describe("the history of the families", () => {
   test("never more than 64 series, with those that are stored already", () => {
     const stored = Array.from({ length: 31 }, (_, i) => [`group.unit-old${i}.cpu`, `group.unit-old${i}.mem`]).flat();
     const groups = [made("new1", 5), made("new2", 4), made("old3", 1)];
-    expect(cpu(createFamilyRecord()(groups, stored))).toEqual(["unit-new1", "unit-old3"]);
+    expect(cpu(createFamilyRecord()(groups, stored, 0))).toEqual(["unit-new1", "unit-old3"]);
     // One with only one of its two series has the place of both.
-    expect(cpu(createFamilyRecord()(groups, [...stored, "group.unit-old31.mem"]))).toEqual(["unit-old3"]);
+    expect(cpu(createFamilyRecord()(groups, [...stored, "group.unit-old31.mem"], 0))).toEqual(["unit-old3"]);
+  });
+
+  test("a new one only when both its series fit and 64 of the store's 256 places then stay free", () => {
+    const groups = [made("new1", 5), made("new2", 4), made("old", 1)];
+    const written = (stored: string[], others: number) => cpu(createFamilyRecord()(groups, stored, others));
+    expect(written([], 186)).toEqual(["unit-new1", "unit-new2", "unit-old"]);
+    expect(written([], 187)).toEqual(["unit-new1", "unit-new2"]);
+    expect(written([], 190)).toEqual(["unit-new1"]);
+    expect(written([], 191)).toEqual([]);
+    // One that has its places goes on, and one with half of them has the place of both.
+    const both = ["group.unit-old.cpu", "group.unit-old.mem"];
+    expect(written(both, 188)).toEqual(["unit-new1", "unit-old"]);
+    expect(written(both, 189)).toEqual(["unit-old"]);
+    expect(written(both.slice(1), 188)).toEqual(["unit-new1", "unit-old"]);
+    expect(written(both.slice(1), 189)).toEqual(["unit-old"]);
+  });
+
+  test("never one of the two series alone because the store is full", () => {
+    const written = (stored: string[], others: number) =>
+      Object.keys(createFamilyRecord()([made("old", 1, GIB)], stored, others));
+    expect(written(["group.unit-old.cpu"], 254)).toEqual(["group.unit-old.cpu", "group.unit-old.mem"]);
+    expect(written(["group.unit-old.cpu"], 255)).toEqual([]);
+    expect(written(["group.unit-old.cpu", "group.unit-old.mem"], 254)).toHaveLength(2);
   });
 });
 
@@ -625,9 +894,17 @@ describe("what a line is called", () => {
   });
 
   test("of a family that no group of this run has had, what its key says", () => {
-    const families = ["account-dev-one_a1b2c3", "containers", "unit-job-xtxz-service_0a1b2c", "unit-web-service", "unit-_0a1b2c"];
+    const families = ["account-dev-one_a1b2c3", "containers", "unit-job-t-z-service_0a1b2c", "unit-web-service", "unit-_0a1b2c"];
     expect(named(createFamilyLabels(), [of("service", "ssh.service")], families)).toEqual([
-      "dev-one", "Containers", "job-xtxz-service", "web-service", "unit-_0a1b2c",
+      "dev-one", "Containers", "job-t-z-service", "web-service", "unit-_0a1b2c",
     ]);
+  });
+
+  test("the name goes when the history has forgotten the family", () => {
+    const labels = createFamilyLabels();
+    const job = of("service", "job-20260101T000000Z.service");
+    expect(named(labels, [job], [job.family])).toEqual(["job-*T*Z.service"]);
+    named(labels, [], []);
+    expect(named(labels, [], [job.family])).toEqual(["job-t-z-service"]);
   });
 });

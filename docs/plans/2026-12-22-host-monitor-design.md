@@ -103,7 +103,8 @@ and release trial. Losing the file loses charts, nothing else; the server recrea
 | quarters | 15 minutes (min, average, max) | 30 days | the file |
 
 Each sample updates its minute and its quarter in one transaction, so a crash loses at most one
-sample. Old rows are deleted in small batches. At most 256 series are recorded.
+sample. Old rows are deleted in small batches. At most 256 series are recorded;
+one with no row and no sample left gives its place back.
 
 ## Shapes
 

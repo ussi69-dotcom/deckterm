@@ -33,7 +33,8 @@ export const PRUNE_BATCH_ROWS = 5_000;
 const RAW_KEEP_MS = 3_600_000;
 /** One sample a second for an hour, the shortest interval there is. */
 const RAW_MAX_SAMPLES = 3_600;
-const MAX_SERIES = 256;
+/** The most series the store has room for. */
+export const MAX_SERIES = 256;
 const MAX_STEPS = 720;
 
 type Tier = { table: "minutes" | "quarters"; bucketS: number; keepS: number };
@@ -63,7 +64,10 @@ export type HostMonitorStore = {
    * the minutes no longer reach. A series with nothing in it is absent.
    */
   figuresIn(keys: string[], fromS: number, toS: number): Map<string, StretchFigures>;
-  /** Deletes up to PRUNE_BATCH_ROWS outdated rows and says how many it deleted. */
+  /**
+   * Deletes up to PRUNE_BATCH_ROWS outdated rows and says how many it deleted. A
+   * series with nothing left then gives its place back.
+   */
   prune(): number;
   close(): void;
   seriesCount(): number;
@@ -348,12 +352,12 @@ function carriedColumn(
   });
 }
 
-/** Writes every figure into the empty steps after it too, at most so many. */
-function carryOn(column: Array<number | null>, steps: number): void {
-  let last = -Infinity;
+/** Writes every figure into the empty steps after it too; steps: at most how many, by its own step. */
+function carryOn(column: Array<number | null>, steps: number[]): void {
+  let last = -1;
   for (let step = 0; step < column.length; step++) {
     if (column[step] !== null) last = step;
-    else if (step - last <= steps) column[step] = column[last]!;
+    else if (last >= 0 && step - last <= steps[last]!) column[step] = column[last]!;
   }
 }
 
@@ -465,6 +469,31 @@ export function createHostMonitorStore({
     },
   );
 
+  /** Forgets the series that have no row in any table and no sample in memory; their keys may come back. */
+  function forgetEmpty(): void {
+    const noRows = TIERS.map(
+      ({ table }) => `NOT EXISTS (SELECT 1 FROM ${table} WHERE series_id = series.id)`,
+    );
+    const empty = db
+      .query<{ id: number; key: string }, []>(`SELECT id, key FROM series WHERE ${noRows.join(" AND ")}`)
+      .all()
+      .filter(({ key }) => !raw.get(key)?.at.length);
+    if (empty.length === 0) return;
+    const forget = db.query<unknown, [number]>("DELETE FROM series WHERE id = ?");
+    db.transaction(() => {
+      for (const { id } of empty) forget.run(id);
+    })();
+    for (const { key } of empty) {
+      ids.delete(key);
+      raw.delete(key);
+    }
+  }
+  try {
+    forgetEmpty();
+  } catch {
+    // A file that cannot be written now is still read; the pruning tries again.
+  }
+
   /** Deletes up to `left` outdated runs and unread stretches and says how many it deleted. */
   function pruneRuns(left: number): number {
     const before = Math.floor(now() / 1000) - RUNS_KEEP_S;
@@ -548,10 +577,10 @@ export function createHostMonitorStore({
     const t = stepsUntil(now(), rangeS, stepS);
     const first = t[0]!;
     const select = db.query<
-      { step: number; min: number; avg: number; max: number },
+      { step: number; newest: number; min: number; avg: number; max: number },
       [number, number, number, number]
     >(
-      `SELECT CAST((bucket - ?1) / ?2 AS INTEGER) AS step,
+      `SELECT CAST((bucket - ?1) / ?2 AS INTEGER) AS step, max(bucket) AS newest,
               min(min) AS min, sum(avg * count) / sum(count) AS avg, max(max) AS max
        FROM ${table} WHERE series_id = ?3 AND bucket >= ?1 AND bucket < ?4 GROUP BY 1`,
     );
@@ -559,20 +588,22 @@ export function createHostMonitorStore({
       const avg: Array<number | null> = t.map(() => null);
       const min = [...avg];
       const max = [...avg];
+      // One that comes more rarely than the rows would be points with holes between
+      // them. How rarely it came is that of the row's own time.
+      const carried = t.map(() => 0);
       const id = ids.get(key);
       if (id !== undefined) {
         for (const row of select.all(first, stepS, id, first + t.length * stepS)) {
           avg[row.step] = tidy(row.avg);
           min[row.step] = tidy(row.min);
           max[row.step] = tidy(row.max);
+          // The first interval also stands for all that is older.
+          const own = intervals.findLast(({ sinceS }) => sinceS <= row.newest) ?? intervals[0]!;
+          const everyMs = everyMsOf(key, own.intervalMs);
+          if (everyMs > bucketS * 1000) carried[row.step] = Math.floor(everyMs / (stepS * 1000));
         }
       }
-      // One that comes more rarely than the rows would be points with holes between them.
-      const everyMs = everyMsOf(key, intervalMs);
-      if (everyMs > bucketS * 1000) {
-        const steps = Math.floor(everyMs / (stepS * 1000));
-        for (const column of [avg, min, max]) carryOn(column, steps);
-      }
+      for (const column of [avg, min, max]) carryOn(column, carried);
       return { avg, min, max };
     });
     return { t, stepS, columns };
@@ -696,6 +727,7 @@ export function createHostMonitorStore({
         }
       }
       if (left > 0) left -= pruneRuns(left);
+      forgetEmpty();
       return PRUNE_BATCH_ROWS - left;
     },
 

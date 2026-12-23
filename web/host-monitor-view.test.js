@@ -3093,15 +3093,61 @@ describe("who uses the server", () => {
     expect(page.panel(PLACE).find("host-monitor-chart-note")[0].textContent).toBe("No group used enough in this range to be recorded");
   });
 
+  test("lines the last request did not have are asked for with the next summary, whatever the range", async () => {
+    const more = groups({ recorded: [...RECORDED, { family: "unit-backup-service", label: "backup.service" }] });
+    const page = harness({
+      // Not known at first, then back, unknown and back again, then with one more.
+      summaries: [told(null), told(null), told(), told(), told(null), told(), told(more), told(more)],
+    });
+    await page.open();
+    await page.click(page.rangeButton("24 h"));
+    const asked = () => page.state.asked.length;
+    const before = asked();
+    expect(askedLast(page)).toEqual([]);
+    const counts = [];
+    for (let i = 0; i < 7; i += 1) {
+      await page.advance(5000);
+      counts.push(asked() - before);
+    }
+    // Its next regular request is a minute after the first.
+    expect(counts).toEqual([0, 1, 1, 1, 1, 2, 2]);
+    expect(askedLast(page)).toEqual(["group.containers.cpu", "group.account-dev.cpu", "group.unit-backup-service.cpu"]);
+    expect(namesOf(page)).toEqual(["Containers", "dev", "backup.service"]);
+  });
+
+  test("requests that fail are not repeated more often than a summary comes", async () => {
+    let fails = false;
+    const page = harness({
+      summaries: [told(null), told(null), told()],
+      history: (keys) => (fails ? reply(500, {}) : reply(200, { t: [START_MS / 1000], stepS: 60, series: keys.map((key) => ({ key, avg: [1] })) })),
+    });
+    await page.open();
+    await page.click(page.rangeButton("24 h"));
+    await page.advance(5000);
+    fails = true;
+    for (let i = 0; i < 4; i += 1) {
+      const before = page.state.asked.length;
+      await page.advance(5000);
+      expect(page.state.asked.length - before).toBe(1);
+    }
+    fails = false;
+    await page.advance(5000);
+    expect(namesOf(page)).toEqual(["Containers", "dev"]);
+  });
+
   test("rows stay in place from reading to reading, and a figure that is not known says so", async () => {
     const page = harness({
-      summaries: [told(), told(groups({ list: [{ ...LIST[1], processorsBusy: null, memoryBytes: null, tasks: null }], more: null, restProcessorsBusy: null }))],
+      summaries: [told(), told(groups({ list: [{ ...LIST[1], processorsBusy: null, memoryBytes: null, tasks: null }], more: { count: 3, processorsBusy: null, memoryBytes: null }, restProcessorsBusy: null, truncated: true }))],
     });
     await page.open();
     const dev = page.all("group")[1];
+    expect(page.panel(PLACE).find("host-monitor-sentence")[0].textContent).not.toContain("more groups");
     await page.advance(5000);
     expect(page.all("group")[0]).toBe(dev);
-    expect(rowsOf(page)).toEqual([["devaccount", "n/a", "n/a", "n/a"], ["Kernel and the rest", "n/a", "–", "–"]]);
+    expect(rowsOf(page)).toEqual([
+      ["devaccount", "n/a", "n/a", "n/a"], ["3 others", "n/a", "n/a", "–"], ["Kernel and the rest", "n/a", "–", "–"],
+    ]);
+    expect(page.panel(PLACE).find("host-monitor-sentence")[0].textContent).toContain("There are more groups than are read");
   });
 
   test("a pause of the cards leaves it", async () => {

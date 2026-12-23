@@ -34,7 +34,7 @@ no such part. These files can be read by any account; no program is started, not
 | any other `.service`, `.scope` or `.slice` directly in `system.slice` | service | the unit's name |
 | `init.scope` | service | "init" |
 | `docker/<id>` | container | the first 12 characters of its id |
-| any other folder at the top with a `cpu.stat`, without a unit's ending that is no group | other | its name |
+| any other folder at the top, without a unit's ending that is no group | other | its name |
 
 Each is read as one thing, because its count has everything below it already; no two of them contain each other. A unit
 with another ending (`.mount`, `.socket`, `.swap`, `.device`, `.automount`, `.path`, `.timer`, `.target`) is no group,
@@ -42,16 +42,37 @@ in `system.slice` and at the top alike. A name is shown without control characte
 characters.
 
 Of each group: `cpu.stat` (the line `usage_usec`), `memory.current` and `pids.current`. A group whose `cpu.stat`
-cannot be read is left out this time; another file that is missing makes its figure unknown. Of the root: `cpu.stat`,
-the whole server's.
+cannot be read is left out this time, and the read is incomplete; another file that is missing makes its figure unknown.
+Of the root: `cpu.stat`, the whole server's.
+
+**An incomplete read.** What a group uses that is not among the groups must not show as "Kernel and the rest". So the
+rest is not known when the `cpu.stat` of a listed group could not be read, when a folder that is there could not be
+listed, and when a listing was cut (see the bounds). A folder that is not there has no groups; that is complete. Without
+the list of the root there is no read at all.
+
+The sums of several groups follow the same rule, but not for a cut:
+
+| At this read | Families in the history | The sums of `more` |
+|---|---|---|
+| the `cpu.stat` of a listed group could not be read | its family is not written, the others are | not known |
+| a folder that is there could not be listed | none is written | not known |
+| a listing was cut, or there are more than 512 groups | written, of what was read | of what was read; `truncated` is true |
+
+A family that is not written for this reason has a gap of one read in its line. It counts as written all the same: at the
+next read it goes on without having to reach the first threshold again, and until then it keeps its place among the 16.
+
+**Account names** come from the last account file that could be read, so one failed read gives no account a second line.
 
 **How often.** With the sampler, with every third sample and not more often than every 15 seconds; there is no timer of
 its own. Counted in samples, so that a sample that comes a little early or late does not move the next read by an
 interval. The pause switch is for the cards and does not touch these figures.
 
-**Bounds.** At most 512 groups a read, in the order of the table and by name; when there are more, the answer says so
-and the others are in the rest. They are read 16 at a time without blocking the server. A read is given up as a whole
-after 2 seconds, and none is started before the old one has come back. Every file is read up to a few KiB, the account
+**Bounds.** At most 4096 entries of a folder are looked at; a listing that was cut makes the read incomplete, and the
+answer says that there are more groups. Of the groups found at most 512 are read, in the order of the table and by name;
+when there are more, the answer says so and the others are in the rest. Only a group that is read gets its label and its
+family. They are read 16 at a time (48 files) without blocking the server. A read is given up as a whole after 2 seconds:
+the folders are listed one after the other, and one that has been given up goes on neither to the next folder nor to the
+next 16 groups. None is started before the old one has come back. Every file is read up to a few KiB, the account
 file up to 1 MiB.
 
 ## The figures
@@ -60,12 +81,14 @@ file up to 1 MiB.
   1.0 is one processor fully busy. Not known (never zero) at the reader's first read, and when the time between is not
   positive or more than ten intervals.
 - **A group that was made since the read before** counts from zero: all of its count is of the time since that read. It
-  is taken for new when the read before listed the folder it is in without it, and was not cut at 512 groups. A count that
-  went down is that of a new group under the same name, and counts from zero too. Where the folder could not be listed
-  before (which is not the same as empty), or was not there, and after a cut read, the figure is not known once. Neither
-  is one that would be more than the server's processors: then the group was not new.
+  is taken for new when the read before listed the whole folder it is in without it, and was not cut at 512 groups. A count
+  that went down is that of a new group under the same name, and counts from zero too. Where the folder could not be
+  listed before (which is not the same as empty), was cut or was not there, and after a read that was cut at 512 groups,
+  the figure is not known once. Neither is one that would be more than the server's processors: then the group was not new.
+- **A count that could not be read** is not bridged: the next figure of that group, or of the whole server, is not known
+  either. A mean over two intervals does not fit figures over one.
 - **Kernel and the rest**: the whole server's processors in use without the sum of the groups', never below zero. Not
-  known when the whole or any group that was read is not known at this read.
+  known when the whole or any group is not known at this read, and when the read is incomplete.
 - **Memory held**: what the system charges to the group.
 - **Tasks**: the system's own count of processes and their threads. They are not called processes, because a program with
   50 threads is 50.
@@ -76,7 +99,8 @@ The summary has `groups` (`HostGroups`):
 
 - `list`: at most 20 groups, each with at least 0.01 processors or 64 MiB: the 14 busiest by processors and, of the
   others, the 6 that hold the most memory. The busiest stand first;
-- `more`: all others that were read, added up;
+- `more`: all others that were read, added up; its sums are not known at a read that failed in part (see "An incomplete
+  read"), because what is missing could be one of them;
 - `restProcessorsBusy`, `processors` (how many the server has) and `truncated`;
 - `recorded`: the families the history has, each with its label (`{ family, label }`), see below.
 
@@ -85,18 +109,20 @@ than three of its intervals or, after the clock was set back, lies in the future
 
 ## History
 
-A line belongs to a **family**: what is the same thing gets one line, also when it has a new name at every start.
+A line belongs to a **family**: what is the same thing gets one line, also when it has a new name at every start. Units
+that differ only in a number are one family too: `web1.service` and `web2.service` are the line `web*.service`. The table
+shows each of them.
 
 | Group | Family |
 |---|---|
 | account | `account-<name>` |
 | all containers together | `containers` |
-| service and other | `unit-<name>`, with every run of 8 or more hexadecimal characters and every run of 4 or more digits as one `x` |
+| service and other | `unit-<name>`, with a `*` for every UUID as a whole, every run of 8 or more hexadecimal characters and every run of digits |
 
 The name is written in small letters, digits and hyphens, at most 40 characters. When something was lost by that, an
-underscore and six digits of the SHA-256 of the name (after the replacement by `x`) follow, within the 40. So
-`web.service` is `unit-web-service`, and `a.b.service` is not taken for `a-b.service`. A family is the same after a
-restart.
+underscore and six digits of the SHA-256 of the name (with its `*`) follow, within the 40. So `web.service` is
+`unit-web-service`, and `a.b.service` is not taken for `a-b.service`. A name with a `*` always has the hash, so
+`job-2024.service` never shares the family of a real `job-x.service`. A family is the same after a restart.
 
 The **label** is what a family's line is called:
 
@@ -107,8 +133,8 @@ The **label** is what a family's line is called:
 | of a unit | its name with every run that was replaced as `*`, at most 80 characters: `job-20260101T000000Z.service` gives `job-*T*Z.service` |
 | one that no group has had since the monitor was started | the family without `unit-` or `account-` and without the hash |
 
-The labels are kept beside the reader for as long as the monitor runs, only for the families of the history, and are not
-stored.
+The labels are kept beside the reader for as long as the monitor runs, only for the families the history has, and are
+not stored.
 
 | Series | Kind |
 |---|---|
@@ -120,9 +146,16 @@ stored.
 - At most 16 families a read, by processors and then by memory.
 - The history has at most 64 series of groups, which is 32 families; the store has room for 256 series of all kinds. The
   number is counted in the store at every read, so a restart changes nothing.
+- A new family begins only when both its series fit and at least 64 places of the store then stay free for the series
+  that are not of groups. A family is never written with one of its two series because the store had no place for the
+  other.
+- A place is taken for as long as the history has rows of the series, which is up to 30 days after its last figure. With
+  its pruning, and at its start, the store forgets every series, of whatever kind, that has no row left and no sample in
+  memory. Its key may come back later as a new series.
 
 With an interval above 20 seconds these figures come more rarely than once a minute. In the minutes, too, a figure then
-stands in the empty steps after it for as long as the next one may take; otherwise the line would be points.
+stands in the empty steps after it for as long as the next one may take; otherwise the line would be points. How long
+that is follows from the interval the row was recorded with, not from today's.
 
 ## The setting
 
@@ -153,7 +186,9 @@ summary has `groups`.
 - **The chart**, over the Monitor's range: one line per family that has something in it. The page learns the families
   from `recorded`, so one that has ended is drawn too. A line is called by its label there; two of one label have the
   names of their families instead. Each line has the look of its place among all recorded families, so it keeps it when
-  others come and go.
+  others come and go, until the history forgets one before it. When a line is wanted that the last request for the
+  history did not have (a family is new, or the groups are known again), the page asks with that summary and does not
+  wait for the range's next request.
 - **The table**, of now: who, with the kind as a small word; processors in use; memory held; tasks. Sorted by the figure
   that is chosen, which also has the bar: the share of the server's processors, or of its memory. There is no bar where
   the server's memory or the group's is not known. Then "N others" and, for the processors, "Kernel and the rest". A
@@ -164,7 +199,8 @@ summary has `groups`.
   known, or when nothing is known of the holders. The page puts the two parts of one answer together: nothing more is
   read, and the row has nothing that the holders' part does not show already to the same people.
 
-Processors have two decimals below 1 and one from there on ("0.42", "6.4").
+Processors have two decimals below 1 and one from there on ("0.42", "6.4"). What would round to 0 reads "under 0.01". The
+history has two decimals, so in the legend everything below 0.01 reads so, a true zero too.
 
 ## Example figures
 
@@ -196,10 +232,20 @@ names with a hash and the looks of the lines from the volumes; the panel, the ta
 - Of more than 512 groups the later ones are only in the rest.
 - With more than 20 groups worth a row, the list has the 14 busiest and 6 that hold much memory. One that is neither is
   among the others, also while the table is sorted by memory.
-- While a new group's processors are not known (see "The figures"), neither are the rest and the sums it belongs to.
+- While a group's processors are not known (see "The figures"), neither are the rest and the sums it belongs to. That
+  includes a group that ended between the listing and the read of its count.
+- A group whose count could not be read, or whose folder could not be listed, has no row in the table at that read. No sum
+  is shown or recorded without it: the line of its family has a gap, and the sums of the others read "n/a". The processors
+  have the gap for one read more, because the next figure of that group is not known either.
+- At a read that was cut the sums of the families and of the others are of the groups that were read, so they can be too
+  low. The page says that there are more groups than are read.
+- The runtime lists a folder in one go when its first entry is asked for. The bound of 4096 entries is on what is done
+  with them; how long the listing takes is bounded only by the 2 seconds.
+- An id of fewer than 8 characters that mixes letters and digits is not known as one: units that get such an id at every
+  start are a new family each time.
 - A group that was made anew under its old name and has used more than the old one had is not told from the old one: its
   figure is then too low, and the difference is in the rest.
-- The history keeps a family's place for good: after 32 families no new one is recorded, though the table shows it.
+- With 32 families in the history no new one is recorded, though the table shows it, until the last rows of one are gone.
 - The rates are means over about 15 seconds; a shorter peak is lower in them, but nothing of it is lost.
 
 ## Tests
@@ -212,11 +258,15 @@ given, so a test that does not name it reads nothing.
   shown as they are.
 - The figures: a worked example, a first read, a group that is new since the read before, one whose folder could not be
   listed before, one after a cut read, a count that went down, more than the server's processors, a long gap, files that
-  are missing or broken, and the rest at each.
-- Families: units with a time or an id in their names, names that look alike, the length of a key, the same after a
-  restart; their labels, with and without a group in this run.
-- The bounds: a read that hangs, batches, nothing is thrown.
-- The list and the lines: every threshold, 14 and 6 rows, 16 families, 64 series counted from the file.
+  are missing or broken, and the rest at each: also after a count that could not be read and after a listing that failed
+  or was cut, at that read and at the next.
+- Families: units with a time, a UUID, an id or a short number in their names, names that look alike, the length of a key,
+  the same after a restart; their labels, with and without a group in this run.
+- The bounds: a read that hangs, a slow listing, 4096 entries, 16 groups and 48 files at a time, nothing is thrown.
+- A read that failed in part: the family that is left out and the sums that are not known, then and at the read after; a
+  cut read keeps its sums.
+- The list and the lines: every threshold, 14 and 6 rows, 16 families, 64 series counted from the file, the places left
+  to others, and in the store a series that is forgotten and comes back.
 - The service: the field in each state, the rhythm, lines without holes for several intervals, nothing written after a
   stop, the pause, and an example mode in which every real reader throws.
 - The routes: told to those who may read, to nobody else.

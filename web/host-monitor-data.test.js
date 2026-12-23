@@ -1751,14 +1751,14 @@ describe("who uses the server", () => {
   const LIST = [
     group("container", "3f9a1c2b4d5e", "containers", 6.44, 38 * GIB, 58),
     group("account", "Dev.One", "account-dev-one_a1b2c3", 0.914, 14 * GIB, 96),
-    group("service", "job-20260101T000000Z.service", "unit-job-xtxz-service_0a1b2c", 0.004, 50 * GIB, null),
+    group("service", "job-20260101T000000Z.service", "unit-job-t-z-service_0a1b2c", 0.004, 50 * GIB, null),
     group("other", "machine.slice", "unit-machine-slice", null, null, 0),
   ];
   const RECORDED = [
     { family: "containers", label: "Containers" },
     { family: "account-dev-one_a1b2c3", label: "Dev.One" },
     { family: "unit-web-service", label: "web.service" },
-    { family: "unit-job-xtxz-service_0a1b2c", label: "job-*T*Z.service" },
+    { family: "unit-job-t-z-service_0a1b2c", label: "job-*T*Z.service" },
     { family: "account-lab", label: "lab" },
   ];
   const told = (overrides = {}, own = {}) =>
@@ -1893,7 +1893,7 @@ describe("who uses the server", () => {
         line("group.containers.cpu", [6, 6.5], { min: [5.96, 6.5], max: [6.3, 6.5] }),
         line("group.account-dev-one_a1b2c3.cpu", [0.9, null]),
         line("group.unit-web-service.cpu", [null, null]),
-        line("group.unit-job-xtxz-service_0a1b2c.cpu", [null, 8]),
+        line("group.unit-job-t-z-service_0a1b2c.cpu", [null, 8]),
       ],
     };
     const legend = (options = {}) => legendFor(BUSY, { keys, history, summary: told(), ...options });
@@ -1907,6 +1907,22 @@ describe("who uses the server", () => {
       // What the family is made of now, else the name of the line, as the server says it.
       expect(legend().map(({ title }) => title)).toEqual(["3f9a1c2b4d5e", "Dev.One", "job-20260101T000000Z.service"]);
       expect(legend({ summary: told({ list: [] }) }).map(({ label, title }) => [label, title])[1]).toEqual(["Dev.One", "Dev.One"]);
+    });
+
+    test("processors below 0.01 say so: the history has them as 0, memory as it is", () => {
+      const own = BUSY.keys(["containers", "account-lab"]);
+      const small = {
+        t: [0, 60],
+        stepS: 60,
+        series: [line(own[0], [0.5, 0], { min: [0, 0], max: [2, 0] }), line(own[1], [0.01, null])],
+      };
+      const told0 = (options) => legendFor(BUSY, { keys: own, history: small, summary: told(), ...options }).map(({ text, span }) => [text, span]);
+      expect(told0()).toEqual([["under 0.01", ""], ["0.01", ""]]);
+      expect(told0({ index: 0 })[0]).toEqual(["0.50", "under 0.01 to 2.0"]);
+      expect(told0({ index: 1 })[1][0]).toBe("n/a");
+      const held = HELD.keys(["containers"]);
+      const none = { t: [0], stepS: 60, series: [line(held[0], [0])] };
+      expect(legendFor(HELD, { keys: held, history: none, summary: told() })[0].text).toBe("0 B");
     });
 
     test("a line keeps its look when others come and go", () => {

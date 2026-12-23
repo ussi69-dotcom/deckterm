@@ -222,6 +222,9 @@
     let historyKeys;
     let historyFailed;
     let historyAskedAtMs;
+    // The lines of who uses the server that the last request asked for; null: one
+    // that will have them all is still to be sent.
+    let groupLinesAsked;
     // Counts the times the history was asked for: an older one that still waits
     // for the runs gives way.
     let historyTurn = 0;
@@ -279,6 +282,7 @@
       historyKeys = [];
       historyFailed = false;
       historyAskedAtMs = -Infinity;
+      groupLinesAsked = null;
       runs = null;
       runsRangeS = null;
       runsFailedRangeS = null;
@@ -322,6 +326,9 @@
         volumes,
         groups: summary?.groups ? { panel: groupsPanel(), families } : null,
       });
+    const groupLines = () => keysNow()[groupsPanel().series] ?? [];
+    // Is there one that the last request did not have?
+    const newGroupLines = () => groupLinesAsked !== null && groupLines().some((key) => !groupLinesAsked.includes(key));
     const refused = (answers) => answers.some(({ status }) => status === 401 || status === 403);
 
     async function askSummary() {
@@ -340,7 +347,7 @@
       const newCards = takeSummary(body);
       // The first pause was planned before the server had said its interval.
       if (intervalMs() !== pollEveryMs) arm();
-      if (first || newCards) void askHistory();
+      if (first || newCards || newGroupLines()) void askHistory();
     }
 
     // Says whether it names a card that was not known before.
@@ -384,6 +391,7 @@
         return;
       }
       historyAskedAtMs = now();
+      groupLinesAsked = null;
       if (runsDue()) {
         const asking = askRuns();
         // The runs of a new range name the engines that are gone by now: with
@@ -401,6 +409,7 @@
       }
       const askedRangeS = rangeS;
       const askedKeys = Object.values(keysNow()).flat();
+      groupLinesAsked = groupLines();
       const asking = historyRequest.send((signal) =>
         data.chunk(askedKeys).map((keys) => fetchHistory(keys, askedRangeS, { signal })),
       );

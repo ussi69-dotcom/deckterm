@@ -370,6 +370,7 @@ export function syntheticGroups(atMs: number): GroupReading {
     groups,
     restProcessorsBusy: about(0.25, 0),
     truncated: false,
+    unread: [],
   };
 }
 

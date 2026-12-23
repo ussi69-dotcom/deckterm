@@ -11,10 +11,11 @@
 // Nothing here throws. A figure that cannot be told is null, never 0.
 
 import { createHash } from "node:crypto";
-import { readdir } from "node:fs/promises";
+import { opendir } from "node:fs/promises";
 import { cpus } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { accountNames, readStart, shown } from "./host-monitor-holders";
+import { MAX_SERIES } from "./host-monitor-store";
 import type { HostGroup, HostGroupLine, HostGroups } from "./host-monitor-types";
 
 /** Everything one read tells, before the summary and the history take their parts. */
@@ -26,11 +27,18 @@ export type GroupReading = {
   groups: HostGroup[];
   restProcessorsBusy: number | null;
   truncated: boolean;
+  /**
+   * The families of the listed groups whose count could not be read; null when a
+   * folder that is there could not be listed, so that it may be any family.
+   */
+  unread: string[] | null;
 };
 export type GroupReader = (atMs: number) => Promise<GroupReading | null>;
 
 /** The most groups one read looks at. */
 export const MAX_GROUPS = 512;
+/** The most entries of one folder that are looked at. */
+const MAX_ENTRIES = 4_096;
 /** So many groups at a time, three small files each. */
 const GROUPS_AT_ONCE = 16;
 /** After this a read is given up as a whole. */
@@ -74,21 +82,24 @@ function slugOf(name: string): string {
   return slug.slice(0, MAX_FAMILY_CHARS - hash.length).replace(/-$/, "") + hash;
 }
 
-/** A unit's name with a mark for every part that is another one at every start. */
-function withoutRuns(name: string, mark: string): string {
-  // The hexadecimal ones first: a number inside an id is no number.
-  return name.replace(/[0-9a-f]{8,}/gi, mark).replace(/\d{4,}/g, mark);
+/**
+ * A unit's name with "*" for every part that may be another one at every start: an
+ * id as a whole, a long run of hexadecimal characters, a number.
+ */
+function patternOf(name: string): string {
+  return name.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,}|\d+/gi, "*");
 }
 
 /**
  * What the history calls a group: the same after a restart, and for units that
- * get a number or an id into their name at every start. name: an account's
- * label, a unit's or a folder's name.
+ * differ only in a number or an id. name: an account's label, a unit's or a
+ * folder's name. A pattern is no plain name, so it always carries its hash and is
+ * never the family of a real name.
  */
 export function groupFamily(kind: HostGroup["kind"], name: string): string {
   if (kind === "container") return CONTAINERS;
   if (kind === "account") return `account-${slugOf(name)}`;
-  return `unit-${slugOf(withoutRuns(name, "x"))}`;
+  return `unit-${slugOf(patternOf(name))}`;
 }
 
 /** A name as it may be shown: no control characters, not too long. */
@@ -100,7 +111,7 @@ function lineLabel({ id, kind, label }: HostGroup): string {
   if (kind === "container") return CONTAINERS_LABEL;
   if (kind === "account") return label;
   // From the folder's name, as the family is: the label may be cut inside a number.
-  return shownName(withoutRuns(id.slice(kind.length + 1), "*"));
+  return shownName(patternOf(id.slice(kind.length + 1)));
 }
 
 /**
@@ -113,6 +124,7 @@ export function createFamilyLabels(): (groups: HostGroup[], families: string[]) 
   return (groups, families) => {
     // Only those with a line are kept, whose number has a limit.
     const recorded = new Set(families);
+    for (const family of labels.keys()) if (!recorded.has(family)) labels.delete(family);
     for (const group of groups) if (recorded.has(group.family)) labels.set(group.family, lineLabel(group));
     return families.map((family) => ({ family, label: labels.get(family) ?? labelInKey(family) }));
   };
@@ -148,44 +160,83 @@ function found(kind: HostGroup["kind"], path: string, name: string, label = name
 const containerAt = (path: string, id: string) =>
   found("container", path, id, id.slice(0, SHORT_ID_CHARS));
 
-/** The folders in a folder by name; null when it cannot be listed, which is not "empty". */
-async function foldersIn(path: string): Promise<string[] | null> {
-  const entries = await readdir(path, { withFileTypes: true }).catch(() => null);
-  return entries && entries.filter((entry) => entry.isDirectory()).map(({ name }) => name).sort();
+/** A folder that is being listed, entry by entry. */
+type OpenFolder = {
+  read(): Promise<{ name: string; isDirectory(): boolean } | null>;
+  close(): Promise<void>;
+};
+
+/**
+ * The folders in a folder by name; cut: it has more entries than are looked at.
+ * "missing" is not "unreadable": what is not there has no groups that are left out.
+ */
+async function foldersIn(
+  path: string,
+  openFolder: (path: string) => Promise<OpenFolder>,
+): Promise<{ names: string[]; cut: boolean } | "missing" | "unreadable"> {
+  try {
+    const folder = await openFolder(path);
+    try {
+      const names: string[] = [];
+      for (let seen = 0; ; seen++) {
+        const entry = await folder.read();
+        if (!entry || seen === MAX_ENTRIES) return { names: names.sort(), cut: entry !== null };
+        if (entry.isDirectory()) names.push(entry.name);
+      }
+    } finally {
+      await folder.close().catch(() => {});
+    }
+  } catch (err) {
+    const { code } = err as { code?: unknown };
+    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unreadable";
+  }
 }
 
 /**
- * The groups of the tree, none inside another: a group counts what is below it.
- * list: the folders in a folder of the tree, none when it cannot be listed.
+ * The groups of the tree that are read, none inside another: a group counts what is
+ * below it. more: there are others. Null when the top cannot be listed. list: the
+ * folders in a folder of the tree, null when it cannot be listed.
  */
 async function findGroups(
-  list: (path: string) => Promise<string[]>,
+  list: (path: string) => Promise<string[] | null>,
   accounts: Map<string, string>,
-): Promise<Found[]> {
-  const [top, users, system] = await Promise.all([TOP, "user.slice", "system.slice"].map(list));
+): Promise<{ groups: Found[]; more: boolean } | null> {
   const groups: Found[] = [];
-  for (const name of users!) {
+  let more = false;
+  // Only one that is read gets its label and its family, whose hash takes time.
+  const add = (group: () => Found) => {
+    if (groups.length < MAX_GROUPS) groups.push(group());
+    else more = true;
+  };
+  const top = await list(TOP);
+  if (!top) return null;
+  for (const name of (await list("user.slice")) ?? []) {
+    if (more) break;
     const uid = /^user-(\d+)\.slice$/.exec(name)?.[1];
     if (uid === undefined) continue;
-    groups.push(found("account", join("user.slice", name), name, shown(accounts.get(uid)) ?? uid));
+    add(() => found("account", join("user.slice", name), name, shown(accounts.get(uid)) ?? uid));
   }
-  for (const name of system!) {
+  for (const name of (await list("system.slice")) ?? []) {
+    if (more) break;
     if (!/\.(service|scope|slice)$/.test(name)) continue;
     const path = join("system.slice", name);
     const container = CONTAINER_SCOPE.exec(name)?.[1];
-    groups.push(container ? containerAt(path, container) : found("service", path, name));
+    add(() => (container ? containerAt(path, container) : found("service", path, name)));
   }
-  if (top!.includes("init.scope")) groups.push(found("service", "init.scope", "init.scope", "init"));
-  for (const name of top!) {
+  if (top.includes("init.scope")) add(() => found("service", "init.scope", "init.scope", "init"));
+  for (const name of top) {
+    if (more) break;
     if (["user.slice", "system.slice", "init.scope"].includes(name) || NO_GROUP.test(name)) continue;
     if (name !== "docker") {
-      groups.push(found("other", name, name));
+      add(() => found("other", name, name));
       continue;
     }
-    const ids = (await list(name)).filter((child) => CONTAINER_ID.test(child));
-    groups.push(...ids.map((id) => containerAt(join(name, id), id)));
+    for (const id of (await list(name)) ?? []) {
+      if (more) break;
+      if (CONTAINER_ID.test(id)) add(() => containerAt(join(name, id), id));
+    }
   }
-  return groups;
+  return { groups, more };
 }
 
 /** Two containers may share the characters that are shown: the later one gets a number. */
@@ -220,6 +271,7 @@ export function createGroupReader({
   processors = () => cpus().length,
   everyMs,
   readFile = readStart,
+  openFolder = opendir,
   setTimer = (fn, ms) => {
     const timer = setTimeout(fn, ms);
     timer.unref();
@@ -237,14 +289,17 @@ export function createGroupReader({
   everyMs: number;
   /** The start of a file, or null when it cannot be read. */
   readFile?: (path: string, maxBytes: number) => Promise<string | null>;
+  openFolder?: (path: string) => Promise<OpenFolder>;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
 }): GroupReader {
-  /** The newest count of every group that was there at the last read, by its folder. */
+  /** The accounts' names of the last account file that could be read. */
+  let accounts = new Map<string, string>();
+  /** The count of every group that the last read could read, by its folder. */
   let counts = new Map<string, Count>();
   /**
-   * The folders that could be listed at the last read: a group that is not in its
-   * own was made since. None when that read did not look at all groups.
+   * The folders that the last read listed whole: a group that is not in its own was
+   * made since. None when that read left groups out.
    */
   let listings = new Map<string, Listing>();
   let reading = false;
@@ -278,30 +333,46 @@ export function createGroupReader({
   async function readTree(atMs: number, turn: { late: boolean }): Promise<GroupReading | null> {
     if ((await readFile(join(root, "cgroup.controllers"), MAX_STAT_BYTES)) === null) return null;
     const available = processors();
+    accounts = (await accountNames(passwdPath, readFile)) ?? accounts;
     const listed = new Map<string, Listing>();
-    const list = async (path: string): Promise<string[]> => {
+    /** Has a listing been cut? */
+    let cut = false;
+    /** Could a folder that is there not be listed? */
+    let unlisted = false;
+    const list = async (path: string): Promise<string[] | null> => {
+      // The one who asked has gone: what is left of the tree is not needed.
+      if (turn.late) return null;
       const beforeMs = clock();
-      const names = await foldersIn(join(root, path));
-      if (names) listed.set(path, { names: new Set(names), atMs: beforeMs });
-      return names ?? [];
+      const folder = await foldersIn(join(root, path), openFolder);
+      if (folder === "missing" && path !== TOP) return [];
+      if (typeof folder === "string") {
+        unlisted = true;
+        return null;
+      }
+      if (folder.cut) cut = true;
+      else listed.set(path, { names: new Set(folder.names), atMs: beforeMs });
+      return folder.names;
     };
-    const all = withOwnIds(await findGroups(list, await accountNames(passwdPath, readFile)));
-    const truncated = all.length > MAX_GROUPS;
+    const tree = await findGroups(list, accounts);
+    if (!tree || turn.late) return null;
+    const all = withOwnIds(tree.groups);
     const next = new Map<string, Count>();
-    /** Null when it cannot be read; the count of before then stays. */
+    /**
+     * Null when it cannot be read. The count of before does not stay: the next
+     * figure would be of a longer time than those it is added to.
+     */
     const nextCount = async (path: string): Promise<Count | null> => {
       const now = await countAt(path);
-      const kept = now ?? counts.get(path);
-      if (kept) next.set(path, kept);
+      if (now) next.set(path, now);
       return now;
     };
     const groups: HostGroup[] = [];
+    const unread: string[] = [];
     const wholeBefore = counts.get(TOP);
     const whole = await nextCount(TOP);
-    for (let at = 0; at < Math.min(all.length, MAX_GROUPS); at += GROUPS_AT_ONCE) {
-      // The one who asked has gone: the rest of the tree is not needed.
+    for (let at = 0; at < all.length; at += GROUPS_AT_ONCE) {
       if (turn.late) return null;
-      const some = all.slice(at, Math.min(at + GROUPS_AT_ONCE, MAX_GROUPS));
+      const some = all.slice(at, at + GROUPS_AT_ONCE);
       const read = await Promise.all(
         some.map(async ({ path, ...group }): Promise<HostGroup | null> => {
           const numberIn = async (name: string) =>
@@ -314,19 +385,25 @@ export function createGroupReader({
           return count && { ...group, processorsBusy: busyOfGroup(path, count, available), memoryBytes, tasks };
         }),
       );
-      groups.push(...read.filter((group) => group !== null));
+      read.forEach((group, place) => {
+        if (group) groups.push(group);
+        else unread.push(some[place]!.family);
+      });
     }
     if (turn.late) return null;
     counts = next;
-    listings = truncated ? new Map() : listed;
+    listings = tree.more ? new Map() : listed;
     const known = sumOf(groups, (group) => group.processorsBusy);
     const total = whole && wholeBefore ? busyBetween(wholeBefore, whole) : null;
+    // What is missing in the groups' figures would show as the rest.
+    const complete = !cut && !unlisted && unread.length === 0;
     return {
       atMs,
       processors: available,
       groups,
-      restProcessorsBusy: total === null || known === null ? null : Math.max(0, total - known),
-      truncated,
+      restProcessorsBusy: !complete || total === null || known === null ? null : Math.max(0, total - known),
+      truncated: tree.more || cut,
+      unread: unlisted ? null : unread,
     };
   }
 
@@ -376,8 +453,11 @@ const usesAtLeast = (use: Use, processorsBusy: number, memoryBytes: number) =>
 const MAX_BUSIEST = 14;
 const MAX_LARGEST = 6;
 
-/** The groups worth a line of their own, and all others added up. */
-export function toldGroups({ groups, ...reading }: GroupReading): Omit<HostGroups, "recorded"> {
+/**
+ * The groups worth a line of their own, and all others added up. The sums are not
+ * known when a listed group or a folder could not be read: it could be one of them.
+ */
+export function toldGroups({ groups, unread, ...reading }: GroupReading): Omit<HostGroups, "recorded"> {
   const worth = groups.filter((group) => usesAtLeast(group, 0.01, 64 * MIB)).sort(byUse);
   const largest = worth
     .slice(MAX_BUSIEST)
@@ -385,21 +465,25 @@ export function toldGroups({ groups, ...reading }: GroupReading): Omit<HostGroup
     .slice(0, MAX_LARGEST);
   const list = worth.filter((group, place) => place < MAX_BUSIEST || largest.includes(group));
   const others = groups.filter((group) => !list.includes(group));
+  const allRead = unread?.length === 0;
   const more =
     others.length === 0
       ? null
       : {
           count: others.length,
-          processorsBusy: sumOf(others, busyOf),
-          memoryBytes: sumOf(others, memoryOf),
+          processorsBusy: allRead ? sumOf(others, busyOf) : null,
+          memoryBytes: allRead ? sumOf(others, memoryOf) : null,
         };
   return { ...reading, list, more };
 }
 
 export const GROUP_SERIES_PREFIX = "group.";
 const MAX_FAMILIES_A_READ = 16;
-/** Of the store's series; every family has two. */
-const MAX_FAMILIES = 64 / 2;
+/** Every family has two series, and with all of them at most so many. */
+const FAMILY_SERIES = 2;
+const MAX_GROUP_SERIES = 64;
+/** So many places of the store a new family leaves to the series that are not of groups. */
+const FREE_FOR_OTHERS = 64;
 
 /** The families of these series, each once, in the order they are given. */
 export function familiesOf(keys: string[]): string[] {
@@ -410,17 +494,24 @@ export function familiesOf(keys: string[]): string[] {
 /**
  * Decides which families a read writes into the history: one begins when it uses
  * something worth a line, and goes on until it uses clearly less. stored: the keys
- * of the groups the history has already, whose number has a limit.
+ * of the groups the history has already, whose number has a limit; others: how many
+ * series it has beside them; unread: see GroupReading. A family that may be missing a
+ * group is not written this time, and goes on at the next read as if it had been.
  */
 export function createFamilyRecord(): (
   groups: HostGroup[],
   stored: string[],
+  others: number,
+  unread?: GroupReading["unread"],
 ) => Record<string, number | null> {
   let written = new Set<string>();
 
-  return (groups, stored) => {
+  return (groups, stored, others, unread = []) => {
+    if (unread === null) return {};
+    const leftOut = new Set(unread);
     const members = new Map<string, HostGroup[]>();
     for (const group of groups) {
+      if (leftOut.has(group.family)) continue;
       members.set(group.family, [...(members.get(group.family) ?? []), group]);
     }
     const wanted = [...members]
@@ -442,15 +533,27 @@ export function createFamilyRecord(): (
       .sort((a, b) => byUse(a.least, b.least));
 
     const known = new Set(familiesOf(stored));
-    written = new Set();
+    const keys = new Set(stored);
+    // One with only one of its series has the place of both.
+    const mayBegin = () => {
+      const places = (known.size + 1) * FAMILY_SERIES;
+      return places <= MAX_GROUP_SERIES && others + places <= MAX_SERIES - FREE_FOR_OTHERS;
+    };
+    // One that is left out this time keeps its place among those of a read.
+    written = written.intersection(leftOut);
     const values: Record<string, number | null> = {};
     for (const { family, processorsBusy, memoryBytes } of wanted) {
       if (written.size === MAX_FAMILIES_A_READ) break;
-      if (!known.has(family) && known.size >= MAX_FAMILIES) continue;
+      if (!known.has(family) && !mayBegin()) continue;
+      const own = { cpu: `${GROUP_SERIES_PREFIX}${family}.cpu`, mem: `${GROUP_SERIES_PREFIX}${family}.mem` };
+      const all = new Set([...keys, own.cpu, own.mem]);
+      // The others may have taken the place of its second series: never one alone.
+      if (all.size > keys.size && others + all.size > MAX_SERIES) continue;
+      keys.add(own.cpu).add(own.mem);
       known.add(family);
       written.add(family);
-      values[`${GROUP_SERIES_PREFIX}${family}.cpu`] = processorsBusy;
-      values[`${GROUP_SERIES_PREFIX}${family}.mem`] = memoryBytes;
+      values[own.cpu] = processorsBusy;
+      values[own.mem] = memoryBytes;
     }
     return values;
   };

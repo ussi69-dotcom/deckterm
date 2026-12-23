@@ -16,10 +16,12 @@ Design: [2026-12-23-host-monitor-groups-design.md](2026-12-23-host-monitor-group
    read brings after a stop is dropped, and every start has a new reader. The history gets `group.<family>.cpu` and
    `group.<family>.mem`. The example mode calls no reader of the machine any more.
 4. **`backend/services/host-monitor-store.ts`.** `seriesKeys` tells which series of a kind there are. A series that comes
-   more rarely than once a minute is a line in the minutes too.
+   more rarely than once a minute is a line in the minutes too, by the interval its rows were recorded with. A series of
+   any kind with no row and no sample left is forgotten with the pruning and at the start.
 5. **`backend/services/host-monitor-synthetic.ts`.** Example groups with the example engines' containers and a build of a
    minute in every cycle, and a CPU, a memory and a load that fit them.
-6. **`backend/services/host-monitor-holders.ts`.** The look-up of account names is a function of its own, used by both.
+6. **`backend/services/host-monitor-holders.ts`.** The look-up of account names is a function of its own, used by both. It
+   says when the account file could not be read; the groups' reader then keeps the names it has.
 7. **`backend/settings-check.ts`, `backend/server.ts`.** `DECKTERM_HOST_MONITOR_GROUPS` is a checked choice, `auto` by
    default.
 8. **`web/host-monitor-data.js`, `web/host-monitor-view.js`, `web/styles.css`.** The part "Who uses the server" with its
@@ -32,11 +34,25 @@ Design: [2026-12-23-host-monitor-groups-design.md](2026-12-23-host-monitor-group
 - **The summary also names the families the history has** (`recorded`). Without it the page could draw only what is in the
   list now, and a build that ended ten minutes ago would have no line.
 - **The hash of a family is of the name after its numbers were replaced.** Of the name itself it would be another one at
-  every start, which is what a family is to prevent.
+  every start, which is what a family is to prevent. What is replaced is a `*`, which no plain name has, so a pattern
+  always has a hash and is never the family of a real name.
+- **A number of any length is replaced**, because a counter begins at 1. The price: units that differ only in a number are
+  one line.
 - **A family's name with its hash has at most 40 characters together**, so that every key fits the 64 a history request
   allows, an account's too.
-- **64 series are 32 families, and a family has the place of both of its series** from its first row on. So one never has
-  its processors recorded and its memory not.
+- **64 series are 32 families, and a family has the place of both of its series** from its first row on. A new one also
+  leaves 64 places of the store free for series that are not of groups. One that waits for its second series is not
+  written while the store is full. So none has its processors recorded and its memory not.
+- **A place is taken as long as the history has rows of it.** The store forgets a series with nothing left, whatever it
+  is of: an engine's port gives its place back too.
+- **An incomplete read has no rest.** A folder at the top without a readable `cpu.stat` makes it incomplete too: every
+  control group below the root has that file, so one without it could not be read.
+- **A sum that may be missing a part is not known.** When a listed group's `cpu.stat` could not be read, its family is not
+  written at that read and the sums of the others are null; when a folder that is there could not be listed, no family is
+  written. Else "Containers" would dip for one read and look true. The family counts as written meanwhile, so its line
+  goes on at the next read. A cut read keeps its sums: they are of what was read, and the page says that there are more.
+- **A count that could not be read is dropped, the whole server's too.** Else the next figure would be a mean over a longer
+  time than the figures it is compared with.
 - **A sum with a figure that is not known is not known.** For the thresholds its known part counts, as the least it uses.
 - **Every group's time is taken when its file was read**, not once for the whole read.
 - **A group that was not there at one read begins anew**, whatever its count says when it is back.
@@ -45,10 +61,13 @@ Design: [2026-12-23-host-monitor-groups-design.md](2026-12-23-host-monitor-group
   it. So no test reads the machine by leaving it out.
 - **The legend's values come from the history**, not from the summary as the volumes' do: a line is of a whole family, and
   the list may have only some of its members.
-- **A group that is new since the read before counts from zero**, when that read listed the folder it is in without it and
-  was not cut at 512 groups; so does one whose count went down. Else a unit that lives for one read would never have a
+- **A group that is new since the read before counts from zero**, when that read listed the whole folder it is in without
+  it and was not cut at 512 groups; so does one whose count went down. Else a unit that lives for one read would never have a
   figure, and the rest would be unknown whenever a unit starts. The time counts from when that folder was listed.
-- **A folder that was not there counts as one that could not be listed.** The first group in it is then not known once.
+- **For a new group a folder that was not there counts as one that could not be listed**: the first group in it is then not
+  known once. For the rest it does not: what is not there uses nothing.
+- **The page asks for the history again only when a line is wanted that the last request did not have.** A line less needs
+  no request.
 - **The bound by the server's processors is only for a count from zero.** The growth between two reads of one group is
   measured, and on a server that is fully busy it can come out a little above the number of processors.
 - **A unit that starts and ends between two reads is never seen as a group**: its use is in "Kernel and the rest".

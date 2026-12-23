@@ -561,13 +561,18 @@ function cardsOf(rows: CardProcess[]): HostHolder["cards"] {
   return [...cards.values()].sort((a, b) => a.index - b.index);
 }
 
-/** The names of the accounts by their numbers; of two names for one number the first. */
+/**
+ * The names of the accounts by their numbers; of two names for one number the first.
+ * Null when the account file cannot be read.
+ */
 export async function accountNames(
   passwdPath: string,
   read: typeof readStart = readStart,
-): Promise<Map<string, string>> {
+): Promise<Map<string, string> | null> {
+  const text = await read(passwdPath, MAX_FILE_BYTES);
+  if (text === null) return null;
   const accounts = new Map<string, string>();
-  for (const line of ((await read(passwdPath, MAX_FILE_BYTES)) ?? "").split("\n")) {
+  for (const line of text.split("\n")) {
     const [name, , uid] = line.split(":");
     if (name && uid && !accounts.has(uid)) accounts.set(uid, name);
   }
@@ -588,7 +593,7 @@ export async function holdersOf(
   if (rows.length === 0) return [];
   const processes = createProcessReader({ procRoot, cgroupRoot });
   const bootS = await processes.bootS();
-  const accounts = await accountNames(passwdPath);
+  const accounts = (await accountNames(passwdPath)) ?? new Map<string, string>();
 
   type Group = { container: Container | null; rows: CardProcess[]; folders: Set<string> };
   const groups = new Map<string, Group>();

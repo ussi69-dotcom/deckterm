@@ -250,6 +250,40 @@ describe("a series rarer than the minutes", () => {
   });
 });
 
+describe("the rows of another interval in the minutes", () => {
+  const MINUTE = 60_000;
+  /** An hour with one interval and an hour with another; the figure is the minute. */
+  function twoHours(first: number, second: number, recorded: (minute: number) => boolean) {
+    let now = T0;
+    const open = (intervalMs: number) =>
+      createHostMonitorStore({ dir, intervalMs, now: () => now, everyMsOf: (_key, every) => 3 * every });
+    let store = open(first);
+    for (let minute = 0; minute < 120; minute++) {
+      now = T0 + minute * MINUTE;
+      if (minute === 60) {
+        store.close();
+        store = open(second);
+      }
+      if (recorded(minute)) store.record(now, { rare: minute });
+    }
+    const { t, series } = store.query(["rare"], 2 * 3_600, info);
+    store.close();
+    expect(t[0]).toBe(T0 / 1000);
+    return series[0]!.avg;
+  }
+  const minutes = Array.from({ length: 120 }, (_, minute) => minute);
+
+  test("rows from when the figure came every three minutes are a line after the interval was made shorter", () => {
+    const drawn = twoHours(60_000, 5_000, (minute) => minute >= 60 || minute % 3 === 0);
+    expect(drawn).toEqual(minutes.map((minute) => (minute < 60 ? minute - (minute % 3) : minute)));
+  });
+
+  test("rows from when it came every 15 seconds are not carried on after the interval was made longer", () => {
+    const drawn = twoHours(5_000, 60_000, (minute) => (minute < 60 ? minute <= 57 : minute % 3 === 0));
+    expect(drawn).toEqual(minutes.map((minute) => (minute < 60 ? (minute <= 57 ? minute : null) : minute - (minute % 3))));
+  });
+});
+
 describe("how full a filesystem was, minute by minute", () => {
   test("a different figure in every minute, and one minute without", () => {
     let now = T0;
@@ -579,6 +613,60 @@ test("the keys of a kind of series, the oldest first, also from a reopened file"
   expect(again.seriesKeys("group.")).toEqual(["group.z.cpu", "group.a.cpu"]);
   expect(again.seriesKeys("engine.")).toEqual([]);
   again.close();
+});
+
+describe("a series with nothing left", () => {
+  const opened = (now: () => number) => createHostMonitorStore({ dir, intervalMs: 5_000, now });
+
+  test("is forgotten with the pruning, also in the file, and may come back as a new one", () => {
+    let now = T0;
+    const store = opened(() => now);
+    store.record(now, { gone: 1, kept: 1 });
+    // Without samples in memory and without minutes, but with a quarter of an hour.
+    now = T0 + 29 * DAY;
+    store.record(now, { kept: 2 });
+    while (store.prune() > 0);
+    expect(store.seriesKeys("")).toEqual(["gone", "kept"]);
+    now = T0 + 31 * DAY;
+    store.record(now, { kept: 3 });
+    while (store.prune() > 0);
+    expect([store.seriesKeys(""), store.seriesCount()]).toEqual([["kept"], 1]);
+    expect(store.query(["gone"], 300, info).series[0]!.avg.every((value) => value === null)).toBe(true);
+    store.record(now, { gone: 7 });
+    expect(store.seriesKeys("")).toEqual(["kept", "gone"]);
+    expect(store.query(["gone"], 300, info).series[0]!.avg.at(-1)).toBe(7);
+    expect(store.query(["kept"], 300, info).series[0]!.avg.at(-1)).toBe(3);
+    store.close();
+    const again = opened(() => now);
+    expect(again.seriesKeys("")).toEqual(["kept", "gone"]);
+    again.close();
+  });
+
+  test("not while a sample of it is in memory; at the next start it is", () => {
+    let now = T0;
+    const store = opened(() => now);
+    store.record(now, { a: 1 });
+    now = T0 + 31 * DAY;
+    expect(store.prune()).toBe(2);
+    expect(store.seriesKeys("")).toEqual(["a"]);
+    store.close();
+    const again = opened(() => now);
+    expect(again.seriesCount()).toBe(0);
+    again.record(now, { b: 1 });
+    expect(again.seriesKeys("")).toEqual(["b"]);
+    again.close();
+  });
+
+  test("leaves its place to another when all 256 were taken", () => {
+    const { store, at } = memoryStore();
+    store.record(T0, Object.fromEntries(Array.from({ length: 256 }, (_, i) => [`s${i}`, i])));
+    at(T0 + 31 * DAY);
+    store.record(T0 + 31 * DAY, { s0: 1, next: 1 });
+    expect([store.seriesCount(), store.ignoredCount()]).toEqual([256, 1]);
+    while (store.prune() > 0);
+    store.record(T0 + 31 * DAY, { next: 1 });
+    expect(store.seriesKeys("")).toEqual(["s0", "next"]);
+  });
 });
 
 test("at most 256 series are kept; further ones are ignored and counted", () => {

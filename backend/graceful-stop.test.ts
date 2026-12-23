@@ -13,7 +13,9 @@ import { join } from "node:path";
 //   - a request that never finishes holds the exit only up to the bound;
 //   - a second signal exits at once;
 //   - the host monitor's card reader is told to end and its end is awaited, at
-//     most 3 s.
+//     most 3 s;
+//   - the host monitor's switches for the engines and for who uses the server
+//     reach it as they are set.
 // The child's state folder is pinned to a folder of this test that does not
 // exist yet (Bun's .env auto-load would otherwise fill it in from the
 // checkout's settings file).
@@ -67,6 +69,10 @@ async function startChild(opts: {
    *  (null: it never does; "fails": every stop is refused). No real card reader
    *  is involved. */
   readerEndsAfterMs?: number | null | "fails";
+  /** Tells what the host monitor, which stays off, is made with. */
+  tellMonitor?: boolean;
+  /** Settings beside those of every child here. */
+  settings?: Record<string, string>;
 }): Promise<Child> {
   const dir = mkdtempSync(join(tmpdir(), "dk-stop-"));
   dirs.push(dir);
@@ -77,10 +83,11 @@ async function startChild(opts: {
   const tmuxSocket = join(stateDir, "tmux", `deckterm_gs${port}.sock`);
   if (opts.tmux) sockets.push(tmuxSocket);
   const withReader = opts.readerEndsAfterMs !== undefined;
-  const preload = join(dir, "stand-in-reader.ts");
+  const preload = join(dir, "stand-in.ts");
   if (withReader) writeFileSync(preload, standInReader(opts.readerEndsAfterMs ?? null));
+  if (opts.tellMonitor) writeFileSync(preload, tellingMonitor());
   // --no-env-file: a checkout's .env must not add settings to this child.
-  const start = withReader ? ["--preload", preload] : ["run"];
+  const start = withReader || opts.tellMonitor ? ["--preload", preload] : ["run"];
   const child = Bun.spawn(["bun", "--no-env-file", ...start, "backend/index.ts"], {
     cwd: repo,
     env: {
@@ -104,6 +111,7 @@ async function startChild(opts: {
       DECKTERM_RETENTION_DISABLED: "1",
       DECKTERM_SHUTDOWN_GRACE_MS: String(opts.graceMs),
       DECKTERM_HOST_MONITOR: withReader ? "synthetic" : "off",
+      ...opts.settings,
     },
     stdin: "ignore",
     stdout: "pipe",
@@ -138,11 +146,6 @@ async function startChild(opts: {
  * is, whatever else the monitor takes from it.
  */
 function standInReader(endsAfterMs: number | null | "fails"): string {
-  const real = readFileSync(join(import.meta.dir, "services", "host-monitor-synthetic.ts"), "utf8");
-  const declared = "export function createSyntheticGpuProvider(";
-  if (!real.includes(declared)) {
-    throw new Error("the example module no longer declares its provider as this test expects");
-  }
   const standIn = `
     export const createSyntheticGpuProvider = () => ({
       id: "synthetic",
@@ -156,11 +159,31 @@ function standInReader(endsAfterMs: number | null | "fails"): string {
         });
       },
     });`;
-  const contents = real.replace(declared, () => "function exampleProviderNotUsed(") + standIn;
+  return replacing("host-monitor-synthetic", "createSyntheticGpuProvider", standIn);
+}
+
+/** The host monitor as it is; it only says which mode and switches it was made with. */
+function tellingMonitor(): string {
+  return replacing("host-monitor", "createHostMonitor", `
+    export const createHostMonitor = (options) => {
+      const { mode, engines, groups } = options;
+      console.log("[monitor] " + JSON.stringify({ mode, engines, groups }));
+      return replacedByTest(options);
+    };`);
+}
+
+/** A preload that puts code in the place of one function of a module under services/; the code may call it as replacedByTest. */
+function replacing(module: string, name: string, code: string): string {
+  const real = readFileSync(join(import.meta.dir, "services", `${module}.ts`), "utf8");
+  const declared = `export function ${name}(`;
+  if (!real.includes(declared)) {
+    throw new Error(`${module}.ts no longer declares ${name} as this test expects`);
+  }
+  const contents = real.replace(declared, () => "function replacedByTest(") + code;
   return `Bun.plugin({
-    name: "stand-in-reader",
+    name: "stand-in",
     setup(build) {
-      build.onLoad({ filter: /host-monitor-synthetic\\.ts$/ }, () => ({
+      build.onLoad({ filter: /services\\/${module}\\.ts$/ }, () => ({
         loader: "ts",
         contents: ${JSON.stringify(contents)},
       }));
@@ -350,4 +373,19 @@ test("a second signal while the card reader ends exits at once; the reader was a
   h.child.kill("SIGTERM");
   expect(await exitWithin(h.child, 3000)).toBe(1);
   expect(Date.now() - secondAt).toBeLessThan(2000);
+}, 60_000);
+
+test("the switches for the engines and for who uses the server reach the host monitor, each its own", async () => {
+  for (const [settings, made] of [
+    [{}, { mode: "off", engines: "off", groups: "auto" }],
+    [
+      { DECKTERM_HOST_MONITOR_ENGINES: "auto", DECKTERM_HOST_MONITOR_GROUPS: "off" },
+      { mode: "off", engines: "auto", groups: "off" },
+    ],
+  ] as const) {
+    const h = await startChild({ tmux: false, graceMs: 1000, tellMonitor: true, settings });
+    expect(h.output()).toContain(`[monitor] ${JSON.stringify(made)}\n`);
+    h.child.kill("SIGTERM");
+    expect(await exitWithin(h.child, 5000)).toBe(0);
+  }
 }, 60_000);

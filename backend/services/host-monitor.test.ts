@@ -1776,15 +1776,16 @@ describe("who uses the server", () => {
     memoryBytes,
     tasks: 2,
   });
-  const reading = (atMs: number, groups: HostGroup[]): GroupReading => ({
+  const reading = (atMs: number, groups: HostGroup[], unread: string[] | null = []): GroupReading => ({
     atMs,
     processors: 64,
     groups,
     restProcessorsBusy: 0.2,
     truncated: false,
+    unread,
   });
-  /** The reader as a stand-in: list says what is there, null: nothing this time. */
-  function groupsAt(list: () => HostGroup[] | null) {
+  /** The reader as a stand-in: list says what is there, null: nothing this time; unread: what could not be read. */
+  function groupsAt(list: () => HostGroup[] | null, unread: () => string[] | null = () => []) {
     const readAt: number[] = [];
     const everyMs: number[] = [];
     const createGroups = (opts: { everyMs: number }): GroupReader => {
@@ -1792,7 +1793,7 @@ describe("who uses the server", () => {
       return async (atMs) => {
         readAt.push(atMs - T0);
         const now = list();
-        return now && reading(atMs, now);
+        return now && reading(atMs, now, unread());
       };
     };
     return { createGroups, readAt, everyMs };
@@ -1925,6 +1926,35 @@ describe("who uses the server", () => {
     }
   });
 
+  test("a sum that may be missing a part is neither written nor told, and its line goes on at the next read", async () => {
+    const box = (label: string, busy: number): HostGroup => ({ ...group(label, busy, 0), kind: "container", family: "containers" });
+    for (const [i, unread] of [["containers"], null].entries()) {
+      let list = [box("a", 2), box("b", 1), group("idle", 0, MIB)];
+      let left: string[] | null = [];
+      const h = setup({
+        stateDir: join(stateDir, String(i)),
+        groups: "auto",
+        createGroups: groupsAt(() => list, () => left).createGroups,
+      });
+      const written = () => new Set(values(h, "group.containers.cpu"));
+      const told = () => h.summary().groups!;
+      await h.monitor.start();
+      await turn();
+      expect([written(), told().more]).toEqual([new Set([3]), { count: 1, processorsBusy: 0, memoryBytes: MIB }]);
+      list = [box("a", 2), group("idle", 0, MIB)];
+      left = unread;
+      await pass(h, 15_000);
+      expect([written(), told().more]).toEqual([new Set([3]), { count: 1, processorsBusy: null, memoryBytes: null }]);
+      expect(told().recorded).toEqual([{ family: "containers", label: "Containers" }]);
+      // Enough to go on, not to begin.
+      list = [box("a", 0.02), box("b", 0.01), group("idle", 0, MIB)];
+      left = [];
+      await pass(h, 15_000);
+      expect([written(), told().more]).toEqual([new Set([3, 0.03]), { count: 1, processorsBusy: 0, memoryBytes: MIB }]);
+      await h.monitor.stop();
+    }
+  });
+
   test("never more than 64 series of groups, counted from the file, also after a restart", async () => {
     let first = 0;
     const make = () => Array.from({ length: 16 }, (_, i) => group(`w${first + i}`, 1));
@@ -1957,8 +1987,26 @@ describe("who uses the server", () => {
     file.close();
   });
 
+  test("a new family leaves 64 places to the series that are not of groups", async () => {
+    const h = setup({
+      groups: "auto",
+      createGroups: groupsAt(() => [group("web", 2), group("mail", 1)]).createGroups,
+      // 190 of others: one family fits beside them.
+      createStore: (opts) => {
+        const store = createHostMonitorStore({ ...opts, dir: null });
+        return { ...store, seriesCount: () => 190 + store.seriesKeys("group.").length };
+      },
+    });
+    await h.monitor.start();
+    await turn();
+    await pass(h, 15_000);
+    expect(h.summary().groups!.recorded.map(({ family }) => family)).toEqual(["unit-web"]);
+    expect([values(h, "group.unit-web.mem").length > 0, values(h, "group.unit-mail.cpu"), values(h, "group.unit-mail.mem")]).toEqual([true, [], []]);
+    await h.monitor.stop();
+  });
+
   test("a line keeps the name it had in this run; after a restart it has what its key says until its group is back", async () => {
-    const job: HostGroup = { ...group("job-20260101T000000Z.service", 1), family: "unit-job-xtxz-service_0a1b2c" };
+    const job: HostGroup = { ...group("job-20260101T000000Z.service", 1), family: "unit-job-t-z-service_0a1b2c" };
     let list = [job];
     const h = setup({ groups: "auto", createGroups: groupsAt(() => list).createGroups });
     const label = () => h.summary().groups!.recorded.map((line) => line.label);
@@ -1971,7 +2019,7 @@ describe("who uses the server", () => {
     await h.monitor.stop();
     await h.monitor.start();
     await turn();
-    expect(label()).toEqual(["job-xtxz-service"]);
+    expect(label()).toEqual(["job-t-z-service"]);
     list = [job];
     await pass(h, 15_000);
     expect(label()).toEqual(["job-*T*Z.service"]);

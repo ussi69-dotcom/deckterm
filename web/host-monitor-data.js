@@ -134,6 +134,8 @@
     if (value > 0 && value < 0.005) return "under 0.01";
     return value.toFixed(value < 0.995 ? 2 : 1);
   });
+  // The same of the history, whose two decimals make a 0 of 0.004.
+  const pastProcessorsText = orMissing((value) => (value < 0.01 ? "under 0.01" : processorsText(value)));
   const secondsText = orMissing((value) => `${value.toFixed(value < 9.995 ? 2 : 1)} s`);
 
   // The format of every kind of series (HostSeriesKind).
@@ -548,6 +550,7 @@
       choice: "Processors",
       ending: ".cpu",
       format: processorsText,
+      pastFormat: pastProcessorsText,
       axis: (value) => String(Math.round(value * 100) / 100),
       emptyTop: 1,
       amountOf: ({ processorsBusy }) => processorsBusy,
@@ -709,12 +712,13 @@
   // summary, runs: for the names of the engines. volumes: the filesystems the
   // keys are of; detail: what more there is to say of one now.
   function legendFor(panel, { keys, history, index = null, summary = null, runs = null, volumes = [] }) {
+    const format = panel.pastFormat ?? panel.format;
     return linesOf(panel, { keys, history, summary, runs, volumes }).map(({ key, card, label, style, title = "", sample = "" }) => {
       const now = index === null ? panel.lineNow?.(summary, key) : null;
       const row = index ?? newestIndex(history, key);
       const line = lineOf(history, key);
-      const low = panel.format(row === null ? null : line?.min?.[row]);
-      const high = panel.format(row === null ? null : line?.max?.[row]);
+      const low = format(row === null ? null : line?.min?.[row]);
+      const high = format(row === null ? null : line?.max?.[row]);
       return {
         key,
         card,
@@ -723,7 +727,7 @@
         label,
         title,
         sample,
-        text: now?.text ?? panel.format(row === null ? null : valueAt(history, key, row)),
+        text: now?.text ?? format(row === null ? null : valueAt(history, key, row)),
         detail: now?.detail ?? "",
         span: low === high ? "" : `${panel.number?.(line.min[row]) ?? low} to ${high}`,
       };

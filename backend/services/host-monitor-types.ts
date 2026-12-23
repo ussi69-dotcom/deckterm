@@ -121,11 +121,14 @@ export type HostGroups = {
    * that hold the most memory. The busiest first.
    */
   list: HostGroup[];
-  /** All other groups that were read, added up; null when there are none. */
+  /**
+   * All other groups that were read, added up; null when there are none. Its sums are
+   * null when a group or a folder could not be read, which could belong to them.
+   */
   more: { count: number; processorsBusy: number | null; memoryBytes: number | null } | null;
-  /** The system's own work and whatever runs outside the groups. */
+  /** The system's own work and whatever runs outside the groups; null when the use of any group is not known. */
   restProcessorsBusy: number | null;
-  /** True when there are more groups than one read looks at: those are in the rest. */
+  /** True when there are more groups than one read looks at: those are in the rest, where that is known. */
   truncated: boolean;
   /**
    * The families the history has lines of, the oldest first: also those that are
