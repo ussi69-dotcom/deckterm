@@ -507,6 +507,39 @@ test("log filters by path", async () => {
   expect(data.commits[0].message).toBe("touch only-once");
 });
 
+test("log lists the history of a file whose name holds two dots, and still refuses a \"..\" part", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = join(allowedRoot, "history-dots");
+  await git(allowedRoot, "init", "-b", "main", "history-dots");
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  await mkdir(join(top, "dir", "..hidden"), { recursive: true });
+  const names = ["[...slug].tsx", "a..b.txt", "dir/..hidden/x"];
+  for (const name of names) {
+    await writeFile(join(top, name), "x\n");
+    await git(top, "--literal-pathspecs", "add", "--", name);
+    await git(top, "commit", "-m", `add ${name}`);
+  }
+  const logOf = (path: string) =>
+    app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/log?${new URLSearchParams({ cwd: top, path })}`,
+      ),
+    );
+  for (const name of names) {
+    const res = await logOf(name);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).commits.map((c: any) => c.message)).toEqual([
+      `add ${name}`,
+    ]);
+  }
+  for (const path of ["..", "../a..b.txt", "dir/../a..b.txt", "dir/..", "/a..b.txt"]) {
+    const res = await logOf(path);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "Invalid path" });
+  }
+});
+
 test("show resolves INDEX (staged) content", async () => {
   await writeFile(join(repo, "a.txt"), "staged-content\n");
   await post("/api/git/stage", { cwd: repo, paths: ["a.txt"] });

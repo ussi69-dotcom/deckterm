@@ -19292,7 +19292,9 @@ export function createWebApp(
       return c.json(g.body, { status: g.status as any });
     }
 
-    if (path && (path.startsWith("/") || path.includes(".."))) {
+    // Only ".." as a whole part leads out of a folder; "a..b.txt" and
+    // "[...slug].tsx" are ordinary names.
+    if (path && (path.startsWith("/") || path.split("/").includes(".."))) {
       return c.json({ error: "Invalid path" }, 400);
     }
     // After the input check, before the first git call: its git calls may
