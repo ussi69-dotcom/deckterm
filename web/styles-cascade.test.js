@@ -1226,6 +1226,18 @@ test("the room for what stays on top belongs to what is scrolled to, never to th
   expect(margins.flatMap(({ selectors }) => selectors).filter((selector) => /monitor-(bar|look$|range|quiet|confirm|mode)/.test(selector))).toEqual([]);
 });
 
+test("the server's health: a jump ends as at every panel, and its sentence on top scrolls nothing", () => {
+  const panel = '.host-monitor-panel[data-series="host.health"]';
+  expect(resolve(`.host-monitor-content ${panel}`, "scroll-margin-top")).toBe(
+    resolve(".host-monitor-panel", "scroll-margin").split(" 0 ")[0],
+  );
+  expect(resolve(".host-monitor-content .host-monitor-look-open", "scroll-margin-top")).toBe("0");
+  const narrow = containerRules("host-monitor").filter(({ maxWidth }) => maxWidth === 719);
+  const at = (selector, prop) => narrow.filter((rule) => rule.selectors.includes(selector) && prop in rule.decls).at(-1)?.decls[prop];
+  expect(at(".host-monitor-look-open", "min-height")).toBe("44px");
+  expect(at(".host-monitor-health-charts", "grid-template-columns")).toBe("minmax(0, 1fr)");
+});
+
 test("the runs compared: a configuration is a card on a narrow Monitor, with controls a finger can press", () => {
   const narrow = containerRules("host-monitor").filter(({ maxWidth }) => maxWidth === 719);
   const at = (selector, prop) => narrow.filter((rule) => rule.selectors.includes(selector) && prop in rule.decls).at(-1)?.decls[prop];

@@ -180,6 +180,24 @@ const exampleGroups = () => ({
   ],
 });
 
+// How the server itself is: an array in order, one device close to its limit.
+const exampleHealth = () => ({
+  atMs: Date.now(),
+  incomplete: false,
+  temperatures: [
+    { id: "cpu-0", kind: "cpu", name: "CPU 1", celsius: 61, limitC: 100 },
+    { id: "nvme-nvme0", kind: "nvme", name: "NVMe nvme0", celsius: 38, limitC: 85 },
+    { id: "nvme-nvme1", kind: "nvme", name: "NVMe nvme1", celsius: 81, limitC: 85 },
+    { id: "nic-0", kind: "nic", name: "Network card 1", celsius: 55, limitC: null },
+    { id: "other-example_chip_with_a_long_name-0", kind: "other", name: "example_chip_with_a_long_name", celsius: null, limitC: null },
+  ],
+  arrays: [
+    { name: "md0", level: "raid1", devices: 2, missing: 0, running: true, action: "idle", progress: null as number | null },
+  ],
+  memoryErrors: { corrected: 0, uncorrected: 0 },
+  pressure: { cpu: { some: 12.3 }, memory: { some: 0.4, full: 0 }, io: { some: 3.1, full: 0.8 } },
+});
+
 // Over the last `rangeS` seconds: a run on two cards that is still held, two in
 // a row on the third, one that ended on the fourth, and a stretch in the
 // middle in which nothing was read.
@@ -301,7 +319,7 @@ const exampleTrials = (rates: (number | null)[] = MIXED_RATES, change = (trials:
 const exampleConcern = (endS = Math.floor(Date.now() / 1000)) => ({
   id: "hot",
   kind: "card-hot",
-  subject: { card: 0 } as { card?: number; volume?: string },
+  subject: { card: 0 } as { card?: number; volume?: string; array?: string },
   beganAtS: endS - 240,
   endedAtS: null as number | null,
   endedUnseen: false,
@@ -398,6 +416,8 @@ test.describe("the Monitor", () => {
   let disks: ReturnType<typeof exampleDisks> | null = null;
   // Who uses the server; null: switched off or not known; undefined: not sent.
   let groups: ReturnType<typeof exampleGroups> | null | undefined;
+  // The server's health; null: switched off or not known; undefined: not sent.
+  let health: ReturnType<typeof exampleHealth> | null | undefined;
   // The history keys the server has nothing for.
   let silent: RegExp | null = null;
   // What the cards drew between two edges; null: the energy cannot be read.
@@ -424,6 +444,7 @@ test.describe("the Monitor", () => {
     engines = undefined;
     disks = null;
     groups = undefined;
+    health = undefined;
     silent = null;
     drawn = steadily;
     unread = null;
@@ -442,7 +463,7 @@ test.describe("the Monitor", () => {
         summaries += 1;
         const own = { ...summary(), ...cards };
         const host = { ...own.host, ...disks?.flows };
-        const answer = { ...own, host, holders, engines, volumes: disks?.volumes, groups, watch };
+        const answer = { ...own, host, holders, engines, volumes: disks?.volumes, groups, health, watch };
         return route.fulfill({ json: offered ? answer : { enabled: false } });
       },
     );
@@ -536,6 +557,12 @@ test.describe("the Monitor", () => {
     surface(page).locator(".host-monitor-view").evaluate((el) => {
       el.scrollTop = el.scrollHeight;
     });
+  // A device of the array is missing, and the watch says so.
+  const degrade = () => {
+    health = exampleHealth();
+    health.arrays[0].missing = 1;
+    watch = { atMs: Date.now(), concerns: [{ ...exampleConcern(), id: "array", kind: "array-degraded", subject: { array: "md0" }, figure: 1 }] };
+  };
   const things = (count: number) =>
     Array.from({ length: count }, (_, i) => ({
       ...exampleConcern(), id: `full ${i}`, kind: "volume-full", subject: { volume: `/data/${i}` }, figure: 92,
@@ -1436,6 +1463,102 @@ test.describe("the Monitor", () => {
       await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(11);
     });
 
+    test("the server's health: the array, the table of temperatures and two charts side by side", async ({ page }) => {
+      disks = exampleDisks();
+      groups = exampleGroups();
+      health = exampleHealth();
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const part = panel(page, "host.health");
+      await expect(part.locator(".host-monitor-health-fact")).toHaveText([
+        "md0: RAID 1, 2 of 2 devices, in order",
+        "No memory errors since the server started",
+      ]);
+      const rows = part.getByRole("table", { name: "Temperatures" }).locator(".host-monitor-sensor");
+      await expect(rows).toHaveCount(5);
+      await expect(rows.nth(0).locator("td")).toHaveText(["CPU 1", "61 °C", "100 °C", "39 °C left"]);
+      await expect(rows.nth(2).locator("td")).toHaveText(["NVMe nvme1", "81 °C", "85 °C", "close, 4 °C left"]);
+      await expect(rows.nth(4).locator("td")).toHaveText(["example_chip_with_a_long_name", "n/a", "n/a", "n/a"]);
+      await expect(part.locator('.host-monitor-sensor[data-near="true"]')).toHaveCount(1);
+
+      const [temperatures, pressure] = [panel(page, "host.health.temp"), panel(page, "host.health.pressure")];
+      await expect(temperatures.locator(".host-monitor-panel-value")).toHaveText("Hottest 81 °C · NVMe nvme1");
+      await expect(temperatures.locator(".host-monitor-legend-label")).toHaveText(["Hottest processor", "Hottest NVMe device", "Hottest network card"]);
+      await expect(pressure.locator(".host-monitor-legend-label")).toHaveText(["Processors", "Memory, some", "Memory, all", "Disks, some", "Disks, all"]);
+      await expect(pressure.locator(".host-monitor-sentence")).toHaveText(/^Pressure is the share of the time in which programs waited/);
+      await expect(temperatures.locator("canvas")).toHaveCount(1);
+      await expect(temperatures.locator(".host-monitor-chart-note")).toBeHidden();
+      expect(asked.flatMap(({ keys }) => keys)).toContain("health.temp.nic");
+
+      // Below the disks and the network, above who uses the server.
+      const box = async (series: string) => (await panel(page, series).boundingBox())!;
+      const [net, own, users, left, right] = [
+        await box("host.net"), await box("host.health"), await box("host.groups"), await box("host.health.temp"), await box("host.health.pressure"),
+      ];
+      expect(own.y).toBeGreaterThanOrEqual(net.y + net.height);
+      expect(users.y).toBeGreaterThanOrEqual(own.y + own.height);
+      expect(Math.abs(left.y - right.y)).toBeLessThan(2);
+      expect(right.x).toBeGreaterThan(left.x + left.width - 1);
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+
+      // One of its charts over the whole area, and back.
+      await pressure.locator(".host-monitor-enlarge").click();
+      await expect(temperatures).toBeHidden();
+      await expect(part.getByRole("table", { name: "Temperatures" })).toBeHidden();
+      await expect(pressure.locator("canvas")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(rows).toHaveCount(5);
+      await expect(temperatures).toBeVisible();
+    });
+
+    test("an array without a device: a sentence on top that leads to the server's health", async ({ page }) => {
+      degrade();
+      groups = exampleGroups();
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("1 thing needs a look");
+      const link = surface(page).getByRole("button", { name: /^The array md0 runs without 1 of its 2 devices · for 4 min$/ });
+      const part = panel(page, "host.health");
+      await expect(part.locator('.host-monitor-health-fact[data-look="true"]')).toContainText("md0: RAID 1, 1 of 2 devices missing");
+      // The jump of the figure is over with the first answer.
+      await expect(panel(page, "gpus.util")).not.toHaveClass(/is-called/);
+      await link.click();
+      await expect(part).toHaveClass(/is-called/);
+      await expect(part).toBeFocused();
+      await expect
+        .poll(async () => {
+          const { look, view, title } = await lookPlaces(page, "host.health");
+          return title.top >= look.bottom && title.bottom <= view.bottom;
+        })
+        .toBe(true);
+      // By the keyboard too, from the top again.
+      await surface(page).locator(".host-monitor-view").evaluate((el) => {
+        el.scrollTop = 0;
+      });
+      await link.focus();
+      await page.keyboard.press("Enter");
+      await expect(part).toBeFocused();
+      await expect(part.locator(".host-monitor-health-title")).toBeInViewport();
+    });
+
+    test("a server that does not say how it is has no such panel and is asked for none of its lines", async ({ page }) => {
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await expect(surface(page).locator(".host-monitor-tile")).toHaveCount(4);
+      await expect.poll(() => asked.length).toBeGreaterThan(0);
+      await expect(panel(page, "host.health")).toHaveCount(0);
+      health = exampleHealth();
+      await expect(panel(page, "host.health")).toBeVisible();
+      // Switched off, or too old to be told.
+      health = null;
+      await expect(panel(page, "host.health")).toHaveCount(0);
+      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(8);
+      const before = asked.length;
+      await expect.poll(() => asked.length).toBeGreaterThan(before + 1);
+      expect(asked.slice(before + 1).flatMap(({ keys }) => keys).filter((key) => key.startsWith("health."))).toEqual([]);
+    });
+
     test("the Disk chip opens the Monitor at Disk space while the server says how full it is", async ({ page }) => {
       disks = exampleDisks();
       await open(page);
@@ -1822,6 +1945,34 @@ test.describe("the Monitor", () => {
 
       const heights = await compare.getByRole("button").or(compare.getByRole("radio")).evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
       expect(Math.min(...heights)).toBeGreaterThanOrEqual(44);
+    });
+
+    test("the server's health: the table and the charts one below the other inside the screen", async ({ page }) => {
+      degrade();
+      await open(page);
+      await openToolsSheet(page);
+      await page.locator("#tools-sheet-monitor").tap();
+      const link = surface(page).getByRole("button", { name: /^The array md0 runs without 1 of its 2 devices/ });
+      expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await link.tap();
+      const part = panel(page, "host.health");
+      await expect(part.locator(".host-monitor-health-title")).toBeInViewport();
+      await expect(part.locator(".host-monitor-sensor")).toHaveCount(5);
+      const right = await part
+        .locator(".host-monitor-health-fact, .host-monitor-sensor > *, .host-monitor-sensors-names > *, .host-monitor-panel, .host-monitor-legend-entry")
+        .evaluateAll((els) =>
+          els.map((el) => {
+            // The words too, which can be wider than their cell.
+            const words = document.createRange();
+            words.selectNodeContents(el);
+            return Math.max(el.getBoundingClientRect().right, words.getBoundingClientRect().right);
+          }),
+        );
+      expect(Math.max(...right)).toBeLessThanOrEqual(390);
+      const [first, second] = [await panel(page, "host.health.temp").boundingBox(), await panel(page, "host.health.pressure").boundingBox()];
+      expect(second!.y).toBeGreaterThanOrEqual(first!.y + first!.height - 1);
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
     });
 
     test("who uses the server: the table keeps inside the screen", async ({ page }) => {

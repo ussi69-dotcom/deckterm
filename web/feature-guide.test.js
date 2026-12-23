@@ -209,6 +209,8 @@ test("the Monitor has its lines, and What's what leaves out what is not offered"
   // The panels that are named say what is found there.
   expect(PANEL_INTROS.monitor).toMatch(/compare under Runs/);
   expect(PANEL_INTROS.monitor).toMatch(/under Events/);
+  expect(PANEL_INTROS.monitor).toMatch(/Server health/);
+  expect(text).toMatch(/health/);
   const titles = (options) => buildWhatsWhat(KEYBOARD_SHORTCUTS, options).map((row) => row.title);
   expect(titles()).toContain("Monitor");
   expect(titles({ hidden: ["monitor"] })).toEqual(titles().filter((title) => title !== "Monitor"));

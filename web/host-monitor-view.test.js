@@ -3752,6 +3752,225 @@ describe("who uses the server", () => {
   });
 });
 
+describe("the server's health", () => {
+  const PLACE = "host.health";
+  const [TEMP, PRESSURE] = [`${PLACE}.temp`, `${PLACE}.pressure`];
+  const NOW_S = START_MS / 1000;
+  const sensor = (id, kind, name, celsius, limitC) => ({ id, kind, name, celsius, limitC });
+  const CPU = sensor("cpu-0", "cpu", "CPU 1", 61, 100);
+  const DISK = sensor("nvme-nvme1", "nvme", "NVMe nvme1", 81, 85);
+  const array = (overrides = {}) => ({
+    name: "md0", level: "raid1", devices: 2, missing: 0, running: true, action: "idle", progress: null, ...overrides,
+  });
+  const health = (overrides = {}) => ({
+    atMs: START_MS,
+    incomplete: false,
+    temperatures: [CPU, DISK],
+    arrays: [array()],
+    memoryErrors: { corrected: 0, uncorrected: 0 },
+    pressure: { cpu: { some: 12 }, memory: { some: 0, full: 0 }, io: { some: 3, full: 1 } },
+    ...overrides,
+  });
+  const told = (own = health(), overrides = {}) => reply(200, answer({ health: own, ...overrides }));
+  const degraded = { id: "array", kind: "array-degraded", subject: { array: "md0" }, beganAtS: NOW_S - 240, endedAtS: null, endedUnseen: false, figure: 1 };
+  const watching = (concerns, own = health({ arrays: [array({ missing: 1 })] })) => told(own, { watch: { atMs: START_MS, concerns } });
+  const facts = (page) => page.all("health-fact").map((el) => el.textContent);
+  const rows = (page) =>
+    page.all("sensor").map((row) => ["name", "now", "limit", "room"].map((part) => row.find("host-monitor-sensor-" + part)[0].textContent));
+  const visible = (page) => page.all("panel").filter((el) => !el.hidden).map((el) => el.dataset.series);
+  // Of the requests from that one on: they are too many keys for one request.
+  const askedFrom = (page, first = 0) => page.state.asked.slice(first).flatMap(([, keys]) => keys).filter((key) => key.startsWith("health."));
+  const KEYS = [
+    "health.temp.cpu", "health.temp.nvme", "health.pressure.cpu.some", "health.pressure.memory.some", "health.pressure.memory.full",
+    "health.pressure.io.some", "health.pressure.io.full",
+  ];
+  const enlarge = (page, series) => page.panel(series).find("host-monitor-enlarge")[0];
+
+  test("behind the disks and the network, before who uses the server: facts, table and two charts", async () => {
+    const groups = { atMs: START_MS, processors: 64, list: [], more: null, restProcessorsBusy: 0, truncated: false, recorded: [] };
+    const page = harness({ summaries: [told(health(), { groups, volumes: { atMs: START_MS, list: [] } })] });
+    await page.open();
+    expect(page.one("server").children.slice(-3).map((el) => el.dataset.series ?? el.className)).toEqual([
+      "host-monitor-extra-panels", PLACE, "host.groups",
+    ]);
+    expect(page.panel(PLACE).find("host-monitor-panel-title").map((el) => el.textContent)).toEqual(["Server health", "Temperatures", "Pressure"]);
+    expect(facts(page)).toEqual(["md0: RAID 1, 2 of 2 devices, in order", "No memory errors since the server started"]);
+    expect(rows(page)).toEqual([
+      ["CPU 1", "61 °C", "100 °C", "39 °C left"],
+      ["NVMe nvme1", "81 °C", "85 °C", "close, 4 °C left"],
+    ]);
+    expect(page.all("sensor").map((el) => el.dataset.near)).toEqual(["false", "true"]);
+    expect(page.one("sensors-table").getAttribute("aria-label")).toBe("Temperatures");
+    expect(askedFrom(page)).toEqual(KEYS);
+    expect(page.chartOf(TEMP).inputs.at(-1).series.map(({ key }) => key)).toEqual(KEYS.slice(0, 2));
+    expect(page.chartOf(PRESSURE).inputs.at(-1).series.map(({ key }) => key)).toEqual(KEYS.slice(2));
+    const value = (series) => page.panel(series).find("host-monitor-panel-value")[0].textContent;
+    expect([value(TEMP), value(PRESSURE)]).toEqual(["Hottest 81 °C · NVMe nvme1", "Highest 12% · Processors"]);
+    expect(page.panel(PRESSURE).find("host-monitor-sentence")[0].textContent).toStartWith("Pressure is the share of the time");
+  });
+
+  test("the same on a server without cards", async () => {
+    const page = harness({ summaries: [told(health(), { provider: "none", gpus: [] })] });
+    await page.open();
+    expect(page.one("server").children.at(-1)).toBe(page.panel(PLACE));
+    expect(facts(page)).toHaveLength(2);
+    expect(askedFrom(page)).toEqual(KEYS);
+  });
+
+  test("an older server, or one where it is not known, has no such panel and is asked for none of it", async () => {
+    for (const own of [undefined, null]) {
+      const page = harness({ summaries: [told(own === undefined ? null : own, own === undefined ? { health: undefined } : {})] });
+      await page.open();
+      expect([page.panel(PLACE), page.panel(TEMP), page.panel(PRESSURE)]).toEqual([undefined, undefined, undefined]);
+      expect(askedFrom(page)).toEqual([]);
+    }
+  });
+
+  test("what is wrong is marked, what is not known says so, and rows stay in place", async () => {
+    const page = harness({
+      summaries: [
+        told(),
+        told(health({ temperatures: [{ ...CPU, celsius: null }], arrays: [array({ missing: 1, action: "recover", progress: 0.42 })], memoryErrors: null, pressure: null, incomplete: true })),
+      ],
+    });
+    await page.open();
+    const marks = () => page.all("health-fact").map((el) => el.dataset.look);
+    expect(marks()).toEqual(["false", "false"]);
+    const [first] = page.all("health-fact");
+    const [cpu] = page.all("sensor");
+    await page.advance(5000);
+    expect([page.all("health-fact")[0], page.all("sensor")[0]]).toEqual([first, cpu]);
+    // The sign is for the eye; the words say it too.
+    expect(facts(page)).toEqual(["\u26A0\uFE0Emd0: RAID 1, 1 of 2 devices missing, rebuilding, 42 %", "Memory errors: n/a", "Not everything could be read."]);
+    expect(first.find("host-monitor-health-mark")[0].getAttribute("aria-hidden")).toBe("true");
+    expect(marks()).toEqual(["true", "false", "false"]);
+    expect(rows(page)).toEqual([["CPU 1", "n/a", "100 °C", "n/a"]]);
+    // The line of the device whose sensor is gone stays, its value is not known.
+    const values = page.panel(TEMP).find("host-monitor-legend-value").map((el) => el.textContent);
+    expect(values).toEqual(["n/a", "n/a"]);
+    expect(page.panel(PRESSURE).find("host-monitor-panel-value")[0].textContent).toBe("n/a");
+  });
+
+  test("a server without a sensor has no table, and its chart says why it is empty", async () => {
+    const page = harness({ summaries: [told(health({ temperatures: [], arrays: [] }))] });
+    await page.open();
+    expect(facts(page)).toEqual(["No memory errors since the server started"]);
+    expect(page.one("sensors-table").hidden).toBe(true);
+    expect(page.panel(TEMP).find("host-monitor-chart-note")[0].textContent).toBe("No sensor reported in this range");
+  });
+
+  test("lines the last request did not have are asked for with the summary that brings them, whatever the range", async () => {
+    const nic = sensor("nic-0", "nic", "Network card 1", 55, 105);
+    const page = harness({ summaries: [told(null), told(null), told(), told(health({ temperatures: [CPU, DISK, nic] }))] });
+    await page.open();
+    await page.click(page.rangeButton("30 d"));
+    await page.advance(5000);
+    expect(askedFrom(page)).toEqual([]);
+    await page.advance(5000);
+    expect(askedFrom(page)).toEqual(KEYS);
+    const before = page.state.asked.length;
+    await page.advance(5000);
+    expect(askedFrom(page, before)).toEqual(["health.temp.cpu", "health.temp.nvme", "health.temp.nic", ...KEYS.slice(2)]);
+    const asked = page.state.asked.length;
+    await page.advance(20_000);
+    expect(page.state.asked.length).toBe(asked);
+  });
+
+  test("a chart of it enlarged stands alone; an answer without health brings all back and ends its charts", async () => {
+    const page = harness({ summaries: [told(), told(), told(null)] });
+    await page.open();
+    await page.click(enlarge(page, PRESSURE));
+    expect(visible(page)).toEqual([PLACE, PRESSURE]);
+    const own = () => ["health-title", "health-facts", "sensors-table"].map((name) => page.one(name).hidden);
+    expect(own()).toEqual([true, true, true]);
+    expect([page.one("server").hidden, page.one("server-panels").hidden, page.one("gpu-panels").hidden]).toEqual([false, true, true]);
+    await page.advance(5000);
+    expect(own()).toEqual([true, true, true]);
+    const charts = [page.chartOf(TEMP), page.chartOf(PRESSURE)];
+    await page.advance(5000);
+    expect([page.panel(PLACE), page.one("view").dataset.enlarged]).toEqual([undefined, "false"]);
+    expect(charts.map(({ destroyed }) => destroyed)).toEqual([true, true]);
+    expect(page.panel("host.load").contains(page.doc.activeElement)).toBe(true);
+    expect(visible(page)).toHaveLength(8);
+  });
+
+  test("another chart enlarged hides all of it, and Escape brings it back", async () => {
+    const page = harness({ summaries: [told()] });
+    await page.open();
+    await page.click(enlarge(page, "host.load"));
+    expect(visible(page)).toEqual(["host.load"]);
+    page.one("view").fire("keydown", { key: "Escape" });
+    expect(visible(page)).toContain(PLACE);
+    expect(page.one("health-facts").hidden).toBe(false);
+  });
+
+  test("a pause of the cards leaves it", async () => {
+    const page = harness({ summaries: [told()], quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })] });
+    await page.open();
+    await page.click(page.one("quiet-button"));
+    await page.click(page.one("confirm-pause"));
+    expect(facts(page)).toHaveLength(2);
+    expect(rows(page)).toHaveLength(2);
+  });
+
+  describe("the way from what needs a look", () => {
+    const gone = { ...degraded, id: "gone", kind: "card-gone", subject: { card: 1 }, figure: null };
+    const items = (page) => page.all("look-item").map((el) => el.textContent);
+    const links = (page) => page.all("look-open");
+
+    test("a sentence of it is a button that leads to the panel; the others stay text", async () => {
+      const page = harness({ summaries: [watching([degraded, gone])] });
+      await page.open();
+      expect(items(page)).toEqual(["The array md0 runs without 1 of its 2 devices · for 4 min", "GPU 1 is gone · for 4 min"]);
+      expect(links(page)).toHaveLength(1);
+      const place = page.panel(PLACE);
+      await page.click(links(page)[0]);
+      expect([place.scrolledInto, place.classList.contains("is-called")]).toEqual([1, true]);
+      expect(page.doc.activeElement).toBe(place);
+      await page.advance(2000);
+      expect(place.classList.contains("is-called")).toBe(false);
+      // Another call takes the outline away from it.
+      await page.click(links(page)[0]);
+      page.view.focusSeries("host.cpu");
+      expect([place.classList.contains("is-called"), page.panel("host.cpu").classList.contains("is-called")]).toEqual([false, true]);
+    });
+
+    test("the button stays the same while its sentence changes", async () => {
+      const page = harness({ summaries: [watching([degraded]), watching([degraded], health({ arrays: [array({ running: false })] }))] });
+      await page.open();
+      const [link] = links(page);
+      link.focus();
+      await page.advance(5000);
+      expect(links(page)).toEqual([link]);
+      expect(link.textContent).toBe("The array md0 is not running · for 4 min");
+      expect(page.doc.activeElement).toBe(link);
+    });
+
+    test("without the panel the sentence is text again", async () => {
+      const page = harness({ summaries: [watching([degraded], null), watching([degraded]), watching([degraded], null)] });
+      await page.open();
+      const text = "The array md0 runs without 1 of its devices · for 4 min";
+      expect([items(page), links(page)]).toEqual([[text], []]);
+      await page.advance(5000);
+      expect(links(page)).toHaveLength(1);
+      links(page)[0].focus();
+      await page.advance(5000);
+      expect([items(page), links(page)]).toEqual([[text], []]);
+      // The button took the keyboard with it.
+      expect(page.doc.activeElement).toBe(page.rangeButton("15 min"));
+    });
+
+    test("a button that goes while other sentences stay does not lose the keyboard", async () => {
+      const page = harness({ summaries: [watching([degraded, gone]), watching([gone])] });
+      await page.open();
+      links(page)[0].focus();
+      await page.advance(5000);
+      expect(items(page)).toEqual(["GPU 1 is gone · for 4 min"]);
+      expect(page.doc.activeElement).toBe(page.rangeButton("15 min"));
+    });
+  });
+});
+
 describe("energy over time", () => {
   const PLACE = "gpus.energy";
   const END_S = START_MS / 1000;

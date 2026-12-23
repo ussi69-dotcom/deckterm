@@ -4344,8 +4344,8 @@ body.touch-input-mode .xterm .composition-view.active {
    One scrolling view that fills the element it is given. Its own width decides
    the layout (container queries), so the same rules hold in a window, docked
    and on a phone. From wide to narrow: server panels beside the cards' panels
-   and those of the disks and the network in a row below both from 1280 px, who
-   uses the server always over the whole width below all of them, two
+   and those of the disks and the network in a row below both from 1280 px, the
+   server's health and who uses it always over the whole width below all of them, two
    columns of tiles below 900 px, one column of charts below 720 px. Colour says
    which card (--chart-gpu-N), never how loaded it is. */
 .host-monitor-view {
@@ -4609,6 +4609,10 @@ body.touch-input-mode .xterm .composition-view.active {
   scroll-margin-top: var(--host-monitor-top, 96px);
 }
 
+.host-monitor-content .host-monitor-look-open {
+  scroll-margin-top: 0;
+}
+
 /* What needs a look: one line on top, then a sentence per thing. Neutral text with
    a sign, as every warning here; the words say it. */
 .host-monitor-look {
@@ -4664,6 +4668,27 @@ body.touch-input-mode .xterm .composition-view.active {
 .host-monitor-look-item {
   padding: 1px 0;
   overflow-wrap: anywhere;
+}
+
+/* A sentence that leads to the part it is about. */
+.host-monitor-look-open {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--muted);
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  cursor: pointer;
+}
+
+.host-monitor-look-open:hover {
+  text-decoration-color: currentColor;
 }
 
 /* One tile per card: one to four in a row, more in two rows. */
@@ -4823,7 +4848,7 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--muted);
 }
 
-.host-monitor-view[data-state="stale"] :is(.host-monitor-tile-head, .host-monitor-tile-row, .host-monitor-busy-bar, .host-monitor-memory-bar, .host-monitor-panel-value, .host-monitor-server-value, .host-monitor-holders-table, .host-monitor-groups-table) {
+.host-monitor-view[data-state="stale"] :is(.host-monitor-tile-head, .host-monitor-tile-row, .host-monitor-busy-bar, .host-monitor-memory-bar, .host-monitor-panel-value, .host-monitor-server-value, .host-monitor-holders-table, .host-monitor-groups-table, .host-monitor-health-facts, .host-monitor-sensors-table) {
   opacity: 0.6;
 }
 
@@ -5203,8 +5228,13 @@ body.touch-input-mode .xterm .composition-view.active {
   grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
 }
 
+/* The hottest of a kind, or who waited for what. */
+.host-monitor-health-charts .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr));
+}
+
 /* With the span of an averaged step beside the value. */
-.host-monitor-view[data-enlarged="true"] .host-monitor-panel:is([data-series="engines.out"], [data-series="host.volumes"], [data-series="host.disk"], [data-series="host.net"], [data-series="host.groups"]) .host-monitor-legend {
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel:is([data-series="engines.out"], [data-series="host.volumes"], [data-series="host.disk"], [data-series="host.net"], [data-series="host.groups"], [data-series="host.health.temp"], [data-series="host.health.pressure"]) .host-monitor-legend {
   grid-template-columns: repeat(auto-fill, minmax(min(400px, 100%), 1fr));
 }
 
@@ -5850,6 +5880,149 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 }
 /* ===== end HOST MONITOR groups ===== */
+
+/* ===== HOST MONITOR: the server's health (web/host-monitor-view.js) =====
+   A panel over the whole width: a sentence per array and for the memory, the table
+   of temperatures with the same columns at every width, and two charts side by
+   side, one below the other under 720 px. What is wrong has a sign and strong text,
+   as in the line on top. */
+.host-monitor-panel[data-series="host.health"] {
+  flex: 0 0 auto;
+  grid-column: 1 / -1;
+}
+
+/* It takes the focus, and is still a part that a jump leads to. */
+.host-monitor-content .host-monitor-panel[data-series="host.health"] {
+  scroll-margin-top: calc(var(--host-monitor-top, 96px) + var(--space-3));
+}
+
+.host-monitor-health-title {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+}
+
+.host-monitor-health-facts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.host-monitor-health-fact {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  padding: 1px 0;
+}
+
+.host-monitor-health-fact[data-look="true"] {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-health-mark {
+  flex: 0 0 auto;
+}
+
+.host-monitor-health-mark:empty {
+  display: none;
+}
+
+.host-monitor-health-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-sensors-table {
+  display: block;
+  /* Wider, a figure would stand too far from its name. */
+  max-width: 720px;
+  margin-top: var(--space-2);
+}
+
+:is(.host-monitor-sensors-head, .host-monitor-sensors-list) {
+  display: block;
+}
+
+.host-monitor-sensors-names,
+.host-monitor-sensor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 72px 72px 128px;
+  gap: var(--space-4);
+  align-items: baseline;
+  padding: 4px 0;
+}
+
+.host-monitor-sensor {
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-sensors-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  text-align: right;
+}
+
+.host-monitor-sensors-table th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-sensors-table [data-part="name"] {
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.host-monitor-sensor[data-near="true"] {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-sensor[data-near="true"] .host-monitor-sensor-room::before {
+  margin-right: 4px;
+  content: "\26A0\FE0E";
+}
+
+.host-monitor-health-charts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2) var(--space-6);
+  margin-top: var(--space-2);
+}
+
+/* They stand in the panel, so they have no box of their own. */
+.host-monitor-health-charts .host-monitor-panel {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+
+.host-monitor-view[data-enlarged="true"] .host-monitor-health-charts {
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 0;
+}
+
+@container host-monitor (max-width: 719px) {
+  .host-monitor-sensors-names,
+  .host-monitor-sensor {
+    grid-template-columns: minmax(0, 1fr) 48px 48px 112px;
+    gap: var(--space-2);
+  }
+
+  .host-monitor-sensors-names {
+    align-items: end;
+  }
+
+  .host-monitor-health-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .host-monitor-look-open {
+    min-height: 44px;
+    font-size: var(--type-small-size);
+  }
+}
+/* ===== end HOST MONITOR health ===== */
 
 /* ===== HOST MONITOR: runs over time (web/host-monitor-view.js) =====
    The band, a lane per card on the time of the charts, and behind a line below

@@ -6,6 +6,8 @@ import {
   EXTRA_PANELS,
   FORMATS,
   GROUP_PANELS,
+  HEALTH_PANELS,
+  HEALTH_SERIES,
   PANELS,
   RANGES,
   SUMMARY_STYLE,
@@ -27,9 +29,11 @@ import {
   extraPanels,
   groupRows,
   groupsSentence,
+  healthFacts,
   holderLine,
   holderRows,
   holderUsage,
+  isServerPanel,
   legendFor,
   limitsFor,
   mergeHistories,
@@ -41,6 +45,8 @@ import {
   resolutionText,
   runBand,
   runRows,
+  sensorKinds,
+  sensorRows,
   shareOfRange,
   stateLine,
   tellsTokens,
@@ -2077,6 +2083,276 @@ describe("what a run wrote", () => {
     for (const none of [null, answerOf([]), answerOf([run(), run({ usage: usage() }), run({ usage: null })])]) {
       expect(tellsTokens(none)).toBe(false);
     }
+  });
+});
+
+describe("the server's health", () => {
+  const [TEMPS, PRESSURE] = HEALTH_PANELS;
+  const sensor = (id, kind, name, celsius, limitC = null) => ({ id, kind, name, celsius, limitC });
+  const array = (overrides = {}) => ({
+    name: "md0", level: "raid1", devices: 2, missing: 0, running: true, action: "idle", progress: null, ...overrides,
+  });
+  const SENSORS = [
+    sensor("cpu-0", "cpu", "CPU 1", 61.4, 100),
+    sensor("cpu-1", "cpu", "CPU 2", 64.6, 100),
+    sensor("nvme-nvme0", "nvme", "NVMe nvme0", 38.85, 84.85),
+    sensor("nvme-nvme1", "nvme", "NVMe nvme1", 81, 84.85),
+    sensor("other-example-0", "other", "example", 90),
+  ];
+  const waits = (overrides = {}) => ({ cpu: { some: 12.34 }, memory: { some: 0.42, full: 0 }, io: { some: 3.3, full: 0.03 }, ...overrides });
+  const told = (overrides = {}) =>
+    summary({
+      health: {
+        atMs: 1_000_000,
+        incomplete: false,
+        temperatures: SENSORS,
+        arrays: [array()],
+        memoryErrors: { corrected: 0, uncorrected: 0 },
+        pressure: waits(),
+        ...overrides,
+      },
+    });
+  const texts = (overrides) => healthFacts(told(overrides)).map(({ text }) => text);
+  const PRESSURE_KEYS = [
+    "health.pressure.cpu.some", "health.pressure.memory.some", "health.pressure.memory.full", "health.pressure.io.some", "health.pressure.io.full",
+  ];
+
+  test("two charts of one place, there only while the server says how it is", () => {
+    expect(HEALTH_PANELS.map(({ title, series }) => [title, series])).toEqual([
+      ["Temperatures", "host.health.temp"],
+      ["Pressure", "host.health.pressure"],
+    ]);
+    const shown = (s) => extraPanels(s).map(({ series }) => series);
+    expect(shown(told())).toEqual(["host.health.temp", "host.health.pressure"]);
+    expect([shown(summary()), shown(summary({ health: null })), shown(null)]).toEqual([[], [], []]);
+    for (const panel of HEALTH_PANELS) {
+      expect(isServerPanel(panel)).toBe(true);
+      expect(panelForSeries(panel.series)).toBe(panel);
+    }
+    expect(PRESSURE.sentence).toBe(
+      "Pressure is the share of the time in which programs waited for the processors, for memory or for the disks. " +
+        "Waiting for the processors or the disks is ordinary during a build or while a model loads.",
+    );
+  });
+
+  test("their keys: a line per kind that has a sensor, and five of the pressure", () => {
+    const keys = (kinds) => {
+      const all = keysFor({ mode: "cards", cards: [], extras: HEALTH_PANELS, kinds });
+      return [all["host.health.temp"], all["host.health.pressure"]];
+    };
+    expect(keys(["cpu", "nvme"])).toEqual([["health.temp.cpu", "health.temp.nvme"], PRESSURE_KEYS]);
+    expect(keys([])[0]).toEqual([]);
+    expect(keysFor({ mode: "cards", cards: [0] })).not.toHaveProperty(["host.health.temp"]);
+  });
+
+  test("a kind that was seen keeps its line while its sensor cannot be read", () => {
+    expect(sensorKinds(told())).toEqual(["cpu", "nvme"]);
+    expect(sensorKinds(told({ temperatures: [sensor("nic-0", "nic", "Network card 1", 55)] }), ["nvme"])).toEqual(["nvme", "nic"]);
+    expect(sensorKinds(summary({ health: null }), ["cpu"])).toEqual(["cpu"]);
+    expect(sensorKinds(summary())).toEqual([]);
+  });
+
+  test("an array in one sentence: how many of its devices, and what it does", () => {
+    for (const [overrides, text, look = false] of [
+      [{}, "md0: RAID 1, 2 of 2 devices, in order"],
+      [{ level: "raid10", devices: 4 }, "md0: RAID 10, 4 of 4 devices, in order"],
+      [{ level: "linear", devices: 1, action: null }, "md0: linear, 1 of 1 device, in order"],
+      [{ missing: 1 }, "md0: RAID 1, 1 of 2 devices missing", true],
+      [{ missing: 1, action: "recover", progress: 0.4299 }, "md0: RAID 1, 1 of 2 devices missing, rebuilding, 42 %", true],
+      [{ action: "check", progress: 0.29 }, "md0: RAID 1, 2 of 2 devices, being checked, 29 %"],
+      // Not ready before it is.
+      [{ action: "resync", progress: 0.9999 }, "md0: RAID 1, 2 of 2 devices, being synchronised, 99 %"],
+      [{ action: "repair" }, "md0: RAID 1, 2 of 2 devices, being repaired"],
+      [{ action: "reshape", progress: 0 }, "md0: RAID 1, 2 of 2 devices, being reshaped, 0 %"],
+      [{ action: "frozen" }, "md0: RAID 1, 2 of 2 devices, frozen"],
+      [{ running: false }, "md0: RAID 1, 2 of 2 devices, not running", true],
+      [{ running: false, level: null, devices: null, missing: null, action: null }, "md0: devices n/a, not running", true],
+      [{ missing: null }, "md0: RAID 1, n/a of 2 devices, state n/a"],
+      [{ running: null }, "md0: RAID 1, 2 of 2 devices, state n/a"],
+      [{ devices: null, missing: 2 }, "md0: RAID 1, 2 devices missing", true],
+      [{ devices: null }, "md0: RAID 1, no device missing, in order"],
+    ]) {
+      expect(healthFacts(told({ arrays: [array(overrides)] }))[0]).toEqual({ key: "array md0", text, look });
+    }
+  });
+
+  test("the memory's errors, since the server started", () => {
+    const errors = (corrected, uncorrected) => healthFacts(told({ memoryErrors: { corrected, uncorrected } })).find(({ key }) => key === "memory-errors");
+    expect(errors(0, 0)).toEqual({ key: "memory-errors", text: "No memory errors since the server started", look: false });
+    expect(errors(3, 0)).toEqual({ key: "memory-errors", text: "Memory errors: 3 corrected, 0 uncorrected since the server started", look: false });
+    expect(errors(1200, 2)).toMatchObject({ text: "Memory errors: 1,200 corrected, 2 uncorrected since the server started", look: true });
+    // One that is not counted is never taken for none.
+    expect(errors(0, null).text).toBe("Memory errors: 0 corrected, n/a uncorrected since the server started");
+    expect(errors(null, null).text).toBe("Memory errors: n/a");
+  });
+
+  test("no array is nothing to say; what could not be read is n/a", () => {
+    expect(texts({ arrays: [] })).toEqual(["No memory errors since the server started"]);
+    expect(texts({ arrays: null, memoryErrors: null, incomplete: true })).toEqual([
+      "Software arrays: n/a", "Memory errors: n/a", "Not everything could be read.",
+    ]);
+    expect(texts({ arrays: [array({ name: "md0" }), array({ name: "md1" })] })).toHaveLength(3);
+    expect([healthFacts(summary()), healthFacts(summary({ health: null })), healthFacts(null)]).toEqual([[], [], []]);
+  });
+
+  test("the table of temperatures: now, the limit, and how far it is", () => {
+    const rows = (...list) => sensorRows(told({ temperatures: list }));
+    expect(sensorRows(told()).map(({ name, now, limit, room, near }) => [name, now, limit, room, near])).toEqual([
+      ["CPU 1", "61 °C", "100 °C", "39 °C left", false],
+      ["CPU 2", "65 °C", "100 °C", "36 °C left", false],
+      ["NVMe nvme0", "39 °C", "85 °C", "46 °C left", false],
+      ["NVMe nvme1", "81 °C", "85 °C", "close, 4 °C left", true],
+      ["example", "90 °C", "n/a", "n/a", false],
+    ]);
+    const near = (celsius, limitC) => rows(sensor("a", "cpu", "CPU 1", celsius, limitC)).map(({ room, near: close }) => [room, close])[0];
+    expect(near(85, 90)).toEqual(["close, 5 °C left", true]);
+    expect(near(84.9, 90)).toEqual(["6 °C left", false]);
+    expect(near(89.8, 90)).toEqual(["close, 1 °C left", true]);
+    expect(near(90, 90)).toEqual(["reached", true]);
+    expect(near(95, 90)).toEqual(["reached", true]);
+    expect(near(null, 90)).toEqual(["n/a", false]);
+    expect(near(0, null)).toEqual(["n/a", false]);
+    expect(rows(sensor("a", "nic", "Network card 1", null, null))[0]).toMatchObject({ id: "a", now: "n/a", limit: "n/a" });
+    expect([sensorRows(summary()), rows()]).toEqual([[], []]);
+  });
+
+  test("the values now: the hottest that has a line, and the highest pressure", () => {
+    const now = (s) => HEALTH_PANELS.map((panel) => valueNow(panel, s, "cards"));
+    // The chip of no known kind has no line.
+    expect(now(told())).toEqual(["Hottest 81 °C · NVMe nvme1", "Highest 12% · Processors"]);
+    const low = waits({ cpu: { some: 0 }, io: { some: 0, full: 0 } });
+    expect(now(told({ pressure: low }))[1]).toBe("Highest 0.4% · Memory, some");
+    expect(now(told({ pressure: waits({ cpu: { some: 0 }, memory: { some: 0, full: 0 }, io: { some: 0, full: 0 } }) }))[1]).toBe("0%");
+    const first = { cpu: { some: null }, memory: { some: null, full: null }, io: { some: null, full: null } };
+    expect(now(told({ temperatures: [], pressure: first }))).toEqual(["n/a", "n/a"]);
+    expect(now(told({ temperatures: [sensor("cpu-0", "cpu", "CPU 1", null)], pressure: null }))).toEqual(["n/a", "n/a"]);
+    expect(now(summary({ health: null }))).toEqual(["n/a", "n/a"]);
+  });
+
+  test("pressure: a decimal below ten, and never a zero for something", () => {
+    expect([0, 0.03, 0.05, 0.42, 9.94, 12.34, 100, null].map(PRESSURE.format)).toEqual([
+      "0%", "under 0.1%", "0.1%", "0.4%", "9.9%", "12%", "100%", "n/a",
+    ]);
+  });
+
+  test("the legends: now from the summary, under the cursor from the history", () => {
+    const history = {
+      t: [0, 60],
+      stepS: 60,
+      series: [line("health.temp.cpu", [50, 55]), line("health.temp.nvme", [40, null]), line("health.pressure.cpu.some", [7, 8])],
+    };
+    const legend = (panel, keys, index = null, s = told()) =>
+      legendFor(panel, { keys, history, index, summary: s }).map(({ label, text }) => [label, text]);
+    const temps = ["health.temp.cpu", "health.temp.nvme"];
+    expect(legend(TEMPS, temps)).toEqual([["Hottest processor", "65 °C"], ["Hottest NVMe device", "81 °C"]]);
+    expect(legend(TEMPS, temps, 1)).toEqual([["Hottest processor", "55 °C"], ["Hottest NVMe device", "n/a"]]);
+    expect(legend(TEMPS, ["health.temp.nic"])).toEqual([["Hottest network card", "n/a"]]);
+    expect(legend(PRESSURE, PRESSURE_KEYS)).toEqual([
+      ["Processors", "12%"], ["Memory, some", "0.4%"], ["Memory, all", "0%"], ["Disks, some", "3.3%"], ["Disks, all", "under 0.1%"],
+    ]);
+    expect(legend(PRESSURE, PRESSURE_KEYS, 0)[0]).toEqual(["Processors", "7%"]);
+    const looks = legendFor(PRESSURE, { keys: PRESSURE_KEYS, history, summary: told() });
+    expect(new Set(looks.map(({ token, sample }) => token + sample)).size).toBe(5);
+    expect(looks.map(({ title }) => title)).toEqual([
+      "Some programs waited for the processors",
+      "Some programs waited for memory",
+      "All programs waited for memory at the same time",
+      "Some programs waited for the disks",
+      "All programs waited for the disks at the same time",
+    ]);
+  });
+
+  test("the axes: a little pressure looks little, and its top is never above 100 %", () => {
+    const chart = (panel, key, values, more = {}) =>
+      chartInput(panel, { keys: [key], history: { t: [0, 60], stepS: 60, series: values ? [line(key, values)] : [] }, summary: told(), mode: "cards", ...more });
+    const pressure = (values, more) => chart(PRESSURE, "health.pressure.cpu.some", values, more);
+    expect(pressure([0.2, 0.4])).toMatchObject({ yMin: 0, yMax: 10, limits: [], highlight: null });
+    expect(pressure([20, 40]).yMax).toBe(44);
+    expect(pressure([20, 99]).yMax).toBe(100);
+    expect(pressure([1, 1], { top: 44 }).yMax).toBe(44);
+    expect(pressure(null).yMax).toBe(10);
+    expect([0, 2.5, 100].map(pressure([1, 1]).format)).toEqual(["0%", "2.5%", "100%"]);
+    expect(chart(TEMPS, "health.temp.cpu", [12, 60])).toMatchObject({ yMin: 0, yMax: 66 });
+    expect(chart(TEMPS, "health.temp.cpu", null).yMax).toBe(100);
+  });
+
+  describe("what of it needs a look", () => {
+    const AT_S = 1_800_000_000;
+    const concern = (kind, subject, figure, overrides = {}) => ({
+      id: kind, kind, subject, figure, beganAtS: AT_S - 240, endedAtS: null, endedUnseen: false, ...overrides,
+    });
+
+    test("while it holds: the figure of now, else the worst", () => {
+      const hot = { sensor: { id: "nvme-nvme1", name: "NVMe nvme1" } };
+      const now = told({
+        arrays: [array({ missing: 1 })],
+        temperatures: [sensor("nvme-nvme1", "nvme", "NVMe nvme1", 93, 95)],
+        memoryErrors: { corrected: 14, uncorrected: 2 },
+        pressure: waits({ memory: { some: 40, full: 23.4 } }),
+      });
+      for (const [each, text, without] of [
+        [concern("array-degraded", { array: "md0" }, 1), "The array md0 runs without 1 of its 2 devices", "The array md0 runs without 1 of its devices"],
+        [concern("memory-uncorrected", {}, 3), "Memory errors that could not be corrected: 2 since the server started", "Memory errors that could not be corrected: 3 since the server started"],
+        [concern("memory-corrected", {}, 14), "Memory errors were corrected: 14 lately", "Memory errors were corrected: 14 lately"],
+        [concern("sensor-hot", hot, 94), "NVMe nvme1 is close to its limit: 93 °C", "NVMe nvme1 is close to its limit: up to 94 °C"],
+        [concern("memory-pressure", {}, 31), "The server is short of memory: programs waited for it 23 % of the time", "The server is short of memory: programs waited for it up to 31 % of the time"],
+      ]) {
+        expect(concernText(each, now)).toBe(text);
+        expect(concernText(each, summary({ health: null }))).toBe(without);
+        expect(concernText(each)).toBe(without);
+      }
+    });
+
+    test("an array that is not running, a limit that is reached, and figures nobody has", () => {
+      const degraded = (figure, own) => concernText(concern("array-degraded", { array: "md0" }, figure), own && told({ arrays: [array(own)] }));
+      expect(degraded(null)).toBe("The array md0 is not running");
+      expect(degraded(1, { running: false, missing: 1 })).toBe("The array md0 is not running");
+      expect(degraded(2, { missing: 2, devices: null })).toBe("The array md0 runs without 2 of its devices");
+      // The summary's own reading is not the one the concern began with.
+      expect(degraded(1, {})).toBe("The array md0 runs without 1 of its devices");
+      const at = told({ temperatures: [sensor("cpu-0", "cpu", "CPU 1", 101, 100)] });
+      expect(concernText(concern("sensor-hot", { sensor: { id: "cpu-0", name: "CPU 1" } }, 101), at)).toBe("CPU 1 is at or past its limit: 101 °C");
+      expect(concernText(concern("sensor-hot", { sensor: { id: "cpu-0", name: "CPU 1" } }, null))).toBe("CPU 1 is close to its limit");
+      expect(concernText(concern("memory-uncorrected", {}, null))).toBe("There were memory errors that could not be corrected");
+      expect(concernText(concern("memory-corrected", {}, null))).toBe("Memory errors were corrected");
+      expect(concernText(concern("memory-pressure", {}, null))).toBe("The server is short of memory: programs waited for it");
+    });
+
+    test("once it is over: in the past, with the worst", () => {
+      const over = { endedAtS: AT_S };
+      for (const [kind, subject, figure, text] of [
+        ["array-degraded", { array: "md0" }, 1, "The array md0 ran without 1 of its devices"],
+        ["array-degraded", { array: "md0" }, null, "The array md0 was not running"],
+        ["memory-uncorrected", {}, 2, "Memory errors that could not be corrected: 2"],
+        ["memory-corrected", {}, 14, "Memory errors were corrected: 14"],
+        ["sensor-hot", { sensor: { id: "nvme-nvme1", name: "NVMe nvme1" } }, 93, "NVMe nvme1 was close to its limit: up to 93 °C"],
+        ["memory-pressure", {}, 23, "The server was short of memory: programs waited for it up to 23 % of the time"],
+      ]) {
+        expect(concernText(concern(kind, subject, figure, over), told())).toBe(text);
+      }
+    });
+
+    test("each of them leads to the panel, the other kinds stay sentences", () => {
+      const kinds = ["array-degraded", "memory-uncorrected", "memory-corrected", "sensor-hot", "memory-pressure"];
+      const subject = { array: "md0", sensor: { id: "cpu-0", name: "CPU 1" }, card: 1 };
+      const own = [...kinds, "card-gone", "a-newer-kind"].map((kind) => concern(kind, subject, 1));
+      const { items } = watchLine(summary({ watch: { atMs: AT_S * 1000, concerns: own } }));
+      expect(items.map(({ panel }) => panel)).toEqual([...kinds.map(() => HEALTH_SERIES), undefined, undefined]);
+      expect(items[2].text).toBe("Memory errors were corrected: 1 lately · for 4 min");
+      expect(items.at(-1).text).toBe("Something else needs a look · for 4 min");
+    });
+
+    test("in the events with the others", () => {
+      const answer = {
+        fromS: AT_S - 3600, toS: AT_S, happenings: [], truncated: false, unknown: [],
+        concerns: [concern("memory-corrected", {}, 14, { endedAtS: AT_S - 60 }), concern("array-degraded", { array: "md0" }, 1, { beganAtS: AT_S - 90 })],
+      };
+      const rows = eventRows(answer, { rangeS: 3600, summary: told({ arrays: [array({ missing: 1 })] }) });
+      expect(rows.map(({ what, held }) => [what, held])).toEqual([
+        ["The array md0 runs without 1 of its 2 devices", "still"],
+        ["Memory errors were corrected: 14", "3 min"],
+      ]);
+    });
   });
 });
 

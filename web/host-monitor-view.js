@@ -14,7 +14,8 @@
 // the network (docs/plans/2026-12-23-host-monitor-disks-design.md) and who uses the
 // server (docs/plans/2026-12-23-host-monitor-groups-design.md). What needs a look is
 // in the summary; what happened in the range is asked for with the history
-// (docs/plans/2026-12-23-host-monitor-watch-design.md). The energy of the
+// (docs/plans/2026-12-23-host-monitor-watch-design.md). The server's health is in the
+// summary too, and its lines in the history. The energy of the
 // range is asked for by itself (docs/plans/2026-12-23-host-monitor-energy-design.md).
 // The runs of one configuration are compared with what the runs' answer says
 // (docs/plans/2026-12-23-host-monitor-compare-design.md): nothing more is asked for.
@@ -49,6 +50,8 @@
   const CONFIRM_TEXT =
     "This pauses GPU readings for everyone and leaves a gap in the history. The server's own figures go on.";
   const RESUME_TEXT = "This starts the GPU readings again for everyone.";
+  // As a character of the text, not as a picture.
+  const WARNING_SIGN = "\u26A0\uFE0E";
   // What the question adds, by what runs on the cards now.
   const CARDS_TEXT = {
     running: "Something is running on the cards now. Switching the reader changes the conditions inside a running job.",
@@ -152,6 +155,14 @@
     ["tasks", "Tasks"],
   ];
   const TASKS_TITLE = "Processes and their threads.";
+
+  // The same for the temperatures: the first head is the table's title too.
+  const SENSOR_COLUMNS = [
+    ["name", "Temperatures"],
+    ["now", "Now"],
+    ["limit", "Limit"],
+    ["room", "To the limit"],
+  ];
 
   // The columns that are there only when there are such figures.
   const USAGE_PARTS = ["busy", "energy", "power", "hottest", "covered"];
@@ -279,9 +290,9 @@
     let historyKeys;
     let historyFailed;
     let historyAskedAtMs;
-    // The lines of who uses the server that the last request asked for; null: one
-    // that will have them all is still to be sent.
-    let groupLinesAsked;
+    // The lines of who uses the server and of its health that the last request asked
+    // for; null: one that will have them all is still to be sent.
+    let laterLinesAsked;
     // Counts the times the history was asked for: an older one that still waits
     // for the runs gives way.
     let historyTurn = 0;
@@ -329,6 +340,8 @@
     // the newest answer that names them: their lines stay while it cannot say.
     let extras;
     let volumes;
+    // The kinds of sensors that were seen since opening.
+    let sensorKinds;
     // Which of data.GROUP_PANELS is shown, and the families the history has.
     let groupChoice;
     let families;
@@ -367,7 +380,7 @@
       historyKeys = [];
       historyFailed = false;
       historyAskedAtMs = -Infinity;
-      groupLinesAsked = null;
+      laterLinesAsked = null;
       runs = null;
       runsRangeS = null;
       runsFailedRangeS = null;
@@ -396,6 +409,7 @@
       readsEngines = false;
       extras = [];
       volumes = [];
+      sensorKinds = [];
       groupChoice = "processors";
       families = [];
       calledSeries = null;
@@ -428,11 +442,16 @@
         ports: readsEngines ? data.enginePorts(summary, runs) : null,
         extras,
         volumes,
+        kinds: sensorKinds,
         groups: summary?.groups ? { panel: groupsPanel(), families } : null,
       });
-    const groupLines = () => keysNow()[groupsPanel().series] ?? [];
+    // The lines that a later summary may bring.
+    const laterLines = () => {
+      const keys = keysNow();
+      return [groupsPanel(), ...data.HEALTH_PANELS].flatMap(({ series }) => keys[series] ?? []);
+    };
     // Is there one that the last request did not have?
-    const newGroupLines = () => groupLinesAsked !== null && groupLines().some((key) => !groupLinesAsked.includes(key));
+    const newLaterLines = () => laterLinesAsked !== null && laterLines().some((key) => !laterLinesAsked.includes(key));
     const refused = (answers) => answers.some(({ status }) => status === 401 || status === 403);
 
     async function askSummary() {
@@ -451,7 +470,7 @@
       const newCards = takeSummary(body);
       // The first pause was planned before the server had said its interval.
       if (intervalMs() !== pollEveryMs) arm();
-      if (first || newCards || newGroupLines()) void askHistory();
+      if (first || newCards || newLaterLines()) void askHistory();
     }
 
     // Says whether it names a card that was not known before.
@@ -472,10 +491,12 @@
       readsEngines = data.readsEngines(next, readsEngines);
       extras = data.extraPanels(next);
       volumes = next.volumes?.list ?? volumes;
+      sensorKinds = data.sensorKinds(next, sensorKinds);
       placePanel(data.ENGINE_PANEL, readsEngines, ui.gpuPanels, "gpus.power");
       for (const panel of data.EXTRA_PANELS) placePanel(panel, extras.includes(panel), ui.extraPanels, "host.load");
       families = next.groups?.recorded.map(({ family }) => family) ?? families;
       placePanel(groupsPanel(), Boolean(next.groups), ui.server, "host.load", buildGroups);
+      placeHealth(Boolean(next.health));
       if (seen.size !== before) drawModes();
       drawReading();
       drawHistory();
@@ -500,7 +521,7 @@
         return;
       }
       historyAskedAtMs = now();
-      groupLinesAsked = null;
+      laterLinesAsked = null;
       if (eventsDue()) void askEvents();
       if (energyDue()) void askEnergy();
       if (runsDue()) {
@@ -520,7 +541,7 @@
       }
       const askedRangeS = rangeS;
       const askedKeys = Object.values(keysNow()).flat();
-      groupLinesAsked = groupLines();
+      laterLinesAsked = laterLines();
       const asking = historyRequest.send((signal) =>
         data.chunk(askedKeys).map((keys) => fetchHistory(keys, askedRangeS, { signal })),
       );
@@ -943,11 +964,40 @@
         drawIcons(el);
         return;
       }
-      if (enlarged === series) setEnlarged(null, { focus: false });
-      if (entry.el.contains(doc.activeElement)) ui.panels.get(neighbour).enlarge.focus({ preventScroll: true });
-      ui.panels.delete(series);
-      entry.chart.destroy();
+      leavePlace(entry.el, neighbour);
+      dropPanel(entry);
       entry.el.remove();
+    }
+
+    // What an element that goes for good takes with it: the enlarged chart in it, and
+    // the keyboard, which the panel of neighbour gets.
+    function leavePlace(el, neighbour) {
+      if (enlarged !== null && el.contains(ui.panels.get(enlarged).el)) setEnlarged(null, { focus: false });
+      if (el.contains(doc.activeElement)) ui.panels.get(neighbour).enlarge.focus({ preventScroll: true });
+    }
+
+    function dropPanel({ panel, chart }) {
+      ui.panels.delete(panel.series);
+      chart.destroy();
+    }
+
+    // How the server itself is, there only while it says so: behind the disks and the
+    // network, before who uses it.
+    function placeHealth(wanted) {
+      if (wanted === (ui.health !== null)) return;
+      const entries = () => data.HEALTH_PANELS.map(({ series }) => ui.panels.get(series));
+      if (wanted) {
+        ui.health = buildHealth();
+        ui.server.insertBefore(ui.health.el, ui.panels.get(groupsPanel().series)?.el ?? null);
+        entries().forEach(startChart);
+        drawIcons(ui.health.el);
+        return;
+      }
+      const { el } = ui.health;
+      leavePlace(el, "host.load");
+      entries().forEach(dropPanel);
+      el.remove();
+      ui.health = null;
     }
 
     function buildPanel(panel) {
@@ -1047,6 +1097,26 @@
       el.insertBefore(radios.el, frame);
       el.append(table);
       return el;
+    }
+
+    // One panel with two charts of their own: what there is to say of the arrays and the
+    // memory, the table of temperatures, and the charts.
+    function buildHealth() {
+      const el = element("section", "panel");
+      el.dataset.series = data.HEALTH_SERIES;
+      el.setAttribute("role", "group");
+      el.setAttribute("aria-label", "Server health");
+      // It takes the focus from the sentence that leads here.
+      el.tabIndex = -1;
+      const title = element("div", "health-title");
+      title.append(element("h3", "panel-title", "Server health"));
+      const factList = element("ul", "health-facts");
+      factList.setAttribute("aria-label", "Arrays and memory errors");
+      const { table, list } = buildTable("sensors", "sensor-head", "Temperatures", SENSOR_COLUMNS);
+      const charts = element("div", "health-charts");
+      charts.append(...data.HEALTH_PANELS.map((panel) => buildPanel(panel)));
+      el.append(title, factList, table, charts);
+      return { el, title, factList, table, list, facts: new Map(), rows: new Map() };
     }
 
     function buildServer() {
@@ -1287,6 +1357,8 @@
         tiles: new Map(),
         rows: new Map(),
         looks: new Map(),
+        // The panel of the server's health while there is one.
+        health: null,
         eventRows: new Map(),
         lanes: new Map(),
         // The lanes from top to bottom, and the keys of all earlier runs.
@@ -1377,6 +1449,7 @@
       ui.view.dataset.cards = none ? "none" : "some";
       ui.mode.hidden = none;
       drawHolders();
+      drawHealth();
       drawPlaces();
       drawTiles();
       drawMarks();
@@ -1393,7 +1466,7 @@
       if (line) writeLook(line);
       measureTop();
       // The sentences took the keyboard with them.
-      if (focused && (ui.look.hidden || ui.lookList.hidden)) focusRange();
+      if (focused && (ui.look.hidden || ui.lookList.hidden || !ui.look.contains(doc.activeElement))) focusRange();
     }
 
     // The line stays below the bar while something needs a look.
@@ -1414,11 +1487,25 @@
 
     function writeLook({ text, items }) {
       ui.look.dataset.clear = String(items.length === 0);
-      write(ui.lookMark, items.length === 0 ? "✓" : "\u26A0\uFE0E");
+      write(ui.lookMark, items.length === 0 ? "✓" : WARNING_SIGN);
       write(ui.lookText, text);
-      const rows = arrange(ui.lookList, ui.looks, items.map(({ id }) => id), () => ({ el: element("li", "look-item") }));
-      items.forEach((item, place) => write(rows[place].el, item.text));
+      const rows = arrange(ui.lookList, ui.looks, items.map(({ id }) => id), () => ({ el: element("li", "look-item"), open: null }));
+      items.forEach((item, place) => {
+        const row = rows[place];
+        const leads = Boolean(item.panel && placeOf(item.panel));
+        if (leads !== (row.open !== null)) {
+          row.open = leads ? button("look-open", "", () => openPlace(item.panel)) : null;
+          row.el.replaceChildren(...(leads ? [row.open] : []));
+        }
+        write(row.open ?? row.el, item.text);
+      });
       ui.lookList.hidden = items.length === 0;
+    }
+
+    // From a sentence to the part it is about, and the keyboard with it.
+    function openPlace(series) {
+      focusSeries(series);
+      placeOf(series)?.focus({ preventScroll: true });
     }
 
     function buildEventRow() {
@@ -1493,6 +1580,14 @@
       ui.gpuPanels.hidden = none || serverEnlarged;
       ui.server.hidden = enlarged !== null && !serverEnlarged;
       for (const [series, { el }] of ui.panels) el.hidden = enlarged !== null && enlarged !== series;
+      if (ui.health) {
+        // A chart of it that is enlarged stands alone in it.
+        const { el, title, factList, table, rows } = ui.health;
+        el.hidden = enlarged !== null && !el.contains(ui.panels.get(enlarged).el);
+        title.hidden = enlarged !== null;
+        factList.hidden = enlarged !== null;
+        table.hidden = enlarged !== null || rows.size === 0;
+      }
       ui.energy.el.hidden = noEnergy || enlarged !== null || (summary !== null && cards().length === 0);
       // An empty row would take room from the panel in view.
       for (const row of [ui.serverPanels, ui.extraPanels]) row.hidden = [...row.children].every((el) => el.hidden);
@@ -1715,6 +1810,35 @@
         if (!cell.contains(row.bar)) cell.append(row.bar);
         row.bar.hidden = share === null && groupChoice === "memory";
         row.fill.style.width = `${share ?? 0}%`;
+      });
+    }
+
+    function buildFact() {
+      const el = element("li", "health-fact");
+      const mark = element("span", "health-mark");
+      mark.setAttribute("aria-hidden", "true");
+      const text = element("span", "health-text");
+      el.append(mark, text);
+      return { el, mark, text };
+    }
+
+    function drawHealth() {
+      if (!ui.health) return;
+      const { factList, facts, list, rows } = ui.health;
+      const told = data.healthFacts(summary);
+      const lines = arrange(factList, facts, told.map(({ key }) => key), buildFact);
+      told.forEach(({ text, look }, place) => {
+        const line = lines[place];
+        line.el.dataset.look = String(look);
+        write(line.mark, look ? WARNING_SIGN : "");
+        write(line.text, text);
+      });
+      const next = data.sensorRows(summary);
+      const shown = arrange(list, rows, next.map(({ id }) => id), () => buildRow("sensor", "sensor", SENSOR_COLUMNS, { focusable: false }));
+      next.forEach((sensor, place) => {
+        const row = shown[place];
+        row.el.dataset.near = String(sensor.near);
+        for (const part of ["name", "now", "limit", "room"]) write(row[part], sensor[part]);
       });
     }
 
@@ -2561,23 +2685,27 @@
       if (focus) entry.enlarge.focus();
     }
 
+    // The element of a panel, by its series; the server's health has two charts in it.
+    const placeOf = (series) => (series === data.HEALTH_SERIES ? ui?.health?.el : ui?.panels.get(series)?.el);
+
     function focusSeries(series) {
-      const entry = ui?.panels.get(series);
+      const called = placeOf(series);
       // Which panels there are, and what stands above them, is known with the first answer.
       calledSeries = ui && summary === null ? series : null;
       calledTop = ui?.view.scrollTop ?? null;
-      if (!entry) return;
+      if (!called) return;
       if (enlarged !== null && enlarged !== series) setEnlarged(null);
       if (calledTimer !== null) clearTimer(calledTimer);
-      for (const { el } of ui.panels.values()) el.classList.toggle("is-called", el === entry.el);
+      const places = [...ui.panels.values(), ...(ui.health ? [ui.health] : [])];
+      for (const { el } of places) el.classList.toggle("is-called", el === called);
       measureTop();
       // One that does not fit is shown from its title on.
-      const fits = entry.el.offsetHeight + 2 * REVEAL_MARGIN_PX <= ui.view.clientHeight - topHeight();
-      entry.el.scrollIntoView({ block: fits ? "nearest" : "start" });
+      const fits = called.offsetHeight + 2 * REVEAL_MARGIN_PX <= ui.view.clientHeight - topHeight();
+      called.scrollIntoView({ block: fits ? "nearest" : "start" });
       calledTop = ui.view.scrollTop;
       calledTimer = setTimer(() => {
         calledTimer = null;
-        entry.el.classList.toggle("is-called", false);
+        called.classList.toggle("is-called", false);
       }, CALLED_MS);
     }
 

@@ -119,6 +119,8 @@
   const countText = orMissing(grouped);
   const rateNumber = orMissing((value) => (value > 0 && value < 0.5 ? "under 1" : grouped(value)));
   const rateText = orMissing((value) => `${rateNumber(value)} tokens/s`);
+  // The share of the time in which something waited: a little of it is not none.
+  const waitedShareText = orMissing((value) => (value > 0 && value < 0.05 ? "under 0.1%" : `${short(value)}%`));
   // Bytes per second of the disks and the network.
   const flowText = orMissing((value) => {
     if (value > 0 && value < 1) return "under 1 B/s";
@@ -259,9 +261,10 @@
   // "summary" (one line for all) or the index of one card. cards: the indexes
   // this host has. ports: the engines' (enginePorts), when engines are read.
   // extras: the panels of extraPanels; volumes: the filesystems with a line.
+  // kinds: the kinds of sensors with a line (sensorKinds).
   // groups: { panel, families }, the chosen one of GROUP_PANELS and the families
   // the history has, when the server says who uses it.
-  function keysFor({ mode, cards, ports = null, extras = [], volumes = [], groups = null }) {
+  function keysFor({ mode, cards, ports = null, extras = [], volumes = [], kinds = [], groups = null }) {
     const shown = mode === "cards" ? cards : [mode];
     const keysOf = (panel) => {
       if (isServerPanel(panel)) return [panel.series];
@@ -270,7 +273,7 @@
       return shown.map((index) => cardKey(panel, index));
     };
     const keys = Object.fromEntries(PANELS.map((panel) => [panel.series, keysOf(panel)]));
-    for (const panel of extras) keys[panel.series] = panel.keys(volumes);
+    for (const panel of extras) keys[panel.series] = panel.keys(volumes, kinds);
     if (groups) keys[groups.panel.series] = groups.panel.keys(groups.families);
     if (ports) keys[ENGINE_PANEL.series] = ports.map((port) => `engine.${port}.out`);
     return keys;
@@ -525,7 +528,93 @@
     }),
   ];
 
-  const extraPanels = (summary) => (summary ? EXTRA_PANELS.filter((panel) => panel.told(summary)) : []);
+  // The part of the server's health, and its two charts. A line per kind of sensor
+  // that has one of its own in the history: the hottest of that kind.
+  const HEALTH_SERIES = "host.health";
+  const SENSOR_LINES = [
+    { kind: "cpu", label: "Hottest processor" },
+    { kind: "nvme", label: "Hottest NVMe device" },
+    { kind: "nic", label: "Hottest network card" },
+  ];
+  const sensorKey = ({ kind }) => `health.temp.${kind}`;
+  const sensorsNow = (summary) => summary?.health?.temperatures ?? [];
+
+  // Of the sensors of these kinds; null when none of them says how hot it is.
+  function hottestOf(summary, kinds) {
+    const told = sensorsNow(summary).filter(({ kind, celsius }) => kinds.includes(kind) && known(celsius) !== null);
+    return told.reduce((most, sensor) => (most === null || sensor.celsius > most.celsius ? sensor : most), null);
+  }
+
+  // The kinds with a line: those of now and, while a sensor cannot be read, those before.
+  function sensorKinds(summary, before = []) {
+    const now = sensorsNow(summary).map(({ kind }) => kind);
+    return SENSOR_LINES.map(({ kind }) => kind).filter((kind) => now.includes(kind) || before.includes(kind));
+  }
+
+  const PRESSURE_LINES = [
+    ["cpu", "some", "Processors", "Some programs waited for the processors"],
+    ["memory", "some", "Memory, some", "Some programs waited for memory"],
+    ["memory", "full", "Memory, all", "All programs waited for memory at the same time"],
+    ["io", "some", "Disks, some", "Some programs waited for the disks"],
+    ["io", "full", "Disks, all", "All programs waited for the disks at the same time"],
+  ].map(([what, who, label, title]) => ({
+    key: `health.pressure.${what}.${who}`,
+    label,
+    title,
+    now: (summary) => known(summary?.health?.pressure?.[what]?.[who]),
+  }));
+
+  const labelsOf = (lines) => Object.fromEntries(lines.map(({ key, label }) => [key, label]));
+  const toldHealth = ({ health }) => Boolean(health);
+  const HEALTH_PANELS = [
+    {
+      series: `${HEALTH_SERIES}.temp`,
+      title: "Temperatures",
+      sentence: "The hottest sensor of each kind; the table has them all.",
+      nothing: "No sensor reported in this range",
+      format: degreesText,
+      emptyTop: 100,
+      labels: labelsOf(SENSOR_LINES.map((line) => ({ ...line, key: sensorKey(line) }))),
+      keys: (_volumes, kinds) => SENSOR_LINES.filter(({ kind }) => kinds.includes(kind)).map(sensorKey),
+      told: toldHealth,
+      now: (summary) => {
+        const hottest = hottestOf(summary, SENSOR_LINES.map(({ kind }) => kind));
+        return hottest ? `Hottest ${degreesText(hottest.celsius)} · ${hottest.name}` : NOT_REPORTED;
+      },
+      lineNow: (summary, key) => {
+        const { kind } = SENSOR_LINES.find((line) => sensorKey(line) === key);
+        return { text: degreesText(hottestOf(summary, [kind])?.celsius), detail: "" };
+      },
+    },
+    {
+      series: `${HEALTH_SERIES}.pressure`,
+      title: "Pressure",
+      sentence:
+        "Pressure is the share of the time in which programs waited for the processors, for memory or for the disks. " +
+        "Waiting for the processors or the disks is ordinary during a build or while a model loads.",
+      format: waitedShareText,
+      axis: (value) => `${Math.round(value * 100) / 100}%`,
+      // A little pressure must not fill the chart, and there is no more than all the time.
+      tops: { least: 10, most: 100 },
+      labels: labelsOf(PRESSURE_LINES),
+      titles: Object.fromEntries(PRESSURE_LINES.map(({ key, title }) => [key, title])),
+      keys: () => PRESSURE_LINES.map(({ key }) => key),
+      told: toldHealth,
+      now: (summary) => {
+        const told = PRESSURE_LINES.map(({ label, now }) => ({ label, share: now(summary) })).filter(({ share }) => share !== null);
+        if (told.length === 0) return NOT_REPORTED;
+        const most = told.reduce((highest, line) => (line.share > highest.share ? line : highest));
+        return most.share > 0 ? `Highest ${waitedShareText(most.share)} · ${most.label}` : waitedShareText(0);
+      },
+      lineNow: (summary, key) => ({
+        text: waitedShareText(PRESSURE_LINES.find((line) => line.key === key).now(summary)),
+        detail: "",
+      }),
+    },
+  ];
+
+  const EXTRA_AND_HEALTH = [...EXTRA_PANELS, ...HEALTH_PANELS];
+  const extraPanels = (summary) => (summary ? EXTRA_AND_HEALTH.filter((panel) => panel.told(summary)) : []);
 
   // Who uses the server: two panels for one place, of which the page shows the one
   // that is chosen. amountOf: a group's figure the table is sorted by; total: what the
@@ -569,7 +658,7 @@
 
   const isServerPanel = (panel) => panel.series.startsWith("host.");
   const isCardPanel = (panel) => panel.series.startsWith("gpus.");
-  const panelForSeries = (series) => [...PANELS, ENGINE_PANEL, ...EXTRA_PANELS, ...Object.values(GROUP_PANELS)].find((panel) => panel.series === series) ?? null;
+  const panelForSeries = (series) => [...PANELS, ENGINE_PANEL, ...EXTRA_AND_HEALTH, ...Object.values(GROUP_PANELS)].find((panel) => panel.series === series) ?? null;
 
   function valueNow(panel, summary, mode) {
     if (!summary) return NOT_REPORTED;
@@ -651,11 +740,11 @@
 
   // The lines of a panel: key, name, look and card (null: not a card's own).
   // title: the name in full, sample: the pattern for the legend, where the mark
-  // does not say it; both only of the engines' lines, of EXTRA_PANELS and of
-  // GROUP_PANELS.
+  // does not say it; both only of the engines' lines, of EXTRA_PANELS, of
+  // HEALTH_PANELS and of GROUP_PANELS.
   function linesOf(panel, { keys, history, summary, runs, volumes }) {
     if (panel === ENGINE_PANEL) return engineLines({ keys, history, summary, runs });
-    if (EXTRA_PANELS.includes(panel)) return extraLines(panel, { keys, volumes });
+    if (EXTRA_AND_HEALTH.includes(panel)) return extraLines(panel, { keys, volumes });
     if (Object.values(GROUP_PANELS).includes(panel)) return groupLines({ keys, history, summary });
     return keys.map((key) => {
       const card = /^gpu\.(\d+)\./.exec(key);
@@ -680,7 +769,7 @@
     const mounts = new Map(volumes.map((volume) => [volumeKey(volume), volume.mount]));
     return keys.map((key, place) => {
       const label = panel.labels?.[key] ?? mounts.get(key) ?? key;
-      return { key, card: null, label, title: label, ...serverLook(place) };
+      return { key, card: null, label, title: panel.titles?.[key] ?? label, ...serverLook(place) };
     });
   }
 
@@ -747,8 +836,9 @@
       (most, value) => (known(value) !== null && value > most ? value : most),
       0,
     );
-    if (highest === 0) return top;
-    return Math.max(top ?? 0, Math.round(highest * 110) / 100);
+    const { least = null, most = Infinity } = panel.tops ?? {};
+    if (highest === 0) return top ?? least;
+    return Math.min(most, Math.max(top ?? 0, least ?? 0, Math.round(highest * 110) / 100));
   }
 
   // What createChart().setData() of web/host-chart.js takes for one panel.
@@ -1036,6 +1126,93 @@
       "and a line is drawn only while a group uses enough to be recorded." +
       (truncated ? ` There are more groups than are read: ${others}.` : "")
     );
+  }
+
+  // ---------------------------------------------------------------- health
+
+  // The summary's health field: absent from an older server, null when it is
+  // switched off, not read yet or too old.
+
+  const howMany = (count, one) => `${countText(count)} ${count === 1 ? one : `${one}s`}`;
+  // What is not done yet never reads as 100 %.
+  const doneText = (share) => `${Math.floor(Math.round(share * 10_000) / 100)} %`;
+
+  // What an array does, by the system's name for it; idle is nothing.
+  const ARRAY_ACTIONS = {
+    check: "being checked",
+    repair: "being repaired",
+    resync: "being synchronised",
+    recover: "rebuilding",
+    reshape: "being reshaped",
+  };
+
+  function arrayDevices({ devices, missing }) {
+    const all = known(devices);
+    const gone = known(missing);
+    if (all === null && gone === null) return "devices n/a";
+    if (gone === null) return `n/a of ${howMany(all, "device")}`;
+    if (gone === 0) return all === null ? "no device missing" : `${countText(all)} of ${howMany(all, "device")}`;
+    return all === null ? `${howMany(gone, "device")} missing` : `${countText(gone)} of ${howMany(all, "device")} missing`;
+  }
+
+  // In order is said only of an array that is known to run with all its devices.
+  function arrayState({ missing, running, action, progress }) {
+    if (running === false) return "not running";
+    if (action && action !== "idle") {
+      const what = ARRAY_ACTIONS[action] ?? action;
+      return known(progress) === null ? what : `${what}, ${doneText(progress)}`;
+    }
+    if (known(missing) > 0) return "";
+    return missing === 0 && running === true ? "in order" : "state n/a";
+  }
+
+  function arrayFact(array) {
+    const { name, level, missing, running } = array;
+    const parts = [level?.replace(/^raid(?=\d)/, "RAID "), arrayDevices(array), arrayState(array)];
+    return { key: `array ${name}`, text: `${name}: ${parts.filter(Boolean).join(", ")}`, look: known(missing) > 0 || running === false };
+  }
+
+  function memoryErrorsText({ corrected, uncorrected }) {
+    if (corrected === 0 && uncorrected === 0) return "No memory errors since the server started";
+    if (known(corrected) === null && known(uncorrected) === null) return "Memory errors: n/a";
+    return `Memory errors: ${countText(corrected)} corrected, ${countText(uncorrected)} uncorrected since the server started`;
+  }
+
+  // One sentence each; look: whether it is something to look at. A server without
+  // such arrays has nothing to say of them.
+  function healthFacts(summary) {
+    const health = summary?.health;
+    if (!health) return [];
+    const { arrays, memoryErrors, incomplete } = health;
+    const facts = arrays ? arrays.map(arrayFact) : [{ key: "arrays", text: "Software arrays: n/a", look: false }];
+    const errors = memoryErrors ?? { corrected: null, uncorrected: null };
+    facts.push({ key: "memory-errors", text: memoryErrorsText(errors), look: known(errors.uncorrected) > 0 });
+    if (incomplete) facts.push({ key: "incomplete", text: "Not everything could be read.", look: false });
+    return facts;
+  }
+
+  // This close to its limit a sensor is marked; the server calls it a concern then.
+  const CLOSE_C = 5;
+  const isClose = ({ celsius, limitC }) => known(celsius) !== null && known(limitC) !== null && celsius >= limitC - CLOSE_C;
+
+  function roomText(sensor) {
+    const { celsius, limitC } = sensor;
+    if (known(celsius) === null || known(limitC) === null) return NOT_REPORTED;
+    if (celsius >= limitC) return "reached";
+    const left = `${Math.ceil(Math.round((limitC - celsius) * 100) / 100)} °C left`;
+    return isClose(sensor) ? `close, ${left}` : left;
+  }
+
+  // The table of temperatures, in the server's order.
+  function sensorRows(summary) {
+    return sensorsNow(summary).map((sensor) => ({
+      id: sensor.id,
+      name: sensor.name,
+      now: degreesText(sensor.celsius),
+      limit: degreesText(sensor.limitC),
+      room: roomText(sensor),
+      near: isClose(sensor),
+    }));
   }
 
   // ---------------------------------------------------------------- engines
@@ -2054,8 +2231,48 @@
     return `${engineName(subject.engine)} had ${what} and wrote nothing`;
   }
 
+  function degradedNow({ subject, figure }, summary) {
+    const array = summary?.health?.arrays?.find(({ name }) => name === subject.array);
+    const missing = known(array?.missing) > 0 ? array.missing : known(figure);
+    if (array?.running === false || missing === null) return `The array ${subject.array} is not running`;
+    // How many it should have is known only of an array that misses some now.
+    const all = known(array?.missing) > 0 && known(array.devices) !== null ? `${countText(array.devices)} ` : "";
+    return `The array ${subject.array} runs without ${countText(missing)} of its ${all}devices`;
+  }
+
+  function uncorrectedText(count, since = "") {
+    if (known(count) === null) return "There were memory errors that could not be corrected";
+    return `Memory errors that could not be corrected: ${countText(count)}${since}`;
+  }
+
+  function uncorrectedNow({ figure }, summary) {
+    const now = known(summary?.health?.memoryErrors?.uncorrected);
+    return uncorrectedText(now > 0 ? now : figure, " since the server started");
+  }
+
+  const correctedText = (count, when = "") =>
+    `Memory errors were corrected${known(count) === null ? "" : `: ${countText(count)}${when}`}`;
+
+  function sensorNow({ subject, figure }, summary) {
+    const { id, name } = subject.sensor;
+    const sensor = sensorsNow(summary).find((each) => each.id === id);
+    const celsius = known(sensor?.celsius);
+    if (celsius === null) return `${name} is close to its limit${upTo(figure, degreesText)}`;
+    const reached = known(sensor.limitC) !== null && celsius >= sensor.limitC;
+    return `${name} is ${reached ? "at or past" : "close to"} its limit: ${degreesText(celsius)}`;
+  }
+
+  const waitedForMemory = (share, most = "") =>
+    `programs waited for it${known(share) === null ? "" : ` ${most}${share > 0 && share < 1 ? "under 1" : Math.round(share)} % of the time`}`;
+
+  function pressureNow({ figure }, summary) {
+    const now = known(summary?.health?.pressure?.memory?.full);
+    return `The server is short of memory: ${now === null ? waitedForMemory(figure, "up to ") : waitedForMemory(now)}`;
+  }
+
   // now: while it holds, with the summary's own figure where that is known, else
-  // with the worst; past: once it is over.
+  // with the worst; past: once it is over. panel: the part of the Monitor that the
+  // sentence on top leads to, where it leads to one.
   const CONCERN_TEXTS = {
     "card-hot": {
       now: hotNow,
@@ -2084,6 +2301,32 @@
       now: waitingNow,
       past: waitedText,
     },
+    "array-degraded": {
+      now: degradedNow,
+      past: ({ subject, figure }) =>
+        `The array ${subject.array} ${known(figure) === null ? "was not running" : `ran without ${countText(figure)} of its devices`}`,
+      panel: HEALTH_SERIES,
+    },
+    "memory-uncorrected": {
+      now: uncorrectedNow,
+      past: ({ figure }) => uncorrectedText(figure),
+      panel: HEALTH_SERIES,
+    },
+    "memory-corrected": {
+      now: ({ figure }) => correctedText(figure, " lately"),
+      past: ({ figure }) => correctedText(figure),
+      panel: HEALTH_SERIES,
+    },
+    "sensor-hot": {
+      now: sensorNow,
+      past: ({ subject, figure }) => `${subject.sensor.name} was close to its limit${upTo(figure, degreesText)}`,
+      panel: HEALTH_SERIES,
+    },
+    "memory-pressure": {
+      now: pressureNow,
+      past: ({ figure }) => `The server was short of memory: ${waitedForMemory(figure, "up to ")}`,
+      panel: HEALTH_SERIES,
+    },
   };
 
   function concernText(concern, summary = null) {
@@ -2093,7 +2336,8 @@
     return known(concern.endedAtS) === null ? texts.now(concern, summary) : texts.past(concern);
   }
 
-  // The line on top and one sentence per concern; null when the server does not
+  // The line on top and one sentence per concern, with the part it leads to where
+  // there is one; null when the server does not
   // say, or has not answered for a while. The times are the server's own.
   function watchLine(summary, { missedPolls = 0 } = {}) {
     const format = resolveFormat();
@@ -2102,10 +2346,11 @@
     const { atMs, concerns } = summary.watch;
     return {
       text: format.lookText(count),
-      items: concerns.map((concern) => ({
-        id: concern.id,
-        text: `${concernText(concern, summary)} · for ${heldText(atMs / 1000 - concern.beganAtS)}`,
-      })),
+      items: concerns.map((concern) => {
+        const panel = CONCERN_TEXTS[concern.kind]?.panel;
+        const text = `${concernText(concern, summary)} · for ${heldText(atMs / 1000 - concern.beganAtS)}`;
+        return { id: concern.id, text, ...(panel && { panel }) };
+      }),
     };
   }
 
@@ -2205,6 +2450,8 @@
     EXTRA_PANELS,
     FORMATS,
     GROUP_PANELS,
+    HEALTH_PANELS,
+    HEALTH_SERIES,
     PANELS,
     RANGES,
     SUMMARY_STYLE,
@@ -2228,6 +2475,7 @@
     extraPanels,
     groupRows,
     groupsSentence,
+    healthFacts,
     holderLine,
     holderRows,
     holderUsage,
@@ -2245,6 +2493,8 @@
     resolutionText,
     runBand,
     runRows,
+    sensorKinds,
+    sensorRows,
     shareOfRange,
     stateLine,
     styleOf,
