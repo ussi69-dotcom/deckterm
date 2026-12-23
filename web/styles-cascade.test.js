@@ -1202,3 +1202,11 @@ test("a phone Sessions row keeps its name on one line beside the status", () => 
   expect(resolve(".session-row-name", "white-space")).toBe("nowrap");
   expect(resolve(".session-row-name", "text-overflow")).toBe("ellipsis");
 });
+
+test("the Monitor counts the margins that a jump to a part adds", () => {
+  const view = readFileSync(fileURLToPath(new URL("./host-monitor-view.js", import.meta.url)), "utf8");
+  const counted = Number(/const REVEAL_MARGIN_PX = (\d+);/.exec(view)[1]);
+  // Above and below, at every width.
+  expect(resolve(".host-monitor-panel", "scroll-margin", () => true)).toBe("var(--space-3) 0");
+  expect(px(resolve(":root", "--space-3"))).toBe(counted);
+});

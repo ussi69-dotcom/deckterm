@@ -368,6 +368,10 @@ describe("limits and axes", () => {
   test("the summary line gets the limits that hold for it", () => {
     expect(at("gpus.power", summary(), "summary")).toEqual([[1200, "Limit 1.20 kW"]]);
     expect(at("gpus.mem", summary(), "summary")).toEqual([[192 * GIB, "Capacity 192 GiB"]]);
+    // A card without a limit: the total has it, and no line stands for all.
+    const some = summary({ gpus: [card(0), card(1, { powerLimitW: null })], totals: { ...summary().totals, count: 2, powerW: 350, powerLimitW: null } });
+    expect(at("gpus.power", some, "summary")).toEqual([]);
+    expect(valueNow(panelForSeries("gpus.power"), some, "summary")).toBe("Total 350 W");
     // The hottest card's line may belong to any card: the lowest point counts.
     const mixed = summary({ gpus: [card(0), card(1, { tempLimitC: 83 })] });
     expect(at("gpus.temp", mixed, "summary")).toEqual([[83, "First card slows down at 83 °C"]]);

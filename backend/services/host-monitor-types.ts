@@ -571,6 +571,10 @@ export type HostSummary =
         utilPercent: number | null;
         /** How many cards are busy at all (utilPercent >= 1). */
         busyCount: number | null;
+        /**
+         * Sums over the cards that report the figure. The total beside each is of the
+         * same cards, and null when one of them does not report its own.
+         */
         memoryUsedBytes: number | null;
         memoryTotalBytes: number | null;
         powerW: number | null;

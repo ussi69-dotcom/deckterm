@@ -255,7 +255,7 @@ describe("synthetic, end to end", () => {
 });
 
 describe("totals", () => {
-  test("a sum and its limit are over the same cards, those that report both", async () => {
+  test("a sum is over the cards that report the figure, and its limit over the same cards", async () => {
     const fake = fakeProvider();
     const h = setup({ gpuProvider: fake.provider });
     await h.monitor.start();
@@ -289,17 +289,36 @@ describe("totals", () => {
     await h.monitor.stop();
   });
 
-  test("when no card reports both, neither sum is there", async () => {
+  test("a card that reports a figure without its limit is in the sum, and then there is no limit of all", async () => {
     const fake = fakeProvider();
     const h = setup({ gpuProvider: fake.provider });
     await h.monitor.start();
     fake.deliver(
       [
-        card(0, { powerLimitW: null, memoryUsedBytes: null }),
-        card(1, { powerW: null, memoryTotalBytes: null }),
+        card(0),
+        card(1, { powerW: 150, powerLimitW: null, memoryUsedBytes: 5 * GIB, memoryTotalBytes: null }),
+        card(2, { powerW: null, memoryUsedBytes: null }),
       ],
       T0,
     );
+    expect(h.summary().totals).toMatchObject({
+      memoryUsedBytes: 15 * GIB,
+      memoryTotalBytes: null,
+      powerW: 250,
+      powerLimitW: null,
+    });
+    // The line of all cards is the sum of the cards' own, which the energy panel compares it with.
+    const { series } = h.monitor.history(["gpus.power", "gpu.0.power", "gpu.1.power", "gpu.2.power", "gpus.mem"], 60);
+    expect(series.map(({ avg }) => avg.at(-1))).toEqual([250, 100, 150, null, 15 * GIB]);
+    expect(series.map(({ top, limit }) => [top, limit])).toEqual([[null, null], [null, 300], [null, null], [null, 300], [null, null]]);
+    await h.monitor.stop();
+  });
+
+  test("when no card reports a figure, neither the sum nor its limit is there", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    fake.deliver([card(0, { powerW: null, memoryUsedBytes: null })], T0);
     expect(h.summary().totals).toMatchObject({
       memoryUsedBytes: null,
       memoryTotalBytes: null,
@@ -479,13 +498,14 @@ describe("the quiet switch", () => {
       hottestIndex: null,
     });
 
-    // A chart of the past still has its top and its line.
+    // A chart of the past still has its top and its line; not one of all cards when a card has no limit.
     expect(
       second.monitor
-        .history(["gpus.mem", "gpus.power"], 60)
+        .history(["gpus.mem", "gpus.power", "gpu.0.power"], 60)
         .series.map((series) => [series.top, series.limit]),
     ).toEqual([
       [96 * GIB, null],
+      [null, null],
       [null, 250],
     ]);
 
@@ -2913,6 +2933,17 @@ test("what a series measures, its top and the line worth drawing", () => {
   expect(facts("gpus.util")).toEqual(["percent", 100, null]);
   expect(facts("gpus.mem")).toEqual(["bytes", 96 * GIB, null]);
   expect(facts("gpus.power")).toEqual(["watts", null, 600]);
+  // A total that misses a card would look like a true one, with a reading and without.
+  const limitOfAll = (...powers: Array<[number | null, number | null]>) =>
+    hostSeriesInfo("gpus.power", {
+      gpus: powers.map(([powerW, powerLimitW], index) => card(index, { powerW, powerLimitW })),
+      host: null,
+    }).limit;
+  expect(limitOfAll([200, 300], [200, null])).toBeNull();
+  expect(limitOfAll([200, 300], [null, null])).toBe(300);
+  expect(limitOfAll([200, 300], [null, 300])).toBe(300);
+  expect(limitOfAll([null, 300], [null, 300])).toBe(600);
+  expect(limitOfAll([null, 300], [null, null])).toBeNull();
   // Together: the first temperature at which any card slows down.
   expect(facts("gpus.temp")).toEqual(["celsius", null, 85]);
   expect(facts("host.cpu")).toEqual(["percent", 100, null]);

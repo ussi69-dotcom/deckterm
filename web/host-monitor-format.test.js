@@ -195,10 +195,20 @@ describe("memory held", () => {
   });
 
   test("a total the cards do not report is left out", () => {
+    const titleOf = (...totals) =>
+      figure(
+        summary({
+          gpus: totals.map((total, index) => card(index, { memoryTotalBytes: total })),
+          totals: { memoryUsedBytes: 40 * GIB, memoryTotalBytes: null },
+        }),
+        "gpu-mem",
+      ).title;
     const entry = held(40, null);
     expect(entry.value).toBe("40G");
     expect(entry.level).toBe("normal");
-    expect(entry.title).toContain("do not report how much they have");
+    expect(titleOf(null, null)).toBe("Memory held: 40 GiB on all cards together. The cards do not report their memory capacity.");
+    expect(titleOf(48 * GIB, null)).toBe("Memory held: 40 GiB on all cards together. Not every card reports its memory capacity.");
+    expect(titleOf(null)).toBe("Memory held: 40 GiB on the card. The card does not report its memory capacity.");
   });
 });
 
@@ -404,7 +414,7 @@ describe("before the first reading", () => {
 });
 
 describe("a figure and its limit", () => {
-  // The server sums both over the same cards, or sends null for both.
+  // The server sums a figure over the cards that report it, and has a limit only when all of these have one.
   test("nothing is added up here from the cards when the server sent no total", () => {
     const full = [card(0, { memoryUsedBytes: 48 * GIB, powerW: 900 }), card(1, { memoryUsedBytes: 48 * GIB, powerW: 900 })];
     const view = describeHostSummary(
@@ -417,17 +427,27 @@ describe("a figure and its limit", () => {
       ["n/a", "normal"],
       ["n/a", "normal"],
     ]);
-    // The cards do report the figure alone, so the title must not deny it.
-    expect(view.figures[1].title).toBe(
-      "None of the cards reports both how much memory it holds and how much it has.",
-    );
-    expect(view.figures[3].title).toBe("None of the cards reports both how much power it draws and its limit.");
   });
 
-  test("cards missing from both sums are named", () => {
-    const gpus = [card(0), card(1, { memoryTotalBytes: null }), card(2, { powerLimitW: null }), card(3)];
-    expect(figure(summary({ gpus }), "gpu-mem").title).toContain("Only 3 of 4 cards report both.");
-    expect(figure(summary({ gpus }), "gpu-power").title).toContain("Only 3 of 4 cards report both.");
+  test("cards missing from a sum are named", () => {
+    const gpus = [card(0), card(1, { memoryUsedBytes: null }), card(2, { powerW: null }), card(3)];
+    expect(figure(summary({ gpus }), "gpu-mem").title).toContain("Only 3 of 4 cards report the memory held.");
+    expect(figure(summary({ gpus }), "gpu-power").title).toContain("Only 3 of 4 cards report it.");
+  });
+
+  test("cards without a capacity and cards without the memory held: each sentence names its own thing", () => {
+    const gpus = [card(0), card(1, { memoryTotalBytes: null }), card(2, { memoryUsedBytes: null })];
+    const title = figure(summary({ gpus, totals: { memoryUsedBytes: 81.5 * GIB, memoryTotalBytes: null } }), "gpu-mem").title;
+    expect(title).toBe(
+      "Memory held: 82 GiB on all cards together. Not every card reports its memory capacity. Only 2 of 3 cards report the memory held.",
+    );
+  });
+
+  test("a card without a limit is in the sum: no limit is named, and no card is called missing", () => {
+    const gpus = [card(0), card(1, { powerLimitW: null })];
+    expect(figure(summary({ gpus, totals: { powerW: 600, powerLimitW: null } }), "gpu-power").title).toBe(
+      "Power: 600 W drawn by all cards together.",
+    );
   });
 
   test("no warning without the limit", () => {

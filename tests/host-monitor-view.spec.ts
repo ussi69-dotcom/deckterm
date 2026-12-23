@@ -247,7 +247,7 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
 const exampleConcern = (endS = Math.floor(Date.now() / 1000)) => ({
   id: "hot",
   kind: "card-hot",
-  subject: { card: 0 },
+  subject: { card: 0 } as { card?: number; volume?: string },
   beganAtS: endS - 240,
   endedAtS: null as number | null,
   endedUnseen: false,
@@ -414,6 +414,35 @@ test.describe("the Monitor", () => {
     await waitForTerminal(page);
     await expect.poll(() => summaries).toBeGreaterThan(0);
   };
+
+  // Where the line that says what needs a look is, and what is around it.
+  const lookPlaces = (page: Page, series: string) =>
+    surface(page).evaluate((el, name) => {
+      const box = (selector: string) => {
+        const { top, bottom, width } = el.querySelector(selector)!.getBoundingClientRect();
+        return { top, bottom, width };
+      };
+      const view = el.querySelector(".host-monitor-view")!;
+      const list = el.querySelector(".host-monitor-look-list")!;
+      return {
+        view: box(".host-monitor-view"),
+        bar: box(".host-monitor-bar"),
+        look: box(".host-monitor-look"),
+        tiles: box(".host-monitor-tiles"),
+        title: box(`.host-monitor-panel[data-series="${name}"] .host-monitor-panel-title`),
+        scrolled: view.scrollTop,
+        sideways: view.scrollWidth - view.clientWidth,
+        listScrolls: list.scrollHeight > list.clientHeight,
+      };
+    }, series);
+  const scrollToEnd = (page: Page) =>
+    surface(page).locator(".host-monitor-view").evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+  const things = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      ...exampleConcern(), id: `full ${i}`, kind: "volume-full", subject: { volume: `/data/${i}` }, figure: 92,
+    }));
 
   // Nothing is asked for behind a closed surface. The toolbar's strip keeps
   // its own rhythm of one summary every ten seconds.
@@ -1194,6 +1223,59 @@ test.describe("the Monitor", () => {
       await expect(look).toBeHidden();
     });
 
+    test("opened by a GPU figure while something needs a look: the line is in sight and the part's title below it", async ({ page }) => {
+      watch = { atMs: Date.now(), concerns: [exampleConcern()] };
+      holders = exampleHolders();
+      await open(page);
+      await figure(page, "gpus.power").click();
+      const text = surface(page).locator(".host-monitor-look-text");
+      await expect(text).toHaveText("1 thing needs a look");
+      await expect(surface(page).locator(".host-monitor-holder")).toHaveCount(3);
+      const titleIsClear = async (series: string) => {
+        const { look, title, view } = await lookPlaces(page, series);
+        return title.top >= look.bottom && title.bottom <= view.bottom;
+      };
+      await expect.poll(() => titleIsClear("gpus.power")).toBe(true);
+      const at = await lookPlaces(page, "gpus.power");
+      expect(at.scrolled).toBeGreaterThan(0);
+      expect(at.look.top).toBeGreaterThanOrEqual(at.bar.bottom - 2);
+      expect(Math.abs(at.look.width - at.tiles.width)).toBeLessThan(1);
+
+      // It stays there down to the end.
+      await scrollToEnd(page);
+      const end = await lookPlaces(page, "gpus.power");
+      expect(end.scrolled).toBeGreaterThan(at.scrolled);
+      expect(Math.abs(end.look.top - end.bar.bottom)).toBeLessThanOrEqual(2);
+      expect(end.sideways).toBeLessThan(2);
+
+      // Many take a third of the height at most, and the last one can be reached.
+      watch = { atMs: Date.now(), concerns: things(16) };
+      await expect(text).toHaveText("16 things need a look");
+      const many = await lookPlaces(page, "gpus.power");
+      expect(many.look.bottom - many.look.top).toBeLessThanOrEqual((many.view.bottom - many.view.top) / 3 + 1);
+      expect(many.listScrolls).toBe(true);
+      expect(Math.abs(many.look.width - many.tiles.width)).toBeLessThan(1);
+      const last = surface(page).locator(".host-monitor-look-item").last();
+      await last.scrollIntoViewIfNeeded();
+      await expect(last).toBeInViewport();
+      // From below too: the title is not left under it.
+      await scrollToEnd(page);
+      await figure(page, "gpus.util").click();
+      await expect.poll(() => titleIsClear("gpus.util")).toBe(true);
+    });
+
+    test("while nothing needs a look the line scrolls away", async ({ page }) => {
+      watch = { atMs: Date.now(), concerns: [] };
+      holders = exampleHolders();
+      await open(page);
+      await figure(page, "gpus.power").click();
+      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("Nothing needs a look");
+      await expect(surface(page).locator(".host-monitor-holder")).toHaveCount(3);
+      await scrollToEnd(page);
+      const { bar, look } = await lookPlaces(page, "gpus.power");
+      expect(look.bottom).toBeLessThanOrEqual(bar.bottom);
+    });
+
     test("the events: closed at first, then the newest first, a concern and a run's begin and end", async ({ page }) => {
       events = exampleEvents;
       await open(page);
@@ -1391,6 +1473,23 @@ test.describe("the Monitor", () => {
       await expect(parts).toHaveCount(13);
       const right = await parts.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().right));
       expect(Math.max(...right)).toBeLessThanOrEqual(390);
+
+      // The line stays below the bar of the sheet, at most a third of it high.
+      watch = { atMs: Date.now(), concerns: things(16) };
+      await expect(surface(page).locator(".host-monitor-look-item")).toHaveCount(16);
+      await scrollToEnd(page);
+      const { bar, look, view, sideways } = await lookPlaces(page, "gpus.power");
+      expect(Math.abs(look.top - bar.bottom)).toBeLessThanOrEqual(2);
+      expect(look.bottom - look.top).toBeLessThanOrEqual((view.bottom - view.top) / 3 + 1);
+      expect(sideways).toBeLessThan(2);
+      // The sentences are a stop of the keyboard, which stays in the sheet when they go.
+      await surface(page).locator(".host-monitor-look-list").focus();
+      watch = { atMs: Date.now(), concerns: [] };
+      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("Nothing needs a look");
+      await expect(surface(page).locator(".host-monitor-range-menu")).toBeFocused();
+      await scrollToEnd(page);
+      const after = await lookPlaces(page, "gpus.power");
+      expect(after.look.bottom).toBeLessThanOrEqual(after.bar.bottom);
     });
 
     test("who uses the server: the table keeps inside the screen", async ({ page }) => {

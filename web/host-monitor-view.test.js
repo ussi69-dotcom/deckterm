@@ -69,7 +69,7 @@ class FakeElement {
     this.children = [];
     this.dataset = {};
     this.attributes = {};
-    this.style = {};
+    this.style = { setProperty: (name, value) => (this.style[name] = value) };
     this.listeners = {};
     this.className = "";
     this.text = "";
@@ -79,6 +79,10 @@ class FakeElement {
     this.disabled = false;
     this.scrollTop = 0;
     this.scrolledInto = 0;
+    // Set by a test that is about heights.
+    this.offsetHeight = 0;
+    this.clientHeight = 0;
+    this.scrollHeight = 0;
     this.classList = {
       contains: (name) => this.className.split(" ").includes(name),
       toggle: (name, on) => {
@@ -137,8 +141,9 @@ class FakeElement {
   getBoundingClientRect() {
     return this.rect;
   }
-  scrollIntoView() {
+  scrollIntoView({ block }) {
     this.scrolledInto += 1;
+    this.scrolledTo = block;
   }
   // Runs the listeners from here up to the root, as a page does.
   fire(type, event = {}, bubbles = true) {
@@ -1570,6 +1575,27 @@ describe("runs over time", () => {
       expect(await after({ top: 60, bottom: 84 })).toBeLessThanOrEqual(80);
     });
 
+    test("nor is it left under the line that says what needs a look", async () => {
+      const hot = {
+        id: "hot", kind: "card-hot", subject: { card: 1 }, beganAtS: START_MS / 1000 - 240, endedAtS: null, endedUnseen: false, figure: 88,
+      };
+      const page = withRuns([ended()], { summaries: [reply(200, answer({ watch: { atMs: START_MS, concerns: [hot] } }))] });
+      await page.open();
+      const view = page.one("view");
+      view.rect = { top: 0, bottom: 600 };
+      page.one("bar").rect = { top: 0, bottom: 80 };
+      page.one("look").offsetHeight = 50;
+      const [segment] = segments(page, 1);
+      const after = async (top) => {
+        view.scrollTop = 100;
+        rowsOf(page)[0].rect = { top, bottom: top + 24 };
+        await page.click(segment);
+        return view.scrollTop;
+      };
+      expect(await after(130)).toBe(100);
+      expect(await after(100)).toBeLessThanOrEqual(70);
+    });
+
     test("selecting a run that is still held opens nothing", async () => {
       const page = withRuns([ended(), runOf()]);
       await page.open();
@@ -1942,7 +1968,8 @@ describe("the panel a toolbar figure leads to", () => {
   test("is scrolled to and outlined for a moment", async () => {
     const { open, panel, advance, view } = harness();
     await open({ series: "gpus.temp" });
-    expect(panel("gpus.temp").scrolledInto).toBe(1);
+    // Once more with the first answer, which puts more above it.
+    expect(panel("gpus.temp").scrolledInto).toBe(2);
     expect(panel("gpus.temp").classList.contains("is-called")).toBe(true);
     view.focusSeries("host.cpu");
     expect(panel("gpus.temp").classList.contains("is-called")).toBe(false);
@@ -1950,6 +1977,76 @@ describe("the panel a toolbar figure leads to", () => {
     await advance(2000);
     expect(panel("host.cpu").classList.contains("is-called")).toBe(false);
     view.focusSeries("nothing");
+  });
+
+  // The first answer comes when release() says so.
+  const slowly = (first = {}) => {
+    let release;
+    const slow = new Promise((resolve) => {
+      release = resolve;
+    });
+    const answered = async () => {
+      release(reply(200, answer(first)));
+      await settle();
+    };
+    return { ...harness({ summaries: [slow] }), answered };
+  };
+
+  test("the first answer does not take back who went somewhere else meanwhile", async () => {
+    const scrolled = slowly();
+    await scrolled.open({ series: "gpus.temp" });
+    scrolled.one("view").scrollTop = 70;
+    await scrolled.answered();
+    expect(scrolled.panel("gpus.temp").scrolledInto).toBe(1);
+
+    const enlarging = slowly();
+    await enlarging.open({ series: "gpus.temp" });
+    await enlarging.click(enlarging.panel("host.cpu").find("host-monitor-enlarge")[0]);
+    await enlarging.answered();
+    expect(enlarging.panel("gpus.temp").scrolledInto).toBe(1);
+    expect(enlarging.one("view").dataset.enlarged).toBe("true");
+  });
+
+  test("nor when the part is there only with the first answer", async () => {
+    const volumes = { readAtMs: START_MS, list: [{ id: "root", mount: "/", usedBytes: 40 * GIB, totalBytes: 100 * GIB, fillPercent: 40 }] };
+    for (const [scrollTop, jumps] of [[70, 0], [30, 1]]) {
+      const page = slowly({ volumes });
+      await page.open();
+      page.one("view").scrollTop = 30;
+      page.view.focusSeries("host.volumes");
+      expect(page.panel("host.volumes")).toBeUndefined();
+      page.one("view").scrollTop = scrollTop;
+      await page.answered();
+      expect(page.panel("host.volumes").scrolledInto).toBe(jumps);
+    }
+  });
+
+  test("the scrolling of the jump itself is not taken for the person's", async () => {
+    const page = slowly();
+    await page.open();
+    const el = page.panel("gpus.temp");
+    const into = el.scrollIntoView;
+    el.scrollIntoView = (options) => {
+      into.call(el, options);
+      page.one("view").scrollTop = 240;
+    };
+    page.view.focusSeries("gpus.temp");
+    expect([el.scrolledInto, page.one("view").scrollTop]).toEqual([1, 240]);
+    await page.answered();
+    expect(el.scrolledInto).toBe(2);
+  });
+
+  test("one higher than the room below what stays on top is shown from its title on", async () => {
+    const { open, one, panel, view } = harness();
+    await open();
+    one("view").clientHeight = 300;
+    one("bar").offsetHeight = 80;
+    // 220 are left, and the jump adds 12 above the part and 12 below it.
+    panel("host.cpu").offsetHeight = 196;
+    panel("host.mem").offsetHeight = 197;
+    view.focusSeries("host.cpu");
+    view.focusSeries("host.mem");
+    expect([panel("host.cpu").scrolledTo, panel("host.mem").scrolledTo]).toEqual(["nearest", "start"]);
   });
 
   test("leaves an enlarged panel first", async () => {
@@ -3509,6 +3606,99 @@ describe("what needs a look", () => {
     await page.advance(5000);
     expect(page.one("look-text").textContent).toBe("2 things need a look");
     expect(sentences(page)[0]).toBe("GPU 1 is hot: 51 °C, 39 °C under where it slows down · for 4 min");
+  });
+
+  test("while something does the line stays on top: a jump ends below it", async () => {
+    const page = harness({ summaries: [watching(concern()), watching(concern()), watching(), watching(concern())] });
+    await page.open();
+    const [view, bar, look, list] = ["view", "bar", "look", "look-list"].map(page.one);
+    const heights = () => ["--host-monitor-height", "--host-monitor-bar", "--host-monitor-top"].map((name) => view.style[name]);
+    Object.assign(view, { clientHeight: 600 });
+    Object.assign(bar, { offsetHeight: 80 });
+    Object.assign(look, { offsetHeight: 50 });
+    await page.advance(5000);
+    expect(heights()).toEqual(["600px", "80px", "130px"]);
+    // The bar got a second row.
+    bar.offsetHeight = 110;
+    page.view.focusSeries("gpus.temp");
+    expect(heights()).toEqual(["600px", "110px", "160px"]);
+    // The window got lower, and the sentences no longer fit: the keyboard can scroll them.
+    expect(list.tabIndex).toBe(-1);
+    Object.assign(view, { clientHeight: 300 });
+    Object.assign(list, { clientHeight: 60, scrollHeight: 200 });
+    page.view.resize();
+    expect(heights()).toEqual(["300px", "110px", "160px"]);
+    expect(list.tabIndex).toBe(0);
+    // Nothing needs a look: the line scrolls away with the rest.
+    await page.advance(5000);
+    expect(heights()).toEqual(["300px", "110px", "110px"]);
+    await page.advance(5000);
+    expect(heights()).toEqual(["300px", "110px", "160px"]);
+    await page.click(page.panel("gpus.power").find("host-monitor-enlarge")[0]);
+    expect(heights()).toEqual(["300px", "110px", "110px"]);
+  });
+
+  test("the line gets its place anew when the header's height changes, until the Monitor is closed", async () => {
+    const observers = [];
+    const before = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(onResize) {
+        Object.assign(this, { onResize, observed: [], disconnected: false });
+        observers.push(this);
+      }
+      observe(el) {
+        this.observed.push(el);
+      }
+      disconnect() {
+        this.disconnected = true;
+      }
+    };
+    try {
+      const page = harness({ summaries: [watching(concern())] });
+      await page.open();
+      const [view, bar, look] = ["view", "bar", "look"].map(page.one);
+      expect(observers.map(({ observed }) => observed)).toEqual([[bar]]);
+      look.offsetHeight = 50;
+      bar.offsetHeight = 110;
+      observers[0].onResize();
+      expect([view.style["--host-monitor-bar"], view.style["--host-monitor-top"]]).toEqual(["110px", "160px"]);
+      expect(observers[0].disconnected).toBe(false);
+      page.view.close();
+      expect(observers[0].disconnected).toBe(true);
+    } finally {
+      globalThis.ResizeObserver = before;
+    }
+  });
+
+  test("a keyboard in the sentences goes to the chosen range when they or the line go", async () => {
+    const gone = [
+      ["nothing needs a look any more", [watching(concern()), watching()], 5000],
+      ["the answers stopped", [watching(concern()), new Error("offline")], 15_000],
+    ];
+    for (const [why, summaries, ms] of gone) {
+      for (const narrow of [false, true]) {
+        const page = harness({ summaries });
+        await page.open();
+        const chosen = page.rangeButton("15 min");
+        // A narrow window has the ranges as a menu: a hidden button does not take the focus.
+        if (narrow) chosen.focus = () => {};
+        page.one("look-list").focus();
+        await page.advance(ms);
+        expect([why, narrow, page.doc.activeElement === (narrow ? page.one("range-menu") : chosen)]).toEqual([why, narrow, true]);
+      }
+    }
+  });
+
+  test("it stays in the sentences while there are some, and is on the button of a chart that was enlarged", async () => {
+    const page = harness({ summaries: [watching(concern(), concern({ id: "gone", kind: "card-gone" })), watching(concern())] });
+    await page.open();
+    page.one("look-list").focus();
+    await page.advance(5000);
+    expect(page.doc.activeElement).toBe(page.one("look-list"));
+    const enlarge = page.panel("gpus.power").find("host-monitor-enlarge")[0];
+    await page.click(enlarge);
+    expect(page.one("look").hidden).toBe(true);
+    expect(page.doc.activeElement).toBe(enlarge);
   });
 
   test("an older server has no line, and neither has one that does not answer any more", async () => {

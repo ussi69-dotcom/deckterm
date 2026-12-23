@@ -171,23 +171,39 @@ function meanOf(values: number[]): number | null {
   return sum === null ? null : sum / values.length;
 }
 
+/** The limits of these cards together; null when one is missing: the sum would look like a true one. */
+function limitOfAll(gpus: GpuReading[], limit: (gpu: GpuReading) => number | null): number | null {
+  const limits = reported(gpus, limit);
+  return limits.length === gpus.length ? sumOf(limits) : null;
+}
+
 /**
- * A sum of readings and the sum of their limits, over the cards that report
- * both: a sum over two cards must not sit beside the limit of one.
+ * The sum over the cards that report a figure, and the limit of the same cards
+ * together: a sum over two cards must not sit beside the limit of one or of three.
  */
-function sumsOfBoth(
+function sumWithLimit(
   gpus: GpuReading[],
   value: (gpu: GpuReading) => number | null,
   limit: (gpu: GpuReading) => number | null,
 ): { value: number | null; limit: number | null } {
-  const both = gpus.filter((gpu) => value(gpu) !== null && limit(gpu) !== null);
-  return { value: sumOf(reported(both, value)), limit: sumOf(reported(both, limit)) };
+  const reporting = gpus.filter((gpu) => value(gpu) !== null);
+  return { value: sumOf(reported(reporting, value)), limit: limitOfAll(reporting, limit) };
 }
 
-const memorySums = (gpus: GpuReading[]) =>
-  sumsOfBoth(gpus, (gpu) => gpu.memoryUsedBytes, (gpu) => gpu.memoryTotalBytes);
-const powerSums = (gpus: GpuReading[]) =>
-  sumsOfBoth(gpus, (gpu) => gpu.powerW, (gpu) => gpu.powerLimitW);
+/** The line across a chart of these cards: that of the figure or, while none reports it, of all cards. */
+function limitOfLine(
+  gpus: GpuReading[],
+  value: (gpu: GpuReading) => number | null,
+  limit: (gpu: GpuReading) => number | null,
+): number | null {
+  const sums = sumWithLimit(gpus, value, limit);
+  return sums.value === null ? limitOfAll(gpus, limit) : sums.limit;
+}
+
+const memoryUsed = (gpu: GpuReading) => gpu.memoryUsedBytes;
+const memoryTotal = (gpu: GpuReading) => gpu.memoryTotalBytes;
+const powerDrawn = (gpu: GpuReading) => gpu.powerW;
+const powerLimit = (gpu: GpuReading) => gpu.powerLimitW;
 
 function tempLimitOf({ tempC, tempMarginC }: GpuReading): number | null {
   return tempC === null || tempMarginC === null ? null : tempC + tempMarginC;
@@ -195,8 +211,8 @@ function tempLimitOf({ tempC, tempMarginC }: GpuReading): number | null {
 
 function totalsOf(gpus: GpuReading[]): Extract<HostSummary, { enabled: true }>["totals"] {
   const utils = reported(gpus, (gpu) => gpu.utilPercent);
-  const memory = memorySums(gpus);
-  const power = powerSums(gpus);
+  const memory = sumWithLimit(gpus, memoryUsed, memoryTotal);
+  const power = sumWithLimit(gpus, powerDrawn, powerLimit);
   let hottest: GpuReading | null = null;
   for (const gpu of gpus) {
     if (gpu.tempC !== null && (hottest === null || gpu.tempC > hottest.tempC!)) hottest = gpu;
@@ -350,9 +366,9 @@ export function hostSeriesInfo(key: string, latest: Latest): HostSeriesInfo {
   } else if (kind === "bytes") {
     top = key.startsWith("host.")
       ? (latest.host?.memoryTotalBytes ?? null)
-      : (memorySums(cards).limit ?? sumOf(reported(cards, (gpu) => gpu.memoryTotalBytes)));
+      : limitOfLine(cards, memoryUsed, memoryTotal);
   } else if (kind === "watts") {
-    limit = powerSums(cards).limit ?? sumOf(reported(cards, (gpu) => gpu.powerLimitW));
+    limit = limitOfLine(cards, powerDrawn, powerLimit);
   } else if (kind === "celsius") {
     const limits = reported(cards, tempLimitOf);
     limit = limits.length === 0 ? null : Math.min(...limits);

@@ -34,7 +34,8 @@
   // How many earlier runs the table shows, and how many each press adds.
   const RUN_ROWS = 10;
   const EVENT_ROWS = 10;
-  // The room left beside a row that is scrolled to.
+  // The room left beside a row or a part that is scrolled to; for a part it is the
+  // style sheet's scroll-margin.
   const REVEAL_MARGIN_PX = 12;
   // How long the panel a toolbar figure led to stays outlined.
   const CALLED_MS = 1600;
@@ -292,8 +293,11 @@
     // Which of data.GROUP_PANELS is shown, and the families the history has.
     let groupChoice;
     let families;
-    // The panel a toolbar figure asked for before the first answer brought it.
+    // The panel a toolbar figure asked for before the first answer, which may
+    // bring it and puts more above it; and where the view stood after that, with
+    // or without a jump: elsewhere means that somebody has scrolled since.
     let calledSeries;
+    let calledTop;
     // The list of earlier runs: whether it is open, and how many rows it has.
     let earlierOpen;
     let runRowsShown;
@@ -344,6 +348,7 @@
       groupChoice = "processors";
       families = [];
       calledSeries = null;
+      calledTop = null;
       earlierOpen = false;
       runRowsShown = RUN_ROWS;
       mode = "cards";
@@ -395,6 +400,8 @@
 
     // Says whether it names a card that was not known before.
     function takeSummary(next) {
+      // Who scrolled on meanwhile stays there.
+      if (calledTop !== null && ui.view.scrollTop !== calledTop) calledSeries = null;
       summary = next;
       summariesTaken += 1;
       noteHolders();
@@ -848,7 +855,10 @@
       el.setAttribute("role", "group");
       const header = element("div", "panel-header");
       const value = element("span", "panel-value", "n/a");
-      const enlarge = button("enlarge", "", () => setEnlarged(enlarged === panel.series ? null : panel.series));
+      const enlarge = button("enlarge", "", () => {
+        calledSeries = null;
+        setEnlarged(enlarged === panel.series ? null : panel.series);
+      });
       enlarge.append(icon("maximize-2", "⤢"));
       enlarge.setAttribute("aria-label", `Enlarge ${panel.title}`);
       enlarge.title = "Enlarge";
@@ -1077,7 +1087,8 @@
       return el;
     }
 
-    // What needs a look: one line, and one sentence per thing.
+    // What needs a look: one line, and one sentence per thing. The line stays on top
+    // for as long as there is one (measureTop).
     function buildLook() {
       ui.look = element("section", "look");
       ui.look.hidden = true;
@@ -1088,6 +1099,7 @@
       ui.lookText = element("span", "look-text");
       line.append(ui.lookMark, ui.lookText);
       ui.lookList = element("ul", "look-list");
+      ui.lookList.setAttribute("aria-label", "Things that need a look");
       ui.look.append(line, ui.lookList);
       return ui.look;
     }
@@ -1152,6 +1164,9 @@
       root.replaceChildren(ui.view);
       for (const entry of ui.panels.values()) startChart(entry);
       drawIcons(ui.view);
+      // The bar gets another row with the question of the switch, or a longer state.
+      ui.topObserver = typeof ResizeObserver === "function" ? new ResizeObserver(measureTop) : null;
+      ui.topObserver?.observe(ui.bar);
     }
 
     // -------------------------------------------------------------- drawing
@@ -1209,9 +1224,31 @@
 
     function drawLook() {
       const line = data.watchLine(summary, { missedPolls: missed });
+      const focused = ui.look.contains(doc.activeElement);
       ui.look.hidden = line === null || enlarged !== null;
-      if (!line) return;
-      const { text, items } = line;
+      if (line) writeLook(line);
+      measureTop();
+      // The sentences took the keyboard with them.
+      if (focused && (ui.look.hidden || ui.lookList.hidden)) focusRange();
+    }
+
+    // The line stays below the bar while something needs a look.
+    const lookHeight = () => (ui.look.hidden || ui.look.dataset.clear === "true" ? 0 : ui.look.offsetHeight);
+    // How much of the view what stays on top covers.
+    const topHeight = () => ui.bar.offsetHeight + lookHeight();
+
+    // Tells the style sheet the heights it cannot know: where the line stays, how
+    // high it may get, and where what is scrolled to must end.
+    function measureTop() {
+      if (!ui) return;
+      ui.view.style.setProperty("--host-monitor-height", `${ui.view.clientHeight}px`);
+      ui.view.style.setProperty("--host-monitor-bar", `${ui.bar.offsetHeight}px`);
+      ui.view.style.setProperty("--host-monitor-top", `${topHeight()}px`);
+      // Sentences that do not fit scroll inside the line, also with the keyboard.
+      ui.lookList.tabIndex = ui.lookList.scrollHeight > ui.lookList.clientHeight ? 0 : -1;
+    }
+
+    function writeLook({ text, items }) {
       ui.look.dataset.clear = String(items.length === 0);
       write(ui.lookMark, items.length === 0 ? "✓" : "\u26A0\uFE0E");
       write(ui.lookText, text);
@@ -1596,10 +1633,13 @@
       drawRunCursor();
     }
 
-    // The panel goes for good: a keyboard that is in it goes to the chosen range,
-    // which a narrow window has as a menu.
+    // The panel goes for good: a keyboard that is in it goes to the chosen range.
     function leaveRuns() {
-      if (!ui.runs.contains(doc.activeElement)) return;
+      if (ui.runs.contains(doc.activeElement)) focusRange();
+    }
+
+    // The chosen range, which a narrow window has as a menu.
+    function focusRange() {
       const chosen = ui.rangeButtons.find(({ tabIndex }) => tabIndex === 0);
       chosen.focus({ preventScroll: true });
       if (doc.activeElement !== chosen) ui.rangeMenu.focus({ preventScroll: true });
@@ -1803,7 +1843,7 @@
     // Scrolls the Monitor, and nothing around it, as far as el needs.
     function reveal(el) {
       const { top, bottom } = el.getBoundingClientRect();
-      const above = ui.bar.getBoundingClientRect().bottom - top;
+      const above = ui.bar.getBoundingClientRect().bottom + lookHeight() - top;
       const below = bottom - ui.view.getBoundingClientRect().bottom;
       if (above > 0) ui.view.scrollTop -= above + REVEAL_MARGIN_PX;
       else if (below > 0) ui.view.scrollTop += below + REVEAL_MARGIN_PX;
@@ -2190,13 +2230,18 @@
 
     function focusSeries(series) {
       const entry = ui?.panels.get(series);
-      // Which panels there are is known with the first answer.
-      calledSeries = !entry && ui && summary === null ? series : null;
+      // Which panels there are, and what stands above them, is known with the first answer.
+      calledSeries = ui && summary === null ? series : null;
+      calledTop = ui?.view.scrollTop ?? null;
       if (!entry) return;
       if (enlarged !== null && enlarged !== series) setEnlarged(null);
       if (calledTimer !== null) clearTimer(calledTimer);
       for (const { el } of ui.panels.values()) el.classList.toggle("is-called", el === entry.el);
-      entry.el.scrollIntoView({ block: "nearest" });
+      measureTop();
+      // One that does not fit is shown from its title on.
+      const fits = entry.el.offsetHeight + 2 * REVEAL_MARGIN_PX <= ui.view.clientHeight - topHeight();
+      entry.el.scrollIntoView({ block: fits ? "nearest" : "start" });
+      calledTop = ui.view.scrollTop;
       calledTimer = setTimer(() => {
         calledTimer = null;
         entry.el.classList.toggle("is-called", false);
@@ -2267,7 +2312,8 @@
       eventsTimer = null;
       for (const request of [summaryRequest, historyRequest, runsRequest, eventsRequest, quietRequest]) request.drop();
       if (!ui) return;
-      const { panels } = ui;
+      const { panels, topObserver } = ui;
+      topObserver?.disconnect();
       ui = null;
       for (const { chart } of panels.values()) chart.destroy();
     }
@@ -2306,6 +2352,7 @@
     }
 
     function resize() {
+      measureTop();
       for (const { chart } of ui?.panels.values() || []) chart.resize();
     }
 

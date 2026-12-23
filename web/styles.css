@@ -4356,6 +4356,8 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 100%;
   overflow: auto;
   overscroll-behavior: contain;
+  /* Below what stays on top; the view measures it. */
+  scroll-padding-top: var(--host-monitor-top, 96px);
   background: var(--surface-0);
   color: var(--text);
   font-size: var(--type-caption-size);
@@ -4604,7 +4606,9 @@ body.touch-input-mode .xterm .composition-view.active {
 /* What needs a look: one line on top, then a sentence per thing. Neutral text with
    a sign, as every warning here; the words say it. */
 .host-monitor-look {
+  display: flex;
   flex: 0 0 auto;
+  flex-direction: column;
   padding: 6px var(--space-3);
   background: var(--surface-1);
   border: 1px solid var(--border);
@@ -4614,6 +4618,16 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .host-monitor-look[data-clear="true"] {
   color: var(--secondary);
+}
+
+/* While something does, the line stays in sight below the bar, at most a third of
+   the view high. The view measures both heights; the pixel closes the seam that
+   rounding can leave. */
+.host-monitor-look[data-clear="false"] {
+  position: sticky;
+  top: calc(var(--host-monitor-bar, 48px) - 1px);
+  z-index: 1;
+  max-height: calc(var(--host-monitor-height, 100vh) / 3);
 }
 
 .host-monitor-look-line {
@@ -4633,6 +4647,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .host-monitor-look-list {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   margin: 4px 0 0;
   padding: 0 0 0 20px;
   list-style: none;
@@ -4857,7 +4874,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--surface-1);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  scroll-margin: 96px 0 var(--space-3);
+  scroll-margin: var(--space-3) 0;
 }
 
 .host-monitor-panel.is-called {
@@ -5310,10 +5327,6 @@ body.touch-input-mode .xterm .composition-view.active {
 
   .host-monitor-time {
     font-size: var(--type-caption-size);
-  }
-
-  .host-monitor-panel {
-    scroll-margin-top: 128px;
   }
 
   .host-monitor-server-row {

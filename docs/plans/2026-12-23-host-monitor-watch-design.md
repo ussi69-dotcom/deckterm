@@ -105,6 +105,10 @@ named, and numbers. The Monitor shows all of these already. Someone who may not 
   server sends no sentence; the page builds them. While a concern holds its sentence has the figure of now, and "up to" the
   worst where that is not known; once it is over, the worst. The line goes away when the server has not answered three
   times in a row: then nobody knows.
+  While something needs a look the line stays in sight below the header when the content is scrolled, so somebody who opened the
+  Monitor at a chart sees what the sign was about. It is as wide as the content and at most a third of the view high; more
+  sentences scroll inside it. A jump to a part ends below it. "Nothing needs a look" scrolls away with the rest.
+  When the sentences go while the keyboard is in them, it goes to the chosen range.
 - **"Events"** stands after the runs, closed at first, with its count: when, what, how long ("still" while it holds, "ended
   unseen" when nobody saw the end). The newest are first, ten rows and ten more with every press. It is asked for with the
   history, at most every 15 seconds and at once for another range, only while the Monitor is open. A server that answers 404 is asked once.
@@ -136,6 +140,8 @@ down. So every cycle of 20 minutes has one concern of about two minutes, and the
   that only did not answer for that long begins a new concern when it is back.
 - Holders that share one engine's page are told as one engine. When the one it is told of ends, a concern that goes on begins anew.
 - A restart shorter than a minute, or a stretch without samples shorter than a quarter of an hour on ranges over 48 hours, may not be told.
+- In a browser without scroll anchoring the content below can move by the line's height when a concern begins or ends while somebody
+  reads further down.
 
 ## Tests
 
@@ -145,5 +151,5 @@ down. So every cycle of 20 minutes has one concern of about two minutes, and the
 - The service with stand-in readers: the summary's field, the pause, a server without cards, nothing written after a stop,
   a cycle of the example.
 - The route: who may read, the range, the audit row, 404.
-- The page: the line, every sentence in both forms, lengths, the order and the steps of the list, a server without the field or
+- The page: the line, that it stays in sight only while something needs a look, every sentence in both forms, lengths, the order and the steps of the list, a server without the field or
   the route, the sign in the toolbar; in the browser with fixed answers.

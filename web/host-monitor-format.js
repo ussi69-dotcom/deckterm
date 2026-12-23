@@ -41,15 +41,14 @@
     return Math.max(3, size) + 1 + size + 1;
   }
 
-  const reporting = (gpus, fields) =>
-    gpus.filter((gpu) => fields.every((field) => known(gpu?.[field]) !== null)).length;
+  const reporting = (gpus, field) => gpus.filter((gpu) => known(gpu?.[field]) !== null).length;
 
-  // Said when some cards are missing from a total. The server sums a figure
-  // and its limit over the same cards, so a card counts when it has both.
-  function partialNote(gpus, ...fields) {
-    const count = reporting(gpus, fields);
+  // Said when some cards are missing from a total: the server sums a figure over
+  // the cards that report it. what: its name, where "it" could be something else.
+  function partialNote(gpus, field, what = "it") {
+    const count = reporting(gpus, field);
     if (count === 0 || count === gpus.length) return "";
-    return ` Only ${count} of ${gpus.length} cards ${count === 1 ? "reports" : "report"} ${fields.length > 1 ? "both" : "it"}.`;
+    return ` Only ${count} of ${gpus.length} cards ${count === 1 ? "reports" : "report"} ${what}.`;
   }
 
   const notReported = (gpus, what) =>
@@ -57,12 +56,17 @@
       ? `The card does not report ${what}.`
       : `None of the cards reports ${what}.`;
 
-  // The title of a figure without a value. ratio: the figure's own field and
-  // what is said when cards report that but not the limit it is held against.
-  function missingTitle(gpus, read, name, what, ratio) {
+  // The title of a figure without a value.
+  function missingTitle(gpus, read, name, what) {
     if (!read) return `${name} of the ${gpus.length === 1 ? "card" : "cards"}: not read yet.`;
-    const alone = ratio && reporting(gpus, [ratio.field]) > 0;
-    return notReported(gpus, alone ? ratio.what : what);
+    return notReported(gpus, what);
+  }
+
+  // Why no total stands beside the memory held: one card without its own is enough.
+  function noCapacity(gpus) {
+    if (gpus.length === 1) return "The card does not report its memory capacity.";
+    if (reporting(gpus, "memoryTotalBytes") > 0) return "Not every card reports its memory capacity.";
+    return "The cards do not report their memory capacity.";
   }
 
   function describeBusy(gpus, totals, read) {
@@ -80,7 +84,7 @@
     if (gpus.length === 1) {
       return { ...base, value: `${percent}%`, title: `${meaning} card ran anything.` };
     }
-    const count = reporting(gpus, ["utilPercent"]);
+    const count = reporting(gpus, "utilPercent");
     const each = bars.map((bar) => (bar === null ? "n/a" : `${Math.round(bar)} %`)).join(", ");
     return {
       ...base,
@@ -104,20 +108,15 @@
       chars: total === null || total <= 0 ? 5 : memoryChars(total),
     };
     if (used === null) {
-      const title = missingTitle(gpus, read, "Memory held", "how much memory it holds", {
-        field: "memoryUsedBytes",
-        what: "both how much memory it holds and how much it has",
-      });
-      return { ...base, value: "n/a", title };
+      return { ...base, value: "n/a", title: missingTitle(gpus, read, "Memory held", "how much memory it holds") };
     }
     const where = gpus.length === 1 ? "on the card" : "on all cards together";
+    const partial = partialNote(gpus, "memoryUsedBytes", "the memory held");
     if (total === null || total <= 0) {
-      const partial = partialNote(gpus, "memoryUsedBytes");
-      const who = gpus.length === 1 ? "The card does" : "The cards do";
       return {
         ...base,
         value: `${gib(used)}G`,
-        title: `Memory held: ${gib(used)} GiB ${where}. ${who} not report how much they have.${partial}`,
+        title: `Memory held: ${gib(used)} GiB ${where}. ${noCapacity(gpus)}${partial}`,
       };
     }
     const percent = (used / total) * 100;
@@ -127,7 +126,7 @@
       level: levelFrom(percent, 90, 98),
       title:
         `Memory held: ${gib(used)} of ${gib(total)} GiB ${where} (${Math.round(percent)} %).` +
-        partialNote(gpus, "memoryUsedBytes", "memoryTotalBytes") +
+        partial +
         " A program can reserve memory up front, so held does not mean in use.",
     };
   }
@@ -166,11 +165,7 @@
     const limit = known(totals.powerLimitW);
     const base = { id: "gpu-power", label: "PWR", level: "normal", series: "gpus.power", chars: 5 };
     if (drawn === null) {
-      const title = missingTitle(gpus, read, "Power", "how much power it draws", {
-        field: "powerW",
-        what: "both how much power it draws and its limit",
-      });
-      return { ...base, value: "n/a", title };
+      return { ...base, value: "n/a", title: missingTitle(gpus, read, "Power", "how much power it draws") };
     }
     const one = gpus.length === 1;
     const above = limit !== null && limit > 0 && drawn > limit * 1.05;
@@ -178,7 +173,7 @@
     if (limit !== null && limit > 0) {
       title += `, of ${wattParts(limit).join(" ")} ${one ? "it is" : "they are"} allowed`;
     }
-    title += "." + (limit === null ? partialNote(gpus, "powerW") : partialNote(gpus, "powerW", "powerLimitW"));
+    title += "." + partialNote(gpus, "powerW");
     if (above) title += " That is more than 5 % above the limit.";
     return {
       ...base,
@@ -195,7 +190,7 @@
   function wasRead(summary, gpus) {
     return (
       known(summary.atMs) !== null ||
-      LIVE_FIELDS.some((field) => reporting(gpus, [field]) > 0)
+      LIVE_FIELDS.some((field) => reporting(gpus, field) > 0)
     );
   }
 

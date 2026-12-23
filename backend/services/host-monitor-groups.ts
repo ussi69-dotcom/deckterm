@@ -83,11 +83,21 @@ function slugOf(name: string): string {
 }
 
 /**
+ * An id as a whole, 8 or more hexadecimal characters, and every number but one of up
+ * to three digits that stands directly behind a letter and has a letter, or a hyphen
+ * and a word of two letters, directly behind it.
+ */
+const CHANGING =
+  /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,}|\d{4,}|\d+(?!\d)(?<!\p{L}\d{1,3}(?=\p{L}|-\p{L}{2}))/giu;
+
+/**
  * A unit's name with "*" for every part that may be another one at every start: an
- * id as a whole, a long run of hexadecimal characters, a number.
+ * id, a number. What stays is a digit inside a word: "k3s", "web2go", "http2-proxy".
+ * A date with a time keeps none ("2026-01-02T03-04-05Z"), and neither do two counters
+ * ("run-p12-i34").
  */
 function patternOf(name: string): string {
-  return name.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,}|\d+/gi, "*");
+  return name.replace(CHANGING, "*");
 }
 
 /**

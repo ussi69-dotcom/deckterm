@@ -33,7 +33,8 @@ Ordinary sampling leaves no gaps:
 
 ### All cards together
 
-The server records a line of its own for the power of all cards. The panel always has it, and what it is compared with depends on
+The server records a line of its own for the power of all cards: the sum over the cards that report their power, with or without a
+power limit. The panel always has it, and what it is compared with depends on
 what is chosen above the charts:
 
 - **"Cards"**: the charts ask for a line per card, and the panel tells each card. Where a step has a figure in the server's line,
@@ -113,8 +114,6 @@ width already, and nothing more would be seen in them.
   need the history to tell how much of each step was read. That is left for later.
 - In a step without a figure in the server's line the total is the sum of the cards' lines, and a card that was read for a part of that
   step counts in full.
-- The server's line adds up the cards that report both their power and their power limit. A card without a limit is told with its own
-  figure and is missing in the total, which then says "at least".
 - With "Summary" or one card chosen, nothing says that a card did not report: it is simply missing in the server's line.
 - The end of the last step is told by the browser's clock. A clock that is wrong moves that end by at most one step.
 - A card that never reports its power leaves the total at "at least" for good.

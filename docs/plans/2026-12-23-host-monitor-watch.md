@@ -45,6 +45,14 @@ Design: [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-
   filesystems cease to be told, which was a limit of the disks' slice.
 - **The CPU chip names the sign as its description.** It is a button with a name of its own, so what is on it is not read out.
 - **A click on the sign opens the Monitor at its top**, where the line is, not at a chart.
+- **The line stays in sight only while something needs a look**, below the header and never over the title a toolbar figure leads
+  to. Many sentences scroll inside it instead of being cut to "and N more": each of them is something to look at. The view measures the
+  header and the line, because the header wraps into more rows on a narrow window.
+- **The panel a toolbar figure leads to is scrolled to once more with the first answer**, which brings the line and the holders above it;
+  not for somebody who has scrolled or enlarged a chart since the click, also when the panel comes only with that answer. A panel that
+  is higher than the room left, with the margins of the jump, is shown from its title on.
+- **When the sentences go while the keyboard is in them it goes to the chosen range**, as from the runs. Else Escape would no longer
+  close the phone's sheet.
 - **What a run used stands under its sentence** ("Its cards: busy 87% on average, 192 Wh."), because a phone has no title to show.
 - **"Events (0) · not watched all the time"** when part of the range had no samples: the closed line must not read as "nothing happened".
 - **The line and the events step aside for an enlarged chart**, as the tiles and the runs do.
@@ -63,7 +71,8 @@ Design: [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-
 
 ## Not verified
 
-- **The browser cases passed before the last changes** (what is not known, the time in which the cards were not read) and have to be run again.
+- **The browser cases passed before the last changes** (what is not known, the time in which the cards were not read, the line that stays in
+  sight) and have to be run again.
 - **Real readings.** No concern of a real card, disk or engine was seen, and no real restart in the middle of one.
 
 ## Next
