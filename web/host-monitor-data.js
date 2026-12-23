@@ -1785,6 +1785,8 @@
     differences: IN_PERCENT,
     of: ({ numbers }) => numbers.find((number) => number.name === name)?.value ?? null,
   });
+  // So many of them are offered, the first that were seen.
+  const OFFERED_NUMBERS = 12;
   // The name of such a choice; none of COMPARED has a colon.
   const recordChoice = (name) => `record:${name}`;
 
@@ -1865,6 +1867,22 @@
     return read.coveredS === null || valueIn(run, figure) === null ? "figure not known" : null;
   }
 
+  // Whether it is a measurement by its own record, whatever the figure.
+  const countsByRecord = ({ run }) => Boolean(run.record) && known(run.endedAtS) !== null && whyNotByRecord(run) === null;
+
+  // A container that lets its cards go and takes them again makes two runs with one
+  // record, which is one measurement: the entry it counts with, by the runs' id. That
+  // is the one that lasted longest, of equal ones the later. entries: the oldest first.
+  function oneRunPerRecord(entries) {
+    const lengthS = ({ run, toS }) => toS - run.firstSeenS;
+    const chosen = new Map();
+    for (const entry of entries.filter(countsByRecord)) {
+      const other = chosen.get(entry.run.id);
+      if (!other || lengthS(entry) >= lengthS(other)) chosen.set(entry.run.id, entry);
+    }
+    return chosen;
+  }
+
   // "9 of 13 min, 14:02 to 14:11": how much of the run the figures are of, and when.
   function steadyText({ run, toS }, range) {
     if (!run.steady) return known(run.endedAtS) === null ? NOT_REPORTED : "none";
@@ -1898,7 +1916,7 @@
   // The first settings in which the configurations of one engine with this model
   // differ, and as many more as it takes to tell this one from each of the others.
   // Those of another engine have other names and would all be "not set". Among those
-  // of an axis the value on it comes last.
+  // of an axis the value on it comes last, unless a setting that is told has said it.
   function configurationLabel(configuration, others) {
     const alike = others.filter(({ run }) => run.engine === configuration.run.engine);
     const names = [...new Set(alike.flatMap(({ settings }) => [...settings.keys()]))];
@@ -1911,12 +1929,18 @@
     const needed = alike
       .filter((other) => headOf(other) === head && varied(other) === varied(configuration))
       .map(neededFor);
-    const told = differing
-      .slice(0, Math.max(NAMED_SETTINGS, ...needed))
-      .map((name) => `${name} ${configuration.settings.get(name) ?? "not set"}`);
+    const told = differing.slice(0, Math.max(NAMED_SETTINGS, ...needed));
     const more = differing.length - told.length;
-    const text = [head, ...told].join(" · ");
-    return [more > 0 ? `${text} and ${more} more` : text, varied(configuration)].filter(Boolean).join(" · ");
+    const text = [head, ...told.map((name) => `${name} ${configuration.settings.get(name) ?? "not set"}`)].join(" · ");
+    const saysValue = (one) => told.some((name) => one.settings.get(name) === varied(one));
+    // Without their values these two would have one name.
+    const sameWithout = (other) =>
+      varied(other) !== varied(configuration) &&
+      headOf(other) === head &&
+      told.every((name) => other.settings.get(name) === configuration.settings.get(name)) &&
+      saysValue(other);
+    const value = saysValue(configuration) && !alike.some(sameWithout) ? "" : varied(configuration);
+    return [more > 0 ? `${text} and ${more} more` : text, value].filter(Boolean).join(" · ");
   }
 
   const cardsText = ({ cards }) => `${cards.length} ${cards.length === 1 ? "card" : "cards"}`;
@@ -1957,16 +1981,25 @@
     }
     const groups = [...together].filter(([, own]) => own.some(hasEnded));
     const compared = groups.flatMap(([, own]) => own);
+    const inOrder = entries.filter((entry) => compared.includes(entry));
+    const countedWith = oneRunPerRecord(inOrder);
+    const reasonOf = (entry, figure) => {
+      const why = whyNot(entry, figure);
+      if (why !== null || !figure.ofRecord || countedWith.get(entry.run.id) === entry) return why;
+      return "its record counts with another run of this container";
+    };
 
     const tellTokens = compared.some(({ run }) => known(run.steady?.tokensOutPerS) !== null);
     // What the harness measured itself comes first, by the oldest run that has it.
-    const numbers = entries.filter((entry) => compared.includes(entry)).flatMap(({ run }) => run.record?.numbers ?? []);
-    const recordNames = [...new Set(numbers.map(({ name }) => name))];
+    const numbers = inOrder.flatMap(({ run }) => run.record?.numbers ?? []);
+    const allNames = [...new Set(numbers.map(({ name }) => name))];
+    const recordNames = allNames.slice(0, OFFERED_NUMBERS);
+    const notOffered = allNames.length - recordNames.length;
     const figures = new Map([
       ...recordNames.map((name) => [recordChoice(name), recordFigure(name)]),
       ...Object.entries(COMPARED).filter(([, { ofTokens }]) => tellTokens || !ofTokens),
     ]);
-    const counts = (name) => compared.some((entry) => whyNot(entry, figures.get(name)) === null);
+    const counts = (name) => compared.some((entry) => reasonOf(entry, figures.get(name)) === null);
     const usual = tellTokens && counts("tokens") ? "tokens" : "power";
     const chosen = figures.has(wanted) ? wanted : (recordNames.map(recordChoice).find(counts) ?? usual);
     const figure = figures.get(chosen);
@@ -1974,7 +2007,7 @@
 
     const configurations = groups.map(([key, own]) => {
       const list = own.map((entry) => {
-        const why = whyNot(entry, figure);
+        const why = reasonOf(entry, figure);
         return { ...entry, why, value: valueIn(entry.run, figure) };
       });
       const values = list.filter(({ why }) => why === null).map(({ value }) => value).sort((a, b) => a - b);
@@ -1988,10 +2021,14 @@
       return [...axes.filter((axis) => axis === null), ...axes.filter((axis) => axis !== null)].map((axis) => ({ model, axis }));
     });
     const models = parted.map(({ model, axis }) => {
-      const own = configurations.filter(({ run }) => run.model === model && axisOf(run) === axis);
+      const unordered = configurations.filter(({ run }) => run.model === model && axisOf(run) === axis);
       const key = groupKey(model, axis);
-      const saidToBe = ({ list }) => list.some(({ run }) => run.record?.reference);
-      const reference = own.find((configuration) => configuration.key === references.get(key)) ?? own.find(saidToBe) ?? own[0];
+      // A warm-up can say it too: one with a run that counts goes before.
+      const saidToBe = unordered.filter(({ list }) => list.some(({ run }) => run.record?.reference));
+      const byRecords = saidToBe.find(({ list }) => list.some(countsByRecord)) ?? saidToBe[0] ?? unordered[0];
+      // It stands first in a group with an axis, whatever is chosen on the page.
+      const own = axis === null ? unordered : [byRecords, ...unordered.filter((one) => one !== byRecords)];
+      const reference = own.find((configuration) => configuration.key === references.get(key)) ?? byRecords;
       const counted = own.flatMap(({ statistics }) => statistics ?? []);
       const [least, most] = [Math.min(...counted.map(({ lowest }) => lowest)), Math.max(...counted.map(({ highest }) => highest))];
       // Values that are all the same stand in the middle.
@@ -2081,6 +2118,9 @@
         figure.ofRecord ? OF_RECORD_TEXT : STEADY_TEXT,
         CHANCE_TEXT,
         tellTokens || count === 0 || recordNames.length > 0 ? "" : NO_TOKENS_TEXT,
+        notOffered > 0
+          ? `The records name ${notOffered} more ${notOffered === 1 ? "figure that is" : "figures that are"} not offered here.`
+          : "",
         answer.records?.incomplete ? INCOMPLETE_TEXT : "",
         parts.size > 0
           ? `${parts.size} runs were left out: they ran at the same time with the same settings and look like parts of one engine.`

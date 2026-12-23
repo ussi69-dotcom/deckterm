@@ -2226,30 +2226,32 @@ describe("runs over time", () => {
         expect(page.all("compare-table").map((el) => el.getAttribute("aria-label"))).toEqual([
           `Runs compared, ${model}`, `Runs compared, ${model} · batch-size`,
         ]);
-        expect(names(page).map((el) => el.textContent)).toEqual([REFERENCE, VARIANT, SIXTEEN, EIGHT]);
+        expect(names(page).map((el) => el.textContent)).toEqual([REFERENCE, VARIANT, EIGHT, SIXTEEN]);
         expect(choices(page)[0]).toEqual(["tokens per s (run record)", "true"]);
-        expect(row(page, 2).slice(1)).toEqual(["2", "1,010", "1,000 to 1,020", "2.0 %", "+12.2 %, too few runs to say more"]);
-        expect(row(page, 3)[5]).toBe("reference");
+        expect(row(page, 3).slice(1)).toEqual(["2", "1,010", "1,000 to 1,020", "2.0 %", "+12.2 %, too few runs to say more"]);
+        expect(row(page, 2)[5]).toBe("reference");
       });
 
       test("each group has a reference of its own, which stays while the page does", async () => {
         const page = await openedWith([...plain, ...SERIES]);
         await choose(page, "Mean power");
-        for (const place of [1, 2]) {
+        for (const place of [1, 3]) {
           await page.click(names(page)[place]);
           await page.click(detail(page)[0].find("host-monitor-compared-reference")[0]);
         }
         const references = () => [0, 1, 2, 3].map((place) => row(page, place)[5] === "reference");
-        expect(references()).toEqual([false, true, true, false]);
+        expect(references()).toEqual([false, true, false, true]);
+        // The one that the records name stays first.
+        expect(names(page)[2].textContent).toBe(EIGHT);
         page.view.close();
         await page.open();
         await choose(page, "Mean power");
-        expect(references()).toEqual([false, true, true, false]);
+        expect(references()).toEqual([false, true, false, true]);
       });
 
       test("the runs of an opened one say their labels", async () => {
         const page = await openedWith([...SERIES, recorded(5, "16", 1, { label: "warm-up", kind: "warm-up", marks: ["short queue"] })]);
-        await page.click(names(page)[0]);
+        await page.click(names(page)[1]);
         const [shown] = detail(page);
         expect(shown.find("host-monitor-compared-cell").filter(({ hidden }) => !hidden).map((el) => el.textContent)).toEqual([
           "Started", "Label", "Cards", "tokens per s (run record)", "Steady part", "Remarks",

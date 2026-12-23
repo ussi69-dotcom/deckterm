@@ -1053,21 +1053,22 @@ test.describe("the Monitor", () => {
         await expect(choice.getByRole("radio").first()).toBeChecked();
         const told = async (row: number) =>
           Promise.all(["who", "runs", "middle", "range", "spread", "against"].map((part) => cell(page, row, part).innerText()));
-        expect(await told(0)).toEqual(["vLLM · 2 cards · 32", "2 of 3", "442", "440 to 444", "0.9 %", "+10.0 %, too few runs to say more"]);
-        expect(await told(1)).toEqual(["vLLM · 2 cards · 16", "2", "402", "400 to 404", "1.0 %", "reference"]);
+        // The one that the records name the reference stands first.
+        expect(await told(0)).toEqual(["vLLM · 2 cards · 16", "2", "402", "400 to 404", "1.0 %", "reference"]);
+        expect(await told(1)).toEqual(["vLLM · 2 cards · 32", "2 of 3", "442", "440 to 444", "0.9 %", "+10.0 %, too few runs to say more"]);
         await expect(compare(page)).toContainText("This figure is from each run's own record, written by the harness that started the run");
         await expect(compare(page)).toContainText("the axis and value of their records");
         await expect(compare(page)).not.toContainText("No run here has tokens per second");
 
         // The warm-up stays in the list and says why it does not count, for every figure.
-        await configurations(page).first().getByRole("button").click();
+        await configurations(page).nth(1).getByRole("button").click();
         const trials = compare(page).locator(".host-monitor-compared-run");
         await expect(compare(page).getByRole("columnheader", { name: "Label" })).toBeVisible();
         await expect(trials.locator('[data-part="label"]')).toHaveText(["warm-up", "32-01", "32-02"]);
         await expect(trials.first().locator('[data-part="said"]')).toHaveText('not counted: its record says "warm-up"');
         await choice.getByRole("radio", { name: "Mean power" }).click();
-        await expect(cell(page, 0, "runs")).toHaveText("2 of 3");
-        await expect(cell(page, 0, "middle")).toHaveText("1,002 W");
+        await expect(cell(page, 1, "runs")).toHaveText("2 of 3");
+        await expect(cell(page, 1, "middle")).toHaveText("1,002 W");
         await expect(trials.first().locator('[data-part="said"]')).toHaveText('not counted: its record says "warm-up"');
         await expect(compare(page)).toContainText("Every figure is of a run's steady part");
 
@@ -2094,7 +2095,7 @@ test.describe("the Monitor", () => {
       const compare = surface(page).locator(".host-monitor-compare");
       const cards = compare.locator(".host-monitor-compare-row");
       await expect(cards).toHaveCount(2);
-      await cards.first().getByRole("button").tap();
+      await cards.nth(1).getByRole("button").tap();
       await expect(compare.locator('.host-monitor-compared-run [data-part="label"]')).toHaveCount(3);
       await surface(page).getByRole("button", { name: "Earlier runs (5)" }).tap();
       const right = await surface(page)

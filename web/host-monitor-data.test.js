@@ -3530,12 +3530,30 @@ describe("runs compared", () => {
       test("the reference is the configuration whose record says so, else the oldest", () => {
         const told = (runs, options) => configurations(comparing(runs, options)).map(({ label, isReference }) => [label, isReference]);
         const [SIXTEEN, EIGHT] = ["vLLM · 2 cards · 16", "vLLM · 2 cards · 8"];
-        expect(told(SERIES)).toEqual([[SIXTEEN, false], [EIGHT, true]]);
+        // It stands first, also when another was chosen.
+        expect(told(SERIES)).toEqual([[EIGHT, true], [SIXTEEN, false]]);
         expect(told([recorded(0, "16", 1000), recorded(1, "8", 900)])).toEqual([[SIXTEEN, true], [EIGHT, false]]);
         const [group] = comparing(SERIES).models;
-        expect(told(SERIES, { references: new Map([[group.key, configurationKey(SERIES[0])]]) })).toEqual([[SIXTEEN, true], [EIGHT, false]]);
+        expect(told(SERIES, { references: new Map([[group.key, configurationKey(SERIES[0])]]) })).toEqual([[EIGHT, false], [SIXTEEN, true]]);
         // What was chosen for the model's other group is not asked here.
-        expect(told(SERIES, { references: new Map([[group.model, configurationKey(SERIES[0])]]) })).toEqual([[SIXTEEN, false], [EIGHT, true]]);
+        expect(told(SERIES, { references: new Map([[group.model, configurationKey(SERIES[0])]]) })).toEqual([[EIGHT, true], [SIXTEEN, false]]);
+      });
+
+      test("a configuration of which no run counts by its record is the reference only without a better one", () => {
+        const told = (runs) => configurations(comparing(runs)).map(({ label, isReference }) => [label.split(" · ").at(-1), isReference]);
+        const said = { reference: true };
+        const warm = { ...said, kind: "warm-up" };
+        // The others keep their order behind it.
+        expect(told([
+          recorded(0, null, 1, { ...warm, numbers: [] }), recorded(1, "32", 1100), recorded(2, "16", 1000, said), recorded(3, "16", 1020, said),
+        ])).toEqual([["16", true], ["n/a", false], ["32", false]]);
+        // One that has not ended does not count yet.
+        expect(told([recorded(0, "8", 1, warm), recorded(1, "8", 900, said, { endedAtS: null }), recorded(2, "16", 1000, said)])).toEqual([
+          ["16", true], ["8", false],
+        ]);
+        expect(told([recorded(0, "32", 1100), recorded(1, "16", 1000, { ...said, valid: false }), recorded(2, "8", 900, { ...said, final: false })])).toEqual([
+          ["16", true], ["32", false], ["8", false],
+        ]);
       });
 
       test("a name ends with the value, after the settings that differ; the title has the axis", () => {
@@ -3548,6 +3566,24 @@ describe("runs compared", () => {
         expect(second.label).toBe("vLLM · 2 cards · max-num-seqs 256 · 8");
         expect(third.label).toBe("vLLM · 2 cards · max-num-seqs 128 · n/a");
         expect(first.title).toBe("vLLM · example-org/example-model-70b · 2 cards · max-num-seqs 128 · batch-size 16");
+      });
+
+      test("a name does not say the value twice", () => {
+        // The i-th run, on this value, with these settings.
+        const on = (i, value, values) =>
+          recorded(i, value, 1000, {}, { settings: Object.entries(values).map(([name, set]) => setting(name, set)) });
+        const labels = (runs) => configurations(comparing(runs)).map(({ label }) => label.replace("vLLM · 2 cards · ", ""));
+        const pair = [on(0, "16", { "max-num-seqs": "16" }), on(1, "8", { "max-num-seqs": "8" })];
+        expect(labels(pair)).toEqual(["max-num-seqs 16", "max-num-seqs 8"]);
+        expect(configurations(comparing(pair))[0].title).toEndWith("max-num-seqs 16 · batch-size 16");
+        // A setting that the name does not tell has not said it.
+        expect(labels([on(0, "16", { a: "1", b: "1", c: "1", d: "16" }), on(1, "8", { a: "2", b: "2", c: "2", d: "8" })])).toEqual([
+          "a 1 · b 1 · c 1 and 1 more · 16", "a 2 · b 2 · c 2 and 1 more · 8",
+        ]);
+        // Two that only the value tells apart keep it.
+        expect(labels([on(0, "16", { a: "16", b: "8" }), on(1, "8", { a: "16", b: "8" }), on(2, "4", { a: "4", b: "4" })])).toEqual([
+          "a 16 · b 8 · 16", "a 16 · b 8 · 8", "a 4 · b 4",
+        ]);
       });
     });
 
@@ -3579,8 +3615,22 @@ describe("runs compared", () => {
         expect(comparing([recorded(0, "16", 1, warm), trial(1)]).figure).toBe("power");
       });
 
+      test("twelve of them are offered, and a sentence says how many more there are", () => {
+        // The first twelve are seen in two runs.
+        const named = (from, to) => Array.from({ length: to - from }, (_, i) => ({ name: `figure_${from + i}`, value: 1 }));
+        const naming = (count, options) =>
+          comparing([recorded(0, "16", 1, { numbers: named(0, 8) }), recorded(1, "8", 1, { numbers: named(4, count) })], options);
+        const offered = ({ choices }) => choices.map(({ name }) => name).filter((name) => name.startsWith("record:"));
+        const more = ({ sentences }) => sentences.filter((sentence) => sentence.includes("not offered here"));
+        const twelve = named(0, 12).map(({ name }) => `record:${name}`);
+        expect([offered(naming(12)), more(naming(12))]).toEqual([twelve, []]);
+        expect([offered(naming(13)), more(naming(13))]).toEqual([twelve, ["The records name 1 more figure that is not offered here."]]);
+        expect([offered(naming(15)), more(naming(15))]).toEqual([twelve, ["The records name 3 more figures that are not offered here."]]);
+        expect(naming(15, { figure: "record:figure_12" }).figure).toBe("record:figure_0");
+      });
+
       test("written with three digits, without a unit, their differences in percent", () => {
-        const [sixteen, eight] = configurations(comparing(SERIES));
+        const [eight, sixteen] = configurations(comparing(SERIES));
         expect([sixteen.runs, sixteen.middle, sixteen.range, sixteen.spread]).toEqual(["2", "1,010", "1,000 to 1,020", "2.0 %"]);
         expect(sixteen.against).toBe("+11.0 %, too few runs to say more");
         expect([eight.middle, eight.against]).toEqual(["910", "reference"]);
@@ -3626,6 +3676,44 @@ describe("runs compared", () => {
         }
         const [alone] = configurations(comparing([recorded(0, "16", 1000, { kind: "warm-up" }, { steady: null })], { figure: "power" }));
         expect(alone.against).toBe('reference; no run counts: its record says "warm-up"');
+      });
+
+      describe("of the runs of one container, which have one record", () => {
+        // The i-th run, so many minutes long, of the container that let its cards go and took them again.
+        const taken = (i, minutes, record = {}, more = {}) => {
+          const endedAtS = BASE_S + (i * 20 + minutes) * MIN;
+          return recorded(i, "16", 1000, { label: "16-01", ...record }, { id: "c:again", lastSeenS: endedAtS - 5, endedAtS, ...more });
+        };
+        const OTHER = "not counted: its record counts with another run of this container";
+        const reasons = (runs, figure = FIGURE) => said(runs, { figure }).map(([text]) => text);
+
+        test("the longest counts for a record's figure, of equal ones the later", () => {
+          const runs = [taken(0, 13), taken(1, 15), taken(2, 14), recorded(3, "16", 1100)];
+          expect(said(runs, { figure: FIGURE })).toEqual([[OTHER, "1,000"], ["", "1,000"], [OTHER, "1,000"], ["", "1,100"]]);
+          const [{ runs: count, middle, strip }] = configurations(comparing(runs, { figure: FIGURE }));
+          expect([count, middle, strip.dots.length]).toEqual(["2 of 4", "1,050", 2]);
+          expect(reasons([taken(0, 13), taken(1, 13)])).toEqual([OTHER, ""]);
+        });
+
+        test("each counts for the monitor's own figures", () => {
+          for (const figure of ["power", "busy", "hottest"]) expect(reasons([taken(0, 13), taken(1, 15)], figure)).toEqual(["", ""]);
+          const [{ runs: count }] = configurations(comparing([taken(0, 13), taken(1, 15)], { figure: "power" }));
+          expect(count).toBe("2");
+        });
+
+        test("one that has not ended does not take the place of one that has", () => {
+          expect(reasons([taken(0, 13), taken(1, 15, {}, { endedAtS: null })])).toEqual(["", "not counted: still running"]);
+        });
+
+        test("a record that does not count says its own reason in each", () => {
+          const why = 'not counted: its record says "warm-up"';
+          expect(reasons([taken(0, 13, { kind: "warm-up" }), taken(1, 15, { kind: "warm-up" })])).toEqual([why, why]);
+        });
+
+        test("also when they are of different configurations", () => {
+          const [two, one] = configurations(comparing([taken(0, 13), taken(1, 15, {}, { cards: [0] })], { figure: FIGURE }));
+          expect([two.against, one.runs]).toEqual(["reference; no run counts: its record counts with another run of this container", "1"]);
+        });
       });
 
       test("a run without a record counts for the other figures as before", () => {
