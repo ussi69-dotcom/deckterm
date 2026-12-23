@@ -108,6 +108,7 @@ What the server and its GPUs are doing, in the toolbar strip and over time
 | `DECKTERM_HOST_MONITOR_INTERVAL_MS` | `5000` | Time between two samples, from 1000 to 60000. Pages never cause a query of their own, so the number of open tabs does not matter. |
 | `DECKTERM_HOST_MONITOR_ENGINES` | `off` | `off`: no inference engine is ever asked for anything. `auto`: while the monitor reads real cards (`DECKTERM_HOST_MONITOR=auto`), the page of figures of every vLLM and SGLang engine that holds them is read, see below. It is off by default and separate from `DECKTERM_HOST_MONITOR`: switching the monitor on never makes it ask an engine. Any other value is a configuration problem: the server says so and does not start. |
 | `DECKTERM_HOST_MONITOR_GROUPS` | `auto` | `auto`: wherever the monitor is on, it also reads which accounts, services and containers use the server's processors and memory, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_MONITOR_HEALTH` | `auto` | `auto`: wherever the monitor is on, it also reads what the system reports about the machine: temperatures, software arrays, memory errors and how much of the time work waits, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
 
 An owner or administrator can pause the card reader (`POST /api/host/quiet`): while paused, nothing queries the
 cards, the server's own counters keep being sampled, and the pause survives a restart. The answer and the summary
@@ -131,6 +132,15 @@ are rarer, it reads the counts the system keeps for its control groups (version 
 list of processes and no command line is read. Shown are account names, the names of units as the system has them, and the
 first 12 characters of a container's id. The pause of the card reader does not touch it;
 `DECKTERM_HOST_MONITOR_GROUPS=off` switches it off.
+
+The summary also has **the server's health** (`health`, `docs/plans/2026-12-23-host-monitor-health-design.md`): one
+temperature per sensor chip of the processors, the NVMe devices, the network cards and others, with the limit the device
+names; the software arrays (md) with their missing devices and what they are doing; the memory errors the system has
+counted since its start; and the share of the time in which work waited for processors, memory or disks. About every 30
+seconds, or with every sample when samples are rarer, it reads small files of the kernel in `/sys` and `/proc` that any
+account may read; no program is started and no rights are needed. The hottest sensor of each kind and the shares are
+recorded. What a system does not report is not known (`null`), never 0. The pause of the card reader does not touch it;
+`DECKTERM_HOST_MONITOR_HEALTH=off` switches it off.
 
 The summary also says **who holds the cards**: each container or single process that holds memory on a card, with its
 account, age and program and, for a known inference engine, the model and a fixed list of start settings
@@ -156,7 +166,10 @@ run held one of its cards in that time (`shared`); that is worked out for each a
 The Monitor's first line says **what needs a look** now, and its "Events" what did in the chosen range
 (`docs/plans/2026-12-23-host-monitor-watch-design.md`): a card within 5 degrees of the temperature at which it slows
 down, a card that is gone, a card reader that is silent, a filesystem at least 90 % full, less than 5 % of the memory
-free, an engine that has requests waiting and wrote nothing for 2 minutes, and the runs that began and ended. It is worked
+free, an engine that has requests waiting and wrote nothing for 2 minutes, and the runs that began and ended. Of the
+server's health: an array that misses a device or does not run, any memory error that could not be corrected, corrected
+memory errors whose count grew within the last hour, a sensor within 5 degrees of its device's limit, and three reads in a
+row in which all work waited for memory for at least 10 % of the time. It is worked
 out from the readings above and reads nothing itself. `GET /api/host/events?rangeS=3600` has the same range and the same
 readers as the runs, at most 500 entries, the stretches without any sample or from before events were kept (`unknown`) and
 those in which who held the cards was not read (`holdersUnread`, the same as the runs' `unknown`). "Nothing needs a look" is

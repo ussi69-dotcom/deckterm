@@ -8,18 +8,22 @@
 // and answers for the page. A figure that is not known neither begins nor ends a
 // concern: it holds as it was.
 
+import { HEALTH_EVERY_MS } from "./host-monitor-health";
 import { joinStretches } from "./host-monitor-runs";
 import type { HostMonitorStore } from "./host-monitor-store";
 import type {
   GpuReading,
+  HostArray,
   HostConcern,
   HostConcernKind,
   HostEngineFigures,
   HostEvents,
   HostHappening,
+  HostHealth,
   HostHolder,
   HostReading,
   HostRun,
+  HostTemperature,
   HostVolume,
   HostWatchNow,
 } from "./host-monitor-types";
@@ -46,7 +50,31 @@ export const WATCH_RULES = {
    * been read. After so many without a figure of it that is told too.
    */
   "engine-waiting": { beginAfterMs: 120_000, endSamples: 1, goneAfterLists: 3, noFiguresAfterLists: 10 },
+  /**
+   * A device is missing, or the array does not run. Here and below samples are reads of the
+   * server's health; after so many of them (goneAfterReads) that said nothing of what a
+   * concern is about it is no longer followed.
+   */
+  "array-degraded": { beginSamples: 1, endSamples: 1, goneAfterReads: 10 },
+  /** Any error that could not be corrected. */
+  "memory-uncorrected": { beginSamples: 1, endSamples: 1, goneAfterReads: 10 },
+  /** The count grew; ends so long after it last did. */
+  "memory-corrected": { beginSamples: 1, endSamples: 1, endAfterMs: 3_600_000, goneAfterReads: 10 },
+  /** Degrees left before the limit the device names. */
+  "sensor-hot": { beginMarginC: 5, endMarginC: 5, beginSamples: 1, endSamples: 1, goneAfterReads: 10 },
+  /** The share of the time in which all work waited for memory. */
+  "memory-pressure": { beginPercent: 10, endPercent: 10, beginSamples: 3, endSamples: 3, goneAfterReads: 10 },
 } as const;
+
+/** What the server's health is looked at for: nothing of it is known where that is not read. */
+export const HEALTH_CONCERNS = [
+  "array-degraded",
+  "memory-uncorrected",
+  "memory-corrected",
+  "sensor-hot",
+  "memory-pressure",
+] as const satisfies HostConcernKind[];
+type HealthConcern = (typeof HEALTH_CONCERNS)[number];
 
 /** Readings that lie further apart than this many of their intervals are not in a row. */
 const ROW_INTERVALS = 3;
@@ -66,6 +94,8 @@ const LONGEST_BEGIN = Math.max(...Object.values(WATCH_RULES).map((rule) => ("beg
 const CARD_ANSWERS = Math.max(WATCH_RULES["card-hot"].beginSamples, WATCH_RULES["card-gone"].beginSamples);
 /** Since when the file keeps events, in milliseconds since the epoch. */
 const SINCE_STATE_KEY = "eventsSinceMs";
+/** The last count of corrected memory errors and when it last grew: an hour is longer than a restart. */
+const CORRECTED_STATE_KEY = "memoryErrorsCorrected";
 
 const secondsOf = (ms: number) => Math.floor(ms / 1000);
 const tidy = (value: number) => Math.round(value * 100) / 100;
@@ -101,10 +131,22 @@ type Held = {
 /** Readings in a row that have not become a concern yet, and of what. */
 type Row = { kind: HostConcernKind; subject: Subject; sinceMs: number; lastMs: number; count: number; figure: number | null };
 type Engine = NonNullable<Subject["engine"]>;
+/** Corrected memory errors at the last read that knew them; grewAtMs: null when they were not seen to grow. */
+type Corrected = { count: number; grewAtMs: number | null };
+
+function correctedOf(saved: string | null): Corrected | null {
+  try {
+    const { count, grewAtMs } = JSON.parse(saved ?? "null") ?? {};
+    const fits = Number.isFinite(count) && (grewAtMs === null || Number.isFinite(grewAtMs));
+    return fits ? { count, grewAtMs } : null;
+  } catch {
+    return null;
+  }
+}
 
 /** An engine is known by its holder: its port, name and model may not be known for a while. */
-const keyOf = (kind: HostConcernKind, { card, volume, engine }: Subject) =>
-  JSON.stringify([kind, card, volume, engine?.holderId]);
+const keyOf = (kind: HostConcernKind, { card, volume, engine, array, sensor }: Subject) =>
+  JSON.stringify([kind, card, volume, engine?.holderId, array, sensor?.id]);
 
 function worse(kind: HostConcernKind, a: number | null, b: number | null): number | null {
   if (a === null || b === null) return a ?? b;
@@ -117,6 +159,8 @@ export function createWatchRules({
   cards = [],
   intervalMs,
   holdersEveryMs,
+  healthEveryMs = HEALTH_EVERY_MS,
+  corrected = null,
   newId = () => crypto.randomUUID(),
 }: {
   /** The concerns that still held when the monitor stopped. */
@@ -125,6 +169,9 @@ export function createWatchRules({
   cards?: number[];
   intervalMs: number;
   holdersEveryMs: number;
+  healthEveryMs?: number;
+  /** What was known of the corrected memory errors when the monitor stopped. */
+  corrected?: Corrected | null;
   newId?: () => string;
 }) {
   const held = new Map<string, Held>();
@@ -211,6 +258,32 @@ export function createWatchRules({
   function waitingVerdict({ requestsWaiting, tokensOutPerS }: HostEngineFigures): Verdict {
     if (requestsWaiting === 0 || (tokensOutPerS !== null && tokensOutPerS > 0)) return "good";
     return requestsWaiting === null || tokensOutPerS === null ? "unknown" : "bad";
+  }
+
+  /**
+   * An array of a level that can miss no device says nothing of missing ones: when it was
+   * told only because it did not run, that it runs is the end.
+   */
+  function arrayVerdict({ name, missing, running }: HostArray): Verdict {
+    if (running === false || (missing !== null && missing > 0)) return "bad";
+    if (running === null) return "unknown";
+    const entry = held.get(keyOf("array-degraded", { array: name }));
+    return missing === 0 || entry?.concern.figure === null ? "good" : "unknown";
+  }
+
+  function sensorVerdict({ celsius, limitC }: HostTemperature): Verdict {
+    if (celsius === null || limitC === null) return "unknown";
+    const { beginMarginC, endMarginC } = WATCH_RULES["sensor-hot"];
+    const marginC = tidy(limitC - celsius);
+    if (marginC <= beginMarginC) return "bad";
+    return marginC > endMarginC ? "good" : "between";
+  }
+
+  function pressureVerdict(full: number | null): Verdict {
+    if (full === null) return "unknown";
+    const { beginPercent, endPercent } = WATCH_RULES["memory-pressure"];
+    if (full >= beginPercent) return "bad";
+    return full < endPercent ? "good" : "between";
   }
 
   /** Not when one of the two is not known. */
@@ -358,6 +431,56 @@ export function createWatchRules({
       return changed;
     },
 
+    /** One read of what the system reports about the machine. */
+    health({ atMs, temperatures, arrays, memoryErrors, pressure }: HostHealth): HostConcern[] {
+      const changed: HostConcern[] = [];
+      const said = new Set<string>();
+      const look = (kind: HealthConcern, subject: Subject, verdict: Verdict, figure: number | null) => {
+        const { beginSamples, endSamples } = WATCH_RULES[kind];
+        if (verdict !== "unknown") said.add(keyOf(kind, subject));
+        changed.push(...observe({ kind, subject, atMs, verdict, figure, everyMs: healthEveryMs, beginSamples, endSamples }));
+      };
+      for (const array of arrays ?? []) {
+        // That none is missing is no figure of one that does not run.
+        look("array-degraded", { array: array.name }, arrayVerdict(array), array.missing || null);
+      }
+      for (const sensor of temperatures) {
+        const { id, name, celsius } = sensor;
+        look("sensor-hot", { sensor: { id, name } }, sensorVerdict(sensor), celsius);
+      }
+      const uncorrected = memoryErrors?.uncorrected ?? null;
+      look("memory-uncorrected", {}, uncorrected === null ? "unknown" : uncorrected > 0 ? "bad" : "good", uncorrected);
+      const full = pressure?.memory.full ?? null;
+      look("memory-pressure", {}, pressureVerdict(full), full);
+
+      const count = memoryErrors?.corrected ?? null;
+      if (count !== null) {
+        const entry = held.get(keyOf("memory-corrected", {}));
+        // A count that went back began again: only what comes after it is growth.
+        const growth = corrected === null ? 0 : Math.max(0, count - corrected.count);
+        // The clock may have been set back.
+        const lastMs = corrected?.grewAtMs ?? null;
+        const grewAtMs = growth > 0 ? atMs : lastMs && Math.min(lastMs, atMs);
+        corrected = { count, grewAtMs };
+        const isRecent = grewAtMs !== null && atMs - grewAtMs < WATCH_RULES["memory-corrected"].endAfterMs;
+        look("memory-corrected", {}, growth > 0 ? "bad" : isRecent ? "between" : "good", (entry?.concern.figure ?? 0) + growth);
+        // Written at once, as the count itself is: after a crash the two must fit.
+        if (entry && growth > 0) changed.push(entry.concern);
+      }
+
+      for (const kind of HEALTH_CONCERNS) {
+        for (const [key, entry] of ofKind(kind)) {
+          if (said.has(key)) continue;
+          entry.absent++;
+          if (entry.absent >= WATCH_RULES[kind].goneAfterReads) changed.push(end(key, atMs, true));
+        }
+      }
+      return changed;
+    },
+
+    /** To be kept beside the concerns. */
+    corrected: () => corrected,
+
     /**
      * A round of the engines' figures and the holders it was for. While the same engine
      * is listed and may have figures that are not known a concern stays: an engine that
@@ -434,6 +557,7 @@ export function createWatchRules({
     /** These are not read any more: whatever of them holds has an end nobody saw. */
     drop(atMs: number, kinds: HostConcernKind[]): HostConcern[] {
       if (kinds.includes("reader-silent")) unanswered = null;
+      if (kinds.includes("memory-corrected")) corrected = null;
       return kinds.flatMap(ofKind).map(([key]) => end(key, atMs, true));
     },
 
@@ -469,6 +593,8 @@ export type HostWatch = {
   takeEngines(atMs: number, figures: HostEngineFigures[], holders: HostHolder[], unanswered?: string[]): void;
   /** A run the record of runs saw for the first time, or found gone; unseen: the holders were not read when that happened. */
   takeRun(kind: HostHappening["kind"], run: HostRun, unseen: boolean): void;
+  /** health: one read of what the system reports about the machine. */
+  takeHealth(health: HostHealth): void;
   drop(atMs: number, kinds: HostConcernKind[]): void;
   /** Null while nothing is known to need a look and not everything that is read was looked at as often as its rules need. */
   now(): HostWatchNow | null;
@@ -501,6 +627,8 @@ export function createHostWatch({
   >;
   intervalMs: number;
   holdersEveryMs: number;
+  /** How far apart the reads of the server's health are. */
+  healthEveryMs?: number;
   /** The cards the monitor remembers, those that are missing among them. */
   cards?: number[];
   now?: () => number;
@@ -508,7 +636,10 @@ export function createHostWatch({
 }): HostWatch {
   const before = store.openConcerns();
   const remembered = ({ subject }: HostConcern) => subject.card === undefined || cards.includes(subject.card);
-  const rules = createWatchRules({ ...rhythm, cards, before: before.filter(remembered), newId });
+  /** What the file says of the corrected memory errors. */
+  let correctedInFile = store.readState(CORRECTED_STATE_KEY);
+  const corrected = correctedOf(correctedInFile);
+  const rules = createWatchRules({ ...rhythm, cards, corrected, before: before.filter(remembered), newId });
   /** What may change of a concern while it holds. */
   const stateOf = ({ figure, subject }: HostConcern) => JSON.stringify([figure, subject]);
   /** That of every concern that has no end in the file. */
@@ -560,6 +691,12 @@ export function createHostWatch({
     if (!sinceSaved) {
       store.writeState(SINCE_STATE_KEY, String(sinceMs));
       sinceSaved = true;
+    }
+    const known = rules.corrected();
+    const counted = known && JSON.stringify(known);
+    if (counted !== correctedInFile) {
+      store.writeState(CORRECTED_STATE_KEY, counted);
+      correctedInFile = counted;
     }
     if (unsaved.size === 0 && waiting.length === 0) return;
     store.saveEvents({ concerns: [...unsaved.values()], happenings: waiting });
@@ -620,6 +757,7 @@ export function createHostWatch({
     takeVolumes: (atMs, list) => take(atMs, rules.volumes(atMs, list)),
     takeEngines: (atMs, figures, holders, unanswered = []) =>
       take(atMs, rules.engines(atMs, figures, holders, unanswered)),
+    takeHealth: (health) => take(health.atMs, rules.health(health)),
     drop(atMs, kinds) {
       for (const concern of rules.drop(atMs, kinds)) unsaved.set(concern.id, concern);
       save();

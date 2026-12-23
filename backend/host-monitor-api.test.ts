@@ -13,6 +13,7 @@ import {
   syntheticEngineFigures,
   syntheticFlows,
   syntheticGroups,
+  syntheticHealth,
   syntheticHolders,
   syntheticVolumes,
 } from "./services/host-monitor-synthetic";
@@ -156,6 +157,7 @@ function summaryWith(mayQuiet: boolean): HostSummary {
       list: [{ id: "root", mount: "/", totalBytes: 100, usedBytes: 40, fillPercent: 42.11 }],
     },
     groups: null,
+    health: null,
     holders: { atMs: 1_000_000, list: [] },
     engines: [],
     watch: { atMs: 1_000_000, concerns: EVENTS.concerns },
@@ -582,6 +584,49 @@ describe("with an owner", () => {
       const off = await start("off");
       try {
         expect((await getSummary()).body.groups).toBeNull();
+      } finally {
+        await off.stop();
+      }
+    });
+
+    test("the server's health is told to those who may read, and to nobody else; switched off to nobody", async () => {
+      const at = SYNTHETIC_CYCLE_MS * 1_000 + 10 * 60_000;
+      const start = async (health: "auto" | "off") => {
+        const monitor = createHostMonitor({
+          mode: "synthetic",
+          health,
+          intervalMs: 5_000,
+          stateDir: await mkdtemp(join(workDir, "monitor-")),
+          now: () => at,
+        });
+        await monitor.start();
+        setHostMonitorForTests(monitor);
+        return monitor;
+      };
+      const monitor = await start("auto");
+      try {
+        const history = () => getHistory("?keys=health.temp.cpu,health.pressure.io.some&rangeS=300");
+        const read = async () => {
+          expect((await getSummary()).body.health).toEqual(syntheticHealth(at));
+          const { series } = (await history()).body;
+          expect(series.map((line: any) => [line.key, line.kind, line.top])).toEqual([
+            ["health.temp.cpu", "celsius", null],
+            ["health.pressure.io.some", "percent", 100],
+          ]);
+          for (const { avg } of series) expect(avg.at(-1)).toBeGreaterThan(0);
+        };
+        await read();
+        await actingAs({ role: "admin" }, read);
+        await actingAs({ role: "member" }, async () => {
+          expect((await getSummary()).body).toEqual({ enabled: false });
+          expect((await history()).status).toBe(403);
+        });
+      } finally {
+        await monitor.stop();
+      }
+      const off = await start("off");
+      try {
+        expect((await getSummary()).body.health).toBeNull();
       } finally {
         await off.stop();
       }

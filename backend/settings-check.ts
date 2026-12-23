@@ -335,6 +335,14 @@ export const SETTINGS: readonly Setting[] = [
     meaning:
       "whether the host monitor reads which accounts, services and containers use the server (auto) or reads nothing of it (off)",
   },
+  {
+    kind: "choice",
+    name: "DECKTERM_HOST_MONITOR_HEALTH",
+    allowed: ["off", "auto"],
+    default: "auto",
+    meaning:
+      "whether the host monitor reads what the system reports about the machine, such as temperatures and software arrays (auto), or reads nothing of it (off)",
+  },
 ];
 
 /**

@@ -1,0 +1,152 @@
+# Host monitor, slice 13: the server's health: design
+
+Date: 23 December 2026. Builds on the sampler and its history
+([2026-12-22-host-monitor-design.md](2026-12-22-host-monitor-design.md)), who uses the server
+([2026-12-23-host-monitor-groups-design.md](2026-12-23-host-monitor-groups-design.md)), whose rhythm and switch it follows, and
+what needs a look ([2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-design.md)).
+Delivery record: `2026-12-23-host-monitor-health.md`.
+
+## What this is
+
+The Monitor says how busy the server is, not whether the machine itself is well. A disk that dropped out of a mirror, memory
+that makes errors or a network card close to its limit are known to the system and seen by nobody until something fails.
+This slice reads what the system reports about the machine, shows it, and tells what of it needs a look.
+
+It only reads, without root, and starts no program.
+
+## What is read, and why these
+
+| What | Where | Why |
+|---|---|---|
+| Temperatures | `/sys/class/hwmon/hwmon*/`: `name`, the link `device`, and of one input `temp<N>_input`, `_label`, `_crit`, `_max` | heat is what slows a machine down first, and the device itself says where its limit is |
+| Software arrays | `/sys/block/md*/md/`: `level`, `raid_disks`, `degraded`, `array_state`, `sync_action`, `sync_completed` | a degraded array works as before, until the next device fails |
+| Memory errors | `/sys/devices/system/edac/mc/mc*/`: `ce_count`, `ue_count` | the only sign of a memory module that is going |
+| Pressure | `/proc/pressure/cpu`, `memory`, `io` | how much of the time work **waited**, which a busy share does not say |
+
+**How often.** Every 30 seconds with the sampler, or with every sample when those are rarer. Counted in samples; there is no
+timer of its own. The pause switch is for the cards and does not touch these figures. A stop drops what has not come back, and
+every start has a new reader.
+
+**Bounds.** Every file, link and folder is given up after 2 seconds, alone: the others are told without it. One that has not
+answered is not asked again before it did, and a device whose temperature hangs is not asked for its limit either. At most 32
+sensors (of at most 256 chips), 16 arrays and 64 memory controllers are read, and 4 KiB of a file. Nothing is thrown.
+
+**What is missing and what cannot be read** are two things. A folder or a file that the system does not have is an answer: no
+sensors, no arrays, errors that are not counted, a level that can miss no device. One that is there and cannot be read makes the
+answer `incomplete`; so does one that is given up, and more than the bounds allow. Every system lists its disks, so
+without that list the arrays are not known.
+
+## The figures
+
+The summary has `health` (`HostHealth`): `atMs`, `incomplete` and four parts.
+
+**`temperatures`**: one entry per chip that has a temperature. A chip without one, such as a power meter, is no sensor and no file of
+it is read.
+
+- The input is the one labelled "Composite" (NVMe), "Tctl" or "Package id <n>" (processors), else the first one.
+- The kind comes from the chip's name: `cpu` for `k10temp` and `coretemp`, `nvme` for `nvme`, `nic` for the drivers of network cards
+  in a fixed list, `other` for all else.
+- The limit is the critical temperature the device names, else its maximum. One that is not above 0 or is above 200 °C is
+  what drivers write for "none", and counts as none. When the critical one is there and cannot be read, the limit is not known: the
+  maximum is not the same.
+- The order is processors, NVMe devices, network cards, others, each by its device. The `id` is `cpu-0`, `nvme-<device>`, `nic-0`,
+  `other-<chip>-0`; the name is "CPU 1", "NVMe <device>", "Network card 1" or the chip's own. A device keeps its id for as long as the
+  server runs, also when another one is gone or its driver is loaded anew.
+
+**`arrays`**: name, level, how many devices it should have, how many are missing, whether it runs (not when its state is
+`inactive` or `clear`), what it is doing in the system's own word, and how far that is (0 to 1). An empty list: there is none.
+
+**`memoryErrors`**: corrected and uncorrected, since the system started, added up over all controllers. When one cannot be read the
+sum is not known: a smaller number would look like a true one. Null where the system does not count them.
+
+**`pressure`**: percent of the time since the read before in which **some** work waited, and in which **all** of it did (`full`). It is the
+growth of the kernel's totals over the time between the two reads, by a clock that nobody sets. The kernel's own averages are
+over windows that do not fit the reads. Not known at the first read, when a total went back, when it was not read the time before,
+and over more than ten intervals. Null where the system does not measure it.
+
+`health` is null when it is switched off, before the first read, and when the newest read is older than three of its intervals
+or, after the clock was set back, lies in the future. An older server sends no such field, and the page then shows no such part.
+
+## History
+
+| Series | Kind |
+|---|---|
+| `health.temp.cpu`, `health.temp.nvme`, `health.temp.nic` | °C, the hottest sensor of that kind that is known |
+| `health.pressure.cpu.some`, `health.pressure.memory.some`, `.full`, `health.pressure.io.some`, `.full` | percent, top 100 |
+
+They are recorded at every read, each figure for one interval of these reads, through the existing history. A kind
+without a sensor has no series. A line has no limit of its own: every sensor has another one.
+
+## What needs a look
+
+Five kinds are added to the watch, with their numbers in `WATCH_RULES`. They are kept, told and closed like the others.
+
+| Kind | Subject | Begins | Ends | Figure |
+|---|---|---|---|---|
+| `array-degraded` | the array | a device is missing, or it does not run | neither is so | most missing devices; none when only "not running" is known |
+| `memory-uncorrected` | none | the count is above 0 | it is 0 | the highest count |
+| `memory-corrected` | none | the count grew between two reads | an hour after it last grew | how many were counted while it held |
+| `sensor-hot` | the sensor's id and name | at most 5 degrees under its limit | further below it | the highest temperature |
+| `memory-pressure` | none | all work waited for memory for at least 10 % of the time, 3 reads in a row | under 10 %, 3 reads in a row | the highest percent |
+
+- **What is not known changes nothing**, as with the other rules. But after ten reads in a row that said nothing of what a concern
+  is about (the array is gone, the sensor has no figure any more), it is closed as ended unseen: it must not be told for ever.
+- **Corrected errors count by their growth**, not by their number: a machine that has been up for a year may have a few. The first
+  count is only where the growth begins, and one that went back is a new beginning. The last count and the time it last grew are kept beside the
+  events, so a restart neither makes the hour longer nor misses what was counted meanwhile.
+- **Pressure of the processors and of the disks is shown and never a concern.** A build makes work wait for processors and the
+  loading of a model makes it wait for the disks, both as they should. Work that waits for memory means that the system
+  is moving memory about instead of working, and that is never meant.
+- **An array that is being checked or repaired on schedule is shown and is no concern.**
+
+## The setting
+
+`DECKTERM_HOST_MONITOR_HEALTH`: `auto` (the default: read where the monitor is on) or `off` (nothing of this is read or
+recorded, the field is null, and a concern that was open is closed as unseen). Any other value is a configuration problem, and the
+server does not start with it.
+
+## What leaves the reader
+
+The names of chips, NVMe controllers (`nvme1`) and arrays (`md0`), and numbers. The address of a device on its bus only orders the
+sensors, unless an NVMe device has no other name. No serial number and no model is read. The summary and the history carry them to the people who may see the Monitor
+and to nobody else; no route changes. A read that fails is logged without the error's own text.
+
+## Example figures
+
+With `DECKTERM_HOST_MONITOR=synthetic` the health is a fixed function of time and never this server's own: two processors without a
+limit, three NVMe devices and a network card with one, warmer while the cards serve; one array in order; no memory errors; small
+pressures, and a little more on the disks while a model is loaded. Nothing of it needs a look.
+
+## What is left out
+
+- **The power of the whole server, fans and voltages.** They come from the board's management controller and mostly need root.
+- **Details of a disk's own health** (SMART). Reading them needs root.
+- **Hardware RAID controllers.** Each has a program of its maker; only software arrays are read.
+- **Figures per core** and further sensors of a chip: one temperature stands for the whole chip.
+
+## Limits of this slice
+
+- The thresholds are fixed. The rule for a sensor has no weaker rule for its end, so one that stays exactly at the edge can make a
+  row of events.
+- A sensor whose device names no limit is never hot. That is so for many processors.
+- "Nothing needs a look" does not wait for the three reads of the rule for memory pressure after a start, as it does not wait for
+  the two minutes of the rule for engines.
+- A temperature that a device refuses, as some network cards do while they are switched off, makes every answer `incomplete`.
+- An array of a level that can miss no device has no count of missing ones. That one of them broke shows only when the system says
+  that the array is not running; the state `broken` is not counted as that.
+- When the machine itself was started again and has counted more corrected errors than before, only the difference counts as growth.
+- When a chip could not be read at the first read, the numbers of the sensors may be in another order than after another start. A concern about a
+  sensor that got another id over a restart ends as unseen, and a new one begins.
+- Reading a temperature asks the device itself, a small question every 30 seconds.
+- Lists longer than the bounds are cut in the order above, and the answer is then `incomplete`.
+
+## Tests
+
+No test reads the machine it runs on: a folder of the test's own stands in for `/`, with made-up chips, arrays and counts.
+
+- The reader: every kind of sensor, the choice of the input, limits, ids that stay; arrays in every state; sums; pressure from two
+  reads; what is missing, what is refused, the bounds, and a read that hangs.
+- The service: off, the rhythm, the stale rule, the eight series, a stop, the pause and the example mode, in which every
+  real reader throws.
+- The watch: every kind begins, holds and ends as the table says, with what is not known in between, and across a restart.
+- The route: told to those who may read, and to nobody else.

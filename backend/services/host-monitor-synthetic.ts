@@ -1,5 +1,5 @@
 // Example cards for the host monitor (DECKTERM_HOST_MONITOR=synthetic), in an
-// example server with disks, a network and those who use it.
+// example server with disks, a network, those who use it and a health of its own.
 //
 // The figures are a fixed function of time: a cycle of 20 minutes in which the
 // cards idle, load a model, serve it and cool down. The same moment always
@@ -16,6 +16,7 @@ import type {
   HostEngineFigures,
   HostFlows,
   HostGroup,
+  HostHealth,
   HostHolder,
   HostHolders,
   HostReading,
@@ -334,6 +335,45 @@ export function syntheticFlows(atMs: number): HostFlows {
     diskWrittenBytesPerS: about(160 * 1024, 1),
     netReceivedBytesPerS: about((serving ? 90 : 6) * 1024, 2),
     netSentBytesPerS: about((serving ? 420 : 9) * 1024, 3),
+  };
+}
+
+/** idleC: while the cards idle; warmsC: how much warmer it gets while they serve. */
+const EXAMPLE_SENSORS = [
+  { id: "cpu-0", kind: "cpu", name: "CPU 1", idleC: 43, warmsC: 16, limitC: null },
+  { id: "cpu-1", kind: "cpu", name: "CPU 2", idleC: 41, warmsC: 13, limitC: null },
+  { id: "nvme-nvme0", kind: "nvme", name: "NVMe nvme0", idleC: 37, warmsC: 6, limitC: 84.85 },
+  { id: "nvme-nvme1", kind: "nvme", name: "NVMe nvme1", idleC: 39, warmsC: 8, limitC: 84.85 },
+  { id: "nvme-nvme2", kind: "nvme", name: "NVMe nvme2", idleC: 35, warmsC: 5, limitC: 79.85 },
+  { id: "nic-0", kind: "nic", name: "Network card 1", idleC: 52, warmsC: 9, limitC: 105 },
+] as const;
+
+/** What the example server reports about itself: everything is in order. */
+export function syntheticHealth(atMs: number): HostHealth {
+  const second = Math.floor(atMs / 1000);
+  const cycleMs = cycleMsOf(atMs);
+  const loading = cycleMs >= LOAD_FROM_MS && cycleMs < SERVE_FROM_MS;
+  const serving = cycleMs >= SERVE_FROM_MS && cycleMs < COOL_FROM_MS;
+  // Beside the groups, whose jitter has the numbers before.
+  const wobble = (place: number) => jitter(second, SERVING.length + 20 + place, 0);
+  // The air behind the cards: as warm as the second one, from 0 to 1.
+  const warmth = (baseFigures(cycleMs, 1, 1).tempC - IDLE_C) / (SERVING[1].tempC - IDLE_C);
+  const share = (percent: number, place: number) =>
+    Math.round(percent * (1 + 0.15 * wobble(EXAMPLE_SENSORS.length + place)) * 100) / 100;
+  return {
+    atMs,
+    incomplete: false,
+    temperatures: EXAMPLE_SENSORS.map(({ idleC, warmsC, ...sensor }, place) => ({
+      ...sensor,
+      celsius: Math.round((idleC + warmsC * warmth + 0.6 * wobble(place)) * 10) / 10,
+    })),
+    arrays: [{ name: "md0", level: "raid1", devices: 2, missing: 0, running: true, action: "idle", progress: null }],
+    memoryErrors: { corrected: 0, uncorrected: 0 },
+    pressure: {
+      cpu: { some: share(serving ? 2.4 : 0.5, 0) },
+      memory: { some: share(0.3, 1), full: share(0.1, 2) },
+      io: { some: share(loading ? 6.5 : 0.4, 3), full: share(loading ? 4 : 0.2, 4) },
+    },
   };
 }
 

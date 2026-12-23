@@ -1,0 +1,75 @@
+# Host monitor, slice 13: the server's health (delivery record)
+
+Design: [2026-12-23-host-monitor-health-design.md](2026-12-23-host-monitor-health-design.md).
+
+## What was built: the server
+
+1. **`backend/services/host-monitor-health.ts`** (new). `createHostHealthReader` reads temperatures, software arrays, memory errors
+   and pressure below a root folder. Every file has its own limit of 2 seconds. It keeps the totals of the pressure and the
+   numbers of the devices between two reads.
+2. **`backend/services/host-monitor-types.ts`.** `HostHealth`, `HostTemperature` and `HostArray`, `health` in the summary, five kinds of
+   concern, and `array` and `sensor` in a concern's subject.
+3. **`backend/services/host-monitor.ts`.** The health is read every 30 seconds with the sampler; no new timer. What a read brings
+   after a stop is dropped. The history gets the eight series `health.*`.
+4. **`backend/services/host-monitor-watch.ts`, `backend/services/host-monitor-store.ts`.** The five rules, and the subjects of their rows. The
+   last count of corrected errors and the time it last grew are a value beside the events (`memoryErrorsCorrected`).
+5. **`backend/services/host-monitor-synthetic.ts`.** An example health that fits the example cards' cycle.
+6. **`backend/settings-check.ts`, `backend/server.ts`.** `DECKTERM_HOST_MONITOR_HEALTH` is a checked choice, `auto` by default.
+7. **Documents.** `CLAUDE.md`, `docs/configuration.md`, `.env.example`.
+
+## Decided while building
+
+- **What the system does not have is not incomplete.** Only what is there and cannot be read is, and what the bounds leave out.
+- **A device keeps its number.** Numbered by their place in each list, "Network card 2" would become the first one when that one is
+  gone, and its concern would go on under another card's name.
+- **Limits that cannot be true are none.** Some NVMe devices report a maximum of more than 65,000 °C where they have none.
+- **A device that hangs is asked for one file only.** Each file that hangs takes a worker of the server's own.
+- **Ten reads that say nothing end a concern as unseen**, as for a filesystem that is not in the answers.
+- **An array that did not run and runs again ends its concern also when its level has no count of missing devices.**
+- **The hour of the corrected errors is kept over a restart**; without that every restart would begin it anew.
+- **The lines of the temperatures have no limit**: the hottest sensor may be another one at every read, with another limit.
+- **In the service the option is off unless it is given**; the setting's default `auto` is applied where the server reads it. So no
+  test reads the machine by leaving it out.
+
+## Checked
+
+The service tests of the monitor, the routes, the stop of a real child server, both type checks and the census of test files.
+Not tried on a real machine: every test used folders of its own.
+
+## The page
+
+What was built:
+
+- **The panel "Server health"** (`web/host-monitor-view.js`), behind the panels of the disks and the network and before
+  "Who uses the server". From top to bottom: a sentence per software array and one for the memory's errors, the table
+  "Temperatures" (now, the limit, how far it is), and two charts, "Temperatures" and "Pressure", side by side and below
+  720 px one under the other. It is there only while the summary carries `health`; without it none of its lines is asked for.
+- **Its texts and figures** are pure functions in `web/host-monitor-data.js`: `healthFacts`, `sensorRows`, `sensorKinds` and
+  `HEALTH_PANELS`, beside the panels that were there.
+- **Five more kinds of concern** have their sentences for the first line and for "Events". On the first line such a sentence
+  is a button that leads to the panel, with the outline of a toolbar figure's jump and the keyboard's focus. A kind the page
+  does not know still reads "Something else needs a look".
+
+Decisions:
+
+- **Only the new kinds lead somewhere.** The sentences of the older kinds were plain text before and still are: no concern had
+  a jump. Each kind names its panel in `CONCERN_TEXTS` (`panel`), so another kind gets one with one line.
+- **"In order" is said only of an array known to run with all its devices**; where one of the two is not known the state is "n/a".
+  A share of the way is rounded down, so that nothing reads 100 % before it is done.
+- **A row is marked by the rule of the concern**: at most 5 °C under its limit, with a sign, strong text and the word "close";
+  at or past it the row says "reached". The rest is rounded up to whole degrees.
+- **The temperature chart has a line only for a kind with a sensor.** A kind that was seen keeps its line while its sensor cannot
+  be read. Chips of no known kind are in the table and in no chart, as they have no series.
+- **The pressure axis ends at 10 % at least and at 100 % at most**: a fraction of a percent does not fill the chart. Below ten a
+  figure has one decimal, and a trace reads "under 0.1%".
+- **An unknown part**: arrays or memory errors that are null read "n/a"; no array at all is not mentioned; a reading marked
+  `incomplete` adds "Not everything could be read.". Without any sensor the table is not there. Without pressure its chart stays,
+  with "n/a".
+- **The history is asked for again** as soon as a summary brings lines the last request did not have, whatever the range, as it
+  was for "Who uses the server".
+- **An array's sentence names its full number of devices only from the reading of now**: the concern does not carry it, so past
+  events say "ran without 1 of its devices".
+
+Tests: every function above, the drawing on the stand-in page (order, rows that stay, enlarging, coming and going, the button and
+the focus), the style sheet's rules for the jump and the narrow layout, and four browser cases with fixed answers (the panel, a
+degraded array and the way to it, no health field, a phone). The browser cases were written and not run by their author.

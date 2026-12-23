@@ -266,6 +266,14 @@ const SUBJECTS: Record<HostConcernKind, (subject: any) => HostConcern["subject"]
     if (!isText(holderId) || port === null || !isPortOrNull(port)) return null;
     return isTextOrNull(name) && isTextOrNull(model) ? { engine: { holderId, port: Number(port), name, model } } : null;
   },
+  "array-degraded": (subject) => (isText(subject?.array) ? { array: subject.array } : null),
+  "memory-uncorrected": () => ({}),
+  "memory-corrected": () => ({}),
+  "sensor-hot": (subject) => {
+    const { id, name } = subject?.sensor ?? {};
+    return isText(id) && isText(name) ? { sensor: { id, name } } : null;
+  },
+  "memory-pressure": () => ({}),
 };
 
 function cardSubject(subject: any): HostConcern["subject"] | null {

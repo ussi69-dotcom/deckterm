@@ -7,6 +7,7 @@ import {
   syntheticFlows,
   syntheticGpuReadings,
   syntheticGroups,
+  syntheticHealth,
   syntheticHolders,
   syntheticHost,
   syntheticVolumes,
@@ -591,5 +592,45 @@ describe("synthetic provider", () => {
     });
     expect(count).toBe(0);
     expect(h.timers.size).toBe(0);
+  });
+});
+
+describe("the example server's health", () => {
+  const cycle = Array.from({ length: 1_200 }, (_, second) => syntheticHealth(START + second * 1_000));
+
+  test("two processors, three NVMe devices with limits, one network card, one array in order, no memory errors", () => {
+    const { temperatures, arrays, memoryErrors, incomplete, atMs } = cycle[0]!;
+    expect(temperatures.map(({ id, kind, name, limitC }) => [id, kind, name, limitC !== null])).toEqual([
+      ["cpu-0", "cpu", "CPU 1", false],
+      ["cpu-1", "cpu", "CPU 2", false],
+      ["nvme-nvme0", "nvme", "NVMe nvme0", true],
+      ["nvme-nvme1", "nvme", "NVMe nvme1", true],
+      ["nvme-nvme2", "nvme", "NVMe nvme2", true],
+      ["nic-0", "nic", "Network card 1", true],
+    ]);
+    expect(arrays).toEqual([
+      { name: "md0", level: "raid1", devices: 2, missing: 0, running: true, action: "idle", progress: null },
+    ]);
+    expect([memoryErrors, incomplete, atMs]).toEqual([{ corrected: 0, uncorrected: 0 }, false, START]);
+  });
+
+  test("the same time gives the same figures; over a cycle they move, and nothing needs a look", () => {
+    expect(syntheticHealth(START + 61_000)).toEqual(cycle[61]!);
+    const of = (id: string) => cycle.map(({ temperatures }) => temperatures.find((each) => each.id === id)!);
+    for (const { id } of cycle[0]!.temperatures) {
+      const figures = of(id).map(({ celsius }) => celsius!);
+      expect(Math.min(...figures)).toBeGreaterThan(25);
+      expect(Math.max(...figures) - Math.min(...figures)).toBeGreaterThan(3);
+      for (const { celsius, limitC } of of(id)) expect((limitC ?? 90) - celsius!).toBeGreaterThan(10);
+    }
+    for (const { pressure } of cycle) {
+      const { cpu, memory, io } = pressure!;
+      for (const share of [cpu.some, memory.some, memory.full, io.some, io.full]) {
+        expect(share!).toBeGreaterThanOrEqual(0);
+        expect(share!).toBeLessThan(10);
+      }
+      expect(memory.some!).toBeGreaterThanOrEqual(memory.full!);
+      expect(io.some!).toBeGreaterThanOrEqual(io.full!);
+    }
   });
 });

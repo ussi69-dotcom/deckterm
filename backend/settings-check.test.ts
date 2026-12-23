@@ -163,8 +163,10 @@ describe("the host monitor's settings", () => {
     expect(readChoiceSetting({ [name]: "on" }, name)).toBe("off");
   });
 
-  test("DECKTERM_HOST_MONITOR_GROUPS takes off or auto and is auto by default", () => {
-    const name = "DECKTERM_HOST_MONITOR_GROUPS";
+  test.each([
+    "DECKTERM_HOST_MONITOR_GROUPS",
+    "DECKTERM_HOST_MONITOR_HEALTH",
+  ])("%s takes off or auto and is auto by default", (name) => {
     const setting = SETTINGS.find((s) => s.name === name)!;
     for (const value of ["off", "auto", " off ", ""]) {
       expect([value, checkSetting(setting, { [name]: value })]).toEqual([value, null]);

@@ -138,6 +138,69 @@ export type HostGroups = {
   recorded: HostGroupLine[];
 };
 
+/** One sensor chip of the server: of each only its main temperature. */
+export type HostTemperature = {
+  /** Stable while the server runs: "cpu-0", "nvme-<device name>", "nic-0", "other-<chip name>-0". */
+  id: string;
+  kind: "cpu" | "nvme" | "nic" | "other";
+  /** What a person reads: "CPU 1", "NVMe <device name>", "Network card 1", else the chip's own name. */
+  name: string;
+  celsius: number | null;
+  /**
+   * The temperature the device names as its limit: its critical one, else its
+   * maximum. Null when it names none, or none that can be true.
+   */
+  limitC: number | null;
+};
+
+/** One software array (md). */
+export type HostArray = {
+  /** "md0" */
+  name: string;
+  /** "raid1" */
+  level: string | null;
+  /** How many devices it should have. */
+  devices: number | null;
+  /** How many of them are missing; null for a level that can miss none. */
+  missing: number | null;
+  /** False when the system says that the array is not running. */
+  running: boolean | null;
+  /** "idle", "check", "repair", "resync", "recover" or "reshape", as the system names it. */
+  action: string | null;
+  /** How far that action is, 0 to 1; null when idle or not known. */
+  progress: number | null;
+};
+
+/**
+ * What the system itself reports about the machine (design:
+ * docs/plans/2026-12-23-host-monitor-health-design.md).
+ */
+export type HostHealth = {
+  /** When it was read. */
+  atMs: number;
+  /** True when a part could not be read: that part is null, or its entry is left out. */
+  incomplete: boolean;
+  /** One entry per sensor chip, at most 32, in a fixed order. */
+  temperatures: HostTemperature[];
+  /** By name, at most 16. Empty where there is none, null when they could not be read. */
+  arrays: HostArray[] | null;
+  /**
+   * Memory errors the system has counted since its start, over all memory
+   * controllers. Null where it does not count them.
+   */
+  memoryErrors: { corrected: number | null; uncorrected: number | null } | null;
+  /**
+   * Percent of the time since the read before in which work waited: "some" of it, or
+   * all of it ("full"). A figure is null at the first read; the whole field is null
+   * where the system does not measure it.
+   */
+  pressure: {
+    cpu: { some: number | null };
+    memory: { some: number | null; full: number | null };
+    io: { some: number | null; full: number | null };
+  } | null;
+};
+
 export type GpuProviderId = "synthetic" | "nvidia-smi";
 
 /**
@@ -441,13 +504,23 @@ export type HostConcernKind =
   | "volume-full"
   | "memory-low"
   /** An engine has requests waiting and writes nothing. */
-  | "engine-waiting";
+  | "engine-waiting"
+  /** A software array misses a device, or is not running. */
+  | "array-degraded"
+  /** The system counted memory errors that could not be corrected. */
+  | "memory-uncorrected"
+  /** The count of corrected memory errors grew within the last hour. */
+  | "memory-corrected"
+  /** A sensor is close to the limit its device names. */
+  | "sensor-hot"
+  /** All work waited for memory for a good part of the time. */
+  | "memory-pressure";
 
 export type HostConcern = {
   /** Opaque, and the same for as long as the concern is kept. */
   id: string;
   kind: HostConcernKind;
-  /** What it is about; empty for the reader and the server's memory. */
+  /** What it is about; empty for the reader and for all that is about the server's memory. */
   subject: {
     /** The card's position. */
     card?: number;
@@ -455,6 +528,10 @@ export type HostConcern = {
     volume?: string;
     /** Its holder, the last port that was known of it, and the name and model it began with. */
     engine?: { holderId: string; port: number; name: string | null; model: string | null };
+    /** The software array's name. */
+    array?: string;
+    /** The sensor's id and name (HostTemperature). */
+    sensor?: { id: string; name: string };
   };
   /** The first and the last reading by which it held, in seconds since the epoch; null while it holds. */
   beganAtS: number;
@@ -473,7 +550,10 @@ export type HostConcern = {
   noFigures?: "unanswered" | "unknown";
   /**
    * The worst while it held: the highest temperature (°C), the highest fill (%),
-   * the least free memory (%), the most requests waiting. Null for a kind without one.
+   * the least free memory (%), the most requests waiting, the most missing devices, the
+   * highest count of uncorrected errors, how many corrected ones were counted meanwhile,
+   * the highest memory pressure (%). Null for a kind without one, and for an array of
+   * which only "not running" is known.
    */
   figure: number | null;
 };
@@ -617,6 +697,9 @@ export type HostSeriesKind =
  *   host.disk.read | host.disk.written | host.net.received | host.net.sent (bytes per second)
  *   host.vol.<id>.fill (percent, once a minute; <id>: HostVolume's id)
  *   group.<family>.cpu (processors in use) | group.<family>.mem (bytes; <family>: HostGroup's family)
+ *   health.temp.cpu | health.temp.nvme | health.temp.nic (the hottest sensor of that kind)
+ *   health.pressure.cpu.some | health.pressure.memory.some | health.pressure.memory.full |
+ *   health.pressure.io.some | health.pressure.io.full (percent)
  *   engine.<port>.out | engine.<port>.in (tokens per second) | engine.<port>.running |
  *   engine.<port>.waiting (requests) | engine.<port>.first (seconds) | engine.<port>.cache (percent)
  *   (<port>: the engine's port on this server, HostHolder's enginePort)
@@ -707,6 +790,12 @@ export type HostSummary =
        * read, and when the newest read is older than three of its intervals.
        */
       groups: HostGroups | null;
+      /**
+       * What the system reports about the machine itself. Null when that is switched
+       * off, before the first read, and when the newest read is older than three of
+       * its intervals.
+       */
+      health: HostHealth | null;
       /**
        * Who holds the cards, or null when that is not known: before the first
        * read, while the reader is stopped, after a read that failed, when the

@@ -4,10 +4,11 @@
 // The server's own figures are read on a timer, with them what goes to its disks
 // and over its network and, once a minute, how full its filesystems are
 // (host-monitor-disks.ts), and more rarely than the others who uses the processors
-// and the memory (host-monitor-groups.ts); the cards' figures are delivered by a
-// provider. In the example mode all of them are example figures. A page
-// never causes a query: summary() and history() answer from memory and from the
-// store. Off, it does nothing: no timer, no file.
+// and the memory (host-monitor-groups.ts) and what the system reports about the machine
+// (host-monitor-health.ts); the cards' figures are delivered by a provider. In the
+// example mode all of them are example figures. A page never causes a query: summary()
+// and history() answer from memory and from the store. Off, it does nothing: no timer,
+// no file.
 //
 // The quiet switch stops the provider, not only the recording. What was asked
 // for (quiet) and what is known (quietState) are kept apart: only when the
@@ -43,6 +44,7 @@ import {
   type GroupReader,
   type GroupReading,
 } from "./host-monitor-groups";
+import { HEALTH_EVERY_MS, createHostHealthReader, type HealthReader } from "./host-monitor-health";
 import {
   createEngineReader,
   enginePortOf,
@@ -69,10 +71,11 @@ import {
   syntheticEngineFigures,
   syntheticFlows,
   syntheticGroups,
+  syntheticHealth,
   syntheticHost,
   syntheticVolumes,
 } from "./host-monitor-synthetic";
-import { createHostWatch, type HostWatch } from "./host-monitor-watch";
+import { HEALTH_CONCERNS, createHostWatch, type HostWatch } from "./host-monitor-watch";
 import type {
   GpuProvider,
   GpuReading,
@@ -84,6 +87,7 @@ import type {
   HostEvents,
   HostFlows,
   HostGroups,
+  HostHealth,
   HostHistory,
   HostHolders,
   HostQuietResult,
@@ -104,6 +108,8 @@ export type HostMonitorMode = "off" | "auto" | "synthetic";
 export type HostMonitorEngines = "off" | "auto";
 /** "auto": the control groups are read where the monitor is on. */
 export type HostMonitorGroups = "off" | "auto";
+/** "auto": what the system reports about the machine is read where the monitor is on. */
+export type HostMonitorHealth = "off" | "auto";
 
 export type HostMonitor = {
   readonly mode: HostMonitorMode;
@@ -353,6 +359,24 @@ function volumeSeries(volumes: HostVolume[]): Record<string, number | null> {
   );
 }
 
+/** Of each kind of sensor the hottest one that is known, and how much of the time work waited. */
+function healthSeries({ temperatures, pressure }: HostHealth): Record<string, number | null> {
+  const values: Record<string, number | null> = {};
+  for (const kind of ["cpu", "nvme", "nic"] as const) {
+    const known = temperatures.flatMap((sensor) => (sensor.kind === kind ? (sensor.celsius ?? []) : []));
+    values[`${HEALTH_TEMP_PREFIX}${kind}`] = known.length === 0 ? null : Math.max(...known);
+  }
+  if (!pressure) return values;
+  return {
+    ...values,
+    "health.pressure.cpu.some": pressure.cpu.some,
+    "health.pressure.memory.some": pressure.memory.some,
+    "health.pressure.memory.full": pressure.memory.full,
+    "health.pressure.io.some": pressure.io.some,
+    "health.pressure.io.full": pressure.io.full,
+  };
+}
+
 /** The figures of one round, once for each port: holders that share a page have the same. */
 function engineSeries(figures: HostEngineFigures[]): Record<string, number | null> {
   const values: Record<string, number | null> = {};
@@ -366,6 +390,9 @@ function engineSeries(figures: HostEngineFigures[]): Record<string, number | nul
   }
   return values;
 }
+
+const HEALTH_SERIES_PREFIX = "health.";
+const HEALTH_TEMP_PREFIX = `${HEALTH_SERIES_PREFIX}temp.`;
 
 const KIND_BY_ENDING: Record<string, HostSeriesKind> = {
   util: "percent",
@@ -390,14 +417,23 @@ const KIND_BY_ENDING: Record<string, HostSeriesKind> = {
 const groupsEverySamples = (sampledEveryMs: number) =>
   Math.max(GROUPS_MIN_SAMPLES, Math.ceil(GROUPS_MIN_INTERVAL_MS / sampledEveryMs));
 
+/** The same of the server's health. */
+const healthEverySamples = (sampledEveryMs: number) => Math.ceil(HEALTH_EVERY_MS / sampledEveryMs);
+
 /**
  * What a series measures; top and limit come from the newest reading, or from
  * the remembered cards while there is none.
  */
 export function hostSeriesInfo(key: string, latest: Latest): HostSeriesInfo {
-  // The endings of a group's keys mean something else than those of the server.
+  // The endings of these keys mean something else than those of the server.
   if (key.startsWith(GROUP_SERIES_PREFIX)) {
     return { key, kind: key.endsWith(".cpu") ? "processors" : "bytes", top: null, limit: null };
+  }
+  if (key.startsWith(HEALTH_SERIES_PREFIX)) {
+    // No limit: each sensor has its own, and the hottest one may be another at every read.
+    return key.startsWith(HEALTH_TEMP_PREFIX)
+      ? { key, kind: "celsius", top: null, limit: null }
+      : { key, kind: "percent", top: 100, limit: null };
   }
   const kind = KIND_BY_ENDING[key.slice(key.lastIndexOf(".") + 1)] ?? "load";
   const index = /^gpu\.(\d+)\./.exec(key)?.[1];
@@ -778,6 +814,8 @@ export function createHostMonitor({
   readVolumes = createVolumeReader({ setTimer, clearTimer }),
   groups = "off",
   createGroups = createGroupReader,
+  health = "off",
+  createHealth = createHostHealthReader,
   logFailure = logFailureLine,
   createStore = createHostMonitorStore,
 }: {
@@ -816,6 +854,10 @@ export function createHostMonitor({
     setTimer?: (fn: () => void, ms: number) => unknown;
     clearTimer?: (timer: unknown) => void;
   }) => GroupReader;
+  /** Is the server's health read? In the example mode: is there an example of it? */
+  health?: HostMonitorHealth;
+  /** The reader of the real machine: a new one at every start, none in the example mode. */
+  createHealth?: typeof createHostHealthReader;
   logFailure?: FailureLogger;
   createStore?: typeof createHostMonitorStore;
 }): HostMonitor {
@@ -865,6 +907,11 @@ export function createHostMonitor({
   let groupsReader: GroupReader | null = null;
   let familySeries = createFamilyRecord();
   let familyLabels = createFamilyLabels();
+  const healthEveryMs = healthEverySamples(intervalMs) * intervalMs;
+  /** The newest read of the server's health; whether it still counts: currentHealth. */
+  let healthTold: HostHealth | null = null;
+  /** Lives as long as one run of the monitor. */
+  let healthReader: HealthReader | null = null;
   let samplesOfRun = 0;
   const holdersEveryMs = Math.max(HOLDERS_MIN_INTERVAL_MS, intervalMs);
   let holders: HostHolders | null = null;
@@ -958,7 +1005,42 @@ export function createHostMonitor({
     sampleVolumes(atMs);
     // Counted in samples: by the time since the read before, one that comes a
     // little early would put the next read off by a whole interval.
-    if (groups === "auto" && samplesOfRun++ % groupsEverySamples(intervalMs) === 0) sampleGroups(atMs);
+    const sample = samplesOfRun++;
+    if (groups === "auto" && sample % groupsEverySamples(intervalMs) === 0) sampleGroups(atMs);
+    if (health === "auto" && sample % healthEverySamples(intervalMs) === 0) sampleHealth(atMs);
+  }
+
+  function sampleHealth(atMs: number): void {
+    if (mode === "synthetic") takeHealth(syntheticHealth(atMs));
+    else if (healthReader) void askHealth(healthReader);
+  }
+
+  async function askHealth(reader: HealthReader): Promise<void> {
+    try {
+      const read = await reader.read();
+      // After a stop another reader is there, or none.
+      if (reader === healthReader) takeHealth(read);
+    } catch {
+      // Without the error, whose text could name a device.
+      logFailure(LOG_TAG, "the server's health could not be read");
+    }
+  }
+
+  function takeHealth(read: HostHealth): void {
+    healthTold = read;
+    record(read.atMs, healthSeries(read));
+    tellWatch((each) => each.takeHealth(read));
+  }
+
+  function dropHealth(): void {
+    healthReader = null;
+    healthTold = null;
+  }
+
+  function currentHealth(): HostHealth | null {
+    if (!healthTold) return null;
+    const ageMs = now() - healthTold.atMs;
+    return ageMs >= 0 && ageMs <= STALE_INTERVALS * healthEveryMs ? healthTold : null;
   }
 
   function sampleGroups(atMs: number): void {
@@ -1258,12 +1340,14 @@ export function createHostMonitor({
 
   /**
    * Not every figure comes with every sample: the engines are read with the lists
-   * of holders, the filesystems once a minute, the groups with every third sample or more rarely.
+   * of holders, the filesystems once a minute, the groups with every third sample or more
+   * rarely, the server's health every 30 seconds.
    */
   function everyMsOf(key: string, sampledEveryMs: number): number {
     if (key.startsWith("engine.")) return Math.max(HOLDERS_MIN_INTERVAL_MS, sampledEveryMs);
     if (key.startsWith("host.vol.")) return Math.max(VOLUMES_EVERY_MS, sampledEveryMs);
     if (key.startsWith(GROUP_SERIES_PREFIX)) return groupsEverySamples(sampledEveryMs) * sampledEveryMs;
+    if (key.startsWith(HEALTH_SERIES_PREFIX)) return healthEverySamples(sampledEveryMs) * sampledEveryMs;
     return sampledEveryMs;
   }
 
@@ -1338,12 +1422,13 @@ export function createHostMonitor({
     const remembered = cards.map(({ index }) => index);
     watch =
       attempt("the record of events could not be read", () =>
-        createHostWatch({ store: opened, intervalMs, holdersEveryMs, cards: remembered, now }),
+        createHostWatch({ store: opened, intervalMs, holdersEveryMs, healthEveryMs, cards: remembered, now }),
       ) ?? null;
     // What is not read in this run would hold for ever.
     const unread: HostConcernKind[] = [];
     if (!provider) unread.push("card-hot", "card-gone", "reader-silent");
     if (!readsEngines && provider?.id !== "synthetic") unread.push("engine-waiting");
+    if (health === "off") unread.push(...HEALTH_CONCERNS);
     tellWatch((each) => each.drop(now(), unread));
   }
 
@@ -1364,6 +1449,7 @@ export function createHostMonitor({
       if (mode === "auto") {
         flowsOfRun = readFlows ?? createFlows({ intervalMs });
         if (groups === "auto") groupsReader = createGroups({ everyMs: groupsEveryMs, setTimer, clearTimer });
+        if (health === "auto") healthReader = createHealth({ everyMs: healthEveryMs, now, setTimer, clearTimer });
       }
       familySeries = createFamilyRecord();
       familyLabels = createFamilyLabels();
@@ -1390,6 +1476,7 @@ export function createHostMonitor({
       steadyFill = null;
       dropVolumes();
       dropGroups();
+      dropHealth();
       attempt("the last of the runs was not saved", () => runsRecord?.flush());
       runsRecord = null;
       attempt("the last of the events was not saved", () => watch?.flush());
@@ -1421,6 +1508,7 @@ export function createHostMonitor({
         host: latest.host ?? NO_HOST_READING,
         volumes: currentVolumes(),
         groups: currentGroups(),
+        health: currentHealth(),
         holders: currentHolders(),
         engines: currentEngines(),
         watch: watch?.now() ?? null,

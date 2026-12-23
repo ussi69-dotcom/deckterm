@@ -7,6 +7,7 @@ import type {
   GpuReading,
   HostConcern,
   HostEngineFigures,
+  HostHealth,
   HostHolder,
   HostRun,
   HostVolume,
@@ -92,6 +93,15 @@ const run = (over: Partial<HostRun> = {}): HostRun => ({
   ...over,
 });
 
+const healthy = (): HostHealth => ({
+  atMs: T0,
+  incomplete: false,
+  temperatures: [],
+  arrays: [],
+  memoryErrors: { corrected: 0, uncorrected: 0 },
+  pressure: { cpu: { some: 0 }, memory: { some: 0, full: 0 }, io: { some: 0, full: 0 } },
+});
+
 let dir: string;
 let stores: HostMonitorStore[];
 beforeEach(() => {
@@ -146,6 +156,9 @@ function setup(cards: number[] = []) {
     volumes: (ms: number, ...list: HostVolume[]) => current.watch.takeVolumes(set(ms), list),
     engine: (ms: number, waiting: number | null, out: number | null, holders = [holder()]) =>
       current.watch.takeEngines(set(ms), holders.length === 0 ? [] : [figures(ms, waiting, out)], holders),
+    /** One read of the server's health, in which everything is in order but what is given. */
+    health: (ms: number, over: Partial<HostHealth> = {}) =>
+      current.watch.takeHealth({ ...healthy(), atMs: set(ms), ...over }),
     /** A list of the holders after which nothing is known of any engine. */
     lists: (ms: number, ...holders: HostHolder[]) => current.watch.takeEngines(set(ms), [], holders),
     /** The same when the page of the holder's engine was asked and did not answer. */
@@ -422,6 +435,232 @@ describe("memory that is nearly used up", () => {
     h.server(70_000, 9);
     expect(h.now()).toEqual([]);
     expect(h.query().concerns[0]).toMatchObject({ endedAtS: S0 + 55, endedUnseen: false });
+  });
+});
+
+describe("the server's health", () => {
+  /** The time between two reads. */
+  const READS = 30_000;
+  const raid = (missing: number | null, running: boolean | null = true, name = "md0") => ({
+    name,
+    level: "raid1",
+    devices: 2,
+    missing,
+    running,
+    action: "idle",
+    progress: null,
+  });
+  const sensor = (celsius: number | null, limitC: number | null = 80, id = "nvme-nvme0") => ({
+    id,
+    kind: "nvme" as const,
+    name: `NVMe ${id.slice(5)}`,
+    celsius,
+    limitC,
+  });
+  const errors = (corrected: number | null, uncorrected: number | null = 0) => ({ memoryErrors: { corrected, uncorrected } });
+  const waits = (full: number | null) => ({
+    pressure: { cpu: { some: 99 }, memory: { some: 99, full }, io: { some: 99, full: 99 } },
+  });
+  /** The reads one after the other, from the given one on. */
+  const reads = (h: ReturnType<typeof setup>, from: number, ...list: Partial<HostHealth>[]) =>
+    list.forEach((over, i) => h.health((from + i) * READS, over));
+
+  describe("an array that is degraded", () => {
+    test("from the first read with a device missing until none is, each on its own; the most is told", () => {
+      const h = setup();
+      reads(h, 0, { arrays: [raid(0), raid(0, true, "md1")] });
+      expect(h.now()).toEqual([]);
+      reads(h, 1, { arrays: [raid(1), raid(0, true, "md1")] });
+      expect(h.now()).toEqual([
+        {
+          id: expect.any(String),
+          kind: "array-degraded",
+          subject: { array: "md0" },
+          beganAtS: S0 + 30,
+          endedAtS: null,
+          endedUnseen: false,
+          figure: 1,
+        },
+      ]);
+      reads(h, 2, { arrays: [raid(2), raid(1, true, "md1")] }, { arrays: [raid(1), raid(1, true, "md1")] });
+      expect(h.now().map(({ subject, figure }) => [subject.array, figure])).toEqual([["md0", 2], ["md1", 1]]);
+      reads(h, 4, { arrays: [raid(0), raid(1, true, "md1")] });
+      expect(h.now().map(({ subject }) => subject.array)).toEqual(["md1"]);
+      expect(h.query().concerns[0]).toMatchObject({ subject: { array: "md0" }, endedAtS: S0 + 120, endedUnseen: false, figure: 2 });
+    });
+
+    test("one that is not running, without a figure, until it runs; one of a level that can miss none too", () => {
+      for (const after of [raid(0), raid(null)]) {
+        const h = setup();
+        reads(h, 0, { arrays: [raid(null, false)] }, { arrays: [raid(0, false)] });
+        expect(h.now()).toEqual([expect.objectContaining({ kind: "array-degraded", figure: null })]);
+        reads(h, 2, { arrays: [after] });
+        expect(h.now()).toEqual([]);
+        h.store().close();
+        rmSync(join(dir, HOST_MONITOR_FILE), { force: true });
+      }
+    });
+
+    test("one that is checked or repaired is none; what is not known neither begins nor ends one", () => {
+      const h = setup();
+      reads(h, 0, { arrays: [{ ...raid(0), action: "check", progress: 0.5 }] }, { arrays: [raid(null, null)] }, { arrays: [raid(null)] });
+      expect(h.now()).toEqual([]);
+      reads(h, 3, { arrays: [raid(1)] }, { arrays: [raid(null)] }, { arrays: [raid(0, null)] }, { arrays: null });
+      expect(h.kinds()).toEqual(["array-degraded"]);
+    });
+
+    test("one that is in none of ten reads is no longer followed: nobody knows when it ended", () => {
+      const h = setup();
+      reads(h, 0, { arrays: [raid(1)] }, ...Array.from({ length: 9 }, () => ({ arrays: [] })));
+      expect(h.kinds()).toEqual(["array-degraded"]);
+      // Seen again, the count begins anew.
+      reads(h, 10, { arrays: [raid(1)] }, ...Array.from({ length: 9 }, () => ({ arrays: null })));
+      expect(h.kinds()).toEqual(["array-degraded"]);
+      reads(h, 20, { arrays: [] });
+      expect(h.now()).toEqual([]);
+      expect(h.query().concerns).toEqual([expect.objectContaining({ endedAtS: S0 + 600, endedUnseen: true })]);
+    });
+  });
+
+  test("memory errors that could not be corrected: while the count is above 0, with the highest", () => {
+    const h = setup();
+    reads(h, 0, errors(0, 0), errors(0, 1), errors(0, 3), errors(0, null), { memoryErrors: null });
+    expect(h.now()).toEqual([
+      expect.objectContaining({ kind: "memory-uncorrected", subject: {}, beganAtS: S0 + 30, figure: 3 }),
+    ]);
+    reads(h, 5, errors(0, 0));
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns[0]).toMatchObject({ endedAtS: S0 + 150, endedUnseen: false, figure: 3 });
+  });
+
+  describe("memory errors that were corrected", () => {
+    const HOUR = 3_600_000 / READS;
+    const same = (count: number, corrected: number) => Array.from({ length: count }, () => errors(corrected));
+
+    test("begin when the count grows, not by the count itself, and end an hour after the last growth", () => {
+      const h = setup();
+      reads(h, 0, errors(40), errors(40));
+      expect(h.now()).toEqual([]);
+      reads(h, 2, errors(42), errors(42), errors(null), errors(47));
+      expect(h.now()).toEqual([
+        expect.objectContaining({ kind: "memory-corrected", subject: {}, beganAtS: S0 + 60, figure: 7 }),
+      ]);
+      reads(h, 6, ...same(HOUR - 1, 47));
+      expect(h.kinds()).toEqual(["memory-corrected"]);
+      reads(h, 5 + HOUR, errors(47));
+      expect(h.now()).toEqual([]);
+      expect(h.query(7_200).concerns).toEqual([
+        expect.objectContaining({ beganAtS: S0 + 60, endedAtS: S0 + 150 + 3_600, endedUnseen: false, figure: 7 }),
+      ]);
+      // The next one counts from here.
+      reads(h, 6 + HOUR, errors(48));
+      expect(h.now()).toEqual([expect.objectContaining({ figure: 1 })]);
+    });
+
+    test("a count that went back is no growth, and the next growth counts from there", () => {
+      const h = setup();
+      reads(h, 0, errors(40), errors(3));
+      expect(h.now()).toEqual([]);
+      reads(h, 2, errors(5));
+      expect(h.now()[0]).toMatchObject({ figure: 2 });
+    });
+
+    test("a restart changes neither the hour nor the figure, and what was counted meanwhile is in it", () => {
+      const h = setup();
+      reads(h, 0, errors(1), errors(3));
+      h.restart("crash");
+      reads(h, 3, errors(3));
+      expect(h.now()).toEqual([expect.objectContaining({ beganAtS: S0 + 30, figure: 2 })]);
+      h.restart("crash");
+      reads(h, 5, errors(7), ...same(HOUR - 1, 7));
+      expect(h.now()).toEqual([expect.objectContaining({ beganAtS: S0 + 30, figure: 6 })]);
+      reads(h, 5 + HOUR, errors(7));
+      expect(h.now()).toEqual([]);
+      // Growth nobody watched is one too, as is the end of an hour that passed meanwhile.
+      h.restart();
+      reads(h, 200, errors(8));
+      expect(h.now()).toEqual([expect.objectContaining({ figure: 1 })]);
+      h.restart();
+      reads(h, 200 + 2 * HOUR, errors(8));
+      expect(h.now()).toEqual([]);
+      expect(h.query(86_400).concerns.at(-1)).toMatchObject({ endedUnseen: true, figure: 1 });
+    });
+  });
+
+  test("a sensor from 5 degrees under its limit on, until it is below that; the highest is told", () => {
+    const h = setup();
+    reads(h, 0, { temperatures: [sensor(74.9), sensor(99, null, "nvme-nvme1")] });
+    expect(h.now()).toEqual([]);
+    reads(h, 1, { temperatures: [sensor(75)] }, { temperatures: [sensor(78)] }, { temperatures: [sensor(null)] }, { temperatures: [sensor(75)] });
+    expect(h.now()).toEqual([
+      expect.objectContaining({
+        kind: "sensor-hot",
+        subject: { sensor: { id: "nvme-nvme0", name: "NVMe nvme0" } },
+        beganAtS: S0 + 30,
+        figure: 78,
+      }),
+    ]);
+    reads(h, 5, { temperatures: [sensor(74.9)] });
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns[0]).toMatchObject({ endedAtS: S0 + 150, endedUnseen: false, figure: 78 });
+  });
+
+  test("a sensor that has no figure for ten reads is no longer told as hot", () => {
+    const h = setup();
+    reads(h, 0, { temperatures: [sensor(79)] }, ...Array.from({ length: 9 }, () => ({ temperatures: [sensor(null)] })));
+    expect(h.kinds()).toEqual(["sensor-hot"]);
+    reads(h, 10, { temperatures: [] });
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns[0]).toMatchObject({ endedAtS: S0 + 300, endedUnseen: true });
+  });
+
+  test("memory pressure: three reads in a row from 10 percent on, until three in a row are under it", () => {
+    const h = setup();
+    reads(h, 0, waits(10), waits(12), waits(9.99), waits(10), waits(11));
+    expect(h.now()).toEqual([]);
+    reads(h, 5, waits(10));
+    expect(h.now()).toEqual([
+      expect.objectContaining({ kind: "memory-pressure", subject: {}, beganAtS: S0 + 90, figure: 11 }),
+    ]);
+    reads(h, 6, waits(40), waits(9), waits(9), waits(10), waits(9), waits(9));
+    expect(h.kinds()).toEqual(["memory-pressure"]);
+    reads(h, 12, waits(0));
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns[0]).toMatchObject({ endedAtS: S0 + 300, endedUnseen: false, figure: 40 });
+  });
+
+  test("the pressure of the processors and of the disks is never a concern", () => {
+    const h = setup();
+    reads(h, 0, ...Array.from({ length: 6 }, () => waits(0)));
+    expect(h.now()).toEqual([]);
+  });
+
+  test("a restart: what still holds goes on as the same row, what does not ended unseen", () => {
+    const h = setup();
+    const bad = { arrays: [raid(1)], temperatures: [sensor(79)], ...errors(0, 2), ...waits(20) };
+    reads(h, 0, bad, bad, bad);
+    const before = h.now();
+    expect(h.kinds().sort()).toEqual(["array-degraded", "memory-pressure", "memory-uncorrected", "sensor-hot"]);
+    h.restart("crash");
+    h.server(3 * READS);
+    expect(h.now()).toEqual(before);
+    reads(h, 4, bad);
+    expect(h.now()).toEqual(before);
+    h.restart();
+    reads(h, 10, { arrays: [raid(0)], temperatures: [sensor(50)] });
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns.map(({ endedAtS, endedUnseen }) => [endedAtS, endedUnseen])).toEqual(
+      before.map(() => [S0 + 300, true]),
+    );
+    expect(h.store().openConcerns()).toEqual([]);
+  });
+
+  test("what is not read any more is closed as unseen", () => {
+    const h = setup();
+    reads(h, 0, errors(1), { arrays: [raid(1)], ...errors(2, 1) });
+    h.drop(MINUTE, ["array-degraded", "memory-uncorrected", "memory-corrected"]);
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns.map(({ endedUnseen }) => endedUnseen)).toEqual([true, true, true]);
   });
 });
 

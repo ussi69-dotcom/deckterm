@@ -166,8 +166,8 @@ function standInReader(endsAfterMs: number | null | "fails"): string {
 function tellingMonitor(): string {
   return replacing("host-monitor", "createHostMonitor", `
     export const createHostMonitor = (options) => {
-      const { mode, engines, groups } = options;
-      console.log("[monitor] " + JSON.stringify({ mode, engines, groups }));
+      const { mode, engines, groups, health } = options;
+      console.log("[monitor] " + JSON.stringify({ mode, engines, groups, health }));
       return replacedByTest(options);
     };`);
 }
@@ -375,12 +375,16 @@ test("a second signal while the card reader ends exits at once; the reader was a
   expect(Date.now() - secondAt).toBeLessThan(2000);
 }, 60_000);
 
-test("the switches for the engines and for who uses the server reach the host monitor, each its own", async () => {
+test("the switches for the engines, for who uses the server and for its health reach the host monitor, each its own", async () => {
   for (const [settings, made] of [
-    [{}, { mode: "off", engines: "off", groups: "auto" }],
+    [{}, { mode: "off", engines: "off", groups: "auto", health: "auto" }],
     [
       { DECKTERM_HOST_MONITOR_ENGINES: "auto", DECKTERM_HOST_MONITOR_GROUPS: "off" },
-      { mode: "off", engines: "auto", groups: "off" },
+      { mode: "off", engines: "auto", groups: "off", health: "auto" },
+    ],
+    [
+      { DECKTERM_HOST_MONITOR_HEALTH: "off" },
+      { mode: "off", engines: "off", groups: "auto", health: "off" },
     ],
   ] as const) {
     const h = await startChild({ tmux: false, graceMs: 1000, tellMonitor: true, settings });

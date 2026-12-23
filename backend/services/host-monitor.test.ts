@@ -7,6 +7,7 @@ import type {
   GpuReading,
   HostFlows,
   HostGroup,
+  HostHealth,
   HostHolder,
   HostHolders,
   HostReading,
@@ -31,6 +32,7 @@ import {
 } from "./host-monitor";
 import { createFlowReader } from "./host-monitor-disks";
 import { createGroupReader, groupFamily, type GroupReader, type GroupReading } from "./host-monitor-groups";
+import { createHostHealthReader } from "./host-monitor-health";
 import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
@@ -41,14 +43,16 @@ import {
   syntheticFlows,
   syntheticGpuReadings,
   syntheticGroups,
+  syntheticHealth,
   syntheticHolders,
   syntheticHost,
   syntheticVolumes,
 } from "./host-monitor-synthetic";
 
 // "auto" is only ever used here with a provider of the test's own (or null) and
-// with readers of its own for the disks, the network and the control groups, so that
-// no test looks for a real card or reads the machine's mounts, counters and groups.
+// with readers of its own for the disks, the network, the control groups and the health,
+// so that no test looks for a real card or reads the machine's mounts, counters, groups
+// and sensors.
 
 const T0 = 1_800_000_000_000;
 const INTERVAL = 5_000;
@@ -173,6 +177,7 @@ function setup(over: Partial<Parameters<typeof createHostMonitor>[0]> = {}) {
       readFlows: () => NO_FLOWS,
       readVolumes: async () => null,
       createGroups: () => async () => null,
+      createHealth: () => ({ read: () => new Promise(() => {}) }),
       logFailure: (tag, message) => failures.push(`${tag}: ${message}`),
       ...clock.deps,
       ...over,
@@ -1797,6 +1802,8 @@ describe("the disks and the network", () => {
       createFlows: real,
       readVolumes: real,
       createGroups: real,
+      health: "auto",
+      createHealth: real,
     });
     await h.monitor.start();
     expect(h.summary().volumes).toEqual(syntheticVolumes(T0));
@@ -2200,6 +2207,263 @@ describe("who uses the server", () => {
     const line = values(h, "group.account-dev.cpu", 1_200);
     expect(Math.max(...line)).toBeGreaterThan(8);
     expect(line.filter((value) => value > 7).length).toBeLessThan(line.length / 10);
+    await h.monitor.stop();
+  });
+});
+
+describe("the server's health", () => {
+  const MINUTE = 60_000;
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const hot = (id: string, kind: "cpu" | "nvme" | "nic" | "other", celsius: number | null) => ({
+    id, kind, name: id, celsius, limitC: 100,
+  });
+  const reading = (atMs: number, over: Partial<HostHealth> = {}): HostHealth => ({
+    atMs,
+    incomplete: false,
+    temperatures: [hot("cpu-0", "cpu", 50), hot("cpu-1", "cpu", 61.5), hot("nvme-nvme0", "nvme", 40), hot("other-example-0", "other", 90)],
+    arrays: [],
+    memoryErrors: { corrected: 0, uncorrected: 0 },
+    pressure: { cpu: { some: 12.5 }, memory: { some: 2, full: 1 }, io: { some: 4, full: null } },
+    ...over,
+  });
+  /** The reader as a stand-in. */
+  function healthAt(over: () => Partial<HostHealth> = () => ({})) {
+    const readAt: number[] = [];
+    const everyMs: Array<number | undefined> = [];
+    const createHealth: typeof createHostHealthReader = (opts = {}) => {
+      everyMs.push(opts.everyMs);
+      return {
+        read: async () => {
+          const atMs = opts.now!();
+          readAt.push(atMs - T0);
+          return reading(atMs, over());
+        },
+      };
+    };
+    return { createHealth, readAt, everyMs };
+  }
+  async function pass(h: ReturnType<typeof setup>, ms: number, step = INTERVAL) {
+    for (let left = ms; left > 0; left -= step) {
+      h.clock.advance(Math.min(left, step));
+      await turn();
+    }
+  }
+  const values = (h: ReturnType<typeof setup>, key: string, rangeS = 600) =>
+    h.monitor.history([key], rangeS).series[0]!.avg.filter((value) => value !== null);
+  const real = () => {
+    throw new Error("not to be read");
+  };
+
+  test("switched off nothing is read or recorded, whatever the mode; so it is unless asked for", async () => {
+    for (const [i, over] of ([{ health: "off" }, {}, { health: "off", mode: "synthetic", gpuProvider: undefined }] as const).entries()) {
+      const h = setup({ createHealth: real, stateDir: join(stateDir, String(i)), ...over });
+      await h.monitor.start();
+      await pass(h, MINUTE);
+      expect(h.summary().health).toBeNull();
+      expect(values(h, "health.temp.cpu")).toEqual([]);
+      expect(h.failures).toEqual([]);
+      await h.monitor.stop();
+    }
+  });
+
+  test("with the sampler, every 30 seconds and with every sample at most, beside the groups or alone", async () => {
+    for (const [intervalMs, everyMs] of [[1_000, 30_000], [4_000, 32_000], [5_000, 30_000], [7_000, 35_000], [60_000, 60_000]] as const) {
+      for (const groups of ["off", "auto"] as const) {
+        const reader = healthAt();
+        const h = setup({ intervalMs, stateDir: join(stateDir, groups + intervalMs), health: "auto", groups, createHealth: reader.createHealth });
+        await h.monitor.start();
+        await pass(h, 3 * everyMs, intervalMs);
+        expect([intervalMs, reader.readAt]).toEqual([intervalMs, [0, everyMs, 2 * everyMs, 3 * everyMs]]);
+        expect(reader.everyMs).toEqual([everyMs]);
+        await h.monitor.stop();
+        expect(h.clock.timers.size).toBe(0);
+      }
+    }
+  });
+
+  test("told as soon as it was read, until it is older than three intervals; not from the future", async () => {
+    let answers = true;
+    let backMs = 0;
+    const h: ReturnType<typeof setup> = setup({
+      health: "auto",
+      now: () => h.clock.deps.now() - backMs,
+      createHealth: (opts) => ({ read: () => (answers ? Promise.resolve(reading(opts!.now!())) : new Promise(() => {})) }),
+    });
+    const starting = h.monitor.start();
+    expect(h.summary().health).toBeNull();
+    await starting;
+    await turn();
+    expect(h.summary().health).toEqual(reading(T0));
+    backMs = 1;
+    expect(h.summary().health).toBeNull();
+    backMs = 0;
+    answers = false;
+    await pass(h, 90_000);
+    expect(h.summary().health).toEqual(reading(T0));
+    h.clock.advance(1);
+    expect(h.summary().health).toBeNull();
+    expect(h.failures).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("eight lines: the hottest of a kind and the pressure; none of what is not known or not there", async () => {
+    let over: Partial<HostHealth> = {};
+    const h = setup({ health: "auto", createHealth: healthAt(() => over).createHealth });
+    await h.monitor.start();
+    await turn();
+    const keys = [
+      ...["cpu", "nvme", "nic"].map((kind) => `health.temp.${kind}`),
+      ...["cpu.some", "memory.some", "memory.full", "io.some", "io.full"].map((name) => `health.pressure.${name}`),
+    ];
+    const lines = () => Object.fromEntries(keys.map((key) => [key, [...new Set(values(h, key))]]));
+    const first = {
+      "health.temp.cpu": [61.5],
+      "health.temp.nvme": [40],
+      "health.temp.nic": [],
+      "health.pressure.cpu.some": [12.5],
+      "health.pressure.memory.some": [2],
+      "health.pressure.memory.full": [1],
+      "health.pressure.io.some": [4],
+      "health.pressure.io.full": [],
+    };
+    expect(lines()).toEqual(first);
+    const { series } = h.monitor.history(keys, 600);
+    expect(series.map(({ kind, top, limit }) => `${kind} ${top} ${limit}`)).toEqual([
+      ...keys.slice(0, 3).map(() => "celsius null null"),
+      ...keys.slice(3).map(() => "percent 100 null"),
+    ]);
+    over = { temperatures: [hot("cpu-0", "cpu", null), hot("cpu-1", "cpu", 55), hot("nic-0", "nic", null)], pressure: null };
+    await pass(h, 30_000);
+    expect(lines()).toEqual({ ...first, "health.temp.cpu": [61.5, 55] });
+    await h.monitor.stop();
+    const file = createHostMonitorStore({ dir: stateDir, intervalMs: INTERVAL });
+    expect(file.seriesKeys("health.").sort()).toEqual(keys.filter((key) => first[key as keyof typeof first].length > 0).sort());
+    file.close();
+  });
+
+  test("their lines have no holes, in the samples and in the minutes, whatever the interval", async () => {
+    for (const intervalMs of [1_000, 7_000, 25_000, 60_000]) {
+      const h = setup({ intervalMs, stateDir: join(stateDir, String(intervalMs)), health: "auto", createHealth: healthAt().createHealth });
+      h.clock.advance(17_300);
+      await h.monitor.start();
+      await pass(h, 30 * MINUTE, intervalMs);
+      for (const rangeS of [900, 2 * 3_600]) {
+        const { avg } = h.monitor.history(["health.temp.cpu"], rangeS).series[0]!;
+        const drawn = avg.slice(avg.findIndex((value) => value !== null), -1);
+        expect(drawn.length).toBeGreaterThan(10);
+        expect([intervalMs, rangeS, drawn.filter((value) => value !== 61.5)]).toEqual([intervalMs, rangeS, []]);
+      }
+      await h.monitor.stop();
+    }
+  });
+
+  test("what comes back after a stop is neither told nor written; every start has a reader of its own", async () => {
+    const releases: Array<(value: HostHealth) => void> = [];
+    let readers = 0;
+    const h = setup({
+      health: "auto",
+      createHealth: () => {
+        readers++;
+        return { read: () => new Promise((resolve) => releases.push(resolve)) };
+      },
+    });
+    await h.monitor.start();
+    await h.monitor.stop();
+    releases[0]!(reading(T0, { memoryErrors: { corrected: 0, uncorrected: 1 } }));
+    await turn();
+    expect(h.summary().health).toBeNull();
+    await h.monitor.start();
+    await turn();
+    expect([readers, releases.length, h.summary().health]).toEqual([2, 2, null]);
+    releases[1]!(reading(T0));
+    await turn();
+    expect(h.summary().health).not.toBeNull();
+    expect(h.monitor.events(3_600).concerns).toEqual([]);
+    await h.monitor.stop();
+    expect(h.summary().health).toBeNull();
+    expect(h.failures).toEqual([]);
+  });
+
+  test("a reader that fails takes nothing else away, and the log does not repeat its text", async () => {
+    const said: unknown[][] = [];
+    const h = setup({
+      health: "auto",
+      createHealth: () => ({ read: () => Promise.reject(new Error("no such folder: md0")) }),
+      logFailure: (...args) => said.push(args),
+    });
+    await h.monitor.start();
+    await turn();
+    expect(h.summary()).toMatchObject({ health: null, host: HOST });
+    expect(said).toEqual([["host-monitor", "the server's health could not be read"]]);
+    await h.monitor.stop();
+  });
+
+  test("the pause of the cards does not touch it", async () => {
+    const reader = healthAt();
+    const h = setup({ gpuProvider: fakeProvider().provider, health: "auto", createHealth: reader.createHealth });
+    await h.monitor.start();
+    await h.monitor.setQuiet(true);
+    await pass(h, MINUTE);
+    expect(reader.readAt).toEqual([0, 30_000, MINUTE]);
+    expect(h.summary()).toMatchObject({ quietState: "on", health: { atMs: T0 + MINUTE } });
+    await h.monitor.stop();
+  });
+
+  test("what needs a look is told, also by an interval that is not the usual one, and is closed where it is no longer read", async () => {
+    const array = { name: "md0", level: "raid1", devices: 2, missing: 1, running: true, action: "idle", progress: null };
+    const over = { arrays: [array], pressure: { ...reading(T0).pressure!, memory: { some: 40, full: 30 } } };
+    const h = setup({ intervalMs: 60_000, health: "auto", createHealth: healthAt(() => over).createHealth });
+    await h.monitor.start();
+    await turn();
+    await pass(h, 2 * MINUTE, 60_000);
+    const kinds = () => h.summary().watch?.concerns.map(({ kind }) => kind);
+    expect(kinds()).toEqual(["array-degraded", "memory-pressure"]);
+    await h.monitor.stop();
+    const off = setup({ health: "off" });
+    await off.monitor.start();
+    expect(off.summary().watch?.concerns ?? []).toEqual([]);
+    // Both began in the same second.
+    expect(off.monitor.events(3_600).concerns.map(({ kind, endedUnseen }) => `${kind} ${endedUnseen}`).sort()).toEqual([
+      "array-degraded true",
+      "memory-pressure true",
+    ]);
+    await off.monitor.stop();
+  });
+
+  test("the reader of the machine is one for a folder of the test's own here: what it reads is what is told", async () => {
+    const root = join(stateDir, "root");
+    const put = (path: string, text: string) => {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    };
+    put("sys/class/hwmon/hwmon0/name", "k10temp\n");
+    put("sys/class/hwmon/hwmon0/temp1_input", "48500\n");
+    mkdirSync(join(root, "sys/block"));
+    const h = setup({ health: "auto", createHealth: (opts) => createHostHealthReader({ ...opts, root }) });
+    await h.monitor.start();
+    for (let i = 0; i < 400 && !h.summary().health; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(h.summary().health).toEqual({
+      atMs: T0,
+      incomplete: false,
+      temperatures: [{ id: "cpu-0", kind: "cpu", name: "CPU 1", celsius: 48.5, limitC: null }],
+      arrays: [],
+      memoryErrors: null,
+      pressure: null,
+    });
+    await h.monitor.stop();
+  });
+
+  test("the example server has a health of its own, and lines for it", async () => {
+    const h = setup({ mode: "synthetic", gpuProvider: undefined, health: "auto", createHealth: real });
+    await h.monitor.start();
+    expect(h.summary().health).toEqual(syntheticHealth(T0));
+    h.clock.advance(20 * MINUTE);
+    expect(h.summary().health).toEqual(syntheticHealth(T0 + 20 * MINUTE));
+    for (const key of ["health.temp.cpu", "health.temp.nvme", "health.temp.nic", "health.pressure.io.some"]) {
+      expect(values(h, key, 1_200).length).toBeGreaterThan(20);
+    }
+    expect(h.monitor.events(3_600).concerns.filter(({ kind }) => kind !== "card-hot")).toEqual([]);
+    expect(h.failures).toEqual([]);
     await h.monitor.stop();
   });
 });
