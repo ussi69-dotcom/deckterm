@@ -650,7 +650,7 @@ class GitScmViewController {
               <button type="button" class="ide-scm-file-action" data-file-action="accept-incoming" title="Accept Incoming (keep theirs)">⇨</button>
               <button type="button" class="ide-scm-file-action" data-file-action="accept-both" title="Accept Both">⇹</button>`
       : `
-              <span class="ide-scm-merge-hint" title="Binary conflicts and files over the editor size limit resolve in the terminal">resolve in terminal</span>`;
+              <span class="ide-scm-merge-hint" title="Resolve by hand: a binary file, a file over the editor size limit, or a conflict with a line that looks like one of Git's own marker lines">resolve in terminal</span>`;
     return `
             <div class="ide-scm-file ide-scm-merge-file" role="listitem" tabindex="0" aria-label="${this.esc(`${fileName}, conflict${dir ? `, in ${dir}` : ""}`)}" data-path="${this.esc(file.path)}" data-section="merge">
               <span class="ide-scm-file-label" title="${this.esc(file.path)}"><span class="ide-scm-file-name ${colorClass}">${this.esc(fileName)}</span>${dir ? `<span class="ide-scm-file-dir">${this.esc(dir)}</span>` : ""}</span>

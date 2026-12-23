@@ -7,7 +7,7 @@ import {
 } from "./git-readonly";
 import { rmSync } from "node:fs";
 import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   bootstrapFirstAdmin,
   initializeFoundationState,
@@ -2668,4 +2668,232 @@ test("runGit never reports success for an output that did not end", async () => 
   const big = gitCallResult({ ...base, code: 143, tooLarge: true, stdoutEnded: false, stderrEnded: false }, 10_000);
   expect(big.ok).toBe(false);
   expect(big.stderr).toBe("git wrote more than 64 MiB and was stopped");
+});
+
+// ── File names that git would read as a pattern ──
+// Git reads a path after "--" as a pattern: "[ab].txt" also matches a.txt and
+// b.txt, and "*" matches every file. A path of a request names one file or
+// folder, so the routes must act on exactly that one.
+
+// A repository with `files` committed, each holding "committed\n".
+async function patternRepo(name: string, files: string[]): Promise<string> {
+  const { mkdir } = await import("node:fs/promises");
+  const top = join(allowedRoot, name);
+  await git(allowedRoot, "init", "-b", "main", name);
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  for (const file of files) {
+    await mkdir(dirname(join(top, file)), { recursive: true });
+    await writeFile(join(top, file), "committed\n");
+  }
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "initial");
+  return top;
+}
+
+async function changeFiles(top: string, files: string[]): Promise<void> {
+  for (const file of files) await writeFile(join(top, file), "changed\n");
+}
+
+async function stagedNames(top: string): Promise<string[]> {
+  return (await git(top, "diff", "--cached", "--name-only", "-z"))
+    .split("\0")
+    .filter(Boolean)
+    .sort();
+}
+
+const BRACKET_FILES = ["[ab].txt", "a.txt", "b.txt"];
+
+test("discard of a tracked name with brackets restores only that file", async () => {
+  const top = await patternRepo("pattern-discard", BRACKET_FILES);
+  await changeFiles(top, BRACKET_FILES);
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["[ab].txt"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as any).discarded).toEqual({
+    tracked: ["[ab].txt"],
+    untracked: [],
+  });
+  expect(await readFile(join(top, "[ab].txt"), "utf8")).toBe("committed\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+  expect(await readFile(join(top, "b.txt"), "utf8")).toBe("changed\n");
+});
+
+test("discard of an untracked name with brackets removes only that file", async () => {
+  const top = await patternRepo("pattern-clean", ["kept.txt"]);
+  await changeFiles(top, ["[cd].txt", "c.txt", "d.txt"]);
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["[cd].txt"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as any).discarded).toEqual({
+    tracked: [],
+    untracked: ["[cd].txt"],
+  });
+  expect(await Bun.file(join(top, "[cd].txt")).exists()).toBe(false);
+  expect(await Bun.file(join(top, "c.txt")).exists()).toBe(true);
+  expect(await Bun.file(join(top, "d.txt")).exists()).toBe(true);
+});
+
+test("discard of a file named with one star restores only that file", async () => {
+  const files = ["*", "a.txt", "sub/b.txt"];
+  const top = await patternRepo("pattern-star", files);
+  await changeFiles(top, files);
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["*"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as any).discarded).toEqual({
+    tracked: ["*"],
+    untracked: [],
+  });
+  expect(await readFile(join(top, "*"), "utf8")).toBe("committed\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+  expect(await readFile(join(top, "sub/b.txt"), "utf8")).toBe("changed\n");
+});
+
+test("stage of a name with brackets stages only that file", async () => {
+  const top = await patternRepo("pattern-stage", BRACKET_FILES);
+  await changeFiles(top, BRACKET_FILES);
+  const res = await post("/api/git/stage", { cwd: top, paths: ["[ab].txt"] });
+  expect(res.status).toBe(200);
+  expect(await stagedNames(top)).toEqual(["[ab].txt"]);
+});
+
+test("unstage of a name with brackets leaves the other files staged", async () => {
+  const top = await patternRepo("pattern-unstage", BRACKET_FILES);
+  await changeFiles(top, BRACKET_FILES);
+  await git(top, "add", ".");
+  const res = await post("/api/git/unstage", { cwd: top, paths: ["[ab].txt"] });
+  expect(res.status).toBe(200);
+  expect(await stagedNames(top)).toEqual(["a.txt", "b.txt"]);
+});
+
+test("the resolve's stage step of a name with brackets stages only that file", async () => {
+  const top = await patternRepo("pattern-resolve", BRACKET_FILES);
+  await changeFiles(top, BRACKET_FILES);
+  const res = await post("/api/git/resolve-stage", {
+    cwd: top,
+    paths: ["[ab].txt"],
+    resolution: "ours",
+  });
+  expect(res.status).toBe(200);
+  expect(await stagedNames(top)).toEqual(["[ab].txt"]);
+});
+
+test("the working, staged and commit diffs of a name with brackets show only that file", async () => {
+  const top = await patternRepo("pattern-diff", BRACKET_FILES);
+  // The files a diff shows, from its "diff --git a/<name> b/<name>" lines.
+  const shown = async (params: Record<string, string>) => {
+    const res = await getGit("/api/git/diff", {
+      cwd: top,
+      path: "[ab].txt",
+      ...params,
+    });
+    expect(res.status).toBe(200);
+    return [
+      ...((await res.json()) as any).diff.matchAll(/^diff --git a\/(.+) b\//gm),
+    ].map((m) => m[1]);
+  };
+  await changeFiles(top, BRACKET_FILES);
+  const working = await shown({});
+  await git(top, "add", ".");
+  const staged = await shown({ staged: "1" });
+  await git(top, "commit", "-m", "change all");
+  const commit = await shown({ commit: "HEAD" });
+  expect({ working, staged, commit }).toEqual({
+    working: ["[ab].txt"],
+    staged: ["[ab].txt"],
+    commit: ["[ab].txt"],
+  });
+});
+
+test("the diff of an untracked name with brackets shows that file, not a staged neighbour", async () => {
+  // A staged c.txt has no working diff, but a pattern would list it first in
+  // the status that decides whether the asked file is untracked.
+  const top = await patternRepo("pattern-diff-untracked", ["c.txt"]);
+  await changeFiles(top, ["c.txt"]);
+  await git(top, "add", "c.txt");
+  await writeFile(join(top, "[cd].txt"), "fresh\n");
+  const res = await getGit("/api/git/diff", { cwd: top, path: "[cd].txt" });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as any).diff).toContain("+fresh");
+});
+
+test("the history of a name with brackets lists only the commits of that file", async () => {
+  const top = await patternRepo("pattern-history", BRACKET_FILES);
+  await changeFiles(top, ["[ab].txt"]);
+  await git(top, "commit", "-am", "brackets only");
+  await changeFiles(top, ["a.txt"]);
+  await git(top, "commit", "-am", "a only");
+  expect(await historyOf(top, "[ab].txt")).toEqual(["brackets only", "initial"]);
+});
+
+test("a folder path and \".\" still cover every file below them", async () => {
+  const files = ["[slug]/deep/page.js", "[slug]/page.js", "s/page.js"];
+  const top = await patternRepo("pattern-folder", files);
+  await changeFiles(top, files);
+  expect(
+    (await post("/api/git/stage", { cwd: top, paths: ["[slug]"] })).status,
+  ).toBe(200);
+  expect(await stagedNames(top)).toEqual(files.slice(0, 2));
+  // "." is the whole folder git starts in.
+  expect((await post("/api/git/stage", { cwd: top, paths: ["."] })).status).toBe(200);
+  expect(await stagedNames(top)).toEqual(files);
+});
+
+test("a repository inside the repository is staged by the name with a slash that status lists", async () => {
+  const top = await patternRepo("pattern-nested", ["a.txt"]);
+  await git(top, "init", "-b", "main", "[n]");
+  const nested = join(top, "[n]");
+  await git(nested, "config", "user.email", "test@deckterm.local");
+  await git(nested, "config", "user.name", "DeckTerm Test");
+  await git(nested, "commit", "--allow-empty", "-m", "nested");
+  await changeFiles(top, ["a.txt"]);
+  const status = await getGit("/api/git/status", { cwd: top });
+  const listed = ((await status.json()) as any).files.map((f: any) => f.path);
+  expect(listed).toContain("[n]/");
+  const res = await post("/api/git/stage", { cwd: top, paths: ["[n]/"] });
+  expect(res.status).toBe(200);
+  expect(await stagedNames(top)).toEqual(["[n]"]);
+});
+
+test("an empty path is refused by git and never means every file", async () => {
+  // git refuses an empty path, but reads ":(literal)" with nothing after it
+  // as the whole folder, so an empty path must reach git unmarked.
+  const top = await patternRepo("pattern-empty", ["a.txt", "b.txt"]);
+  await changeFiles(top, ["a.txt", "b.txt"]);
+  await git(top, "add", "b.txt");
+  for (const route of ["stage", "resolve-stage", "unstage", "discard"]) {
+    const res = await post(`/api/git/${route}`, {
+      cwd: top,
+      paths: [""],
+      confirm: true,
+      resolution: "ours",
+    });
+    expect([route, res.status]).toEqual([route, 400]);
+  }
+  expect(await stagedNames(top)).toEqual(["b.txt"]);
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+});
+
+test("gitPathspecs marks paths for a direct git call and leaves a brokered call's paths alone", async () => {
+  const { gitPathspecs } = (await import("./server")) as any;
+  const paths = ["[ab].txt", "*", ":top.txt", "."];
+  expect(gitPathspecs("legacy", paths)).toEqual([
+    ":(literal)[ab].txt",
+    ":(literal)*",
+    ":(literal):top.txt",
+    ":(literal).",
+  ]);
+  expect(gitPathspecs("brokered", paths)).toEqual(paths);
+  // What is not a path stays as it is, for git or runGit to refuse.
+  expect(gitPathspecs("legacy", ["", null])).toEqual(["", null]);
 });

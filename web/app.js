@@ -5165,8 +5165,8 @@ class GitManager {
       const resolved = resolver ? resolver(getData.content, mode) : null;
       if (!resolved || !resolved.ok) {
         const message =
-          resolved?.error ||
-          "Could not parse conflict markers — resolve in the terminal";
+          resolved?.message ||
+          "This conflict cannot be resolved with a button. Open the file and resolve it by hand.";
         this.showCommitStatus(message, "error");
         return { ok: false, error: message };
       }
@@ -6879,6 +6879,17 @@ class TerminalManager {
         this.recordPaletteFileOpen(path);
         this.handleExplorerOpenFile(path, intent);
       };
+      // A reload or a closed browser tab would drop unsaved editor text, so the
+      // browser asks first. With nothing unsaved the page is left as usual.
+      window.addEventListener("beforeunload", (event) => {
+        const unsaved = window.FileEditorModule.hasUnsavedEditorText(
+          this.fileEditor.dirty,
+          this.editorTabHandles?.values(),
+        );
+        if (!unsaved) return;
+        event.preventDefault();
+        event.returnValue = "";
+      });
     }
     platformDetector.onChange(() => {
       this.renderActionSurfaces();
@@ -17310,9 +17321,10 @@ class TerminalManager {
 
   async openFileInEditor(path) {
     if (!this.fileEditor) return;
-    await this.fileEditor.open(path);
-    // open() bails on binary files and fetch errors — only window a visible
-    // editor.
+    // open() returns false when the file is not shown (a binary file, a fetch
+    // error, or the person kept the unsaved text of the open file). The editor
+    // then keeps the file, title and window it had.
+    if (!(await this.fileEditor.open(path))) return;
     const modal = document.getElementById("file-editor-modal");
     if (!modal || modal.classList.contains("hidden")) return;
     if (this.isWindowedSurfaces()) {

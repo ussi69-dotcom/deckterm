@@ -7225,6 +7225,29 @@ export function gitCallResult(
   return { ok: result.code === 0, stderr: gitStderr };
 }
 
+/**
+ * The paths of a request as runGit's arguments after "--". Git reads such an
+ * argument as a pattern: "[ab].txt" also matches a.txt, "*" every file. A path
+ * of a request names exactly one file or folder, so a direct call marks each
+ * one with git's own ":(literal)"; a folder still covers everything below it.
+ * GIT_LITERAL_PATHSPECS in git's environment would do the same, but a write
+ * runs the person's hooks, which inherit it: a hook's own '*.ts' would then
+ * match nothing. The root helper runs git without hooks and with that variable
+ * set, and git then takes the mark for a part of the name, so the paths of a
+ * brokered call stay as they are. An empty path stays unmarked: git refuses
+ * it, but reads a mark with nothing after it as the whole folder. A value that
+ * is not a string stays as it is too, and runGit fails on it.
+ */
+export function gitPathspecs(
+  kind: FsExecutorContext["kind"],
+  paths: string[],
+): string[] {
+  if (kind === "brokered") return paths;
+  return paths.map((path) =>
+    typeof path === "string" && path !== "" ? `:(literal)${path}` : path,
+  );
+}
+
 export function setGitCallSeamsForTests(seams: {
   networkTimeoutMs?: number;
   onGitGroup?: (pgid: number) => void;
@@ -18777,7 +18800,7 @@ export function createWebApp(
       }
 
       if (path) {
-        args.push("--", path);
+        args.push("--", ...gitPathspecs(g.git.ctx.kind, [path]));
       }
 
       const { output, stderr, code: exitCode } = await runGit(g.git, args);
@@ -18816,7 +18839,7 @@ export function createWebApp(
           "status",
           "--porcelain",
           "--",
-          path,
+          ...gitPathspecs(g.git.ctx.kind, [path]),
         ]);
         const statusOut = statusRes.output;
         const statusExit = statusRes.code;
@@ -18888,7 +18911,11 @@ export function createWebApp(
   > {
     const top = await gitCwdAtTop(git, seenTop);
     if (!top.at) return { ok: false, refused: top.reason };
-    const result = await runGit(top.at, ["add", "--", ...paths]);
+    const result = await runGit(top.at, [
+      "add",
+      "--",
+      ...gitPathspecs(top.at.ctx.kind, paths),
+    ]);
     if (!result.ok) {
       return { ok: false, message: result.stderr.trim() };
     }
@@ -19066,7 +19093,7 @@ export function createWebApp(
         "restore",
         "--staged",
         "--",
-        ...paths,
+        ...gitPathspecs(top.at.ctx.kind, paths),
       ]);
       if (!result.ok) {
         await unstageChange.failed();
@@ -19225,7 +19252,7 @@ export function createWebApp(
         "--graph",
         "--",
       ];
-      if (path) args.push(path);
+      if (path) args.push(...gitPathspecs(g.git.ctx.kind, [path]));
       const { output } = await runGit(g.git, args);
 
       const commits = output
@@ -19519,7 +19546,7 @@ export function createWebApp(
       "--porcelain",
       "-z",
       "--",
-      ...paths,
+      ...gitPathspecs(g.git.ctx.kind, paths),
     ]);
     if (!status.ok) {
       return c.json(
@@ -19548,7 +19575,7 @@ export function createWebApp(
           "restore",
           "--worktree",
           "--",
-          ...tracked,
+          ...gitPathspecs(g.git.ctx.kind, tracked),
         ]);
         if (!res.ok) {
           await discardChange.failed();
@@ -19559,7 +19586,12 @@ export function createWebApp(
         }
       }
       if (untracked.length > 0) {
-        const res = await runGit(g.git, ["clean", "-f", "--", ...untracked]);
+        const res = await runGit(g.git, [
+          "clean",
+          "-f",
+          "--",
+          ...gitPathspecs(g.git.ctx.kind, untracked),
+        ]);
         if (!res.ok) {
           await discardChange.failed();
           return c.json(

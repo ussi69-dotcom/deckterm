@@ -7,6 +7,22 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.18] - 2026-12-23
+
+### Added
+
+- The browser warns before a reload or a closed browser tab drops unsaved text of the file editor. It asks only while the editor window or an editor tab holds unsaved text; otherwise the page is left as before.
+
+### Fixed
+
+- Git panel: Discard, Stage and Unstage on a file whose name holds brackets, `*` or `?` (for example `[id].tsx`) also acted on other files, because git read the name as a pattern. Discarding `[ab].txt` alone also discarded the uncommitted text of `a.txt` and `b.txt`, and the diff and the history of such a file showed its neighbours too. A name now means exactly that file or folder; a folder still covers what is below it.
+- File editor: text typed while a save was running was marked as saved. The unsaved state was cleared, autosave stopped, and closing the file asked nothing, so the newer text could be lost. Now only the text that was sent counts as saved: newer text stays unsaved, autosave takes it up again, and the editor window says "Saved. Newer text is not saved yet."
+- File editor: a second save started while one was running (Ctrl+S twice, or autosave during a manual save) was refused by the server and opened the "The file changed on disk" question about your own save. One save runs at a time now, and newer text is sent once the running save has ended.
+- File editor: the "The file changed on disk" question works on the text the editor holds when the question appears, so text typed in the moment before it is part of what "Keep mine" and "Save mine as a new file" write. Text typed while such a save is on its way stays in the editor, marked as unsaved.
+- Editor window: opening another file while the open one had unsaved text replaced that text without a question. It now asks "Discard unsaved changes?", as closing the window does, and leaves the open file as it was when the answer is no. A file that loads slowly no longer replaces a file opened after it, and no longer brings back an editor window that was closed meanwhile.
+- File editor: when the answer to a save could not be read, the next save went out without the check for changes on disk and could overwrite another change. The editor now keeps the file's last known time, so that save asks first.
+- Git panel, merge conflicts: the Accept buttons took every line that starts with seven `=` for Git's separator line and every line that starts with seven `|` for its base marker. A side that held such a line, for example a heading underline like `==========`, was cut at the wrong place, and the wrong result was saved and staged. Only the exact lines Git writes are markers now. A conflict that can be read in more than one way, for example a side with a line of exactly seven `=`, gets no Accept buttons and is resolved by hand. Accepting a side in a file of several hundred thousand lines no longer fails.
+
 ## [1.0.0-rc.17] - 2026-12-22
 
 ### Added
