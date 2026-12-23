@@ -6,10 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setUserDisabled, setUserRole } from "./services/foundation-state";
 import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
+import { toldGroups } from "./services/host-monitor-groups";
 import {
   SYNTHETIC_CYCLE_MS,
   syntheticEngineFigures,
   syntheticFlows,
+  syntheticGroups,
   syntheticHolders,
   syntheticVolumes,
 } from "./services/host-monitor-synthetic";
@@ -115,6 +117,7 @@ function summaryWith(mayQuiet: boolean): HostSummary {
       atMs: 1_000_000,
       list: [{ id: "root", mount: "/", totalBytes: 100, usedBytes: 40, fillPercent: 42.11 }],
     },
+    groups: null,
     holders: { atMs: 1_000_000, list: [] },
     engines: [],
     mayQuiet,
@@ -451,6 +454,61 @@ describe("with an owner", () => {
         });
       } finally {
         await monitor.stop();
+      }
+    });
+
+    test("who uses the server is told to those who may read, and to nobody else; switched off to nobody", async () => {
+      const at = SYNTHETIC_CYCLE_MS * 1_000 + 10 * 60_000;
+      const start = async (groups: "auto" | "off") => {
+        const monitor = createHostMonitor({
+          mode: "synthetic",
+          groups,
+          intervalMs: 5_000,
+          stateDir: await mkdtemp(join(workDir, "monitor-")),
+          now: () => at,
+        });
+        await monitor.start();
+        setHostMonitorForTests(monitor);
+        return monitor;
+      };
+      const monitor = await start("auto");
+      try {
+        const { list, ...told } = toldGroups(syntheticGroups(at));
+        const containers = syntheticHolders(at).flatMap(({ container }) => container ?? []);
+        expect(containers).toHaveLength(2);
+        expect(list.map((group) => group.label)).toEqual([...containers, "dev", "lab", "web.service", "docker.service"]);
+        const history = () => getHistory("?keys=group.account-dev.cpu,group.containers.mem&rangeS=300");
+        const read = async () => {
+          const { body } = await getSummary();
+          expect(body.groups).toMatchObject({ list, ...told });
+          expect(body.groups.recorded).toEqual([
+            { family: "containers", label: "Containers" },
+            { family: "account-dev", label: "dev" },
+            { family: "account-lab", label: "lab" },
+            { family: "unit-web-service", label: "web.service" },
+            { family: "unit-docker-service", label: "docker.service" },
+          ]);
+          const { series } = (await history()).body;
+          expect(series.map((line: any) => [line.key, line.kind, line.top])).toEqual([
+            ["group.account-dev.cpu", "processors", null],
+            ["group.containers.mem", "bytes", null],
+          ]);
+          for (const { avg } of series) expect(avg.at(-1)).toBeGreaterThan(0);
+        };
+        await read();
+        await actingAs({ role: "admin" }, read);
+        await actingAs({ role: "member" }, async () => {
+          expect((await getSummary()).body).toEqual({ enabled: false });
+          expect((await history()).status).toBe(403);
+        });
+      } finally {
+        await monitor.stop();
+      }
+      const off = await start("off");
+      try {
+        expect((await getSummary()).body.groups).toBeNull();
+      } finally {
+        await off.stop();
       }
     });
 

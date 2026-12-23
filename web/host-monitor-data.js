@@ -124,6 +124,16 @@
     const { size, name } = byteUnit(value);
     return `${short(value / size)} ${name}/s`;
   });
+  // Memory of anything from a small service to the whole server.
+  const sizeText = orMissing((value) => {
+    const { size, name } = byteUnit(value);
+    return `${short(value / size)} ${name}`;
+  });
+  // Processors in use: "0.42", "6.4".
+  const processorsText = orMissing((value) => {
+    if (value > 0 && value < 0.005) return "under 0.01";
+    return value.toFixed(value < 0.995 ? 2 : 1);
+  });
   const secondsText = orMissing((value) => `${value.toFixed(value < 9.995 ? 2 : 1)} s`);
 
   // The format of every kind of series (HostSeriesKind).
@@ -137,6 +147,7 @@
     requests: countText,
     seconds: secondsText,
     bytesPerS: flowText,
+    processors: processorsText,
   };
 
   // An amount of tokens: "950", "12.4 k", "1.2 M".
@@ -245,7 +256,9 @@
   // "summary" (one line for all) or the index of one card. cards: the indexes
   // this host has. ports: the engines' (enginePorts), when engines are read.
   // extras: the panels of extraPanels; volumes: the filesystems with a line.
-  function keysFor({ mode, cards, ports = null, extras = [], volumes = [] }) {
+  // groups: { panel, families }, the chosen one of GROUP_PANELS and the families
+  // the history has, when the server says who uses it.
+  function keysFor({ mode, cards, ports = null, extras = [], volumes = [], groups = null }) {
     const shown = mode === "cards" ? cards : [mode];
     const keysOf = (panel) => {
       if (isServerPanel(panel)) return [panel.series];
@@ -255,6 +268,7 @@
     };
     const keys = Object.fromEntries(PANELS.map((panel) => [panel.series, keysOf(panel)]));
     for (const panel of extras) keys[panel.series] = panel.keys(volumes);
+    if (groups) keys[groups.panel.series] = groups.panel.keys(groups.families);
     if (ports) keys[ENGINE_PANEL.series] = ports.map((port) => `engine.${port}.out`);
     return keys;
   }
@@ -510,9 +524,48 @@
 
   const extraPanels = (summary) => (summary ? EXTRA_PANELS.filter((panel) => panel.told(summary)) : []);
 
+  // Who uses the server: two panels for one place, of which the page shows the one
+  // that is chosen. amountOf: a group's figure the table is sorted by; total: what the
+  // server has of it; ending: of the keys of its lines.
+  const groupPanel = ({ amountOf, total, ending, ...panel }) => ({
+    series: "host.groups",
+    title: "Who uses the server",
+    // The page has groupsSentence in its place.
+    sentence: "",
+    nothing: "No group used enough in this range to be recorded",
+    ...panel,
+    amountOf,
+    total,
+    keys: (families) => families.map((family) => `group.${family}${ending}`),
+    now: (summary) => {
+      const [most] = groupsBy(amountOf, summary);
+      const amount = most ? known(amountOf(most)) : null;
+      return amount === null ? NOT_REPORTED : `Most ${panel.format(amount)} · ${most.label}`;
+    },
+  });
+  const GROUP_PANELS = {
+    processors: groupPanel({
+      choice: "Processors",
+      ending: ".cpu",
+      format: processorsText,
+      axis: (value) => String(Math.round(value * 100) / 100),
+      emptyTop: 1,
+      amountOf: ({ processorsBusy }) => processorsBusy,
+      total: (summary) => summary.groups.processors,
+    }),
+    memory: groupPanel({
+      choice: "Memory",
+      ending: ".mem",
+      format: sizeText,
+      emptyTop: GIB,
+      amountOf: ({ memoryBytes }) => memoryBytes,
+      total: (summary) => summary.host?.memoryTotalBytes,
+    }),
+  };
+
   const isServerPanel = (panel) => panel.series.startsWith("host.");
   const isCardPanel = (panel) => panel.series.startsWith("gpus.");
-  const panelForSeries = (series) => [...PANELS, ENGINE_PANEL, ...EXTRA_PANELS].find((panel) => panel.series === series) ?? null;
+  const panelForSeries = (series) => [...PANELS, ENGINE_PANEL, ...EXTRA_PANELS, ...Object.values(GROUP_PANELS)].find((panel) => panel.series === series) ?? null;
 
   function valueNow(panel, summary, mode) {
     if (!summary) return NOT_REPORTED;
@@ -594,10 +647,12 @@
 
   // The lines of a panel: key, name, look and card (null: not a card's own).
   // title: the name in full, sample: the pattern for the legend, where the mark
-  // does not say it; both only of the engines' lines and of EXTRA_PANELS.
+  // does not say it; both only of the engines' lines, of EXTRA_PANELS and of
+  // GROUP_PANELS.
   function linesOf(panel, { keys, history, summary, runs, volumes }) {
     if (panel === ENGINE_PANEL) return engineLines({ keys, history, summary, runs });
     if (EXTRA_PANELS.includes(panel)) return extraLines(panel, { keys, volumes });
+    if (Object.values(GROUP_PANELS).includes(panel)) return groupLines({ keys, history, summary });
     return keys.map((key) => {
       const card = /^gpu\.(\d+)\./.exec(key);
       let label = "Server";
@@ -610,14 +665,41 @@
   // Lines of the server that no card's look fits: its own colour with the
   // patterns of the set, as an engine's without a holder. More than four take the
   // next colours, so that no two of the volumes look the same.
+  function serverLook(place) {
+    const patterns = patternsFrom([]);
+    const dash = patterns[place % patterns.length];
+    const { token } = [SERVER_STYLE, ...CARD_STYLES][Math.floor(place / patterns.length)];
+    return { style: { ...SERVER_STYLE, token, mark: "", dash }, sample: dashSample(dash) };
+  }
+
   function extraLines(panel, { keys, volumes }) {
     const mounts = new Map(volumes.map((volume) => [volumeKey(volume), volume.mount]));
-    const patterns = patternsFrom([]);
     return keys.map((key, place) => {
       const label = panel.labels?.[key] ?? mounts.get(key) ?? key;
-      const dash = patterns[place % patterns.length];
-      const { token } = [SERVER_STYLE, ...CARD_STYLES][Math.floor(place / patterns.length)];
-      return { key, card: null, label, title: label, style: { ...SERVER_STYLE, token, mark: "", dash }, sample: dashSample(dash) };
+      return { key, card: null, label, title: label, ...serverLook(place) };
+    });
+  }
+
+  // One line per family with something in the range. Its look is that of its place
+  // among all that the history has, so it stays when others come and go. The server
+  // says what it is called; two of one name have their family's.
+  function groupLines({ keys, history, summary }) {
+    const labels = new Map(summary?.groups?.recorded.map(({ family, label }) => [family, label]));
+    const lines = keys
+      .map((key, place) => ({ key, card: null, ...serverLook(place) }))
+      .filter(({ key }) => lineOf(history, key)?.avg.some((value) => known(value) !== null))
+      .map((line) => {
+        const family = line.key.slice(line.key.indexOf(".") + 1, line.key.lastIndexOf("."));
+        const members = groupsNow(summary).filter((group) => group.family === family);
+        const name = labels.get(family) ?? family;
+        const named = members.map(({ label }) => label);
+        const more = named.length - MAX_NAMED;
+        const title = named.slice(0, MAX_NAMED).join("; ") + (more > 0 ? ` and ${more} more` : "");
+        return { ...line, family, name, title: title || name };
+      });
+    return lines.map(({ family, name, ...line }) => {
+      const alone = lines.filter((other) => other.name === name).length === 1;
+      return { ...line, label: alone ? name : family };
     });
   }
 
@@ -670,13 +752,16 @@
   function chartInput(panel, { keys, history, summary, runs = null, volumes = [], mode, highlighted = null, top = null }) {
     const { min: yMin, max } = axisFor(panel, { summary, mode });
     const nextTop = max === null ? automaticTop(panel, { keys, history, summary, mode, top }) : null;
-    const yMax = max ?? nextTop ?? EMPTY_TOPS[panel.series];
+    const yMax = max ?? nextTop ?? panel.emptyTop ?? EMPTY_TOPS[panel.series];
     // Memory is drawn in GiB, so that the axis is labelled at round GiB; bytes
-    // per second in the unit of the top, which all labels then have.
-    const flow = panel.format === flowText ? byteUnit(yMax) : null;
-    const unit = flow?.size ?? (panel.format === bytesText ? GIB : 1);
+    // per second and what the groups hold in the unit of the top, which all labels
+    // then have.
+    const flows = panel.format === flowText;
+    const amount = flows || panel.format === sizeText ? byteUnit(yMax) : null;
+    const unit = amount?.size ?? (panel.format === bytesText ? GIB : 1);
     const scaled = (values) => values?.map((value) => (known(value) === null ? null : value / unit));
-    const flowLabel = (value) => (value === 0 ? "0" : `${Math.round(value * 100) / 100} ${flow.name}/s`);
+    const amountLabel = (value) =>
+      value === 0 ? "0" : `${Math.round(value * 100) / 100} ${amount.name}${flows ? "/s" : ""}`;
     const nothing = history.t.map(() => null);
     return {
       t: history.t,
@@ -685,7 +770,7 @@
         const drawn = { key, label, color: token, dash, width, values: scaled(line?.avg ?? nothing) };
         return line?.min && line?.max ? { ...drawn, min: scaled(line.min), max: scaled(line.max) } : drawn;
       }),
-      format: panel.axis ?? (flow ? flowLabel : (value) => panel.format(value * unit)),
+      format: panel.axis ?? (amount ? amountLabel : (value) => panel.format(value * unit)),
       yMin,
       yMax: yMax / unit,
       top: nextTop,
@@ -883,6 +968,69 @@
       .sort((a, b) => (a.cards[0]?.index ?? Infinity) - (b.cards[0]?.index ?? Infinity) || (a.id < b.id ? -1 : 1));
   }
 
+  // ---------------------------------------------------------------- groups
+
+  // The summary's groups field: absent from an older server, null when it is
+  // switched off or not known.
+  const groupsNow = (summary) => (Array.isArray(summary?.groups?.list) ? summary.groups.list : []);
+
+  // Those that use most first; what is not known comes last.
+  function groupsBy(amountOf, summary) {
+    const amount = (group) => known(amountOf(group)) ?? -1;
+    return [...groupsNow(summary)].sort((a, b) => amount(b) - amount(a));
+  }
+
+  // The engine and model in a container, in the words of the holders' part, or null:
+  // it holds no card, its engine is not known, or nothing is known of the holders.
+  function runsIn({ kind, label }, summary) {
+    if (kind !== "container") return null;
+    const holder = holdersOf(summary.holders).find(({ container }) => container === label);
+    return holder?.engine ? { text: holderText(holder, { short: true }), title: holderText(holder) } : null;
+  }
+
+  // The rows of the table, by the panel that is chosen; share: of what the server has
+  // of that, for the bar. The others and the rest are no groups: what there is not to
+  // say of them is a dash.
+  function groupRows(summary, choice) {
+    const groups = summary?.groups;
+    if (!groups) return [];
+    const { amountOf, total } = GROUP_PANELS[choice];
+    const row = ({ id, who, figures, ...cells }) => ({
+      id,
+      who,
+      kind: "",
+      runs: null,
+      busy: processorsText(figures.processorsBusy),
+      memory: sizeText(figures.memoryBytes),
+      tasks: "–",
+      share: shareOf(amountOf(figures), total(summary)),
+      ...cells,
+    });
+    const rows = groupsBy(amountOf, summary).map((group) => {
+      const { id, label, kind, tasks } = group;
+      return row({ id, who: label, figures: group, kind, runs: runsIn(group, summary), tasks: countText(tasks) });
+    });
+    if (groups.more) {
+      const { count } = groups.more;
+      rows.push(row({ id: "others", who: `${count} ${count === 1 ? "other" : "others"}`, figures: groups.more }));
+    }
+    if (choice === "processors") {
+      const figures = { processorsBusy: groups.restProcessorsBusy };
+      rows.push(row({ id: "rest", who: "Kernel and the rest", figures, memory: "–" }));
+    }
+    return rows;
+  }
+
+  function groupsSentence(summary) {
+    const { processors, truncated } = summary.groups;
+    return (
+      "From the system's own accounting of its control groups: programs that start and end within seconds are counted too, " +
+      `1.0 is one processor fully busy (this server has ${countText(processors)}), ` +
+      "and a line is drawn only while a group uses enough to be recorded." +
+      (truncated ? " There are more groups than are read: the others are in the rest." : "")
+    );
+  }
+
   // ---------------------------------------------------------------- engines
 
   // The summary's engines field, by holder and port: absent from a server that
@@ -893,7 +1041,7 @@
   const HIGHEST_PORT = 65_535;
   // The ports of one history request.
   const MAX_PORTS = KEYS_PER_REQUEST;
-  // The engines of one port that a title names.
+  // The engines of one port, or the groups of one line, that a title names.
   const MAX_NAMED = 5;
   const ENGINE_UNKNOWN_TEXT = "The engine's figures are not known right now.";
   const ENGINE_TITLE =
@@ -1316,6 +1464,7 @@
     ENGINE_PANEL,
     EXTRA_PANELS,
     FORMATS,
+    GROUP_PANELS,
     PANELS,
     RANGES,
     SUMMARY_STYLE,
@@ -1329,6 +1478,8 @@
     engineLine,
     enginePorts,
     extraPanels,
+    groupRows,
+    groupsSentence,
     holderLine,
     holderRows,
     holderUsage,

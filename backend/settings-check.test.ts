@@ -163,6 +163,22 @@ describe("the host monitor's settings", () => {
     expect(readChoiceSetting({ [name]: "on" }, name)).toBe("off");
   });
 
+  test("DECKTERM_HOST_MONITOR_GROUPS takes off or auto and is auto by default", () => {
+    const name = "DECKTERM_HOST_MONITOR_GROUPS";
+    const setting = SETTINGS.find((s) => s.name === name)!;
+    for (const value of ["off", "auto", " off ", ""]) {
+      expect([value, checkSetting(setting, { [name]: value })]).toEqual([value, null]);
+    }
+    for (const value of ["0", "on", "false", "OFF", "synthetic"]) {
+      expect([value, checkSetting(setting, { [name]: value })]).toEqual([
+        value,
+        expect.stringContaining("which is none of off, auto."),
+      ]);
+    }
+    expect(readChoiceSetting({}, name)).toBe("auto");
+    expect(readChoiceSetting({ [name]: " off " }, name)).toBe("off");
+  });
+
   test("DECKTERM_HOST_MONITOR_INTERVAL_MS is 1000 to 60000, by default 5000", () => {
     const name = "DECKTERM_HOST_MONITOR_INTERVAL_MS";
     for (const value of ["1000", "60000"]) expect(checkSettings({ [name]: value })).toEqual([]);

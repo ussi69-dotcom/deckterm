@@ -170,8 +170,9 @@ cards load it, and its answers go over the network while they serve.
 - On a server without cards the toolbar asks once. When that one answer comes before the first read
   of the filesystems, the Disk chip stays a plain chip until the page is loaded anew. The other way round, a chip
   that became a way in stays one when the filesystems cease to be told later.
-- In the example mode the CPU, the memory and the load are the machine's own, as before this slice; only the figures
-  of this slice are example figures there.
+- In the example mode the toolbar's own CPU, RAM and Disk numbers (`GET /api/stats`) are the machine's. The Monitor's
+  CPU, memory and load were too in this slice; since
+  [2026-12-23-host-monitor-groups-design.md](2026-12-23-host-monitor-groups-design.md) they are example figures.
 
 ## Tests
 

@@ -1,5 +1,5 @@
-// Example cards for the host monitor (DECKTERM_HOST_MONITOR=synthetic), with
-// example disks and an example network beside them.
+// Example cards for the host monitor (DECKTERM_HOST_MONITOR=synthetic), in an
+// example server with disks, a network and those who use it.
 //
 // The figures are a fixed function of time: a cycle of 20 minutes in which the
 // cards idle, load a model, serve it and cool down. The same moment always
@@ -8,13 +8,16 @@
 
 import { volumeId } from "./host-monitor-disks";
 import { enginePortOf } from "./host-monitor-engines";
+import { groupFamily, type GroupReading } from "./host-monitor-groups";
 import type {
   GpuProvider,
   GpuReading,
   HostEngineFigures,
   HostFlows,
+  HostGroup,
   HostHolder,
   HostHolders,
+  HostReading,
   HostVolumes,
 } from "./host-monitor-types";
 
@@ -290,6 +293,95 @@ export function syntheticFlows(atMs: number): HostFlows {
     diskWrittenBytesPerS: about(160 * 1024, 1),
     netReceivedBytesPerS: about((serving ? 90 : 6) * 1024, 2),
     netSentBytesPerS: about((serving ? 420 : 9) * 1024, 3),
+  };
+}
+
+const PROCESSORS = 64;
+const SERVER_MEMORY_BYTES = 512 * GIB;
+/** What the example system holds itself, beside its groups. */
+const SYSTEM_MEMORY_BYTES = 9 * GIB;
+/** Once in a cycle, while the cards cool: a build that takes many processors for a minute. */
+const BUILD_FROM_MS = 18 * MINUTE_MS;
+const BUILD = { busy: 8, memoryGib: 6, tasks: 48 };
+
+type ExampleGroup = Pick<HostGroup, "kind" | "label"> & {
+  /** Its folder's name, where that is not the label. */
+  name?: string;
+  /** Its number for the jitter: no figure jumps when a container comes or goes. */
+  place: number;
+  busy: number;
+  memoryGib: number;
+  tasks: number;
+};
+const EXAMPLE_ACCOUNTS: ExampleGroup[] = [
+  { kind: "account", name: "user-1000.slice", label: "dev", place: 1, busy: 0.9, memoryGib: 14, tasks: 96 },
+  { kind: "account", name: "user-1001.slice", label: "lab", place: 2, busy: 0.35, memoryGib: 6.5, tasks: 31 },
+];
+const EXAMPLE_SERVICES: ExampleGroup[] = [
+  { kind: "service", label: "docker.service", place: 3, busy: 0.06, memoryGib: 0.3, tasks: 41 },
+  { kind: "service", label: "ssh.service", place: 4, busy: 0.003, memoryGib: 0.02, tasks: 1 },
+  { kind: "service", label: "web.service", place: 5, busy: 0.12, memoryGib: 1.4, tasks: 12 },
+];
+const BUILDING_ACCOUNT = "dev";
+type ContainerUse = Pick<ExampleGroup, "place" | "busy" | "memoryGib" | "tasks">;
+/** What the container of an example engine uses while it loads its model, and while it serves. */
+const CONTAINER_USE: Record<string, { loading: ContainerUse; serving: ContainerUse }> = {
+  vLLM: {
+    loading: { place: 6, busy: 0.8, memoryGib: 18, tasks: 44 },
+    serving: { place: 6, busy: 4.6, memoryGib: 27, tasks: 58 },
+  },
+  "llama.cpp": {
+    loading: { place: 7, busy: 0.3, memoryGib: 7, tasks: 9 },
+    serving: { place: 7, busy: 1.9, memoryGib: 11, tasks: 21 },
+  },
+};
+
+/**
+ * Who uses the example server at one moment. Its containers are those of the
+ * engines among the example holders, for as long as they hold a card.
+ */
+export function syntheticGroups(atMs: number): GroupReading {
+  const second = Math.floor(atMs / 1000);
+  const cycleMs = cycleMsOf(atMs);
+  const phase = cycleMs >= SERVE_FROM_MS && cycleMs < COOL_FROM_MS ? "serving" : "loading";
+  const builds = cycleMs >= BUILD_FROM_MS && cycleMs < BUILD_FROM_MS + MINUTE_MS;
+  // Beside the cards and the disks, whose jitter has the numbers before.
+  const about = (value: number, place: number) => value * (1 + 0.08 * jitter(second, SERVING.length + 1 + place, 0));
+  const containers = syntheticHolders(atMs).flatMap(({ container, engine }): ExampleGroup[] => {
+    const use = CONTAINER_USE[engine ?? ""]?.[phase];
+    return container && use ? [{ kind: "container", label: container, ...use }] : [];
+  });
+  const groups = [...EXAMPLE_ACCOUNTS, ...containers, ...EXAMPLE_SERVICES].map((example): HostGroup => {
+    const { kind, label, name = label, place, busy, memoryGib, tasks } = example;
+    const build = builds && label === BUILDING_ACCOUNT ? BUILD : { busy: 0, memoryGib: 0, tasks: 0 };
+    return {
+      id: `${kind}:${name}`,
+      kind,
+      label,
+      family: groupFamily(kind, label),
+      processorsBusy: about(busy, place) + build.busy,
+      memoryBytes: Math.round((memoryGib + build.memoryGib) * GIB),
+      tasks: tasks + build.tasks,
+    };
+  });
+  return {
+    atMs,
+    processors: PROCESSORS,
+    groups,
+    restProcessorsBusy: about(0.25, 0),
+    truncated: false,
+  };
+}
+
+/** The example server's own figures: what its groups use, and a little of its own. */
+export function syntheticHost(atMs: number): Omit<HostReading, keyof HostFlows> {
+  const { groups, restProcessorsBusy } = syntheticGroups(atMs);
+  const busy = groups.reduce((sum, group) => sum + group.processorsBusy!, restProcessorsBusy!);
+  return {
+    cpuPercent: (busy / PROCESSORS) * 100,
+    memoryUsedBytes: groups.reduce((sum, group) => sum + group.memoryBytes!, SYSTEM_MEMORY_BYTES),
+    memoryTotalBytes: SERVER_MEMORY_BYTES,
+    load1: Math.round((busy + 0.3) * 100) / 100,
   };
 }
 

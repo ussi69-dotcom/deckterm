@@ -327,6 +327,14 @@ export const SETTINGS: readonly Setting[] = [
     meaning:
       "whether the host monitor asks the inference engines on the cards for their own figures (auto) or asks no engine anything (off)",
   },
+  {
+    kind: "choice",
+    name: "DECKTERM_HOST_MONITOR_GROUPS",
+    allowed: ["off", "auto"],
+    default: "auto",
+    meaning:
+      "whether the host monitor reads which accounts, services and containers use the server (auto) or reads nothing of it (off)",
+  },
 ];
 
 /**

@@ -96,8 +96,12 @@ class FakeElement {
     this.text = value;
   }
   append(...nodes) {
-    for (const node of nodes) node.parent = this;
-    this.children.push(...nodes);
+    // One that stands somewhere else leaves that place, as in a page.
+    for (const node of nodes) {
+      if (node.parent) node.remove();
+      node.parent = this;
+      this.children.push(node);
+    }
   }
   replaceChildren(...nodes) {
     this.children = [];
@@ -2927,6 +2931,196 @@ describe("the disks and the network", () => {
     expect(page.all("panel").length).toBe(7);
     expect(chart.destroyed).toBe(true);
     expect(page.one("view").dataset.enlarged).toBe("false");
+    expect(page.panel("host.load").contains(page.doc.activeElement)).toBe(true);
+  });
+});
+
+describe("who uses the server", () => {
+  const PLACE = "host.groups";
+  const group = (kind, label, family, processorsBusy, memoryBytes) => ({
+    id: `${kind}:${label}`, kind, label, family, processorsBusy, memoryBytes, tasks: 4,
+  });
+  const LIST = [
+    group("container", "3f9a1c2b4d5e", "containers", 6.4, 8 * GIB),
+    group("account", "dev", "account-dev", 1.6, 14 * GIB),
+  ];
+  const RECORDED = [{ family: "containers", label: "Containers" }, { family: "account-dev", label: "dev" }];
+  const groups = (overrides = {}) => ({
+    atMs: START_MS,
+    processors: 64,
+    list: LIST,
+    more: { count: 3, processorsBusy: 0.02, memoryBytes: GIB },
+    restProcessorsBusy: 0.25,
+    truncated: false,
+    recorded: RECORDED,
+    ...overrides,
+  });
+  const told = (own = groups(), overrides = {}) => reply(200, answer({ groups: own, ...overrides }));
+  const rowsOf = (page) =>
+    page.all("group").map((row) => ["who", "processors", "memory", "tasks"].map((part) => row.find("host-monitor-group-" + part)[0].textContent));
+  const choice = (page, label) => page.all("groups-choice").find((el) => el.textContent === label);
+  const namesOf = (page) => page.panel(PLACE).find("host-monitor-legend-label").map((el) => el.textContent);
+  const askedLast = (page) => page.state.asked.at(-1)[1].filter((key) => key.startsWith("group."));
+
+  test("the last part of the server's section: its sentence, a line per family and a table", async () => {
+    const page = harness({ summaries: [told()] });
+    await page.open();
+    const server = page.one("server");
+    expect(server.children.at(-1)).toBe(page.panel(PLACE));
+    expect(page.all("panel").length).toBe(8);
+    expect(askedLast(page)).toEqual(["group.containers.cpu", "group.account-dev.cpu"]);
+    expect(namesOf(page)).toEqual(["Containers", "dev"]);
+    expect(page.panel(PLACE).find("host-monitor-panel-value")[0].textContent).toBe("Most 6.4 · 3f9a1c2b4d5e");
+    expect(page.panel(PLACE).find("host-monitor-sentence")[0].textContent).toContain("this server has 64");
+    // The sentence stands above the chart, the table below it.
+    const order = page.panel(PLACE).children.map((el) => el.className);
+    expect(order).toEqual([
+      "host-monitor-panel-header", "host-monitor-sentence", "host-monitor-groups-choices", "host-monitor-chart-frame",
+      "host-monitor-legend", "host-monitor-groups-table",
+    ]);
+    expect(rowsOf(page)).toEqual([
+      ["3f9a1c2b4d5econtainer", "6.4", "8 GiB", "4"],
+      ["devaccount", "1.6", "14 GiB", "4"],
+      ["3 others", "0.02", "1 GiB", "–"],
+      ["Kernel and the rest", "0.25", "–", "–"],
+    ]);
+    const bars = page.panel(PLACE).find("host-monitor-fill").map((el) => el.style.width);
+    expect(bars.slice(0, 2)).toEqual(["10%", "2.5%"]);
+  });
+
+  test("the switch changes the chart, the table and the value together, and asks for the other lines at once", async () => {
+    const page = harness({ summaries: [told()] });
+    await page.open();
+    expect([choice(page, "Processors"), choice(page, "Memory")].map((el) => [el.getAttribute("aria-checked"), el.tabIndex])).toEqual([
+      ["true", 0], ["false", -1],
+    ]);
+    const before = page.state.asked.length;
+    await page.click(choice(page, "Memory"));
+    expect(page.state.asked.length).toBe(before + 1);
+    expect(askedLast(page)).toEqual(["group.containers.mem", "group.account-dev.mem"]);
+    expect(rowsOf(page).map(([who]) => who)).toEqual(["devaccount", "3f9a1c2b4d5econtainer", "3 others"]);
+    expect(page.panel(PLACE).find("host-monitor-panel-value")[0].textContent).toBe("Most 14 GiB · dev");
+    expect(page.chartOf(PLACE).inputs.at(-1).series.map(({ key }) => key)).toEqual(["group.containers.mem", "group.account-dev.mem"]);
+    expect(choice(page, "Memory").getAttribute("aria-checked")).toBe("true");
+    // By the arrow keys too, and it stays for the next readings.
+    choice(page, "Memory").fire("keydown", { key: "ArrowRight" });
+    await settle();
+    expect(page.doc.activeElement).toBe(choice(page, "Processors"));
+    expect(askedLast(page)).toEqual(["group.containers.cpu", "group.account-dev.cpu"]);
+    await page.click(choice(page, "Memory"));
+    await page.advance(5000);
+    expect(rowsOf(page)[0][0]).toBe("devaccount");
+    // Choosing what is chosen asks nothing.
+    const asked = page.state.asked.length;
+    await page.click(choice(page, "Memory"));
+    expect(page.state.asked.length).toBe(asked);
+  });
+
+  test("the bar stands with the figure that is chosen, and is not there when the server's memory is not known", async () => {
+    const host = { ...answer().host, memoryTotalBytes: 80 * GIB };
+    const page = harness({ summaries: [told(groups(), { host }), told(groups(), { host: { ...host, memoryTotalBytes: null } })] });
+    await page.open();
+    const bars = (part) =>
+      page.all("group").flatMap((row) => row.find("host-monitor-group-" + part)[0].find("host-monitor-group-bar"))
+        .map((el) => (el.hidden ? null : el.find("host-monitor-fill")[0].style.width));
+    expect([bars("processors"), bars("memory")]).toEqual([["10%", "2.5%", "0.03125%", "0.390625%"], []]);
+    await page.click(choice(page, "Memory"));
+    expect([bars("processors"), bars("memory")]).toEqual([[], ["17.5%", "10%", "1.25%"]]);
+    expect(rowsOf(page)[0]).toEqual(["devaccount", "1.6", "14 GiB", "4"]);
+    await page.advance(5000);
+    expect(bars("memory")).toEqual([null, null, null]);
+    await page.click(choice(page, "Processors"));
+    expect([bars("processors").slice(0, 2), bars("memory")]).toEqual([["10%", "2.5%"], []]);
+  });
+
+  test("a container's row says what runs in it while the holders say so; the column of tasks says what they are", async () => {
+    const held = {
+      atMs: START_MS,
+      list: [{ id: "c:one", kind: "container", container: "3f9a1c2b4d5e", account: "root", own: false, startedAtS: null, engine: "vLLM",
+        model: "example-org/example-model-70b", program: null, settings: [], cards: [{ index: 0, memoryUsedBytes: GIB, processes: 1 }] }],
+    };
+    const page = harness({ summaries: [told(groups(), { holders: held }), told(groups(), { holders: null })] });
+    await page.open();
+    const runs = () => page.all("group").map((row) => row.find("host-monitor-group-runs")[0]).map((el) => [el.hidden, el.textContent, el.title]);
+    expect(runs()[0]).toEqual([false, "vLLM · example-model-70b", "vLLM · example-org/example-model-70b"]);
+    expect(runs()[1]).toEqual([true, "", ""]);
+    expect(rowsOf(page)[0][0]).toBe("3f9a1c2b4d5econtainervLLM · example-model-70b");
+    const head = page.panel(PLACE).find("host-monitor-group-head").at(-1);
+    expect([head.textContent, head.title]).toEqual(["Tasks", "Processes and their threads."]);
+    await page.advance(5000);
+    expect(runs()[0]).toEqual([true, "", ""]);
+  });
+
+  test("the same on a server without cards", async () => {
+    const page = harness({ summaries: [told(groups(), { provider: "none", gpus: [], atMs: null })] });
+    await page.open();
+    expect(page.panel(PLACE).hidden).toBe(false);
+    expect(rowsOf(page)).toHaveLength(4);
+  });
+
+  test("an older server, or one where it is switched off, has no such part and is asked for none of it", async () => {
+    for (const own of [undefined, null]) {
+      const page = harness({ summaries: [told(own === undefined ? undefined : own, own === undefined ? { groups: undefined } : {})] });
+      await page.open();
+      expect(page.all("panel").length).toBe(7);
+      expect(page.panel(PLACE)).toBeUndefined();
+      expect(askedLast(page)).toEqual([]);
+    }
+  });
+
+  test("a family that comes gets its line, one with nothing in the range has none", async () => {
+    let silent = /account/;
+    const own = (keys) => ({
+      t: [START_MS / 1000 - 6, START_MS / 1000],
+      stepS: 6,
+      series: keys.map((key) => ({ key, avg: silent.test(key) ? [null, null] : [1, 2] })),
+    });
+    const page = harness({
+      summaries: [told(), told(groups({ recorded: [...RECORDED, { family: "unit-backup-service", label: "backup.service" }] }))],
+      history: (keys) => reply(200, own(keys)),
+    });
+    await page.open();
+    expect(namesOf(page)).toEqual(["Containers"]);
+    await page.advance(10_000);
+    expect(askedLast(page)).toContain("group.unit-backup-service.cpu");
+    expect(namesOf(page)).toEqual(["Containers", "backup.service"]);
+    silent = /containers/;
+    await page.advance(5000);
+    expect(namesOf(page)).toEqual(["dev", "backup.service"]);
+    silent = /^group/;
+    await page.advance(5000);
+    expect(namesOf(page)).toEqual([]);
+    expect(page.panel(PLACE).find("host-monitor-chart-note")[0].textContent).toBe("No group used enough in this range to be recorded");
+  });
+
+  test("rows stay in place from reading to reading, and a figure that is not known says so", async () => {
+    const page = harness({
+      summaries: [told(), told(groups({ list: [{ ...LIST[1], processorsBusy: null, memoryBytes: null, tasks: null }], more: null, restProcessorsBusy: null }))],
+    });
+    await page.open();
+    const dev = page.all("group")[1];
+    await page.advance(5000);
+    expect(page.all("group")[0]).toBe(dev);
+    expect(rowsOf(page)).toEqual([["devaccount", "n/a", "n/a", "n/a"], ["Kernel and the rest", "n/a", "–", "–"]]);
+  });
+
+  test("a pause of the cards leaves it", async () => {
+    const page = harness({ summaries: [told()], quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })] });
+    await page.open();
+    await page.click(page.one("quiet-button"));
+    await page.click(page.one("confirm-pause"));
+    expect(rowsOf(page)).toHaveLength(4);
+  });
+
+  test("enlarged alone; an answer without it brings all back and ends its chart", async () => {
+    const page = harness({ summaries: [told(), told(null)] });
+    await page.open();
+    await page.click(page.panel(PLACE).find("host-monitor-enlarge")[0]);
+    expect(page.all("panel").filter((el) => !el.hidden)).toEqual([page.panel(PLACE)]);
+    expect([page.one("server").hidden, page.one("server-panels").hidden, page.one("gpu-panels").hidden]).toEqual([false, true, true]);
+    const chart = page.chartOf(PLACE);
+    await page.advance(5000);
+    expect([page.all("panel").length, chart.destroyed, page.one("view").dataset.enlarged]).toEqual([7, true, "false"]);
     expect(page.panel("host.load").contains(page.doc.activeElement)).toBe(true);
   });
 });

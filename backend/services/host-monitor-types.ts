@@ -74,6 +74,66 @@ export type HostVolumes = {
   list: HostVolume[];
 };
 
+/**
+ * One user of the server's processors and memory: an account, a service or a
+ * container, from the system's accounting of its control groups (design:
+ * docs/plans/2026-12-23-host-monitor-groups-design.md).
+ */
+export type HostGroup = {
+  /** Its kind with its folder's name, or with a container's 12 characters. Unique in one list. */
+  id: string;
+  kind: "account" | "service" | "container" | "other";
+  /** The account's name, the unit's name, or the first 12 characters of the container's id. */
+  label: string;
+  /** Its name in the history, shared by what is the same under a new name at every start. */
+  family: string;
+  /**
+   * Processors in use since the read before: 1.0 is one processor fully busy.
+   * Programs that have ended meanwhile are in it. A group that was made since that
+   * read counts from zero. Null when that is not known, as at the reader's first read.
+   */
+  processorsBusy: number | null;
+  /** What the system charges to the group, its file cache included. */
+  memoryBytes: number | null;
+  /** Its processes and their threads, as the system counts them. */
+  tasks: number | null;
+};
+
+/** A line of the groups in the history, and what it is called. */
+export type HostGroupLine = {
+  family: string;
+  /**
+   * An account's name, "Containers", or a unit's name with a star for every part it
+   * gets anew at every start. Without a group since the monitor was started: what
+   * is left of the name in the family.
+   */
+  label: string;
+};
+
+/** Who uses the server, at one read. */
+export type HostGroups = {
+  /** The time of the sample that asked for it. */
+  atMs: number;
+  /** How many processors the server has. */
+  processors: number;
+  /**
+   * At most 20 that use or hold something: the 14 busiest and, of the others, the 6
+   * that hold the most memory. The busiest first.
+   */
+  list: HostGroup[];
+  /** All other groups that were read, added up; null when there are none. */
+  more: { count: number; processorsBusy: number | null; memoryBytes: number | null } | null;
+  /** The system's own work and whatever runs outside the groups. */
+  restProcessorsBusy: number | null;
+  /** True when there are more groups than one read looks at: those are in the rest. */
+  truncated: boolean;
+  /**
+   * The families the history has lines of, the oldest first: also those that are
+   * not in the list now, so that the page can ask for them.
+   */
+  recorded: HostGroupLine[];
+};
+
 export type GpuProviderId = "synthetic" | "nvidia-smi";
 
 /**
@@ -329,7 +389,9 @@ export type HostSeriesKind =
   | "requests"
   | "seconds"
   /** Bytes per second. */
-  | "bytesPerS";
+  | "bytesPerS"
+  /** Processors in use; 1.0 is one fully busy. */
+  | "processors";
 
 /**
  * One line of history. Keys are stable and plain:
@@ -338,6 +400,7 @@ export type HostSeriesKind =
  *   host.cpu | host.mem | host.load
  *   host.disk.read | host.disk.written | host.net.received | host.net.sent (bytes per second)
  *   host.vol.<id>.fill (percent, once a minute; <id>: HostVolume's id)
+ *   group.<family>.cpu (processors in use) | group.<family>.mem (bytes; <family>: HostGroup's family)
  *   engine.<port>.out | engine.<port>.in (tokens per second) | engine.<port>.running |
  *   engine.<port>.waiting (requests) | engine.<port>.first (seconds) | engine.<port>.cache (percent)
  *   (<port>: the engine's port on this server, HostHolder's enginePort)
@@ -418,6 +481,12 @@ export type HostSummary =
        * the newest read is older than three minutes or lies in the future.
        */
       volumes: HostVolumes | null;
+      /**
+       * Who uses the processors and the memory. Null when that is switched off,
+       * where the system has no control groups of version 2, before the first
+       * read, and when the newest read is older than three of its intervals.
+       */
+      groups: HostGroups | null;
       /**
        * Who holds the cards, or null when that is not known: before the first
        * read, while the reader is stopped, after a read that failed, when the

@@ -4319,7 +4319,8 @@ body.touch-input-mode .xterm .composition-view.active {
    One scrolling view that fills the element it is given. Its own width decides
    the layout (container queries), so the same rules hold in a window, docked
    and on a phone. From wide to narrow: server panels beside the cards' panels
-   and those of the disks and the network in a row below both from 1280 px, two
+   and those of the disks and the network in a row below both from 1280 px, who
+   uses the server always over the whole width below all of them, two
    columns of tiles below 900 px, one column of charts below 720 px. Colour says
    which card (--chart-gpu-N), never how loaded it is. */
 .host-monitor-view {
@@ -4508,14 +4509,16 @@ body.touch-input-mode .xterm .composition-view.active {
   min-width: 0;
 }
 
-.host-monitor-ranges {
+.host-monitor-ranges,
+.host-monitor-groups-choices {
   display: inline-flex;
   flex: 0 0 auto;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
 }
 
-.host-monitor-range {
+.host-monitor-range,
+.host-monitor-groups-choice {
   height: 26px;
   margin: 0;
   padding: 0 10px;
@@ -4528,21 +4531,21 @@ body.touch-input-mode .xterm .composition-view.active {
   cursor: pointer;
 }
 
-.host-monitor-range:first-child {
+:is(.host-monitor-range, .host-monitor-groups-choice):first-child {
   border-left: 0;
   border-radius: var(--radius-sm) 0 0 var(--radius-sm);
 }
 
-.host-monitor-range:last-child {
+:is(.host-monitor-range, .host-monitor-groups-choice):last-child {
   border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 
-.host-monitor-range:hover {
+:is(.host-monitor-range, .host-monitor-groups-choice):hover {
   background: var(--surface-3);
   color: var(--text);
 }
 
-.host-monitor-range[aria-checked="true"] {
+:is(.host-monitor-range, .host-monitor-groups-choice)[aria-checked="true"] {
   background: var(--surface-3);
   box-shadow: inset 0 0 0 1px var(--text);
   color: var(--text);
@@ -4730,7 +4733,7 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--muted);
 }
 
-.host-monitor-view[data-state="stale"] :is(.host-monitor-tile-head, .host-monitor-tile-row, .host-monitor-busy-bar, .host-monitor-memory-bar, .host-monitor-panel-value, .host-monitor-server-value, .host-monitor-holders-table) {
+.host-monitor-view[data-state="stale"] :is(.host-monitor-tile-head, .host-monitor-tile-row, .host-monitor-busy-bar, .host-monitor-memory-bar, .host-monitor-panel-value, .host-monitor-server-value, .host-monitor-holders-table, .host-monitor-groups-table) {
   opacity: 0.6;
 }
 
@@ -4996,8 +4999,13 @@ body.touch-input-mode .xterm .composition-view.active {
   grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr));
 }
 
+/* An account, or a unit's family, with what it uses. */
+.host-monitor-panel[data-series="host.groups"] .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
+}
+
 /* With the span of an averaged step beside the value. */
-.host-monitor-view[data-enlarged="true"] .host-monitor-panel:is([data-series="engines.out"], [data-series="host.volumes"], [data-series="host.disk"], [data-series="host.net"]) .host-monitor-legend {
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel:is([data-series="engines.out"], [data-series="host.volumes"], [data-series="host.disk"], [data-series="host.net"], [data-series="host.groups"]) .host-monitor-legend {
   grid-template-columns: repeat(auto-fill, minmax(min(400px, 100%), 1fr));
 }
 
@@ -5008,7 +5016,7 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 2px;
 }
 
-.host-monitor-panel:is([data-series="engines.out"], [data-series="host.volumes"]) .host-monitor-legend-label {
+.host-monitor-panel:is([data-series="engines.out"], [data-series="host.volumes"], [data-series="host.groups"]) .host-monitor-legend-label {
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -5497,6 +5505,156 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 }
 /* ===== end HOST MONITOR holders ===== */
+
+/* ===== HOST MONITOR: who uses the server (web/host-monitor-view.js) =====
+   A panel over the whole width: its sentence, the switch for the chart and the
+   table, the chart, and the table with the same columns at every width. The bar
+   stands in the column of the figure that is chosen, which is the wider one. */
+.host-monitor-panel[data-series="host.groups"] {
+  flex: 0 0 auto;
+  grid-column: 1 / -1;
+}
+
+.host-monitor-panel[data-series="host.groups"] .host-monitor-sentence {
+  margin: 0;
+}
+
+.host-monitor-groups-choices {
+  align-self: flex-start;
+  margin: var(--space-2) 0;
+}
+
+.host-monitor-groups-table {
+  --group-processors: minmax(150px, 2fr);
+  --group-memory: 96px;
+  display: block;
+  margin-top: var(--space-2);
+}
+
+.host-monitor-groups-table[data-choice="memory"] {
+  --group-processors: 96px;
+  --group-memory: minmax(150px, 2fr);
+}
+
+:is(.host-monitor-groups-head, .host-monitor-groups-list) {
+  display: block;
+}
+
+.host-monitor-groups-names,
+.host-monitor-group {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) var(--group-processors) var(--group-memory) 88px;
+  gap: var(--space-4);
+  align-items: baseline;
+  padding: 4px 0;
+}
+
+.host-monitor-group {
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-groups-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-monitor-groups-table th {
+  color: var(--muted);
+  font-weight: inherit;
+  white-space: normal;
+}
+
+.host-monitor-groups-table :is([data-part="who"], [data-part="processors"]),
+.host-monitor-groups-table[data-choice="memory"] [data-part="memory"] {
+  text-align: left;
+}
+
+.host-monitor-groups-table :is(.host-monitor-group-who, .host-monitor-group-processors),
+.host-monitor-groups-table[data-choice="memory"] .host-monitor-group-memory {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.host-monitor-group-name {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: var(--weight-strong);
+  text-overflow: ellipsis;
+}
+
+/* The others and the rest are no groups. */
+.host-monitor-group-kind {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.host-monitor-group-kind:empty {
+  display: none;
+}
+
+/* What runs in a container: cut before the twelve characters of its id are. */
+.host-monitor-group-runs {
+  flex: 0 99 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+}
+
+:is(.host-monitor-group-busy, .host-monitor-group-held) {
+  flex: 0 0 64px;
+}
+
+/* Its share of the server's processors, or of its memory. */
+.host-monitor-group-bar {
+  flex: 1 1 0;
+  align-self: center;
+  height: 4px;
+  overflow: hidden;
+  background: var(--border);
+  border-radius: var(--radius-pill);
+}
+
+@container host-monitor (max-width: 719px) {
+  .host-monitor-groups-names,
+  .host-monitor-group {
+    grid-template-columns: minmax(0, 1fr) 72px 60px 62px;
+    gap: var(--space-2);
+  }
+
+  .host-monitor-groups-names {
+    align-items: end;
+  }
+
+  /* The kind and what runs in it go under the name, the bar under the figure. */
+  .host-monitor-groups-table :is(.host-monitor-group-who, .host-monitor-group-processors),
+  .host-monitor-groups-table[data-choice="memory"] .host-monitor-group-memory {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .host-monitor-group-busy,
+  .host-monitor-group-held,
+  .host-monitor-group-runs,
+  .host-monitor-group-bar {
+    flex: 0 0 auto;
+    align-self: stretch;
+  }
+
+  .host-monitor-groups-choice {
+    height: 44px;
+    min-width: 88px;
+    font-size: var(--type-small-size);
+  }
+}
+/* ===== end HOST MONITOR groups ===== */
 
 /* ===== HOST MONITOR: runs over time (web/host-monitor-view.js) =====
    The band, a lane per card on the time of the charts, and behind a line below

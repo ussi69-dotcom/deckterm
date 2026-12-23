@@ -157,6 +157,29 @@ const exampleDisks = () => ({
   },
 });
 
+// Who uses the server: an account, two services and the container of the first
+// of the example holders.
+const exampleGroups = () => ({
+  atMs: Date.now(),
+  processors: 64,
+  list: [
+    ["container", "3f2a9c1d7b4e", "containers", 6.44, 38 * GIB, 58],
+    ["account", "dev", "account-dev", 1.6, 41 * GIB, 96],
+    ["service", "web.service", "unit-web-service", 0.12, 1.4 * GIB, 12],
+    ["service", "a-service-with-a-very-long-name-that-no-column-has-room-for.service", "unit-a-service-with-a-very-long-na_0a1b2c", 0.02, null, null],
+  ].map(([kind, label, family, processorsBusy, memoryBytes, tasks]) => ({
+    id: `${kind}:${label}`, kind, label, family, processorsBusy, memoryBytes, tasks,
+  })),
+  more: { count: 12, processorsBusy: 0.03, memoryBytes: 300 * 1024 ** 2 } as { count: number; processorsBusy: number | null; memoryBytes: number | null } | null,
+  restProcessorsBusy: 0.25 as number | null,
+  truncated: false,
+  recorded: [
+    { family: "containers", label: "Containers" },
+    { family: "account-dev", label: "dev" },
+    { family: "unit-web-service", label: "web.service" },
+  ],
+});
+
 // Over the last `rangeS` seconds: a run on two cards that is still held, two in
 // a row on the third, one that ended on the fourth, and a stretch in the
 // middle in which nothing was read.
@@ -253,6 +276,8 @@ test.describe("the Monitor", () => {
   let engines: ReturnType<typeof exampleFigures>[] | null | undefined;
   // The disks and the network; null: a server from before them.
   let disks: ReturnType<typeof exampleDisks> | null = null;
+  // Who uses the server; null: switched off or not known; undefined: not sent.
+  let groups: ReturnType<typeof exampleGroups> | null | undefined;
   // The history keys the server has nothing for.
   let silent: RegExp | null = null;
   // What a test changes in the summary's own fields.
@@ -269,6 +294,7 @@ test.describe("the Monitor", () => {
     holders = undefined;
     engines = undefined;
     disks = null;
+    groups = undefined;
     silent = null;
     cards = {};
     runs = null;
@@ -282,7 +308,7 @@ test.describe("the Monitor", () => {
         summaries += 1;
         const own = { ...summary(), ...cards };
         const host = { ...own.host, ...disks?.flows };
-        const answer = { ...own, host, holders, engines, volumes: disks?.volumes };
+        const answer = { ...own, host, holders, engines, volumes: disks?.volumes, groups };
         return route.fulfill({ json: offered ? answer : { enabled: false } });
       },
     );
@@ -907,6 +933,59 @@ test.describe("the Monitor", () => {
       await expect(legend("host.net", "value")).toHaveText(["n/a", "n/a"]);
     });
 
+    test("who uses the server: a part over the whole width, whose switch changes the chart and the table", async ({ page }) => {
+      disks = exampleDisks();
+      groups = exampleGroups();
+      holders = exampleHolders();
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const part = panel(page, "host.groups");
+      await expect(surface(page).locator(".host-monitor-server .host-monitor-panel-title").last()).toHaveText("Who uses the server");
+      await expect(part.locator("canvas")).toHaveCount(1);
+      await expect(part.locator(".host-monitor-sentence")).toContainText("1.0 is one processor fully busy (this server has 64)");
+      await expect(part.locator(".host-monitor-panel-value")).toHaveText("Most 6.4 · 3f2a9c1d7b4e");
+      await expect(part.locator(".host-monitor-legend-label")).toHaveText(["Containers", "dev", "web.service"]);
+      const table = part.getByRole("table", { name: "Who uses the server" });
+      await expect(table.getByRole("columnheader")).toHaveText(["Who", "Processors in use", "Memory held", "Tasks"]);
+      const cells = (kind: string) => part.locator(`.host-monitor-group-${kind}`);
+      await expect(cells("name").first()).toHaveText("3f2a9c1d7b4e");
+      await expect(cells("name").last()).toHaveText("Kernel and the rest");
+      await expect(cells("busy")).toHaveText(["6.4", "1.6", "0.12", "0.02", "0.03", "0.25"]);
+      await expect(cells("memory")).toHaveText(["38 GiB", "41 GiB", "1.4 GiB", "n/a", "300 MiB", "–"]);
+      // What the holders say of that container; no other row has such words.
+      await expect(cells("runs").first()).toHaveText("vLLM · example-model-70b");
+      await expect(cells("runs").filter({ visible: true })).toHaveCount(1);
+      const barsOf = (kind: string) => cells(kind).locator(".host-monitor-group-bar").filter({ visible: true });
+      await expect(barsOf("processors")).toHaveCount(6);
+      await expect(barsOf("memory")).toHaveCount(0);
+      await expect.poll(() => asked.flatMap(({ keys }) => keys)).toContain("group.account-dev.cpu");
+
+      await part.getByRole("radio", { name: "Memory" }).click();
+      await expect(part.getByRole("radio", { name: "Memory" })).toHaveAttribute("aria-checked", "true");
+      await expect(cells("name").first()).toHaveText("dev");
+      await expect(cells("name").last()).toHaveText("12 others");
+      await expect(part.locator(".host-monitor-panel-value")).toHaveText("Most 41 GiB · dev");
+      // The bar goes with the switch: a share of the server's memory, none where it is not known.
+      await expect(barsOf("processors")).toHaveCount(0);
+      await expect(barsOf("memory")).toHaveCount(4);
+      await expect.poll(() => asked.at(-1)?.keys.some((key) => key.endsWith(".mem") && key.startsWith("group."))).toBe(true);
+      expect(asked.every(({ keys }) => keys.length <= 16)).toBe(true);
+
+      // Below the other panels, as wide as all of them, and nothing wider than it.
+      const box = async (series: string) => (await panel(page, series).boundingBox())!;
+      const [own, first, last] = [await box("host.groups"), await box("host.volumes"), await box("host.net")];
+      expect(own.y).toBeGreaterThan(last.y + last.height - 1);
+      expect(Math.abs(own.x - first.x)).toBeLessThan(2);
+      expect(Math.abs(own.x + own.width - last.x - last.width)).toBeLessThan(2);
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+
+      // Switched off, or not known any more: the part goes.
+      groups = null;
+      await expect(part).toHaveCount(0);
+      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(10);
+    });
+
     test("the Disk chip opens the Monitor at Disk space while the server says how full it is", async ({ page }) => {
       disks = exampleDisks();
       await open(page);
@@ -1034,6 +1113,24 @@ test.describe("the Monitor", () => {
         expect(right).toBeLessThanOrEqual(390);
         if (i > 0) expect(top).toBeGreaterThan(boxes[i - 1].bottom - 1);
       });
+    });
+
+    test("who uses the server: the table keeps inside the screen", async ({ page }) => {
+      groups = exampleGroups();
+      holders = exampleHolders();
+      await open(page);
+      await openToolsSheet(page);
+      await page.locator("#tools-sheet-monitor").tap();
+      const part = panel(page, "host.groups");
+      const rows = part.locator(".host-monitor-group");
+      await expect(rows).toHaveCount(6);
+      const right = await rows.evaluateAll((els) => els.flatMap((el) => [...el.children]).map((el) => el.getBoundingClientRect().right));
+      expect(Math.max(...right)).toBeLessThanOrEqual(390);
+      await part.getByRole("radio", { name: "Memory" }).tap();
+      await expect(part.locator(".host-monitor-group-name").first()).toHaveText("dev");
+      await expect(rows).toHaveCount(5);
+      const wide = await rows.evaluateAll((els) => els.flatMap((el) => [...el.children]).map((el) => el.getBoundingClientRect().right));
+      expect(Math.max(...wide)).toBeLessThanOrEqual(390);
     });
   });
 });

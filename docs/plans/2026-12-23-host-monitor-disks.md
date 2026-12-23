@@ -66,8 +66,10 @@ A second reader went through the change. Accepted, each with a test:
   filesystem is rounded up as `df` does.
 - **The store's test** has a different figure in every minute and one minute without.
 
-Not changed, and now among the design's limits: the example mode's CPU, memory and load are the machine's own; on a
-server without cards a Disk chip that became a way in stays one when the filesystems cease to be told.
+Not changed, and now among the design's limits: on a server without cards a Disk chip that became a way in stays one when
+the filesystems cease to be told. The example mode's CPU, memory and load were still the machine's own in this slice; they
+are example figures since [2026-12-23-host-monitor-groups.md](2026-12-23-host-monitor-groups.md), and only the toolbar's
+own numbers stay the machine's.
 
 A second look at the fixes found nothing new. It left one more limit: a device that is mounted under two of its names
 counts as two filesystems. And one point stays as built: a row of the filesystems keeps the time of the sample that

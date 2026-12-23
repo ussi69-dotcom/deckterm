@@ -6,6 +6,7 @@ import type {
   GpuProvider,
   GpuReading,
   HostFlows,
+  HostGroup,
   HostHolder,
   HostHolders,
   HostReading,
@@ -24,6 +25,7 @@ import {
   quietNotSavedText,
 } from "./host-monitor";
 import { createFlowReader } from "./host-monitor-disks";
+import type { GroupReader, GroupReading } from "./host-monitor-groups";
 import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
@@ -33,13 +35,15 @@ import {
   syntheticEngineFigures,
   syntheticFlows,
   syntheticGpuReadings,
+  syntheticGroups,
   syntheticHolders,
+  syntheticHost,
   syntheticVolumes,
 } from "./host-monitor-synthetic";
 
 // "auto" is only ever used here with a provider of the test's own (or null) and
-// with readers of its own for the disks and the network, so that no test looks
-// for a real card or reads the machine's mounts and counters.
+// with readers of its own for the disks, the network and the control groups, so that
+// no test looks for a real card or reads the machine's mounts, counters and groups.
 
 const T0 = 1_800_000_000_000;
 const INTERVAL = 5_000;
@@ -163,6 +167,7 @@ function setup(over: Partial<Parameters<typeof createHostMonitor>[0]> = {}) {
       readHost: () => HOST,
       readFlows: () => NO_FLOWS,
       readVolumes: async () => null,
+      createGroups: () => async () => null,
       logFailure: (tag, message) => failures.push(`${tag}: ${message}`),
       ...clock.deps,
       ...over,
@@ -213,7 +218,7 @@ describe("synthetic, end to end", () => {
       atMs: at,
       stale: false,
       error: null,
-      host: HOST,
+      host: { ...syntheticHost(at), ...syntheticFlows(at) },
       mayQuiet: true,
     });
     expect(summary.gpus).toHaveLength(4);
@@ -232,7 +237,7 @@ describe("synthetic, end to end", () => {
       ["percent", null],
     ]);
     expect(history.series[0]!.avg.at(-1)).toBe(gpus[0]!.utilPercent);
-    expect(history.series[2]!.avg.at(-1)).toBe(12);
+    expect(history.series[2]!.avg.at(-1)).toBeCloseTo(syntheticHost(at).cpuPercent!, 1);
     // Example figures never get into the file of the real cards.
     expect(existsSync(join(stateDir, HOST_MONITOR_SYNTHETIC_FILE))).toBe(true);
     expect(existsSync(join(stateDir, HOST_MONITOR_FILE))).toBe(false);
@@ -1735,16 +1740,323 @@ describe("the disks and the network", () => {
     const real = () => {
       throw new Error("not to be read");
     };
-    const h = setup({ mode: "synthetic", gpuProvider: undefined, readFlows: real, readVolumes: real });
+    const h = setup({
+      mode: "synthetic",
+      gpuProvider: undefined,
+      groups: "auto",
+      readHost: real,
+      readFlows: real,
+      createFlows: real,
+      readVolumes: real,
+      createGroups: real,
+    });
     await h.monitor.start();
     expect(h.summary().volumes).toEqual(syntheticVolumes(T0));
     h.clock.advance(4 * MINUTE);
     const at = T0 + 4 * MINUTE;
-    expect(h.summary().host).toEqual({ ...HOST, ...syntheticFlows(at) });
+    expect(h.summary().host).toEqual({ ...syntheticHost(at), ...syntheticFlows(at) });
     expect(h.summary().volumes).toEqual(syntheticVolumes(at));
     const { series } = h.monitor.history(["host.disk.read", "host.vol.data.fill"], 300);
     for (const { avg } of series) expect(avg.at(-1)!).toBeGreaterThan(0);
     expect(h.failures).toEqual([]);
+    await h.monitor.stop();
+  });
+});
+
+describe("who uses the server", () => {
+  const MIB = 1024 ** 2;
+  const MINUTE = 60_000;
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const group = (label: string, processorsBusy: number | null, memoryBytes: number | null = 0): HostGroup => ({
+    id: `service:${label}`,
+    kind: "service",
+    label,
+    family: `unit-${label}`,
+    processorsBusy,
+    memoryBytes,
+    tasks: 2,
+  });
+  const reading = (atMs: number, groups: HostGroup[]): GroupReading => ({
+    atMs,
+    processors: 64,
+    groups,
+    restProcessorsBusy: 0.2,
+    truncated: false,
+  });
+  /** The reader as a stand-in: list says what is there, null: nothing this time. */
+  function groupsAt(list: () => HostGroup[] | null) {
+    const readAt: number[] = [];
+    const everyMs: number[] = [];
+    const createGroups = (opts: { everyMs: number }): GroupReader => {
+      everyMs.push(opts.everyMs);
+      return async (atMs) => {
+        readAt.push(atMs - T0);
+        const now = list();
+        return now && reading(atMs, now);
+      };
+    };
+    return { createGroups, readAt, everyMs };
+  }
+  async function pass(h: ReturnType<typeof setup>, ms: number, step = INTERVAL) {
+    for (let left = ms; left > 0; left -= step) {
+      h.clock.advance(Math.min(left, step));
+      await turn();
+    }
+  }
+  const values = (h: ReturnType<typeof setup>, key: string, rangeS = 600) =>
+    h.monitor.history([key], rangeS).series[0]!.avg.filter((value) => value !== null);
+
+  test("switched off nothing is read or recorded, whatever the mode; so it is unless asked for", async () => {
+    const real = () => {
+      throw new Error("not to be read");
+    };
+    for (const [i, over] of ([
+      { groups: "off" },
+      {},
+      { groups: "off", mode: "synthetic", gpuProvider: undefined },
+    ] as const).entries()) {
+      const h = setup({ createGroups: real, stateDir: join(stateDir, String(i)), ...over });
+      await h.monitor.start();
+      await pass(h, MINUTE);
+      expect(h.summary().groups).toBeNull();
+      expect(values(h, "group.account-dev.cpu")).toEqual([]);
+      expect(h.failures).toEqual([]);
+      await h.monitor.stop();
+    }
+  });
+
+  test("with the sampler, not more often than every 15 seconds and every third sample", async () => {
+    for (const [intervalMs, everyMs] of [[1_000, 15_000], [4_000, 16_000], [5_000, 15_000], [7_000, 21_000], [60_000, 180_000]] as const) {
+      const reader = groupsAt(() => []);
+      const h = setup({ intervalMs, stateDir: join(stateDir, String(intervalMs)), groups: "auto", createGroups: reader.createGroups });
+      await h.monitor.start();
+      await pass(h, 3 * everyMs, intervalMs);
+      expect([intervalMs, reader.readAt]).toEqual([intervalMs, [0, everyMs, 2 * everyMs, 3 * everyMs]]);
+      expect(reader.everyMs).toEqual([everyMs]);
+      await h.monitor.stop();
+      expect(h.clock.timers.size).toBe(0);
+    }
+  });
+
+  test("told as soon as it was read, while a read fails, and until it is older than three intervals", async () => {
+    let list: HostGroup[] | null = [group("idle", 0, MIB), group("web", 2, GIB)];
+    const reader = groupsAt(() => list);
+    const h = setup({ groups: "auto", createGroups: reader.createGroups });
+    const starting = h.monitor.start();
+    expect(h.summary().groups).toBeNull();
+    await starting;
+    await turn();
+    const told = {
+      atMs: T0,
+      processors: 64,
+      list: [list[1]!],
+      more: { count: 1, processorsBusy: 0, memoryBytes: MIB },
+      restProcessorsBusy: 0.2,
+      truncated: false,
+      recorded: [{ family: "unit-web", label: "web" }],
+    };
+    expect(h.summary().groups).toEqual(told);
+    list = null;
+    await pass(h, 45_000);
+    expect(reader.readAt).toHaveLength(4);
+    expect(h.summary().groups).toEqual(told);
+    h.clock.advance(1);
+    expect(h.summary().groups).toBeNull();
+    expect(h.failures).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("no tree of version 2: nothing, and nothing in the log", async () => {
+    const h = setup({ groups: "auto", createGroups: groupsAt(() => null).createGroups });
+    await h.monitor.start();
+    await pass(h, MINUTE);
+    expect([h.summary().groups, h.failures]).toEqual([null, []]);
+    await h.monitor.stop();
+  });
+
+  test("a figure from the future of a clock that was set back does not count", async () => {
+    let backMs = 0;
+    const h: ReturnType<typeof setup> = setup({
+      now: () => h.clock.deps.now() - backMs,
+      groups: "auto",
+      createGroups: groupsAt(() => [group("web", 1)]).createGroups,
+    });
+    await h.monitor.start();
+    await turn();
+    expect(h.summary().groups).not.toBeNull();
+    backMs = 1;
+    expect(h.summary().groups).toBeNull();
+    await h.monitor.stop();
+  });
+
+  test("a line per family from the first use worth one until clearly less; unknown is no row", async () => {
+    let busy: number | null = null;
+    const h = setup({ groups: "auto", createGroups: groupsAt(() => [group("web", busy, 600 * MIB), group("small", 0.04)]).createGroups });
+    await h.monitor.start();
+    await turn();
+    expect([values(h, "group.unit-web.cpu"), values(h, "group.unit-web.mem")]).toEqual([[], [600 * MIB]]);
+    busy = 1.25;
+    await pass(h, 15_000);
+    expect(new Set(values(h, "group.unit-web.cpu"))).toEqual(new Set([1.25]));
+    expect(values(h, "group.unit-small.cpu")).toEqual([]);
+    const { series } = h.monitor.history(["group.unit-web.cpu", "group.unit-web.mem"], 60);
+    expect(series.map(({ kind, top, limit }) => [kind, top, limit])).toEqual([["processors", null, null], ["bytes", null, null]]);
+    await h.monitor.stop();
+  });
+
+  test("their line has no holes, in the samples and in the minutes, whatever the interval", async () => {
+    for (const intervalMs of [1_000, 7_000, 25_000, 60_000]) {
+      const h = setup({
+        intervalMs,
+        stateDir: join(stateDir, String(intervalMs)),
+        groups: "auto",
+        createGroups: groupsAt(() => [group("web", 2)]).createGroups,
+      });
+      h.clock.advance(17_300);
+      await h.monitor.start();
+      await pass(h, 30 * MINUTE, intervalMs);
+      for (const rangeS of [900, 2 * 3_600]) {
+        const { avg } = h.monitor.history(["group.unit-web.cpu"], rangeS).series[0]!;
+        const drawn = avg.slice(avg.findIndex((value) => value !== null), -1);
+        expect(drawn.length).toBeGreaterThan(10);
+        expect([intervalMs, rangeS, drawn.filter((value) => value !== 2)]).toEqual([intervalMs, rangeS, []]);
+      }
+      await h.monitor.stop();
+    }
+  });
+
+  test("never more than 64 series of groups, counted from the file, also after a restart", async () => {
+    let first = 0;
+    const make = () => Array.from({ length: 16 }, (_, i) => group(`w${first + i}`, 1));
+    const h = setup({ groups: "auto", createGroups: groupsAt(make).createGroups });
+    const recorded = () => h.summary().groups!.recorded.map(({ family }) => family);
+    await h.monitor.start();
+    await turn();
+    expect(recorded()).toHaveLength(16);
+    first = 100;
+    await pass(h, 15_000);
+    expect(recorded()).toHaveLength(32);
+    first = 200;
+    await pass(h, 15_000);
+    expect(recorded()).toHaveLength(32);
+    // The table still has them.
+    expect(h.summary().groups!.list[0]!.label).toBe("w200");
+    expect(values(h, "group.unit-w200.cpu")).toEqual([]);
+    await h.monitor.stop();
+    await h.monitor.start();
+    await turn();
+    expect(recorded()).toHaveLength(32);
+    // The oldest first, so that a line keeps its look.
+    expect([recorded()[0], recorded()[16]]).toEqual(["unit-w0", "unit-w100"]);
+    first = 100;
+    await pass(h, 15_000);
+    expect(values(h, "group.unit-w100.cpu").length).toBeGreaterThan(0);
+    await h.monitor.stop();
+    const file = createHostMonitorStore({ dir: stateDir, intervalMs: INTERVAL });
+    expect(file.seriesKeys("group.")).toHaveLength(64);
+    file.close();
+  });
+
+  test("a line keeps the name it had in this run; after a restart it has what its key says until its group is back", async () => {
+    const job: HostGroup = { ...group("job-20260101T000000Z.service", 1), family: "unit-job-xtxz-service_0a1b2c" };
+    let list = [job];
+    const h = setup({ groups: "auto", createGroups: groupsAt(() => list).createGroups });
+    const label = () => h.summary().groups!.recorded.map((line) => line.label);
+    await h.monitor.start();
+    await turn();
+    expect(label()).toEqual(["job-*T*Z.service"]);
+    list = [];
+    await pass(h, 15_000);
+    expect([h.summary().groups!.list, label()]).toEqual([[], ["job-*T*Z.service"]]);
+    await h.monitor.stop();
+    await h.monitor.start();
+    await turn();
+    expect(label()).toEqual(["job-xtxz-service"]);
+    list = [job];
+    await pass(h, 15_000);
+    expect(label()).toEqual(["job-*T*Z.service"]);
+    await h.monitor.stop();
+  });
+
+  test("what comes back after a stop is neither told nor written; every start has a reader of its own", async () => {
+    const releases: Array<(value: GroupReading) => void> = [];
+    let readers = 0;
+    const recorded: string[] = [];
+    const h = setup({
+      groups: "auto",
+      createGroups: () => {
+        readers++;
+        return () => new Promise((resolve) => releases.push(resolve));
+      },
+      createStore: (opts) => {
+        const store = createHostMonitorStore({ ...opts, dir: null });
+        return {
+          ...store,
+          record: (atMs, sample) => {
+            recorded.push(...Object.keys(sample));
+            store.record(atMs, sample);
+          },
+        };
+      },
+    });
+    await h.monitor.start();
+    await h.monitor.stop();
+    releases[0]!(reading(T0, [group("late", 1)]));
+    await turn();
+    expect(h.summary().groups).toBeNull();
+    await h.monitor.start();
+    expect([readers, releases.length]).toEqual([2, 2]);
+    await turn();
+    expect(h.summary().groups).toBeNull();
+    releases[1]!(reading(T0, [group("web", 1)]));
+    await turn();
+    expect(h.summary().groups!.list).toHaveLength(1);
+    await h.monitor.stop();
+    expect(h.summary().groups).toBeNull();
+    expect(recorded.filter((key) => key.startsWith("group."))).toEqual(["group.unit-web.cpu", "group.unit-web.mem"]);
+    expect(h.failures).toEqual([]);
+  });
+
+  test("a reader that fails takes nothing else away, and the log does not repeat its text", async () => {
+    const said: unknown[][] = [];
+    const h = setup({
+      groups: "auto",
+      createGroups: () => () => Promise.reject(new Error("no such folder: web.service")),
+      logFailure: (...args) => said.push(args),
+    });
+    await h.monitor.start();
+    await turn();
+    expect(h.summary()).toMatchObject({ groups: null, host: HOST });
+    expect(said).toEqual([["host-monitor", "who uses the server could not be read"]]);
+    await h.monitor.stop();
+  });
+
+  test("the pause of the cards does not touch them", async () => {
+    const reader = groupsAt(() => [group("web", 1)]);
+    const h = setup({ gpuProvider: fakeProvider().provider, groups: "auto", createGroups: reader.createGroups });
+    await h.monitor.start();
+    await h.monitor.setQuiet(true);
+    await pass(h, 30_000);
+    expect(reader.readAt).toEqual([0, 15_000, 30_000]);
+    expect(h.summary()).toMatchObject({ quietState: "on", groups: { atMs: T0 + 30_000 } });
+    await h.monitor.stop();
+  });
+
+  test("the example server has groups of its own, and lines for them", async () => {
+    const h = setup({ mode: "synthetic", gpuProvider: undefined, groups: "auto" });
+    await h.monitor.start();
+    h.clock.advance(20 * MINUTE);
+    const at = T0 + 20 * MINUTE;
+    const { groups } = syntheticGroups(at);
+    const told = h.summary().groups!;
+    expect(told).toMatchObject({ atMs: at, processors: 64 });
+    expect(told.list.every((each) => groups.some(({ id }) => id === each.id))).toBe(true);
+    expect(told.recorded).toContainEqual({ family: "account-dev", label: "dev" });
+    expect(told.recorded).toContainEqual({ family: "containers", label: "Containers" });
+    // The build is one short peak in the line of its account.
+    const line = values(h, "group.account-dev.cpu", 1_200);
+    expect(Math.max(...line)).toBeGreaterThan(8);
+    expect(line.filter((value) => value > 7).length).toBeLessThan(line.length / 10);
     await h.monitor.stop();
   });
 });
@@ -2349,6 +2661,11 @@ test("what a series measures, its top and the line worth drawing", () => {
   expect(facts("host.net.sent")).toEqual(["bytesPerS", null, null]);
   for (const id of ["root", "data", "mem", "mnt-models_0a1b2c"]) {
     expect(facts(`host.vol.${id}.fill`)).toEqual(["percent", 100, null]);
+  }
+  // No share of anything, whatever the family is called: no top.
+  for (const family of ["account-dev", "containers", "unit-host-mem-service", "unit-x_0a1b2c"]) {
+    expect(facts(`group.${family}.cpu`)).toEqual(["processors", null, null]);
+    expect(facts(`group.${family}.mem`)).toEqual(["bytes", null, null]);
   }
   expect(facts("engine.8000.out")).toEqual(["tokens", null, null]);
   expect(facts("engine.8000.in")).toEqual(["tokens", null, null]);

@@ -6,7 +6,9 @@ import {
   syntheticEngineFigures,
   syntheticFlows,
   syntheticGpuReadings,
+  syntheticGroups,
   syntheticHolders,
+  syntheticHost,
   syntheticVolumes,
 } from "./host-monitor-synthetic";
 
@@ -325,6 +327,85 @@ describe("example disks and network", () => {
     // It answers requests while it serves.
     const sent = (from: number, to: number) => mean(from, to, (flows) => flows.netSentBytesPerS);
     expect(sent(6, 15)).toBeGreaterThan(3 * sent(0, 3));
+  });
+});
+
+describe("who uses the example server", () => {
+  const at = (minute: number) => syntheticGroups(START + minute * MINUTE);
+  const busy = (minute: number, label: string) =>
+    at(minute).groups.find((group) => group.label === label)!.processorsBusy!;
+
+  const inContainers = (minute: number) =>
+    at(minute).groups.filter(({ kind }) => kind === "container").reduce((sum, group) => sum + group.processorsBusy!, 0);
+
+  test("two accounts, three services and the engines' containers, the same at the same time", () => {
+    expect(at(8)).toEqual(at(8));
+    expect(at(8)).toMatchObject({ atMs: START + 8 * MINUTE, processors: 64, truncated: false });
+    const [first, second] = syntheticHolders(START + 8 * MINUTE).map(({ container }) => container!);
+    const names = (minute: number) => at(minute).groups.map(({ id, kind, label, family }) => [id, kind, label, family]);
+    const accounts = [
+      ["account:user-1000.slice", "account", "dev", "account-dev"],
+      ["account:user-1001.slice", "account", "lab", "account-lab"],
+    ];
+    const services = [
+      ["service:docker.service", "service", "docker.service", "unit-docker-service"],
+      ["service:ssh.service", "service", "ssh.service", "unit-ssh-service"],
+      ["service:web.service", "service", "web.service", "unit-web-service"],
+    ];
+    expect(names(8)).toEqual([
+      ...accounts,
+      [`container:${first}`, "container", first, "containers"],
+      [`container:${second}`, "container", second, "containers"],
+      ...services,
+    ]);
+    expect(names(1)).toEqual([...accounts, ...services]);
+  });
+
+  test("the containers are those that hold the example cards, for as long as they hold them", () => {
+    for (let second = 0; second < 1_200; second += 5) {
+      const atMs = START + second * 1_000;
+      const holding = syntheticHolders(atMs).flatMap(({ container }) => container ?? []);
+      const groups = syntheticGroups(atMs).groups.filter(({ kind }) => kind === "container");
+      expect(groups.map(({ label }) => label)).toEqual(holding);
+    }
+  });
+
+  test("they work while the cards serve; a build of a minute comes outside that time", () => {
+    for (const minute of [5, 10, 15.9]) expect(inContainers(minute)).toBeGreaterThan(5);
+    for (const minute of [3.5, 4.9]) {
+      expect(inContainers(minute)).toBeGreaterThan(0);
+      expect(inContainers(minute)).toBeLessThan(2);
+    }
+    for (const minute of [0, 16, 19.9]) expect(inContainers(minute)).toBe(0);
+    const building: number[] = [];
+    for (let second = 0; second < 1_200; second++) if (busy(second / 60, "dev") > 7) building.push(second);
+    expect([building.length, building.at(-1)! - building[0]!]).toEqual([60, 59]);
+    // Outside the busy time of the cards.
+    expect(building[0]!).toBeGreaterThanOrEqual(16 * 60);
+    expect(busy(building[30]! / 60, "dev")).toBeCloseTo(9, 0);
+  });
+
+  test("the server's own figures fit them, over a whole cycle", () => {
+    const loads: number[] = [];
+    for (let second = 0; second < 1_200; second += 5) {
+      const atMs = START + second * 1_000;
+      const { groups, restProcessorsBusy } = syntheticGroups(atMs);
+      const host = syntheticHost(atMs);
+      expect(host).toEqual(syntheticHost(atMs));
+      const inUse = groups.reduce((sum, group) => sum + group.processorsBusy!, 0) + restProcessorsBusy!;
+      expect(host.cpuPercent!).toBeCloseTo((inUse / 64) * 100, 1);
+      const held = groups.reduce((sum, group) => sum + group.memoryBytes!, 0);
+      expect(host.memoryTotalBytes).toBe(512 * GIB);
+      expect(host.memoryUsedBytes!).toBeGreaterThan(held);
+      expect(host.memoryUsedBytes!).toBeLessThan(256 * GIB);
+      expect(Math.abs(host.load1! - inUse)).toBeLessThan(1);
+      loads.push(host.load1!);
+      for (const group of groups) {
+        expect(group.processorsBusy!).toBeGreaterThanOrEqual(0);
+        expect(group.tasks!).toBeGreaterThan(0);
+      }
+    }
+    expect(Math.max(...loads)).toBeGreaterThan(3 * Math.min(...loads));
   });
 });
 

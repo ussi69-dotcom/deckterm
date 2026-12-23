@@ -67,6 +67,8 @@ export type HostMonitorStore = {
   prune(): number;
   close(): void;
   seriesCount(): number;
+  /** The keys that begin like this, the oldest series first. */
+  seriesKeys(prefix: string): string[];
   /** Figures left out because there were 256 series already. */
   ignoredCount(): number;
   /** A small fact kept beside the history, such as the quiet switch. */
@@ -346,6 +348,15 @@ function carriedColumn(
   });
 }
 
+/** Writes every figure into the empty steps after it too, at most so many. */
+function carryOn(column: Array<number | null>, steps: number): void {
+  let last = -Infinity;
+  for (let step = 0; step < column.length; step++) {
+    if (column[step] !== null) last = step;
+    else if (step - last <= steps) column[step] = column[last]!;
+  }
+}
+
 export function createHostMonitorStore({
   dir,
   file = HOST_MONITOR_FILE,
@@ -556,6 +567,12 @@ export function createHostMonitorStore({
           max[row.step] = tidy(row.max);
         }
       }
+      // One that comes more rarely than the rows would be points with holes between them.
+      const everyMs = everyMsOf(key, intervalMs);
+      if (everyMs > bucketS * 1000) {
+        const steps = Math.floor(everyMs / (stepS * 1000));
+        for (const column of [avg, min, max]) carryOn(column, steps);
+      }
       return { avg, min, max };
     });
     return { t, stepS, columns };
@@ -690,6 +707,13 @@ export function createHostMonitorStore({
     },
 
     seriesCount: () => ids.size,
+
+    seriesKeys: (prefix) =>
+      [...ids]
+        .filter(([key]) => key.startsWith(prefix))
+        .sort((a, b) => a[1] - b[1])
+        .map(([key]) => key),
+
     ignoredCount: () => ignored,
 
     readState: (key) => getState.get(key)?.value ?? null,

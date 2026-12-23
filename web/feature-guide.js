@@ -36,7 +36,7 @@
       "Give an agent a job: it runs in its own terminal, your checks run, a second agent reviews the result",
     // Offered only where the host monitor answers this person.
     monitor:
-      "How busy, hot and full the GPU cards and the server are, now and over the last minutes to 30 days",
+      "How busy, hot and full the GPU cards and the server are, and who uses the server, now and up to 30 days back",
     setup:
       "Check how this server is published and secured, and apply the suggested fixes",
     settings:

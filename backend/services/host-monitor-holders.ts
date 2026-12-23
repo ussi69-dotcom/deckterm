@@ -155,7 +155,7 @@ const MAX_NAME_BYTES = 64;
 const TICKS_PER_S = 100;
 
 /** A value as it may be shown, or null: nothing empty, no control characters, not too long. */
-function shown(value: string | null | undefined): string | null {
+export function shown(value: string | null | undefined): string | null {
   if (!value || /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(value)) return null;
   return [...value].slice(0, MAX_VALUE_CHARS).join("");
 }
@@ -561,6 +561,19 @@ function cardsOf(rows: CardProcess[]): HostHolder["cards"] {
   return [...cards.values()].sort((a, b) => a.index - b.index);
 }
 
+/** The names of the accounts by their numbers; of two names for one number the first. */
+export async function accountNames(
+  passwdPath: string,
+  read: typeof readStart = readStart,
+): Promise<Map<string, string>> {
+  const accounts = new Map<string, string>();
+  for (const line of ((await read(passwdPath, MAX_FILE_BYTES)) ?? "").split("\n")) {
+    const [name, , uid] = line.split(":");
+    if (name && uid && !accounts.has(uid)) accounts.set(uid, name);
+  }
+  return accounts;
+}
+
 /** The driver's rows as holders, sorted by their lowest card. Never throws. */
 export async function holdersOf(
   rows: CardProcess[],
@@ -575,11 +588,7 @@ export async function holdersOf(
   if (rows.length === 0) return [];
   const processes = createProcessReader({ procRoot, cgroupRoot });
   const bootS = await processes.bootS();
-  const accounts = new Map<string, string>();
-  for (const line of ((await readStart(passwdPath, MAX_FILE_BYTES)) ?? "").split("\n")) {
-    const [name, , uid] = line.split(":");
-    if (name && uid && !accounts.has(uid)) accounts.set(uid, name);
-  }
+  const accounts = await accountNames(passwdPath);
 
   type Group = { container: Container | null; rows: CardProcess[]; folders: Set<string> };
   const groups = new Map<string, Group>();

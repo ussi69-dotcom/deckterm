@@ -3,7 +3,9 @@
 //
 // The server's own figures are read on a timer, with them what goes to its disks
 // and over its network and, once a minute, how full its filesystems are
-// (host-monitor-disks.ts); the cards' figures are delivered by a provider. A page
+// (host-monitor-disks.ts), and more rarely than the others who uses the processors
+// and the memory (host-monitor-groups.ts); the cards' figures are delivered by a
+// provider. In the example mode all of them are example figures. A page
 // never causes a query: summary() and history() answer from memory and from the
 // store. Off, it does nothing: no timer, no file.
 //
@@ -28,6 +30,16 @@ import { logFailure as logFailureLine, type FailureLogger } from "../failure-log
 import { cpuUsagePercentBetween, sampleCpuTimes, type CpuTimes } from "./cpu-usage";
 import { createFlowReader, createVolumeReader } from "./host-monitor-disks";
 import {
+  GROUP_SERIES_PREFIX,
+  createFamilyLabels,
+  createFamilyRecord,
+  createGroupReader,
+  familiesOf,
+  toldGroups,
+  type GroupReader,
+  type GroupReading,
+} from "./host-monitor-groups";
+import {
   createEngineReader,
   enginePortOf,
   type EngineReader,
@@ -50,6 +62,8 @@ import {
   createSyntheticGpuProvider,
   syntheticEngineFigures,
   syntheticFlows,
+  syntheticGroups,
+  syntheticHost,
   syntheticVolumes,
 } from "./host-monitor-synthetic";
 import type {
@@ -57,6 +71,7 @@ import type {
   GpuReading,
   HostEngineFigures,
   HostFlows,
+  HostGroups,
   HostHistory,
   HostHolders,
   HostQuietResult,
@@ -73,6 +88,8 @@ import type {
 export type HostMonitorMode = "off" | "auto" | "synthetic";
 /** "auto": the pages of the engines that hold real cards are read. */
 export type HostMonitorEngines = "off" | "auto";
+/** "auto": the control groups are read where the monitor is on. */
+export type HostMonitorGroups = "off" | "auto";
 
 export type HostMonitor = {
   readonly mode: HostMonitorMode;
@@ -105,6 +122,9 @@ const STALE_INTERVALS = 3;
 const HOLDERS_MIN_INTERVAL_MS = 15_000;
 /** How full the filesystems are changes slowly. The longest sample interval is no longer. */
 const VOLUMES_EVERY_MS = 60_000;
+/** Who uses the server is read at most with every third sample, and not more often than this. */
+const GROUPS_MIN_SAMPLES = 3;
+const GROUPS_MIN_INTERVAL_MS = 15_000;
 const QUIET_STATE_KEY = "quietSinceMs";
 const CARDS_STATE_KEY = "cards";
 const LOG_TAG = "host-monitor";
@@ -296,11 +316,19 @@ const KIND_BY_ENDING: Record<string, HostSeriesKind> = {
   sent: "bytesPerS",
 };
 
+/** How many samples it is from one read of the control groups to the next. */
+const groupsEverySamples = (sampledEveryMs: number) =>
+  Math.max(GROUPS_MIN_SAMPLES, Math.ceil(GROUPS_MIN_INTERVAL_MS / sampledEveryMs));
+
 /**
  * What a series measures; top and limit come from the newest reading, or from
  * the remembered cards while there is none.
  */
 export function hostSeriesInfo(key: string, latest: Latest): HostSeriesInfo {
+  // The endings of a group's keys mean something else than those of the server.
+  if (key.startsWith(GROUP_SERIES_PREFIX)) {
+    return { key, kind: key.endsWith(".cpu") ? "processors" : "bytes", top: null, limit: null };
+  }
   const kind = KIND_BY_ENDING[key.slice(key.lastIndexOf(".") + 1)] ?? "load";
   const index = /^gpu\.(\d+)\./.exec(key)?.[1];
   const cards = key.startsWith("gpus.")
@@ -487,6 +515,8 @@ export function createHostMonitor({
   createFlows = createFlowReader,
   readFlows,
   readVolumes = createVolumeReader({ setTimer, clearTimer }),
+  groups = "off",
+  createGroups = createGroupReader,
   logFailure = logFailureLine,
   createStore = createHostMonitorStore,
 }: {
@@ -512,11 +542,19 @@ export function createHostMonitor({
   readHost?: () => HostOwnReading;
   /**
    * The readers of the real disks and the real network; the example mode asks
-   * neither. Of the flows' reader every start makes a new one, unless one is given.
+   * none of the server's readers. Of the flows' reader every start makes a new one, unless one is given.
    */
   createFlows?: typeof createFlowReader;
   readFlows?: () => HostFlows;
   readVolumes?: (atMs: number) => Promise<HostVolumes | null>;
+  /** Is it read who uses the server? In the example mode: are there example groups? */
+  groups?: HostMonitorGroups;
+  /** The reader of the real control groups: a new one at every start, none in the example mode. */
+  createGroups?: (opts: {
+    everyMs: number;
+    setTimer?: (fn: () => void, ms: number) => unknown;
+    clearTimer?: (timer: unknown) => void;
+  }) => GroupReader;
   logFailure?: FailureLogger;
   createStore?: typeof createHostMonitorStore;
 }): HostMonitor {
@@ -549,6 +587,14 @@ export function createHostMonitor({
   /** Counts the reads and the stops: only the answer of the newest read is taken. */
   let volumesTurn = 0;
   let flowsOfRun: () => HostFlows = () => NO_FLOWS;
+  const groupsEveryMs = groupsEverySamples(intervalMs) * intervalMs;
+  /** The newest read of the groups, as it is told; whether it still counts: currentGroups. */
+  let groupsTold: HostGroups | null = null;
+  /** Lives as long as one run of the monitor, and so do what it wrote before and the names of its lines. */
+  let groupsReader: GroupReader | null = null;
+  let familySeries = createFamilyRecord();
+  let familyLabels = createFamilyLabels();
+  let samplesOfRun = 0;
   const holdersEveryMs = Math.max(HOLDERS_MIN_INTERVAL_MS, intervalMs);
   let holders: HostHolders | null = null;
   const readsEngines = engines === "auto" && provider?.id === "nvidia-smi";
@@ -609,7 +655,10 @@ export function createHostMonitor({
 
   function sampleHost(): void {
     const atMs = now();
-    const own = attempt("the server's own figures could not be read", readHost) ?? NO_OWN_READING;
+    const own =
+      attempt("the server's own figures could not be read", () =>
+        mode === "synthetic" ? syntheticHost(atMs) : readHost(),
+      ) ?? NO_OWN_READING;
     const flows =
       attempt("what goes to the disks and over the network could not be read", () =>
         mode === "synthetic" ? syntheticFlows(atMs) : flowsOfRun(),
@@ -617,6 +666,42 @@ export function createHostMonitor({
     latest.host = { ...own, ...flows };
     record(atMs, hostSeries(latest.host));
     sampleVolumes(atMs);
+    // Counted in samples: by the time since the read before, one that comes a
+    // little early would put the next read off by a whole interval.
+    if (groups === "auto" && samplesOfRun++ % groupsEverySamples(intervalMs) === 0) sampleGroups(atMs);
+  }
+
+  function sampleGroups(atMs: number): void {
+    if (mode === "synthetic") takeGroups(syntheticGroups(atMs));
+    else if (groupsReader) void askGroups(groupsReader, atMs);
+  }
+
+  async function askGroups(reader: GroupReader, atMs: number): Promise<void> {
+    try {
+      const read = await reader(atMs);
+      // After a stop another reader is there, or none.
+      if (read && reader === groupsReader) takeGroups(read);
+    } catch {
+      // Without the error, whose text could name an account or a unit.
+      logFailure(LOG_TAG, "who uses the server could not be read");
+    }
+  }
+
+  function takeGroups(read: GroupReading): void {
+    const stored = () => store?.seriesKeys(GROUP_SERIES_PREFIX) ?? [];
+    record(read.atMs, familySeries(read.groups, stored()));
+    groupsTold = { ...toldGroups(read), recorded: familyLabels(read.groups, familiesOf(stored())) };
+  }
+
+  function dropGroups(): void {
+    groupsReader = null;
+    groupsTold = null;
+  }
+
+  function currentGroups(): HostGroups | null {
+    if (!groupsTold) return null;
+    const ageMs = now() - groupsTold.atMs;
+    return ageMs >= 0 && ageMs <= STALE_INTERVALS * groupsEveryMs ? groupsTold : null;
   }
 
   /**
@@ -870,11 +955,12 @@ export function createHostMonitor({
 
   /**
    * Not every figure comes with every sample: the engines are read with the lists
-   * of holders, the filesystems once a minute.
+   * of holders, the filesystems once a minute, the groups with every third sample or more rarely.
    */
   function everyMsOf(key: string, sampledEveryMs: number): number {
     if (key.startsWith("engine.")) return Math.max(HOLDERS_MIN_INTERVAL_MS, sampledEveryMs);
     if (key.startsWith("host.vol.")) return Math.max(VOLUMES_EVERY_MS, sampledEveryMs);
+    if (key.startsWith(GROUP_SERIES_PREFIX)) return groupsEverySamples(sampledEveryMs) * sampledEveryMs;
     return sampledEveryMs;
   }
 
@@ -928,7 +1014,13 @@ export function createHostMonitor({
       recallCards();
       prune();
       // A new one: its first rate must not be a mean over the time it stood still.
-      flowsOfRun = readFlows ?? createFlows({ intervalMs });
+      if (mode === "auto") {
+        flowsOfRun = readFlows ?? createFlows({ intervalMs });
+        if (groups === "auto") groupsReader = createGroups({ everyMs: groupsEveryMs, setTimer, clearTimer });
+      }
+      familySeries = createFamilyRecord();
+      familyLabels = createFamilyLabels();
+      samplesOfRun = 0;
       sampleHost();
       repeats = [setRepeat(sampleHost, intervalMs), setRepeat(prune, PRUNE_EVERY_MS)];
       expectedSinceMs = now();
@@ -948,6 +1040,7 @@ export function createHostMonitor({
       for (const timer of repeats) clearRepeat(timer);
       repeats = [];
       dropVolumes();
+      dropGroups();
       attempt("the last of the runs was not saved", () => runsRecord?.flush());
       runsRecord = null;
       const closing = store;
@@ -977,6 +1070,7 @@ export function createHostMonitor({
         totals: totalsOf(latest.gpus),
         host: latest.host ?? NO_HOST_READING,
         volumes: currentVolumes(),
+        groups: currentGroups(),
         holders: currentHolders(),
         engines: currentEngines(),
         mayQuiet,

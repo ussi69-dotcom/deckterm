@@ -11,7 +11,8 @@
 // docs/plans/2026-12-22-host-monitor-runs-design.md). The engines' own figures
 // come with these answers (design:
 // docs/plans/2026-12-22-host-monitor-engines-design.md), and so do the disks and
-// the network (docs/plans/2026-12-23-host-monitor-disks-design.md).
+// the network (docs/plans/2026-12-23-host-monitor-disks-design.md) and who uses the
+// server (docs/plans/2026-12-23-host-monitor-groups-design.md).
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported object below.
@@ -99,6 +100,15 @@
     ["covered", "Figures for"],
     ["wrote", "Wrote"],
   ];
+
+  // The same for who uses the server.
+  const GROUP_COLUMNS = [
+    ["who", "Who"],
+    ["processors", "Processors in use"],
+    ["memory", "Memory held"],
+    ["tasks", "Tasks"],
+  ];
+  const TASKS_TITLE = "Processes and their threads.";
 
   // The columns that are there only when there are such figures.
   const USAGE_PARTS = ["busy", "energy", "power", "hottest", "covered"];
@@ -242,6 +252,9 @@
     // the newest answer that names them: their lines stay while it cannot say.
     let extras;
     let volumes;
+    // Which of data.GROUP_PANELS is shown, and the families the history has.
+    let groupChoice;
+    let families;
     // The panel a toolbar figure asked for before the first answer brought it.
     let calledSeries;
     // The list of earlier runs: whether it is open, and how many rows it has.
@@ -281,6 +294,8 @@
       readsEngines = false;
       extras = [];
       volumes = [];
+      groupChoice = "processors";
+      families = [];
       calledSeries = null;
       earlierOpen = false;
       runRowsShown = RUN_ROWS;
@@ -297,8 +312,16 @@
 
     const intervalMs = () => summary?.intervalMs || DEFAULT_INTERVAL_MS;
     const cards = () => [...seen.keys()].sort((a, b) => a - b);
+    const groupsPanel = () => data.GROUP_PANELS[groupChoice];
     const keysNow = () =>
-      data.keysFor({ mode, cards: cards(), ports: readsEngines ? data.enginePorts(summary, runs) : null, extras, volumes });
+      data.keysFor({
+        mode,
+        cards: cards(),
+        ports: readsEngines ? data.enginePorts(summary, runs) : null,
+        extras,
+        volumes,
+        groups: summary?.groups ? { panel: groupsPanel(), families } : null,
+      });
     const refused = (answers) => answers.some(({ status }) => status === 401 || status === 403);
 
     async function askSummary() {
@@ -338,6 +361,8 @@
       volumes = next.volumes?.list ?? volumes;
       placePanel(data.ENGINE_PANEL, readsEngines, ui.gpuPanels, "gpus.power");
       for (const panel of data.EXTRA_PANELS) placePanel(panel, extras.includes(panel), ui.extraPanels, "host.load");
+      families = next.groups?.recorded.map(({ family }) => family) ?? families;
+      placePanel(groupsPanel(), Boolean(next.groups), ui.server, "host.load", buildGroups);
       if (seen.size !== before) drawModes();
       drawReading();
       drawHistory();
@@ -634,24 +659,38 @@
       return ui.confirm;
     }
 
-    function buildRanges() {
-      ui.ranges = element("div", "ranges");
-      ui.ranges.setAttribute("role", "radiogroup");
-      ui.ranges.setAttribute("aria-label", "Time range");
-      ui.rangeButtons = data.RANGES.map(({ label, seconds }, place) => {
-        const el = button("range", label, () => setRange(seconds));
-        el.setAttribute("role", "radio");
-        el.addEventListener("keydown", (event) => {
+    // A group of buttons of which one is chosen; the arrow keys go through them.
+    // choices: { label, choose } of each.
+    function buildRadios(group, name, title, choices) {
+      const el = element("div", group);
+      el.setAttribute("role", "radiogroup");
+      el.setAttribute("aria-label", title);
+      const buttons = choices.map(({ label, choose }, place) => {
+        const radio = button(name, label, choose);
+        radio.setAttribute("role", "radio");
+        radio.addEventListener("keydown", (event) => {
           const step = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
           if (!step) return;
           event.preventDefault();
-          const next = (place + step + data.RANGES.length) % data.RANGES.length;
-          setRange(data.RANGES[next].seconds);
-          ui.rangeButtons[next].focus();
+          const next = (place + step + choices.length) % choices.length;
+          choices[next].choose();
+          buttons[next].focus();
         });
-        return el;
+        return radio;
       });
-      ui.ranges.append(...ui.rangeButtons);
+      el.append(...buttons);
+      return { el, buttons };
+    }
+
+    function markRadio(radio, chosen) {
+      radio.setAttribute("aria-checked", String(chosen));
+      radio.tabIndex = chosen ? 0 : -1;
+    }
+
+    function buildRanges() {
+      const choices = data.RANGES.map(({ label, seconds }) => ({ label, choose: () => setRange(seconds) }));
+      const { el, buttons } = buildRadios("ranges", "range", "Time range", choices);
+      Object.assign(ui, { ranges: el, rangeButtons: buttons });
       ui.rangeMenu = element("select", "range-menu");
       ui.rangeMenu.setAttribute("aria-label", "Time range");
       ui.rangeMenu.append(...data.RANGES.map(({ label, seconds }) => option(seconds, label)));
@@ -681,14 +720,14 @@
     }
 
     // A panel that is there only while the server has figures for it: the
-    // engines' and those of data.EXTRA_PANELS. neighbour: the panel that takes the
-    // keyboard when this one goes with it.
-    function placePanel(panel, wanted, parent, neighbour) {
+    // engines', those of data.EXTRA_PANELS and who uses the server. neighbour: the
+    // panel that takes the keyboard when this one goes with it.
+    function placePanel(panel, wanted, parent, neighbour, build = buildPanel) {
       const { series } = panel;
       const entry = ui.panels.get(series);
       if (wanted === Boolean(entry)) return;
       if (wanted) {
-        const el = buildPanel(panel);
+        const el = build(panel);
         parent.append(el);
         startChart(ui.panels.get(series));
         drawIcons(el);
@@ -720,12 +759,15 @@
       const note = element("div", "chart-note", "Loading");
       frame.append(chartBox, limit, note);
       const legend = element("div", "legend");
-      el.append(header, frame, legend, element("p", "sentence", panel.sentence));
+      const sentence = element("p", "sentence", panel.sentence);
+      el.append(header, frame, legend, sentence);
       const entry = {
         panel,
         el,
         value,
         enlarge,
+        frame,
+        sentence,
         chartBox,
         limit,
         note,
@@ -736,6 +778,22 @@
         chart: null,
       };
       ui.panels.set(panel.series, entry);
+      return el;
+    }
+
+    // The panel with a switch for its chart and for the table below it.
+    function buildGroups(panel) {
+      const el = buildPanel(panel);
+      const { frame, sentence } = ui.panels.get(panel.series);
+      const names = Object.keys(data.GROUP_PANELS);
+      const choices = names.map((name) => ({ label: data.GROUP_PANELS[name].choice, choose: () => setGroupChoice(name) }));
+      const radios = buildRadios("groups-choices", "groups-choice", "What the chart and the table show", choices);
+      const { table, list, heads } = buildTable("groups", "group-head", panel.title, GROUP_COLUMNS);
+      heads.tasks.title = TASKS_TITLE;
+      ui.groups = { table, list, rows: new Map(), names, buttons: radios.buttons };
+      el.insertBefore(sentence, frame);
+      el.insertBefore(radios.el, frame);
+      el.append(table);
       return el;
     }
 
@@ -797,10 +855,11 @@
       return { table, list, heads };
     }
 
-    // A row with an empty cell per column, by the column's part.
-    function buildRow(name, cell, columns) {
+    // A row with an empty cell per column, by the column's part. focusable: false
+    // for one that does nothing when it is pointed at.
+    function buildRow(name, cell, columns, { focusable = true } = {}) {
       const el = tablePart("tr", name, "row");
-      el.tabIndex = 0;
+      if (focusable) el.tabIndex = 0;
       const row = { el };
       for (const [part, label] of columns) {
         row[part] = tablePart("td", `${cell}-${part}`, "cell");
@@ -958,6 +1017,7 @@
       drawPlaces();
       drawTiles();
       drawMarks();
+      drawGroups();
       drawValues();
     }
 
@@ -1152,6 +1212,51 @@
       // Old figures say so in the tiles; the list does it here.
       const old = ui.view.dataset.state === "stale" && next.length > 0;
       write(ui.holdersNote, old ? `Last read ${data.clockText(holders.atMs)}` : "");
+    }
+
+    function buildGroupRow() {
+      const row = buildRow("group", "group", GROUP_COLUMNS, { focusable: false });
+      row.name = element("span", "group-name");
+      row.kind = element("span", "group-kind");
+      row.runs = element("span", "group-runs");
+      row.who.append(row.name, row.kind, row.runs);
+      row.busy = element("span", "group-busy");
+      row.processors.append(row.busy);
+      row.held = element("span", "group-held");
+      row.memory.append(row.held);
+      // Stands with the figure that is chosen.
+      row.bar = element("span", "group-bar");
+      row.fill = element("span", "fill");
+      row.bar.append(row.fill);
+      return row;
+    }
+
+    function drawGroups() {
+      const entry = ui.panels.get(groupsPanel().series);
+      if (!entry) return;
+      write(entry.sentence, data.groupsSentence(summary));
+      const { table, list, rows: shown, names, buttons } = ui.groups;
+      table.dataset.choice = groupChoice;
+      names.forEach((name, place) => markRadio(buttons[place], name === groupChoice));
+      const next = data.groupRows(summary, groupChoice);
+      const rows = arrange(list, shown, next.map(({ id }) => id), buildGroupRow);
+      next.forEach(({ who, kind, runs, busy, share, memory, tasks }, place) => {
+        const row = rows[place];
+        write(row.name, who);
+        row.name.title = who;
+        write(row.kind, kind);
+        row.runs.hidden = runs === null;
+        write(row.runs, runs?.text ?? "");
+        row.runs.title = runs?.title ?? "";
+        write(row.busy, busy);
+        write(row.held, memory);
+        write(row.tasks, tasks);
+        // The columns are called as the choices are.
+        const cell = row[groupChoice];
+        if (!cell.contains(row.bar)) cell.append(row.bar);
+        row.bar.hidden = share === null && groupChoice === "memory";
+        row.fill.style.width = `${share ?? 0}%`;
+      });
     }
 
     // Shows or hides the columns of what a run used, in the head and the rows.
@@ -1496,9 +1601,7 @@
       ui.mode.value = String(mode);
       ui.rangeMenu.value = String(rangeS);
       data.RANGES.forEach(({ seconds }, place) => {
-        const chosen = seconds === rangeS;
-        ui.rangeButtons[place].setAttribute("aria-checked", String(chosen));
-        ui.rangeButtons[place].tabIndex = chosen ? 0 : -1;
+        markRadio(ui.rangeButtons[place], seconds === rangeS);
       });
       const answered = historyRangeS === rangeS;
       const { stepS } = answered ? history : data.tierFor(rangeS, intervalMs());
@@ -1645,6 +1748,19 @@
       if (seconds === rangeS) return;
       rangeS = seconds;
       runRowsShown = RUN_ROWS;
+      void askHistory();
+    }
+
+    // The chart, the table and the value of who uses the server change together.
+    function setGroupChoice(name) {
+      if (name === groupChoice) return;
+      groupChoice = name;
+      const entry = ui.panels.get(groupsPanel().series);
+      entry.panel = groupsPanel();
+      entry.top = null;
+      drawGroups();
+      drawValues();
+      drawHistory();
       void askHistory();
     }
 

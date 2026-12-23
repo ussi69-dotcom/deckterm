@@ -4,6 +4,7 @@ import {
   ENGINE_PANEL,
   EXTRA_PANELS,
   FORMATS,
+  GROUP_PANELS,
   PANELS,
   RANGES,
   SUMMARY_STYLE,
@@ -17,6 +18,8 @@ import {
   engineLine,
   enginePorts,
   extraPanels,
+  groupRows,
+  groupsSentence,
   holderLine,
   holderRows,
   holderUsage,
@@ -1263,7 +1266,7 @@ const NO_ENGINE_FIGURES = {
 };
 
 test("a format for every kind of series", () => {
-  expect(Object.keys(FORMATS)).toEqual(["percent", "bytes", "watts", "celsius", "load", "tokens", "requests", "seconds", "bytesPerS"]);
+  expect(Object.keys(FORMATS)).toEqual(["percent", "bytes", "watts", "celsius", "load", "tokens", "requests", "seconds", "bytesPerS", "processors"]);
   for (const format of Object.values(FORMATS)) expect([format(null), format(undefined)]).toEqual(["n/a", "n/a"]);
   expect([0, 0.3, 149.6, 1240, 12_400, 1_234_567].map(FORMATS.tokens)).toEqual([
     "0 tokens/s", "under 1 tokens/s", "150 tokens/s", "1,240 tokens/s", "12,400 tokens/s", "1,234,567 tokens/s",
@@ -1736,6 +1739,219 @@ describe("the disks and the network", () => {
     expect(chart(DISKS, own, { history: quiet }).format(100)).toBe("100 KiB/s");
     const nothing = { t: [0], stepS: 6, series: [] };
     expect(chart(DISKS, own, { history: nothing })).toMatchObject({ yMax: 1, top: null });
+  });
+});
+
+describe("who uses the server", () => {
+  const MIB = 1024 ** 2;
+  const { processors: BUSY, memory: HELD } = GROUP_PANELS;
+  const group = (kind, label, family, processorsBusy, memoryBytes, tasks = 3) => ({
+    id: `${kind}:${label}`, kind, label, family, processorsBusy, memoryBytes, tasks,
+  });
+  const LIST = [
+    group("container", "3f9a1c2b4d5e", "containers", 6.44, 38 * GIB, 58),
+    group("account", "Dev.One", "account-dev-one_a1b2c3", 0.914, 14 * GIB, 96),
+    group("service", "job-20260101T000000Z.service", "unit-job-xtxz-service_0a1b2c", 0.004, 50 * GIB, null),
+    group("other", "machine.slice", "unit-machine-slice", null, null, 0),
+  ];
+  const RECORDED = [
+    { family: "containers", label: "Containers" },
+    { family: "account-dev-one_a1b2c3", label: "Dev.One" },
+    { family: "unit-web-service", label: "web.service" },
+    { family: "unit-job-xtxz-service_0a1b2c", label: "job-*T*Z.service" },
+    { family: "account-lab", label: "lab" },
+  ];
+  const told = (overrides = {}, own = {}) =>
+    summary({
+      groups: {
+        atMs: 1_000_000,
+        processors: 64,
+        list: LIST,
+        more: { count: 12, processorsBusy: 0.02, memoryBytes: 300 * MIB },
+        restProcessorsBusy: 0.25,
+        truncated: false,
+        recorded: RECORDED,
+        ...overrides,
+      },
+      ...own,
+    });
+
+  test("two panels of one place: the same name, each with its lines and its format", () => {
+    expect(Object.values(GROUP_PANELS).map(({ series, title, choice }) => [series, title, choice])).toEqual([
+      ["host.groups", "Who uses the server", "Processors"],
+      ["host.groups", "Who uses the server", "Memory"],
+    ]);
+    expect(panelForSeries("host.groups")).toBe(BUSY);
+    for (const panel of [BUSY, HELD]) expect([...PANELS, ...EXTRA_PANELS]).not.toContain(panel);
+  });
+
+  test("its keys: a line per family the history has, of the figure that is chosen", () => {
+    const families = ["containers", "account-dev"];
+    const asked = (options) => keysFor({ mode: "cards", cards: [], ...options });
+    expect(asked({ groups: { panel: BUSY, families } })["host.groups"]).toEqual(["group.containers.cpu", "group.account-dev.cpu"]);
+    expect(asked({ groups: { panel: HELD, families } })["host.groups"]).toEqual(["group.containers.mem", "group.account-dev.mem"]);
+    expect(asked({})).not.toHaveProperty(["host.groups"]);
+  });
+
+  test("processors: two decimals below 1, one from there; sizes in the unit that fits", () => {
+    expect([0, 0.004, 0.005, 0.5, 0.994, 0.996, 1, 6.44, 63.96, null].map(BUSY.format)).toEqual([
+      "0.00", "under 0.01", "0.01", "0.50", "0.99", "1.0", "1.0", "6.4", "64.0", "n/a",
+    ]);
+    expect(FORMATS.processors).toBe(BUSY.format);
+    expect([0, 300 * MIB, 1.4 * GIB, 38 * GIB, null].map(HELD.format)).toEqual(["0 B", "300 MiB", "1.4 GiB", "38 GiB", "n/a"]);
+  });
+
+  test("the table by processors: the busiest first, unknown last, then the others and the rest", () => {
+    const rows = groupRows(told(), "processors");
+    expect(rows.map(({ who, kind, busy, memory, tasks }) => [who, kind, busy, memory, tasks])).toEqual([
+      ["3f9a1c2b4d5e", "container", "6.4", "38 GiB", "58"],
+      ["Dev.One", "account", "0.91", "14 GiB", "96"],
+      ["job-20260101T000000Z.service", "service", "under 0.01", "50 GiB", "n/a"],
+      ["machine.slice", "other", "n/a", "n/a", "0"],
+      ["12 others", "", "0.02", "300 MiB", "–"],
+      ["Kernel and the rest", "", "0.25", "–", "–"],
+    ]);
+    expect(rows[0].share).toBeCloseTo((6.44 / 64) * 100, 9);
+    expect(rows[3].share).toBeNull();
+    expect(new Set(rows.map(({ id }) => id)).size).toBe(6);
+  });
+
+  test("the table by memory: the largest first, and no row for the rest", () => {
+    expect(groupRows(told(), "memory").map(({ who }) => who)).toEqual([
+      "job-20260101T000000Z.service", "3f9a1c2b4d5e", "Dev.One", "machine.slice", "12 others",
+    ]);
+  });
+
+  test("the bar is the share of what is chosen: of the processors, or of the server's memory", () => {
+    const sharesOf = (choice, host) => {
+      const own = told({}, { host: { ...summary().host, ...host } });
+      return groupRows(own, choice).map(({ share }) => (share === null ? null : Math.round(share * 100) / 100));
+    };
+    const total = { memoryTotalBytes: 512 * GIB };
+    expect(sharesOf("processors", total)).toEqual([10.06, 1.43, 0.01, null, 0.03, 0.39]);
+    expect(sharesOf("memory", total)).toEqual([9.77, 7.42, 2.73, null, 0.06]);
+    expect(sharesOf("memory", { memoryTotalBytes: null })).toEqual([null, null, null, null, null]);
+    expect(groupRows(told({}, { host: undefined }), "memory").map(({ share }) => share)).toEqual([null, null, null, null, null]);
+  });
+
+  test("a container that holds a card says which engine and model run in it, as the holders' part does", () => {
+    const holder = (overrides) => ({
+      id: "c:one", kind: "container", container: "3f9a1c2b4d5e", account: "root", program: "python3",
+      engine: "vLLM", model: "example-org/example-model-70b", cards: [{ index: 0, memoryUsedBytes: GIB, processes: 1 }], ...overrides,
+    });
+    const runs = (holders) => groupRows(told({}, { holders }), "processors").map((row) => row.runs);
+    const list = (...own) => ({ atMs: 1_000_000, list: own });
+    const none = [null, null, null, null, null, null];
+    const said = { text: "vLLM · example-model-70b", title: "vLLM · example-org/example-model-70b" };
+    expect(runs(list(holder({ id: "c:two", container: "7c0de1f2a3b4", engine: "llama.cpp" }), holder()))).toEqual([said, ...none.slice(1)]);
+    expect(runs(list(holder({ model: null })))[0]).toEqual({ text: "vLLM", title: "vLLM" });
+    // Another container, an engine that is not known, a process, and nothing known of the holders.
+    for (const holders of [
+      list(), null, undefined, list(holder({ container: "7c0de1f2a3b4" })), list(holder({ engine: null, model: null })),
+      list(holder({ id: "p:1", kind: "process", container: null })),
+    ]) {
+      expect(runs(holders)).toEqual(none);
+    }
+    // Only a container's row: an account may be called like one.
+    const alike = told({ list: [group("account", "3f9a1c2b4d5e", "account-x", 1, GIB)] }, { holders: list(holder()) });
+    expect(groupRows(alike, "processors")[0].runs).toBeNull();
+  });
+
+  test("one other, none, a sum that is not known, and nothing at all", () => {
+    const last = (overrides, figure = "processors") => {
+      const { who, busy, memory } = groupRows(told(overrides), figure).at(-1);
+      return [who, busy, memory];
+    };
+    expect(last({ more: { count: 1, processorsBusy: null, memoryBytes: null } }, "memory")).toEqual(["1 other", "n/a", "n/a"]);
+    expect(last({ more: null }, "memory")[0]).toBe("machine.slice");
+    expect(last({ restProcessorsBusy: null })).toEqual(["Kernel and the rest", "n/a", "–"]);
+    expect([groupRows(summary(), "processors"), groupRows(null, "memory")]).toEqual([[], []]);
+  });
+
+  test("the value now names the one that uses most", () => {
+    expect([valueNow(BUSY, told(), "cards"), valueNow(HELD, told(), 1)]).toEqual([
+      "Most 6.4 · 3f9a1c2b4d5e", "Most 50 GiB · job-20260101T000000Z.service",
+    ]);
+    expect(valueNow(BUSY, told({ list: [LIST[3]] }), "cards")).toBe("n/a");
+    expect([valueNow(BUSY, told({ list: [] }), "cards"), valueNow(BUSY, summary(), "cards")]).toEqual(["n/a", "n/a"]);
+  });
+
+  test("the sentence: where it comes from, what 1.0 is, when there is a line", () => {
+    expect(groupsSentence(told())).toBe(
+      "From the system's own accounting of its control groups: programs that start and end within seconds are counted too, " +
+        "1.0 is one processor fully busy (this server has 64), and a line is drawn only while a group uses enough to be recorded.",
+    );
+    expect(groupsSentence(told({ truncated: true }))).toEndWith("There are more groups than are read: the others are in the rest.");
+  });
+
+  describe("the lines", () => {
+    const keys = BUSY.keys(RECORDED.map(({ family }) => family));
+    const history = {
+      t: [0, 60],
+      stepS: 60,
+      series: [
+        line("group.containers.cpu", [6, 6.5], { min: [5.96, 6.5], max: [6.3, 6.5] }),
+        line("group.account-dev-one_a1b2c3.cpu", [0.9, null]),
+        line("group.unit-web-service.cpu", [null, null]),
+        line("group.unit-job-xtxz-service_0a1b2c.cpu", [null, 8]),
+      ],
+    };
+    const legend = (options = {}) => legendFor(BUSY, { keys, history, summary: told(), ...options });
+
+    test("one per family with something in the range, by the name of what it is", () => {
+      expect(legend().map(({ label, text }) => [label, text])).toEqual([
+        ["Containers", "6.5"], ["Dev.One", "0.90"], ["job-*T*Z.service", "8.0"],
+      ]);
+      expect(legend({ index: 0 }).map(({ text }) => text)).toEqual(["6.0", "0.90", "n/a"]);
+      expect(legend({ index: 0 })[0].span).toBe("6.0 to 6.3");
+      // What the family is made of now, else the name of the line, as the server says it.
+      expect(legend().map(({ title }) => title)).toEqual(["3f9a1c2b4d5e", "Dev.One", "job-20260101T000000Z.service"]);
+      expect(legend({ summary: told({ list: [] }) }).map(({ label, title }) => [label, title])[1]).toEqual(["Dev.One", "Dev.One"]);
+    });
+
+    test("a line keeps its look when others come and go", () => {
+      const look = (entry) => [entry.token, entry.sample];
+      const [containers, , job] = legend().map(look);
+      const alone = { ...history, series: [history.series[3]] };
+      expect(legend({ history: alone }).map(look)).toEqual([job]);
+      expect(job).not.toEqual(containers);
+    });
+
+    test("32 families: no two look the same", () => {
+      const many = BUSY.keys(Array.from({ length: 32 }, (_, i) => `unit-w${i}`));
+      const full = { t: [0], stepS: 6, series: many.map((key) => line(key, [1])) };
+      const { series } = chartInput(BUSY, { keys: many, history: full, summary: told(), mode: "cards" });
+      expect(new Set(series.map(({ color, dash }) => JSON.stringify([color, dash]))).size).toBe(32);
+    });
+
+    test("two lines of one name have their whole one", () => {
+      const own = BUSY.keys(["account-web", "unit-web", "unit-web_0a1b2c"]);
+      const full = { t: [0], stepS: 6, series: own.map((key) => line(key, [1])) };
+      const named = (...names) => {
+        const recorded = names.map((label, i) => ({ family: ["account-web", "unit-web", "unit-web_0a1b2c"][i], label }));
+        return legendFor(BUSY, { keys: own, history: full, summary: told({ list: [], recorded }) }).map(({ label }) => label);
+      };
+      expect(named("web", "web", "Web")).toEqual(["account-web", "unit-web", "Web"]);
+      // One the answer does not name, as between two answers.
+      expect(named("web", "Web")).toEqual(["web", "Web", "unit-web_0a1b2c"]);
+    });
+
+    test("what the charts are given: processors as they are, memory in one round unit", () => {
+      const chart = (panel, own, more = {}) => chartInput(panel, { keys: own, history, summary: told(), mode: "cards", ...more });
+      const busy = chart(BUSY, keys);
+      expect(busy).toMatchObject({ yMin: 0, yMax: 8.8, top: 8.8, limits: [], highlight: null });
+      expect(busy.series.map(({ values }) => values)).toEqual([[6, 6.5], [0.9, null], [null, 8]]);
+      expect([0, 2.5, 8].map(busy.format)).toEqual(["0", "2.5", "8"]);
+      const own = HELD.keys(["containers"]);
+      const sizes = { ...history, series: [line(own[0], [20 * GIB, 40 * GIB])] };
+      const held = chart(HELD, own, { history: sizes });
+      expect(held.yMax).toBeCloseTo(44, 9);
+      expect(held.series[0].values).toEqual([20, 40]);
+      expect([0, 20].map(held.format)).toEqual(["0", "20 GiB"]);
+      const nothing = { t: [0], stepS: 6, series: [] };
+      expect(chart(BUSY, keys, { history: nothing })).toMatchObject({ series: [], yMax: 1, top: null });
+      expect(chart(HELD, own, { history: nothing }).format(1)).toBe("1 GiB");
+    });
   });
 });
 

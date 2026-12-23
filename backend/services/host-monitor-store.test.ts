@@ -224,6 +224,32 @@ describe("a series with one figure a minute", () => {
   });
 });
 
+describe("a series rarer than the minutes", () => {
+  test("its figure stands until the next one in the minutes too, and no longer", () => {
+    let now = T0;
+    const store = createHostMonitorStore({
+      dir: null,
+      intervalMs: 60_000,
+      now: () => now,
+      everyMsOf: (key, every) => (key === "rare" ? 3 * every : every),
+    });
+    for (let minute = 0; minute < 180; minute++) {
+      now = T0 + minute * 60_000;
+      store.record(now, { often: minute, rare: minute % 3 === 0 && minute < 150 ? minute : null });
+    }
+    const { stepS, t, series } = store.query(["rare", "often"], 2 * 3_600, info);
+    expect(stepS).toBe(60);
+    const minuteOf = (at: number) => (at - T0 / 1000) / 60;
+    // The last one is of minute 147.
+    const expected = t.map((at) => (minuteOf(at) <= 150 ? Math.floor(minuteOf(at) / 3) * 3 : null));
+    expected[expected.indexOf(150)] = 147;
+    expect(series[0]!.avg).toEqual(expected);
+    expect([series[0]!.min, series[0]!.max]).toEqual([expected, expected]);
+    expect(series[1]!.avg).toEqual(t.map(minuteOf));
+    store.close();
+  });
+});
+
 describe("how full a filesystem was, minute by minute", () => {
   test("a different figure in every minute, and one minute without", () => {
     let now = T0;
@@ -540,6 +566,19 @@ describe("the figures of a stretch", () => {
       expect(figures(1_000)).toEqual({ avg: 50, max: 100, coveredS: 120 });
     });
   });
+});
+
+test("the keys of a kind of series, the oldest first, also from a reopened file", () => {
+  const open = () => createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+  const first = open();
+  first.record(T0, { "group.z.cpu": 1, "host.cpu": 2 });
+  first.record(T0, { "group.a.cpu": 1, "group.b.cpu": null });
+  expect(first.seriesKeys("group.")).toEqual(["group.z.cpu", "group.a.cpu"]);
+  first.close();
+  const again = open();
+  expect(again.seriesKeys("group.")).toEqual(["group.z.cpu", "group.a.cpu"]);
+  expect(again.seriesKeys("engine.")).toEqual([]);
+  again.close();
 });
 
 test("at most 256 series are kept; further ones are ignored and counted", () => {

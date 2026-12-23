@@ -107,6 +107,7 @@ What the server and its GPUs are doing, in the toolbar strip and over time
 | `DECKTERM_HOST_MONITOR` | `off` | `off`: nothing is sampled and the page shows no GPU figures. `auto`: one sampler reads the server's own counters and, where `nvidia-smi` answers, the cards, and keeps a history in `host-monitor.sqlite` in the state folder. `synthetic`: example figures of four example cards, for development and tests, kept apart in `host-monitor-synthetic.sqlite`; never on a server whose figures matter. Owners and administrators read it; a development instance and the single-person tunnel mode let their one person read it. |
 | `DECKTERM_HOST_MONITOR_INTERVAL_MS` | `5000` | Time between two samples, from 1000 to 60000. Pages never cause a query of their own, so the number of open tabs does not matter. |
 | `DECKTERM_HOST_MONITOR_ENGINES` | `off` | `off`: no inference engine is ever asked for anything. `auto`: while the monitor reads real cards (`DECKTERM_HOST_MONITOR=auto`), the page of figures of every vLLM and SGLang engine that holds them is read, see below. It is off by default and separate from `DECKTERM_HOST_MONITOR`: switching the monitor on never makes it ask an engine. Any other value is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_MONITOR_GROUPS` | `auto` | `auto`: wherever the monitor is on, it also reads which accounts, services and containers use the server's processors and memory, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
 
 An owner or administrator can pause the card reader (`POST /api/host/quiet`): while paused, nothing queries the
 cards, the server's own counters keep being sampled, and the pause survives a restart. The answer and the summary
@@ -118,6 +119,15 @@ Those who may read the monitor also get the **Monitor** (More menu, command pale
 the CPU, RAM or Disk chip): one tile per card and charts of the recorded history from 5 minutes to 30 days
 (`docs/plans/2026-12-22-host-monitor-view-design.md`). It reads only what the sampler recorded and never causes a
 query of the cards. On a server without cards it shows the server's own charts.
+
+It also says **who uses the server**: processors in use, memory held and the number of tasks (processes and their
+threads) of each account, service and container, now and over time
+(`docs/plans/2026-12-23-host-monitor-groups-design.md`). About every 15 seconds, or with every third sample when samples
+are rarer, it reads the counts the system keeps for its control groups (version 2, in
+`/sys/fs/cgroup`); without them there is no such part. Programs that start and end within seconds are in these counts. No
+list of processes and no command line is read. Shown are account names, the names of units as the system has them, and the
+first 12 characters of a container's id. The pause of the card reader does not touch it;
+`DECKTERM_HOST_MONITOR_GROUPS=off` switches it off.
 
 The summary also says **who holds the cards**: each container or single process that holds memory on a card, with its
 account, age and program and, for a known inference engine, the model and a fixed list of start settings

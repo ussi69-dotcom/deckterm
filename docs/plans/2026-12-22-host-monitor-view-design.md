@@ -163,6 +163,8 @@ one of these is instant.
 - Disk had no history in this slice. It has one since
   [2026-12-23-host-monitor-disks-design.md](2026-12-23-host-monitor-disks-design.md), with three more panels, and
   its chip is a way into the Monitor.
+- Who uses the processors and the memory was not shown either. Since
+  [2026-12-23-host-monitor-groups-design.md](2026-12-23-host-monitor-groups-design.md) a part below all panels says it.
 - The cursor follows the pointer; pinning it and moving it by keyboard come later. Every value is
   also in the page as text.
 - On the phone sheet, Escape closes the sheet when its own close button has the focus, also
