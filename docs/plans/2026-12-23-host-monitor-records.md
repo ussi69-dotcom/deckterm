@@ -33,3 +33,48 @@ Design: [2026-12-23-host-monitor-records-design.md](2026-12-23-host-monitor-reco
 
 Tests: `host-monitor-records.test.ts` (the reader and the join, on folders of its own), new cases in the tests of the service, the
 example, the settings, the graceful stop, the route, the holders and the card reader.
+
+## The page
+
+What was built:
+
+- **What a record says of a run** (`web/host-monitor-data.js`): `whyNotByRecord` says why a run does not count by its own record ("its
+  record is not finished", 'its record says "warm-up"', "its record says not valid: ...") or null. The record's label leads in the run's
+  text and in "Earlier runs"; a run that does not count says so in a few words; the full text has one sentence with the label, the axis
+  and value, whether it counts, the numbers and the marks.
+- **The comparison** groups by model and axis: a model's runs without an axis first, then one table per axis, with the axis in the heading
+  and in the table's name. Axis and value are part of a configuration's key, and its label ends with the value. The reference of an axis
+  is the configuration whose records say so, else the oldest, until another is chosen.
+- **The records' numbers are figures to compare**, before the fixed ones and marked "(run record)". The first of them for which a run
+  counts is shown first. They need an end, a record that counts and the number, and no steady part.
+- **A run that does not count by its record counts for no figure.** It stays in the list with its reason.
+- **The view** (`web/host-monitor-view.js`): the column "Label" in an opened configuration, there only while a compared run has a record.
+  Every word of a record is written as text.
+- `web/styles.css`: the grid with the new column; on a narrow Monitor a long name of a figure takes two lines within a finger's height,
+  and long words in the list of runs and under the band break.
+- The Monitor's line in `web/feature-guide.js` names the records, and `CHANGELOG.md` has an entry.
+
+Decisions:
+
+- **A finished record that does not say whether the run was valid** (`valid` null) does not count: "its record does not say that it is
+  valid". The rule asks for valid to be true.
+- **The order of the reasons**: still running, then the record's (not finished, its kind, not valid), then the steady part's. A warm-up
+  without a steady part is told as a warm-up.
+- **The segments of the band keep their short name** (engine and model); the label leads in their text and title.
+- **An axis without a value** reads "n/a" and is a configuration of its own.
+- **A reference chosen in one group does not count in another.** The group without an axis is remembered by the model alone, as before.
+- **`records.incomplete`** adds one sentence to the comparison: "Not every run record could be read or kept: a run may lack its own here."
+- **Percent of a base below zero** is taken of its size, so that more is always "+". The other figures are never below zero.
+- **A choice's internal name** is `record:` and the number's name, so that a number called "power" does not hide the Monitor's own.
+
+Limits:
+
+- When a record with an axis arrives after its run was already listed, the run moves to another configuration; one that was opened for it
+  can close.
+- Where the axis is also a setting the Monitor sees, a label names it twice ("max-num-seqs 16 · 16").
+
+Tests: every function above, among them that an answer without records gives the same comparison as before; the drawing on the stand-in
+page (a table per axis, a reference per group, the column that comes and goes, the keyboard's place when the choices change, a label with
+markup shown as its characters); the narrow layout in the style sheet; and four browser cases with fixed answers (a group with an axis and
+a warm-up left out, the labels in the list of runs, a server that reads no records, a phone with the longest words there can be). The
+browser cases were written and not run by their author.
