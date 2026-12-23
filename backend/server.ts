@@ -5879,6 +5879,73 @@ export function parseGitStatusPorcelainZ(output: string): {
   return { header, entries };
 }
 
+const GIT_NAME_ESCAPES: Readonly<Record<string, number>> = Object.freeze({
+  a: 0x07,
+  b: 0x08,
+  t: 0x09,
+  n: 0x0a,
+  v: 0x0b,
+  f: 0x0c,
+  r: 0x0d,
+  '"': 0x22,
+  "\\": 0x5c,
+});
+
+// Reads one file name as git prints it in a listing without -z. A name with a
+// control character, a double quote, a backslash or (core.quotePath, on by
+// default) a non-ASCII byte is printed in double quotes, with C escapes and
+// three-digit octal bytes; any other name is printed as it is. Returns the
+// real name, or null for a quoted name that cannot be read back exactly:
+// bytes that are not valid UTF-8, a broken escape, quotes that do not close.
+export function readGitPrintedName(field: string): string | null {
+  if (!field.startsWith('"')) return field;
+  if (field.length < 2 || !field.endsWith('"')) return null;
+  const inner = field.slice(1, -1);
+  // Every part of the quoted text is an escape or a run of plain characters.
+  const part = /\\([abtnvfr"\\]|[0-3][0-7]{2})|[^"\\]+/y;
+  const bytes: Uint8Array[] = [];
+  while (part.lastIndex < inner.length) {
+    const match = part.exec(inner);
+    if (!match) return null;
+    const escape = match[1];
+    bytes.push(
+      escape === undefined
+        ? new TextEncoder().encode(match[0])
+        : Uint8Array.of(GIT_NAME_ESCAPES[escape] ?? Number.parseInt(escape, 8)),
+    );
+  }
+  try {
+    // ignoreBOM keeps a byte order mark, which belongs to the name.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      Buffer.concat(bytes),
+    );
+  } catch {
+    return null;
+  }
+}
+
+// Parses the --name-status lines of git diff-tree: "<STATUS>\t<path>", for a
+// rename or copy "R100\t<old>\t<new>", of which the new name is taken. A tab
+// inside a name is always escaped, so the tabs in a line only separate its
+// fields. A name that cannot be told exactly is left out rather than returned
+// as a wrong path, as parseGitStatusPorcelainZ does; U+FFFD in the line itself
+// is such a name too (git printed its bytes unquoted and they were decoded
+// lossily).
+export function parseGitNameStatus(
+  output: string,
+): Array<{ status: string; path: string }> {
+  const files: Array<{ status: string; path: string }> = [];
+  for (const line of output.split("\n")) {
+    const fields = line.split("\t");
+    const status = fields[0].charAt(0);
+    const field = status === "R" || status === "C" ? fields[2] : fields[1];
+    if (!status || !field || field.includes("\uFFFD")) continue;
+    const path = readGitPrintedName(field);
+    if (path) files.push({ status, path });
+  }
+  return files;
+}
+
 export function classifyGitStatusFailure(exitCode: number, stderr: string) {
   const message = stderr.trim() || "git status failed";
   // The root helper refused the granted folder before git started: a link on
@@ -19327,20 +19394,9 @@ export function createWebApp(
         400,
       );
     }
-    // Lines are "<STATUS>\t<path>" (renames/copies: "R100\t<old>\t<new>").
-    const files = res.output
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => {
-        const parts = line.split("\t");
-        const status = (parts[0] || "").charAt(0);
-        // For renames/copies the destination path is the LAST tab field.
-        const path = parts[parts.length - 1] || "";
-        return path ? { status, path } : null;
-      })
-      .filter(Boolean);
-    return c.json({ files, cwd, commit });
+    // Without -z git prints some names in quotes: the root helper allows only
+    // this form of the call, so the names are read back here.
+    return c.json({ files: parseGitNameStatus(res.output), cwd, commit });
   });
 
   // POST /api/git/checkout { cwd, branch }

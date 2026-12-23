@@ -25,6 +25,8 @@ let remote: string; // bare repo acting as origin (file:// remote, offline)
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 let classifyGitStatusFailure: typeof import("./server").classifyGitStatusFailure;
 let setGitCallSeamsForTests: typeof import("./server").setGitCallSeamsForTests;
+let readGitPrintedName: typeof import("./server").readGitPrintedName;
+let parseGitNameStatus: typeof import("./server").parseGitNameStatus;
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const proc = Bun.spawn(["git", ...args], {
@@ -99,6 +101,8 @@ beforeAll(async () => {
   const { createWebApp } = serverModule;
   classifyGitStatusFailure = serverModule.classifyGitStatusFailure;
   setGitCallSeamsForTests = serverModule.setGitCallSeamsForTests;
+  readGitPrintedName = serverModule.readGitPrintedName;
+  parseGitNameStatus = serverModule.parseGitNameStatus;
   app = createWebApp();
 });
 
@@ -614,6 +618,123 @@ test("commit-files lists the files changed in a single commit", async () => {
   const entry = (data.files as any[]).find((f) => f.path === "sub/thing.txt");
   expect(entry).toBeTruthy();
   expect(entry.status).toBe("A");
+});
+
+test("commit-files returns the real names of files whose names git prints in quotes", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const top = join(allowedRoot, "commit-names");
+  await git(allowedRoot, "init", "-b", "main", "commit-names");
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  // A name the file system of this test refuses is skipped.
+  const names: string[] = [];
+  for (const name of [
+    "příloha č. 1.txt",
+    'with "quotes".txt',
+    '"',
+    "back\\slash.txt",
+    "tab\there.txt",
+    "space at the end ",
+    "plain.txt",
+  ]) {
+    try {
+      await writeFile(join(top, name), "one\n");
+      names.push(name);
+    } catch {}
+  }
+  expect(names).toContain("příloha č. 1.txt");
+  try {
+    // Not valid UTF-8: left out of the list, not returned as another name.
+    writeFileSync(
+      Buffer.concat([Buffer.from(join(top, "x-")), Buffer.from([0xff])]),
+      "one\n",
+    );
+  } catch {}
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "add names");
+  await writeFile(join(top, "příloha č. 1.txt"), "two\n");
+  await rm(join(top, 'with "quotes".txt'), { force: true });
+  await git(top, "add", "-A");
+  await git(top, "commit", "-m", "change names");
+  const filesOf = async (commit: string) => {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/commit-files?${new URLSearchParams({ cwd: top, commit })}`,
+      ),
+    );
+    expect(res.status).toBe(200);
+    return ((await res.json()) as any).files
+      .map((f: any) => `${f.status} ${f.path}`)
+      .sort();
+  };
+  expect(await filesOf("HEAD~1")).toEqual(names.map((name) => `A ${name}`).sort());
+  expect(await filesOf("HEAD")).toEqual(
+    [
+      "M příloha č. 1.txt",
+      ...(names.includes('with "quotes".txt') ? ['D with "quotes".txt'] : []),
+    ].sort(),
+  );
+});
+
+test("a name git printed is read back exactly, or not at all", () => {
+  // Not in quotes: the name as it is, a backslash in it included.
+  expect(readGitPrintedName("src/app.js")).toBe("src/app.js");
+  expect(readGitPrintedName(" a b ")).toBe(" a b ");
+  expect(readGitPrintedName("a\\tb")).toBe("a\\tb");
+  // Every escape git writes.
+  expect(readGitPrintedName(String.raw`"\a\b\t\n\v\f\r\"\\"`)).toBe(
+    '\x07\b\t\n\v\f\r"\\',
+  );
+  expect(readGitPrintedName(String.raw`"\001\177"`)).toBe("\x01\x7f");
+  expect(
+    readGitPrintedName(String.raw`"p\305\231\303\255loha \304\215. 1.txt"`),
+  ).toBe("příloha č. 1.txt");
+  // A backslash followed by digits in the real name is not an octal escape.
+  expect(readGitPrintedName(String.raw`"a\\305"`)).toBe("a\\305");
+  // With core.quotePath off, git leaves other characters as they are.
+  expect(readGitPrintedName('"př\\"x"')).toBe('př"x');
+  // Names that themselves start with, or are, a double quote.
+  expect(readGitPrintedName(String.raw`"\"quoted\".txt"`)).toBe('"quoted".txt');
+  expect(readGitPrintedName(String.raw`"\""`)).toBe('"');
+  // A byte order mark at the start belongs to the name.
+  expect(readGitPrintedName(String.raw`"\357\273\277a"`)).toBe("\uFEFFa");
+  // Not valid UTF-8, a broken escape, quotes that do not close.
+  for (const broken of [
+    String.raw`"x-\377"`,
+    String.raw`"p\305"`,
+    String.raw`"a\x41"`,
+    String.raw`"a\40"`,
+    String.raw`"a\777"`,
+    String.raw`"a\"`,
+    '"a',
+    '"',
+    '"a"b"',
+  ]) {
+    expect(readGitPrintedName(broken)).toBeNull();
+  }
+});
+
+test("the names of a rename line are read field by field", () => {
+  const line = (...fields: string[]) => fields.join("\t");
+  const output = [
+    line("M", "plain.txt"),
+    line("R100", String.raw`"\305\276 old.txt"`, "new.txt"),
+    line("R087", "old.txt", String.raw`"\305\276 new.txt"`),
+    line("C100", "a.txt", String.raw`"tab\there.txt"`),
+    // Names that cannot be told exactly are left out: not valid UTF-8 in
+    // git's quoted form, and unquoted (core.quotePath off) already replaced.
+    line("A", String.raw`"x-\377"`),
+    line("A", "x-\uFFFD"),
+    line("D", "last "),
+    "",
+  ].join("\n");
+  expect(parseGitNameStatus(output)).toEqual([
+    { status: "M", path: "plain.txt" },
+    { status: "R", path: "new.txt" },
+    { status: "R", path: "ž new.txt" },
+    { status: "C", path: "tab\there.txt" },
+    { status: "D", path: "last " },
+  ]);
 });
 
 test("commit-files rejects a dash-led commit ref (argv flag smuggling)", async () => {
