@@ -354,6 +354,9 @@ function editorFailureText(payload, status, fallback) {
   return accessDenied?.describeAccessDenied?.(payload)?.text || payload?.error || fallback;
 }
 
+// The modal's status after a save when more was typed than was written.
+const NEWER_TEXT_STATUS = "Saved. Newer text is not saved yet.";
+
 class FileEditor {
   constructor({ fetchImpl, alertImpl, confirmImpl, choiceImpl, notifyImpl } = {}) {
     this.fetchImpl = fetchImpl || ((...args) => fetch(...args));
@@ -727,8 +730,9 @@ class FileEditor {
         });
         const body = await res.json().catch(() => ({}));
         if (res.status === 409) {
-          const mine = view.state.doc.toString();
-          const result = await this.resolveSaveConflict(current.path, mine);
+          const result = await this.resolveSaveConflict(current.path, () =>
+            view.state.doc.toString(),
+          );
           const ok = this.applyConflictResult(result, {
             view,
             current,
@@ -738,8 +742,12 @@ class FileEditor {
             setStatus: (text, kind) => text && this.notifyImpl(text, kind),
           });
           sentText =
-            result.outcome === "saved" ? mine : view.state.doc.toString();
+            result.outcome === "saved" ? result.text : view.state.doc.toString();
+          // As after a plain save: newer text stays unsaved, and autosave is
+          // armed for it.
+          if (ok) edited = view.state.doc.toString() !== sentText;
           autosave.notifySaved(ok);
+          if (ok && edited && !destroyed) autosave.notifyChange();
           return ok;
         }
         if (!res.ok) {
@@ -857,8 +865,9 @@ class FileEditor {
       const payload = await res.json().catch(() => ({}));
       if (res.status === 409 && isShown()) {
         this.setStatus("");
-        const mine = view.state.doc.toString();
-        const result = await this.resolveSaveConflict(current.path, mine);
+        const result = await this.resolveSaveConflict(current.path, () =>
+          view.state.doc.toString(),
+        );
         if (!isShown()) return false;
         const ok = this.applyConflictResult(result, {
           view,
@@ -867,7 +876,11 @@ class FileEditor {
           setStatus,
         });
         this.lastSent.text =
-          result.outcome === "saved" ? mine : view.state.doc.toString();
+          result.outcome === "saved" ? result.text : view.state.doc.toString();
+        if (ok && view.state.doc.toString() !== this.lastSent.text) {
+          this.setDirty(true);
+          this.setStatus(NEWER_TEXT_STATUS);
+        }
         return ok;
       }
       if (!res.ok) {
@@ -881,7 +894,7 @@ class FileEditor {
       const newerText = view.state.doc.toString() !== text;
       this.setDirty(newerText);
       if (newerText) {
-        this.setStatus("Saved. Newer text is not saved yet.");
+        this.setStatus(NEWER_TEXT_STATUS);
       } else {
         this.setStatus("Saved ✓");
         this.savedStatusTimer = setTimeout(() => setStatus(""), 2000);
@@ -997,7 +1010,12 @@ class FileEditor {
   // Ask what to do after a save was refused because the file changed on
   // disk. Resolves { outcome: "saved" | "took_disk" | "saved_as" |
   // "cancelled", ... }. Nothing is lost on any path the person did not pick.
-  async resolveSaveConflict(path, mine) {
+  // `mineOrRead` is the person's text, or a function that reads it from the
+  // editor. A function is read once each time the question is shown, so text
+  // typed while the disk version was loading is part of the question; "saved"
+  // and "saved_as" then carry the text that was written as `text`.
+  async resolveSaveConflict(path, mineOrRead) {
+    const readMine = typeof mineOrRead === "function" ? mineOrRead : null;
     let again = false;
     for (let round = 0; round < 10; round++) {
       const disk = await this.readDiskVersion(path);
@@ -1013,6 +1031,8 @@ class FileEditor {
       } catch {
         cm = null;
       }
+      const mine = readMine ? readMine() : mineOrRead;
+      const written = readMine ? { text: mine } : {};
       const compare = this.buildConflictCompare(cm, disk, mine, path);
       const name = String(path).split("/").pop();
       const answer = await this.choiceImpl({
@@ -1062,6 +1082,7 @@ class FileEditor {
             outcome: "saved",
             mtimeMs: result.body.mtimeMs,
             trashed: Boolean(result.body.trashItemId),
+            ...written,
           };
         if (result.status === 409 && result.body.reason === "mtime_conflict") {
           again = true;
@@ -1083,6 +1104,7 @@ class FileEditor {
           newPath: saved.path,
           content: disk.exists ? disk.content : null,
           mtimeMs: disk.exists ? disk.mtimeMs : null,
+          ...written,
         };
       }
       return { outcome: "cancelled" };
@@ -1135,7 +1157,7 @@ class FileEditor {
 
   // Apply a conflict outcome to an open editor. Returns true when the editor
   // and the disk agree again (nothing unsaved), false when mine is still
-  // unsaved (Cancel).
+  // unsaved (Cancel, or text newer than what went into a new file).
   applyConflictResult(result, { view, current, setDirty, setStatus }) {
     const replaceDoc = (content) => {
       view.dispatch({
@@ -1160,6 +1182,21 @@ class FileEditor {
         return true;
       case "saved_as": {
         const newName = String(result.newPath || "").split("/").pop();
+        // Text typed while the new file was being written is only here: the
+        // editor keeps it, unsaved. The file time stays the old one, so the
+        // next save of this file asks again instead of overwriting the version
+        // the person chose to leave on disk.
+        if (
+          typeof result.text === "string" &&
+          view.state.doc.toString() !== result.text
+        ) {
+          setDirty(true);
+          setStatus(
+            `Your version was saved as "${newName}" without the newest text, which is still in this editor, unsaved.`,
+            "info",
+          );
+          return false;
+        }
         if (typeof result.content === "string") {
           replaceDoc(result.content);
           current.mtimeMs = result.mtimeMs;

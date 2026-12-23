@@ -549,6 +549,7 @@ function handAnsweredEditor({ confirms = [], choices = [] } = {}) {
   const questions = [];
   const conflictQuestions = [];
   const statuses = [];
+  const notices = [];
   const gate = { read: null, readStatus: 200 };
   const editor = new FileEditor({
     fetchImpl: async (url, opts = {}) => {
@@ -582,7 +583,7 @@ function handAnsweredEditor({ confirms = [], choices = [] } = {}) {
       const choice = choices.shift() || { choice: null };
       return typeof choice === "function" ? choice() : choice;
     },
-    notifyImpl: () => {},
+    notifyImpl: (text) => notices.push(text),
   });
   const cm = fakeCodeMirror();
   editor.ensureModule = async () => cm;
@@ -593,7 +594,7 @@ function handAnsweredEditor({ confirms = [], choices = [] } = {}) {
       (parts[selector] ||= { textContent: "", replaceChildren() {}, classList: { toggle() {} } }),
   };
   editor.setStatus = (text) => statuses.push(text);
-  return { editor, puts, reads, alerts, questions, conflictQuestions, statuses, gate, parts };
+  return { editor, puts, reads, alerts, questions, conflictQuestions, statuses, notices, gate, parts };
 }
 
 const tabHost = () => ({ replaceChildren() {} });
@@ -840,7 +841,177 @@ for (const [name, openEditor] of Object.entries(savingEditors)) {
     expect(await Promise.all([first, second])).toEqual([false, false]);
     expect(editor.dirty()).toBe(true);
   });
+
+  // A save of "one" that is refused; "one two" is typed while the version on
+  // disk is being read, so before the question is shown.
+  const refusedSaveThenTyping = async (fake) => {
+    const { view, save, dirty } = await openEditor(fake);
+    view.type("one");
+    const saving = save();
+    let release;
+    fake.gate.read = new Promise((resolve) => (release = resolve));
+    fake.puts[0].answer(409, { reason: "mtime_conflict" });
+    await settle();
+    expect(fake.conflictQuestions.length).toBe(0);
+    view.type("one two");
+    release();
+    while (fake.puts.length < 2) await settle();
+    return { view, saving, dirty };
+  };
+
+  test(`${name}: "keep mine" writes text typed just before the changed-on-disk question`, async () => {
+    const fake = handAnsweredEditor({ choices: [{ choice: "keep_mine" }] });
+    const { saving, dirty } = await refusedSaveThenTyping(fake);
+    expect(fake.puts[1].body).toMatchObject({ content: "one two", diskVersionToTrash: true });
+    fake.puts[1].answer(200, { mtimeMs: 200 });
+    expect(await saving).toBe(true);
+    expect(dirty()).toBe(false);
+  });
+
+  test(`${name}: "save as a new file" writes text typed just before the changed-on-disk question`, async () => {
+    const fake = handAnsweredEditor({
+      choices: [{ choice: "save_as" }, { choice: "save", value: "b.md" }],
+    });
+    const { view, saving, dirty } = await refusedSaveThenTyping(fake);
+    expect(fake.puts[1].body).toEqual({ path: "/w/b.md", content: "one two", createOnly: true });
+    fake.puts[1].answer(200, { path: "/w/b.md", mtimeMs: 200 });
+    expect(await saving).toBe(true);
+    expect(view.text).toBe("text of /w/a.md");
+    expect(dirty()).toBe(false);
+  });
+
+  test(`${name}: when the question comes back, it works on the text the editor holds then`, async () => {
+    const fake = handAnsweredEditor({ choices: [{ choice: "keep_mine" }, { choice: "keep_mine" }] });
+    const { view, saving, dirty } = await refusedSaveThenTyping(fake);
+    view.type("one two three");
+    fake.puts[1].answer(409, { reason: "mtime_conflict" });
+    while (fake.puts.length < 3) await settle();
+    expect(fake.puts[2].body.content).toBe("one two three");
+    fake.puts[2].answer(200, { mtimeMs: 200 });
+    expect(await saving).toBe(true);
+    expect(dirty()).toBe(false);
+  });
 }
+
+// "Save mine as a new file" while the person types on: the request for the new
+// file is answered by hand. The file itself is still on disk, or was removed.
+for (const [name, openEditor] of Object.entries(savingEditors)) {
+  for (const removed of [false, true]) {
+    const where = removed ? "removed from disk" : "still on disk";
+    const saveAsNewFile = async () => {
+      const fake = handAnsweredEditor({
+        choices: [{ choice: "save_as" }, { choice: "save", value: "b.md" }],
+      });
+      const { view, save, dirty } = await openEditor(fake);
+      if (removed) fake.gate.readStatus = 404;
+      view.type("one");
+      const saving = save();
+      fake.puts[0].answer(409, { reason: "mtime_conflict" });
+      while (fake.puts.length < 2) await settle();
+      expect(fake.puts[1].body).toEqual({ path: "/w/b.md", content: "one", createOnly: true });
+      const answer = () => {
+        fake.puts[1].answer(200, { path: "/w/b.md", mtimeMs: 200 });
+        return saving;
+      };
+      const said = () => (name === "tab" ? fake.notices : fake.statuses).at(-1);
+      return { fake, view, save, dirty, answer, said };
+    };
+
+    test(`${name}: text typed while "save as a new file" runs stays in the editor, unsaved (file ${where})`, async () => {
+      const { fake, view, save, dirty, answer, said } = await saveAsNewFile();
+      view.type("one two");
+      expect(await answer()).toBe(false);
+      expect(view.text).toBe("one two");
+      expect(dirty()).toBe(true);
+      expect(said()).toBe(
+        'Your version was saved as "b.md" without the newest text, which is still in this editor, unsaved.',
+      );
+      // The next save is checked against the version opened first, so the
+      // server refuses it and the question comes back.
+      save();
+      expect(fake.puts[2].body).toEqual({ path: "/w/a.md", content: "one two", expectedMtimeMs: 100 });
+    });
+
+    test(`${name}: "save as a new file" with no newer text leaves nothing unsaved (file ${where})`, async () => {
+      const { view, dirty, answer, said } = await saveAsNewFile();
+      expect(await answer()).toBe(true);
+      expect(view.text).toBe(removed ? "one" : "text of /w/a.md");
+      expect(dirty()).toBe(false);
+      expect(said()).toBe(
+        removed
+          ? 'Your version was saved as "b.md".'
+          : 'Your version was saved as "b.md". This editor now shows the file from disk.',
+      );
+    });
+  }
+}
+
+test("tab: autosave stays stopped after \"save as a new file\" left newer text in the editor", async () => {
+  await withFakeTimers(async (scheduler) => {
+    const { editor, puts } = handAnsweredEditor({
+      choices: [{ choice: "save_as" }, { choice: "save", value: "b.md" }],
+    });
+    const handle = await editor.mountInto(tabHost(), "/w/a.md", { autosaveMs: 1000 });
+    handle.view.type("one");
+    const saving = handle.save();
+    puts[0].answer(409, { reason: "mtime_conflict" });
+    while (puts.length < 2) await settle();
+    handle.view.type("one two");
+    puts[1].answer(200, { path: "/w/b.md", mtimeMs: 200 });
+    await saving;
+    handle.view.type("one two three");
+    await scheduler.runAll();
+    expect(puts.length).toBe(2);
+    expect(handle.isDirty()).toBe(true);
+  });
+});
+
+// A save of "one" is refused, the question is shown, the text changes, and only
+// then "keep mine" is picked: "one" is written, "one two" is newer.
+async function keepMineWithNewerText(fake, { view, save }) {
+  view.type("one");
+  const saving = save();
+  fake.puts[0].answer(409, { reason: "mtime_conflict" });
+  while (!fake.conflictQuestions.length) await settle();
+  view.type("one two");
+  fake.pick({ choice: "keep_mine" });
+  while (fake.puts.length < 2) await settle();
+  expect(fake.puts[1].body.content).toBe("one");
+  fake.puts[1].answer(200, { mtimeMs: 200, trashItemId: "trash_x" });
+  expect(await saving).toBe(true);
+}
+
+function editorWithHeldQuestion() {
+  let pick;
+  const held = new Promise((resolve) => (pick = resolve));
+  return Object.assign(handAnsweredEditor({ choices: [() => held] }), { pick });
+}
+
+test("tab: text newer than what \"keep mine\" wrote stays unsaved and autosave is armed for it", async () => {
+  await withFakeTimers(async (scheduler) => {
+    const fake = editorWithHeldQuestion();
+    const handle = await fake.editor.mountInto(tabHost(), "/w/a.md", { autosaveMs: 1000 });
+    await keepMineWithNewerText(fake, handle);
+    expect(handle.isDirty()).toBe(true);
+    expect(scheduler.pendingCount).toBe(1);
+    await scheduler.runAll();
+    expect(fake.puts[2].body).toEqual({ path: "/w/a.md", content: "one two", expectedMtimeMs: 200 });
+    fake.puts[2].answer(200, { mtimeMs: 300 });
+    await settle();
+    expect(handle.isDirty()).toBe(false);
+    expect(fake.puts.length).toBe(3);
+  });
+});
+
+test("modal: text newer than what \"keep mine\" wrote stays unsaved and the status says so", async () => {
+  const fake = editorWithHeldQuestion();
+  await fake.editor.open("/w/a.md");
+  await keepMineWithNewerText(fake, { view: fake.editor.view, save: () => fake.editor.save() });
+  expect(fake.editor.dirty).toBe(true);
+  expect(fake.statuses.at(-1)).toBe("Saved. Newer text is not saved yet.");
+  fake.editor.save();
+  expect(fake.puts[2].body).toEqual({ path: "/w/a.md", content: "one two", expectedMtimeMs: 200 });
+});
 
 test("tab: autosave's timer firing during a manual save waits for it", async () => {
   await withFakeTimers(async (scheduler) => {
