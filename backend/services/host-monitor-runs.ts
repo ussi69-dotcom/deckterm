@@ -22,6 +22,7 @@ import type {
   HostHolder,
   HostHolders,
   HostRun,
+  HostRunAnswer,
   HostRuns,
   HostRunSteady,
   HostRunUsage,
@@ -308,6 +309,54 @@ export function createHostRunsRecord({
     );
   }
 
+  /**
+   * The runs that overlap a range, by their key, and all that are still going. Of
+   * more than limit the file gives those that ended last.
+   */
+  function runsIn(fromS: number, toS: number, limit: number): Map<string, HostRun> {
+    const found = new Map(store.runsIn(fromS, toS, limit).map((run) => [keyOf(run), run]));
+    // The file may be behind; what is known here counts.
+    for (const run of unsaved.values()) {
+      if (run.firstSeenS <= toS && endOf(run) >= fromS) found.set(keyOf(run), run);
+      else found.delete(keyOf(run));
+    }
+    // One that is still going holds its cards now, also when the clock was set
+    // back behind its first sight.
+    for (const run of open.values()) found.set(keyOf(run), run);
+    return found;
+  }
+
+  /**
+   * Runs as they are answered: each steady part says whether another run of the whole
+   * record, not only of the range that was asked, held one of its cards meanwhile. One
+   * read of the store for all of them.
+   */
+  function answered(runs: HostRun[]): HostRunAnswer[] {
+    const parts = runs.flatMap(({ steady }) => steady ?? []);
+    const others =
+      parts.length === 0
+        ? []
+        : [
+            ...runsIn(
+              Math.min(...parts.map((part) => part.fromS)),
+              Math.max(...parts.map((part) => part.toS)),
+              Number.MAX_SAFE_INTEGER,
+            ).values(),
+          ];
+    return runs.map((run) => {
+      const { steady } = run;
+      if (!steady) return { ...run, steady: null };
+      const shared = others.some(
+        (other) =>
+          other.firstSeenS < steady.toS &&
+          endOf(other) > steady.fromS &&
+          other.cards.some((card) => run.cards.includes(card)) &&
+          keyOf(other) !== keyOf(run),
+      );
+      return { ...run, steady: { ...steady, shared } };
+    });
+  }
+
   return {
     unreadIn,
 
@@ -371,20 +420,9 @@ export function createHostRunsRecord({
       const toS = secondsOf(nowMs);
       const fromS = toS - rangeS;
 
-      const found = new Map(
-        store.runsIn(fromS, toS, MAX_RUNS + 1).map((run) => [keyOf(run), run]),
-      );
-      // The file may be behind; what is known here counts.
-      for (const run of unsaved.values()) {
-        if (run.firstSeenS <= toS && endOf(run) >= fromS) found.set(keyOf(run), run);
-        else found.delete(keyOf(run));
-      }
-      // One that is still going holds its cards now, also when the clock was set
-      // back behind its first sight.
-      for (const run of open.values()) found.set(keyOf(run), run);
       // Too many: those that ended first go. A run that is still going stays,
       // however long ago it began, or its card would look free.
-      const byEnd = [...found.values()].sort(
+      const byEnd = [...runsIn(fromS, toS, MAX_RUNS + 1).values()].sort(
         (a, b) => endOf(b) - endOf(a) || b.firstSeenS - a.firstSeenS,
       );
 
@@ -392,10 +430,12 @@ export function createHostRunsRecord({
       return {
         fromS,
         toS,
-        runs: byEnd
-          .slice(0, MAX_RUNS)
-          .map((run) => (run.endedAtS === null ? withUsageSoFar(run, nowMs, knownUntilS) : run))
-          .sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1)),
+        runs: answered(
+          byEnd
+            .slice(0, MAX_RUNS)
+            .map((run) => (run.endedAtS === null ? withUsageSoFar(run, nowMs, knownUntilS) : run))
+            .sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1)),
+        ),
         truncated: byEnd.length > MAX_RUNS,
         unknown: unreadIn(fromS, toS),
       };

@@ -87,14 +87,17 @@ engine loads or waits. The busy share does not fall as clearly.
 
 1. Take the whole minutes between the run's first sight and its end (its last sight when it ended unseen). A minute's power is the
    sum over the run's cards; without a row for every card the minute is not known.
-2. A minute is a **working** one when its power is at least three quarters of the bar. The bar is the minute that nine tenths of
-   the run's known minutes do not exceed (their 90th percentile).
+2. A minute is a **working** one when its power is at least three quarters of the bar. The bar is the higher of two: the minute
+   that nine tenths of the run's known minutes do not exceed (their 90th percentile), and the seventh-highest known minute. Seven
+   minutes are the fewest that a part that counts can span (points 4 and 5), so what seven minutes reach is work and no spike,
+   however long the engine waited besides.
 3. Take the longest stretch that begins and ends with a working minute and in which no more than two minutes in a row are not
    working or not known; of two equal ones the later.
 4. Leave out its first and its last minute, in which the load came and went.
 5. At least five minutes must be left. Otherwise the run has no steady part.
 
-A run of 13 minutes that loads for two and then works for eleven has nine steady minutes. A short stall stays inside and
+A run of 13 minutes that loads for two and then works for eleven has nine steady minutes, and the same nine when its engine then
+holds the cards for hours. In a run of up to about an hour the 90th percentile is the higher of the two. A short stall stays inside and
 lowers the figures, as it should. A run of more than 24 hours is a service and no trial, and gets none.
 
 The rule was tried on recorded runs. Those with a constant load, two minutes of loading at about a third of the power and then a
@@ -116,6 +119,7 @@ compared.
 | `host-monitor.ts` | `hostRunSteady(store, run, untilS)`: finds the part, then calls `figuresIn` for it as `hostRunUsage` does. The part begins and ends at full minutes, so no row is cut and the weighing stays as it is |
 | `host-monitor-runs.ts` | asks for it once, when a run's end is written down, and keeps it with the run |
 | `host-monitor.ts` | `fillSteady()`: after a start, the same for the runs that were recorded before |
+| `host-monitor-runs.ts` | `shared`, for every steady part in an answer: did another run hold one of the run's cards meanwhile. Worked out with the answer, never stored |
 
 It is worked out **at the run's end and kept**, because the rows of a minute are gone after 48 hours, and in a quarter of an hour
 a run of 13 minutes cannot be found. The cost is one read of at most 1440 rows per card and run. When it fails, the run is kept
@@ -132,6 +136,10 @@ more rarely than the cards). It is null without a steady part, for a run that is
 minutes are gone. It is
 not put into `usage`, because the events carry that and would grow. The store checks it field by field, as it does `usage`; one
 that does not fit is null and the run stays.
+
+In an answer a steady part has one more field, `shared`: true when another run of the record held at least one of this run's cards
+during the part. It is not stored: it follows from the record, which has the other runs. The types keep the two apart:
+`HostRunSteady` is stored, `HostRunSteadyAnswer` is answered.
 
 ## The figures and the statistics
 
@@ -167,7 +175,7 @@ For each configuration:
 | its steady part was read for less than nine tenths (for tokens: by the engine's rates) | no | "read for 5 of 9 min" |
 | the figure is not known | no | "n/a", never 0 |
 | began or ended unseen, but has a steady part | yes | "beginning not seen", "end not seen" |
-| shared a card with another run during its steady part | yes | "shared a card" |
+| shared a card with another run during its steady part (the server says so: `shared`) | yes | "shared a card" |
 
 A shared card is marked and not left out: where a small service always sits on one of the cards, nothing could be compared
 otherwise.
@@ -225,8 +233,17 @@ of `host-monitor-data.js`. `drawRunMarks` lights one run today and must take sev
 
 ## Server or page
 
-**No new route.** `GET /api/host/runs` carries `steady` with every run, some 200 bytes each. Who may read the runs reads this. The
-page groups, counts and words: at most 200 runs, worked out anew with each answer about the runs. The functions are pure and stand
+**No new route.** `GET /api/host/runs` carries `steady` with every run, some 200 bytes each. Who may read the runs reads this.
+
+**Whether a run shared a card is worked out by the server**, with each answer and from the whole record, those still going
+included. The runs of an answer are not enough for it: one that ended before the range can have been on the same card during the
+steady part of one that reaches into it, and an answer is cut at 200 runs. It is one read of the record, from the
+beginning of the earliest steady part in the answer to the end of the latest, and none when no run has such a part. A run was
+there from its first sight to its end, as when the runs of a range are looked for; one that ended at the moment the part begins,
+or began at the moment it ends, does not count. The page only reads the field; a steady part without it, from an older server,
+is taken as not shared.
+
+The page groups, counts and words: at most 200 runs, worked out anew with each answer about the runs. The functions are pure and stand
 in `host-monitor-data.js`: `configurationKey(run)`, `compareRuns(answer, { figure, references, range })`.
 
 Rejected: a route for the usage of any window, bounded as `GET /api/host/energy` is. The page would first need the minutes of
@@ -240,10 +257,14 @@ there.
 - The steady part is a rule and not the person's own measured window. It is exact to a minute, and its figures differ from those
   of the tool that sent the load. Warm-up at full load counts as steady, a run with long pauses in its load has only its longest
   stretch, and one whose engine only waited all the time has a steady part too, an idle one.
+- A run that worked for less time than a part that counts, for example six minutes in two hours, is described by its waiting: the
+  steady part is nearly the whole run. The page shows how long the part is.
+- In a run of more than about an hour seven minutes set the bar wherever they lie. When they are more than a third above the
+  ordinary ones, the ordinary ones do not count as working, and the run has a short steady part or none.
 - Runs that ended more than 48 hours before the first start with this slice have no steady part. One of which only the first
   minutes are gone gets the steady part of what is left.
-- The bar needs ten known minutes to pass over a spike. In a shorter run the highest minute sets it, so a single spike there can
-  still leave no steady part.
+- The bar passes over one known minute in ten, and over six at the most. In a run of fewer than ten the highest minute sets it, so
+  a single spike there can still leave no steady part.
 - While the reader is paused nothing is recorded, so runs that are measured under the quiet switch cannot be compared here.
 - A spread grows with the number of runs: that of eight is not to be held against that of three.
 - Tokens per second need the engines' own figures, which are off by default, and only vLLM and SGLang are read. A rate covers the
@@ -261,12 +282,16 @@ No test reads the machine it runs on. All runs are invented.
 
 - **The steady part**: loading then work, a short stall inside, a pause of three minutes (longer and equal sides), a peak while
   loading, a minute that one card lacks, four and five minutes left, a flat line, a flat line after two minutes at a third of the
-  power, power that keeps moving with one spike and one dip, nothing at all.
+  power, power that keeps moving with one spike and one dip, nothing at all; eleven minutes of work with none, one, two and ten
+  hours of waiting after them (the same part), seven minutes of work in two hours, and six; how many spikes the bar passes over in
+  runs from 13 minutes to ten hours.
 - **The store**: `minutesIn` with cut minutes at both ends, gaps and an unknown series; `steady` written and read back; a row
   without it and one that does not fit (the run stays); which runs say nothing of it, and that writing it changes nothing else.
 - **The record**: once at a seen and an unseen end, never for a run that is still going; null over 24 hours, when the minutes are
   gone and when it throws; the events do not carry it. The runs recorded before: once, in small parts, not before the start has ended, and
-  not again at the next. **The route**: the field in the answer, the refusals as before.
+  not again at the next. **Sharing**: a run that ended inside the part but before the range, one that is still going, one on
+  another card, one that ended as the part began or began as it ended, one the file does not have yet; one read for all runs, and
+  nothing of it in the file. **The route**: the fields in the answer, the refusals as before.
 - **The key**: what splits (a value, a setting not set, the number of cards, the served name, a label) and what does not (the port, other
   cards, the container); no engine or no model; the parts of one engine, and two engines that only follow each other.
 - **The statistics**: one, two, five and eight runs, a middle of 0, null beside 0, every row of the table of what counts, just

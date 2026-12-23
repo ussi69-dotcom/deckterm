@@ -64,6 +64,8 @@ function setup(
   let broken = false;
   let blind = false;
   const saves: Saved[] = [];
+  /** The stretches of the record that were read. */
+  const read: Array<[fromS: number, toS: number]> = [];
   /** How much each write wanted to write, those that failed too. */
   const tries: Array<{ runs: number; unread: number }> = [];
   const now = () => nowMs;
@@ -75,6 +77,10 @@ function setup(
       hasRun: (id, firstSeenS) => {
         if (blind) throw new Error("cannot read");
         return real.hasRun(id, firstSeenS);
+      },
+      runsIn: (fromS, toS, limit) => {
+        read.push([fromS, toS]);
+        return real.runsIn(fromS, toS, limit);
       },
       saveRuns: (saved) => {
         tries.push({ runs: saved.runs.length, unread: saved.unread.length });
@@ -88,6 +94,7 @@ function setup(
   let current = open();
   return {
     saves,
+    read,
     tries,
     openInFile: () => current.store.openRuns().map((run) => run.id),
     at: (ms: number) => {
@@ -930,6 +937,84 @@ describe("the steady part of a run", () => {
     h.restart("crash");
     expect(h.runs()).toMatchObject([{ endedAtS: S0 + 15, steady: null }]);
     expect(h.saves.at(-1)!.runs[0]).toHaveProperty("steady", null);
+  });
+
+  describe("shared with another run", () => {
+    /** Run c:one is on cards 0 and 1 for an hour, and its steady part is from the tenth minute to the fiftieth. */
+    const PART = { ...part(S0), fromS: S0 + 10 * 60, toS: S0 + 50 * 60, coveredS: 40 * 60 };
+    /** The lists of every minute until then; the others: from which minute to which they are there, and on which card. */
+    function hour(others: Record<string, [from: number, to: number, card: number]>, untilMinute = 60, breakAt = -1) {
+      const h = setup(undefined, MINUTE, (run) => (run.id === "c:one" ? PART : null));
+      for (let minute = 0; minute <= untilMinute; minute++) {
+        if (minute === breakAt) h.breakWrites(true);
+        const there = Object.entries(others).filter(([, [from, to]]) => minute >= from && minute < to);
+        const list = there.map(([id, [, , index]]) => holder({ id, cards: cards([index, 1]) }));
+        if (minute < 60) list.push(holder({ cards: cards([0, 1], [1, 1]) }));
+        if (minute < breakAt || breakAt < 0) h.list(minute * MINUTE, ...list);
+        else expect(() => h.list(minute * MINUTE, ...list)).toThrow("disk full");
+      }
+      return h;
+    }
+    const sharedIn = (h: ReturnType<typeof setup>, rangeS: number) =>
+      h.runs(rangeS).find((run) => run.id === "c:one")!.steady!.shared;
+
+    test("that ended inside the part, also before the range that was asked", () => {
+      const h = hour({ "c:brief": [20, 25, 1] });
+      expect(h.runs(600).map((run) => run.id)).toEqual(["c:one"]);
+      expect(h.runs(HOUR_S).map((run) => run.id)).toEqual(["c:one", "c:brief"]);
+      expect([600, HOUR_S].map((rangeS) => sharedIn(h, rangeS))).toEqual([true, true]);
+      h.restart("crash");
+      expect([600, HOUR_S].map((rangeS) => sharedIn(h, rangeS))).toEqual([true, true]);
+    });
+
+    test.each<[why: string, other: [from: number, to: number, card: number], shared: boolean]>([
+      ["it is still going since the middle of the part", [30, 99, 0], true],
+      ["it was there first and is still going", [0, 99, 0], true],
+      ["it was there for the first minute of the part", [2, 11, 0], true],
+      ["it came in the last minute of the part", [49, 55, 0], true],
+      ["it is still going on another card", [0, 99, 2], false],
+      ["it was inside the part on another card", [20, 25, 3], false],
+      ["it was gone when the part began", [2, 10, 0], false],
+      ["it came when the part was over", [50, 55, 0], false],
+      ["it came after the part and is still going", [55, 99, 0], false],
+    ])("when %s", (_why, other, shared) => {
+      expect(sharedIn(hour({ "c:other": other }), HOUR_S)).toBe(shared);
+    });
+
+    test("not when it ended before the part and the file still has it as going on", () => {
+      const h = hour({ "c:early": [2, 8, 0] }, 60, 5);
+      expect(h.openInFile()).toContain("c:early");
+      expect(sharedIn(h, HOUR_S)).toBe(false);
+    });
+
+    test("when the file has nothing of it yet", () => {
+      expect(sharedIn(hour({ "c:late": [20, 25, 0] }, 60, 15), 600)).toBe(true);
+    });
+
+    test("a run without a steady part has none, and then nothing more is read", () => {
+      const h = hour({ "c:brief": [20, 25, 1] }, 59);
+      expect(h.runs()).toMatchObject([{ steady: null }, { steady: null }]);
+      expect(h.read).toHaveLength(1);
+    });
+
+    test("is found with one read for all runs, and never stored", () => {
+      const h = setup(undefined, MINUTE, (run, untilS) => ({ ...part(untilS), fromS: run.firstSeenS, coveredS: 60 }));
+      for (let minute = 0; minute < 30; minute++) h.list(minute * MINUTE, holder({ id: `c:${minute}` }));
+      const { runs } = h.query();
+      expect(runs).toHaveLength(30);
+      // One after the other on the same card: none shares it.
+      expect(runs.map((run) => run.steady?.shared)).toEqual([...Array(29).fill(false), undefined]);
+      expect(h.read).toEqual([
+        [S0 + 29 * 60 - HOUR_S, S0 + 29 * 60],
+        [S0, S0 + 29 * 60],
+      ]);
+      h.restart("clean");
+      const db = new Database(join(dir, HOST_MONITOR_FILE));
+      const rows = db.query<{ facts: string }, []>("SELECT facts FROM runs").all();
+      db.close();
+      expect(rows).toHaveLength(30);
+      for (const { facts } of rows) expect(facts).not.toContain("shared");
+    });
   });
 
   test("a label that was stored with a run that is still going stays with it until its end", () => {

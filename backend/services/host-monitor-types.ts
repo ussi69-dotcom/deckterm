@@ -281,6 +281,7 @@ export type HostRunUsage = {
  * compared with that of another run: without its loading and its waiting (design:
  * docs/plans/2026-12-23-host-monitor-compare-design.md). From the same history and by
  * the same arithmetic as HostRunUsage. A figure that is not known is null, never 0.
+ * This is what is stored with the run; an answer has a HostRunSteadyAnswer.
  */
 export type HostRunSteady = {
   /** Full minutes, in seconds since the epoch. */
@@ -298,6 +299,12 @@ export type HostRunSteady = {
    */
   tokensOutPerS: number | null;
   tokensCoveredS: number | null;
+};
+
+/** A steady part as it is answered. What it has besides is worked out for each answer and never stored. */
+export type HostRunSteadyAnswer = HostRunSteady & {
+  /** True when another run of the record held one of this run's cards at some time in this part. */
+  shared: boolean;
 };
 
 /**
@@ -394,12 +401,15 @@ export type HostRun = Pick<
    * Its steady part. Worked out once at its end and kept, or at a later start for a
    * run recorded before the monitor kept this, while its minutes are still there. Null
    * without such a part, for a run that is still going, for one of more than 24 hours
-   * and when the history could not be read. Every run that is answered has the field.
+   * and when the history could not be read.
    */
   steady?: HostRunSteady | null;
   /** What somebody called the run, to tell it from others with the same settings. Nothing sets it yet. */
   label?: string | null;
 };
+
+/** A run as it is answered: always with the field for its steady part. Only a HostRun is stored. */
+export type HostRunAnswer = Omit<HostRun, "steady"> & { steady: HostRunSteadyAnswer | null };
 
 /**
  * GET /api/host/runs?rangeS=3600: the runs that overlap the range, oldest
@@ -409,7 +419,7 @@ export type HostRuns = {
   /** The range answered: seconds since the epoch. */
   fromS: number;
   toS: number;
-  runs: HostRun[];
+  runs: HostRunAnswer[];
   /** True when more runs overlap the range than one answer carries; the newest are kept. */
   truncated: boolean;
   /**

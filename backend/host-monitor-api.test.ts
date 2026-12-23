@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { setUserDisabled, setUserRole } from "./services/foundation-state";
 import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
 import { toldGroups } from "./services/host-monitor-groups";
+import { createHostMonitorStore } from "./services/host-monitor-store";
 import {
   SYNTHETIC_CYCLE_MS,
   syntheticEngineFigures,
@@ -20,6 +21,7 @@ import type {
   HostEvents,
   HostHistory,
   HostQuietResult,
+  HostRun,
   HostRuns,
   HostSummary,
 } from "./services/host-monitor-types";
@@ -640,7 +642,7 @@ describe("with an owner", () => {
         // Each with its steady part, in the minutes in which the example serves; null while it goes on.
         const servesFromS = SYNTHETIC_CYCLE_MS + 5 * 60;
         const figures = { fromS: servesFromS + 60, toS: servesFromS + 600, coveredS: 540, utilPercent: expect.any(Number) };
-        const steady = { ...figures, powerW: expect.any(Number), hottestC: expect.any(Number) };
+        const steady = { ...figures, powerW: expect.any(Number), hottestC: expect.any(Number), shared: false };
         const [engine, other] = [{ tokensOutPerS: expect.any(Number), tokensCoveredS: 540 }, { tokensOutPerS: null, tokensCoveredS: null }];
         expect(body.runs.map((run: any) => run.steady)).toEqual([
           { ...steady, ...engine },
@@ -654,6 +656,47 @@ describe("with an owner", () => {
       try {
         await owners();
         await actingAs({ role: "admin" }, owners);
+      } finally {
+        await monitor.stop();
+      }
+    });
+
+    test("a run says whether another one held its cards in its steady part, also one that ended before the range", async () => {
+      const at = SYNTHETIC_CYCLE_MS * 1_000;
+      const minutesAgo = (minutes: number) => at / 1000 - minutes * 60;
+      const ended = (id: string, card: number, from: number, to: number, steady: HostRun["steady"]): HostRun => ({
+        ...{ id, kind: "container", container: id, account: "dev", own: false, program: "vllm", enginePort: null },
+        ...{ engine: "vLLM", model: "example-org/example-model", settings: [], cards: [card], startedAtS: null },
+        ...{ firstSeenS: minutesAgo(from), lastSeenS: minutesAgo(to), endedAtS: minutesAgo(to), endedUnseen: false },
+        ...{ peakMemoryBytes: null, usage: null, steady },
+      });
+      const part = {
+        ...{ fromS: minutesAgo(80), toS: minutesAgo(10), coveredS: 4_200, utilPercent: 90, powerW: 300, hottestC: 70 },
+        ...{ tokensOutPerS: null, tokensCoveredS: null },
+      };
+      const monitor = createHostMonitor({
+        mode: "synthetic",
+        intervalMs: 5_000,
+        stateDir: await mkdtemp(join(workDir, "monitor-")),
+        now: () => at,
+        createStore: (opts) => {
+          const store = createHostMonitorStore(opts);
+          const runs = [ended("c:a", 0, 90, 5, part), ended("c:b", 0, 70, 60, null), ended("c:c", 1, 90, 5, part)];
+          store.saveRuns({ runs, unread: [], listAtMs: at });
+          return store;
+        },
+      });
+      await monitor.start();
+      setHostMonitorForTests(monitor);
+      try {
+        const saved = async (rangeS: number) => {
+          const { body } = await getRuns(`?rangeS=${rangeS}`);
+          const runs = body.runs.filter((run: any) => run.id.startsWith("c:") && run.id.length === 3);
+          return Object.fromEntries(runs.map((run: any) => [run.id, run.steady]));
+        };
+        const told = { "c:a": { ...part, shared: true }, "c:c": { ...part, shared: false } };
+        expect(await saved(1_800)).toEqual(told);
+        expect(await saved(7_200)).toEqual({ ...told, "c:b": null });
       } finally {
         await monitor.stop();
       }

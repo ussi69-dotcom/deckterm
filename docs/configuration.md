@@ -150,7 +150,8 @@ shorter than that can be missed. An ended run also has its steady part (`steady`
 than two minutes, without its first and its last minute, with the mean busy share, the mean power, the highest temperature and
 the mean tokens per second of that time, so that runs can be compared without their loading and their waiting. It is worked out
 once, at the run's end, or after a start for runs of the last 48 hours that have none yet; it is `null` for a run that is still
-going, for one without five such minutes and for one of more than 24 hours.
+going, for one without five such minutes and for one of more than 24 hours. In an answer a steady part also says whether another
+run held one of its cards in that time (`shared`); that is worked out for each answer from the whole record and is not stored.
 
 The Monitor's first line says **what needs a look** now, and its "Events" what did in the chosen range
 (`docs/plans/2026-12-23-host-monitor-watch-design.md`): a card within 5 degrees of the temperature at which it slows

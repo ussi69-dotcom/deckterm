@@ -499,6 +499,8 @@ const WORKING_SHARE = 0.75;
 const STALL_MINUTES = 2;
 /** A shorter part says too little. */
 const STEADY_MIN_MINUTES = 5;
+/** The fewest minutes a part that counts can span, with the first and the last that are left out of it. */
+const SPANNED_MINUTES = STEADY_MIN_MINUTES + 2;
 /** What runs for longer is a service and no trial. */
 const STEADY_MAX_RUN_S = 86_400;
 
@@ -512,7 +514,9 @@ const STEADY_MAX_RUN_S = 86_400;
  * more than a short stall in it, of two equal ones the later, without its first and
  * its last minute, in which the load came and went. The bar is not the highest
  * minute but the one that nine tenths of the known ones do not exceed: a single
- * spike must not make the ordinary minutes look idle.
+ * spike must not make the ordinary minutes look idle. Nor is it lower than what as
+ * many minutes reach as a part that counts must span: that is no spike but work,
+ * however long the run waited besides.
  */
 export function steadyPart({
   fromS,
@@ -523,7 +527,9 @@ export function steadyPart({
 }): { fromS: number; toS: number } | null {
   const known = powerW.filter((watts) => watts !== null).sort((a, b) => a - b);
   if (known.length === 0) return null;
-  const leastW = WORKING_SHARE * known[Math.ceil((known.length * 9) / 10) - 1]!;
+  // In ascending order the higher of the two is the one further on.
+  const bar = Math.max(Math.ceil((known.length * 9) / 10) - 1, known.length - SPANNED_MINUTES);
+  const leastW = WORKING_SHARE * known[bar]!;
   let first = 0;
   let last = -Infinity;
   let longest = { first: 0, last: -1 };

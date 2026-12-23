@@ -2396,9 +2396,10 @@ describe("runs over time", () => {
       store.saveRuns({ runs, unread: [], listAtMs: T0 });
       store.close();
     }
+    /** All these runs were on card 0 at the same time. */
     const partFor = (fromS: number, toS: number) => ({
       ...{ fromS, toS, utilPercent: 90, powerW: 300, hottestC: 70, coveredS: toS - fromS },
-      ...{ tokensOutPerS: null, tokensCoveredS: null },
+      ...{ tokensOutPerS: null, tokensCoveredS: null, shared: true },
     });
     /** The monitor on that file, telling what it writes and how often the minutes are read. */
     function watched(over: Partial<ReturnType<typeof createHostMonitorStore>> = {}) {
@@ -3155,6 +3156,28 @@ describe("the steady part of a run", () => {
     expect(partOf(...times(5, 300), 700, null, ...times(4, 300))).toEqual([1, 10]);
   });
 
+  test("work that fills less than a tenth of the run is found, however long the run waits after it", () => {
+    for (const idle of [0, 60, 95, 97, 98, 110, 600]) {
+      expect([idle, partOf(75, 75, ...times(11, 300), ...times(idle, 75))]).toEqual([idle, [3, 12]]);
+    }
+    expect(partOf(...times(60, 75), ...times(7, 300), ...times(60, 75))).toEqual([61, 66]);
+  });
+
+  test("the bar passes over one minute in ten, and over six at the most", () => {
+    const withSpikes = (minutes: number, spikes: number) => {
+      const part = partOf(...times(minutes - spikes - 3, 300), ...times(spikes, 700), ...times(3, 300));
+      return part && part[1]! - part[0]!;
+    };
+    for (const [minutes, passed] of [[13, 1], [20, 2], [30, 3], [60, 6], [120, 6], [600, 6]] as const) {
+      expect([minutes, withSpikes(minutes, passed)]).toEqual([minutes, minutes - 2]);
+      expect([minutes, withSpikes(minutes, passed + 1)]).toEqual([minutes, passed === 6 ? 5 : null]);
+    }
+  });
+
+  test("a long run whose work was shorter than a part that counts is described by its waiting", () => {
+    expect(partOf(...times(60, 75), ...times(6, 300), ...times(60, 75))).toEqual([1, 125]);
+  });
+
   test("power that moves by a third all the time, with one spike and one dip, is steady", () => {
     const powerW = [
       180, 200, 355, 430, 380, 360, 440, 395, 350, 425, 370, 410, 365, 435, 390, 420, 355, 90, 400, 445, 375, 360, 600,
@@ -3173,18 +3196,18 @@ describe("the steady part of a run", () => {
 
   describe("with its figures", () => {
     const run = { cards: [0, 1], firstSeenS: S0 - 20, engine: "vLLM", enginePort: 8000 };
-    /** Two cards that load for two minutes and then work for eleven, and their engine's rate every 15 seconds. */
-    function history({ nowMs = T0 + 14 * 60_000, lacks = -1 } = {}) {
-      let now = T0 + 14 * 60_000;
+    /** Two cards that load for two minutes, work for eleven and then wait, and their engine's rate every 15 seconds. */
+    function history({ lacks = -1, waits = 0, nowMs }: { lacks?: number; waits?: number; nowMs?: number } = {}) {
+      let now = T0 + (14 + waits) * 60_000;
       const store = createHostMonitorStore({
         dir: null,
         intervalMs: INTERVAL,
         everyMsOf: (key, sampledEveryMs) => (key.startsWith("engine.") ? 15_000 : sampledEveryMs),
         now: () => now,
       });
-      for (let s = 0; s < 13 * 60; s += INTERVAL / 1000) {
+      for (let s = 0; s < (13 + waits) * 60; s += INTERVAL / 1000) {
         const minute = Math.floor(s / 60);
-        const works = minute >= 2;
+        const works = minute >= 2 && minute < 13;
         store.record(T0 + s * 1000, {
           "gpu.0.util": works ? 95 : 8,
           "gpu.0.power": works ? 300 : 75,
@@ -3195,7 +3218,7 @@ describe("the steady part of a run", () => {
           "engine.8000.out": works && s % 15 === 0 ? 1_800 + minute : null,
         });
       }
-      now = nowMs;
+      now = nowMs ?? now;
       return store;
     }
     const endS = S0 + 13 * 60 + 15;
@@ -3216,6 +3239,11 @@ describe("the steady part of a run", () => {
       });
       const { utilPercent, powerW, hottestC, coveredS, tokensOutPerS } = hostRunUsage(store, [0, 1], S0 + 180, S0 + 720, 8000);
       expect(steady).toMatchObject({ utilPercent, powerW, hottestC, coveredS, tokensOutPerS });
+    });
+
+    test("the same when the engine holds its cards for long after its work", () => {
+      const waits = 110;
+      expect(hostRunSteady(history({ waits }), run, endS + waits * 60)).toEqual(hostRunSteady(history(), run, endS)!);
     });
 
     test("an engine that is not read has neither a rate nor a time for it", () => {
