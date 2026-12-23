@@ -5116,6 +5116,11 @@ async function openPartsOfStateFolder(
 // folder on the way cannot be listed, and when a name glob would hide the
 // plain files of a folder on the way (secretGlobMatchesAFolderOf).
 //
+// One gap stays: an entry that is a plain file when it is looked at here and
+// a link by the time grep reads it is followed by grep; the check of every
+// match afterwards (resolveAllowedPath, and the secret-name rule on the
+// resolved path) still decides what the answer may hold.
+//
 // `stateFolders` and `allowedRoots` have their links resolved. Exported for
 // tests.
 export async function searchOperands(
