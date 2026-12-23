@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -132,9 +132,18 @@ async function startChild(opts: {
   return { child, port, stateDir, workRoot, tmuxSocket, output: () => text };
 }
 
-/** Replaces the example cards in the child by a reader that ends slowly and says so. */
+/**
+ * Replaces the example cards in the child by a reader that ends slowly and says
+ * so. Only the provider is replaced: the rest of the example module stays as it
+ * is, whatever else the monitor takes from it.
+ */
 function standInReader(endsAfterMs: number | null | "fails"): string {
-  const contents = `
+  const real = readFileSync(join(import.meta.dir, "services", "host-monitor-synthetic.ts"), "utf8");
+  const declared = "export function createSyntheticGpuProvider(";
+  if (!real.includes(declared)) {
+    throw new Error("the example module no longer declares its provider as this test expects");
+  }
+  const standIn = `
     export const createSyntheticGpuProvider = () => ({
       id: "synthetic",
       start() { console.log("[reader] started"); },
@@ -147,6 +156,7 @@ function standInReader(endsAfterMs: number | null | "fails"): string {
         });
       },
     });`;
+  const contents = real.replace(declared, () => "function exampleProviderNotUsed(") + standIn;
   return `Bun.plugin({
     name: "stand-in-reader",
     setup(build) {
