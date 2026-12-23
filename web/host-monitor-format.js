@@ -276,6 +276,15 @@
     };
   }
 
+  // How many things the server says need a look; null when that is not known: an
+  // older server, one without a sample yet, or a page that got no answer for long.
+  function lookCount(summary, { missedPolls = 0 } = {}) {
+    return missedPolls === 0 && Array.isArray(summary?.watch?.concerns) ? summary.watch.concerns.length : null;
+  }
+
+  const lookText = (count) =>
+    count === 0 ? "Nothing needs a look" : `${count} ${count === 1 ? "thing needs" : "things need"} a look`;
+
   const EXAMPLE_NOTE = "These figures are example data, not real cards.";
 
   // The whole tooltip of a figure: why it may be old, the figure itself, and
@@ -290,7 +299,7 @@
     return parts.join(" ");
   }
 
-  const HostMonitorFormat = { describeHostSummary, figureTooltip, EXAMPLE_NOTE };
+  const HostMonitorFormat = { describeHostSummary, figureTooltip, lookCount, lookText, EXAMPLE_NOTE };
 
   if (typeof window !== "undefined") {
     window.HostMonitorFormat = HostMonitorFormat;

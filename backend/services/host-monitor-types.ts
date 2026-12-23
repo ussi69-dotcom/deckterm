@@ -379,6 +379,107 @@ export type HostRuns = {
   unknown: Array<{ fromS: number; toS: number }>;
 };
 
+/** What needs a look: something that holds for a while (rules: WATCH_RULES in host-monitor-watch.ts). */
+export type HostConcernKind =
+  /** A card is close to the temperature at which it slows itself down. */
+  | "card-hot"
+  /** A card that was there before is not in the reader's answers. */
+  | "card-gone"
+  /** The cards' reader gives no answer. */
+  | "reader-silent"
+  | "volume-full"
+  | "memory-low"
+  /** An engine has requests waiting and writes nothing. */
+  | "engine-waiting";
+
+export type HostConcern = {
+  /** Opaque, and the same for as long as the concern is kept. */
+  id: string;
+  kind: HostConcernKind;
+  /** What it is about; empty for the reader and the server's memory. */
+  subject: {
+    /** The card's position. */
+    card?: number;
+    /** The filesystem's mount point. */
+    volume?: string;
+    /** Its holder, and the last port, name and model that were known of it. */
+    engine?: { holderId: string; port: number; name: string | null; model: string | null };
+  };
+  /** The first and the last reading by which it held, in seconds since the epoch; null while it holds. */
+  beganAtS: number;
+  endedAtS: number | null;
+  /** True when it ended while nothing was read: nobody knows when, only that it was over at endedAtS. */
+  endedUnseen: boolean;
+  /**
+   * The worst while it held: the highest temperature (°C), the highest fill (%),
+   * the least free memory (%), the most requests waiting. Null for a kind without one.
+   */
+  figure: number | null;
+};
+
+/** The concerns that hold now, the oldest first; an empty list: nothing needs a look. */
+export type HostWatchNow = {
+  /** The time of the newest reading. */
+  atMs: number;
+  concerns: HostConcern[];
+};
+
+/** A moment worth a line: a run was seen for the first time, or found gone. */
+export type HostHappening = {
+  id: string;
+  kind: "run-began" | "run-ended";
+  /** In seconds since the epoch. */
+  atS: number;
+  /**
+   * True when nothing was read as it happened. A run is then told as begun at its own
+   * start or, where that is not known, at the list that had it first.
+   */
+  unseen: boolean;
+  /** The run as it was then; at its end with what it used. */
+  run: Pick<
+    HostRun,
+    | "id"
+    | "kind"
+    | "container"
+    | "account"
+    | "engine"
+    | "model"
+    | "program"
+    | "cards"
+    | "startedAtS"
+    | "firstSeenS"
+    | "lastSeenS"
+    | "endedAtS"
+    | "endedUnseen"
+    | "usage"
+  >;
+};
+
+/**
+ * GET /api/host/events?rangeS=3600: the concerns that overlap the range and the
+ * happenings in it, both oldest first.
+ */
+export type HostEvents = {
+  /** The range answered: seconds since the epoch. */
+  fromS: number;
+  toS: number;
+  concerns: HostConcern[];
+  happenings: HostHappening[];
+  /** True when there are more than the 500 one answer carries; the newest are kept. */
+  truncated: boolean;
+  /**
+   * Stretches of the range without any sample, as when the monitor did not run, and
+   * the time before events were kept: what happened then is not known. Exact to a
+   * minute up to 48 hours, to a quarter of an hour beyond.
+   */
+  unknown: Array<{ fromS: number; toS: number }>;
+  /**
+   * Stretches in which the cards were not read, as during a pause: the same as
+   * HostRuns.unknown, so they may overlap the ones above. Empty on a server without cards.
+   */
+  cardsUnread: Array<{ fromS: number; toS: number }>;
+};
+
 /** What a series measures; the page picks the unit and the wording from it. */
 export type HostSeriesKind =
   | "percent"
@@ -505,6 +606,11 @@ export type HostSummary =
        * known, or its page could not be read.
        */
       engines: HostEngineFigures[] | null;
+      /**
+       * What needs a look now; null after a stop, and after a start until everything
+       * was looked at, unless something is known to need a look.
+       */
+      watch: HostWatchNow | null;
       /** May this caller flip the quiet switch (owner or administrator)? */
       mayQuiet: boolean;
     };

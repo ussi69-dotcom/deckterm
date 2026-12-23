@@ -13387,6 +13387,28 @@ export function createWebApp(
     return c.json(monitor.runs(rangeS));
   });
 
+  app.get("/api/host/events", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.read",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+      });
+      return c.json(access.body, access.status);
+    }
+    const rangeS = parseHostRangeS(c.req.query("rangeS"));
+    if (rangeS === null) return c.json({ error: "invalid_range" }, 400);
+    return c.json(monitor.events(rangeS));
+  });
+
   // The quiet switch: on, nothing queries the cards until it is flipped back.
   app.post("/api/host/quiet", async (c) => {
     const monitor = activeHostMonitor;

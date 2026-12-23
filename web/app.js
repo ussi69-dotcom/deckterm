@@ -3202,6 +3202,8 @@ function startHostMonitorStrip(manager) {
   ]);
   const strip = create({
     root,
+    // Says that something needs a look where there is no GPU group.
+    chip: document.getElementById("stat-cpu"),
     onAvailable: (available) => {
       manager?.noteMonitorAvailable?.(available);
       chipLinks.setLinked(available);
@@ -10843,7 +10845,7 @@ class TerminalManager {
     }
   }
 
-  // The Monitor's view (web/host-monitor-view.js) and its three requests; null
+  // The Monitor's view (web/host-monitor-view.js) and its requests; null
   // when its script did not load.
   createMonitorView(root) {
     const create = window.HostMonitorView?.createHostMonitorView;
@@ -10859,6 +10861,10 @@ class TerminalManager {
         ),
       fetchRuns: (rangeS, { signal } = {}) =>
         fetch(`/api/host/runs?rangeS=${rangeS}`, {
+          signal: hostMonitorSignal(signal),
+        }),
+      fetchEvents: (rangeS, { signal } = {}) =>
+        fetch(`/api/host/events?rangeS=${rangeS}`, {
           signal: hostMonitorSignal(signal),
         }),
       postQuiet: (quiet) =>

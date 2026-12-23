@@ -229,6 +229,50 @@ test.describe("GPU group in the toolbar", () => {
     expect(await measure()).toEqual(calm);
   });
 
+  // What needs a look, as many as asked for.
+  const watching = (count: number) => ({
+    atMs: Date.now(),
+    concerns: Array.from({ length: count }, (_, i) => ({ id: String(i), kind: "card-gone", subject: { card: i } })),
+  });
+  const sign = (page: Page, place: string) => page.locator(place + " .host-look-sign");
+
+  test("a sign on the group while something needs a look, and no width changes", async ({ page }) => {
+    answer = { json: { ...LIVE, watch: watching(0) } };
+    await open(page);
+    await expect(group(page)).toBeVisible();
+    await expect(sign(page, "#server-stats")).toHaveCount(0);
+    await page.waitForTimeout(300);
+    const measure = () =>
+      page.evaluate(() =>
+        ["#host-gpu-stats", "#server-stats", "#terminals-tabs .tab"].map(
+          (selector) => document.querySelector(selector)!.getBoundingClientRect().width,
+        ),
+      );
+    const calm = await measure();
+    answer = { json: { ...LIVE, watch: watching(2) } };
+    await askAgain(page);
+    await expect(group(page).getByRole("img", { name: "2 things need a look" })).toBeVisible();
+    await page.waitForTimeout(300);
+    expect(await measure()).toEqual(calm);
+    answer = { json: { ...LIVE, watch: watching(0) } };
+    await askAgain(page);
+    await expect(sign(page, "#host-gpu-stats")).toBeHidden();
+  });
+
+  test("on a server without cards the sign is on the CPU chip, and comes and goes", async ({ page }) => {
+    const alone = { ...LIVE, provider: "none", gpus: [] };
+    answer = { json: { ...alone, watch: watching(1) } };
+    await open(page);
+    await expect(group(page)).toBeHidden();
+    await expect(sign(page, "#stat-cpu")).toBeVisible();
+    await expect(page.locator("#stat-cpu")).toHaveAccessibleDescription("1 thing needs a look");
+    const withSign = await chipsWidth(page);
+    answer = { json: { ...alone, watch: watching(0) } };
+    await askAgain(page);
+    await expect(sign(page, "#stat-cpu")).toBeHidden();
+    expect(await chipsWidth(page)).toBe(withSign);
+  });
+
   test("figures give way one at a time and keep their labels; the rest of the toolbar never notices the group", async ({ page }) => {
     await open(page);
     await expect(group(page)).toBeVisible();

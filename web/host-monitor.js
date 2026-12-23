@@ -25,8 +25,8 @@
   //   onUpdate(summary, missedPolls): after every request, with the last good
   //     answer (null before the first) and how many failed since then;
   //   onEnd(answer): there is nothing to show this person: the monitor is off,
-  //     the host has no card source (it cannot get one while the server runs),
-  //     the person may not read it (HTTP 403) or is signed out (HTTP 401); the
+  //     the host has no card source (it cannot get one while the server runs) and
+  //     does not say what needs a look, the person may not read it (HTTP 403) or is signed out (HTTP 401); the
   //     last two give no answer (null). Nothing is asked again until the page
   //     is loaded anew.
   function createSummaryPoll({
@@ -66,7 +66,8 @@
       }
       if (pending !== request) return;
       pending = null;
-      if (refused || answer?.enabled === false || answer?.provider === "none") {
+      const nothingToShow = answer?.provider === "none" && answer.watch === undefined;
+      if (refused || answer?.enabled === false || nothingToShow) {
         ended = true;
         stop();
         onEnd?.(answer);
@@ -109,7 +110,9 @@
   // nothing. isAvailable() says the same when asked; false until an answer.
   // onVolumes(given) runs in the same way when the server begins or ceases to say
   // how full its filesystems are.
-  function createHostMonitorStrip({ root, onChange, onAvailable, onVolumes, ...pollOptions }) {
+  // chip: the load chip that says that something needs a look on a host without
+  // cards, where there is no group to say it.
+  function createHostMonitorStrip({ root, chip = null, onChange, onAvailable, onVolumes, ...pollOptions }) {
     const doc = root.ownerDocument;
     const format = resolveFormat();
     const buttons = new Map();
@@ -118,6 +121,36 @@
     let layout = "";
     let available = false;
     let volumesGiven = false;
+    // The sign of what needs a look, by the element it is on.
+    const signs = new Map();
+
+    // On the corner of its place and out of the flow, so no width changes.
+    function buildSign(place) {
+      const sign = element("span", "host-look-sign");
+      sign.setAttribute("role", "img");
+      sign.id = `host-look-sign-${place === chip ? "chip" : "group"}`;
+      sign.addEventListener("mousedown", (event) => event.preventDefault());
+      sign.addEventListener("click", (event) => {
+        // The chip would lead to its own chart; what needs a look is on top.
+        event.stopPropagation();
+        doc.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: {} }));
+      });
+      place.append(sign);
+      signs.set(place, sign);
+      return sign;
+    }
+
+    // count: how many things, null when that is not known.
+    function showLook(count, place) {
+      for (const [other, sign] of signs) sign.hidden = !count || other !== place;
+      // The chip is a button with a name of its own: what is on it is not read out.
+      if (count && place && place === chip) chip.setAttribute("aria-describedby", "host-look-sign-chip");
+      else chip?.removeAttribute("aria-describedby");
+      if (!count || !place) return;
+      const sign = signs.get(place) ?? buildSign(place);
+      sign.title = format.lookText(count);
+      sign.setAttribute("aria-label", sign.title);
+    }
 
     function takeVolumes(summary) {
       const given = (summary?.volumes?.list?.length ?? 0) > 0;
@@ -247,11 +280,13 @@
         takeVolumes(summary);
         const missedPolls = missed >= STALE_AFTER_MISSES ? missed : 0;
         show(format?.describeHostSummary(summary, { missedPolls }) || null);
+        showLook(format?.lookCount(summary, { missedPolls }), root.hidden ? chip : root);
       },
       onEnd: (answer) => {
         setAvailable(answer?.enabled === true);
         takeVolumes(answer);
         show(null);
+        showLook(null, null);
       },
     });
     return { ...poll, isAvailable: () => available };

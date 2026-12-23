@@ -4109,6 +4109,7 @@ body.touch-input-mode .xterm .composition-view.active {
    button, with thin dividers between them. It shares the room of the load
    chips, so the toolbar is as tight with it as without. */
 .host-gpu-stats {
+  position: relative;
   display: flex;
   align-items: stretch;
   background: var(--surface-2);
@@ -4117,6 +4118,30 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .host-gpu-stats[hidden] {
+  display: none;
+}
+
+/* Something needs a look (web/host-monitor.js): a warning's sign on the top left
+   corner of the group, or of the CPU chip on a server without cards, out of the
+   flow and apart from the figures' own signs on the right. Its words are its name. */
+.host-look-sign {
+  position: absolute;
+  top: -8px;
+  left: -5px;
+  z-index: 1;
+  padding: 0 1px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  color: var(--text);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.host-look-sign::before {
+  content: "\26A0\FE0E";
+}
+
+.host-look-sign[hidden] {
   display: none;
 }
 
@@ -4574,6 +4599,48 @@ body.touch-input-mode .xterm .composition-view.active {
   flex-direction: column;
   gap: var(--space-2);
   padding: var(--space-3);
+}
+
+/* What needs a look: one line on top, then a sentence per thing. Neutral text with
+   a sign, as every warning here; the words say it. */
+.host-monitor-look {
+  flex: 0 0 auto;
+  padding: 6px var(--space-3);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text);
+}
+
+.host-monitor-look[data-clear="true"] {
+  color: var(--secondary);
+}
+
+.host-monitor-look-line {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  margin: 0;
+  font-size: var(--type-small-size);
+}
+
+.host-monitor-look[data-clear="false"] .host-monitor-look-line {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-look-mark {
+  flex: 0 0 auto;
+}
+
+.host-monitor-look-list {
+  margin: 4px 0 0;
+  padding: 0 0 0 20px;
+  list-style: none;
+}
+
+.host-monitor-look-item {
+  padding: 1px 0;
+  overflow-wrap: anywhere;
 }
 
 /* One tile per card: one to four in a row, more in two rows. */
@@ -6003,6 +6070,122 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 }
 /* ===== end HOST MONITOR runs ===== */
+
+/* ===== HOST MONITOR: what happened (web/host-monitor-view.js) =====
+   Behind a line that opens it, like the earlier runs. Three columns; below 720 px
+   the sentence has a line of its own under the time. */
+.host-monitor-events {
+  flex: 0 0 auto;
+  min-width: 0;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-events-toggle,
+.host-monitor-more-events {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+  height: 32px;
+  margin: 0;
+  padding: 0 var(--space-3);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-md);
+  color: var(--secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.host-monitor-more-events {
+  justify-content: center;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+}
+
+:is(.host-monitor-events-toggle, .host-monitor-more-events):hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.host-monitor-events-toggle[aria-expanded="true"] .host-monitor-icon {
+  transform: rotate(90deg);
+}
+
+.host-monitor-events[data-waiting="true"] .host-monitor-events-table {
+  opacity: 0.4;
+}
+
+.host-monitor-events-message {
+  margin: 0;
+  padding: var(--space-1) var(--space-3) var(--space-2);
+  color: var(--muted);
+}
+
+:is(.host-monitor-events-table, .host-monitor-events-head, .host-monitor-events-list) {
+  display: block;
+}
+
+.host-monitor-events-names,
+.host-monitor-event {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) 96px;
+  gap: 2px var(--space-3);
+  align-items: baseline;
+  padding: 5px var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-events-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  text-align: left;
+}
+
+.host-monitor-events-table th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-event-sentence {
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-event-detail {
+  display: block;
+  color: var(--muted);
+}
+
+@container host-monitor (max-width: 719px) {
+  /* Read out, never seen. */
+  .host-monitor-events-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .host-monitor-event {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .host-monitor-event [data-part="what"] {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+
+  .host-monitor-events-toggle,
+  .host-monitor-more-events {
+    height: 44px;
+    font-size: var(--type-small-size);
+  }
+}
+/* ===== end HOST MONITOR events ===== */
 
 .status-dot {
   font-size: var(--type-caption-size);

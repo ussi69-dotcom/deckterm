@@ -1,0 +1,71 @@
+# Host monitor, slice 9: what needs a look (delivery record)
+
+Design: [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-design.md). Built on
+`feature/host-monitor-watch`, on top of who uses the server
+([2026-12-23-host-monitor-groups.md](2026-12-23-host-monitor-groups.md)).
+
+## What was built
+
+1. **`backend/services/host-monitor-watch.ts`** (new). `WATCH_RULES` has the numbers. `createWatchRules` is given one
+   reading at a time and answers what began and what ended; `createHostWatch` writes that down and answers for the page.
+2. **`backend/services/host-monitor-types.ts`.** `HostConcern`, `HostHappening`, `HostWatchNow`, `HostEvents`, and `watch`
+   in the summary.
+3. **`backend/services/host-monitor-store.ts`.** The table `events` with its cap, and the stretches without samples from
+   the history's own rows.
+4. **`backend/services/host-monitor-runs.ts`.** The record of runs tells when a run is first seen and when it is found gone.
+5. **`backend/services/host-monitor.ts`, `backend/server.ts`.** Every reading also goes to the watch; `GET /api/host/events`
+   sits behind the decision of the runs.
+6. **`backend/services/host-monitor-synthetic.ts`.** The first example card gets hot at the end of the serving time.
+7. **`web/host-monitor-data.js`, `web/host-monitor-view.js`, `web/styles.css`.** The line, its sentences, and "Events".
+8. **`web/host-monitor.js`, `web/host-monitor-format.js`, `web/app.js`.** The sign on the GPU group or on the CPU chip.
+9. **Documents.** `CHANGELOG.md`, `CLAUDE.md`, `docs/configuration.md`, the guide's lines for the Monitor.
+
+## Decided while building
+
+- **Each rule counts the readings of its own source**: the cards' answers, the server's samples, the filesystems' minute, the
+  rounds of the engines. So "three samples in a row" means the same whatever comes in between.
+- **A beginning is the first reading of the row**, not the one that completed it. A silence begins with the first sample that had no answer.
+- **A concern that is between its two rules at a restart goes on.** Without the restart it would have, too.
+- **A pause ends a silence as unseen.** Whether the reader would have answered nobody knows.
+- **A card that is gone is no longer told as hot**; that concern is closed as unseen.
+- **A filesystem that ten answers in a row do not name is closed as unseen.** The list leaves out one that did not answer and one that is
+  not mounted any more, and does not say which. Without this rule an unmounted disk would be told as full for ever.
+- **Nothing waits at an engine whose holder is gone from the list**: that is an end that was seen. A list that only does not know its
+  port, engine or model is none. The engine's own figures count also when the list does not name its model.
+- **An open `card-hot` row of a card that is not remembered is closed at a start like a `card-gone` one**: nobody would ever read that card again.
+- **Three samples are enough for "Nothing needs a look"**, with an answer of the cards' reader. Only the rules counted in samples decide that; to wait
+  for the two minutes of the engines' rule would hide the line for as long after every start.
+- **The unread stretches come from the record of runs**, unchanged. The page leaves out of them what it says already as "nothing was watched".
+- **The time without samples comes from the history**, not from a record of its own: the rows are there already, and one
+  query per answer finds the holes.
+- **The page's sentence has the figure of now while a concern holds.** "87 °C" beside "is hot" must be the present one; the worst is
+  for what is over and for what is not known now.
+- **On a server without cards the toolbar goes on asking**, once every 10 seconds as with cards, while the server says what
+  needs a look. Before, one answer was enough, and the sign would never have come or gone. With it the Disk chip also ceases to be a way in when the
+  filesystems cease to be told, which was a limit of the disks' slice.
+- **The CPU chip names the sign as its description.** It is a button with a name of its own, so what is on it is not read out.
+- **A click on the sign opens the Monitor at its top**, where the line is, not at a chart.
+- **What a run used stands under its sentence** ("Its cards: busy 87% on average, 192 Wh."), because a phone has no title to show.
+- **"Events (0) · not watched all the time"** when part of the range had no samples: the closed line must not read as "nothing happened".
+- **The line and the events step aside for an enlarged chart**, as the tiles and the runs do.
+- **The example's hot card** was chosen over a filesystem that fills up: a card that gets warm under load is an ordinary sight, and only
+  the bound on the example temperatures in one test moved with it. Its highest temperature is now 88 °C, before it was 76.
+
+## Tests
+
+- `backend/services/host-monitor-watch.test.ts` (new): the rules and the record.
+- `backend/services/host-monitor.test.ts`, `host-monitor-synthetic.test.ts`: the watch behind the service, a cycle of the example.
+- `backend/host-monitor-api.test.ts`: the route and who may read it.
+- `web/host-monitor-data.test.js`, `web/host-monitor-view.test.js`, `web/host-monitor.test.js`: the sentences, the line, the list,
+  the sign.
+- `tests/host-monitor-view.spec.ts`, `tests/host-monitor-strip.spec.ts` (browser, fixed answers): the line in both states, the events,
+  the phone sheet, the sign and the group's width.
+
+## Not verified
+
+- **The browser cases passed before the last changes** (what is not known, the time in which the cards were not read) and have to be run again.
+- **Real readings.** No concern of a real card, disk or engine was seen, and no real restart in the middle of one.
+
+## Next
+
+Settings for the thresholds, and the same events as notifications through the push service.

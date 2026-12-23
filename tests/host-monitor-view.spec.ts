@@ -242,6 +242,41 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
   };
 };
 
+// What needs a look: the first card is hot, and a filesystem was full. A run began
+// and ended meanwhile, and at the start of the range nothing was watched.
+const exampleConcern = (endS = Math.floor(Date.now() / 1000)) => ({
+  id: "hot",
+  kind: "card-hot",
+  subject: { card: 0 },
+  beganAtS: endS - 240,
+  endedAtS: null as number | null,
+  endedUnseen: false,
+  figure: 88 as number | null,
+});
+const exampleEvents = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
+  const [run] = exampleRuns(rangeS, endS).runs.slice(1);
+  const usage = exampleUsage();
+  return {
+    fromS: endS - rangeS,
+    toS: endS,
+    concerns: [
+      { ...exampleConcern(endS), id: "full", kind: "volume-full", subject: { volume: "/data" }, beganAtS: endS - 700, endedAtS: endS - 580, figure: 92.4 },
+      exampleConcern(endS),
+    ],
+    happenings: [
+      { id: "began", kind: "run-began", atS: endS - 600, unseen: false, run },
+      { id: "ended", kind: "run-ended", atS: endS - 300, unseen: false, run: { ...run, firstSeenS: endS - 600, lastSeenS: endS - 315, endedAtS: endS - 300, usage } },
+    ],
+    truncated: false,
+    unknown: [{ fromS: endS - rangeS, toS: endS - rangeS + 60 }],
+    // The first minute is the same one; the later stretch is a pause.
+    cardsUnread: [
+      { fromS: endS - rangeS, toS: endS - rangeS + 60 },
+      { fromS: endS - 250, toS: endS - 100 },
+    ],
+  };
+};
+
 const history = (keys: string[], rangeS: number) => {
   // Sixty steps over the whole range, as the server's answer covers all of it.
   const stepS = rangeS / 60;
@@ -285,6 +320,10 @@ test.describe("the Monitor", () => {
   // The answer about the runs; null: a server without the route.
   let runs: ((rangeS: number) => ReturnType<typeof exampleRuns>) | null = null;
   let askedRuns: number[] = [];
+  // What needs a look now; undefined: a server that does not send the field.
+  let watch: { atMs: number; concerns: ReturnType<typeof exampleConcern>[] } | undefined;
+  // The answer about what happened; null: a server without the route.
+  let events: ((rangeS: number) => ReturnType<typeof exampleEvents>) | null = null;
   let summaries = 0;
   let asked: { keys: string[]; rangeS: number }[] = [];
   let quiet: { body: unknown; header: string | undefined }[] = [];
@@ -299,6 +338,8 @@ test.describe("the Monitor", () => {
     cards = {};
     runs = null;
     askedRuns = [];
+    watch = undefined;
+    events = null;
     summaries = 0;
     asked = [];
     quiet = [];
@@ -308,7 +349,7 @@ test.describe("the Monitor", () => {
         summaries += 1;
         const own = { ...summary(), ...cards };
         const host = { ...own.host, ...disks?.flows };
-        const answer = { ...own, host, holders, engines, volumes: disks?.volumes, groups };
+        const answer = { ...own, host, holders, engines, volumes: disks?.volumes, groups, watch };
         return route.fulfill({ json: offered ? answer : { enabled: false } });
       },
     );
@@ -333,6 +374,15 @@ test.describe("the Monitor", () => {
         askedRuns.push(rangeS);
         return runs
           ? route.fulfill({ json: runs(rangeS) })
+          : route.fulfill({ status: 404, json: { error: "Not found" } });
+      },
+    );
+    await page.route(
+      (url) => url.pathname === "/api/host/events",
+      (route) => {
+        const rangeS = Number(new URL(route.request().url()).searchParams.get("rangeS"));
+        return events
+          ? route.fulfill({ json: events(rangeS) })
           : route.fulfill({ status: 404, json: { error: "Not found" } });
       },
     );
@@ -998,6 +1048,61 @@ test.describe("the Monitor", () => {
       await expect(panel(page, "host.volumes")).toBeInViewport();
     });
 
+    test("what needs a look: a line on top, in both states, and gone with a chart enlarged", async ({ page }) => {
+      watch = { atMs: Date.now(), concerns: [] };
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const look = surface(page).locator(".host-monitor-look");
+      await expect(look.locator(".host-monitor-look-text")).toHaveText("Nothing needs a look");
+      await expect(look.locator(".host-monitor-look-item")).toHaveCount(0);
+      const tiles = surface(page).locator(".host-monitor-tiles");
+      expect((await look.boundingBox())!.y).toBeLessThan((await tiles.boundingBox())!.y);
+
+      watch = { atMs: Date.now(), concerns: [exampleConcern()] };
+      await expect(look.locator(".host-monitor-look-text")).toHaveText("1 thing needs a look");
+      await expect(look.locator(".host-monitor-look-item")).toHaveText([
+        "GPU 0 is hot: 70 °C, 20 °C under where it slows down · for 4 min",
+      ]);
+      await panel(page, "gpus.temp").locator(".host-monitor-enlarge").click();
+      await expect(look).toBeHidden();
+    });
+
+    test("the events: closed at first, then the newest first, a concern and a run's begin and end", async ({ page }) => {
+      events = exampleEvents;
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const part = surface(page).locator(".host-monitor-events");
+      const line = part.getByRole("button", { name: "Events (4) · not watched all the time" });
+      const table = surface(page).getByRole("table", { name: "Events" });
+      await expect(line).toHaveAttribute("aria-expanded", "false");
+      await expect(table).toBeHidden();
+      await line.click();
+      await expect(line).toHaveAttribute("aria-expanded", "true");
+      const cells = (name: string) => part.locator(`.host-monitor-event ${name}`);
+      await expect(cells(".host-monitor-event-sentence")).toHaveText([
+        "GPU 0 is hot: 70 °C, 20 °C under where it slows down",
+        "A run ended after 5 min: vLLM · example-model-70b",
+        "A run began: vLLM · example-model-70b on GPU 2",
+        "/data was up to 93 % full",
+      ]);
+      await expect(cells('[data-part="held"]')).toHaveText(["still", "–", "–", "2 min"]);
+      await expect(cells(".host-monitor-event-detail").nth(1)).toHaveText("Its cards: busy 87% on average, 192 Wh.");
+      await expect(part.locator(".host-monitor-events-message")).toHaveText(
+        /^Nothing was watched from .+ to .+: what happened then is not known\. The cards were not read from .+ to .+: what happened on them then is not known\.$/,
+      );
+      await expect(part.locator(".host-monitor-more-events")).toBeHidden();
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+    });
+
+    test("a server from before the watch shows neither the line nor the events", async ({ page }) => {
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await expect(surface(page).locator(".host-monitor-tile")).toHaveCount(4);
+      await expect(surface(page).locator(".host-monitor-look")).toBeHidden();
+      await expect(surface(page).locator(".host-monitor-events")).toBeHidden();
+    });
+
     test("from a server before the disks' history: the CPU and RAM chips are ways in with the same look, Disk is not", async ({ page }) => {
       await open(page);
       const cpu = page.locator("#stat-cpu");
@@ -1113,6 +1218,20 @@ test.describe("the Monitor", () => {
         expect(right).toBeLessThanOrEqual(390);
         if (i > 0) expect(top).toBeGreaterThan(boxes[i - 1].bottom - 1);
       });
+    });
+
+    test("what needs a look and what happened keep inside the screen", async ({ page }) => {
+      watch = { atMs: Date.now(), concerns: [exampleConcern()] };
+      events = exampleEvents;
+      await open(page);
+      await openToolsSheet(page);
+      await page.locator("#tools-sheet-monitor").tap();
+      await expect(surface(page).locator(".host-monitor-look-item")).toHaveCount(1);
+      await surface(page).locator(".host-monitor-events-toggle").tap();
+      const parts = surface(page).locator(".host-monitor-look-item, .host-monitor-event > *");
+      await expect(parts).toHaveCount(13);
+      const right = await parts.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().right));
+      expect(Math.max(...right)).toBeLessThanOrEqual(390);
     });
 
     test("who uses the server: the table keeps inside the screen", async ({ page }) => {

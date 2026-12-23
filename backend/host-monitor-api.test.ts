@@ -16,6 +16,7 @@ import {
   syntheticVolumes,
 } from "./services/host-monitor-synthetic";
 import type {
+  HostEvents,
   HostHistory,
   HostQuietResult,
   HostRuns,
@@ -23,7 +24,7 @@ import type {
 } from "./services/host-monitor-types";
 
 // The routes of the host monitor (GET /api/host/summary, GET
-// /api/host/history, GET /api/host/runs, POST /api/host/quiet): who may read,
+// /api/host/history, GET /api/host/runs, GET /api/host/events, POST /api/host/quiet): who may read,
 // what is audited and what reaches the monitor. The monitor is a small fake, so no timer, file or
 // card is involved; the real one has its own tests
 // (services/host-monitor.test.ts).
@@ -66,6 +67,26 @@ const RUNS: HostRuns = {
   runs: [],
   truncated: false,
   unknown: [{ fromS: 1_000, toS: 1_200 }],
+};
+
+const EVENTS: HostEvents = {
+  fromS: 1_000,
+  toS: 4_600,
+  concerns: [
+    {
+      id: "one",
+      kind: "volume-full",
+      subject: { volume: "/data" },
+      beganAtS: 1_100,
+      endedAtS: null,
+      endedUnseen: false,
+      figure: 93,
+    },
+  ],
+  happenings: [],
+  truncated: false,
+  unknown: [],
+  cardsUnread: [],
 };
 
 function summaryWith(mayQuiet: boolean): HostSummary {
@@ -120,6 +141,7 @@ function summaryWith(mayQuiet: boolean): HostSummary {
     groups: null,
     holders: { atMs: 1_000_000, list: [] },
     engines: [],
+    watch: { atMs: 1_000_000, concerns: EVENTS.concerns },
     mayQuiet,
   };
 }
@@ -148,6 +170,7 @@ function fakeMonitor(
     summary: [] as Array<{ mayQuiet: boolean }>,
     history: [] as Array<{ keys: string[]; rangeS: number }>,
     runs: [] as number[],
+    events: [] as number[],
     setQuiet: [] as boolean[],
   };
   const monitor: HostMonitor = {
@@ -165,6 +188,10 @@ function fakeMonitor(
     runs: (rangeS) => {
       calls.runs.push(rangeS);
       return RUNS;
+    },
+    events: (rangeS) => {
+      calls.events.push(rangeS);
+      return EVENTS;
     },
     setQuiet: (quiet) => {
       calls.setQuiet.push(quiet);
@@ -233,6 +260,8 @@ const getHistory = (query = "?keys=gpus.util&rangeS=3600") =>
   call(new ApiRequest(`http://deckterm.test/api/host/history${query}`));
 const getRuns = (query = "?rangeS=3600") =>
   call(new ApiRequest(`http://deckterm.test/api/host/runs${query}`));
+const getEvents = (query = "?rangeS=3600") =>
+  call(new ApiRequest(`http://deckterm.test/api/host/events${query}`));
 const quietInit = (body: string) => ({
   method: "POST",
   headers: { "content-type": "application/json" },
@@ -342,6 +371,13 @@ describe("before the first owner exists", () => {
     expect(body.reason).toBe("bootstrap_required");
     expect(fake.calls.runs).toEqual([]);
   });
+
+  test("and the events", async () => {
+    const { status, body } = await getEvents();
+    expect(status).toBe(403);
+    expect(body.reason).toBe("bootstrap_required");
+    expect(fake.calls.events).toEqual([]);
+  });
 });
 
 describe("with an owner", () => {
@@ -369,9 +405,10 @@ describe("with an owner", () => {
       expect(body).toEqual({ enabled: false });
     });
 
-    test("the history and the runs answer 404", async () => {
+    test("the history, the runs and the events answer 404", async () => {
       expect((await getHistory()).status).toBe(404);
       expect((await getRuns()).status).toBe(404);
+      expect((await getEvents()).status).toBe(404);
     });
 
     test("the quiet switch answers 404 and flips nothing", async () => {
@@ -595,6 +632,32 @@ describe("with an owner", () => {
         });
       }
       expect(fake.calls.runs).toEqual([]);
+    });
+
+    test("the events are told to the owner and to an administrator, with no audit row", async () => {
+      const read = async () => {
+        const { status, body, audit } = await getEvents();
+        expect([status, body, audit]).toEqual([200, EVENTS, []]);
+      };
+      await read();
+      await actingAs({ role: "admin" }, read);
+    });
+
+    test("a member and a turned-off administrator learn nothing of them, with one audit row", async () => {
+      for (const [change, reason] of [
+        [{ role: "member" }, "missing_role"],
+        [{ role: "admin", disabled: true }, "user_disabled"],
+      ] as const) {
+        await actingAs(change, async () => {
+          const { status, body, audit } = await getEvents();
+          expect([status, body.reason]).toEqual([403, reason]);
+          expect(audit.map(({ action, decision, reason }) => [action, decision, reason])).toEqual([
+            ["host.read", "deny", reason],
+          ]);
+          expect((await getSummary()).body).toEqual({ enabled: false });
+        });
+      }
+      expect(fake.calls.events).toEqual([]);
     });
 
     test("an administrator reads the summary and may flip the switch", async () => {
@@ -856,6 +919,23 @@ describe("with an owner", () => {
       expect(status).toBe(200);
       expect(body).toEqual(RUNS);
       expect(fake.calls.runs).toEqual([rangeS]);
+    });
+  });
+
+  describe("the range of the events", () => {
+    test.each(["59", "2592001", "1h", ""])("%p answers 400 and asks the monitor nothing", async (rangeS) => {
+      const { status, body } = await getEvents(`?rangeS=${rangeS}`);
+      expect([status, body]).toEqual([400, { error: "invalid_range" }]);
+      expect(fake.calls.events).toEqual([]);
+    });
+
+    test.each([
+      ["", 3600],
+      ["?rangeS=60", 60],
+      ["?rangeS=2592000", 2_592_000],
+    ])("%p asks the monitor for %p seconds", async (query, rangeS) => {
+      expect((await getEvents(query)).status).toBe(200);
+      expect(fake.calls.events).toEqual([rangeS]);
     });
   });
 

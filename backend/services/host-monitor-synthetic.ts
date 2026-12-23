@@ -35,6 +35,10 @@ const POWER_LIMIT_W = 300;
 const SLOWDOWN_C = 90;
 const IDLE_C = 35;
 const LOADED_C = 42;
+/** At the end of the serving time the first card gets this hot within half a minute: something needs a look. */
+const HOT_C = 87;
+const HOT_FROM_MS = 13.5 * MINUTE_MS;
+const HOT_WITHIN_MS = MINUTE_MS / 2;
 
 /** What the example engine writes in a second for every percent its cards are busy. */
 const TOKENS_PER_PERCENT = 24;
@@ -65,6 +69,10 @@ const idleMibOf = (card: number) => 320 + 20 * (card % SERVING.length);
 const cycleMsOf = (atMs: number) =>
   ((atMs % SYNTHETIC_CYCLE_MS) + SYNTHETIC_CYCLE_MS) % SYNTHETIC_CYCLE_MS;
 
+/** How much hotter than usual a card is once the time has come. */
+const extraHeatOf = (card: number) =>
+  card % SERVING.length === 0 ? HOT_C - SERVING[0].tempC : 0;
+
 /** What a card would show without jitter, at a moment of the cycle. */
 function baseFigures(cycleMs: number, card: number) {
   const serving = SERVING[card % SERVING.length]!;
@@ -87,7 +95,10 @@ function baseFigures(cycleMs: number, card: number) {
       util: serving.util,
       memoryMib: MEMORY_HELD_MIB,
       powerW: serving.powerW,
-      tempC: LOADED_C + (serving.tempC - LOADED_C) * (1 - Math.exp(-5 * part)),
+      tempC:
+        LOADED_C +
+        (serving.tempC - LOADED_C) * (1 - Math.exp(-5 * part)) +
+        extraHeatOf(card) * clamp((cycleMs - HOT_FROM_MS) / HOT_WITHIN_MS, 0, 1),
     };
   }
   const part = (cycleMs - COOL_FROM_MS) / (SYNTHETIC_CYCLE_MS - COOL_FROM_MS);
@@ -95,7 +106,7 @@ function baseFigures(cycleMs: number, card: number) {
     util: 0,
     memoryMib: idleMib,
     powerW: 30 + 30 * Math.exp(-5 * part),
-    tempC: IDLE_C + (serving.tempC - IDLE_C) * Math.exp(-5 * part),
+    tempC: IDLE_C + (serving.tempC + extraHeatOf(card) - IDLE_C) * Math.exp(-5 * part),
   };
 }
 

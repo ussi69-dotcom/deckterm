@@ -1,0 +1,712 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type {
+  GpuReading,
+  HostConcern,
+  HostEngineFigures,
+  HostHolder,
+  HostRun,
+  HostVolume,
+} from "./host-monitor-types";
+import { HOST_MONITOR_FILE, createHostMonitorStore, type HostMonitorStore } from "./host-monitor-store";
+import { createHostWatch } from "./host-monitor-watch";
+
+const T0 = 1_800_000_000_000;
+const S0 = T0 / 1000;
+const EVERY = 5_000;
+const LISTS = 15_000;
+const MINUTE = 60_000;
+const GIB = 1024 ** 3;
+
+const card = (index: number, tempC: number | null, tempMarginC: number | null): GpuReading => ({
+  index,
+  name: "Example GPU 48GB",
+  utilPercent: 50,
+  memoryUsedBytes: 10 * GIB,
+  memoryTotalBytes: 48 * GIB,
+  powerW: 100,
+  powerLimitW: 300,
+  tempC,
+  tempMarginC,
+});
+/** A card that slows down at 90 °C. */
+const at = (index: number, tempC: number) => card(index, tempC, 90 - tempC);
+const volume = (mount: string, fillPercent: number): HostVolume => ({
+  id: mount.slice(1) || "root",
+  mount,
+  totalBytes: 100 * GIB,
+  usedBytes: fillPercent * GIB,
+  fillPercent,
+});
+const holder = (over: Partial<HostHolder> = {}): HostHolder => ({
+  id: "c:one",
+  kind: "container",
+  container: "one",
+  account: "root",
+  own: false,
+  startedAtS: S0 - 100,
+  engine: "vLLM",
+  model: "example-org/example-model",
+  program: "vllm",
+  settings: [],
+  enginePort: 8_000,
+  enginePage: true,
+  cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
+  ...over,
+});
+const figures = (ms: number, requestsWaiting: number | null, tokensOutPerS: number | null): HostEngineFigures => ({
+  holderId: "c:one",
+  port: 8_000,
+  atMs: T0 + ms,
+  requestsRunning: 1,
+  requestsWaiting,
+  tokensOutPerS,
+  tokensInPerS: null,
+  firstTokenS: null,
+  cachePercent: null,
+  tokensOutTotal: null,
+  tokensOutGrowth: null,
+});
+const run = (over: Partial<HostRun> = {}): HostRun => ({
+  id: "c:one",
+  kind: "container",
+  container: "one",
+  account: "root",
+  own: false,
+  engine: "vLLM",
+  model: "example-org/example-model",
+  program: "vllm",
+  settings: [{ name: "port", value: "8000" }],
+  enginePort: 8_000,
+  cards: [0, 1],
+  startedAtS: S0 - 20,
+  firstSeenS: S0,
+  lastSeenS: S0,
+  endedAtS: null,
+  endedUnseen: false,
+  peakMemoryBytes: null,
+  usage: null,
+  ...over,
+});
+
+let dir: string;
+let stores: HostMonitorStore[];
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "host-monitor-"));
+  stores = [];
+});
+afterEach(() => {
+  for (const store of stores) store.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/** The watch on a file of its own and a clock that the readings move. */
+function setup(cards: number[] = []) {
+  let nowMs = T0;
+  let broken = false;
+  let saves = 0;
+  const now = () => nowMs;
+  const open = (remembered = cards) => {
+    const real = createHostMonitorStore({ dir, intervalMs: EVERY, now });
+    stores.push(real);
+    const store: HostMonitorStore = {
+      ...real,
+      saveEvents: (saved) => {
+        if (broken) throw new Error("disk full");
+        saves++;
+        real.saveEvents(saved);
+      },
+    };
+    return { store, watch: createHostWatch({ store, intervalMs: EVERY, holdersEveryMs: LISTS, cards: remembered, now }) };
+  };
+  let current = open();
+  const set = (ms: number) => (nowMs = T0 + ms);
+  return {
+    at: set,
+    store: () => current.store,
+    saves: () => saves,
+    cards: (ms: number, ...gpus: GpuReading[]) => current.watch.takeCards(set(ms), gpus),
+    /** free: the share of the memory that is free; expected: is the cards' reader to answer? */
+    server: (ms: number, free: number | null = 50, expected = false) =>
+      current.watch.takeServer(
+        set(ms),
+        { memoryUsedBytes: free === null ? null : (100 - free) * GIB, memoryTotalBytes: 100 * GIB },
+        expected,
+      ),
+    volumes: (ms: number, ...list: HostVolume[]) => current.watch.takeVolumes(set(ms), list),
+    engine: (ms: number, waiting: number | null, out: number | null, holders = [holder()]) =>
+      current.watch.takeEngines(set(ms), holders.length === 0 ? [] : [figures(ms, waiting, out)], holders),
+    run: (kind: "run-began" | "run-ended", which: HostRun, unseen = false) => current.watch.takeRun(kind, which, unseen),
+    drop: (ms: number, kinds: HostConcern["kind"][]) => current.watch.drop(set(ms), kinds),
+    now: () => current.watch.now()?.concerns ?? [],
+    told: () => current.watch.now(),
+    kinds: () => (current.watch.now()?.concerns ?? []).map(({ kind }) => kind),
+    query: (rangeS = 3_600) => current.watch.query(rangeS),
+    breakWrites: (on: boolean) => {
+      broken = on;
+    },
+    restart(how: "clean" | "crash" = "clean", remembered = cards) {
+      if (how === "clean") current.watch.flush();
+      current.store.close();
+      current = open(remembered);
+    },
+  };
+}
+
+describe("a card that is hot", () => {
+  test("begins with the third sample in a row within 5 degrees, and tells since the first", () => {
+    const h = setup();
+    expect(h.told()).toBeNull();
+    h.cards(0, at(0, 84), at(2, 85));
+    h.cards(5_000, at(0, 84), at(2, 87));
+    expect(h.told()).toBeNull();
+    h.cards(10_000, at(0, 84), at(2, 86));
+    expect(h.now()).toEqual([
+      {
+        id: expect.any(String),
+        kind: "card-hot",
+        subject: { card: 2 },
+        beganAtS: S0,
+        endedAtS: null,
+        endedUnseen: false,
+        figure: 87,
+      },
+    ]);
+  });
+
+  test("a sample in between begins the count anew; one that is not known does not", () => {
+    const h = setup();
+    [85, 85, 84, 85, 85].forEach((tempC, i) => h.cards(i * EVERY, at(0, tempC)));
+    expect(h.now()).toEqual([]);
+    h.cards(25_000, card(0, null, null));
+    expect(h.now()).toEqual([]);
+    h.cards(30_000, at(0, 85));
+    expect(h.now()[0]).toMatchObject({ beganAtS: S0 + 15, figure: 85 });
+  });
+
+  test("samples with a long time between them are not in a row", () => {
+    const h = setup();
+    h.cards(0, at(0, 88));
+    h.cards(5_000, at(0, 88));
+    h.cards(60_000, at(0, 88));
+    expect(h.now()).toEqual([]);
+  });
+
+  test("holds at the edge, and ends when it is more than 8 degrees below for three samples", () => {
+    const h = setup();
+    [85, 88, 85, 84, 82, 82, 81, 81, 82, 81, 81].forEach((tempC, i) => h.cards(i * EVERY, at(0, tempC)));
+    expect(h.now()).toHaveLength(1);
+    h.cards(55_000, at(0, 80));
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns).toEqual([
+      expect.objectContaining({ kind: "card-hot", beganAtS: S0, endedAtS: S0 + 45, endedUnseen: false, figure: 88 }),
+    ]);
+  });
+
+  test("never where a card does not say when it slows down; not known changes nothing", () => {
+    const h = setup();
+    for (let i = 0; i < 5; i++) h.cards(i * EVERY, card(0, 99, null));
+    expect(h.now()).toEqual([]);
+    for (let i = 5; i < 8; i++) h.cards(i * EVERY, at(0, 86));
+    for (let i = 8; i < 20; i++) h.cards(i * EVERY, card(0, null, null));
+    expect(h.now()).toHaveLength(1);
+  });
+});
+
+describe("a card that is gone", () => {
+  test("one that was there before, for three answers of the reader; it ends when the card is back", () => {
+    const h = setup();
+    h.cards(0, at(0, 50), at(1, 50));
+    h.cards(5_000, at(0, 50));
+    h.cards(10_000, at(0, 50));
+    expect(h.now()).toEqual([]);
+    h.cards(15_000, at(0, 50));
+    expect(h.now()).toEqual([
+      expect.objectContaining({ kind: "card-gone", subject: { card: 1 }, beganAtS: S0 + 5, figure: null }),
+    ]);
+    h.cards(20_000, at(0, 50), at(1, 50));
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns[0]).toMatchObject({ endedAtS: S0 + 20, endedUnseen: false });
+  });
+
+  test("also one that is only remembered from before the start", () => {
+    const h = setup([0, 3]);
+    for (let i = 0; i < 3; i++) h.cards(i * EVERY, at(0, 50));
+    expect(h.now().map(({ subject }) => subject)).toEqual([{ card: 3 }]);
+  });
+
+  test("one that is not remembered any more at the next start is closed as unseen, and not looked for", () => {
+    const h = setup([0, 1]);
+    for (let i = 0; i < 3; i++) h.cards(i * EVERY, at(0, 50));
+    expect(h.kinds()).toEqual(["card-gone"]);
+    h.at(MINUTE);
+    h.restart("clean", [0]);
+    h.server(MINUTE);
+    for (let i = 0; i < 4; i++) h.cards(MINUTE + i * EVERY, at(0, 50));
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns).toEqual([
+      expect.objectContaining({ kind: "card-gone", endedAtS: S0 + 60, endedUnseen: true }),
+    ]);
+    expect(h.store().openConcerns()).toEqual([]);
+  });
+
+  test("one that is still remembered at the next start goes on as the same concern", () => {
+    const h = setup([0, 1]);
+    for (let i = 0; i < 3; i++) h.cards(i * EVERY, at(0, 50));
+    const [gone] = h.now();
+    h.restart();
+    h.server(15_000);
+    expect(h.now().map(({ id }) => id)).toEqual([gone!.id]);
+  });
+
+  test("one that was hot is then no longer told as hot: nobody knows", () => {
+    const h = setup();
+    for (let i = 0; i < 3; i++) h.cards(i * EVERY, at(0, 88));
+    expect(h.kinds()).toEqual(["card-hot"]);
+    for (let i = 3; i < 6; i++) h.cards(i * EVERY);
+    expect(h.kinds()).toEqual(["card-gone"]);
+    expect(h.query().concerns[0]).toMatchObject({ kind: "card-hot", endedUnseen: true });
+  });
+});
+
+describe("a reader that is silent", () => {
+  /** So many samples without an answer, the first at the given time. */
+  const silent = (h: ReturnType<typeof setup>, count: number, fromMs: number) => {
+    for (let i = 0; i < count; i++) h.server(fromMs + i * EVERY, 50, true);
+  };
+
+  test("after more than six samples in a row, since the first of them, until the next answer", () => {
+    const h = setup();
+    h.cards(0, at(0, 50));
+    silent(h, 6, 5_000);
+    expect(h.now()).toEqual([]);
+    h.server(35_000, 50, true);
+    expect(h.now()).toEqual([
+      expect.objectContaining({ kind: "reader-silent", subject: {}, beganAtS: S0 + 5, figure: null }),
+    ]);
+    h.server(40_000, 50, true);
+    h.cards(42_000, at(0, 50));
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns[0]).toMatchObject({ endedAtS: S0 + 42, endedUnseen: false });
+  });
+
+  test("a clock set forward, or a machine that stood still, is no silence", () => {
+    const h = setup();
+    h.cards(0, at(0, 50));
+    silent(h, 3, 5_000);
+    silent(h, 6, 120 * MINUTE);
+    expect(h.now()).toEqual([]);
+    h.server(120 * MINUTE + 30_000, 50, true);
+    expect(h.now()).toEqual([expect.objectContaining({ beganAtS: S0 + 7_200 })]);
+  });
+
+  test("a clock set back hides none", () => {
+    const h = setup();
+    h.cards(0, at(0, 50));
+    silent(h, 3, 5_000);
+    silent(h, 7, -60 * MINUTE);
+    expect(h.now()).toEqual([expect.objectContaining({ kind: "reader-silent", beganAtS: S0 - 3_600 })]);
+  });
+
+  test("not where none is expected to answer: a pause, a stop, a server without cards", () => {
+    const h = setup();
+    for (let i = 0; i < 20; i++) h.server(i * EVERY);
+    expect(h.now()).toEqual([]);
+  });
+
+  test("a pause takes it away: whether it would have answered nobody knows", () => {
+    const h = setup();
+    silent(h, 7, 0);
+    expect(h.kinds()).toEqual(["reader-silent"]);
+    h.server(40_000, 50, false);
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns[0]).toMatchObject({ endedAtS: S0 + 40, endedUnseen: true });
+  });
+});
+
+describe("a filesystem that is full", () => {
+  test("from 90 percent until it is below 88, each on its own", () => {
+    const h = setup();
+    h.volumes(0, volume("/", 40), volume("/data", 89.99));
+    expect(h.now()).toEqual([]);
+    h.volumes(MINUTE, volume("/", 40), volume("/data", 90));
+    expect(h.now()).toEqual([
+      expect.objectContaining({ kind: "volume-full", subject: { volume: "/data" }, beganAtS: S0 + 60, figure: 90 }),
+    ]);
+    h.volumes(2 * MINUTE, volume("/", 40), volume("/data", 93.2));
+    h.volumes(3 * MINUTE, volume("/", 40), volume("/data", 88));
+    expect(h.now()[0]!.figure).toBe(93.2);
+    h.volumes(4 * MINUTE, volume("/", 40), volume("/data", 87.9));
+    expect(h.now()).toEqual([]);
+  });
+
+  test("one that is not in the answer holds; after ten answers nobody knows when it ended", () => {
+    const h = setup();
+    h.volumes(0, volume("/data", 95));
+    for (let i = 1; i < 10; i++) h.volumes(i * MINUTE, volume("/", 40));
+    expect(h.kinds()).toEqual(["volume-full"]);
+    h.volumes(10 * MINUTE, volume("/", 40));
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns[0]).toMatchObject({ endedUnseen: true });
+  });
+});
+
+describe("memory that is nearly used up", () => {
+  test("below 5 percent free for three samples, until above 8 for three; the least is told", () => {
+    const h = setup();
+    [4, 4, 5, 4.5, 3, 4, 7, 8, 8.5, 9, 7, 8.1, 9].forEach((free, i) => h.server(i * EVERY, free));
+    expect(h.now()).toEqual([
+      expect.objectContaining({ kind: "memory-low", subject: {}, beganAtS: S0 + 15, figure: 3 }),
+    ]);
+    h.server(65_000, null);
+    h.server(70_000, 9);
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns[0]).toMatchObject({ endedAtS: S0 + 55, endedUnseen: false });
+  });
+});
+
+describe("an engine that has requests waiting and writes nothing", () => {
+  test("for two minutes, until it writes or nothing waits", () => {
+    const h = setup();
+    for (let ms = 0; ms < 2 * MINUTE; ms += LISTS) h.engine(ms, ms === LISTS ? 12 : 4, 0);
+    expect(h.now()).toEqual([]);
+    h.engine(2 * MINUTE, 4, 0);
+    expect(h.now()).toEqual([
+      expect.objectContaining({
+        kind: "engine-waiting",
+        subject: { engine: { holderId: "c:one", port: 8_000, name: "vLLM", model: "example-org/example-model" } },
+        beganAtS: S0,
+        figure: 12,
+      }),
+    ]);
+    h.engine(2 * MINUTE + LISTS, 4, 0.5);
+    expect(h.now()).toEqual([]);
+  });
+
+  test("a rate or a queue that is not known is no silence and no end", () => {
+    const h = setup();
+    for (let i = 0; i < 20; i++) h.engine(i * LISTS, 4, null);
+    for (let i = 20; i < 40; i++) h.engine(i * LISTS, null, 0);
+    expect(h.now()).toEqual([]);
+    for (let i = 40; i < 49; i++) h.engine(i * LISTS, 4, 0);
+    expect(h.now()).toHaveLength(1);
+    h.engine(49 * LISTS, null, null);
+    h.engine(50 * LISTS, 4, null);
+    expect(h.now()).toHaveLength(1);
+    h.engine(51 * LISTS, 0, null);
+    expect(h.now()).toEqual([]);
+  });
+
+  test("a time in which it was not read is not counted", () => {
+    const h = setup();
+    h.engine(0, 4, 0);
+    h.engine(3 * MINUTE, 4, 0);
+    expect(h.now()).toEqual([]);
+  });
+
+  test("an engine that is gone has nothing waiting", () => {
+    const h = setup();
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
+    expect(h.now()).toHaveLength(1);
+    h.engine(9 * LISTS, null, null, []);
+    expect(h.now()).toEqual([]);
+  });
+
+  test("a list that does not say its port, its model or its engine is no end; one without its holder is", () => {
+    const h = setup();
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
+    const [before] = h.now();
+    expect(before).toBeDefined();
+    h.engine(9 * LISTS, null, null, [holder({ enginePort: null })]);
+    expect(h.now()).toEqual([before!]);
+    h.engine(10 * LISTS, 4, 0, [holder({ model: null })]);
+    expect(h.now()).toEqual([before!]);
+    h.engine(11 * LISTS, 4, 0, [holder({ engine: null, model: null })]);
+    expect(h.now()).toEqual([before!]);
+    h.engine(12 * LISTS, null, null, [holder({ id: "c:two", enginePort: 9_000 })]);
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns).toEqual([{ ...before!, endedAtS: S0 + 180, endedUnseen: false }]);
+  });
+
+  test("what is known of it later is told and written", () => {
+    const h = setup();
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0, [holder({ model: null })]);
+    expect(h.now()[0]!.subject.engine!.model).toBeNull();
+    h.engine(9 * LISTS, 4, 0);
+    h.restart();
+    expect(h.store().openConcerns()[0]!.subject.engine!.model).toBe("example-org/example-model");
+  });
+
+  test("two holders of one page are one engine", () => {
+    const h = setup();
+    const both = [holder(), holder({ id: "c:two" })];
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0, both);
+    expect(h.now()).toHaveLength(1);
+  });
+});
+
+test("the time of the newest sample stands when a reading of a moment before comes after it", () => {
+  const h = setup();
+  h.server(10_000);
+  h.volumes(5_000, volume("/", 95));
+  expect(h.told()!.atMs).toBe(T0 + 10_000);
+  // A clock that was set back counts with the next sample of the server.
+  h.server(2_000);
+  expect(h.told()!.atMs).toBe(T0 + 2_000);
+});
+
+describe("before everything was looked at", () => {
+  test("nothing is told until there are three samples of the server", () => {
+    const h = setup();
+    h.server(0);
+    h.server(5_000);
+    expect(h.told()).toBeNull();
+    h.server(10_000);
+    expect(h.told()).toEqual({ atMs: T0 + 10_000, concerns: [] });
+  });
+
+  test("nor, with cards, until their reader answered, is paused or is found silent", () => {
+    const answered = setup();
+    for (let i = 0; i < 6; i++) answered.server(i * EVERY, 50, true);
+    expect(answered.told()).toBeNull();
+    answered.cards(26_000, at(0, 50));
+    expect(answered.told()?.concerns).toEqual([]);
+
+    const paused = setup();
+    for (let i = 0; i < 3; i++) paused.server(i * EVERY, 50, i < 2);
+    expect(paused.told()?.concerns).toEqual([]);
+
+    const silent = setup();
+    for (let i = 0; i < 7; i++) silent.server(i * EVERY, 50, true);
+    expect(silent.kinds()).toEqual(["reader-silent"]);
+  });
+
+  test("what still held at the start is told with the first sample", () => {
+    const h = setup();
+    h.volumes(0, volume("/data", 95));
+    h.restart();
+    expect(h.told()).toBeNull();
+    h.server(5_000, 50, true);
+    expect(h.kinds()).toEqual(["volume-full"]);
+  });
+});
+
+describe("the record", () => {
+  test("a concern is in the file from its beginning, a run with what its line needs", () => {
+    const h = setup();
+    h.volumes(0, volume("/data", 95));
+    expect(h.store().openConcerns()).toEqual(h.now());
+    h.run("run-began", run());
+    h.run("run-ended", run({ lastSeenS: S0 + 60, endedAtS: S0 + 75 }));
+    h.at(80_000);
+    const { concerns, happenings, truncated } = h.query();
+    expect(concerns).toEqual(h.now());
+    expect(truncated).toBe(false);
+    expect(happenings.map(({ kind, atS }) => [kind, atS])).toEqual([
+      ["run-began", S0],
+      ["run-ended", S0 + 75],
+    ]);
+    expect(happenings[1]!.run).toEqual({
+      id: "c:one",
+      kind: "container",
+      container: "one",
+      account: "root",
+      engine: "vLLM",
+      model: "example-org/example-model",
+      program: "vllm",
+      cards: [0, 1],
+      startedAtS: S0 - 20,
+      firstSeenS: S0,
+      lastSeenS: S0 + 60,
+      endedAtS: S0 + 75,
+      endedUnseen: false,
+      usage: null,
+    });
+  });
+
+  test("a run that began while nothing was read is told so, at its own start where that is known", () => {
+    const h = setup();
+    h.run("run-began", run(), true);
+    h.run("run-began", run({ id: "c:two", startedAtS: null }), true);
+    h.run("run-began", run({ id: "c:three", firstSeenS: S0 + 15 }));
+    h.at(MINUTE);
+    expect(h.query().happenings.map(({ run: { id }, atS, unseen }) => [id, atS - S0, unseen])).toEqual([
+      ["c:one", -20, true],
+      ["c:two", 0, true],
+      ["c:three", 15, false],
+    ]);
+  });
+
+  test("a restart: one that still holds goes on as the same row, one that does not ended unseen", () => {
+    const h = setup();
+    h.volumes(0, volume("/", 91), volume("/data", 95), volume("/old", 92));
+    const before = h.now();
+    h.restart();
+    expect(h.now()).toEqual([]);
+    h.volumes(MINUTE, volume("/", 40), volume("/data", 89), volume("/old", 92));
+    expect(h.now().map(({ id }) => id)).toEqual(before.slice(1).map(({ id }) => id));
+    expect(h.query().concerns.find(({ subject }) => subject.volume === "/")).toMatchObject({
+      id: before[0]!.id,
+      endedAtS: S0 + 60,
+      endedUnseen: true,
+    });
+  });
+
+  test("a card that was gone before a restart and is back ended unseen", () => {
+    const h = setup([0, 1]);
+    for (let i = 0; i < 3; i++) h.cards(i * EVERY, at(0, 50));
+    h.restart("crash");
+    h.cards(MINUTE, at(0, 50), at(1, 50));
+    expect(h.query().concerns).toEqual([expect.objectContaining({ kind: "card-gone", endedUnseen: true })]);
+  });
+
+  test("what nobody reads any more is closed as unseen", () => {
+    const h = setup([0, 1]);
+    for (let i = 0; i < 3; i++) h.cards(i * EVERY, at(0, 50));
+    h.volumes(MINUTE, volume("/data", 95));
+    h.drop(MINUTE, ["card-hot", "card-gone", "reader-silent"]);
+    expect(h.kinds()).toEqual(["volume-full"]);
+    expect(h.query().concerns[0]).toMatchObject({ kind: "card-gone", endedUnseen: true });
+  });
+
+  test("a write that fails is tried again with the next sample, and the answer has it meanwhile", () => {
+    const h = setup();
+    h.breakWrites(true);
+    expect(() => h.volumes(0, volume("/data", 95))).toThrow("disk full");
+    expect(() => h.run("run-began", run())).toThrow("disk full");
+    expect(h.now()).toHaveLength(1);
+    expect(h.query()).toMatchObject({ concerns: [{ kind: "volume-full" }], happenings: [{ kind: "run-began" }] });
+    expect(h.store().openConcerns()).toEqual([]);
+    expect(() => h.server(5_000)).toThrow("disk full");
+    h.breakWrites(false);
+    h.server(10_000);
+    expect(h.store().openConcerns()).toHaveLength(1);
+    expect(h.query().happenings).toHaveLength(1);
+  });
+
+  test("a figure that got worse is written at most once a minute, and with a clean stop", () => {
+    const h = setup();
+    h.volumes(0, volume("/data", 91));
+    h.server(0);
+    for (let i = 1; i < 12; i++) {
+      h.volumes(i * EVERY, volume("/data", 91 + i / 10));
+      h.server(i * EVERY);
+    }
+    expect(h.saves()).toBe(1);
+    h.server(MINUTE);
+    expect(h.saves()).toBe(2);
+    expect(h.store().openConcerns()[0]!.figure).toBe(92.1);
+    h.volumes(MINUTE + EVERY, volume("/data", 94));
+    h.restart();
+    expect(h.store().openConcerns()[0]!.figure).toBe(94);
+  });
+
+  test("at most 2000 rows: those that ended first go, one that still holds never", () => {
+    const h = setup();
+    h.volumes(0, volume("/data", 95));
+    for (let i = 0; i < 2_005; i++) h.run("run-began", run({ firstSeenS: S0 + i }));
+    const db = new Database(join(dir, HOST_MONITOR_FILE), { readonly: true });
+    const rows = db.query("SELECT count(*) AS n, min(CASE WHEN ended_at_s IS NULL THEN NULL ELSE began_at_s END) AS first FROM events").get();
+    db.close();
+    expect(rows).toEqual({ n: 2_000, first: S0 + 6 });
+    expect(h.store().openConcerns()).toHaveLength(1);
+  });
+
+  test("an answer has at most 500, the newest, and what still holds", () => {
+    const h = setup();
+    h.volumes(0, volume("/data", 95));
+    for (let i = 1; i <= 600; i++) h.run("run-began", run({ firstSeenS: S0 + i }));
+    h.at(700_000);
+    const { concerns, happenings, truncated } = h.query();
+    expect([concerns.length, happenings.length, truncated]).toEqual([1, 499, true]);
+    expect([happenings[0]!.atS, happenings.at(-1)!.atS]).toEqual([S0 + 102, S0 + 600]);
+  });
+
+  test("rows that cannot be told do not count for the 500", () => {
+    const h = setup();
+    h.volumes(0, volume("/data", 95));
+    for (let i = 1; i <= 499; i++) h.run("run-began", run({ firstSeenS: S0 + i }));
+    const db = new Database(join(dir, HOST_MONITOR_FILE));
+    db.transaction(() => {
+      for (let i = 0; i < 600; i++) {
+        db.run("INSERT INTO events VALUES (?, 'another-kind', ?, ?, '{}')", [`x${i}`, S0 + 650, S0 + 650]);
+      }
+    })();
+    db.close();
+    h.at(700_000);
+    const told = () => {
+      const { concerns, happenings, truncated } = h.query();
+      return [concerns.length, happenings.length, truncated];
+    };
+    expect(told()).toEqual([1, 499, false]);
+    h.run("run-began", run({ firstSeenS: S0 + 600 }));
+    expect(told()).toEqual([1, 499, true]);
+  });
+
+  test("a range has what overlaps it", () => {
+    const h = setup();
+    h.volumes(0, volume("/data", 95));
+    h.volumes(MINUTE, volume("/data", 50));
+    h.run("run-began", run());
+    h.at(10 * MINUTE);
+    expect(h.query(300)).toMatchObject({ fromS: S0 + 300, toS: S0 + 600, concerns: [], happenings: [] });
+    expect(h.query(570).concerns).toHaveLength(1);
+  });
+
+  test("the time without samples is told, exact to a minute", () => {
+    const h = setup();
+    for (let ms = 0; ms <= 5 * MINUTE; ms += EVERY) h.store().record(T0 + ms, { "host.mem": 1 });
+    for (let ms = 10 * MINUTE; ms <= 12 * MINUTE; ms += EVERY) h.store().record(T0 + ms, { "host.mem": 1 });
+    h.at(12 * MINUTE);
+    expect(h.query(1_200).unknown).toEqual([
+      { fromS: S0 - 480, toS: S0 },
+      { fromS: S0 + 360, toS: S0 + 600 },
+    ]);
+    expect(h.query(120).unknown).toEqual([]);
+  });
+
+  /** A history from before: samples of the server so far apart, but for one hole. */
+  function historyBefore(fromMs: number, everyMs: number, hole: [number, number] = [0, 0], state: Record<string, string> = {}) {
+    const store = createHostMonitorStore({ dir, intervalMs: EVERY, now: () => T0 });
+    for (let ms = fromMs; ms <= 0; ms += everyMs) {
+      if (ms <= hole[0] || ms >= hole[1]) store.record(T0 + ms, { "host.mem": 1 });
+    }
+    for (const [key, value] of Object.entries(state)) store.writeState(key, value);
+    store.close();
+  }
+
+  test("the time before events were kept is not told as watched, also after a restart", () => {
+    historyBefore(-10 * MINUTE, EVERY);
+    const h = setup();
+    const unknown = [{ fromS: S0 - 600, toS: S0 }];
+    h.server(0);
+    for (let ms = 0; ms <= MINUTE; ms += EVERY) h.store().record(T0 + ms, { "host.mem": 1 });
+    h.at(MINUTE);
+    expect(h.query(660).unknown).toEqual(unknown);
+    h.restart();
+    expect(h.query(660).unknown).toEqual(unknown);
+    expect(h.query(60).unknown).toEqual([]);
+  });
+
+  test("beyond 48 hours the time without samples is exact to a quarter of an hour", () => {
+    const HOUR = 60 * MINUTE;
+    historyBefore(-72 * HOUR, 5 * MINUTE, [-10 * HOUR, -8 * HOUR], { eventsSinceMs: String(T0 - 100 * HOUR) });
+    const h = setup();
+    expect(h.query(72 * 3_600).unknown).toEqual([{ fromS: S0 - 10 * 3_600 + 900, toS: S0 - 8 * 3_600 }]);
+  });
+
+  test("a row of another shape reaches no answer", () => {
+    const h = setup();
+    h.volumes(0, volume("/data", 95));
+    const db = new Database(join(dir, HOST_MONITOR_FILE));
+    db.run("INSERT INTO events VALUES ('x', 'card-hot', ?, NULL, '{\"subject\":{\"card\":\"one\"}}')", [S0]);
+    db.run("INSERT INTO events VALUES ('y', 'run-began', ?, ?, 'no json')", [S0, S0]);
+    db.run("INSERT INTO events VALUES ('z', 'another-kind', ?, ?, '{}')", [S0, S0]);
+    db.close();
+    expect(h.store().openConcerns()).toHaveLength(1);
+    expect(h.query()).toMatchObject({ concerns: [{ kind: "volume-full" }], happenings: [] });
+  });
+});

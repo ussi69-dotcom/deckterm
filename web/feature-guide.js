@@ -36,7 +36,7 @@
       "Give an agent a job: it runs in its own terminal, your checks run, a second agent reviews the result",
     // Offered only where the host monitor answers this person.
     monitor:
-      "How busy, hot and full the GPU cards and the server are, and who uses the server, now and up to 30 days back",
+      "What needs a look, how busy, hot and full the GPU cards and the server are, who uses it, up to 30 days back",
     setup:
       "Check how this server is published and secured, and apply the suggested fixes",
     settings:
@@ -133,7 +133,7 @@
     tasks:
       "Give an agent a job. It works in its own terminal (optionally its own git worktree), your checks run, and a second agent reviews the result.",
     monitor:
-      "The GPU cards and the server itself, now and over time. Looking at it puts no load on the cards.",
+      "The GPU cards and the server itself, now and over time. What needs a look is on top, what happened is under Events. Looking at it puts no load on the cards.",
     compose:
       "Write a longer message here, then send it to the terminal in one piece. Add a photo and the agent gets its file path with your words.",
     users:

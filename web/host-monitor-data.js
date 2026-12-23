@@ -2,7 +2,7 @@
 // data: which history a range and a choice of cards need, the answers put
 // together, and every text, limit and axis of its tiles and charts. Pure;
 // web/host-monitor-view.js draws the result. The answers it reads are
-// HostSummary, HostHistory and HostRuns in backend/services/host-monitor-types.ts.
+// HostSummary, HostHistory, HostRuns and HostEvents in backend/services/host-monitor-types.ts.
 //
 // A figure nobody reported is null and reads "n/a", never 0.
 
@@ -1463,6 +1463,194 @@
       });
   }
 
+  // ---------------------------------------------------- what needs a look
+
+  // The summary's watch field and HostEvents, the answer of /api/host/events:
+  // concerns, which hold for a while, and happenings, which have a time only. The
+  // server sends no sentence; all of them are here.
+
+  const heldText = (seconds) => (seconds < 60 ? `${Math.max(0, Math.round(seconds))} s` : runningText(seconds));
+  const upTo = (figure, write) => (known(figure) === null ? "" : `: up to ${write(figure)}`);
+  // As df rounds: a filesystem is never told as emptier than it is.
+  const fullText = (percent) => `${Math.ceil(Math.round(percent * 100) / 100)} %`;
+  const freeText = (percent) => (percent < 1 ? "under 1 %" : `${Math.floor(percent)} %`);
+  const waitingText = (count) => `${countText(count)} ${count === 1 ? "request" : "requests"} waiting`;
+
+  function engineName({ port, name, model }) {
+    if (!name) return `The engine on port ${port}`;
+    return model ? `${name} · ${shortModel(model)}` : name;
+  }
+
+  function hotNow({ subject, figure }, summary) {
+    const gpu = cardOf(summary, subject.card);
+    const temp = known(gpu?.tempC);
+    if (temp === null) return `GPU ${subject.card} is hot${upTo(figure, degreesText)}`;
+    const limit = known(gpu.tempLimitC);
+    const left = limit === null ? null : Math.round(limit - temp);
+    let distance = "";
+    if (left !== null) distance = left > 0 ? `, ${left} °C under where it slows down` : ", at or past where it slows down";
+    return `GPU ${subject.card} is hot: ${degreesText(temp)}${distance}`;
+  }
+
+  function fullNow({ subject, figure }, summary) {
+    const fill = known(volumesNow(summary).find(({ mount }) => mount === subject.volume)?.fillPercent);
+    if (fill !== null) return `${subject.volume} is ${fullText(fill)} full`;
+    return `${subject.volume} is full${upTo(figure, fullText)}`;
+  }
+
+  function memoryNow({ figure }, summary) {
+    const used = shareOf(summary?.host?.memoryUsedBytes, summary?.host?.memoryTotalBytes);
+    if (used !== null) return `Memory is nearly used up: ${freeText(100 - used)} free`;
+    return `Memory is nearly used up${known(figure) === null ? "" : `: down to ${freeText(figure)} free`}`;
+  }
+
+  function waitingNow({ subject, figure }, summary) {
+    const now = known(enginesOf(summary?.engines).find(({ port }) => port === subject.engine.port)?.requestsWaiting);
+    const count = now ?? known(figure);
+    const what = count === null ? "requests waiting" : `${now === null ? "up to " : ""}${waitingText(count)}`;
+    return `${engineName(subject.engine)} has ${what} and writes nothing`;
+  }
+
+  // now: while it holds, with the summary's own figure where that is known, else
+  // with the worst; past: once it is over.
+  const CONCERN_TEXTS = {
+    "card-hot": {
+      now: hotNow,
+      past: ({ subject, figure }) => `GPU ${subject.card} was hot${upTo(figure, degreesText)}`,
+    },
+    "card-gone": {
+      now: ({ subject }) => `GPU ${subject.card} is gone`,
+      past: ({ subject }) => `GPU ${subject.card} was gone`,
+    },
+    "reader-silent": {
+      now: () => "The cards' reader is silent",
+      past: () => "The cards' reader was silent",
+    },
+    "volume-full": {
+      now: fullNow,
+      past: ({ subject, figure }) =>
+        known(figure) === null ? `${subject.volume} was full` : `${subject.volume} was up to ${fullText(figure)} full`,
+    },
+    "memory-low": {
+      now: memoryNow,
+      past: ({ figure }) =>
+        `Memory was nearly used up${known(figure) === null ? "" : `: down to ${freeText(figure)} free`}`,
+    },
+    "engine-waiting": {
+      now: waitingNow,
+      past: ({ subject, figure }) =>
+        `${engineName(subject.engine)} had ${known(figure) === null ? "requests waiting" : `up to ${waitingText(figure)}`} and wrote nothing`,
+    },
+  };
+
+  function concernText(concern, summary = null) {
+    const texts = CONCERN_TEXTS[concern.kind];
+    // A kind that only a newer server knows.
+    if (!texts) return "Something else needs a look";
+    return known(concern.endedAtS) === null ? texts.now(concern, summary) : texts.past(concern);
+  }
+
+  // The line on top and one sentence per concern; null when the server does not
+  // say, or has not answered for a while. The times are the server's own.
+  function watchLine(summary, { missedPolls = 0 } = {}) {
+    const format = resolveFormat();
+    const count = format.lookCount(summary, { missedPolls: missedPolls >= STALE_AFTER_MISSES ? missedPolls : 0 });
+    if (count === null) return null;
+    const { atMs, concerns } = summary.watch;
+    return {
+      text: format.lookText(count),
+      items: concerns.map((concern) => ({
+        id: concern.id,
+        text: `${concernText(concern, summary)} · for ${heldText(atMs / 1000 - concern.beganAtS)}`,
+      })),
+    };
+  }
+
+  function happeningText({ kind, unseen, run }) {
+    const who = holderText(run, { short: true });
+    const where = `${who} on ${run.cards.map((index) => `GPU ${index}`).join(", ")}`;
+    if (kind === "run-began" && unseen) return `A run was already going: ${where} (it began while nothing was read)`;
+    if (kind === "run-began") return `A run began: ${where}`;
+    const beganS = Math.min(known(run.startedAtS) ?? run.firstSeenS, run.firstSeenS);
+    const seconds = (run.endedUnseen ? run.lastSeenS : (known(run.endedAtS) ?? run.lastSeenS)) - beganS;
+    if (!run.endedUnseen) return `A run ended after ${heldText(seconds)}: ${who}`;
+    return `A run ended unseen${seconds > 0 ? `, after at least ${heldText(seconds)}` : ""}: ${who}`;
+  }
+
+  // The range's concerns and happenings, the newest first; of one second in the
+  // order of the answer. held: how long it held. detail: what a run used.
+  function eventRows(answer, { rangeS, summary = null }) {
+    if (!answer) return [];
+    const range = { toS: answer.toS, rangeS };
+    const concerns = answer.concerns.map((concern) => {
+      const { id, beganAtS, endedAtS, endedUnseen } = concern;
+      const length = endedUnseen ? "ended unseen" : heldText(endedAtS - beganAtS);
+      const holds = known(endedAtS) === null;
+      return { key: id, atS: beganAtS, what: concernText(concern, summary), held: holds ? "still" : length, detail: "" };
+    });
+    const happenings = answer.happenings.map((happening) => {
+      const { id, atS, kind, run } = happening;
+      const detail = kind === "run-ended" ? usageText(run) : "";
+      return { key: id, atS, what: happeningText(happening), held: "–", detail };
+    });
+    return [...concerns, ...happenings]
+      .sort((a, b) => b.atS - a.atS)
+      .map(({ atS, ...row }) => ({ ...row, when: whenText(atS, range) }));
+  }
+
+  // The stretches in which only the cards were not read. Where nothing was watched
+  // they were not either, and that is said already; what is left beside such a
+  // stretch is no longer than its own ends are exact.
+  function cardsOnlyUnread(answer, rangeS) {
+    const exactS = rangeS <= 48 * 3600 ? 60 : 900;
+    let left = answer?.cardsUnread ?? [];
+    for (const { fromS, toS } of answer?.unknown ?? []) {
+      left = left.flatMap((stretch) => {
+        if (toS < stretch.fromS || fromS > stretch.toS) return [stretch];
+        const parts = [{ fromS: stretch.fromS, toS: fromS }, { fromS: toS, toS: stretch.toS }];
+        return parts.filter((part) => part.toS - part.fromS > exactS);
+      });
+    }
+    return left;
+  }
+
+  const MAX_UNWATCHED = 3;
+  function stretchesText(stretches, range) {
+    const named = stretches
+      .slice(-MAX_UNWATCHED)
+      .map(({ fromS, toS }) => `from ${whenText(fromS, range)} to ${whenText(toS, range)}`);
+    const more = stretches.length - named.length;
+    if (more > 0) named.unshift(`${more} earlier ${more === 1 ? "time" : "times"}`);
+    return listed(named);
+  }
+
+  // The time in which the monitor took no sample, and the time in which it did but
+  // the cards were not read: what happened then is not known. A sentence for each.
+  function unwatchedText(answer, { rangeS }) {
+    const range = { toS: answer?.toS, rangeS };
+    const nothing = answer?.unknown ?? [];
+    const cards = cardsOnlyUnread(answer, rangeS);
+    const sentences = [];
+    if (nothing.length > 0) sentences.push(`Nothing was watched ${stretchesText(nothing, range)}: what happened then is not known.`);
+    if (cards.length > 0) sentences.push(`The cards were not read ${stretchesText(cards, range)}: what happened on them then is not known.`);
+    return sentences.join(" ");
+  }
+
+  // The same in a few words, for the line that opens the list.
+  function unwatchedMark(answer, { rangeS }) {
+    if ((answer?.unknown ?? []).length > 0) return "not watched all the time";
+    return cardsOnlyUnread(answer, rangeS).length > 0 ? "cards not read all the time" : "";
+  }
+
+  // Does the answer have other concerns without an end than the summary says hold
+  // now? Not when the summary does not say.
+  function eventsBehind(answer, summary) {
+    const held = summary?.watch?.concerns;
+    if (!answer || !Array.isArray(held)) return false;
+    const open = new Set(answer.concerns.filter(({ endedAtS }) => known(endedAtS) === null).map(({ id }) => id));
+    return open.size !== held.length || held.some(({ id }) => !open.has(id));
+  }
+
   const HostMonitorData = {
     CARD_STYLES,
     ENGINE_PANEL,
@@ -1479,8 +1667,11 @@
     chartInput,
     chunk,
     clockText,
+    concernText,
     engineLine,
     enginePorts,
+    eventRows,
+    eventsBehind,
     extraPanels,
     groupRows,
     groupsSentence,
@@ -1508,8 +1699,11 @@
     tellsUsage,
     tierFor,
     tiles,
+    unwatchedMark,
+    unwatchedText,
     valueAt,
     valueNow,
+    watchLine,
   };
 
   if (typeof window !== "undefined") {

@@ -48,6 +48,8 @@ export type HostRunsRecord = {
   /** Takes a round of the engines' figures, for the runs that are still going. */
   takeFigures(figures: HostEngineFigures[]): void;
   query(rangeS: number): HostRuns;
+  /** The stretches of a range in which the holders were not read, as in the answer of query. */
+  unreadIn(fromS: number, toS: number): HostRuns["unknown"];
   /** Writes what the file does not have yet: the last word before the store closes. */
   flush(): void;
 };
@@ -77,7 +79,7 @@ function memoryOf({ cards }: HostHolder): number | null {
  * range), then twice as long, until they fit. None is dropped. A range of 0
  * joins no more than it must.
  */
-function fewer(stretches: HostRuns["unknown"], rangeS: number, most: number): HostRuns["unknown"] {
+export function joinStretches(stretches: HostRuns["unknown"], rangeS: number, most: number): HostRuns["unknown"] {
   let left = [...stretches].sort((a, b) => a.fromS - b.fromS);
   for (let joinS = 0; ; joinS = joinS === 0 ? Math.max(1, Math.ceil(rangeS / 2000)) : joinS * 2) {
     const joined: HostRuns["unknown"] = [];
@@ -135,6 +137,7 @@ export function createHostRunsRecord({
   holdersEveryMs,
   now = Date.now,
   usageOf = () => null,
+  onChange = () => {},
 }: {
   store: Pick<
     HostMonitorStore,
@@ -145,6 +148,12 @@ export function createHostRunsRecord({
   now?: () => number;
   /** What a run's cards did from its first sight until then; null when that is not known. */
   usageOf?: (run: HostRun, untilS: number) => HostHistoryUsage | null;
+  /**
+   * Told of every run that is seen for the first time or found gone. Not of those
+   * that are new in the first list: they were there before anybody looked.
+   * unseen: the holders were not read when it happened.
+   */
+  onChange?: (kind: "run-began" | "run-ended", run: HostRun, unseen: boolean) => void;
 }): HostRunsRecord {
   // Before the first list ever nobody was read either: that stretch began at 0.
   let lastListMs = store.lastListAtMs() ?? 0;
@@ -171,6 +180,8 @@ export function createHostRunsRecord({
   /** When everything was last written, and whether a list came since. */
   let allSavedMs: number | null = null;
   let behind = false;
+  /** Before the first list since the start. */
+  let first = true;
 
   const isGap = (untilMs: number) => untilMs - lastListMs > UNREAD_INTERVALS * holdersEveryMs;
 
@@ -260,13 +271,30 @@ export function createHostRunsRecord({
     }
   }
 
+  function unreadIn(fromS: number, toS: number): HostRuns["unknown"] {
+    const unread = [...store.unreadIn(fromS, toS), ...unsavedUnread];
+    if (isGap(now())) unread.push({ fromS: secondsOf(lastListMs), toS });
+    return joinStretches(
+      unread
+        .map((stretch) => ({
+          fromS: Math.max(fromS, stretch.fromS),
+          toS: Math.min(toS, stretch.toS),
+        }))
+        .filter((stretch) => stretch.fromS < stretch.toS),
+      toS - fromS,
+      MAX_UNREAD,
+    );
+  }
+
   return {
+    unreadIn,
+
     record({ atMs, list }) {
       const atS = secondsOf(atMs);
       const afterGap = isGap(atMs);
       if (afterGap) {
         const gap = { fromS: secondsOf(lastListMs), toS: atS };
-        unsavedUnread = fewer([...unsavedUnread, gap], 0, MAX_UNREAD);
+        unsavedUnread = joinStretches([...unsavedUnread, gap], 0, MAX_UNREAD);
       }
       lastListMs = atMs;
       behind = true;
@@ -277,15 +305,14 @@ export function createHostRunsRecord({
         open.delete(id);
         usedSoFar.delete(keyOf(run));
         const endedAtS = Math.max(run.lastSeenS, atS);
-        unsaved.set(
-          keyOf(run),
-          // After a gap nobody knows when it ended: up to its last sight it was there.
-          withUsage(
-            { ...run, endedAtS, endedUnseen: afterGap },
-            afterGap ? run.lastSeenS : endedAtS,
-          ),
+        // After a gap nobody knows when it ended: up to its last sight it was there.
+        const ended = withUsage(
+          { ...run, endedAtS, endedUnseen: afterGap },
+          afterGap ? run.lastSeenS : endedAtS,
         );
+        unsaved.set(keyOf(run), ended);
         written.delete(id);
+        onChange("run-ended", ended, afterGap);
       }
       for (const holder of list) {
         const before = open.get(holder.id);
@@ -296,7 +323,9 @@ export function createHostRunsRecord({
         if (!before || changed(before, run) || unsaved.has(keyOf(run))) {
           unsaved.set(keyOf(run), run);
         }
+        if (!before && !first) onChange("run-began", run, afterGap);
       }
+      first = false;
 
       dropOldest();
 
@@ -341,10 +370,7 @@ export function createHostRunsRecord({
         (a, b) => endOf(b) - endOf(a) || b.firstSeenS - a.firstSeenS,
       );
 
-      const unread = [...store.unreadIn(fromS, toS), ...unsavedUnread];
-      const unreadNow = isGap(nowMs);
-      if (unreadNow) unread.push({ fromS: secondsOf(lastListMs), toS });
-      const knownUntilS = unreadNow ? secondsOf(lastListMs) : toS;
+      const knownUntilS = isGap(nowMs) ? secondsOf(lastListMs) : toS;
       return {
         fromS,
         toS,
@@ -353,16 +379,7 @@ export function createHostRunsRecord({
           .map((run) => (run.endedAtS === null ? withUsageSoFar(run, nowMs, knownUntilS) : run))
           .sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1)),
         truncated: byEnd.length > MAX_RUNS,
-        unknown: fewer(
-          unread
-            .map((stretch) => ({
-              fromS: Math.max(fromS, stretch.fromS),
-              toS: Math.min(toS, stretch.toS),
-            }))
-            .filter((stretch) => stretch.fromS < stretch.toS),
-          rangeS,
-          MAX_UNREAD,
-        ),
+        unknown: unreadIn(fromS, toS),
       };
     },
 

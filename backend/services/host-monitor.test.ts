@@ -2307,6 +2307,222 @@ describe("runs over time", () => {
   });
 });
 
+describe("what needs a look", () => {
+  const start = async (over: Parameters<typeof setup>[0] = {}) => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider, ...over });
+    await h.monitor.start();
+    const kinds = () => h.summary().watch?.concerns.map(({ kind }) => kind);
+    let ms = 0;
+    /** Lets one interval pass, and the reader answer at its end. */
+    const next = (...gpus: GpuReading[]) => {
+      ms += INTERVAL;
+      h.clock.advance(INTERVAL);
+      fake.deliver(gpus, T0 + ms);
+    };
+    return { ...h, fake, kinds, next };
+  };
+
+  test("nothing at first; a hot card, one that is gone, a full filesystem and the memory each when they are", async () => {
+    let fillPercent = 50;
+    let free = 32;
+    const h = await start({
+      readHost: () => ({ ...HOST, memoryUsedBytes: (64 - free) * GIB }),
+      readVolumes: async (atMs) => ({
+        atMs,
+        list: [{ id: "data", mount: "/data", totalBytes: 100, usedBytes: fillPercent, fillPercent }],
+      }),
+    });
+    // Nothing was looked at yet.
+    expect(h.summary().watch).toBeNull();
+    for (let i = 0; i < 3; i++) h.next(card(0), card(1));
+    expect(h.kinds()).toEqual([]);
+    for (let i = 0; i < 3; i++) h.next(card(0), card(1, { tempC: 86, tempMarginC: 4 }));
+    expect(h.kinds()).toEqual(["card-hot"]);
+    for (let i = 0; i < 3; i++) h.next(card(1));
+    expect(h.kinds()).toEqual(["card-gone"]);
+    expect(h.monitor.events(3600).concerns.map(({ kind, subject }) => [kind, subject.card])).toEqual([
+      ["card-hot", 1],
+      ["card-gone", 0],
+    ]);
+    fillPercent = 95;
+    free = 1;
+    for (let i = 0; i < 12; i++) h.next(card(0), card(1));
+    await new Promise((done) => setTimeout(done, 0));
+    expect(h.kinds()?.sort()).toEqual(["memory-low", "volume-full"]);
+    await h.monitor.stop();
+  });
+
+  test("a reader that is silent, not during a pause, and gone with the next answer", async () => {
+    const h = await start();
+    h.next(card(0));
+    h.clock.advance(6 * INTERVAL);
+    expect(h.kinds()).toEqual([]);
+    h.clock.advance(INTERVAL);
+    expect(h.kinds()).toEqual(["reader-silent"]);
+    await h.monitor.setQuiet(true);
+    expect(h.kinds()).toEqual([]);
+    h.clock.advance(60_000);
+    expect(h.kinds()).toEqual([]);
+    await h.monitor.setQuiet(false);
+    h.clock.advance(7 * INTERVAL);
+    expect(h.kinds()).toEqual(["reader-silent"]);
+    h.fake.deliver([card(0)], T0 + 115_000);
+    expect(h.kinds()).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("a reader that is still silent after a restart is the same silence", async () => {
+    const before = await start();
+    before.clock.advance(7 * INTERVAL);
+    const [silent] = before.summary().watch!.concerns;
+    await before.monitor.stop();
+    const h = await start();
+    const now = () => h.summary().watch!.concerns.map(({ id }) => id);
+    h.clock.advance(5 * INTERVAL);
+    expect(now()).toEqual([silent!.id]);
+    h.clock.advance(5 * INTERVAL);
+    expect(now()).toEqual([silent!.id]);
+    h.fake.deliver([card(0)], T0 + 10 * INTERVAL);
+    expect(now()).toEqual([]);
+    expect(h.monitor.events(3600).concerns).toEqual([
+      expect.objectContaining({ id: silent!.id, endedUnseen: false }),
+    ]);
+    await h.monitor.stop();
+  });
+
+  test("a server without cards has no silent reader, and closes what it had of cards", async () => {
+    const before = await start();
+    before.next(card(0), card(1));
+    for (let i = 0; i < 3; i++) before.next(card(0));
+    expect(before.kinds()).toEqual(["card-gone"]);
+    await before.monitor.stop();
+    const h = setup();
+    h.clock.advance(60_000);
+    await h.monitor.start();
+    h.clock.advance(60_000);
+    expect(h.summary().watch?.concerns).toEqual([]);
+    expect(h.monitor.events(3600).concerns).toEqual([
+      expect.objectContaining({ kind: "card-gone", endedUnseen: true }),
+    ]);
+    await h.monitor.stop();
+  });
+
+  test("after a stop nothing is told or written, whatever still comes back", async () => {
+    let answer: (read: HostVolumes | null) => void = () => {};
+    const h = await start({ readVolumes: () => new Promise((done) => (answer = done)) });
+    await h.monitor.stop();
+    answer({ atMs: T0, list: [{ id: "data", mount: "/data", totalBytes: 100, usedBytes: 95, fillPercent: 95 }] });
+    await new Promise((done) => setTimeout(done, 0));
+    expect(h.summary().watch).toBeNull();
+    const toS = T0 / 1000;
+    expect(h.monitor.events(60)).toEqual({
+      fromS: toS - 60,
+      toS,
+      concerns: [],
+      happenings: [],
+      truncated: false,
+      unknown: [{ fromS: toS - 60, toS }],
+      cardsUnread: [{ fromS: toS - 60, toS }],
+    });
+    const store = createHostMonitorStore({ dir: stateDir, intervalMs: INTERVAL, now: () => T0 });
+    expect(store.openConcerns()).toEqual([]);
+    store.close();
+  });
+
+  test("a record that cannot be written is logged, and the summary still says it", async () => {
+    const h = await start({
+      createStore: (opts) => ({
+        ...createHostMonitorStore(opts),
+        saveEvents: () => {
+          throw new Error("disk full");
+        },
+      }),
+    });
+    for (let i = 0; i < 3; i++) h.next(card(0, { tempC: 88, tempMarginC: 2 }));
+    expect(h.kinds()).toEqual(["card-hot"]);
+    expect(h.failures).toContain("host-monitor: an event was not recorded");
+    await h.monitor.stop();
+  });
+
+  test("the example has one concern in a cycle, and its runs begin and end", async () => {
+    const h = setup({ mode: "synthetic", gpuProvider: undefined });
+    await h.monitor.start();
+    h.clock.advance(15 * 60_000);
+    expect(h.summary().watch?.concerns).toEqual([
+      expect.objectContaining({ kind: "card-hot", subject: { card: 0 }, endedAtS: null }),
+    ]);
+    h.clock.advance(4 * 60_000);
+    expect(h.summary().watch?.concerns).toEqual([]);
+    const { concerns, happenings } = h.monitor.events(1_800);
+    expect(concerns).toHaveLength(1);
+    expect(concerns[0]!.endedAtS! - concerns[0]!.beganAtS).toBeGreaterThan(110);
+    expect(concerns[0]).toMatchObject({ endedUnseen: false });
+    expect(happenings.map(({ kind, run }) => [kind, run.engine])).toEqual([
+      ["run-began", "vLLM"],
+      ["run-began", "llama.cpp"],
+      ["run-began", null],
+      ["run-ended", "vLLM"],
+      ["run-ended", "llama.cpp"],
+      ["run-ended", null],
+    ]);
+    expect(happenings[3]!.run.usage?.energyWh).toBeGreaterThan(0);
+    await h.monitor.stop();
+  });
+
+  test("a pause: the cards were not read, and a run that is there after it began unseen", async () => {
+    const S0 = T0 / 1000;
+    const holder = { ...syntheticHolders(T0 + 10 * 60_000)[0]!, startedAtS: S0 + 100 };
+    const h = await start();
+    let ms = 0;
+    const list = (afterMs: number, ...list: HostHolder[]) => {
+      h.clock.advance(afterMs);
+      ms += afterMs;
+      h.fake.deliverHolders({ atMs: T0 + ms, list });
+    };
+    list(0);
+    list(15_000);
+    list(15_000);
+    await h.monitor.setQuiet(true);
+    h.clock.advance(600_000);
+    ms += 600_000;
+    await h.monitor.setQuiet(false);
+    list(30_000, holder);
+    const { happenings, cardsUnread, unknown } = h.monitor.events(640);
+    expect(happenings.map(({ kind, atS, unseen }) => [kind, atS - S0, unseen])).toEqual([["run-began", 100, true]]);
+    expect(cardsUnread).toEqual([{ fromS: S0 + 30, toS: S0 + 660 }]);
+    expect(cardsUnread).toEqual(h.monitor.runs(640).unknown);
+    expect(unknown).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("a server without cards has none that were not read", async () => {
+    const h = setup();
+    await h.monitor.start();
+    h.clock.advance(60_000);
+    expect(h.monitor.events(3600).cardsUnread).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("runs that were there before the monitor started have no beginning; one that ended unseen says so", async () => {
+    const holder = syntheticHolders(T0 + 10 * 60_000)[0]!;
+    const other = { ...holder, id: "c:other" };
+    const h = await start();
+    const list = (ms: number, ...list: HostHolder[]) => h.fake.deliverHolders({ atMs: T0 + ms, list });
+    list(0, holder);
+    list(15_000, holder, other);
+    list(30_000, holder);
+    list(300_000);
+    h.clock.advance(300_000);
+    expect(h.monitor.events(3600).happenings.map(({ kind, atS, run }) => [kind, atS - T0 / 1000, run.id === "c:other", run.endedUnseen])).toEqual([
+      ["run-began", 15, true, false],
+      ["run-ended", 30, true, false],
+      ["run-ended", 300, false, true],
+    ]);
+    await h.monitor.stop();
+  });
+});
+
 describe("what the cards of a run did", () => {
   const S0 = T0 / 1000;
   /** Card 0 for two minutes, card 1 for the first of them and without a temperature. */

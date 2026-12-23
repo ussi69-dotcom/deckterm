@@ -11,12 +11,16 @@
 //
 // The same file keeps the runs (who held the cards when) and the stretches in
 // which nobody read them. What a run is and when it is written is decided in
-// host-monitor-runs.ts; here are only the rows.
+// host-monitor-runs.ts; here are only the rows. The same holds for the events:
+// what needed a look and when a run began or ended (host-monitor-watch.ts).
 
 import { Database } from "bun:sqlite";
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import type {
+  HostConcern,
+  HostConcernKind,
+  HostHappening,
   HostHistory,
   HostRun,
   HostRuns,
@@ -45,8 +49,12 @@ const TIERS = [MINUTES, QUARTERS];
 /** Runs and unread stretches stay this long after their end, like the coarsest tier. */
 const RUNS_KEEP_S = QUARTERS.keepS;
 const MAX_RUNS = 5_000;
+/** The events have no age limit of their own: the ranges end after 30 days. */
+const MAX_EVENTS = 2_000;
 const LAST_LIST_KEY = "holdersListAtMs";
 const INTERVALS_KEY = "sampleIntervals";
+/** Recorded with every sample of the server, whatever else can be read. */
+const SERVER_KEY = "host.mem";
 
 /** One series over a stretch: its mean and highest figure, and how many seconds have one. */
 export type StretchFigures = { avg: number; max: number; coveredS: number };
@@ -90,7 +98,23 @@ export type HostMonitorStore = {
   lastListAtMs(): number | null;
   /** Writes these together or not at all. A run that is there already is replaced, a stretch keeps its later end. */
   saveRuns(saved: { runs: HostRun[]; unread: HostRuns["unknown"]; listAtMs: number }): void;
+  /** The concerns without an end. Here and in eventsIn a row that does not fit is left out. */
+  openConcerns(): HostConcern[];
+  /** The events that overlap a range; of more than limit those that ended last. */
+  eventsIn(fromS: number, toS: number, limit: number): HostEventRows;
+  /**
+   * Writes these together or not at all; one that is there already is replaced. Of
+   * more than 2000 rows those that ended first go, never one without an end.
+   */
+  saveEvents(saved: HostEventRows): void;
+  /**
+   * The stretches of a range without any sample of the server, oldest first: exact
+   * to a minute, or to a quarter of an hour where the minutes do not reach.
+   */
+  unsampledIn(fromS: number, toS: number): HostRuns["unknown"];
 };
+
+export type HostEventRows = { concerns: HostConcern[]; happenings: HostHappening[] };
 
 type RunRow = {
   id: string;
@@ -188,6 +212,71 @@ function runOf(row: RunRow): HostRun | null {
   };
 }
 
+type EventRow = { id: string; kind: string; beganAtS: number; endedAtS: number | null; facts: string };
+const EVENT_COLUMNS = "id, kind, began_at_s AS beganAtS, ended_at_s AS endedAtS, facts";
+
+const isCount = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 0;
+
+/** What a concern of each kind is about, field by field; null when it does not fit. */
+const SUBJECTS: Record<HostConcernKind, (subject: any) => HostConcern["subject"] | null> = {
+  "card-hot": cardSubject,
+  "card-gone": cardSubject,
+  "reader-silent": () => ({}),
+  "memory-low": () => ({}),
+  "volume-full": (subject) => (isText(subject?.volume) ? { volume: subject.volume } : null),
+  "engine-waiting": (subject) => {
+    const { holderId, port = null, name, model } = subject?.engine ?? {};
+    if (!isText(holderId) || port === null || !isPortOrNull(port)) return null;
+    return isTextOrNull(name) && isTextOrNull(model) ? { engine: { holderId, port: Number(port), name, model } } : null;
+  },
+};
+
+function cardSubject(subject: any): HostConcern["subject"] | null {
+  return isCard(subject?.card) ? { card: subject.card } : null;
+}
+
+function runBriefOf(run: any): HostHappening["run"] | null {
+  if (typeof run !== "object" || run === null) return null;
+  const { id, kind, container, account, engine, model, program, cards } = run;
+  const { startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, usage } = run;
+  const fits =
+    isText(id) &&
+    (kind === "container" || kind === "process") &&
+    [container, account, engine, model, program].every(isTextOrNull) &&
+    Array.isArray(cards) &&
+    cards.every(isCard) &&
+    [firstSeenS, lastSeenS].every(isCount) &&
+    [startedAtS, endedAtS].every(isFigureOrNull) &&
+    typeof endedUnseen === "boolean";
+  if (!fits) return null;
+  const told = { id, kind, container, account, engine, model, program, cards };
+  return { ...told, startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, usage: usageOf(usage) };
+}
+
+/** The rows as events, field by field; one that does not fit is left out. */
+function eventsOf(rows: EventRow[]): HostEventRows {
+  const concerns: HostConcern[] = [];
+  const happenings: HostHappening[] = [];
+  for (const { id, kind, beganAtS, endedAtS, facts: text } of rows) {
+    let facts: any;
+    try {
+      facts = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    if (kind === "run-began" || kind === "run-ended") {
+      const run = runBriefOf(facts?.run);
+      if (run) happenings.push({ id, kind, atS: beganAtS, unseen: facts.unseen === true, run });
+    } else if (Object.hasOwn(SUBJECTS, kind)) {
+      const subject = SUBJECTS[kind as HostConcernKind](facts?.subject);
+      const { figure = null, endedUnseen = false } = facts ?? {};
+      if (!subject || !isFigureOrNull(figure) || typeof endedUnseen !== "boolean") continue;
+      concerns.push({ id, kind: kind as HostConcernKind, subject, beganAtS, endedAtS, endedUnseen, figure });
+    }
+  }
+  return { concerns, happenings };
+}
+
 const runsOf = (rows: RunRow[]) => rows.map(runOf).filter((run) => run !== null);
 
 /** From when on the samples came this far apart. */
@@ -257,6 +346,15 @@ function prepareSchema(db: Database): void {
     PRIMARY KEY (id, first_seen_s)
   ) WITHOUT ROWID`);
   db.exec("CREATE TABLE IF NOT EXISTS unread (from_s INTEGER PRIMARY KEY, to_s INTEGER NOT NULL)");
+  // A happening ends when it begins. facts: the subject, the figure and whether the
+  // end was seen, or the run.
+  db.exec(`CREATE TABLE IF NOT EXISTS events (
+    id TEXT NOT NULL PRIMARY KEY,
+    kind TEXT NOT NULL,
+    began_at_s INTEGER NOT NULL,
+    ended_at_s INTEGER,
+    facts TEXT NOT NULL
+  ) WITHOUT ROWID`);
 }
 
 /** Two decimals are finer than any figure here and keep the answers small. */
@@ -468,6 +566,24 @@ export function createHostMonitorStore({
       putState.run(LAST_LIST_KEY, String(listAtMs));
     },
   );
+
+  const putEvent = db.query<unknown, [string, string, number, number | null, string]>(
+    "INSERT OR REPLACE INTO events (id, kind, began_at_s, ended_at_s, facts) VALUES (?, ?, ?, ?, ?)",
+  );
+  const saveEvents = db.transaction(({ concerns, happenings }: HostEventRows) => {
+    for (const { id, kind, beganAtS, endedAtS, ...facts } of concerns) {
+      putEvent.run(id, kind, beganAtS, endedAtS, JSON.stringify(facts));
+    }
+    for (const { id, kind, atS, ...facts } of happenings) {
+      putEvent.run(id, kind, atS, atS, JSON.stringify(facts));
+    }
+    const { count } = db.query<{ count: number }, []>("SELECT count(*) AS count FROM events").get()!;
+    if (count <= MAX_EVENTS) return;
+    db.query<unknown, [number]>(
+      `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE ended_at_s IS NOT NULL
+         ORDER BY ended_at_s, began_at_s, id LIMIT ?)`,
+    ).run(count - MAX_EVENTS);
+  });
 
   /** Forgets the series that have no row in any table and no sample in memory; their keys may come back. */
   function forgetEmpty(): void {
@@ -808,5 +924,62 @@ export function createHostMonitorStore({
     },
 
     saveRuns: (saved) => saveRuns(saved),
+
+    openConcerns: () =>
+      eventsOf(
+        db
+          .query<EventRow, []>(
+            `SELECT ${EVENT_COLUMNS} FROM events WHERE ended_at_s IS NULL ORDER BY began_at_s, id`,
+          )
+          .all(),
+      ).concerns,
+
+    eventsIn(fromS, toS, limit) {
+      const page = db.query<EventRow, [number, number, number, number]>(
+        `SELECT ${EVENT_COLUMNS} FROM events
+         WHERE began_at_s <= ?2 AND (ended_at_s IS NULL OR ended_at_s >= ?1)
+         ORDER BY ended_at_s IS NULL DESC, ended_at_s DESC, began_at_s DESC, id
+         LIMIT ?3 OFFSET ?4`,
+      );
+      // As in runsIn: a row that is left out does not count.
+      const found: HostEventRows = { concerns: [], happenings: [] };
+      const count = () => found.concerns.length + found.happenings.length;
+      for (let offset = 0; count() < limit; offset += limit) {
+        const rows = page.all(fromS, toS, limit, offset);
+        for (const row of rows) {
+          if (count() >= limit) break;
+          const { concerns, happenings } = eventsOf([row]);
+          found.concerns.push(...concerns);
+          found.happenings.push(...happenings);
+        }
+        if (rows.length < limit) break;
+      }
+      return found;
+    },
+
+    saveEvents: (saved) => saveEvents(saved),
+
+    unsampledIn(fromS, toS) {
+      const { table, bucketS } = toS - fromS <= MINUTES.keepS ? MINUTES : QUARTERS;
+      const id = ids.get(SERVER_KEY);
+      const buckets =
+        id === undefined
+          ? []
+          : db
+              .query<{ bucket: number }, [number, number, number]>(
+                `SELECT bucket FROM ${table} WHERE series_id = ? AND bucket > ? AND bucket <= ? ORDER BY bucket`,
+              )
+              .all(id, fromS - bucketS, toS)
+              .map(({ bucket }) => bucket);
+      // Samples come a little late: now and then a row is missing without a gap.
+      const leastS = Math.max(bucketS, (3 * intervalMs) / 1000);
+      const stretches: HostRuns["unknown"] = [];
+      let knownToS = fromS;
+      for (const bucket of [...buckets, toS]) {
+        if (bucket - knownToS >= leastS) stretches.push({ fromS: knownToS, toS: bucket });
+        knownToS = Math.max(knownToS, bucket + bucketS);
+      }
+      return stretches;
+    },
   };
 }

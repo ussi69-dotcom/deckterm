@@ -171,7 +171,8 @@ const range = (count, fn) => Array.from({ length: count }, (_, i) => fn(i));
 // function, an Error or a promise. Time moves only by advance().
 // runs(rangeS, count): the answer to a request for the runs; without it the view
 // is given no way to ask for them.
-function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null } = {}) {
+// events(rangeS, count): the same for what happened.
+function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, events = null } = {}) {
   const state = {
     nowMs: START_MS + 3000,
     hidden: false,
@@ -180,6 +181,8 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     asked: [],
     askedRuns: [],
     runSignals: [],
+    askedEvents: [],
+    eventSignals: [],
     quiet: [],
     charts: [],
     states: [],
@@ -216,6 +219,13 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
         state.runSignals.push(signal);
         state.askedRuns.push(rangeS);
         return runs(rangeS, state.askedRuns.length);
+      }),
+    fetchEvents:
+      events &&
+      (async (rangeS, { signal } = {}) => {
+        state.eventSignals.push(signal);
+        state.askedEvents.push(rangeS);
+        return events(rangeS, state.askedEvents.length);
       }),
     postQuiet: async (quiet) => {
       state.quiet.push(quiet);
@@ -1112,7 +1122,7 @@ describe("runs over time", () => {
       expect(second.getAttribute("aria-label")).toBe(second.title);
       expect(page.all("run-edge").map((el) => el.textContent.length > 0)).toEqual([true, true]);
       const order = page.one("content").children.map((el) => el.className.replace("host-monitor-", ""));
-      expect(order).toEqual(["tiles", "holders", "runs", "charts"]);
+      expect(order).toEqual(["look", "tiles", "holders", "runs", "events", "charts"]);
     });
 
     test("one card chosen: its lane only; in the summary all of them", async () => {
@@ -3177,4 +3187,216 @@ test("resize hands the new size to every chart", async () => {
   await open();
   view.resize();
   expect(state.charts.map((chart) => chart.resized)).toEqual(Array(7).fill(1));
+});
+
+describe("what needs a look", () => {
+  const NOW_S = START_MS / 1000;
+  const concern = (overrides = {}) => ({
+    id: "hot",
+    kind: "card-hot",
+    subject: { card: 1 },
+    beganAtS: NOW_S - 240,
+    endedAtS: null,
+    endedUnseen: false,
+    figure: 88,
+    ...overrides,
+  });
+  const watching = (...concerns) => reply(200, answer({ watch: { atMs: START_MS, concerns } }));
+  const run = {
+    id: "c:one", kind: "container", container: "one", account: "root", engine: "vLLM", model: "example-org/example-model",
+    program: "vllm", cards: [0, 1], startedAtS: null, firstSeenS: NOW_S - 800, lastSeenS: NOW_S - 300, endedAtS: NOW_S - 300,
+    endedUnseen: false, usage: null,
+  };
+  const began = (i) => ({ id: `began ${i}`, kind: "run-began", atS: NOW_S - 800 + i, run });
+  const eventsReply = (rangeS, overrides = {}) =>
+    reply(200, { fromS: NOW_S - rangeS, toS: NOW_S, concerns: [], happenings: [], truncated: false, unknown: [], ...overrides });
+  const sentences = (page) => page.all("look-item").map((el) => el.textContent);
+  const toggle = (page) => page.one("events-toggle-text").textContent;
+  const rows = (page) => page.all("event").map((el) => ["what", "held"].map((part) => el.find("host-monitor-event-" + part)[0].textContent));
+
+  test("one line on top while nothing does, and a sentence for each thing that does", async () => {
+    const page = harness({
+      summaries: [watching(), watching(concern({ kind: "card-gone", id: "gone", beganAtS: NOW_S - 30 })), watching(concern(), concern({ id: "low", kind: "memory-low", subject: {}, figure: 3 }))],
+    });
+    await page.open();
+    expect(page.one("look").hidden).toBe(false);
+    expect(page.one("look").dataset.clear).toBe("true");
+    expect(page.one("look-line").textContent).toBe("✓Nothing needs a look");
+    expect(page.one("look-list").hidden).toBe(true);
+    await page.advance(5000);
+    expect(page.one("look-text").textContent).toBe("1 thing needs a look");
+    expect(page.one("look").dataset.clear).toBe("false");
+    expect(sentences(page)).toEqual(["GPU 1 is gone · for 30 s"]);
+    await page.advance(5000);
+    expect(page.one("look-text").textContent).toBe("2 things need a look");
+    expect(sentences(page)[0]).toBe("GPU 1 is hot: 51 °C, 39 °C under where it slows down · for 4 min");
+  });
+
+  test("an older server has no line, and neither has one that does not answer any more", async () => {
+    const older = harness();
+    await older.open();
+    expect(older.one("look").hidden).toBe(true);
+    const page = harness({ summaries: [watching(), new Error("offline")] });
+    await page.open();
+    await page.advance(10_000);
+    expect(page.one("look").hidden).toBe(false);
+    await page.advance(5000);
+    expect(page.one("look").hidden).toBe(true);
+  });
+
+  test("also on a server without cards, with its events", async () => {
+    const page = harness({
+      summaries: [reply(200, answer({ provider: "none", gpus: [], watch: { atMs: START_MS, concerns: [] } }))],
+      events: (rangeS) => eventsReply(rangeS),
+    });
+    await page.open();
+    expect(page.one("look").hidden).toBe(false);
+    expect(page.one("events").hidden).toBe(false);
+    expect(page.state.askedEvents).toEqual([900]);
+  });
+
+  test("the events are closed at first, with their number, and list the newest first", async () => {
+    const page = harness({
+      summaries: [watching()],
+      events: (rangeS) =>
+        eventsReply(rangeS, {
+          concerns: [concern({ beganAtS: NOW_S - 500, endedAtS: NOW_S - 380 }), concern({ id: "gone", kind: "card-gone", beganAtS: NOW_S - 60 })],
+          happenings: [began(0), { id: "ended", kind: "run-ended", atS: NOW_S - 300, run }],
+        }),
+    });
+    await page.open();
+    expect(toggle(page)).toBe("Events (4)");
+    expect(page.one("events-toggle").getAttribute("aria-expanded")).toBe("false");
+    expect(page.one("events-box").hidden).toBe(true);
+    await page.click(page.one("events-toggle"));
+    expect(page.one("events-toggle").getAttribute("aria-expanded")).toBe("true");
+    expect(page.one("events-box").hidden).toBe(false);
+    expect(rows(page)).toEqual([
+      ["GPU 1 is gone", "still"],
+      ["A run ended after 8 min: vLLM · example-model", "–"],
+      ["GPU 1 was hot: up to 88 °C", "2 min"],
+      ["A run began: vLLM · example-model on GPU 0, GPU 1", "–"],
+    ]);
+    expect(page.one("more-events").hidden).toBe(true);
+  });
+
+  test("ten rows, then ten more with every press", async () => {
+    const page = harness({ events: (rangeS) => eventsReply(rangeS, { happenings: range(25, began), truncated: true }) });
+    await page.open();
+    expect(toggle(page)).toBe("Events (25+)");
+    await page.click(page.one("events-toggle"));
+    expect(rows(page)).toHaveLength(10);
+    await page.click(page.one("more-events"));
+    expect(rows(page)).toHaveLength(20);
+    page.one("more-events").focus();
+    await page.click(page.one("more-events"));
+    expect(rows(page)).toHaveLength(25);
+    expect(page.one("more-events").hidden).toBe(true);
+    expect(page.doc.activeElement).toBe(page.one("events-toggle"));
+  });
+
+  test("no event, and a time nobody watched is not told as one in which nothing happened", async () => {
+    const page = harness({ events: (rangeS) => eventsReply(rangeS, { unknown: [{ fromS: NOW_S - 600, toS: NOW_S - 300 }] }) });
+    await page.open();
+    expect(toggle(page)).toBe("Events (0) · not watched all the time");
+    await page.click(page.one("events-toggle"));
+    expect(page.one("events-message").textContent).toMatch(/^No event in this range\. Nothing was watched from .* to .*: what happened then is not known\.$/);
+  });
+
+  test("asked with the history, at most every 15 seconds, and at once for another range", async () => {
+    const page = harness({ events: (rangeS) => eventsReply(rangeS) });
+    await page.open();
+    expect(page.state.askedEvents).toEqual([900]);
+    await page.advance(10_000);
+    expect(page.state.askedEvents.length).toBe(1);
+    await page.advance(5000);
+    expect(page.state.askedEvents.length).toBe(2);
+    await page.click(page.rangeButton("24 h"));
+    expect(page.state.askedEvents).toEqual([900, 900, 86_400]);
+    page.view.close();
+    await page.advance(60_000);
+    expect(page.state.askedEvents.length).toBe(3);
+  });
+
+  test("a server without the route is asked once and shows nothing of it", async () => {
+    const page = harness({ summaries: [watching()], events: () => reply(404, {}) });
+    await page.open();
+    await page.advance(60_000);
+    page.view.close();
+    await page.open();
+    expect(page.state.askedEvents.length).toBe(1);
+    expect(page.one("events").hidden).toBe(true);
+    expect(page.one("look").hidden).toBe(false);
+  });
+
+  test("an answer that cannot be read says so and is asked for again after 15 seconds", async () => {
+    const page = harness({ events: (rangeS, count) => (count === 1 ? reply(500, {}) : eventsReply(rangeS)) });
+    await page.open();
+    await page.click(page.one("events-toggle"));
+    expect(toggle(page)).toBe("Events");
+    expect(page.one("events-message").textContent).toBe("The events could not be read. Trying again.");
+    await page.advance(15_000);
+    expect(page.state.askedEvents.length).toBe(2);
+    expect(page.one("events-message").textContent).toBe("No event in this range.");
+  });
+
+  test("also in a long range, whose history is asked for more rarely", async () => {
+    const page = harness({ events: (rangeS, count) => (count === 2 ? reply(500, {}) : eventsReply(rangeS)) });
+    await page.open();
+    await page.click(page.rangeButton("24 h"));
+    expect(page.state.askedEvents).toEqual([900, 86_400]);
+    await page.advance(15_000);
+    expect(page.state.askedEvents).toEqual([900, 86_400, 86_400]);
+    await page.advance(30_000);
+    expect(page.state.askedEvents.length).toBe(3);
+  });
+
+  test("in a long range the events are asked again as soon as a concern began or ended", async () => {
+    const open = concern({ id: "hot" });
+    const over = { ...open, endedAtS: NOW_S };
+    let ended = false;
+    const summaries = [...Array(4).fill(watching(open)), watching()];
+    const page = harness({ summaries, events: (rangeS) => eventsReply(rangeS, { concerns: [ended ? over : open] }) });
+    await page.open();
+    await page.click(page.rangeButton("24 h"));
+    await page.click(page.one("events-toggle"));
+    expect(rows(page).map(([, held]) => held)).toEqual(["still"]);
+    await page.advance(15_000);
+    expect(page.state.askedEvents).toEqual([900, 86_400]);
+    ended = true;
+    await page.advance(5000);
+    expect(page.state.askedEvents).toEqual([900, 86_400, 86_400]);
+    expect(rows(page).map(([, held]) => held)).toEqual(["4 min"]);
+    await page.advance(15_000);
+    expect(page.state.askedEvents.length).toBe(3);
+  });
+
+  test("an old answer is not told as the present one", async () => {
+    const page = harness({
+      summaries: [watching(concern())],
+      events: (rangeS, count) => (count === 1 ? eventsReply(rangeS, { concerns: [concern()] }) : reply(500, {})),
+    });
+    await page.open();
+    await page.click(page.one("events-toggle"));
+    await page.advance(40_000);
+    expect(rows(page)).toHaveLength(1);
+    await page.advance(10_000);
+    expect(toggle(page)).toBe("Events · not known");
+    expect(rows(page)).toHaveLength(0);
+    expect(page.one("events-table").hidden).toBe(true);
+    expect(page.one("events-message").textContent).toBe("The events could not be read. Trying again. What happened is not known now.");
+  });
+
+  test("a refusal ends the Monitor, and an enlarged chart has the room for itself", async () => {
+    const refusedPage = harness({ events: () => reply(403, {}) });
+    await refusedPage.open();
+    expect(refusedPage.root.textContent).toBe("The Monitor is not available for this sign-in.");
+    const page = harness({ summaries: [watching()], events: (rangeS) => eventsReply(rangeS) });
+    await page.open();
+    const enlarge = page.panel("gpus.power").find("host-monitor-enlarge")[0];
+    await page.click(enlarge);
+    expect([page.one("look").hidden, page.one("events").hidden]).toEqual([true, true]);
+    await page.click(enlarge);
+    expect([page.one("look").hidden, page.one("events").hidden]).toEqual([false, false]);
+  });
 });

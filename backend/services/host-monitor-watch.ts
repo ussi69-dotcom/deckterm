@@ -1,0 +1,575 @@
+// What needs a look (design: docs/plans/2026-12-23-host-monitor-watch-design.md):
+// concerns, which hold for a while (a hot card, a full filesystem), and
+// happenings, which have a time and no length (a run began or ended).
+//
+// Nothing is read here and there is no timer: createWatchRules is given the
+// readings the sampler has anyway and answers what began and what ended;
+// createHostWatch writes that into the monitor's own file (host-monitor-store.ts)
+// and answers for the page. A figure that is not known neither begins nor ends a
+// concern: it holds as it was.
+
+import { joinStretches } from "./host-monitor-runs";
+import type { HostMonitorStore } from "./host-monitor-store";
+import type {
+  GpuReading,
+  HostConcern,
+  HostConcernKind,
+  HostEngineFigures,
+  HostEvents,
+  HostHappening,
+  HostHolder,
+  HostReading,
+  HostRun,
+  HostVolume,
+  HostWatchNow,
+} from "./host-monitor-types";
+
+/**
+ * When a concern begins, and the weaker rule by which it ends: between the two
+ * it stays what it is, so a figure at the edge makes no row of events.
+ */
+export const WATCH_RULES = {
+  /** Degrees left before the card slows itself down. */
+  "card-hot": { beginMarginC: 5, endMarginC: 8, beginSamples: 3, endSamples: 3 },
+  /** Answers of the reader without a card that was there before. */
+  "card-gone": { beginSamples: 3, endSamples: 1 },
+  /** Samples of the server in a row without an answer of the reader; ends with the next answer. */
+  "reader-silent": { afterSamples: 6 },
+  /** The share "df" shows. A filesystem that is in none of so many answers is no longer followed. */
+  "volume-full": { beginPercent: 90, endPercent: 88, beginSamples: 1, endSamples: 1, goneAfterReads: 10 },
+  /** The share of the server's memory that is free of use. */
+  "memory-low": { beginFreePercent: 5, endFreePercent: 8, beginSamples: 3, endSamples: 3 },
+  /** Requests wait and no token is written. */
+  "engine-waiting": { beginAfterMs: 120_000, endSamples: 1 },
+} as const;
+
+/** Readings that lie further apart than this many of their intervals are not in a row. */
+const ROW_INTERVALS = 3;
+/** How full the filesystems are is read this often, or with every sample when those are rarer. */
+const VOLUMES_EVERY_MS = 60_000;
+/** A figure that only got worse is written this often. */
+const FIGURE_EVERY_MS = 60_000;
+/** The most rows of one answer. */
+const MAX_EVENTS = 500;
+const MAX_UNKNOWN = 200;
+/** The most rows that ended and wait for a file that cannot be written. */
+const MAX_WAITING = 1_000;
+
+/** So many samples a rule needs to begin: before that nobody can say that nothing needs a look. */
+const LONGEST_BEGIN = Math.max(...Object.values(WATCH_RULES).map((rule) => ("beginSamples" in rule ? rule.beginSamples : 1)));
+/** Since when the file keeps events, in milliseconds since the epoch. */
+const SINCE_STATE_KEY = "eventsSinceMs";
+
+const secondsOf = (ms: number) => Math.floor(ms / 1000);
+const tidy = (value: number) => Math.round(value * 100) / 100;
+
+type Subject = HostConcern["subject"];
+/** What a reading says of a rule: it begins, it ends, neither, or it says nothing. */
+type Verdict = "bad" | "good" | "between" | "unknown";
+type Observation = {
+  kind: HostConcernKind;
+  subject: Subject;
+  atMs: number;
+  verdict: Verdict;
+  figure?: number | null;
+  /** The time between two such readings. */
+  everyMs: number;
+  beginSamples?: number;
+  beginAfterMs?: number;
+  endSamples: number;
+};
+type Held = {
+  concern: HostConcern;
+  /** The last reading that said something of it; null: none since the start. */
+  seenMs: number | null;
+  /** The readings in a row by which it would end. */
+  ending: { sinceMs: number; count: number } | null;
+  /** Answers in a row that did not name it. */
+  absent: number;
+};
+type Row = { sinceMs: number; lastMs: number; count: number; figure: number | null };
+
+/** An engine is known by its holder: its port, name and model may not be known for a while. */
+const keyOf = (kind: HostConcernKind, { card, volume, engine }: Subject) =>
+  JSON.stringify([kind, card, volume, engine?.holderId]);
+
+function worse(kind: HostConcernKind, a: number | null, b: number | null): number | null {
+  if (a === null || b === null) return a ?? b;
+  return kind === "memory-low" ? Math.min(a, b) : Math.max(a, b);
+}
+
+/** The rules: every method is given one reading and answers what began or ended by it. */
+export function createWatchRules({
+  before = [],
+  cards = [],
+  intervalMs,
+  holdersEveryMs,
+  newId = () => crypto.randomUUID(),
+}: {
+  /** The concerns that still held when the monitor stopped. */
+  before?: HostConcern[];
+  /** The cards the monitor remembers. */
+  cards?: number[];
+  intervalMs: number;
+  holdersEveryMs: number;
+  newId?: () => string;
+}) {
+  const held = new Map<string, Held>();
+  const pending = new Map<string, Row>();
+  const known = new Set(cards);
+  /** The samples in a row since which the reader gave no answer. */
+  let unanswered: { sinceMs: number; lastMs: number; count: number } | null = null;
+  for (const concern of before) {
+    const { kind, subject } = concern;
+    held.set(keyOf(kind, subject), { concern, seenMs: null, ending: null, absent: 0 });
+  }
+
+  function begin(kind: HostConcernKind, subject: Subject, sinceMs: number, atMs: number, figure: number | null) {
+    const concern: HostConcern = {
+      id: newId(),
+      kind,
+      subject,
+      beganAtS: secondsOf(sinceMs),
+      endedAtS: null,
+      endedUnseen: false,
+      figure,
+    };
+    held.set(keyOf(kind, subject), { concern, seenMs: atMs, ending: null, absent: 0 });
+    return concern;
+  }
+
+  function end(key: string, atMs: number, endedUnseen: boolean): HostConcern {
+    const { concern } = held.get(key)!;
+    held.delete(key);
+    // The clock may have been set back.
+    return { ...concern, endedAtS: Math.max(concern.beganAtS, secondsOf(atMs)), endedUnseen };
+  }
+
+  function observe({ kind, subject, atMs, verdict, figure = null, everyMs, beginSamples = 1, beginAfterMs = 0, endSamples }: Observation): HostConcern[] {
+    if (verdict === "unknown") return [];
+    const key = keyOf(kind, subject);
+    const apartMs = ROW_INTERVALS * everyMs;
+    const entry = held.get(key);
+    if (entry) {
+      const unwatched = entry.seenMs === null || atMs - entry.seenMs > apartMs;
+      entry.seenMs = atMs;
+      entry.absent = 0;
+      if (verdict !== "good") {
+        entry.ending = null;
+        entry.concern = { ...entry.concern, figure: worse(kind, entry.concern.figure, figure) };
+        return [];
+      }
+      // It ended while nothing was read, and nobody knows when.
+      if (unwatched) return [end(key, atMs, true)];
+      entry.ending ??= { sinceMs: atMs, count: 0 };
+      entry.ending.count++;
+      return entry.ending.count < endSamples ? [] : [end(key, entry.ending.sinceMs, false)];
+    }
+    if (verdict !== "bad") {
+      pending.delete(key);
+      return [];
+    }
+    let row = pending.get(key);
+    if (!row || atMs < row.lastMs || atMs - row.lastMs > apartMs) {
+      row = { sinceMs: atMs, lastMs: atMs, count: 0, figure: null };
+      pending.set(key, row);
+    }
+    row.lastMs = atMs;
+    row.count++;
+    row.figure = worse(kind, row.figure, figure);
+    if (row.count < beginSamples || atMs - row.sinceMs < beginAfterMs) return [];
+    pending.delete(key);
+    return [begin(kind, subject, row.sinceMs, atMs, row.figure)];
+  }
+
+  function hotVerdict({ tempC, tempMarginC }: GpuReading): Verdict {
+    if (tempC === null || tempMarginC === null) return "unknown";
+    const { beginMarginC, endMarginC } = WATCH_RULES["card-hot"];
+    if (tempMarginC <= beginMarginC) return "bad";
+    return tempMarginC > endMarginC ? "good" : "between";
+  }
+
+  function waitingVerdict({ requestsWaiting, tokensOutPerS }: HostEngineFigures): Verdict {
+    if (requestsWaiting === 0 || (tokensOutPerS !== null && tokensOutPerS > 0)) return "good";
+    return requestsWaiting === null || tokensOutPerS === null ? "unknown" : "bad";
+  }
+
+  const ofKind = (kind: HostConcernKind) =>
+    [...held].filter(([, { concern }]) => concern.kind === kind);
+
+  return {
+    /** An answer of the cards' reader. */
+    cards(atMs: number, gpus: GpuReading[]): HostConcern[] {
+      const changed: HostConcern[] = [];
+      unanswered = null;
+      if (ofKind("reader-silent").length > 0) {
+        changed.push(
+          ...observe({ kind: "reader-silent", subject: {}, atMs, verdict: "good", everyMs: intervalMs, endSamples: 1 }),
+        );
+      }
+      const here = new Set(gpus.map(({ index }) => index));
+      for (const index of here) known.add(index);
+      for (const card of known) {
+        const [gone] = observe({
+          kind: "card-gone",
+          subject: { card },
+          atMs,
+          verdict: here.has(card) ? "good" : "bad",
+          everyMs: intervalMs,
+          ...WATCH_RULES["card-gone"],
+        });
+        if (!gone) continue;
+        changed.push(gone);
+        // How hot a card is that is gone, nobody knows.
+        const hot = keyOf("card-hot", { card });
+        pending.delete(hot);
+        if (gone.endedAtS === null && held.has(hot)) changed.push(end(hot, atMs, true));
+      }
+      for (const gpu of gpus) {
+        const { beginSamples, endSamples } = WATCH_RULES["card-hot"];
+        changed.push(
+          ...observe({
+            kind: "card-hot",
+            subject: { card: gpu.index },
+            atMs,
+            verdict: hotVerdict(gpu),
+            figure: gpu.tempC,
+            everyMs: intervalMs,
+            beginSamples,
+            endSamples,
+          }),
+        );
+      }
+      return changed;
+    },
+
+    /**
+     * A sample of the server. expected: is the cards' reader to answer? Counted in
+     * samples, not by the clock: that may be set, and the machine may stand still.
+     */
+    reader(atMs: number, expected: boolean): HostConcern[] {
+      const [found] = ofKind("reader-silent");
+      if (!expected) {
+        unanswered = null;
+        return found ? [end(found[0], atMs, true)] : [];
+      }
+      if (!unanswered || Math.abs(atMs - unanswered.lastMs) > ROW_INTERVALS * intervalMs) {
+        unanswered = { sinceMs: atMs, lastMs: atMs, count: 0 };
+      }
+      unanswered.lastMs = atMs;
+      unanswered.count++;
+      if (unanswered.count <= WATCH_RULES["reader-silent"].afterSamples) return [];
+      if (!found) return [begin("reader-silent", {}, unanswered.sinceMs, atMs, null)];
+      found[1].seenMs = atMs;
+      return [];
+    },
+
+    memory(atMs: number, { memoryUsedBytes: used, memoryTotalBytes: total }: Pick<HostReading, "memoryUsedBytes" | "memoryTotalBytes">): HostConcern[] {
+      if (used === null || total === null || total <= 0) return [];
+      const free = Math.max(0, ((total - used) / total) * 100);
+      const { beginFreePercent, endFreePercent, beginSamples, endSamples } = WATCH_RULES["memory-low"];
+      const verdict = free < beginFreePercent ? "bad" : free > endFreePercent ? "good" : "between";
+      return observe({ kind: "memory-low", subject: {}, atMs, verdict, figure: tidy(free), everyMs: intervalMs, beginSamples, endSamples });
+    },
+
+    volumes(atMs: number, list: HostVolume[]): HostConcern[] {
+      const { beginPercent, endPercent, beginSamples, endSamples, goneAfterReads } = WATCH_RULES["volume-full"];
+      const changed = list.flatMap(({ mount, fillPercent }) =>
+        observe({
+          kind: "volume-full",
+          subject: { volume: mount },
+          atMs,
+          verdict: fillPercent >= beginPercent ? "bad" : fillPercent < endPercent ? "good" : "between",
+          figure: fillPercent,
+          everyMs: Math.max(VOLUMES_EVERY_MS, intervalMs),
+          beginSamples,
+          endSamples,
+        }),
+      );
+      // One that does not answer is left out of the list, and so is one that is not
+      // mounted any more: that one must not be told as full for ever.
+      const here = new Set(list.map(({ mount }) => mount));
+      for (const [key, entry] of ofKind("volume-full")) {
+        if (here.has(entry.concern.subject.volume!)) continue;
+        entry.absent++;
+        if (entry.absent >= goneAfterReads) changed.push(end(key, atMs, true));
+      }
+      return changed;
+    },
+
+    /** A round of the engines' figures and the holders it was for. */
+    engines(atMs: number, figures: HostEngineFigures[], holders: HostHolder[]): HostConcern[] {
+      const rule = { kind: "engine-waiting", everyMs: holdersEveryMs, ...WATCH_RULES["engine-waiting"] } as const;
+      const changed: HostConcern[] = [];
+      const listed = new Map(holders.map((holder) => [holder.id, holder]));
+      const keyOfHolder = (holderId: string) =>
+        keyOf(rule.kind, { engine: { holderId, port: 0, name: null, model: null } });
+      // What the list does not say of an engine stays as it was last known.
+      for (const [key, entry] of ofKind("engine-waiting")) {
+        const before = entry.concern.subject.engine!;
+        const holder = listed.get(before.holderId);
+        if (!holder) continue;
+        const engine = {
+          holderId: before.holderId,
+          port: holder.enginePort ?? before.port,
+          name: holder.engine ?? before.name,
+          model: holder.model ?? before.model,
+        };
+        held.set(key, { ...entry, concern: { ...entry.concern, subject: { engine } } });
+      }
+      // Holders that share a page have the same figures: they count for the one that
+      // was followed before, else for the first.
+      const ofPort = new Map<number, HostEngineFigures>();
+      const followed = ({ holderId }: HostEngineFigures) =>
+        held.has(keyOfHolder(holderId)) || pending.has(keyOfHolder(holderId));
+      for (const each of figures) {
+        const other = ofPort.get(each.port);
+        if (listed.has(each.holderId) && (!other || (!followed(other) && followed(each)))) ofPort.set(each.port, each);
+      }
+      for (const each of ofPort.values()) {
+        const { engine, model } = listed.get(each.holderId)!;
+        const subject = { engine: { holderId: each.holderId, port: each.port, name: engine, model } };
+        const verdict = waitingVerdict(each);
+        changed.push(...observe({ ...rule, subject, atMs: each.atMs, verdict, figure: each.requestsWaiting }));
+      }
+      // Nothing waits at an engine that is gone.
+      for (const [, { concern }] of ofKind("engine-waiting")) {
+        if (listed.has(concern.subject.engine!.holderId)) continue;
+        changed.push(...observe({ ...rule, subject: concern.subject, atMs, verdict: "good" }));
+      }
+      return changed;
+    },
+
+    /** These are not read any more: whatever of them holds has an end nobody saw. */
+    drop(atMs: number, kinds: HostConcernKind[]): HostConcern[] {
+      if (kinds.includes("reader-silent")) unanswered = null;
+      return kinds.flatMap(ofKind).map(([key]) => end(key, atMs, true));
+    },
+
+    /** What holds now, the oldest first. */
+    held: (): HostConcern[] =>
+      [...held]
+        .sort(([a, { concern: one }], [b, { concern: two }]) => one.beganAtS - two.beganAtS || (a < b ? -1 : 1))
+        .map(([, { concern }]) => concern),
+  };
+}
+
+export type HostWatch = {
+  /**
+   * Each takes one reading. They throw when what changed cannot be written; it is
+   * then written with a later sample of the server.
+   */
+  takeCards(atMs: number, gpus: GpuReading[]): void;
+  /** readerExpected: is the cards' reader to answer? Not during a pause, and not without cards. */
+  takeServer(atMs: number, host: Pick<HostReading, "memoryUsedBytes" | "memoryTotalBytes">, readerExpected: boolean): void;
+  takeVolumes(atMs: number, list: HostVolume[]): void;
+  takeEngines(atMs: number, figures: HostEngineFigures[], holders: HostHolder[]): void;
+  /** A run the record of runs saw for the first time, or found gone; unseen: nothing was read when that happened. */
+  takeRun(kind: HostHappening["kind"], run: HostRun, unseen: boolean): void;
+  drop(atMs: number, kinds: HostConcernKind[]): void;
+  /** Null while nothing is known to need a look and not everything was looked at yet. */
+  now(): HostWatchNow | null;
+  /** Without the time in which the cards were not read: the record of runs has that. */
+  query(rangeS: number): Omit<HostEvents, "cardsUnread">;
+  /** Writes what the file does not have yet: the last word before the store closes. */
+  flush(): void;
+};
+
+function briefOf(run: HostRun): HostHappening["run"] {
+  const { id, kind, container, account, engine, model, program, cards } = run;
+  const { startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, usage } = run;
+  return { id, kind, container, account, engine, model, program, cards, startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, usage };
+}
+
+/** What holds now ends after all others. */
+const endOf = ({ endedAtS }: HostConcern) => endedAtS ?? Number.MAX_SAFE_INTEGER;
+
+export function createHostWatch({
+  store,
+  now = Date.now,
+  newId = () => crypto.randomUUID(),
+  cards = [],
+  ...rhythm
+}: {
+  store: Pick<
+    HostMonitorStore,
+    "openConcerns" | "eventsIn" | "saveEvents" | "unsampledIn" | "readState" | "writeState"
+  >;
+  intervalMs: number;
+  holdersEveryMs: number;
+  /** The cards the monitor remembers. */
+  cards?: number[];
+  now?: () => number;
+  newId?: () => string;
+}): HostWatch {
+  const before = store.openConcerns();
+  const remembered = ({ subject }: HostConcern) => subject.card === undefined || cards.includes(subject.card);
+  const rules = createWatchRules({ ...rhythm, cards, before: before.filter(remembered), newId });
+  /** What may change of a concern while it holds. */
+  const stateOf = ({ figure, subject }: HostConcern) => JSON.stringify([figure, subject]);
+  /** That of every concern that has no end in the file. */
+  const openInFile = new Map(before.map((concern) => [concern.id, stateOf(concern)]));
+  /** What the file does not have yet. */
+  const unsaved = new Map<string, HostConcern>();
+  // A card the monitor does not remember any more is not there to be looked at.
+  for (const concern of before) {
+    if (remembered(concern)) continue;
+    const endedAtS = Math.max(concern.beganAtS, secondsOf(now()));
+    unsaved.set(concern.id, { ...concern, endedAtS, endedUnseen: true });
+  }
+  /** Since when events are kept: noted once, at the first start with this record. */
+  let sinceMs = Number(store.readState(SINCE_STATE_KEY)) || 0;
+  let sinceSaved = sinceMs > 0;
+  if (!sinceSaved) sinceMs = now();
+  /** The samples of the server, and what the last one said of the cards' reader. */
+  let samples = 0;
+  let readerExpected = false;
+  let cardsAnswered = false;
+  let waiting: HostHappening[] = [];
+  let figuresSavedMs = -Infinity;
+  let lastMs: number | null = null;
+
+  /**
+   * Bounds what waits while the file cannot be written: what ended first goes. One
+   * that the file has open stays, or it would be open there for ever.
+   */
+  function dropOldest(): void {
+    const ended = [
+      ...[...unsaved.values()]
+        .filter(({ id, endedAtS }) => endedAtS !== null && !openInFile.has(id))
+        .map((concern) => ({ id: concern.id, atS: endOf(concern) })),
+      ...waiting.map(({ id, atS }) => ({ id, atS })),
+    ];
+    if (ended.length <= MAX_WAITING) return;
+    const gone = new Set(
+      ended.sort((a, b) => a.atS - b.atS).slice(0, ended.length - MAX_WAITING).map(({ id }) => id),
+    );
+    for (const id of gone) unsaved.delete(id);
+    waiting = waiting.filter(({ id }) => !gone.has(id));
+  }
+
+  function save(): void {
+    if (!sinceSaved) {
+      store.writeState(SINCE_STATE_KEY, String(sinceMs));
+      sinceSaved = true;
+    }
+    if (unsaved.size === 0 && waiting.length === 0) return;
+    dropOldest();
+    store.saveEvents({ concerns: [...unsaved.values()], happenings: waiting });
+    for (const concern of unsaved.values()) {
+      if (concern.endedAtS === null) openInFile.set(concern.id, stateOf(concern));
+      else openInFile.delete(concern.id);
+    }
+    unsaved.clear();
+    waiting = [];
+  }
+
+  /** What got worse, or is known better, since it was written. */
+  function noteFigures(): void {
+    for (const concern of rules.held()) {
+      if (unsaved.has(concern.id) || openInFile.get(concern.id) !== stateOf(concern)) {
+        unsaved.set(concern.id, concern);
+      }
+    }
+  }
+
+  /** The part of a range before events were kept; the history itself may go back further. */
+  function beforeRecord(fromS: number, toS: number): HostEvents["unknown"] {
+    const untilS = Math.min(toS, secondsOf(sinceMs));
+    return untilS > fromS ? [{ fromS, toS: untilS }] : [];
+  }
+
+  function take(atMs: number, changed: HostConcern[]): void {
+    // Some readings are of a moment a little before the newest sample.
+    if (lastMs === null || atMs > lastMs) lastMs = atMs;
+    for (const concern of changed) unsaved.set(concern.id, concern);
+    if (changed.length > 0) save();
+  }
+
+  /** Could every rule have begun by now, and is it known how the cards' reader does? */
+  function lookedAtAll(): boolean {
+    if (samples < LONGEST_BEGIN) return false;
+    return !readerExpected || cardsAnswered;
+  }
+
+  return {
+    takeCards(atMs, gpus) {
+      cardsAnswered = true;
+      take(atMs, rules.cards(atMs, gpus));
+    },
+    takeVolumes: (atMs, list) => take(atMs, rules.volumes(atMs, list)),
+    takeEngines: (atMs, figures, holders) => take(atMs, rules.engines(atMs, figures, holders)),
+    drop(atMs, kinds) {
+      for (const concern of rules.drop(atMs, kinds)) unsaved.set(concern.id, concern);
+      save();
+    },
+
+    takeServer(atMs, host, expected) {
+      lastMs = atMs;
+      samples++;
+      readerExpected = expected;
+      const changed = [...rules.reader(atMs, expected), ...rules.memory(atMs, host)];
+      for (const concern of changed) unsaved.set(concern.id, concern);
+      if (figuresSavedMs === -Infinity || atMs < figuresSavedMs) figuresSavedMs = atMs;
+      if (atMs - figuresSavedMs >= FIGURE_EVERY_MS) {
+        figuresSavedMs = atMs;
+        noteFigures();
+      }
+      // Also what could not be written before.
+      save();
+    },
+
+    takeRun(kind, run, unseen) {
+      // One that was already going began when it says so itself, if it does.
+      const beganAtS = unseen ? Math.min(run.startedAtS ?? run.firstSeenS, run.firstSeenS) : run.firstSeenS;
+      const atS = kind === "run-ended" ? (run.endedAtS ?? run.lastSeenS) : beganAtS;
+      waiting.push({ id: newId(), kind, atS, unseen, run: briefOf(run) });
+      save();
+    },
+
+    now() {
+      const concerns = rules.held();
+      // A reader that was found silent is a concern itself.
+      if (lastMs === null || (concerns.length === 0 && !lookedAtAll())) return null;
+      return { atMs: lastMs, concerns };
+    },
+
+    query(rangeS) {
+      const toS = secondsOf(now());
+      const fromS = toS - rangeS;
+      const saved = store.eventsIn(fromS, toS, MAX_EVENTS + 1);
+      const concerns = new Map(saved.concerns.map((concern) => [concern.id, concern]));
+      // The file may be behind; what is known here counts.
+      for (const concern of unsaved.values()) {
+        if (concern.beganAtS <= toS && endOf(concern) >= fromS) concerns.set(concern.id, concern);
+        else concerns.delete(concern.id);
+      }
+      for (const concern of rules.held()) concerns.set(concern.id, concern);
+      const happenings = [...saved.happenings, ...waiting.filter(({ atS }) => atS >= fromS && atS <= toS)];
+      // Too many: those that ended first go. What still holds stays, however old.
+      const all = [
+        ...[...concerns.values()].map((concern) => ({ endS: endOf(concern), beganS: concern.beganAtS, concern, happening: null })),
+        ...happenings.map((happening) => ({ endS: happening.atS, beganS: happening.atS, concern: null, happening })),
+      ].sort((a, b) => b.endS - a.endS || b.beganS - a.beganS);
+      // What began in the same second is told by its first card.
+      const cardOf = ({ concern, happening }: (typeof all)[number]) =>
+        concern?.subject.card ?? happening?.run.cards[0] ?? -1;
+      const told = all
+        .slice(0, MAX_EVENTS)
+        .sort((a, b) => a.beganS - b.beganS || cardOf(a) - cardOf(b));
+      return {
+        fromS,
+        toS,
+        concerns: told.flatMap(({ concern }) => concern ?? []),
+        happenings: told.flatMap(({ happening }) => happening ?? []),
+        truncated: all.length > MAX_EVENTS,
+        unknown: joinStretches([...beforeRecord(fromS, toS), ...store.unsampledIn(fromS, toS)], rangeS, MAX_UNKNOWN),
+      };
+    },
+
+    flush() {
+      noteFigures();
+      save();
+    },
+  };
+}

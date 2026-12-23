@@ -15,8 +15,10 @@ import {
   chunk,
   keysFor,
   clockText,
+  concernText,
   engineLine,
   enginePorts,
+  eventRows,
   extraPanels,
   groupRows,
   groupsSentence,
@@ -40,8 +42,11 @@ import {
   tellsUsage,
   tierFor,
   tiles,
+  unwatchedMark,
+  unwatchedText,
   valueAt,
   valueNow,
+  watchLine,
 } from "./host-monitor-data";
 
 const GIB = 1024 * 1024 * 1024;
@@ -2041,5 +2046,151 @@ describe("what a run wrote", () => {
     for (const none of [null, answerOf([]), answerOf([run(), run({ usage: usage() }), run({ usage: null })])]) {
       expect(tellsTokens(none)).toBe(false);
     }
+  });
+});
+
+describe("what needs a look", () => {
+  const AT_S = 1_800_000_000;
+  const engine = { port: 8000, name: "vLLM", model: "example-org/example-model" };
+  const concern = (kind, subject, figure, overrides = {}) => ({
+    id: kind, kind, subject, figure, beganAtS: AT_S - 240, endedAtS: null, endedUnseen: false, ...overrides,
+  });
+  const watching = (concerns, overrides = {}) => summary({ watch: { atMs: AT_S * 1000, concerns }, ...overrides });
+
+  test("the line for none, one and several; the oldest first, as the server has them", () => {
+    expect(watchLine(watching([]))).toEqual({ text: "Nothing needs a look", items: [] });
+    const gone = concern("card-gone", { card: 1 }, null, { beganAtS: AT_S - 180 });
+    expect(watchLine(watching([gone]))).toEqual({
+      text: "1 thing needs a look",
+      items: [{ id: "card-gone", text: "GPU 1 is gone · for 3 min" }],
+    });
+    const silent = concern("reader-silent", {}, null, { beganAtS: AT_S - 40 });
+    expect(watchLine(watching([gone, silent]))).toMatchObject({
+      text: "2 things need a look",
+      items: [{}, { text: "The cards' reader is silent · for 40 s" }],
+    });
+  });
+
+  test("not known is no line: an older server, no sample yet, no answer for a while", () => {
+    expect(watchLine(null)).toBeNull();
+    expect(watchLine(summary())).toBeNull();
+    expect(watchLine(summary({ watch: null }))).toBeNull();
+    expect(watchLine(watching([]), { missedPolls: 2 })).not.toBeNull();
+    expect(watchLine(watching([]), { missedPolls: 3 })).toBeNull();
+  });
+
+  test("while it holds the figure is that of now; the worst where that is not known", () => {
+    const now = summary({
+      gpus: [card(2, { tempC: 87 })],
+      host: { memoryUsedBytes: 96.4 * GIB, memoryTotalBytes: 100 * GIB },
+      volumes: { atMs: 1, list: [{ id: "data", mount: "/data", fillPercent: 92.3, usedBytes: 1, totalBytes: 2 }] },
+      engines: [{ port: 8000, requestsWaiting: 12 }],
+    });
+    const unknown = summary({ gpus: [card(2, NO_FIGURES)], host: {}, volumes: null, engines: null });
+    for (const [each, text, without] of [
+      [concern("card-hot", { card: 2 }, 88), "GPU 2 is hot: 87 °C, 3 °C under where it slows down", "GPU 2 is hot: up to 88 °C"],
+      [concern("volume-full", { volume: "/data" }, 95), "/data is 93 % full", "/data is full: up to 95 %"],
+      [concern("memory-low", {}, 2.5), "Memory is nearly used up: 3 % free", "Memory is nearly used up: down to 2 % free"],
+      [concern("engine-waiting", { engine }, 20), "vLLM · example-model has 12 requests waiting and writes nothing", "vLLM · example-model has up to 20 requests waiting and writes nothing"],
+    ]) {
+      expect(concernText(each, now)).toBe(text);
+      expect(concernText(each, unknown)).toBe(without);
+      expect(concernText(each)).toBe(without);
+    }
+    expect(concernText(concern("card-hot", { card: 2 }, 91), summary({ gpus: [card(2, { tempC: 90 })] }))).toBe(
+      "GPU 2 is hot: 90 °C, at or past where it slows down",
+    );
+  });
+
+  test("once it is over the sentence is in the past, with the worst", () => {
+    const over = { endedAtS: AT_S };
+    for (const [kind, subject, figure, text] of [
+      ["card-hot", { card: 2 }, 88, "GPU 2 was hot: up to 88 °C"],
+      ["card-gone", { card: 1 }, null, "GPU 1 was gone"],
+      ["reader-silent", {}, null, "The cards' reader was silent"],
+      ["volume-full", { volume: "/data" }, 92.1, "/data was up to 93 % full"],
+      ["memory-low", {}, 0.4, "Memory was nearly used up: down to under 1 % free"],
+      ["engine-waiting", { engine }, 1, "vLLM · example-model had up to 1 request waiting and wrote nothing"],
+      ["engine-waiting", { engine: { port: 8000, name: null, model: null } }, null, "The engine on port 8000 had requests waiting and wrote nothing"],
+      ["a-newer-kind", {}, 1, "Something else needs a look"],
+    ]) {
+      expect(concernText(concern(kind, subject, figure, over), summary())).toBe(text);
+    }
+  });
+
+  const run = (overrides = {}) => ({
+    id: "c:one", kind: "container", container: "one", account: "root", ...{ engine: "vLLM", model: "example-org/example-model" }, program: "vllm",
+    cards: [0, 1], startedAtS: AT_S - 4320, firstSeenS: AT_S - 4310, lastSeenS: AT_S - 15, endedAtS: AT_S, endedUnseen: false, usage: null, ...overrides,
+  });
+  const answer = (overrides = {}) => ({ fromS: AT_S - 3600, toS: AT_S, concerns: [], happenings: [], truncated: false, unknown: [], ...overrides });
+
+  test("the list: the newest beginning first, with how long each held", () => {
+    const rows = eventRows(
+      answer({
+        concerns: [
+          concern("card-gone", { card: 0 }, null, { id: "a", beganAtS: AT_S - 3000, endedAtS: AT_S - 2960 }),
+          concern("card-gone", { card: 1 }, null, { id: "b", beganAtS: AT_S - 2000, endedAtS: AT_S - 1000, endedUnseen: true }),
+          concern("card-gone", { card: 2 }, null, { id: "c", beganAtS: AT_S - 100 }),
+        ],
+        happenings: [
+          { id: "d", kind: "run-began", atS: AT_S - 2500, run: run() },
+          { id: "e", kind: "run-ended", atS: AT_S, run: run() },
+        ],
+      }),
+      { rangeS: 3600 },
+    );
+    expect(rows.map(({ key, what, held }) => [key, what, held])).toEqual([
+      ["e", "A run ended after 1 h 12 min: vLLM · example-model", "–"],
+      ["c", "GPU 2 is gone", "still"],
+      ["b", "GPU 1 was gone", "ended unseen"],
+      ["d", "A run began: vLLM · example-model on GPU 0, GPU 1", "–"],
+      ["a", "GPU 0 was gone", "40 s"],
+    ]);
+    expect(rows[1].when).toBe(clockText((AT_S - 100) * 1000));
+    expect(eventRows(null, { rangeS: 3600 })).toEqual([]);
+  });
+
+  test("a run that ended unseen says so, and what it used is told when it is known", () => {
+    const ended = (overrides) => eventRows(answer({ happenings: [{ id: "e", kind: "run-ended", atS: AT_S, run: run(overrides) }] }), { rangeS: 3600 })[0];
+    expect(ended({ endedUnseen: true }).what).toBe("A run ended unseen, after at least 1 h 11 min: vLLM · example-model");
+    expect(ended({ endedUnseen: true, startedAtS: null, lastSeenS: AT_S - 4310 }).what).toBe("A run ended unseen: vLLM · example-model");
+    expect(ended({ startedAtS: null, firstSeenS: AT_S - 30 }).what).toBe("A run ended after 30 s: vLLM · example-model");
+    expect(ended().detail).toBe("");
+    const usage = { utilPercent: 87, powerW: 600, energyWh: 192, hottestC: 78, coveredS: 4310, lengthS: 4310, tokensOut: null, tokensOutMore: false, tokensOutPerS: null };
+    expect(ended({ usage }).detail).toBe("Its cards: busy 87% on average, 192 Wh.");
+  });
+
+  test("a run that was already going when the holders were read again", () => {
+    const [row] = eventRows(answer({ happenings: [{ id: "e", kind: "run-began", atS: AT_S - 900, unseen: true, run: run() }] }), { rangeS: 3600 });
+    expect(row.what).toBe("A run was already going: vLLM · example-model on GPU 0, GPU 1 (it began while nothing was read)");
+  });
+
+  test("the time in which only the cards were not read has a sentence of its own", () => {
+    const at = (s) => clockText((AT_S - s) * 1000);
+    const stretch = (from, to) => ({ fromS: AT_S - from, toS: AT_S - to });
+    const pause = answer({ cardsUnread: [stretch(2000, 1400)] });
+    expect(unwatchedText(pause, { rangeS: 3600 })).toBe(
+      `The cards were not read from ${at(2000)} to ${at(1400)}: what happened on them then is not known.`,
+    );
+    expect(unwatchedMark(pause, { rangeS: 3600 })).toBe("cards not read all the time");
+    // Where nothing was watched the cards were not either: that is said once.
+    const both = answer({ unknown: [stretch(3600, 2000)], cardsUnread: [stretch(3600, 1970), stretch(900, 600)] });
+    expect(unwatchedText(both, { rangeS: 3600 })).toBe(
+      `Nothing was watched from ${at(3600)} to ${at(2000)}: what happened then is not known. ` +
+        `The cards were not read from ${at(900)} to ${at(600)}: what happened on them then is not known.`,
+    );
+    expect(unwatchedMark(both, { rangeS: 3600 })).toBe("not watched all the time");
+    expect(unwatchedMark(answer({ cardsUnread: [] }), { rangeS: 3600 })).toBe("");
+    expect(unwatchedMark(null, { rangeS: 3600 })).toBe("");
+  });
+
+  test("the time nobody watched, at most three stretches by name", () => {
+    const at = (s) => clockText((AT_S - s) * 1000);
+    const unknown = [3000, 2000, 1000, 500].map((s) => ({ fromS: AT_S - s, toS: AT_S - s + 60 }));
+    expect(unwatchedText(answer(), { rangeS: 3600 })).toBe("");
+    expect(unwatchedText(answer({ unknown: unknown.slice(0, 1) }), { rangeS: 3600 })).toBe(
+      `Nothing was watched from ${at(3000)} to ${at(2940)}: what happened then is not known.`,
+    );
+    expect(unwatchedText(answer({ unknown }), { rangeS: 3600 })).toStartWith("Nothing was watched 1 earlier time, from ");
   });
 });

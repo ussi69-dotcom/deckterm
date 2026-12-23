@@ -293,7 +293,7 @@ class FakeElement {
   }
 }
 
-function stripHarness(replies) {
+function stripHarness(replies, { withChip = false } = {}) {
   const h = harness(replies);
   const events = [];
   const doc = {
@@ -302,12 +302,14 @@ function stripHarness(replies) {
   };
   const root = doc.createElement("div");
   root.hidden = true;
+  const chip = withChip ? doc.createElement("span") : null;
   let changes = 0;
   const told = [];
   const volumes = [];
   const strip = createHostMonitorStrip({
     ...h.options,
     root,
+    chip,
     onAvailable: (available) => told.push(available),
     onVolumes: (given) => volumes.push(given),
     onChange: () => {
@@ -315,7 +317,7 @@ function stripHarness(replies) {
     },
   });
   const buttons = () => root.find("host-gpu-figure");
-  return { ...h, root, strip, events, buttons, told, volumes, changes: () => changes };
+  return { ...h, root, chip, strip, events, buttons, told, volumes, changes: () => changes };
 }
 
 describe("the strip", () => {
@@ -640,6 +642,69 @@ describe("whether the server says how full its disks are", () => {
   });
 });
 
+describe("the sign that something needs a look", () => {
+  const start = async (replies) => {
+    const h = stripHarness(replies, { withChip: true });
+    h.strip.start();
+    await settle();
+    const signs = (place) => place.find("host-look-sign").filter(({ hidden }) => !hidden).map((el) => el.attributes["aria-label"]);
+    return { ...h, onGroup: () => signs(h.root), onChip: () => signs(h.chip) };
+  };
+  const watching = (count, overrides = {}) =>
+    ok(answer({ watch: { atMs: 1_000_000, concerns: Array.from({ length: count }, (_, id) => ({ id })) }, ...overrides }));
+  const alone = { provider: "none", gpus: [] };
+
+  test("on the group, with how many in its name; nothing while there is none", async () => {
+    const { onGroup, onChip, tick, changes, root } = await start([watching(0), watching(1), watching(2), watching(0)]);
+    expect(root.find("host-look-sign")).toEqual([]);
+    await tick();
+    expect(onGroup()).toEqual(["1 thing needs a look"]);
+    await tick();
+    expect(onGroup()).toEqual(["2 things need a look"]);
+    expect(root.find("host-look-sign")).toHaveLength(1);
+    expect(root.find("host-look-sign")[0].attributes.role).toBe("img");
+    await tick();
+    expect([onGroup(), onChip()]).toEqual([[], []]);
+    // The toolbar has nothing to share out anew.
+    expect(changes()).toBe(1);
+  });
+
+  test("not known is no sign: an older server, no sample yet, no answer for a while, a refusal", async () => {
+    for (const reply of [ok(answer()), watching(0, { watch: null })]) {
+      expect((await start([reply])).onGroup()).toEqual([]);
+    }
+    const { onGroup, tick } = await start([watching(1), new Error("offline")]);
+    await tick();
+    await tick();
+    expect(onGroup()).toHaveLength(1);
+    await tick();
+    expect(onGroup()).toEqual([]);
+    const refusedLater = await start([watching(1), refused(403)]);
+    await refusedLater.tick();
+    expect(refusedLater.onGroup()).toEqual([]);
+  });
+
+  test("on a host without cards it is on the chip, and the server is asked on for it", async () => {
+    const { state, root, chip, told, onGroup, onChip, tick } = await start([watching(0, alone), watching(1, alone), watching(0, alone)]);
+    expect([root.hidden, told, onChip()]).toEqual([true, [true], []]);
+    await tick();
+    expect([onGroup(), onChip()]).toEqual([[], ["1 thing needs a look"]]);
+    expect(chip.attributes["aria-describedby"]).toBe(chip.find("host-look-sign")[0].id);
+    await tick();
+    expect(onChip()).toEqual([]);
+    expect(chip.attributes["aria-describedby"]).toBeUndefined();
+    expect(state.requests).toBe(3);
+  });
+
+  test("a click opens the Monitor at its top, not at the chip's chart", async () => {
+    const { root, events } = await start([watching(1)]);
+    let stopped = false;
+    root.find("host-look-sign")[0].listeners.click({ stopPropagation: () => (stopped = true) });
+    expect(events).toEqual([["deckterm:host-monitor-open", {}]]);
+    expect(stopped).toBe(true);
+  });
+});
+
 describe("the CPU and RAM chips as ways in", () => {
   function chipsHarness() {
     const events = [];
@@ -748,6 +813,17 @@ describe("the page wires it", () => {
     const set = sync.indexOf('toolbar.dataset.measuring = ""');
     expect(set).toBeGreaterThan(-1);
     expect(set).toBeLessThan(sync.indexOf("measureDesktopActionWidthsByTier("));
+  });
+
+  test("the sign that something needs a look is out of the flow, and no part the toolbar measures", () => {
+    expect(css).toMatch(/\.host-look-sign \{ position: absolute;/);
+    expect(css).toMatch(/\.host-gpu-stats \{ position: relative;/);
+    expect(css).toContain(".host-look-sign[hidden] { display: none; }");
+    const app = read("app.js");
+    const from = app.indexOf("  stripFigures() {");
+    expect(app.slice(from, app.indexOf("\n  }\n", from))).not.toContain("host-look-sign");
+    const wire = app.slice(app.indexOf("function startHostMonitorStrip("));
+    expect(wire.slice(0, wire.indexOf("\n}\n"))).toMatch(/chip: document\.getElementById\("stat-cpu"\)/);
   });
 
   test("one outline around the group, and a warning sign out of the flow", () => {
@@ -1285,7 +1361,7 @@ describe("the Monitor's window and sheet", () => {
     expect(panel.classList.contains("hidden")).toBe(true);
   });
 
-  test("the view's four requests", async () => {
+  test("the view's five requests", async () => {
     const { log, page, manager } = pageHarness();
     await manager.openMonitorPanel();
     log.length = 0;
@@ -1293,11 +1369,13 @@ describe("the Monitor's window and sheet", () => {
     await page.options.fetchSummary({ signal });
     await page.options.fetchHistory(["gpu.0.util", "host.cpu"], 900, { signal });
     await page.options.fetchRuns(900, { signal });
+    await page.options.fetchEvents(900, { signal });
     await page.options.postQuiet(true);
     expect(log).toEqual([
       ["/api/host/summary", { signal }],
       ["/api/host/history?keys=gpu.0.util,host.cpu&rangeS=900", { signal }],
       ["/api/host/runs?rangeS=900", { signal }],
+      ["/api/host/events?rangeS=900", { signal }],
       [
         "/api/host/quiet",
         {

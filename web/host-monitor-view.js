@@ -12,7 +12,9 @@
 // come with these answers (design:
 // docs/plans/2026-12-22-host-monitor-engines-design.md), and so do the disks and
 // the network (docs/plans/2026-12-23-host-monitor-disks-design.md) and who uses the
-// server (docs/plans/2026-12-23-host-monitor-groups-design.md).
+// server (docs/plans/2026-12-23-host-monitor-groups-design.md). What needs a look is
+// in the summary; what happened in the range is asked for with the history
+// (docs/plans/2026-12-23-host-monitor-watch-design.md).
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported object below.
@@ -21,6 +23,8 @@
   const DEFAULT_INTERVAL_MS = 5000;
   // The runs change with the lists of holders, which are read about this often.
   const RUNS_EVERY_MS = 15_000;
+  // The events come with the runs' lists and with every sample.
+  const EVENTS_EVERY_MS = 15_000;
   // For this long after an answer its open runs are taken to go on. Later
   // nobody knows, and the page must not say that they do.
   const RUNS_HOLD_MS = 45_000;
@@ -28,6 +32,7 @@
   const TIMER_SLACK_MS = 200;
   // How many earlier runs the table shows, and how many each press adds.
   const RUN_ROWS = 10;
+  const EVENT_ROWS = 10;
   // The room left beside a row that is scrolled to.
   const REVEAL_MARGIN_PX = 12;
   // How long the panel a toolbar figure led to stays outlined.
@@ -46,6 +51,9 @@
     free: "",
   };
   const RUNS_FAILED_TEXT = "The runs could not be read. Trying again.";
+  const EVENTS_FAILED_TEXT = "The events could not be read. Trying again.";
+  const NO_EVENT_TEXT = "No event in this range";
+  const EVENTS_OLD_TEXT = "What happened is not known now.";
   const RUNS_SENTENCE =
     "From the list of holders, read every few seconds: times are that exact, and a very short run can be missing.";
   const USAGE_SENTENCE =
@@ -99,6 +107,13 @@
     ["hottest", "Hottest"],
     ["covered", "Figures for"],
     ["wrote", "Wrote"],
+  ];
+
+  // The same for what happened.
+  const EVENT_COLUMNS = [
+    ["when", "When"],
+    ["what", "What"],
+    ["held", "How long"],
   ];
 
   // The same for who uses the server.
@@ -177,6 +192,7 @@
   //   postQuiet(quiet): answers as fetch() gives them;
   //   fetchRuns(rangeS, { signal }): the same for the runs; without it, or when
   //   the server has no such route, the view shows nothing of them;
+  //   fetchEvents(rangeS, { signal }): the same for what happened;
   //   onState(line): the state line changed ({ kind, text, demo, error };
   //   kind "ended": this person or this server has no Monitor).
   function createHostMonitorView({
@@ -184,6 +200,7 @@
     fetchSummary,
     fetchHistory,
     fetchRuns = null,
+    fetchEvents = null,
     postQuiet,
     createChart = window.HostChart.createChart,
     setTimer = (fn, ms) => setTimeout(fn, ms),
@@ -197,6 +214,7 @@
     const summaryRequest = createRequest();
     const historyRequest = createRequest();
     const runsRequest = createRequest();
+    const eventsRequest = createRequest();
     const quietRequest = createRequest();
 
     // The elements in the page; null while closed.
@@ -205,11 +223,14 @@
     let ended = null;
     // This server does not tell the runs; that stays so until the page is loaded anew.
     let noRuns = fetchRuns === null;
+    // The same for what happened.
+    let noEvents = fetchEvents === null;
     let pollTimer = null;
     // The pause the waiting timer was set with.
     let pollEveryMs = null;
     let calledTimer = null;
     let runsTimer = null;
+    let eventsTimer = null;
 
     let summary;
     let missed;
@@ -237,6 +258,16 @@
     let runsAskedRangeS;
     // When the newest answer came, and the timer for the moment it gets old.
     let runsAnsweredAtMs;
+    // The same of the events.
+    let events;
+    let eventsRangeS;
+    let eventsFailedRangeS;
+    let eventsAskedAtMs;
+    let eventsAskedRangeS;
+    let eventsAnsweredAtMs;
+    // The list of events: whether it is open, and how many rows it has.
+    let eventsOpen;
+    let eventRowsShown;
     // The summaries so far; the one since which each holder has been listed
     // without a break, by id; and how many there were when the newest answer
     // about the runs was asked for. A holder that came back is another run.
@@ -289,6 +320,14 @@
       runsAskedAtMs = -Infinity;
       runsAskedRangeS = null;
       runsAnsweredAtMs = -Infinity;
+      events = null;
+      eventsRangeS = null;
+      eventsFailedRangeS = null;
+      eventsAskedAtMs = -Infinity;
+      eventsAskedRangeS = null;
+      eventsAnsweredAtMs = -Infinity;
+      eventsOpen = false;
+      eventRowsShown = EVENT_ROWS;
       summariesTaken = 0;
       listedSince = new Map();
       runsAskedAfter = 0;
@@ -373,6 +412,9 @@
       if (seen.size !== before) drawModes();
       drawReading();
       drawHistory();
+      // The list must not say "still" of what is over: it is asked again at once.
+      const behind = eventsRangeS === rangeS && data.eventsBehind(events, next);
+      if (behind && !noEvents && !eventsRequest.busy()) void askEvents();
       if (calledSeries !== null) focusSeries(calledSeries);
       return seen.size !== before;
     }
@@ -392,6 +434,7 @@
       }
       historyAskedAtMs = now();
       groupLinesAsked = null;
+      if (eventsDue()) void askEvents();
       if (runsDue()) {
         const asking = askRuns();
         // The runs of a new range name the engines that are gone by now: with
@@ -467,16 +510,58 @@
       waitForOldRuns();
     }
 
-    // How much longer the open runs of the newest answer count as going on, by
-    // the page's own clock: the history of a long range has no new step for up
+    // By the same rules as the runs, also on a server without cards.
+    function eventsDue() {
+      if (noEvents) return false;
+      if (eventsAskedRangeS !== rangeS) return true;
+      return !eventsRequest.busy() && now() - eventsAskedAtMs >= EVENTS_EVERY_MS - TIMER_SLACK_MS;
+    }
+
+    async function askEvents() {
+      const askedRangeS = rangeS;
+      eventsAskedAtMs = now();
+      eventsAskedRangeS = askedRangeS;
+      const answers = await eventsRequest.send((signal) => [fetchEvents(askedRangeS, { signal })]);
+      if (!answers || !ui) return;
+      if (refused(answers)) return finish(REFUSED_TEXT);
+      const [{ ok, status, body }] = answers;
+      noEvents = status === 404;
+      const failed = !ok || !Array.isArray(body?.concerns) || !Array.isArray(body?.happenings);
+      eventsFailedRangeS = failed && !noEvents ? askedRangeS : null;
+      if (!failed) {
+        events = body;
+        eventsRangeS = askedRangeS;
+        eventsAnsweredAtMs = now();
+      }
+      drawEvents();
+      waitForOldEvents();
+    }
+
+    // As the runs' answer, and for the same time.
+    const eventsHoldForMs = () => holdForMs(eventsAnsweredAtMs, eventsRangeS, eventsFailedRangeS !== null);
+
+    function waitForOldEvents() {
+      if (eventsTimer !== null) clearTimer(eventsTimer);
+      eventsTimer = null;
+      if (noEvents || events === null || eventsHoldForMs() < 0) return;
+      eventsTimer = setTimer(() => {
+        waitForOldEvents();
+        drawEvents();
+      }, eventsHoldForMs() + 1);
+    }
+
+    // How much longer what the newest answer says of the present holds (the runs
+    // that are open in it, the concerns that hold), by the page's own clock: the history of a long range has no new step for up
     // to an hour. A range that is asked for less often than every 15 seconds
     // gets the difference on top, or a page that is well would call the time
     // between two regular requests unread; not once a request has failed.
-    function runsHoldForMs() {
-      const { refreshMs } = data.tierFor(runsRangeS, intervalMs());
-      const pause = runsFailedRangeS === null ? Math.max(0, refreshMs - RUNS_EVERY_MS) : 0;
-      return runsAnsweredAtMs + RUNS_HOLD_MS + pause - now();
+    function holdForMs(answeredAtMs, answeredRangeS, failed) {
+      const { refreshMs } = data.tierFor(answeredRangeS, intervalMs());
+      const pause = failed ? 0 : Math.max(0, refreshMs - RUNS_EVERY_MS);
+      return answeredAtMs + RUNS_HOLD_MS + pause - now();
     }
+
+    const runsHoldForMs = () => holdForMs(runsAnsweredAtMs, runsRangeS, runsFailedRangeS !== null);
 
     // Draws the band once more when that time is over; asks for nothing.
     function waitForOldRuns() {
@@ -520,6 +605,7 @@
       if (summary && !historyRequest.busy() && historyDue()) void askHistory();
       // The history of a long range is asked for too rarely to try again with it.
       if (runsFailedRangeS !== null && runsDue()) void askRuns();
+      if (eventsFailedRangeS !== null && eventsDue()) void askEvents();
     }
 
     const mayQuiet = () => Boolean(summary?.mayQuiet) && summary.provider !== "none";
@@ -942,11 +1028,51 @@
       return el;
     }
 
+    // What needs a look: one line, and one sentence per thing.
+    function buildLook() {
+      ui.look = element("section", "look");
+      ui.look.hidden = true;
+      ui.look.setAttribute("aria-label", "What needs a look");
+      const line = element("p", "look-line");
+      ui.lookMark = element("span", "look-mark");
+      ui.lookMark.setAttribute("aria-hidden", "true");
+      ui.lookText = element("span", "look-text");
+      line.append(ui.lookMark, ui.lookText);
+      ui.lookList = element("ul", "look-list");
+      ui.look.append(line, ui.lookList);
+      return ui.look;
+    }
+
+    // What happened in the range, behind a line that opens it.
+    function buildEvents() {
+      ui.events = element("section", "events");
+      ui.events.hidden = true;
+      ui.events.setAttribute("aria-label", "Events");
+      ui.eventsToggle = button("events-toggle", "", () => {
+        eventsOpen = !eventsOpen;
+        drawEvents();
+      });
+      ui.eventsToggleText = element("span", "events-toggle-text");
+      ui.eventsToggle.append(icon("chevron-right", "▸"), ui.eventsToggleText);
+      ui.eventsBox = element("div", "events-box");
+      ui.eventsBox.id = "host-monitor-events";
+      ui.eventsToggle.setAttribute("aria-controls", ui.eventsBox.id);
+      ui.eventsMessage = element("p", "events-message");
+      const { table, list } = buildTable("events", "event-head", "Events", EVENT_COLUMNS);
+      Object.assign(ui, { eventsTable: table, eventsList: list });
+      ui.moreEvents = button("more-events", "Show more", showMoreEvents);
+      ui.eventsBox.append(ui.eventsMessage, table, ui.moreEvents);
+      ui.events.append(ui.eventsToggle, ui.eventsBox);
+      return ui.events;
+    }
+
     function build() {
       ui = {
         panels: new Map(),
         tiles: new Map(),
         rows: new Map(),
+        looks: new Map(),
+        eventRows: new Map(),
         lanes: new Map(),
         // The lanes from top to bottom, and the keys of all earlier runs.
         laneOrder: [],
@@ -968,7 +1094,7 @@
       charts.append(ui.gpuPanels, buildServer());
       const content = element("div", "content");
       // The band is next to the charts: they share the time and the cursor.
-      content.append(ui.tileRow, buildHolders(), buildRuns(), charts);
+      content.append(buildLook(), ui.tileRow, buildHolders(), buildRuns(), buildEvents(), charts);
       ui.view.append(ui.bar, content);
       ui.view.addEventListener("keydown", onKeydown);
       ui.view.addEventListener("click", (event) => {
@@ -1028,6 +1154,76 @@
       drawMarks();
       drawGroups();
       drawValues();
+      drawLook();
+      drawEvents();
+    }
+
+    function drawLook() {
+      const line = data.watchLine(summary, { missedPolls: missed });
+      ui.look.hidden = line === null || enlarged !== null;
+      if (!line) return;
+      const { text, items } = line;
+      ui.look.dataset.clear = String(items.length === 0);
+      write(ui.lookMark, items.length === 0 ? "✓" : "\u26A0\uFE0E");
+      write(ui.lookText, text);
+      const rows = arrange(ui.lookList, ui.looks, items.map(({ id }) => id), () => ({ el: element("li", "look-item") }));
+      items.forEach((item, place) => write(rows[place].el, item.text));
+      ui.lookList.hidden = items.length === 0;
+    }
+
+    function buildEventRow() {
+      const row = buildRow("event", "event", EVENT_COLUMNS, { focusable: false });
+      row.sentence = element("span", "event-sentence");
+      row.detail = element("span", "event-detail");
+      row.what.append(row.sentence, row.detail);
+      return row;
+    }
+
+    // Those of the chosen range or, until its answer is here, of the one before.
+    function drawEvents() {
+      const known = events !== null || eventsFailedRangeS !== null;
+      const focused = ui.events.contains(doc.activeElement);
+      ui.events.hidden = noEvents || !known || enlarged !== null;
+      // It goes for good: the keyboard goes on to what is below it.
+      if (focused && noEvents) ui.rangeButtons.find(({ tabIndex }) => tabIndex === 0).focus({ preventScroll: true });
+      if (ui.events.hidden) return;
+      const failed = eventsFailedRangeS === rangeS;
+      // An old answer says nothing of the present, so it is not shown as if it did.
+      const old = events !== null && eventsHoldForMs() < 0;
+      const told = old ? null : events;
+      const all = data.eventRows(told, { rangeS: eventsRangeS, summary });
+      const unwatched = data.unwatchedText(told, { rangeS: eventsRangeS });
+      const mark = old ? "not known" : data.unwatchedMark(told, { rangeS: eventsRangeS });
+      const count = told ? ` (${all.length}${told.truncated ? "+" : ""})` : "";
+      write(ui.eventsToggleText, `Events${count}${mark ? ` · ${mark}` : ""}`);
+      ui.eventsToggle.setAttribute("aria-expanded", String(eventsOpen));
+      ui.eventsBox.hidden = !eventsOpen;
+      ui.events.dataset.waiting = String(events !== null && eventsRangeS !== rangeS);
+      const nothing = told !== null && all.length === 0 ? `${NO_EVENT_TEXT}.` : "";
+      const cut = told?.truncated ? "Only the newest are shown: choose a shorter range." : "";
+      const message = [failed ? EVENTS_FAILED_TEXT : "", old ? EVENTS_OLD_TEXT : "", nothing, cut, unwatched].filter(Boolean).join(" ");
+      write(ui.eventsMessage, message);
+      ui.eventsMessage.hidden = message === "";
+      const next = all.slice(0, eventRowsShown);
+      const rows = arrange(ui.eventsList, ui.eventRows, next.map(({ key }) => key), buildEventRow);
+      next.forEach(({ when, what, held, detail }, place) => {
+        const row = rows[place];
+        write(row.when, when);
+        write(row.sentence, what);
+        write(row.detail, detail);
+        row.detail.hidden = detail === "";
+        write(row.held, held);
+      });
+      ui.eventsTable.hidden = next.length === 0;
+      ui.moreEvents.hidden = all.length <= next.length;
+    }
+
+    function showMoreEvents() {
+      const focused = doc.activeElement === ui.moreEvents;
+      eventRowsShown += EVENT_ROWS;
+      drawEvents();
+      // The button took the focus with it.
+      if (focused && ui.moreEvents.hidden) ui.eventsToggle.focus({ preventScroll: true });
     }
 
     // What an enlarged panel or a server without cards leaves in view.
@@ -1757,7 +1953,9 @@
       if (seconds === rangeS) return;
       rangeS = seconds;
       runRowsShown = RUN_ROWS;
+      eventRowsShown = EVENT_ROWS;
       void askHistory();
+      drawEvents();
     }
 
     // The chart, the table and the value of who uses the server change together.
@@ -1812,6 +2010,8 @@
         }
       }
       drawPlaces();
+      drawLook();
+      drawEvents();
       ui.view.scrollTop = series === null ? ui.scrollTop : 0;
       resize();
       if (focus) entry.enlarge.focus();
@@ -1892,7 +2092,9 @@
       pollEveryMs = null;
       calledTimer = null;
       runsTimer = null;
-      for (const request of [summaryRequest, historyRequest, runsRequest, quietRequest]) request.drop();
+      if (eventsTimer !== null) clearTimer(eventsTimer);
+      eventsTimer = null;
+      for (const request of [summaryRequest, historyRequest, runsRequest, eventsRequest, quietRequest]) request.drop();
       if (!ui) return;
       const { panels } = ui;
       ui = null;

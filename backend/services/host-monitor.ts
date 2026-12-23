@@ -20,6 +20,10 @@
 // them are then asked for their own figures (host-monitor-engines.ts), under the
 // same switch.
 //
+// All readings also go to the watch (host-monitor-watch.ts): what needs a look now,
+// and a record of it and of the runs' beginnings and ends in the same file. It reads
+// nothing itself.
+//
 // Nothing a provider, the store or a host read throws reaches the caller; it
 // is logged, and the figure is missing.
 
@@ -66,10 +70,13 @@ import {
   syntheticHost,
   syntheticVolumes,
 } from "./host-monitor-synthetic";
+import { createHostWatch, type HostWatch } from "./host-monitor-watch";
 import type {
   GpuProvider,
   GpuReading,
   HostEngineFigures,
+  HostConcernKind,
+  HostEvents,
   HostFlows,
   HostGroups,
   HostHistory,
@@ -105,6 +112,8 @@ export type HostMonitor = {
   history(keys: string[], rangeS: number): HostHistory;
   /** Who held the cards when, as far as the record knows. */
   runs(rangeS: number): HostRuns;
+  /** What needed a look when, and when runs began and ended. */
+  events(rangeS: number): HostEvents;
   /**
    * Resolves when the reader has ended (or runs again), at the latest after
    * stopWaitMs; quietState says how far it came.
@@ -603,6 +612,7 @@ export function createHostMonitor({
   /** The newest round of figures; whether they still count: currentEngines. */
   let engineFigures: HostEngineFigures[] = [];
   let runsRecord: HostRunsRecord | null = null;
+  let watch: HostWatch | null = null;
   let savedCards: string | null = null;
   let error: string | null = null;
   let quietSinceMs: number | null = null;
@@ -653,6 +663,18 @@ export function createHostMonitor({
     });
   }
 
+  /** What could not be written is logged and tried again; what is known is kept. */
+  function tellWatch(step: (watch: HostWatch) => void): void {
+    attempt("an event was not recorded", () => watch && step(watch));
+  }
+
+  /** The newest answer of the cards' reader, or since when one is expected. */
+  const readerSinceMs = () => Math.max(gpusAtMs ?? 0, expectedSinceMs);
+
+  /** Is the reader to answer? The first sample comes just before it is started. */
+  const readerExpected = () =>
+    provider !== null && quietSinceMs === null && (phase === "running" || phase === "idle");
+
   function sampleHost(): void {
     const atMs = now();
     const own =
@@ -665,6 +687,7 @@ export function createHostMonitor({
       ) ?? NO_FLOWS;
     latest.host = { ...own, ...flows };
     record(atMs, hostSeries(latest.host));
+    tellWatch((each) => each.takeServer(atMs, own, readerExpected()));
     sampleVolumes(atMs);
     // Counted in samples: by the time since the read before, one that comes a
     // little early would put the next read off by a whole interval.
@@ -733,7 +756,9 @@ export function createHostMonitor({
 
   function takeVolumes(read: HostVolumes | null): void {
     volumes = read;
-    if (read) record(read.atMs, volumeSeries(read.list));
+    if (!read) return;
+    record(read.atMs, volumeSeries(read.list));
+    tellWatch((each) => each.takeVolumes(read.atMs, read.list));
   }
 
   function dropVolumes(): void {
@@ -787,6 +812,8 @@ export function createHostMonitor({
   function takeEngineFigures(figures: HostEngineFigures[]): void {
     const own = stillTrue(figures);
     engineFigures = own;
+    const listed = holders;
+    if (listed) tellWatch((each) => each.takeEngines(listed.atMs, own, listed.list));
     if (own.length === 0) return;
     record(Math.max(...own.map((each) => each.atMs)), engineSeries(own));
     attempt("what the engines wrote was not taken into the runs", () => runsRecord?.takeFigures(own));
@@ -817,6 +844,7 @@ export function createHostMonitor({
           gpusAtMs = atMs;
           error = null;
           record(atMs, gpuSeries(latest.gpus));
+          tellWatch((each) => each.takeCards(atMs, latest.gpus));
           rememberCards(cards.id);
         },
         onError: (reason) => {
@@ -1000,8 +1028,25 @@ export function createHostMonitor({
             attempt("what a run used could not be worked out", () =>
               hostRunUsage(opened, run.cards, run.firstSeenS, untilS, enginePortOf(run)),
             ) ?? null,
+          onChange: (kind, run, unseen) => tellWatch((each) => each.takeRun(kind, run, unseen)),
         }),
       ) ?? null;
+  }
+
+  /** After the cards are recalled: one that was there before may be gone now. */
+  function openWatch(): void {
+    const opened = store;
+    if (!opened) return;
+    const cards = latest.gpus.map(({ index }) => index);
+    watch =
+      attempt("the record of events could not be read", () =>
+        createHostWatch({ store: opened, intervalMs, holdersEveryMs, cards, now }),
+      ) ?? null;
+    // What is not read in this run would hold for ever.
+    const unread: HostConcernKind[] = [];
+    if (!provider) unread.push("card-hot", "card-gone", "reader-silent");
+    if (!readsEngines && provider?.id !== "synthetic") unread.push("engine-waiting");
+    tellWatch((each) => each.drop(now(), unread));
   }
 
   return {
@@ -1014,6 +1059,7 @@ export function createHostMonitor({
       openStore();
       openRunsRecord();
       recallCards();
+      openWatch();
       prune();
       // A new one: its first rate must not be a mean over the time it stood still.
       if (mode === "auto") {
@@ -1045,6 +1091,8 @@ export function createHostMonitor({
       dropGroups();
       attempt("the last of the runs was not saved", () => runsRecord?.flush());
       runsRecord = null;
+      attempt("the last of the events was not saved", () => watch?.flush());
+      watch = null;
       const closing = store;
       store = null;
       attempt("the history file was not closed", () => closing?.close());
@@ -1054,7 +1102,6 @@ export function createHostMonitor({
     summary({ mayQuiet }) {
       if (mode === "off") return { enabled: false };
       const quiet = quietSinceMs !== null;
-      const newest = Math.max(gpusAtMs ?? 0, expectedSinceMs);
       return {
         enabled: true,
         provider: provider?.id ?? "none",
@@ -1063,7 +1110,7 @@ export function createHostMonitor({
         quietSinceMs,
         intervalMs,
         atMs: gpusAtMs,
-        stale: running && provider !== null && !quiet && now() - newest > STALE_INTERVALS * intervalMs,
+        stale: running && provider !== null && !quiet && now() - readerSinceMs() > STALE_INTERVALS * intervalMs,
         error: currentError(),
         gpus: latest.gpus.map(({ tempMarginC, ...gpu }) => ({
           ...gpu,
@@ -1075,6 +1122,7 @@ export function createHostMonitor({
         groups: currentGroups(),
         holders: currentHolders(),
         engines: currentEngines(),
+        watch: watch?.now() ?? null,
         mayQuiet,
       };
     },
@@ -1099,6 +1147,24 @@ export function createHostMonitor({
       return { fromS, toS, runs: [], truncated: false, unknown: [{ fromS, toS }] };
     },
 
+    events(rangeS) {
+      const toS = Math.floor(now() / 1000);
+      const whole = { fromS: toS - rangeS, toS };
+      const answer = attempt("the events could not be read", () => watch?.query(rangeS)) ?? {
+        ...whole,
+        concerns: [],
+        happenings: [],
+        truncated: false,
+        unknown: [whole],
+      };
+      // Without cards there is nothing that could have been read.
+      if (!provider) return { ...answer, cardsUnread: [] };
+      const unread = attempt("when the cards were read is not known", () =>
+        runsRecord?.unreadIn(answer.fromS, answer.toS),
+      );
+      return { ...answer, cardsUnread: unread ?? [whole] };
+    },
+
     async setQuiet(quiet) {
       let saved = false;
       if (running) {
@@ -1106,6 +1172,8 @@ export function createHostMonitor({
           quietSinceMs = quiet ? now() : null;
           error = null;
           if (!quiet) dropReading();
+          // Nobody expects an answer during a pause.
+          else tellWatch((each) => each.drop(now(), ["reader-silent"]));
         }
         // Written on every call, so that asking again repairs a failed write.
         saved = saveQuiet();

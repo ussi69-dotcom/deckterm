@@ -939,3 +939,29 @@ describe("what is answered", () => {
     expect(answer.runs.at(-1)!.id).toBe("c:209");
   });
 });
+
+test("a run is told when it is first seen and when it is gone, and whether nothing was read then", () => {
+  const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+  stores.push(store);
+  const told: Array<[string, string, boolean]> = [];
+  const record = createHostRunsRecord({
+    store,
+    holdersEveryMs: EVERY,
+    now: () => T0,
+    onChange: (kind, { id }, unseen) => told.push([kind, id, unseen]),
+  });
+  const list = (ms: number, ...ids: string[]) =>
+    record.record({ atMs: T0 + ms, list: ids.map((id) => holder({ id })) });
+  // The first list: these were there before anybody looked.
+  list(0, "c:one");
+  list(EVERY, "c:one", "c:two");
+  expect(told).toEqual([["run-began", "c:two", false]]);
+  told.length = 0;
+  list(10 * MINUTE, "c:two", "c:three");
+  list(10 * MINUTE + EVERY, "c:three");
+  expect(told).toEqual([
+    ["run-ended", "c:one", true],
+    ["run-began", "c:three", true],
+    ["run-ended", "c:two", false],
+  ]);
+});

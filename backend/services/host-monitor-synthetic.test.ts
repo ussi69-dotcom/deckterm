@@ -54,7 +54,7 @@ describe("synthetic card figures", () => {
       expect(gpu.powerW!).toBeGreaterThan(20);
       expect(gpu.powerW!).toBeLessThan(315);
       expect(gpu.tempC!).toBeGreaterThanOrEqual(30);
-      expect(gpu.tempC!).toBeLessThanOrEqual(78);
+      expect(gpu.tempC!).toBeLessThanOrEqual(gpu.index === 0 ? 88 : 78);
       expect(gpu.tempMarginC).toBe(90 - gpu.tempC!);
     }
   });
@@ -86,6 +86,16 @@ describe("synthetic card figures", () => {
       expect(gpu.memoryUsedBytes!).toBeLessThan(600 * MIB);
       expect(gpu.tempC!).toBeLessThan(40);
     }
+  });
+
+  test("once in a cycle, for about two minutes, the first card is within 5 degrees of slowing down", () => {
+    const close = wholeCycle().map((gpus) => gpus.filter((gpu) => gpu.tempMarginC! <= 5).map((gpu) => gpu.index));
+    const from = close.findIndex((cards) => cards.length > 0);
+    const seconds = close.findLastIndex((cards) => cards.length > 0) - from;
+    expect(from).toBeGreaterThan(13.5 * 60);
+    expect(seconds).toBeGreaterThan(110);
+    expect(seconds).toBeLessThan(140);
+    expect([...new Set(close.flat())]).toEqual([0]);
   });
 
   test("power crosses the limit now and then, not all the time", () => {

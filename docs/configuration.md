@@ -144,6 +144,14 @@ those who may read the history. The record is in the same file as the history an
 kept for 30 days after its end, at most 5000 of them; its times are exact to one interval of the list, and a run
 shorter than that can be missed.
 
+The Monitor's first line says **what needs a look** now, and its "Events" what did in the chosen range
+(`docs/plans/2026-12-23-host-monitor-watch-design.md`): a card within 5 degrees of the temperature at which it slows
+down, a card that is gone, a card reader that is silent, a filesystem at least 90 % full, less than 5 % of the memory
+free, an engine that has requests waiting and wrote nothing for 2 minutes, and the runs that began and ended. It is worked
+out from the readings above and reads nothing itself. `GET /api/host/events?rangeS=3600` has the same range and the same
+readers as the runs, at most 500 entries, the stretches without any sample or from before events were kept (`unknown`) and
+those in which the cards were not read (`cardsUnread`). The record is in the history file, at most 2000 entries. The thresholds cannot be set, and nothing is sent outside the page.
+
 With `DECKTERM_HOST_MONITOR_ENGINES=auto` the monitor also shows **what the engines do**: requests running and
 waiting, tokens per second written and read, the mean time to the first token and the share of the KV-cache in use
 (`docs/plans/2026-12-22-host-monitor-engines-design.md`). Right after each list of holders it sends one
