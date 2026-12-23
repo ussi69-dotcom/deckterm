@@ -122,9 +122,13 @@ function begin(holder: HostHolder, atS: number, unseen: boolean): HostRun {
 function goOn(run: HostRun, holder: HostHolder, atS: number): HostRun {
   const memory = memoryOf(holder);
   const cards = new Set([...run.cards, ...holder.cards.map((card) => card.index)]);
+  const { engine, model, settings } = run;
   return {
     ...run,
     ...described(holder),
+    // A list that names no engine takes none away: while an engine ends, its renamed
+    // workers can be all that is left of it. One that names an engine replaces all three.
+    ...(engine !== null && holder.engine === null && { engine, model, settings }),
     // One list without it does not make unknown under which port its figures are.
     enginePort: holder.enginePort ?? run.enginePort,
     cards: [...cards].sort((a, b) => a - b),

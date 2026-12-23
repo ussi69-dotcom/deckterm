@@ -233,6 +233,68 @@ describe("a run", () => {
     expect(h.runs()).toMatchObject([{ enginePort: 18_001, endedAtS: S0 + 60 }]);
   });
 
+  describe("whose holder names no engine any more", () => {
+    /** What a list says of a container of which only renamed workers are left. */
+    const workers = holder({ engine: null, model: null, settings: [], enginePort: null, program: "worker" });
+    const engine = {
+      engine: "vLLM",
+      model: "example-org/example-model",
+      settings: [{ name: "port", value: "8000" }],
+    };
+
+    test.each([1, 3])("keeps the engine it had, its model and its settings, after %p such lists", (lists) => {
+      const h = setup();
+      h.list(0, holder());
+      for (let i = 1; i <= lists; i++) h.list(i * EVERY, workers);
+      // The rest is as last seen.
+      expect(h.runs()).toMatchObject([{ ...engine, program: "worker", endedAtS: null }]);
+      h.list((lists + 1) * EVERY);
+      h.restart("crash");
+      expect(h.runs()).toMatchObject([{ ...engine, program: "worker", endedAtS: S0 + (lists + 1) * 15 }]);
+    });
+
+    test("keeps them also over a restart of the server", () => {
+      const h = setup();
+      h.list(0, holder());
+      h.restart("crash");
+      h.list(EVERY, workers);
+      expect(h.runs()).toMatchObject([engine]);
+    });
+
+    test("takes another engine with all that is said of it, also when its model is not known", () => {
+      const h = setup();
+      const settings = [{ name: "ctx-size", value: "4096" }];
+      h.list(0, holder());
+      h.list(EVERY, workers);
+      h.list(2 * EVERY, holder({ engine: "llama.cpp", model: "example-model-2", settings }));
+      expect(h.runs()).toMatchObject([{ engine: "llama.cpp", model: "example-model-2", settings }]);
+      h.list(3 * EVERY, holder({ engine: "vLLM", model: null, settings: [] }));
+      expect(h.runs()).toMatchObject([{ engine: "vLLM", model: null, settings: [] }]);
+    });
+
+    test("has none while it never had one, and takes the first that is named", () => {
+      const h = setup();
+      h.list(0, workers);
+      h.list(EVERY, workers);
+      expect(h.runs()).toMatchObject([{ engine: null, model: null, settings: [] }]);
+      h.list(2 * EVERY, holder());
+      expect(h.runs()).toMatchObject([engine]);
+    });
+
+    test("is not written again for each such list", () => {
+      const h = setup();
+      const writtenAt = () => h.saves.map((saved) => saved.listAtMs - T0);
+      h.list(0, holder());
+      // Nothing that is kept of it is another: the run only goes on.
+      h.list(10_000, { ...workers, program: "vllm" });
+      h.list(20_000, { ...workers, program: "vllm" });
+      expect(writtenAt()).toEqual([0]);
+      // The other name of its program is written once.
+      for (const ms of [30_000, 40_000, 50_000]) h.list(ms, workers);
+      expect(writtenAt()).toEqual([0, 30_000]);
+    });
+  });
+
   test("keeps nothing of a holder outside the known fields", () => {
     const h = setup();
     h.list(0, { ...holder(), commandLine: "--secret" } as HostHolder);
@@ -1222,5 +1284,31 @@ test("a run is told when it is first seen and when it is gone, and whether nothi
     ["run-ended", "c:one", true],
     ["run-began", "c:three", true],
     ["run-ended", "c:two", false],
+  ]);
+});
+
+test("a run whose holder named no engine in the end is told with the engine it had", () => {
+  const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+  stores.push(store);
+  const told: Array<[string, HostRun]> = [];
+  const record = createHostRunsRecord({
+    store,
+    holdersEveryMs: EVERY,
+    now: () => T0,
+    onChange: (kind, run) => told.push([kind, run]),
+  });
+  record.record({ atMs: T0, list: [holder()] });
+  record.record({ atMs: T0 + EVERY, list: [holder({ engine: null, model: null, settings: [] })] });
+  record.record({ atMs: T0 + 2 * EVERY, list: [] });
+  expect(told).toMatchObject([
+    [
+      "run-ended",
+      {
+        engine: "vLLM",
+        model: "example-org/example-model",
+        settings: [{ name: "port", value: "8000" }],
+        endedAtS: S0 + 30,
+      },
+    ],
   ]);
 });

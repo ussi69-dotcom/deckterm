@@ -30,7 +30,7 @@ runs that reuse a name or a port are two runs.
 | Moment | What is written down |
 |---|---|
 | A holder appears in a list | a new run: first seen now; the holder's own start time when it reports one |
-| It is in the next list too | last seen now; its cards are added to the run's set; the most memory so far is kept |
+| It is in the next list too | last seen now; its cards are added to the run's set; the most memory so far is kept; when the list names no engine for it, the engine, the model and the settings the run had stay |
 | It is missing from a list | the run ends at the time of that list |
 | No list for a while (a pause, a restart of the server, failed reads) | nothing: open runs stay open |
 | The first list after such a gap | holders still there go on as the same run; the others end at the time of that list, marked "ended unseen"; new ones are marked as begun unseen (`beganUnseen`), as are those in the first list ever |
@@ -43,7 +43,12 @@ and a run that came and went between two lists is not recorded at all. Both are 
 Runs live beside the history, in the same file of the state folder (`host-monitor.sqlite`; the
 example provider's in its own file), in one table. A run keeps the holder's descriptive fields
 as last seen: the same fields the summary already shows, and nothing more (no command line, no
-argument outside the fixed list).
+argument outside the fixed list). The engine, its model and its settings are those of the last list
+that named an engine: a list that names none takes nothing away, and one that names an engine replaces
+all three. While an engine ends, its main process can be gone before its renamed workers, and the run
+would otherwise be stored without its engine, missing from the comparison of runs and listed without a
+name. The limit: a container that goes on for long with something that is no engine keeps the name of
+the engine it had.
 
 - Kept for 30 days after their end, like the coarsest tier of the history; at most 5000 runs,
   the oldest ended ones go first.

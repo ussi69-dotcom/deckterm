@@ -422,7 +422,8 @@ export type HostEngineFigures = {
  * is asked of a container runtime or a scheduler.
  *
  * The descriptive fields are the holder's as last seen (see HostHolder for
- * what may be in them and what never is); enginePort is the last one known.
+ * what may be in them and what never is); enginePort is the last one known, and
+ * so are engine, model and settings: a list that names no engine takes none away.
  */
 export type HostRun = Pick<
   HostHolder,

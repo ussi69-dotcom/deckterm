@@ -54,7 +54,8 @@ nothing any more, but which it could read in the list just before, is kept under
   holder had one in the list before, the engine, the model and the settings stay as they were. The engine's main process then ended before
   its workers, and the run would otherwise be recorded without its engine. It holds only for a list in which the driver still names a
   process that has ended: when the workers end one list after another, each such list hands the engine on once more, and a worker that is
-  listed with no ended process beside it is a holder without an engine.
+  listed with no ended process beside it is a holder without an engine. The record of runs keeps the run's engine all the same (see
+  "Storage" in [2026-12-22-host-monitor-runs-design.md](2026-12-22-host-monitor-runs-design.md)).
 - A holder made only of kept processes keeps the facts it had in the list before, with the cards and the memory as the driver says now.
   Only its engine's port and page of figures are left out: there is no engine behind it to ask, and its port must not stand in the way of the next
   engine on that port.
