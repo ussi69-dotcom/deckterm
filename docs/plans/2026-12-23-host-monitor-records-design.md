@@ -1,0 +1,156 @@
+# Host monitor, slice 14: a run's own record: design
+
+Builds on the record of runs
+([2026-12-22-host-monitor-runs-design.md](2026-12-22-host-monitor-runs-design.md)) and the comparison of runs
+([2026-12-23-host-monitor-compare-design.md](2026-12-23-host-monitor-compare-design.md)).
+Delivery record: `2026-12-23-host-monitor-records.md`.
+
+## What this is
+
+The Monitor sees which engine held which card, from when to when, and compares runs by the settings it can see. A harness, such
+as a tuning script or a benchmark, starts many runs one after another and changes one thing at a time. Often that is a thing the
+Monitor cannot see: a flag outside its list, or an environment variable. All these runs then look like one configuration.
+
+The harness knows better, and usually writes it down. This slice reads those notes, one small JSON file per run, and answers each
+with the run the Monitor saw itself: what the harness called the run, whether it counts it as a measurement, what it varied, and the
+figures it measured.
+
+It only reads. It starts no run, asks no engine and writes nothing into the harness's folder.
+
+## The setting
+
+`DECKTERM_HOST_MONITOR_RUN_RECORDS`: the absolute path of **one** folder. Unset or empty, which is the default, the part is off: nothing
+is read, and the answers say `records: null`. A value that is not an absolute path is a configuration problem, and the server does not
+start with it. Whether the folder is there is not checked at the start: a harness may make it later.
+
+## The file
+
+One folder per run, at most three folders deep below the named one, with a file named `run.json` in it. The named folder may be such a
+folder itself. A made-up example:
+
+```json
+{
+  "label": "16-02",
+  "kind": "measured",
+  "state": "final",
+  "valid": true,
+  "marks": ["one request was tried again"],
+  "started_at": "2030-01-01T10:00:00Z",
+  "ended_at": "2030-01-01T10:20:00Z",
+  "container_id": "a1a1a1a1a1a1",
+  "axis": "batch-size",
+  "value": 16,
+  "change": { "batch-size": 16 },
+  "numbers": { "tokens_per_s": 1234.5, "first_token_s": 0.25 }
+}
+```
+
+The file is a JSON object. Only these keys are read, and each may be missing:
+
+| Key | Meaning |
+|---|---|
+| `label` | what the harness called the run; at most 80 characters |
+| `kind` | its word for what the run was for; at most 24. None or `measured`: a measurement |
+| `state` | `final`: the record is finished. Anything else: it is not |
+| `valid` | `true` or `false`; anything else: the record does not say |
+| `why` | a list of texts, the reasons why a run is not valid; the first 3, at most 160 characters each |
+| `marks` | a list of texts, remarks on a run that still counts; the same |
+| `started_at`, `ended_at` | ISO times. Only used to tell which of several records is the latest; the end counts where no start is given |
+| `numbers` | an object of names and numbers, the harness's own figures; the first 12 |
+| `axis` | what the harness varied in this series of runs; at most 60 characters |
+| `value` | this run's value on that axis, a text or a number; at most 60 characters. Not told without an axis |
+| `change` | there and `null`: nothing was changed, the run is the reference of its axis. Of any other content nothing is told |
+| `reference` | `true`: the same, said directly |
+| `container_id`, else `watch.container` | the container's id, whole or its first 12 characters or more, in small hex digits |
+
+The words are text that somebody else wrote. The server takes control characters out of them and cuts them; a text of which nothing is
+left counts as none. The name of a number begins with a letter and has at most 40 letters, digits, `_`, `.` and `-`; one with another
+name, or whose value is not a finite number, is left out. The page shows all of it as text, never as markup.
+
+## What is not read, and why
+
+- **Any other key.** A record often holds the whole command line or the environment of the run, and these can carry a key. They are
+  part of the file and so pass through the server's memory while it is parsed, but nothing of them is kept, logged or answered.
+- **Any other file** of a record's folder, such as logs and raw results, and what lies in folders below it.
+- **Whatever a link leads to.** A linked folder and a linked `run.json` are skipped, so a link in the folder cannot make the server read
+  something else. That is no failure: a link called "latest" is common. Only the named folder itself may be a link.
+
+## Which run a record belongs to
+
+By the container's id and by nothing else. The id of a run of the kind "container" is the container's own, and so is the record's; the
+shorter of the two, of at least 12 characters, must be the beginning of the other. The "#2" that a run has when two folders of the
+system carry one id does not count. Of several records for one container the one that started last is taken.
+
+**Not by time.** The harness notes a start before the engine is there and an end after it is gone, while the Monitor sees a run from its first list to its
+last, up to a quarter of a minute later. Runs follow each other within seconds, and two may go on at once on different cards. A
+join by time would be right most of the time and would now and then put the figures of one run beside another, without anybody seeing
+it. An id is right or not there.
+
+## The answer
+
+`GET /api/host/runs` has two new fields; no route is added, and who may read it does not change.
+
+- `records`: null while the part is off. Else `readAtS`, when the last pass over the folder began (null before the first has ended), and
+  `incomplete`: a folder or a file could not be read, or there were more than are looked at or kept. A named folder that is missing gives no records
+  and `incomplete`; such a pass counts as one.
+- Every run has `record` (`HostRunRecord`), or null when no record names its container.
+
+The record is joined when the answer is made. **The Monitor keeps no copy**: neither the history file nor the events know of it. The
+member `label` of a run names a configuration and is not set from a record, whose label names one run.
+
+## How it is read
+
+**When.** Once a minute with the sampler, or with every sample when those are rarer. Counted in samples; there is no timer of its own.
+One pass at a time. The pause switch stops it, unlike the server's own figures: a pause is asked for so that nothing disturbs a
+measurement, and the records lie where the harness works. A pass that goes on is ended and changes nothing; what was read before stays known. After a pause
+the next pass comes within a minute. A stop ends the pass, and every start reads anew.
+
+**How much.** A folder that holds a `run.json` is a record's folder and is not searched further.
+
+- A finished record is read once. After that it is only looked for in the list of the folder above: when its own folder is gone from there, it is
+  forgotten. Nothing else about it is noticed.
+- One that is not finished is looked at in every pass (one `lstat`) and read again when its size or its time of change is another.
+- A file that does not parse is skipped, makes the answer `incomplete` and is tried again in the next pass: the harness may be writing
+  it. So is one larger than 256 KiB.
+- What was known of a record or of a sub-folder stays while it cannot be read. When the named folder itself cannot be listed, nothing is known.
+
+**Bounds.** At most 4,000 folders are looked at in a pass, the named one among them and those of finished records too: level by level, the last by name first,
+since names often begin with a date or a number. At most 2,000 records are kept, those that started last. Beyond either the
+answer is `incomplete`. Of a record beyond the 2,000 only its file's stamp and its start are remembered, so that it is not read
+again and again. Every list, look and read is given up after 2 seconds, alone; one that has not answered is not asked again before it did,
+also not by the reader of the next start in the same process, and while 64 of them hang nothing else is asked. Nothing is thrown.
+
+## What the page does with it
+
+A run **counts by its record** when the record is finished, says that the run is valid, and is of no kind or of the kind "measured". The
+server gives the facts; the page works this out and finds the words. It shows the label and the harness's figures with the run, says why
+a run does not count, and tells runs apart by the axis and the value where the harness varied something the Monitor cannot see. It shows
+every word of a record as text.
+
+## Example records
+
+With `DECKTERM_HOST_MONITOR=synthetic` no folder is read, whatever the setting says. Every run of the first example engine has a record that is a fixed
+function of its container: the axis "batch-size" with "8", the reference, and "16" in turns, labels such as "8-03", two figures that differ by a few
+percent from run to run and are a little better for "16", and one warm-up in seven. The second example engine has no record.
+
+## Limits of this slice
+
+- Only runs in a container are joined. An engine that a harness starts as a plain process has no record here.
+- A record without a container's id is joined to nothing, and a record whose run the Monitor did not see is shown nowhere.
+- A container that holds a card, lets it go and takes it again makes two runs; both have the same record.
+- A folder that is removed takes its labels and figures with it, also for runs that are still listed.
+- A finished record that is corrected later is not read again before its folder has another name or the monitor starts again.
+- A change that leaves the size of an unfinished file as it is, within the few milliseconds in which the system's clock for files stands
+  still, is not noticed.
+- Up to a minute passes before a new record is known, and as long again when records beyond the 2,000 get a place.
+- The Monitor believes the record. Whether the harness's figures are right is not checked.
+
+## Tests
+
+No test reads a real folder of records: each makes its own, with invented labels, figures and ids.
+
+- The reader: where records are found and where not, links, what is read again and what is not, files that do not parse or are too large, both bounds, a read
+  that hangs, a pass that is ended, the cleaning of every word and number, the reference.
+- The join: whole and short ids, "#2", another container, a process, several records for one container.
+- The service: off, on, the rhythm, the pause, a stop, a reader that fails, the example mode.
+- The route: the example records in the answer.

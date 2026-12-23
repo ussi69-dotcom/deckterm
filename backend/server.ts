@@ -78,6 +78,7 @@ import {
   effectivePerPersonTerminalCap,
   numberSettingOrDefault,
   readChoiceSetting,
+  readFolderSetting,
 } from "./settings-check";
 import { createPipeLogTrimmer, pipeLogKeepBytes } from "./services/pipe-log-trim";
 import {
@@ -21621,6 +21622,7 @@ async function startOwnedWebServer(
       process.env,
       "DECKTERM_HOST_MONITOR_HEALTH",
     ) as HostMonitorHealth,
+    runRecords: readFolderSetting(process.env, "DECKTERM_HOST_MONITOR_RUN_RECORDS"),
     stopWaitMs: HOST_MONITOR_STOP_WAIT_MS,
   });
   activeHostMonitor = hostMonitor;

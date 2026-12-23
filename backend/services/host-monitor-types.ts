@@ -481,8 +481,41 @@ export type HostRun = Pick<
   label?: string | null;
 };
 
-/** A run as it is answered: always with the field for its steady part. Only a HostRun is stored. */
-export type HostRunAnswer = Omit<HostRun, "steady"> & { steady: HostRunSteadyAnswer | null };
+/**
+ * What a harness that starts engine runs wrote down about one of them (design:
+ * docs/plans/2026-12-23-host-monitor-records-design.md). Its words are text that a file
+ * gave: cleaned and cut by the server, and shown only as text. The run counts by its
+ * record when final and valid are true and kind is null or "measured".
+ */
+export type HostRunRecord = {
+  /** What the harness called this run: "warm-up", "16-02". */
+  label: string | null;
+  /** The harness's word for what the run was for; null or "measured": a measurement. */
+  kind: string | null;
+  /** False while the harness has not finished the record. */
+  final: boolean;
+  /** What the record says of the run; null when it does not say. */
+  valid: boolean | null;
+  /** Its reasons when the run is not valid; at most 3. */
+  why: string[];
+  /** Its remarks on a run that still counts; at most 3. */
+  marks: string[];
+  /** What the harness varied in this series of runs, as it names it: "batch-size". */
+  axis: string | null;
+  /** This run's value on that axis; null without an axis. */
+  value: string | null;
+  /** The record says that this run is the reference of its axis: nothing was changed. False without an axis. */
+  reference: boolean;
+  /** The harness's own figures, in the record's order; at most 12. */
+  numbers: Array<{ name: string; value: number }>;
+};
+
+/** A run as it is answered: always with the fields for its steady part and its record. Only a HostRun is stored. */
+export type HostRunAnswer = Omit<HostRun, "steady"> & {
+  steady: HostRunSteadyAnswer | null;
+  /** Null: no record names this run's container. Always null while HostRuns.records is null. */
+  record: HostRunRecord | null;
+};
 
 /**
  * GET /api/host/runs?rangeS=3600: the runs that overlap the range, oldest
@@ -501,6 +534,16 @@ export type HostRuns = {
    * reads between them are told as one.
    */
   unknown: Array<{ fromS: number; toS: number }>;
+  /** The folder of a harness's records; null when none is read. An older server sends no such field. */
+  records: HostRunRecordsState | null;
+};
+
+/** How far the records of a harness are known. */
+export type HostRunRecordsState = {
+  /** When the folder was last read through, in seconds since the epoch; null before the first time. */
+  readAtS: number | null;
+  /** A folder or a file could not be read, or there were more than are looked at or kept. */
+  incomplete: boolean;
 };
 
 /** What needs a look: something that holds for a while (rules: WATCH_RULES in host-monitor-watch.ts). */

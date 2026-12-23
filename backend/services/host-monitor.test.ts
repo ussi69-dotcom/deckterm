@@ -33,6 +33,7 @@ import {
 import { createFlowReader } from "./host-monitor-disks";
 import { createGroupReader, groupFamily, type GroupReader, type GroupReading } from "./host-monitor-groups";
 import { createHostHealthReader } from "./host-monitor-health";
+import { createRunRecordsReader } from "./host-monitor-records";
 import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
@@ -46,6 +47,7 @@ import {
   syntheticHealth,
   syntheticHolders,
   syntheticHost,
+  syntheticRunRecord,
   syntheticVolumes,
 } from "./host-monitor-synthetic";
 
@@ -2468,6 +2470,163 @@ describe("the server's health", () => {
   });
 });
 
+describe("a run's own record", () => {
+  const MINUTE = 60_000;
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const ID = "a1".repeat(32);
+  const holder = (id: string, kind: HostHolder["kind"] = "container"): HostHolder => ({
+    ...{ id, kind, container: kind === "container" ? id.slice(2, 14) : null, account: "root", own: false, startedAtS: null },
+    ...{ engine: "vLLM", model: "example-org/example-model", program: "vllm", settings: [], enginePort: null, enginePage: true },
+    cards: [{ index: 0, memoryUsedBytes: GIB, processes: 1 }],
+  });
+  const LIST = [holder(`c:${ID}`), holder("p:42:1000", "process")];
+  const never = () => {
+    throw new Error("not to be read");
+  };
+  /** The reader as a stand-in: when it was asked, and how many were told to end. */
+  function standIn(read: () => Promise<void> = async () => {}) {
+    const calls = { roots: [] as string[], readAt: [] as number[], ended: 0 };
+    const createRecords: typeof createRunRecordsReader = ({ root, now }) => {
+      calls.roots.push(root);
+      let readAtS: number | null = null;
+      return {
+        read: async () => {
+          calls.readAt.push(now!() - T0);
+          await read();
+          readAtS = now!() / 1000;
+        },
+        end: () => void calls.ended++,
+        recordOf: () => null,
+        state: () => ({ readAtS, incomplete: false }),
+      };
+    };
+    return { calls, createRecords };
+  }
+  async function pass(h: ReturnType<typeof setup>, ms: number, step = INTERVAL) {
+    for (let left = ms; left > 0; left -= step) {
+      h.clock.advance(Math.min(left, step));
+      await turn();
+    }
+  }
+
+  test("without a folder nothing is read, and the answer says that there are no records", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider, createRecords: never });
+    await h.monitor.start();
+    fake.deliverHolders({ atMs: T0, list: LIST });
+    await pass(h, 2 * MINUTE);
+    const { runs, records } = h.monitor.runs(3_600);
+    expect(records).toBeNull();
+    expect(runs.map(({ record }) => record)).toEqual([null, null]);
+    expect(h.failures).toEqual([]);
+    await h.monitor.stop();
+    expect(h.monitor.runs(60).records).toBeNull();
+  });
+
+  test("with a folder each container's run has its record, and the answer says how far they are known", async () => {
+    const folder = join(stateDir, "records/one");
+    mkdirSync(folder, { recursive: true });
+    const file = { state: "final", valid: true, label: "16-02", axis: "batch-size", value: 16, container_id: ID.slice(0, 12) };
+    writeFileSync(join(folder, "run.json"), JSON.stringify(file));
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider, runRecords: join(stateDir, "records") });
+    const starting = h.monitor.start();
+    expect(h.monitor.runs(3_600).records).toEqual({ readAtS: null, incomplete: false });
+    await starting;
+    fake.deliverHolders({ atMs: T0, list: LIST });
+    for (let i = 0; i < 400 && h.monitor.runs(60).records!.readAtS === null; i++) await Bun.sleep(5);
+    const { runs, records } = h.monitor.runs(3_600);
+    expect(records).toEqual({ readAtS: T0 / 1000, incomplete: false });
+    expect(runs.map(({ id, record }) => [id, record?.label, record?.value])).toEqual([
+      [`c:${ID}`, "16-02", "16"],
+      ["p:42:1000", undefined, undefined],
+    ]);
+    expect(runs[1]!.record).toBeNull();
+    // The name of a configuration is something else.
+    expect(runs[0]).not.toHaveProperty("label");
+    await h.monitor.stop();
+    expect(h.monitor.runs(60).records).toEqual({ readAtS: null, incomplete: false });
+    // The monitor keeps no copy.
+    const store = createHostMonitorStore({ dir: stateDir, intervalMs: INTERVAL, everyMsOf: () => INTERVAL, now: h.clock.deps.now });
+    expect(JSON.stringify(store.runsIn(0, T0, 10))).not.toMatch(/16-02|batch-size|"record"/);
+    store.close();
+  });
+
+  test("with the sampler, once a minute and with every sample at most", async () => {
+    for (const [intervalMs, everyMs] of [[1_000, 60_000], [5_000, 60_000], [7_000, 63_000], [60_000, 60_000]] as const) {
+      const reader = standIn();
+      const h = setup({ intervalMs, stateDir: join(stateDir, String(intervalMs)), runRecords: "/example", createRecords: reader.createRecords });
+      await h.monitor.start();
+      await pass(h, 3 * everyMs, intervalMs);
+      expect([intervalMs, reader.calls.readAt]).toEqual([intervalMs, [0, everyMs, 2 * everyMs, 3 * everyMs]]);
+      expect(reader.calls.roots).toEqual(["/example"]);
+      await h.monitor.stop();
+      expect(h.clock.timers.size).toBe(0);
+    }
+  });
+
+  test("under the quiet switch nothing is read, a pass that goes on is ended, and what was known stays", async () => {
+    const reader = standIn();
+    const h = setup({ runRecords: "/example", createRecords: reader.createRecords });
+    await h.monitor.start();
+    await pass(h, MINUTE);
+    expect(reader.calls).toMatchObject({ readAt: [0, MINUTE], ended: 0 });
+    await h.monitor.setQuiet(true);
+    expect(reader.calls.ended).toBe(1);
+    await pass(h, 5 * MINUTE);
+    expect(reader.calls.readAt).toEqual([0, MINUTE]);
+    expect(h.monitor.runs(60).records).toEqual({ readAtS: (T0 + MINUTE) / 1000, incomplete: false });
+    await h.monitor.setQuiet(false);
+    await pass(h, MINUTE);
+    expect(reader.calls.readAt).toEqual([0, MINUTE, 7 * MINUTE]);
+    // A start during a pause reads nothing either.
+    await h.monitor.setQuiet(true);
+    await h.monitor.stop();
+    await h.monitor.start();
+    await pass(h, 2 * MINUTE);
+    expect(reader.calls.readAt).toHaveLength(3);
+    await h.monitor.stop();
+  });
+
+  test("a stop ends the pass, and every start has a reader of its own", async () => {
+    const reader = standIn(() => new Promise(() => {}));
+    const h = setup({ runRecords: "/example", createRecords: reader.createRecords });
+    await h.monitor.start();
+    await h.monitor.stop();
+    expect(reader.calls).toMatchObject({ readAt: [0], ended: 1 });
+    await h.monitor.start();
+    expect(reader.calls.roots).toHaveLength(2);
+    await h.monitor.stop();
+    expect(h.failures).toEqual([]);
+  });
+
+  test("a reader that fails takes nothing else away, and the log does not repeat its text", async () => {
+    const reader = standIn(() => Promise.reject(new Error("/example/private")));
+    const h = setup({ runRecords: "/example", createRecords: reader.createRecords });
+    await h.monitor.start();
+    await turn();
+    expect(h.failures).toEqual(["host-monitor: the records of runs could not be read"]);
+    expect(h.summary().host.cpuPercent).toBe(12);
+    await h.monitor.stop();
+  });
+
+  test("the example has records of its own, whatever the setting says", async () => {
+    for (const runRecords of [null, "/example"]) {
+      const h = setup({ mode: "synthetic", gpuProvider: undefined, stateDir: join(stateDir, String(runRecords)), runRecords, createRecords: never });
+      await h.monitor.start();
+      h.clock.advance(30 * MINUTE);
+      const { runs, records } = h.monitor.runs(3_600);
+      expect(records).toEqual({ readAtS: (T0 + 30 * MINUTE) / 1000, incomplete: false });
+      expect(runs.map(({ engine, record }) => [engine, record !== null])).toEqual([
+        ["vLLM", true], ["llama.cpp", false], [null, false], ["vLLM", true], ["llama.cpp", false], [null, false],
+      ]);
+      for (const run of runs) expect(run.record).toEqual(syntheticRunRecord(run));
+      expect(h.failures).toEqual([]);
+      await h.monitor.stop();
+    }
+  });
+});
+
 describe("runs over time", () => {
   const S0 = T0 / 1000;
   const holder = (id: string): HostHolder => ({
@@ -2552,6 +2711,7 @@ describe("runs over time", () => {
       runs: [],
       truncated: false,
       unknown: [{ fromS: S0 + 45, toS: S0 + 105 }],
+      records: null,
     });
     await h.monitor.start();
     deliverFor(h, fake, 15_000, [holder("c:one")]);

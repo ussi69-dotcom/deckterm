@@ -10,6 +10,7 @@
 import { volumeId } from "./host-monitor-disks";
 import { enginePortOf } from "./host-monitor-engines";
 import { groupFamily, type GroupReading } from "./host-monitor-groups";
+import type { RunRecordsReader } from "./host-monitor-records";
 import type {
   GpuProvider,
   GpuReading,
@@ -20,6 +21,8 @@ import type {
   HostHolder,
   HostHolders,
   HostReading,
+  HostRun,
+  HostRunRecord,
   HostVolumes,
 } from "./host-monitor-types";
 
@@ -247,6 +250,52 @@ export function syntheticHolders(atMs: number, cards = 4): HostHolder[] {
         .map((gpu) => ({ index: gpu.index, memoryUsedBytes: gpu.memoryUsedBytes, processes: 1 })),
     };
   }).filter((holder) => holder.cards.length > 0);
+}
+
+/** Two values of one setting that the first engine does not show, tried in turns by an example harness. */
+const RECORD_AXIS = "batch-size";
+const RECORD_KINDS = [
+  { value: "8", tokensPerS: 1_900, firstTokenS: 0.42 },
+  { value: "16", tokensPerS: 2_060, firstTokenS: 0.39 },
+] as const;
+const WARM_UP_EVERY = 7;
+
+/** What the example harness wrote about a run of the first example engine; null for any other run. */
+export function syntheticRunRecord({ id, kind }: Pick<HostRun, "id" | "kind">): HostRunRecord | null {
+  const number = /^c:0a1b([0-9a-f]{8})0{52}$/.exec(id)?.[1];
+  if (kind !== "container" || number === undefined) return null;
+  const cycle = Number.parseInt(number, 16);
+  const { value, tokensPerS, firstTokenS } = RECORD_KINDS[cycle % 2]!;
+  // Beside all that has a jitter of its own by the second.
+  const about = (figure: number, place: number) => figure * (1 + 0.015 * jitter(cycle, SERVING.length + 40, place));
+  return {
+    label: `${value}-${String(Math.floor(cycle / 2) % 100).padStart(2, "0")}`,
+    kind: cycle % WARM_UP_EVERY === 0 ? "warm-up" : "measured",
+    final: true,
+    valid: true,
+    why: [],
+    marks: [],
+    axis: RECORD_AXIS,
+    value,
+    reference: value === RECORD_KINDS[0].value,
+    numbers: [
+      { name: "tokens_per_s", value: Math.round(about(tokensPerS, 0) * 10) / 10 },
+      { name: "first_token_s", value: Math.round(about(firstTokenS, 1) * 1_000) / 1_000 },
+    ],
+  };
+}
+
+/** Stands where the reader of a folder stands on a real server; no folder is read. */
+export function createSyntheticRunRecords(now: () => number): RunRecordsReader {
+  let readAtS: number | null = null;
+  return {
+    async read() {
+      readAtS = Math.floor(now() / 1000);
+    },
+    end() {},
+    recordOf: syntheticRunRecord,
+    state: () => ({ readAtS, incomplete: false }),
+  };
 }
 
 /**

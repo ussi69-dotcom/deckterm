@@ -71,6 +71,7 @@ const RUNS: HostRuns = {
   runs: [],
   truncated: false,
   unknown: [{ fromS: 1_000, toS: 1_200 }],
+  records: null,
 };
 
 const EVENTS: HostEvents = {
@@ -696,6 +697,14 @@ describe("with an owner", () => {
           null,
           null,
           null,
+        ]);
+        // The example harness has a record for each run of the first engine.
+        // Only the first sample of the server came: the timer of the others is not the test's.
+        expect(body.records).toEqual({ readAtS: SYNTHETIC_CYCLE_MS, incomplete: false });
+        const record = { axis: "batch-size", final: true, valid: true, numbers: [{ name: "tokens_per_s" }, { name: "first_token_s" }] };
+        expect(body.runs.map((run: any) => run.record)).toMatchObject([
+          { ...record, label: "8-00", value: "8", reference: true }, null, null,
+          { ...record, label: "16-00", value: "16", reference: false }, null, null,
         ]);
       };
       try {

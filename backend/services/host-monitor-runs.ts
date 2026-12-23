@@ -44,12 +44,15 @@ const MAX_WAITING = 1_000;
 /** What the history says of a run. How many tokens its engine wrote is not there. */
 export type HostHistoryUsage = Omit<HostRunUsage, "tokensOut" | "tokensOutMore">;
 
+/** The runs as they are recorded. The records of a harness are not kept here: the service puts them beside. */
+export type HostRunsRecorded = Omit<HostRuns, "runs" | "records"> & { runs: Array<Omit<HostRunAnswer, "record">> };
+
 export type HostRunsRecord = {
   /** Takes the next list. Throws when it cannot be written; it is then written with a later one. */
   record(holders: HostHolders): void;
   /** Takes a round of the engines' figures, for the runs that are still going. */
   takeFigures(figures: HostEngineFigures[]): void;
-  query(rangeS: number): HostRuns;
+  query(rangeS: number): HostRunsRecorded;
   /** The stretches of a range in which the holders were not read, as in the answer of query. */
   unreadIn(fromS: number, toS: number): HostRuns["unknown"];
   /** Writes what the file does not have yet: the last word before the store closes. */
@@ -344,7 +347,7 @@ export function createHostRunsRecord({
    * record, not only of the range that was asked, held one of its cards meanwhile. That
    * is kept: one read of the store for all parts that are not known yet, or none.
    */
-  function answered(runs: HostRun[]): HostRunAnswer[] {
+  function answered(runs: HostRun[]): HostRunsRecorded["runs"] {
     const partKeyOf = (run: HostRun, { fromS, toS }: HostRunSteady) => `${fromS} ${toS} ${keyOf(run)}`;
     const parts = runs.flatMap((run) =>
       run.steady && !knownShared.has(partKeyOf(run, run.steady)) ? [run.steady] : [],

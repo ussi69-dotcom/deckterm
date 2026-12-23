@@ -109,6 +109,7 @@ What the server and its GPUs are doing, in the toolbar strip and over time
 | `DECKTERM_HOST_MONITOR_ENGINES` | `off` | `off`: no inference engine is ever asked for anything. `auto`: while the monitor reads real cards (`DECKTERM_HOST_MONITOR=auto`), the page of figures of every vLLM and SGLang engine that holds them is read, see below. It is off by default and separate from `DECKTERM_HOST_MONITOR`: switching the monitor on never makes it ask an engine. Any other value is a configuration problem: the server says so and does not start. |
 | `DECKTERM_HOST_MONITOR_GROUPS` | `auto` | `auto`: wherever the monitor is on, it also reads which accounts, services and containers use the server's processors and memory, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
 | `DECKTERM_HOST_MONITOR_HEALTH` | `auto` | `auto`: wherever the monitor is on, it also reads what the system reports about the machine: temperatures, software arrays, memory errors and how much of the time work waits, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_MONITOR_RUN_RECORDS` | none | The absolute path of one folder in which a harness (a tuning script, a benchmark) keeps a record of every engine run it started, see below. Unset or empty: nothing is read. A value that is not an absolute path is a configuration problem: the server says so and does not start. A folder that is not there is no such problem; the runs' answer then says that not everything could be read. |
 
 An owner or administrator can pause the card reader (`POST /api/host/quiet`): while paused, nothing queries the
 cards, the server's own counters keep being sampled, and the pause survives a restart. The answer and the summary
@@ -141,6 +142,14 @@ seconds, or with every sample when samples are rarer, it reads small files of th
 account may read; no program is started and no rights are needed. The hottest sensor of each kind and the shares are
 recorded. What a system does not report is not known (`null`), never 0. The pause of the card reader does not touch it;
 `DECKTERM_HOST_MONITOR_HEALTH=off` switches it off.
+
+A run can have **the record of the harness that started it** (`docs/plans/2026-12-23-host-monitor-records-design.md`):
+its label, whether the harness counts it as a measurement, which setting it varied, and its own figures. With
+`DECKTERM_HOST_MONITOR_RUN_RECORDS` set, the files named `run.json` at most three folders below that folder are read,
+once a minute or with every sample when samples are rarer; the design lists the keys that are read, and nothing else of a
+file is kept, no command line either. A record belongs to the run whose container's id it names; links are not followed. The
+monitor keeps no copy, so a folder that is removed takes its records out of the answer. A pause of the card reader stops
+this too; what was read before stays known. The account the server runs as must be able to read the folder.
 
 The summary also says **who holds the cards**: each container or single process that holds memory on a card, with its
 account, age and program and, for a known inference engine, the model and a fixed list of start settings

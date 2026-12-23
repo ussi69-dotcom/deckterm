@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   SETTINGS,
+  readFolderSetting,
   checkSetting,
   checkSettings,
   effectivePerPersonTerminalCap,
@@ -179,6 +180,21 @@ describe("the host monitor's settings", () => {
     }
     expect(readChoiceSetting({}, name)).toBe("auto");
     expect(readChoiceSetting({ [name]: " off " }, name)).toBe("off");
+  });
+
+  test("DECKTERM_HOST_MONITOR_RUN_RECORDS is an absolute path or nothing", () => {
+    const name = "DECKTERM_HOST_MONITOR_RUN_RECORDS";
+    for (const [value, folder] of [[undefined, null], ["", null], ["  ", null], ["/srv/example/runs", "/srv/example/runs"], [" /srv/runs ", "/srv/runs"]] as const) {
+      expect([value, checkSettings({ [name]: value })]).toEqual([value, []]);
+      expect([value, readFolderSetting({ [name]: value }, name)]).toEqual([value, folder]);
+    }
+    for (const value of ["runs", "./runs", "~/runs", "off"]) {
+      expect(checkSettings({ [name]: value })).toEqual([
+        { level: "error", key: name, problem: expect.stringMatching(/ is .+, which is not an absolute path\.$/), fix: expect.stringContaining("absolute path of one folder") },
+      ]);
+      expect(readFolderSetting({ [name]: value }, name)).toBeNull();
+    }
+    expect(() => readFolderSetting({}, "DECKTERM_HOST_MONITOR")).toThrow("not a checked folder setting");
   });
 
   test("DECKTERM_HOST_MONITOR_INTERVAL_MS is 1000 to 60000, by default 5000", () => {

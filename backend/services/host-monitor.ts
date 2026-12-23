@@ -21,6 +21,10 @@
 // them are then asked for their own figures (host-monitor-engines.ts), under the
 // same switch.
 //
+// Where a folder is named, the records that a harness wrote about its runs are read
+// from it (host-monitor-records.ts), also under that switch, and answered beside the
+// runs they belong to. The monitor keeps no copy of them.
+//
 // All readings also go to the watch (host-monitor-watch.ts): what needs a look now,
 // and a record of it and of the runs' beginnings and ends in the same file. It reads
 // nothing itself.
@@ -52,6 +56,7 @@ import {
   type FetchEnginePage,
 } from "./host-monitor-engines";
 import { createNvidiaSmiProvider, findNvidiaSmi } from "./host-monitor-nvidia";
+import { RECORDS_EVERY_MS, createRunRecordsReader, type RunRecordsReader } from "./host-monitor-records";
 import {
   createHostRunsRecord,
   knownUntilS,
@@ -68,6 +73,7 @@ import {
 } from "./host-monitor-store";
 import {
   createSyntheticGpuProvider,
+  createSyntheticRunRecords,
   syntheticEngineFigures,
   syntheticFlows,
   syntheticGroups,
@@ -417,8 +423,9 @@ const KIND_BY_ENDING: Record<string, HostSeriesKind> = {
 const groupsEverySamples = (sampledEveryMs: number) =>
   Math.max(GROUPS_MIN_SAMPLES, Math.ceil(GROUPS_MIN_INTERVAL_MS / sampledEveryMs));
 
-/** The same of the server's health. */
+/** The same of the server's health, and of the records of runs. */
 const healthEverySamples = (sampledEveryMs: number) => Math.ceil(HEALTH_EVERY_MS / sampledEveryMs);
+const recordsEverySamples = (sampledEveryMs: number) => Math.ceil(RECORDS_EVERY_MS / sampledEveryMs);
 
 /**
  * What a series measures; top and limit come from the newest reading, or from
@@ -816,6 +823,8 @@ export function createHostMonitor({
   createGroups = createGroupReader,
   health = "off",
   createHealth = createHostHealthReader,
+  runRecords = null,
+  createRecords = createRunRecordsReader,
   logFailure = logFailureLine,
   createStore = createHostMonitorStore,
 }: {
@@ -858,6 +867,10 @@ export function createHostMonitor({
   health?: HostMonitorHealth;
   /** The reader of the real machine: a new one at every start, none in the example mode. */
   createHealth?: typeof createHostHealthReader;
+  /** The folder of a harness's records of its runs; null: none is read. The example mode has records of its own either way. */
+  runRecords?: string | null;
+  /** The reader of that folder: a new one at every start, none in the example mode. */
+  createRecords?: typeof createRunRecordsReader;
   logFailure?: FailureLogger;
   createStore?: typeof createHostMonitorStore;
 }): HostMonitor {
@@ -912,6 +925,9 @@ export function createHostMonitor({
   let healthTold: HostHealth | null = null;
   /** Lives as long as one run of the monitor. */
   let healthReader: HealthReader | null = null;
+  const readsRecords = mode === "synthetic" || (mode === "auto" && runRecords !== null);
+  /** Lives as long as one run of the monitor, and so does what it has read. */
+  let recordsReader: RunRecordsReader | null = null;
   let samplesOfRun = 0;
   const holdersEveryMs = Math.max(HOLDERS_MIN_INTERVAL_MS, intervalMs);
   let holders: HostHolders | null = null;
@@ -1008,6 +1024,22 @@ export function createHostMonitor({
     const sample = samplesOfRun++;
     if (groups === "auto" && sample % groupsEverySamples(intervalMs) === 0) sampleGroups(atMs);
     if (health === "auto" && sample % healthEverySamples(intervalMs) === 0) sampleHealth(atMs);
+    // Unlike the figures above, these belong to the runs on the cards: a pause stops them too.
+    if (recordsReader && quietSinceMs === null && sample % recordsEverySamples(intervalMs) === 0) void askRecords(recordsReader);
+  }
+
+  async function askRecords(reader: RunRecordsReader): Promise<void> {
+    try {
+      await reader.read();
+    } catch {
+      // Without the error, whose text could name a folder.
+      logFailure(LOG_TAG, "the records of runs could not be read");
+    }
+  }
+
+  function dropRecords(): void {
+    recordsReader?.end();
+    recordsReader = null;
   }
 
   function sampleHealth(atMs: number): void {
@@ -1450,6 +1482,9 @@ export function createHostMonitor({
         flowsOfRun = readFlows ?? createFlows({ intervalMs });
         if (groups === "auto") groupsReader = createGroups({ everyMs: groupsEveryMs, setTimer, clearTimer });
         if (health === "auto") healthReader = createHealth({ everyMs: healthEveryMs, now, setTimer, clearTimer });
+        if (runRecords !== null) recordsReader = createRecords({ root: runRecords, now, setTimer, clearTimer });
+      } else {
+        recordsReader = createSyntheticRunRecords(now);
       }
       familySeries = createFamilyRecord();
       familyLabels = createFamilyLabels();
@@ -1477,6 +1512,7 @@ export function createHostMonitor({
       dropVolumes();
       dropGroups();
       dropHealth();
+      dropRecords();
       attempt("the last of the runs was not saved", () => runsRecord?.flush());
       runsRecord = null;
       attempt("the last of the events was not saved", () => watch?.flush());
@@ -1528,12 +1564,20 @@ export function createHostMonitor({
     },
 
     runs(rangeS) {
-      const answer = attempt("the runs could not be read", () => runsRecord?.query(rangeS));
-      if (answer) return answer;
-      // Without the record nothing is known of the range, which is not "no run".
       const toS = Math.floor(now() / 1000);
-      const fromS = toS - rangeS;
-      return { fromS, toS, runs: [], truncated: false, unknown: [{ fromS, toS }] };
+      const whole = { fromS: toS - rangeS, toS };
+      // Without the record nothing is known of the range, which is not "no run".
+      const answer = attempt("the runs could not be read", () => runsRecord?.query(rangeS)) ?? {
+        ...whole,
+        runs: [],
+        truncated: false,
+        unknown: [whole],
+      };
+      return {
+        ...answer,
+        runs: answer.runs.map((run) => ({ ...run, record: recordsReader?.recordOf(run) ?? null })),
+        records: readsRecords ? (recordsReader?.state() ?? { readAtS: null, incomplete: false }) : null,
+      };
     },
 
     events(rangeS) {
@@ -1574,8 +1618,11 @@ export function createHostMonitor({
           quietSinceMs = quiet ? now() : null;
           error = null;
           if (!quiet) dropReading();
-          // Nobody expects an answer during a pause.
-          else tellWatch((each) => each.drop(now(), ["reader-silent"]));
+          else {
+            recordsReader?.end();
+            // Nobody expects an answer during a pause.
+            tellWatch((each) => each.drop(now(), ["reader-silent"]));
+          }
         }
         // Written on every call, so that asking again repairs a failed write.
         saved = saveQuiet();

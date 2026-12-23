@@ -1,0 +1,365 @@
+// A run's own record: what a harness that starts engine runs wrote down about each of
+// them (design: docs/plans/2026-12-23-host-monitor-records-design.md).
+//
+// One named folder is read, with its sub-folders, and of every record only the keys in
+// recordIn: a record can hold a command line, and a command line can carry a key. Its
+// words are text that somebody else wrote: they are cleaned and cut here.
+//
+// Nothing is written and no link is followed. Nothing here throws: what cannot be read
+// is missing, and the answer says that something is.
+
+import { constants } from "node:fs";
+import { lstat, open, readdir } from "node:fs/promises";
+import { join } from "node:path";
+import type { HostRun, HostRunRecord, HostRunRecordsState } from "./host-monitor-types";
+
+/** How often the folder is read through, or with every sample when those are rarer. */
+export const RECORDS_EVERY_MS = 60_000;
+
+const RECORD_FILE = "run.json";
+/** A record's folder lies at most so many folders below the named one. */
+const MAX_DEPTH = 3;
+/** Folders looked at in one pass, the named one among them, and records that are kept. */
+const MAX_FOLDERS = 4_000;
+const MAX_RECORDS = 2_000;
+const MAX_FILE_BYTES = 256 * 1024;
+/** A folder on a server that does not answer can take for ever. */
+const ANSWER_WAIT_MS = 2_000;
+/** While so many reads hang nothing else is asked: each of them holds a worker of the process. */
+const MAX_HANGING = 64;
+const FOLDERS_AT_ONCE = 16;
+
+const MAX_LABEL_CHARS = 80;
+const MAX_KIND_CHARS = 24;
+const MAX_AXIS_CHARS = 60;
+const MAX_REMARK_CHARS = 160;
+const MAX_REMARKS = 3;
+const MAX_NUMBERS = 12;
+const NUMBER_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,39}$/;
+/** What names a container for certain: the beginning of its id that is commonly shown, or more. */
+const SHORT_ID_CHARS = 12;
+const CONTAINER_ID = /^[0-9a-f]{12,64}$/;
+
+export type RunRecordsReader = {
+  /** Reads the folder through; while a pass goes on, that one is waited for. */
+  read(): Promise<void>;
+  /** Ends the pass that goes on: it reads nothing more and changes nothing. What was known stays. */
+  end(): void;
+  /** The record that names this run's container. */
+  recordOf(run: Pick<HostRun, "id" | "kind">): HostRunRecord | null;
+  state(): HostRunRecordsState;
+};
+
+/** What is in a folder. A link is neither a folder nor a file. */
+export type FolderEntry = { name: string; kind: "folder" | "file" | "other" };
+/** A file's text, and a stamp that is another one after every change of the file. */
+export type RecordFile = { text: string; stamp: string };
+/** Not there, which is an answer; null: it could not be read. */
+type Missing = "missing";
+
+/** The system sets this time itself, also when a file with an older date is moved in. */
+const stampOf = ({ size, ctimeMs }: { size: number; ctimeMs: number }) => `${size} ${ctimeMs}`;
+
+export async function listFolder(path: string): Promise<FolderEntry[]> {
+  const entries = await readdir(path, { withFileTypes: true });
+  return entries.map((entry) => ({
+    name: entry.name,
+    kind: entry.isDirectory() ? "folder" : entry.isFile() ? "file" : "other",
+  }));
+}
+
+/** The stamp of a plain file, or null when it is something else. */
+export async function statFile(path: string): Promise<string | null> {
+  const stat = await lstat(path);
+  return stat.isFile() ? stampOf(stat) : null;
+}
+
+/** A plain file as a whole, or null when it is something else or larger. */
+export async function readRecordFile(path: string, maxBytes: number): Promise<RecordFile | null> {
+  // Without waiting for a writer, if it has become a pipe meanwhile.
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > maxBytes) return null;
+    // One byte more: it may have grown since.
+    const bytes = Buffer.alloc(Math.min(stat.size, maxBytes) + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const { bytesRead } = await file.read(bytes, length, bytes.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    // Of a file that grew this is only the start, which does not parse: the next pass reads it.
+    return { text: bytes.toString("utf8", 0, length), stamp: stampOf(stat) };
+  } finally {
+    await file.close();
+  }
+}
+
+/** A text as it may be told: no control characters, not too long; null when nothing is left. */
+function wordsOf(value: unknown, mostChars: number): string | null {
+  if (typeof value !== "string") return null;
+  const clean = value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "").trim();
+  return [...clean].slice(0, mostChars).join("").trimEnd() || null;
+}
+
+/** The first few texts of a list. */
+function remarksOf(value: unknown): string[] {
+  const remarks: string[] = [];
+  for (const each of Array.isArray(value) ? value : []) {
+    if (remarks.length === MAX_REMARKS) break;
+    const words = wordsOf(each, MAX_REMARK_CHARS);
+    if (words !== null) remarks.push(words);
+  }
+  return remarks;
+}
+
+function numbersOf(value: unknown): HostRunRecord["numbers"] {
+  return Object.entries(value ?? {})
+    .filter(([name, number]) => NUMBER_NAME.test(name) && Number.isFinite(number))
+    .slice(0, MAX_NUMBERS)
+    .map(([name, number]) => ({ name, value: number as number }));
+}
+
+/** A time as "2030-01-01T10:00:00Z" in milliseconds since the epoch, or null. */
+function timeOf(value: unknown): number | null {
+  const ms = typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:/.test(value) ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+const containerIdOf = (value: unknown) => (typeof value === "string" && CONTAINER_ID.test(value) ? value : null);
+
+type Found = {
+  containerId: string | null;
+  /** When the run started or, where only that is said, ended; null when neither is. */
+  startedMs: number | null;
+  /** Null only for one of too many: then it is known that the file need not be read. */
+  record: HostRunRecord | null;
+};
+
+/** What is read of a record's file; null when it is no whole record. */
+function recordIn(text: string): Found | null {
+  let file: Record<string, unknown>;
+  try {
+    file = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof file !== "object" || file === null || Array.isArray(file)) return null;
+  const watch = file.watch as { container?: unknown } | null | undefined;
+  const axis = wordsOf(file.axis, MAX_AXIS_CHARS);
+  const value = Number.isFinite(file.value) ? String(file.value) : file.value;
+  return {
+    containerId: containerIdOf(file.container_id) ?? containerIdOf(watch?.container),
+    startedMs: timeOf(file.started_at) ?? timeOf(file.ended_at),
+    record: {
+      label: wordsOf(file.label, MAX_LABEL_CHARS),
+      kind: wordsOf(file.kind, MAX_KIND_CHARS),
+      final: file.state === "final",
+      valid: typeof file.valid === "boolean" ? file.valid : null,
+      why: remarksOf(file.why),
+      marks: remarksOf(file.marks),
+      axis,
+      value: axis === null ? null : wordsOf(value, MAX_AXIS_CHARS),
+      // A change that is there and null: nothing was changed.
+      reference: axis !== null && (file.change === null || file.reference === true),
+      numbers: numbersOf(file.numbers),
+    },
+  };
+}
+
+/**
+ * What was asked and has not come back yet, and which paths of it were given up. For the
+ * process and not for one reader: a stop ends no read that hangs, and the reader of the
+ * next start must not ask the same again.
+ */
+const underWay = new Map<string, Promise<unknown>>();
+const hanging = new Set<string>();
+
+/** One pass: was something there that could not be read, and was it told to end? */
+type Turn = { incomplete: boolean; over: boolean };
+/** A record that was read. final: its file is never opened again. */
+type Known = Found & { final: boolean; stamp: string };
+
+/**
+ * Reads the records below a folder. Every read is given up after two seconds, and one that
+ * has not answered is not asked again before it did, by no other reader either. What cannot
+ * be read in one pass stays as it was known, unless the named folder itself cannot be listed.
+ */
+export function createRunRecordsReader({
+  root,
+  now = Date.now,
+  listFolder: list = listFolder,
+  statFile: stat = statFile,
+  readFile = readRecordFile,
+  setTimer = (fn, ms) => {
+    const timer = setTimeout(fn, ms);
+    timer.unref();
+    return timer;
+  },
+  clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+}: {
+  /** The named folder; it may be a link itself. */
+  root: string;
+  now?: () => number;
+  listFolder?: (path: string) => Promise<FolderEntry[]>;
+  statFile?: (path: string) => Promise<string | null>;
+  readFile?: (path: string, maxBytes: number) => Promise<RecordFile | null>;
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (timer: unknown) => void;
+}): RunRecordsReader {
+  /** By the folder of each, as a path below the named one. */
+  let known = new Map<string, Known>();
+  /** Those that name a container, by the beginning of its id; the one that started last comes first. */
+  let byContainer = new Map<string, Known[]>();
+  let state: HostRunRecordsState = { readAtS: null, incomplete: false };
+  let current: { turn: Turn; reading: Promise<void> } | null = null;
+
+  /** Null: it failed, did not answer in time, or is not asked. */
+  function ask<T>(turn: Turn, what: string, path: string, work: (path: string) => Promise<T | null>): Promise<T | Missing | null> {
+    const whole = join(root, path);
+    if (turn.over || hanging.has(whole) || hanging.size >= MAX_HANGING) return Promise.resolve(null);
+    const key = `${what} ${whole}`;
+    let answer = underWay.get(key) as Promise<T | Missing | null> | undefined;
+    if (!answer) {
+      answer = (async () => work(whole))()
+        .catch((err: { code?: unknown } | null) => (err?.code === "ENOENT" || err?.code === "ENOTDIR" ? "missing" : null))
+        .then((came) => {
+          underWay.delete(key);
+          hanging.delete(whole);
+          return came;
+        });
+      underWay.set(key, answer);
+    }
+    const asked = answer;
+    return new Promise((resolve) => {
+      const timer = setTimer(() => {
+        if (underWay.get(key) === asked) hanging.add(whole);
+        resolve(null);
+      }, ANSWER_WAIT_MS);
+      void asked.then((came) => {
+        clearTimer(timer);
+        resolve(came);
+      });
+    });
+  }
+
+  /** Reads one record; before: what was known of it. */
+  async function readRecord(turn: Turn, next: Map<string, Known>, folder: string, before: Known | undefined): Promise<void> {
+    const file = await ask(turn, "read", join(folder, RECORD_FILE), (path) => readFile(path, MAX_FILE_BYTES));
+    if (file === "missing") return;
+    const found = file && recordIn(file.text);
+    if (found) next.set(folder, { ...found, final: found.record!.final, stamp: file.stamp });
+    else {
+      turn.incomplete = true;
+      if (before) next.set(folder, before);
+    }
+  }
+
+  /** Looks at one folder; the answer: the folders in it that may hold records. */
+  async function lookAt(turn: Turn, next: Map<string, Known>, folder: string): Promise<string[]> {
+    const before = known.get(folder);
+    const isRoot = folder === "";
+    if (before?.final && !isRoot) {
+      // It is still in the list of the folder above, and that is all there is to know.
+      next.set(folder, before);
+      return [];
+    }
+    if (before && !before.final) {
+      const stamp = await ask(turn, "stat", join(folder, RECORD_FILE), async (path) => (await stat(path)) ?? "missing");
+      if (stamp === null) turn.incomplete = true;
+      if (stamp === null || stamp === before.stamp) next.set(folder, before);
+      else if (stamp !== "missing") await readRecord(turn, next, folder, before);
+      if (stamp !== "missing") return [];
+    }
+    const entries = await ask(turn, "list", folder, list);
+    if (entries === null || entries === "missing") {
+      // A folder that went since the list of the one above was made is no failure.
+      if (entries === null || isRoot) turn.incomplete = true;
+      if (entries === null && !isRoot) {
+        for (const [each, record] of known) if (each.startsWith(`${folder}/`)) next.set(each, record);
+      }
+      return [];
+    }
+    const record = entries.find(({ name }) => name === RECORD_FILE);
+    if (!record) return entries.flatMap(({ name, kind }) => (kind === "folder" ? join(folder, name) : []));
+    if (before?.final) next.set(folder, before);
+    else if (record.kind === "file") await readRecord(turn, next, folder, undefined);
+    return [];
+  }
+
+  /** The records of a pass, those that started last first; of too many the others lose their words. */
+  function inOrder(turn: Turn, found: Map<string, Known>): Array<[string, Known]> {
+    const all = [...found].sort(
+      ([a, one], [b, other]) =>
+        (other.startedMs ?? -Infinity) - (one.startedMs ?? -Infinity) || (a < b ? 1 : -1),
+    );
+    if (all.length > MAX_RECORDS) turn.incomplete = true;
+    return all.flatMap(([folder, each], place): Array<[string, Known]> => {
+      if (place >= MAX_RECORDS) return [[folder, { ...each, containerId: null, record: null }]];
+      if (each.record) return [[folder, each]];
+      // It has a place again: the next pass reads it.
+      turn.incomplete = true;
+      return [];
+    });
+  }
+
+  async function pass(turn: Turn): Promise<void> {
+    const atMs = now();
+    const next = new Map<string, Known>();
+    let left = MAX_FOLDERS;
+    let level = [""];
+    for (let depth = 0; level.length > 0; depth++) {
+      // The last by name first: names often begin with a date or a number.
+      const folders = level.sort().reverse().slice(0, left);
+      if (folders.length < level.length) turn.incomplete = true;
+      left -= folders.length;
+      level = [];
+      for (let at = 0; at < folders.length; at += FOLDERS_AT_ONCE) {
+        const some = folders.slice(at, at + FOLDERS_AT_ONCE);
+        const below = await Promise.all(some.map((folder) => lookAt(turn, next, folder)));
+        if (turn.over) return;
+        if (depth < MAX_DEPTH) level.push(...below.flat());
+      }
+    }
+    known = new Map(inOrder(turn, next));
+    byContainer = new Map();
+    for (const each of known.values()) {
+      const short = each.containerId?.slice(0, SHORT_ID_CHARS);
+      if (short === undefined) continue;
+      const same = byContainer.get(short);
+      if (same) same.push(each);
+      else byContainer.set(short, [each]);
+    }
+    state = { readAtS: Math.floor(atMs / 1000), incomplete: turn.incomplete };
+  }
+
+  return {
+    read() {
+      if (current) return current.reading;
+      const turn: Turn = { incomplete: false, over: false };
+      const reading = pass(turn).finally(() => {
+        if (current?.turn === turn) current = null;
+      });
+      current = { turn, reading };
+      return reading;
+    },
+
+    end() {
+      if (current) current.turn.over = true;
+      current = null;
+    },
+
+    recordOf({ id, kind }) {
+      // Behind a "#" stands which of several folders with this id it is.
+      const container = kind === "container" ? /^c:([0-9a-f]+)(#|$)/.exec(id)?.[1] : undefined;
+      if (container === undefined || container.length < SHORT_ID_CHARS) return null;
+      const named = byContainer.get(container.slice(0, SHORT_ID_CHARS)) ?? [];
+      return (
+        named.find(({ containerId }) => containerId!.startsWith(container) || container.startsWith(containerId!))?.record ?? null
+      );
+    },
+
+    state: () => state,
+  };
+}

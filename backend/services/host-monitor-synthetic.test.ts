@@ -10,6 +10,7 @@ import {
   syntheticHealth,
   syntheticHolders,
   syntheticHost,
+  syntheticRunRecord,
   syntheticVolumes,
 } from "./host-monitor-synthetic";
 
@@ -216,6 +217,46 @@ describe("example holders", () => {
     expect(cardsOf(1)).toEqual([[0]]);
     expect(cardsOf(6)).toEqual([[0, 1, 4, 5], [2], [3]]);
     expect(cardsOf(0)).toEqual([]);
+  });
+});
+
+describe("example records of the runs", () => {
+  const holdersIn = (cycle: number) => syntheticHolders(START + cycle * SYNTHETIC_CYCLE_MS + 10 * MINUTE);
+  const recordIn = (cycle: number) => syntheticRunRecord(holdersIn(cycle)[0]!)!;
+
+  test("every run of the first engine has one, the others have none", () => {
+    expect(recordIn(0)).toEqual({
+      label: "8-00",
+      kind: "measured",
+      final: true,
+      valid: true,
+      why: [],
+      marks: [],
+      axis: "batch-size",
+      value: "8",
+      reference: true,
+      numbers: [{ name: "tokens_per_s", value: expect.any(Number) }, { name: "first_token_s", value: expect.any(Number) }],
+    });
+    expect(recordIn(1)).toMatchObject({ label: "16-00", value: "16", reference: false, final: true, valid: true });
+    expect([recordIn(6).label, recordIn(7).label]).toEqual(["8-03", "16-03"]);
+    // The same run, the same record.
+    expect(recordIn(3)).toEqual(recordIn(3));
+    for (const holder of holdersIn(0).slice(1)) expect(syntheticRunRecord(holder)).toBeNull();
+    for (const id of ["c:a", `c:${"0a1b".repeat(16)}`]) expect(syntheticRunRecord({ id, kind: "container" })).toBeNull();
+  });
+
+  test("one in seven is a warm-up; the others of one value differ by a few percent, and the changed one is faster", () => {
+    const records = Array.from({ length: 70 }, (_, cycle) => recordIn(cycle));
+    expect(records.filter(({ kind }) => kind === "warm-up")).toHaveLength(10);
+    const figures = (value: string, place: number) =>
+      records.flatMap((record) => (record.kind === "measured" && record.value === value ? [record.numbers[place]!.value] : []));
+    const spread = (all: number[]) => Math.max(...all) / Math.min(...all);
+    for (const value of ["8", "16"]) for (const place of [0, 1]) {
+      expect(new Set(figures(value, place)).size).toBeGreaterThan(5);
+      expect(spread(figures(value, place))).toBeLessThan(1.04);
+    }
+    expect(Math.min(...figures("16", 0))).toBeGreaterThan(Math.max(...figures("8", 0)));
+    expect(Math.max(...figures("16", 1))).toBeLessThan(Math.min(...figures("8", 1)));
   });
 });
 
