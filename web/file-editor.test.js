@@ -541,7 +541,9 @@ function fakeCodeMirror() {
 }
 
 // An editor on a server whose save answers the test gives by hand: each entry
-// of `puts` holds the request's body, answer(status, body) and fail().
+// of `puts` holds the request's body, answer(status, body), answerUnreadable()
+// (a 200 whose body cannot be read) and fail(). `gate.slow` holds back the
+// reading of single paths.
 function handAnsweredEditor({ confirms = [], choices = [] } = {}) {
   const puts = [];
   const reads = [];
@@ -550,7 +552,7 @@ function handAnsweredEditor({ confirms = [], choices = [] } = {}) {
   const conflictQuestions = [];
   const statuses = [];
   const notices = [];
-  const gate = { read: null, readStatus: 200 };
+  const gate = { read: null, readStatus: 200, slow: {} };
   const editor = new FileEditor({
     fetchImpl: async (url, opts = {}) => {
       if (opts.method === "PUT") {
@@ -558,6 +560,14 @@ function handAnsweredEditor({ confirms = [], choices = [] } = {}) {
           puts.push({
             body: JSON.parse(opts.body),
             answer: (status, body) => resolve({ ok: status === 200, status, json: async () => body }),
+            answerUnreadable: () =>
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => {
+                  throw new SyntaxError("no JSON");
+                },
+              }),
             fail: () => reject(new Error("no connection")),
           });
         });
@@ -566,6 +576,7 @@ function handAnsweredEditor({ confirms = [], choices = [] } = {}) {
       if (!url.startsWith("/api/files/content")) return { ok: false, status: 404, json: async () => ({}) };
       if (gate.read) await gate.read;
       const path = new URL(url, "http://x").searchParams.get("path");
+      if (gate.slow[path]) await gate.slow[path];
       const ok = gate.readStatus === 200;
       return {
         ok,
@@ -589,7 +600,11 @@ function handAnsweredEditor({ confirms = [], choices = [] } = {}) {
   editor.ensureModule = async () => cm;
   const parts = {};
   editor.modal = {
-    classList: { add() {}, remove() {}, toggle() {} },
+    classList: {
+      add: (name) => name === "hidden" && (parts.hidden = true),
+      remove: (name) => name === "hidden" && (parts.hidden = false),
+      toggle() {},
+    },
     querySelector: (selector) =>
       (parts[selector] ||= { textContent: "", replaceChildren() {}, classList: { toggle() {} } }),
   };
@@ -1112,5 +1127,186 @@ test("text typed while the other file loads is asked about before the old view g
     expect(old.destroyed).toBe(yes);
     expect(editor.current.path).toBe(yes ? "/w/b.md" : "/w/a.md");
     expect(editor.dirty).toBe(!yes);
+  }
+});
+
+// Holds back the reading of `path`; the returned function lets it go on.
+function holdRead(fake, path) {
+  let release;
+  fake.gate.slow[path] = new Promise((resolve) => (release = resolve));
+  return release;
+}
+
+test("text changed after Yes, while the other file loads, is asked about again", async () => {
+  for (const yes of [false, true]) {
+    const fake = handAnsweredEditor({ confirms: [true, yes] });
+    const { editor, questions } = fake;
+    await editor.open("/w/a.md");
+    const old = editor.view;
+    old.type("mine");
+    const release = holdRead(fake, "/w/b.md");
+    const opening = editor.open("/w/b.md");
+    old.type("mine and more");
+    release();
+    expect(await opening).toBe(yes);
+    expect(questions).toEqual([
+      { text: "Discard unsaved changes?", viewDestroyed: false },
+      { text: "Discard unsaved changes?", viewDestroyed: false },
+    ]);
+    expect(old.destroyed).toBe(yes);
+    expect(old.text).toBe("mine and more");
+    expect(editor.current.path).toBe(yes ? "/w/b.md" : "/w/a.md");
+    expect(editor.dirty).toBe(!yes);
+  }
+});
+
+test("text not changed after Yes is asked about only once, also when the other file loads slowly", async () => {
+  const fake = handAnsweredEditor({ confirms: [true] });
+  const { editor, questions } = fake;
+  await editor.open("/w/a.md");
+  editor.view.type("mine");
+  const release = holdRead(fake, "/w/b.md");
+  const opening = editor.open("/w/b.md");
+  await settle();
+  release();
+  expect(await opening).toBe(true);
+  expect(questions.length).toBe(1);
+  expect(editor.current.path).toBe("/w/b.md");
+});
+
+test("a file saved after Yes and typed into again is asked about again", async () => {
+  const fake = handAnsweredEditor({ confirms: [true, false] });
+  const { editor, questions, puts } = fake;
+  await editor.open("/w/a.md");
+  editor.view.type("mine");
+  const release = holdRead(fake, "/w/b.md");
+  const opening = editor.open("/w/b.md");
+  const saving = editor.save();
+  puts[0].answer(200, { mtimeMs: 200 });
+  await saving;
+  expect(editor.dirty).toBe(false);
+  editor.view.type("mine, second part");
+  release();
+  expect(await opening).toBe(false);
+  expect(questions.length).toBe(2);
+  expect(editor.view.text).toBe("mine, second part");
+  expect(editor.dirty).toBe(true);
+});
+
+test("a slow open does not replace the file a newer open shows", async () => {
+  const fake = handAnsweredEditor();
+  const { editor, questions, parts } = fake;
+  await editor.open("/w/a.md");
+  const release = holdRead(fake, "/w/b.md");
+  const slow = editor.open("/w/b.md");
+  expect(await editor.open("/w/c.md")).toBe(true);
+  const shown = editor.view;
+  shown.type("typed into c");
+  release();
+  expect(await slow).toBe(false);
+  expect(editor.view).toBe(shown);
+  expect(shown.destroyed).toBe(false);
+  expect(editor.current.path).toBe("/w/c.md");
+  expect(editor.dirty).toBe(true);
+  expect(parts[".file-editor-title"].textContent).toBe(editorTitleText("/w/c.md"));
+  expect(questions).toEqual([]);
+});
+
+test("a newer open that the person declined still cancels the older one", async () => {
+  const fake = handAnsweredEditor({ confirms: [false] });
+  const { editor, questions } = fake;
+  await editor.open("/w/a.md");
+  const release = holdRead(fake, "/w/b.md");
+  const slow = editor.open("/w/b.md");
+  editor.view.type("mine");
+  expect(await editor.open("/w/c.md")).toBe(false);
+  release();
+  expect(await slow).toBe(false);
+  expect(questions.length).toBe(1);
+  expect(editor.view.text).toBe("mine");
+  expect(editor.dirty).toBe(true);
+});
+
+test("a file that loads after the editor was closed does not show the window again", async () => {
+  const fake = handAnsweredEditor();
+  const { editor, parts } = fake;
+  await editor.open("/w/a.md");
+  expect(parts.hidden).toBe(false);
+  const release = holdRead(fake, "/w/b.md");
+  const opening = editor.open("/w/b.md");
+  editor.close();
+  release();
+  expect(await opening).toBe(false);
+  expect(parts.hidden).toBe(true);
+  expect(editor.view).toBe(null);
+  expect(editor.current).toBe(null);
+});
+
+test("a close() that closes nothing does not cancel the file that is loading", async () => {
+  // The person answered No to closing: the open file stays, and the pending one
+  // goes on as if close() had not been asked for.
+  const kept = handAnsweredEditor({ confirms: [false, true] });
+  await kept.editor.open("/w/a.md");
+  const releaseKept = holdRead(kept, "/w/b.md");
+  const opening = kept.editor.open("/w/b.md");
+  kept.editor.view.type("mine");
+  kept.editor.close();
+  releaseKept();
+  expect(await opening).toBe(true);
+  expect(kept.questions.length).toBe(2);
+  expect(kept.editor.current.path).toBe("/w/b.md");
+
+  // No file was open: the page also calls close() when a narrow window changes
+  // its size, and the first file must still appear.
+  const first = handAnsweredEditor();
+  const releaseFirst = holdRead(first, "/w/a.md");
+  const openingFirst = first.editor.open("/w/a.md");
+  first.editor.close();
+  releaseFirst();
+  expect(await openingFirst).toBe(true);
+  expect(first.editor.current.path).toBe("/w/a.md");
+});
+
+for (const [name, openEditor] of Object.entries(savingEditors)) {
+  test(`${name}: after a save whose answer cannot be read, the next save still sends the old file time`, async () => {
+    const fake = handAnsweredEditor();
+    const { view, save, dirty } = await openEditor(fake);
+    view.type("one");
+    const saving = save();
+    fake.puts[0].answerUnreadable();
+    expect(await saving).toBe(true);
+    expect(dirty()).toBe(false);
+    view.type("one two");
+    save();
+    expect(fake.puts[1].body).toEqual({ path: "/w/a.md", content: "one two", expectedMtimeMs: 100 });
+  });
+
+  test(`${name}: after a "keep mine" whose answer cannot be read, the next save still sends the old file time`, async () => {
+    const fake = handAnsweredEditor({ choices: [{ choice: "keep_mine" }] });
+    const { view, save } = await openEditor(fake);
+    view.type("one");
+    const saving = save();
+    fake.puts[0].answer(409, { reason: "mtime_conflict" });
+    while (fake.puts.length < 2) await settle();
+    fake.puts[1].answerUnreadable();
+    expect(await saving).toBe(true);
+    view.type("one two");
+    save();
+    expect(fake.puts[2].body).toEqual({ path: "/w/a.md", content: "one two", expectedMtimeMs: 100 });
+  });
+}
+
+test("a conflict outcome without a file time leaves the old time in place", async () => {
+  const { editor } = handAnsweredEditor();
+  await editor.open("/w/a.md");
+  const { view, current } = editor;
+  const hooks = { view, current, setDirty() {}, setStatus() {} };
+  for (const result of [
+    { outcome: "saved" },
+    { outcome: "took_disk", content: "theirs" },
+    { outcome: "saved_as", newPath: "/w/b.md", content: "theirs" },
+  ]) {
+    expect(editor.applyConflictResult(result, hooks)).toBe(true);
+    expect(current.mtimeMs).toBe(100);
   }
 });

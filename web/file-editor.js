@@ -354,6 +354,14 @@ function editorFailureText(payload, status, fallback) {
   return accessDenied?.describeAccessDenied?.(payload)?.text || payload?.error || fallback;
 }
 
+// Take the file time from an answer into the open file, only when the answer
+// has one (its body may not have been readable). Without a time the next save
+// would carry no check at all; with the old one the server refuses that save
+// as changed on disk, and the person is asked.
+function takeFileTime(current, mtimeMs) {
+  if (Number.isFinite(mtimeMs)) current.mtimeMs = mtimeMs;
+}
+
 // The modal's status after a save when more was typed than was written.
 const NEWER_TEXT_STATUS = "Saved. Newer text is not saved yet.";
 
@@ -380,6 +388,7 @@ class FileEditor {
     this.cm = null; // lazy-loaded vendored module
     this.current = null; // { path, mtimeMs }
     this.dirty = false;
+    this.openTurn = 0; // the number of the newest open(); close() moves it on
     this.lastSent = null; // { view, text } of the modal's last save request
     this.saveAskedFor = null; // the view the last save() was asked for
     this.savedStatusTimer = null;
@@ -608,20 +617,32 @@ class FileEditor {
   }
 
   // Show `path` in the modal. Returns true when the file is shown, and false
-  // when it is not (the person kept the unsaved text of the open file, or the
-  // load failed); then the editor is as it was before.
+  // when it is not: the person kept the unsaved text of the open file, the load
+  // failed, or a newer open() or a close() came while this one was loading. Then
+  // this call changed nothing in the editor.
   async open(path) {
-    const asked = this.dirty;
-    if (asked && !this.confirmDiscard()) return false;
+    const turn = ++this.openTurn;
+    let discardable = null; // the text the person agreed to discard
+    if (this.dirty) {
+      if (!this.confirmDiscard()) return false;
+      discardable = this.view?.state.doc.toString();
+    }
     const loaded = await this.loadFile(path);
     if (!loaded) return false;
     const { payload, headOriginal } = loaded;
 
     const cm = await this.ensureModule();
+    if (turn !== this.openTurn) return false;
     const modal = this.ensureModal();
 
-    // The open file can be edited while the other one loads.
-    if (this.dirty && !asked && !this.confirmDiscard()) return false;
+    // The open file can be edited while the other one loads. A Yes counts only
+    // for the text it was given for.
+    if (
+      this.dirty &&
+      this.view?.state.doc.toString() !== discardable &&
+      !this.confirmDiscard()
+    )
+      return false;
 
     this.view?.destroy();
     const mount = modal.querySelector(".file-editor-mount");
@@ -756,7 +777,7 @@ class FileEditor {
           return false;
         }
         // The file on disk is the sent text now, whatever was typed meanwhile.
-        current.mtimeMs = body.mtimeMs;
+        takeFileTime(current, body.mtimeMs);
         edited = view.state.doc.toString() !== sentText;
         autosave.notifySaved(true);
         // notifySaved stopped the timer the newer text had started. A closed
@@ -889,7 +910,7 @@ class FileEditor {
         return false;
       }
       // The file on disk is the sent text now, whatever was typed meanwhile.
-      current.mtimeMs = payload.mtimeMs;
+      takeFileTime(current, payload.mtimeMs);
       if (!isShown()) return true;
       const newerText = view.state.doc.toString() !== text;
       this.setDirty(newerText);
@@ -1166,7 +1187,7 @@ class FileEditor {
     };
     switch (result?.outcome) {
       case "saved":
-        current.mtimeMs = result.mtimeMs;
+        takeFileTime(current, result.mtimeMs);
         setDirty(false);
         setStatus(
           result.trashed
@@ -1176,7 +1197,7 @@ class FileEditor {
         return true;
       case "took_disk":
         replaceDoc(result.content);
-        current.mtimeMs = result.mtimeMs;
+        takeFileTime(current, result.mtimeMs);
         setDirty(false);
         setStatus("The editor now shows the version from disk.");
         return true;
@@ -1199,7 +1220,7 @@ class FileEditor {
         }
         if (typeof result.content === "string") {
           replaceDoc(result.content);
-          current.mtimeMs = result.mtimeMs;
+          takeFileTime(current, result.mtimeMs);
           setDirty(false);
           setStatus(
             `Your version was saved as "${newName}". This editor now shows the file from disk.`,
@@ -1221,6 +1242,9 @@ class FileEditor {
     if (this.dirty && !this.confirmDiscard()) {
       return;
     }
+    // A file that is still loading must not bring the closed window back. With
+    // no file open there is nothing to close, and the loading one goes on.
+    if (this.view) this.openTurn++;
     this.modal?.classList.add("hidden");
     this.view?.destroy();
     this.view = null;
