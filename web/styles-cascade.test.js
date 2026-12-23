@@ -1283,6 +1283,8 @@ test("the runs compared: a configuration is a card on a narrow Monitor, with con
   for (const control of ["compare-toggle", "compare-choice", "compared-reference"]) {
     expect({ control, height: at(`.host-monitor-${control}`, "height") }).toEqual({ control, height: "44px" });
   }
+  // The name of a record's figure can be wider than the screen: it breaks.
+  expect(at(".host-monitor-compare-choice", "white-space")).toBe("normal");
   for (const control of ["compare-name", "compared-open"]) {
     expect({ control, height: at(`.host-monitor-${control}`, "min-height") }).toEqual({ control, height: "44px" });
   }

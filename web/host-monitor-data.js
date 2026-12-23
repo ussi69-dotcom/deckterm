@@ -1571,8 +1571,48 @@
     return names.length < 2 ? names.join() : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
   }
 
+  // A run's own record (HostRunRecord): what the harness that started the run wrote of
+  // it, a warm-up or a measurement, with figures of its own. null: no record names this
+  // run; a server from before the records sends no field. All its words are text that a
+  // file gave: the page shows them and never reads them as markup.
+  const MEASURED = "measured";
+  // Three digits, as the other figures that are compared, with the sign of the others.
+  const recordNumber = (value) => `${value < 0 ? "−" : ""}${threeDigits(Math.abs(value))}`;
+  // "tokens_per_s" is "tokens per s".
+  const inWords = (name) => name.replaceAll("_", " ");
+  const markedText = ({ marks }) => (marks.length > 0 ? `marked: ${marks.join(", ")}` : "");
+  const axisOf = ({ record }) => record?.axis ?? null;
+  const axisValueOf = ({ record }) => record.value ?? NOT_REPORTED;
+
+  // Why a run does not count by its own record; null: it does, or it has none.
+  function whyNotByRecord({ record }) {
+    if (!record) return null;
+    if (!record.final) return "its record is not finished";
+    if (record.kind !== null && record.kind !== MEASURED) return `its record says "${record.kind}"`;
+    if (record.valid === null) return "its record does not say that it is valid";
+    if (!record.valid) return ["its record says not valid", record.why.join(", ")].filter(Boolean).join(": ");
+    return null;
+  }
+
+  // Everything a run's record says, in one sentence.
+  function recordText(run) {
+    const { record } = run;
+    const why = whyNotByRecord(run);
+    const parts = [
+      record.label,
+      axisOf(run) === null ? "" : `${axisOf(run)} ${axisValueOf(run)}${record.reference ? " (reference)" : ""}`,
+      why === null ? "it counts" : `not counted: ${why}`,
+      record.numbers.map(({ name, value }) => `${inWords(name)} ${recordNumber(value)}`).join(", "),
+      markedText(record),
+    ];
+    return `Its own record: ${parts.filter(Boolean).join("; ")}.`;
+  }
+
+  // The label its harness gave a run leads where the run is named.
+  const withLabel = ({ record }, name) => (record?.label ? `${record.label} · ${name}` : name);
+
   // Everything about a run, for its title and for a screen reader. full: also
-  // every figure of what its cards did.
+  // every figure of what its cards did, and all its record says.
   function runText(run, answer, range, { full = false } = {}) {
     const { state, length, began, firstSeen, ended } = runTimes(run, answer, range);
     const lasted = length === NOT_REPORTED ? "" : `, for ${length}`;
@@ -1582,7 +1622,10 @@
       unseen: `From ${began}, last seen ${ended}${lasted}, ended while nothing was read.`,
       unread: `From ${began}, last seen ${ended}${lasted}, nothing was read since.`,
     }[state];
-    const sentences = [`${holderText(run)} on ${listed(run.cards.map((index) => `GPU ${index}`))}.`, times];
+    const sentences = [`${withLabel(run, holderText(run))} on ${listed(run.cards.map((index) => `GPU ${index}`))}.`, times];
+    const notCounted = whyNotByRecord(run);
+    if (full && run.record) sentences.push(recordText(run));
+    else if (notCounted !== null) sentences.push(`Not counted: ${notCounted}.`);
     // Before the rest, which a line that is too long may lose.
     const used = usageText(run, { full });
     if (used) sentences.push(used);
@@ -1652,9 +1695,10 @@
   // ------------------------------------------------------- runs compared
 
   // The runs of one configuration side by side, and one configuration beside
-  // another (design: docs/plans/2026-12-23-host-monitor-compare-design.md). Every
-  // figure is of a run's steady part (HostRunSteady), which the server finds. What is
-  // told here was measured; nothing here says that a difference is proven.
+  // another (design: docs/plans/2026-12-23-host-monitor-compare-design.md). A figure is
+  // of a run's steady part (HostRunSteady), which the server finds, or one that the
+  // harness wrote into the run's own record. What is told here was measured; nothing
+  // here says that a difference is proven.
 
   // From so many counted runs on one of them can be apart from the rest, and from
   // so many on both sides it is said how two configurations lie to each other.
@@ -1673,7 +1717,8 @@
 
   // In what the difference of two values is told; of: null when it cannot be.
   const IN_PERCENT = {
-    of: (difference, base) => (base === 0 ? null : (difference / base) * 100),
+    // A base below 0 turns no difference around.
+    of: (difference, base) => (base === 0 ? null : (difference / Math.abs(base)) * 100),
     write: (value) => `${value.toFixed(1)} %`,
   };
   const IN_POINTS = {
@@ -1731,10 +1776,31 @@
     },
   };
 
+  // A number of the runs' records as a figure to compare. of: from a record, or null.
+  const recordFigure = (name) => ({
+    label: `${inWords(name)} (run record)`,
+    ofRecord: true,
+    unit: "",
+    write: recordNumber,
+    differences: IN_PERCENT,
+    of: ({ numbers }) => numbers.find((number) => number.name === name)?.value ?? null,
+  });
+  // The name of such a choice; none of COMPARED has a colon.
+  const recordChoice = (name) => `record:${name}`;
+
+  // A run's value of a figure, also of a run that does not count; null without one.
+  function valueIn(run, figure) {
+    const source = figure.ofRecord ? run.record : run.steady;
+    return source ? figure.of(source) : null;
+  }
+
   const NO_TOKENS_TEXT =
     "No run here has tokens per second for its steady part (that takes a steady part, and the engines' own figures read while it lasted): power and busy share alone do not say which configuration is faster.";
   const STEADY_TEXT =
     "Every figure is of a run's steady part: its longest stretch at working power, without the minutes at both ends.";
+  const OF_RECORD_TEXT =
+    "This figure is from each run's own record, written by the harness that started the run: it is of the harness's own measuring window, not of the steady part.";
+  const INCOMPLETE_TEXT = "Not every run record could be read or kept: a run may lack its own here.";
   const CHANCE_TEXT =
     "The runs show what was measured, not what is certain: with few runs a small difference can be chance.";
   const LONGER_TEXT = "Choose a longer range to compare more runs.";
@@ -1757,14 +1823,21 @@
 
   // Two runs with the same key are of the same configuration. null: its engine or
   // its model is not known, and it is compared with nothing. The values of a repeated
-  // name stay apart and in their order.
+  // name stay apart and in their order. What the run's harness varied is a part of it,
+  // which can be something the monitor does not see itself.
   function configurationKey(run) {
     if (!run.engine || !run.model) return null;
     const settings = listedSettings(run)
       .map(({ name, value }) => [name, value])
       .sort(([a], [b]) => (a === b ? 0 : a < b ? -1 : 1));
-    return JSON.stringify([run.engine, run.model, run.cards.length, labelOf(run), settings]);
+    const varied = axisOf(run) === null ? [] : [axisOf(run), run.record.value];
+    return JSON.stringify([run.engine, run.model, run.cards.length, labelOf(run), settings, ...varied]);
   }
+
+  // Configurations are compared within a model, and within an axis where their harness
+  // varied one: this names the group, for its table and for the reference chosen in it.
+  // Without an axis it is the model alone.
+  const groupKey = (model, axis) => (axis === null ? model : JSON.stringify([model, axis]));
 
   // Outside a container every process on the cards is a run of its own, so an engine
   // on two cards can be two of them.
@@ -1782,10 +1855,14 @@
   // Why a run does not count for a figure; null: it does.
   function whyNot({ run, state }, figure) {
     if (known(run.endedAtS) === null) return state === "running" ? "still running" : "no end seen yet";
+    if (figure.ofRecord && !run.record) return "no record";
+    const byRecord = whyNotByRecord(run);
+    if (byRecord !== null) return byRecord;
+    if (figure.ofRecord) return valueIn(run, figure) === null ? "figure not in its record" : null;
     if (!run.steady) return "no steady part";
     const read = { coveredS: figure.readS(run.steady), lengthS: run.steady.toS - run.steady.fromS };
     if (coveredText(read) !== "") return `read for ${partText(read)}`;
-    return read.coveredS === null || figure.of(run.steady) === null ? "figure not known" : null;
+    return read.coveredS === null || valueIn(run, figure) === null ? "figure not known" : null;
   }
 
   // "9 of 13 min, 14:02 to 14:11": how much of the run the figures are of, and when.
@@ -1820,27 +1897,31 @@
 
   // The first settings in which the configurations of one engine with this model
   // differ, and as many more as it takes to tell this one from each of the others.
-  // Those of another engine have other names and would all be "not set".
+  // Those of another engine have other names and would all be "not set". Among those
+  // of an axis the value on it comes last.
   function configurationLabel(configuration, others) {
     const alike = others.filter(({ run }) => run.engine === configuration.run.engine);
     const names = [...new Set(alike.flatMap(({ settings }) => [...settings.keys()]))];
     const differing = names.filter((name) => new Set(alike.map(({ settings }) => settings.get(name))).size > 1);
     const headOf = ({ run }) => [labelOf(run), run.engine, cardsText(run)].filter(Boolean).join(" · ");
     const head = headOf(configuration);
+    const varied = ({ run }) => (axisOf(run) === null ? "" : axisValueOf(run));
     // How many settings it takes until the other one differs; 0: it is this one.
     const neededFor = ({ settings }) => differing.findIndex((name) => settings.get(name) !== configuration.settings.get(name)) + 1;
-    const needed = alike.filter((other) => headOf(other) === head).map(neededFor);
+    const needed = alike
+      .filter((other) => headOf(other) === head && varied(other) === varied(configuration))
+      .map(neededFor);
     const told = differing
       .slice(0, Math.max(NAMED_SETTINGS, ...needed))
       .map((name) => `${name} ${configuration.settings.get(name) ?? "not set"}`);
     const more = differing.length - told.length;
     const text = [head, ...told].join(" · ");
-    return more > 0 ? `${text} and ${more} more` : text;
+    return [more > 0 ? `${text} and ${more} more` : text, varied(configuration)].filter(Boolean).join(" · ");
   }
 
   const cardsText = ({ cards }) => `${cards.length} ${cards.length === 1 ? "card" : "cards"}`;
 
-  // How a configuration stands against the reference of its model.
+  // How a configuration stands against the reference of its group.
   function againstText(own, reference, { differences }) {
     if (!reference) return "no run of the reference counts";
     const difference = differences.of(own.middle - reference.middle, reference.middle);
@@ -1856,9 +1937,9 @@
 
   // Everything the comparison shows, or null when there is nothing to compare and from
   // a server that knows no steady part.
-  //   figure: the one that was chosen, a name of COMPARED, or null; one that these runs
-  //   do not have gives way to the first they have;
-  //   references: model -> the key of the configuration that was chosen for it;
+  //   figure: the name of the choice that was made, or null; one that these runs do not
+  //   have gives way to the first they have;
+  //   references: a group's key -> that of the configuration that was chosen for it;
   //   range: { rangeS, fromS, toS, old } as the band is drawn with.
   function compareRuns(answer, { figure: wanted = null, references = new Map(), range }) {
     if (!runsOf(answer).some(({ steady }) => steady !== undefined)) return null;
@@ -1878,31 +1959,47 @@
     const compared = groups.flatMap(([, own]) => own);
 
     const tellTokens = compared.some(({ run }) => known(run.steady?.tokensOutPerS) !== null);
-    const names = Object.keys(COMPARED).filter((name) => tellTokens || !COMPARED[name].ofTokens);
-    const first = compared.some((entry) => whyNot(entry, COMPARED.tokens) === null) ? "tokens" : "power";
-    const chosen = names.includes(wanted) ? wanted : first;
-    const figure = COMPARED[chosen];
+    // What the harness measured itself comes first, by the oldest run that has it.
+    const numbers = entries.filter((entry) => compared.includes(entry)).flatMap(({ run }) => run.record?.numbers ?? []);
+    const recordNames = [...new Set(numbers.map(({ name }) => name))];
+    const figures = new Map([
+      ...recordNames.map((name) => [recordChoice(name), recordFigure(name)]),
+      ...Object.entries(COMPARED).filter(([, { ofTokens }]) => tellTokens || !ofTokens),
+    ]);
+    const counts = (name) => compared.some((entry) => whyNot(entry, figures.get(name)) === null);
+    const usual = tellTokens && counts("tokens") ? "tokens" : "power";
+    const chosen = figures.has(wanted) ? wanted : (recordNames.map(recordChoice).find(counts) ?? usual);
+    const figure = figures.get(chosen);
     const withUnit = (value) => `${figure.write(value)}${figure.unit}`;
 
     const configurations = groups.map(([key, own]) => {
       const list = own.map((entry) => {
         const why = whyNot(entry, figure);
-        return { ...entry, why, value: entry.run.steady ? figure.of(entry.run.steady) : null };
+        return { ...entry, why, value: valueIn(entry.run, figure) };
       });
       const values = list.filter(({ why }) => why === null).map(({ value }) => value).sort((a, b) => a - b);
       const statistics = values.length > 0 ? statisticsOf(values, figure.differences) : null;
       return { key, run: own[0].run, settings: settingsOf(own[0].run), list, statistics };
     });
 
-    const models = [...new Set(configurations.map(({ run }) => run.model))].map((model) => {
-      const own = configurations.filter(({ run }) => run.model === model);
-      const reference = own.find(({ key }) => key === references.get(model)) ?? own[0];
+    // Of each model the runs without an axis, then those of one axis after the other.
+    const parted = [...new Set(configurations.map(({ run }) => run.model))].flatMap((model) => {
+      const axes = [...new Set(configurations.filter(({ run }) => run.model === model).map(({ run }) => axisOf(run)))];
+      return [...axes.filter((axis) => axis === null), ...axes.filter((axis) => axis !== null)].map((axis) => ({ model, axis }));
+    });
+    const models = parted.map(({ model, axis }) => {
+      const own = configurations.filter(({ run }) => run.model === model && axisOf(run) === axis);
+      const key = groupKey(model, axis);
+      const saidToBe = ({ list }) => list.some(({ run }) => run.record?.reference);
+      const reference = own.find((configuration) => configuration.key === references.get(key)) ?? own.find(saidToBe) ?? own[0];
       const counted = own.flatMap(({ statistics }) => statistics ?? []);
       const [least, most] = [Math.min(...counted.map(({ lowest }) => lowest)), Math.max(...counted.map(({ highest }) => highest))];
       // Values that are all the same stand in the middle.
       const placeOf = (value) => (most > least ? Math.round(((value - least) / (most - least)) * 100_000) / 1000 : 50);
       return {
+        key,
         model,
+        axis,
         // The two ends of the strips' one scale.
         scale: counted.length > 0 ? [withUnit(least), withUnit(most)] : null,
         configurations: own.map((configuration) => {
@@ -1917,7 +2014,14 @@
           return {
             key,
             label: configurationLabel(configuration, own),
-            title: [labelOf(run), run.engine, model, cardsText(run), ...[...settings].map((pair) => pair.join(" "))].filter(Boolean).join(" · "),
+            title: [
+              labelOf(run),
+              run.engine,
+              model,
+              cardsText(run),
+              ...[...settings].map((pair) => pair.join(" ")),
+              axis === null ? "" : `${axis} ${axisValueOf(run)}`,
+            ].filter(Boolean).join(" · "),
             settings: [...settings].map(([name, value]) => ({ name, value })),
             isReference,
             runs: count === ended ? String(count) : `${count} of ${ended}`,
@@ -1937,6 +2041,7 @@
             runKeys: list.map((entry) => entry.key),
             list: list.map((entry) => ({
               key: entry.key,
+              label: entry.run.record?.label ?? NOT_REPORTED,
               cards: entry.run.cards.map(namedCard),
               started: runTimes(entry.run, answer, range).began,
               figure: entry.value === null ? NOT_REPORTED : withUnit(entry.value),
@@ -1948,6 +2053,7 @@
                 entry.run.endedUnseen ? "end not seen" : "",
                 // The server knows the whole record, this answer only the runs of the range.
                 entry.run.steady?.shared === true ? "shared a card" : "",
+                entry.run.record ? markedText(entry.run.record) : "",
               ].filter(Boolean).join("; "),
               // What the band says of it.
               text: runText(entry.run, answer, range),
@@ -1959,24 +2065,31 @@
 
     const unnamed = entries.filter((entry) => entry.same === null && hasEnded(entry)).length;
     const labelled = compared.some(({ run }) => labelOf(run) !== "");
+    const varied = compared.some(({ run }) => axisOf(run) !== null);
+    const by = `${labelled ? "label, " : ""}engine, model, number of cards`;
     const alone = configurations.every(({ statistics }) => (statistics?.count ?? 0) < 2);
     const count = configurations.length;
     return {
       line: `Runs compared (${count} ${count === 1 ? "configuration" : "configurations"})`,
       figure: chosen,
-      choices: names.map((name) => ({ name, label: COMPARED[name].label })),
+      choices: [...figures].map(([name, { label }]) => ({ name, label })),
+      // Whether a run here has a record of its own, and so a label.
+      recorded: compared.some(({ run }) => Boolean(run.record)),
       models,
       sentences: [
         alone && range.rangeS < RANGES.at(-1).seconds ? LONGER_TEXT : "",
-        STEADY_TEXT,
+        figure.ofRecord ? OF_RECORD_TEXT : STEADY_TEXT,
         CHANCE_TEXT,
-        tellTokens || count === 0 ? "" : NO_TOKENS_TEXT,
+        tellTokens || count === 0 || recordNames.length > 0 ? "" : NO_TOKENS_TEXT,
+        answer.records?.incomplete ? INCOMPLETE_TEXT : "",
         parts.size > 0
           ? `${parts.size} runs were left out: they ran at the same time with the same settings and look like parts of one engine.`
           : "",
         unnamed === 1 ? "1 ended run was left out: its engine or model is not known." : "",
         unnamed > 1 ? `${unnamed} ended runs were left out: their engine or model is not known.` : "",
-        `Runs are put together by ${labelled ? "label, " : ""}engine, model, number of cards and the settings listed here. Other flags, environment variables, the engine's version and the load are not seen: runs that differ only in those count as the same.`,
+        varied
+          ? `Runs are put together by ${by}, the settings listed here, and the axis and value of their records. Other flags and environment variables are seen only where a record names them, the engine's version and the load not at all: runs that differ only in what is not seen count as the same.`
+          : `Runs are put together by ${by} and the settings listed here. Other flags, environment variables, the engine's version and the load are not seen: runs that differ only in those count as the same.`,
       ].filter(Boolean),
     };
   }
@@ -2170,7 +2283,7 @@
         const { state, length, began, ended } = runTimes(run, answer, range);
         return {
           key: runKey(run),
-          who: holderName(run),
+          who: withLabel(run, holderName(run)),
           model: run.model || NOT_REPORTED,
           cards: run.cards.map(namedCard),
           started: began,
@@ -2548,6 +2661,7 @@
     valueAt,
     valueNow,
     watchLine,
+    whyNotByRecord,
   };
 
   if (typeof window !== "undefined") {

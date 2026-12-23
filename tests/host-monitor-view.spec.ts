@@ -237,6 +237,22 @@ type Steady = {
   shared: boolean;
 };
 
+// What a harness wrote of a run it started, and when the server read such records. Not
+// sent by a server from before them; null where they are not read.
+type RunRecord = {
+  label: string | null;
+  kind: string | null;
+  final: boolean;
+  valid: boolean | null;
+  why: string[];
+  marks: string[];
+  axis: string | null;
+  value: string | null;
+  reference: boolean;
+  numbers: { name: string; value: number }[];
+};
+type RunRecords = { readAtS: number | null; incomplete: boolean };
+
 const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
   const at = (share: number) => Math.round(endS - (1 - share) * rangeS);
   const run = (id: string, cards: number[], from: number, to: number | null) => ({
@@ -260,6 +276,7 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
     // Not sent by a server from before these figures.
     usage: undefined as Usage | null | undefined,
     steady: undefined as Steady | null | undefined,
+    record: undefined as RunRecord | null | undefined,
   });
   return {
     fromS: endS - rangeS,
@@ -272,6 +289,7 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
     ],
     truncated: false,
     unknown: [{ fromS: at(0.5), toS: at(0.6) }],
+    records: undefined as RunRecords | null | undefined,
   };
 };
 
@@ -311,6 +329,33 @@ const exampleTrials = (rates: (number | null)[] = MIXED_RATES, change = (trials:
       };
     });
     return { ...answer, runs: change(trials).filter(({ endedAtS }) => endedAtS! > answer.fromS), unknown: [] };
+  };
+};
+
+// A series of a harness that varied one thing: a warm-up and two runs on 32, and two on
+// 16, where nothing was changed. The settings the monitor sees are the same for all.
+// more: what a test changes in every record.
+const RECORDED_RATES = [100, 440, 400, 444, 404];
+const exampleRecorded = (more: Partial<RunRecord> = {}) => {
+  const labels = ["warm-up", "32-01", "16-01", "32-02", "16-02"];
+  const trials = exampleTrials(RECORDED_RATES.map(() => null), (all) =>
+    all.map((trial, i) => {
+      const reference = labels[i].startsWith("16");
+      return {
+        ...trial,
+        settings: [],
+        record: {
+          label: labels[i], kind: i === 0 ? "warm-up" : "measured", final: true, valid: true, why: [], marks: [],
+          axis: "batch-size", value: reference ? "16" : "32", reference,
+          numbers: [{ name: "tokens_per_s", value: RECORDED_RATES[i] }, { name: "first_token_s", value: 0.4 }],
+          ...more,
+        },
+      };
+    }),
+  );
+  return (rangeS: number) => {
+    const answer = trials(rangeS);
+    return { ...answer, records: { readAtS: answer.toS - 20, incomplete: false } };
   };
 };
 
@@ -993,6 +1038,72 @@ test.describe("the Monitor", () => {
           "No run here has tokens per second for its steady part (that takes a steady part, and the engines' own figures read while it lasted): power and busy share alone do not say which configuration is faster.",
         );
         await expect(cell(page, 0, "middle")).toHaveText("1,004 W");
+      });
+
+      test("the runs' own records: a table for what was varied, with the harness's figure first and a label per run", async ({ page }) => {
+        runs = exampleRecorded();
+        await openComparison(page);
+        const name = "example-org/example-model-70b · batch-size";
+        await expect(surface(page).getByRole("table", { name: `Runs compared, ${name}` })).toBeVisible();
+        await expect(compare(page).locator(".host-monitor-compare-model-name")).toHaveText([name]);
+        const choice = compare(page).getByRole("radiogroup", { name: "What is compared" });
+        await expect(choice.getByRole("radio")).toHaveText([
+          "tokens per s (run record)", "first token s (run record)", "Mean power", "Busy", "Hottest",
+        ]);
+        await expect(choice.getByRole("radio").first()).toBeChecked();
+        const told = async (row: number) =>
+          Promise.all(["who", "runs", "middle", "range", "spread", "against"].map((part) => cell(page, row, part).innerText()));
+        expect(await told(0)).toEqual(["vLLM · 2 cards · 32", "2 of 3", "442", "440 to 444", "0.9 %", "+10.0 %, too few runs to say more"]);
+        expect(await told(1)).toEqual(["vLLM · 2 cards · 16", "2", "402", "400 to 404", "1.0 %", "reference"]);
+        await expect(compare(page)).toContainText("This figure is from each run's own record, written by the harness that started the run");
+        await expect(compare(page)).toContainText("the axis and value of their records");
+        await expect(compare(page)).not.toContainText("No run here has tokens per second");
+
+        // The warm-up stays in the list and says why it does not count, for every figure.
+        await configurations(page).first().getByRole("button").click();
+        const trials = compare(page).locator(".host-monitor-compared-run");
+        await expect(compare(page).getByRole("columnheader", { name: "Label" })).toBeVisible();
+        await expect(trials.locator('[data-part="label"]')).toHaveText(["warm-up", "32-01", "32-02"]);
+        await expect(trials.first().locator('[data-part="said"]')).toHaveText('not counted: its record says "warm-up"');
+        await choice.getByRole("radio", { name: "Mean power" }).click();
+        await expect(cell(page, 0, "runs")).toHaveText("2 of 3");
+        await expect(cell(page, 0, "middle")).toHaveText("1,002 W");
+        await expect(trials.first().locator('[data-part="said"]')).toHaveText('not counted: its record says "warm-up"');
+        await expect(compare(page)).toContainText("Every figure is of a run's steady part");
+
+        // The head stands over its column.
+        const left = async (locator: ReturnType<typeof compare>) => (await locator.boundingBox())!.x;
+        for (const part of ["label", "cards", "figure", "steady"]) {
+          const head = compare(page).locator(`.host-monitor-compared-head [data-part="${part}"]`);
+          expect(Math.abs((await left(head)) - (await left(trials.first().locator(`[data-part="${part}"]`))))).toBeLessThan(1);
+        }
+        const view = surface(page).locator(".host-monitor-view");
+        expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+      });
+
+      test("the list of runs shows a run's label, and its title all its record says", async ({ page }) => {
+        runs = exampleRecorded();
+        await openComparison(page);
+        await surface(page).getByRole("button", { name: "Earlier runs (5)" }).click();
+        const rows = surface(page).locator(".host-monitor-earlier-run");
+        await expect(rows.locator('[data-part="who"]')).toHaveText(["16-02 · vLLM", "32-02 · vLLM", "16-01 · vLLM", "32-01 · vLLM", "warm-up · vLLM"]);
+        await expect(rows.first()).toHaveAttribute("title", /Its own record: 16-02; batch-size 16 \(reference\); it counts; tokens per s 404, first token s 0\.4\./);
+        await expect(lane(page).first()).toHaveAttribute("title", /^warm-up · vLLM · .*Not counted: its record says "warm-up"\.$/);
+      });
+
+      test("a server that reads no records: the comparison and the list are as they were", async ({ page }) => {
+        const trials = exampleTrials(MIXED_RATES, (all) => all.map((trial) => ({ ...trial, record: null })));
+        runs = (rangeS) => ({ ...trials(rangeS), records: null });
+        await openComparison(page);
+        await expect(compare(page).locator(".host-monitor-compare-model-name")).toHaveText(["example-org/example-model-70b"]);
+        await expect(compare(page).getByRole("radio")).toHaveText(["Tokens per second", "Tokens per Wh", "Mean power", "Busy", "Hottest"]);
+        await configurations(page).first().getByRole("button").click();
+        await expect(compare(page).locator(".host-monitor-compared-run")).toHaveCount(5);
+        await expect(compare(page).getByRole("columnheader", { name: "Steady part" })).toBeVisible();
+        await expect(compare(page).getByRole("columnheader", { name: "Label" })).toHaveCount(0);
+        await expect(compare(page)).toContainText("Other flags, environment variables, the engine's version and the load are not seen");
+        await surface(page).getByRole("button", { name: "Earlier runs (10)" }).click();
+        await expect(surface(page).locator('.host-monitor-earlier-run [data-part="who"]').first()).toHaveText("vLLM");
       });
 
       test("from a configuration to a run's row by keyboard", async ({ page }) => {
@@ -1966,6 +2077,47 @@ test.describe("the Monitor", () => {
 
       const heights = await compare.getByRole("button").or(compare.getByRole("radio")).evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
       expect(Math.min(...heights)).toBeGreaterThanOrEqual(44);
+    });
+
+    test("the runs' own records keep inside the screen, however long their words are", async ({ page }) => {
+      // As long as the server lets them be, and with no place to break.
+      const long = (length: number) => "x".repeat(length);
+      runs = exampleRecorded({
+        label: long(80), axis: long(60), marks: [long(160)],
+        numbers: [{ name: long(40), value: 1234.5 }, { name: "tokens_per_s", value: 400 }],
+      });
+      await open(page);
+      await openToolsSheet(page);
+      await page.locator("#tools-sheet-monitor").tap();
+      await surface(page).locator(".host-monitor-range-menu").selectOption("21600");
+      await surface(page).getByRole("button", { name: "Runs compared (2 configurations)" }).tap();
+      const compare = surface(page).locator(".host-monitor-compare");
+      const cards = compare.locator(".host-monitor-compare-row");
+      await expect(cards).toHaveCount(2);
+      await cards.first().getByRole("button").tap();
+      await expect(compare.locator('.host-monitor-compared-run [data-part="label"]')).toHaveCount(3);
+      await surface(page).getByRole("button", { name: "Earlier runs (5)" }).tap();
+      const right = await surface(page)
+        .locator(
+          ".host-monitor-compare-choice, .host-monitor-compare-model-name, .host-monitor-compare-row > *, .host-monitor-compared-run > *, .host-monitor-compare-sentence, .host-monitor-earlier-run > *",
+        )
+        .evaluateAll((els) =>
+          els.map((el) => {
+            // The words too, which can be wider than their place.
+            const words = document.createRange();
+            words.selectNodeContents(el);
+            return Math.max(el.getBoundingClientRect().right, words.getBoundingClientRect().right);
+          }),
+        );
+      expect(right.length).toBeGreaterThan(40);
+      expect(Math.max(...right)).toBeLessThanOrEqual(390);
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+
+      // Two lines of a long name are inside a button that a finger can press.
+      const radio = compare.getByRole("radio").first();
+      const [inside, height] = await radio.evaluate((el) => [el.scrollHeight <= el.clientHeight + 1, el.getBoundingClientRect().height]);
+      expect([inside, height]).toEqual([true, 44]);
     });
 
     test("the server's health: the table and the charts one below the other inside the screen", async ({ page }) => {

@@ -207,7 +207,7 @@ test("the Monitor has its lines, and What's what leaves out what is not offered"
   expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
   expect(describePaletteAction("open-monitor")).toBe(text);
   // The panels that are named say what is found there.
-  expect(PANEL_INTROS.monitor).toMatch(/compare under Runs/);
+  expect(PANEL_INTROS.monitor).toMatch(/runs and their own records compare under Runs/);
   expect(PANEL_INTROS.monitor).toMatch(/under Events/);
   expect(PANEL_INTROS.monitor).toMatch(/Server health/);
   expect(text).toMatch(/health/);

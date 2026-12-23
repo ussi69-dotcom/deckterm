@@ -6268,6 +6268,7 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: var(--space-1) 0 0;
   color: var(--muted);
   line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 
 .host-monitor-run-band:focus-visible {
@@ -6345,6 +6346,7 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 
   .host-monitor-earlier-table td {
+    overflow-wrap: anywhere;
     white-space: normal;
   }
 
@@ -6386,10 +6388,11 @@ body.touch-input-mode .xterm .composition-view.active {
 
 /* ===== HOST MONITOR: runs compared (web/host-monitor-view.js) =====
    Behind a line between the band and the earlier runs: the choice of the figure,
-   and per model a table of its configurations, below it the runs of the one that is
-   opened. The strip has a neutral colour: a card's colour means a card. From 720 to
-   899 px a configuration's name has a line of its own; below that each configuration,
-   and each of its runs, is a card. */
+   and per model, or per axis of one, a table of its configurations, below it the runs
+   of the one that is opened, with their labels where they have records of their own.
+   The strip has a neutral colour: a card's colour means a card. From 720 to 899 px a
+   configuration's name has a line of its own; below that each configuration, and each
+   of its runs, is a card. */
 .host-monitor-compare {
   padding: var(--space-2) var(--space-3) var(--space-3);
   border-top: 1px solid var(--border);
@@ -6652,6 +6655,12 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 }
 
+@container host-monitor (min-width: 720px) {
+  .host-monitor-compared-table[data-labels="true"] :is(.host-monitor-compared-names, .host-monitor-compared-run) {
+    grid-template-columns: 120px minmax(0, 0.8fr) 116px 96px minmax(0, 1.2fr) minmax(0, 1fr);
+  }
+}
+
 @container host-monitor (min-width: 720px) and (max-width: 899px) {
   .host-monitor-compare-names,
   .host-monitor-compare-row {
@@ -6729,6 +6738,15 @@ body.touch-input-mode .xterm .composition-view.active {
   .host-monitor-compared-reference {
     height: 44px;
     font-size: var(--type-small-size);
+  }
+
+  /* A record's figure can have a name that is wider than the screen: it takes two
+     lines, for which a finger's height has room. */
+  .host-monitor-compare-choice {
+    max-width: 100%;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+    white-space: normal;
   }
 
   .host-monitor-compare-name,

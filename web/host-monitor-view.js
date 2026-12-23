@@ -134,6 +134,8 @@
   // And for the runs of the one that is opened. The figure's name is the choice's.
   const COMPARED_COLUMNS = [
     ["started", "Started"],
+    // Only when a run has a record of its own, which its harness wrote.
+    ["label", "Label"],
     ["cards", "Cards"],
     ["figure", ""],
     ["steady", "Steady part"],
@@ -269,8 +271,8 @@
     let noEvents = fetchEvents === null;
     // And for the energy.
     let noEnergy = fetchEnergy === null;
-    // The configuration that was chosen as the reference of a model: model -> key.
-    // Also kept until the page is loaded anew.
+    // The configuration that was chosen as the reference of a group, which is a model or
+    // an axis of one: the group's key -> its own. Also kept until the page is loaded anew.
     const references = new Map();
     let pollTimer = null;
     // The pause the waiting timer was set with.
@@ -1224,7 +1226,7 @@
     }
 
     // The configurations beside each other, behind a line that opens them: the choice
-    // of the figure, a table per model and what is to be said of them.
+    // of the figure, a table per group and what is to be said of them.
     function buildCompare() {
       ui.compareToggle = button("compare-toggle", "", () => {
         compareOpen = !compareOpen;
@@ -1242,16 +1244,18 @@
       return [ui.compareToggle, ui.compare];
     }
 
-    // A model's table, and below it the one of its configurations that is opened.
-    function buildComparedModel(model) {
+    // The table of a group, a model or an axis of one, and below it the one of its
+    // configurations that is opened.
+    function buildComparedModel({ key, model, axis }) {
+      const name = axis === null ? model : `${model} · ${axis}`;
       const el = element("section", "compare-model");
-      const { table, list, heads } = buildTable("compare", "compare-cell", `Runs compared, ${model}`, COMPARE_COLUMNS);
+      const { table, list, heads } = buildTable("compare", "compare-cell", `Runs compared, ${name}`, COMPARE_COLUMNS);
       const scale = buildScaleEnds();
       heads.strip.append(scale.el);
       // The cells beside it say the same in words.
       heads.strip.setAttribute("aria-hidden", "true");
-      const opened = buildOpened(model);
-      el.append(element("h4", "compare-model-name", model), table, opened.el);
+      const opened = buildOpened(key);
+      el.append(element("h4", "compare-model-name", name), table, opened.el);
       return { el, list, scale, opened, rows: new Map() };
     }
 
@@ -1262,7 +1266,8 @@
       return { el, ends };
     }
 
-    function buildOpened(model) {
+    // group: the key of the group it stands under.
+    function buildOpened(group) {
       const el = element("div", "compared");
       ui.openedCount += 1;
       el.id = `host-monitor-compared-${ui.openedCount}`;
@@ -1271,7 +1276,7 @@
       const settings = element("div", "compared-settings");
       const none = element("p", "compared-none", "No settings were recorded.");
       const reference = button("compared-reference", "", () => {
-        references.set(model, openedConfiguration);
+        references.set(group, openedConfiguration);
         drawRuns();
       });
       const { table, list, heads } = buildTable("compared", "compared-cell", "", COMPARED_COLUMNS);
@@ -1370,7 +1375,7 @@
         runTexts: new Map(),
         runsSentence: RUNS_SENTENCE,
         // What the comparison shows; null: there is none. Its radio buttons and the
-        // figures they are for, its tables by model, its sentences, the runs of each
+        // figures they are for, its tables by group, its sentences, the runs of each
         // configuration by its key, and how many parts for an opened one were built.
         compared: null,
         compareButtons: [],
@@ -2154,8 +2159,9 @@
       write(ui.compareToggleText, compared.line);
       drawCompareChoice(compared);
       const figure = compared.choices.find(({ name }) => name === compared.figure).label;
-      const shown = arrange(ui.compareModels, ui.comparedModels, models.map(({ model }) => model), buildComparedModel);
-      models.forEach((model, place) => drawComparedModel(shown[place], model, figure));
+      const groups = new Map(models.map((group) => [group.key, group]));
+      const shown = arrange(ui.compareModels, ui.comparedModels, [...groups.keys()], (key) => buildComparedModel(groups.get(key)));
+      models.forEach((group, place) => drawComparedModel(shown[place], group, { figure, labels: compared.recorded }));
       const { sentences } = compared;
       const lines = arrange(ui.compareSentences, ui.sentences, [...sentences.keys()], () => ({ el: element("p", "compare-sentence") }));
       sentences.forEach((text, place) => write(lines[place].el, text));
@@ -2189,7 +2195,8 @@
       ui.compareButtons[names.indexOf(next)].focus({ preventScroll: true });
     }
 
-    function drawComparedModel(shown, { scale, configurations }, figure) {
+    // said: the figure's name, and whether the runs have labels.
+    function drawComparedModel(shown, { scale, configurations }, said) {
       drawScaleEnds(shown.scale, scale);
       const rows = arrange(shown.list, shown.rows, configurations.map(({ key }) => key), (key) => buildConfiguration(key, shown.opened.el.id));
       configurations.forEach((configuration, place) => {
@@ -2204,7 +2211,7 @@
       });
       const opened = configurations.find(({ key }) => key === openedConfiguration);
       shown.opened.el.hidden = !opened;
-      if (opened) drawOpened(shown.opened, opened, figure);
+      if (opened) drawOpened(shown.opened, opened, said);
     }
 
     function drawScaleEnds({ el, ends }, scale) {
@@ -2253,7 +2260,7 @@
       });
     }
 
-    function drawOpened(shown, { label, settings, isReference, list }, figure) {
+    function drawOpened(shown, { label, settings, isReference, list }, { figure, labels }) {
       shown.el.setAttribute("aria-label", label);
       shown.table.setAttribute("aria-label", `Runs of ${label}`);
       write(shown.title, label);
@@ -2263,12 +2270,15 @@
       write(shown.reference, isReference ? "This is the reference" : "Compare against this");
       shown.reference.setAttribute("aria-disabled", String(isReference));
       write(shown.heads.figure, figure);
+      shown.table.dataset.labels = String(labels);
+      shown.heads.label.hidden = !labels;
       const rows = arrange(shown.list, shown.rows, list.map(({ key }) => key), buildComparedRun);
       list.forEach((run, place) => {
         const row = rows[place];
         write(row.open, run.started);
         row.open.title = run.text;
-        for (const part of ["figure", "steady", "said"]) write(row[part], run[part]);
+        for (const part of ["label", "figure", "steady", "said"]) write(row[part], run[part]);
+        row.label.hidden = !labels;
         row.said.hidden = run.said === "";
         row.figure.dataset.label = figure;
         drawRunCards(row, run.cards, "compared-card");

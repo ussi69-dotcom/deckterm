@@ -59,6 +59,7 @@ import {
   valueAt,
   valueNow,
   watchLine,
+  whyNotByRecord,
 } from "./host-monitor-data";
 
 const GIB = 1024 * 1024 * 1024;
@@ -855,6 +856,20 @@ const run = (overrides = {}) => ({
   endedAtS: at(14, 24),
   endedUnseen: false,
   peakMemoryBytes: 41 * GIB,
+  ...overrides,
+});
+// What a harness wrote of a run it started.
+const recordOf = (overrides = {}) => ({
+  label: "16-02",
+  kind: "measured",
+  final: true,
+  valid: true,
+  why: [],
+  marks: [],
+  axis: "batch-size",
+  value: "16",
+  reference: false,
+  numbers: [{ name: "tokens_per_s", value: 1840 }, { name: "first_token_s", value: 0.4217 }],
   ...overrides,
 });
 const answerOf = (runs, overrides = {}) => ({ fromS: FROM_S, toS: TO_S, runs, truncated: false, unknown: [], ...overrides });
@@ -2909,6 +2924,59 @@ describe("energy over time", () => {
   });
 });
 
+describe("a run's own record", () => {
+  const RECORDS = { records: { readAtS: TO_S - 20, incomplete: false } };
+  const rowOf = (record, more = {}) => runRows(answerOf([run({ record, ...more })], RECORDS), { rangeS: 900 })[0];
+  const NAMED = "vLLM · example-org/example-model-70b on GPU 0. From 14:18:00 to 14:24:00, for 6 min.";
+
+  test("whether a run counts by it, and the words when it does not", () => {
+    const why = (overrides) => whyNotByRecord(run({ record: recordOf(overrides) }));
+    expect([why(), why({ kind: null })]).toEqual([null, null]);
+    expect(why({ final: false, valid: null, kind: "warm-up" })).toBe("its record is not finished");
+    expect(why({ kind: "warm-up" })).toBe('its record says "warm-up"');
+    expect(why({ valid: false })).toBe("its record says not valid");
+    expect(why({ valid: false, why: ["two requests failed", "too short"] })).toBe("its record says not valid: two requests failed, too short");
+    expect(why({ valid: null })).toBe("its record does not say that it is valid");
+  });
+
+  test("a run without one is not judged by it, whatever the server is", () => {
+    expect([whyNotByRecord(run()), whyNotByRecord(run({ record: null }))]).toEqual([null, null]);
+  });
+
+  test("the label leads where the run is named", () => {
+    const { who, line, text } = rowOf(recordOf());
+    expect(who).toBe("16-02 · vLLM");
+    expect(line).toBe(`16-02 · ${NAMED}`);
+    expect(text).toStartWith(`16-02 · ${NAMED} `);
+    expect(bandOf([run({ record: recordOf() })], RECORDS).lanes[0].segments[0].text).toBe(`16-02 · ${NAMED}`);
+  });
+
+  test("a run that does not count says so in a few words", () => {
+    expect(rowOf(recordOf({ label: "warm-up", kind: "warm-up" })).line).toBe(`warm-up · ${NAMED} Not counted: its record says "warm-up".`);
+    expect(rowOf(recordOf({ label: null, final: false })).line).toBe(`${NAMED} Not counted: its record is not finished.`);
+  });
+
+  test("the full text has one sentence with everything the record says", () => {
+    const { text } = rowOf(recordOf({ reference: true, marks: ["one request was repeated", "short queue"] }));
+    expect(text).toBe(
+      `16-02 · ${NAMED} Its own record: 16-02; batch-size 16 (reference); it counts; tokens per s 1,840, first token s 0.422; marked: one request was repeated, short queue.`,
+    );
+    expect(rowOf(recordOf({ label: "warm-up", kind: "warm-up", axis: null, value: null, numbers: [] })).text).toBe(
+      `warm-up · ${NAMED} Its own record: warm-up; not counted: its record says "warm-up".`,
+    );
+    // A value the harness did not give is not known, and a number below nothing keeps its sign.
+    expect(rowOf(recordOf({ label: null, value: null, numbers: [{ name: "drift", value: -1234.5 }] })).text).toBe(
+      `${NAMED} Its own record: batch-size n/a; it counts; drift −1,235.`,
+    );
+  });
+
+  test("without one everything reads as before", () => {
+    const { record: _, ...before } = { ...rowOf(undefined) };
+    expect(rowOf(null)).toEqual(before);
+    expect([before.who, before.line, before.text]).toEqual(["vLLM", NAMED, NAMED]);
+  });
+});
+
 describe("runs compared", () => {
   const MIN = 60;
   const BASE_S = at(8, 0);
@@ -3409,6 +3477,209 @@ describe("runs compared", () => {
       expect(compare([trial(0), trial(1, null), trial(2, {}, other)]).sentences).toContain(LONGER);
       expect(compare([trial(0), trial(1), trial(2, {}, other)]).sentences).not.toContain(LONGER);
       expect(compare([trial(0)], { range: { ...DAY, rangeS: 30 * 86_400 } }).sentences).not.toContain(LONGER);
+    });
+  });
+
+  describe("with the runs' own records", () => {
+    // A run of a harness: the i-th, on this value of its axis, with this many tokens per second.
+    const recorded = (i, value, rate, overrides = {}, more = {}) =>
+      trial(i, {}, {
+        record: recordOf({ label: `${value}-0${i}`, value, numbers: [{ name: "tokens_per_s", value: rate }, { name: "first_token_s", value: 0.4 }], ...overrides }),
+        ...more,
+      });
+    const records = { readAtS: TO_S - 20, incomplete: false };
+    const comparing = (runs, options = {}) => compare(runs, { records, ...options });
+    const FIGURE = "record:tokens_per_s";
+    const SERIES = [recorded(0, "16", 1000), recorded(1, "8", 900, { reference: true }), recorded(2, "16", 1020), recorded(3, "8", 920, { reference: true })];
+
+    describe("the same configuration", () => {
+      const key = (record) => configurationKey(trial(0, {}, { record }));
+
+      test("another axis or another value on it is another configuration", () => {
+        const keys = [key(null), key(recordOf()), key(recordOf({ value: "32" })), key(recordOf({ axis: "queue-depth" })), key(recordOf({ value: null }))];
+        expect(new Set(keys).size).toBe(keys.length);
+      });
+
+      test("runs without an axis stay together, and nothing else of a record splits", () => {
+        const none = recordOf({ axis: null, value: null });
+        expect(new Set([key(undefined), key(null), key(none), key({ ...none, label: "else", kind: "warm-up" })]).size).toBe(1);
+        expect(key(recordOf({ label: "a", reference: true, numbers: [], valid: false }))).toBe(key(recordOf()));
+      });
+    });
+
+    describe("the groups", () => {
+      test("a model's runs without an axis first, then a group per axis", () => {
+        const { model } = trial(0);
+        const compared = comparing([
+          recorded(0, "16", 1000),
+          recorded(1, "4", 1000, { axis: "queue-depth" }),
+          trial(2),
+          recorded(3, "16", 1000, {}, { model: "example-org/other" }),
+          recorded(4, "32", 1100),
+        ]);
+        expect(compared.line).toBe("Runs compared (5 configurations)");
+        expect(compared.models.map((group) => [group.model, group.axis, group.configurations.length])).toEqual([
+          [model, null, 1], [model, "batch-size", 2], [model, "queue-depth", 1], ["example-org/other", "batch-size", 1],
+        ]);
+        const keys = compared.models.map((group) => group.key);
+        // A choice that was made before there were records still holds.
+        expect(keys[0]).toBe(model);
+        expect(new Set(keys).size).toBe(4);
+      });
+
+      test("the reference is the configuration whose record says so, else the oldest", () => {
+        const told = (runs, options) => configurations(comparing(runs, options)).map(({ label, isReference }) => [label, isReference]);
+        const [SIXTEEN, EIGHT] = ["vLLM · 2 cards · 16", "vLLM · 2 cards · 8"];
+        expect(told(SERIES)).toEqual([[SIXTEEN, false], [EIGHT, true]]);
+        expect(told([recorded(0, "16", 1000), recorded(1, "8", 900)])).toEqual([[SIXTEEN, true], [EIGHT, false]]);
+        const [group] = comparing(SERIES).models;
+        expect(told(SERIES, { references: new Map([[group.key, configurationKey(SERIES[0])]]) })).toEqual([[SIXTEEN, true], [EIGHT, false]]);
+        // What was chosen for the model's other group is not asked here.
+        expect(told(SERIES, { references: new Map([[group.model, configurationKey(SERIES[0])]]) })).toEqual([[SIXTEEN, false], [EIGHT, true]]);
+      });
+
+      test("a name ends with the value, after the settings that differ; the title has the axis", () => {
+        const [first, second, third] = configurations(comparing([
+          recorded(0, "16", 1000),
+          recorded(1, "8", 1000, {}, other),
+          recorded(2, null, 1000),
+        ]));
+        expect(first.label).toBe("vLLM · 2 cards · max-num-seqs 128 · 16");
+        expect(second.label).toBe("vLLM · 2 cards · max-num-seqs 256 · 8");
+        expect(third.label).toBe("vLLM · 2 cards · max-num-seqs 128 · n/a");
+        expect(first.title).toBe("vLLM · example-org/example-model-70b · 2 cards · max-num-seqs 128 · batch-size 16");
+      });
+    });
+
+    describe("the figures", () => {
+      test("the records' numbers come first, by the order they were first seen, and the first that counts is shown", () => {
+        const compared = comparing([recorded(0, "16", 1000), recorded(1, "8", 900, { numbers: [{ name: "wait_s", value: 3 }, { name: "tokens_per_s", value: 900 }] })]);
+        expect(compared.choices).toEqual([
+          { name: FIGURE, label: "tokens per s (run record)" },
+          { name: "record:first_token_s", label: "first token s (run record)" },
+          { name: "record:wait_s", label: "wait s (run record)" },
+          { name: "power", label: "Mean power" },
+          { name: "busy", label: "Busy" },
+          { name: "hottest", label: "Hottest" },
+        ]);
+        expect(compared.figure).toBe(FIGURE);
+        expect(comparing([recorded(0, "16", 1000)], { figure: "busy" }).figure).toBe("busy");
+      });
+
+      test("a number whose name is that of another figure is a choice of its own", () => {
+        const compared = comparing([recorded(0, "16", 1000, { numbers: [{ name: "power", value: 5 }] })]);
+        expect(compared.choices.slice(0, 2)).toEqual([{ name: "record:power", label: "power (run record)" }, { name: "power", label: "Mean power" }]);
+        expect(configurations(compared)[0].middle).toBe("5");
+      });
+
+      test("one that no run counts for is not shown first; without any it is as before", () => {
+        const warm = { kind: "warm-up", numbers: [{ name: "warm_s", value: 9 }] };
+        expect(comparing([recorded(0, "16", 1, warm), recorded(1, "16", 1000)]).figure).toBe(FIGURE);
+        expect(comparing([recorded(0, "16", 1, warm), trial(1, tokens(1840))]).figure).toBe("tokens");
+        expect(comparing([recorded(0, "16", 1, warm), trial(1)]).figure).toBe("power");
+      });
+
+      test("written with three digits, without a unit, their differences in percent", () => {
+        const [sixteen, eight] = configurations(comparing(SERIES));
+        expect([sixteen.runs, sixteen.middle, sixteen.range, sixteen.spread]).toEqual(["2", "1,010", "1,000 to 1,020", "2.0 %"]);
+        expect(sixteen.against).toBe("+11.0 %, too few runs to say more");
+        expect([eight.middle, eight.against]).toEqual(["910", "reference"]);
+        expect(configurations(comparing(SERIES, { figure: "record:first_token_s" }))[0].middle).toBe("0.4");
+      });
+
+      test("below nothing: more is still up", () => {
+        const drift = (i, value, figure) => recorded(i, value, 0, { numbers: [{ name: "drift", value: figure }] });
+        const [first, second] = configurations(comparing([drift(0, "16", -1000), drift(1, "8", -500), drift(2, "8", -600)]));
+        expect([first.middle, second.against]).toEqual(["−1,000", "+45.0 %, too few runs to say more"]);
+        expect(second.spread).toBe("18.2 %");
+      });
+    });
+
+    describe("which runs count", () => {
+      const said = (runs, options) => configurations(comparing(runs, options)).flatMap(({ list }) => list.map((entry) => [entry.said, entry.figure]));
+
+      test("for a record's figure no steady part is needed, but an end, a record and the number", () => {
+        const none = { axis: null, value: null };
+        const runs = [
+          recorded(0, "16", 1000, none, { steady: null }),
+          recorded(1, "16", 1000, none, { endedAtS: null, steady: null }),
+          trial(2, {}, { record: null }),
+          recorded(3, "16", 1000, { ...none, kind: "warm-up" }),
+          recorded(4, "16", 1000, { ...none, numbers: [{ name: "first_token_s", value: 1 }] }),
+        ];
+        expect(said(runs, { figure: FIGURE })).toEqual([
+          ["", "1,000"],
+          ["not counted: still running", "1,000"],
+          ["not counted: no record", "n/a"],
+          ['not counted: its record says "warm-up"', "1,000"],
+          ["not counted: figure not in its record", "n/a"],
+        ]);
+        expect(configurations(comparing(runs, { figure: FIGURE }))[0].runs).toBe("1 of 4");
+      });
+
+      test("a run that does not count by its record counts for no figure, and stays in the list", () => {
+        const runs = [recorded(0, "16", 1000), recorded(1, "16", 1000, { valid: false, why: ["too short"] })];
+        for (const figure of [FIGURE, "power", "busy", "hottest"]) {
+          expect(said(runs, { figure }).map(([text]) => text)).toEqual(["", "not counted: its record says not valid: too short"]);
+          const [{ runs: count, strip }] = configurations(comparing(runs, { figure }));
+          expect([count, strip.dots.length]).toEqual(["1 of 2", 1]);
+        }
+        const [alone] = configurations(comparing([recorded(0, "16", 1000, { kind: "warm-up" }, { steady: null })], { figure: "power" }));
+        expect(alone.against).toBe('reference; no run counts: its record says "warm-up"');
+      });
+
+      test("a run without a record counts for the other figures as before", () => {
+        expect(said([trial(0, {}, { record: null }), recorded(1, "16", 1000)], { figure: "power" })).toEqual([["", "1,000 W"], ["", "1,000 W"]]);
+      });
+    });
+
+    test("each run has its label and its marks", () => {
+      const compared = comparing([recorded(0, "16", 1000, { marks: ["one request was repeated", "short queue"] }), recorded(1, "16", 1000, { label: null })]);
+      expect(compared.recorded).toBe(true);
+      expect(configurations(compared)[0].list.map(({ label, said }) => [label, said])).toEqual([
+        ["16-00", "marked: one request was repeated, short queue"], ["n/a", ""],
+      ]);
+      expect(compare([trial(0)]).recorded).toBe(false);
+    });
+
+    describe("the sentences", () => {
+      const OF_RECORD = "This figure is from each run's own record, written by the harness that started the run: it is of the harness's own measuring window, not of the steady part.";
+      const OF_STEADY = "Every figure is of a run's steady part";
+      const NO_TOKENS = "No run here has tokens per second";
+      const text = (runs, options) => comparing(runs, options).sentences.join(" ");
+
+      test("where the figure that is shown comes from", () => {
+        expect(text(SERIES)).toContain(OF_RECORD);
+        expect(text(SERIES)).not.toContain(OF_STEADY);
+        expect(text(SERIES, { figure: "power" })).toContain(OF_STEADY);
+        expect(text(SERIES, { figure: "power" })).not.toContain(OF_RECORD);
+      });
+
+      test("that no run has tokens per second only while no record has a figure", () => {
+        expect(text(SERIES, { figure: "power" })).not.toContain(NO_TOKENS);
+        expect(text([recorded(0, "16", 1, { numbers: [] })])).toContain(NO_TOKENS);
+      });
+
+      test("what runs are put together by: the axis and the value of their records", () => {
+        expect(comparing(SERIES).sentences.at(-1)).toBe(
+          "Runs are put together by engine, model, number of cards, the settings listed here, and the axis and value of their records. Other flags and environment variables are seen only where a record names them, the engine's version and the load not at all: runs that differ only in what is not seen count as the same.",
+        );
+        // Without an axis a record tells nothing apart.
+        expect(comparing([recorded(0, "16", 1, { axis: null, value: null })]).sentences.at(-1)).toBe(compare([trial(0)]).sentences.at(-1));
+      });
+
+      test("that not every record was read", () => {
+        const INCOMPLETE = "Not every run record could be read or kept: a run may lack its own here.";
+        expect(text(SERIES)).not.toContain(INCOMPLETE);
+        expect(text(SERIES, { records: { ...records, incomplete: true } })).toContain(INCOMPLETE);
+      });
+    });
+
+    test("without records the comparison is what it was", () => {
+      const before = [trial(0, tokens(1840)), trial(1, tokens(1900), other), trial(2, null)];
+      const without = before.map((one) => ({ ...one, record: null }));
+      expect(compare(without, { records: null })).toEqual(compare(before));
+      expect(compare(before).models.map(({ axis }) => axis)).toEqual([null]);
     });
   });
 

@@ -2129,7 +2129,10 @@ describe("runs over time", () => {
           ["●GPU 0■GPU 1", "1,100 W"], ["●GPU 0■GPU 1", "1,120 W"],
         ]);
         expect(part(rows[0], "steady").textContent).toStartWith("9 of 13 min, ");
-        expect(shown.find("host-monitor-compared-cell").map((el) => el.textContent)).toEqual(["Started", "Cards", "Mean power", "Steady part", "Remarks"]);
+        // The column of the labels is there only when a run has a record of its own.
+        const heads = shown.find("host-monitor-compared-cell").filter(({ hidden }) => !hidden);
+        expect(heads.map((el) => el.textContent)).toEqual(["Started", "Cards", "Mean power", "Steady part", "Remarks"]);
+        expect(rows.map((el) => part(el, "label").hidden)).toEqual([true, true]);
         await page.click(first);
         expect(detail(page).map((el) => el.getAttribute("aria-label"))).toEqual([REFERENCE]);
         await page.click(first);
@@ -2195,6 +2198,117 @@ describe("runs over time", () => {
         expect(old.doc.activeElement).toBe(old.one("runs-toggle"));
         const none = await leaving((page) => names(page)[1], []);
         expect(none.doc.activeElement).toBe(none.one("run-band"));
+      });
+    });
+
+    describe("with the runs' own records", () => {
+      const recordOf = (overrides = {}) => ({
+        label: "16-02", kind: null, final: true, valid: true, why: [], marks: [], axis: "batch-size", value: "16", reference: false,
+        numbers: [{ name: "tokens_per_s", value: 1840 }], ...overrides,
+      });
+      const recorded = (i, value, rate, overrides = {}, more = {}) =>
+        trial(i, 1000, {
+          settings: [],
+          record: recordOf({ label: `${value}-0${i}`, value, numbers: [{ name: "tokens_per_s", value: rate }], ...overrides }),
+          ...more,
+        });
+      const withRecords = (rangeS, runs) => runsReply(rangeS, runs, { records: { readAtS: NOW_S - 5, incomplete: false } });
+      const plain = [trial(0, 1000), trial(1, 1100, variant)];
+      const SERIES = [recorded(2, "16", 1000), recorded(3, "8", 900, { reference: true }), recorded(4, "16", 1020)];
+      const openedWith = (runs) => opened((rangeS) => withRecords(rangeS, runs));
+      const [SIXTEEN, EIGHT] = ["vLLM · 2 cards · 16", "vLLM · 2 cards · 8"];
+      const headings = ({ all }) => all("compare-model-name").map((el) => el.textContent);
+
+      test("a table per axis, with the axis in its heading and its name", async () => {
+        const page = await openedWith([...plain, ...SERIES]);
+        const model = "example-org/example-model-70b";
+        expect(headings(page)).toEqual([model, `${model} · batch-size`]);
+        expect(page.all("compare-table").map((el) => el.getAttribute("aria-label"))).toEqual([
+          `Runs compared, ${model}`, `Runs compared, ${model} · batch-size`,
+        ]);
+        expect(names(page).map((el) => el.textContent)).toEqual([REFERENCE, VARIANT, SIXTEEN, EIGHT]);
+        expect(choices(page)[0]).toEqual(["tokens per s (run record)", "true"]);
+        expect(row(page, 2).slice(1)).toEqual(["2", "1,010", "1,000 to 1,020", "2.0 %", "+12.2 %, too few runs to say more"]);
+        expect(row(page, 3)[5]).toBe("reference");
+      });
+
+      test("each group has a reference of its own, which stays while the page does", async () => {
+        const page = await openedWith([...plain, ...SERIES]);
+        await choose(page, "Mean power");
+        for (const place of [1, 2]) {
+          await page.click(names(page)[place]);
+          await page.click(detail(page)[0].find("host-monitor-compared-reference")[0]);
+        }
+        const references = () => [0, 1, 2, 3].map((place) => row(page, place)[5] === "reference");
+        expect(references()).toEqual([false, true, true, false]);
+        page.view.close();
+        await page.open();
+        await choose(page, "Mean power");
+        expect(references()).toEqual([false, true, true, false]);
+      });
+
+      test("the runs of an opened one say their labels", async () => {
+        const page = await openedWith([...SERIES, recorded(5, "16", 1, { label: "warm-up", kind: "warm-up", marks: ["short queue"] })]);
+        await page.click(names(page)[0]);
+        const [shown] = detail(page);
+        expect(shown.find("host-monitor-compared-cell").filter(({ hidden }) => !hidden).map((el) => el.textContent)).toEqual([
+          "Started", "Label", "Cards", "tokens per s (run record)", "Steady part", "Remarks",
+        ]);
+        const rows = shown.find("host-monitor-compared-run");
+        expect(rows.map((el) => [part(el, "label").hidden, part(el, "label").textContent, part(el, "said").textContent])).toEqual([
+          [false, "16-02", ""], [false, "16-04", ""], [false, "warm-up", 'not counted: its record says "warm-up"; marked: short queue'],
+        ]);
+        expect(shown.find("host-monitor-compared-table")[0].dataset.labels).toBe("true");
+      });
+
+      test("the column comes and goes with the records", async () => {
+        const page = await opened((rangeS, count) => (count === 2 ? withRecords(rangeS, [{ ...plain[0], record: recordOf({ axis: null, value: null }) }, plain[1]]) : runsReply(rangeS, plain)));
+        await page.click(names(page)[0]);
+        const label = () => {
+          const [shown] = detail(page);
+          const [cell] = shown.find("host-monitor-compared-run").map((el) => part(el, "label"));
+          return [cell.hidden, shown.find("host-monitor-compared-table")[0].dataset.labels];
+        };
+        expect(label()).toEqual([true, "false"]);
+        await page.advance(15_000);
+        expect(label()).toEqual([false, "true"]);
+        await page.advance(15_000);
+        expect(label()).toEqual([true, "false"]);
+      });
+
+      test("the first record brings its figures, and the keyboard stays on the one it was on", async () => {
+        const page = await opened((rangeS, count) => (count === 1 ? runsReply(rangeS, plain) : withRecords(rangeS, [...plain, ...SERIES])));
+        page.all("compare-choice")[1].focus();
+        await page.advance(15_000);
+        expect(choices(page)).toEqual([["tokens per s (run record)", "true"], ["Mean power", "false"], ["Busy", "false"], ["Hottest", "false"]]);
+        expect(page.doc.activeElement).toBe(page.all("compare-choice")[2]);
+      });
+
+      test("a record's figure that goes gives the keyboard to the chosen one", async () => {
+        const page = await opened((rangeS, count) => (count === 1 ? withRecords(rangeS, SERIES) : runsReply(rangeS, plain)));
+        page.all("compare-choice")[0].focus();
+        await page.advance(15_000);
+        expect(choices(page)[0]).toEqual(["Mean power", "true"]);
+        expect(page.doc.activeElement).toBe(page.all("compare-choice")[0]);
+      });
+
+      test("the words of a record are text wherever they stand", async () => {
+        const MARKUP = "<b>bold</b>";
+        const words = { label: MARKUP, axis: MARKUP, value: MARKUP, marks: [MARKUP] };
+        const page = await openedWith([recorded(2, "16", 1000, words), recorded(3, "16", 1000, { ...words, kind: MARKUP })]);
+        await page.click(names(page)[0]);
+        await openList(page);
+        const [first, second] = detail(page)[0].find("host-monitor-compared-run");
+        const label = part(first, "label");
+        expect([label.textContent, label.children.length]).toEqual([MARKUP, 0]);
+        expect(part(second, "said").textContent).toBe(`not counted: its record says "${MARKUP}"; marked: ${MARKUP}`);
+        expect(headings(page)).toEqual([`example-org/example-model-70b · ${MARKUP}`]);
+        expect(names(page)[0].textContent).toBe(`vLLM · 2 cards · ${MARKUP}`);
+        const [newest] = rowsOf(page);
+        expect([part(newest, "who").textContent, part(newest, "who").children.length]).toEqual([`${MARKUP} · vLLM`, 0]);
+        expect(newest.title).toContain(`Its own record: ${MARKUP}; ${MARKUP} ${MARKUP}; not counted`);
+        newest.fire("mouseenter", {}, false);
+        expect(page.one("run-text").textContent).toStartWith(`${MARKUP} · vLLM`);
       });
     });
 

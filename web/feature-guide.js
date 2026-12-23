@@ -133,7 +133,7 @@
     tasks:
       "Give an agent a job. It works in its own terminal (optionally its own git worktree), your checks run, and a second agent reviews the result.",
     monitor:
-      "The GPU cards and the server over time. On top what needs a look; how runs compare under Runs, what happened under Events, heat and errors under Server health.",
+      "GPU cards and server over time. On top what needs a look; runs and their own records compare under Runs, what happened under Events, heat and errors under Server health.",
     compose:
       "Write a longer message here, then send it to the terminal in one piece. Add a photo and the agent gets its file path with your words.",
     users:
