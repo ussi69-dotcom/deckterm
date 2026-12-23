@@ -113,6 +113,8 @@ width already, and nothing more would be seen in them.
 
 - It is an estimate from sampled power, not the reading of a meter. A sample stands for one sampling interval, so what is read at
   the edge of a pause is exact to one interval.
+- The minute that is being written counts its newest sample in its mean although that sample's interval has only begun, so the
+  newest stretch can be off by one sample's worth for at most a minute.
 - The cards' own power figures only. Processors, memory, fans and the losses of the power supplies are not in it.
 - With a sampling interval that does not divide a minute a short range can read "at least" although nothing is missing: the time
   before the first sample in the range counts as not read. The usual 5 seconds divide it.

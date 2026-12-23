@@ -1682,13 +1682,26 @@
     return `Memory is nearly used up${known(figure) === null ? "" : `: down to ${freeText(figure)} free`}`;
   }
 
+  // The requests that wait at the concern's own engine now. Another one may have its
+  // port by now, and holders that share a page are each told its figures. Figures
+  // that name no holder are its own when the port's holder has its engine and model.
+  function queueNow({ holderId, port, name, model }, summary) {
+    const isOwn = (figures) => {
+      if (figures.port !== port) return false;
+      if (figures.holderId) return figures.holderId === holderId;
+      const holder = holdersOf(summary.holders).find(({ enginePort }) => enginePort === port);
+      return holder !== undefined && holder.engine === name && holder.model === model;
+    };
+    return known(enginesOf(summary?.engines).find(isOwn)?.requestsWaiting);
+  }
+
   // noFigures: for a while no figure of it came; "unanswered": its page was asked.
   function waitingNow({ subject, figure, noFigures }, summary) {
     if (noFigures) {
       const why = noFigures === "unanswered" ? "its figures page no longer answers" : "its figures are not known now";
       return `${waitedText({ subject, figure })}, and ${why}`;
     }
-    const now = known(enginesOf(summary?.engines).find(({ port }) => port === subject.engine.port)?.requestsWaiting);
+    const now = queueNow(subject.engine, summary);
     const count = now ?? known(figure);
     const what = count === null ? "requests waiting" : `${now === null ? "up to " : ""}${waitingText(count)}`;
     return `${engineName(subject.engine)} has ${what} and writes nothing`;

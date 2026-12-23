@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HostRun, HostRunUsage, HostSeriesInfo } from "./host-monitor-types";
+import type { HostConcern, HostRun, HostRunUsage, HostSeriesInfo } from "./host-monitor-types";
 import { HOST_MONITOR_FILE, createHostMonitorStore } from "./host-monitor-store";
 
 // A full hour, so that minute, quarter and merged steps all start here.
@@ -235,17 +235,33 @@ describe("a series rarer than the minutes", () => {
     });
     for (let minute = 0; minute < 180; minute++) {
       now = T0 + minute * 60_000;
-      store.record(now, { often: minute, rare: minute % 3 === 0 && minute < 150 ? minute : null });
+      // The reading of minute 120 failed, and from minute 150 on there is none.
+      const read = minute % 3 === 0 && minute < 150 && minute !== 120;
+      store.record(now, { often: minute, rare: read ? minute : null });
     }
     const { stepS, t, series } = store.query(["rare", "often"], 2 * 3_600, info);
     expect(stepS).toBe(60);
     const minuteOf = (at: number) => (at - T0 / 1000) / 60;
-    // The last one is of minute 147.
-    const expected = t.map((at) => (minuteOf(at) <= 150 ? Math.floor(minuteOf(at) / 3) * 3 : null));
-    expected[expected.indexOf(150)] = 147;
+    // A figure stands for the two minutes before the next reading, and never in that one's own.
+    const planned = t.map((at) => Math.floor(minuteOf(at) / 3) * 3);
+    const expected = planned.map((minute) => (minute < 150 && minute !== 120 ? minute : null));
     expect(series[0]!.avg).toEqual(expected);
     expect([series[0]!.min, series[0]!.max]).toEqual([expected, expected]);
     expect(series[1]!.avg).toEqual(t.map(minuteOf));
+    store.close();
+  });
+
+  test("with an interval that is no whole number of minutes there is no hole either", () => {
+    let now = T0;
+    const store = createHostMonitorStore({ dir: null, intervalMs: 90_000, now: () => now });
+    for (let at = 0; at < 120; at++) {
+      now = T0 + at * 90_000;
+      store.record(now, { rare: at });
+    }
+    const { stepS, series } = store.query(["rare"], 2 * 3_600, info);
+    expect(stepS).toBe(60);
+    // The figure of the first minute came before the range.
+    expect(series[0]!.avg.slice(1)).not.toContain(null);
     store.close();
   });
 });
@@ -1058,6 +1074,35 @@ describe("runs", () => {
     ).toThrow();
     expect(store.openRuns()).toEqual([]);
     expect(store.lastListAtMs()).toBeNull();
+  });
+});
+
+describe("events", () => {
+  const S0 = T0 / 1000;
+
+  test.each(["null", "5", "no json"])("a row whose facts are %p breaks no list: what it tells without them stays, the rest is left out", (facts) => {
+    const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    const good: HostConcern = {
+      id: "good",
+      kind: "card-gone",
+      subject: { card: 1 },
+      beganAtS: S0 - 60,
+      endedAtS: null,
+      endedUnseen: false,
+      figure: null,
+    };
+    store.saveEvents({ concerns: [good], happenings: [] });
+    const db = new Database(join(dir, HOST_MONITOR_FILE));
+    const kinds = ["card-hot", "card-gone", "volume-full", "engine-waiting", "run-began", "run-ended", "another-kind", "reader-silent"];
+    for (const kind of kinds) db.run("INSERT INTO events VALUES (?, ?, ?, NULL, ?)", [kind, kind, S0 - 30, facts]);
+    db.close();
+    // The reader is the only one of these that needs no subject.
+    const silent: HostConcern = { ...good, id: "reader-silent", kind: "reader-silent", subject: {}, beganAtS: S0 - 30 };
+    expect(store.openConcerns()).toEqual([good, silent]);
+    const { concerns, happenings } = store.eventsIn(S0 - 3_600, S0, 100);
+    expect(concerns.map(({ id }) => id).sort()).toEqual(["good", "reader-silent"]);
+    expect(happenings).toEqual([]);
+    store.close();
   });
 });
 

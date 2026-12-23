@@ -409,6 +409,22 @@ describe("processors in use", () => {
     expect(busyOf(await h.after(10 * EVERY + 1), "late.service")).toBeNull();
   });
 
+  test("a count that grew by more than the server's processors can do is that of another group under the name", async () => {
+    group("system.slice/web.service", { usec: 1_000_000 });
+    group("system.slice/full.service", { usec: 1_000_000 });
+    whole(0);
+    const h = reader({ processors: () => 2 });
+    await h.after(0);
+    group("system.slice/web.service", { usec: 61_000_000 });
+    group("system.slice/full.service", { usec: 31_000_000 });
+    whole(30_000_000);
+    const second = await h.after(EVERY);
+    expect(["web", "full"].map((name) => busyOf(second, `${name}.service`))).toEqual([null, 2]);
+    expect(second.restProcessorsBusy).toBeNull();
+    group("system.slice/web.service", { usec: 76_000_000 });
+    expect(busyOf(await h.after(EVERY), "web.service")).toBe(1);
+  });
+
   test("the rest is never below zero, and not known without the whole server's count", async () => {
     group("system.slice/web.service");
     const h = reader();
@@ -552,6 +568,16 @@ describe("the family of a group", () => {
     one(["http2-proxy.service", "http3-proxy.service"], "http*-proxy.service", "http-proxy-service");
     one(["k3s.service", "k8s.service"], "k*s.service", "k-s-service");
     one(["7zip.service"], "*zip.service", "zip-service");
+  });
+
+  test("a UUID is one also with a hexadecimal letter or a digit directly before it", () => {
+    const ids = ["123e4567-e89b-42d3-a456-426614174000", "550e8400-c29b-41d4-9716-446655440000"];
+    for (const before of ["job", "job7", "run-", "cafe", "deadbeef42"]) {
+      const families = ids.map((id) => groupFamily("service", `${before}${id}.service`));
+      expect(families[1]).toBe(families[0]!);
+    }
+    expect(groupFamily("service", `job${ids[0]}.service`)).toBe(groupFamily("service", "job*.service"));
+    expect(groupFamily("service", `run-${ids[0]}.service`)).toBe(groupFamily("service", "run-*.service"));
   });
 
   test("a family with something replaced is never that of a real name", () => {

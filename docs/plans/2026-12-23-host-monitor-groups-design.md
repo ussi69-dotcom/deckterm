@@ -84,7 +84,9 @@ file up to 1 MiB.
   is taken for new when the read before listed the whole folder it is in without it, and was not cut at 512 groups. A count
   that went down is that of a new group under the same name, and counts from zero too. Where the folder could not be
   listed before (which is not the same as empty), was cut or was not there, and after a read that was cut at 512 groups,
-  the figure is not known once. Neither is one that would be more than the server's processors: then the group was not new.
+  the figure is not known once.
+- **More than the server's processors** is not known either: then the group was not new, or its name is now that of
+  another group whose count is higher.
 - **A count that could not be read** is not bridged: the next figure of that group, or of the whole server, is not known
   either. A mean over two intervals does not fit figures over one.
 - **Kernel and the rest**: the whole server's processors in use without the sum of the groups', never below zero. Not
@@ -119,6 +121,7 @@ shows each of them.
 | all containers together | `containers` |
 | service and other | `unit-<name>`, with a `*` for every UUID as a whole, every run of 8 or more hexadecimal characters and every run of digits |
 
+A UUID is found also when a letter or a digit stands directly before it, as in `job123e4567-e89b-42d3-a456-426614174000`.
 Every number counts, also one inside a word: a time has many ways of being written (`2026-01-02T03-04-05Z`, `03h04m05s`,
 hyphens escaped as `\x2d`), and one digit that stays would make a new family at nearly every start. What a person reads is
 the label, below, which has the digits back.
@@ -164,8 +167,9 @@ runs, only for the families the history has, and are not stored.
   memory. Its key may come back later as a new series.
 
 With an interval above 20 seconds these figures come more rarely than once a minute. In the minutes, too, a figure then
-stands in the empty steps after it for as long as the next one may take; otherwise the line would be points. How long
-that is follows from the interval the row was recorded with, not from today's.
+stands in the empty steps after it, up to the step in which the next one is planned; otherwise the line would be points.
+When that next one does not come, the gap begins at its step. How long that is follows from the interval the row was
+recorded with, not from today's.
 
 ## The setting
 

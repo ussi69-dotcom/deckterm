@@ -257,23 +257,27 @@ function runBriefOf(run: any): HostHappening["run"] | null {
   return { ...told, ...times, usage: usageOf(usage) };
 }
 
+/** An event's facts; none when they cannot be read, so that one bad row never breaks a list. */
+function factsOf(text: string): any {
+  try {
+    return JSON.parse(text) ?? {};
+  } catch {
+    return {};
+  }
+}
+
 /** The rows as events, field by field; one that does not fit is left out. */
 function eventsOf(rows: EventRow[]): HostEventRows {
   const concerns: HostConcern[] = [];
   const happenings: HostHappening[] = [];
   for (const { id, kind, beganAtS, endedAtS, facts: text } of rows) {
-    let facts: any;
-    try {
-      facts = JSON.parse(text);
-    } catch {
-      continue;
-    }
+    const facts = factsOf(text);
     if (kind === "run-began" || kind === "run-ended") {
-      const run = runBriefOf(facts?.run);
+      const run = runBriefOf(facts.run);
       if (run) happenings.push({ id, kind, atS: beganAtS, unseen: facts.unseen === true, run });
     } else if (Object.hasOwn(SUBJECTS, kind)) {
-      const subject = SUBJECTS[kind as HostConcernKind](facts?.subject);
-      const { figure = null, endedUnseen = false } = facts ?? {};
+      const subject = SUBJECTS[kind as HostConcernKind](facts.subject);
+      const { figure = null, endedUnseen = false } = facts;
       const givenUp = kind === "card-gone" && facts.noLongerExpected === true;
       if (!subject || !isFigureOrNull(figure) || typeof endedUnseen !== "boolean") continue;
       concerns.push({ id, kind: kind as HostConcernKind, subject, beganAtS, endedAtS, endedUnseen, figure, ...(givenUp && { noLongerExpected: true }) });
@@ -719,10 +723,11 @@ export function createHostMonitorStore({
           min[row.step] = tidy(row.min);
           max[row.step] = tidy(row.max);
           // The first interval also stands for all that is older. One that began inside
-          // the row is the row's: the next figure comes by it.
+          // the row is the row's: the next figure comes by it. Carried are only the steps
+          // before the one that is planned for that figure: without it there is a gap.
           const own = intervals.findLast(({ sinceS }) => sinceS < row.newest + bucketS) ?? intervals[0]!;
           const everyMs = everyMsOf(key, own.intervalMs);
-          if (everyMs > bucketS * 1000) carried[row.step] = Math.floor(everyMs / (stepS * 1000));
+          carried[row.step] = Math.ceil(everyMs / (stepS * 1000)) - 1;
         }
       }
       for (const column of [avg, min, max]) carryOn(column, carried);

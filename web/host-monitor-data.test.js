@@ -2080,7 +2080,7 @@ describe("what a run wrote", () => {
 
 describe("what needs a look", () => {
   const AT_S = 1_800_000_000;
-  const engine = { port: 8000, name: "vLLM", model: "example-org/example-model" };
+  const engine = { holderId: "c:one", port: 8000, name: "vLLM", model: "example-org/example-model" };
   const concern = (kind, subject, figure, overrides = {}) => ({
     id: kind, kind, subject, figure, beganAtS: AT_S - 240, endedAtS: null, endedUnseen: false, ...overrides,
   });
@@ -2113,7 +2113,7 @@ describe("what needs a look", () => {
       gpus: [card(2, { tempC: 87 })],
       host: { memoryUsedBytes: 96.4 * GIB, memoryTotalBytes: 100 * GIB },
       volumes: { atMs: 1, list: [{ id: "data", mount: "/data", fillPercent: 92.3, usedBytes: 1, totalBytes: 2 }] },
-      engines: [{ port: 8000, requestsWaiting: 12 }],
+      engines: [{ holderId: "c:one", port: 8000, requestsWaiting: 12 }],
     });
     const unknown = summary({ gpus: [card(2, NO_FIGURES)], host: {}, volumes: null, engines: null });
     for (const [each, text, without] of [
@@ -2129,6 +2129,31 @@ describe("what needs a look", () => {
     expect(concernText(concern("card-hot", { card: 2 }, 91), summary({ gpus: [card(2, { tempC: 90 })] }))).toBe(
       "GPU 2 is hot: 90 °C, at or past where it slows down",
     );
+  });
+
+  test("the queue of now is that of the concern's engine, never of another one on its port", () => {
+    const waiting = concern("engine-waiting", { engine }, 20);
+    const now = (engines, holders = null) => concernText(waiting, summary({ engines, holders }));
+    const own = { holderId: "c:one", port: 8000, requestsWaiting: 12 };
+    const other = { holderId: "c:two", port: 8000, requestsWaiting: 0 };
+    const [ofNow, worst] = ["12 requests", "up to 20 requests"].map(
+      (count) => `vLLM · example-model has ${count} waiting and writes nothing`,
+    );
+    expect(now([other])).toBe(worst);
+    // Two that share a page are both told its figures.
+    expect(now([{ ...other, requestsWaiting: 12 }, own])).toBe(ofNow);
+    expect(now([{ ...own, port: 8001 }])).toBe(worst);
+    // Figures that name no holder: by who has the port, its engine and its model.
+    const nameless = { port: 8000, requestsWaiting: 12 };
+    const list = (overrides) => ({
+      atMs: 1,
+      list: [{ id: "c:one", enginePort: 8000, engine: engine.name, model: engine.model, cards: [], ...overrides }],
+    });
+    expect(now([nameless], list())).toBe(ofNow);
+    expect(now([nameless], list({ model: "example-org/another-model" }))).toBe(worst);
+    expect(now([nameless], list({ engine: "SGLang" }))).toBe(worst);
+    expect(now([nameless], list({ enginePort: 8001 }))).toBe(worst);
+    expect(now([nameless])).toBe(worst);
   });
 
   test("an engine of which no figure comes any more: that is said too, and that its page does not answer only when it was asked", () => {

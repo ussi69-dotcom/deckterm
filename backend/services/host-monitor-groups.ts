@@ -85,10 +85,13 @@ function slugOf(name: string): string {
 /**
  * A unit's name with "*" for every part that may be another one at every start: an
  * id as a whole, a long run of hexadecimal characters, a number. A number inside a
- * word too: "x2d04" and "03h04m" are parts of a time.
+ * word too: "x2d04" and "03h04m" are parts of a time. The ids go first: the "b" of
+ * "job" before one would make a longer run with its first eight characters.
  */
 function patternOf(name: string): string {
-  return name.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,}|\d+/gi, "*");
+  return name
+    .replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi, "*")
+    .replace(/[0-9a-f]{8,}|\d+/gi, "*");
 }
 
 /**
@@ -333,16 +336,21 @@ export function createGroupReader({
     return Number(now.usec - before.usec) / 1_000 / passedMs;
   }
 
-  /** The same of a group, which may have been made since the read before: then all of its count is new. */
-  function busyOfGroup(path: string, now: Count, atMost: number): number | null {
+  /** From where a group's count grew: one that was made since the read before began at zero. */
+  function countBefore(path: string, now: Count): Count | null {
     const before = counts.get(path);
-    if (before && now.usec >= before.usec) return busyBetween(before, now);
+    if (before && now.usec >= before.usec) return before;
     const listing = listings.get(dirname(path));
     // A lower count under the same name is that of a new group.
     const atMs = before?.atMs ?? (listing?.names.has(basename(path)) ? undefined : listing?.atMs);
-    if (atMs === undefined) return null;
-    const busy = busyBetween({ usec: 0n, atMs }, now);
-    // More than there is: then the group was not new.
+    return atMs === undefined ? null : { usec: 0n, atMs };
+  }
+
+  /** The same of a group. atMost: the server's processors. */
+  function busyOfGroup(path: string, now: Count, atMost: number): number | null {
+    const before = countBefore(path, now);
+    const busy = before && busyBetween(before, now);
+    // More than there is: then the group was not new, or the count before was another one's.
     return busy !== null && busy <= atMost ? busy : null;
   }
 
