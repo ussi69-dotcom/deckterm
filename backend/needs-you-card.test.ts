@@ -132,6 +132,17 @@ const CODEX_177_APPROVAL = {
   ],
 };
 
+const CODEX_180_APPROVAL = {
+  agent: "codex",
+  form: "codex-command-approval",
+  question:
+    "Would you like to run the following command?\n" +
+    "Environment: local\n" +
+    "Reason: May I run the requested command to create hello.txt?\n" +
+    "$ printf hi > hello.txt",
+  options: CODEX_177_APPROVAL.options,
+};
+
 // Every blocked fixture, pinned: the card, or null with the reason.
 const EXPECTED: Record<string, object | { none: string }> = {
   "claude-2.1.308-blocked-bash-permission.txt": {
@@ -216,6 +227,11 @@ const EXPECTED: Record<string, object | { none: string }> = {
       { key: "3", label: "Skip until next version", detail: null },
     ],
   },
+  "codex-0.180.0-blocked-approval-phone.txt": CODEX_180_APPROVAL,
+  "codex-0.180.0-blocked-approval.txt": CODEX_180_APPROVAL,
+  "codex-0.180.0-blocked-edit-approval.txt": {
+    none: "edit approval: the table has no form for it",
+  },
 };
 
 describe("every recorded screen", () => {
@@ -243,6 +259,7 @@ describe("every recorded screen", () => {
       ["claude-2.1.346-blocked-bash-permission.txt", "claude-2.1.346-blocked-bash-permission-phone.txt"],
       ["claude-2.1.346-blocked-question-form.txt", "claude-2.1.346-blocked-question-form-phone.txt"],
       ["codex-0.177.1-blocked-approval.txt", "codex-0.177.1-blocked-approval-phone.txt"],
+      ["codex-0.180.0-blocked-approval.txt", "codex-0.180.0-blocked-approval-phone.txt"],
     ]) {
       const a = cardOf(fixture(wide));
       const b = cardOf(fixture(narrow));

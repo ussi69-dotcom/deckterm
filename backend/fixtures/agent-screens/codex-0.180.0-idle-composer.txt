@@ -1,0 +1,33 @@
+---
+agent: codex
+version: 0.180.0
+state: idle
+rule: osc_title_idle
+title: scratch
+size: 120×36
+capture: /home/user/opt/tmux-3.8/bin/tmux -S <scratch-socket> capture-pane -p -t <session>
+date: 2026-12-23
+synthetic: no
+redactions: host name -> host; home directory path -> /home/user; scratch folder path -> /tmp/scratch (also its short forms in status lines and titles); user name -> user
+notes: First screen of a start with --no-alt-screen -s read-only -a on-request -m gpt-5.6-luna -c model_reasoning_effort=low in a folder that is no git repository (no trust question, and no update question: 0.180.0 was the newest). The shell line at the top was wrapped again at 120 columns after its redaction.
+---
+user@host:/tmp/scratch$ /home/user/.bun/bin/codex --no-alt-screen -s read-only -a on-request -m gpt-5.6-luna -c model_re
+asoning_effort=low
+
+  >_ OpenAI Codex (v0.180.0)
+     /tmp/scratch
+
+  To get started, describe a task or try one of these commands:
+
+  /init - create an AGENTS.md file with instructions for Codex
+  /status - show current session configuration
+  /permissions - choose what Codex is allowed to do
+  /model - choose what model and reasoning effort to use
+  /review - review any changes and find issues
+
+  Local  ^x b cycle
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  GPT-5.6 Luna low · Context 100% left · /tmp/scratch · weekly 84% left
+  ← for agents · ? for shortcuts                                                              ⚠ 4 warnings · f2 to view
