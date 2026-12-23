@@ -47,10 +47,17 @@ What was built:
   text and in "Earlier runs"; a run that does not count says so in a few words; the full text has one sentence with the label, the axis
   and value, whether it counts, the numbers and the marks.
 - **The comparison** groups by model and axis: a model's runs without an axis first, then one table per axis, with the axis in the heading
-  and in the table's name. Axis and value are part of a configuration's key, and its label ends with the value. The reference of an axis
-  is the configuration whose records say so, else the oldest, until another is chosen.
+  and in the table's name. Axis and value are part of a configuration's key, and its label ends with the value, unless a setting that
+  the label tells already has that value ("max-num-seqs 16", not "max-num-seqs 16 · 16"). The reference of an axis, until another is chosen,
+  is the first configuration that the records call the reference and in which a run counts by its record (it has ended, and the record is
+  finished, measured and valid); without such a one the first that the records call the reference; without that the oldest. The reference
+  by the records stands first in its table, also when another was chosen; the others keep their order.
 - **The records' numbers are figures to compare**, before the fixed ones and marked "(run record)". The first of them for which a run
-  counts is shown first. They need an end, a record that counts and the number, and no steady part.
+  counts is shown first. They need an end, a record that counts and the number, and no steady part. The first 12 that were seen are offered;
+  one sentence says how many more the records name.
+- **One record is one measurement.** A container that lets its cards go and takes them again makes two runs with one record. For a record's
+  figure only the run that lasted longest counts (of equal ones the later); the others stay in the list with "not counted: its record counts
+  with another run of this container". For the Monitor's own figures each of them counts, because each has its own steady part.
 - **A run that does not count by its record counts for no figure.** It stays in the list with its reason.
 - **The view** (`web/host-monitor-view.js`): the column "Label" in an opened configuration, there only while a compared run has a record.
   Every word of a record is written as text.
@@ -65,6 +72,11 @@ Decisions:
 - **The order of the reasons**: still running, then the record's (not finished, its kind, not valid), then the steady part's. A warm-up
   without a steady part is told as a warm-up.
 - **The segments of the band keep their short name** (engine and model); the label leads in their text and title.
+- **Which run a record counts with** is chosen among the runs that have ended, whatever the figure and also across configurations: a longer
+  one that is still running does not take the place of one that has ended.
+- **The rule for the reference by the records** holds for the group without an axis too, should a record there say it; the order of that
+  table stays as it was.
+- **Two configurations that only the value on the axis tells apart** keep it at the end of their labels, even where both would leave it out.
 - **An axis without a value** reads "n/a" and is a configuration of its own.
 - **A reference chosen in one group does not count in another.** The group without an axis is remembered by the model alone, as before.
 - **`records.incomplete`** adds one sentence to the comparison: "Not every run record could be read or kept: a run may lack its own here."
@@ -75,7 +87,10 @@ Limits:
 
 - When a record with an axis arrives after its run was already listed, the run moves to another configuration; one that was opened for it
   can close.
-- Where the axis is also a setting the Monitor sees, a label names it twice ("max-num-seqs 16 · 16").
+- A label leaves the value out when any setting it tells has the same value, also one that is not what the harness varied; the title has
+  the axis with its value.
+- The list "Earlier runs" says of each run what its record says: of two runs with one record both titles read "it counts". Only the
+  comparison tells which of them counts.
 
 Tests: every function above, among them that an answer without records gives the same comparison as before; the drawing on the stand-in
 page (a table per axis, a reference per group, the column that comes and goes, the keyboard's place when the choices change, a label with
