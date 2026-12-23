@@ -1929,8 +1929,9 @@
     }
 
     function drawRuns() {
-      const focused = ui.runs.contains(doc.activeElement);
-      const inCompare = [ui.compareToggle, ui.compare].some((part) => part.contains(doc.activeElement));
+      const held = doc.activeElement;
+      const focused = ui.runs.contains(held);
+      const inCompare = [ui.compareToggle, ui.compare].some((part) => part.contains(held));
       const answer = shownRuns();
       const drawn = answer ? { ...runRange(answer), cards: typeof mode === "number" ? [mode] : cards() } : null;
       ui.view.dataset.waitingRuns = String(answer !== null && runsRangeS !== rangeS);
@@ -1947,7 +1948,7 @@
       if (!ui.runTexts.has(hoveredRun)) hoveredRun = null;
       if (!ui.runTexts.has(focusedRun)) focusedRun = null;
       drawPlaces();
-      if (focused) keepFocus(inCompare);
+      if (focused) keepFocus(held, inCompare);
       drawRunMarks();
       drawRunCursor();
     }
@@ -1964,14 +1965,18 @@
       if (doc.activeElement !== chosen) ui.rangeMenu.focus({ preventScroll: true });
     }
 
-    // The keyboard was in this panel, and what it was on is gone or hidden: it
-    // goes to the line of the comparison when it was there, else to that of the
-    // earlier runs, or to the band when there is none.
-    function keepFocus(inCompare) {
-      const at = doc.activeElement;
+    // The keyboard was in this panel, on held. A row that only changed its place gets
+    // it back. When held is gone or hidden, it goes to the line of the comparison when
+    // it was there, else to that of the earlier runs, or to the band when there is none.
+    function keepFocus(held, inCompare) {
       const opened = [...ui.comparedModels.values()].map((model) => model.opened.el);
       const parts = [ui.runLanes, ui.compareToggle, ui.compare, ui.compareChoice, ...opened, ui.runsToggle, ui.earlier, ui.moreRuns];
-      if (ui.runs.contains(at) && !parts.some((part) => part.hidden && part.contains(at))) return;
+      const isShown = (el) => ui.runs.contains(el) && !parts.some((part) => part.hidden && part.contains(el));
+      if (isShown(doc.activeElement)) return;
+      if (isShown(held)) {
+        held.focus({ preventScroll: true });
+        return;
+      }
       // Not every browser says that the focus left an element that is removed.
       focusedRun = null;
       focusedConfiguration = null;

@@ -2249,6 +2249,43 @@ describe("runs over time", () => {
         expect(references()).toEqual([false, true, false, true]);
       });
 
+      test("a model whose name reads like a model with its axis has a table and a reference of its own", async () => {
+        const NAME = '["m","batch-size"]';
+        const runs = [trial(0, 1000, { model: NAME }), trial(1, 1100, { ...variant, model: NAME }), ...SERIES.map((one) => ({ ...one, model: "m" }))];
+        const page = await openedWith(runs);
+        expect(headings(page)).toEqual([NAME, "m · batch-size"]);
+        await choose(page, "Mean power");
+        await page.click(names(page)[1]);
+        await page.click(detail(page)[0].find("host-monitor-compared-reference")[0]);
+        expect([0, 1, 2, 3].map((place) => row(page, place)[5] === "reference")).toEqual([false, true, true, false]);
+      });
+
+      test("a row that a new answer moves keeps the keyboard", async () => {
+        const warm = recorded(3, "8", 1, { reference: true, kind: "warm-up" });
+        for (const nameOf of [(page) => names(page)[1], (page) => names(page)[0]]) {
+          const page = await opened((rangeS, count) => withRecords(rangeS, count === 1 ? [SERIES[0], warm] : [SERIES[0], warm, recorded(4, "8", 900, { reference: true })]));
+          expect(names(page).map((el) => el.textContent)).toEqual([SIXTEEN, EIGHT]);
+          await openList(page);
+          const name = nameOf(page);
+          name.focus();
+          // As in a browser, where a moved element loses the focus on its way.
+          for (const el of page.all("compare-row")) {
+            el.remove = function () {
+              if (this.contains(page.doc.activeElement)) {
+                page.doc.activeElement.fire("blur", {}, false);
+                page.doc.activeElement = null;
+              }
+              FakeElement.prototype.remove.call(this);
+            };
+          }
+          await page.advance(15_000);
+          expect(names(page).map((el) => el.textContent)).toEqual([EIGHT, SIXTEEN]);
+          expect(page.doc.activeElement).toBe(name);
+          // Its runs are lit again, too; the newest is listed first.
+          expect(lit(rowsOf(page))).toEqual(name.textContent === EIGHT ? [true, true, false] : [false, false, true]);
+        }
+      });
+
       test("the runs of an opened one say their labels", async () => {
         const page = await openedWith([...SERIES, recorded(5, "16", 1, { label: "warm-up", kind: "warm-up", marks: ["short queue"] })]);
         await page.click(names(page)[1]);

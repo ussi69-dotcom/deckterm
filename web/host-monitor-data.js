@@ -1717,8 +1717,8 @@
 
   // In what the difference of two values is told; of: null when it cannot be.
   const IN_PERCENT = {
-    // A base below 0 turns no difference around.
-    of: (difference, base) => (base === 0 ? null : (difference / Math.abs(base)) * 100),
+    // A base below 0 turns no difference around; one of 0, or next to it, has no percent.
+    of: (difference, base) => known((difference / Math.abs(base)) * 100),
     write: (value) => `${value.toFixed(1)} %`,
   };
   const IN_POINTS = {
@@ -1785,7 +1785,7 @@
     differences: IN_PERCENT,
     of: ({ numbers }) => numbers.find((number) => number.name === name)?.value ?? null,
   });
-  // So many of them are offered, the first that were seen.
+  // So many of them are offered, those of the runs that count by their record first.
   const OFFERED_NUMBERS = 12;
   // The name of such a choice; none of COMPARED has a colon.
   const recordChoice = (name) => `record:${name}`;
@@ -1838,8 +1838,8 @@
 
   // Configurations are compared within a model, and within an axis where their harness
   // varied one: this names the group, for its table and for the reference chosen in it.
-  // Without an axis it is the model alone.
-  const groupKey = (model, axis) => (axis === null ? model : JSON.stringify([model, axis]));
+  // One kind of text for all, as a model's name can read like any other.
+  const groupKey = (model, axis) => JSON.stringify([model, axis]);
 
   // Outside a container every process on the cards is a run of its own, so an engine
   // on two cards can be two of them.
@@ -1870,15 +1870,19 @@
   // Whether it is a measurement by its own record, whatever the figure.
   const countsByRecord = ({ run }) => Boolean(run.record) && known(run.endedAtS) !== null && whyNotByRecord(run) === null;
 
-  // A container that lets its cards go and takes them again makes two runs with one
-  // record, which is one measurement: the entry it counts with, by the runs' id. That
-  // is the one that lasted longest, of equal ones the later. entries: the oldest first.
+  // The container of a run, whose second control-group folder has "#2" after its id.
+  const containerOf = ({ id }) => id.split("#")[0];
+
+  // A container that lets its cards go and takes them again, or has them in two folders,
+  // makes two runs with one record, which is one measurement: the entry it counts with,
+  // by the container. That is the one that lasted longest, of equal ones the later.
+  // entries: the oldest first.
   function oneRunPerRecord(entries) {
     const lengthS = ({ run, toS }) => toS - run.firstSeenS;
     const chosen = new Map();
     for (const entry of entries.filter(countsByRecord)) {
-      const other = chosen.get(entry.run.id);
-      if (!other || lengthS(entry) >= lengthS(other)) chosen.set(entry.run.id, entry);
+      const other = chosen.get(containerOf(entry.run));
+      if (!other || lengthS(entry) >= lengthS(other)) chosen.set(containerOf(entry.run), entry);
     }
     return chosen;
   }
@@ -1983,15 +1987,18 @@
     const compared = groups.flatMap(([, own]) => own);
     const inOrder = entries.filter((entry) => compared.includes(entry));
     const countedWith = oneRunPerRecord(inOrder);
+    // Whether a figure of the records can count this very run.
+    const isMeasurement = (entry) => countedWith.get(containerOf(entry.run)) === entry;
     const reasonOf = (entry, figure) => {
       const why = whyNot(entry, figure);
-      if (why !== null || !figure.ofRecord || countedWith.get(entry.run.id) === entry) return why;
+      if (why !== null || !figure.ofRecord || isMeasurement(entry)) return why;
       return "its record counts with another run of this container";
     };
 
     const tellTokens = compared.some(({ run }) => known(run.steady?.tokensOutPerS) !== null);
-    // What the harness measured itself comes first, by the oldest run that has it.
-    const numbers = inOrder.flatMap(({ run }) => run.record?.numbers ?? []);
+    // What the harness measured itself comes first, by the oldest run that has it: a
+    // warm-up's numbers push out none of a measurement's.
+    const numbers = [...inOrder.filter(countsByRecord), ...inOrder].flatMap(({ run }) => run.record?.numbers ?? []);
     const allNames = [...new Set(numbers.map(({ name }) => name))];
     const recordNames = allNames.slice(0, OFFERED_NUMBERS);
     const notOffered = allNames.length - recordNames.length;
@@ -2012,7 +2019,15 @@
       });
       const values = list.filter(({ why }) => why === null).map(({ value }) => value).sort((a, b) => a - b);
       const statistics = values.length > 0 ? statisticsOf(values, figure.differences) : null;
-      return { key, run: own[0].run, settings: settingsOf(own[0].run), list, statistics };
+      return {
+        key,
+        run: own[0].run,
+        settings: settingsOf(own[0].run),
+        list,
+        statistics,
+        saidToBe: own.some(({ run }) => run.record?.reference),
+        measured: own.some(isMeasurement),
+      };
     });
 
     // Of each model the runs without an axis, then those of one axis after the other.
@@ -2023,12 +2038,15 @@
     const models = parted.map(({ model, axis }) => {
       const unordered = configurations.filter(({ run }) => run.model === model && axisOf(run) === axis);
       const key = groupKey(model, axis);
-      // A warm-up can say it too: one with a run that counts goes before.
-      const saidToBe = unordered.filter(({ list }) => list.some(({ run }) => run.record?.reference));
-      const byRecords = saidToBe.find(({ list }) => list.some(countsByRecord)) ?? saidToBe[0] ?? unordered[0];
+      // A warm-up can say it too: only one with a run that counts is it.
+      const byRecords = unordered.find(({ saidToBe, measured }) => saidToBe && measured);
       // It stands first in a group with an axis, whatever is chosen on the page.
-      const own = axis === null ? unordered : [byRecords, ...unordered.filter((one) => one !== byRecords)];
-      const reference = own.find((configuration) => configuration.key === references.get(key)) ?? byRecords;
+      const own = axis === null || !byRecords ? unordered : [byRecords, ...unordered.filter((one) => one !== byRecords)];
+      const reference =
+        own.find((configuration) => configuration.key === references.get(key)) ??
+        byRecords ??
+        unordered.find(({ measured }) => measured) ??
+        unordered[0];
       const counted = own.flatMap(({ statistics }) => statistics ?? []);
       const [least, most] = [Math.min(...counted.map(({ lowest }) => lowest)), Math.max(...counted.map(({ highest }) => highest))];
       // Values that are all the same stand in the middle.
