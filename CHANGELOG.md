@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.18] - 2026-12-23
+
 ### Added
 
 - The browser warns before a reload or a closed browser tab drops unsaved text of the file editor. It asks only while the editor window or an editor tab holds unsaved text; otherwise the page is left as before.
