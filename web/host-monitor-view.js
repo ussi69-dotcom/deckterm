@@ -1802,8 +1802,6 @@
       // Nothing says that the pointer or the focus left a run that is gone.
       if (!ui.runTexts.has(hoveredRun)) hoveredRun = null;
       if (!ui.runTexts.has(focusedRun)) focusedRun = null;
-      if (!ui.comparedRuns.has(hoveredConfiguration)) hoveredConfiguration = null;
-      if (!ui.comparedRuns.has(focusedConfiguration)) focusedConfiguration = null;
       drawPlaces();
       if (focused) keepFocus(inCompare);
       drawRunMarks();
@@ -2009,6 +2007,10 @@
       const models = compared?.models ?? [];
       const all = models.flatMap(({ configurations }) => configurations);
       ui.comparedRuns = new Map(all.map(({ key, runKeys }) => [key, runKeys]));
+      // Before a row is removed: its focus can be reported as lost while it goes, and
+      // the runs are lit anew then.
+      if (!ui.comparedRuns.has(hoveredConfiguration)) hoveredConfiguration = null;
+      if (!ui.comparedRuns.has(focusedConfiguration)) focusedConfiguration = null;
       if (!compared) return;
       write(ui.compareToggleText, compared.line);
       drawCompareChoice(compared);
@@ -2172,7 +2174,7 @@
     // pointer goes before the focus.
     function pointedRuns() {
       if (hoveredRun !== null) return [hoveredRun];
-      if (hoveredConfiguration !== null) return ui.comparedRuns.get(hoveredConfiguration);
+      if (hoveredConfiguration !== null) return ui.comparedRuns.get(hoveredConfiguration) ?? [];
       if (focusedRun !== null) return [focusedRun];
       return ui.comparedRuns.get(focusedConfiguration) ?? [];
     }

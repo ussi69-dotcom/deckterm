@@ -2577,6 +2577,7 @@ describe("runs compared", () => {
     coveredS: 9 * MIN,
     tokensOutPerS: null,
     tokensCoveredS: null,
+    shared: false,
     ...overrides,
   });
   // The run that began i times 20 minutes after eight: thirteen minutes on two cards.
@@ -2694,6 +2695,51 @@ describe("runs compared", () => {
       expect(first.label).toBe("vLLM · 2 cards · a 1 · b 1 · c 1 and 2 more");
       expect(first.title).toBe("vLLM · example-org/example-model-70b · 2 cards · dtype auto · a 1 · b 1 · c 1 · d 1 · e 1");
       expect(first.settings).toEqual([same, ...five("1")]);
+    });
+
+    describe("no two read the same", () => {
+      const letters = (values) => [...values].map((value, i) => setting("abcdef"[i], value));
+      const written = (...all) => labels(...all.map((values, i) => named(letters(values), i)));
+
+      test("those that the first three leave alike name further ones, the others do not", () => {
+        expect(written("1111", "2222", "1112")).toEqual([
+          "vLLM · 2 cards · a 1 · b 1 · c 1 · d 1",
+          "vLLM · 2 cards · a 2 · b 2 · c 2 and 1 more",
+          "vLLM · 2 cards · a 1 · b 1 · c 1 · d 2",
+        ]);
+      });
+
+      test("in the same order and only as far as they need; the rest is still counted", () => {
+        expect(written("111111", "222222", "111211", "111221")).toEqual([
+          "vLLM · 2 cards · a 1 · b 1 · c 1 · d 1 and 2 more",
+          "vLLM · 2 cards · a 2 · b 2 · c 2 and 3 more",
+          "vLLM · 2 cards · a 1 · b 1 · c 1 · d 2 · e 1 and 1 more",
+          "vLLM · 2 cards · a 1 · b 1 · c 1 · d 2 · e 2 and 1 more",
+        ]);
+      });
+
+      test("three that tell everything apart are enough", () => {
+        expect(written("1111", "2222", "1122")).toEqual([
+          "vLLM · 2 cards · a 1 · b 1 · c 1 and 1 more",
+          "vLLM · 2 cards · a 2 · b 2 · c 2 and 1 more",
+          "vLLM · 2 cards · a 1 · b 1 · c 2 and 1 more",
+        ]);
+      });
+
+      test("a label or the number of cards tells them apart already", () => {
+        const settings = letters("1111");
+        expect(labels(
+          named(settings, 0),
+          trial(1, {}, { settings, label: "variant a" }),
+          trial(2, {}, { settings: letters("1112"), cards: [0] }),
+          named(letters("2222"), 3),
+        )).toEqual([
+          "vLLM · 2 cards · a 1 · b 1 · c 1 and 1 more",
+          "variant a · vLLM · 2 cards · a 1 · b 1 · c 1 and 1 more",
+          "vLLM · 1 card · a 1 · b 1 · c 1 and 1 more",
+          "vLLM · 2 cards · a 2 · b 2 · c 2 and 1 more",
+        ]);
+      });
     });
 
     test("the settings of another engine are not told as not set", () => {
@@ -2904,15 +2950,18 @@ describe("runs compared", () => {
       expect(list[0].started).toBe("before 08:00");
     });
 
-    test("a card shared during the steady part counts and is said, one shared before it is not", () => {
-      const beside = (fromMin, toMin, overrides = {}) =>
-        run({ id: "p:service", engine: null, model: null, cards: [1], firstSeenS: BASE_S + fromMin * MIN, endedAtS: BASE_S + toMin * MIN, ...overrides });
-      const said = (service) => told([trial(0), service]).list[0].said;
-      expect(said(beside(-60, 4))).toBe("shared a card");
-      expect(said(beside(11, null, { endedAtS: null }))).toBe("shared a card");
-      expect(said(beside(-60, 3))).toBe("");
-      expect(said(beside(12, 30))).toBe("");
-      expect(said(beside(-60, 60, { cards: [2] }))).toBe("");
+    test("a shared card counts and is said when the server says so, whatever else is in the answer", () => {
+      const beside = trial(0, null, { id: "c:beside", engine: null, model: null });
+      const first = (steady, ...others) => {
+        const { runs, list } = told([trial(0, steady), ...others]);
+        return [runs, list[0].said];
+      };
+      expect(first({ shared: true })).toEqual(["1", "shared a card"]);
+      expect(first({ shared: true }, beside)).toEqual(["1", "shared a card"]);
+      // The answer holds only a part of the record: nothing is worked out from it.
+      expect(first({ shared: false }, beside)).toEqual(["1", ""]);
+      // From a server that does not say.
+      expect(first({ shared: undefined }, beside)).toEqual(["1", ""]);
     });
   });
 

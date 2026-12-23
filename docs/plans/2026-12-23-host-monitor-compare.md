@@ -61,3 +61,51 @@ compared. The page's half has a part of its own.
 - **The rule as it is built was not run over recorded runs**, only over invented figures of the same shape. A trial of the rule on
   recorded runs came before it was built.
 - **How long the runs from before take on a large history** was not measured.
+
+## The page
+
+What was built in `web/`:
+
+1. **`web/host-monitor-data.js`.** Pure functions over the answer of `GET /api/host/runs`; the page asks for nothing more.
+   `configurationKey` says which runs are of one configuration. `compareRuns` groups them, leaves out the parts of one engine and
+   the runs without a known engine or model, and answers everything the page shows in words: the choices, a table per model, the
+   strips' places, the runs of each configuration and the sentences.
+2. **The line and the tables** (`web/host-monitor-view.js`, `web/styles.css`). "Runs compared (2 configurations)" stands between the
+   band and the earlier runs and is closed at first. Behind it are the choice of the figure, one table per model with a strip per
+   configuration, and the sentences. A server that sends no steady part has no such line.
+3. **The opened configuration.** Its settings, the button "Compare against this" and its runs, the oldest first, each with its steady
+   part and what is to be said of it. One is open at a time; choosing a run opens "Earlier runs" at its row.
+4. **The lit runs.** `drawRunMarks` lights several runs: all of the configuration that is pointed at or has the focus, on the band
+   and in the tables.
+5. **The phone sheet.** Below 720 px every configuration and every run is a card, with the strip under the name and the ends of its
+   scale below it. Between 720 and 899 px a configuration's name has a line of its own above its figures.
+6. **The words around it.** The Monitor's intro in `web/feature-guide.js` names the comparison, and `CHANGELOG.md` has its entry.
+
+Decided while building:
+
+- **"Shared a card" is the server's word.** The steady part has `shared`, worked out over the whole record when the server answers.
+  The answer holds only the runs of the range, so the page works nothing out from them; a steady part without the field reads as
+  not shared.
+- **No two configurations of one model read the same.** Those that the first three differing settings leave alike name as many more as
+  each needs; the others keep the short name. Settings are held against those of the same engine only, because another engine's
+  have other names.
+- **A setting that was given several times** is one setting with all its values.
+- **A configuration is there from its first ended run on.** One whose only run is still going is not counted in the line.
+- **Tokens are offered as soon as one run has them, and shown first only when one counts with them.** A chosen figure that the
+  runs of a new answer do not have gives way to the first they have.
+- **A difference that rounds to nothing has no sign**, and values that are all the same stand in the middle of their strip.
+- **The pointer goes before the focus**, a single run before its configuration. A configuration that is pointed at says nothing under the
+  band: more lines there would move its row away from the pointer.
+- **A configuration that leaves the answer loses the pointer and the focus before its row is removed**, so no run stays lit for it.
+- **The reference's button stays in place** and reads "This is the reference", so the keyboard that pressed it stays there too.
+- **A longer range is not proposed at 30 days**, the longest there is.
+
+Tests:
+
+- `web/host-monitor-data.test.js`: the key, the names, the parts of one engine, the figures, the statistics, which runs count, the
+  reference and the sentences, as the design lists them.
+- `web/host-monitor-view.test.js`: the line, the tables and strips, the choice, the opened configuration, the reference, the focus over a
+  new answer, the lit runs also when their configuration leaves, a failed request, an older server.
+- `web/styles-cascade.test.js`: the cards of a narrow window. `web/feature-guide.test.js`: the intro.
+- `tests/host-monitor-view.spec.ts`, with fixed answers whose runs stay the same for a whole test: two configurations mixed in time, one
+  run apart, no engine figures, the way to a run's row by keyboard, and the screen of a phone.

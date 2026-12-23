@@ -49,8 +49,9 @@ configuration's runs shows each run's cards instead.
 
 Configurations of one model stand together under the model's name. A configuration is called by its engine, its number of cards
 and **the settings in which those of this model differ**: "vLLM · 2 cards · max-num-seqs 256", and "max-num-seqs not set" where a
-run did not have it. At most three such settings, then "and 2 more". The title and the opened configuration have all recorded
-settings.
+run did not have it. At most three such settings, then "and 2 more". Only where two or more would still read the same do those
+name further ones, in the same order and until they differ, so that no two configurations of one model read the same. The title
+and the opened configuration have all recorded settings.
 
 ### What the Monitor cannot see
 

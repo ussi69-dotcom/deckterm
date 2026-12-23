@@ -215,6 +215,8 @@ type Steady = {
   coveredS: number;
   tokensOutPerS: number | null;
   tokensCoveredS: number | null;
+  // Another run held one of its cards meanwhile.
+  shared: boolean;
 };
 
 const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
@@ -257,36 +259,41 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
 
 // Two configurations of five runs each, mixed in time: thirteen minutes every half
 // hour, of which nine are steady. rates: the tokens per second of each run, in the
-// order of their start; null: no engine was read.
+// order of their start; null: no engine was read. Their times are worked out once, when
+// a test makes them, so that every answer of the test has the same runs.
 const MIXED_RATES = [1835, 1910, 1934, 1822, 1840, 1917, 1861, 1902, 1925, 1848];
 const VARIANT_RUNS = [1, 2, 5, 7, 8];
 // change: what a test does to them before those outside the range are left out.
 type Run = ReturnType<typeof exampleRuns>["runs"][number];
-const exampleTrials = (rates: (number | null)[] = MIXED_RATES, change = (trials: Run[]) => trials) => (rangeS: number, endS = Math.floor(Date.now() / 60_000) * 60) => {
-  const answer = exampleRuns(rangeS, endS);
-  const trials = rates.map((rate, i): Run => {
-    const firstSeenS = endS - (rates.length - i) * 1800;
-    return {
-      ...answer.runs[0],
-      id: `c:trial-${i}`,
-      settings: [{ name: "max-num-seqs", value: VARIANT_RUNS.includes(i) ? "256" : "128" }],
-      firstSeenS,
-      lastSeenS: firstSeenS + 775,
-      endedAtS: firstSeenS + 780,
-      peakMemoryBytes: 40 * GIB,
-      steady: {
-        fromS: firstSeenS + 180,
-        toS: firstSeenS + 720,
-        utilPercent: 95,
-        powerW: 1000 + i,
-        hottestC: 70,
-        coveredS: 540,
-        tokensOutPerS: rate,
-        tokensCoveredS: rate === null ? null : 540,
-      },
-    };
-  });
-  return { ...answer, runs: change(trials).filter(({ endedAtS }) => endedAtS! > answer.fromS), unknown: [] };
+const exampleTrials = (rates: (number | null)[] = MIXED_RATES, change = (trials: Run[]) => trials) => {
+  const endS = Math.floor(Date.now() / 60_000) * 60;
+  return (rangeS: number) => {
+    const answer = exampleRuns(rangeS, endS);
+    const trials = rates.map((rate, i): Run => {
+      const firstSeenS = endS - (rates.length - i) * 1800;
+      return {
+        ...answer.runs[0],
+        id: `c:trial-${i}`,
+        settings: [{ name: "max-num-seqs", value: VARIANT_RUNS.includes(i) ? "256" : "128" }],
+        firstSeenS,
+        lastSeenS: firstSeenS + 775,
+        endedAtS: firstSeenS + 780,
+        peakMemoryBytes: 40 * GIB,
+        steady: {
+          fromS: firstSeenS + 180,
+          toS: firstSeenS + 720,
+          utilPercent: 95,
+          powerW: 1000 + i,
+          hottestC: 70,
+          coveredS: 540,
+          tokensOutPerS: rate,
+          tokensCoveredS: rate === null ? null : 540,
+          shared: false,
+        },
+      };
+    });
+    return { ...answer, runs: change(trials).filter(({ endedAtS }) => endedAtS! > answer.fromS), unknown: [] };
+  };
 };
 
 // What needs a look: the first card is hot, and a filesystem was full. A run began

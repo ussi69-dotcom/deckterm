@@ -1458,7 +1458,8 @@
   const LEAST_FOR_ORDER = 3;
   // A smaller spread than this, in the figure's own differences, has no run apart.
   const LEAST_SPREAD = 2;
-  // How many of the settings that differ a configuration is called by.
+  // How many of the settings that differ a configuration is called by, or more where
+  // another one would read the same.
   const NAMED_SETTINGS = 3;
 
   // Three digits at least, and whole numbers from a hundred on.
@@ -1577,18 +1578,6 @@
     return read.coveredS === null || figure.of(run.steady) === null ? "figure not known" : null;
   }
 
-  function sharedACard({ run }, entries) {
-    if (!run.steady) return false;
-    const { fromS, toS } = run.steady;
-    return entries.some(
-      (other) =>
-        other.run !== run &&
-        other.run.firstSeenS < toS &&
-        other.toS > fromS &&
-        other.run.cards.some((index) => run.cards.includes(index)),
-    );
-  }
-
   // "9 of 13 min, 14:02 to 14:11": how much of the run the figures are of, and when.
   function steadyText({ run, toS }, range) {
     if (!run.steady) return known(run.endedAtS) === null ? NOT_REPORTED : "none";
@@ -1619,16 +1608,22 @@
   }
 
   // The first settings in which the configurations of one engine with this model
-  // differ. Those of another engine have other names and would all be "not set".
-  function configurationLabel({ run, settings }, others) {
-    const alike = others.filter((other) => other.run.engine === run.engine);
-    const names = [...new Set(alike.flatMap((other) => [...other.settings.keys()]))];
-    const differing = names.filter((name) => new Set(alike.map((other) => other.settings.get(name))).size > 1);
+  // differ, and as many more as it takes to tell this one from each of the others.
+  // Those of another engine have other names and would all be "not set".
+  function configurationLabel(configuration, others) {
+    const alike = others.filter(({ run }) => run.engine === configuration.run.engine);
+    const names = [...new Set(alike.flatMap(({ settings }) => [...settings.keys()]))];
+    const differing = names.filter((name) => new Set(alike.map(({ settings }) => settings.get(name))).size > 1);
+    const headOf = ({ run }) => [labelOf(run), run.engine, cardsText(run)].filter(Boolean).join(" · ");
+    const head = headOf(configuration);
+    // How many settings it takes until the other one differs; 0: it is this one.
+    const neededFor = ({ settings }) => differing.findIndex((name) => settings.get(name) !== configuration.settings.get(name)) + 1;
+    const needed = alike.filter((other) => headOf(other) === head).map(neededFor);
     const told = differing
-      .slice(0, NAMED_SETTINGS)
-      .map((name) => `${name} ${settings.has(name) ? settings.get(name) : "not set"}`);
+      .slice(0, Math.max(NAMED_SETTINGS, ...needed))
+      .map((name) => `${name} ${configuration.settings.get(name) ?? "not set"}`);
     const more = differing.length - told.length;
-    const text = [labelOf(run), run.engine, cardsText(run), ...told].filter(Boolean).join(" · ");
+    const text = [head, ...told].join(" · ");
     return more > 0 ? `${text} and ${more} more` : text;
   }
 
@@ -1740,7 +1735,8 @@
                 isApart(entry) ? "apart" : "",
                 entry.run.beganUnseen ? "beginning not seen" : "",
                 entry.run.endedUnseen ? "end not seen" : "",
-                sharedACard(entry, entries) ? "shared a card" : "",
+                // The server knows the whole record, this answer only the runs of the range.
+                entry.run.steady?.shared === true ? "shared a card" : "",
               ].filter(Boolean).join("; "),
               // What the band says of it.
               text: runText(entry.run, answer, range),

@@ -1904,7 +1904,7 @@ describe("runs over time", () => {
         endedAtS,
         steady: {
           fromS: firstSeenS + 180, toS: firstSeenS + 720, utilPercent: 90, powerW: value, hottestC: 70,
-          coveredS: 540, tokensOutPerS: null, tokensCoveredS: null,
+          coveredS: 540, tokensOutPerS: null, tokensCoveredS: null, shared: false,
         },
         ...overrides,
       });
@@ -2099,11 +2099,13 @@ describe("runs over time", () => {
       });
 
       test("what is to be said of a run, and that no settings were recorded", async () => {
-        const page = await opened([trial(0, 1000, { settings: [], beganUnseen: true }), trial(1, null, { settings: [], steady: null })]);
+        const alone = trial(2, 1000, { settings: [] });
+        const shared = { ...alone, steady: { ...alone.steady, shared: true } };
+        const page = await opened([trial(0, 1000, { settings: [], beganUnseen: true }), trial(1, null, { settings: [], steady: null }), shared]);
         await page.click(names(page)[0]);
         const [shown] = detail(page);
         expect(shown.find("host-monitor-compared-run").map((el) => part(el, "said").textContent)).toEqual([
-          "beginning not seen", "not counted: no steady part",
+          "beginning not seen", "not counted: no steady part", "shared a card",
         ]);
         expect(shown.find("host-monitor-compared-none")[0].hidden).toBe(false);
       });
@@ -2188,6 +2190,29 @@ describe("runs over time", () => {
         names(page)[0].fire("blur", {}, false);
         expect(seen()).toEqual(none);
         expect(first.tabIndex).toBeUndefined();
+      });
+
+      test("one that leaves the answer while it is pointed at or has the focus leaves no run lit", async () => {
+        const without = MIXED.filter((_, i) => i % 2 === 0);
+        const pointAt = (page) => page.all("compare-row")[1].fire("mouseenter", {}, false);
+        const focus = (page) => names(page)[1].focus();
+        for (const hold of [[pointAt], [focus], [pointAt, focus]]) {
+          let told = MIXED;
+          const page = await opened((rangeS) => runsReply(rangeS, told));
+          await page.click(page.rangeButton(DAY));
+          const [, leaving] = page.all("compare-row");
+          for (const by of hold) by(page);
+          expect(litKeys(page)).toEqual([false, true, false, true, false]);
+          told = without;
+          // As in a browser that says at once that a removed element lost the focus.
+          leaving.remove = function () {
+            if (this.contains(page.doc.activeElement)) page.doc.activeElement.fire("blur", {}, false);
+            FakeElement.prototype.remove.call(this);
+          };
+          await page.advance(60_000);
+          expect(names(page).map((el) => el.textContent)).toEqual(["vLLM · 2 cards"]);
+          expect(litKeys(page)).toEqual([false, false, false]);
+        }
       });
 
       test("a run of the opened one is lit alone, and points both ways", async () => {
