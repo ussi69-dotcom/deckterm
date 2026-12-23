@@ -14,7 +14,8 @@
 // the network (docs/plans/2026-12-23-host-monitor-disks-design.md) and who uses the
 // server (docs/plans/2026-12-23-host-monitor-groups-design.md). What needs a look is
 // in the summary; what happened in the range is asked for with the history
-// (docs/plans/2026-12-23-host-monitor-watch-design.md).
+// (docs/plans/2026-12-23-host-monitor-watch-design.md). The energy of the range is
+// worked out here from the history (docs/plans/2026-12-23-host-monitor-energy-design.md).
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported object below.
@@ -243,6 +244,8 @@
     let historyKeys;
     let historyFailed;
     let historyAskedAtMs;
+    // When the newest answer came: its last step goes on until then.
+    let historyAnsweredAtMs;
     // The lines of who uses the server that the last request asked for; null: one
     // that will have them all is still to be sent.
     let groupLinesAsked;
@@ -313,6 +316,7 @@
       historyKeys = [];
       historyFailed = false;
       historyAskedAtMs = -Infinity;
+      historyAnsweredAtMs = -Infinity;
       groupLinesAsked = null;
       runs = null;
       runsRangeS = null;
@@ -451,7 +455,9 @@
         }
       }
       const askedRangeS = rangeS;
-      const askedKeys = Object.values(keysNow()).flat();
+      // The lines of the energy first, so that they come in one answer: two that
+      // were given a moment apart would differ where nothing is missing.
+      const askedKeys = [...new Set([...data.energyKeys(cards(), mode), ...Object.values(keysNow()).flat()])];
       groupLinesAsked = groupLines();
       const asking = historyRequest.send((signal) =>
         data.chunk(askedKeys).map((keys) => fetchHistory(keys, askedRangeS, { signal })),
@@ -470,6 +476,7 @@
       }
       const newRange = historyRangeS !== null && historyRangeS !== askedRangeS;
       history = data.mergeHistories(answers.map(({ body }) => body));
+      historyAnsweredAtMs = now();
       historyRangeS = askedRangeS;
       historyKeys = askedKeys;
       if (newRange) {
@@ -876,6 +883,48 @@
       return el;
     }
 
+    // The energy of the range: a total, a row of bars that is one stop for the
+    // keyboard, and every card, or where to find them. It has no chart, so it is none of ui.panels, and
+    // nothing in it would gain from the whole area.
+    function buildEnergy() {
+      const { series, title, sentence, hint: hintText, apart: apartText } = data.ENERGY_PANEL;
+      const el = element("section", "panel");
+      el.dataset.series = series;
+      el.setAttribute("role", "group");
+      // It takes the focus when the bar that had it goes (drawEnergy).
+      el.tabIndex = -1;
+      const header = element("div", "panel-header");
+      const value = element("span", "panel-value", "n/a");
+      header.append(element("h3", "panel-title", title), value);
+      const row = element("div", "energy-row");
+      row.hidden = true;
+      row.setAttribute("role", "group");
+      row.addEventListener("keydown", onEnergyKey);
+      const note = element("p", "energy-note", "Loading");
+      const legend = element("div", "legend");
+      const hint = element("p", "energy-hint", hintText);
+      hint.hidden = true;
+      const apart = element("p", "energy-apart", apartText);
+      apart.hidden = true;
+      el.append(header, row, note, legend, apart, hint, element("p", "sentence", sentence));
+      ui.energy = {
+        el, value, row, note, legend, apart, hint,
+        bars: new Map(),
+        cards: new Map(),
+        texts: new Map(),
+        // What stands below the bars while none is pointed at.
+        words: "",
+        // By their keys: the bar for the Tab key, and those that are pointed at.
+        stop: null,
+        hovered: null,
+        focused: null,
+        // What the panel was worked out of, and the result.
+        source: null,
+        shown: null,
+      };
+      return el;
+    }
+
     // The panel with a switch for its chart and for the table below it.
     function buildGroups(panel) {
       const el = buildPanel(panel);
@@ -1089,7 +1138,7 @@
       ui.bar.append(buildStatus(), buildQuiet(), buildControls(), buildConfirm());
       ui.tileRow = element("div", "tiles", "Loading");
       ui.gpuPanels = element("div", "gpu-panels");
-      ui.gpuPanels.append(...data.PANELS.filter((panel) => !data.isServerPanel(panel)).map(buildPanel));
+      ui.gpuPanels.append(...data.PANELS.filter((panel) => !data.isServerPanel(panel)).map(buildPanel), buildEnergy());
       const charts = element("div", "charts");
       charts.append(ui.gpuPanels, buildServer());
       const content = element("div", "content");
@@ -1240,6 +1289,7 @@
       ui.gpuPanels.hidden = none || serverEnlarged;
       ui.server.hidden = enlarged !== null && !serverEnlarged;
       for (const [series, { el }] of ui.panels) el.hidden = enlarged !== null && enlarged !== series;
+      ui.energy.el.hidden = enlarged !== null || (summary !== null && cards().length === 0);
       // An empty row would take room from the panel in view.
       for (const row of [ui.serverPanels, ui.extraPanels]) row.hidden = [...row.children].every((el) => el.hidden);
     }
@@ -1895,16 +1945,136 @@
       );
       // Which engines ran in the range is known by its runs.
       const named = panel !== data.ENGINE_PANEL || noRuns || runsRangeS === rangeS;
-      const answered = named && historyRangeS === rangeS && keys.every((key) => historyKeys.includes(key));
-      let text = "";
-      if (!drawn) {
-        // The newest try counts: an older answer with nothing in it is no longer what is known.
-        if (historyFailed && !historyRequest.busy()) text = "The history could not be read. Trying again.";
-        else if (answered) text = panel.nothing ?? "No data in this range";
-        else text = "Loading";
-      }
+      const text = drawn ? "" : missingText(named && isAnswered(keys), panel.nothing);
       write(note, text);
       note.hidden = text === "";
+    }
+
+    // Is the history that is here the one of these keys and the chosen range?
+    const isAnswered = (keys) => historyRangeS === rangeS && keys.every((key) => historyKeys.includes(key));
+
+    // Why there is no figure of the history.
+    function missingText(answered, nothing = "No data in this range") {
+      // The newest try counts: an older answer with nothing in it is no longer what is known.
+      if (historyFailed && !historyRequest.busy()) return "The history could not be read. Trying again.";
+      return answered ? nothing : "Loading";
+    }
+
+    // Worked out once for every history: it is drawn again with every summary.
+    // Each card is told only where the charts ask for a line of each too.
+    function energyShown() {
+      const { source } = ui.energy;
+      const indexes = mode === "cards" ? cards() : [];
+      if (source?.history !== history || source.indexes !== indexes.join()) {
+        ui.energy.source = { history, indexes: indexes.join() };
+        ui.energy.shown = data.energyPanel(history, {
+          cards: indexes,
+          rangeS: historyRangeS,
+          intervalMs: intervalMs(),
+          toS: historyAnsweredAtMs / 1000,
+        });
+      }
+      return ui.energy.shown;
+    }
+
+    function drawEnergy() {
+      const { energy } = ui;
+      const { el, value, row, legend, apart, hint, bars, cards: lines, texts } = energy;
+      const shown = energyShown();
+      const text = shown?.value ?? "n/a";
+      write(value, text);
+      el.setAttribute("aria-label", `${data.ENERGY_PANEL.title}: ${text}`);
+      energy.words = shown?.note ?? missingText(isAnswered(data.energyKeys(cards(), mode)));
+
+      const focused = row.contains(doc.activeElement);
+      const next = shown?.known ? shown.bars : [];
+      row.hidden = next.length === 0;
+      row.setAttribute("aria-label", `Energy per ${historyRangeS > 86_400 ? "day" : "hour"}`);
+      texts.clear();
+      const entries = arrange(row, bars, next.map(({ key }) => key), buildEnergyBar);
+      next.forEach(({ key, state, share, text: name, label }, place) => {
+        const bar = entries[place];
+        texts.set(key, name);
+        bar.el.dataset.state = state;
+        bar.el.title = name;
+        bar.el.setAttribute("aria-label", name);
+        // At least nothing is not nothing: its mark stays without a height.
+        bar.fill.hidden = !share && state !== "least";
+        bar.fill.style.height = `${share ?? 0}%`;
+        bar.gap.hidden = state !== "unknown";
+        write(bar.label, label);
+      });
+      if (!texts.has(energy.stop)) energy.stop = next[0]?.key ?? null;
+      // Nothing says that the pointer or the focus left a bar that is gone.
+      if (!texts.has(energy.hovered)) energy.hovered = null;
+      if (!texts.has(energy.focused)) energy.focused = null;
+      drawEnergyStop();
+      if (focused && !row.contains(doc.activeElement)) (bars.get(energy.stop)?.el ?? el).focus({ preventScroll: true });
+
+      const list = shown?.cards ?? [];
+      const cells = arrange(legend, lines, list.map(({ index }) => index), (index) => {
+        const { mark, token, label } = list.find((card) => card.index === index);
+        const entry = element("span", "legend-entry");
+        const sign = element("span", "mark", mark);
+        sign.style.color = `var(${token})`;
+        const amount = element("span", "legend-value");
+        entry.append(sign, element("span", "legend-label", label), amount);
+        entry.addEventListener("mouseenter", () => setHighlight(index));
+        entry.addEventListener("mouseleave", () => setHighlight(null));
+        return { el: entry, amount };
+      });
+      list.forEach((card, place) => write(cells[place].amount, card.text));
+      hint.hidden = mode === "cards" || !shown?.known;
+      legend.hidden = !hint.hidden;
+      apart.hidden = !shown?.apart;
+      drawEnergyNote();
+    }
+
+    function buildEnergyBar(key) {
+      const el = element("div", "energy-bar");
+      el.setAttribute("role", "img");
+      const track = element("span", "energy-track");
+      const fill = element("span", "energy-fill");
+      const gap = element("span", "energy-gap", "?");
+      const label = element("span", "energy-label");
+      track.append(fill, gap);
+      el.append(track, label);
+      const on = (type, note) =>
+        el.addEventListener(type, () => {
+          note();
+          drawEnergyNote();
+        });
+      on("mouseenter", () => (ui.energy.hovered = key));
+      on("mouseleave", () => (ui.energy.hovered = null));
+      on("blur", () => (ui.energy.focused = null));
+      on("focus", () => {
+        ui.energy.focused = key;
+        ui.energy.stop = key;
+        drawEnergyStop();
+      });
+      return { el, fill, gap, label };
+    }
+
+    function drawEnergyStop() {
+      for (const [key, { el }] of ui.energy.bars) el.tabIndex = key === ui.energy.stop ? 0 : -1;
+    }
+
+    // The bar that is pointed at in words: a title shows neither to the keyboard
+    // nor to a finger.
+    function drawEnergyNote() {
+      const { note, texts, hovered, focused, words } = ui.energy;
+      write(note, texts.get(hovered ?? focused) ?? words);
+    }
+
+    function onEnergyKey(event) {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const { bars, stop } = ui.energy;
+      const list = [...ui.energy.texts.keys()];
+      const place = list.indexOf(stop);
+      const target = { ArrowLeft: place - 1, ArrowRight: place + 1, Home: 0, End: list.length - 1 }[event.key];
+      if (target === undefined) return;
+      event.preventDefault();
+      bars.get(list[target])?.el.focus();
     }
 
     function drawWaiting() {
@@ -1912,6 +2082,7 @@
       // Lines of another range stay, stepped back, until the new ones are here.
       ui.view.dataset.waiting = String(historyRangeS !== null && historyRangeS !== rangeS);
       for (const entry of ui.panels.values()) drawNote(entry);
+      drawEnergy();
       drawRuns();
     }
 

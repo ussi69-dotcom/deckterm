@@ -290,7 +290,8 @@ const history = (keys: string[], rangeS: number) => {
       kind: "percent",
       top: 100,
       limit: null,
-      avg: t.map((_, i) => 20 + (i % 10)),
+      // The server's line of all cards' power is the sum of the four.
+      avg: t.map((_, i) => (key === "gpus.power" ? 4 : 1) * (20 + (i % 10))),
     })),
   };
 };
@@ -315,6 +316,8 @@ test.describe("the Monitor", () => {
   let groups: ReturnType<typeof exampleGroups> | null | undefined;
   // The history keys the server has nothing for.
   let silent: RegExp | null = null;
+  // Another power of all cards together in a step of the history, a quarter of it on each.
+  let drawn: ((step: number) => number | null) | null = null;
   // What a test changes in the summary's own fields.
   let cards: Partial<ReturnType<typeof summary>>;
   // The answer about the runs; null: a server without the route.
@@ -335,6 +338,7 @@ test.describe("the Monitor", () => {
     disks = null;
     groups = undefined;
     silent = null;
+    drawn = null;
     cards = {};
     runs = null;
     askedRuns = [];
@@ -361,9 +365,13 @@ test.describe("the Monitor", () => {
         const rangeS = Number(query.get("rangeS"));
         asked.push({ keys, rangeS });
         const answer = history(keys, rangeS);
-        const series = answer.series.map((line) =>
-          silent?.test(line.key) ? { ...line, avg: line.avg.map(() => null) } : line,
-        );
+        const series = answer.series.map((line) => {
+          if (silent?.test(line.key)) return { ...line, avg: line.avg.map(() => null) };
+          const power = drawn;
+          if (!power || !/^gpus?\.(\d\.)?power$/.test(line.key)) return line;
+          const share = line.key === "gpus.power" ? 1 : 4;
+          return { ...line, avg: line.avg.map((_, step) => (power(step) === null ? null : power(step)! / share)) };
+        });
         return route.fulfill({ json: { ...answer, series } });
       },
     );
@@ -433,7 +441,7 @@ test.describe("the Monitor", () => {
       await expect(panel(page, "gpus.power")).toHaveClass(/is-called/);
 
       await expect(surface(page).locator(".host-monitor-tile")).toHaveCount(4);
-      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(7);
+      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(8);
       await expect(surface(page).locator(".host-monitor-panel canvas")).toHaveCount(7);
 
       const box = (await surfaceWindow(page).boundingBox())!;
@@ -463,7 +471,7 @@ test.describe("the Monitor", () => {
       await figure(page, "gpus.temp").click();
       await expect(panel(page, "gpus.temp")).toHaveClass(/is-called/);
       await expect(surfaceWindow(page)).toHaveCount(1);
-      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(7);
+      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(8);
     });
 
     test("another range asks the history for that range", async ({ page }) => {
@@ -763,7 +771,7 @@ test.describe("the Monitor", () => {
         surface(page).locator(".host-monitor-holder").nth(row).locator('[data-part="engine"]');
       const tokens = (page: Page) => panel(page, "engines.out");
 
-      test("a line under the holder, and a panel behind Power with a line per engine", async ({ page }) => {
+      test("a line under the holder, and a panel behind the cards' own with a line per engine", async ({ page }) => {
         holders = exampleHolders();
         engines = [exampleFigures()];
         await open(page);
@@ -774,8 +782,8 @@ test.describe("the Monitor", () => {
         await expect(line(page, 0)).toHaveAttribute("title", /while requests wait it looks better than it is/);
         await expect(line(page, 1)).toBeHidden();
 
-        await expect(surface(page).locator(".host-monitor-gpu-panels .host-monitor-panel")).toHaveCount(5);
-        await expect(surface(page).locator(".host-monitor-gpu-panels .host-monitor-panel-title").nth(4)).toHaveText("Tokens per second");
+        await expect(surface(page).locator(".host-monitor-gpu-panels .host-monitor-panel")).toHaveCount(6);
+        await expect(surface(page).locator(".host-monitor-gpu-panels .host-monitor-panel-title").nth(5)).toHaveText("Tokens per second");
         await expect(tokens(page).locator(".host-monitor-panel-value")).toHaveText("150 tokens/s");
         await expect(tokens(page).locator(".host-monitor-legend-label")).toHaveText(["vLLM · example-model-70b"]);
         await expect(tokens(page).locator("canvas")).toHaveCount(1);
@@ -819,7 +827,7 @@ test.describe("the Monitor", () => {
           await figure(page, "gpus.util").click();
           await expect(surface(page).locator(".host-monitor-holder")).toHaveCount(3);
           for (const row of [0, 1, 2]) await expect(line(page, row)).toBeHidden();
-          await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(7);
+          await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(8);
           await surface(page).locator(".host-monitor-runs-toggle").click();
           const table = surface(page).getByRole("table", { name: "Earlier runs" });
           await expect(table.getByRole("columnheader", { name: "Tokens/s" })).toHaveCount(0);
@@ -885,6 +893,125 @@ test.describe("the Monitor", () => {
         expect(looks[0][0]).toBe(looks[1][0]);
         expect(looks[0][1]).not.toBe(looks[1][1]);
       });
+    });
+
+    test("the energy: a total for a short range, a bar per hour for 24 hours, and every card", async ({ page }) => {
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const energy = panel(page, "gpus.energy");
+      const value = energy.locator(".host-monitor-panel-value");
+      const bars = energy.locator(".host-monitor-energy-bar");
+      const note = energy.locator(".host-monitor-energy-note");
+      await expect(value).toHaveText(/^Total \d+ Wh$/);
+      await expect(energy.locator(".host-monitor-energy-row")).toBeHidden();
+      await expect(note).toHaveText("Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.");
+      await expect(energy.locator(".host-monitor-legend-label")).toHaveText(["GPU 0", "GPU 1", "GPU 2", "GPU 3"]);
+      await expect(energy.locator(".host-monitor-enlarge")).toHaveCount(0);
+
+      await surface(page).getByRole("radio", { name: "24 h" }).click();
+      await expect(bars.first()).toBeVisible();
+      await expect(value).toHaveText(/^Total \d\.\d\d kWh$/);
+      // The clock hours that 24 hours touch.
+      const count = await bars.count();
+      expect(count).toBeGreaterThanOrEqual(24);
+      expect(count).toBeLessThanOrEqual(25);
+      await expect(bars.nth(1)).toHaveAttribute("aria-label", /^\d\d:00 to \d\d:00: \d+ Wh$/);
+      await expect(bars.nth(1)).toHaveAttribute("title", /Wh$/);
+
+      // It has the whole row, below Power, and every bar stands on the ground line.
+      const power = (await panel(page, "gpus.power").boundingBox())!;
+      const wide = (await energy.boundingBox())!;
+      expect(wide.width).toBeGreaterThan(power.width * 1.9);
+      expect(wide.y).toBeGreaterThan(power.y + power.height - 1);
+      const places = await bars.evaluateAll((els) =>
+        els.map((el) => {
+          const track = el.querySelector(".host-monitor-energy-track")!.getBoundingClientRect();
+          const fill = el.querySelector(".host-monitor-energy-fill")!.getBoundingClientRect();
+          return { ground: Math.abs(track.bottom - fill.bottom), height: fill.height, share: fill.height / track.height };
+        }),
+      );
+      expect(Math.max(...places.map(({ ground }) => ground))).toBeLessThan(2);
+      expect(Math.min(...places.map(({ height }) => height))).toBeGreaterThan(0);
+      expect(Math.max(...places.map(({ share }) => share))).toBeGreaterThan(0.95);
+
+      // One stop for the keyboard, and the bar with the focus is told below.
+      await expect(energy.locator('.host-monitor-energy-bar[tabindex="0"]')).toHaveCount(1);
+      await bars.first().focus();
+      await page.keyboard.press("End");
+      await expect(bars.last()).toBeFocused();
+      await page.keyboard.press("ArrowLeft");
+      await expect(bars.nth(count - 2)).toBeFocused();
+      await expect(note).toHaveText((await bars.nth(count - 2).getAttribute("aria-label"))!);
+
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+    });
+
+    test("the energy of a card nobody read is not known, and the sum is at least", async ({ page }) => {
+      silent = /^gpu\.3\.power$/;
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const energy = panel(page, "gpus.energy");
+      await expect(energy.locator(".host-monitor-panel-value")).toHaveText(/^at least \d+ Wh$/);
+      await expect(energy.locator(".host-monitor-legend-value").last()).toHaveText("n/a");
+      // The server's line has the fourth card, so the cards told do not add up to it.
+      const apart = energy.locator(".host-monitor-energy-apart");
+      await expect(apart).toHaveText(/^The cards' figures need not add up to the total/);
+      await expect(apart).toBeVisible();
+      await surface(page).getByRole("radio", { name: "24 h" }).click();
+      await expect(energy.locator(".host-monitor-energy-bar").nth(1)).toHaveAttribute("data-state", "least");
+      silent = /^gpus?\.(\d\.)?power$/;
+      await surface(page).getByRole("radio", { name: "7 d" }).click();
+      await expect(energy.locator(".host-monitor-energy-note")).toHaveText("No data in this range");
+      await expect(energy.locator(".host-monitor-panel-value")).toHaveText("n/a");
+      await expect(energy.locator(".host-monitor-energy-row")).toBeHidden();
+      await expect(apart).toBeHidden();
+    });
+
+    test("the energy with the summary or one card chosen: the server's total, and where each card is", async ({ page }) => {
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const energy = panel(page, "gpus.energy");
+      const hint = energy.locator(".host-monitor-energy-hint");
+      const mode = surface(page).getByLabel("What the GPU charts show");
+      await expect(energy.locator(".host-monitor-panel-value")).toHaveText(/^Total \d+ Wh$/);
+      await expect(hint).toBeHidden();
+      await expect(energy.locator(".host-monitor-energy-apart")).toBeHidden();
+      for (const [choice, others] of [
+        ["summary", /^gpu\.\d\.power$/],
+        ["1", /^gpu\.[023]\.power$/],
+      ] as const) {
+        await mode.selectOption(choice);
+        await expect(hint).toBeVisible();
+        await expect(hint).toHaveText('Choose "Cards" above for each card\'s share.');
+        await expect(energy.locator(".host-monitor-legend")).toBeHidden();
+        await expect(energy.locator(".host-monitor-panel-value")).toHaveText(/^Total \d+ Wh$/);
+        // No line of a card that no chart shows is asked for.
+        asked = [];
+        await expect.poll(() => asked.length).toBeGreaterThan(2);
+        expect(asked.flatMap(({ keys }) => keys).filter((key) => others.test(key))).toEqual([]);
+      }
+      await mode.selectOption("cards");
+      await expect(hint).toBeHidden();
+      await expect(energy.locator(".host-monitor-legend-label")).toHaveCount(4);
+    });
+
+    test("an hour of at least nothing has its mark, an hour of nothing has none", async ({ page }) => {
+      // The steps of the 24 hours are 24 minutes long. Nothing is drawn but at the
+      // end, and in the middle nothing was read.
+      drawn = (step) => (step >= 20 && step < 24 ? null : step > 50 ? 400 : 0);
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await surface(page).getByRole("radio", { name: "24 h" }).click();
+      const bars = panel(page, "gpus.energy").locator(".host-monitor-energy-bar");
+      const least = bars.and(page.locator('[data-state="least"][aria-label$=": at least 0 Wh"]')).first();
+      const mark = least.locator(".host-monitor-energy-fill");
+      await expect(mark).toBeVisible();
+      expect((await mark.boundingBox())!.height).toBeGreaterThanOrEqual(4);
+      await expect(mark).toHaveCSS("border-top-style", "dashed");
+      const nothing = bars.and(page.locator('[data-state="known"][aria-label$=": 0 Wh"]')).first();
+      await expect(nothing).toBeVisible();
+      await expect(nothing.locator(".host-monitor-energy-fill")).toBeHidden();
     });
 
     test("another range asks for its runs, and an empty one says so", async ({ page }) => {
@@ -1033,7 +1160,7 @@ test.describe("the Monitor", () => {
       // Switched off, or not known any more: the part goes.
       groups = null;
       await expect(part).toHaveCount(0);
-      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(10);
+      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(11);
     });
 
     test("the Disk chip opens the Monitor at Disk space while the server says how full it is", async ({ page }) => {
@@ -1152,7 +1279,7 @@ test.describe("the Monitor", () => {
       await expect(surface(page)).toBeVisible();
       await expect(surfaceWindow(page)).toHaveCount(0);
       await expect(surface(page).locator(".host-monitor-tile")).toHaveCount(4);
-      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(7);
+      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(8);
 
       const places = await surface(page).evaluate((el) => {
         const box = (selector: string) => {
@@ -1209,7 +1336,7 @@ test.describe("the Monitor", () => {
       await open(page);
       await openToolsSheet(page);
       await page.locator("#tools-sheet-monitor").tap();
-      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(10);
+      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(11);
       const boxes = await surface(page)
         .locator(".host-monitor-extra-panels .host-monitor-panel")
         .evaluateAll((els) => els.map((el) => el.getBoundingClientRect()).map(({ top, right, bottom }) => ({ top, right, bottom })));
@@ -1218,6 +1345,38 @@ test.describe("the Monitor", () => {
         expect(right).toBeLessThanOrEqual(390);
         if (i > 0) expect(top).toBeGreaterThan(boxes[i - 1].bottom - 1);
       });
+    });
+
+    test("the energy: a total first, then bars per hour and per day inside the screen", async ({ page }) => {
+      await open(page);
+      await openToolsSheet(page);
+      await page.locator("#tools-sheet-monitor").tap();
+      const energy = panel(page, "gpus.energy");
+      const bars = energy.locator(".host-monitor-energy-bar");
+      await expect(energy.locator(".host-monitor-panel-value")).toHaveText(/^Total \d+ Wh$/);
+      await expect(bars).toHaveCount(0);
+      for (const [rangeS, least, name] of [
+        ["86400", 24, "Energy per hour"],
+        ["2592000", 30, "Energy per day"],
+      ] as const) {
+        await surface(page).locator(".host-monitor-range-menu").selectOption(rangeS);
+        await expect(energy.getByRole("group", { name })).toBeVisible();
+        expect(await bars.count()).toBeGreaterThanOrEqual(least);
+        // The labels too, which are longer than their bars are wide.
+        const edges = await energy.locator(".host-monitor-energy-bar, .host-monitor-energy-label, .host-monitor-legend-entry").evaluateAll((els) =>
+          els.map((el) => {
+            const words = document.createRange();
+            words.selectNodeContents(el);
+            const boxes = [el.getBoundingClientRect(), words.getBoundingClientRect()].filter(({ width }) => width > 0);
+            return { left: Math.min(...boxes.map(({ left }) => left)), right: Math.max(...boxes.map(({ right }) => right)) };
+          }),
+        );
+        expect(Math.min(...edges.map(({ left }) => left))).toBeGreaterThanOrEqual(0);
+        expect(Math.max(...edges.map(({ right }) => right))).toBeLessThanOrEqual(390);
+      }
+      // A finger has no tooltip: the bar is told below the row.
+      await bars.nth(3).tap();
+      await expect(energy.locator(".host-monitor-energy-note")).toHaveText((await bars.nth(3).getAttribute("aria-label"))!);
     });
 
     test("what needs a look and what happened keep inside the screen", async ({ page }) => {

@@ -105,9 +105,10 @@
     inKilowatts(value) ? `${(value / 1000).toFixed(2)} kW` : `${Math.round(value)} W`,
   );
   const degreesText = orMissing((value) => `${Math.round(value)} °C`);
-  // Whole watt-hours up to a kilowatt-hour, a tenth below ten; what is more than
-  // nothing never reads as zero.
+  // Whole watt-hours up to a kilowatt-hour, a tenth below ten; then three digits
+  // or more. What is more than nothing never reads as zero.
   const energyText = orMissing((value) => {
+    if (value >= 99_950) return `${grouped(value / 1000)} kWh`;
     if (Math.round(value) >= 1000) return `${(value / 1000).toFixed(value < 9995 ? 2 : 1)} kWh`;
     if (value >= 9.95 || value <= 0) return `${Math.round(value)} Wh`;
     return `${Math.max(1, Math.round(value * 10)) / 10} Wh`;
@@ -1430,6 +1431,247 @@
     };
   }
 
+  // -------------------------------------------------------------- energy
+
+  // What the cards drew in the range (design:
+  // docs/plans/2026-12-23-host-monitor-energy-design.md): arithmetic over the
+  // lines the Power panel draws and the server's own line of all cards. The page
+  // builds it of plain elements, so it is none of PANELS, which are charts.
+  const ENERGY_PANEL = {
+    series: "gpus.energy",
+    title: "Energy",
+    sentence:
+      "An estimate from the cards' own power figures, which the Monitor records at its sampling pace, without the rest of the server; \"at least\" means that figures are missing: for more than a tenth of the time, or of one of the cards.",
+    hint: 'Choose "Cards" above for each card\'s share.',
+    apart: "The cards' figures need not add up to the total: not every card was read all the time.",
+  };
+  const NO_BARS_TEXT = "Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.";
+  const TOO_FEW_TEXT = "Too few readings in this range for a figure.";
+  const ALL_POWER = "gpus.power";
+  const cardPower = (index) => `gpu.${index}.power`;
+  // The two sums of all cards are the same up to this share of the larger one.
+  const SAME_SHARE = 0.01;
+  // For so many sampling intervals a step may wait for its first sample.
+  const LATE_INTERVALS = 1.5;
+
+  // Each card's line only where the charts have it too; the server's always.
+  function energyKeys(cards, mode) {
+    if (cards.length === 0) return [];
+    return [...(mode === "cards" ? cards.map(cardPower) : []), ALL_POWER];
+  }
+
+  // What a bar of the range stands for; null: the range has none.
+  function barSpan(rangeS) {
+    if (rangeS <= 6 * 3600) return null;
+    return rangeS <= 86_400 ? "hour" : "day";
+  }
+
+  // Reads the clock on the wall of a zone, by default the browser's own.
+  function wallClock(timeZone) {
+    const format = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    return (atS) => Object.fromEntries(format.formatToParts(atS * 1000).map(({ type, value }) => [type, value]));
+  }
+
+  const sumOf = (values) => values.reduce((sum, value) => sum + value, 0);
+  const lengthOf = (steps) => sumOf(steps.map(({ lengthS }) => lengthS));
+
+  // A line on the steps of the range, as far as it counts for energy.
+  //   figures: its figure in every step; a single one that is missing between two
+  //   others came late, where a step is shorter than two intervals: their mean.
+  //   counted: the same without the steps beside a gap, of which nobody knows how
+  //   much was read. count: how many steps are time already; those behind them
+  //   have just begun and wait for their first sample.
+  function readLine({ avg }, steps, { stepS, endS, intervalS }) {
+    const own = steps.map(({ i }) => known(avg[i]));
+    let count = own.length;
+    while (count > 0 && own[count - 1] === null && endS - steps[count - 1].atS < LATE_INTERVALS * intervalS) count -= 1;
+    const isGap = (list, place) => place >= 0 && place < count && list[place] === null;
+    const figures = own.map((figure, place) => {
+      const late = figure === null && place > 0 && place < count - 1 && stepS < 2 * intervalS;
+      if (!late || isGap(own, place - 1) || isGap(own, place + 1)) return figure;
+      return (own[place - 1] + own[place + 1]) / 2;
+    });
+    const counted = figures.map((figure, place) => (isGap(figures, place - 1) || isGap(figures, place + 1) ? null : figure));
+    return { figures, counted, count };
+  }
+
+  // All cards: in every step the server's line, which is the mean of what was read
+  // at each sample, added up, and also has a card the page does not know of; the
+  // sum of the cards' own lines only where the server's has no figure. differs: the
+  // steps in which the two are not the same, so that something was not read all the
+  // time.
+  function readTogether(own, server, steps) {
+    const sumAt = (column, place) => {
+      const values = own.map((line) => line[column][place]).filter((value) => value !== null);
+      return values.length > 0 ? sumOf(values) : null;
+    };
+    const serverAt = (place) => server?.figures[place] ?? null;
+    return {
+      counted: steps.map((_, place) => (serverAt(place) === null ? sumAt("counted", place) : server.counted[place])),
+      count: Math.max(...own.map(({ count }) => count), server?.count ?? 0),
+      differs: steps.map((_, place) => {
+        const [sum, all] = [sumAt("figures", place), serverAt(place)];
+        return sum !== null && all !== null && Math.abs(sum - all) > SAME_SHARE * Math.max(sum, all);
+      }),
+    };
+  }
+
+  // The energy of some steps over one line: null when none of them counts; least:
+  // too few do for the whole to be told.
+  function energyIn(steps, { counted, count }) {
+    const passed = steps.filter(({ place }) => place < count);
+    const read = passed.filter(({ place }) => counted[place] !== null);
+    return {
+      energyWh: read.length > 0 ? sumOf(read.map(({ place, lengthS }) => counted[place] * lengthS)) / 3600 : null,
+      least: read.length > 0 && lengthOf(read) < COVERED_SHARE * lengthOf(passed),
+    };
+  }
+
+  // The same of all cards: least also when one of them has too few.
+  function energyTogether(steps, together, own) {
+    const { energyWh, least } = energyIn(steps, together);
+    const isShort = (line) => {
+      const card = energyIn(steps, line);
+      return card.least || (card.energyWh === null && steps.some(({ place }) => place < line.count));
+    };
+    const missing = least || own.some(isShort) || steps.some(({ place }) => together.differs[place]);
+    return { energyWh, least: energyWh !== null && missing };
+  }
+
+  // The energy of the range, of each card and of its hours or days; null when the
+  // history does not have the lines. cards: those to be told one by one; without
+  // them, or while the history lacks one of their lines, the server's line stands
+  // alone. toS: the moment the history is of, which the last step may reach past.
+  //   buckets: { key, at, from, until, energyWh, least }: at is the clock where it
+  //   begins; from and until are set where the range begins or ends inside it.
+  //   differs: whether the cards' lines and the server's do in one of the steps.
+  //   read: whether there is a figure at all, even one that does not count.
+  function energyOver(history, { cards, rangeS, intervalMs, toS = Infinity, timeZone }) {
+    const lines = cards.map((index) => lineOf(history, cardPower(index)));
+    const each = lines.length > 0 && lines.every(Boolean);
+    const all = lineOf(history, ALL_POWER);
+    if ((!each && !all) || history.t.length === 0) return null;
+    const { t, stepS } = history;
+    const lastS = t.at(-1);
+    const nowS = Math.max(lastS, Math.min(toS, lastS + stepS));
+    const begun = t
+      .map((atS, i) => ({ i, atS, lengthS: atS === lastS ? nowS - lastS : stepS }))
+      .filter(({ lengthS }) => lengthS > 0)
+      .map((step, place) => ({ ...step, place }));
+    const timing = { stepS, endS: nowS, intervalS: intervalMs / 1000 };
+    const own = each ? lines.map((line) => readLine(line, begun, timing)) : [];
+    const server = all && readLine(all, begun, timing);
+    const together = readTogether(own, server, begun);
+    const steps = begun.slice(0, together.count);
+    const found = {
+      span: barSpan(rangeS),
+      total: energyTogether(steps, together, own),
+      cards: own.map((line, place) => ({ index: cards[place], ...energyIn(steps, line) })),
+      buckets: [],
+      differs: steps.some(({ place }) => together.differs[place]),
+      read: [...own, server].some((line) => line?.figures.some((figure) => figure !== null)),
+    };
+    if (found.span === null || steps.length === 0) return found;
+
+    const endS = steps.at(-1).atS + steps.at(-1).lengthS;
+    const clock = wallClock(timeZone);
+    // An hour by the moment it began, so that one that comes twice is two.
+    const keyOf = (atS, { year, month, day, minute, second }) =>
+      found.span === "day" ? `${day} ${month} ${year}` : Math.floor(atS) - Number(minute) * 60 - Number(second);
+    const keyAt = (atS) => keyOf(atS, clock(atS));
+    const buckets = new Map();
+    for (const step of steps) {
+      const at = clock(step.atS);
+      const key = keyOf(step.atS, at);
+      if (!buckets.has(key)) buckets.set(key, { key, at, from: null, until: null, steps: [] });
+      buckets.get(key).steps.push(step);
+    }
+    const list = [...buckets.values()];
+    const [first] = list;
+    // The step before would be in it too.
+    if (keyAt(t[0] - stepS) === first.key) first.from = first.at;
+    if (keyAt(endS) === list.at(-1).key) list.at(-1).until = clock(endS);
+    found.buckets = list.map(({ steps: inside, ...bucket }) => ({ ...bucket, ...energyTogether(inside, together, own) }));
+    return found;
+  }
+
+  const amountOfEnergy = ({ energyWh, least }) => `${least ? "at least " : ""}${energyText(energyWh)}`;
+
+  // "13:00 to 14:00", "Mon 14 Dec"; with the part of it that is in the range.
+  function bucketText(span, { at, from, until }) {
+    const time = ({ hour, minute }) => `${hour}:${minute}`;
+    const part = from || until ? ` (part of the ${span})` : "";
+    if (span === "hour") {
+      const next = pad((Number(at.hour) + 1) % 24);
+      return `${from ? time(from) : `${at.hour}:00`} to ${until ? time(until) : `${next}:00`}${part}`;
+    }
+    let times = "";
+    if (from && until) times = `, ${time(from)} to ${time(until)}`;
+    else if (from) times = `, from ${time(from)}`;
+    else if (until) times = `, until ${time(until)}`;
+    return `${at.weekday} ${at.day} ${at.month}${times}${part}`;
+  }
+
+  // Few enough to stand below the bars of a phone: every sixth hour; of the days
+  // every other one or, in a long range, one a week, back from the last.
+  function bucketLabel(span, { at }, place, count) {
+    if (span === "hour") return Number(at.hour) % 6 === 0 ? at.hour : "";
+    return (count - 1 - place) % (count > 10 ? 7 : 2) === 0 ? `${at.day} ${at.month}` : "";
+  }
+
+  function partsNote(span, buckets) {
+    const [first, last] = [buckets[0].from, buckets.at(-1).until];
+    if (first && last && buckets.length > 1) return `The first and the last bar are only a part of their ${span}.`;
+    if (!first && !last) return "";
+    return `The ${first ? "first" : "last"} bar is only a part of its ${span}.`;
+  }
+
+  // The panel in words and heights: its value, a bar per hour or day (share: its
+  // height in percent of the highest, null when nothing is known of it), a line
+  // about the bars or in their place, and every card. null: the history has nothing
+  // for it. known: whether there is a total; without one the line says why, or is
+  // null when there are no readings either. apart: whether the cards' figures need
+  // not add up to the total.
+  function energyPanel(history, options) {
+    const found = energyOver(history, options);
+    if (!found) return null;
+    const { span, total, cards, buckets } = found;
+    const most = Math.max(...buckets.map(({ energyWh }) => energyWh ?? 0));
+    const heightOf = (energyWh) => (energyWh > 0 ? Math.round((energyWh / most) * 100_000) / 1000 : 0);
+    const bars = buckets.map((bucket, place) => {
+      const { key, energyWh, least } = bucket;
+      const unknown = energyWh === null;
+      return {
+        key,
+        state: unknown ? "unknown" : least ? "least" : "known",
+        share: unknown ? null : heightOf(energyWh),
+        text: `${bucketText(span, bucket)}: ${unknown ? "not known" : amountOfEnergy(bucket)}`,
+        label: bucketLabel(span, bucket, place, buckets.length),
+      };
+    });
+    const whole = total.energyWh !== null && !total.least;
+    let note = bars.length > 0 ? partsNote(span, buckets) : NO_BARS_TEXT;
+    if (total.energyWh === null) note = found.read ? TOO_FEW_TEXT : null;
+    return {
+      value: `${whole ? "Total " : ""}${amountOfEnergy(total)}`,
+      known: total.energyWh !== null,
+      apart: total.energyWh !== null && found.differs,
+      bars,
+      note,
+      cards: cards.map((card) => ({ ...namedCard(card.index), text: amountOfEnergy(card) })),
+    };
+  }
+
   // Of the segments of another lane the one nearest in time to this one: the
   // smallest distance, and of those that share its time the nearest middle.
   function nearestInTime(segments, { left, width }) {
@@ -1653,6 +1895,7 @@
 
   const HostMonitorData = {
     CARD_STYLES,
+    ENERGY_PANEL,
     ENGINE_PANEL,
     EXTRA_PANELS,
     FORMATS,
@@ -1668,6 +1911,9 @@
     chunk,
     clockText,
     concernText,
+    energyKeys,
+    energyOver,
+    energyPanel,
     engineLine,
     enginePorts,
     eventRows,

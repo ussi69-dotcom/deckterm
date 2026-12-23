@@ -32,7 +32,9 @@ Default window 960 x 680. From top to bottom, with one vertical scroll for the c
    card slows down; power and its limit. One to four cards share one row, five to eight make two
    rows. A click on a tile picks that card for all four GPU charts; a second click goes back to
    `Cards`. Hover or focus only highlights its lines.
-4. **Four GPU panels**, two by two: busy share, memory held, temperature, power.
+4. **Four GPU panels**, two by two: busy share, memory held, temperature, power. Since
+   [2026-12-23-host-monitor-energy-design.md](2026-12-23-host-monitor-energy-design.md) the energy of the range
+   stands below them.
 5. **The server**: a row with CPU, memory and load now, then three panels for their history. From
    a content width of 1280 px the server's panels form a third column beside the GPU panels.
 

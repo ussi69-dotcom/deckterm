@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   CARD_STYLES,
+  ENERGY_PANEL,
   ENGINE_PANEL,
   EXTRA_PANELS,
   FORMATS,
@@ -15,6 +16,9 @@ import {
   chunk,
   keysFor,
   clockText,
+  energyKeys,
+  energyOver,
+  energyPanel,
   concernText,
   engineLine,
   enginePorts,
@@ -1123,7 +1127,8 @@ describe("what a run used", () => {
 
   test("energy in watt-hours below a kilowatt-hour, in kilowatt-hours from there", () => {
     expect([0, 0.02, 0.44, 9.96, 192.4, 999.4].map(energy)).toEqual(["0 Wh", "0.1 Wh", "0.4 Wh", "10 Wh", "192 Wh", "999 Wh"]);
-    expect([999.6, 1234, 9990, 12_345, 250_000].map(energy)).toEqual(["1.00 kWh", "1.23 kWh", "9.99 kWh", "12.3 kWh", "250.0 kWh"]);
+    expect([999.4, 999.6, 1234, 9994, 9996, 12_345].map(energy)).toEqual(["999 Wh", "1.00 kWh", "1.23 kWh", "9.99 kWh", "10.0 kWh", "12.3 kWh"]);
+    expect([99_940, 99_960, 250_000, 1_234_567].map(energy)).toEqual(["99.9 kWh", "100 kWh", "250 kWh", "1,235 kWh"]);
   });
 
   test("what is not known is n/a, never zero and never empty", () => {
@@ -2192,5 +2197,386 @@ describe("what needs a look", () => {
       `Nothing was watched from ${at(3000)} to ${at(2940)}: what happened then is not known.`,
     );
     expect(unwatchedText(answer({ unknown }), { rangeS: 3600 })).toStartWith("Nothing was watched 1 earlier time, from ");
+  });
+});
+
+describe("energy over time", () => {
+  const DAY = 86_400;
+  const at = (text) => Date.parse(text) / 1000;
+  const power = (index, avg) => line(`gpu.${index}.power`, avg, { kind: "watts" });
+  // count steps from fromS on; watts: of each card the power at a step, by the step's start.
+  // server: the server's own line of all cards, by a step's start.
+  const drawn = ({ fromS, stepS, count, watts = [() => 100], server = null }) => {
+    const t = Array.from({ length: count }, (_, i) => fromS + i * stepS);
+    const together = server ? [line("gpus.power", t.map(server), { kind: "watts" })] : [];
+    return { t, stepS, series: [...watts.map((of, index) => power(index, t.map(of))), ...together] };
+  };
+  // From one moment to another, both on a step.
+  const between = (from, to, stepS, ...watts) => {
+    const [fromS, toS] = [at(from), at(to)];
+    return { ...drawn({ fromS, stepS, count: (toS - fromS) / stepS, ...(watts.length ? { watts } : {}) }), toS };
+  };
+  const over = ({ toS, ...history }, options) => energyOver(history, { cards: [0], timeZone: "UTC", toS, intervalMs: 5000, ...options });
+  const panelOf = ({ toS, ...history }, options) => energyPanel(history, { cards: [0], timeZone: "UTC", toS, intervalMs: 5000, ...options });
+  const amounts = (list) => list?.map(({ energyWh, least }) => [energyWh === null ? null : Math.round(energyWh * 100) / 100, least]);
+
+  test("the lines it needs: the server's own of all cards, and each card's where the charts have them", () => {
+    expect(energyKeys([0, 2], "cards")).toEqual(["gpu.0.power", "gpu.2.power", "gpus.power"]);
+    for (const mode of ["summary", 2]) expect(energyKeys([0, 2], mode)).toEqual(["gpus.power"]);
+    expect(energyKeys([], "cards")).toEqual([]);
+    expect([ENERGY_PANEL.series, ENERGY_PANEL.title]).toEqual(["gpus.energy", "Energy"]);
+  });
+
+  test("its sentence says what the figures are and promises no pace", () => {
+    for (const said of ["estimate", "records at its sampling pace", "rest of the server", "at least"]) {
+      expect(ENERGY_PANEL.sentence).toContain(said);
+    }
+    expect(ENERGY_PANEL.sentence).not.toMatch(/seconds|\d/);
+  });
+
+  describe("the sum", () => {
+    test("steady power over the time: 300 W for a quarter of an hour are 75 Wh", () => {
+      const found = over(drawn({ fromS: 0, stepS: 6, count: 150, watts: [() => 300] }), { rangeS: 900 });
+      expect(amounts([found?.total])).toEqual([[75, false]]);
+      expect(found.buckets).toEqual([]);
+    });
+
+    test("a step without a figure adds nothing, and from a tenth of the time on it is at least", () => {
+      const missing = (count) =>
+        amounts([over(drawn({ fromS: 0, stepS: 60, count: 60, watts: [(s) => (s < count * 60 ? null : 600)] }), { rangeS: 3600 })?.total]);
+      expect(missing(0)).toEqual([[600, false]]);
+      // The first step with a figure may have been read in part: it counts as missing too.
+      expect(missing(5)).toEqual([[540, false]]);
+      expect(missing(6)).toEqual([[530, true]]);
+      expect(missing(60)).toEqual([[null, false]]);
+    });
+
+    test("a real zero is zero", () => {
+      expect(amounts([over(drawn({ fromS: 0, stepS: 60, count: 60, watts: [() => 0] }), { rangeS: 3600 })?.total])).toEqual([[0, false]]);
+    });
+
+    test("the step that is still going counts for the time that has passed in it", () => {
+      const history = drawn({ fromS: 0, stepS: 3600, count: 2, watts: [() => 100] });
+      const total = (toS) => amounts([over({ ...history, toS }, { rangeS: 7200 })?.total])[0][0];
+      expect([5400, 7200].map(total)).toEqual([150, 200]);
+      // A page whose clock is ahead, or behind.
+      expect([99_999, 60].map(total)).toEqual([200, 100]);
+    });
+
+    test("each card and all of them; one that is covered in part makes the sum at least", () => {
+      const watts = [() => 100, (s) => (s < 1800 ? null : 200), () => null];
+      const found = over(drawn({ fromS: 0, stepS: 60, count: 60, watts }), { cards: [0, 1], rangeS: 3600 });
+      expect(amounts(found?.cards)).toEqual([[100, false], [96.67, true]]);
+      expect(found.cards.map(({ index }) => index)).toEqual([0, 1]);
+      expect(amounts([found.total])).toEqual([[196.67, true]]);
+      // A card nobody read is not known, and what it took is missing in the sum.
+      const third = over(drawn({ fromS: 0, stepS: 60, count: 60, watts }), { cards: [0, 2], rangeS: 3600 });
+      expect(amounts([...third.cards, third.total])).toEqual([[100, false], [null, false], [100, true]]);
+    });
+
+    test("without every card's own line only the sum of the server is told", () => {
+      const t = [0, 60];
+      const together = { t, stepS: 60, series: [power(1, [60, 60]), line("gpus.power", [600, 600])] };
+      const found = over({ ...together, toS: 120 }, { cards: [0, 1], rangeS: 300 });
+      expect([amounts([found?.total]), found?.cards]).toEqual([[[20, false]], []]);
+      expect(over({ t, stepS: 60, series: [power(1, [60, 60])], toS: 120 }, { cards: [0, 1], rangeS: 300 })).toBeNull();
+    });
+
+    test("nothing without cards, and nothing without a history", () => {
+      expect(over(drawn({ fromS: 0, stepS: 60, count: 5 }), { cards: [], rangeS: 300 })).toBeNull();
+      for (const history of [null, { t: [], stepS: 0, series: [] }, { t: [0, 900], stepS: 0, series: [] }]) {
+        expect(energyOver(history, { cards: [0], rangeS: 900 })).toBeNull();
+        expect(energyPanel(history, { cards: [0], rangeS: 900 })).toBeNull();
+      }
+    });
+  });
+
+  describe("never more than was measured", () => {
+    // Steps from the start of a range to now, in which readings came only between the given moments.
+    const read = ({ now, stepS, rangeS, from, to = now, watts = 300 }) => {
+      const nowS = at(now);
+      const lastS = Math.floor(nowS / stepS) * stepS;
+      const count = rangeS / stepS;
+      const inside = (s) => s + stepS > at(from) && s < Math.min(at(to), nowS);
+      return { ...drawn({ fromS: lastS - (count - 1) * stepS, stepS, count, watts: [(s) => (inside(s) ? watts : null)] }), toS: nowS };
+    };
+
+    test("a monitor that began at 13:50 with 300 W: at 14:30 no more than the 200 Wh of its 40 minutes", () => {
+      const told = [[DAY, 120], [7 * DAY, 900], [30 * DAY, 3600]].map(([rangeS, stepS]) => {
+        const history = read({ now: "2026-02-03T14:30:00Z", stepS, rangeS, from: "2026-02-03T13:50:00Z" });
+        const { value, bars } = panelOf(history, { rangeS });
+        return [value, bars.at(-1).text];
+      });
+      expect(told).toEqual([
+        ["at least 190 Wh", "14:00 to 14:30 (part of the hour): 150 Wh"],
+        ["at least 150 Wh", "Tue 3 Feb, until 14:30 (part of the day): at least 150 Wh"],
+        ["at least 150 Wh", "Tue 3 Feb, until 14:30 (part of the day): at least 150 Wh"],
+      ]);
+    });
+
+    test("a pause inside a day of the 30 days: the hours at its edges do not count", () => {
+      const pause = [at("2026-02-03T10:20:00Z"), at("2026-02-03T14:40:00Z")];
+      const watts = (s) => (s >= pause[0] && s + 3600 <= pause[1] ? null : 100);
+      const history = between("2026-02-02T00:00:00Z", "2026-02-05T00:00:00Z", 3600, watts);
+      const { bars } = panelOf(history, { rangeS: 30 * DAY });
+      // 19 hours and 40 minutes were read of the day; three hours have no figure at all.
+      expect(bars.map(({ text }) => text)).toEqual(["Mon 2 Feb: 2.40 kWh", "Tue 3 Feb: at least 1.90 kWh", "Wed 4 Feb: 2.40 kWh"]);
+    });
+
+    test("only a neighbour inside the range makes an edge, and one step between two gaps is not told", () => {
+      const steps = (avg, options) => {
+        const history = { t: avg.map((_, i) => i * 3600), stepS: 3600, series: [power(0, avg)], toS: avg.length * 3600 };
+        return amounts([over(history, { rangeS: 3600, ...options })?.total])[0];
+      };
+      expect(steps([100, 100])).toEqual([200, false]);
+      expect(steps([100])).toEqual([100, false]);
+      expect(steps([100, null, null, 100, 100])).toEqual([100, true]);
+      expect(steps([null, 100, null])).toEqual([null, false]);
+      // The last step is an edge like any other.
+      expect(steps([100, 100, null, 100])).toEqual([100, true]);
+    });
+
+    test("readings that are too few for a figure are said to be so", () => {
+      const few = panelOf(read({ now: "2026-02-03T14:30:00Z", stepS: 3600, rangeS: 30 * DAY, from: "2026-02-03T14:10:00Z" }), { rangeS: 30 * DAY });
+      expect([few.value, few.known, few.note]).toEqual(["n/a", false, "Too few readings in this range for a figure."]);
+      const none = panelOf(drawn({ fromS: 0, stepS: 60, count: 60, watts: [() => null] }), { rangeS: 3600 });
+      expect([none.value, none.known, none.note]).toEqual(["n/a", false, null]);
+    });
+  });
+
+  describe("ordinary sampling is not missing time", () => {
+    const steps = ({ avg, stepS, toS, intervalMs, rangeS = 300 }) =>
+      amounts([over({ t: avg.map((_, i) => i * stepS), stepS, series: [power(0, avg)], toS }, { rangeS, intervalMs })?.total])[0];
+
+    test("a sample every 60 seconds on the 5 minutes: the steps that have none yet do not count", () => {
+      const avg = [600, 600, 600, null, null];
+      // The last two steps began 85 and 24 seconds ago.
+      expect(steps({ avg, stepS: 61, toS: 268, intervalMs: 60_000 })).toEqual([30.5, false]);
+      // From 90 seconds on a step should have had one.
+      expect(steps({ avg, stepS: 61, toS: 273, intervalMs: 60_000 })).toEqual([20.33, true]);
+      expect(steps({ avg: [600, 600, 600, 600, null], stepS: 61, toS: 300, intervalMs: 60_000 })).toEqual([40.67, false]);
+    });
+
+    test("an hour that has just begun has no bar before its first reading", () => {
+      const watts = (s) => (s < at("2026-02-03T12:00:00Z") ? 100 : null);
+      const history = { ...between("2026-02-03T10:00:00Z", "2026-02-03T12:02:00Z", 120, watts), toS: at("2026-02-03T12:00:04Z") };
+      expect(panelOf(history, { rangeS: DAY }).bars.map(({ text }) => text)).toEqual(["10:00 to 11:00: 100 Wh", "11:00 to 12:00: 100 Wh"]);
+      const later = panelOf({ ...history, toS: at("2026-02-03T12:01:00Z") }, { rangeS: DAY });
+      expect(later.bars.at(-1).text).toBe("12:00 to 12:01 (part of the hour): not known");
+    });
+
+    test("a single sample that came late is taken as read; two in a row are a gap", () => {
+      const of = (avg, stepS = 6) => steps({ avg, stepS, toS: avg.length * stepS, intervalMs: 5000 });
+      // 3600 W, so that a step of six seconds is 6 Wh.
+      expect(of([3600, 3600, null, 7200, 7200])).toEqual([6 + 6 + 9 + 12 + 12, false]);
+      expect(of([3600, 3600, null, null, 3600, 3600])).toEqual([12, true]);
+      expect(of([3600, null, 3600, null, 3600])).toEqual([30, false]);
+      // Beside the range's own ends nothing says what was drawn.
+      expect(of([null, 3600, 3600, 3600])).toEqual([12, true]);
+      // A step of two intervals and more is not empty because of one late sample.
+      expect(of([3600, 3600, null, 3600, 3600], 10)).toEqual([20, true]);
+    });
+  });
+
+  describe("the server's own line of all cards", () => {
+    const hour = { fromS: 0, stepS: 60, count: 60 };
+
+    test("a card the summary does not list is not lost, and the total is at least", () => {
+      // It was there for the first quarter of an hour.
+      const history = drawn({ ...hour, watts: [() => 100], server: (s) => (s < 900 ? 300 : 100) });
+      const found = over(history, { rangeS: 3600 });
+      expect(amounts([found.total, ...found.cards])).toEqual([[150, true], [100, false]]);
+    });
+
+    test("only the hour in which the two differ says so", () => {
+      const from = at("2026-02-03T10:00:00Z");
+      const history = drawn({ fromS: from, stepS: 120, count: 90, watts: [() => 100], server: (s) => (s < from + 240 ? 200 : 100) });
+      const { bars, value } = panelOf(history, { rangeS: DAY });
+      expect(bars.map(({ state }) => state)).toEqual(["least", "known", "known"]);
+      expect(value).toBe("at least 307 Wh");
+    });
+
+    test("up to one percent apart they are the same", () => {
+      const total = (server) => amounts([over(drawn({ ...hour, watts: [() => 100, () => 100], server: () => server }), { cards: [0, 1], rangeS: 3600 }).total])[0];
+      expect([198, 200, 202].map(total)).toEqual([[198, false], [200, false], [202, false]]);
+      expect([197, 203].map(total)).toEqual([[197, true], [203, true]]);
+    });
+
+    test("a card that left in the middle of a step counts there with what was read of it", () => {
+      // The second card was read for half of the second hour: the server's line has it.
+      const history = {
+        t: [0, 3600, 7200], stepS: 3600, toS: 10_800,
+        series: [power(0, [100, 100, 100]), power(1, [200, 200, null]), line("gpus.power", [300, 200, 100])],
+      };
+      const found = over(history, { cards: [0, 1], rangeS: 3600 });
+      expect(amounts([found.total, ...found.cards])).toEqual([[600, true], [300, false], [200, true]]);
+    });
+
+    test("it is the total where a card was read for a part of a step, which the cards' lines do not tell", () => {
+      // 100 W for the whole hour and 200 W for half of it.
+      const history = { t: [0], stepS: 3600, toS: 3600, series: [power(0, [100]), power(1, [200]), line("gpus.power", [200])] };
+      const found = over(history, { cards: [0, 1], rangeS: 3600 });
+      expect(amounts([found.total, ...found.cards])).toEqual([[200, true], [100, false], [200, false]]);
+      const shown = panelOf(history, { cards: [0, 1], rangeS: DAY });
+      expect([shown.value, shown.apart, shown.bars[0].text]).toEqual(["at least 200 Wh", true, "00:00 to 01:00: at least 200 Wh"]);
+    });
+
+    test("only where the two differ need the cards not add up to the total", () => {
+      const apart = (server, watts = () => 100) => panelOf(drawn({ ...hour, watts: [watts, watts], server }), { cards: [0, 1], rangeS: 3600 }).apart;
+      expect([200, 202, 198].map((all) => apart(() => all))).toEqual([false, false, false]);
+      expect([300, 150].map((all) => apart(() => all))).toEqual([true, true]);
+      expect(apart((s) => (s === 600 ? 150 : 200))).toBe(true);
+      // Without the server's line the total is their sum, and without a total there is nothing to add up to.
+      expect(apart(null)).toBe(false);
+      expect(apart((s) => (s === 600 ? 300 : null), (s) => (s === 600 ? 100 : null))).toBe(false);
+      expect(ENERGY_PANEL.apart).toBe("The cards' figures need not add up to the total: not every card was read all the time.");
+    });
+
+    test("a step without it takes the sum of the cards' lines", () => {
+      const total = (server) => {
+        const series = [power(0, [100, 100, 100, 100]), power(1, [200, 200, 200, 200]), ...(server ? [line("gpus.power", server)] : [])];
+        return amounts([over({ t: [0, 3600, 7200, 10_800], stepS: 3600, toS: 14_400, series }, { cards: [0, 1], rangeS: 3600 }).total])[0];
+      };
+      expect(total(null)).toEqual([1200, false]);
+      // Of its own steps the one beside the gap does not count.
+      expect(total([null, 300, 300, 300])).toEqual([900, true]);
+    });
+
+    test("without the cards' lines it stands alone", () => {
+      const history = drawn({ ...hour, watts: [], server: () => 400 });
+      const shown = panelOf(history, { cards: [], rangeS: 3600 });
+      expect([shown?.value, shown?.cards]).toEqual(["Total 400 Wh", []]);
+    });
+  });
+
+  describe("the hours and days", () => {
+    test("up to 6 hours none, for 24 hours the hours of the clock, beyond that days", () => {
+      const kinds = RANGES.map(({ seconds }) => over(drawn({ fromS: 0, stepS: 900, count: 192 }), { rangeS: seconds })?.buckets.length);
+      expect(kinds).toEqual([0, 0, 0, 0, 48, 2, 2]);
+    });
+
+    test("the first and the last hour are only a part", () => {
+      const history = between("2026-02-03T10:40:00Z", "2026-02-03T13:10:00Z", 120, () => 300);
+      const { buckets } = over({ ...history, toS: at("2026-02-03T13:09:00Z") }, { rangeS: DAY }) ?? {};
+      expect(amounts(buckets)).toEqual([[100, false], [300, false], [300, false], [45, false]]);
+      expect(panelOf({ ...history, toS: at("2026-02-03T13:09:00Z") }, { rangeS: DAY }).bars.map(({ text }) => text)).toEqual([
+        "10:40 to 11:00 (part of the hour): 100 Wh",
+        "11:00 to 12:00: 300 Wh",
+        "12:00 to 13:00: 300 Wh",
+        "13:00 to 13:09 (part of the hour): 45 Wh",
+      ]);
+      // A range that begins and ends on the hour has no part.
+      const whole = panelOf(between("2026-02-03T10:00:00Z", "2026-02-03T12:00:00Z", 120), { rangeS: DAY });
+      expect(whole.bars.map(({ text }) => text)).toEqual(["10:00 to 11:00: 100 Wh", "11:00 to 12:00: 100 Wh"]);
+      expect(whole.note).toBe("");
+    });
+
+    test("each knows how much of it is covered: 95 percent, 50 percent, nothing", () => {
+      // Of 12:00 to 13:00 three minutes are missing, of the next hour half, of the last all.
+      const watts = (s) => {
+        const minute = (s - at("2026-02-03T12:00:00Z")) / 60;
+        if (minute >= 120 || (minute >= 57 && minute < 60) || (minute >= 60 && minute < 90)) return null;
+        return 300;
+      };
+      // The minutes beside what is missing do not count either.
+      const history = between("2026-02-03T12:00:00Z", "2026-02-03T15:00:00Z", 60, watts);
+      const found = over(history, { rangeS: DAY });
+      expect(amounts(found?.buckets)).toEqual([[280, false], [140, true], [null, false]]);
+      expect(amounts([found.total])).toEqual([[420, true]]);
+      const { bars, value } = panelOf(history, { rangeS: DAY });
+      expect(value).toBe("at least 420 Wh");
+      expect(bars.map(({ text }) => text)).toEqual([
+        "12:00 to 13:00: 280 Wh",
+        "13:00 to 14:00: at least 140 Wh",
+        "14:00 to 15:00: not known",
+      ]);
+      expect(bars.map(({ state, share }) => [state, share])).toEqual([["known", 100], ["least", 50], ["unknown", null]]);
+    });
+
+    test("a part of an hour is measured by its own time, not by a whole hour", () => {
+      const history = between("2026-02-03T12:50:00Z", "2026-02-03T14:00:00Z", 60, () => 60);
+      expect(amounts(over(history, { rangeS: DAY })?.buckets)).toEqual([[10, false], [60, false]]);
+    });
+
+    test("days in the zone of the reader, also one of 23 and one of 25 hours", () => {
+      const zone = { rangeS: 7 * DAY, timeZone: "Europe/Berlin" };
+      const spring = panelOf(between("2026-03-26T23:00:00Z", "2026-03-30T22:00:00Z", 900), zone);
+      expect(spring?.bars.map(({ text }) => text)).toEqual([
+        "Fri 27 Mar: 2.40 kWh",
+        "Sat 28 Mar: 2.40 kWh",
+        "Sun 29 Mar: 2.30 kWh",
+        "Mon 30 Mar: 2.40 kWh",
+      ]);
+      const autumn = panelOf(between("2026-10-23T22:00:00Z", "2026-10-26T23:00:00Z", 900), zone);
+      expect(autumn?.bars.map(({ text }) => text)).toEqual([
+        "Sat 24 Oct: 2.40 kWh",
+        "Sun 25 Oct: 2.50 kWh",
+        "Mon 26 Oct: 2.40 kWh",
+      ]);
+    });
+
+    test("the hours around a change of the clock keep their length", () => {
+      const hours = (from, to) => {
+        const { bars } = panelOf(between(from, to, 120), { rangeS: DAY, timeZone: "Europe/Berlin" }) ?? {};
+        expect(new Set(bars?.map(({ key }) => key)).size).toBe(bars?.length);
+        return bars?.map(({ text }) => text);
+      };
+      expect(hours("2026-03-29T00:00:00Z", "2026-03-29T02:00:00Z")).toEqual(["01:00 to 02:00: 100 Wh", "03:00 to 04:00: 100 Wh"]);
+      expect(hours("2026-10-25T00:00:00Z", "2026-10-25T02:00:00Z")).toEqual(["02:00 to 03:00: 100 Wh", "02:00 to 03:00: 100 Wh"]);
+    });
+
+    test("a step belongs to the day it begins in, also where no step begins at midnight", () => {
+      // Midnight is at 18:30 UTC there, and the steps are whole hours.
+      const history = between("2026-02-01T19:00:00Z", "2026-02-03T19:00:00Z", 3600);
+      const zone = { rangeS: 30 * DAY, timeZone: "Asia/Kolkata" };
+      expect(panelOf(history, zone)?.bars.map(({ text }) => text)).toEqual(["Mon 2 Feb: 2.40 kWh", "Tue 3 Feb: 2.40 kWh"]);
+    });
+
+    test("the first and the last day say from when and until when", () => {
+      const history = between("2026-02-02T14:15:00Z", "2026-02-04T08:15:00Z", 900);
+      const { bars, note } = panelOf({ ...history, toS: at("2026-02-04T08:05:00Z") }, { rangeS: 7 * DAY }) ?? {};
+      expect(bars?.map(({ text }) => text)).toEqual([
+        "Mon 2 Feb, from 14:15 (part of the day): 975 Wh",
+        "Tue 3 Feb: 2.40 kWh",
+        "Wed 4 Feb, until 08:05 (part of the day): 808 Wh",
+      ]);
+      expect(note).toBe("The first and the last bar are only a part of their day.");
+      const open = panelOf({ ...history, toS: at("2026-02-04T08:05:00Z"), t: history.t.slice(-10), series: [power(0, Array(10).fill(100))] }, { rangeS: 7 * DAY });
+      expect(open.bars.map(({ text }) => text)).toEqual(["Wed 4 Feb, 05:45 to 08:05 (part of the day): 233 Wh"]);
+    });
+  });
+
+  describe("the panel", () => {
+    test("a total without bars for a short range, with a line that says where they are", () => {
+      const shown = panelOf(drawn({ fromS: 0, stepS: 60, count: 360, watts: [() => 570] }), { rangeS: 6 * 3600 });
+      expect(shown).toMatchObject({ value: "Total 3.42 kWh", known: true, bars: [] });
+      expect(shown.note).toBe("Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.");
+    });
+
+    test("not known is n/a, and a zero stays a zero with bars of no height", () => {
+      const history = (watts) => between("2026-02-03T10:00:00Z", "2026-02-03T12:00:00Z", 120, () => watts);
+      expect(panelOf(history(null), { rangeS: DAY })).toMatchObject({ value: "n/a", known: false });
+      const zero = panelOf(history(0), { rangeS: DAY });
+      expect(zero).toMatchObject({ value: "Total 0 Wh", known: true });
+      expect(zero.bars.map(({ state, share }) => [state, share])).toEqual([["known", 0], ["known", 0]]);
+    });
+
+    test("each card under its own look", () => {
+      const watts = [() => 100, (s) => (s < 1800 ? null : 200), () => null];
+      const { cards } = panelOf(drawn({ fromS: 0, stepS: 60, count: 60, watts }), { cards: [0, 1, 2], rangeS: 3600 }) ?? {};
+      expect(cards?.map(({ index, label, mark, token, text }) => [index, label, mark, token, text])).toEqual([
+        [0, "GPU 0", "●", "--chart-gpu-0", "100 Wh"],
+        [1, "GPU 1", "■", "--chart-gpu-1", "at least 97 Wh"],
+        [2, "GPU 2", "▲", "--chart-gpu-2", "n/a"],
+      ]);
+    });
+
+    test("a few labels: every sixth hour, every other day of a week, every seventh of a month", () => {
+      const labels = (from, to, stepS, rangeS) =>
+        (panelOf(between(from, to, stepS), { rangeS })?.bars ?? []).map(({ label }) => label).filter(Boolean);
+      expect(labels("2026-02-03T10:20:00Z", "2026-02-04T10:20:00Z", 120, DAY)).toEqual(["12", "18", "00", "06"]);
+      expect(labels("2026-01-28T10:00:00Z", "2026-02-04T10:00:00Z", 900, 7 * DAY)).toEqual(["29 Jan", "31 Jan", "2 Feb", "4 Feb"]);
+      expect(labels("2026-01-05T10:00:00Z", "2026-02-04T10:00:00Z", 3600, 30 * DAY)).toEqual(["7 Jan", "14 Jan", "21 Jan", "28 Jan", "4 Feb"]);
+    });
   });
 });
