@@ -33,7 +33,7 @@ runs that reuse a name or a port are two runs.
 | It is in the next list too | last seen now; its cards are added to the run's set; the most memory so far is kept |
 | It is missing from a list | the run ends at the time of that list |
 | No list for a while (a pause, a restart of the server, failed reads) | nothing: open runs stay open |
-| The first list after such a gap | holders still there go on as the same run; the others end at the time of that list, marked "ended unseen" |
+| The first list after such a gap | holders still there go on as the same run; the others end at the time of that list, marked "ended unseen"; new ones are marked as begun unseen (`beganUnseen`), as are those in the first list ever |
 
 A run's times are therefore exact to one interval of the holders' list (15 seconds by default),
 and a run that came and went between two lists is not recorded at all. Both are said in the page.
@@ -81,7 +81,10 @@ The ranges are those of the history.
   highlights its row; choosing a row highlights its segment.
 - **Times.** A run's start and duration count from the holder's own start when that is older
   than the monitor's first sight of it; the segment begins at the first sight. A run that ended
-  unseen is told as "after" its last sight and "at least" that long.
+  unseen is told as "after" its last sight and "at least" that long. For a run that began unseen the
+  holder's own start is no date, because a container can be up for days before it takes a card: it is
+  told as begun "before" its first sight, and its length counts from there and reads "at least", here
+  and in the events.
 - **How fresh.** A run is drawn as still going only while the newest answer about the runs is
   at most 45 seconds old by the page's own clock. After that its segment ends at that answer
   and the time since is hatched; a failed request says so in the panel's text line. On ranges
@@ -106,6 +109,10 @@ lane are told apart by their labels and by a gap between segments, not by colour
   several holders shared the card.
 - A run is drawn on every card it held memory on at some time, for its whole length. A holder that
   moved from one card to another is shown on both; when it took or left a card is not recorded.
+- A run recorded before the mark `beganUnseen` was kept counts from its holder's own start, also when it
+  began while the holders were not read.
+- A container that takes a card while the holders are read is told with its own start, however long it was
+  up before.
 - While the file cannot be written, the record goes on in memory and is written when it can be
   again; of more than a thousand runs that ended in that time the oldest are lost.
 - The example provider's runs repeat with its cycle.

@@ -31,8 +31,11 @@ Design: [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-
 - **A filesystem that ten answers in a row do not name is closed as unseen.** The list leaves out one that did not answer and one that is
   not mounted any more, and does not say which. Without this rule an unmounted disk would be told as full for ever.
 - **Nothing waits at an engine whose holder is gone from the list, or is listed with another engine or model**: that is an end that was
-  seen. A list that only does not know its port, engine or model is none, but ten in a row without figures are an end nobody saw. The
+  seen, and so are three lists in a row that have the holder without any engine. One or two are none: the command line may only not have
+  been read, and an engine that hangs completely would never be told again. A list that only does not know its port or model is none. The
   engine's own figures count also when the list does not name its model.
+- **An engine that is listed and whose figures are not known keeps its concern**, however long. Ending it after some lists would say
+  "Nothing needs a look" of an engine that hangs so completely that its page does not answer either.
 - **A concern keeps the name it began with.** Taking it from the newest list would say of a new engine what was true of the old one.
 - **A missing card stays in the monitor's list of cards for 7 days**, with the time it was last seen. A list rewritten from every answer
   forgot a lost card with the next restart, and the line then said that nothing needs a look. The list stays readable by the code before it.
@@ -41,8 +44,9 @@ Design: [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-
 - **Three samples are enough for "Nothing needs a look"**, with three answers in a row of the cards' reader where there is one, since its last
   start: with fewer a hot or missing card could not have been told yet. Only the rules counted in samples decide that; to wait
   for the two minutes of the engines' rule would hide the line for as long after every start.
-- **A run that began unseen is told when it was first seen.** The start of its container can lie days before, where the lists were read and
-  did not have it.
+- **A run that began unseen is told when it was first seen**, and at its end how long it went since then, "at least". The start of its
+  container can lie days before, where the lists were read and did not have it. The run itself carries the mark, because the row of its
+  beginning may lie before the range that is asked for.
 - **The unread stretches come from the record of runs**, unchanged, and are named for what they are: the holders' lists, not the cards' figures. The page leaves out of them what it says already as "nothing was watched".
 - **The time without samples comes from the history**, not from a record of its own: the rows are there already, and one
   query per answer finds the holes.

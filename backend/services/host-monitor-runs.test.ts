@@ -137,6 +137,7 @@ function setup(usageOf?: (run: HostRun, untilS: number) => HostHistoryUsage | nu
 describe("a run", () => {
   test("begins with the first list it is in, goes on, and ends with the first list without it", () => {
     const h = setup();
+    h.list(-15_000);
     h.list(0, holder());
     expect(h.runs()).toEqual([
       {
@@ -938,6 +939,20 @@ describe("what is answered", () => {
     expect(answer.runs.slice(0, 2).map((run) => run.id)).toEqual(["c:going", "c:11"]);
     expect(answer.runs.at(-1)!.id).toBe("c:209");
   });
+});
+
+test("a run that is new after a stretch without a list began unseen, and keeps that until its end", () => {
+  const h = setup();
+  const marks = () => h.runs().map(({ id, beganUnseen, endedAtS }) => [id, beganUnseen, endedAtS === null]);
+  // Before the first list ever nobody looked either.
+  h.list(0, holder());
+  h.list(EVERY, holder(), holder({ id: "c:two" }));
+  h.list(10 * MINUTE, holder(), holder({ id: "c:three" }));
+  expect(marks()).toEqual([["c:one", true, true], ["c:two", undefined, false], ["c:three", true, true]]);
+  h.restart("crash");
+  h.list(10 * MINUTE + EVERY, holder());
+  h.list(10 * MINUTE + 2 * EVERY);
+  expect(marks()).toEqual([["c:one", true, false], ["c:two", undefined, false], ["c:three", true, false]]);
 });
 
 test("a run is told when it is first seen and when it is gone, and whether nothing was read then", () => {

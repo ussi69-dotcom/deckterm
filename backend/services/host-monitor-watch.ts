@@ -39,8 +39,13 @@ export const WATCH_RULES = {
   "volume-full": { beginPercent: 90, endPercent: 88, beginSamples: 1, endSamples: 1, goneAfterReads: 10 },
   /** The share of the server's memory that is free of use. */
   "memory-low": { beginFreePercent: 5, endFreePercent: 8, beginSamples: 3, endSamples: 3 },
-  /** Requests wait and no token is written. Of an engine that is not known in so many lists of the holders in a row nobody can say that any more. */
-  "engine-waiting": { beginAfterMs: 120_000, endSamples: 1, goneAfterLists: 10 },
+  /**
+   * Requests wait and no token is written. In so many lists of the holders in a row its
+   * holder must be there without an engine before that one counts as gone: in a single one
+   * its command line may only not have been read. After so many without a figure of it
+   * its page is told as silent too.
+   */
+  "engine-waiting": { beginAfterMs: 120_000, endSamples: 1, goneAfterLists: 3, silentAfterLists: 10 },
 } as const;
 
 /** Readings that lie further apart than this many of their intervals are not in a row. */
@@ -86,8 +91,10 @@ type Held = {
   seenMs: number | null;
   /** The readings in a row by which it would end. */
   ending: { sinceMs: number; count: number } | null;
-  /** Answers in a row that did not name it or, of an engine, said nothing of it. */
+  /** Answers in a row that did not name it or, of an engine, brought no figure of it. */
   absent: number;
+  /** Lists in a row that had an engine's holder without any engine. */
+  nameless?: { sinceMs: number; count: number } | null;
 };
 type Row = { sinceMs: number; lastMs: number; count: number; figure: number | null };
 
@@ -202,6 +209,12 @@ export function createWatchRules({
   const ofKind = (kind: HostConcernKind) =>
     [...held].filter(([, { concern }]) => concern.kind === kind);
 
+  /** What holds now, the oldest first. */
+  const holding = (): HostConcern[] =>
+    [...held]
+      .sort(([a, { concern: one }], [b, { concern: two }]) => one.beganAtS - two.beganAtS || (a < b ? -1 : 1))
+      .map(([, { concern }]) => concern);
+
   return {
     /** An answer of the cards' reader. givenUp: cards that are not in it and no longer expected. */
     cards(atMs: number, gpus: GpuReading[], givenUp: number[]): HostConcern[] {
@@ -308,10 +321,14 @@ export function createWatchRules({
       return changed;
     },
 
-    /** A round of the engines' figures and the holders it was for. */
+    /**
+     * A round of the engines' figures and the holders it was for. While the same engine
+     * is listed and its figures are not known a concern stays: an engine that hangs
+     * completely does not answer for its page either.
+     */
     engines(atMs: number, figures: HostEngineFigures[], holders: HostHolder[]): HostConcern[] {
-      const { goneAfterLists, ...times } = WATCH_RULES["engine-waiting"];
-      const rule = { kind: "engine-waiting", everyMs: holdersEveryMs, ...times } as const;
+      const { beginAfterMs, endSamples, goneAfterLists } = WATCH_RULES["engine-waiting"];
+      const rule = { kind: "engine-waiting", everyMs: holdersEveryMs, beginAfterMs, endSamples } as const;
       const changed: HostConcern[] = [];
       const listed = new Map(holders.map((holder) => [holder.id, holder]));
       const keyOfHolder = (holderId: string) =>
@@ -324,6 +341,18 @@ export function createWatchRules({
         if (!holder || isAnother(before.name, holder.engine) || isAnother(before.model, holder.model)) {
           changed.push(...observe({ ...rule, subject, atMs, verdict: "good" }));
           continue;
+        }
+        // Its holder was seen there, so its end will be too, unless the lists had a gap.
+        const watched = entry.seenMs !== null && atMs - entry.seenMs <= ROW_INTERVALS * holdersEveryMs;
+        if (watched) entry.seenMs = atMs;
+        if (before.name === null || holder.engine !== null) entry.nameless = null;
+        else {
+          entry.nameless ??= { sinceMs: atMs, count: 0 };
+          entry.nameless.count++;
+          if (entry.nameless.count >= goneAfterLists) {
+            changed.push(end(key, watched ? entry.nameless.sinceMs : atMs, !watched));
+            continue;
+          }
         }
         // Until its figures say something, below. What the list does not say of it
         // stays as it was last known; what it is called stays as it began.
@@ -346,14 +375,13 @@ export function createWatchRules({
         if (listed.has(each.holderId) && (!other || (!followed(other) && followed(each)))) ofPort.set(each.port, each);
       }
       for (const each of ofPort.values()) {
+        const entry = held.get(keyOfHolder(each.holderId));
+        // One figure is an answer, also when the rule cannot decide by it.
+        if (entry && (each.requestsWaiting !== null || each.tokensOutPerS !== null)) entry.absent = 0;
         const { engine, model } = listed.get(each.holderId)!;
         const subject = { engine: { holderId: each.holderId, port: each.port, name: engine, model } };
         const verdict = waitingVerdict(each);
         changed.push(...observe({ ...rule, subject, atMs: each.atMs, verdict, figure: each.requestsWaiting }));
-      }
-      // Whatever holds its cards now: of the engine nobody knows anything any more.
-      for (const [key, { absent }] of ofKind("engine-waiting")) {
-        if (absent >= goneAfterLists) changed.push(end(key, atMs, true));
       }
       return changed;
     },
@@ -364,11 +392,16 @@ export function createWatchRules({
       return kinds.flatMap(ofKind).map(([key]) => end(key, atMs, true));
     },
 
-    /** What holds now, the oldest first. */
-    held: (): HostConcern[] =>
-      [...held]
-        .sort(([a, { concern: one }], [b, { concern: two }]) => one.beganAtS - two.beganAtS || (a < b ? -1 : 1))
-        .map(([, { concern }]) => concern),
+    held: holding,
+
+    /** The same as it is told: of an engine also whether its page is silent. */
+    told(): HostConcern[] {
+      const { silentAfterLists } = WATCH_RULES["engine-waiting"];
+      const silent = new Set(
+        ofKind("engine-waiting").flatMap(([, { concern, absent }]) => (absent >= silentAfterLists ? concern.id : [])),
+      );
+      return holding().map((concern) => (silent.has(concern.id) ? { ...concern, pageSilent: true } : concern));
+    },
   };
 }
 
@@ -397,8 +430,9 @@ export type HostWatch = {
 
 function briefOf(run: HostRun): HostHappening["run"] {
   const { id, kind, container, account, engine, model, program, cards } = run;
-  const { startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, usage } = run;
-  return { id, kind, container, account, engine, model, program, cards, startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, usage };
+  const { startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, beganUnseen, usage } = run;
+  const times = { startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, ...(beganUnseen && { beganUnseen }) };
+  return { id, kind, container, account, engine, model, program, cards, ...times, usage };
 }
 
 /** What holds now ends after all others. */
@@ -562,7 +596,7 @@ export function createHostWatch({
     },
 
     now() {
-      const concerns = rules.held();
+      const concerns = rules.told();
       // A reader that was found silent is a concern itself.
       if (lastMs === null || (concerns.length === 0 && !lookedAtAll())) return null;
       return { atMs: lastMs, concerns };
@@ -578,7 +612,7 @@ export function createHostWatch({
         if (concern.beganAtS <= toS && endOf(concern) >= fromS) concerns.set(concern.id, concern);
         else concerns.delete(concern.id);
       }
-      for (const concern of rules.held()) concerns.set(concern.id, concern);
+      for (const concern of rules.told()) concerns.set(concern.id, concern);
       const happenings = [...saved.happenings, ...waiting.filter(({ atS }) => atS >= fromS && atS <= toS)];
       // Too many: those that ended first go. What still holds stays, however old.
       const all = [

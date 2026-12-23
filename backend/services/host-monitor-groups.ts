@@ -112,33 +112,35 @@ const shownName = (name: string) =>
  * its family there by its real name, several by the pattern they share. A family that
  * no group has now keeps the name it had last; one that had none since the start of
  * the monitor has what its key says. The name is for the page alone: the family, and
- * with it the series, never depends on it. unread: see GroupReading.
+ * with it the series, never depends on it. mayLack: the families that may have
+ * another group than those that were read; null: any may, as after a listing that
+ * failed or was cut.
  */
 export function createFamilyLabels(): (
   groups: HostGroup[],
   families: string[],
-  unread?: GroupReading["unread"],
+  mayLack?: string[] | null,
 ) => HostGroupLine[] {
   const labels = new Map<string, string>();
 
-  /** own: the groups of the family that were read; mayLack: is there perhaps another one? */
-  function labelOf(family: string, own: HostGroup[], mayLack: boolean): string {
+  /** own: the groups of the family that were read; another: is there perhaps one more? */
+  function labelOf(family: string, own: HostGroup[], another: boolean): string {
     const { id, kind, label } = own[0]!;
     if (kind === "container") return CONTAINERS_LABEL;
     if (kind === "account") return label;
     // The folder's name, which the family is made from: the label may be cut inside a number.
     const name = id.slice(kind.length + 1);
-    const alone = own.length === 1 && (!mayLack || labels.get(family) === shownName(name));
+    const alone = own.length === 1 && (!another || labels.get(family) === shownName(name));
     return shownName(alone ? name : patternOf(name));
   }
 
-  return (groups, families, unread = []) => {
+  return (groups, families, mayLack = []) => {
     // Only those with a line are kept, whose number has a limit.
     const recorded = new Set(families);
     for (const family of labels.keys()) if (!recorded.has(family)) labels.delete(family);
     for (const [family, own] of Map.groupBy(groups, (group) => group.family)) {
       if (!recorded.has(family)) continue;
-      labels.set(family, labelOf(family, own, unread === null || unread.includes(family)));
+      labels.set(family, labelOf(family, own, mayLack === null || mayLack.includes(family)));
     }
     return families.map((family) => ({ family, label: labels.get(family) ?? labelInKey(family) }));
   };

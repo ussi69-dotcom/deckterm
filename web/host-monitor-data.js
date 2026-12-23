@@ -1234,26 +1234,34 @@
     return { state: "running", toS: Math.max(range.toS, run.firstSeenS) };
   }
 
-  // What the band's text and the table say of a run's times. It began when its
-  // holder says so, if that is before the monitor first saw it: the table of
-  // holders counts from there too.
+  // From when on a run's length counts. It began when its holder says so, if that
+  // is before the monitor first saw it: the table of holders counts from there too.
+  // One that began while the holders were not read counts from the first sight: its
+  // container may be days older than the moment it took a card.
+  function countedFromS({ startedAtS, firstSeenS, beganUnseen }) {
+    return beganUnseen ? firstSeenS : Math.min(known(startedAtS) ?? firstSeenS, firstSeenS);
+  }
+
+  // What the band's text and the table say of a run's times.
   function runTimes(run, answer, range) {
     const { state, toS } = endOfRun(run, answer, range);
-    const beganS = Math.min(known(run.startedAtS) ?? run.firstSeenS, run.firstSeenS);
-    // The end nobody saw came some time after the last sight.
-    const least = state === "unseen" || state === "unread";
+    const beganS = countedFromS(run);
+    // The end nobody saw came some time after the last sight, and a beginning nobody
+    // saw some time before the first.
+    const endUnseen = state === "unseen" || state === "unread";
+    const least = endUnseen || Boolean(run.beganUnseen);
     // Of a run that began after the end of the range no length is known.
     const ahead = known(run.endedAtS) === null && beganS > range.toS;
-    const seconds = (least ? run.lastSeenS : toS) - beganS;
+    const seconds = (endUnseen ? run.lastSeenS : toS) - beganS;
     let length = ahead ? NOT_REPORTED : runningText(seconds);
     if (least && !ahead) length = seconds > 0 ? `at least ${seconds < 60 ? duration(seconds) : length}` : NOT_REPORTED;
     return {
       state,
       toS,
       length,
-      began: whenText(beganS, range),
+      began: `${run.beganUnseen ? "before " : ""}${whenText(beganS, range)}`,
       firstSeen: run.firstSeenS - beganS > FIRST_SIGHT_S ? whenText(run.firstSeenS, range) : "",
-      ended: whenText(least ? run.lastSeenS : toS, range),
+      ended: whenText(endUnseen ? run.lastSeenS : toS, range),
     };
   }
 
@@ -1281,7 +1289,7 @@
   // The server counts from the monitor's first sight. A run that began earlier
   // (runTimes counts from there) has that time without figures as well.
   function usageOf(run) {
-    const missedS = run.firstSeenS - (known(run.startedAtS) ?? run.firstSeenS);
+    const missedS = run.firstSeenS - countedFromS(run);
     if (!run.usage || missedS <= FIRST_SIGHT_S) return run.usage;
     return { ...run.usage, lengthS: run.usage.lengthS + missedS };
   }
@@ -1289,8 +1297,8 @@
   function usageFigures(run) {
     const usage = run ? usageOf(run) : null;
     const covered = coveredText(usage ?? {});
-    // Of a run whose end nobody saw the figures reach only to its last sight.
-    const partly = covered !== "" || Boolean(run?.endedUnseen);
+    // Of a run whose beginning or end nobody saw the figures are only of the time between.
+    const partly = covered !== "" || Boolean(run?.endedUnseen || run?.beganUnseen);
     const energy = energyText(usage?.energyWh);
     return {
       busy: percentText(usage?.utilPercent),
@@ -1448,7 +1456,7 @@
     series: "gpus.energy",
     title: "Energy",
     sentence:
-      "An estimate from the cards' own power figures at the Monitor's sampling pace, without the rest of the server. A plain figure stands for the whole time when at least nine tenths of it were read; \"at least\" is what the readings give, never more.",
+      "An estimate from the cards' own power figures at the Monitor's sampling pace, without the rest of the server. A plain figure stands for the whole time when at least nine tenths of it were read; \"at least\" is what the readings give.",
     hint: 'Choose "Cards" above for each card\'s share.',
     apart:
       "The cards' figures do not add up to the total: a card may have been read for less of the time, or the server has a card that is not listed here.",
@@ -1674,11 +1682,18 @@
     return `Memory is nearly used up${known(figure) === null ? "" : `: down to ${freeText(figure)} free`}`;
   }
 
-  function waitingNow({ subject, figure }, summary) {
+  // pageSilent: for a while nothing more could be read of it.
+  function waitingNow({ subject, figure, pageSilent }, summary) {
+    if (pageSilent) return `${waitedText({ subject, figure })}, and its figures page no longer answers`;
     const now = known(enginesOf(summary?.engines).find(({ port }) => port === subject.engine.port)?.requestsWaiting);
     const count = now ?? known(figure);
     const what = count === null ? "requests waiting" : `${now === null ? "up to " : ""}${waitingText(count)}`;
     return `${engineName(subject.engine)} has ${what} and writes nothing`;
+  }
+
+  function waitedText({ subject, figure }) {
+    const what = known(figure) === null ? "requests waiting" : `up to ${waitingText(figure)}`;
+    return `${engineName(subject.engine)} had ${what} and wrote nothing`;
   }
 
   // now: while it holds, with the summary's own figure where that is known, else
@@ -1709,8 +1724,7 @@
     },
     "engine-waiting": {
       now: waitingNow,
-      past: ({ subject, figure }) =>
-        `${engineName(subject.engine)} had ${known(figure) === null ? "requests waiting" : `up to ${waitingText(figure)}`} and wrote nothing`,
+      past: waitedText,
     },
   };
 
@@ -1742,9 +1756,8 @@
     const where = `${who} on ${run.cards.map((index) => `GPU ${index}`).join(", ")}`;
     if (kind === "run-began" && unseen) return `A run was already going: ${where} (it began while the holders were not read)`;
     if (kind === "run-began") return `A run began: ${where}`;
-    const beganS = Math.min(known(run.startedAtS) ?? run.firstSeenS, run.firstSeenS);
-    const seconds = (run.endedUnseen ? run.lastSeenS : (known(run.endedAtS) ?? run.lastSeenS)) - beganS;
-    if (!run.endedUnseen) return `A run ended after ${heldText(seconds)}: ${who}`;
+    const seconds = (run.endedUnseen ? run.lastSeenS : (known(run.endedAtS) ?? run.lastSeenS)) - countedFromS(run);
+    if (!run.endedUnseen) return `A run ended after ${run.beganUnseen ? "at least " : ""}${heldText(seconds)}: ${who}`;
     return `A run ended unseen${seconds > 0 ? `, after at least ${heldText(seconds)}` : ""}: ${who}`;
   }
 

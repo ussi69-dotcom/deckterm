@@ -177,7 +177,7 @@ function runOf(row: RunRow): HostRun | null {
   const { kind, container, account, own, engine, model, program } = facts;
   const { settings, cards, startedAtS, peakMemoryBytes } = facts;
   // A row from before the engines' ports on this server were told has none.
-  const { enginePort = null } = facts;
+  const { enginePort = null, beganUnseen } = facts;
   if (
     (kind !== "container" && kind !== "process") ||
     ![container, account, engine, model, program].every(isTextOrNull) ||
@@ -209,6 +209,7 @@ function runOf(row: RunRow): HostRun | null {
     lastSeenS: row.lastSeenS,
     endedAtS: row.endedAtS,
     endedUnseen: row.endedUnseen === 1,
+    ...(beganUnseen === true && { beganUnseen }),
     peakMemoryBytes,
     usage: usageOf(facts.usage),
   };
@@ -240,7 +241,7 @@ function cardSubject(subject: any): HostConcern["subject"] | null {
 function runBriefOf(run: any): HostHappening["run"] | null {
   if (typeof run !== "object" || run === null) return null;
   const { id, kind, container, account, engine, model, program, cards } = run;
-  const { startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, usage } = run;
+  const { startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, beganUnseen, usage } = run;
   const fits =
     isText(id) &&
     (kind === "container" || kind === "process") &&
@@ -252,7 +253,8 @@ function runBriefOf(run: any): HostHappening["run"] | null {
     typeof endedUnseen === "boolean";
   if (!fits) return null;
   const told = { id, kind, container, account, engine, model, program, cards };
-  return { ...told, startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, usage: usageOf(usage) };
+  const times = { startedAtS, firstSeenS, lastSeenS, endedAtS, endedUnseen, ...(beganUnseen === true && { beganUnseen }) };
+  return { ...told, ...times, usage: usageOf(usage) };
 }
 
 /** The rows as events, field by field; one that does not fit is left out. */
@@ -732,11 +734,13 @@ export function createHostMonitorStore({
   /**
    * One series between two moments, from one tier; one part per interval it was
    * sampled with. A row covers its samples' intervals, and of them the share of
-   * the row that lies inside. That may be more than the row is long: with an
-   * interval that does not divide a minute, one row has a sample too many and
-   * the next one too few. A row that is still being written is as long as the
-   * time that has passed in it and covers no more than that: its newest sample
-   * stands for time that has not come yet.
+   * the row that lies inside. That is no more than the row is long, however many
+   * samples it has: it has too many when the interval was made shorter inside it or
+   * a clock that was set back filled it twice. Only with an interval that does not
+   * divide the row it may be one interval more: then one row rightly has a sample
+   * too many and the next one too few. A row that is still being written is as long
+   * as the time that has passed in it and covers no more than that: its newest
+   * sample stands for time that has not come yet.
    */
   function tierFigures(
     { table, bucketS }: Tier,
@@ -748,11 +752,11 @@ export function createHostMonitorStore({
   ) {
     const select = db.query<
       { covered: number | null; total: number; max: number },
-      [number, number, number, number, number, number, number, number]
+      [number, number, number, number, number, number, number, number, number]
     >(
       `SELECT sum(covers) AS covered, sum(avg * covers) AS total, max(max) AS max FROM (
          SELECT avg, max,
-           CASE WHEN bucket + ?4 > ?6 THEN min(count * ?5, ?6 - bucket) ELSE count * ?5 END
+           CASE WHEN bucket + ?4 > ?6 THEN min(count * ?5, ?6 - bucket) ELSE min(count * ?5, ?9) END
              * (min(bucket + ?4, ?3) - max(bucket, ?2))
              / (min(bucket + ?4, ?6) - bucket + 0.0) AS covers
          FROM ${table} WHERE series_id = ?1 AND bucket >= ?7 AND bucket < ?8)`,
@@ -763,8 +767,10 @@ export function createHostMonitorStore({
       const rowsFromS = Math.max(fromS - bucketS + 1, i === 0 ? 0 : entry.sinceS);
       const rowsToS = Math.min(toS, intervals[i + 1]?.sinceS ?? toS);
       if (rowsFromS >= rowsToS) return [];
-      const everyS = everyMsOf(key, entry.intervalMs) / 1000;
-      const row = select.get(id, fromS, toS, bucketS, everyS, passedS, rowsFromS, rowsToS)!;
+      const everyMs = everyMsOf(key, entry.intervalMs);
+      const everyS = everyMs / 1000;
+      const mostS = bucketS + ((bucketS * 1000) % everyMs === 0 ? 0 : everyS);
+      const row = select.get(id, fromS, toS, bucketS, everyS, passedS, rowsFromS, rowsToS, mostS)!;
       return row.covered === null ? [] : [{ ...row, covered: row.covered }];
     });
   }

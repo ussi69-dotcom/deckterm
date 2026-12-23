@@ -26,7 +26,8 @@ code (`COVERED_PERCENT` in `host-monitor.ts`):
 | less | the mean power times the time that was read: "at least" that much |
 | nothing | not known: "n/a", or "not known" at a bar; never 0 |
 
-So "at least" is what the readings give and never more. Cards that were read and drew nothing are a real zero.
+So "at least" is what the readings give, as exact as the limits below say. Cards that were read and drew nothing are a real
+zero.
 
 - **The total of the range** is a figure of the whole range by the same rule: its mean is over all that was read, and its time is
   that of all stretches. It is not the sum of the bars, and the bars need not add up to it: a bar that is whole stands for all of
@@ -113,8 +114,14 @@ width already, and nothing more would be seen in them.
 - It is an estimate from sampled power, not the reading of a meter. A sample stands for one sampling interval, so what is read at
   the edge of a pause is exact to one interval.
 - The cards' own power figures only. Processors, memory, fans and the losses of the power supplies are not in it.
-- A stretch that was read for less than nine tenths counts only what was read; one that was read for nine tenths or more is taken
-  as a whole, at the mean of what was read.
+- With a sampling interval that does not divide a minute a short range can read "at least" although nothing is missing: the time
+  before the first sample in the range counts as not read. The usual 5 seconds divide it.
+- The history keeps rows of a minute, and of a quarter of an hour for what is older than 48 hours, and a row does not say which of
+  its seconds were read. With an interval that does not divide a minute a row can count up to one interval more than was read.
+  With any other a row never counts for more than its own length; the one in which the interval was changed, or which a clock that
+  was set back filled twice, can count in full although only a part of it was read.
+- A stretch that was read for less than nine tenths counts only the time that was read; one that was read for nine tenths or more
+  is taken as a whole, at the mean of what was read.
 - The total is of the cards that reported their power. That one of them was not read for a while shows in its own figure, not in
   the total.
 - No price.
@@ -126,7 +133,8 @@ width already, and nothing more would be seen in them.
 No test reads the machine it runs on.
 
 - The service: reading that began late and stopped before now, a pause across an edge, the nine tenths beside a run's, the total by
-  the same rule (twelve hours of 24 not read, two days of 30 not read, never more than was read), each card and one that
+  the same rule (twelve hours of 24 not read, two days of 30 not read, no more than the time that was read), a day in which the interval was
+  changed, each card and one that
   is not asked for, a real zero, a stretch that has not begun, every second of a new hour at every phase of the sampling, a reader
   that falls silent, a pause.
 - The query's bounds; the route's answer on example data, its refusals and its audit rows.

@@ -139,8 +139,8 @@ The **label** is what a family's line is called:
 | one that no group has now | the one it had last |
 | one that no group has had since the monitor was started | the family without `unit-` or `account-` and without the hash |
 
-It has at most 80 characters. A read that may lack a group of the family (see "An incomplete read") makes no real name out
-of the one that is left: that one keeps its name if the line had it already, else the line has the pattern.
+It has at most 80 characters. A read that may lack a group of the family (see "An incomplete read"), one with a listing that was
+cut among them, makes no real name out of the one that is left: that one keeps its name if the line had it already, else the line has the pattern.
 
 So a label may be another one at every read. It is for the page alone: the family, its hash and its series never depend on
 it, and the page finds a line and its look by the family. The labels are kept beside the reader for as long as the monitor

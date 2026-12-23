@@ -551,6 +551,22 @@ describe("the figures of a stretch", () => {
     });
   });
 
+  test("five whole minutes with a sample every 50 seconds are five minutes, whatever lies around them", () => {
+    const store = createHostMonitorStore({ dir: null, intervalMs: 50_000, now: () => T0 + HOUR });
+    for (let ms = 0; ms < 5 * MINUTE; ms += 50_000) store.record(T0 + ms, { a: 1 });
+    expect(store.figuresIn(["a"], S0 - 300, S0 + 600).get("a")!.coveredS).toBe(300);
+  });
+
+  test("a row that a clock set back filled twice counts once", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, 15 * MINUTE, 10);
+    fill(store, 0, 15 * MINUTE, 30);
+    for (const later of [HOUR, 3 * DAY]) {
+      at(T0 + later);
+      expect(store.figuresIn(["a"], S0 - 3_600, S0 + 1_800).get("a")).toMatchObject({ max: 30, coveredS: 900 });
+    }
+  });
+
   test("the same with a sample every seven seconds", () => {
     const store = createHostMonitorStore({ dir: null, intervalMs: 7_000, now: () => T0 + HOUR });
     for (let ms = 0; ms < HOUR; ms += 7_000) store.record(T0 + ms, { a: 1 });
@@ -603,6 +619,28 @@ describe("the figures of a stretch", () => {
         max: 100,
         coveredS: 240,
       });
+    });
+
+    test.each([
+      [60_000, 60, 900],
+      // Such a row may have a sample too many, and no more than that.
+      [50_000, 110, 900],
+    ])("a row in which it was made shorter counts for no more than it can hold: from %p ms", (before, minuteS, quarterS) => {
+      let now = T0;
+      const open = (intervalMs: number) => createHostMonitorStore({ dir, intervalMs, now: () => now });
+      const first = open(before);
+      first.record(T0, { a: 7 });
+      first.close();
+      now = T0 + 20_000;
+      const store = open(5_000);
+      for (let ms = 20_000; ms < 15 * MINUTE; ms += 5_000) store.record(T0 + ms, { a: 7 });
+      // From long before, so that the stretch itself is no limit.
+      const figures = (toS: number) => store.figuresIn(["a"], S0 - 10_800, S0 + toS).get("a");
+      now = T0 + 20 * MINUTE;
+      expect(figures(60)).toEqual({ avg: 7, max: 7, coveredS: minuteS });
+      now = T0 + 3 * DAY;
+      expect(figures(900)).toEqual({ avg: 7, max: 7, coveredS: quarterS });
+      store.close();
     });
 
     test.each([
@@ -777,7 +815,7 @@ describe("runs", () => {
       ...run("c:odd", S0 - 100, S0 - 50),
       usage: { ...USAGE, coveredS: USAGE.lengthS + 1 },
     };
-    const open = run("c:b", S0 - 60, null);
+    const open: HostRun = { ...run("c:b", S0 - 60, null), beganUnseen: true };
     first.saveRuns({
       runs: [run("c:a", S0 - 100, null), open],
       unread: [{ fromS: S0 - 90, toS: S0 - 50 }],

@@ -28,6 +28,9 @@ Design: [2026-12-23-host-monitor-energy-design.md](2026-12-23-host-monitor-energ
   first seconds. The running minute is measured up to the same moment; measured up to now, a part of it would seem not read.
 - **The running minute is in the figures**: every sample is written to its minute at once, and a row that is still being written
   counts for the time that has passed in it, as at the end of a run.
+- **A finished row counts for no more than its own length**, or one interval more where the interval does not divide it. Its samples
+  all have the weight of the interval at its start; without the limit a quarter of an hour in which the interval was made shorter
+  could count for hours, and a day that was read in part would pass for whole.
 - **The total is the server's own line of all cards**, whatever is chosen above the charts. The cards are not added up in its place.
 - **A card without a power limit is in the server's line.** Before, only cards that report both were added up. The limit of all cards
   together, in the summary, in the toolbar and as the line in

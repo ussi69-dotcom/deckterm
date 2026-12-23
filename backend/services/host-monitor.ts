@@ -866,7 +866,9 @@ export function createHostMonitor({
     const before = stored();
     const others = (store?.seriesCount() ?? 0) - before.length;
     record(read.atMs, familySeries(read.groups, before, others, read.unread));
-    groupsTold = { ...toldGroups(read), recorded: familyLabels(read.groups, familiesOf(stored()), read.unread) };
+    // For a name a listing that was cut is as good as one that failed: any family may have more.
+    const mayLack = read.truncated ? null : read.unread;
+    groupsTold = { ...toldGroups(read), recorded: familyLabels(read.groups, familiesOf(stored()), mayLack) };
   }
 
   function dropGroups(): void {

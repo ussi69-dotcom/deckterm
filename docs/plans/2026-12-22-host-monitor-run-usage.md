@@ -41,7 +41,8 @@ Design: [2026-12-22-host-monitor-run-usage-design.md](2026-12-22-host-monitor-ru
   none; its run is kept.
 - **Watt-hours under 1000, kilowatt-hours from there.**
 - **A run that began before the monitor first saw it** is told "at least": its figures start at the first sight
-  while its duration counts from its own start.
+  while its duration counts from its own start, or, when it began while the holders were not read, from a
+  moment nobody knows.
 - **A holder without figures shows "n/a" only while another holder has some**; before the first answer about the
   runs, and without the route, the two columns are not there.
 - **Resuming asks too.** After a pause the page does not know whether something runs, and a resume in the middle of

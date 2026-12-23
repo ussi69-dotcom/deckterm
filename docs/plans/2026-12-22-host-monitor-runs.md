@@ -43,7 +43,8 @@ Design: [2026-12-22-host-monitor-runs-design.md](2026-12-22-host-monitor-runs-de
 - **The list of earlier runs is closed until asked for.** A table between the holders and the charts pushed the
   charts off the first screens, most of all on a phone; the band already shows every run of the range.
 - **Start and duration count from the holder's own start** when that is older than the first sight, so they agree
-  with "Running" in the holders table. The segment still begins at the first sight.
+  with "Running" in the holders table. The segment still begins at the first sight. A run that began while the
+  holders were not read counts from its first sight and says "at least".
 - **A run that is still open while nothing is read ends, in the band, where the unread stretch begins**, and its
   text says that nothing was read since: "still running" would be a guess.
 - **A run that ended unseen** ends at its last sight; the list says "after" that time and "at least" that long.

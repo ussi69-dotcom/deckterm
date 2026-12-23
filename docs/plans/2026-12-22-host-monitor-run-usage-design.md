@@ -71,13 +71,17 @@ route and no new right: who may read the runs reads this.
 - The figures of a short run are those of the minutes it touched.
 - A holder's process starts before it holds memory on a card, so a run's own start lies before
   the monitor's first sight of it. That head counts like any other time the history does not
-  cover: the energy reads "at least" only when it makes the cover fall under 90 %.
+  cover: the energy reads "at least" only when it makes the cover fall under 90 %. The energy of a
+  run that began while the holders were not read is always "at least": how long it held a card
+  before is not known.
 - Covered time is counted in whole seconds, on the server and in the page alike.
 - For a run that is still going the figures are worked out at most once a minute, and afresh at
   once when the holders stop being read: they never reach past what is known of the run.
 - A row of the history is weighted by the sample interval that held in its minute; the monitor
-  keeps the times at which its interval was changed. The one row in which a change falls, and a
-  row in which sampling began or stopped, can weigh a little wrong.
+  keeps the times at which its interval was changed. The one row in which a change falls, one that
+  a clock that was set back filled twice, and a row in which sampling began or stopped can weigh a
+  little wrong, but never for more than the row is long (with an interval that does not divide it:
+  one interval more).
 - The minute that is still being written covers no more than the time that has passed in it.
 - With an interval that does not divide a minute, a stretch that begins or ends inside a minute
   can be credited up to one interval too little or too much; too little reads "at least" sooner

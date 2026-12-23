@@ -93,7 +93,7 @@ export function joinStretches(stretches: HostRuns["unknown"], rangeS: number, mo
   }
 }
 
-function begin(holder: HostHolder, atS: number): HostRun {
+function begin(holder: HostHolder, atS: number, unseen: boolean): HostRun {
   return {
     ...described(holder),
     cards: holder.cards.map((card) => card.index).sort((a, b) => a - b),
@@ -102,6 +102,7 @@ function begin(holder: HostHolder, atS: number): HostRun {
     lastSeenS: atS,
     endedAtS: null,
     endedUnseen: false,
+    ...(unseen && { beganUnseen: true }),
     peakMemoryBytes: memoryOf(holder),
     // Until its end it is worked out for the answers only.
     usage: null,
@@ -318,7 +319,7 @@ export function createHostRunsRecord({
         const before = open.get(holder.id);
         const run = before
           ? goOn(before, holder, atS)
-          : begin(holder, freeSecond(holder.id, atS));
+          : begin(holder, freeSecond(holder.id, atS), afterGap);
         open.set(holder.id, run);
         if (!before || changed(before, run) || unsaved.has(keyOf(run))) {
           unsaved.set(keyOf(run), run);

@@ -351,6 +351,13 @@ export type HostRun = Pick<
    * known in between.
    */
   endedUnseen: boolean;
+  /**
+   * Only of a run that was new in the first list after a stretch without one, or
+   * in the first list ever: it was already going at firstSeenS, nobody knows since
+   * when. startedAtS is no date for that: a container can be up for days before it
+   * takes a card. A run recorded before the monitor kept this has no such mark.
+   */
+  beganUnseen?: true;
   /** The most memory it held on all its cards together at one list, or null when never reported. */
   peakMemoryBytes: number | null;
   /**
@@ -414,6 +421,11 @@ export type HostConcern = {
   /** Only of a card that is gone, and only when it ended because the monitor gave the card up, not because it was back. */
   noLongerExpected?: true;
   /**
+   * Only of an engine, and only while the concern holds: ten or more lists of the
+   * holders in a row had its holder and brought no figure of it. Not kept in the file.
+   */
+  pageSilent?: true;
+  /**
    * The worst while it held: the highest temperature (°C), the highest fill (%),
    * the least free memory (%), the most requests waiting. Null for a kind without one.
    */
@@ -454,6 +466,7 @@ export type HostHappening = {
     | "lastSeenS"
     | "endedAtS"
     | "endedUnseen"
+    | "beganUnseen"
     | "usage"
   >;
 };
@@ -491,10 +504,13 @@ export type HostEvents = {
 export type HostEnergyFigure = {
   /**
    * In watt-hours: the mean power times the length of the stretch when whole, else
-   * times coveredS alone, which is what was read. Null when nothing was read, never 0.
+   * times coveredS alone. Null when nothing was read, never 0.
    */
   energyWh: number | null;
-  /** The seconds of the stretch the history has power figures for. */
+  /**
+   * The seconds of the stretch the history has power figures for, by its rows: with a
+   * sampling interval that does not divide a minute up to one interval more.
+   */
   coveredS: number;
   /** At least 90 % of the stretch was read, so the figure stands for all of it. */
   whole: boolean;

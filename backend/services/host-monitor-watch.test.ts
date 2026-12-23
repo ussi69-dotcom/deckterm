@@ -419,20 +419,118 @@ describe("an engine that has requests waiting and writes nothing", () => {
     expect(h.now()).toEqual([]);
   });
 
-  test("one whose figures are not known in ten lists in a row, though its holder is listed: nobody knows when it ended", () => {
+  test("one that hangs completely keeps its concern, and from the tenth list without figures on it is told so", () => {
     const h = setup();
-    const other = holder({ engine: null, model: null, enginePort: null, program: "python" });
     for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
+    for (let i = 0; i < 3; i++) h.server(8 * LISTS + i);
     const [before] = h.now();
+    const silent: HostConcern = { ...before!, pageSilent: true };
     // Nine without, one that says something, and the count begins anew.
-    for (let i = 9; i < 18; i++) h.lists(i * LISTS, other);
+    for (let i = 9; i < 18; i++) h.lists(i * LISTS, holder());
     h.engine(18 * LISTS, 4, 0);
-    for (let i = 19; i < 28; i++) h.lists(i * LISTS, other);
+    for (let i = 19; i < 28; i++) h.lists(i * LISTS, holder());
     expect(h.now()).toEqual([before!]);
     // A page that says neither how many wait nor what is written counts as none.
     h.engine(28 * LISTS, null, null);
+    expect(h.now()).toEqual([silent]);
+    for (let i = 29; i < 100; i++) {
+      h.lists(i * LISTS, holder());
+      h.server(i * LISTS);
+      expect(h.told()?.concerns).toEqual([silent]);
+    }
+    expect(h.query().concerns).toEqual([silent]);
+    // It answers again, though the rule cannot decide by that yet.
+    h.engine(100 * LISTS, 4, null);
+    expect(h.now()).toEqual([before!]);
+    h.engine(101 * LISTS, 4, 0.5);
     expect(h.now()).toEqual([]);
-    expect(h.query().concerns).toEqual([{ ...before!, endedAtS: S0 + 420, endedUnseen: true }]);
+    expect(h.query().concerns).toEqual([{ ...before!, endedAtS: S0 + 1_515, endedUnseen: false }]);
+  });
+
+  test("while its page is silent: another known model or a holder that is gone is an end somebody saw", () => {
+    for (const [turn, list] of [[holder({ model: "example-org/another-model" })], []].entries()) {
+      const h = setup();
+      const from = turn * 100 * LISTS;
+      for (let i = 0; i < 9; i++) h.engine(from + i * LISTS, 4, 0);
+      for (let i = 9; i < 30; i++) h.lists(from + i * LISTS, holder());
+      expect(h.now()).toEqual([expect.objectContaining({ pageSilent: true })]);
+      const [{ pageSilent, ...before }] = h.now() as [HostConcern];
+      h.lists(from + 30 * LISTS, ...list);
+      expect(h.now()).toEqual([]);
+      expect(h.query().concerns.at(-1)).toEqual({ ...before, endedAtS: before.beganAtS + 450, endedUnseen: false });
+    }
+  });
+
+  test("after a restart it goes on, and what is known again only then may have ended unseen", () => {
+    const h = setup();
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
+    const [before] = h.now();
+    for (let i = 9; i < 30; i++) h.lists(i * LISTS, holder());
+    h.restart();
+    for (let i = 40; i < 49; i++) h.lists(i * LISTS, holder());
+    expect(h.now()).toEqual([before!]);
+    h.lists(49 * LISTS, holder());
+    expect(h.now()).toEqual([{ ...before!, pageSilent: true }]);
+    h.engine(50 * LISTS, 0, 5);
+    expect(h.query().concerns).toEqual([{ ...before!, endedAtS: S0 + 750, endedUnseen: true }]);
+  });
+
+  describe("a holder that is listed without the engine", () => {
+    const nameless = holder({ engine: null, model: null, enginePort: null, program: "python" });
+    /** A concern that began at the start, after nine lists. */
+    const waiting = () => {
+      const h = setup();
+      for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
+      return { h, before: h.now()[0]! };
+    };
+
+    test("one and two such lists are no end; the third in a row is, since the first of them", () => {
+      const { h, before } = waiting();
+      h.lists(9 * LISTS, nameless);
+      expect(h.now()).toEqual([before]);
+      h.lists(10 * LISTS, nameless);
+      expect(h.now()).toEqual([before]);
+      h.lists(11 * LISTS, nameless);
+      expect(h.now()).toEqual([]);
+      expect(h.query().concerns).toEqual([{ ...before, endedAtS: S0 + 135, endedUnseen: false }]);
+    });
+
+    test("the engine named again in between begins the count anew, also without its figures", () => {
+      const { h, before } = waiting();
+      for (const [i, list] of [nameless, nameless, holder(), nameless, nameless].entries()) {
+        h.lists((9 + i) * LISTS, list);
+        expect(h.now()).toEqual([before]);
+      }
+      h.lists(14 * LISTS, nameless);
+      expect(h.query().concerns).toEqual([{ ...before, endedAtS: S0 + 180, endedUnseen: false }]);
+    });
+
+    test("another engine after such a list is an end at once", () => {
+      const { h, before } = waiting();
+      h.lists(9 * LISTS, nameless);
+      h.lists(10 * LISTS, holder({ engine: "SGLang" }));
+      expect(h.query().concerns).toEqual([{ ...before, endedAtS: S0 + 150, endedUnseen: false }]);
+    });
+
+    test.each([["a restart", true], ["a time without lists", false]])("nor is one such list after %s; an end after that is unseen", (_name, restart) => {
+      const { h, before } = waiting();
+      if (restart) h.restart();
+      for (const i of [40, 41]) {
+        h.lists(i * LISTS, nameless);
+        expect(h.now()).toEqual([before]);
+      }
+      h.lists(42 * LISTS, nameless);
+      expect(h.query().concerns).toEqual([{ ...before, endedAtS: S0 + 630, endedUnseen: true }]);
+    });
+
+    test("lists that were not read in between count neither way", () => {
+      const { h, before } = waiting();
+      h.lists(9 * LISTS, nameless);
+      h.lists(11 * LISTS, nameless);
+      expect(h.now()).toEqual([before]);
+      h.lists(13 * LISTS, nameless);
+      expect(h.query().concerns).toEqual([{ ...before, endedAtS: S0 + 135, endedUnseen: false }]);
+    });
   });
 
   test("another engine in the same container: the old one's concern is over at once, under its own name", () => {
@@ -452,14 +550,13 @@ describe("an engine that has requests waiting and writes nothing", () => {
       expect(h.now()).toEqual([]);
       expect(last()).toEqual({ ...before, endedAtS: S0 + (turn * 20 + 9) * 15, endedUnseen: false });
     }
-    // Its figures were not known for a while before: nobody knows when it ended.
+    // No list was read for a while before: nobody knows when it ended.
     const before = waitsFrom(40);
-    for (let i = 49; i < 53; i++) h.lists(i * LISTS, holder({ engine: null, model: null }));
     h.lists(53 * LISTS, others[0]!);
     expect(last()).toEqual({ ...before, endedAtS: S0 + 53 * 15, endedUnseen: true });
   });
 
-  test("a list that does not say its port, its model or its engine is no end; one without its holder is", () => {
+  test("a list that does not say its port or its model is no end; one without its holder is", () => {
     const h = setup();
     for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
     const [before] = h.now();
@@ -468,11 +565,9 @@ describe("an engine that has requests waiting and writes nothing", () => {
     expect(h.now()).toEqual([before!]);
     h.engine(10 * LISTS, 4, 0, [holder({ model: null })]);
     expect(h.now()).toEqual([before!]);
-    h.engine(11 * LISTS, 4, 0, [holder({ engine: null, model: null })]);
-    expect(h.now()).toEqual([before!]);
-    h.engine(12 * LISTS, null, null, [holder({ id: "c:two", enginePort: 9_000 })]);
+    h.engine(11 * LISTS, null, null, [holder({ id: "c:two", enginePort: 9_000 })]);
     expect(h.now()).toEqual([]);
-    expect(h.query().concerns).toEqual([{ ...before!, endedAtS: S0 + 180, endedUnseen: false }]);
+    expect(h.query().concerns).toEqual([{ ...before!, endedAtS: S0 + 165, endedUnseen: false }]);
   });
 
   test("what is known of it later is told and written", () => {
@@ -602,6 +697,19 @@ describe("the record", () => {
       ["c:two", 5, true],
       ["c:three", 15, false],
     ]);
+  });
+
+  test("the end of such a run says that it began unseen, also read back; that of another one does not", () => {
+    const h = setup();
+    const end = { lastSeenS: S0 + 30, endedAtS: S0 + 45 };
+    h.run("run-ended", run({ ...end, beganUnseen: true }));
+    h.run("run-ended", run({ ...end, id: "c:two" }));
+    h.at(MINUTE);
+    // Of one second: in no order that means anything.
+    const told = () => h.query().happenings.map(({ run }) => [run.id, "beganUnseen" in run, run.beganUnseen]).sort();
+    expect(told()).toEqual([["c:one", true, true], ["c:two", false, undefined]]);
+    h.restart();
+    expect(told()).toEqual([["c:one", true, true], ["c:two", false, undefined]]);
   });
 
   test("a restart: one that still holds goes on as the same row, one that does not ended unseen", () => {

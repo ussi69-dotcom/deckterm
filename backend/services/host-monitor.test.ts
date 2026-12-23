@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type {
   GpuProvider,
   GpuReading,
@@ -27,7 +27,7 @@ import {
   quietNotSavedText,
 } from "./host-monitor";
 import { createFlowReader } from "./host-monitor-disks";
-import { groupFamily, type GroupReader, type GroupReading } from "./host-monitor-groups";
+import { createGroupReader, groupFamily, type GroupReader, type GroupReading } from "./host-monitor-groups";
 import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
@@ -1977,6 +1977,33 @@ describe("who uses the server", () => {
     }
   });
 
+  test("after a listing that was cut a unit gets no real name: another one of its family may be left out", async () => {
+    const root = join(stateDir, "tree");
+    const put = (path: string, text: string) => {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    };
+    put("cgroup.controllers", "cpu memory pids\n");
+    put("cpu.stat", "usage_usec 0\n");
+    // By name: web1.service is among the first 512 of the 600, web2.service is the last one.
+    const numbered = (name: string, count: number) =>
+      Array.from({ length: count }, (_, i) => `${name}${String(i).padStart(3, "0")}.service`);
+    for (const name of [...numbered("job", 398), "web1.service", ...numbered("web1x", 200), "web2.service"]) {
+      put(`system.slice/${name}/cpu.stat`, "usage_usec 0\n");
+      put(`system.slice/${name}/memory.current`, `${/^web\d\./.test(name) ? GIB : 0}\n`);
+    }
+    const h = setup({
+      groups: "auto",
+      createGroups: ({ everyMs }) => createGroupReader({ root, passwdPath: join(root, "passwd"), everyMs }),
+    });
+    await h.monitor.start();
+    for (let i = 0; i < 400 && !h.summary().groups; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    const { list, recorded, truncated } = h.summary().groups!;
+    expect([list.map(({ label }) => label), truncated]).toEqual([["web1.service"], true]);
+    expect(recorded.map(({ label }) => label)).toEqual(["web*.service"]);
+    await h.monitor.stop();
+  });
+
   test("never more than 64 series of groups, counted from the file, also after a restart", async () => {
     let first = 0;
     const make = () => Array.from({ length: 16 }, (_, i) => group(`w${first + i}`, 1));
@@ -2718,9 +2745,15 @@ describe("what needs a look", () => {
       ["c:fresh", "run-began", 660, true],
       ["c:old", "run-began", 660, true],
     ]);
+    expect(happenings.map(({ run }) => run.beganUnseen)).toEqual([true, true]);
     expect(holdersUnread).toEqual([{ fromS: S0 + 30, toS: S0 + 660 }]);
     expect(holdersUnread).toEqual(h.monitor.runs(640).unknown);
     expect(unknown).toEqual([]);
+    // Its end says it too, in the events and in the list of runs.
+    list(15_000, fresh);
+    const ended = h.monitor.events(640).happenings.find(({ kind }) => kind === "run-ended");
+    expect(ended).toMatchObject({ unseen: false, run: { id: "c:old", firstSeenS: S0 + 660, endedAtS: S0 + 675, beganUnseen: true } });
+    expect(h.monitor.runs(640).runs.map(({ beganUnseen }) => beganUnseen)).toEqual([true, true]);
     await h.monitor.stop();
   });
 
@@ -2928,6 +2961,26 @@ describe("the energy between edges", () => {
       { energyWh: 100, coveredS: 3_600, whole: true },
     ]);
     expect(all).toEqual({ energyWh: 200, coveredS: 7_200, lengthS: 3 * HOUR_S, whole: false });
+  });
+
+  test("a day read for 20 of 24 hours, with the interval made shorter inside a quarter of an hour, is not whole", () => {
+    // Told days later, from the quarters.
+    let nowS = 0;
+    const open = (intervalMs: number) =>
+      createHostMonitorStore({ dir: stateDir, intervalMs, now: () => (S0 + nowS) * 1000 });
+    const readUntil = (store: ReturnType<typeof open>, toS: number, everyS: number) => {
+      for (; nowS < toS; nowS += everyS) store.record((S0 + nowS) * 1000, { "gpus.power": 1_000 });
+    };
+    const before = open(60_000);
+    readUntil(before, 19 * HOUR_S + 1, 60);
+    before.close();
+    nowS = 19 * HOUR_S + 20;
+    const store = open(5_000);
+    readUntil(store, 20 * HOUR_S, 5);
+    nowS = 96 * HOUR_S;
+    const { all } = energyOf(store, [0, 24 * HOUR_S], [], nowS);
+    store.close();
+    expect(all).toEqual({ energyWh: 20_000, coveredS: 20 * HOUR_S, lengthS: 24 * HOUR_S, whole: false });
   });
 
   test("from nine tenths on a line stands for all of the stretch, by the rule of a run", () => {

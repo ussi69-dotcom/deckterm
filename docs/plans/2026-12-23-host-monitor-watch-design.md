@@ -30,7 +30,7 @@ end once it is over, and one figure: the worst while it held.
 | `reader-silent` | the cards' reader gave no answer in more than 6 of the server's samples in a row | its next answer | none |
 | `volume-full` | a filesystem is at least 90 % full (the share `df` shows, before its rounding) | below 88 % | highest fill |
 | `memory-low` | less than 5 % of the server's memory is free of use, 3 samples in a row | more than 8 % free, 3 samples in a row | least free share |
-| `engine-waiting` | an engine has requests waiting and writes no token for 2 minutes | it writes, nothing waits, its holder is gone or has another engine, or 10 lists in a row brought no figures of it | most requests waiting |
+| `engine-waiting` | an engine has requests waiting and writes no token for 2 minutes | it writes, nothing waits, its holder is gone or has another engine or model, or 3 lists in a row have it without an engine | most requests waiting |
 
 The numbers are in one table in the code, `WATCH_RULES`.
 
@@ -46,12 +46,19 @@ three of their intervals are not in a row.
 
 **An engine is known by its holder**, and a concern never outlives the engine it is about:
 
-- A list that has the holder but not its port, its engine or its model changes nothing. The concern keeps the engine and the
+- A list that has the holder with this engine but not its port or its model changes nothing. The concern keeps the engine and the
   model it began with; only what was not known then is filled in.
-- When a list that was read has no such holder, or has it with another engine or another model, the concern is over at once,
+- When a list that was read has no such holder, or has it with another engine or another known model, the concern is over at once,
   under its old name. A container can live on and start something else.
-- When the holder stays but ten of its lists in a row bring no figures that say how the engine does, the concern ends as ended
-  unseen. An engine that was killed while another program of its container keeps the card is such a case.
+- When three lists in a row have the holder without any engine, the concern is over since the first of them: the engine was ended and
+  another program of its container keeps the card. One or two are no end, because the engine's command line may only not have been
+  read, and an engine that hangs completely would never raise the concern again. A list that names the engine begins the count
+  anew; lists that were not read count neither way.
+- While the same engine and model are listed and the figures are not known, the concern stays: an engine that hangs completely
+  does not answer for its page of figures either. From the tenth list in a row without any figure of it on, the answers mark it
+  (`pageSilent`) and its sentence says that too: "… had up to 12 requests waiting and wrote nothing, and its figures page no
+  longer answers". The mark goes with the first figure and is not kept in the file, so after a restart the lists count anew. When
+  the figures come back, the rule decides again; an end it then finds was seen, unless the lists had a gap.
 
 **A silence is counted in the server's own samples**, not by the clock, and begins with the first of them. So a clock that is
 set forward or a machine that stood still makes no silence, and a clock that is set back hides none.
@@ -74,7 +81,8 @@ A **happening** has a time and no length: a run was seen for the first time, or 
 runs, with its times. A run that was there in the first list after the monitor started has no beginning in the list. One
 that is new in the first list after a pause or a long failure began while the holders were not read (`unseen`): it is told at
 that list, the end of the unread time, as a run that was already going. Its holder's own start is no date for it: a container
-can be up for days before it takes a card. One that ended while nothing was read says "ended unseen".
+can be up for days before it takes a card. So when it ends its length counts from that list and reads "at least", as in the list
+of runs (`beganUnseen`, see the design of the runs). One that ended while nothing was read says "ended unseen".
 
 ## The record
 
@@ -156,8 +164,12 @@ down. So every cycle of 20 minutes has one concern of about two minutes, and the
   then said without looking at the cards. The state above it says that the reader is paused.
 - A filesystem that is in none of ten answers in a row is taken as no longer mounted, and its concern as ended unseen. One
   that only did not answer for that long begins a new concern when it is back.
-- An engine that was killed while its container keeps a card is told as waiting for ten more lists, two and a half minutes at the
-  usual interval. When the same engine is started again with the same model, the concern goes on until the new one's figures end it.
+- An engine whose page stops answering for another reason than that it hangs keeps its concern too, for as long as it is listed: the
+  monitor cannot tell the two apart. When the same engine is started again with the same model, the concern goes on until the new
+  one's figures end it.
+- The engine is known by its command line. One that was ended while its container keeps a card is told as waiting until the third
+  list without it, 45 seconds at the usual interval. When its command line cannot be read in three lists in a row, the concern of an
+  engine that is still there ends too; a new one needs figures that show requests waiting again for two minutes.
 - Holders that share one engine's page are told as one engine. When the one it is told of ends, a concern that goes on begins anew.
 - A restart shorter than a minute, or a stretch without samples shorter than a quarter of an hour on ranges over 48 hours, may not be told.
 - In a browser without scroll anchoring the content below can move by the line's height when a concern begins or ends while somebody

@@ -1166,6 +1166,22 @@ describe("what a run used", () => {
     expect(unseen(null).energy).toBe("n/a");
   });
 
+  test("a run that began while nothing was read: its length counts from the first sight and is the least it can be", () => {
+    // Its container is two days older, which says nothing of when it took the card.
+    const began = (more = {}) => run({ beganUnseen: true, startedAtS: at(9, 0, 0, 20), usage: usage({ coveredS: 360, lengthS: 360 }), ...more });
+    const told = (more) => runRows(answerOf([began(more)]), { rangeS: 900 })[0];
+    expect(told()).toMatchObject({
+      started: "before 14:18:00", ended: "14:24:00", duration: "at least 6 min", energy: "at least 192 Wh", covered: "",
+    });
+    expect(told().line).toBe(
+      "vLLM · example-org/example-model-70b on GPU 0. From before 14:18:00 to 14:24:00, for at least 6 min. Its cards: busy 87% on average, at least 192 Wh.",
+    );
+    expect(told({ lastSeenS: at(14, 21), endedUnseen: true })).toMatchObject({ ended: "after 14:21:00", duration: "at least 3 min" });
+    expect(bandOf([began({ ...held, usage: null })]).lanes[0].segments[0].text).toEndWith("Since before 14:18:00, for at least 12 min, still running.");
+    // One that was seen from its start is told as before.
+    expect(told({ beganUnseen: undefined })).toMatchObject({ started: "20 Dec, 09:00", duration: "2 d 5 h" });
+  });
+
   test("a run that began before the monitor saw it used more than the figures say", () => {
     const early = (startedAtS) => runRows(answerOf([run({ usage: usage(), startedAtS })]), { rangeS: 900 })[0];
     // The duration beside it counts from there too.
@@ -2115,6 +2131,14 @@ describe("what needs a look", () => {
     );
   });
 
+  test("an engine whose page of figures does not answer either: both are said", () => {
+    const silent = (figure, more = {}) => concern("engine-waiting", { engine }, figure, { pageSilent: true, ...more });
+    const text = "vLLM · example-model had up to 20 requests waiting and wrote nothing, and its figures page no longer answers";
+    expect(concernText(silent(20), summary({ engines: [] }))).toBe(text);
+    expect(concernText(silent(null))).toBe("vLLM · example-model had requests waiting and wrote nothing, and its figures page no longer answers");
+    expect(watchLine(watching([silent(20)])).items[0].text).toBe(`${text} · for 4 min`);
+  });
+
   test("once it is over the sentence is in the past, with the worst", () => {
     const over = { endedAtS: AT_S };
     for (const [kind, subject, figure, text] of [
@@ -2172,6 +2196,11 @@ describe("what needs a look", () => {
     expect(ended({ endedUnseen: true, startedAtS: null, lastSeenS: AT_S - 4310 }).what).toBe("A run ended unseen: vLLM · example-model");
     expect(ended({ startedAtS: null, firstSeenS: AT_S - 30 }).what).toBe("A run ended after 30 s: vLLM · example-model");
     expect(ended().detail).toBe("");
+    // It began while the holders were not read, in a container that was up for three days.
+    const old = { beganUnseen: true, startedAtS: AT_S - 3 * 86_400, firstSeenS: AT_S - 300 };
+    expect(ended(old).what).toBe("A run ended after at least 5 min: vLLM · example-model");
+    expect(ended({ ...old, endedUnseen: true }).what).toBe("A run ended unseen, after at least 4 min: vLLM · example-model");
+    expect(ended({ ...old, beganUnseen: undefined }).what).toBe("A run ended after 3 d: vLLM · example-model");
     const usage = { utilPercent: 87, powerW: 600, energyWh: 192, hottestC: 78, coveredS: 4310, lengthS: 4310, tokensOut: null, tokensOutMore: false, tokensOutPerS: null };
     expect(ended({ usage }).detail).toBe("Its cards: busy 87% on average, 192 Wh.");
   });
@@ -2256,7 +2285,7 @@ describe("energy over time", () => {
 
   test("its sentence says what the figures are and promises no pace", () => {
     expect([ENERGY_PANEL.series, ENERGY_PANEL.title]).toEqual(["gpus.energy", "Energy"]);
-    for (const said of ["estimate", "at the Monitor's sampling pace", "rest of the server", "nine tenths", '"at least" is what the readings give, never more']) {
+    for (const said of ["estimate", "at the Monitor's sampling pace", "rest of the server", "nine tenths", '"at least" is what the readings give.']) {
       expect(ENERGY_PANEL.sentence).toContain(said);
     }
     expect(ENERGY_PANEL.sentence).not.toMatch(/seconds|\d/);
