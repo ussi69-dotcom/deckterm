@@ -5043,6 +5043,15 @@ function createSearchAccumulator(maxResults: number) {
 // fraction of a second.
 const SEARCH_OPERAND_LIMITS = { maxEntries: 4000, maxBytes: 512 * 1024 };
 
+// The search root as grep's one operand. grep compares the names of
+// --exclude-dir also with the last name of an operand and would skip a root
+// named "build" as a whole, but those names are meant for folders below the
+// place a person searches in. A slash at the end keeps the root from matching;
+// what grep does below it and the paths it prints stay the same.
+function searchRootOperand(root: string): string {
+  return SEARCH_EXCLUDE_DIRS.includes(basename(root)) ? `${root}/` : root;
+}
+
 // Would one of the secret-name globs hide every plain file of this folder
 // when grep is given the file by name? For an operand grep compares a name
 // glob with the whole path and with what follows each slash, and "*" also
@@ -5083,11 +5092,11 @@ async function openPartsOfStateFolder(
   return open;
 }
 
-// The operands of a search from `root` (links resolved): the root alone, as
-// long as grep would not read a state folder below it. Otherwise the folders
-// from the root down to the state folder are listed, and every entry becomes
-// an operand but the one that leads on to the state folder; the list is empty
-// when there is no other. grep treats an operand differently from a file it
+// The operands of a search from `root` (links resolved): the root alone
+// (searchRootOperand), as long as grep would not read a state folder below
+// it. Otherwise the folders from the root down to the state folder are
+// listed, and every entry becomes an operand but the one that leads on to the
+// state folder; the list is empty when there is no other. grep treats an operand differently from a file it
 // meets below one, so an entry it would have passed over is left out here:
 // - a symbolic link (an operand is followed),
 // - a pipe, socket or device (an operand is read, and a pipe has no end),
@@ -5113,12 +5122,12 @@ export async function searchOperands(
     if (!holdsStateFolder(root, [state])) return false;
     // An administrator who names the folder as a root asked for its files.
     if (allowedRoots.includes(state)) return false;
-    // Below an excluded folder (the root itself included) grep never gets
-    // to the state folder.
-    const names = [basename(root), ...relative(root, state).split("/")];
+    // Below an excluded folder grep never gets to the state folder.
+    const names = relative(root, state).split("/");
     return !names.some((name) => SEARCH_EXCLUDE_DIRS.includes(name));
   });
-  if (held.length === 0) return [root];
+  const rootAlone = [searchRootOperand(root)];
+  if (held.length === 0) return rootAlone;
 
   const operands: string[] = [];
   let entries = 0;
@@ -5129,7 +5138,7 @@ export async function searchOperands(
       const filesHidden = secretGlobMatchesAFolderOf(folder);
       for await (const entry of await opendir(folder)) {
         entries += 1;
-        if (entries > limits.maxEntries) return [root];
+        if (entries > limits.maxEntries) return rootAlone;
         const path = join(folder, entry.name);
         let st;
         try {
@@ -5142,7 +5151,7 @@ export async function searchOperands(
         }
         let add: string[] = [];
         if (st.isFile()) {
-          if (filesHidden) return [root];
+          if (filesHidden) return rootAlone;
           add = [path];
         } else if (
           st.isDirectory() &&
@@ -5160,11 +5169,11 @@ export async function searchOperands(
           operands.push(operand);
           bytes += Buffer.byteLength(operand) + 1;
         }
-        if (bytes > limits.maxBytes) return [root];
+        if (bytes > limits.maxBytes) return rootAlone;
       }
     }
   } catch {
-    return [root];
+    return rootAlone;
   }
   return operands;
 }
@@ -5234,7 +5243,7 @@ async function runScopedSearch(opts: {
   try {
     operands = await currentSearchOperands(root);
   } catch {
-    operands = [root];
+    operands = [searchRootOperand(root)];
   }
   const stoppedBeforeStart = inFlightSearches.get(ownerId) !== procs;
   if (stoppedBeforeStart || operands.length === 0) {

@@ -560,6 +560,71 @@ test("state folder inside the root: a named pipe at the top does not hold up the
   });
 });
 
+test("a root named like an excluded one is searched", async () => {
+  const parent = await mkdtemp(join(allowedRoot, "named-"));
+  try {
+    for (const name of ["build", "node_modules", ".git", ".cache"]) {
+      const root = join(parent, name);
+      await mkdir(join(root, "deep"), { recursive: true });
+      const files = [join(root, "deep", "file.txt"), join(root, "file.txt")];
+      for (const path of files) await writeFile(path, "MARK_NAMED_ROOT\n");
+      const { data, paths } = await searchPaths(root, "MARK_NAMED_ROOT");
+      expect(paths).toEqual(files);
+      expect(data.truncated).toBe(false);
+    }
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("a root named like an excluded one: excluded folders below it are still skipped", async () => {
+  const parent = await mkdtemp(join(allowedRoot, "named-"));
+  try {
+    const root = join(parent, "build");
+    for (const folder of ["build", "node_modules", "deep/build"]) {
+      await mkdir(join(root, folder), { recursive: true });
+      await writeFile(join(root, folder, "x.txt"), "MARK_NAMED_BELOW\n");
+      await writeFile(join(root, folder, "a_token.txt"), "MARK_NAMED_BELOW\n");
+    }
+    await writeFile(join(root, "file.txt"), "MARK_NAMED_BELOW\n");
+    const { data, paths } = await searchPaths(root, "MARK_NAMED_BELOW");
+    expect(paths).toEqual([join(root, "file.txt")]);
+    expect(data.leftOut.count).toBe(0);
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("a root named like an excluded one: its secret-named files are counted", async () => {
+  const parent = await mkdtemp(join(allowedRoot, "named-"));
+  try {
+    const root = join(parent, "build");
+    await mkdir(join(root, "deep"), { recursive: true });
+    await writeFile(join(root, "app_token.txt"), "MARK_NAMED_COUNT\n");
+    await writeFile(join(root, "deep", ".env"), "MARK_NAMED_COUNT\n");
+    const { data, paths } = await searchPaths(root, "MARK_NAMED_COUNT");
+    expect(paths).toEqual([]);
+    expect(data.leftOut).toEqual({
+      count: 2,
+      reason: "secret_name",
+      complete: true,
+    });
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("a root named like an excluded one that holds the state folder: the files beside it are found", async () => {
+  await withStateFolderInside("build/state", async (parent, state) => {
+    await fillWithMatches(state, "MARK_NAMED_STATE");
+    const root = join(parent, "build");
+    await writeFile(join(root, "file.txt"), "MARK_NAMED_STATE\n");
+    const { data, paths } = await searchPaths(root, "MARK_NAMED_STATE");
+    expect(paths).toEqual([join(root, "file.txt")]);
+    expect(data.truncated).toBe(false);
+  });
+});
+
 test("a root that does not hold the state folder is searched with the one root operand", async () => {
   const dir = join(allowedRoot, "sub");
   const started = await recordStarts(async () => {
@@ -644,8 +709,9 @@ test("the operands of a search: the root alone, or everything in it but the stat
     for (const elsewhere of [stateDir, root, allowedRoot, `${root}-x`]) {
       expect(await list(root, [elsewhere], [allowedRoot])).toEqual([root]);
     }
-    // Where grep never gets to the state folder: below an excluded folder, or
-    // in a root of such a name, which grep skips as a whole.
+    // Below an excluded folder grep never gets to the state folder. A root of
+    // such a name is searched itself: alone it is given with a slash at its
+    // end, which keeps grep from comparing its name.
     const build = join(root, "build");
     await mkdir(join(build, "state"), { recursive: true });
     await writeFile(join(build, "file.txt"), "x\n");
@@ -653,8 +719,15 @@ test("the operands of a search: the root alone, or everything in it but the stat
       root,
     ]);
     expect(await list(build, [join(build, "state")], [allowedRoot])).toEqual([
-      build,
+      join(build, "file.txt"),
     ]);
+    expect(await list(build, [stateDir], [allowedRoot])).toEqual([`${build}/`]);
+    expect(
+      await list(build, [join(build, "state")], [allowedRoot], {
+        maxEntries: 1,
+        maxBytes: 1024,
+      }),
+    ).toEqual([`${build}/`]);
     const around = [join(root, "a", "folder"), join(root, "file.txt")];
     expect(await list(root, [state], [allowedRoot])).toEqual(around);
     // Two state folders are both left out.
