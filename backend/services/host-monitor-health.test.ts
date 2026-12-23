@@ -104,10 +104,10 @@ describe("temperatures", () => {
       { id: "cpu-1", kind: "cpu", name: "CPU 2", celsius: 52.125, limitC: null },
       { id: "nvme-nvme2", kind: "nvme", name: "NVMe nvme2", celsius: 39.85, limitC: 69.85 },
       { id: "nvme-nvme10", kind: "nvme", name: "NVMe nvme10", celsius: 41.85, limitC: 84.85 },
-      { id: "nic-0", kind: "nic", name: "Network card 1", celsius: 61, limitC: 105 },
-      { id: "nic-1", kind: "nic", name: "Network card 2", celsius: 58, limitC: null },
+      { id: "nic-0000:21:00.0", kind: "nic", name: "Network card 1", celsius: 61, limitC: 105 },
+      { id: "nic-0000:61:00.1", kind: "nic", name: "Network card 2", celsius: 58, limitC: null },
       { id: "other-acpitz-0", kind: "other", name: "acpitz", celsius: 27.8, limitC: null },
-      { id: "other-acpitz-1", kind: "other", name: "acpitz", celsius: 30, limitC: null },
+      { id: "other-acpitz-thermal_zone1", kind: "other", name: "acpitz", celsius: 30, limitC: null },
     ]);
     expect([incomplete, atMs]).toEqual([false, T0]);
   });
@@ -156,7 +156,7 @@ describe("temperatures", () => {
       return [temperatures.map(({ id, kind, celsius }) => [id, kind, celsius]), incomplete];
     };
     const told = [
-      [["nvme-0000:61:00.0", "nvme", 40], ["nic-0", "nic", 50], ["nic-1", "nic", 51], ["other-example-0", "other", 30]],
+      [["nvme-0000:61:00.0", "nvme", 40], ["nic-0000:21:00.0", "nic", 50], ["nic-0000:41:00.0", "nic", 51], ["other-example-0000:81:00.0", "other", 30]],
       false,
     ];
     expect(await seen()).toEqual(told);
@@ -186,12 +186,75 @@ describe("temperatures", () => {
     chip(4, "bnxt_en", "0000:61:00.0", { temp1_input: 60_000 });
     const h = reader();
     const seen = async () => (await h.after(HEALTH_EVERY_MS)).temperatures.map(({ id, name, celsius }) => [id, name, celsius]);
-    expect(await seen()).toEqual([["nic-0", "Network card 1", 50], ["nic-1", "Network card 2", 60]]);
+    const [one, two] = ["nic-0000:21:00.0", "nic-0000:61:00.0"];
+    expect(await seen()).toEqual([[one, "Network card 1", 50], [two, "Network card 2", 60]]);
     remove("sys/class/hwmon/hwmon3");
-    expect(await seen()).toEqual([["nic-1", "Network card 2", 60]]);
+    expect(await seen()).toEqual([[two, "Network card 2", 60]]);
     // The driver was loaded again: another folder, the same device.
     chip(9, "bnxt_en", "0000:21:00.0", { temp1_input: 51_000 });
-    expect(await seen()).toEqual([["nic-0", "Network card 1", 51], ["nic-1", "Network card 2", 60]]);
+    expect(await seen()).toEqual([[one, "Network card 1", 51], [two, "Network card 2", 60]]);
+  });
+
+  test("after a start no device has the id that another one had", async () => {
+    chip(3, "bnxt_en", "0000:21:00.0", { temp1_input: 50_000 });
+    chip(4, "bnxt_en", "0000:61:00.0", { temp1_input: 60_000 });
+    chip(5, "example", "b", { temp1_input: 30_000 });
+    chip(6, "example", "c", { temp1_input: 31_000 });
+    const before = (await read()).temperatures.map(({ id }) => id);
+    remove("sys/class/hwmon/hwmon3");
+    remove("sys/class/hwmon/hwmon5");
+    const { temperatures } = await read();
+    expect(temperatures.map(({ id, name }) => [id, name])).toEqual([[before[1]!, "Network card 1"], [before[3]!, "example"]]);
+  });
+
+  test("a chip whose class hangs is left out until its kind is known, and from then on told by it", async () => {
+    chip(0, "newcard", "0000:21:00.0", { temp1_input: 50_000 });
+    chip(1, "nvme", "nvme0", { temp1_input: 40_000 });
+    put("sys/class/0000:21:00.0/class", "0x020000\n");
+    let release: (() => void) | null = null;
+    const hangs = { on: true };
+    const h = reader({
+      readFile: (path, maxBytes) =>
+        hangs.on && path.endsWith("hwmon0/device/class")
+          ? new Promise((resolve) => (release = () => resolve(null)))
+          : readStart(path, maxBytes),
+    });
+    const told = ({ temperatures, incomplete }: HostHealth) => [temperatures.map(({ id }) => id), incomplete];
+    expect(told(await h.giveUp(h.after(0)))).toEqual([["nvme-nvme0"], true]);
+    expect(told(await h.after(HEALTH_EVERY_MS))).toEqual([["nvme-nvme0"], true]);
+    const comeBack = async () => {
+      release!();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    hangs.on = false;
+    await comeBack();
+    const whole = [["nvme-nvme0", "nic-0000:21:00.0"], false];
+    expect(told(await h.after(HEALTH_EVERY_MS))).toEqual(whole);
+    hangs.on = true;
+    expect(told(await h.giveUp(h.after(HEALTH_EVERY_MS)))).toEqual(whole);
+    await comeBack();
+  });
+
+  test("the number of a device that was not seen for more than a day, or among too many others, is free again", async () => {
+    const h = reader();
+    const names = async (ms: number) => (await h.after(ms)).temperatures.map(({ name }) => name);
+    const only = (place: number, device: string) => {
+      rmSync(join(root, "sys/class/hwmon"), { recursive: true, force: true });
+      chip(place, "bnxt_en", device, { temp1_input: 50_000 });
+    };
+    only(0, "a");
+    expect(await names(0)).toEqual(["Network card 1"]);
+    only(1, "b");
+    expect(await names(23 * 3_600_000)).toEqual(["Network card 2"]);
+    only(2, "c");
+    expect(await names(2 * 3_600_000)).toEqual(["Network card 1"]);
+    for (const round of [0, 1]) {
+      rmSync(join(root, "sys/class/hwmon"), { recursive: true });
+      for (let i = 0; i < 256; i++) chip(i, "bnxt_en", `r${round}-${i}`, { temp1_input: 50_000 });
+      await h.after(HEALTH_EVERY_MS);
+    }
+    only(3, "d");
+    expect(await names(HEALTH_EVERY_MS)).toEqual(["Network card 1"]);
   });
 
   test("two chips of one device have ids of their own", async () => {
@@ -200,7 +263,15 @@ describe("temperatures", () => {
     chip(2, "example", "a", { temp1_input: 32_000 });
     chip(3, "example", "a", { temp1_input: 33_000 });
     const ids = (await read()).temperatures.map(({ id }) => id);
-    expect(ids).toEqual(["nvme-nvme0", "nvme-nvme0-2", "other-example-0", "other-example-1"]);
+    expect(ids).toEqual(["nvme-nvme0", "nvme-nvme0-2", "other-example-a", "other-example-a-2"]);
+    // Also when they are called differently.
+    rmSync(join(root, "sys/class/hwmon"), { recursive: true });
+    chip(0, "mlx5", "0000:21:00.0", { temp1_input: 30_000 });
+    chip(1, "bnxt_en", "0000:21:00.0", { temp1_input: 31_000 });
+    expect((await read()).temperatures.map(({ id, celsius }) => [id, celsius])).toEqual([
+      ["nic-0000:21:00.0", 30],
+      ["nic-0000:21:00.0-2", 31],
+    ]);
   });
 
   test("a name as it may be shown: no control characters, at most 40 characters", async () => {
@@ -416,10 +487,10 @@ describe("what cannot be read", () => {
     chip(0, "bnxt_en", "0000:21:00.0", { temp1_input: 50_000, temp1_crit: 105_000 });
     const refusing = (...refused: string[]) =>
       read({ readFile: async (path, maxBytes) => (refused.some((file) => path.endsWith(file)) ? null : readStart(path, maxBytes)) });
-    const none = { id: "nic-0", celsius: null };
+    const none = { id: "nic-0000:21:00.0", celsius: null };
     expect(await refusing("temp1_input")).toMatchObject({ temperatures: [{ ...none, limitC: 105 }], incomplete: false });
     expect(await refusing("temp1_input", "temp1_crit")).toMatchObject({ temperatures: [{ ...none, limitC: null }], incomplete: false });
-    expect(await refusing("temp1_crit")).toMatchObject({ temperatures: [{ id: "nic-0", celsius: 50, limitC: null }], incomplete: true });
+    expect(await refusing("temp1_crit")).toMatchObject({ temperatures: [{ id: "nic-0000:21:00.0", celsius: 50, limitC: null }], incomplete: true });
   });
 
   test("one that hangs is given up after two seconds, alone, and not asked again before it came back", async () => {
@@ -459,5 +530,53 @@ describe("what cannot be read", () => {
     });
     expect(await slow.read()).toMatchObject({ temperatures: [], incomplete: true });
     expect(new Set(waits)).toEqual(new Set([2_000]));
+  });
+
+  test("while 256 reads hang nothing else is asked, and everything is once they came back", async () => {
+    for (let i = 0; i < 256; i++) chip(i, "nvme", `nvme${i}`, { temp1_input: 30_000 });
+    const releases: (() => void)[] = [];
+    const stuck = reader({
+      readFile: (path, maxBytes) =>
+        path.endsWith("/name") ? new Promise((resolve) => releases.push(() => resolve(null))) : readStart(path, maxBytes),
+    });
+    await stuck.giveUp(stuck.after(0));
+    expect(releases).toHaveLength(256);
+    let asked = 0;
+    const listFolder: Options["listFolder"] = (path) => {
+      asked++;
+      return readdir(path);
+    };
+    expect(await read({ listFolder })).toMatchObject({ temperatures: [], arrays: null, incomplete: true });
+    expect(asked).toBe(0);
+    for (const release of releases) release();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect((await read({ listFolder })).temperatures).toHaveLength(32);
+  });
+
+  test("one that hangs is not opened again by another reader either, until it came back", async () => {
+    chip(0, "nvme", "nvme0", { temp1_input: 30_000 });
+    const input = join(root, "sys/class/hwmon/hwmon0/temp1_input");
+    let opened = 0;
+    let release: ((text: string) => void) | null = null;
+    const over: Partial<Options> = {
+      readFile: (path, maxBytes) => {
+        if (path !== input) return readStart(path, maxBytes);
+        opened++;
+        return opened === 1 ? new Promise((resolve) => (release = resolve)) : readStart(path, maxBytes);
+      },
+    };
+    // The next start comes before the first reader gave it up: it waits for the same answer.
+    const [first, second] = [reader(over), reader(over)];
+    const early = first.after(0);
+    while (opened === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+    expect((await second.giveUp(second.after(0))).temperatures).toMatchObject([{ celsius: null }]);
+    expect(opened).toBe(1);
+    await first.giveUp(early);
+    expect((await reader(over).after(0)).temperatures).toMatchObject([{ celsius: null }]);
+    expect(opened).toBe(1);
+    release!("30000\n");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect((await reader(over).after(0)).temperatures).toMatchObject([{ celsius: 30 }]);
+    expect(opened).toBe(2);
   });
 });

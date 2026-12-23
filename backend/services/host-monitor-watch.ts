@@ -51,17 +51,21 @@ export const WATCH_RULES = {
    */
   "engine-waiting": { beginAfterMs: 120_000, endSamples: 1, goneAfterLists: 3, noFiguresAfterLists: 10 },
   /**
-   * A device is missing, or the array does not run. Here and below samples are reads of the
-   * server's health; after so many of them (goneAfterReads) that said nothing of what a
-   * concern is about it is no longer followed.
+   * A device is missing, or the array does not run; ends when it is known to run with none
+   * missing. An array that is listed is followed, also while that is not known.
+   * Here and below samples are reads of the server's health; after so many of them
+   * (goneAfterReads) that said nothing of what a concern is about it is no longer followed.
    */
   "array-degraded": { beginSamples: 1, endSamples: 1, goneAfterReads: 10 },
   /** Any error that could not be corrected. */
   "memory-uncorrected": { beginSamples: 1, endSamples: 1, goneAfterReads: 10 },
   /** The count grew; ends so long after it last did, also when a start finds only that it grew. */
   "memory-corrected": { beginSamples: 1, endSamples: 1, endAfterMs: 3_600_000, goneAfterReads: 10 },
-  /** Degrees left before the limit the device names; ends with the third read in a row that has more. */
-  "sensor-hot": { beginMarginC: 5, endMarginC: 5, beginSamples: 1, endSamples: 3, goneAfterReads: 10 },
+  /**
+   * Degrees left before the limit the device names; ends with the third read in a row that
+   * has more, or with the first that has at least so many (coolMarginC).
+   */
+  "sensor-hot": { beginMarginC: 5, endMarginC: 5, coolMarginC: 7, beginSamples: 1, endSamples: 3, goneAfterReads: 10 },
   /** The share of the time in which all work waited for memory. */
   "memory-pressure": { beginPercent: 10, endPercent: 10, beginSamples: 3, endSamples: 3, goneAfterReads: 10 },
 } as const;
@@ -75,6 +79,9 @@ export const HEALTH_CONCERNS = [
   "memory-pressure",
 ] as const satisfies HostConcernKind[];
 type HealthConcern = (typeof HEALTH_CONCERNS)[number];
+
+/** Arrays of these levels can miss no device: the system has no count of missing ones for them. */
+const LEVELS_THAT_MISS_NONE = ["raid0", "linear"];
 
 /** Readings that lie further apart than this many of their intervals are not in a row. */
 const ROW_INTERVALS = 3;
@@ -98,7 +105,7 @@ const LONGEST_BEGIN = Math.max(...Object.values(WATCH_RULES).map((rule) => ("beg
 const CARD_ANSWERS = Math.max(WATCH_RULES["card-hot"].beginSamples, WATCH_RULES["card-gone"].beginSamples);
 /** Since when the file keeps events, in milliseconds since the epoch. */
 const SINCE_STATE_KEY = "eventsSinceMs";
-/** The last count of corrected memory errors and when it last grew: an hour is longer than a restart. */
+/** The last count of corrected memory errors and its last growth (Corrected): an hour is longer than a restart. */
 const CORRECTED_STATE_KEY = "memoryErrorsCorrected";
 
 const secondsOf = (ms: number) => Math.floor(ms / 1000);
@@ -135,18 +142,29 @@ type Held = {
 /** Readings in a row that have not become a concern yet, and of what. */
 type Row = { kind: HostConcernKind; subject: Subject; sinceMs: number; lastMs: number; count: number; figure: number | null };
 type Engine = NonNullable<Subject["engine"]>;
-/** Corrected memory errors at the last read that knew them; grewAtMs: null when no growth counts any more, or none was seen. */
-type Corrected = { count: number; grewAtMs: number | null };
+/**
+ * Corrected memory errors at the last read that knew them. grewAtMs: null when no growth
+ * counts any more, or none was seen. The other two are of the concern that holds:
+ * the time of its first growth, and the count before that, so that its figure is what was
+ * counted since. That one is below 0 when the count began again meanwhile.
+ */
+type Corrected = { count: number; grewAtMs: number | null; sinceMs: number | null; before: number | null };
 
 function correctedOf(saved: string | null): Corrected | null {
   try {
-    const { count, grewAtMs } = JSON.parse(saved ?? "null") ?? {};
-    const fits = Number.isFinite(count) && (grewAtMs === null || Number.isFinite(grewAtMs));
-    return fits ? { count, grewAtMs } : null;
+    const { count, grewAtMs, sinceMs = null, before = null } = JSON.parse(saved ?? "null") ?? {};
+    const fits = Number.isFinite(count) && [grewAtMs, sinceMs, before].every((each) => each === null || Number.isFinite(each));
+    return fits ? { count, grewAtMs, sinceMs, before } : null;
   } catch {
     return null;
   }
 }
+
+const NO_GROWTH = { grewAtMs: null, sinceMs: null, before: null };
+
+/** How many were counted since the concern began; null when that is not known. */
+const countedSince = (corrected: Corrected | null) =>
+  corrected === null || corrected.before === null ? null : corrected.count - corrected.before;
 
 /** Does a growth at that time still count? */
 const isRecentGrowth = (grewAtMs: number | null, atMs: number): grewAtMs is number =>
@@ -268,23 +286,54 @@ export function createWatchRules({
     return requestsWaiting === null || tokensOutPerS === null ? "unknown" : "bad";
   }
 
-  /**
-   * An array of a level that can miss no device says nothing of missing ones: when it was
-   * told only because it did not run, that it runs is the end.
-   */
-  function arrayVerdict({ name, missing, running }: HostArray): Verdict {
+  /** One that runs while its missing devices are not known may run without one of them. */
+  function arrayVerdict({ level, missing, running }: HostArray): Verdict {
     if (running === false || (missing !== null && missing > 0)) return "bad";
     if (running === null) return "unknown";
-    const entry = held.get(keyOf("array-degraded", { array: name }));
-    return missing === 0 || entry?.concern.figure === null ? "good" : "unknown";
+    return missing === 0 || LEVELS_THAT_MISS_NONE.includes(level ?? "") ? "good" : "unknown";
   }
 
-  function sensorVerdict({ celsius, limitC }: HostTemperature): Verdict {
-    if (celsius === null || limitC === null) return "unknown";
-    const { beginMarginC, endMarginC } = WATCH_RULES["sensor-hot"];
+  /** Its second half: is that enough for an end at once? */
+  function sensorVerdict({ celsius, limitC }: HostTemperature): [Verdict, isCool: boolean] {
+    if (celsius === null || limitC === null) return ["unknown", false];
+    const { beginMarginC, endMarginC, coolMarginC } = WATCH_RULES["sensor-hot"];
     const marginC = tidy(limitC - celsius);
-    if (marginC <= beginMarginC) return "bad";
-    return marginC > endMarginC ? "good" : "between";
+    if (marginC <= beginMarginC) return ["bad", false];
+    return [marginC > endMarginC ? "good" : "between", marginC >= coolMarginC];
+  }
+
+  /**
+   * One read of the count of corrected errors. An hour that was over before it ends its
+   * concern first: what grew after that is another one.
+   */
+  function takeCorrected(count: number, atMs: number, look: (verdict: Verdict, figure: number | null) => void): HostConcern[] {
+    const key = keyOf("memory-corrected", {});
+    const changed: HostConcern[] = [];
+    // The clock may have been set back.
+    const lastMs = corrected?.grewAtMs == null ? null : Math.min(corrected.grewAtMs, atMs);
+    const isRecent = isRecentGrowth(lastMs, atMs);
+    const old = held.get(key);
+    if (old && lastMs !== null && !isRecent) {
+      const unwatched = old.seenMs === null || atMs - old.seenMs > ROW_INTERVALS * healthEveryMs;
+      changed.push(end(key, lastMs + WATCH_RULES["memory-corrected"].endAfterMs, unwatched));
+    }
+    const entry = held.get(key);
+    // A count that went back began again: only what comes after it is growth.
+    const growth = corrected === null ? 0 : Math.max(0, count - corrected.count);
+    const counted = entry ? (countedSince(corrected) ?? entry.concern.figure) : null;
+    const figure = growth > 0 ? (counted ?? 0) + growth : counted;
+    const before = figure === null ? null : count - figure;
+    if (growth > 0) {
+      corrected = { count, grewAtMs: atMs, sinceMs: entry ? (corrected?.sinceMs ?? null) : atMs, before };
+    } else if (entry && isRecent) {
+      corrected = { count, grewAtMs: lastMs, sinceMs: corrected?.sinceMs ?? null, before };
+    } else {
+      corrected = { count, ...NO_GROWTH };
+    }
+    look(growth > 0 ? "bad" : isRecent ? "between" : "good", figure);
+    // Written at once, as the count itself is.
+    if (entry && growth > 0) changed.push(entry.concern);
+    return changed;
   }
 
   function pressureVerdict(full: number | null): Verdict {
@@ -443,18 +492,25 @@ export function createWatchRules({
     health({ atMs, temperatures, arrays, memoryErrors, pressure }: HostHealth): HostConcern[] {
       const changed: HostConcern[] = [];
       const said = new Set<string>();
-      const look = (kind: HealthConcern, subject: Subject, verdict: Verdict, figure: number | null) => {
-        const { beginSamples, endSamples } = WATCH_RULES[kind];
+      const look = (kind: HealthConcern, subject: Subject, verdict: Verdict, figure: number | null, endsAtOnce = false) => {
+        const { beginSamples } = WATCH_RULES[kind];
+        const endSamples = endsAtOnce ? 1 : WATCH_RULES[kind].endSamples;
         if (verdict !== "unknown") said.add(keyOf(kind, subject));
         changed.push(...observe({ kind, subject, atMs, verdict, figure, everyMs: healthEveryMs, beginSamples, endSamples }));
       };
       for (const array of arrays ?? []) {
         // That none is missing is no figure of one that does not run.
         look("array-degraded", { array: array.name }, arrayVerdict(array), array.missing || null);
+        // It is there: as long as it is not known to be whole its concern holds.
+        const key = keyOf("array-degraded", { array: array.name });
+        said.add(key);
+        const entry = held.get(key);
+        if (entry) entry.absent = 0;
       }
       for (const sensor of temperatures) {
         const { id, name, celsius } = sensor;
-        look("sensor-hot", { sensor: { id, name } }, sensorVerdict(sensor), celsius);
+        const [verdict, isCool] = sensorVerdict(sensor);
+        look("sensor-hot", { sensor: { id, name } }, verdict, celsius, isCool);
       }
       const uncorrected = memoryErrors?.uncorrected ?? null;
       look("memory-uncorrected", {}, uncorrected === null ? "unknown" : uncorrected > 0 ? "bad" : "good", uncorrected);
@@ -463,19 +519,7 @@ export function createWatchRules({
 
       const count = memoryErrors?.corrected ?? null;
       if (count !== null) {
-        const entry = held.get(keyOf("memory-corrected", {}));
-        // A count that went back began again: only what comes after it is growth.
-        const growth = corrected === null ? 0 : Math.max(0, count - corrected.count);
-        // The clock may have been set back.
-        const lastMs = corrected?.grewAtMs ?? null;
-        const grewAtMs = growth > 0 ? atMs : lastMs && Math.min(lastMs, atMs);
-        const isRecent = isRecentGrowth(grewAtMs, atMs);
-        corrected = { count, grewAtMs: isRecent ? grewAtMs : null };
-        const before = entry?.concern.figure ?? null;
-        const figure = growth > 0 ? (before ?? 0) + growth : before;
-        look("memory-corrected", {}, growth > 0 ? "bad" : isRecent ? "between" : "good", figure);
-        // Written at once, as the count itself is.
-        if (entry && growth > 0) changed.push(entry.concern);
+        changed.push(...takeCorrected(count, atMs, (verdict, figure) => look("memory-corrected", {}, verdict, figure)));
       }
 
       for (const kind of HEALTH_CONCERNS) {
@@ -485,7 +529,7 @@ export function createWatchRules({
           if (entry.absent < WATCH_RULES[kind].goneAfterReads) continue;
           changed.push(end(key, atMs, true));
           // With its concern the growth is told: the next start must not begin another one.
-          if (kind === "memory-corrected" && corrected) corrected = { ...corrected, grewAtMs: null };
+          if (kind === "memory-corrected" && corrected) corrected = { ...corrected, ...NO_GROWTH };
         }
       }
       return changed;
@@ -657,24 +701,43 @@ export function createHostWatch({
   const corrected = correctedOf(correctedInFile);
   /** What the file does not have yet. */
   const unsaved = new Map<string, HostConcern>();
-  const holding = before.filter(remembered);
-  // The count is written before its concern: after a power cut the file may have only the
-  // growth. How much it was is not known then.
+  let holding = before.filter(remembered);
+  // The count is written before its concern: after a power cut the file may have a growth
+  // or an end that the concern does not have yet.
   const startMs = now();
-  const grewAtMs = corrected?.grewAtMs ?? null;
-  if (isRecentGrowth(grewAtMs, startMs) && !before.some(({ kind }) => kind === "memory-corrected")) {
-    const concern: HostConcern = {
-      id: newId(),
-      kind: "memory-corrected",
-      subject: {},
-      // The clock may have been set back.
-      beganAtS: secondsOf(Math.min(grewAtMs, startMs)),
-      endedAtS: null,
-      endedUnseen: false,
-      figure: null,
-    };
-    holding.push(concern);
-    unsaved.set(concern.id, concern);
+  if (corrected) {
+    const { grewAtMs, sinceMs } = corrected;
+    const counted = countedSince(corrected);
+    const isOver = ({ beganAtS }: HostConcern) =>
+      grewAtMs === null || (sinceMs !== null && beganAtS < secondsOf(sinceMs));
+    let isTold = false;
+    holding = holding.flatMap((concern) => {
+      if (concern.kind !== "memory-corrected") return concern;
+      if (isOver(concern)) {
+        const endedAtS = Math.max(concern.beganAtS, secondsOf(sinceMs ?? startMs));
+        unsaved.set(concern.id, { ...concern, endedAtS, endedUnseen: true });
+        return [];
+      }
+      isTold = true;
+      if (counted === null || counted === concern.figure) return concern;
+      const known = { ...concern, figure: counted };
+      unsaved.set(known.id, known);
+      return known;
+    });
+    if (!isTold && isRecentGrowth(grewAtMs, startMs)) {
+      const concern: HostConcern = {
+        id: newId(),
+        kind: "memory-corrected",
+        subject: {},
+        // The clock may have been set back.
+        beganAtS: secondsOf(Math.min(sinceMs ?? grewAtMs, startMs)),
+        endedAtS: null,
+        endedUnseen: false,
+        figure: counted,
+      };
+      holding.push(concern);
+      unsaved.set(concern.id, concern);
+    }
   }
   const rules = createWatchRules({ ...rhythm, cards, corrected, before: holding, newId });
   /** What may change of a concern while it holds. */

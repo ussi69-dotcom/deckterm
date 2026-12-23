@@ -28,15 +28,19 @@ timer of its own. The pause switch is for the cards and does not touch these fig
 every start has a new reader.
 
 **Bounds.** Every file, link and folder is given up after 2 seconds, alone: the others are told without it. One that has not
-answered is not asked again before it did, and a device whose temperature hangs is not asked for its limit either. At most 32
-sensors (of at most 256 chips), 16 md devices and 64 memory controllers are read, and 4 KiB of a file. Nothing is thrown.
+answered is not asked again before it did, also not by the reader of the next start in the same process, and a device whose temperature hangs is not asked for its limit either. At most 32
+sensors (of at most 256 chips), 16 md devices and 64 memory controllers are read, and 4 KiB of a file. While 256 reads hang
+nothing else is asked. The kinds and numbers of at most 512 devices are remembered, each for a day after it was last seen.
+Nothing is thrown.
 
 **What is missing and what cannot be read** are two things. A folder or a file that the system does not have is an answer: no
 sensors, no arrays, errors that are not counted, a level that can miss no device. A part that could not be listed or read as a
 whole makes the answer `incomplete`, also when a file of it was given up; so does more than the bounds allow. Every system
 lists its disks, so without that list the arrays are not known. **A sensor that only refuses its temperature**, as some network
 cards do while they are switched off, is listed without a figure and does not make the answer `incomplete`; nor does the limit
-of such a sensor, or a class that does not come.
+of such a sensor, or a class that is refused. The same holds for a temperature whose read was given up: it reads as not known.
+Only a chip whose kind could not be told makes the answer `incomplete`: while its class hangs, and its kind is not known from a read
+before, it is left out, so that it never appears under another kind's id first.
 
 ## The figures
 
@@ -52,9 +56,12 @@ it is read.
 - The limit is the critical temperature the device names, else its maximum. One under 40 °C or above 200 °C counts as none: that
   is what drivers write where they have none, and devices work at 40 °C all the time. When the critical one is there
   and cannot be read, the limit is not known: the maximum is not the same.
-- The order is processors, NVMe devices, network cards, others, each by its device. The `id` is `cpu-0`, `nvme-<device>`, `nic-0`,
-  `other-<chip>-0`; the name is "CPU 1", "NVMe <device>", "Network card 1" or the chip's own. A device keeps its id for as long as the
-  server runs, also when another one is gone or its driver is loaded anew.
+- The order is processors, NVMe devices, network cards, others, each by its device. The `id` is `cpu-0`, `nvme-<device>`, `nic-<device>`,
+  `other-<chip>-<device>`; the name is "CPU 1", "NVMe <device>", "Network card 1" or the chip's own. `<device>` is the last part of
+  the chip's device link: the name of an NVMe controller, the address of a card on its bus. A second chip of the same device
+  has "-2" behind it. Only processors, in the system's order, and chips without such a link have a running number instead.
+  A device keeps its id also when another one is gone, when its driver is loaded anew and over a start, so a concern
+  goes on after a start only for the same device. The number in a name may be another one then.
 
 **`arrays`**: name, level, how many devices it should have, how many are missing, whether it runs (not when its state is
 `inactive` or `broken`), what it is doing in the system's own word, and how far that is (0 to 1). An empty list: there is none.
@@ -92,19 +99,27 @@ Five kinds are added to the watch, with their numbers in `WATCH_RULES`. They are
 
 | Kind | Subject | Begins | Ends | Figure |
 |---|---|---|---|---|
-| `array-degraded` | the array | a device is missing, or it does not run | neither is so | most missing devices; none when only "not running" is known |
+| `array-degraded` | the array | a device is missing, or it does not run | it is known to run and none is missing | most missing devices; none when only "not running" is known |
 | `memory-uncorrected` | none | the count is above 0 | it is 0 | the highest count |
 | `memory-corrected` | none | the count grew between two reads | an hour after it last grew | how many were counted while it held |
-| `sensor-hot` | the sensor's id and name | at most 5 degrees under its limit | further below it, 3 reads in a row | the highest temperature |
+| `sensor-hot` | the sensor's id and name | at most 5 degrees under its limit | at least 7 degrees under it, or further than 5 for 3 reads in a row | the highest temperature |
 | `memory-pressure` | none | all work waited for memory for at least 10 % of the time, 3 reads in a row | under 10 %, 3 reads in a row | the highest percent |
 
+- **A rule judges a figure as it is answered**, rounded as the summary carries it: 9.9967 % is answered as 10.0 % and counts as 10. The
+  mark in the page's table uses the same answered figures, so the two agree.
 - **What is not known changes nothing**, as with the other rules. But after ten reads in a row that said nothing of what a concern
   is about (the array is gone, the sensor has no figure any more), it is closed as ended unseen: it must not be told for ever.
+- **An array's concern holds while it is not known to be whole.** One that runs again while its count of missing devices cannot be
+  read may run without one of them. That count is not waited for at the levels that can miss none (`raid0`, `linear`). The ten
+  reads count only for an array that is not listed.
 - **Corrected errors count by their growth**, not by their number: a machine that has been up for a year may have a few. The first
   count is only where the growth begins, and one that went back is a new beginning. The last count and the time it last grew are kept beside the
-  events, so a restart neither makes the hour longer nor misses what was counted meanwhile. They are written before the concern. A
-  start that finds a growth within the last hour and no open concern of this kind begins one, from the time of the growth; how
-  many it was is not known then, and only what is counted later is its figure.
+  events, with the count before the first growth of the concern and the time of that growth, so a restart neither makes the hour
+  longer nor misses what was counted meanwhile. They are written in one value, before the concern. The figure is always the
+  present count less the one before the first growth. A start that finds a growth within the last hour and no open concern
+  of this kind begins one, from its first growth and with its figure.
+- **The hour is judged before a new growth.** When it was over, the old concern ended at the end of that hour, as ended unseen if
+  nothing was read then, and the new growth begins another one.
 - **Pressure of the processors and of the disks is shown and never a concern.** A build makes work wait for processors and the
   loading of a model makes it wait for the disks, both as they should. Work that waits for memory means that the system
   is moving memory about instead of working, and that is never meant.
@@ -118,8 +133,8 @@ server does not start with it.
 
 ## What leaves the reader
 
-The names of chips, NVMe controllers (`nvme1`) and arrays (`md0`), and numbers. The address of a device on its bus only orders the
-sensors, unless an NVMe device has no other name. No serial number and no model is read. The summary and the history carry them to the people who may see the Monitor
+The names of chips, NVMe controllers (`nvme1`) and arrays (`md0`), and numbers. The address of a device on its bus orders the
+sensors and is a part of the id of a network card and of some others; no name shows it, unless an NVMe device has no other one. No serial number and no model is read. The summary and the history carry them to the people who may see the Monitor
 and to nobody else; no route changes. A read that fails is logged without the error's own text.
 
 ## Example figures
@@ -137,8 +152,8 @@ pressures, and a little more on the disks while a model is loaded. Nothing of it
 
 ## Limits of this slice
 
-- The thresholds are fixed. A sensor's concern ends by the same 5 degrees by which it begins, only later: one that is cooler for
-  three reads and then close again makes a new event each time.
+- The thresholds are fixed. A sensor that is 7 degrees under its limit at one read, or more than 5 for three, and
+  then close again makes a new event each time.
 - A sensor whose device names no limit is never hot. That is so for many processors, and for a device whose true limit is under
   40 °C.
 - "Nothing needs a look" does not wait for the three reads of the rule for memory pressure after a start, as it does not wait for
@@ -148,8 +163,9 @@ pressures, and a little more on the disks while a model is loaded. Nothing of it
   that the array is not running, or `broken`.
 - The container of a firmware RAID is not shown, but it takes one of the 16 places.
 - When the machine itself was started again and has counted more corrected errors than before, only the difference counts as growth.
-- When a chip could not be read at the first read, the numbers of the sensors may be in another order than after another start. A concern about a
-  sensor that got another id over a restart ends as unseen, and a new one begins.
+- When a chip could not be read at the first read, the numbers in the names may be in another order than after another start. The ids
+  do not depend on it, except those of processors and of chips without a device: a concern about one of these may go on for
+  another one after a start.
 - Reading a temperature asks the device itself, a small question every 30 seconds.
 - Lists longer than the bounds are cut in the order above, and the answer is then `incomplete`.
 

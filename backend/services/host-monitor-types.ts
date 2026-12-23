@@ -140,7 +140,11 @@ export type HostGroups = {
 
 /** One sensor chip of the server: of each only its main temperature. */
 export type HostTemperature = {
-  /** Stable while the server runs: "cpu-0", "nvme-<device name>", "nic-0", "other-<chip name>-0". */
+  /**
+   * Made of the device itself, so that it is the same after a start: "nvme-<device name>",
+   * "nic-<bus address>", "other-<chip name>-<device name>". Processors, and chips for which the
+   * system names no device, have a number: "cpu-0", "nic-0".
+   */
   id: string;
   kind: "cpu" | "nvme" | "nic" | "other";
   /** What a person reads: "CPU 1", "NVMe <device name>", "Network card 1", else the chip's own name. */
@@ -181,7 +185,8 @@ export type HostHealth = {
   atMs: number;
   /**
    * True when a part could not be listed or read as a whole, or was cut: what is missing of it
-   * is null or left out. A sensor that only refuses its temperature is not that.
+   * is null or left out. A sensor that only refuses its temperature, or does not answer for
+   * it, is not that.
    */
   incomplete: boolean;
   /** One entry per sensor chip, at most 32, in a fixed order. */
@@ -557,8 +562,7 @@ export type HostConcern = {
    * the least free memory (%), the most requests waiting, the most missing devices, the
    * highest count of uncorrected errors, how many corrected ones were counted meanwhile,
    * the highest memory pressure (%). Null for a kind without one, for an array of which
-   * only "not running" is known, and for corrected errors of which only the time is known.
-   */
+   * only "not running" is known, and for corrected errors of which only the time is known.   */
   figure: number | null;
 };
 

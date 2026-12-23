@@ -490,7 +490,7 @@ describe("the server's health", () => {
     });
 
     test("one that is not running, without a figure, until it runs; one of a level that can miss none too", () => {
-      for (const after of [raid(0), raid(null)]) {
+      for (const after of [raid(0), { ...raid(null), level: "raid0" }, { ...raid(null), level: "linear" }]) {
         const h = setup();
         reads(h, 0, { arrays: [raid(null, false)] }, { arrays: [raid(0, false)] });
         expect(h.now()).toEqual([expect.objectContaining({ kind: "array-degraded", figure: null })]);
@@ -507,6 +507,17 @@ describe("the server's health", () => {
       expect(h.now()).toEqual([]);
       reads(h, 3, { arrays: [raid(1)] }, { arrays: [raid(null)] }, { arrays: [raid(0, null)] }, { arrays: null });
       expect(h.kinds()).toEqual(["array-degraded"]);
+    });
+
+    test("one that runs again holds until it is known that none is missing, however long that takes", () => {
+      const h = setup();
+      reads(h, 0, { arrays: [raid(null, false)] }, ...Array.from({ length: 12 }, () => ({ arrays: [raid(null)] })));
+      expect(h.now()).toEqual([expect.objectContaining({ kind: "array-degraded", beganAtS: S0, figure: null })]);
+      reads(h, 13, { arrays: [{ ...raid(null), level: null }] }, { arrays: [raid(1)] });
+      expect(h.now()).toEqual([expect.objectContaining({ beganAtS: S0, figure: 1 })]);
+      reads(h, 15, { arrays: [raid(0)] });
+      expect(h.now()).toEqual([]);
+      expect(h.query().concerns).toEqual([expect.objectContaining({ endedAtS: S0 + 450, endedUnseen: false, figure: 1 })]);
     });
 
     test("one that is in none of ten reads is no longer followed: nobody knows when it ended", () => {
@@ -598,11 +609,11 @@ describe("the server's health", () => {
       expect(h.store().openConcerns()).toEqual([]);
       h.server(2 * READS);
       const lost = { kind: "memory-corrected", subject: {}, beganAtS: S0 + 30, endedAtS: null };
-      expect(h.now()).toEqual([expect.objectContaining({ ...lost, figure: null })]);
+      expect(h.now()).toEqual([expect.objectContaining({ ...lost, figure: 2 })]);
       expect(h.store().openConcerns()).toEqual(h.now());
       // The machine counts from 0 again.
       reads(h, 3, ...same(HOUR - 2, 0));
-      expect(h.now()).toEqual([expect.objectContaining({ ...lost, figure: null })]);
+      expect(h.now()).toEqual([expect.objectContaining({ ...lost, figure: 2 })]);
       reads(h, 1 + HOUR, errors(0));
       expect(h.now()).toEqual([]);
       expect(h.query(7_200).concerns).toEqual([
@@ -613,6 +624,65 @@ describe("the server's health", () => {
       h.restart("crash");
       reads(h, 3, errors(0));
       expect(h.now()).toEqual([]);
+    });
+
+    test("a growth of which only the count was written is in the figure after the start, also when the count begins anew", () => {
+      const h = setup();
+      reads(h, 0, errors(10), errors(11));
+      h.store().saveEvents = () => {
+        throw new Error("no power");
+      };
+      expect(() => reads(h, 2, errors(14))).toThrow("no power");
+      h.restart("crash");
+      expect(h.store().openConcerns()).toEqual([expect.objectContaining({ figure: 1 })]);
+      h.server(3 * READS);
+      expect(h.now()).toEqual([expect.objectContaining({ beganAtS: S0 + 30, figure: 4 })]);
+      expect(h.store().openConcerns()).toEqual(h.now());
+      reads(h, 4, errors(14), errors(0), errors(3));
+      expect(h.now()).toEqual([expect.objectContaining({ beganAtS: S0 + 30, figure: 7 })]);
+    });
+
+    test("a growth after the hour begins another concern; the old one ended with its hour, unseen when nothing was read then", () => {
+      const h = setup();
+      reads(h, 0, errors(1), errors(2), ...same(HOUR - 2, 2));
+      h.restart();
+      reads(h, 2 * HOUR, errors(5));
+      const old = { beganAtS: S0 + 30, endedAtS: S0 + 30 + 3_600, endedUnseen: true, figure: 1 };
+      const next = { beganAtS: S0 + 7_200, endedAtS: null, figure: 3 };
+      expect(h.query(86_400).concerns).toEqual([expect.objectContaining(old), expect.objectContaining(next)]);
+      // The same while it is read all the time.
+      reads(h, 2 * HOUR + 1, ...same(HOUR - 1, 5), errors(6));
+      expect(h.query(86_400).concerns.slice(1)).toEqual([
+        expect.objectContaining({ ...next, endedAtS: S0 + 10_800, endedUnseen: false }),
+        expect.objectContaining({ beganAtS: S0 + 10_800, endedAtS: null, figure: 1 }),
+      ]);
+    });
+
+    test("one whose end was not written before the process ended does not go on with the next growth", () => {
+      const h = setup();
+      reads(h, 0, errors(1), errors(2), ...same(HOUR - 1, 2));
+      h.store().saveEvents = () => {
+        throw new Error("no power");
+      };
+      expect(() => reads(h, 1 + HOUR, errors(2))).toThrow("no power");
+      h.restart("crash");
+      reads(h, 3 + HOUR, errors(4));
+      expect(h.now()).toEqual([expect.objectContaining({ beganAtS: S0 + 3_690, figure: 2 })]);
+      expect(h.query(86_400).concerns[0]).toMatchObject({ beganAtS: S0 + 30, endedUnseen: true, figure: 1 });
+    });
+
+    test("a growth after the hour is another concern also when only its count was written before the process ended", () => {
+      const h = setup();
+      reads(h, 0, errors(1), errors(2));
+      h.restart("crash");
+      h.store().saveEvents = () => {
+        throw new Error("no power");
+      };
+      expect(() => reads(h, 2 * HOUR, errors(5))).toThrow("no power");
+      h.restart("crash");
+      h.server((2 * HOUR + 1) * READS);
+      expect(h.now()).toEqual([expect.objectContaining({ beganAtS: S0 + 7_200, figure: 3 })]);
+      expect(h.query(86_400).concerns[0]).toMatchObject({ beganAtS: S0 + 30, endedUnseen: true, figure: 1 });
     });
 
     test("one that began at such a start counts what grows after it; a growth of more than an hour ago begins none", () => {
@@ -665,6 +735,17 @@ describe("the server's health", () => {
     reads(h, 0, ...Array.from({ length: 40 }, (_, i) => ({ temperatures: [sensor(i % 2 === 0 ? 75 : 74)] })));
     expect(h.now()).toEqual([expect.objectContaining({ kind: "sensor-hot", beganAtS: S0, figure: 75 })]);
     expect(h.query().concerns).toHaveLength(1);
+  });
+
+  test("a sensor that is at least 7 degrees under its limit is no longer hot at that read", () => {
+    const h = setup();
+    reads(h, 0, { temperatures: [sensor(77)] }, { temperatures: [sensor(73.1)] });
+    expect(h.kinds()).toEqual(["sensor-hot"]);
+    reads(h, 2, { temperatures: [sensor(77)] }, { temperatures: [sensor(33)] });
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns).toEqual([expect.objectContaining({ endedAtS: S0 + 90, endedUnseen: false, figure: 77 })]);
+    reads(h, 4, { temperatures: [sensor(75)] }, { temperatures: [sensor(73)] });
+    expect(h.now()).toEqual([]);
   });
 
   test("a sensor that has no figure for ten reads is no longer told as hot", () => {

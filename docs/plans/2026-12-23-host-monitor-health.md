@@ -12,7 +12,8 @@ Design: [2026-12-23-host-monitor-health-design.md](2026-12-23-host-monitor-healt
 3. **`backend/services/host-monitor.ts`.** The health is read every 30 seconds with the sampler; no new timer. What a read brings
    after a stop is dropped. The history gets the eight series `health.*`.
 4. **`backend/services/host-monitor-watch.ts`, `backend/services/host-monitor-store.ts`.** The five rules, and the subjects of their rows. The
-   last count of corrected errors and the time it last grew are a value beside the events (`memoryErrorsCorrected`).
+   last count of corrected errors, the time it last grew, and the time of the concern's first growth with the count before it are one
+   value beside the events (`memoryErrorsCorrected`).
 5. **`backend/services/host-monitor-synthetic.ts`.** An example health that fits the example cards' cycle.
 6. **`backend/settings-check.ts`, `backend/server.ts`.** `DECKTERM_HOST_MONITOR_HEALTH` is a checked choice, `auto` by default.
 7. **Documents.** `CLAUDE.md`, `docs/configuration.md`, `.env.example`.
@@ -25,17 +26,23 @@ Design: [2026-12-23-host-monitor-health-design.md](2026-12-23-host-monitor-healt
   A device that was seen as one stays one, so its id does not change when that file does not come once.
 - **The container of a firmware RAID and an md device without anything set up on it are no arrays.** Whether an inactive one runs
   is not known when it cannot be told whether it is a container.
-- **A device keeps its number.** Numbered by their place in each list, "Network card 2" would become the first one when that one is
-  gone, and its concern would go on under another card's name.
+- **A device keeps its number, and its id is made of the device itself.** Numbered by their place in each list, "Network card 2" would
+  become the first one when that one is gone. The number is only in the name: with it in the id, another card could take
+  over a concern after a start.
+- **A chip whose class hangs is left out** until its kind is known: by its name alone it might be told as another kind first.
+- **Reads that hang are remembered for the process**, so that a stop and a start do not open the same file again.
 - **Limits that cannot be true are none.** Some NVMe devices report a maximum of more than 65,000 °C where they have none, other
   chips a critical temperature of about 20 °C.
-- **A sensor's concern ends with the third read in a row under the edge**, so that a sensor that swings about it is one event.
+- **A sensor's concern ends with the third read in a row under the edge**, so that a sensor that swings about it is one event, or with
+  the first at least 7 degrees under the limit, so that one that is clearly cool is not told as hot.
 - **A device that hangs is asked for one file only.** Each file that hangs takes a worker of the server's own.
 - **Ten reads that say nothing end a concern as unseen**, as for a filesystem that is not in the answers.
-- **An array that did not run and runs again ends its concern also when its level has no count of missing devices.**
+- **An array that did not run and runs again ends its concern only when none is known to be missing**, or when its level can miss none.
+  While an array is listed and that is not known, the concern holds, however long.
 - **The hour of the corrected errors is kept over a restart**; without that every restart would begin it anew. The count is written
-  before its concern, and a start that finds only the growth begins the concern with a figure that is not known. Once a concern
-  is closed the time of its growth is forgotten, so that no start begins it again.
+  before its concern, and a start that finds only the growth begins the concern with its figure. Once a concern
+  is closed its growth is forgotten, so that no start begins it again. A start that finds a concern open which that value
+  says is over closes it as unseen.
 - **The lines of the temperatures have no limit**: the hottest sensor may be another one at every read, with another limit.
 - **In the service the option is off unless it is given**; the setting's default `auto` is applied where the server reads it. So no
   test reads the machine by leaving it out.

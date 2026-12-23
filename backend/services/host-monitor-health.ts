@@ -32,6 +32,11 @@ const MAX_LABELS = 16;
 const MAX_ARRAYS = 16;
 const MAX_CONTROLLERS = 64;
 const MAX_NAME_CHARS = 40;
+/** So many devices are remembered, each for so long after it was last seen. */
+const MAX_REMEMBERED = 512;
+const REMEMBERED_MS = 24 * 3_600_000;
+/** While so many reads hang nothing else is asked: each of them holds a worker of the process. */
+const MAX_HANGING = 256;
 /** Outside of this a device says that it has no figure. */
 const LOWEST_C = -100;
 const HIGHEST_C = 200;
@@ -94,6 +99,38 @@ function progressOf(text: string | null): number | null {
   return Number(all) > 0 ? Math.min(1, Number(done) / Number(all)) : null;
 }
 
+/**
+ * What was asked and has not come back yet, and what of it was given up, by the whole path.
+ * For the process and not for one reader: a stop ends no read that hangs, and the reader
+ * of the next start must not open the same file again.
+ */
+const underWay = new Map<string, Promise<unknown>>();
+const hanging = new Set<string>();
+
+/** What is known of devices by a key; one that was not seen for long is forgotten, and so are the oldest of too many. */
+function createMemory<T>(clock: () => number) {
+  const entries = new Map<string, { value: T; seenMs: number }>();
+  return {
+    get: (key: string) => entries.get(key)?.value,
+    values: () => [...entries.values()].map(({ value }) => value),
+    /** The device was seen now. */
+    keep(key: string, value: T): void {
+      // The one seen last stands last.
+      entries.delete(key);
+      entries.set(key, { value, seenMs: clock() });
+      for (const oldest of entries.keys()) {
+        if (entries.size <= MAX_REMEMBERED) break;
+        entries.delete(oldest);
+      }
+    },
+    forget(): void {
+      for (const [key, { seenMs }] of entries) {
+        if (clock() - seenMs > REMEMBERED_MS) entries.delete(key);
+      }
+    },
+  };
+}
+
 /** A chip that has a temperature. */
 type Chip = {
   folder: string;
@@ -101,6 +138,7 @@ type Chip = {
   name: string;
   /** The device it belongs to, or its folder when it has none. */
   device: string;
+  hasDevice: boolean;
   files: string[];
   /** The input that is read: "temp1". */
   input: string;
@@ -111,9 +149,9 @@ type Total = { usec: number; atMs: number };
 
 /**
  * Reads the server's health. Every file and every folder is given up after two seconds,
- * and one that has not answered is not asked again before it did. Between the reads it
- * keeps the totals of the pressure and which device has which id, so every start needs a
- * new one.
+ * and one that has not answered is not asked again before it did, by no other reader
+ * either. Between the reads it keeps the totals of the pressure and the kinds and numbers of
+ * the devices, so every start needs a new one.
  */
 export function createHostHealthReader({
   root = "/",
@@ -143,30 +181,45 @@ export function createHostHealthReader({
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
 } = {}): HealthReader {
-  /** What was asked and has not come back yet. */
-  const unanswered = new Set<string>();
-  /** The number of every device that was seen, by what it is, and how many of a sort there are. */
-  const numbers = new Map<string, number>();
-  const counted = new Map<string, number>();
-  /** The devices whose class said that they are network cards: they stay that when it does not come once. */
-  const networkCards = new Set<string>();
+  /** The number of every device that has one, among those of its sort. */
+  const numbers = createMemory<{ sort: string; number: number }>(clock);
+  /** What every device is: it stays that when its class does not come once. */
+  const kinds = createMemory<Kind>(clock);
   /** The totals of the read before, by file and line. */
   let totals = new Map<string, Total>();
 
   /** Null: it failed, or did not answer in time. */
   function ask<T>(path: string, work: (path: string) => Promise<T | null>): Promise<T | null> {
-    if (unanswered.has(path)) return Promise.resolve(null);
-    unanswered.add(path);
-    return new Promise((resolve) => {
-      const timer = setTimer(() => resolve(null), ANSWER_WAIT_MS);
-      void (async () => work(join(root, path)))()
+    if (isGivenUp(path)) return Promise.resolve(null);
+    const whole = join(root, path);
+    // The reader before a start may still wait for the same.
+    let answer = underWay.get(whole) as Promise<T | null> | undefined;
+    if (!answer) {
+      answer = (async () => work(whole))()
         .catch(() => null)
-        .then((answer) => {
-          unanswered.delete(path);
-          clearTimer(timer);
-          resolve(answer);
+        .then((came) => {
+          underWay.delete(whole);
+          hanging.delete(whole);
+          return came;
         });
+      underWay.set(whole, answer);
+    }
+    const asked = answer;
+    return new Promise((resolve) => {
+      const timer = setTimer(() => {
+        if (underWay.get(whole) === asked) hanging.add(whole);
+        resolve(null);
+      }, ANSWER_WAIT_MS);
+      void asked.then((came) => {
+        clearTimer(timer);
+        resolve(came);
+      });
     });
+  }
+
+  /** It hangs, or so much does that it is not asked. */
+  function isGivenUp(path: string): boolean {
+    return hanging.has(join(root, path)) || hanging.size >= MAX_HANGING;
   }
 
   /** What is in a file that is there. */
@@ -198,6 +251,12 @@ export function createHostHealthReader({
 
   // ------------------------------------------------------------- temperatures
 
+  /** Told apart here: one that is refused, and one that hangs, which may come back at any moment. */
+  async function classAt(path: string): Promise<{ words: string | null; isGivenUp: boolean }> {
+    const text = await ask(path, (whole) => readFile(whole, MAX_FILE_BYTES));
+    return { words: wordsOf(text), isGivenUp: text === null && isGivenUp(path) };
+  }
+
   /** Null for a chip without a temperature, of which nothing else is read, and for one that cannot be told. */
   async function chipIn(turn: Turn, folder: string): Promise<Chip | null> {
     const at = `${HWMON}/${folder}`;
@@ -213,7 +272,7 @@ export function createHostHealthReader({
       textAt(turn, `${at}/name`),
       hasDevice ? ask(`${at}/device`, readLink) : folder,
       // Many devices have none, and no figure is missing without it.
-      hasDevice ? ask(`${at}/device/class`, (whole) => readFile(whole, MAX_FILE_BYTES)) : null,
+      hasDevice ? classAt(`${at}/device/class`) : { words: null, isGivenUp: false },
       Promise.all(labelled.map((input) => textAt(turn, `${at}/${input}_label`))),
     ]);
     const chip = shownName(wordsOf(name) ?? "");
@@ -223,33 +282,52 @@ export function createHostHealthReader({
     }
     const device = shownName(basename(link));
     const key = JSON.stringify([chip, device]);
-    if (wordsOf(deviceClass)?.startsWith(NIC_CLASS)) networkCards.add(key);
+    let kind = kinds.get(key);
+    if (deviceClass.words !== null) kind = deviceClass.words.startsWith(NIC_CLASS) ? "nic" : kindOf(chip);
+    if (kind === undefined && deviceClass.isGivenUp) {
+      // By its name alone it might be told as another kind, with another id, than afterwards.
+      turn.incomplete = true;
+      return null;
+    }
+    kind ??= kindOf(chip);
+    kinds.keep(key, kind);
     const main = labels.findIndex((label) => MAIN_LABEL.test(wordsOf(label) ?? ""));
     return {
       folder,
-      kind: networkCards.has(key) ? "nic" : kindOf(chip),
+      kind,
       name: chip,
       device,
+      hasDevice,
       files,
       input: labelled[main] ?? inputs[0]!,
     };
   }
 
-  /** A device keeps its id while others come and go, also when its folder is another one. */
-  function named({ kind, name, device }: Chip, twin: number): Pick<HostTemperature, "id" | "kind" | "name"> {
-    if (kind === "nvme") {
-      return { id: `nvme-${device}${twin > 0 ? `-${twin + 1}` : ""}`, kind, name: `NVMe ${device}` };
-    }
-    const sort = kind === "other" ? `other-${name}` : kind;
-    const key = JSON.stringify([sort, name, device, twin]);
-    let number = numbers.get(key);
+  /** The number of a device among those of its sort, from 0: it keeps it while others come and go. */
+  function numberOf(sort: string, key: string): number {
+    let number = numbers.get(key)?.number;
     if (number === undefined) {
-      number = counted.get(sort) ?? 0;
-      counted.set(sort, number + 1);
-      numbers.set(key, number);
+      const taken = new Set(numbers.values().flatMap((each) => (each.sort === sort ? each.number : [])));
+      for (number = 0; taken.has(number); ) number++;
     }
-    const shown = { cpu: `CPU ${number + 1}`, nic: `Network card ${number + 1}`, other: name }[kind];
-    return { id: `${sort}-${number}`, kind, name: shown };
+    numbers.keep(key, { sort, number });
+    return number;
+  }
+
+  /**
+   * The id is made of the device itself, so that no other one has it after a start either;
+   * a number stands in it only for a processor and where the system names no device.
+   */
+  function named({ kind, name, device, hasDevice }: Chip, twin: number, taken: Set<string>): Pick<HostTemperature, "id" | "kind" | "name"> {
+    const sort = kind === "other" ? `other-${name}` : kind;
+    const isNumbered = kind === "cpu" || !hasDevice;
+    const number = isNumbered || kind === "nic" ? numberOf(sort, JSON.stringify([sort, name, device, twin])) : 0;
+    const own = `${sort}-${isNumbered ? number : device}`;
+    let id = own;
+    for (let i = 2; taken.has(id); i++) id = `${own}-${i}`;
+    taken.add(id);
+    const shown = { cpu: `CPU ${number + 1}`, nvme: `NVMe ${device}`, nic: `Network card ${number + 1}`, other: name }[kind];
+    return { id, kind, name: shown };
   }
 
   async function limitOf(turn: Turn, { folder, files, input }: Chip): Promise<number | null> {
@@ -268,6 +346,8 @@ export function createHostHealthReader({
     const listed = await namesIn(turn, HWMON);
     if (listed === null || listed === "missing") return [];
     const folders = firstOf(turn, listed.sort(byName), MAX_CHIPS);
+    numbers.forget();
+    kinds.forget();
     const chips = (await Promise.all(folders.map((folder) => chipIn(turn, folder))))
       .filter((chip) => chip !== null)
       .sort(
@@ -275,14 +355,16 @@ export function createHostHealthReader({
           KINDS.indexOf(a.kind) - KINDS.indexOf(b.kind) ||
           (a.kind === "other" ? byName(a.name, b.name) : 0) ||
           byName(a.device, b.device) ||
+          byName(a.name, b.name) ||
           byName(a.folder, b.folder),
       );
     const seen = new Map<string, number>();
+    const taken = new Set<string>();
     const own = chips.map((chip) => {
       const key = JSON.stringify([chip.name, chip.device]);
       const twin = seen.get(key) ?? 0;
       seen.set(key, twin + 1);
-      return { chip, told: named(chip, twin) };
+      return { chip, told: named(chip, twin, taken) };
     });
     return Promise.all(
       firstOf(turn, own, MAX_TEMPERATURES).map(async ({ chip, told }): Promise<HostTemperature> => {
@@ -291,7 +373,7 @@ export function createHostHealthReader({
         const text = await ask(input, (whole) => readFile(whole, MAX_FILE_BYTES));
         const limitTurn = text === null ? { incomplete: false } : turn;
         // A device that hangs is not asked for its limit too.
-        const limitC = unanswered.has(input) ? null : await limitOf(limitTurn, chip);
+        const limitC = isGivenUp(input) ? null : await limitOf(limitTurn, chip);
         return { ...told, celsius: degreesOf(text), limitC };
       }),
     );
