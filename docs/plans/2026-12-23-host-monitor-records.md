@@ -24,12 +24,21 @@ Design: [2026-12-23-host-monitor-records-design.md](2026-12-23-host-monitor-reco
 - **What cannot be read stays as it was known.** A file the harness is just writing would otherwise lose its label for a minute. The named
   folder is the exception: without it there is nothing.
 - **A pass over a folder that is missing counts as a pass**: `readAtS` moves on. Null would read as "not looked yet" for ever.
-- **A link is no failure.** It is skipped by rule, and `incomplete` stays false.
+- **A link is no failure.** It is skipped by rule, and `incomplete` stays false. The same holds for a folder that became one since it was
+  listed: the real path of a record's folder is looked at right before its file is read, within the same 2 seconds, because the flag that
+  refuses a link when a file is opened guards only the last part of the path.
+- **A file that grew while it was read is not a whole record**, also when what came of it parses: a finished one would never be read again.
+- **The sub-folders of one folder are cut to what the pass may still look at** before they are put together, so that a very large folder
+  cannot make a pass fail.
+- **A pass that fails leaves `incomplete` true** and keeps what was known, with the time of the pass before.
 - **The folders of finished records count towards the 4,000**, or the bound would move with every pass.
 - **The time of change is the system's own (`ctime`)**: a file with an older date that is moved into place is noticed too.
 - **The start of a record falls back to its end** where only that is given; a record without either comes last.
 - **A holder's facts come from the processes that can be read**, when it has any; a process that is only kept adds its cards and its memory. Taking
   the facts of the list before instead would show a container that was started again with its old settings.
+- **Except the engine, the model and the settings, where those processes name no engine** and the holder had one in the list before: these
+  stay. When the engine's main process ends before its workers and the driver still names it, the run keeps its engine and stays in the
+  comparison. The processes of a container that was started again name an engine, so it still shows its settings of now.
 - **A holder of kept processes alone keeps its facts, but names no engine port and no page of figures**: no engine is there to ask, and the
   next one may have that port already.
 - **A number over 1e15 in size is left out** like one that is not finite.

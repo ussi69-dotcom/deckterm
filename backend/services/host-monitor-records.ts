@@ -9,8 +9,8 @@
 // is missing, and the answer says that something is.
 
 import { constants } from "node:fs";
-import { lstat, open, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { join, relative, sep } from "node:path";
 import type { HostRun, HostRunRecord, HostRunRecordsState } from "./host-monitor-types";
 
 /** How often the folder is read through, or with every sample when those are rarer. */
@@ -76,22 +76,23 @@ export async function statFile(path: string): Promise<string | null> {
   return stat.isFile() ? stampOf(stat) : null;
 }
 
-/** A plain file as a whole, or null when it is something else or larger. */
+/** A plain file as a whole, or null when it is something else, is larger or grew meanwhile. */
 export async function readRecordFile(path: string, maxBytes: number): Promise<RecordFile | null> {
   // Without waiting for a writer, if it has become a pipe meanwhile.
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
     if (!stat.isFile() || stat.size > maxBytes) return null;
-    // One byte more: it may have grown since.
-    const bytes = Buffer.alloc(Math.min(stat.size, maxBytes) + 1);
+    // One byte more than it had tells whether it has grown since.
+    const bytes = Buffer.alloc(stat.size + 1);
     let length = 0;
     while (length < bytes.length) {
       const { bytesRead } = await file.read(bytes, length, bytes.length - length, length);
       if (bytesRead === 0) break;
       length += bytesRead;
     }
-    // Of a file that grew this is only the start, which does not parse: the next pass reads it.
+    // Of a file that grew this is only the start, which may parse all the same.
+    if (length > stat.size) return null;
     return { text: bytes.toString("utf8", 0, length), stamp: stampOf(stat) };
   } finally {
     await file.close();
@@ -185,6 +186,13 @@ type Turn = { incomplete: boolean; over: boolean };
 /** A record that was read. final: its file is never opened again. */
 type Known = Found & { final: boolean; stamp: string };
 
+/** At most so many of these folders, the last by name: names often begin with a date or a number. */
+function lastOf(turn: Turn, folders: string[], most: number): string[] {
+  if (folders.length <= most) return folders;
+  turn.incomplete = true;
+  return folders.sort().reverse().slice(0, most);
+}
+
 /**
  * Reads the records below a folder. Every read is given up after two seconds, and one that
  * has not answered is not asked again before it did, by no other reader either. What cannot
@@ -196,6 +204,7 @@ export function createRunRecordsReader({
   listFolder: list = listFolder,
   statFile: stat = statFile,
   readFile = readRecordFile,
+  realPath = realpath,
   setTimer = (fn, ms) => {
     const timer = setTimeout(fn, ms);
     timer.unref();
@@ -209,6 +218,8 @@ export function createRunRecordsReader({
   listFolder?: (path: string) => Promise<FolderEntry[]>;
   statFile?: (path: string) => Promise<string | null>;
   readFile?: (path: string, maxBytes: number) => Promise<RecordFile | null>;
+  /** Where a folder really lies, every link on the way followed. */
+  realPath?: (path: string) => Promise<string>;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
 }): RunRecordsReader {
@@ -248,9 +259,20 @@ export function createRunRecordsReader({
     });
   }
 
+  /** Does it really lie in the named folder? A folder above it may have become a link since it was listed. */
+  async function liesBelow(folder: string): Promise<boolean> {
+    const top = await realPath(root);
+    const way = relative(top, await realPath(join(root, folder)));
+    return way !== ".." && !way.startsWith(`..${sep}`);
+  }
+
   /** Reads one record; before: what was known of it. */
   async function readRecord(turn: Turn, next: Map<string, Known>, folder: string, before: Known | undefined): Promise<void> {
-    const file = await ask(turn, "read", join(folder, RECORD_FILE), (path) => readFile(path, MAX_FILE_BYTES));
+    // Both in one, with one limit: the shorter the time between them, the better.
+    const file = await ask<RecordFile | Missing>(turn, "read", join(folder, RECORD_FILE), async (path) => {
+      if (!(await liesBelow(folder))) return "missing";
+      return turn.over ? null : readFile(path, MAX_FILE_BYTES);
+    });
     if (file === "missing") return;
     const found = file && recordIn(file.text);
     if (found) next.set(folder, { ...found, final: found.record!.final, stamp: file.stamp });
@@ -314,16 +336,17 @@ export function createRunRecordsReader({
     let left = MAX_FOLDERS;
     let level = [""];
     for (let depth = 0; level.length > 0; depth++) {
-      // The last by name first: names often begin with a date or a number.
-      const folders = level.sort().reverse().slice(0, left);
-      if (folders.length < level.length) turn.incomplete = true;
+      const folders = level.sort().reverse();
       left -= folders.length;
       level = [];
       for (let at = 0; at < folders.length; at += FOLDERS_AT_ONCE) {
         const some = folders.slice(at, at + FOLDERS_AT_ONCE);
         const below = await Promise.all(some.map((folder) => lookAt(turn, next, folder)));
         if (turn.over) return;
-        if (depth < MAX_DEPTH) level.push(...below.flat());
+        if (depth === MAX_DEPTH) continue;
+        // Cut here already, so that folders of any size leave no more than can be looked at.
+        for (const each of below) level = level.concat(lastOf(turn, each, left));
+        level = lastOf(turn, level, left);
       }
     }
     known = new Map(inOrder(turn, next));
@@ -342,9 +365,16 @@ export function createRunRecordsReader({
     read() {
       if (current) return current.reading;
       const turn: Turn = { incomplete: false, over: false };
-      const reading = pass(turn).finally(() => {
-        if (current?.turn === turn) current = null;
-      });
+      const reading = pass(turn)
+        .catch((err) => {
+          // What was known stays, as of the pass before, but it is no longer all there is.
+          if (!turn.over) state = { ...state, incomplete: true };
+          turn.over = true;
+          throw err;
+        })
+        .finally(() => {
+          if (current?.turn === turn) current = null;
+        });
       current = { turn, reading };
       return reading;
     },

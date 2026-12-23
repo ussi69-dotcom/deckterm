@@ -991,8 +991,8 @@ describe("a process that the table no longer has", () => {
     for (let i = 0; i < 2; i++) expect(await next([row(1, 51)])).toMatchObject([alone]);
   });
 
-  test("only adds its cards and memory to those of its container that can be read", async () => {
-    addProcess(50, { argv: ["vllm", "serve", "example-model"], uid: 0, cgroup });
+  test("only adds its cards and memory to those of its container that can be read; where these name no engine, it stays known", async () => {
+    addProcess(50, { argv: ["vllm", "serve", "example-model", "--max-num-seqs", "8"], uid: 0, cgroup });
     addProcess(51, { argv: ["worker"], cgroup });
     const next = lists();
     const rows = [row(0, 50), row(1, 50), row(1, 51)];
@@ -1003,6 +1003,9 @@ describe("a process that the table no longer has", () => {
     expect(await next(rows)).toEqual([
       {
         ...readable!,
+        engine: "vLLM",
+        model: "example-model",
+        settings: [{ name: "max-num-seqs", value: "8" }],
         cards: [
           { index: 0, memoryUsedBytes: 2 * GIB, processes: 1 },
           { index: 1, memoryUsedBytes: 4 * GIB, processes: 2 },
@@ -1010,7 +1013,21 @@ describe("a process that the table no longer has", () => {
       },
     ]);
     // It was kept in that list and not read, so the next one does not know it.
-    expect(await next(rows)).toMatchObject([{ id: "p:50:?" }, { id: `c:${ID_A}`, program: "worker" }]);
+    expect(await next(rows)).toMatchObject([{ id: "p:50:?" }, { id: `c:${ID_A}`, program: "worker", engine: null }]);
+  });
+
+  test("a container that was started again names its engine of now, also when only its worker holds a card", async () => {
+    addProcess(50, { argv: ["vllm", "serve", "example-model", "--max-num-seqs", "8"], cgroup });
+    const next = lists();
+    expect(await next([row(0, 50)])).toMatchObject([{ engine: "vLLM", settings: [{ name: "max-num-seqs", value: "8" }] }]);
+    end(50);
+    addProcess(70, { argv: ["llama-server", "-m", "another-model.gguf"], cgroup });
+    addProcess(71, { argv: ["worker"], cgroup });
+    put(`cgroup${cgroup}/cgroup.procs`, "70\n71\n");
+    // Nothing of the engine before is left, not even a setting that the one of now does not name.
+    expect(await next([row(0, 50), row(0, 71)])).toMatchObject([
+      { id: `c:${ID_A}`, engine: "llama.cpp", model: "another-model.gguf", settings: [], enginePage: true },
+    ]);
   });
 
   test("a container that was started again shows its settings of now, whichever row comes first", async () => {

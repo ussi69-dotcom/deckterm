@@ -73,7 +73,9 @@ name, or whose value is not a finite number, is left out. So is a number whose s
   part of the file and so pass through the server's memory while it is parsed, but nothing of them is kept, logged or answered.
 - **Any other file** of a record's folder, such as logs and raw results, and what lies in folders below it.
 - **Whatever a link leads to.** A linked folder and a linked `run.json` are skipped, so a link in the folder cannot make the server read
-  something else. That is no failure: a link called "latest" is common. Only the named folder itself may be a link.
+  something else. Right before a record's file is read, the real path of its folder must lie below the real path of the named folder; a
+  folder that was swapped for a link since it was listed is skipped as well. That is no failure: a link called "latest" is common. Only the
+  named folder itself may be a link.
 
 ## Which run a record belongs to
 
@@ -111,14 +113,15 @@ the next pass comes within a minute. A stop ends the pass, and every start reads
   forgotten. Nothing else about it is noticed.
 - One that is not finished is looked at in every pass (one `lstat`) and read again when its size or its time of change is another.
 - A file that does not parse is skipped, makes the answer `incomplete` and is tried again in the next pass: the harness may be writing
-  it. So is one larger than 256 KiB.
+  it. So is one larger than 256 KiB, and one that grew while it was read, also when what came of it parses.
 - What was known of a record or of a sub-folder stays while it cannot be read. When the named folder itself cannot be listed, nothing is known.
 
 **Bounds.** At most 4,000 folders are looked at in a pass, the named one among them and those of finished records too: level by level, the last by name first,
-since names often begin with a date or a number. At most 2,000 records are kept, those that started last. Beyond either the
-answer is `incomplete`. Of a record beyond the 2,000 only its file's stamp and its start are remembered, so that it is not read
+since names often begin with a date or a number. At most 2,000 records are kept, those that started last. Of the sub-folders of one folder no more are taken
+than the pass may still look at. Beyond any of these the answer is `incomplete`. Of a record beyond the 2,000 only its file's stamp and its start are remembered, so that it is not read
 again and again. Every list, look and read is given up after 2 seconds, alone; one that has not answered is not asked again before it did,
-also not by the reader of the next start in the same process, and while 64 of them hang nothing else is asked. Nothing is thrown.
+also not by the reader of the next start in the same process, and while 64 of them hang nothing else is asked. The look at where a record's folder really lies shares
+the 2 seconds of the read behind it. Should a pass fail for a reason of its own, what was known stays and the answer is `incomplete`.
 
 ## What the page does with it
 
@@ -127,13 +130,14 @@ server gives the facts; the page works this out and finds the words. It shows th
 a run does not count, and tells runs apart by the axis and the value where the harness varied something the Monitor cannot see. It shows
 every word of a record as text.
 
-A container that lets its cards go and takes them again makes two runs with one record. The record's figures then count once, with the
-run of that container that lasted longest; the monitor's own figures stay per run.
+A record counts once per container, whose id is what stands before a "#". A container that lets its cards go and takes them again makes two
+runs with one record: the record's figures then count with the longest of that container's ended runs that are compared. The Monitor's own
+figures stay per run.
 
-The reference of an axis by the records is the first configuration that the records call the reference and in which a run counts by its
-record.
+The reference of an axis by the records is the first configuration that the records call the reference and in which a run counts for the
+records' figures. Without such a one it is the oldest configuration in which a run counts by its record, and without that the oldest.
 
-At most 12 of the records' figures are offered.
+At most 12 of the records' figures are offered, those of runs that count by their record first.
 
 ## Example records
 
@@ -147,7 +151,15 @@ percent from run to run and are a little better for "16", and one warm-up in sev
 - A record without a container's id is joined to nothing, and a record whose run the Monitor did not see is shown nowhere.
 - A container that holds a card, lets it go and takes it again makes two runs; both have the same record.
 - A folder that is removed takes its labels and figures with it, also for runs that are still listed.
-- A finished record that is corrected later is not read again before its folder has another name or the monitor starts again.
+- A finished record is read once, so one that is corrected or replaced later is not seen again before its folder has another name or the
+  monitor starts again. A start in the same process may still take the answer of a read that was under way at the stop, and then keeps
+  what the file said before.
+- A folder that is swapped for a link in the instant between the look at its real path and the read of its file is not excluded. The named
+  folder is the administrator's: who may write below it decides what is read.
+- Where the named folder is itself one record's folder, a record that is not finished stays known, and the answer is `incomplete`, while its
+  file cannot be looked at. A finished one goes when the folder cannot be listed.
+- A `run.json` that turns into a pipe after its folder was listed is opened, without waiting for a writer, and never read.
+- A value on an axis is best written as a string. A number is told as JSON reads it, so two very large numbers can become the same.
 - A change that leaves the size of an unfinished file as it is, within the few milliseconds in which the system's clock for files stands
   still, is not noticed.
 - Up to a minute passes before a new record is known, and as long again when records beyond the 2,000 get a place.
@@ -157,8 +169,8 @@ percent from run to run and are a little better for "16", and one warm-up in sev
 
 No test reads a real folder of records: each makes its own, with invented labels, figures and ids.
 
-- The reader: where records are found and where not, links, what is read again and what is not, files that do not parse or are too large, both bounds, a read
-  that hangs, a pass that is ended, the cleaning of every word and number, the reference.
+- The reader: where records are found and where not, links, a folder that becomes one, what is read again and what is not, files that do not
+  parse, are too large or grow, the bounds, a read that hangs, a pass that is ended, a pass that fails, the cleaning of every word and number, the reference.
 - The join: whole and short ids, "#2", another container, a process, several records for one container.
 - The service: off, on, the rhythm, the pause, a stop, a reader that fails, the example mode.
 - The route: the example records in the answer.

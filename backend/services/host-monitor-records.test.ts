@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { open, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRunRecordsReader, listFolder, readRecordFile, statFile } from "./host-monitor-records";
@@ -143,6 +144,35 @@ describe("where records are found", () => {
     }
   });
 
+  test("a folder that becomes a link behind the list that named it is skipped like a link", async () => {
+    // Its path begins like that of the named folder.
+    const outside = mkdtempSync(`${root}-outside-`);
+    try {
+      mkdirSync(join(outside, "run"));
+      writeFileSync(join(outside, "run/run.json"), JSON.stringify({ ...FINAL, label: "outside" }));
+      symlinkSync(join(outside, "run"), join(root, "one"));
+      symlinkSync(outside, join(root, "deep"));
+      put("near", { ...FINAL, label: "near", container_id: id("b2") });
+      const swapped = ["one", "deep", "near"].map((name) => ({ name, kind: "folder" as const }));
+      const h = watched({ listFolder: async (path) => (path === root ? swapped : listFolder(path)) });
+      await h.records.read();
+      expect([h.labelOf(), h.labelOf(id("b2")), h.records.state().incomplete]).toEqual([null, "near", false]);
+      expect(h.take().filter((each) => each.startsWith("read"))).toEqual(["read near/run.json"]);
+    } finally {
+      rmSync(outside, { recursive: true });
+    }
+  });
+
+  test("the named folder itself may be a link", async () => {
+    put("a/one", { ...FINAL, label: "one" });
+    symlinkSync(join(root, "a"), join(root, "link"));
+    symlinkSync(join(root, "a/one"), join(root, "link-to-record"));
+    for (const name of ["link", "link-to-record"]) {
+      const { labelOf, records } = await readOnce({ root: join(root, name) });
+      expect([name, labelOf(), records.state().incomplete]).toEqual([name, "one", false]);
+    }
+  });
+
   test("a folder called run.json is no record", async () => {
     mkdirSync(join(root, "one/run.json"), { recursive: true });
     const { labelOf, records } = await readOnce();
@@ -254,6 +284,46 @@ describe("what is read again", () => {
     expect([h.labelOf(), h.records.state().incomplete]).toEqual(["two", false]);
   });
 
+  test("a file that grew while it was read is no whole record, also when what came parses", async () => {
+    put("one", { ...FINAL, label: "one" });
+    const some = await open(join(root, "one/run.json"));
+    await some.close();
+    const handles = Object.getPrototypeOf(some) as typeof some;
+    const look = handles.stat;
+    const grow = spyOn(handles, "stat").mockImplementation(async function (this: typeof some) {
+      const stat = await look.call(this);
+      appendFileSync(join(root, "one/run.json"), "\n");
+      return stat;
+    } as typeof look);
+    const h = reader();
+    try {
+      await h.records.read();
+      expect(grow).toHaveBeenCalledTimes(1);
+    } finally {
+      grow.mockRestore();
+    }
+    expect([h.labelOf(), h.records.state().incomplete]).toEqual([null, true]);
+    await h.records.read();
+    expect([h.labelOf(), h.records.state().incomplete]).toEqual(["one", false]);
+  });
+
+  test("a named folder that is a record's folder keeps an unfinished record while its file cannot be looked at", async () => {
+    let refused = false;
+    const refuse = <T>(work: (path: string) => Promise<T>) => async (path: string) => {
+      if (refused) throw new Error("refused");
+      return work(path);
+    };
+    for (const [state, label] of [["running", "only"], ["final", null]] as const) {
+      put(".", { ...FINAL, state, label: "only" });
+      refused = false;
+      const h = await readOnce({ listFolder: refuse(listFolder), statFile: refuse(statFile) });
+      expect([state, h.labelOf(), h.records.state().incomplete]).toEqual([state, "only", false]);
+      refused = true;
+      await h.records.read();
+      expect([state, h.labelOf(), h.records.state().incomplete]).toEqual([state, label, true]);
+    }
+  });
+
   test("a file larger than 256 KiB is skipped and said; one of exactly that is read", async () => {
     const base = JSON.stringify({ ...FINAL, label: "large", note: "" });
     const sized = (bytes: number) => base.replace('"note":""', `"note":"${"x".repeat(bytes - base.length)}"`);
@@ -299,6 +369,66 @@ describe("the bounds", () => {
     await h.records.read();
     expect([h.labelOf(), h.records.state().incomplete]).toEqual(["too many", false]);
   }, 30_000);
+
+  test("of folders with very many others the last by name are looked at, within the bound of the pass", async () => {
+    const many = Array.from({ length: 300_000 }, (_, i) => ({ name: `f${String(i).padStart(6, "0")}`, kind: "folder" as const }));
+    put("h/f299999", { ...FINAL, label: "last" });
+    const above = [..."abcdefgh"];
+    const h = watched({
+      listFolder: async (path) => {
+        const folder = path.slice(root.length + 1);
+        if (folder === "") return above.map((name) => ({ name, kind: "folder" }));
+        if (above.includes(folder)) return many;
+        return folder === "h/f299999" ? listFolder(path) : [];
+      },
+    });
+    expect(await h.records.read().then(() => "read", () => "failed")).toBe("read");
+    expect([h.labelOf(), h.records.state().incomplete]).toEqual(["last", true]);
+    const lists = h.take().filter((each) => each.startsWith("list"));
+    expect([lists.length, lists[8], lists[9], lists.at(-1)]).toEqual([4_000, "list h", "list h/f296009", "list h/f299999"]);
+  }, 30_000);
+
+  test("a pass that fails keeps what was known and says that something is missing", async () => {
+    put("one", { ...FINAL, label: "one" });
+    let broken = false;
+    const h = await readOnce({
+      now: () => {
+        if (broken) throw new Error("broken");
+        return T0;
+      },
+    });
+    expect(h.records.state()).toEqual({ readAtS: T0 / 1000, incomplete: false });
+    broken = true;
+    expect(await h.records.read().then(() => "read", () => "failed")).toBe("failed");
+    expect([h.labelOf(), h.records.state()]).toEqual(["one", { readAtS: T0 / 1000, incomplete: true }]);
+    broken = false;
+    await h.records.read();
+    expect(h.records.state().incomplete).toBe(false);
+  });
+
+  test("the look at where a folder really lies is given up like every read", async () => {
+    put("one", { ...FINAL, label: "one" });
+    put("two", { ...FINAL, label: "two", container_id: id("b2") });
+    let release = () => {};
+    let asked = 0;
+    const h = reader({
+      realPath: async (path) => {
+        if (path.endsWith("/one") && asked++ === 0) await new Promise<void>((resolve) => (release = resolve));
+        return realpath(path);
+      },
+    });
+    const reading = h.records.read();
+    for (let i = 0; i < 400 && (asked === 0 || h.timers.size !== 1); i++) await Bun.sleep(5);
+    expect([asked, ...[...h.timers.values()].map(({ ms }) => ms)]).toEqual([1, 2_000]);
+    await h.giveUp(reading);
+    expect([h.labelOf(), h.labelOf(id("b2")), h.records.state().incomplete]).toEqual([null, "two", true]);
+    release();
+    await Bun.sleep(5);
+    await h.records.read();
+    expect([h.labelOf(), h.records.state().incomplete]).toEqual(["one", false]);
+    const refused = await readOnce({ realPath: () => Promise.reject(new Error("refused")) });
+    expect([refused.labelOf(), refused.records.state().incomplete]).toEqual([null, true]);
+  });
 
   test("a read that hangs is given up after two seconds, alone, and not asked again before it came back, by no reader", async () => {
     put("one", { ...FINAL, label: "one" });

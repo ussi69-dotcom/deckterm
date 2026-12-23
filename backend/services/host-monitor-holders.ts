@@ -604,9 +604,12 @@ export async function holdersOf(rows: CardProcess[], system?: HolderSystem): Pro
  * For one list only: a kept process is not remembered from it. When the driver lists it
  * once more it is a holder of its own, for something dead then still holds memory on a card.
  * Where others of the holder can be read, the holder is what those say, and a kept process
- * only adds its cards and its memory. A holder of kept processes alone stays as it was, but
- * names no port and no page of figures: no engine is there to ask, and the next one may
- * have that port already.
+ * only adds its cards and its memory. Only when those name no engine and the holder had one,
+ * its engine, model and settings stay: the engine's main process has ended before its
+ * workers, and a run must not lose its engine at its very end. A container that was started
+ * again names an engine, and so shows its settings of now. A holder of kept processes alone
+ * stays as it was, but names no port and no page of figures: no engine is there to ask, and
+ * the next one may have that port already.
  */
 export async function listHolders(
   rows: CardProcess[],
@@ -668,7 +671,7 @@ export async function listHolders(
     return aged.sort((a, b) => (a.ticks ?? Infinity) - (b.ticks ?? Infinity) || a.pid - b.pid);
   }
 
-  async function holderOf({ container, rows, folders, kept }: Group): Promise<HostHolder> {
+  async function holderOf({ container, rows, folders, kept, before }: Group): Promise<HostHolder> {
     const listed = [...new Set(rows.map((row) => row.pid))];
     const others: number[] = [];
     for (const folder of folders) others.push(...(await processes.groupPids(folder)));
@@ -685,6 +688,7 @@ export async function listHolders(
       (await firstOf([...holding, ...all], async ({ pid }) =>
         programName((await processes.commandLine(pid)).argv[0]),
       )) ?? rows.map((row) => driverProgramName(row.name)).find((name) => name !== null);
+    const { engine, model, settings } = started ?? before ?? { engine: null, model: null, settings: [] };
     return {
       id: container ? containerKey(container) : `p:${listed[0]}:${ticks ?? "?"}`,
       kind: container ? "container" : "process",
@@ -692,10 +696,10 @@ export async function listHolders(
       account: uid === null ? null : (shown(accounts.get(String(uid))) ?? String(uid)),
       own: uid !== null && uid === ownUid,
       startedAtS: ticks === null || bootS === null ? null : bootS + Math.floor(ticks / TICKS_PER_S),
-      engine: started?.engine ?? null,
-      model: started?.model ?? null,
+      engine,
+      model,
       program: program ?? null,
-      settings: started?.settings ?? [],
+      settings,
       enginePort: enginePorts && started ? await portOnServer(processes, started) : null,
       enginePage: started?.page ?? false,
       cards: cardsOf([...rows, ...kept]),
