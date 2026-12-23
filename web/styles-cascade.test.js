@@ -1225,3 +1225,27 @@ test("the room for what stays on top belongs to what is scrolled to, never to th
   const margins = rules.filter(({ decls }) => Object.keys(decls).some((name) => name.startsWith("scroll-margin")));
   expect(margins.flatMap(({ selectors }) => selectors).filter((selector) => /monitor-(bar|look$|range|quiet|confirm|mode)/.test(selector))).toEqual([]);
 });
+
+test("the runs compared: a configuration is a card on a narrow Monitor, with controls a finger can press", () => {
+  const narrow = containerRules("host-monitor").filter(({ maxWidth }) => maxWidth === 719);
+  const at = (selector, prop) => narrow.filter((rule) => rule.selectors.includes(selector) && prop in rule.decls).at(-1)?.decls[prop];
+  for (const row of [".host-monitor-compare-row", ".host-monitor-compared-run"]) {
+    expect({ row, columns: at(row, "grid-template-columns") }).toEqual({ row, columns: "repeat(2, minmax(0, 1fr))" });
+  }
+  for (const control of ["compare-toggle", "compare-choice", "compared-reference"]) {
+    expect({ control, height: at(`.host-monitor-${control}`, "height") }).toEqual({ control, height: "44px" });
+  }
+  for (const control of ["compare-name", "compared-open"]) {
+    expect({ control, height: at(`.host-monitor-${control}`, "min-height") }).toEqual({ control, height: "44px" });
+  }
+  // The head with the ends of the scale is not seen there: every strip shows them.
+  expect(at(".host-monitor-compare-head", "position")).toBe("absolute");
+  expect(resolve(".host-monitor-compare-strip .host-monitor-compare-ends", "display")).toBe("none");
+  expect(at(".host-monitor-compare-strip .host-monitor-compare-ends:not([hidden])", "display")).toBe("flex");
+});
+
+test("the strip of a configuration has no card's colour", () => {
+  const parts = rules.filter(({ selectors }) => selectors.some((selector) => /host-monitor-compare-(track|bar|dot|mark)/.test(selector)));
+  expect(parts.length).toBeGreaterThan(3);
+  expect(parts.filter(({ decls }) => Object.values(decls).some((value) => /--chart-/.test(value)))).toEqual([]);
+});

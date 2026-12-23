@@ -16,6 +16,8 @@
 // in the summary; what happened in the range is asked for with the history
 // (docs/plans/2026-12-23-host-monitor-watch-design.md). The energy of the
 // range is asked for by itself (docs/plans/2026-12-23-host-monitor-energy-design.md).
+// The runs of one configuration are compared with what the runs' answer says
+// (docs/plans/2026-12-23-host-monitor-compare-design.md): nothing more is asked for.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported object below.
@@ -112,6 +114,27 @@
     ["hottest", "Hottest"],
     ["covered", "Figures for"],
     ["wrote", "Wrote"],
+  ];
+
+  // The same for the configurations of one model.
+  const COMPARE_COLUMNS = [
+    ["who", "Configuration"],
+    ["runs", "Runs"],
+    ["middle", "Middle"],
+    ["range", "Lowest to highest"],
+    ["spread", "Spread"],
+    ["against", "Against the reference"],
+    // Its head has the two ends of the scale.
+    ["strip", ""],
+  ];
+
+  // And for the runs of the one that is opened. The figure's name is the choice's.
+  const COMPARED_COLUMNS = [
+    ["started", "Started"],
+    ["cards", "Cards"],
+    ["figure", ""],
+    ["steady", "Steady part"],
+    ["said", "Remarks"],
   ];
 
   // The same for what happened.
@@ -235,6 +258,9 @@
     let noEvents = fetchEvents === null;
     // And for the energy.
     let noEnergy = fetchEnergy === null;
+    // The configuration that was chosen as the reference of a model: model -> key.
+    // Also kept until the page is loaded anew.
+    const references = new Map();
     let pollTimer = null;
     // The pause the waiting timer was set with.
     let pollEveryMs = null;
@@ -314,6 +340,14 @@
     // The list of earlier runs: whether it is open, and how many rows it has.
     let earlierOpen;
     let runRowsShown;
+    // The comparison: whether it is open, the figure that was chosen (null: none yet),
+    // and by their keys the configuration that is opened and those under the pointer
+    // and with the focus.
+    let compareOpen;
+    let compareFigure;
+    let openedConfiguration;
+    let hoveredConfiguration;
+    let focusedConfiguration;
     let mode;
     let rangeS;
     let highlighted;
@@ -368,6 +402,11 @@
       calledTop = null;
       earlierOpen = false;
       runRowsShown = RUN_ROWS;
+      compareOpen = false;
+      compareFigure = null;
+      openedConfiguration = null;
+      hoveredConfiguration = null;
+      focusedConfiguration = null;
       mode = "cards";
       rangeS = data.RANGES.find((range) => range.initial).seconds;
       highlighted = null;
@@ -1112,6 +1151,62 @@
       return [ui.runsToggle, ui.earlier];
     }
 
+    // The configurations beside each other, behind a line that opens them: the choice
+    // of the figure, a table per model and what is to be said of them.
+    function buildCompare() {
+      ui.compareToggle = button("compare-toggle", "", () => {
+        compareOpen = !compareOpen;
+        drawPlaces();
+      });
+      ui.compareToggleText = element("span", "compare-toggle-text");
+      ui.compareToggle.append(icon("chevron-right", "▸"), ui.compareToggleText);
+      ui.compare = element("div", "compare");
+      ui.compare.id = "host-monitor-compare";
+      ui.compareToggle.setAttribute("aria-controls", ui.compare.id);
+      ui.compareChoice = element("div", "compare-choice-row");
+      ui.compareModels = element("div", "compare-models");
+      ui.compareSentences = element("div", "compare-sentences");
+      ui.compare.append(ui.compareChoice, ui.compareModels, ui.compareSentences);
+      return [ui.compareToggle, ui.compare];
+    }
+
+    // A model's table, and below it the one of its configurations that is opened.
+    function buildComparedModel(model) {
+      const el = element("section", "compare-model");
+      const { table, list, heads } = buildTable("compare", "compare-cell", `Runs compared, ${model}`, COMPARE_COLUMNS);
+      const scale = buildScaleEnds();
+      heads.strip.append(scale.el);
+      // The cells beside it say the same in words.
+      heads.strip.setAttribute("aria-hidden", "true");
+      const opened = buildOpened(model);
+      el.append(element("h4", "compare-model-name", model), table, opened.el);
+      return { el, list, scale, opened, rows: new Map() };
+    }
+
+    function buildScaleEnds() {
+      const el = element("span", "compare-ends");
+      const ends = [element("span", "compare-end"), element("span", "compare-end")];
+      el.append(...ends);
+      return { el, ends };
+    }
+
+    function buildOpened(model) {
+      const el = element("div", "compared");
+      ui.openedCount += 1;
+      el.id = `host-monitor-compared-${ui.openedCount}`;
+      el.setAttribute("role", "group");
+      const title = element("p", "compared-title");
+      const settings = element("div", "compared-settings");
+      const none = element("p", "compared-none", "No settings were recorded.");
+      const reference = button("compared-reference", "", () => {
+        references.set(model, openedConfiguration);
+        drawRuns();
+      });
+      const { table, list, heads } = buildTable("compared", "compared-cell", "", COMPARED_COLUMNS);
+      el.append(title, settings, none, reference, table);
+      return { el, title, settings, none, reference, table, list, heads, shownSettings: "[]", rows: new Map() };
+    }
+
     // The band: a lane per card on the time of the charts, with a segment per
     // run, and the line under the charts' cursor over all of them.
     function buildRuns() {
@@ -1142,7 +1237,7 @@
       plot.append(ui.laneList, over);
       ui.runLanes.append(plot, edges, ui.runText);
       ui.runBand.append(ui.runsMessage, ui.runLanes);
-      el.append(ui.runBand, ...buildEarlier());
+      el.append(ui.runBand, ...buildCompare(), ...buildEarlier());
       return el;
     }
 
@@ -1200,6 +1295,16 @@
         earlierKeys: [],
         runTexts: new Map(),
         runsSentence: RUNS_SENTENCE,
+        // What the comparison shows; null: there is none. Its radio buttons and the
+        // figures they are for, its tables by model, its sentences, the runs of each
+        // configuration by its key, and how many parts for an opened one were built.
+        compared: null,
+        compareButtons: [],
+        compareNames: "",
+        comparedModels: new Map(),
+        sentences: new Map(),
+        comparedRuns: new Map(),
+        openedCount: 0,
         // What the open question about the switch would set it to.
         askedQuiet: null,
         error: "",
@@ -1377,6 +1482,9 @@
       const serverEnlarged = enlarged !== null && data.isServerPanel(data.panelForSeries(enlarged));
       ui.tileRow.hidden = none || enlarged !== null;
       ui.holders.hidden = ui.tileRow.hidden || ui.rows.size === 0;
+      ui.compareToggle.hidden = ui.compared === null;
+      ui.compareToggle.setAttribute("aria-expanded", String(compareOpen));
+      ui.compare.hidden = ui.compareToggle.hidden || !compareOpen;
       ui.runsToggle.hidden = ui.earlierRows.size === 0;
       ui.runsToggle.setAttribute("aria-expanded", String(earlierOpen));
       ui.earlier.hidden = ui.runsToggle.hidden || !earlierOpen;
@@ -1658,20 +1766,27 @@
       return { rangeS: runsRangeS, fromS, toS: Math.max(chartsToS, presentS), old };
     }
 
-    function pointAtRun(el, key) {
-      const on = (type, note) =>
-        el.addEventListener(type, () => {
+    // Calls hover and focus with whether el is under the pointer and whether stop, which
+    // is el or a control in it, has the focus.
+    function pointAt(el, stop, hover, focus) {
+      const on = (target, type, note) =>
+        target.addEventListener(type, () => {
           note();
           drawRunMarks();
         });
-      on("mouseenter", () => (hoveredRun = key));
-      on("mouseleave", () => (hoveredRun = null));
-      on("focus", () => (focusedRun = key));
-      on("blur", () => (focusedRun = null));
+      on(el, "mouseenter", () => hover(true));
+      on(el, "mouseleave", () => hover(false));
+      on(stop, "focus", () => focus(true));
+      on(stop, "blur", () => focus(false));
+    }
+
+    function pointAtRun(el, key, stop = el) {
+      pointAt(el, stop, (on) => (hoveredRun = on ? key : null), (on) => (focusedRun = on ? key : null));
     }
 
     function drawRuns() {
       const focused = ui.runs.contains(doc.activeElement);
+      const inCompare = [ui.compareToggle, ui.compare].some((part) => part.contains(doc.activeElement));
       const answer = shownRuns();
       const drawn = answer ? { ...runRange(answer), cards: typeof mode === "number" ? [mode] : cards() } : null;
       ui.view.dataset.waitingRuns = String(answer !== null && runsRangeS !== rangeS);
@@ -1682,12 +1797,15 @@
         usage: data.tellsUsage(answer),
         tokens: data.tellsTokens(answer),
       });
+      drawCompare(drawn && data.compareRuns(answer, { figure: compareFigure, references, range: drawn }));
       drawHolderUsage();
       // Nothing says that the pointer or the focus left a run that is gone.
       if (!ui.runTexts.has(hoveredRun)) hoveredRun = null;
       if (!ui.runTexts.has(focusedRun)) focusedRun = null;
+      if (!ui.comparedRuns.has(hoveredConfiguration)) hoveredConfiguration = null;
+      if (!ui.comparedRuns.has(focusedConfiguration)) focusedConfiguration = null;
       drawPlaces();
-      if (focused) keepFocus();
+      if (focused) keepFocus(inCompare);
       drawRunMarks();
       drawRunCursor();
     }
@@ -1705,14 +1823,18 @@
     }
 
     // The keyboard was in this panel, and what it was on is gone or hidden: it
-    // goes to the line of earlier runs, or to the band when there is none.
-    function keepFocus() {
+    // goes to the line of the comparison when it was there, else to that of the
+    // earlier runs, or to the band when there is none.
+    function keepFocus(inCompare) {
       const at = doc.activeElement;
-      const hidden = [ui.runLanes, ui.runsToggle, ui.earlier, ui.moreRuns].some((part) => part.hidden && part.contains(at));
-      if (ui.runs.contains(at) && !hidden) return;
+      const opened = [...ui.comparedModels.values()].map((model) => model.opened.el);
+      const parts = [ui.runLanes, ui.compareToggle, ui.compare, ...opened, ui.runsToggle, ui.earlier, ui.moreRuns];
+      if (ui.runs.contains(at) && !parts.some((part) => part.hidden && part.contains(at))) return;
       // Not every browser says that the focus left an element that is removed.
       focusedRun = null;
-      (ui.runsToggle.hidden ? ui.runBand : ui.runsToggle).focus({ preventScroll: true });
+      focusedConfiguration = null;
+      const line = inCompare && !ui.compareToggle.hidden ? ui.compareToggle : ui.runsToggle;
+      (line.hidden ? ui.runBand : line).focus({ preventScroll: true });
     }
 
     // band null: there is no answer for this range.
@@ -1840,6 +1962,13 @@
       return row;
     }
 
+    function drawRunCards(row, held, name) {
+      const indexes = held.map(({ index }) => index).join();
+      if (indexes === row.shownCards) return;
+      row.shownCards = indexes;
+      row.cards.replaceChildren(...held.map((card) => cardName(name, card)));
+    }
+
     // truncated: older runs than these are not in the answer. usage, tokens:
     // whether the answer says what a run used and what its engine wrote.
     function drawEarlier(all, { truncated = false, usage = false, tokens = false }) {
@@ -1855,11 +1984,7 @@
       next.forEach((run, place) => {
         const row = rows[place];
         for (const part of ["who", "model", "started", "ended", "duration", "memory", ...USAGE_PARTS, ...TOKEN_PARTS]) write(row[part], run[part]);
-        const indexes = run.cards.map(({ index }) => index).join();
-        if (indexes !== row.shownCards) {
-          row.shownCards = indexes;
-          row.cards.replaceChildren(...run.cards.map((card) => cardName("earlier-card", card)));
-        }
+        drawRunCards(row, run.cards, "earlier-card");
         row.el.title = run.text;
         ui.runTexts.set(run.key, run.line);
       });
@@ -1876,6 +2001,141 @@
       });
       ui.runsSentence = usage ? `${RUNS_SENTENCE} ${USAGE_SENTENCE}` : RUNS_SENTENCE;
       ui.moreRuns.hidden = all.length <= next.length;
+    }
+
+    // compared: what data.compareRuns() answers; null: there is nothing to compare.
+    function drawCompare(compared) {
+      ui.compared = compared;
+      const models = compared?.models ?? [];
+      const all = models.flatMap(({ configurations }) => configurations);
+      ui.comparedRuns = new Map(all.map(({ key, runKeys }) => [key, runKeys]));
+      if (!compared) return;
+      write(ui.compareToggleText, compared.line);
+      drawCompareChoice(compared);
+      const figure = compared.choices.find(({ name }) => name === compared.figure).label;
+      const shown = arrange(ui.compareModels, ui.comparedModels, models.map(({ model }) => model), buildComparedModel);
+      models.forEach((model, place) => drawComparedModel(shown[place], model, figure));
+      const { sentences } = compared;
+      const lines = arrange(ui.compareSentences, ui.sentences, [...sentences.keys()], () => ({ el: element("p", "compare-sentence") }));
+      sentences.forEach((text, place) => write(lines[place].el, text));
+      ui.compareChoice.hidden = models.length === 0;
+    }
+
+    // Other buttons only when there are other figures to choose from.
+    function drawCompareChoice({ figure, choices }) {
+      const names = choices.map(({ name }) => name).join();
+      if (names !== ui.compareNames) {
+        const choose = (name) => {
+          compareFigure = name;
+          drawRuns();
+        };
+        const radios = buildRadios(
+          "compare-choices",
+          "compare-choice",
+          "What is compared",
+          choices.map(({ name, label }) => ({ label, choose: () => choose(name) })),
+        );
+        ui.compareNames = names;
+        ui.compareButtons = radios.buttons;
+        ui.compareChoice.replaceChildren(radios.el);
+      }
+      choices.forEach(({ name }, place) => markRadio(ui.compareButtons[place], name === figure));
+    }
+
+    function drawComparedModel(shown, { scale, configurations }, figure) {
+      drawScaleEnds(shown.scale, scale);
+      const rows = arrange(shown.list, shown.rows, configurations.map(({ key }) => key), (key) => buildConfiguration(key, shown.opened.el.id));
+      configurations.forEach((configuration, place) => {
+        const row = rows[place];
+        for (const part of ["runs", "middle", "range", "against"]) write(row[part], configuration[part]);
+        write(row.spreadText, configuration.spread);
+        write(row.apart, configuration.apart);
+        write(row.name, configuration.label);
+        row.name.title = configuration.title;
+        row.name.setAttribute("aria-expanded", String(configuration.key === openedConfiguration));
+        drawStrip(row, configuration.strip, scale);
+      });
+      const opened = configurations.find(({ key }) => key === openedConfiguration);
+      shown.opened.el.hidden = !opened;
+      if (opened) drawOpened(shown.opened, opened, figure);
+    }
+
+    function drawScaleEnds({ el, ends }, scale) {
+      el.hidden = scale === null;
+      ends.forEach((end, place) => write(end, scale?.[place] ?? ""));
+    }
+
+    function buildConfiguration(key, openedId) {
+      const row = buildRow("compare-row", "compare", COMPARE_COLUMNS, { focusable: false });
+      row.name = button("compare-name", "", () => {
+        openedConfiguration = openedConfiguration === key ? null : key;
+        drawRuns();
+      });
+      row.name.setAttribute("aria-controls", openedId);
+      row.who.append(row.name);
+      row.spreadText = element("span", "compare-spread-text");
+      row.apart = element("span", "compare-apart");
+      row.spread.append(row.spreadText, row.apart);
+      row.strip.setAttribute("aria-hidden", "true");
+      row.track = element("span", "compare-track");
+      row.bar = element("span", "compare-bar");
+      row.mark = element("span", "compare-mark");
+      row.dotList = element("span", "compare-dots");
+      row.dots = new Map();
+      row.track.append(row.bar, row.mark, row.dotList);
+      // For the narrow window's cards, which show no head.
+      row.scale = buildScaleEnds();
+      row.strip.append(row.track, row.scale.el);
+      const set = (on) => (on ? key : null);
+      pointAt(row.el, row.name, (on) => (hoveredConfiguration = set(on)), (on) => (focusedConfiguration = set(on)));
+      return row;
+    }
+
+    // strip: null when no run counts.
+    function drawStrip(row, strip, scale) {
+      row.track.hidden = strip === null;
+      drawScaleEnds(row.scale, strip && scale);
+      if (!strip) return;
+      row.bar.style.left = `${strip.left}%`;
+      row.bar.style.width = `${strip.width}%`;
+      row.mark.style.left = `${strip.middle}%`;
+      const dots = arrange(row.dotList, row.dots, strip.dots.map(({ key }) => key), () => ({ el: element("span", "compare-dot") }));
+      strip.dots.forEach(({ left, apart }, place) => {
+        dots[place].el.style.left = `${left}%`;
+        dots[place].el.dataset.apart = String(apart);
+      });
+    }
+
+    function drawOpened(shown, { label, settings, isReference, list }, figure) {
+      shown.el.setAttribute("aria-label", label);
+      shown.table.setAttribute("aria-label", `Runs of ${label}`);
+      write(shown.title, label);
+      drawHolderSettings(shown, settings);
+      shown.none.hidden = settings.length > 0;
+      // It stays in place, and so does the keyboard that pressed it.
+      write(shown.reference, isReference ? "This is the reference" : "Compare against this");
+      shown.reference.setAttribute("aria-disabled", String(isReference));
+      write(shown.heads.figure, figure);
+      const rows = arrange(shown.list, shown.rows, list.map(({ key }) => key), buildComparedRun);
+      list.forEach((run, place) => {
+        const row = rows[place];
+        write(row.open, run.started);
+        row.open.title = run.text;
+        for (const part of ["figure", "steady", "said"]) write(row[part], run[part]);
+        row.said.hidden = run.said === "";
+        row.figure.dataset.label = figure;
+        drawRunCards(row, run.cards, "compared-card");
+        ui.runTexts.set(run.key, run.text);
+      });
+    }
+
+    function buildComparedRun(key) {
+      const row = buildRow("compared-run", "compared", COMPARED_COLUMNS, { focusable: false });
+      row.open = button("compared-open", "", () => selectRun(row.open, key));
+      row.started.append(row.open);
+      row.shownCards = "";
+      pointAtRun(row.el, key, row.open);
+      return row;
     }
 
     function showMoreRuns() {
@@ -1908,13 +2168,29 @@
       else if (below > 0) ui.view.scrollTop += below + REVEAL_MARGIN_PX;
     }
 
-    // A run is one thing on all its lanes and in the table. What it is stands
+    // The runs to light: the one that is pointed at, or all of a configuration. The
+    // pointer goes before the focus.
+    function pointedRuns() {
+      if (hoveredRun !== null) return [hoveredRun];
+      if (hoveredConfiguration !== null) return ui.comparedRuns.get(hoveredConfiguration);
+      if (focusedRun !== null) return [focusedRun];
+      return ui.comparedRuns.get(focusedConfiguration) ?? [];
+    }
+
+    // A run is one thing on all its lanes and in the tables. What it is stands
     // below the lanes too: a title shows neither to the keyboard nor to a finger.
+    // Of a configuration nothing is said there: more lines would move its row away
+    // from the pointer.
     function drawRunMarks() {
-      const pointedRun = hoveredRun ?? focusedRun;
-      const lists = [ui.earlierRows, ...[...ui.lanes.values()].map(({ segments }) => segments)];
+      const pointed = pointedRuns();
+      const pointedRun = hoveredRun ?? (hoveredConfiguration === null ? focusedRun : null);
+      const lists = [
+        ui.earlierRows,
+        ...[...ui.lanes.values()].map(({ segments }) => segments),
+        ...[...ui.comparedModels.values()].map(({ opened }) => opened.rows),
+      ];
       for (const list of lists) {
-        for (const [key, { el }] of list) el.dataset.lit = String(key === pointedRun);
+        for (const [key, { el }] of list) el.dataset.lit = String(pointed.includes(key));
       }
       // That the runs are old counts for each of them.
       const failed = runsFailedRangeS === null ? "" : RUNS_FAILED_TEXT;

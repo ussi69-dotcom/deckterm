@@ -1888,6 +1888,350 @@ describe("runs over time", () => {
       expect(lit(rowsOf(page))).toEqual([false]);
     });
   });
+
+  describe("runs compared", () => {
+    const LAST_S = NOW_S - 60;
+    // The run that ended i times a minute before the last one: thirteen minutes long.
+    const trial = (i, value, overrides = {}) => {
+      const endedAtS = LAST_S - (20 - i) * 1200;
+      const firstSeenS = endedAtS - 780;
+      return ended({
+        id: `c:${i}`,
+        cards: [0, 1],
+        settings: [{ name: "max-num-seqs", value: "128" }],
+        firstSeenS,
+        lastSeenS: endedAtS - 5,
+        endedAtS,
+        steady: {
+          fromS: firstSeenS + 180, toS: firstSeenS + 720, utilPercent: 90, powerW: value, hottestC: 70,
+          coveredS: 540, tokensOutPerS: null, tokensCoveredS: null,
+        },
+        ...overrides,
+      });
+    };
+    const variant = { settings: [{ name: "max-num-seqs", value: "256" }] };
+    const withTokens = (run, tokensOutPerS) => ({ ...run, steady: { ...run.steady, tokensOutPerS, tokensCoveredS: 540 } });
+    // Two configurations, mixed in time.
+    const MIXED = [trial(0, 1000), trial(1, 1100, variant), trial(2, 1010), trial(3, 1120, variant), trial(4, 1020)];
+    const [REFERENCE, VARIANT] = ["vLLM · 2 cards · max-num-seqs 128", "vLLM · 2 cards · max-num-seqs 256"];
+
+    const comparing = async (runs, options) => {
+      const page = withRuns(runs, options);
+      await page.open();
+      return page;
+    };
+    const line = ({ one }) => (one("compare-toggle").hidden ? null : one("compare-toggle-text").textContent);
+    const opened = async (runs, options) => {
+      const page = await comparing(runs, options);
+      await page.click(page.one("compare-toggle"));
+      return page;
+    };
+    const names = ({ all }) => all("compare-name");
+    const part = (row, name) => row.children.find((cell) => cell.dataset.part === name);
+    const row = ({ all }, place) => ["who", "runs", "middle", "range", "spread", "against"].map((name) => part(all("compare-row")[place], name).textContent);
+    const choices = ({ all }) => all("compare-choice").map((el) => [el.textContent, el.getAttribute("aria-checked")]);
+    const choose = (page, label) => page.click(page.all("compare-choice").find((el) => el.textContent === label));
+    const detail = ({ all }) => all("compared").filter(({ hidden }) => !hidden);
+    const runButtons = (page) => detail(page).flatMap((el) => el.find("host-monitor-compared-open"));
+    const litKeys = (page) => lit(segments(page, 0));
+
+    describe("the line", () => {
+      test("between the band and the earlier runs, closed until it is pressed", async () => {
+        const page = await comparing(MIXED);
+        const names = page.one("runs").children.map((el) => el.className.replace("host-monitor-", ""));
+        expect(names).toEqual(["runs-header", "run-band", "compare-toggle", "compare", "runs-toggle", "earlier"]);
+        const toggle = page.one("compare-toggle");
+        const seen = () => [line(page), toggle.getAttribute("aria-expanded"), page.one("compare").hidden];
+        expect(seen()).toEqual(["Runs compared (2 configurations)", "false", true]);
+        expect([toggle.tagName, toggle.getAttribute("aria-controls")]).toEqual(["button", page.one("compare").id]);
+        await page.click(toggle);
+        expect(seen()).toEqual(["Runs compared (2 configurations)", "true", false]);
+        await page.advance(15_000);
+        expect(seen()[2]).toBe(false);
+        await page.click(toggle);
+        expect(seen()[2]).toBe(true);
+      });
+
+      test("not there from an older server, without a known engine, or before an answer", async () => {
+        const pages = [
+          await comparing([ended()]),
+          await comparing([trial(0, 1000, { engine: null })]),
+          await comparing(() => new Promise(() => {})),
+          await comparing(() => reply(500, {})),
+        ];
+        for (const page of pages) expect([line(page), page.one("compare").hidden]).toEqual([null, true]);
+      });
+
+      test("a range without such runs has no line, and what was open stays open for the next", async () => {
+        const page = await opened((rangeS) => runsReply(rangeS, rangeS === 300 ? [] : MIXED));
+        await page.click(names(page)[1]);
+        await page.click(page.rangeButton("5 min"));
+        expect([line(page), page.one("compare").hidden]).toEqual([null, true]);
+        await page.click(page.rangeButton("1 h"));
+        expect([line(page), page.one("compare").hidden, detail(page).length]).toEqual(["Runs compared (2 configurations)", false, 1]);
+      });
+
+      test("a request that fails leaves the last answer of the range", async () => {
+        const page = await opened((rangeS, count) => (count === 1 ? runsReply(rangeS, MIXED) : reply(500, {})));
+        await page.advance(30_000);
+        expect([line(page), names(page).length]).toEqual(["Runs compared (2 configurations)", 2]);
+      });
+    });
+
+    describe("the tables", () => {
+      test("one per model, with the model in its name", async () => {
+        const page = await opened([...MIXED, trial(5, 900, { model: "example-org/other" })]);
+        const tables = page.all("compare-table");
+        expect(tables.map((el) => [el.getAttribute("role"), el.getAttribute("aria-label")])).toEqual([
+          ["table", "Runs compared, example-org/example-model-70b"],
+          ["table", "Runs compared, example-org/other"],
+        ]);
+        expect(page.all("compare-model-name").map((el) => el.textContent)).toEqual(["example-org/example-model-70b", "example-org/other"]);
+      });
+
+      test("a row per configuration, in words", async () => {
+        const page = await opened(MIXED);
+        expect(page.all("compare-cell").slice(0, 6).map((el) => el.textContent)).toEqual([
+          "Configuration", "Runs", "Middle", "Lowest to highest", "Spread", "Against the reference",
+        ]);
+        expect(row(page, 0)).toEqual([REFERENCE, "3", "1,010 W", "1,000 to 1,020 W", "2.0 %", "reference"]);
+        expect(row(page, 1)).toEqual([VARIANT, "2", "1,110 W", "1,100 to 1,120 W", "1.8 %", "+9.9 %, too few runs to say more"]);
+        expect(names(page)[0].title).toBe("vLLM · example-org/example-model-70b · 2 cards · max-num-seqs 128");
+      });
+
+      test("the strip: a dot per run on the table's one scale, whose ends are in the head", async () => {
+        const page = await opened(MIXED);
+        const head = page.all("compare-cell")[6];
+        expect(head.find("host-monitor-compare-end").map((el) => el.textContent)).toEqual(["1,000 W", "1,120 W"]);
+        const strips = page.all("compare-strip");
+        // The cells say the same in words.
+        for (const el of [head, ...strips]) expect(el.getAttribute("aria-hidden")).toBe("true");
+        const dots = strips.map((el) => el.find("host-monitor-compare-dot"));
+        expect(dots.map((list) => list.length)).toEqual([3, 2]);
+        expect(dots[1].map(({ style }) => style.left)).toEqual(["83.333%", "100%"]);
+        const [bar] = strips[1].find("host-monitor-compare-bar");
+        expect([bar.style.left, bar.style.width]).toEqual(["83.333%", "16.667%"]);
+        expect(strips[1].find("host-monitor-compare-mark")[0].style.left).toBe("91.667%");
+      });
+
+      test("a run apart is a ring, and a word beside the spread", async () => {
+        const page = await opened([1000, 1001, 1002, 1003, 1200].map((value, i) => trial(i, value)));
+        expect(page.all("compare-dot").map(({ dataset }) => dataset.apart)).toEqual(["false", "false", "false", "false", "true"]);
+        expect(part(page.all("compare-row")[0], "spread").textContent).toBe("20.0 %highest run apart");
+      });
+
+      test("without a run that counts there is no strip", async () => {
+        const page = await opened([trial(0, 1000, { steady: null })]);
+        expect(row(page, 0).slice(1)).toEqual(["0 of 1", "n/a", "n/a", "n/a", "reference; no run counts: no steady part"]);
+        expect(page.one("compare-track").hidden).toBe(true);
+        expect(page.all("compare-cell")[6].find("host-monitor-compare-end").map((el) => el.textContent)).toEqual(["", ""]);
+      });
+
+      test("the sentences stand below", async () => {
+        const page = await opened(MIXED);
+        const told = page.all("compare-sentence").map((el) => el.textContent);
+        expect(told.some((text) => text.startsWith("The runs show what was measured, not what is certain"))).toBe(true);
+        expect(told.some((text) => text.includes("Other flags, environment variables"))).toBe(true);
+      });
+
+      test("a new answer keeps the rows and changes only their text", async () => {
+        const page = await opened((rangeS, count) => runsReply(rangeS, count === 1 ? MIXED : [...MIXED, trial(5, 1130, variant)]));
+        const before = page.all("compare-row");
+        await page.advance(15_000);
+        expect(page.all("compare-row").every((el, i) => el === before[i])).toBe(true);
+        expect(row(page, 1).slice(1, 3)).toEqual(["3", "1,120 W"]);
+      });
+    });
+
+    describe("the choice of the figure", () => {
+      const both = MIXED.map((run, i) => withTokens(run, 1800 + i));
+
+      test("tokens first where there are any; the arrow keys go through them", async () => {
+        const page = await opened(both);
+        expect(choices(page)).toEqual([
+          ["Tokens per second", "true"], ["Tokens per Wh", "false"], ["Mean power", "false"], ["Busy", "false"], ["Hottest", "false"],
+        ]);
+        expect(page.one("compare-choices").getAttribute("role")).toBe("radiogroup");
+        expect(row(page, 0)[2]).toBe("1,802/s");
+        const [first] = page.all("compare-choice");
+        first.focus();
+        first.fire("keydown", { key: "ArrowLeft" });
+        expect(page.doc.activeElement.textContent).toBe("Hottest");
+        expect(page.all("compare-choice").map(({ tabIndex }) => tabIndex)).toEqual([-1, -1, -1, -1, 0]);
+        expect(row(page, 0)[2]).toBe("70 °C");
+        // It stays with the next answer.
+        await page.advance(15_000);
+        expect(choices(page)[4]).toEqual(["Hottest", "true"]);
+        expect(page.doc.activeElement).toBe(page.all("compare-choice")[4]);
+      });
+
+      test("without the engines' figures three are left; one that goes gives the focus to the line", async () => {
+        const page = await opened((rangeS, count) => runsReply(rangeS, count === 1 ? both : MIXED));
+        await choose(page, "Tokens per Wh");
+        page.all("compare-choice")[1].focus();
+        await page.advance(15_000);
+        expect(choices(page)).toEqual([["Mean power", "true"], ["Busy", "false"], ["Hottest", "false"]]);
+        expect(page.doc.activeElement).toBe(page.one("compare-toggle"));
+      });
+    });
+
+    describe("an opened configuration", () => {
+      test("its settings and its runs, the oldest first, one configuration at a time", async () => {
+        const page = await opened(MIXED);
+        const [first, second] = names(page);
+        expect([first.tagName, first.getAttribute("aria-expanded"), detail(page)]).toEqual(["button", "false", []]);
+        await page.click(second);
+        expect([first, second].map((el) => el.getAttribute("aria-expanded"))).toEqual(["false", "true"]);
+        const [shown] = detail(page);
+        expect(second.getAttribute("aria-controls")).toBe(shown.id);
+        expect(shown.getAttribute("aria-label")).toBe(VARIANT);
+        expect(shown.find("host-monitor-holder-setting").map(({ title }) => title)).toEqual(["max-num-seqs 256"]);
+        const rows = shown.find("host-monitor-compared-run");
+        expect(rows.map((el) => [part(el, "cards"), part(el, "figure")].map(({ textContent }) => textContent))).toEqual([
+          ["●GPU 0■GPU 1", "1,100 W"], ["●GPU 0■GPU 1", "1,120 W"],
+        ]);
+        expect(part(rows[0], "steady").textContent).toStartWith("9 of 13 min, ");
+        expect(shown.find("host-monitor-compared-cell").map((el) => el.textContent)).toEqual(["Started", "Cards", "Mean power", "Steady part", "Remarks"]);
+        await page.click(first);
+        expect(detail(page).map((el) => el.getAttribute("aria-label"))).toEqual([REFERENCE]);
+        await page.click(first);
+        expect(detail(page)).toEqual([]);
+      });
+
+      test("what is to be said of a run, and that no settings were recorded", async () => {
+        const page = await opened([trial(0, 1000, { settings: [], beganUnseen: true }), trial(1, null, { settings: [], steady: null })]);
+        await page.click(names(page)[0]);
+        const [shown] = detail(page);
+        expect(shown.find("host-monitor-compared-run").map((el) => part(el, "said").textContent)).toEqual([
+          "beginning not seen", "not counted: no steady part",
+        ]);
+        expect(shown.find("host-monitor-compared-none")[0].hidden).toBe(false);
+      });
+
+      test("another reference: the others are told against it, until the page is loaded anew", async () => {
+        const page = await opened(MIXED);
+        await page.click(names(page)[1]);
+        const press = () => detail(page)[0].find("host-monitor-compared-reference")[0];
+        expect([press().textContent, press().getAttribute("aria-disabled")]).toEqual(["Compare against this", "false"]);
+        press().focus();
+        await page.click(press());
+        // The keyboard stays where it was.
+        expect(page.doc.activeElement).toBe(press());
+        expect([press().textContent, press().getAttribute("aria-disabled")]).toEqual(["This is the reference", "true"]);
+        expect([row(page, 0)[5], row(page, 1)[5]]).toEqual(["−9.0 %, too few runs to say more", "reference"]);
+        page.view.close();
+        await page.open();
+        expect(row(page, 1)[5]).toBe("reference");
+      });
+
+      test("a new answer moves neither the focus nor what is open", async () => {
+        const page = await opened((rangeS, count) => runsReply(rangeS, count === 1 ? MIXED : [trial(-1, 990, variant), ...MIXED]));
+        await page.click(names(page)[1]);
+        const button = runButtons(page)[1];
+        button.focus();
+        await page.advance(15_000);
+        // It has the oldest run now, and stands first.
+        expect(names(page).map((el) => [el.textContent, el.getAttribute("aria-expanded")])).toEqual([[VARIANT, "true"], [REFERENCE, "false"]]);
+        expect(runButtons(page)).toHaveLength(3);
+        expect(page.doc.activeElement).toBe(button);
+        expect(runButtons(page)[2]).toBe(button);
+      });
+
+      test("when what had the focus goes, the line takes it", async () => {
+        const leaving = async (focus, next) => {
+          const page = await opened((rangeS, count) => runsReply(rangeS, count === 1 ? MIXED : next));
+          await page.click(names(page)[1]);
+          focus(page).focus();
+          await page.advance(15_000);
+          return page;
+        };
+        const without = MIXED.filter((_, i) => i % 2 === 0);
+        for (const focus of [(page) => names(page)[1], (page) => runButtons(page)[0], (page) => detail(page)[0].find("host-monitor-compared-reference")[0]]) {
+          const page = await leaving(focus, without);
+          expect(page.doc.activeElement).toBe(page.one("compare-toggle"));
+        }
+        // And where the line goes too, the one of the earlier runs, or the band.
+        const old = await leaving((page) => names(page)[1], [ended()]);
+        expect(old.doc.activeElement).toBe(old.one("runs-toggle"));
+        const none = await leaving((page) => names(page)[1], []);
+        expect(none.doc.activeElement).toBe(none.one("run-band"));
+      });
+    });
+
+    describe("from a configuration to its runs", () => {
+      const DAY = "24 h";
+      const day = async () => {
+        const page = await opened(MIXED);
+        await page.click(page.rangeButton(DAY));
+        await openList(page);
+        return page;
+      };
+
+      test("a row that is pointed at, or a name with the focus, lights all its runs", async () => {
+        const page = await day();
+        const [first, second] = page.all("compare-row");
+        const sentence = page.one("run-text").textContent;
+        const seen = () => [litKeys(page), lit(segments(page, 1)), lit(rowsOf(page))];
+        const none = [0, 1, 2].map(() => [false, false, false, false, false]);
+        expect(seen()).toEqual(none);
+        second.fire("mouseenter", {}, false);
+        const variants = [false, true, false, true, false];
+        expect(seen()).toEqual([variants, variants, variants]);
+        // It says nothing under the band, which would move the row away from the pointer.
+        expect(page.one("run-text").textContent).toBe(sentence);
+        await page.advance(60_000);
+        expect(litKeys(page)).toEqual(variants);
+        names(page)[0].focus();
+        expect(litKeys(page)).toEqual(variants);
+        second.fire("mouseleave", {}, false);
+        expect(litKeys(page)).toEqual([true, false, true, false, true]);
+        names(page)[0].fire("blur", {}, false);
+        expect(seen()).toEqual(none);
+        expect(first.tabIndex).toBeUndefined();
+      });
+
+      test("a run of the opened one is lit alone, and points both ways", async () => {
+        const page = await day();
+        await page.click(names(page)[1]);
+        const rows = detail(page)[0].find("host-monitor-compared-run");
+        rows[1].fire("mouseenter", {}, false);
+        expect(litKeys(page)).toEqual([false, false, false, true, false]);
+        expect(page.one("run-text").textContent).toBe(segments(page, 0)[3].title);
+        rows[1].fire("mouseleave", {}, false);
+        segments(page, 0)[1].fire("mouseenter");
+        expect(lit(rows)).toEqual([true, false]);
+      });
+
+      test("choosing a run opens the earlier runs at its row and lights its segment", async () => {
+        const page = await comparing([...MIXED, ...manyEnded(12)]);
+        await page.click(page.rangeButton(DAY));
+        await page.click(page.one("compare-toggle"));
+        await page.click(names(page)[1]);
+        page.one("view").rect = { top: 0, bottom: 600 };
+        const [button] = runButtons(page);
+        expect(listOpen(page)).toBe(false);
+        await page.click(button);
+        expect(listOpen(page)).toBe(true);
+        expect(page.doc.activeElement).toBe(button);
+        // The oldest but one of seventeen.
+        expect(lit(rowsOf(page)).indexOf(true)).toBe(15);
+        expect(litKeys(page)).toEqual([false, true, false, false, false]);
+      });
+
+      test("one card chosen above changes the band and not the comparison", async () => {
+        const page = await opened([...MIXED, trial(5, 1000, { cards: [0] })]);
+        const before = [line(page), row(page, 0), row(page, 2)];
+        await page.click(page.all("tile")[1]);
+        expect([line(page), row(page, 0), row(page, 2)]).toEqual(before);
+        await page.click(names(page)[2]);
+        // Also a run that is in none of the lanes can be pointed at.
+        const [button] = runButtons(page);
+        button.focus();
+        await page.advance(15_000);
+        expect(page.one("run-text").textContent).toStartWith("vLLM · example-org/example-model-70b on GPU 0.");
+      });
+    });
+  });
 });
 
 describe("ranges and the cursor", () => {

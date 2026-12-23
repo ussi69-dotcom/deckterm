@@ -16,6 +16,8 @@ import {
   chunk,
   keysFor,
   clockText,
+  compareRuns,
+  configurationKey,
   energyEdges,
   energyPanel,
   concernText,
@@ -2557,5 +2559,447 @@ describe("energy over time", () => {
       expect([listed.value, listed.note, texts(listed)]).toEqual([alone.value, alone.note, texts(alone)]);
       expect([listed.cards.length, alone.cards.length]).toEqual([1, 0]);
     });
+  });
+});
+
+describe("runs compared", () => {
+  const MIN = 60;
+  const BASE_S = at(8, 0);
+  const DAY = { rangeS: 6 * 3600, fromS: BASE_S, toS: TO_S };
+  const setting = (name, value) => ({ name, value });
+  // Nine steady minutes, with the figures of a run on two cards.
+  const steadyFrom = (firstSeenS, overrides = {}) => ({
+    fromS: firstSeenS + 3 * MIN,
+    toS: firstSeenS + 12 * MIN,
+    utilPercent: 90,
+    powerW: 1000,
+    hottestC: 70,
+    coveredS: 9 * MIN,
+    tokensOutPerS: null,
+    tokensCoveredS: null,
+    ...overrides,
+  });
+  // The run that began i times 20 minutes after eight: thirteen minutes on two cards.
+  const trial = (i, steady = {}, overrides = {}) => {
+    const firstSeenS = BASE_S + i * 20 * MIN;
+    return run({
+      id: `c:${i}`,
+      cards: [0, 1],
+      settings: [setting("max-num-seqs", "128"), setting("port", String(8000 + i))],
+      firstSeenS,
+      lastSeenS: firstSeenS + 13 * MIN - 5,
+      endedAtS: firstSeenS + 13 * MIN,
+      steady: steady && steadyFrom(firstSeenS, steady),
+      ...overrides,
+    });
+  };
+  const other = { settings: [setting("max-num-seqs", "256"), setting("port", "8000")] };
+  const tokens = (tokensOutPerS, more = {}) => ({ tokensOutPerS, tokensCoveredS: 9 * MIN, ...more });
+  const compare = (runs, { figure = null, references = new Map(), range = DAY, ...overrides } = {}) =>
+    compareRuns(answerOf(runs, { fromS: range.fromS, toS: range.toS, ...overrides }), { figure, references, range });
+  const configurations = (compared) => compared.models.flatMap((model) => model.configurations);
+  // One configuration whose runs have these figures of the kind.
+  const only = (field, values, options = {}) =>
+    configurations(compare(values.map((value, i) => trial(i, { [field]: value })), options))[0];
+
+  describe("the same configuration", () => {
+    const key = (overrides = {}) => configurationKey(trial(0, {}, overrides));
+
+    test("what splits: the engine, the model, a value, a setting that is not set, the number of cards", () => {
+      const settings = [setting("max-num-seqs", "128"), setting("dtype", "auto")];
+      const keys = [
+        key({ settings }),
+        key({ settings, engine: "SGLang" }),
+        key({ settings, model: "example-org/other" }),
+        key({ settings: [setting("max-num-seqs", "0128"), settings[1]] }),
+        key({ settings: [settings[0]] }),
+        key({ settings: [...settings, setting("served-model-name", "variant")] }),
+        key({ settings, cards: [0] }),
+      ];
+      expect(new Set(keys).size).toBe(keys.length);
+    });
+
+    test("what does not: the port, other cards, the container, the account, the order of the settings", () => {
+      const settings = [setting("max-num-seqs", "128"), setting("dtype", "auto")];
+      const same = [
+        { settings },
+        { settings: [settings[1], settings[0], setting("port", "9000")] },
+        { settings, cards: [2, 3] },
+        { settings, id: "c:else", container: "9999", account: "dev", program: "vllm" },
+        { settings, label: null },
+        { settings, label: " " },
+      ];
+      expect(new Set(same.map(key)).size).toBe(1);
+    });
+
+    test("a run's label is a part of it", () => {
+      expect(new Set([key(), key({ label: "variant a" }), key({ label: "variant b" })]).size).toBe(3);
+    });
+
+    test("none without a known engine and a known model", () => {
+      expect([key({ engine: null }), key({ model: null })]).toEqual([null, null]);
+      expect(typeof key()).toBe("string");
+    });
+  });
+
+  describe("whether there is anything to compare", () => {
+    test("not on a server that sends no steady part at all, nor without an answer", () => {
+      const old = trial(0);
+      delete old.steady;
+      expect(compare([old])).toBeNull();
+      expect(compareRuns(null, { figure: null, references: new Map(), range: DAY })).toBeNull();
+      expect(compare([trial(0, null)])).not.toBeNull();
+    });
+
+    test("only with an ended run of a known engine and model", () => {
+      const going = trial(3, null, { endedAtS: null });
+      expect(compare([going])).toBeNull();
+      expect(compare([trial(0, {}, { engine: null }), trial(1, {}, { model: null }), going])).toBeNull();
+      // One that has only begun is none yet.
+      expect(compare([trial(0), { ...going, ...other }]).line).toBe("Runs compared (1 configuration)");
+    });
+
+    test("the line says how many configurations there are", () => {
+      expect(compare([trial(0), trial(1)]).line).toBe("Runs compared (1 configuration)");
+      expect(compare([trial(0), trial(1, {}, other)]).line).toBe("Runs compared (2 configurations)");
+    });
+  });
+
+  describe("the names", () => {
+    const labels = (...runs) => configurations(compare(runs)).map(({ label }) => label);
+    const named = (settings, i) => trial(i, {}, { settings });
+
+    test("one table per model, the oldest first run first", () => {
+      const compared = compare([trial(2, {}, { model: "example-org/b" }), trial(1), trial(0, {}, { model: "example-org/b" })]);
+      expect(compared.models.map(({ model }) => model)).toEqual(["example-org/b", "example-org/example-model-70b"]);
+    });
+
+    test("engine and cards alone where no setting differs", () => {
+      expect(labels(trial(0), trial(1))).toEqual(["vLLM · 2 cards"]);
+      expect(labels(trial(0), trial(1, {}, { cards: [1] }))).toEqual(["vLLM · 2 cards", "vLLM · 1 card"]);
+    });
+
+    test("the setting that differs, and that it is not set", () => {
+      expect(labels(trial(0), trial(1, {}, other), trial(2, {}, { settings: [] }))).toEqual([
+        "vLLM · 2 cards · max-num-seqs 128",
+        "vLLM · 2 cards · max-num-seqs 256",
+        "vLLM · 2 cards · max-num-seqs not set",
+      ]);
+    });
+
+    test("at most three of them, then how many more; all are in the title", () => {
+      const five = (value) => ["a", "b", "c", "d", "e"].map((name) => setting(name, value));
+      const same = setting("dtype", "auto");
+      const [first] = configurations(compare([named([same, ...five("1")], 0), named([same, ...five("2")], 1)]));
+      expect(first.label).toBe("vLLM · 2 cards · a 1 · b 1 · c 1 and 2 more");
+      expect(first.title).toBe("vLLM · example-org/example-model-70b · 2 cards · dtype auto · a 1 · b 1 · c 1 · d 1 · e 1");
+      expect(first.settings).toEqual([same, ...five("1")]);
+    });
+
+    test("the settings of another engine are not told as not set", () => {
+      const llama = trial(1, {}, { engine: "llama.cpp", settings: [setting("ctx-size", "4096")] });
+      expect(labels(trial(0), llama)).toEqual(["vLLM · 2 cards", "llama.cpp · 2 cards"]);
+    });
+
+    test("the label of a run comes first, and the sentence names it", () => {
+      const compared = compare([trial(0), trial(1, {}, { label: "variant a" })]);
+      expect(configurations(compared).map(({ label }) => label)).toEqual(["vLLM · 2 cards", "variant a · vLLM · 2 cards"]);
+      expect(configurations(compared)[1].title).toStartWith("variant a · vLLM · ");
+      expect(compared.sentences.join(" ")).toContain("Runs are put together by label, engine, model, number of cards");
+    });
+  });
+
+  describe("the parts of one engine", () => {
+    const process = (i, card, overrides = {}) => trial(i, {}, { id: `p:${i}:${card}`, kind: "process", cards: [card], ...overrides });
+    const LEFT_OUT = "2 runs were left out: they ran at the same time with the same settings and look like parts of one engine.";
+
+    test("processes with the same key and port that overlap for more than half of the shorter one", () => {
+      const compared = compare([process(0, 0), process(0, 1), process(1, 0)]);
+      expect(configurations(compared).map(({ runs }) => runs)).toEqual(["1"]);
+      expect(compared.sentences).toContain(LEFT_OUT);
+    });
+
+    test("with nothing else to compare the line stays and says why", () => {
+      const compared = compare([process(0, 0), process(0, 1)]);
+      expect([compared.line, compared.models]).toEqual(["Runs compared (0 configurations)", []]);
+      expect(compared.sentences).toContain(LEFT_OUT);
+    });
+
+    test("not when they follow each other, have other ports or are containers", () => {
+      const half = process(0, 1, { firstSeenS: BASE_S + 6.5 * MIN, endedAtS: BASE_S + 19.5 * MIN });
+      const pairs = [
+        [process(0, 0), process(1, 1)],
+        [process(0, 0), half],
+        [process(0, 0), process(0, 1, { settings: [setting("max-num-seqs", "128"), setting("port", "9000")] })],
+        [process(0, 0), process(0, 1, { settings: [setting("max-num-seqs", "128")] })],
+        [process(0, 0), process(0, 1, { kind: "container" })],
+      ];
+      for (const pair of pairs) {
+        const compared = compare(pair);
+        expect(configurations(compared).map(({ runs }) => runs)).toEqual(["2"]);
+        expect(compared.sentences.join(" ")).not.toContain("left out");
+      }
+    });
+  });
+
+  describe("the figures", () => {
+    const names = (compared) => compared.choices.map(({ name }) => name);
+
+    test("tokens come first where a counted run has them", () => {
+      const compared = compare([trial(0, tokens(1840)), trial(1)]);
+      expect(compared.figure).toBe("tokens");
+      expect(compared.choices.map(({ label }) => label)).toEqual([
+        "Tokens per second", "Tokens per Wh", "Mean power", "Busy", "Hottest",
+      ]);
+      expect(compared.sentences.join(" ")).not.toContain("engines' own figures");
+    });
+
+    test("without the engines' figures the choices with tokens are missing, and why", () => {
+      const compared = compare([trial(0)], { figure: "tokens" });
+      expect([compared.figure, names(compared)]).toEqual(["power", ["power", "busy", "hottest"]]);
+      expect(compared.sentences).toContain(
+        "There are no tokens per second for these runs, because the engines' own figures were not read: power and busy share alone do not say which configuration is faster.",
+      );
+    });
+
+    test("tokens that no run counts with are offered, not shown first", () => {
+      const compared = compare([trial(0, tokens(1840, { tokensCoveredS: 60 }))]);
+      expect([compared.figure, names(compared)[0]]).toEqual(["power", "tokens"]);
+    });
+
+    test("each in its unit, and its differences in percent, points or degrees", () => {
+      const runs = [
+        trial(0, tokens(1800, { utilPercent: 86.6, hottestC: 70 })),
+        trial(1, tokens(1840, { utilPercent: 87.6, hottestC: 73 })),
+        trial(2, tokens(1881, { utilPercent: 88, hottestC: 71, powerW: 1100 })),
+      ];
+      const told = (figure) => {
+        const [{ middle, range, spread }] = configurations(compare(runs, { figure }));
+        return [middle, range, spread];
+      };
+      expect(told("tokens")).toEqual(["1,840/s", "1,800 to 1,881/s", "4.4 %"]);
+      expect(told("perWh")).toEqual(["6,480/Wh", "6,156 to 6,624/Wh", "7.2 %"]);
+      expect(told("power")).toEqual(["1,000 W", "1,000 to 1,100 W", "10.0 %"]);
+      expect(told("busy")).toEqual(["87.6%", "86.6 to 88%", "1.4 points"]);
+      expect(told("hottest")).toEqual(["71 °C", "70 to 73 °C", "3 °C"]);
+    });
+
+    test("small rates keep three digits", () => {
+      expect(only("powerW", [24.31, 24.52], { figure: "power" }).range).toBe("24.3 to 24.5 W");
+    });
+  });
+
+  describe("the statistics", () => {
+    const power = (values) => only("powerW", values);
+
+    test("one run has its value and no spread", () => {
+      const { runs, middle, range, spread, apart } = power([640]);
+      expect([runs, middle, range, spread, apart]).toEqual(["1", "640 W", "–", "one run", ""]);
+    });
+
+    test("the middle of two, five and eight runs is the median", () => {
+      expect(power([600, 700]).middle).toBe("650 W");
+      expect(power([600, 610, 620, 630, 900]).middle).toBe("620 W");
+      expect(power([600, 610, 620, 630, 640, 650, 660, 900]).middle).toBe("635 W");
+    });
+
+    test("a middle of 0 has no spread in percent; null beside 0 does not count", () => {
+      const { runs, middle, spread, apart } = power([0, 0, null, 0, 0, 5]);
+      expect([runs, middle, spread, apart]).toEqual(["5 of 6", "0 W", "n/a", ""]);
+      expect(only("utilPercent", [0, 0, 5], { figure: "busy" }).spread).toBe("5 points");
+    });
+
+    describe("one run apart", () => {
+      test("at either end, by at least two thirds of the whole", () => {
+        expect(power([1000, 1001, 1002, 1010, 1100]).apart).toBe("highest run apart");
+        expect(power([900, 1000, 1001, 1002, 1010]).apart).toBe("lowest run apart");
+        expect(power([1000, 1010, 1020, 1030, 1090]).apart).toBe("highest run apart");
+        expect(power([1000, 1010, 1020, 1031, 1090]).apart).toBe("");
+      });
+
+      test("it is still counted, and said at the run", () => {
+        const told = power([1000, 1001, 900, 1002, 1010]);
+        expect([told.runs, told.range]).toEqual(["5", "900 to 1,010 W"]);
+        expect(told.list.map(({ said }) => said)).toEqual(["", "", "apart", "", ""]);
+        expect(told.strip.dots.map(({ apart }) => apart)).toEqual([false, false, true, false, false]);
+      });
+
+      test("not with four runs, nor with a spread under 2", () => {
+        expect(power([1000, 1001, 1002, 1100]).apart).toBe("");
+        expect(power([1000, 1000, 1000, 1000, 1019]).apart).toBe("");
+        expect(only("hottestC", [70, 70, 70, 70, 71], { figure: "hottest" }).apart).toBe("");
+        expect(only("hottestC", [70, 70, 70, 70, 72], { figure: "hottest" }).apart).toBe("highest run apart");
+      });
+
+      test("a few runs far from each other are none", () => {
+        expect(power([1, 2, 3, 100, 200]).apart).toBe("");
+      });
+    });
+
+    test("the strips of a table have one scale, whose ends are told", () => {
+      const compared = compare([trial(0, { powerW: 600 }), trial(1, { powerW: 700 }), trial(2, { powerW: 800 }, other), trial(3, { powerW: 1000 }, other)]);
+      const [{ scale }] = compared.models;
+      const [first, second] = configurations(compared).map(({ strip }) => strip);
+      expect(scale).toEqual(["600 W", "1,000 W"]);
+      expect(first).toMatchObject({ left: 0, width: 25, middle: 12.5 });
+      expect(second).toMatchObject({ left: 50, width: 50, middle: 75 });
+      expect(second.dots.map(({ left }) => left)).toEqual([50, 100]);
+    });
+
+    test("runs that are all the same stand in the middle of their strip", () => {
+      const compared = compare([trial(0), trial(1)]);
+      expect(compared.models[0].scale).toEqual(["1,000 W", "1,000 W"]);
+      expect(configurations(compared)[0].strip).toMatchObject({ left: 50, width: 0, middle: 50 });
+      expect(configurations(compared)[0].range).toBe("1,000 W");
+    });
+  });
+
+  describe("which runs count", () => {
+    const told = (runs, options) => configurations(compare(runs, options))[0];
+
+    test("one that is still going does not, and is not in \"of\" either", () => {
+      const going = trial(1, null, { endedAtS: null });
+      const { runs, list } = told([trial(0), going]);
+      expect(runs).toBe("1");
+      expect(list.map(({ said, figure, steady }) => [said, figure, steady])).toEqual([
+        ["", "1,000 W", "9 of 13 min, 08:03 to 08:12"],
+        ["not counted: still running", "n/a", "n/a"],
+      ]);
+      // While nothing is read nobody knows that.
+      const unread = told([trial(0), going], { unknown: [{ fromS: TO_S - 60, toS: TO_S }] });
+      expect(unread.list[1].said).toBe("not counted: no end seen yet");
+    });
+
+    test("one without a steady part does not", () => {
+      const { runs, list } = told([trial(0), trial(1, null)]);
+      expect(runs).toBe("1 of 2");
+      expect([list[1].said, list[1].figure, list[1].steady]).toEqual(["not counted: no steady part", "n/a", "none"]);
+    });
+
+    test("from nine tenths of the steady part on, by the figure's own readings", () => {
+      const read = (figure, more) => told([trial(0, tokens(1840, more))], { figure });
+      expect(read("power", { coveredS: 486 }).runs).toBe("1");
+      expect(read("power", { coveredS: 485 }).runs).toBe("0 of 1");
+      expect(read("power", { coveredS: 300 }).list[0].said).toBe("not counted: read for 5 of 9 min");
+      expect(read("power", { tokensCoveredS: 300 }).runs).toBe("1");
+      expect(read("tokens", { coveredS: 300 }).runs).toBe("1");
+      expect(read("tokens", { tokensCoveredS: 300 }).list[0].said).toBe("not counted: read for 5 of 9 min");
+      for (const field of ["coveredS", "tokensCoveredS"]) {
+        expect(read("perWh", { [field]: 300 }).list[0].said).toBe("not counted: read for 5 of 9 min");
+      }
+    });
+
+    test("a figure that is not known is n/a, never 0", () => {
+      const { runs, middle, range, spread, against, strip, list } = told([trial(0, { powerW: null })]);
+      expect([runs, middle, range, spread, strip]).toEqual(["0 of 1", "n/a", "n/a", "n/a", null]);
+      expect(against).toBe("reference; no run counts: figure not known");
+      expect([list[0].figure, list[0].said]).toEqual(["n/a", "not counted: figure not known"]);
+      expect(told([trial(0, tokens(1840, { powerW: 0 }))], { figure: "perWh" }).middle).toBe("n/a");
+    });
+
+    test("a beginning or an end nobody saw counts and is said", () => {
+      const { runs, list } = told([trial(0, {}, { beganUnseen: true }), trial(1, {}, { endedUnseen: true })]);
+      expect(runs).toBe("2");
+      expect(list.map(({ said }) => said)).toEqual(["beginning not seen", "end not seen"]);
+      expect(list[0].started).toBe("before 08:00");
+    });
+
+    test("a card shared during the steady part counts and is said, one shared before it is not", () => {
+      const beside = (fromMin, toMin, overrides = {}) =>
+        run({ id: "p:service", engine: null, model: null, cards: [1], firstSeenS: BASE_S + fromMin * MIN, endedAtS: BASE_S + toMin * MIN, ...overrides });
+      const said = (service) => told([trial(0), service]).list[0].said;
+      expect(said(beside(-60, 4))).toBe("shared a card");
+      expect(said(beside(11, null, { endedAtS: null }))).toBe("shared a card");
+      expect(said(beside(-60, 3))).toBe("");
+      expect(said(beside(12, 30))).toBe("");
+      expect(said(beside(-60, 60, { cards: [2] }))).toBe("");
+    });
+  });
+
+  describe("against the reference", () => {
+    const against = (own, others, options = {}) => {
+      const runs = [...own.map((value, i) => trial(i, { powerW: value })), ...others.map((value, i) => trial(i + own.length, { powerW: value }, other))];
+      return configurations(compare(runs, options)).map((configuration) => configuration.against);
+    };
+
+    test("above, below, touching and overlapping", () => {
+      expect(against([1000, 1010, 1020], [1040, 1050, 1060])).toEqual(["reference", "+4.0 %, every run above every run of the reference"]);
+      expect(against([1000, 1010, 1020], [900, 910, 920])[1]).toBe("−9.9 %, every run below every run of the reference");
+      expect(against([1000, 1010, 1020], [1020, 1030, 1040])[1]).toBe("+2.0 %, the runs overlap");
+      expect(against([1000, 1010, 1020], [990, 1010, 1100])[1]).toBe("0.0 %, the runs overlap");
+    });
+
+    test("fewer than three on either side say no more than the difference", () => {
+      expect(against([1000, 1010], [1040, 1050, 1060, 1070, 1080])[1]).toBe("+5.5 %, too few runs to say more");
+      expect(against([1000, 1010, 1020], [1050])[1]).toBe("+4.0 %, too few runs to say more");
+    });
+
+    test("points and degrees; a reference of 0 has no percent", () => {
+      const told = (figure, field, one, two) =>
+        configurations(compare([trial(0, { [field]: one }), trial(1, { [field]: two }, other)], { figure }))[1].against;
+      expect(told("busy", "utilPercent", 80, 81)).toBe("+1 point, too few runs to say more");
+      expect(told("hottest", "hottestC", 70, 67.5)).toBe("−2.5 °C, too few runs to say more");
+      expect(told("power", "powerW", 0, 5)).toBe("n/a, too few runs to say more");
+    });
+
+    test("no run that counts, in the reference or here", () => {
+      expect(against([null], [1000])[1]).toBe("no run of the reference counts");
+      expect(against([1000], [null])[1]).toBe("no run counts: figure not known");
+    });
+
+    test("another reference by choice, for as long as it is in the answer", () => {
+      const runs = [trial(0, { powerW: 1000 }), trial(1, { powerW: 1100 }, other)];
+      const { model } = runs[0];
+      const references = new Map([[model, configurationKey(runs[1])]]);
+      const told = (list) => configurations(compare(list, { references })).map(({ isReference }) => isReference);
+      expect(told(runs)).toEqual([false, true]);
+      expect(configurations(compare(runs, { references }))[0].against).toBe("−9.1 %, too few runs to say more");
+      expect(told([runs[0]])).toEqual([true]);
+    });
+  });
+
+  describe("the sentences", () => {
+    test("two that are always there, and never a verdict", () => {
+      const compared = compare([0, 1, 2, 3, 4, 5].map((i) => trial(i, { powerW: 1000 + i }, i % 2 ? other : {})));
+      expect(compared.sentences).toContain(
+        "Runs are put together by engine, model, number of cards and the settings listed here. Other flags, environment variables, the engine's version and the load are not seen: runs that differ only in those count as the same.",
+      );
+      expect(compared.sentences).toContain(
+        "The runs show what was measured, not what is certain: with few runs a small difference can be chance.",
+      );
+      expect(JSON.stringify(compared)).not.toMatch(/significan|better/i);
+    });
+
+    test("how many ended runs have no known engine or model", () => {
+      const sentence = (...runs) => compare([trial(0), ...runs]).sentences.find((text) => text.includes("not known"));
+      expect(sentence()).toBeUndefined();
+      expect(sentence(trial(1, {}, { engine: null }), trial(2, {}, { engine: null, endedAtS: null }))).toBe(
+        "1 ended run was left out: its engine or model is not known.",
+      );
+      expect(sentence(trial(1, {}, { engine: null }), trial(2, {}, { model: null }))).toBe(
+        "2 ended runs were left out: their engine or model is not known.",
+      );
+    });
+
+    test("a longer range is proposed while no configuration has two that count, and there is one", () => {
+      const LONGER = "Choose a longer range to compare more runs.";
+      expect(compare([trial(0), trial(1, null), trial(2, {}, other)]).sentences).toContain(LONGER);
+      expect(compare([trial(0), trial(1), trial(2, {}, other)]).sentences).not.toContain(LONGER);
+      expect(compare([trial(0)], { range: { ...DAY, rangeS: 30 * 86_400 } }).sentences).not.toContain(LONGER);
+    });
+  });
+
+  test("the runs of a configuration, the oldest first, as the band knows them", () => {
+    const [{ list, runKeys }] = configurations(compare([trial(2), trial(0), trial(1, {}, { cards: [2, 3] })]));
+    expect(runKeys).toEqual([0, 1, 2].map((i) => `c:${i}@${BASE_S + i * 20 * MIN}`));
+    expect(list.map(({ key }) => key)).toEqual(runKeys);
+    expect(list[1].cards.map(({ label }) => label)).toEqual(["GPU 2", "GPU 3"]);
+    expect(list[1].started).toBe("08:20");
+    expect(list[0].text).toStartWith("vLLM · example-org/example-model-70b on GPU 0 and GPU 1. From 08:00 to 08:13, for 13 min.");
+  });
+
+  test("the steady part names the day where the range needs it, once", () => {
+    const [{ list }] = configurations(compare([trial(0)], { range: { ...DAY, rangeS: 7 * 86_400 } }));
+    expect(list[0].steady).toBe("9 of 13 min, 22 Dec, 08:03 to 08:12");
   });
 });

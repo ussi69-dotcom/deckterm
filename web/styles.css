@@ -4565,12 +4565,12 @@ body.touch-input-mode .xterm .composition-view.active {
   border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 
-:is(.host-monitor-range, .host-monitor-groups-choice):hover {
+:is(.host-monitor-range, .host-monitor-groups-choice, .host-monitor-compare-choice):hover {
   background: var(--surface-3);
   color: var(--text);
 }
 
-:is(.host-monitor-range, .host-monitor-groups-choice)[aria-checked="true"] {
+:is(.host-monitor-range, .host-monitor-groups-choice, .host-monitor-compare-choice)[aria-checked="true"] {
   background: var(--surface-3);
   box-shadow: inset 0 0 0 1px var(--text);
   color: var(--text);
@@ -5873,7 +5873,8 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: 2px 10px;
 }
 
-.host-monitor-runs-toggle {
+.host-monitor-runs-toggle,
+.host-monitor-compare-toggle {
   display: flex;
   gap: 6px;
   align-items: center;
@@ -5893,7 +5894,7 @@ body.touch-input-mode .xterm .composition-view.active {
   border-radius: 0 0 var(--radius-md) var(--radius-md);
 }
 
-.host-monitor-runs-toggle[aria-expanded="true"] .host-monitor-icon {
+:is(.host-monitor-runs-toggle, .host-monitor-compare-toggle)[aria-expanded="true"] .host-monitor-icon {
   transform: rotate(90deg);
 }
 
@@ -5912,7 +5913,7 @@ body.touch-input-mode .xterm .composition-view.active {
   cursor: pointer;
 }
 
-:is(.host-monitor-runs-toggle, .host-monitor-more-runs):hover {
+:is(.host-monitor-runs-toggle, .host-monitor-compare-toggle, .host-monitor-more-runs):hover {
   background: var(--surface-3);
   color: var(--text);
 }
@@ -6092,7 +6093,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* Runs of the range before, until the new ones are here. */
-.host-monitor-view[data-waiting-runs="true"] :is(.host-monitor-run-track, .host-monitor-earlier-table) {
+.host-monitor-view[data-waiting-runs="true"] :is(.host-monitor-run-track, .host-monitor-earlier-table, .host-monitor-compare-models) {
   opacity: 0.4;
 }
 
@@ -6177,6 +6178,7 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 
   .host-monitor-runs-toggle,
+  .host-monitor-compare-toggle,
   .host-monitor-more-runs {
     height: 44px;
     font-size: var(--type-small-size);
@@ -6198,6 +6200,366 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 }
 /* ===== end HOST MONITOR runs ===== */
+
+/* ===== HOST MONITOR: runs compared (web/host-monitor-view.js) =====
+   Behind a line between the band and the earlier runs: the choice of the figure,
+   and per model a table of its configurations, below it the runs of the one that is
+   opened. The strip has a neutral colour: a card's colour means a card. From 720 to
+   899 px a configuration's name has a line of its own; below that each configuration,
+   and each of its runs, is a card. */
+.host-monitor-compare {
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-compare-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.host-monitor-compare-choice,
+.host-monitor-compared-reference {
+  height: 26px;
+  margin: 0;
+  padding: 0 10px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.host-monitor-compare-model {
+  min-width: 0;
+  margin-top: var(--space-3);
+}
+
+.host-monitor-compare-model-name {
+  margin: 0 0 var(--space-1);
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+  overflow-wrap: anywhere;
+}
+
+:is(.host-monitor-compare-table, .host-monitor-compare-head, .host-monitor-compare-list),
+:is(.host-monitor-compared-table, .host-monitor-compared-head, .host-monitor-compared-list) {
+  display: block;
+}
+
+:is(.host-monitor-compare-names, .host-monitor-compare-row, .host-monitor-compared-names, .host-monitor-compared-run) {
+  display: grid;
+  gap: 4px var(--space-3);
+  align-items: baseline;
+  padding: 5px 0;
+}
+
+.host-monitor-compare-names,
+.host-monitor-compare-row {
+  grid-template-columns: minmax(0, 3fr) 48px 78px 140px 84px minmax(0, 2.4fr) minmax(110px, 1.6fr);
+}
+
+.host-monitor-compared-names,
+.host-monitor-compared-run {
+  grid-template-columns: 132px 116px 96px minmax(0, 1.2fr) minmax(0, 1fr);
+}
+
+:is(.host-monitor-compare-row, .host-monitor-compared-run) {
+  border-top: 1px solid var(--border);
+}
+
+:is(.host-monitor-compare-table, .host-monitor-compared-table) :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+:is(.host-monitor-compare-table, .host-monitor-compared-table) th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-compare-row:hover,
+.host-monitor-compared-run:hover,
+.host-monitor-compared-run[data-lit="true"] {
+  background: var(--surface-3);
+}
+
+/* Both read as text; the name opens its runs, and the start leads to its run. */
+.host-monitor-compare-name,
+.host-monitor-compared-open {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  cursor: pointer;
+}
+
+.host-monitor-compare-name {
+  position: relative;
+  padding-left: 14px;
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-compare-name::before {
+  position: absolute;
+  top: calc(0.7em - 4px);
+  left: 3px;
+  border-block: 4px solid transparent;
+  border-left: 5px solid var(--secondary);
+  content: "";
+}
+
+.host-monitor-compare-name[aria-expanded="true"]::before {
+  transform: rotate(90deg);
+}
+
+.host-monitor-compared-open {
+  text-decoration: underline;
+  text-decoration-color: var(--muted);
+  text-underline-offset: 3px;
+}
+
+.host-monitor-compare-name:hover,
+.host-monitor-compared-open:hover {
+  text-decoration: underline;
+}
+
+.host-monitor-compare-apart {
+  display: block;
+  color: var(--muted);
+}
+
+/* One scale for all strips of a table; its ends are in the head. */
+.host-monitor-compare-ends {
+  display: flex;
+  gap: var(--space-2);
+  justify-content: space-between;
+  color: var(--muted);
+}
+
+.host-monitor-compare-strip .host-monitor-compare-ends {
+  display: none;
+}
+
+/* The dots at both ends keep inside it. */
+.host-monitor-compare-track {
+  position: relative;
+  display: block;
+  height: 14px;
+  margin: 0 5px;
+}
+
+.host-monitor-compare-bar {
+  position: absolute;
+  top: 5px;
+  height: 4px;
+  background: var(--border);
+  border-radius: var(--radius-pill);
+}
+
+.host-monitor-compare-dots {
+  position: absolute;
+  inset: 0;
+}
+
+.host-monitor-compare-dot {
+  position: absolute;
+  top: 3px;
+  box-sizing: border-box;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  background: var(--secondary);
+  border-radius: 50%;
+}
+
+/* A run apart from the others is a ring; the word stands beside the spread. */
+.host-monitor-compare-dot[data-apart="true"] {
+  background: var(--surface-1);
+  border: 2px solid var(--secondary);
+}
+
+.host-monitor-compare-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text);
+}
+
+.host-monitor-compared {
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.host-monitor-compared-title {
+  margin: 0;
+  font-weight: var(--weight-strong);
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-compared-settings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+  margin-top: var(--space-1);
+}
+
+.host-monitor-compared-none {
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+}
+
+.host-monitor-compared-reference {
+  margin: var(--space-2) 0;
+}
+
+.host-monitor-compared-reference:not([aria-disabled="true"]):hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.host-monitor-compared-reference[aria-disabled="true"] {
+  border-color: transparent;
+  color: var(--muted);
+  cursor: default;
+}
+
+.host-monitor-compared-table .host-monitor-compared-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.host-monitor-compared-card {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.host-monitor-compare-sentences {
+  display: grid;
+  gap: var(--space-1);
+  margin-top: var(--space-3);
+}
+
+.host-monitor-compare-sentence {
+  margin: 0;
+  color: var(--muted);
+}
+
+@container host-monitor (min-width: 1280px) {
+  .host-monitor-compare-names,
+  .host-monitor-compare-row {
+    grid-template-columns: minmax(0, 3fr) 56px 88px 168px 100px minmax(0, 2.4fr) minmax(160px, 2fr);
+    column-gap: var(--space-4);
+  }
+}
+
+@container host-monitor (min-width: 720px) and (max-width: 899px) {
+  .host-monitor-compare-names,
+  .host-monitor-compare-row {
+    grid-template-columns: 48px 78px 140px 84px minmax(0, 1fr) 130px;
+  }
+
+  .host-monitor-compare-table :is(th, td)[data-part="who"] {
+    grid-column: 1 / -1;
+  }
+}
+
+@container host-monitor (max-width: 719px) {
+  /* Read out, never seen: every figure of a card carries its own label. */
+  .host-monitor-compare-head,
+  .host-monitor-compared-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .host-monitor-compare {
+    padding: var(--space-2) 10px 10px;
+  }
+
+  .host-monitor-compare-list,
+  .host-monitor-compared-list {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .host-monitor-compare-row,
+  .host-monitor-compared-run {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px var(--space-4);
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+
+  :is(.host-monitor-compare-table, .host-monitor-compared-table) td:is([data-part="who"], [data-part="strip"], [data-part="against"], [data-part="steady"], [data-part="said"]) {
+    grid-column: 1 / -1;
+  }
+
+  /* The strip stands under the name, with the ends of its scale. */
+  .host-monitor-compare-table td[data-part="who"] {
+    grid-row: 1;
+  }
+
+  .host-monitor-compare-table td[data-part="strip"] {
+    grid-row: 2;
+  }
+
+  .host-monitor-compare-strip .host-monitor-compare-ends:not([hidden]) {
+    display: flex;
+  }
+
+  :is(.host-monitor-compare-table, .host-monitor-compared-table) td:not([data-part="who"], [data-part="strip"])::before {
+    display: block;
+    color: var(--muted);
+    content: attr(data-label);
+  }
+
+  .host-monitor-compared-table .host-monitor-compared-cards::before {
+    flex: 1 0 100%;
+  }
+
+  .host-monitor-compared {
+    padding: var(--space-2) 10px 10px;
+  }
+
+  /* As high as a finger needs. */
+  .host-monitor-compare-choice,
+  .host-monitor-compared-reference {
+    height: 44px;
+    font-size: var(--type-small-size);
+  }
+
+  .host-monitor-compare-name,
+  .host-monitor-compared-open {
+    min-width: 44px;
+    min-height: 44px;
+    font-size: var(--type-small-size);
+  }
+
+  .host-monitor-compare-name::before {
+    top: calc(50% - 4px);
+  }
+}
+/* ===== end HOST MONITOR compared ===== */
 
 /* ===== HOST MONITOR: what happened (web/host-monitor-view.js) =====
    Behind a line that opens it, like the earlier runs. Three columns; below 720 px

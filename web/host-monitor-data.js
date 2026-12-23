@@ -1445,6 +1445,343 @@
     };
   }
 
+  // ------------------------------------------------------- runs compared
+
+  // The runs of one configuration side by side, and one configuration beside
+  // another (design: docs/plans/2026-12-23-host-monitor-compare-design.md). Every
+  // figure is of a run's steady part (HostRunSteady), which the server finds. What is
+  // told here was measured; nothing here says that a difference is proven.
+
+  // From so many counted runs on one of them can be apart from the rest, and from
+  // so many on both sides it is said how two configurations lie to each other.
+  const LEAST_FOR_APART = 5;
+  const LEAST_FOR_ORDER = 3;
+  // A smaller spread than this, in the figure's own differences, has no run apart.
+  const LEAST_SPREAD = 2;
+  // How many of the settings that differ a configuration is called by.
+  const NAMED_SETTINGS = 3;
+
+  // Three digits at least, and whole numbers from a hundred on.
+  const threeDigits = (value) => (value < 100 ? String(Number(value.toPrecision(3))) : grouped(value));
+  const tenth = (value) => String(Math.round(value * 10) / 10);
+
+  // In what the difference of two values is told; of: null when it cannot be.
+  const IN_PERCENT = {
+    of: (difference, base) => (base === 0 ? null : (difference / base) * 100),
+    write: (value) => `${value.toFixed(1)} %`,
+  };
+  const IN_POINTS = {
+    of: (difference) => difference,
+    write: (value) => `${tenth(value)} ${tenth(value) === "1" ? "point" : "points"}`,
+  };
+  const IN_DEGREES = { of: (difference) => difference, write: (value) => `${tenth(value)} °C` };
+
+  // What can be compared, in the order of the choice. of: the figure of a steady
+  // part, or null; readS: for how many seconds of it there were readings.
+  const COMPARED = {
+    tokens: {
+      label: "Tokens per second",
+      ofTokens: true,
+      unit: "/s",
+      write: threeDigits,
+      differences: IN_PERCENT,
+      of: ({ tokensOutPerS }) => known(tokensOutPerS),
+      readS: ({ tokensCoveredS }) => known(tokensCoveredS),
+    },
+    perWh: {
+      label: "Tokens per Wh",
+      ofTokens: true,
+      unit: "/Wh",
+      write: threeDigits,
+      differences: IN_PERCENT,
+      of: ({ tokensOutPerS, powerW }) =>
+        known(tokensOutPerS) === null || positive(powerW) === null ? null : (tokensOutPerS * 3600) / powerW,
+      readS: ({ coveredS, tokensCoveredS }) =>
+        known(coveredS) === null || known(tokensCoveredS) === null ? null : Math.min(coveredS, tokensCoveredS),
+    },
+    power: {
+      label: "Mean power",
+      unit: " W",
+      write: threeDigits,
+      differences: IN_PERCENT,
+      of: ({ powerW }) => known(powerW),
+      readS: ({ coveredS }) => known(coveredS),
+    },
+    busy: {
+      label: "Busy",
+      unit: "%",
+      write: tenth,
+      differences: IN_POINTS,
+      of: ({ utilPercent }) => known(utilPercent),
+      readS: ({ coveredS }) => known(coveredS),
+    },
+    hottest: {
+      label: "Hottest",
+      unit: " °C",
+      write: tenth,
+      differences: IN_DEGREES,
+      of: ({ hottestC }) => known(hottestC),
+      readS: ({ coveredS }) => known(coveredS),
+    },
+  };
+
+  const NO_TOKENS_TEXT =
+    "There are no tokens per second for these runs, because the engines' own figures were not read: power and busy share alone do not say which configuration is faster.";
+  const STEADY_TEXT =
+    "Every figure is of a run's steady part: its longest stretch at working power, without the minutes at both ends.";
+  const CHANCE_TEXT =
+    "The runs show what was measured, not what is certain: with few runs a small difference can be chance.";
+  const LONGER_TEXT = "Choose a longer range to compare more runs.";
+
+  const labelOf = ({ label }) => (typeof label === "string" ? label.trim() : "");
+
+  // What a run was started with, name to value, without where it listens.
+  function settingsOf(run) {
+    const settings = new Map();
+    for (const { name, value } of run.settings ?? []) {
+      if (name === "port") continue;
+      settings.set(name, settings.has(name) ? `${settings.get(name)}, ${value}` : value);
+    }
+    return settings;
+  }
+
+  const portSettingOf = (run) => (run.settings ?? []).find(({ name }) => name === "port")?.value ?? null;
+
+  // Two runs with the same key are of the same configuration. null: its engine or
+  // its model is not known, and it is compared with nothing.
+  function configurationKey(run) {
+    if (!run.engine || !run.model) return null;
+    const settings = [...settingsOf(run)].sort(([a], [b]) => (a < b ? -1 : 1));
+    return JSON.stringify([run.engine, run.model, run.cards.length, labelOf(run), settings]);
+  }
+
+  // Outside a container every process on the cards is a run of its own, so an engine
+  // on two cards can be two of them.
+  function partOfOneEngine(entry, entries) {
+    if (entry.run.kind !== "process" || entry.same === null) return false;
+    const lengthS = ({ run, toS }) => toS - run.firstSeenS;
+    return entries.some((other) => {
+      if (other === entry || other.run.kind !== "process" || other.same !== entry.same) return false;
+      if (portSettingOf(other.run) !== portSettingOf(entry.run)) return false;
+      const togetherS = Math.min(entry.toS, other.toS) - Math.max(entry.run.firstSeenS, other.run.firstSeenS);
+      return togetherS > Math.min(lengthS(entry), lengthS(other)) / 2;
+    });
+  }
+
+  // Why a run does not count for a figure; null: it does.
+  function whyNot({ run, state }, figure) {
+    if (known(run.endedAtS) === null) return state === "running" ? "still running" : "no end seen yet";
+    if (!run.steady) return "no steady part";
+    const read = { coveredS: figure.readS(run.steady), lengthS: run.steady.toS - run.steady.fromS };
+    if (coveredText(read) !== "") return `read for ${partText(read)}`;
+    return read.coveredS === null || figure.of(run.steady) === null ? "figure not known" : null;
+  }
+
+  function sharedACard({ run }, entries) {
+    if (!run.steady) return false;
+    const { fromS, toS } = run.steady;
+    return entries.some(
+      (other) =>
+        other.run !== run &&
+        other.run.firstSeenS < toS &&
+        other.toS > fromS &&
+        other.run.cards.some((index) => run.cards.includes(index)),
+    );
+  }
+
+  // "9 of 13 min, 14:02 to 14:11": how much of the run the figures are of, and when.
+  function steadyText({ run, toS }, range) {
+    if (!run.steady) return known(run.endedAtS) === null ? NOT_REPORTED : "none";
+    const { steady } = run;
+    // It begins and ends at a full minute.
+    const inMinutes = { ...range, rangeS: Math.max(range.rangeS, RAW_KEEP_S + 1) };
+    const [from, to] = [steady.fromS, steady.toS].map((atS) => whenText(atS, inMinutes));
+    const [day, clock] = to.split(", ");
+    const until = clock && from.startsWith(`${day}, `) ? clock : to;
+    return `${partText({ coveredS: steady.toS - steady.fromS, lengthS: toS - run.firstSeenS })}, ${from} to ${until}`;
+  }
+
+  // values: from the lowest to the highest, at least one. The spread is null for one
+  // value and where it cannot be told. apart: "lowest", "highest" or null, when the
+  // others lie within a third of the whole distance; that is never true of both.
+  function statisticsOf(values, differences) {
+    const half = values.length / 2;
+    const middle = (values[Math.ceil(half) - 1] + values[Math.floor(half)]) / 2;
+    const [lowest, highest] = [values[0], values.at(-1)];
+    const spread = values.length < 2 ? null : differences.of(highest - lowest, middle);
+    let apart = null;
+    if (values.length >= LEAST_FOR_APART && spread !== null && spread >= LEAST_SPREAD) {
+      const third = (highest - lowest) / 3;
+      if (highest - values[1] <= third) apart = "lowest";
+      else if (values.at(-2) - lowest <= third) apart = "highest";
+    }
+    return { count: values.length, middle, lowest, highest, spread, apart };
+  }
+
+  // The first settings in which the configurations of one engine with this model
+  // differ. Those of another engine have other names and would all be "not set".
+  function configurationLabel({ run, settings }, others) {
+    const alike = others.filter((other) => other.run.engine === run.engine);
+    const names = [...new Set(alike.flatMap((other) => [...other.settings.keys()]))];
+    const differing = names.filter((name) => new Set(alike.map((other) => other.settings.get(name))).size > 1);
+    const told = differing
+      .slice(0, NAMED_SETTINGS)
+      .map((name) => `${name} ${settings.has(name) ? settings.get(name) : "not set"}`);
+    const more = differing.length - told.length;
+    const text = [labelOf(run), run.engine, cardsText(run), ...told].filter(Boolean).join(" · ");
+    return more > 0 ? `${text} and ${more} more` : text;
+  }
+
+  const cardsText = ({ cards }) => `${cards.length} ${cards.length === 1 ? "card" : "cards"}`;
+
+  // How a configuration stands against the reference of its model.
+  function againstText(own, reference, { differences }) {
+    if (!reference) return "no run of the reference counts";
+    const difference = differences.of(own.middle - reference.middle, reference.middle);
+    const size = difference === null ? NOT_REPORTED : differences.write(Math.abs(difference));
+    // What rounds to nothing has no direction.
+    const sign = difference === null || parseFloat(size) === 0 ? "" : difference > 0 ? "+" : "−";
+    let order = "the runs overlap";
+    if (Math.min(own.count, reference.count) < LEAST_FOR_ORDER) order = "too few runs to say more";
+    else if (own.lowest > reference.highest) order = "every run above every run of the reference";
+    else if (own.highest < reference.lowest) order = "every run below every run of the reference";
+    return `${sign}${size}, ${order}`;
+  }
+
+  // Everything the comparison shows, or null when there is nothing to compare and from
+  // a server that knows no steady part.
+  //   figure: the one that was chosen, a name of COMPARED, or null; one that these runs
+  //   do not have gives way to the first they have;
+  //   references: model -> the key of the configuration that was chosen for it;
+  //   range: { rangeS, fromS, toS, old } as the band is drawn with.
+  function compareRuns(answer, { figure: wanted = null, references = new Map(), range }) {
+    if (!runsOf(answer).some(({ steady }) => steady !== undefined)) return null;
+    const hasEnded = ({ run }) => known(run.endedAtS) !== null;
+    const entries = runsOf(answer)
+      .map((run) => ({ run, key: runKey(run), same: configurationKey(run), ...endOfRun(run, answer, range) }))
+      .sort((a, b) => a.run.firstSeenS - b.run.firstSeenS || (a.run.id < b.run.id ? -1 : 1));
+    if (!entries.some((entry) => entry.same !== null && hasEnded(entry))) return null;
+
+    const parts = new Set(entries.filter((entry) => partOfOneEngine(entry, entries)));
+    const together = new Map();
+    for (const entry of entries) {
+      if (entry.same === null || parts.has(entry)) continue;
+      together.set(entry.same, [...(together.get(entry.same) ?? []), entry]);
+    }
+    const groups = [...together].filter(([, own]) => own.some(hasEnded));
+    const compared = groups.flatMap(([, own]) => own);
+
+    const tellTokens = compared.some(({ run }) => known(run.steady?.tokensOutPerS) !== null);
+    const names = Object.keys(COMPARED).filter((name) => tellTokens || !COMPARED[name].ofTokens);
+    const first = compared.some((entry) => whyNot(entry, COMPARED.tokens) === null) ? "tokens" : "power";
+    const chosen = names.includes(wanted) ? wanted : first;
+    const figure = COMPARED[chosen];
+    const withUnit = (value) => `${figure.write(value)}${figure.unit}`;
+
+    const configurations = groups.map(([key, own]) => {
+      const list = own.map((entry) => {
+        const why = whyNot(entry, figure);
+        return { ...entry, why, value: entry.run.steady ? figure.of(entry.run.steady) : null };
+      });
+      const values = list.filter(({ why }) => why === null).map(({ value }) => value).sort((a, b) => a - b);
+      const statistics = values.length > 0 ? statisticsOf(values, figure.differences) : null;
+      return { key, run: own[0].run, settings: settingsOf(own[0].run), list, statistics };
+    });
+
+    const models = [...new Set(configurations.map(({ run }) => run.model))].map((model) => {
+      const own = configurations.filter(({ run }) => run.model === model);
+      const reference = own.find(({ key }) => key === references.get(model)) ?? own[0];
+      const counted = own.flatMap(({ statistics }) => statistics ?? []);
+      const [least, most] = [Math.min(...counted.map(({ lowest }) => lowest)), Math.max(...counted.map(({ highest }) => highest))];
+      // Values that are all the same stand in the middle.
+      const placeOf = (value) => (most > least ? Math.round(((value - least) / (most - least)) * 100_000) / 1000 : 50);
+      return {
+        model,
+        // The two ends of the strips' one scale.
+        scale: counted.length > 0 ? [withUnit(least), withUnit(most)] : null,
+        configurations: own.map((configuration) => {
+          const { key, run, settings, list, statistics } = configuration;
+          const isReference = configuration === reference;
+          const apartValue = statistics?.apart ? statistics[statistics.apart] : null;
+          const isApart = ({ why, value }) => why === null && value === apartValue;
+          const ended = list.filter(hasEnded).length;
+          const count = statistics?.count ?? 0;
+          const why = `no run counts: ${[...new Set(list.filter(hasEnded).map((entry) => entry.why))].join(", ")}`;
+          const against = statistics && !isReference ? againstText(statistics, reference.statistics, figure) : "";
+          return {
+            key,
+            label: configurationLabel(configuration, own),
+            title: [labelOf(run), run.engine, model, cardsText(run), ...[...settings].map((pair) => pair.join(" "))].filter(Boolean).join(" · "),
+            settings: [...settings].map(([name, value]) => ({ name, value })),
+            isReference,
+            runs: count === ended ? String(count) : `${count} of ${ended}`,
+            middle: statistics ? withUnit(statistics.middle) : NOT_REPORTED,
+            range: rangeText(statistics, figure),
+            spread: count === 1 ? "one run" : (known(statistics?.spread) === null ? NOT_REPORTED : figure.differences.write(statistics.spread)),
+            apart: statistics?.apart ? `${statistics.apart} run apart` : "",
+            against: [isReference ? "reference" : "", statistics ? against : why].filter(Boolean).join("; "),
+            strip: statistics && {
+              left: placeOf(statistics.lowest),
+              width: Math.round((placeOf(statistics.highest) - placeOf(statistics.lowest)) * 1000) / 1000,
+              middle: placeOf(statistics.middle),
+              dots: list
+                .filter((entry) => entry.why === null)
+                .map((entry) => ({ key: entry.key, left: placeOf(entry.value), apart: isApart(entry) })),
+            },
+            runKeys: list.map((entry) => entry.key),
+            list: list.map((entry) => ({
+              key: entry.key,
+              cards: entry.run.cards.map(namedCard),
+              started: runTimes(entry.run, answer, range).began,
+              figure: entry.value === null ? NOT_REPORTED : withUnit(entry.value),
+              steady: steadyText(entry, range),
+              said: [
+                entry.why === null ? "" : `not counted: ${entry.why}`,
+                isApart(entry) ? "apart" : "",
+                entry.run.beganUnseen ? "beginning not seen" : "",
+                entry.run.endedUnseen ? "end not seen" : "",
+                sharedACard(entry, entries) ? "shared a card" : "",
+              ].filter(Boolean).join("; "),
+              // What the band says of it.
+              text: runText(entry.run, answer, range),
+            })),
+          };
+        }),
+      };
+    });
+
+    const unnamed = entries.filter((entry) => entry.same === null && hasEnded(entry)).length;
+    const labelled = compared.some(({ run }) => labelOf(run) !== "");
+    const alone = configurations.every(({ statistics }) => (statistics?.count ?? 0) < 2);
+    const count = configurations.length;
+    return {
+      line: `Runs compared (${count} ${count === 1 ? "configuration" : "configurations"})`,
+      figure: chosen,
+      choices: names.map((name) => ({ name, label: COMPARED[name].label })),
+      models,
+      sentences: [
+        alone && range.rangeS < RANGES.at(-1).seconds ? LONGER_TEXT : "",
+        STEADY_TEXT,
+        CHANCE_TEXT,
+        tellTokens || count === 0 ? "" : NO_TOKENS_TEXT,
+        parts.size > 0
+          ? `${parts.size} runs were left out: they ran at the same time with the same settings and look like parts of one engine.`
+          : "",
+        unnamed === 1 ? "1 ended run was left out: its engine or model is not known." : "",
+        unnamed > 1 ? `${unnamed} ended runs were left out: their engine or model is not known.` : "",
+        `Runs are put together by ${labelled ? "label, " : ""}engine, model, number of cards and the settings listed here. Other flags, environment variables, the engine's version and the load are not seen: runs that differ only in those count as the same.`,
+      ].filter(Boolean),
+    };
+  }
+
+  // "1,822 to 1,861/s"; the unit is said once.
+  function rangeText(statistics, { write, unit }) {
+    if (!statistics) return NOT_REPORTED;
+    if (statistics.count === 1) return "–";
+    const [lowest, highest] = [write(statistics.lowest), write(statistics.highest)];
+    return `${lowest === highest ? "" : `${lowest} to `}${highest}${unit}`;
+  }
+
   // -------------------------------------------------------------- energy
 
   // What the cards drew in the range (design:
@@ -1876,7 +2213,9 @@
     chartInput,
     chunk,
     clockText,
+    compareRuns,
     concernText,
+    configurationKey,
     energyEdges,
     energyPanel,
     engineLine,

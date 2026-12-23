@@ -205,6 +205,18 @@ const exampleUsage = (overrides: Partial<Usage> = {}): Usage => ({
   ...overrides,
 });
 
+// The part of a run in which its cards worked. Not sent by a server from before it.
+type Steady = {
+  fromS: number;
+  toS: number;
+  utilPercent: number | null;
+  powerW: number | null;
+  hottestC: number | null;
+  coveredS: number;
+  tokensOutPerS: number | null;
+  tokensCoveredS: number | null;
+};
+
 const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
   const at = (share: number) => Math.round(endS - (1 - share) * rangeS);
   const run = (id: string, cards: number[], from: number, to: number | null) => ({
@@ -216,7 +228,7 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
     engine: "vLLM",
     model: "example-org/example-model-70b",
     program: "python3",
-    settings: [],
+    settings: [] as { name: string; value: string }[],
     enginePort: null as number | null,
     cards,
     startedAtS: null as number | null,
@@ -227,6 +239,7 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
     peakMemoryBytes: (to === null ? null : 40 * GIB) as number | null,
     // Not sent by a server from before these figures.
     usage: undefined as Usage | null | undefined,
+    steady: undefined as Steady | null | undefined,
   });
   return {
     fromS: endS - rangeS,
@@ -240,6 +253,40 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
     truncated: false,
     unknown: [{ fromS: at(0.5), toS: at(0.6) }],
   };
+};
+
+// Two configurations of five runs each, mixed in time: thirteen minutes every half
+// hour, of which nine are steady. rates: the tokens per second of each run, in the
+// order of their start; null: no engine was read.
+const MIXED_RATES = [1835, 1910, 1934, 1822, 1840, 1917, 1861, 1902, 1925, 1848];
+const VARIANT_RUNS = [1, 2, 5, 7, 8];
+// change: what a test does to them before those outside the range are left out.
+type Run = ReturnType<typeof exampleRuns>["runs"][number];
+const exampleTrials = (rates: (number | null)[] = MIXED_RATES, change = (trials: Run[]) => trials) => (rangeS: number, endS = Math.floor(Date.now() / 60_000) * 60) => {
+  const answer = exampleRuns(rangeS, endS);
+  const trials = rates.map((rate, i): Run => {
+    const firstSeenS = endS - (rates.length - i) * 1800;
+    return {
+      ...answer.runs[0],
+      id: `c:trial-${i}`,
+      settings: [{ name: "max-num-seqs", value: VARIANT_RUNS.includes(i) ? "256" : "128" }],
+      firstSeenS,
+      lastSeenS: firstSeenS + 775,
+      endedAtS: firstSeenS + 780,
+      peakMemoryBytes: 40 * GIB,
+      steady: {
+        fromS: firstSeenS + 180,
+        toS: firstSeenS + 720,
+        utilPercent: 95,
+        powerW: 1000 + i,
+        hottestC: 70,
+        coveredS: 540,
+        tokensOutPerS: rate,
+        tokensCoveredS: rate === null ? null : 540,
+      },
+    };
+  });
+  return { ...answer, runs: change(trials).filter(({ endedAtS }) => endedAtS! > answer.fromS), unknown: [] };
 };
 
 // What needs a look: the first card is hot, and a filesystem was full. A run began
@@ -824,6 +871,126 @@ test.describe("the Monitor", () => {
 
       const view = surface(page).locator(".host-monitor-view");
       expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+    });
+
+    test.describe("runs compared", () => {
+      const compare = (page: Page) => surface(page).locator(".host-monitor-compare");
+      const configurations = (page: Page) => compare(page).locator(".host-monitor-compare-row");
+      const cell = (page: Page, row: number, part: string) => configurations(page).nth(row).locator(`[data-part="${part}"]`);
+      const lane = (page: Page) => surface(page).locator(".host-monitor-run-track").first().locator(".host-monitor-run-segment");
+      const openComparison = async (page: Page, name = "Runs compared (2 configurations)") => {
+        await open(page);
+        await figure(page, "gpus.util").click();
+        await surface(page).getByRole("radio", { name: "6 h", exact: true }).click();
+        const line = surface(page).getByRole("button", { name });
+        await expect(line).toHaveAttribute("aria-expanded", "false");
+        await expect(compare(page)).toBeHidden();
+        await line.click();
+        await expect(line).toHaveAttribute("aria-expanded", "true");
+        await expect(compare(page)).toBeVisible();
+      };
+
+      test("two configurations of five runs, mixed in time: how far each scatters and how they lie to each other", async ({ page }) => {
+        runs = exampleTrials();
+        await openComparison(page);
+        const table = surface(page).getByRole("table", { name: "Runs compared, example-org/example-model-70b" });
+        await expect(table).toBeVisible();
+        await expect(configurations(page)).toHaveCount(2);
+        const told = async (row: number) =>
+          Promise.all(["who", "runs", "middle", "range", "spread", "against"].map((part) => cell(page, row, part).innerText()));
+        expect(await told(0)).toEqual(["vLLM · 2 cards · max-num-seqs 128", "5", "1,840/s", "1,822 to 1,861/s", "2.1 %", "reference"]);
+        expect(await told(1)).toEqual([
+          "vLLM · 2 cards · max-num-seqs 256", "5", "1,917/s", "1,902 to 1,934/s", "1.7 %",
+          "+4.2 %, every run above every run of the reference",
+        ]);
+        await expect(compare(page)).toContainText("Other flags, environment variables, the engine's version and the load are not seen");
+
+        // One scale: every dot of the second strip is right of every dot of the first.
+        const dots = (row: number) =>
+          cell(page, row, "strip").locator(".host-monitor-compare-dot").evaluateAll((els) => els.map((el) => el.getBoundingClientRect().left));
+        const [first, second] = [await dots(0), await dots(1)];
+        expect([first.length, second.length]).toEqual([5, 5]);
+        expect(Math.min(...second)).toBeGreaterThan(Math.max(...first));
+        await expect(compare(page).locator(".host-monitor-compare-head .host-monitor-compare-end")).toHaveText(["1,822/s", "1,934/s"]);
+
+        // Pointing at a configuration lights all its runs on the band.
+        await cell(page, 1, "middle").hover();
+        const lit = () => lane(page).evaluateAll((els) => els.flatMap((el, i) => ((el as HTMLElement).dataset.lit === "true" ? [i] : [])));
+        await expect.poll(lit).toEqual(VARIANT_RUNS);
+
+        // Another figure, another reference.
+        await compare(page).getByRole("radio", { name: "Mean power" }).click();
+        await expect(cell(page, 0, "middle")).toHaveText("1,004 W");
+        await compare(page).getByRole("button", { name: "max-num-seqs 256" }).click();
+        await compare(page).getByRole("button", { name: "Compare against this" }).click();
+        await expect(cell(page, 1, "against")).toHaveText("reference");
+        await expect(cell(page, 0, "against")).toContainText("the runs overlap");
+
+        const view = surface(page).locator(".host-monitor-view");
+        expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+      });
+
+      test("one run apart from the others is a ring and a word; one run alone has no spread", async ({ page }) => {
+        // Eleven runs: the last is of another model, and one of the first configuration is slow.
+        const rates = [...MIXED_RATES.map((rate) => (rate === 1822 ? 1500 : rate)), 1700];
+        runs = exampleTrials(rates, (trials) => [
+          ...trials.slice(0, -1),
+          { ...trials.at(-1)!, model: "example-org/other-model", settings: [] },
+        ]);
+        await openComparison(page, "Runs compared (3 configurations)");
+        await expect(compare(page).getByRole("table")).toHaveCount(2);
+        await expect(cell(page, 0, "spread")).toContainText("lowest run apart");
+        const rings = compare(page).locator('.host-monitor-compare-dot[data-apart="true"]');
+        await expect(rings).toHaveCount(1);
+        const borders = await rings.evaluate((el) => getComputedStyle(el).borderTopWidth);
+        expect(borders).toBe("2px");
+        await expect(cell(page, 2, "who")).toHaveText("vLLM · 2 cards");
+        await expect(cell(page, 2, "middle")).toHaveText("1,700/s");
+        await expect(cell(page, 2, "spread")).toHaveText("one run");
+      });
+
+      test("without the engines' figures the choices with tokens are missing, and it says why", async ({ page }) => {
+        runs = exampleTrials(MIXED_RATES.map(() => null));
+        await openComparison(page);
+        const choice = compare(page).getByRole("radiogroup", { name: "What is compared" });
+        await expect(choice.getByRole("radio")).toHaveText(["Mean power", "Busy", "Hottest"]);
+        await expect(choice.getByRole("radio", { name: "Mean power" })).toBeChecked();
+        await expect(compare(page)).toContainText("power and busy share alone do not say which configuration is faster");
+        await expect(cell(page, 0, "middle")).toHaveText("1,004 W");
+      });
+
+      test("from a configuration to a run's row by keyboard", async ({ page }) => {
+        runs = exampleTrials();
+        await openComparison(page);
+        // Nothing that scrolls by gets under the pointer.
+        await page.mouse.move(0, 0);
+        await surface(page).locator(".host-monitor-compare-toggle").focus();
+        await page.keyboard.press("Tab");
+        const radio = (name: string) => compare(page).getByRole("radio", { name });
+        await expect(radio("Tokens per second")).toBeFocused();
+        await page.keyboard.press("ArrowRight");
+        await expect(radio("Tokens per Wh")).toBeFocused();
+        await expect(radio("Tokens per Wh")).toBeChecked();
+        await page.keyboard.press("Tab");
+        await page.keyboard.press("Tab");
+        const name = configurations(page).nth(1).getByRole("button");
+        await expect(name).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(name).toHaveAttribute("aria-expanded", "true");
+        const trials = compare(page).locator(".host-monitor-compared-run");
+        await expect(trials).toHaveCount(5);
+        await expect(trials.first().locator('[data-part="steady"]')).toContainText("9 of 13 min, ");
+        await page.keyboard.press("Tab");
+        await expect(compare(page).getByRole("button", { name: "Compare against this" })).toBeFocused();
+        await page.keyboard.press("Tab");
+        await expect(trials.first().getByRole("button")).toBeFocused();
+        await page.keyboard.press("Enter");
+        // The oldest run but one of ten.
+        const row = surface(page).locator(".host-monitor-earlier-run").nth(8);
+        await expect(row).toBeInViewport();
+        await expect(row).toHaveAttribute("data-lit", "true");
+        await expect(lane(page).nth(1)).toHaveAttribute("data-lit", "true");
+      });
     });
 
     test("a server from before these figures has no columns for them", async ({ page }) => {
@@ -1611,6 +1778,41 @@ test.describe("the Monitor", () => {
       await scrollToEnd(page);
       const after = await lookPlaces(page, "gpus.power");
       expect(after.look.bottom).toBeLessThanOrEqual(after.bar.bottom);
+    });
+
+    test("runs compared: a card per configuration and per run, inside the screen", async ({ page }) => {
+      runs = exampleTrials();
+      await open(page);
+      await openToolsSheet(page);
+      await page.locator("#tools-sheet-monitor").tap();
+      await surface(page).locator(".host-monitor-range-menu").selectOption("21600");
+      await surface(page).getByRole("button", { name: "Runs compared (2 configurations)" }).tap();
+      const compare = surface(page).locator(".host-monitor-compare");
+      const cards = compare.locator(".host-monitor-compare-row");
+      await expect(cards).toHaveCount(2);
+      await cards.nth(1).getByRole("button").tap();
+      await expect(compare.locator(".host-monitor-compared-run")).toHaveCount(5);
+
+      const boxes = await compare
+        .locator(".host-monitor-compare-choice, .host-monitor-compare-row > *, .host-monitor-compare-dot, .host-monitor-compared-run > *, .host-monitor-compare-sentence")
+        .evaluateAll((els) => els.map((el) => el.getBoundingClientRect()).map(({ left, right }) => ({ left, right })));
+      expect(boxes.length).toBeGreaterThan(40);
+      expect(Math.min(...boxes.map(({ left }) => left))).toBeGreaterThanOrEqual(0);
+      expect(Math.max(...boxes.map(({ right }) => right))).toBeLessThanOrEqual(390);
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+
+      // The strip is under the name, over the width of the card, with the ends of its scale.
+      const part = async (name: string) => (await cards.first().locator(`[data-part="${name}"]`).boundingBox())!;
+      const [who, strip, middle] = [await part("who"), await part("strip"), await part("middle")];
+      expect(strip.y).toBeGreaterThanOrEqual(who.y + who.height - 1);
+      expect(middle.y).toBeGreaterThanOrEqual(strip.y + strip.height - 1);
+      expect(Math.abs(strip.width - who.width)).toBeLessThan(2);
+      await expect(cards.first().locator(".host-monitor-compare-end")).toHaveText(["1,822/s", "1,934/s"]);
+      await expect(cards.first().locator(".host-monitor-compare-ends")).toBeVisible();
+
+      const heights = await compare.getByRole("button").or(compare.getByRole("radio")).evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
+      expect(Math.min(...heights)).toBeGreaterThanOrEqual(44);
     });
 
     test("who uses the server: the table keeps inside the screen", async ({ page }) => {
