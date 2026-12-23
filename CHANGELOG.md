@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.19] - 2026-12-24
+
 ### Changed
 
 - One library the page ships is updated: the fallback diff view (diff2html 3.8.16 to 3.8.17), which now keeps quotation marks in the names of binary files of a diff. Its style sheet is unchanged. The tools DeckTerm is built and tested with are updated as well (TypeScript 7.0 to 7.1, Playwright 1.66.0 to 1.66.1); they are not part of a release.
