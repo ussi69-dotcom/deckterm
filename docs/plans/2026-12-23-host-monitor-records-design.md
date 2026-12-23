@@ -136,6 +136,7 @@ figures stay per run.
 
 The reference of an axis by the records is the first configuration that the records call the reference and in which a run counts for the
 records' figures. Without such a one it is the oldest configuration in which a run counts by its record, and without that the oldest.
+Only a reference of the first kind stands first in its table; a fall-back, or one chosen on the page, keeps its place.
 
 At most 12 of the records' figures are offered, those of runs that count by their record first.
 
@@ -155,7 +156,9 @@ percent from run to run and are a little better for "16", and one warm-up in sev
   monitor starts again. A start in the same process may still take the answer of a read that was under way at the stop, and then keeps
   what the file said before.
 - A folder that is swapped for a link in the instant between the look at its real path and the read of its file is not excluded. The named
-  folder is the administrator's: who may write below it decides what is read.
+  folder is the administrator's: who may write below it decides what is read. The check asks only that the folder lies below the named
+  one: a folder swapped for a link to another place inside it can bring in a `run.json` that lies below another record's folder.
+- A very large folder is listed whole before it is cut to what a pass may look at: for that moment the reader holds the whole listing.
 - Where the named folder is itself one record's folder, a record that is not finished stays known, and the answer is `incomplete`, while its
   file cannot be looked at. A finished one goes when the folder cannot be listed.
 - A `run.json` that turns into a pipe after its folder was listed is opened, without waiting for a writer, and never read.
