@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { HEALTH_EVERY_MS, createHostHealthReader } from "./host-monitor-health";
 import { readStart } from "./host-monitor-holders";
 import type { HostHealth } from "./host-monitor-types";
+import { createWatchRules } from "./host-monitor-watch";
 
 // The root here is always a folder of the test's own with made-up chips, arrays and
 // counts: no test reads the machine it runs on.
@@ -132,6 +133,38 @@ describe("temperatures", () => {
     expect(incomplete).toBe(false);
   });
 
+  test("a limit under 40 degrees is none either, whatever the sensor reads", async () => {
+    chip(0, "example", "a", { temp1_input: 17_000, temp1_crit: 21_000 });
+    chip(1, "example", "b", { temp1_input: 30_000, temp1_crit: 39_999, temp1_max: 40_000 });
+    expect((await read()).temperatures.map(({ celsius, limitC }) => [celsius, limitC])).toEqual([[17, null], [30, 40]]);
+  });
+
+  test("a network card is known by its device's class, whatever its chip is called; without one by the chip's name", async () => {
+    chip(0, "newcard", "0000:21:00.0", { temp1_input: 50_000 });
+    chip(1, "bnxt_en", "0000:41:00.0", { temp1_input: 51_000 });
+    chip(2, "nvme", "0000:61:00.0", { temp1_input: 40_000 });
+    chip(3, "example", "0000:81:00.0", { temp1_input: 30_000 });
+    put("sys/class/0000:21:00.0/class", "0x020000\n");
+    put("sys/class/0000:61:00.0/class", "0x010802\n");
+    put("sys/class/0000:81:00.0/class", "0x120000\n");
+    const refused = { on: false };
+    const h = reader({
+      readFile: async (path, maxBytes) => (refused.on && path.endsWith("/device/class") ? null : readStart(path, maxBytes)),
+    });
+    const seen = async () => {
+      const { temperatures, incomplete } = await h.after(HEALTH_EVERY_MS);
+      return [temperatures.map(({ id, kind, celsius }) => [id, kind, celsius]), incomplete];
+    };
+    const told = [
+      [["nvme-0000:61:00.0", "nvme", 40], ["nic-0", "nic", 50], ["nic-1", "nic", 51], ["other-example-0", "other", 30]],
+      false,
+    ];
+    expect(await seen()).toEqual(told);
+    // One that was seen to be a network card stays one.
+    refused.on = true;
+    expect(await seen()).toEqual(told);
+  });
+
   test("a chip without a temperature is no sensor, and no file of it is read; of a sensor only what is needed", async () => {
     chip(0, "power_meter", "a", { power1_average: 700_000_000 });
     chip(1, "example", "b", { temp1_input: 21_000, temp1_alarm: 0, power1_input: 1, fan1_input: 900, in0_input: 12_000 });
@@ -143,7 +176,9 @@ describe("temperatures", () => {
       },
     });
     expect(temperatures.map(({ name }) => name)).toEqual(["example"]);
-    expect(files.sort()).toEqual(["sys/class/hwmon/hwmon1/name", "sys/class/hwmon/hwmon1/temp1_input"]);
+    expect(files.sort()).toEqual(
+      ["device/class", "name", "temp1_input"].map((file) => `sys/class/hwmon/hwmon1/${file}`),
+    );
   });
 
   test("the id stays with its device when others come and go", async () => {
@@ -200,7 +235,8 @@ describe("software arrays", () => {
     array("md3", { ...IN_ORDER, array_state: "clean", sync_action: "check", sync_completed: "1000 / 1000" });
     array("md4", { level: "", raid_disks: "", array_state: "inactive" });
     array("md5", { level: "raid0", raid_disks: 4, array_state: "clean" });
-    array("md10", { ...IN_ORDER, level: "raid5", raid_disks: "5 (4)", array_state: "clear", sync_action: "reshape", sync_completed: "delayed" });
+    array("md6", { ...IN_ORDER, array_state: "broken" });
+    array("md10", { ...IN_ORDER, level: "raid5", raid_disks: "5 (4)", array_state: "inactive", sync_action: "reshape", sync_completed: "delayed" });
     // A name that only begins like one.
     mkdirSync(join(root, "sys/block/mdraidless"));
     const { arrays, incomplete } = await read();
@@ -212,9 +248,36 @@ describe("software arrays", () => {
       { ...inOrder, name: "md3", action: "check", progress: 1 },
       { name: "md4", level: null, devices: null, missing: null, running: false, action: null, progress: null },
       { name: "md5", level: "raid0", devices: 4, missing: null, running: true, action: null, progress: null },
+      { ...inOrder, name: "md6", running: false },
       { ...inOrder, name: "md10", level: "raid5", devices: 5, running: false, action: "reshape" },
     ]);
     expect(incomplete).toBe(false);
+  });
+
+  test("the container of a firmware array and a device on which nothing is set up are no arrays", async () => {
+    array("md126", { ...IN_ORDER, metadata_version: "external:/md127/0" });
+    array("md127", { level: "", raid_disks: 0, array_state: "inactive", metadata_version: "external:imsm" });
+    array("md5", { level: "", raid_disks: 0, array_state: "clear", metadata_version: "none" });
+    array("md6", { ...IN_ORDER, array_state: "inactive", metadata_version: "1.2" });
+    // Read-only for now, and a member all the same.
+    array("md125", { ...IN_ORDER, metadata_version: "external:-md127/1" });
+    const health = await read();
+    expect(health.arrays!.map(({ name, running, missing }) => [name, running, missing])).toEqual([
+      ["md6", false, 0],
+      ["md125", true, 0],
+      ["md126", true, 0],
+    ]);
+    expect(health.incomplete).toBe(false);
+    // Only the real one that does not run needs a look.
+    const concerns = createWatchRules({ intervalMs: 5_000, holdersEveryMs: 15_000 }).health(health);
+    expect(concerns.map(({ kind, subject }) => [kind, subject])).toEqual([["array-degraded", { array: "md6" }]]);
+  });
+
+  test("whether one that is inactive is an array at all is not known when that cannot be read", async () => {
+    array("md127", { level: "", raid_disks: 0, array_state: "inactive", metadata_version: "external:imsm" });
+    const readFile: Options["readFile"] = async (path, maxBytes) =>
+      path.endsWith("/metadata_version") ? null : readStart(path, maxBytes);
+    expect(await read({ readFile })).toMatchObject({ arrays: [{ name: "md127", running: null }], incomplete: true });
   });
 
   test("a state that is empty is not known; at most 16 are read", async () => {
@@ -349,6 +412,16 @@ describe("what cannot be read", () => {
     expect(incomplete).toBe(true);
   });
 
+  test("a sensor that refuses its temperature is listed without one, and the answer is whole; a limit that cannot be read is told", async () => {
+    chip(0, "bnxt_en", "0000:21:00.0", { temp1_input: 50_000, temp1_crit: 105_000 });
+    const refusing = (...refused: string[]) =>
+      read({ readFile: async (path, maxBytes) => (refused.some((file) => path.endsWith(file)) ? null : readStart(path, maxBytes)) });
+    const none = { id: "nic-0", celsius: null };
+    expect(await refusing("temp1_input")).toMatchObject({ temperatures: [{ ...none, limitC: 105 }], incomplete: false });
+    expect(await refusing("temp1_input", "temp1_crit")).toMatchObject({ temperatures: [{ ...none, limitC: null }], incomplete: false });
+    expect(await refusing("temp1_crit")).toMatchObject({ temperatures: [{ id: "nic-0", celsius: 50, limitC: null }], incomplete: true });
+  });
+
   test("one that hangs is given up after two seconds, alone, and not asked again before it came back", async () => {
     chip(0, "nvme", "nvme0", { temp1_input: 30_000 });
     chip(1, "nvme", "nvme1", { temp1_input: 31_000, temp1_crit: 80_000 });
@@ -366,9 +439,9 @@ describe("what cannot be read", () => {
     });
     const timesAsked = () => asked.filter((path) => path === input).length;
     const told = ({ temperatures, arrays, incomplete }: HostHealth) => [temperatures.map(({ celsius }) => celsius), arrays?.length, incomplete];
-    expect(told(await h.giveUp(h.after(0)))).toEqual([[30, null], 1, true]);
+    expect(told(await h.giveUp(h.after(0)))).toEqual([[30, null], 1, false]);
     // At once: nothing waits for it a second time.
-    expect(told(await h.after(30_000))).toEqual([[30, null], 1, true]);
+    expect(told(await h.after(30_000))).toEqual([[30, null], 1, false]);
     expect([timesAsked(), h.timers.size]).toEqual([1, 0]);
     hangs = false;
     release!("31000\n");

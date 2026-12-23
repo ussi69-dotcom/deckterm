@@ -58,10 +58,10 @@ export const WATCH_RULES = {
   "array-degraded": { beginSamples: 1, endSamples: 1, goneAfterReads: 10 },
   /** Any error that could not be corrected. */
   "memory-uncorrected": { beginSamples: 1, endSamples: 1, goneAfterReads: 10 },
-  /** The count grew; ends so long after it last did. */
+  /** The count grew; ends so long after it last did, also when a start finds only that it grew. */
   "memory-corrected": { beginSamples: 1, endSamples: 1, endAfterMs: 3_600_000, goneAfterReads: 10 },
-  /** Degrees left before the limit the device names. */
-  "sensor-hot": { beginMarginC: 5, endMarginC: 5, beginSamples: 1, endSamples: 1, goneAfterReads: 10 },
+  /** Degrees left before the limit the device names; ends with the third read in a row that has more. */
+  "sensor-hot": { beginMarginC: 5, endMarginC: 5, beginSamples: 1, endSamples: 3, goneAfterReads: 10 },
   /** The share of the time in which all work waited for memory. */
   "memory-pressure": { beginPercent: 10, endPercent: 10, beginSamples: 3, endSamples: 3, goneAfterReads: 10 },
 } as const;
@@ -88,7 +88,11 @@ const MAX_UNKNOWN = 200;
 /** The most rows that ended and wait for a file that cannot be written. */
 const MAX_WAITING = 1_000;
 
-/** So many samples a rule needs to begin: before that nobody can say that nothing needs a look. */
+/**
+ * So many samples of the server there are before it is said that nothing needs a look: the
+ * most that a rule needs to begin. The rarer reads are not waited for: neither the three of
+ * the server's health for "memory-pressure" nor the two minutes for "engine-waiting".
+ */
 const LONGEST_BEGIN = Math.max(...Object.values(WATCH_RULES).map((rule) => ("beginSamples" in rule ? rule.beginSamples : 1)));
 /** So many answers the cards' reader must give before the rules for a card can have begun. */
 const CARD_ANSWERS = Math.max(WATCH_RULES["card-hot"].beginSamples, WATCH_RULES["card-gone"].beginSamples);
@@ -131,7 +135,7 @@ type Held = {
 /** Readings in a row that have not become a concern yet, and of what. */
 type Row = { kind: HostConcernKind; subject: Subject; sinceMs: number; lastMs: number; count: number; figure: number | null };
 type Engine = NonNullable<Subject["engine"]>;
-/** Corrected memory errors at the last read that knew them; grewAtMs: null when they were not seen to grow. */
+/** Corrected memory errors at the last read that knew them; grewAtMs: null when no growth counts any more, or none was seen. */
 type Corrected = { count: number; grewAtMs: number | null };
 
 function correctedOf(saved: string | null): Corrected | null {
@@ -143,6 +147,10 @@ function correctedOf(saved: string | null): Corrected | null {
     return null;
   }
 }
+
+/** Does a growth at that time still count? */
+const isRecentGrowth = (grewAtMs: number | null, atMs: number): grewAtMs is number =>
+  grewAtMs !== null && atMs - grewAtMs < WATCH_RULES["memory-corrected"].endAfterMs;
 
 /** An engine is known by its holder: its port, name and model may not be known for a while. */
 const keyOf = (kind: HostConcernKind, { card, volume, engine, array, sensor }: Subject) =>
@@ -461,10 +469,12 @@ export function createWatchRules({
         // The clock may have been set back.
         const lastMs = corrected?.grewAtMs ?? null;
         const grewAtMs = growth > 0 ? atMs : lastMs && Math.min(lastMs, atMs);
-        corrected = { count, grewAtMs };
-        const isRecent = grewAtMs !== null && atMs - grewAtMs < WATCH_RULES["memory-corrected"].endAfterMs;
-        look("memory-corrected", {}, growth > 0 ? "bad" : isRecent ? "between" : "good", (entry?.concern.figure ?? 0) + growth);
-        // Written at once, as the count itself is: after a crash the two must fit.
+        const isRecent = isRecentGrowth(grewAtMs, atMs);
+        corrected = { count, grewAtMs: isRecent ? grewAtMs : null };
+        const before = entry?.concern.figure ?? null;
+        const figure = growth > 0 ? (before ?? 0) + growth : before;
+        look("memory-corrected", {}, growth > 0 ? "bad" : isRecent ? "between" : "good", figure);
+        // Written at once, as the count itself is.
         if (entry && growth > 0) changed.push(entry.concern);
       }
 
@@ -472,7 +482,10 @@ export function createWatchRules({
         for (const [key, entry] of ofKind(kind)) {
           if (said.has(key)) continue;
           entry.absent++;
-          if (entry.absent >= WATCH_RULES[kind].goneAfterReads) changed.push(end(key, atMs, true));
+          if (entry.absent < WATCH_RULES[kind].goneAfterReads) continue;
+          changed.push(end(key, atMs, true));
+          // With its concern the growth is told: the next start must not begin another one.
+          if (kind === "memory-corrected" && corrected) corrected = { ...corrected, grewAtMs: null };
         }
       }
       return changed;
@@ -596,7 +609,10 @@ export type HostWatch = {
   /** health: one read of what the system reports about the machine. */
   takeHealth(health: HostHealth): void;
   drop(atMs: number, kinds: HostConcernKind[]): void;
-  /** Null while nothing is known to need a look and not everything that is read was looked at as often as its rules need. */
+  /**
+   * Null while nothing is known to need a look and there are not yet three samples of the
+   * server and, where the cards' reader is to answer, three answers of it in a row.
+   */
   now(): HostWatchNow | null;
   /** Without the time in which the holders were not read: the record of runs has that. */
   query(rangeS: number): Omit<HostEvents, "holdersUnread">;
@@ -639,13 +655,32 @@ export function createHostWatch({
   /** What the file says of the corrected memory errors. */
   let correctedInFile = store.readState(CORRECTED_STATE_KEY);
   const corrected = correctedOf(correctedInFile);
-  const rules = createWatchRules({ ...rhythm, cards, corrected, before: before.filter(remembered), newId });
+  /** What the file does not have yet. */
+  const unsaved = new Map<string, HostConcern>();
+  const holding = before.filter(remembered);
+  // The count is written before its concern: after a power cut the file may have only the
+  // growth. How much it was is not known then.
+  const startMs = now();
+  const grewAtMs = corrected?.grewAtMs ?? null;
+  if (isRecentGrowth(grewAtMs, startMs) && !before.some(({ kind }) => kind === "memory-corrected")) {
+    const concern: HostConcern = {
+      id: newId(),
+      kind: "memory-corrected",
+      subject: {},
+      // The clock may have been set back.
+      beganAtS: secondsOf(Math.min(grewAtMs, startMs)),
+      endedAtS: null,
+      endedUnseen: false,
+      figure: null,
+    };
+    holding.push(concern);
+    unsaved.set(concern.id, concern);
+  }
+  const rules = createWatchRules({ ...rhythm, cards, corrected, before: holding, newId });
   /** What may change of a concern while it holds. */
   const stateOf = ({ figure, subject }: HostConcern) => JSON.stringify([figure, subject]);
   /** That of every concern that has no end in the file. */
   const openInFile = new Map(before.map((concern) => [concern.id, stateOf(concern)]));
-  /** What the file does not have yet. */
-  const unsaved = new Map<string, HostConcern>();
   // A card the monitor knows nothing of, as after its list was lost, is not looked for.
   for (const concern of before) {
     if (remembered(concern)) continue;
@@ -731,8 +766,8 @@ export function createHostWatch({
   }
 
   /**
-   * Could every rule have begun by now? The rules for the cards count only where
-   * their reader is to answer: not without cards, and not during a pause.
+   * Is it enough to say that nothing needs a look? The answers of the cards' reader count
+   * only where it is to answer: not without cards, and not during a pause.
    */
   function lookedAtAll(): boolean {
     if (samples < LONGEST_BEGIN) return false;

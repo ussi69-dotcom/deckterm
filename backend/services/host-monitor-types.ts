@@ -145,6 +145,7 @@ export type HostTemperature = {
   kind: "cpu" | "nvme" | "nic" | "other";
   /** What a person reads: "CPU 1", "NVMe <device name>", "Network card 1", else the chip's own name. */
   name: string;
+  /** Null when the device does not say it, as some do while they are switched off. */
   celsius: number | null;
   /**
    * The temperature the device names as its limit: its critical one, else its
@@ -153,7 +154,7 @@ export type HostTemperature = {
   limitC: number | null;
 };
 
-/** One software array (md). */
+/** One software array (md); the container of a firmware RAID and a device on which nothing is set up are none. */
 export type HostArray = {
   /** "md0" */
   name: string;
@@ -163,7 +164,7 @@ export type HostArray = {
   devices: number | null;
   /** How many of them are missing; null for a level that can miss none. */
   missing: number | null;
-  /** False when the system says that the array is not running. */
+  /** False when the system says that the array is not running, or broken. */
   running: boolean | null;
   /** "idle", "check", "repair", "resync", "recover" or "reshape", as the system names it. */
   action: string | null;
@@ -178,7 +179,10 @@ export type HostArray = {
 export type HostHealth = {
   /** When it was read. */
   atMs: number;
-  /** True when a part could not be read: that part is null, or its entry is left out. */
+  /**
+   * True when a part could not be listed or read as a whole, or was cut: what is missing of it
+   * is null or left out. A sensor that only refuses its temperature is not that.
+   */
   incomplete: boolean;
   /** One entry per sensor chip, at most 32, in a fixed order. */
   temperatures: HostTemperature[];
@@ -552,8 +556,8 @@ export type HostConcern = {
    * The worst while it held: the highest temperature (°C), the highest fill (%),
    * the least free memory (%), the most requests waiting, the most missing devices, the
    * highest count of uncorrected errors, how many corrected ones were counted meanwhile,
-   * the highest memory pressure (%). Null for a kind without one, and for an array of
-   * which only "not running" is known.
+   * the highest memory pressure (%). Null for a kind without one, for an array of which
+   * only "not running" is known, and for corrected errors of which only the time is known.
    */
   figure: number | null;
 };
@@ -812,9 +816,9 @@ export type HostSummary =
        */
       engines: HostEngineFigures[] | null;
       /**
-       * What needs a look now; null after a stop, and after a start and, with cards, a
-       * pause until everything was looked at as often as the rules need, unless
-       * something is known to need a look.
+       * What needs a look now; null after a stop, and after a start until there are three
+       * samples of the server and, with cards, after a start or a pause until three
+       * answers of their reader, unless something is known to need a look.
        */
       watch: HostWatchNow | null;
       /** May this caller flip the quiet switch (owner or administrator)? */

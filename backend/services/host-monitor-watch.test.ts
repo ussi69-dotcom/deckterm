@@ -585,9 +585,62 @@ describe("the server's health", () => {
       expect(h.now()).toEqual([]);
       expect(h.query(86_400).concerns.at(-1)).toMatchObject({ endedUnseen: true, figure: 1 });
     });
+
+    test("a growth that is in the file without its concern begins one at the start, until an hour after the growth", () => {
+      const h = setup();
+      reads(h, 0, errors(40));
+      // The power is cut after the count was written and before the concern was.
+      h.store().saveEvents = () => {
+        throw new Error("no power");
+      };
+      expect(() => reads(h, 1, errors(42))).toThrow("no power");
+      h.restart("crash");
+      expect(h.store().openConcerns()).toEqual([]);
+      h.server(2 * READS);
+      const lost = { kind: "memory-corrected", subject: {}, beganAtS: S0 + 30, endedAtS: null };
+      expect(h.now()).toEqual([expect.objectContaining({ ...lost, figure: null })]);
+      expect(h.store().openConcerns()).toEqual(h.now());
+      // The machine counts from 0 again.
+      reads(h, 3, ...same(HOUR - 2, 0));
+      expect(h.now()).toEqual([expect.objectContaining({ ...lost, figure: null })]);
+      reads(h, 1 + HOUR, errors(0));
+      expect(h.now()).toEqual([]);
+      expect(h.query(7_200).concerns).toEqual([
+        expect.objectContaining({ beganAtS: S0 + 30, endedAtS: S0 + 30 + 3_600, endedUnseen: false }),
+      ]);
+      // It is over, also for a clock that was set back since.
+      h.at(MINUTE);
+      h.restart("crash");
+      reads(h, 3, errors(0));
+      expect(h.now()).toEqual([]);
+    });
+
+    test("one that began at such a start counts what grows after it; a growth of more than an hour ago begins none", () => {
+      const h = setup();
+      const saved = (grewAtMs: number) =>
+        h.store().writeState("memoryErrorsCorrected", JSON.stringify({ count: 42, grewAtMs }));
+      saved(T0);
+      h.at(3_600_000);
+      h.restart("crash");
+      reads(h, HOUR, errors(42));
+      expect([h.now(), h.query(86_400).concerns]).toEqual([[], []]);
+      saved(T0 + 3_600_000);
+      h.restart("crash");
+      reads(h, HOUR + 1, errors(45));
+      expect(h.now()).toEqual([expect.objectContaining({ beganAtS: S0 + 3_600, figure: 3 })]);
+    });
+
+    test("one that was closed as unseen does not begin anew at a start within the hour", () => {
+      const h = setup();
+      reads(h, 0, errors(1), errors(3), ...Array.from({ length: 10 }, () => errors(null)));
+      h.restart("crash");
+      reads(h, 13, errors(3));
+      expect(h.now()).toEqual([]);
+      expect(h.query().concerns).toEqual([expect.objectContaining({ endedUnseen: true, figure: 2 })]);
+    });
   });
 
-  test("a sensor from 5 degrees under its limit on, until it is below that; the highest is told", () => {
+  test("a sensor from 5 degrees under its limit on, until three reads in a row are below that; the highest is told", () => {
     const h = setup();
     reads(h, 0, { temperatures: [sensor(74.9), sensor(99, null, "nvme-nvme1")] });
     expect(h.now()).toEqual([]);
@@ -600,9 +653,18 @@ describe("the server's health", () => {
         figure: 78,
       }),
     ]);
-    reads(h, 5, { temperatures: [sensor(74.9)] });
+    reads(h, 5, { temperatures: [sensor(74.9)] }, { temperatures: [sensor(74.9)] });
+    expect(h.kinds()).toEqual(["sensor-hot"]);
+    reads(h, 7, { temperatures: [sensor(74.9)] });
     expect(h.now()).toEqual([]);
     expect(h.query().concerns[0]).toMatchObject({ endedAtS: S0 + 150, endedUnseen: false, figure: 78 });
+  });
+
+  test("a sensor that changes between 5 and 6 degrees under its limit at every read is one concern", () => {
+    const h = setup();
+    reads(h, 0, ...Array.from({ length: 40 }, (_, i) => ({ temperatures: [sensor(i % 2 === 0 ? 75 : 74)] })));
+    expect(h.now()).toEqual([expect.objectContaining({ kind: "sensor-hot", beganAtS: S0, figure: 75 })]);
+    expect(h.query().concerns).toHaveLength(1);
   });
 
   test("a sensor that has no figure for ten reads is no longer told as hot", () => {

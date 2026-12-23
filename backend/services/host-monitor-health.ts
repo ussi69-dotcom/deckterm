@@ -35,6 +35,11 @@ const MAX_NAME_CHARS = 40;
 /** Outside of this a device says that it has no figure. */
 const LOWEST_C = -100;
 const HIGHEST_C = 200;
+/**
+ * A lower limit is not one: devices work at that temperature all the time, and some
+ * drivers name a figure of about 20 degrees where they have no limit.
+ */
+const LOWEST_LIMIT_C = 40;
 
 const HWMON = "sys/class/hwmon";
 const BLOCK = "sys/block";
@@ -44,9 +49,13 @@ const PRESSURE = "proc/pressure";
 const KINDS = ["cpu", "nvme", "nic", "other"] as const;
 type Kind = (typeof KINDS)[number];
 
-/** The names under which the drivers of processors and network cards report. */
+/** How the class of a PCI device begins when it is a network card. */
+const NIC_CLASS = "0x02";
+/** The names under which the drivers of processors and network cards report, those for a device without a class. */
 const CPU_CHIPS = ["k10temp", "coretemp"];
 const NIC_CHIPS = ["bnxt_en", "mlx5", "mlx4", "ixgbe", "i40e", "ice", "igb", "tg3", "sfc", "cxgb4", "be2net", "atlantic"];
+/** Its form says that a device is only the container of a firmware RAID: "external:imsm"; a member has "external:/md127/0". */
+const CONTAINER = /^external:[^/]*$/;
 /** The one input that stands for the whole chip. */
 const MAIN_LABEL = /^(Composite|Tctl|Package id \d+)$/;
 
@@ -139,6 +148,8 @@ export function createHostHealthReader({
   /** The number of every device that was seen, by what it is, and how many of a sort there are. */
   const numbers = new Map<string, number>();
   const counted = new Map<string, number>();
+  /** The devices whose class said that they are network cards: they stay that when it does not come once. */
+  const networkCards = new Set<string>();
   /** The totals of the read before, by file and line. */
   let totals = new Map<string, Total>();
 
@@ -197,9 +208,12 @@ export function createHostHealthReader({
       .sort(byName);
     if (inputs.length === 0) return null;
     const labelled = inputs.slice(0, MAX_LABELS).filter((input) => files.includes(`${input}_label`));
-    const [name, link, labels] = await Promise.all([
+    const hasDevice = files.includes("device");
+    const [name, link, deviceClass, labels] = await Promise.all([
       textAt(turn, `${at}/name`),
-      files.includes("device") ? ask(`${at}/device`, readLink) : folder,
+      hasDevice ? ask(`${at}/device`, readLink) : folder,
+      // Many devices have none, and no figure is missing without it.
+      hasDevice ? ask(`${at}/device/class`, (whole) => readFile(whole, MAX_FILE_BYTES)) : null,
       Promise.all(labelled.map((input) => textAt(turn, `${at}/${input}_label`))),
     ]);
     const chip = shownName(wordsOf(name) ?? "");
@@ -207,12 +221,15 @@ export function createHostHealthReader({
       turn.incomplete = true;
       return null;
     }
+    const device = shownName(basename(link));
+    const key = JSON.stringify([chip, device]);
+    if (wordsOf(deviceClass)?.startsWith(NIC_CLASS)) networkCards.add(key);
     const main = labels.findIndex((label) => MAIN_LABEL.test(wordsOf(label) ?? ""));
     return {
       folder,
-      kind: kindOf(chip),
+      kind: networkCards.has(key) ? "nic" : kindOf(chip),
       name: chip,
-      device: shownName(basename(link)),
+      device,
       files,
       input: labelled[main] ?? inputs[0]!,
     };
@@ -242,7 +259,7 @@ export function createHostHealthReader({
       // Its maximum is not what it names as critical.
       if (text === null) return null;
       const degrees = degreesOf(text);
-      if (degrees !== null && degrees > 0) return degrees;
+      if (degrees !== null && degrees >= LOWEST_LIMIT_C) return degrees;
     }
     return null;
   }
@@ -270,32 +287,39 @@ export function createHostHealthReader({
     return Promise.all(
       firstOf(turn, own, MAX_TEMPERATURES).map(async ({ chip, told }): Promise<HostTemperature> => {
         const input = `${HWMON}/${chip.folder}/${chip.input}_input`;
-        const celsius = degreesOf(await textAt(turn, input));
+        // Some devices refuse it while they are switched off: the sensor is told without a figure, and nothing else is missing.
+        const text = await ask(input, (whole) => readFile(whole, MAX_FILE_BYTES));
+        const limitTurn = text === null ? { incomplete: false } : turn;
         // A device that hangs is not asked for its limit too.
-        return { ...told, celsius, limitC: unanswered.has(input) ? null : await limitOf(turn, chip) };
+        const limitC = unanswered.has(input) ? null : await limitOf(limitTurn, chip);
+        return { ...told, celsius: degreesOf(text), limitC };
       }),
     );
   }
 
   // ------------------------------------------------------------------- arrays
 
+  /** Null for what is no array: the container of a firmware RAID, and a device on which nothing is set up. */
   async function arrayAt(turn: Turn, name: string): Promise<HostArray | null> {
     const at = `${BLOCK}/${name}/md`;
     const files = await namesIn(turn, at);
     if (files === "missing") return null;
     // What is not there does not exist for this level or state.
     const textOf = async (file: string) => (files?.includes(file) ? textAt(turn, `${at}/${file}`) : null);
-    const [level, devices, missing, state, action, completed] = await Promise.all(
-      ["level", "raid_disks", "degraded", "array_state", "sync_action", "sync_completed"].map(textOf),
+    const [level, devices, missing, stateText, metadata, action, completed] = await Promise.all(
+      ["level", "raid_disks", "degraded", "array_state", "metadata_version", "sync_action", "sync_completed"].map(textOf),
     );
-    const running = wordsOf(state!);
+    const state = wordsOf(stateText!);
+    if (state === "clear" || CONTAINER.test(wordsOf(metadata!) ?? "")) return null;
+    // A container is always inactive: it may be one when its form cannot be read.
+    const maybeContainer = state === "inactive" && metadata === null && files?.includes("metadata_version");
     const doing = wordsOf(action!);
     return {
       name: shownName(name),
       level: wordsOf(level!),
       devices: countOf(devices!),
       missing: countOf(missing!),
-      running: running === null ? null : running !== "inactive" && running !== "clear",
+      running: state === null || maybeContainer ? null : state !== "inactive" && state !== "broken",
       action: doing,
       progress: doing === null || doing === "idle" ? null : progressOf(completed!),
     };

@@ -19,14 +19,23 @@ Design: [2026-12-23-host-monitor-health-design.md](2026-12-23-host-monitor-healt
 
 ## Decided while building
 
-- **What the system does not have is not incomplete.** Only what is there and cannot be read is, and what the bounds leave out.
+- **What the system does not have is not incomplete.** Only a part that could not be listed or read as a whole is, and what the
+  bounds leave out. A sensor that only refuses its temperature is listed without a figure, and the answer stays whole.
+- **The class of a device goes before the name of its chip** when it says "network card": a chip need not be called like its driver.
+  A device that was seen as one stays one, so its id does not change when that file does not come once.
+- **The container of a firmware RAID and an md device without anything set up on it are no arrays.** Whether an inactive one runs
+  is not known when it cannot be told whether it is a container.
 - **A device keeps its number.** Numbered by their place in each list, "Network card 2" would become the first one when that one is
   gone, and its concern would go on under another card's name.
-- **Limits that cannot be true are none.** Some NVMe devices report a maximum of more than 65,000 °C where they have none.
+- **Limits that cannot be true are none.** Some NVMe devices report a maximum of more than 65,000 °C where they have none, other
+  chips a critical temperature of about 20 °C.
+- **A sensor's concern ends with the third read in a row under the edge**, so that a sensor that swings about it is one event.
 - **A device that hangs is asked for one file only.** Each file that hangs takes a worker of the server's own.
 - **Ten reads that say nothing end a concern as unseen**, as for a filesystem that is not in the answers.
 - **An array that did not run and runs again ends its concern also when its level has no count of missing devices.**
-- **The hour of the corrected errors is kept over a restart**; without that every restart would begin it anew.
+- **The hour of the corrected errors is kept over a restart**; without that every restart would begin it anew. The count is written
+  before its concern, and a start that finds only the growth begins the concern with a figure that is not known. Once a concern
+  is closed the time of its growth is forgotten, so that no start begins it again.
 - **The lines of the temperatures have no limit**: the hottest sensor may be another one at every read, with another limit.
 - **In the service the option is off unless it is given**; the setting's default `auto` is applied where the server reads it. So no
   test reads the machine by leaving it out.

@@ -168,13 +168,15 @@ The Monitor's first line says **what needs a look** now, and its "Events" what d
 down, a card that is gone, a card reader that is silent, a filesystem at least 90 % full, less than 5 % of the memory
 free, an engine that has requests waiting and wrote nothing for 2 minutes, and the runs that began and ended. Of the
 server's health: an array that misses a device or does not run, any memory error that could not be corrected, corrected
-memory errors whose count grew within the last hour, a sensor within 5 degrees of its device's limit, and three reads in a
-row in which all work waited for memory for at least 10 % of the time. It is worked
-out from the readings above and reads nothing itself. `GET /api/host/events?rangeS=3600` has the same range and the same
+memory errors whose count grew within the last hour, a sensor within 5 degrees of its device's limit (until three reads in a
+row are further below it), and three reads in a row in which all work waited for memory for at least 10 % of the time.
+It is worked out from the readings above and reads nothing itself. `GET /api/host/events?rangeS=3600` has the same range and the same
 readers as the runs, at most 500 entries, the stretches without any sample or from before events were kept (`unknown`) and
 those in which who held the cards was not read (`holdersUnread`, the same as the runs' `unknown`). "Nothing needs a look" is
-said only once everything that is read was looked at often enough: with cards, after three answers of their reader since a
-start or a pause. A card that is gone is told, also across restarts, until it is back or for 7 days after it was last seen.
+said after three samples of the server since a start and, with cards, after three answers in a row of their reader since a
+start or a pause. It does not wait for the rules that need longer: three reads of the server's health for the memory
+pressure, two minutes for an engine. A card that is gone is told, also across restarts, until it is back or for 7 days
+after it was last seen.
 The record is in the history file, at most 2000 entries. The thresholds cannot be set, and nothing is sent outside the page.
 
 With `DECKTERM_HOST_MONITOR_ENGINES=auto` the monitor also shows **what the engines do**: requests running and
