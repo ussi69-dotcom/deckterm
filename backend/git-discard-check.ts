@@ -73,13 +73,22 @@ export function entriesToDiscard<Entry extends { rawStatus: string; path: string
  * Returns the refusal, or null when nothing is in the way. A look that fails
  * (no permission, a busy root helper) throws: the caller must not go on then.
  *
- * It only lists folders, because a listing tells a link from the folder it
- * leads to both directly and through the root helper; statPath follows a link
- * in one of the two. Folders are listed from the top down and only below real
- * folders, so no link is ever followed.
+ * What sits at a place is read from the listing of its folder, because a
+ * listing tells a link from the folder it leads to both directly and through
+ * the root helper; statPath follows a link in one of the two. Folders are
+ * listed from the top down and only below real folders, so no link is ever
+ * followed.
+ *
+ * Some disks keep the spelling of a name but find it under another one too
+ * (upper and lower case, or two Unicode forms of a letter). There a file
+ * "DOCS" is in the way of docs/guide.md although no "docs" is listed. So when
+ * only another spelling is listed, statPath is asked once whether the tracked
+ * one is there. One case is missed: without per-user isolation statPath says
+ * "not there" for a link that leads nowhere, so on such a disk a dead link
+ * under another spelling counts as free.
  */
 export async function checkDiscard(
-  fx: Pick<FsExecutor, "list">,
+  fx: Pick<FsExecutor, "list" | "statPath">,
   root: string,
   top: string,
   asked: {
@@ -87,44 +96,81 @@ export async function checkDiscard(
     untracked?: string[];
   },
 ): Promise<DiscardRefusal | null> {
+  const fromRoot = (place: string) => [top, place].filter(Boolean).join("/");
   const listed = new Map<string, Map<string, Kind>>();
   // The entries of a folder below `top`; none when it is not there.
   const entriesOf = async (folder: string): Promise<Map<string, Kind>> => {
     let entries = listed.get(folder);
     if (!entries) {
       entries = new Map();
-      const place = [top, folder].filter(Boolean).join("/");
       try {
-        for (const { name, kind } of await fx.list(root, place)) {
+        for (const { name, kind } of await fx.list(root, fromRoot(folder))) {
           entries.set(name, kind);
         }
       } catch (err) {
-        const code = (err as { code?: string } | null)?.code;
-        if (code === "EACCES" || code === "EPERM") {
-          throw new FsExecError("permission", `cannot list ${place || "."}`);
-        }
-        // Not there: the root helper's word, or the system's own.
-        if (code !== "not_found" && code !== "ENOENT") throw err;
+        throwUnlessMissing(err);
       }
       listed.set(folder, entries);
     }
     return entries;
   };
 
+  const found = new Map<string, string[]>();
+  // The listed names that `part` in `folder` can mean: itself, otherwise
+  // the other spellings when the disk takes one of them for it.
+  const namesOf = async (folder: string, part: string): Promise<string[]> => {
+    const entries = await entriesOf(folder);
+    if (entries.has(part)) return [part];
+    const place = folder ? `${folder}/${part}` : part;
+    let names = found.get(place);
+    if (!names) {
+      const folded = foldName(part);
+      names = [...entries.keys()].filter((name) => foldName(name) === folded);
+      if (names.length > 0) {
+        try {
+          await fx.statPath(root, fromRoot(place));
+        } catch (err) {
+          throwUnlessMissing(err);
+          names = []; // this disk tells the spellings apart
+        }
+      }
+      found.set(place, names);
+    }
+    return names;
+  };
+
   const blocking = new Map<string, string>();
   for (const { rawStatus, path } of asked.tracked) {
     if (!canBeRestored(rawStatus)) continue;
     const parts = path.split("/").filter(Boolean);
+    // The path so far, as git tracks it and as the disk spells it.
     let place = "";
+    let onDisk = "";
     for (const [i, part] of parts.entries()) {
-      const kind = (await entriesOf(place)).get(part);
+      const entries = await entriesOf(place);
+      const names = await namesOf(place, part);
+      const spelled = names.map((name) => (onDisk ? `${onDisk}/${name}` : name));
       place = place ? `${place}/${part}` : part;
-      if (kind === undefined) break; // free: git creates the rest
+      if (names.length === 0) break; // free: git creates the rest
+      if (names.length > 1) {
+        const either = spelled.map((name) => `"${name}"`).join(" and ");
+        const message = `This disk takes one of ${either} for "${place}", and DeckTerm cannot tell which. Move or delete them, then discard again.`;
+        names.forEach((name, n) =>
+          blocking.set(entries.get(name) === "dir" ? `${spelled[n]}/` : spelled[n], message),
+        );
+        break;
+      }
+      const kind = entries.get(names[0]) as Kind;
+      onDisk = spelled[0];
+      const sameName =
+        names[0] === part
+          ? ""
+          : `: this disk takes "${onDisk}" and "${place}" for the same name`;
       if (i < parts.length - 1) {
         if (kind === "dir") continue;
         blocking.set(
-          place,
-          `"${place}" is ${WHAT_IT_IS[kind]} now, where the folder of "${path}" has to be.`,
+          onDisk,
+          `"${onDisk}" is ${WHAT_IT_IS[kind]} now, where the folder of "${path}" has to be${sameName}. ${MOVE_IT}`,
         );
         break;
       }
@@ -139,8 +185,8 @@ export async function checkDiscard(
         (await entriesOf(place)).size > 0
       ) {
         blocking.set(
-          `${place}/`,
-          `"${place}" is a folder with something in it now, where a file has to be.`,
+          `${onDisk}/`,
+          `"${onDisk}" is a folder with something in it now, where a file has to be${sameName}. ${MOVE_IT}`,
         );
       }
     }
@@ -150,7 +196,7 @@ export async function checkDiscard(
     return {
       reason: "path_in_the_way",
       paths: [...blocking.keys()],
-      message: `${first} Move or delete it, then discard again.`,
+      message: first,
     };
   }
 
@@ -179,6 +225,35 @@ export async function checkDiscard(
   }
   return null;
 }
+
+/**
+ * One form for all spellings of a name that some disk may take for the same:
+ * decomposed Unicode letters, characters without a shape of their own left
+ * out, and capitals made from small letters, so that a letter whose
+ * capital is two letters ("ß", "SS") meets them. It may put together more than a disk does,
+ * which costs one question to the disk; a pair it missed would never be asked.
+ */
+function foldName(name: string): string {
+  return name
+    .normalize("NFD")
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+    .toLowerCase()
+    .toUpperCase()
+    .normalize("NFD");
+}
+
+/** Goes on when the place is not there: the root helper's word for it, or the
+ *  system's own. Any other failure means that the look was not possible. */
+function throwUnlessMissing(err: unknown): void {
+  const code = (err as { code?: string } | null)?.code;
+  if (code === "not_found" || code === "ENOENT") return;
+  if (code === "EACCES" || code === "EPERM") {
+    throw new FsExecError("permission", "cannot look at a folder of the discard");
+  }
+  throw err;
+}
+
+const MOVE_IT = "Move or delete it, then discard again.";
 
 const WHAT_IT_IS: Record<Exclude<Kind, "dir">, string> = {
   file: "a file",

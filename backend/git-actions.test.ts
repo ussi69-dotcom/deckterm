@@ -583,6 +583,19 @@ test("discard of an untracked file in the place of a tracked folder removes only
   expect(await readFile(join(top, "docs/guide.md"), "utf8")).toBe("committed\n");
 });
 
+test("discard restores beside a file whose name differs only in case, where the disk tells them apart", async () => {
+  const top = await movedDocsRepo("way-case");
+  await writeFile(join(top, "DOCS"), "text of its own\n");
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["docs/guide.md"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(await readFile(join(top, "docs/guide.md"), "utf8")).toBe("committed\n");
+  expect(await readFile(join(top, "DOCS"), "utf8")).toBe("text of its own\n");
+});
+
 test("discard of an untracked link in the place of a tracked folder removes only the link", async () => {
   const { symlink } = await import("node:fs/promises");
   const top = await movedDocsRepo("way-remove-link");
@@ -752,6 +765,164 @@ test("checkDiscard finds what is in the way, the same with and without per-user 
     expect(twice?.paths).toEqual(["real/file"]);
   }
   expect(new Set(ops)).toEqual(new Set(["list"]));
+});
+
+// A volume made up for the tests: a folder is an object, anything else is the
+// word for its kind. With `tellsApart` false it finds a name under another
+// case or another Unicode form of its letters too, as some disks do. It counts
+// what it is asked.
+type FakeFolder = { [name: string]: FakeFolder | "file" | "symlink" };
+
+async function fakeVolume(tree: FakeFolder, tellsApart: boolean) {
+  const { checkDiscard } = await import("./git-discard-check");
+  const { FsExecError } = await import("./services/fs-executor");
+  const listed: string[] = [];
+  const asked: string[] = [];
+  const same = (a: string, b: string) => {
+    const form = (name: string) => name.normalize("NFC").toUpperCase();
+    return a === b || (!tellsApart && form(a) === form(b));
+  };
+  const find = (path: string): FakeFolder[string] => {
+    let at: FakeFolder[string] = { repo: tree };
+    for (const part of path.split("/")) {
+      const name: string | undefined =
+        typeof at === "object" ? Object.keys(at).find((n) => same(n, part)) : undefined;
+      if (name === undefined) throw new FsExecError("not_found", "no such entry");
+      at = (at as FakeFolder)[name];
+    }
+    return at;
+  };
+  const about = (entry: FakeFolder[string]) => ({
+    kind: typeof entry === "object" ? ("dir" as const) : entry,
+    size: 0,
+    mtimeMs: 0,
+    mode: 0o644,
+  });
+  const fx = {
+    list: async (_root: string, path: string) => {
+      listed.push(path);
+      return Object.entries(find(path) as FakeFolder).map(([name, entry]) => ({
+        name,
+        ...about(entry),
+      }));
+    },
+    statPath: async (_root: string, path: string) => {
+      asked.push(path);
+      return about(find(path));
+    },
+  };
+  const check = (...tracked: Array<[rawStatus: string, path: string]>) =>
+    checkDiscard(fx, "/granted", "repo", {
+      tracked: tracked.map(([rawStatus, path]) => ({ rawStatus, path })),
+    });
+  return { check, fx, listed, asked };
+}
+
+const OTHER_SPELLINGS: FakeFolder = {
+  DOCS: "file",
+  "NOTES.TXT": { "mine.txt": "file" },
+  Links: "symlink",
+  // The same letters in their other Unicode form, and two letters that are
+  // the capital of one.
+  ["p\u0159\u00edloha".normalize("NFD")]: "file",
+  "STRASSE": "file",
+};
+
+test("checkDiscard finds what is in the way under another spelling, where the disk takes both for one name", async () => {
+  const { check } = await fakeVolume(OTHER_SPELLINGS, false);
+  const file = await check([" D", "docs/guide.md"]);
+  expect(file).toEqual({
+    reason: "path_in_the_way",
+    paths: ["DOCS"],
+    message:
+      '"DOCS" is a file now, where the folder of "docs/guide.md" has to be: this disk takes "DOCS" and "docs" for the same name. Move or delete it, then discard again.',
+  });
+  const folder = await check([" D", "notes.txt"]);
+  expect(folder).toEqual({
+    reason: "path_in_the_way",
+    paths: ["NOTES.TXT/"],
+    message:
+      '"NOTES.TXT" is a folder with something in it now, where a file has to be: this disk takes "NOTES.TXT" and "notes.txt" for the same name. Move or delete it, then discard again.',
+  });
+  expect((await check([" D", "links/a"]))?.paths).toEqual(["Links"]);
+  // A link at the very path is the change being discarded, as before.
+  expect(await check([" T", "links"])).toBeNull();
+  expect((await check([" D", "p\u0159\u00edloha/a"]))?.paths).toEqual([
+    "p\u0159\u00edloha".normalize("NFD"),
+  ]);
+});
+
+test("checkDiscard walks on into a real folder under another spelling", async () => {
+  const { check, listed } = await fakeVolume(
+    { DOCS: { "own.txt": "file", DEEP: "file", Empty: {} } },
+    false,
+  );
+  expect(await check([" D", "docs/guide.md"])).toBeNull();
+  expect(listed).toEqual(["repo", "repo/docs"]);
+  expect(await check([" D", "docs/empty"])).toBeNull();
+  // Named as it is spelled on the disk, all the way down.
+  expect((await check([" D", "docs/deep/a.md"]))?.paths).toEqual(["DOCS/DEEP"]);
+});
+
+test("checkDiscard refuses nothing for another spelling where the disk tells them apart, and asks once per name", async () => {
+  const { check, asked } = await fakeVolume(OTHER_SPELLINGS, true);
+  expect(
+    await check(
+      [" D", "docs/guide.md"],
+      [" D", "docs/deep/a.md"],
+      [" D", "notes.txt"],
+      [" D", "links/a"],
+      [" D", "p\u0159\u00edloha/a"],
+      [" D", "stra\u00dfe/a"],
+    ),
+  ).toBeNull();
+  expect(asked).toEqual([
+    "repo/docs",
+    "repo/notes.txt",
+    "repo/links",
+    "repo/p\u0159\u00edloha",
+    "repo/stra\u00dfe",
+  ]);
+});
+
+test("checkDiscard asks nothing more when no other spelling is listed", async () => {
+  for (const tellsApart of [true, false]) {
+    const { check, asked } = await fakeVolume(
+      { docs: { "a.md": "file" }, "notes.txt": "file", blocked: "file" },
+      tellsApart,
+    );
+    expect(
+      await check([" D", "docs/guide.md"], [" M", "notes.txt"], [" D", "gone/a/b"]),
+    ).toBeNull();
+    expect((await check([" D", "blocked/a"]))?.paths).toEqual(["blocked"]);
+    expect(asked).toEqual([]);
+  }
+});
+
+test("checkDiscard refuses when it cannot tell which of several spellings the disk means", async () => {
+  const { check } = await fakeVolume({ DOCS: { "a.md": "file" }, Docs: "file" }, false);
+  expect(await check([" D", "docs/guide.md"])).toEqual({
+    reason: "path_in_the_way",
+    paths: ["DOCS/", "Docs"],
+    message:
+      'This disk takes one of "DOCS" and "Docs" for "docs", and DeckTerm cannot tell which. Move or delete them, then discard again.',
+  });
+});
+
+test("checkDiscard does not go on when the question about another spelling fails", async () => {
+  const { checkDiscard } = await import("./git-discard-check");
+  const { FsExecError } = await import("./services/fs-executor");
+  const { fx } = await fakeVolume({ DOCS: "file" }, true);
+  const tracked = [{ rawStatus: " D", path: "docs/guide.md" }];
+  for (const [thrown, code] of [
+    [new FsExecError("isolation_busy", "busy"), "isolation_busy"],
+    [Object.assign(new Error("denied"), { code: "EACCES" }), "permission"],
+  ] as const) {
+    const failing = { ...fx, statPath: () => Promise.reject(thrown) };
+    await expect(
+      checkDiscard(failing, "/granted", "repo", { tracked }),
+    ).rejects.toMatchObject({ code });
+  }
 });
 
 test("discard is refused for an untracked folder that is a repository of its own", async () => {
