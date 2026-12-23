@@ -57,17 +57,23 @@ What was built:
   and value, whether it counts, the numbers and the marks.
 - **The comparison** groups by model and axis: a model's runs without an axis first, then one table per axis, with the axis in the heading
   and in the table's name. Axis and value are part of a configuration's key, and its label ends with the value, unless a setting that
-  the label tells already has that value ("max-num-seqs 16", not "max-num-seqs 16 · 16"). The reference of an axis, until another is chosen,
-  is the first configuration that the records call the reference and in which a run counts by its record (it has ended, and the record is
-  finished, measured and valid); without such a one the first that the records call the reference; without that the oldest. The reference
-  by the records stands first in its table, also when another was chosen; the others keep their order.
+  the label tells already has that value ("max-num-seqs 16", not "max-num-seqs 16 · 16"). The reference of a group, until another is
+  chosen, is the first configuration that the records call the reference and in which a run counts for the records' figures (it has ended,
+  the record is finished, measured and valid, and it is the run of its container that counts); without such a one the oldest in which a
+  run counts that way; without that the oldest. So a configuration of warm-ups only is never the reference while another has a run that
+  counts. Only a reference that the records name stands first in the table of an axis, also when another was chosen; the others keep their
+  order.
 - **The records' numbers are figures to compare**, before the fixed ones and marked "(run record)". The first of them for which a run
-  counts is shown first. They need an end, a record that counts and the number, and no steady part. The first 12 that were seen are offered;
-  one sentence says how many more the records name.
-- **One record is one measurement.** A container that lets its cards go and takes them again makes two runs with one record. For a record's
+  counts is shown first. They need an end, a record that counts and the number, and no steady part. 12 are offered, those in the records of runs
+  that count by their record first, then the others, each in the order first seen; one sentence says how many more the records name.
+- **One record is one measurement.** A container that lets its cards go and takes them again, or that is listed twice for two control-group
+  folders ("c:..." and "c:...#2"), makes two runs with one record: the rule goes by the container, which is the run's id before a "#". For a record's
   figure only the run that lasted longest counts (of equal ones the later); the others stay in the list with "not counted: its record counts
   with another run of this container". For the Monitor's own figures each of them counts, because each has its own steady part.
 - **A run that does not count by its record counts for no figure.** It stays in the list with its reason.
+- **A percent that is not finite** (a reference next to zero) reads "n/a", against the reference and in the spread, and no run is told apart
+  by it.
+- **A row that a new answer moves keeps the keyboard**, in the whole panel of the runs.
 - **The view** (`web/host-monitor-view.js`): the column "Label" in an opened configuration, there only while a compared run has a record.
   Every word of a record is written as text.
 - `web/styles.css`: the grid with the new column; on a narrow Monitor a long name of a figure takes two lines within a finger's height,
@@ -83,11 +89,12 @@ Decisions:
 - **The segments of the band keep their short name** (engine and model); the label leads in their text and title.
 - **Which run a record counts with** is chosen among the runs that have ended, whatever the figure and also across configurations: a longer
   one that is still running does not take the place of one that has ended.
-- **The rule for the reference by the records** holds for the group without an axis too, should a record there say it; the order of that
-  table stays as it was.
+- **The rule for the reference by the records** holds for the group without an axis too: there a configuration with a run that counts by
+  its record goes before an older one without records. The order of that table stays as it was.
 - **Two configurations that only the value on the axis tells apart** keep it at the end of their labels, even where both would leave it out.
 - **An axis without a value** reads "n/a" and is a configuration of its own.
-- **A reference chosen in one group does not count in another.** The group without an axis is remembered by the model alone, as before.
+- **A reference chosen in one group does not count in another.** Every group's key is the same kind of text, of the model and the axis or
+  null, so that no model's name can be taken for another group. The choices live only in the page's memory: no saved one had to be kept.
 - **`records.incomplete`** adds one sentence to the comparison: "Not every run record could be read or kept: a run may lack its own here."
 - **Percent of a base below zero** is taken of its size, so that more is always "+". The other figures are never below zero.
 - **A choice's internal name** is `record:` and the number's name, so that a number called "power" does not hide the Monitor's own.
