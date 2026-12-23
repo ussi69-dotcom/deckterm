@@ -8,8 +8,10 @@ import {
   containerIn,
   engineOf,
   holdersOf,
+  listHolders,
   type CardProcess,
   type HolderSystem,
+  type ListedProcesses,
 } from "./host-monitor-holders";
 
 // Every process here is a fixture in a temporary folder; the real process
@@ -67,14 +69,14 @@ const row = (gpuIndex: number, pid: number, over: Partial<CardProcess> = {}): Ca
   ...over,
 });
 
-const read = (rows: CardProcess[], over: HolderSystem = {}) =>
-  holdersOf(rows, {
-    procRoot: join(root, "proc"),
-    cgroupRoot: join(root, "cgroup"),
-    passwdPath: join(root, "passwd"),
-    ownUid: 1000,
-    ...over,
-  });
+const system = (over: HolderSystem = {}): HolderSystem => ({
+  procRoot: join(root, "proc"),
+  cgroupRoot: join(root, "cgroup"),
+  passwdPath: join(root, "passwd"),
+  ownUid: 1000,
+  ...over,
+});
+const read = (rows: CardProcess[], over?: HolderSystem) => holdersOf(rows, system(over));
 
 describe("the container of a process", () => {
   test.each([
@@ -941,4 +943,77 @@ test("holders come by their lowest card, then by id; no rows are no holders", as
   const holders = await read([row(3, 10), row(2, 30), row(0, 30), row(0, 20)]);
   expect(holders.map((holder) => holder.id)).toEqual(["p:20:2000", "p:30:3000", `c:${ID_B}`]);
   expect(await read([])).toEqual([]);
+});
+
+describe("a process that the table no longer has", () => {
+  const cgroup = `/docker/${ID_A}`;
+  /** Lists one after another, each with what the one before had. */
+  function lists() {
+    let listed: ListedProcesses | undefined;
+    return async (rows: CardProcess[]) => {
+      const read = await listHolders(rows, system(), listed);
+      listed = read.listed;
+      return read.list;
+    };
+  }
+  const end = (pid: number) => rmSync(join(root, `proc/${pid}`), { recursive: true });
+
+  test("stays with its container in that list, with the cards of now, and is gone with the next", async () => {
+    addProcess(50, { argv: ["vllm", "serve", "example-model"], uid: 0, cgroup });
+    addProcess(51, { argv: ["worker"], uid: 0, cgroup });
+    put(`cgroup${cgroup}/cgroup.procs`, "50\n51\n");
+    const next = lists();
+    const [before] = await next([row(0, 51), row(1, 51)]);
+    expect(before).toMatchObject({ id: `c:${ID_A}`, engine: "vLLM", program: "worker" });
+    end(50);
+    end(51);
+    rmSync(join(root, "cgroup"), { recursive: true });
+    expect(await next([row(1, 51, { memoryUsedBytes: GIB, name: "[Not Found]" })])).toEqual([
+      { ...before!, cards: [{ index: 1, memoryUsedBytes: GIB, processes: 1 }] },
+    ]);
+    // The driver may be late more than once.
+    expect(await next([row(1, 51)])).toMatchObject([{ id: before!.id, engine: "vLLM" }]);
+    expect(await next([])).toEqual([]);
+    expect(await next([row(1, 51)])).toMatchObject([{ id: "p:51:?", kind: "process", container: null }]);
+  });
+
+  test("is one holder with those of its container that are still there", async () => {
+    addProcess(50, { argv: ["vllm", "serve", "example-model"], cgroup });
+    addProcess(51, { argv: ["worker"], cgroup });
+    const next = lists();
+    const [before] = await next([row(0, 50), row(1, 51)]);
+    end(50);
+    expect(await next([row(0, 50), row(1, 51)])).toEqual([before!]);
+  });
+
+  test("stays the process it was outside a container too", async () => {
+    addProcess(60, { argv: ["ollama"] });
+    const next = lists();
+    const before = await next([row(0, 60)]);
+    expect(before).toMatchObject([{ id: "p:60:6000", engine: "Ollama", account: "demo" }]);
+    end(60);
+    expect(await next([row(0, 60)])).toEqual(before);
+  });
+
+  test("one that cannot be read and was in no list before is a holder of its own", async () => {
+    addProcess(50, { argv: ["ollama"], cgroup });
+    const next = lists();
+    await next([row(0, 50)]);
+    const alone = { id: "p:99:?", kind: "process", container: null, account: null, program: "python3" };
+    const rows = [row(0, 50), row(1, 99, { name: "/usr/bin/python3" })];
+    // So it stays, list after list, where the host hides the processes of others.
+    for (let i = 0; i < 3; i++) expect(await next(rows)).toMatchObject([{ id: `c:${ID_A}` }, alone]);
+  });
+
+  test("one that can be read is what the table says, whatever its number was before", async () => {
+    addProcess(50, { argv: ["ollama"], cgroup });
+    const next = lists();
+    await next([row(0, 50)]);
+    end(50);
+    addProcess(50, { argv: ["python"], ticks: 99_000 });
+    expect(await next([row(0, 50)])).toMatchObject([{ id: "p:50:99000", container: null, engine: null }]);
+    // One file of it is enough to tell that it is there.
+    for (const file of ["cgroup", "stat", "cmdline"]) rmSync(join(root, "proc/50", file));
+    expect(await next([row(0, 50)])).toMatchObject([{ id: "p:50:?", program: null, account: "demo" }]);
+  });
 });

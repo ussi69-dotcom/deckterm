@@ -42,6 +42,12 @@ So the page shows a container by the first 12 characters of its id, not by its n
 host hides other accounts' processes, or a process ended between the two reads, the holder is
 still listed with its cards and memory, and the fields that could not be read are "n/a".
 
+A process of which the process table has nothing any more, but which was under a holder in the list just before, stays with
+that holder for this list: the cards and the memory as the driver says now, all else as it was known. The driver can name a
+process once more after it has ended, and without this rule the end of a container's engine would look like a new holder
+without a name, and would be recorded as a run that lasts one list; the memory is of the one list before only and ends with
+every pause, stop and failed read, and a process that can be read is never taken from it.
+
 ### Engines, models and settings
 
 The command lines of a holder's processes (for a container: of every process in its control

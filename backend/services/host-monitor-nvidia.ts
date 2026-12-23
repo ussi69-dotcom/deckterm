@@ -15,7 +15,7 @@
 // gone and nothing starts one again.
 
 import { existsSync } from "node:fs";
-import { holdersOf, type CardProcess, type HolderSystem } from "./host-monitor-holders";
+import { listHolders, type CardProcess, type HolderSystem, type ListedProcesses } from "./host-monitor-holders";
 import type { GpuProvider, GpuReading, HostHolders } from "./host-monitor-types";
 
 export const NVIDIA_QUERY_FIELDS: readonly string[] = [
@@ -389,6 +389,8 @@ export function createNvidiaSmiProvider({
     let turnTimer: unknown = null;
     let limitTimer: unknown = null;
     let positions: Map<string, number> | null = null;
+    // Whose the processes of the list before were. A run of lists ends with every pause, and this with it.
+    let listed: ListedProcesses | undefined;
     // Reading the facts about the processes; it cannot be ended from here.
     let reading: Promise<unknown> = Promise.resolve();
 
@@ -462,6 +464,9 @@ export function createNvidiaSmiProvider({
       cardPositions(await ask("--query-gpu=index,uuid", "--format=csv,noheader"));
 
     async function readHolders(): Promise<HostHolders> {
+      // A list that fails leaves nothing for the next one.
+      const before = listed;
+      listed = undefined;
       positions ??= await askPositions();
       const rows = cardProcesses(
         await ask(
@@ -478,9 +483,11 @@ export function createNvidiaSmiProvider({
         return { gpuIndex, ...row };
       });
       if (stopped) throw new ListFailure("stopped");
-      const facts = holdersOf(known, system);
+      const facts = listHolders(known, system, before);
       reading = facts.catch(() => {});
-      return { atMs, list: await withinLimit(facts) };
+      const read = await withinLimit(facts);
+      listed = read.listed;
+      return { atMs, list: read.list };
     }
 
     async function turn(): Promise<void> {

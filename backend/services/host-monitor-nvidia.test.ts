@@ -679,6 +679,59 @@ describe("who holds the cards", () => {
     await h.provider.stop();
   });
 
+  describe("a process that the table no longer has", () => {
+    const ROW = "GPU-aaaa, 42, 1, x\n";
+    const id = "a1".repeat(32);
+    const inContainer = { id: `c:${id}`, engine: "Ollama" };
+    const onItsOwn = { id: "p:42:?", engine: null };
+    /** A list with it in a container; then it is gone. */
+    async function seenOnce() {
+      mkdirSync(join(folder, "proc/42"), { recursive: true });
+      writeFileSync(join(folder, "proc/42/cmdline"), "ollama\0serve\0");
+      writeFileSync(join(folder, "proc/42/cgroup"), `0::/docker/${id}\n`);
+      const h = holdersHarness();
+      h.start();
+      await h.answer(MAP_ANSWER);
+      await h.answer(ROW);
+      expect(h.seen).toMatchObject([{ list: [inContainer] }]);
+      rmSync(join(folder, "proc/42"), { recursive: true });
+      return h;
+    }
+
+    test("stays with its holder in the next list", async () => {
+      const h = await seenOnce();
+      await h.advance(EVERY);
+      await h.answer(ROW);
+      expect(h.seen[1]!.list).toMatchObject([inContainer]);
+      await h.advance(EVERY);
+      await h.answer("");
+      expect(h.seen[2]!.list).toEqual([]);
+      await h.provider.stop();
+    });
+
+    test("not after a pause", async () => {
+      const h = await seenOnce();
+      await h.provider.stop();
+      h.start();
+      await h.advance(0);
+      await h.answer(MAP_ANSWER);
+      await h.answer(ROW);
+      expect(h.seen[1]!.list).toMatchObject([onItsOwn]);
+      await h.provider.stop();
+    });
+
+    test("not after a list that could not be read", async () => {
+      const h = await seenOnce();
+      await h.advance(EVERY);
+      await h.answer("", 9);
+      await h.advance(EVERY);
+      await h.answer(ROW);
+      expect(h.seen[1]).toBeNull();
+      expect(h.seen[2]!.list).toMatchObject([onItsOwn]);
+      await h.provider.stop();
+    });
+  });
+
   test("an unknown card has the positions read again; if that does not help, nothing is known", async () => {
     const h = holdersHarness();
     h.start();

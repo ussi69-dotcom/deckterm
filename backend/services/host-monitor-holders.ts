@@ -465,6 +465,12 @@ function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgrou
       const table = await ofProcess(pid, "net/fib_trie");
       return table === null || Buffer.byteLength(table) >= MAX_FILE_BYTES ? null : addressesIn(table);
     },
+    /** Can anything of it be read? */
+    async knows(pid: number): Promise<boolean> {
+      if ((await ofProcess(pid, "cgroup")) !== null) return true;
+      const others = [ofProcess(pid, "status"), ofProcess(pid, "stat"), ofProcess(pid, "cmdline", MAX_COMMAND_LINE_BYTES)];
+      return (await Promise.all(others)).some((text) => text !== null);
+    },
     async container(pid: number) {
       return containerIn((await ofProcess(pid, "cgroup")) ?? "");
     },
@@ -579,8 +585,20 @@ export async function accountNames(
   return accounts;
 }
 
+/** The holder of every process of one list, by the process's number: for the next list, and for no later one. */
+export type ListedProcesses = Map<number, { holder: HostHolder; container: Container | null }>;
+
 /** The driver's rows as holders, sorted by their lowest card. Never throws. */
-export async function holdersOf(
+export async function holdersOf(rows: CardProcess[], system?: HolderSystem): Promise<HostHolder[]> {
+  return (await listHolders(rows, system)).list;
+}
+
+/**
+ * The same as one of several lists. A process that ends can be in the driver's list once
+ * more while the process table has nothing of it any more. When it was under a holder in
+ * the list before, it stays with that one, or it would look like a new holder.
+ */
+export async function listHolders(
   rows: CardProcess[],
   {
     procRoot = "/proc",
@@ -589,21 +607,27 @@ export async function holdersOf(
     ownUid = process.getuid?.() ?? null,
     enginePorts = false,
   }: HolderSystem = {},
-): Promise<HostHolder[]> {
-  if (rows.length === 0) return [];
+  before: ListedProcesses = new Map(),
+): Promise<{ list: HostHolder[]; listed: ListedProcesses }> {
+  const listed: ListedProcesses = new Map();
+  if (rows.length === 0) return { list: [], listed };
   const processes = createProcessReader({ procRoot, cgroupRoot });
   const bootS = await processes.bootS();
   const accounts = (await accountNames(passwdPath)) ?? new Map<string, string>();
 
-  type Group = { container: Container | null; rows: CardProcess[]; folders: Set<string> };
+  /** before: the holder that one of its processes, of which nothing is known now, was under. */
+  type Group = { container: Container | null; rows: CardProcess[]; folders: Set<string>; before: HostHolder | null };
   const groups = new Map<string, Group>();
   for (const row of rows) {
-    const container = await processes.container(row.pid);
+    const then = before.get(row.pid);
+    const gone = then !== undefined && !(await processes.knows(row.pid)) ? then : null;
+    const container = gone ? gone.container : await processes.container(row.pid);
     // By the container's own folder: its processes may sit in groups nested
     // below it, and two folders may carry the same id.
     const key = container ? container.folder : String(row.pid);
-    const group = groups.get(key) ?? { container, rows: [], folders: new Set() };
+    const group = groups.get(key) ?? { container, rows: [], folders: new Set(), before: null };
     group.rows.push(row);
+    group.before ??= gone?.holder ?? null;
     if (container) group.folders.add(container.folder).add(container.group);
     groups.set(key, group);
   }
@@ -658,9 +682,16 @@ export async function holdersOf(
     };
   }
 
-  const holders: HostHolder[] = [];
-  for (const group of groups.values()) holders.push(await holderOf(group));
-  return holders.sort(
+  const list: HostHolder[] = [];
+  for (const group of groups.values()) {
+    const holder = group.before
+      ? { ...group.before, cards: cardsOf(group.rows) }
+      : await holderOf(group);
+    list.push(holder);
+    for (const { pid } of group.rows) listed.set(pid, { holder, container: group.container });
+  }
+  list.sort(
     (a, b) => a.cards[0]!.index - b.cards[0]!.index || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
   );
+  return { list, listed };
 }
