@@ -9,6 +9,7 @@ import {
   readFile,
   chmod,
 } from "node:fs/promises";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
@@ -258,6 +259,452 @@ test("echoes the requestId back for client-side staleness matching", async () =>
   expect(res.status).toBe(200);
   const data = (await res.json()) as any;
   expect(data.requestId).toBe(42);
+});
+
+// ── A search from a folder that holds DeckTerm's own state folder ───────────
+
+// Runs `run` with a fresh search root (inside the allowed root) that holds the
+// state folder at `statePath`. The server reads DECKTERM_STATE_DIR on every
+// request, so the change lasts only as long as `run`.
+async function withStateFolderInside(
+  statePath: string,
+  run: (root: string, state: string) => Promise<void>,
+) {
+  const root = await mkdtemp(join(allowedRoot, "holds-state-"));
+  const state = join(root, statePath);
+  await mkdir(state, { recursive: true });
+  const before = process.env.DECKTERM_STATE_DIR;
+  process.env.DECKTERM_STATE_DIR = state;
+  try {
+    await run(root, state);
+  } finally {
+    process.env.DECKTERM_STATE_DIR = before;
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+// Over 500 matching lines, and over 500 of them within the per-file limit of
+// 50: enough to end a search that reads this folder.
+async function fillWithMatches(folder: string, marker: string) {
+  await mkdir(join(folder, "logs"), { recursive: true });
+  for (let i = 0; i < 20; i++) {
+    await writeFile(
+      join(folder, "logs", `output-${i}.log`),
+      `${marker} in a log\n`.repeat(60),
+    );
+  }
+}
+
+async function searchPaths(cwd: string, query: string) {
+  const res = await search({ cwd, query });
+  expect(res.status).toBe(200);
+  const data = (await res.json()) as any;
+  return {
+    data,
+    paths: data.matches.map((m: any) => m.path).sort() as string[],
+  };
+}
+
+// Records the argv of every program started while `run` runs; `beforeStart`
+// is called right before each start.
+async function recordStarts(
+  run: () => Promise<void>,
+  beforeStart: (args: string[]) => void = () => {},
+): Promise<string[][]> {
+  const realSpawn = Bun.spawn;
+  const started: string[][] = [];
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: any,
+    opts: any,
+  ) => {
+    if (Array.isArray(args)) {
+      started.push([...args]);
+      beforeStart(args);
+    }
+    return realSpawn(args, opts);
+  }) as any);
+  try {
+    await run();
+  } finally {
+    spy.mockRestore();
+  }
+  return started;
+}
+
+test("state folder inside the root: its many matches do not push out the match of a file beside it", async () => {
+  await withStateFolderInside(".state", async (root, state) => {
+    await fillWithMatches(state, "MARK_OWN_BESIDE");
+    await writeFile(join(root, "notes.txt"), "first\nMARK_OWN_BESIDE here\n");
+    const { data } = await searchPaths(root, "MARK_OWN_BESIDE");
+    expect(data.matches).toEqual([
+      { path: join(root, "notes.txt"), line: 2, text: "MARK_OWN_BESIDE here" },
+    ]);
+    expect(data.truncated).toBe(false);
+    expect(data.leftOut).toEqual({
+      count: 0,
+      reason: "secret_name",
+      complete: true,
+    });
+  });
+});
+
+test("state folder two levels below the root: files at every level around it are found", async () => {
+  await withStateFolderInside("a/state", async (root, state) => {
+    await fillWithMatches(state, "MARK_OWN_LEVELS");
+    const files = [
+      join(root, "beside-a.txt"),
+      join(root, "elsewhere", "deep", "file.txt"),
+      join(root, "a", "beside-state.txt"),
+      join(root, "a", "folder", "file.txt"),
+      // A name that only starts like the state folder's.
+      join(root, "a", "state-notes", "file.txt"),
+    ];
+    for (const path of files) {
+      await mkdir(join(path, ".."), { recursive: true });
+      await writeFile(path, "MARK_OWN_LEVELS\n");
+    }
+    const { data, paths } = await searchPaths(root, "MARK_OWN_LEVELS");
+    expect(paths).toEqual([...files].sort());
+    expect(data.truncated).toBe(false);
+  });
+});
+
+test("state folder inside the root: another folder with the same name is still searched", async () => {
+  await withStateFolderInside(".state", async (root, state) => {
+    await fillWithMatches(state, "MARK_OWN_SAMENAME");
+    const other = join(root, "project", ".state", "file.txt");
+    await mkdir(join(other, ".."), { recursive: true });
+    await writeFile(other, "MARK_OWN_SAMENAME\n");
+    const { data, paths } = await searchPaths(root, "MARK_OWN_SAMENAME");
+    expect(paths).toEqual([other]);
+    expect(data.truncated).toBe(false);
+  });
+});
+
+test("state folder inside the root: the task worktrees in it are still searched", async () => {
+  await withStateFolderInside(".state", async (root, state) => {
+    await fillWithMatches(state, "MARK_OWN_WORKTREE");
+    const task = join(state, "worktrees", "task-1", "file.txt");
+    await mkdir(join(task, ".."), { recursive: true });
+    await writeFile(task, "MARK_OWN_WORKTREE\n");
+    await writeFile(join(root, "notes.txt"), "MARK_OWN_WORKTREE\n");
+    const { data, paths } = await searchPaths(root, "MARK_OWN_WORKTREE");
+    expect(paths).toEqual([task, join(root, "notes.txt")].sort());
+    expect(data.truncated).toBe(false);
+  });
+});
+
+test("state folder inside the root: the replace preview offers the file beside it", async () => {
+  await withStateFolderInside(".state", async (root, state) => {
+    await fillWithMatches(state, "MARK_OWN_REPLACE");
+    await writeFile(join(root, "notes.txt"), "MARK_OWN_REPLACE\n");
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/files/replace", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          cwd: root,
+          query: "MARK_OWN_REPLACE",
+          replacement: "changed",
+          preview: true,
+        }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as any;
+    expect(
+      data.files.map((f: any) => ({ path: f.path, eligible: f.eligible })),
+    ).toEqual([{ path: join(root, "notes.txt"), eligible: true }]);
+  });
+});
+
+test("a root that holds only the state folder answers with no matches, starts no search and still refuses a bad pattern", async () => {
+  await withStateFolderInside("a/state", async (root, state) => {
+    await fillWithMatches(state, "MARK_OWN_ONLY");
+    const started = await recordStarts(async () => {
+      const { data } = await searchPaths(root, "MARK_OWN_ONLY");
+      expect(data.matches).toEqual([]);
+      expect(data.truncated).toBe(false);
+      expect(data.superseded).toBe(false);
+      expect(data.leftOut).toEqual({
+        count: 0,
+        reason: "secret_name",
+        complete: true,
+      });
+    });
+    // grep with -r and no operand would read the working folder.
+    expect(
+      started.filter((args) => args.some((arg) => arg.startsWith("-r"))),
+    ).toEqual([]);
+    const refused = await search({ cwd: root, query: "MARK(", regex: true });
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as any).reason).toBe("invalid_pattern");
+  });
+});
+
+test("state folder inside the root: an entry that goes away before grep reads it leaves the other matches and marks the count not complete", async () => {
+  await withStateFolderInside(".state", async (root) => {
+    await writeFile(join(root, "stays.txt"), "MARK_OWN_GONE\n");
+    await writeFile(join(root, "goes.txt"), "MARK_OWN_GONE\n");
+    await recordStarts(
+      async () => {
+        const { data, paths } = await searchPaths(root, "MARK_OWN_GONE");
+        expect(paths).toEqual([join(root, "stays.txt")]);
+        expect(data.truncated).toBe(false);
+        expect(data.leftOut.complete).toBe(false);
+      },
+      (args) => {
+        if (args.includes("MARK_OWN_GONE")) {
+          rmSync(join(root, "goes.txt"), { force: true });
+        }
+      },
+    );
+  });
+});
+
+test("state folder inside the root: a symbolic link at the top is not followed", async () => {
+  await withStateFolderInside(".state", async (root) => {
+    // The targets lie inside the allowed root, so only grep's own rule keeps
+    // the matches out.
+    const target = await mkdtemp(join(allowedRoot, "link-target-"));
+    try {
+      await writeFile(join(target, "file.txt"), "MARK_OWN_LINK\n");
+      await symlink(target, join(root, "folder-link"));
+      await symlink(join(target, "file.txt"), join(root, "file-link"));
+      await writeFile(join(root, "plain.txt"), "MARK_OWN_LINK\n");
+      const { paths } = await searchPaths(root, "MARK_OWN_LINK");
+      expect(paths).toEqual([join(root, "plain.txt")]);
+    } finally {
+      await rm(target, { recursive: true, force: true });
+    }
+  });
+});
+
+test("state folder inside the root: a single plain file beside it is found under its own path", async () => {
+  await withStateFolderInside(".state", async (root) => {
+    await writeFile(join(root, "only.txt"), "one\nMARK_OWN_SINGLE\n");
+    const { data } = await searchPaths(root, "MARK_OWN_SINGLE");
+    expect(data.matches).toEqual([
+      { path: join(root, "only.txt"), line: 2, text: "MARK_OWN_SINGLE" },
+    ]);
+  });
+});
+
+test("state folder inside the root: an excluded folder at the top is skipped, also one that cannot be read; a plain file of such a name is not", async () => {
+  await withStateFolderInside(".state", async (root) => {
+    await mkdir(join(root, "node_modules"));
+    await writeFile(join(root, "node_modules", "x.js"), "MARK_OWN_SKIP\n");
+    await writeFile(join(root, "build"), "MARK_OWN_SKIP\n");
+    const locked = join(root, "dist");
+    await mkdir(locked);
+    await chmod(locked, 0o000);
+    try {
+      const { data, paths } = await searchPaths(root, "MARK_OWN_SKIP");
+      expect(paths).toEqual([join(root, "build")]);
+      expect(data.leftOut.complete).toBe(true);
+    } finally {
+      await chmod(locked, 0o700);
+    }
+  });
+});
+
+test("state folder below an excluded folder: that folder stays skipped", async () => {
+  await withStateFolderInside("build/state", async (root) => {
+    await writeFile(join(root, "build", "made.txt"), "MARK_OWN_BELOW\n");
+    await writeFile(join(root, "plain.txt"), "MARK_OWN_BELOW\n");
+    const { paths } = await searchPaths(root, "MARK_OWN_BELOW");
+    expect(paths).toEqual([join(root, "plain.txt")]);
+  });
+});
+
+test("state folder inside the root: a secret-named file at the top is left out and counted", async () => {
+  await withStateFolderInside(".state", async (root) => {
+    await mkdir(join(root, "folder"));
+    for (const name of [
+      ".env",
+      "app_token.txt",
+      "plain.txt",
+      "folder/db_password.txt",
+    ]) {
+      await writeFile(join(root, name), "MARK_OWN_SECRET\n");
+    }
+    const { data, paths } = await searchPaths(root, "MARK_OWN_SECRET");
+    expect(paths).toEqual([join(root, "plain.txt")]);
+    expect(data.leftOut).toEqual({
+      count: 3,
+      reason: "secret_name",
+      complete: true,
+    });
+  });
+});
+
+test("state folder below a folder whose name looks like a secret: the plain files beside it are still found", async () => {
+  // grep compares its name globs with the whole path of a file it is given,
+  // so *token* would hide every plain file of this folder.
+  await withStateFolderInside("my-token-tool/state", async (root) => {
+    const file = join(root, "my-token-tool", "notes.txt");
+    await writeFile(file, "MARK_OWN_GLOB\n");
+    const { paths } = await searchPaths(root, "MARK_OWN_GLOB");
+    expect(paths).toEqual([file]);
+  });
+});
+
+test("state folder inside the root: a named pipe at the top does not hold up the search", async () => {
+  await withStateFolderInside(".state", async (root) => {
+    // grep waits for a writer when it is given a named pipe.
+    expect(Bun.spawnSync(["mkfifo", join(root, "pipe")]).exitCode).toBe(0);
+    await writeFile(join(root, "plain.txt"), "MARK_OWN_PIPE\n");
+    const { data, paths } = await searchPaths(root, "MARK_OWN_PIPE");
+    expect(paths).toEqual([join(root, "plain.txt")]);
+    expect(data.truncated).toBe(false);
+  });
+});
+
+test("a root that does not hold the state folder is searched with the one root operand", async () => {
+  const dir = join(allowedRoot, "sub");
+  const started = await recordStarts(async () => {
+    await searchPaths(dir, "MARK_OWN_OUTSIDE");
+  });
+  const grep = started[0][0];
+  const secretNames = [
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.pkcs12",
+    "*.keystore",
+    "*.jks",
+    "id_rsa*",
+    "id_dsa*",
+    "id_ecdsa*",
+    "id_ed25519*",
+    "*.ppk",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".htpasswd",
+    "*token*",
+    "*secret*",
+    "*credential*",
+    "*password*",
+    "*.kdbx",
+  ];
+  const folders = [
+    ".deckterm-trash",
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    ".next",
+    "out",
+    "target",
+    "coverage",
+    ".cache",
+  ].map((name) => `--exclude-dir=${name}`);
+  expect(started).toEqual([
+    [
+      grep,
+      "-rnIZ",
+      "-F",
+      ...secretNames.map((glob) => `--exclude=${glob}`),
+      ...folders,
+      "-e",
+      "MARK_OWN_OUTSIDE",
+      dir,
+    ],
+    [
+      grep,
+      "-rlIZ",
+      "-F",
+      ...secretNames.map((glob) => `--include=${glob}`),
+      ...folders,
+      "-e",
+      "MARK_OWN_OUTSIDE",
+      dir,
+    ],
+  ]);
+});
+
+test("the operands of a search: the root alone, or everything in it but the state folder", async () => {
+  const { searchOperands } = await import("./server");
+  const root = await mkdtemp(join(allowedRoot, "operands-"));
+  const state = join(root, "a", "state");
+  await mkdir(join(state, "logs"), { recursive: true });
+  await mkdir(join(root, "a", "folder"));
+  await mkdir(join(root, "node_modules"));
+  await writeFile(join(root, "file.txt"), "x\n");
+  await symlink(outsideDir, join(root, "link"));
+  const list = async (...args: Parameters<typeof searchOperands>) =>
+    (await searchOperands(...args)).sort();
+  try {
+    // Not below the root: beside it, the root itself, above it.
+    for (const elsewhere of [stateDir, root, allowedRoot, `${root}-x`]) {
+      expect(await list(root, [elsewhere], [allowedRoot])).toEqual([root]);
+    }
+    // Where grep never gets to the state folder: below an excluded folder, or
+    // in a root of such a name, which grep skips as a whole.
+    const build = join(root, "build");
+    await mkdir(join(build, "state"), { recursive: true });
+    await writeFile(join(build, "file.txt"), "x\n");
+    expect(await list(root, [join(build, "state")], [allowedRoot])).toEqual([
+      root,
+    ]);
+    expect(await list(build, [join(build, "state")], [allowedRoot])).toEqual([
+      build,
+    ]);
+    const around = [join(root, "a", "folder"), join(root, "file.txt")];
+    expect(await list(root, [state], [allowedRoot])).toEqual(around);
+    // Two state folders are both left out.
+    expect(
+      await list(root, [state, join(root, "a", "folder")], [allowedRoot]),
+    ).toEqual([join(root, "file.txt")]);
+    // What the file routes open inside the state folder stays searched: the
+    // task worktrees, and an allowed root that lies in it or is the folder.
+    await mkdir(join(state, "worktrees", "task-1"), { recursive: true });
+    await mkdir(join(state, "shared"));
+    expect(
+      await list(
+        root,
+        [state],
+        [allowedRoot, join(state, "shared"), join(state, "worktrees", "task-1")],
+      ),
+    ).toEqual(
+      [...around, join(state, "shared"), join(state, "worktrees")].sort(),
+    );
+    expect(await list(root, [state], [allowedRoot, state])).toEqual([root]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the operands of a search: too many entries or too long a list falls back to the root alone", async () => {
+  const { searchOperands } = await import("./server");
+  const root = await mkdtemp(join(allowedRoot, "operand-bounds-"));
+  const state = join(root, "state");
+  await mkdir(state);
+  const files = ["one.txt", "two.txt"].map((name) => join(root, name));
+  for (const file of files) await writeFile(file, "x\n");
+  const roots = [allowedRoot];
+  // Each operand takes its bytes and the byte that ends it.
+  const bytes = files.reduce((sum, file) => sum + Buffer.byteLength(file) + 1, 0);
+  try {
+    // Three entries are read: the two files and the state folder.
+    const fits = { maxEntries: 3, maxBytes: bytes };
+    expect((await searchOperands(root, [state], roots, fits)).sort()).toEqual(
+      files,
+    );
+    for (const tight of [
+      { ...fits, maxEntries: 2 },
+      { ...fits, maxBytes: bytes - 1 },
+    ]) {
+      expect(await searchOperands(root, [state], roots, tight)).toEqual([root]);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 // ── Everyday slice E5: a cut-short search says so; hidden files are counted ──

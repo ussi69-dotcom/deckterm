@@ -506,6 +506,7 @@ import { readPushExtraHosts } from "./services/push-endpoint-hosts";
 import {
   holdsStateFolder,
   isReservedStatePath,
+  STATE_FOLDER_OPEN_SUBFOLDER,
   stateFoldersOfGitWorkTree,
 } from "./services/state-folder-guard";
 import {
@@ -5027,6 +5028,160 @@ function createSearchAccumulator(maxResults: number) {
   };
 }
 
+// What grep is given to read when the search root holds DeckTerm's own state
+// folder. Every match in that folder is thrown away afterwards
+// (resolveAllowedPath), but until then it counts against the result, output
+// and time limits, and the terminal logs in it match common words, so they
+// could use up a limit before grep reached a file of the person. grep's
+// --exclude-dir cannot leave out this one folder: below the root it compares
+// only the last name of a path, so it would skip every folder of that name.
+//
+// The bound of the operand list. Linux gives arguments and environment
+// together 2 MB with the usual 8 MB stack limit; a quarter of that leaves
+// room for the environment and for the pointer each argument costs. 4000
+// entries is far more than a home folder holds at its top and is listed in a
+// fraction of a second.
+const SEARCH_OPERAND_LIMITS = { maxEntries: 4000, maxBytes: 512 * 1024 };
+
+// Would one of the secret-name globs hide every plain file of this folder
+// when grep is given the file by name? For an operand grep compares a name
+// glob with the whole path and with what follows each slash, and "*" also
+// matches a slash, so a glob that ends in "*" matches as soon as one folder
+// of the path matches it.
+function secretGlobMatchesAFolderOf(folder: string): boolean {
+  const names = folder.split("/").filter(Boolean);
+  return SEARCH_SECRET_EXCLUDES.some((glob) => {
+    if (!glob.endsWith("*")) return false;
+    const text = glob.replaceAll("*", "");
+    return names.some((name) =>
+      glob.startsWith("*") ? name.includes(text) : name.startsWith(text),
+    );
+  });
+}
+
+// The parts of the state folder that isReservedStatePath does not refuse: the
+// task worktrees, and the allowed roots that lie in it. A search from above
+// returns their matches, so they stay operands. A part inside another one is
+// left out (its files would be read twice), as is one grep would not reach by
+// itself: a link, or a folder below an excluded one.
+async function openPartsOfStateFolder(
+  state: string,
+  allowedRoots: readonly string[],
+): Promise<string[]> {
+  const parts = [
+    join(state, STATE_FOLDER_OPEN_SUBFOLDER),
+    ...allowedRoots.filter((root) => holdsStateFolder(state, [root])),
+  ];
+  const open: string[] = [];
+  for (const part of new Set(parts)) {
+    if (parts.some((other) => holdsStateFolder(other, [part]))) continue;
+    const names = relative(state, part).split("/");
+    if (names.some((name) => SEARCH_EXCLUDE_DIRS.includes(name))) continue;
+    const st = await lstat(part).catch(() => null);
+    if (st?.isDirectory()) open.push(part);
+  }
+  return open;
+}
+
+// The operands of a search from `root` (links resolved): the root alone, as
+// long as grep would not read a state folder below it. Otherwise the folders
+// from the root down to the state folder are listed, and every entry becomes
+// an operand but the one that leads on to the state folder; the list is empty
+// when there is no other. grep treats an operand differently from a file it
+// meets below one, so an entry it would have passed over is left out here:
+// - a symbolic link (an operand is followed),
+// - a pipe, socket or device (an operand is read, and a pipe has no end),
+// - an excluded folder (an operand is opened before its name is compared, and
+//   one that cannot be read would end grep with exit code 2).
+// Files with secret-looking names stay in the list: the globs of the main
+// pass hide them and the count pass looks for them.
+//
+// Falls back to the root alone, so that grep reads the state folder and the
+// limits apply to its matches too, when the list is over its bound, when a
+// folder on the way cannot be listed, and when a name glob would hide the
+// plain files of a folder on the way (secretGlobMatchesAFolderOf).
+//
+// `stateFolders` and `allowedRoots` have their links resolved. Exported for
+// tests.
+export async function searchOperands(
+  root: string,
+  stateFolders: readonly string[],
+  allowedRoots: readonly string[],
+  limits: { maxEntries: number; maxBytes: number } = SEARCH_OPERAND_LIMITS,
+): Promise<string[]> {
+  const held = stateFolders.filter((state) => {
+    if (!holdsStateFolder(root, [state])) return false;
+    // An administrator who names the folder as a root asked for its files.
+    if (allowedRoots.includes(state)) return false;
+    // Below an excluded folder (the root itself included) grep never gets
+    // to the state folder.
+    const names = [basename(root), ...relative(root, state).split("/")];
+    return !names.some((name) => SEARCH_EXCLUDE_DIRS.includes(name));
+  });
+  if (held.length === 0) return [root];
+
+  const operands: string[] = [];
+  let entries = 0;
+  let bytes = 0;
+  const folders = [root]; // grows by the next folder on the way
+  try {
+    for (const folder of folders) {
+      const filesHidden = secretGlobMatchesAFolderOf(folder);
+      for await (const entry of await opendir(folder)) {
+        entries += 1;
+        if (entries > limits.maxEntries) return [root];
+        const path = join(folder, entry.name);
+        let st;
+        try {
+          st = await lstat(path);
+        } catch (err) {
+          // Gone since the listing, or a name that is not UTF-8 text (its
+          // matches have no usable path in the answer either).
+          if ((err as { code?: string }).code === "ENOENT") continue;
+          throw err;
+        }
+        let add: string[] = [];
+        if (st.isFile()) {
+          if (filesHidden) return [root];
+          add = [path];
+        } else if (
+          st.isDirectory() &&
+          !SEARCH_EXCLUDE_DIRS.includes(entry.name)
+        ) {
+          if (held.includes(path)) {
+            add = await openPartsOfStateFolder(path, allowedRoots);
+          } else if (holdsStateFolder(path, held)) {
+            folders.push(path);
+          } else {
+            add = [path];
+          }
+        }
+        for (const operand of add) {
+          operands.push(operand);
+          bytes += Buffer.byteLength(operand) + 1;
+        }
+        if (bytes > limits.maxBytes) return [root];
+      }
+    }
+  } catch {
+    return [root];
+  }
+  return operands;
+}
+
+// searchOperands() with the state folder and the allowed roots of this server.
+async function currentSearchOperands(root: string): Promise<string[]> {
+  const stateFolders = new Set<string>();
+  for (const folder of await getStateFolderPaths()) {
+    try {
+      stateFolders.add(await realpath(folder));
+    } catch {
+      // Not there: nothing in it to leave out.
+    }
+  }
+  return searchOperands(root, [...stateFolders], await getAllowedRealRoots());
+}
+
 async function runScopedSearch(opts: {
   ownerId: string;
   root: string;
@@ -5065,6 +5220,43 @@ async function runScopedSearch(opts: {
     // before it registers (it compares the map entry with its own).
     inFlightSearches.delete(ownerId);
   }
+  // Registered before the folders are listed, so that a newer search that
+  // arrives meanwhile stops this one and not the other way round.
+  const procs: ReturnType<typeof Bun.spawn>[] = [];
+  inFlightSearches.set(ownerId, procs);
+  const unregister = () => {
+    if (inFlightSearches.get(ownerId) === procs) {
+      inFlightSearches.delete(ownerId);
+    }
+  };
+
+  let operands: string[];
+  try {
+    operands = await currentSearchOperands(root);
+  } catch {
+    operands = [root];
+  }
+  const stoppedBeforeStart = inFlightSearches.get(ownerId) !== procs;
+  if (stoppedBeforeStart || operands.length === 0) {
+    // A newer search came meanwhile, or there is nothing to read: grep
+    // without an operand would read its working folder, which is the root. A
+    // pattern grep refuses is still told.
+    unregister();
+    return {
+      matches: [],
+      truncated: stoppedBeforeStart,
+      superseded: stoppedBeforeStart,
+      secretFilesLeftOut: 0,
+      secretCountComplete: !stoppedBeforeStart,
+      cutShort: stoppedBeforeStart,
+      invalidPattern: stoppedBeforeStart
+        ? null
+        : await grepPatternRefusal(query, regex),
+    };
+  }
+  // With one plain file as its only operand grep prints no file name, which
+  // the parser needs; -H always prints it. (-l prints names anyway.)
+  const nameArgs = operands.length === 1 && operands[0] === root ? [] : ["-H"];
 
   const excludeArgs: string[] = [];
   for (const glob of SEARCH_SECRET_EXCLUDES)
@@ -5081,12 +5273,13 @@ async function runScopedSearch(opts: {
   const args = [
     GREP_BINARY,
     "-rnIZ",
+    ...nameArgs,
     regex ? "-E" : "-F",
     ...excludeArgs,
     ...excludeDirArgs,
     "-e",
     query,
-    root,
+    ...operands,
   ];
   // Names-only count pass: the same match-deciding options (recursion without
   // following symlinks, binary skip, -F/-E, the excluded directories, the
@@ -5101,7 +5294,7 @@ async function runScopedSearch(opts: {
     ...excludeDirArgs,
     "-e",
     query,
-    root,
+    ...operands,
   ];
 
   const spawnOptions = {
@@ -5120,10 +5313,15 @@ async function runScopedSearch(opts: {
   // a full pipe, and is not parsed: it names files (also with line breaks)
   // and the searched folder. A refused pattern is told by grepPatternRefusal()
   // instead. The count pass keeps ignoring its own.
-  const proc = Bun.spawn(args, { ...spawnOptions, stderr: "pipe" as const });
+  let proc;
+  try {
+    proc = Bun.spawn(args, { ...spawnOptions, stderr: "pipe" as const });
+  } catch (err) {
+    unregister();
+    throw err;
+  }
   const mainStderr = readBoundedStderr(proc);
-  const procs: ReturnType<typeof Bun.spawn>[] = [proc];
-  inFlightSearches.set(ownerId, procs);
+  procs.push(proc);
 
   let truncated = false;
   let mainDone = false;
@@ -5314,9 +5512,7 @@ async function runScopedSearch(opts: {
       }
     }
     await Promise.all(procs.map((p) => p.exited.catch(() => undefined)));
-    if (inFlightSearches.get(ownerId) === procs) {
-      inFlightSearches.delete(ownerId);
-    }
+    unregister();
   }
 }
 
