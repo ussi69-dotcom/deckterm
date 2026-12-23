@@ -38,9 +38,11 @@ sensors, no arrays, errors that are not counted, a level that can miss no device
 whole makes the answer `incomplete`, also when a file of it was given up; so does more than the bounds allow. Every system
 lists its disks, so without that list the arrays are not known. **A sensor that only refuses its temperature**, as some network
 cards do while they are switched off, is listed without a figure and does not make the answer `incomplete`; nor does the limit
-of such a sensor, or a class that is refused. The same holds for a temperature whose read was given up: it reads as not known.
-Only a chip whose kind could not be told makes the answer `incomplete`: while its class hangs, and its kind is not known from a read
-before, it is left out, so that it never appears under another kind's id first.
+of such a sensor. The same holds for a temperature whose read was given up: it reads as not known.
+A chip whose kind cannot be told is left out and makes the answer `incomplete`, so that it never appears under another kind's id
+first: its class file is there but could not be read, at once or within the 2 seconds, and its kind is not known from a read
+before. When the read brings nothing, the list of the device's folder says whether there is such a file; when that list cannot be
+read either, the chip is left out too. A device without a class file is told by the name of its chip.
 
 ## The figures
 
@@ -51,15 +53,16 @@ it is read.
 
 - The input is the one labelled "Composite" (NVMe), "Tctl" or "Package id <n>" (processors), else the first one.
 - A chip whose device has a PCI class (the file `device/class`) that begins with `0x02` is a network card, `nic`, whatever the chip is
-  called, and stays one while the server runs. For all others the kind comes from the chip's name: `cpu` for `k10temp` and
-  `coretemp`, `nvme` for `nvme`, `nic` for the names of network cards in a fixed list, `other` for all else.
+  called, and stays one when that file cannot be read later. For all others the kind comes from the chip's name: `cpu` for
+  `k10temp` and `coretemp`, `nvme` for `nvme`, `nic` for the names of network cards in a fixed list, `other` for all else.
 - The limit is the critical temperature the device names, else its maximum. One under 40 °C or above 200 °C counts as none: that
   is what drivers write where they have none, and devices work at 40 °C all the time. When the critical one is there
   and cannot be read, the limit is not known: the maximum is not the same.
-- The order is processors, NVMe devices, network cards, others, each by its device. The `id` is `cpu-0`, `nvme-<device>`, `nic-<device>`,
-  `other-<chip>-<device>`; the name is "CPU 1", "NVMe <device>", "Network card 1" or the chip's own. `<device>` is the last part of
-  the chip's device link: the name of an NVMe controller, the address of a card on its bus. A second chip of the same device
-  has "-2" behind it. Only processors, in the system's order, and chips without such a link have a running number instead.
+- The order is processors, NVMe devices, network cards, others, each by its device. The `id` is `cpu-0`, `nvme-<chip>-<device>`,
+  `nic-<chip>-<device>`, `other-<chip>-<device>`; the name is "CPU 1", "NVMe <device>", "Network card 1" or the chip's own.
+  `<chip>` is the chip's own name, `<device>` the last part of its device link: the name of an NVMe controller, the address of a
+  card on its bus. So a chip keeps its id when another chip of the same device goes. Only of two chips with the same name on one
+  device the second has "-2" behind it, and loses it when the first goes. Only processors, in the system's order, and chips without such a link have a running number instead.
   A device keeps its id also when another one is gone, when its driver is loaded anew and over a start, so a concern
   goes on after a start only for the same device. The number in a name may be another one then.
 
@@ -166,6 +169,11 @@ pressures, and a little more on the disks while a model is loaded. Nothing of it
 - When a chip could not be read at the first read, the numbers in the names may be in another order than after another start. The ids
   do not depend on it, except those of processors and of chips without a device: a concern about one of these may go on for
   another one after a start.
+- Processors are numbered in the system's order. After a day without a read in one process, or after a start, a number can go to
+  another processor.
+- A stop between the write of a new count of corrected memory errors and the write of the events, when the growth before was more
+  than an hour ago, makes the next start end the old concern at the time of the new growth, not an hour after the old one.
+- A clock that is set back after such a recovery can end a concern at a time that has not come yet.
 - Reading a temperature asks the device itself, a small question every 30 seconds.
 - Lists longer than the bounds are cut in the order above, and the answer is then `incomplete`.
 

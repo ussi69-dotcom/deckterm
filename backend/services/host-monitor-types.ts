@@ -141,9 +141,10 @@ export type HostGroups = {
 /** One sensor chip of the server: of each only its main temperature. */
 export type HostTemperature = {
   /**
-   * Made of the device itself, so that it is the same after a start: "nvme-<device name>",
-   * "nic-<bus address>", "other-<chip name>-<device name>". Processors, and chips for which the
-   * system names no device, have a number: "cpu-0", "nic-0".
+   * Made of the device itself, so that it is the same after a start and whatever else is
+   * there: the kind, the chip's name and the device's, as "nvme-<chip name>-<device name>" or
+   * "nic-<chip name>-<bus address>". Processors, and chips for which the system names no
+   * device, have a number: "cpu-0", "nic-0".
    */
   id: string;
   kind: "cpu" | "nvme" | "nic" | "other";

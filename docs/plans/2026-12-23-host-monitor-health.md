@@ -26,10 +26,12 @@ Design: [2026-12-23-host-monitor-health-design.md](2026-12-23-host-monitor-healt
   A device that was seen as one stays one, so its id does not change when that file does not come once.
 - **The container of a firmware RAID and an md device without anything set up on it are no arrays.** Whether an inactive one runs
   is not known when it cannot be told whether it is a container.
-- **A device keeps its number, and its id is made of the device itself.** Numbered by their place in each list, "Network card 2" would
-  become the first one when that one is gone. The number is only in the name: with it in the id, another card could take
+- **A device keeps its number, and its id is made of the chip's own name and its device.** So it does not depend on another chip of
+  the same device; only two chips with the same name on one device get a running number. Numbered by their place in each list,
+  "Network card 2" would become the first one when that one is gone. The number is only in the name: with it in the id, another card could take
   over a concern after a start.
-- **A chip whose class hangs is left out** until its kind is known: by its name alone it might be told as another kind first.
+- **A chip whose class is there and cannot be read is left out** until its kind is known, whether the read hangs or fails at once: by
+  its name alone it might be told as another kind first, with another id. Without a class file the name decides.
 - **Reads that hang are remembered for the process**, so that a stop and a start do not open the same file again.
 - **Limits that cannot be true are none.** Some NVMe devices report a maximum of more than 65,000 °C where they have none, other
   chips a critical temperature of about 20 °C.

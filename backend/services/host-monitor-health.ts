@@ -251,10 +251,12 @@ export function createHostHealthReader({
 
   // ------------------------------------------------------------- temperatures
 
-  /** Told apart here: one that is refused, and one that hangs, which may come back at any moment. */
-  async function classAt(path: string): Promise<{ words: string | null; isGivenUp: boolean }> {
-    const text = await ask(path, (whole) => readFile(whole, MAX_FILE_BYTES));
-    return { words: wordsOf(text), isGivenUp: text === null && isGivenUp(path) };
+  /** Of a device whose class did not come: does it have one? Also yes when that cannot be told. */
+  async function hasClass(turn: Turn, device: string): Promise<boolean> {
+    // One that hangs is asked for nothing else.
+    if (isGivenUp(`${device}/class`)) return true;
+    const files = await namesIn(turn, device);
+    return files === null || (files !== "missing" && files.includes("class"));
   }
 
   /** Null for a chip without a temperature, of which nothing else is read, and for one that cannot be told. */
@@ -272,7 +274,7 @@ export function createHostHealthReader({
       textAt(turn, `${at}/name`),
       hasDevice ? ask(`${at}/device`, readLink) : folder,
       // Many devices have none, and no figure is missing without it.
-      hasDevice ? classAt(`${at}/device/class`) : { words: null, isGivenUp: false },
+      hasDevice ? ask(`${at}/device/class`, (whole) => readFile(whole, MAX_FILE_BYTES)) : null,
       Promise.all(labelled.map((input) => textAt(turn, `${at}/${input}_label`))),
     ]);
     const chip = shownName(wordsOf(name) ?? "");
@@ -283,8 +285,9 @@ export function createHostHealthReader({
     const device = shownName(basename(link));
     const key = JSON.stringify([chip, device]);
     let kind = kinds.get(key);
-    if (deviceClass.words !== null) kind = deviceClass.words.startsWith(NIC_CLASS) ? "nic" : kindOf(chip);
-    if (kind === undefined && deviceClass.isGivenUp) {
+    const words = wordsOf(deviceClass);
+    if (words !== null) kind = words.startsWith(NIC_CLASS) ? "nic" : kindOf(chip);
+    if (kind === undefined && hasDevice && deviceClass === null && (await hasClass(turn, `${at}/device`))) {
       // By its name alone it might be told as another kind, with another id, than afterwards.
       turn.incomplete = true;
       return null;
@@ -315,14 +318,15 @@ export function createHostHealthReader({
   }
 
   /**
-   * The id is made of the device itself, so that no other one has it after a start either;
-   * a number stands in it only for a processor and where the system names no device.
+   * The id is made of the chip's own name and its device, so that no other one has it after a start
+   * either, and none loses it when another chip of the device goes. A number stands in it only for a
+   * processor, where the system names no device, and for the second of two chips called the same.
    */
   function named({ kind, name, device, hasDevice }: Chip, twin: number, taken: Set<string>): Pick<HostTemperature, "id" | "kind" | "name"> {
     const sort = kind === "other" ? `other-${name}` : kind;
     const isNumbered = kind === "cpu" || !hasDevice;
     const number = isNumbered || kind === "nic" ? numberOf(sort, JSON.stringify([sort, name, device, twin])) : 0;
-    const own = `${sort}-${isNumbered ? number : device}`;
+    const own = isNumbered ? `${sort}-${number}` : `${kind}-${name}-${device}`;
     let id = own;
     for (let i = 2; taken.has(id); i++) id = `${own}-${i}`;
     taken.add(id);
