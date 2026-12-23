@@ -2637,6 +2637,17 @@ describe("runs compared", () => {
       expect(new Set([key(), key({ label: "variant a" }), key({ label: "variant b" })]).size).toBe(3);
     });
 
+    test("repeated values stay apart: twice the same name is not one value with a comma", () => {
+      const twice = (...values) => ({ settings: values.map((value) => setting("served-model-name", value)) });
+      expect(key(twice("blue", "green"))).not.toBe(key(twice("blue, green")));
+      expect(configurations(compare([trial(0, {}, twice("blue", "green")), trial(1, {}, twice("blue, green"))]))).toHaveLength(2);
+      const among = (...names) => ({ settings: names.map(([name, value]) => setting(name, value)) });
+      const [blue, green, dtype] = [["served-model-name", "blue"], ["served-model-name", "green"], ["dtype", "auto"]];
+      expect(key(among(blue, dtype, green, ["port", "9000"]))).toBe(key(among(dtype, blue, green)));
+      const same = compare([trial(0, {}, twice("blue", "green")), trial(1, {}, twice("blue", "green"))]);
+      expect(configurations(same).map(({ runs, settings }) => [runs, settings])).toEqual([["2", [setting("served-model-name", "blue, green")]]]);
+    });
+
     test("none without a known engine and a known model", () => {
       expect([key({ engine: null }), key({ model: null })]).toEqual([null, null]);
       expect(typeof key()).toBe("string");
@@ -2804,7 +2815,14 @@ describe("runs compared", () => {
       const compared = compare([trial(0)], { figure: "tokens" });
       expect([compared.figure, names(compared)]).toEqual(["power", ["power", "busy", "hottest"]]);
       expect(compared.sentences).toContain(
-        "There are no tokens per second for these runs, because the engines' own figures were not read: power and busy share alone do not say which configuration is faster.",
+        "No run here has tokens per second for its steady part (the engines' own figures are off, or were not read then): power and busy share alone do not say which configuration is faster.",
+      );
+    });
+
+    test("the same is said of runs that are too short for a steady part", () => {
+      const compared = compare([trial(0, null)]);
+      expect(compared.sentences).toContain(
+        "No run here has tokens per second for its steady part (the engines' own figures are off, or were not read then): power and busy share alone do not say which configuration is faster.",
       );
     });
 
@@ -2875,6 +2893,15 @@ describe("runs compared", () => {
         expect(power([1000, 1000, 1000, 1000, 1019]).apart).toBe("");
         expect(only("hottestC", [70, 70, 70, 70, 71], { figure: "hottest" }).apart).toBe("");
         expect(only("hottestC", [70, 70, 70, 70, 72], { figure: "hottest" }).apart).toBe("highest run apart");
+      });
+
+      test("a spread that is written as 2.0 counts as 2, one written as 1.9 does not", () => {
+        const told = (highest) => {
+          const { spread, apart } = power([80, 80, 80, 80.2, highest]);
+          return [spread, apart];
+        };
+        expect(told(81.6)).toEqual(["2.0 %", "highest run apart"]);
+        expect(told(81.5)).toEqual(["1.9 %", ""]);
       });
 
       test("a few runs far from each other are none", () => {

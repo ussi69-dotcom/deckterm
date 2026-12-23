@@ -1456,7 +1456,8 @@
   // so many on both sides it is said how two configurations lie to each other.
   const LEAST_FOR_APART = 5;
   const LEAST_FOR_ORDER = 3;
-  // A smaller spread than this, in the figure's own differences, has no run apart.
+  // A spread that is written as less than this, in the figure's own differences, has
+  // no run apart.
   const LEAST_SPREAD = 2;
   // How many of the settings that differ a configuration is called by, or more where
   // another one would read the same.
@@ -1527,7 +1528,7 @@
   };
 
   const NO_TOKENS_TEXT =
-    "There are no tokens per second for these runs, because the engines' own figures were not read: power and busy share alone do not say which configuration is faster.";
+    "No run here has tokens per second for its steady part (the engines' own figures are off, or were not read then): power and busy share alone do not say which configuration is faster.";
   const STEADY_TEXT =
     "Every figure is of a run's steady part: its longest stretch at working power, without the minutes at both ends.";
   const CHANCE_TEXT =
@@ -1536,11 +1537,13 @@
 
   const labelOf = ({ label }) => (typeof label === "string" ? label.trim() : "");
 
-  // What a run was started with, name to value, without where it listens.
+  // What a run was started with, without where it listens.
+  const listedSettings = (run) => (run.settings ?? []).filter(({ name }) => name !== "port");
+
+  // The same as it is shown, name to value: the values of a repeated name are joined.
   function settingsOf(run) {
     const settings = new Map();
-    for (const { name, value } of run.settings ?? []) {
-      if (name === "port") continue;
+    for (const { name, value } of listedSettings(run)) {
       settings.set(name, settings.has(name) ? `${settings.get(name)}, ${value}` : value);
     }
     return settings;
@@ -1549,10 +1552,13 @@
   const portSettingOf = (run) => (run.settings ?? []).find(({ name }) => name === "port")?.value ?? null;
 
   // Two runs with the same key are of the same configuration. null: its engine or
-  // its model is not known, and it is compared with nothing.
+  // its model is not known, and it is compared with nothing. The values of a repeated
+  // name stay apart and in their order.
   function configurationKey(run) {
     if (!run.engine || !run.model) return null;
-    const settings = [...settingsOf(run)].sort(([a], [b]) => (a < b ? -1 : 1));
+    const settings = listedSettings(run)
+      .map(({ name, value }) => [name, value])
+      .sort(([a], [b]) => (a === b ? 0 : a < b ? -1 : 1));
     return JSON.stringify([run.engine, run.model, run.cards.length, labelOf(run), settings]);
   }
 
@@ -1599,7 +1605,8 @@
     const [lowest, highest] = [values[0], values.at(-1)];
     const spread = values.length < 2 ? null : differences.of(highest - lowest, middle);
     let apart = null;
-    if (values.length >= LEAST_FOR_APART && spread !== null && spread >= LEAST_SPREAD) {
+    // As it is written: what reads "2.0 %" counts as 2.
+    if (values.length >= LEAST_FOR_APART && spread !== null && parseFloat(differences.write(spread)) >= LEAST_SPREAD) {
       const third = (highest - lowest) / 3;
       if (highest - values[1] <= third) apart = "lowest";
       else if (values.at(-2) - lowest <= third) apart = "highest";

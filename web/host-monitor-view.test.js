@@ -2065,13 +2065,51 @@ describe("runs over time", () => {
         expect(page.doc.activeElement).toBe(page.all("compare-choice")[4]);
       });
 
-      test("without the engines' figures three are left; one that goes gives the focus to the line", async () => {
+      test("without the engines' figures three are left; one that goes gives the focus to the chosen one", async () => {
         const page = await opened((rangeS, count) => runsReply(rangeS, count === 1 ? both : MIXED));
         await choose(page, "Tokens per Wh");
         page.all("compare-choice")[1].focus();
         await page.advance(15_000);
         expect(choices(page)).toEqual([["Mean power", "true"], ["Busy", "false"], ["Hottest", "false"]]);
-        expect(page.doc.activeElement).toBe(page.one("compare-toggle"));
+        expect(page.doc.activeElement).toBe(page.all("compare-choice")[0]);
+      });
+
+      describe("when the first tokens bring more choices", () => {
+        const growing = () => opened((rangeS, count) => runsReply(rangeS, count === 1 ? MIXED : both));
+
+        test("the focus stays on its figure, chosen or not", async () => {
+          const page = await growing();
+          await choose(page, "Busy");
+          page.all("compare-choice")[1].focus();
+          await page.advance(15_000);
+          expect(choices(page)[3]).toEqual(["Busy", "true"]);
+          expect(page.doc.activeElement).toBe(page.all("compare-choice")[3]);
+
+          const unchosen = await growing();
+          unchosen.all("compare-choice")[0].focus();
+          await unchosen.advance(15_000);
+          expect(choices(unchosen).slice(0, 3)).toEqual([["Tokens per second", "true"], ["Tokens per Wh", "false"], ["Mean power", "false"]]);
+          expect(unchosen.doc.activeElement).toBe(unchosen.all("compare-choice")[2]);
+        });
+
+        test("a focus that is somewhere else stays there", async () => {
+          const page = await growing();
+          names(page)[1].focus();
+          await page.advance(15_000);
+          expect(choices(page)).toHaveLength(5);
+          expect(page.doc.activeElement).toBe(names(page)[1]);
+        });
+      });
+
+      test("when nothing is left to compare the choice is hidden, and the line takes the focus", async () => {
+        const parts = [0, 1].map((card) => trial(0, 1000, { id: `p:${card}`, kind: "process", cards: [card] }));
+        for (const before of [MIXED, both]) {
+          const page = await opened((rangeS, count) => runsReply(rangeS, count === 1 ? before : parts));
+          page.all("compare-choice")[0].focus();
+          await page.advance(15_000);
+          expect([line(page), page.one("compare-choice-row").hidden]).toEqual(["Runs compared (0 configurations)", true]);
+          expect(page.doc.activeElement).toBe(page.one("compare-toggle"));
+        }
       });
     });
 

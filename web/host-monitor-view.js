@@ -1300,7 +1300,7 @@
         // configuration by its key, and how many parts for an opened one were built.
         compared: null,
         compareButtons: [],
-        compareNames: "",
+        compareNames: [],
         comparedModels: new Map(),
         sentences: new Map(),
         comparedRuns: new Map(),
@@ -1826,7 +1826,7 @@
     function keepFocus(inCompare) {
       const at = doc.activeElement;
       const opened = [...ui.comparedModels.values()].map((model) => model.opened.el);
-      const parts = [ui.runLanes, ui.compareToggle, ui.compare, ...opened, ui.runsToggle, ui.earlier, ui.moreRuns];
+      const parts = [ui.runLanes, ui.compareToggle, ui.compare, ui.compareChoice, ...opened, ui.runsToggle, ui.earlier, ui.moreRuns];
       if (ui.runs.contains(at) && !parts.some((part) => part.hidden && part.contains(at))) return;
       // Not every browser says that the focus left an element that is removed.
       focusedRun = null;
@@ -2023,10 +2023,13 @@
       ui.compareChoice.hidden = models.length === 0;
     }
 
-    // Other buttons only when there are other figures to choose from.
+    // Other buttons only when there are other figures to choose from. The keyboard
+    // stays on its figure, or goes to the chosen one when its own is not offered.
     function drawCompareChoice({ figure, choices }) {
-      const names = choices.map(({ name }) => name).join();
-      if (names !== ui.compareNames) {
+      const names = choices.map(({ name }) => name);
+      const renewed = names.join() !== ui.compareNames.join();
+      const focused = ui.compareNames[ui.compareButtons.indexOf(doc.activeElement)];
+      if (renewed) {
         const choose = (name) => {
           compareFigure = name;
           drawRuns();
@@ -2042,6 +2045,9 @@
         ui.compareChoice.replaceChildren(radios.el);
       }
       choices.forEach(({ name }, place) => markRadio(ui.compareButtons[place], name === figure));
+      if (!renewed || !focused) return;
+      const next = names.includes(focused) ? focused : figure;
+      ui.compareButtons[names.indexOf(next)].focus({ preventScroll: true });
     }
 
     function drawComparedModel(shown, { scale, configurations }, figure) {
