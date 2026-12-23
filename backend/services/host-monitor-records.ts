@@ -35,6 +35,8 @@ const MAX_AXIS_CHARS = 60;
 const MAX_REMARK_CHARS = 160;
 const MAX_REMARKS = 3;
 const MAX_NUMBERS = 12;
+/** No figure of a run is larger, on either side of zero; what is, is a mistake and would only break a page. */
+const MAX_NUMBER_SIZE = 1e15;
 const NUMBER_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,39}$/;
 /** What names a container for certain: the beginning of its id that is commonly shown, or more. */
 const SHORT_ID_CHARS = 12;
@@ -116,7 +118,9 @@ function remarksOf(value: unknown): string[] {
 
 function numbersOf(value: unknown): HostRunRecord["numbers"] {
   return Object.entries(value ?? {})
-    .filter(([name, number]) => NUMBER_NAME.test(name) && Number.isFinite(number))
+    .filter(
+      ([name, number]) => NUMBER_NAME.test(name) && Number.isFinite(number) && Math.abs(number) <= MAX_NUMBER_SIZE,
+    )
     .slice(0, MAX_NUMBERS)
     .map(([name, number]) => ({ name, value: number as number }));
 }

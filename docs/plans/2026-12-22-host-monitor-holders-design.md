@@ -42,11 +42,18 @@ So the page shows a container by the first 12 characters of its id, not by its n
 host hides other accounts' processes, or a process ended between the two reads, the holder is
 still listed with its cards and memory, and the fields that could not be read are "n/a".
 
-A process of which the process table has nothing any more, but which was under a holder in the list just before, stays with
-that holder for this list: the cards and the memory as the driver says now, all else as it was known. The driver can name a
-process once more after it has ended, and without this rule the end of a container's engine would look like a new holder
-without a name, and would be recorded as a run that lasts one list; the memory is of the one list before only and ends with
-every pause, stop and failed read, and a process that can be read is never taken from it.
+The driver can name a process once more after it has ended. Without a rule for that, the end of a container's engine would look
+like a new holder without a name, and would be recorded as a run that lasts one list. So a process of which the process table has
+nothing any more, but which it could read in the list just before, is kept under the holder it had there, for **one list only**:
+
+- What is remembered of a list are the processes that the table could read in it. A kept process is not among them: when the driver lists
+  it once more and the table still has nothing of it, it is a holder of its own with the fields "n/a". That is then a real sign:
+  something dead still holds memory on a card. The memory also ends with every pause, stop and failed read.
+- A holder that has processes the table can read is built from those, as always. A kept process only adds its cards and its memory to it,
+  so a container that was started again shows its settings of now.
+- A holder made only of kept processes keeps the facts it had in the list before, with the cards and the memory as the driver says now.
+  Only its engine's port and page of figures are left out: there is no engine behind it to ask, and its port must not stand in the way of the next
+  engine on that port.
 
 ### Engines, models and settings
 

@@ -698,14 +698,14 @@ describe("who holds the cards", () => {
       return h;
     }
 
-    test("stays with its holder in the next list", async () => {
+    test("stays with its holder in the next list and in no later one", async () => {
       const h = await seenOnce();
       await h.advance(EVERY);
       await h.answer(ROW);
       expect(h.seen[1]!.list).toMatchObject([inContainer]);
       await h.advance(EVERY);
-      await h.answer("");
-      expect(h.seen[2]!.list).toEqual([]);
+      await h.answer(ROW);
+      expect(h.seen[2]!.list).toMatchObject([onItsOwn]);
       await h.provider.stop();
     });
 

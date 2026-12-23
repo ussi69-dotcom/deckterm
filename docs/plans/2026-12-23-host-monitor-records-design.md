@@ -65,7 +65,7 @@ The file is a JSON object. Only these keys are read, and each may be missing:
 
 The words are text that somebody else wrote. The server takes control characters out of them and cuts them; a text of which nothing is
 left counts as none. The name of a number begins with a letter and has at most 40 letters, digits, `_`, `.` and `-`; one with another
-name, or whose value is not a finite number, is left out. The page shows all of it as text, never as markup.
+name, or whose value is not a finite number, is left out. So is a number whose size, on either side of zero, is over 1e15. The page shows all of it as text, never as markup.
 
 ## What is not read, and why
 
@@ -126,6 +126,14 @@ A run **counts by its record** when the record is finished, says that the run is
 server gives the facts; the page works this out and finds the words. It shows the label and the harness's figures with the run, says why
 a run does not count, and tells runs apart by the axis and the value where the harness varied something the Monitor cannot see. It shows
 every word of a record as text.
+
+A container that lets its cards go and takes them again makes two runs with one record. The record's figures then count once, with the
+run of that container that lasted longest; the monitor's own figures stay per run.
+
+The reference of an axis by the records is the first configuration that the records call the reference and in which a run counts by its
+record.
+
+At most 12 of the records' figures are offered.
 
 ## Example records
 

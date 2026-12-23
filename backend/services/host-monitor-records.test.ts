@@ -409,13 +409,17 @@ describe("what is told of a record", () => {
     });
   });
 
-  test("a number has a plain name and is finite; twelve at most, in the record's order", async () => {
+  test("a number has a plain name and is finite and not over 1e15 in size; twelve at most, in the record's order", async () => {
     const numbers = { "9lives": 1, "two words": 2, "<b>": 3, "": 4, [`a${"b".repeat(40)}`]: 5, text: "6", none: null, yes: true, [`a${"b".repeat(39)}`]: 7, zero: 0, "p95.first-token_s": -1.5 };
     expect((await told({ numbers }))!.numbers).toEqual([
       { name: `a${"b".repeat(39)}`, value: 7 }, { name: "zero", value: 0 }, { name: "p95.first-token_s", value: -1.5 },
     ]);
     put("one", `{"container_id":"${ID}","numbers":{"huge":1e999,"fine":1}}`);
     expect((await readOnce()).records.recordOf(run())!.numbers).toEqual([{ name: "fine", value: 1 }]);
+    // Of a size that no figure has: left out as well, on both sides of zero.
+    expect((await told({ numbers: { over: 1.1e15, under: -1.1e15, most: 1e15, least: -1e15, tiny: 1e-20 } }))!.numbers).toEqual([
+      { name: "most", value: 1e15 }, { name: "least", value: -1e15 }, { name: "tiny", value: 1e-20 },
+    ]);
     const many = Object.fromEntries(Array.from({ length: 14 }, (_, i) => [`n${i}`, i]));
     expect((await told({ numbers: many }))!.numbers.map(({ name }) => name)).toEqual(Array.from({ length: 12 }, (_, i) => `n${i}`));
     expect((await told({ numbers: [1, 2] }))!.numbers).toEqual([]);

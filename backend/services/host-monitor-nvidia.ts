@@ -389,7 +389,7 @@ export function createNvidiaSmiProvider({
     let turnTimer: unknown = null;
     let limitTimer: unknown = null;
     let positions: Map<string, number> | null = null;
-    // Whose the processes of the list before were. A run of lists ends with every pause, and this with it.
+    // Whose the processes were that could be read in the list before. A run of lists ends with every pause, and this with it.
     let listed: ListedProcesses | undefined;
     // Reading the facts about the processes; it cannot be ended from here.
     let reading: Promise<unknown> = Promise.resolve();

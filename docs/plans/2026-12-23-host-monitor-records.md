@@ -14,7 +14,8 @@ Design: [2026-12-23-host-monitor-records-design.md](2026-12-23-host-monitor-reco
 5. **`backend/services/host-monitor-synthetic.ts`.** Example records for the runs of the first example engine.
 6. **`backend/settings-check.ts`, `backend/server.ts`.** `DECKTERM_HOST_MONITOR_RUN_RECORDS` is a checked setting of a new kind, a folder.
 7. **`backend/services/host-monitor-holders.ts`, `host-monitor-nvidia.ts`.** A repair of its own: a process that the driver still lists and
-   the process table no longer has stays with the holder it was under in the list before.
+   the process table no longer has stays with the holder it was under in the list before, for one list only and only when the table could
+   read it in that list. After that it is a holder of its own.
 8. **Documents.** `CLAUDE.md`, `docs/configuration.md`, `.env.example`, the design of the holders.
 
 ## Decided while building
@@ -27,8 +28,11 @@ Design: [2026-12-23-host-monitor-records-design.md](2026-12-23-host-monitor-reco
 - **The folders of finished records count towards the 4,000**, or the bound would move with every pass.
 - **The time of change is the system's own (`ctime`)**: a file with an older date that is moved into place is noticed too.
 - **The start of a record falls back to its end** where only that is given; a record without either comes last.
-- **A holder's facts are taken over whole**, also when other processes of the container can still be read: in that moment the engine is
-  ending, and what can be read is already less than what was known.
+- **A holder's facts come from the processes that can be read**, when it has any; a process that is only kept adds its cards and its memory. Taking
+  the facts of the list before instead would show a container that was started again with its old settings.
+- **A holder of kept processes alone keeps its facts, but names no engine port and no page of figures**: no engine is there to ask, and the
+  next one may have that port already.
+- **A number over 1e15 in size is left out** like one that is not finite.
 - **A list of holders that failed leaves no memory** for the next one: the list before is then not known.
 
 Tests: `host-monitor-records.test.ts` (the reader and the join, on folders of its own), new cases in the tests of the service, the

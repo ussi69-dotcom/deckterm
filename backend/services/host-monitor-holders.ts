@@ -585,7 +585,10 @@ export async function accountNames(
   return accounts;
 }
 
-/** The holder of every process of one list, by the process's number: for the next list, and for no later one. */
+/**
+ * The holder of every process that the process table could read in one list, by the
+ * process's number: for the next list, and for no later one.
+ */
 export type ListedProcesses = Map<number, { holder: HostHolder; container: Container | null }>;
 
 /** The driver's rows as holders, sorted by their lowest card. Never throws. */
@@ -595,8 +598,15 @@ export async function holdersOf(rows: CardProcess[], system?: HolderSystem): Pro
 
 /**
  * The same as one of several lists. A process that ends can be in the driver's list once
- * more while the process table has nothing of it any more. When it was under a holder in
- * the list before, it stays with that one, or it would look like a new holder.
+ * more while the process table has nothing of it any more. When it could be read in the
+ * list before, it is kept under the holder it had there, or it would look like a new one.
+ *
+ * For one list only: a kept process is not remembered from it. When the driver lists it
+ * once more it is a holder of its own, for something dead then still holds memory on a card.
+ * Where others of the holder can be read, the holder is what those say, and a kept process
+ * only adds its cards and its memory. A holder of kept processes alone stays as it was, but
+ * names no port and no page of figures: no engine is there to ask, and the next one may
+ * have that port already.
  */
 export async function listHolders(
   rows: CardProcess[],
@@ -615,8 +625,14 @@ export async function listHolders(
   const bootS = await processes.bootS();
   const accounts = (await accountNames(passwdPath)) ?? new Map<string, string>();
 
-  /** before: the holder that one of its processes, of which nothing is known now, was under. */
-  type Group = { container: Container | null; rows: CardProcess[]; folders: Set<string>; before: HostHolder | null };
+  /** kept: the rows of processes that can no longer be read. before: the holder those were under. */
+  type Group = {
+    container: Container | null;
+    rows: CardProcess[];
+    folders: Set<string>;
+    kept: CardProcess[];
+    before: HostHolder | null;
+  };
   const groups = new Map<string, Group>();
   for (const row of rows) {
     const then = before.get(row.pid);
@@ -625,10 +641,14 @@ export async function listHolders(
     // By the container's own folder: its processes may sit in groups nested
     // below it, and two folders may carry the same id.
     const key = container ? container.folder : String(row.pid);
-    const group = groups.get(key) ?? { container, rows: [], folders: new Set(), before: null };
-    group.rows.push(row);
-    group.before ??= gone?.holder ?? null;
-    if (container) group.folders.add(container.folder).add(container.group);
+    const group = groups.get(key) ?? { container, rows: [], folders: new Set(), kept: [], before: null };
+    if (gone) {
+      group.kept.push(row);
+      group.before = gone.holder;
+    } else {
+      group.rows.push(row);
+      if (container) group.folders.add(container.folder).add(container.group);
+    }
     groups.set(key, group);
   }
 
@@ -648,7 +668,7 @@ export async function listHolders(
     return aged.sort((a, b) => (a.ticks ?? Infinity) - (b.ticks ?? Infinity) || a.pid - b.pid);
   }
 
-  async function holderOf({ container, rows, folders }: Group): Promise<HostHolder> {
+  async function holderOf({ container, rows, folders, kept }: Group): Promise<HostHolder> {
     const listed = [...new Set(rows.map((row) => row.pid))];
     const others: number[] = [];
     for (const folder of folders) others.push(...(await processes.groupPids(folder)));
@@ -678,17 +698,19 @@ export async function listHolders(
       settings: started?.settings ?? [],
       enginePort: enginePorts && started ? await portOnServer(processes, started) : null,
       enginePage: started?.page ?? false,
-      cards: cardsOf(rows),
+      cards: cardsOf([...rows, ...kept]),
     };
   }
 
   const list: HostHolder[] = [];
   for (const group of groups.values()) {
-    const holder = group.before
-      ? { ...group.before, cards: cardsOf(group.rows) }
-      : await holderOf(group);
+    const { container, rows, kept } = group;
+    const holder =
+      group.before && rows.length === 0
+        ? { ...group.before, enginePort: null, enginePage: false, cards: cardsOf(kept) }
+        : await holderOf(group);
     list.push(holder);
-    for (const { pid } of group.rows) listed.set(pid, { holder, container: group.container });
+    for (const { pid } of rows) if (await processes.knows(pid)) listed.set(pid, { holder, container });
   }
   list.sort(
     (a, b) => a.cards[0]!.index - b.cards[0]!.index || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
