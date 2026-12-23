@@ -531,6 +531,9 @@
   // The part of the server's health, and its two charts. A line per kind of sensor
   // that has one of its own in the history: the hottest of that kind.
   const HEALTH_SERIES = "host.health";
+  // Two parts that are no panel: the cards' tiles, and the holders with their engines.
+  const CARDS_PLACE = "cards";
+  const HOLDERS_PLACE = "holders";
   const SENSOR_LINES = [
     { kind: "cpu", label: "Hottest processor" },
     { kind: "nvme", label: "Hottest NVMe device" },
@@ -574,6 +577,7 @@
       nothing: "No sensor reported in this range",
       format: degreesText,
       emptyTop: 100,
+      ownColours: true,
       labels: labelsOf(SENSOR_LINES.map((line) => ({ ...line, key: sensorKey(line) }))),
       keys: (_volumes, kinds) => SENSOR_LINES.filter(({ kind }) => kinds.includes(kind)).map(sensorKey),
       told: toldHealth,
@@ -596,6 +600,7 @@
       axis: (value) => `${Math.round(value * 100) / 100}%`,
       // A little pressure must not fill the chart, and there is no more than all the time.
       tops: { least: 10, most: 100 },
+      ownColours: true,
       labels: labelsOf(PRESSURE_LINES),
       titles: Object.fromEntries(PRESSURE_LINES.map(({ key, title }) => [key, title])),
       keys: () => PRESSURE_LINES.map(({ key }) => key),
@@ -755,6 +760,14 @@
     });
   }
 
+  // A line of a panel whose lines each have a colour of their own, from the cards'
+  // set and with its dash as a second sign. By its place among all lines the panel
+  // can have, so it stays when others come and go.
+  function ownLook(panel, key) {
+    const { token, dash } = cardStyle(Object.keys(panel.labels).indexOf(key));
+    return { style: { ...SERVER_STYLE, token, mark: "", dash }, sample: dashSample(dash) };
+  }
+
   // Lines of the server that no card's look fits: its own colour with the
   // patterns of the set, as an engine's without a holder. More than four take the
   // next colours, so that no two of the volumes look the same.
@@ -769,7 +782,8 @@
     const mounts = new Map(volumes.map((volume) => [volumeKey(volume), volume.mount]));
     return keys.map((key, place) => {
       const label = panel.labels?.[key] ?? mounts.get(key) ?? key;
-      return { key, card: null, label, title: panel.titles?.[key] ?? label, ...serverLook(place) };
+      const look = panel.ownColours ? ownLook(panel, key) : serverLook(place);
+      return { key, card: null, label, title: panel.titles?.[key] ?? label, ...look };
     });
   }
 
@@ -1134,8 +1148,9 @@
   // switched off, not read yet or too old.
 
   const howMany = (count, one) => `${countText(count)} ${count === 1 ? one : `${one}s`}`;
-  // What is not done yet never reads as 100 %.
-  const doneText = (share) => `${Math.floor(Math.round(share * 10_000) / 100)} %`;
+  // Rounded down from the share itself, so only what is done reads 100 %. The last
+  // digits of the product are noise: 0.29 * 100 is a little less than 29.
+  const doneText = (share) => `${share >= 1 ? 100 : Math.min(99, Math.floor(share * 100 + 1e-9))} %`;
 
   // What an array does, by the system's name for it; idle is nothing.
   const ARRAY_ACTIONS = {
@@ -1146,16 +1161,23 @@
     reshape: "being reshaped",
   };
 
-  function arrayDevices({ devices, missing }) {
+  // Levels without redundancy: such an array can miss no device, so it has no count
+  // of those that are missing.
+  const LEVELS_WITHOUT_REDUNDANCY = ["raid0", "linear"];
+
+  function arrayDevices({ level, devices, missing }) {
     const all = known(devices);
     const gone = known(missing);
     if (all === null && gone === null) return "devices n/a";
+    if (gone === null && LEVELS_WITHOUT_REDUNDANCY.includes(level)) return howMany(all, "device");
     if (gone === null) return `n/a of ${howMany(all, "device")}`;
     if (gone === 0) return all === null ? "no device missing" : `${countText(all)} of ${howMany(all, "device")}`;
     return all === null ? `${howMany(gone, "device")} missing` : `${countText(gone)} of ${howMany(all, "device")} missing`;
   }
 
-  // In order is said only of an array that is known to run with all its devices.
+  // In order is said only of an array that is known to run with all its devices; one
+  // that runs and has no count of missing devices is running. Only where it is not
+  // known whether it runs, its state is not known.
   function arrayState({ missing, running, action, progress }) {
     if (running === false) return "not running";
     if (action && action !== "idle") {
@@ -1163,7 +1185,8 @@
       return known(progress) === null ? what : `${what}, ${doneText(progress)}`;
     }
     if (known(missing) > 0) return "";
-    return missing === 0 && running === true ? "in order" : "state n/a";
+    if (running !== true) return "state n/a";
+    return missing === 0 ? "in order" : "running";
   }
 
   function arrayFact(array) {
@@ -2272,34 +2295,40 @@
 
   // now: while it holds, with the summary's own figure where that is known, else
   // with the worst; past: once it is over. panel: the part of the Monitor that the
-  // sentence on top leads to, where it leads to one.
+  // sentence on top leads to, by its series or one of the two places without one.
   const CONCERN_TEXTS = {
     "card-hot": {
       now: hotNow,
       past: ({ subject, figure }) => `GPU ${subject.card} was hot${upTo(figure, degreesText)}`,
+      panel: CARDS_PLACE,
     },
     "card-gone": {
       now: ({ subject }) => `GPU ${subject.card} is gone`,
       past: ({ subject, noLongerExpected }) =>
         `GPU ${subject.card} was gone${noLongerExpected ? " and is no longer expected" : ""}`,
+      panel: CARDS_PLACE,
     },
     "reader-silent": {
       now: () => "The cards' reader is silent",
       past: () => "The cards' reader was silent",
+      panel: CARDS_PLACE,
     },
     "volume-full": {
       now: fullNow,
       past: ({ subject, figure }) =>
         known(figure) === null ? `${subject.volume} was full` : `${subject.volume} was up to ${fullText(figure)} full`,
+      panel: "host.volumes",
     },
     "memory-low": {
       now: memoryNow,
       past: ({ figure }) =>
         `Memory was nearly used up${known(figure) === null ? "" : `: down to ${freeText(figure)} free`}`,
+      panel: "host.mem",
     },
     "engine-waiting": {
       now: waitingNow,
       past: waitedText,
+      panel: HOLDERS_PLACE,
     },
     "array-degraded": {
       now: degradedNow,
@@ -2444,6 +2473,7 @@
   }
 
   const HostMonitorData = {
+    CARDS_PLACE,
     CARD_STYLES,
     ENERGY_PANEL,
     ENGINE_PANEL,
@@ -2452,6 +2482,7 @@
     GROUP_PANELS,
     HEALTH_PANELS,
     HEALTH_SERIES,
+    HOLDERS_PLACE,
     PANELS,
     RANGES,
     SUMMARY_STYLE,

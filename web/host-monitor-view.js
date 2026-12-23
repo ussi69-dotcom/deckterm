@@ -1195,6 +1195,7 @@
 
     function buildHolders() {
       const { el, header } = buildSection("holders", "Holders", "Who holds the cards");
+      el.tabIndex = -1;
       ui.holdersNote = element("span", "holders-note");
       header.append(ui.holdersNote);
       const { table, list, heads } = buildTable("holders", "holder-head", "Holders", HOLDER_COLUMNS);
@@ -1385,6 +1386,10 @@
       ui.bar = element("div", "bar");
       ui.bar.append(buildStatus(), buildQuiet(), buildControls(), buildConfirm());
       ui.tileRow = element("div", "tiles", "Loading");
+      ui.tileRow.setAttribute("role", "group");
+      ui.tileRow.setAttribute("aria-label", "Cards");
+      // It takes the focus from a sentence that leads here, as the holders do.
+      ui.tileRow.tabIndex = -1;
       ui.gpuPanels = element("div", "gpu-panels");
       ui.gpuPanels.append(...data.PANELS.filter((panel) => !data.isServerPanel(panel)).map(buildPanel), buildEnergy());
       const charts = element("div", "charts");
@@ -1490,9 +1495,10 @@
       write(ui.lookMark, items.length === 0 ? "✓" : WARNING_SIGN);
       write(ui.lookText, text);
       const rows = arrange(ui.lookList, ui.looks, items.map(({ id }) => id), () => ({ el: element("li", "look-item"), open: null }));
-      items.forEach((item, place) => {
-        const row = rows[place];
-        const leads = Boolean(item.panel && placeOf(item.panel));
+      items.forEach((item, at) => {
+        const row = rows[at];
+        const place = item.panel && placeOf(item.panel);
+        const leads = Boolean(place && !place.hidden);
         if (leads !== (row.open !== null)) {
           row.open = leads ? button("look-open", "", () => openPlace(item.panel)) : null;
           row.el.replaceChildren(...(leads ? [row.open] : []));
@@ -1502,10 +1508,11 @@
       ui.lookList.hidden = items.length === 0;
     }
 
-    // From a sentence to the part it is about, and the keyboard with it.
+    // From a sentence to the part it is about, and the keyboard with it: to the
+    // button of a chart's panel, else to the part itself.
     function openPlace(series) {
       focusSeries(series);
-      placeOf(series)?.focus({ preventScroll: true });
+      (ui.panels.get(series)?.enlarge ?? placeOf(series))?.focus({ preventScroll: true });
     }
 
     function buildEventRow() {
@@ -2685,8 +2692,14 @@
       if (focus) entry.enlarge.focus();
     }
 
-    // The element of a panel, by its series; the server's health has two charts in it.
-    const placeOf = (series) => (series === data.HEALTH_SERIES ? ui?.health?.el : ui?.panels.get(series)?.el);
+    // The parts that a jump can lead to beside the panels with a chart, by their names;
+    // the server's health has two charts in it.
+    const otherPlaces = () => ({
+      [data.CARDS_PLACE]: ui.tileRow,
+      [data.HOLDERS_PLACE]: ui.holders,
+      [data.HEALTH_SERIES]: ui.health?.el,
+    });
+    const placeOf = (series) => ui && (ui.panels.get(series)?.el ?? otherPlaces()[series]);
 
     function focusSeries(series) {
       const called = placeOf(series);
@@ -2696,8 +2709,8 @@
       if (!called) return;
       if (enlarged !== null && enlarged !== series) setEnlarged(null);
       if (calledTimer !== null) clearTimer(calledTimer);
-      const places = [...ui.panels.values(), ...(ui.health ? [ui.health] : [])];
-      for (const { el } of places) el.classList.toggle("is-called", el === called);
+      const places = [...[...ui.panels.values()].map(({ el }) => el), ...Object.values(otherPlaces())];
+      for (const el of places) el?.classList.toggle("is-called", el === called);
       measureTop();
       // One that does not fit is shown from its title on.
       const fits = called.offsetHeight + 2 * REVEAL_MARGIN_PX <= ui.view.clientHeight - topHeight();

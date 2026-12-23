@@ -3915,13 +3915,15 @@ describe("the server's health", () => {
 
   describe("the way from what needs a look", () => {
     const gone = { ...degraded, id: "gone", kind: "card-gone", subject: { card: 1 }, figure: null };
+    // A kind that only a newer server knows leads nowhere.
+    const newer = { ...degraded, id: "newer", kind: "a-newer-kind", subject: {}, figure: null };
     const items = (page) => page.all("look-item").map((el) => el.textContent);
     const links = (page) => page.all("look-open");
 
-    test("a sentence of it is a button that leads to the panel; the others stay text", async () => {
-      const page = harness({ summaries: [watching([degraded, gone])] });
+    test("a sentence of it is a button that leads to the panel; one of an unknown kind stays text", async () => {
+      const page = harness({ summaries: [watching([degraded, newer])] });
       await page.open();
-      expect(items(page)).toEqual(["The array md0 runs without 1 of its 2 devices · for 4 min", "GPU 1 is gone · for 4 min"]);
+      expect(items(page)).toEqual(["The array md0 runs without 1 of its 2 devices · for 4 min", "Something else needs a look · for 4 min"]);
       expect(links(page)).toHaveLength(1);
       const place = page.panel(PLACE);
       await page.click(links(page)[0]);
@@ -3967,6 +3969,69 @@ describe("the server's health", () => {
       await page.advance(5000);
       expect(items(page)).toEqual(["GPU 1 is gone · for 4 min"]);
       expect(page.doc.activeElement).toBe(page.rangeButton("15 min"));
+    });
+
+    describe("the older kinds", () => {
+      const volumes = { atMs: START_MS, list: [{ id: "data", mount: "/data", usedBytes: 92 * GIB, totalBytes: 100 * GIB, fillPercent: 92 }] };
+      const holder = {
+        id: "c:one", kind: "container", container: "3f2a9c1d7b4e", account: "root", own: false, startedAtS: NOW_S - 720, engine: "vLLM",
+        model: "example-org/example-model", program: "python3", settings: [], cards: [{ index: 0, memoryUsedBytes: 4 * GIB, processes: 1 }],
+      };
+      const holders = { atMs: START_MS, list: [holder] };
+      const waiting = { holderId: "c:one", port: 8000, name: "vLLM", model: "example-org/example-model" };
+      const kinds = [
+        ["card-hot", { card: 1 }, 88, (page) => page.one("tiles")],
+        ["card-gone", { card: 1 }, null, (page) => page.one("tiles")],
+        ["reader-silent", {}, null, (page) => page.one("tiles")],
+        ["volume-full", { volume: "/data" }, 92, (page) => page.panel("host.volumes")],
+        ["memory-low", {}, 3, (page) => page.panel("host.mem")],
+        ["engine-waiting", { engine: waiting }, 4, (page) => page.one("holders")],
+      ];
+      const concerns = kinds.map(([kind, subject, figure]) => ({ ...degraded, id: kind, kind, subject, figure }));
+
+      test("each sentence is a button that leads to its part, with the outline and the keyboard", async () => {
+        const page = harness({ summaries: [told(health(), { volumes, holders, watch: { atMs: START_MS, concerns } })] });
+        await page.open();
+        expect(links(page)).toHaveLength(kinds.length);
+        const outlined = () => ["panel", "tiles", "holders"].flatMap(page.all).filter((el) => el.classList.contains("is-called"));
+        for (const [i, [kind, , , placeOf]] of kinds.entries()) {
+          const place = placeOf(page);
+          const before = place.scrolledInto;
+          await page.click(links(page)[i]);
+          expect([kind, place.scrolledInto - before]).toEqual([kind, 1]);
+          // The one before has lost its outline.
+          expect(outlined()).toEqual([place]);
+          expect([kind, place.contains(page.doc.activeElement)]).toEqual([kind, true]);
+        }
+        await page.advance(2000);
+        expect(outlined()).toEqual([]);
+        // A part without a button of its own takes the keyboard itself, and says what it is.
+        const [tiles, list] = ["tiles", "holders"].map(page.one);
+        expect([tiles, list].map((el) => [el.tabIndex, el.getAttribute("role"), el.getAttribute("aria-label")])).toEqual([
+          [-1, "group", "Cards"], [-1, "group", "Who holds the cards"],
+        ]);
+      });
+
+      test("where the part is not there the sentence is text", async () => {
+        const bare = { provider: "none", gpus: [], holders: null, watch: { atMs: START_MS, concerns } };
+        const page = harness({ summaries: [told(null, bare)] });
+        await page.open();
+        expect(items(page)).toHaveLength(kinds.length);
+        // Only the server's memory has its chart on every server.
+        expect(links(page).map((el) => el.textContent)).toEqual([items(page)[4]]);
+      });
+
+      test("a list of holders that comes and goes makes the sentence a button and text again", async () => {
+        const at = (list) => told(null, { holders: { atMs: START_MS, list }, watch: { atMs: START_MS, concerns: concerns.slice(-1) } });
+        const page = harness({ summaries: [at([]), at([holder]), at([])] });
+        await page.open();
+        const counts = [links(page).length];
+        for (let i = 0; i < 2; i += 1) {
+          await page.advance(5000);
+          counts.push(links(page).length);
+        }
+        expect(counts).toEqual([0, 1, 0]);
+      });
     });
   });
 });

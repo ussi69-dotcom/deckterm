@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  CARDS_PLACE,
   CARD_STYLES,
   ENERGY_PANEL,
   ENGINE_PANEL,
@@ -8,6 +9,7 @@ import {
   GROUP_PANELS,
   HEALTH_PANELS,
   HEALTH_SERIES,
+  HOLDERS_PLACE,
   PANELS,
   RANGES,
   SUMMARY_STYLE,
@@ -2162,13 +2164,27 @@ describe("the server's health", () => {
       [{ action: "check", progress: 0.29 }, "md0: RAID 1, 2 of 2 devices, being checked, 29 %"],
       // Not ready before it is.
       [{ action: "resync", progress: 0.9999 }, "md0: RAID 1, 2 of 2 devices, being synchronised, 99 %"],
+      [{ action: "resync", progress: 0.99997 }, "md0: RAID 1, 2 of 2 devices, being synchronised, 99 %"],
+      [{ action: "resync", progress: 1 - 1e-12 }, "md0: RAID 1, 2 of 2 devices, being synchronised, 99 %"],
+      [{ action: "resync", progress: 0.57999 }, "md0: RAID 1, 2 of 2 devices, being synchronised, 57 %"],
+      [{ action: "resync", progress: 0.58 }, "md0: RAID 1, 2 of 2 devices, being synchronised, 58 %"],
+      [{ action: "resync", progress: 1 }, "md0: RAID 1, 2 of 2 devices, being synchronised, 100 %"],
       [{ action: "repair" }, "md0: RAID 1, 2 of 2 devices, being repaired"],
       [{ action: "reshape", progress: 0 }, "md0: RAID 1, 2 of 2 devices, being reshaped, 0 %"],
       [{ action: "frozen" }, "md0: RAID 1, 2 of 2 devices, frozen"],
       [{ running: false }, "md0: RAID 1, 2 of 2 devices, not running", true],
       [{ running: false, level: null, devices: null, missing: null, action: null }, "md0: devices n/a, not running", true],
-      [{ missing: null }, "md0: RAID 1, n/a of 2 devices, state n/a"],
       [{ running: null }, "md0: RAID 1, 2 of 2 devices, state n/a"],
+      // A level without redundancy can miss none, so it has no count of them.
+      [{ level: "raid0", devices: 4, missing: null, action: null }, "md0: RAID 0, 4 devices, running"],
+      [{ level: "linear", devices: 1, missing: null, action: null }, "md0: linear, 1 device, running"],
+      [{ level: "raid0", devices: null, missing: null }, "md0: RAID 0, devices n/a, running"],
+      [{ level: "raid0", devices: 4, missing: null, running: false }, "md0: RAID 0, 4 devices, not running", true],
+      [{ level: "raid0", devices: 4, missing: null, running: null }, "md0: RAID 0, 4 devices, state n/a"],
+      // At another level the count is one that could not be read.
+      [{ missing: null }, "md0: RAID 1, n/a of 2 devices, running"],
+      [{ missing: null, running: false }, "md0: RAID 1, n/a of 2 devices, not running", true],
+      [{ missing: null, running: null }, "md0: RAID 1, n/a of 2 devices, state n/a"],
       [{ devices: null, missing: 2 }, "md0: RAID 1, 2 devices missing", true],
       [{ devices: null }, "md0: RAID 1, no device missing, in order"],
     ]) {
@@ -2252,7 +2268,6 @@ describe("the server's health", () => {
     ]);
     expect(legend(PRESSURE, PRESSURE_KEYS, 0)[0]).toEqual(["Processors", "7%"]);
     const looks = legendFor(PRESSURE, { keys: PRESSURE_KEYS, history, summary: told() });
-    expect(new Set(looks.map(({ token, sample }) => token + sample)).size).toBe(5);
     expect(looks.map(({ title }) => title)).toEqual([
       "Some programs waited for the processors",
       "Some programs waited for memory",
@@ -2260,6 +2275,27 @@ describe("the server's health", () => {
       "Some programs waited for the disks",
       "All programs waited for the disks at the same time",
     ]);
+  });
+
+  test("a colour of its own for every line, a dash beside it, the same in the legend and the chart", () => {
+    const history = { t: [0], stepS: 60, series: [] };
+    const looks = (panel, keys) => {
+      const options = { keys, history, summary: told(), mode: "cards" };
+      const shown = legendFor(panel, options);
+      const { series } = chartInput(panel, options);
+      expect(shown.map(({ token }) => token)).toEqual(series.map(({ color }) => color));
+      expect(shown.map(({ sample }) => sample === "currentColor")).toEqual(series.map(({ dash }) => dash.length === 0));
+      return series.map(({ color, dash }) => [color, dash]);
+    };
+    const [solid, long, short, mixed] = CARD_STYLES.map(({ dash }) => dash);
+    expect(looks(PRESSURE, PRESSURE_KEYS)).toEqual([
+      ["--chart-gpu-0", solid], ["--chart-gpu-1", long], ["--chart-gpu-2", short], ["--chart-gpu-3", mixed], ["--chart-gpu-4", solid],
+    ]);
+    const temps = ["health.temp.cpu", "health.temp.nvme", "health.temp.nic"];
+    const all = looks(TEMPS, temps);
+    expect(all).toEqual([["--chart-gpu-0", solid], ["--chart-gpu-1", long], ["--chart-gpu-2", short]]);
+    // A kind looks the same whichever others there are.
+    expect(looks(TEMPS, temps.slice(2))).toEqual(all.slice(2));
   });
 
   test("the axes: a little pressure looks little, and its top is never above 100 %", () => {
@@ -2332,12 +2368,21 @@ describe("the server's health", () => {
       }
     });
 
-    test("each of them leads to the panel, the other kinds stay sentences", () => {
+    test("each kind names the part of the Monitor it leads to; one that the page does not know has none", () => {
       const kinds = ["array-degraded", "memory-uncorrected", "memory-corrected", "sensor-hot", "memory-pressure"];
       const subject = { array: "md0", sensor: { id: "cpu-0", name: "CPU 1" }, card: 1 };
-      const own = [...kinds, "card-gone", "a-newer-kind"].map((kind) => concern(kind, subject, 1));
+      const older = {
+        "card-hot": CARDS_PLACE,
+        "card-gone": CARDS_PLACE,
+        "reader-silent": CARDS_PLACE,
+        "volume-full": "host.volumes",
+        "memory-low": "host.mem",
+        "engine-waiting": HOLDERS_PLACE,
+      };
+      Object.assign(subject, { volume: "/data", engine: { holderId: "c:one", port: 8000, name: "vLLM", model: null } });
+      const own = [...kinds, ...Object.keys(older), "a-newer-kind"].map((kind) => concern(kind, subject, 1));
       const { items } = watchLine(summary({ watch: { atMs: AT_S * 1000, concerns: own } }));
-      expect(items.map(({ panel }) => panel)).toEqual([...kinds.map(() => HEALTH_SERIES), undefined, undefined]);
+      expect(items.map(({ panel }) => panel)).toEqual([...kinds.map(() => HEALTH_SERIES), ...Object.values(older), undefined]);
       expect(items[2].text).toBe("Memory errors were corrected: 1 lately · for 4 min");
       expect(items.at(-1).text).toBe("Something else needs a look · for 4 min");
     });
@@ -2369,7 +2414,7 @@ describe("what needs a look", () => {
     const gone = concern("card-gone", { card: 1 }, null, { beganAtS: AT_S - 180 });
     expect(watchLine(watching([gone]))).toEqual({
       text: "1 thing needs a look",
-      items: [{ id: "card-gone", text: "GPU 1 is gone · for 3 min" }],
+      items: [{ id: "card-gone", text: "GPU 1 is gone · for 3 min", panel: CARDS_PLACE }],
     });
     const silent = concern("reader-silent", {}, null, { beganAtS: AT_S - 40 });
     expect(watchLine(watching([gone, silent]))).toMatchObject({

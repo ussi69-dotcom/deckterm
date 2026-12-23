@@ -4909,9 +4909,16 @@ body.touch-input-mode .xterm .composition-view.active {
   scroll-margin: calc(var(--host-monitor-top, 96px) + var(--space-3)) 0 var(--space-3);
 }
 
-.host-monitor-panel.is-called {
+.host-monitor-panel.is-called,
+.host-monitor-tiles.is-called,
+.host-monitor-holders.is-called {
   outline: 2px solid var(--focus);
   outline-offset: -1px;
+}
+
+/* The row of tiles has no box of its own. */
+.host-monitor-tiles.is-called {
+  border-radius: var(--radius-md);
 }
 
 .host-monitor-panel-header {
@@ -5891,7 +5898,9 @@ body.touch-input-mode .xterm .composition-view.active {
   grid-column: 1 / -1;
 }
 
-/* It takes the focus, and is still a part that a jump leads to. */
+/* These take the focus, and are still parts that a jump leads to. */
+.host-monitor-content .host-monitor-tiles,
+.host-monitor-content .host-monitor-holders,
 .host-monitor-content .host-monitor-panel[data-series="host.health"] {
   scroll-margin-top: calc(var(--host-monitor-top, 96px) + var(--space-3));
 }

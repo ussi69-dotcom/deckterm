@@ -55,16 +55,24 @@ What was built:
   720 px one under the other. It is there only while the summary carries `health`; without it none of its lines is asked for.
 - **Its texts and figures** are pure functions in `web/host-monitor-data.js`: `healthFacts`, `sensorRows`, `sensorKinds` and
   `HEALTH_PANELS`, beside the panels that were there.
-- **Five more kinds of concern** have their sentences for the first line and for "Events". On the first line such a sentence
-  is a button that leads to the panel, with the outline of a toolbar figure's jump and the keyboard's focus. A kind the page
-  does not know still reads "Something else needs a look".
+- **Five more kinds of concern** have their sentences for the first line and for "Events". On the first line the sentence of
+  every kind the page knows is a button that leads to its part, with the outline of a toolbar figure's jump and the
+  keyboard's focus. A kind the page does not know reads "Something else needs a look" and leads nowhere.
 
 Decisions:
 
-- **Only the new kinds lead somewhere.** The sentences of the older kinds were plain text before and still are: no concern had
-  a jump. Each kind names its panel in `CONCERN_TEXTS` (`panel`), so another kind gets one with one line.
-- **"In order" is said only of an array known to run with all its devices**; where one of the two is not known the state is "n/a".
-  A share of the way is rounded down, so that nothing reads 100 % before it is done.
+- **Each kind names its part** in `CONCERN_TEXTS` (`panel`): the five new ones this panel; a hot card, a card that is gone and
+  a silent reader the cards' tiles; a full filesystem "Disk space"; low memory "Server memory"; an engine that waits
+  "Holders". Where the part is not there or is hidden, the sentence is plain text. The keyboard goes to the button of a
+  chart's panel, and to the tiles, the holders and this panel themselves.
+- **"In order" is said only of an array known to run with all its devices.** One that runs without a known count of missing
+  devices is "running": RAID 0 and linear can miss none and read "RAID 0, 4 devices, running"; at another level the count
+  that is not known stays "n/a of 2 devices". One that does not run is "not running" whatever the count is, and the state is
+  "n/a" only where it is not known whether it runs.
+- **A share of the way is rounded down from the share itself**: 0.99997 reads "99 %", and only 1 reads "100 %".
+- **Every line of the two charts has a colour of its own** from the cards' set and keeps its dash as a second sign; the legend
+  shows both. A line's look goes by its place among all lines its chart can have, so a kind of sensor keeps it when
+  another one comes or goes.
 - **A row is marked by the rule of the concern**: at most 5 °C under its limit, with a sign, strong text and the word "close";
   at or past it the row says "reached". The rest is rounded up to whole degrees.
 - **The temperature chart has a line only for a kind with a sensor.** A kind that was seen keeps its line while its sensor cannot
@@ -81,4 +89,5 @@ Decisions:
 
 Tests: every function above, the drawing on the stand-in page (order, rows that stay, enlarging, coming and going, the button and
 the focus), the style sheet's rules for the jump and the narrow layout, and four browser cases with fixed answers (the panel, a
-degraded array and the way to it, no health field, a phone). The browser cases were written and not run by their author.
+degraded array and the way to it, no health field, a phone), and one for the way from a hot card's sentence to the cards. The
+browser cases were written and not run by their author.

@@ -1590,6 +1590,27 @@ test.describe("the Monitor", () => {
       await expect(look).toBeHidden();
     });
 
+    test("a hot card: its sentence leads to the cards, by the mouse and by the keyboard", async ({ page }) => {
+      watch = { atMs: Date.now(), concerns: [exampleConcern()] };
+      await open(page);
+      await figure(page, "gpus.power").click();
+      const link = surface(page).getByRole("button", { name: /^GPU 0 is hot: 70 °C, .* · for 4 min$/ });
+      const tiles = surface(page).getByRole("group", { name: "Cards", exact: true });
+      await expect(tiles.locator(".host-monitor-tile")).toHaveCount(4);
+      const tilesAreClear = async () => {
+        const { look, tiles: cards } = await lookPlaces(page, "gpus.power");
+        return cards.top >= look.bottom;
+      };
+      for (const press of [() => link.click(), () => link.press("Enter")]) {
+        await scrollToEnd(page);
+        expect(await tilesAreClear()).toBe(false);
+        await press();
+        await expect(tiles).toHaveClass(/is-called/);
+        await expect(tiles).toBeFocused();
+        await expect.poll(tilesAreClear).toBe(true);
+      }
+    });
+
     test("opened by a GPU figure while something needs a look: the line is in sight and the part's title below it", async ({ page }) => {
       watch = { atMs: Date.now(), concerns: [exampleConcern()] };
       holders = exampleHolders();

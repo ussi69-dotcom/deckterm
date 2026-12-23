@@ -1226,6 +1226,13 @@ test("the room for what stays on top belongs to what is scrolled to, never to th
   expect(margins.flatMap(({ selectors }) => selectors).filter((selector) => /monitor-(bar|look$|range|quiet|confirm|mode)/.test(selector))).toEqual([]);
 });
 
+test("the cards and the holders: a jump to them ends as at a panel, with the same outline", () => {
+  for (const part of [".host-monitor-tiles", ".host-monitor-holders"]) {
+    expect(resolve(`.host-monitor-content ${part}`, "scroll-margin-top")).toBe(resolve(".host-monitor-panel", "scroll-margin").split(" 0 ")[0]);
+    expect(resolve(`${part}.is-called`, "outline")).toBe(resolve(".host-monitor-panel.is-called", "outline"));
+  }
+});
+
 test("the server's health: a jump ends as at every panel, and its sentence on top scrolls nothing", () => {
   const panel = '.host-monitor-panel[data-series="host.health"]';
   expect(resolve(`.host-monitor-content ${panel}`, "scroll-margin-top")).toBe(
