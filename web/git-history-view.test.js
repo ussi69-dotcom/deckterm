@@ -424,6 +424,21 @@ test("a commit's file list that could not be read is shown as a failure, not as 
   ctl.unmount();
 });
 
+test("a history answer that holds no list is shown as a failure, not as 'No history'", async () => {
+  for (const body of [{}, { commits: null }, { commits: "none" }, null]) {
+    const { ctl, container } = makeController({
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => body }),
+    });
+    ctl.mount(container);
+    await settle();
+    const html = container._children[0].innerHTML;
+    expect(html).toContain("The server&#39;s answer could not be read.");
+    expect(html).toContain("ide-history-error");
+    expect(html).not.toContain("No history");
+    ctl.unmount();
+  }
+});
+
 // ── The list belongs to the folder shown ──────────────────────────────────────
 
 // A controller whose folder can change, and whose answers the test gives.
@@ -631,6 +646,37 @@ test("app.js: a failed history call shows its reason in the Git panel, not 'No c
   await next("/api/git/status", (r) => r.answer(statusOf("/old")));
   await next("/api/git/log", (r) => r.answer({ commits: [] }));
   expect(history()).toContain("No commits");
+});
+
+test("app.js: a history answer that holds no list is shown as a failure in the Git panel, not as 'No commits'", async () => {
+  for (const body of [{}, { commits: null }, { commits: "none" }]) {
+    const { host, next, history } = gitManagerHost();
+    void host.refresh();
+    await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+    await next("/api/git/log", (r) => r.answer(body));
+    expect(history()).toContain("The server's answer could not be read.");
+    expect(history()).toContain('class="error"');
+    expect(history()).not.toContain("No commits");
+    expect(host.state.commits).toEqual([]);
+    // The stashes are still asked for.
+    await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+  }
+});
+
+test("app.js: a file timeline answer that holds no list is shown as a failure, not as an empty history", async () => {
+  for (const body of [{}, { commits: null }, { commits: "none" }]) {
+    const { host, next, timeline } = gitManagerHost();
+    void host.showTimeline("a.txt");
+    await next("/api/git/log", (r) => r.answer(body));
+    expect(timeline()).toContain("The server's answer could not be read.");
+    expect(timeline()).toContain('class="error"');
+    expect(timeline()).not.toContain("No commit history");
+  }
+  // A file without a commit still says so.
+  const { host, next, timeline } = gitManagerHost();
+  void host.showTimeline("a.txt");
+  await next("/api/git/log", (r) => r.answer({ commits: [] }));
+  expect(timeline()).toContain("No commit history for this file");
 });
 
 test("app.js: the Git panel's history never shows the commits of the folder before", async () => {

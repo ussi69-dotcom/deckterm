@@ -4613,8 +4613,14 @@ class GitManager {
         `/api/git/log?cwd=${encodeURIComponent(cwd)}&limit=30`,
       );
       const data = await res.json();
-      if (!res.ok || data.error) error = formatGitError(data, "Git log failed");
-      else commits = data.commits || [];
+      if (!res.ok || data.error) {
+        error = formatGitError(data, "Git log failed");
+      } else if (Array.isArray(data.commits)) {
+        commits = data.commits;
+      } else {
+        // An answer without a list says nothing about the history.
+        error = "The server's answer could not be read.";
+      }
     } catch (err) {
       console.error("Git history error:", err);
       error = "Failed to load history";
@@ -5610,6 +5616,12 @@ class GitManager {
       if (data.error) {
         container.innerHTML = `<p class="error">${this.escapeHtml(formatGitError(data, "Git log failed"))}</p>`;
         if (isGitTopChanged(data)) void this.refresh();
+        return;
+      }
+      // An answer without a list says nothing about the file's history.
+      if (!Array.isArray(data.commits)) {
+        container.innerHTML =
+          '<p class="error">The server\'s answer could not be read.</p>';
         return;
       }
       const entries = window.GitTimeline.buildTimelineEntries(data.commits);

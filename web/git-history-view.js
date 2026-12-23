@@ -230,7 +230,11 @@ class GitHistoryViewController {
       }
       const data = await res.json();
       if (loadId !== this._loadId) return;
-      this._rows = historyRows(data.commits || []);
+      // An answer without a list says nothing about the history.
+      if (!Array.isArray(data?.commits)) {
+        throw new Error("The server's answer could not be read.");
+      }
+      this._rows = historyRows(data.commits);
       this._loaded = true;
       this._error = null;
     } catch (err) {
