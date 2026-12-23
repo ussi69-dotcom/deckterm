@@ -491,3 +491,434 @@ test("the editor modal sets its title through editorTitleText", () => {
     ),
   ).toBe(true);
 });
+
+
+// ── Saving while the person keeps typing, and opening another file ──────────
+
+// The parts of CodeMirror the editor builds its view from. A view keeps its
+// text in a string; type() replaces it and tells the update listeners, as an
+// edit by the person does.
+function fakeCodeMirror() {
+  const ext = () => ({});
+  class EditorView {
+    static updateListener = { of: (listener) => ({ listener }) };
+    constructor({ state }) {
+      this.text = state.doc;
+      this.listeners = state.extensions.flat().filter((e) => e?.listener).map((e) => e.listener);
+      this.destroyed = false;
+      const view = this;
+      this.state = {
+        doc: {
+          get length() {
+            return view.text.length;
+          },
+          toString: () => view.text,
+        },
+      };
+    }
+    type(text) {
+      this.text = text;
+      for (const listener of this.listeners) listener({ docChanged: true });
+    }
+    dispatch({ changes }) {
+      this.type(changes.insert);
+    }
+    focus() {}
+    requestMeasure() {}
+    destroy() {
+      this.destroyed = true;
+    }
+  }
+  return {
+    EditorView,
+    EditorState: { create: (config) => config },
+    keymap: { of: ext },
+    highlightSelectionMatches: ext,
+    markdown: ext,
+    unifiedMergeView: ext,
+  };
+}
+
+// An editor on a server whose save answers the test gives by hand: each entry
+// of `puts` holds the request's body, answer(status, body) and fail().
+function handAnsweredEditor({ confirms = [], choices = [] } = {}) {
+  const puts = [];
+  const reads = [];
+  const alerts = [];
+  const questions = [];
+  const conflictQuestions = [];
+  const statuses = [];
+  const gate = { read: null, readStatus: 200 };
+  const editor = new FileEditor({
+    fetchImpl: async (url, opts = {}) => {
+      if (opts.method === "PUT") {
+        return new Promise((resolve, reject) => {
+          puts.push({
+            body: JSON.parse(opts.body),
+            answer: (status, body) => resolve({ ok: status === 200, status, json: async () => body }),
+            fail: () => reject(new Error("no connection")),
+          });
+        });
+      }
+      reads.push(url);
+      if (!url.startsWith("/api/files/content")) return { ok: false, status: 404, json: async () => ({}) };
+      if (gate.read) await gate.read;
+      const path = new URL(url, "http://x").searchParams.get("path");
+      const ok = gate.readStatus === 200;
+      return {
+        ok,
+        status: gate.readStatus,
+        json: async () => (ok ? { path, content: `text of ${path}`, mtimeMs: 100 } : { error: "Not found" }),
+      };
+    },
+    alertImpl: (text) => alerts.push(text),
+    confirmImpl: (text) => {
+      questions.push({ text, viewDestroyed: editor.view?.destroyed });
+      return confirms.shift() ?? true;
+    },
+    choiceImpl: async (q) => {
+      conflictQuestions.push(q);
+      const choice = choices.shift() || { choice: null };
+      return typeof choice === "function" ? choice() : choice;
+    },
+    notifyImpl: () => {},
+  });
+  const cm = fakeCodeMirror();
+  editor.ensureModule = async () => cm;
+  const parts = {};
+  editor.modal = {
+    classList: { add() {}, remove() {}, toggle() {} },
+    querySelector: (selector) =>
+      (parts[selector] ||= { textContent: "", replaceChildren() {}, classList: { toggle() {} } }),
+  };
+  editor.setStatus = (text) => statuses.push(text);
+  return { editor, puts, reads, alerts, questions, conflictQuestions, statuses, gate, parts };
+}
+
+const tabHost = () => ({ replaceChildren() {} });
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+// The autosave timer of a mounted tab runs on the global timers.
+async function withFakeTimers(run) {
+  const scheduler = createFakeScheduler();
+  const real = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
+  globalThis.setTimeout = scheduler.schedule;
+  globalThis.clearTimeout = scheduler.cancel;
+  try {
+    await run(scheduler);
+  } finally {
+    Object.assign(globalThis, real);
+  }
+}
+
+test("tab: text typed while a save runs stays unsaved and autosave is armed again for it", async () => {
+  await withFakeTimers(async (scheduler) => {
+    const { editor, puts } = handAnsweredEditor();
+    const handle = await editor.mountInto(tabHost(), "/w/a.md", { autosaveMs: 1000 });
+    handle.view.type("one");
+    const saving = handle.save();
+    expect(puts[0].body).toEqual({ path: "/w/a.md", content: "one", expectedMtimeMs: 100 });
+    handle.view.type("one two");
+    puts[0].answer(200, { mtimeMs: 200 });
+    expect(await saving).toBe(true);
+    expect(handle.isDirty()).toBe(true);
+    expect(scheduler.pendingCount).toBe(1);
+
+    // The armed timer saves the newer text against the version just written.
+    await scheduler.runAll();
+    expect(puts.length).toBe(2);
+    expect(puts[1].body).toEqual({ path: "/w/a.md", content: "one two", expectedMtimeMs: 200 });
+    puts[1].answer(200, { mtimeMs: 300 });
+    await settle();
+    expect(handle.isDirty()).toBe(false);
+    expect(scheduler.pendingCount).toBe(0);
+  });
+});
+
+test("tab: a save of text that did not change clears the unsaved flag and stops autosave's timer", async () => {
+  await withFakeTimers(async (scheduler) => {
+    const { editor, puts } = handAnsweredEditor();
+    const handle = await editor.mountInto(tabHost(), "/w/a.md", { autosaveMs: 1000 });
+    handle.view.type("one");
+    const saving = handle.save();
+    puts[0].answer(200, { mtimeMs: 200 });
+    expect(await saving).toBe(true);
+    expect(handle.isDirty()).toBe(false);
+    expect(scheduler.pendingCount).toBe(0);
+  });
+});
+
+test("tab: text discarded by closing the tab during a save is not sent afterwards", async () => {
+  await withFakeTimers(async (scheduler) => {
+    const { editor, puts } = handAnsweredEditor();
+    const handle = await editor.mountInto(tabHost(), "/w/a.md", { autosaveMs: 1000 });
+    handle.view.type("one");
+    const saving = handle.save();
+    handle.view.type("one two");
+    handle.save();
+    const sentBeforeClose = puts.length;
+    handle.destroy();
+    for (const put of puts) put.answer(200, { mtimeMs: 200 });
+    await saving;
+    await settle();
+    expect(scheduler.pendingCount).toBe(0);
+    expect(puts.length).toBe(sentBeforeClose);
+  });
+});
+
+test("modal: text typed while a save runs stays unsaved and the status says so", async () => {
+  const { editor, puts, statuses } = handAnsweredEditor();
+  await editor.open("/w/a.md");
+  editor.view.type("one");
+  const saving = editor.save();
+  editor.view.type("one two");
+  puts[0].answer(200, { mtimeMs: 200 });
+  const ok = await saving;
+  expect(editor.dirty).toBe(true);
+  expect(statuses.at(-1)).toBe("Saved. Newer text is not saved yet.");
+  expect(ok).toBe(true);
+
+  editor.save();
+  expect(puts[1].body).toEqual({ path: "/w/a.md", content: "one two", expectedMtimeMs: 200 });
+});
+
+test("modal: a save of text that did not change clears the unsaved flag and says Saved", async () => {
+  const { editor, puts, statuses } = handAnsweredEditor();
+  await editor.open("/w/a.md");
+  editor.view.type("one");
+  const saving = editor.save();
+  puts[0].answer(200, { mtimeMs: 200 });
+  await saving;
+  expect(editor.dirty).toBe(false);
+  expect(statuses.at(-1)).toBe("Saved ✓");
+});
+
+// The same rules hold for both editors: a save function, the view and the flag.
+const savingEditors = {
+  tab: async (fake) => {
+    const handle = await fake.editor.mountInto(tabHost(), "/w/a.md");
+    return { view: handle.view, save: () => handle.save(), dirty: () => handle.isDirty() };
+  },
+  modal: async (fake) => {
+    await fake.editor.open("/w/a.md");
+    return { view: fake.editor.view, save: () => fake.editor.save(), dirty: () => fake.editor.dirty };
+  },
+};
+
+for (const [name, openEditor] of Object.entries(savingEditors)) {
+  test(`${name}: a second save during a save sends nothing when the text is the same`, async () => {
+    const fake = handAnsweredEditor();
+    const { view, save, dirty } = await openEditor(fake);
+    view.type("one");
+    const both = [save(), save()];
+    await settle();
+    expect(fake.puts.length).toBe(1);
+    fake.puts[0].answer(200, { mtimeMs: 200 });
+    expect(await Promise.all(both)).toEqual([true, true]);
+    expect(fake.puts.length).toBe(1);
+    expect(dirty()).toBe(false);
+  });
+
+  test(`${name}: a second save during a save sends the newer text once, with the new time`, async () => {
+    const fake = handAnsweredEditor();
+    const { view, save, dirty } = await openEditor(fake);
+    view.type("one");
+    const all = [save()];
+    view.type("one two");
+    all.push(save(), save());
+    await settle();
+    expect(fake.puts.length).toBe(1);
+    fake.puts[0].answer(200, { mtimeMs: 200 });
+    await settle();
+    expect(fake.puts.length).toBe(2);
+    expect(fake.puts[1].body).toEqual({ path: "/w/a.md", content: "one two", expectedMtimeMs: 200 });
+    fake.puts[1].answer(200, { mtimeMs: 300 });
+    expect(await Promise.all(all)).toEqual([true, true, true]);
+    expect(fake.puts.length).toBe(2);
+    expect(dirty()).toBe(false);
+  });
+
+  test(`${name}: every caller gets the outcome of the last request`, async () => {
+    const fake = handAnsweredEditor();
+    const { view, save, dirty } = await openEditor(fake);
+    view.type("one");
+    const both = [save()];
+    view.type("one two");
+    both.push(save());
+    await settle();
+    expect(fake.puts.length).toBe(1);
+    fake.puts[0].answer(200, { mtimeMs: 200 });
+    await settle();
+    fake.puts[1].answer(500, { error: "Disk full" });
+    expect(await Promise.all(both)).toEqual([false, false]);
+    expect(dirty()).toBe(true);
+  });
+
+  for (const how of ["refused", "lost"]) {
+    test(`${name}: after a ${how} save nothing is sent by itself, and a later save sends again`, async () => {
+      const fake = handAnsweredEditor();
+      const { view, save, dirty } = await openEditor(fake);
+      view.type("one");
+      const both = [save()];
+      view.type("one two");
+      both.push(save());
+      await settle();
+      expect(fake.puts.length).toBe(1);
+      if (how === "refused") fake.puts[0].answer(500, { error: "Disk full" });
+      else fake.puts[0].fail();
+      expect(await Promise.all(both)).toEqual([false, false]);
+      expect(fake.alerts.length).toBe(1);
+      expect(fake.puts.length).toBe(1);
+      expect(dirty()).toBe(true);
+
+      const later = save();
+      expect(fake.puts.length).toBe(2);
+      expect(fake.puts[1].body).toEqual({ path: "/w/a.md", content: "one two", expectedMtimeMs: 100 });
+      fake.puts[1].answer(200, { mtimeMs: 200 });
+      expect(await later).toBe(true);
+      expect(dirty()).toBe(false);
+    });
+  }
+
+  test(`${name}: a save asked for during the changed-on-disk question does not ask it twice`, async () => {
+    const fake = handAnsweredEditor({ choices: [{ choice: null }] });
+    const { view, save, dirty } = await openEditor(fake);
+    view.type("one");
+    const both = [save(), save()];
+    await settle();
+    expect(fake.puts.length).toBe(1);
+    fake.puts[0].answer(409, { reason: "mtime_conflict" });
+    expect(await Promise.all(both)).toEqual([false, false]);
+    expect(fake.conflictQuestions.length).toBe(1);
+    expect(fake.puts.length).toBe(1);
+    expect(dirty()).toBe(true);
+  });
+
+  test(`${name}: newer text saved during the changed-on-disk question goes out after "keep mine"`, async () => {
+    let editor;
+    let second;
+    const fake = handAnsweredEditor({
+      choices: [
+        () => {
+          editor.view.type("one two");
+          second = editor.save();
+          return { choice: "keep_mine" };
+        },
+      ],
+    });
+    editor = await openEditor(fake);
+    editor.view.type("one");
+    const first = editor.save();
+    fake.puts[0].answer(409, { reason: "mtime_conflict" });
+    while (fake.puts.length < 2) await settle();
+    expect(fake.puts[1].body).toMatchObject({ content: "one", diskVersionToTrash: true });
+    fake.puts[1].answer(200, { mtimeMs: 200 });
+    await settle();
+    expect(fake.puts[2].body).toEqual({ path: "/w/a.md", content: "one two", expectedMtimeMs: 200 });
+    fake.puts[2].answer(500, { error: "Disk full" });
+    expect(await Promise.all([first, second])).toEqual([false, false]);
+    expect(editor.dirty()).toBe(true);
+  });
+}
+
+test("tab: autosave's timer firing during a manual save waits for it", async () => {
+  await withFakeTimers(async (scheduler) => {
+    const { editor, puts, conflictQuestions } = handAnsweredEditor();
+    const handle = await editor.mountInto(tabHost(), "/w/a.md", { autosaveMs: 1000 });
+    handle.view.type("one");
+    handle.save();
+    handle.view.type("one two");
+    await scheduler.runAll();
+    expect(puts.length).toBe(1);
+    puts[0].answer(200, { mtimeMs: 200 });
+    await settle();
+    expect(puts.length).toBe(2);
+    expect(puts[1].body.expectedMtimeMs).toBe(200);
+    puts[1].answer(200, { mtimeMs: 300 });
+    await settle();
+    expect(conflictQuestions).toEqual([]);
+    expect(handle.isDirty()).toBe(false);
+    expect(scheduler.pendingCount).toBe(0);
+  });
+});
+
+test("modal: a save answered after another file was opened leaves that file's state alone", async () => {
+  const { editor, puts, alerts } = handAnsweredEditor({ confirms: [true] });
+  await editor.open("/w/a.md");
+  editor.view.type("one");
+  const first = editor.save();
+  await editor.open("/w/b.md");
+  editor.view.type("text for b");
+  const second = editor.save();
+  await settle();
+  expect(puts.length).toBe(1);
+  puts[0].answer(200, { mtimeMs: 200 });
+  await settle();
+  expect(editor.current).toEqual({ path: "/w/b.md", mtimeMs: 100 });
+  expect(editor.dirty).toBe(true);
+  // The save asked for the new file goes out once the old one is answered.
+  expect(puts[1].body).toEqual({ path: "/w/b.md", content: "text for b", expectedMtimeMs: 100 });
+  puts[1].answer(200, { mtimeMs: 300 });
+  expect(await Promise.all([first, second])).toEqual([true, true]);
+  expect(editor.dirty).toBe(false);
+  expect(alerts).toEqual([]);
+});
+
+test("opening another file over unsaved text asks first; No changes nothing", async () => {
+  const { editor, questions, reads, parts } = handAnsweredEditor({ confirms: [false] });
+  await editor.open("/w/a.md");
+  editor.view.type("mine");
+  const view = editor.view;
+  const readsBefore = reads.length;
+  expect(await editor.open("/w/b.md")).toBe(false);
+  expect(questions.map((q) => q.text)).toEqual(["Discard unsaved changes?"]);
+  expect(reads.length).toBe(readsBefore);
+  expect(editor.view).toBe(view);
+  expect(view.destroyed).toBe(false);
+  expect(view.text).toBe("mine");
+  expect(editor.dirty).toBe(true);
+  expect(editor.current.path).toBe("/w/a.md");
+  expect(parts[".file-editor-title"].textContent).toBe(editorTitleText("/w/a.md"));
+});
+
+test("opening another file over unsaved text asks once; Yes shows the new file", async () => {
+  const { editor, questions } = handAnsweredEditor({ confirms: [true] });
+  await editor.open("/w/a.md");
+  editor.view.type("mine");
+  const old = editor.view;
+  expect(await editor.open("/w/b.md")).toBe(true);
+  expect(questions.length).toBe(1);
+  expect(old.destroyed).toBe(true);
+  expect(editor.view.text).toBe("text of /w/b.md");
+  expect(editor.current.path).toBe("/w/b.md");
+  expect(editor.dirty).toBe(false);
+});
+
+test("opening a file with nothing unsaved asks nothing; a file that does not load is reported as not shown", async () => {
+  const { editor, questions, gate, alerts } = handAnsweredEditor();
+  expect(await editor.open("/w/a.md")).toBe(true);
+  expect(await editor.open("/w/b.md")).toBe(true);
+  gate.readStatus = 404;
+  expect(await editor.open("/w/c.md")).toBe(false);
+  expect(alerts.length).toBe(1);
+  expect(editor.current.path).toBe("/w/b.md");
+  expect(questions).toEqual([]);
+});
+
+test("text typed while the other file loads is asked about before the old view goes", async () => {
+  for (const yes of [false, true]) {
+    const { editor, questions, gate } = handAnsweredEditor({ confirms: [yes] });
+    await editor.open("/w/a.md");
+    const old = editor.view;
+    let release;
+    gate.read = new Promise((resolve) => (release = resolve));
+    const opening = editor.open("/w/b.md");
+    old.type("mine");
+    release();
+    expect(await opening).toBe(yes);
+    expect(questions).toEqual([{ text: "Discard unsaved changes?", viewDestroyed: false }]);
+    expect(old.destroyed).toBe(yes);
+    expect(editor.current.path).toBe(yes ? "/w/b.md" : "/w/a.md");
+    expect(editor.dirty).toBe(!yes);
+  }
+});

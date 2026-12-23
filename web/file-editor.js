@@ -196,6 +196,36 @@ function createAutosaveController({
   };
 }
 
+// At most one save request at a time for one editor. A second request sent
+// while the first runs would carry the file time from before the first one, and
+// the server would refuse it as a change by somebody else. So a save asked for
+// while one runs only leaves a mark: when the running one ends and
+// `needsAnother(ok)` says there is something newer to send, one more goes out.
+// Every caller gets the outcome of the last request.
+function createSingleSave({ send, needsAnother }) {
+  let running = null;
+  let askedAgain = false;
+
+  async function run() {
+    try {
+      let ok;
+      do {
+        askedAgain = false;
+        ok = await send();
+      } while (askedAgain && needsAnother(ok));
+      return ok;
+    } finally {
+      running = null;
+    }
+  }
+
+  return function save() {
+    if (running) askedAgain = true;
+    else running = run();
+    return running;
+  };
+}
+
 // ── Save onto a file that changed on disk (audit item R6) ────────────────────
 // A save carries the time of the version the editor opened (expectedMtimeMs);
 // the server refuses it (409) when the file changed since. The editor then
@@ -336,6 +366,13 @@ class FileEditor {
     this.cm = null; // lazy-loaded vendored module
     this.current = null; // { path, mtimeMs }
     this.dirty = false;
+    this.lastSent = null; // { view, text } of the modal's last save request
+    this.saveAskedFor = null; // the view the last save() was asked for
+    this.savedStatusTimer = null;
+    this.runSave = createSingleSave({
+      send: () => this.sendSave(),
+      needsAnother: (ok) => this.needsAnotherSave(ok),
+    });
   }
 
   async ensureModule() {
@@ -552,13 +589,25 @@ class FileEditor {
     });
   }
 
+  confirmDiscard() {
+    return this.confirmImpl("Discard unsaved changes?");
+  }
+
+  // Show `path` in the modal. Returns true when the file is shown, and false
+  // when it is not (the person kept the unsaved text of the open file, or the
+  // load failed); then the editor is as it was before.
   async open(path) {
+    const asked = this.dirty;
+    if (asked && !this.confirmDiscard()) return false;
     const loaded = await this.loadFile(path);
-    if (!loaded) return;
+    if (!loaded) return false;
     const { payload, headOriginal } = loaded;
 
     const cm = await this.ensureModule();
     const modal = this.ensureModal();
+
+    // The open file can be edited while the other one loads.
+    if (this.dirty && !asked && !this.confirmDiscard()) return false;
 
     this.view?.destroy();
     const mount = modal.querySelector(".file-editor-mount");
@@ -581,6 +630,7 @@ class FileEditor {
     );
     modal.classList.remove("hidden");
     this.view.focus();
+    return true;
   }
 
   // Mount a standalone CodeMirror editor for `path` into an arbitrary host (the
@@ -650,6 +700,57 @@ class FileEditor {
       ],
     );
 
+    let destroyed = false;
+    let sentText = null;
+    const sendSave = async () => {
+      sentText = view.state.doc.toString();
+      try {
+        const res = await this.fetchImpl("/api/files/content", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            path: current.path,
+            content: sentText,
+            expectedMtimeMs: current.mtimeMs,
+          }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (res.status === 409) {
+          const mine = view.state.doc.toString();
+          const result = await this.resolveSaveConflict(current.path, mine);
+          const ok = this.applyConflictResult(result, {
+            view,
+            current,
+            setDirty: (dirty) => {
+              edited = dirty;
+            },
+            setStatus: (text, kind) => text && this.notifyImpl(text, kind),
+          });
+          sentText =
+            result.outcome === "saved" ? mine : view.state.doc.toString();
+          autosave.notifySaved(ok);
+          return ok;
+        }
+        if (!res.ok) {
+          this.alertImpl(editorFailureText(body, res.status, "Save failed"));
+          autosave.notifySaved(false);
+          return false;
+        }
+        // The file on disk is the sent text now, whatever was typed meanwhile.
+        current.mtimeMs = body.mtimeMs;
+        edited = view.state.doc.toString() !== sentText;
+        autosave.notifySaved(true);
+        // notifySaved stopped the timer the newer text had started. A closed
+        // tab starts none: its text was discarded.
+        if (edited && !destroyed) autosave.notifyChange();
+        return true;
+      } catch {
+        this.alertImpl("Save failed");
+        autosave.notifySaved(false);
+        return false;
+      }
+    };
+
     const handle = {
       view,
       path: payload.path,
@@ -658,50 +759,18 @@ class FileEditor {
       // in FileEditor.dispose; the modal's confirmImpl stays on close()).
       isDirty: () => edited,
       // Atomic save through the gated PUT, mirroring the modal's save() (409 +
-      // access-denied handling). Returns true on success.
-      save: async () => {
-        try {
-          const res = await this.fetchImpl("/api/files/content", {
-            method: "PUT",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              path: current.path,
-              content: view.state.doc.toString(),
-              expectedMtimeMs: current.mtimeMs,
-            }),
-          });
-          const body = await res.json().catch(() => ({}));
-          if (res.status === 409) {
-            const result = await this.resolveSaveConflict(
-              current.path,
-              view.state.doc.toString(),
-            );
-            const ok = this.applyConflictResult(result, {
-              view,
-              current,
-              setDirty: (dirty) => {
-                edited = dirty;
-              },
-              setStatus: (text, kind) => text && this.notifyImpl(text, kind),
-            });
-            autosave.notifySaved(ok);
-            return ok;
-          }
-          if (!res.ok) {
-            this.alertImpl(editorFailureText(body, res.status, "Save failed"));
-            autosave.notifySaved(false);
-            return false;
-          }
-          current.mtimeMs = body.mtimeMs;
-          edited = false;
-          autosave.notifySaved(true);
-          return true;
-        } catch {
-          this.alertImpl("Save failed");
-          autosave.notifySaved(false);
-          return false;
-        }
-      },
+      // access-denied handling), one request at a time. Returns true on success.
+      save: createSingleSave({
+        send: sendSave,
+        // After a failure nothing is sent by itself: the person was told, and
+        // the text stays unsaved.
+        needsAnother: (ok) => {
+          const more =
+            ok && !destroyed && view.state.doc.toString() !== sentText;
+          if (more) edited = true;
+          return more;
+        },
+      }),
       // CodeMirror needs a measure after its container resizes (mode switch,
       // dock sash drag, tab activation).
       refresh: () => {
@@ -716,6 +785,7 @@ class FileEditor {
       // tab and cancels any pending scheduled save.
       setAutosaveIntervalMs: (ms) => autosave.setIntervalMs(ms),
       destroy: () => {
+        destroyed = true;
         autosave.dispose();
         try {
           view.destroy();
@@ -730,47 +800,86 @@ class FileEditor {
     return handle;
   }
 
+  // Save the open file, one request at a time. Resolves true when the last
+  // request succeeded.
   async save() {
-    if (!this.view || !this.current) return;
+    if (!this.view || !this.current) return false;
+    this.saveAskedFor = this.view;
+    return this.runSave();
+  }
+
+  // After a save ended and another was asked for meanwhile: is there something
+  // to send? Another file can be open by then; it is saved only when the save
+  // was asked for it. After a failure nothing is sent by itself: the person was
+  // told, and the text stays unsaved.
+  needsAnotherSave(ok) {
+    if (!this.view || !this.current || this.view !== this.saveAskedFor)
+      return false;
+    if (this.view !== this.lastSent.view) return true;
+    const more = ok && this.view.state.doc.toString() !== this.lastSent.text;
+    if (more) this.setDirty(true);
+    return more;
+  }
+
+  async sendSave() {
+    // The answer belongs to this view and file, also when the editor was closed
+    // or shows another file by then.
+    const { view, current } = this;
+    const isShown = () => this.view === view;
+    const setStatus = (text) => {
+      if (isShown()) this.setStatus(text);
+    };
+    const text = view.state.doc.toString();
+    this.lastSent = { view, text };
+    clearTimeout(this.savedStatusTimer);
     this.setStatus("Saving…");
     try {
       const res = await this.fetchImpl("/api/files/content", {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          path: this.current.path,
-          content: this.view.state.doc.toString(),
-          expectedMtimeMs: this.current.mtimeMs,
+          path: current.path,
+          content: text,
+          expectedMtimeMs: current.mtimeMs,
         }),
       });
       const payload = await res.json().catch(() => ({}));
-      if (res.status === 409) {
+      if (res.status === 409 && isShown()) {
         this.setStatus("");
-        const result = await this.resolveSaveConflict(
-          this.current.path,
-          this.view.state.doc.toString(),
-        );
-        if (!this.view || !this.current) return;
-        this.applyConflictResult(result, {
-          view: this.view,
-          current: this.current,
+        const mine = view.state.doc.toString();
+        const result = await this.resolveSaveConflict(current.path, mine);
+        if (!isShown()) return false;
+        const ok = this.applyConflictResult(result, {
+          view,
+          current,
           setDirty: (dirty) => this.setDirty(dirty),
-          setStatus: (text) => this.setStatus(text),
+          setStatus,
         });
-        return;
+        this.lastSent.text =
+          result.outcome === "saved" ? mine : view.state.doc.toString();
+        return ok;
       }
       if (!res.ok) {
-        this.setStatus("");
+        setStatus("");
         this.alertImpl(editorFailureText(payload, res.status, "Save failed"));
-        return;
+        return false;
       }
-      this.current.mtimeMs = payload.mtimeMs;
-      this.setDirty(false);
-      this.setStatus("Saved ✓");
-      setTimeout(() => this.setStatus(""), 2000);
+      // The file on disk is the sent text now, whatever was typed meanwhile.
+      current.mtimeMs = payload.mtimeMs;
+      if (!isShown()) return true;
+      const newerText = view.state.doc.toString() !== text;
+      this.setDirty(newerText);
+      if (newerText) {
+        this.setStatus("Saved. Newer text is not saved yet.");
+      } else {
+        this.setStatus("Saved ✓");
+        this.savedStatusTimer = setTimeout(() => setStatus(""), 2000);
+      }
+      return true;
     } catch {
-      this.setStatus("");
+      setStatus("");
       this.alertImpl("Save failed");
+      return false;
     }
   }
 
@@ -1061,7 +1170,7 @@ class FileEditor {
   }
 
   close() {
-    if (this.dirty && !this.confirmImpl("Discard unsaved changes?")) {
+    if (this.dirty && !this.confirmDiscard()) {
       return;
     }
     this.modal?.classList.add("hidden");

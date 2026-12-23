@@ -2294,7 +2294,7 @@ function appMethodSource(name) {
   throw new Error("unbalanced " + name);
 }
 
-function editorHost({ windowed }) {
+function editorHost({ windowed, shown = true }) {
   const modal = {
     classList: { contains: () => false },
     parentElement: { classList: { contains: () => false } },
@@ -2323,7 +2323,10 @@ function editorHost({ windowed }) {
       },
     },
     fileEditor: {
-      open: async (path) => host.opened.push(path),
+      open: async (path) => {
+        host.opened.push(path);
+        return shown;
+      },
       close() {},
     },
     surfaceWindowManager: { close() {} },
@@ -2349,6 +2352,16 @@ test("as desktop windows, opening a file leaves the Files window open", async ()
   await host.openFileInEditor("/r/demo/README.md");
   expect(host.windows).toEqual(["editor"]);
   expect(host.fileExplorer.isOpen).toBe(true);
+});
+
+test("a file the editor did not show gets no window title and closes nothing", async () => {
+  for (const windowed of [true, false]) {
+    const host = editorHost({ windowed, shown: false });
+    await host.openFileInEditor("/r/demo/README.md");
+    expect(host.opened).toEqual(["/r/demo/README.md"]);
+    expect(host.windows).toEqual([]);
+    expect(host.fileExplorer.isOpen).toBe(true);
+  }
 });
 
 

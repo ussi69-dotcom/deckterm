@@ -17310,9 +17310,10 @@ class TerminalManager {
 
   async openFileInEditor(path) {
     if (!this.fileEditor) return;
-    await this.fileEditor.open(path);
-    // open() bails on binary files and fetch errors — only window a visible
-    // editor.
+    // open() returns false when the file is not shown (a binary file, a fetch
+    // error, or the person kept the unsaved text of the open file). The editor
+    // then keeps the file, title and window it had.
+    if (!(await this.fileEditor.open(path))) return;
     const modal = document.getElementById("file-editor-modal");
     if (!modal || modal.classList.contains("hidden")) return;
     if (this.isWindowedSurfaces()) {
