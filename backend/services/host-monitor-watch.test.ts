@@ -141,6 +141,8 @@ function setup(cards: number[] = []) {
       current.watch.takeEngines(set(ms), holders.length === 0 ? [] : [figures(ms, waiting, out)], holders),
     /** A list of the holders after which nothing is known of any engine. */
     lists: (ms: number, ...holders: HostHolder[]) => current.watch.takeEngines(set(ms), [], holders),
+    /** The same when the page of the holder's engine was asked and did not answer. */
+    silent: (ms: number, which: HostHolder) => current.watch.takeEngines(set(ms), [], [which], [which.id]),
     run: (kind: "run-began" | "run-ended", which: HostRun, unseen = false) => current.watch.takeRun(kind, which, unseen),
     drop: (ms: number, kinds: HostConcern["kind"][]) => current.watch.drop(set(ms), kinds),
     now: () => current.watch.now()?.concerns ?? [],
@@ -424,17 +426,17 @@ describe("an engine that has requests waiting and writes nothing", () => {
     for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
     for (let i = 0; i < 3; i++) h.server(8 * LISTS + i);
     const [before] = h.now();
-    const silent: HostConcern = { ...before!, pageSilent: true };
+    const silent: HostConcern = { ...before!, noFigures: "unanswered" };
     // Nine without, one that says something, and the count begins anew.
-    for (let i = 9; i < 18; i++) h.lists(i * LISTS, holder());
+    for (let i = 9; i < 18; i++) h.silent(i * LISTS, holder());
     h.engine(18 * LISTS, 4, 0);
-    for (let i = 19; i < 28; i++) h.lists(i * LISTS, holder());
+    for (let i = 19; i < 28; i++) h.silent(i * LISTS, holder());
     expect(h.now()).toEqual([before!]);
-    // A page that says neither how many wait nor what is written counts as none.
+    // A page that says neither how many wait nor what is written counts as none, but it answered.
     h.engine(28 * LISTS, null, null);
-    expect(h.now()).toEqual([silent]);
+    expect(h.now()).toEqual([{ ...before!, noFigures: "unknown" }]);
     for (let i = 29; i < 100; i++) {
-      h.lists(i * LISTS, holder());
+      h.silent(i * LISTS, holder());
       h.server(i * LISTS);
       expect(h.told()?.concerns).toEqual([silent]);
     }
@@ -452,9 +454,9 @@ describe("an engine that has requests waiting and writes nothing", () => {
       const h = setup();
       const from = turn * 100 * LISTS;
       for (let i = 0; i < 9; i++) h.engine(from + i * LISTS, 4, 0);
-      for (let i = 9; i < 30; i++) h.lists(from + i * LISTS, holder());
-      expect(h.now()).toEqual([expect.objectContaining({ pageSilent: true })]);
-      const [{ pageSilent, ...before }] = h.now() as [HostConcern];
+      for (let i = 9; i < 30; i++) h.silent(from + i * LISTS, holder());
+      expect(h.now()).toEqual([expect.objectContaining({ noFigures: "unanswered" })]);
+      const [{ noFigures, ...before }] = h.now() as [HostConcern];
       h.lists(from + 30 * LISTS, ...list);
       expect(h.now()).toEqual([]);
       expect(h.query().concerns.at(-1)).toEqual({ ...before, endedAtS: before.beganAtS + 450, endedUnseen: false });
@@ -465,14 +467,32 @@ describe("an engine that has requests waiting and writes nothing", () => {
     const h = setup();
     for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
     const [before] = h.now();
-    for (let i = 9; i < 30; i++) h.lists(i * LISTS, holder());
+    for (let i = 9; i < 30; i++) h.silent(i * LISTS, holder());
     h.restart();
-    for (let i = 40; i < 49; i++) h.lists(i * LISTS, holder());
+    for (let i = 40; i < 49; i++) h.silent(i * LISTS, holder());
     expect(h.now()).toEqual([before!]);
-    h.lists(49 * LISTS, holder());
-    expect(h.now()).toEqual([{ ...before!, pageSilent: true }]);
+    h.silent(49 * LISTS, holder());
+    expect(h.now()).toEqual([{ ...before!, noFigures: "unanswered" }]);
     h.engine(50 * LISTS, 0, 5);
     expect(h.query().concerns).toEqual([{ ...before!, endedAtS: S0 + 750, endedUnseen: true }]);
+  });
+
+  test.each([
+    ["whose port is not known", [holder({ enginePort: null })]],
+    ["whose port another holder claims too", [holder(), holder({ id: "c:two" })]],
+  ])("one that is not asked, %s, keeps its concern, and its figures are told as not known", (_name, list) => {
+    const h = setup();
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
+    const [before] = h.now();
+    for (let i = 9; i < 18; i++) h.lists(i * LISTS, ...list);
+    expect(h.now()).toEqual([before!]);
+    for (let i = 18; i < 60; i++) {
+      h.lists(i * LISTS, ...list);
+      expect(h.now()).toEqual([{ ...before!, noFigures: "unknown" }]);
+    }
+    // What the newest list brought counts.
+    h.silent(60 * LISTS, holder());
+    expect(h.now()).toEqual([{ ...before!, noFigures: "unanswered" }]);
   });
 
   describe("a holder that is listed without the engine", () => {
@@ -503,6 +523,31 @@ describe("an engine that has requests waiting and writes nothing", () => {
       }
       h.lists(14 * LISTS, nameless);
       expect(h.query().concerns).toEqual([{ ...before, endedAtS: S0 + 180, endedUnseen: false }]);
+    });
+
+    const pageless = holder({ enginePage: false });
+    test.each([
+      ["the same engine without a page of figures", [pageless, pageless, pageless]],
+      ["now without an engine, now without a page", [nameless, pageless, nameless]],
+      ["the other way round", [pageless, nameless, pageless]],
+    ])("%s: over with the third such list too", (_name, lists) => {
+      const { h, before } = waiting();
+      for (const [i, list] of lists.entries()) {
+        expect(h.now()).toEqual([before]);
+        h.lists((9 + i) * LISTS, list);
+      }
+      expect(h.now()).toEqual([]);
+      expect(h.query().concerns).toEqual([{ ...before, endedAtS: S0 + 135, endedUnseen: false }]);
+    });
+
+    test("a list in which it may have a page again begins the count anew", () => {
+      const { h, before } = waiting();
+      for (const [i, list] of [pageless, pageless, holder({ enginePort: null }), pageless, pageless].entries()) {
+        h.lists((9 + i) * LISTS, list);
+        expect(h.now()).toEqual([before]);
+      }
+      h.lists(14 * LISTS, pageless);
+      expect(h.now()).toEqual([]);
     });
 
     test("another engine after such a list is an end at once", () => {

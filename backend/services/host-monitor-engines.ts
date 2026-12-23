@@ -328,6 +328,12 @@ export type EngineReader = {
    * after a stop.
    */
   read(holders: HostHolder[]): Promise<HostEngineFigures[] | null>;
+  /**
+   * The holders whose page was asked in the last round that ended, and did not come:
+   * no answer in its time, or none with a whole page. Not those that were not asked,
+   * nor one that was still under way when the round's time was over.
+   */
+  unanswered(): string[];
   /** Ends the round that is under way: its requests are abandoned, and nothing of it is kept. */
   abandon(): void;
   /** Abandons what is in flight; nothing is asked after it. */
@@ -367,7 +373,7 @@ const isSamePage = (a: PageToAsk, b: PageToAsk) =>
   a.port === b.port && a.engine === b.engine && a.holderIds.join("\n") === b.holderIds.join("\n");
 
 /** One round of reads: nothing of it counts before it has ended by itself or by its time. */
-type Round = { ending: AbortController; reads: Map<number, PageRead>; lastPort: number };
+type Round = { ending: AbortController; reads: Map<number, PageRead>; unanswered: string[]; lastPort: number };
 
 export function createEngineReader({
   fetchPage = fetchEnginePage,
@@ -393,8 +399,9 @@ export function createEngineReader({
   const last = new Map<number, PageRead>();
   /** The last port that was asked: the next round begins behind it, so that none waits for ever. */
   let lastPort = 0;
+  let unanswered: string[] = [];
 
-  async function readPage(of: PageToAsk, { ending, reads }: Round): Promise<HostEngineFigures[]> {
+  async function readPage(of: PageToAsk, { ending, reads, unanswered }: Round): Promise<HostEngineFigures[]> {
     const { port, engine, holderIds } = of;
     let text: string | null = null;
     try {
@@ -403,6 +410,7 @@ export function createEngineReader({
       // Not known, then.
     }
     if (ending.signal.aborted) return [];
+    if (text === null) unanswered.push(...holderIds);
     const clockMs = clock();
     const atMs = now();
     const page = text === null ? null : parsePage(text, engine);
@@ -436,7 +444,7 @@ export function createEngineReader({
     async read(holders) {
       if (stopped) return null;
       abandon();
-      const own: Round = { ending: new AbortController(), reads: new Map(), lastPort };
+      const own: Round = { ending: new AbortController(), reads: new Map(), unanswered: [], lastPort };
       round = own;
       const { signal } = own.ending;
       const ended = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
@@ -456,8 +464,10 @@ export function createEngineReader({
       round = null;
       for (const [port, read] of own.reads) last.set(port, read);
       lastPort = own.lastPort;
+      unanswered = own.unanswered;
       return found.flat();
     },
+    unanswered: () => unanswered,
     abandon,
     stop() {
       stopped = true;

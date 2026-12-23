@@ -78,10 +78,11 @@ route and no new right: who may read the runs reads this.
 - For a run that is still going the figures are worked out at most once a minute, and afresh at
   once when the holders stop being read: they never reach past what is known of the run.
 - A row of the history is weighted by the sample interval that held in its minute; the monitor
-  keeps the times at which its interval was changed. The one row in which a change falls, one that
-  a clock that was set back filled twice, and a row in which sampling began or stopped can weigh a
-  little wrong, but never for more than the row is long (with an interval that does not divide it:
-  one interval more).
+  keeps the times at which its interval was changed. A stored row can count up to one sampling
+  interval more than was read. A sample that slipped over the row's edge is made up for by the row
+  beside it; after a change of the interval inside the row, or a clock that was set back and filled
+  it twice, it is not, and a row that was read only in part can then count for its whole length and
+  that one interval. A row in which sampling began or stopped can weigh a little wrong.
 - The minute that is still being written covers no more than the time that has passed in it.
 - With an interval that does not divide a minute, a stretch that begins or ends inside a minute
   can be credited up to one interval too little or too much; too little reads "at least" sooner

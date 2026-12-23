@@ -621,6 +621,25 @@ describe("the reader", () => {
     expect(h.asked).toEqual([]);
   });
 
+  test("it says whose page was asked and did not come, and of no other holder", async () => {
+    const h = harness({ 8000: VLLM_TEXT, 8001: null, 8002: "<html>", 8003: null, 8005: null });
+    const process = (id: string) => holder(id, 8005, { kind: "process", container: null });
+    await h.reader.read([
+      holder("c:good", 8000), holder("c:silent", 8001), holder("c:other", 8002),
+      holder("c:one", 8003), holder("c:two", 8003), holder("c:noport", null),
+      holder("c:nopage", 8004, { engine: "SGLang", enginePage: false }), process("p:1:1"), process("p:2:1"),
+    ]);
+    expect(h.reader.unanswered()).toEqual(["c:silent", "p:1:1", "p:2:1"]);
+    await h.reader.read([holder("c:good", 8000)]);
+    expect(h.reader.unanswered()).toEqual([]);
+  });
+
+  test("nor is one whose page the end of the round took away told so", async () => {
+    const h = harness({}, { roundMs: 20 });
+    expect(await h.reader.read([holder("c:a", 8000)])).toEqual([]);
+    expect(h.reader.unanswered()).toEqual([]);
+  });
+
   test("nor one that is shared with an engine whose command line rules out a page", async () => {
     const h = harness({ 8000: VLLM_TEXT, 8001: SGLANG_TEXT });
     const process = (id: string, over: Partial<HostHolder>) => holder(id, 8000, { kind: "process", container: null, ...over });

@@ -1682,9 +1682,12 @@
     return `Memory is nearly used up${known(figure) === null ? "" : `: down to ${freeText(figure)} free`}`;
   }
 
-  // pageSilent: for a while nothing more could be read of it.
-  function waitingNow({ subject, figure, pageSilent }, summary) {
-    if (pageSilent) return `${waitedText({ subject, figure })}, and its figures page no longer answers`;
+  // noFigures: for a while no figure of it came; "unanswered": its page was asked.
+  function waitingNow({ subject, figure, noFigures }, summary) {
+    if (noFigures) {
+      const why = noFigures === "unanswered" ? "its figures page no longer answers" : "its figures are not known now";
+      return `${waitedText({ subject, figure })}, and ${why}`;
+    }
     const now = known(enginesOf(summary?.engines).find(({ port }) => port === subject.engine.port)?.requestsWaiting);
     const count = now ?? known(figure);
     const what = count === null ? "requests waiting" : `${now === null ? "up to " : ""}${waitingText(count)}`;

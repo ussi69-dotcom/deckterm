@@ -41,11 +41,11 @@ export const WATCH_RULES = {
   "memory-low": { beginFreePercent: 5, endFreePercent: 8, beginSamples: 3, endSamples: 3 },
   /**
    * Requests wait and no token is written. In so many lists of the holders in a row its
-   * holder must be there without an engine before that one counts as gone: in a single one
-   * its command line may only not have been read. After so many without a figure of it
-   * its page is told as silent too.
+   * holder must be there without an engine, or with one that has no page of figures,
+   * before that one counts as gone: in a single list its command line may only not have
+   * been read. After so many without a figure of it that is told too.
    */
-  "engine-waiting": { beginAfterMs: 120_000, endSamples: 1, goneAfterLists: 3, silentAfterLists: 10 },
+  "engine-waiting": { beginAfterMs: 120_000, endSamples: 1, goneAfterLists: 3, noFiguresAfterLists: 10 },
 } as const;
 
 /** Readings that lie further apart than this many of their intervals are not in a row. */
@@ -93,8 +93,10 @@ type Held = {
   ending: { sinceMs: number; count: number } | null;
   /** Answers in a row that did not name it or, of an engine, brought no figure of it. */
   absent: number;
-  /** Lists in a row that had an engine's holder without any engine. */
-  nameless?: { sinceMs: number; count: number } | null;
+  /** Lists in a row that had an engine's holder without any engine, or with one that has no page of figures. */
+  without?: { sinceMs: number; count: number } | null;
+  /** After the newest list the engine's page was asked and did not come. */
+  unanswered?: boolean;
 };
 type Row = { sinceMs: number; lastMs: number; count: number; figure: number | null };
 
@@ -323,10 +325,11 @@ export function createWatchRules({
 
     /**
      * A round of the engines' figures and the holders it was for. While the same engine
-     * is listed and its figures are not known a concern stays: an engine that hangs
-     * completely does not answer for its page either.
+     * is listed and may have figures that are not known a concern stays: an engine that
+     * hangs completely does not answer for its page either. unanswered: the holders
+     * whose page was asked and did not come.
      */
-    engines(atMs: number, figures: HostEngineFigures[], holders: HostHolder[]): HostConcern[] {
+    engines(atMs: number, figures: HostEngineFigures[], holders: HostHolder[], unanswered: string[]): HostConcern[] {
       const { beginAfterMs, endSamples, goneAfterLists } = WATCH_RULES["engine-waiting"];
       const rule = { kind: "engine-waiting", everyMs: holdersEveryMs, beginAfterMs, endSamples } as const;
       const changed: HostConcern[] = [];
@@ -345,15 +348,18 @@ export function createWatchRules({
         // Its holder was seen there, so its end will be too, unless the lists had a gap.
         const watched = entry.seenMs !== null && atMs - entry.seenMs <= ROW_INTERVALS * holdersEveryMs;
         if (watched) entry.seenMs = atMs;
-        if (before.name === null || holder.engine !== null) entry.nameless = null;
+        // Of an engine without a page no figure could ever end it: it was started anew.
+        const isWithout = holder.engine === null ? before.name !== null : !holder.enginePage;
+        if (!isWithout) entry.without = null;
         else {
-          entry.nameless ??= { sinceMs: atMs, count: 0 };
-          entry.nameless.count++;
-          if (entry.nameless.count >= goneAfterLists) {
-            changed.push(end(key, watched ? entry.nameless.sinceMs : atMs, !watched));
+          entry.without ??= { sinceMs: atMs, count: 0 };
+          entry.without.count++;
+          if (entry.without.count >= goneAfterLists) {
+            changed.push(end(key, watched ? entry.without.sinceMs : atMs, !watched));
             continue;
           }
         }
+        entry.unanswered = unanswered.includes(before.holderId);
         // Until its figures say something, below. What the list does not say of it
         // stays as it was last known; what it is called stays as it began.
         entry.absent++;
@@ -394,13 +400,14 @@ export function createWatchRules({
 
     held: holding,
 
-    /** The same as it is told: of an engine also whether its page is silent. */
+    /** The same as it is told: of an engine also that no figure of it comes any more, and why. */
     told(): HostConcern[] {
-      const { silentAfterLists } = WATCH_RULES["engine-waiting"];
-      const silent = new Set(
-        ofKind("engine-waiting").flatMap(([, { concern, absent }]) => (absent >= silentAfterLists ? concern.id : [])),
-      );
-      return holding().map((concern) => (silent.has(concern.id) ? { ...concern, pageSilent: true } : concern));
+      const { noFiguresAfterLists } = WATCH_RULES["engine-waiting"];
+      return holding().map((concern) => {
+        const { absent, unanswered } = held.get(keyOf(concern.kind, concern.subject))!;
+        if (concern.kind !== "engine-waiting" || absent < noFiguresAfterLists) return concern;
+        return { ...concern, noFigures: unanswered ? "unanswered" : "unknown" };
+      });
     },
   };
 }
@@ -416,7 +423,8 @@ export type HostWatch = {
   /** readerExpected: is the cards' reader to answer? Not during a pause, and not without cards. */
   takeServer(atMs: number, host: Pick<HostReading, "memoryUsedBytes" | "memoryTotalBytes">, readerExpected: boolean): void;
   takeVolumes(atMs: number, list: HostVolume[]): void;
-  takeEngines(atMs: number, figures: HostEngineFigures[], holders: HostHolder[]): void;
+  /** unanswered: the holders whose engine's page was asked after this list and did not come. */
+  takeEngines(atMs: number, figures: HostEngineFigures[], holders: HostHolder[], unanswered?: string[]): void;
   /** A run the record of runs saw for the first time, or found gone; unseen: the holders were not read when that happened. */
   takeRun(kind: HostHappening["kind"], run: HostRun, unseen: boolean): void;
   drop(atMs: number, kinds: HostConcernKind[]): void;
@@ -566,7 +574,8 @@ export function createHostWatch({
       cardsMs = -Infinity;
     },
     takeVolumes: (atMs, list) => take(atMs, rules.volumes(atMs, list)),
-    takeEngines: (atMs, figures, holders) => take(atMs, rules.engines(atMs, figures, holders)),
+    takeEngines: (atMs, figures, holders, unanswered = []) =>
+      take(atMs, rules.engines(atMs, figures, holders, unanswered)),
     drop(atMs, kinds) {
       for (const concern of rules.drop(atMs, kinds)) unsaved.set(concern.id, concern);
       save();

@@ -422,9 +422,12 @@ export type HostConcern = {
   noLongerExpected?: true;
   /**
    * Only of an engine, and only while the concern holds: ten or more lists of the
-   * holders in a row had its holder and brought no figure of it. Not kept in the file.
+   * holders in a row had its holder and brought no figure of it. "unanswered": after
+   * the newest list its page was asked and did not come; "unknown": it was not asked
+   * (its port is not known, or claimed twice), or came without these figures. Not kept
+   * in the file.
    */
-  pageSilent?: true;
+  noFigures?: "unanswered" | "unknown";
   /**
    * The worst while it held: the highest temperature (°C), the highest fill (%),
    * the least free memory (%), the most requests waiting. Null for a kind without one.
@@ -508,8 +511,8 @@ export type HostEnergyFigure = {
    */
   energyWh: number | null;
   /**
-   * The seconds of the stretch the history has power figures for, by its rows: with a
-   * sampling interval that does not divide a minute up to one interval more.
+   * The seconds of the stretch the history has power figures for, by its rows: each can
+   * count up to one sampling interval more than was read.
    */
   coveredS: number;
   /** At least 90 % of the stretch was read, so the figure stands for all of it. */

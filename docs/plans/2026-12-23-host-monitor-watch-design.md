@@ -30,7 +30,7 @@ end once it is over, and one figure: the worst while it held.
 | `reader-silent` | the cards' reader gave no answer in more than 6 of the server's samples in a row | its next answer | none |
 | `volume-full` | a filesystem is at least 90 % full (the share `df` shows, before its rounding) | below 88 % | highest fill |
 | `memory-low` | less than 5 % of the server's memory is free of use, 3 samples in a row | more than 8 % free, 3 samples in a row | least free share |
-| `engine-waiting` | an engine has requests waiting and writes no token for 2 minutes | it writes, nothing waits, its holder is gone or has another engine or model, or 3 lists in a row have it without an engine | most requests waiting |
+| `engine-waiting` | an engine has requests waiting and writes no token for 2 minutes | it writes, nothing waits, its holder is gone or has another engine or model, or 3 lists in a row have it without an engine or with one that has no page of figures | most requests waiting |
 
 The numbers are in one table in the code, `WATCH_RULES`.
 
@@ -54,11 +54,16 @@ three of their intervals are not in a row.
   another program of its container keeps the card. One or two are no end, because the engine's command line may only not have been
   read, and an engine that hangs completely would never raise the concern again. A list that names the engine begins the count
   anew; lists that were not read count neither way.
-- While the same engine and model are listed and the figures are not known, the concern stays: an engine that hangs completely
-  does not answer for its page of figures either. From the tenth list in a row without any figure of it on, the answers mark it
-  (`pageSilent`) and its sentence says that too: "… had up to 12 requests waiting and wrote nothing, and its figures page no
-  longer answers". The mark goes with the first figure and is not kept in the file, so after a restart the lists count anew. When
-  the figures come back, the rule decides again; an end it then finds was seen, unless the lists had a gap.
+- A list that names the same engine but whose command line says that it has no page of figures (SGLang without its switch) counts like
+  one without an engine, and together with those: the engine was started again, and no figure could ever end the concern.
+- While the same engine and model are listed, may have a page, and the figures are not known, the concern stays: an engine
+  that hangs completely does not answer for its page of figures either. From the tenth list in a row without any figure of it
+  on, the answers mark it (`noFigures`) and its sentence says that too: "… had up to 12 requests waiting and wrote nothing,
+  and its figures page no longer answers" when the page was asked after the newest list and did not come (`unanswered`), "…,
+  and its figures are not known now" when it was not asked, because its port is not known or claimed by two holders, or came
+  without these figures (`unknown`). The reader of the engines' pages tells which holders' pages it asked in vain. The mark
+  goes with the first figure and is not kept in the file, so after a restart the lists count anew. When the figures come back,
+  the rule decides again; an end it then finds was seen, unless the lists had a gap.
 
 **A silence is counted in the server's own samples**, not by the clock, and begins with the first of them. So a clock that is
 set forward or a machine that stood still makes no silence, and a clock that is set back hides none.
@@ -164,12 +169,14 @@ down. So every cycle of 20 minutes has one concern of about two minutes, and the
   then said without looking at the cards. The state above it says that the reader is paused.
 - A filesystem that is in none of ten answers in a row is taken as no longer mounted, and its concern as ended unseen. One
   that only did not answer for that long begins a new concern when it is back.
-- An engine whose page stops answering for another reason than that it hangs keeps its concern too, for as long as it is listed: the
-  monitor cannot tell the two apart. When the same engine is started again with the same model, the concern goes on until the new
+- An engine whose page stops answering for another reason than that it hangs, or whose port is not known any more, keeps its concern
+  too, for as long as it is listed with a page: the monitor cannot tell whether it works. "No longer answers" is also said of a page
+  that answers with an error. When the same engine is started again with the same model, the concern goes on until the new
   one's figures end it.
-- The engine is known by its command line. One that was ended while its container keeps a card is told as waiting until the third
-  list without it, 45 seconds at the usual interval. When its command line cannot be read in three lists in a row, the concern of an
-  engine that is still there ends too; a new one needs figures that show requests waiting again for two minutes.
+- The engine is known by its command line. One that was ended while its container keeps a card is told as waiting until the
+  third list without it, 45 seconds at the usual interval, and so is one that was started again without a page of figures.
+  When its command line cannot be read in three lists in a row, the concern of an engine that is still there ends too; a new
+  one needs figures that show requests waiting again for two minutes.
 - Holders that share one engine's page are told as one engine. When the one it is told of ends, a concern that goes on begins anew.
 - A restart shorter than a minute, or a stretch without samples shorter than a quarter of an hour on ranges over 48 hours, may not be told.
 - In a browser without scroll anchoring the content below can move by the line's height when a concern begins or ends while somebody

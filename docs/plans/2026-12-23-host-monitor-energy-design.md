@@ -117,9 +117,10 @@ width already, and nothing more would be seen in them.
 - With a sampling interval that does not divide a minute a short range can read "at least" although nothing is missing: the time
   before the first sample in the range counts as not read. The usual 5 seconds divide it.
 - The history keeps rows of a minute, and of a quarter of an hour for what is older than 48 hours, and a row does not say which of
-  its seconds were read. With an interval that does not divide a minute a row can count up to one interval more than was read.
-  With any other a row never counts for more than its own length; the one in which the interval was changed, or which a clock that
-  was set back filled twice, can count in full although only a part of it was read.
+  its seconds were read. A stored row can count up to one sampling interval more than was read. A sample that slipped over the
+  row's edge is made up for by the row beside it, and so is one too many with an interval that does not divide the row. After a
+  change of the interval inside a row, or a clock that was set back and filled it twice, it is not; when only a part of such a row
+  was read, the row can still count for its whole length and that one interval.
 - A stretch that was read for less than nine tenths counts only the time that was read; one that was read for nine tenths or more
   is taken as a whole, at the mean of what was read.
 - The total is of the cards that reported their power. That one of them was not read for a while shows in its own figure, not in

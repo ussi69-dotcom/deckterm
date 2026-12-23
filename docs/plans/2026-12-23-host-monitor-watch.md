@@ -30,12 +30,14 @@ Design: [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-
 - **A card that is gone is no longer told as hot**; that concern is closed as unseen.
 - **A filesystem that ten answers in a row do not name is closed as unseen.** The list leaves out one that did not answer and one that is
   not mounted any more, and does not say which. Without this rule an unmounted disk would be told as full for ever.
-- **Nothing waits at an engine whose holder is gone from the list, or is listed with another engine or model**: that is an end that was
-  seen, and so are three lists in a row that have the holder without any engine. One or two are none: the command line may only not have
-  been read, and an engine that hangs completely would never be told again. A list that only does not know its port or model is none. The
-  engine's own figures count also when the list does not name its model.
+- **Nothing waits at an engine whose holder is gone from the list, or is listed with another engine or model**: that is an end
+  that was seen, and so are three lists in a row that have the holder without any engine or with one that has no page of
+  figures. One or two are none: the command line may only not have been read, and an engine that hangs completely would never
+  be told again. A list that only does not know its port or model is none. The engine's own figures count also when the list
+  does not name its model.
 - **An engine that is listed and whose figures are not known keeps its concern**, however long. Ending it after some lists would say
-  "Nothing needs a look" of an engine that hangs so completely that its page does not answer either.
+  "Nothing needs a look" of an engine that hangs so completely that its page does not answer either. The sentence says that the page does
+  not answer only when it was asked: the reader of the pages tells whom it asked in vain (`unanswered`).
 - **A concern keeps the name it began with.** Taking it from the newest list would say of a new engine what was true of the old one.
 - **A missing card stays in the monitor's list of cards for 7 days**, with the time it was last seen. A list rewritten from every answer
   forgot a lost card with the next restart, and the line then said that nothing needs a look. The list stays readable by the code before it.

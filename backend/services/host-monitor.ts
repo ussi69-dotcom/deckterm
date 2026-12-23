@@ -962,11 +962,12 @@ export function createHostMonitor({
     return stillTrue(engineFigures).filter(({ atMs }) => now() - atMs <= STALE_INTERVALS * holdersEveryMs);
   }
 
-  function takeEngineFigures(figures: HostEngineFigures[]): void {
+  /** unanswered: the holders whose page was asked and did not come. */
+  function takeEngineFigures(figures: HostEngineFigures[], unanswered: string[] = []): void {
     const own = stillTrue(figures);
     engineFigures = own;
     const listed = holders;
-    if (listed) tellWatch((each) => each.takeEngines(listed.atMs, own, listed.list));
+    if (listed) tellWatch((each) => each.takeEngines(listed.atMs, own, listed.list, unanswered));
     if (own.length === 0) return;
     record(Math.max(...own.map((each) => each.atMs)), engineSeries(own));
     attempt("what the engines wrote was not taken into the runs", () => runsRecord?.takeFigures(own));
@@ -1022,7 +1023,7 @@ export function createHostMonitor({
           if (reading.id === "synthetic") return takeEngineFigures(syntheticEngineFigures(newest));
           reader?.read(newest.list).then(
             (figures) => {
-              if (figures && current()) takeEngineFigures(figures);
+              if (figures && current()) takeEngineFigures(figures, reader.unanswered());
             },
             (err) => logFailure(LOG_TAG, "the engines' figures could not be read", err),
           );

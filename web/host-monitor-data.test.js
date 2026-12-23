@@ -2131,12 +2131,15 @@ describe("what needs a look", () => {
     );
   });
 
-  test("an engine whose page of figures does not answer either: both are said", () => {
-    const silent = (figure, more = {}) => concern("engine-waiting", { engine }, figure, { pageSilent: true, ...more });
+  test("an engine of which no figure comes any more: that is said too, and that its page does not answer only when it was asked", () => {
+    const silent = (figure, more = {}) => concern("engine-waiting", { engine }, figure, { noFigures: "unanswered", ...more });
     const text = "vLLM · example-model had up to 20 requests waiting and wrote nothing, and its figures page no longer answers";
     expect(concernText(silent(20), summary({ engines: [] }))).toBe(text);
     expect(concernText(silent(null))).toBe("vLLM · example-model had requests waiting and wrote nothing, and its figures page no longer answers");
     expect(watchLine(watching([silent(20)])).items[0].text).toBe(`${text} · for 4 min`);
+    expect(concernText(silent(20, { noFigures: "unknown" }))).toBe(
+      "vLLM · example-model had up to 20 requests waiting and wrote nothing, and its figures are not known now",
+    );
   });
 
   test("once it is over the sentence is in the past, with the worst", () => {

@@ -1070,6 +1070,29 @@ describe("the engines' own figures", () => {
     await h.monitor.stop();
   });
 
+  test("a concern about an engine says whether its page was asked and did not answer, or was not asked", async () => {
+    let answers = true;
+    // One request waits, and the count of tokens stands still.
+    const h = engines({ fetchEnginePage: async () => (answers ? page(5) : null) });
+    await h.monitor.start();
+    const lists = async (count: number, over: Partial<HostHolder> = {}) => {
+      for (let i = 0; i < count; i++) {
+        h.clock.advance(15_000);
+        await h.deliver(holder("c:a", 8000, over));
+      }
+      // The stand-in for the cards' reader gives no cards, which is a concern of its own.
+      const told = h.summary().watch!.concerns.filter(({ kind }) => kind === "engine-waiting");
+      return told.map(({ kind, noFigures }) => [kind, noFigures]);
+    };
+    expect(await lists(10)).toEqual([["engine-waiting", undefined]]);
+    answers = false;
+    expect(await lists(9)).toEqual([["engine-waiting", undefined]]);
+    expect(await lists(1)).toEqual([["engine-waiting", "unanswered"]]);
+    expect(await lists(1, { enginePort: null })).toEqual([["engine-waiting", "unknown"]]);
+    expect(await lists(1)).toEqual([["engine-waiting", "unanswered"]]);
+    await h.monitor.stop();
+  });
+
   test("read right after each list, and at no other time", async () => {
     const h = engines();
     await h.monitor.start();
@@ -2980,7 +3003,8 @@ describe("the energy between edges", () => {
     nowS = 96 * HOUR_S;
     const { all } = energyOf(store, [0, 24 * HOUR_S], [], nowS);
     store.close();
-    expect(all).toEqual({ energyWh: 20_000, coveredS: 20 * HOUR_S, lengthS: 24 * HOUR_S, whole: false });
+    // That quarter counts for one of the earlier intervals more than it is long.
+    expect(all).toEqual({ energyWh: 20_016.67, coveredS: 20 * HOUR_S + 60, lengthS: 24 * HOUR_S, whole: false });
   });
 
   test("from nine tenths on a line stands for all of the stretch, by the rule of a run", () => {

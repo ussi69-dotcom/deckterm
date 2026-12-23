@@ -557,13 +557,21 @@ describe("the figures of a stretch", () => {
     expect(store.figuresIn(["a"], S0 - 300, S0 + 600).get("a")!.coveredS).toBe(300);
   });
 
-  test("a row that a clock set back filled twice counts once", () => {
+  test("a sample that slips over a full minute is made up for by the row beside it", () => {
+    const store = createHostMonitorStore({ dir: null, intervalMs: MINUTE, now: () => T0 + HOUR });
+    // Two in the first minute, none in the second.
+    for (const ms of [10, 59_990, 120_010, 180_010, 240_010]) store.record(T0 + ms, { a: 1 });
+    expect(store.figuresIn(["a"], S0, S0 + 300).get("a")!.coveredS).toBe(300);
+  });
+
+  test("a row that a clock set back filled twice counts for one interval more than it is long at most", () => {
     const { store, at } = memoryStore();
     fill(store, 0, 15 * MINUTE, 10);
     fill(store, 0, 15 * MINUTE, 30);
-    for (const later of [HOUR, 3 * DAY]) {
+    // Fifteen minutes, and later one quarter of an hour.
+    for (const [later, coveredS] of [[HOUR, 15 * 65], [3 * DAY, 905]] as const) {
       at(T0 + later);
-      expect(store.figuresIn(["a"], S0 - 3_600, S0 + 1_800).get("a")).toMatchObject({ max: 30, coveredS: 900 });
+      expect(store.figuresIn(["a"], S0 - 3_600, S0 + 1_800).get("a")).toMatchObject({ max: 30, coveredS });
     }
   });
 
@@ -622,10 +630,9 @@ describe("the figures of a stretch", () => {
     });
 
     test.each([
-      [60_000, 60, 900],
-      // Such a row may have a sample too many, and no more than that.
-      [50_000, 110, 900],
-    ])("a row in which it was made shorter counts for no more than it can hold: from %p ms", (before, minuteS, quarterS) => {
+      [60_000, 120, 960],
+      [50_000, 110, 950],
+    ])("a row in which it was made shorter counts for one interval more than it is long at most: from %p ms", (before, minuteS, quarterS) => {
       let now = T0;
       const open = (intervalMs: number) => createHostMonitorStore({ dir, intervalMs, now: () => now });
       const first = open(before);
