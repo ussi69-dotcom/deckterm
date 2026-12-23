@@ -8,22 +8,50 @@
 // accept-incoming / accept-both are a CLIENT-side transform of the working
 // file's conflict markers — no new broker argv surface. Malformed/unterminated
 // markers REFUSE (return an error result) rather than throw or produce a
-// partial/best-effort resolution; the caller then tells the user to resolve in
-// the terminal.
+// partial/best-effort resolution; so does a file that can be read in more than
+// one way. The caller shows the refusal's `message` to the person.
 //
 // Conflict marker shape (git's default 2-way style, plus optional diff3 base):
 //   <<<<<<< HEAD
 //   our lines...
-//   ||||||| merged common ancestors      (diff3 only)
+//   ||||||| merged common ancestors      (diff3 and zdiff3 only)
 //   base lines...
 //   =======
 //   their lines...
 //   >>>>>>> branch-name
+//
+// Only a line of exactly this shape is a marker: seven of the character, then
+// the end of the line or a space and a label; the separator never has a label,
+// the base marker always has one. A longer row ("==========" under a heading)
+// or a row with other text glued on ("=======x") is ordinary text.
 
-const START = "<<<<<<<";
-const BASE = "|||||||";
-const SEP = "=======";
-const END = ">>>>>>>";
+const START = /^<{7}(?: |$)/;
+const BASE = /^\|{7} +[^ ]/;
+const SEP = /^={7}$/;
+const END = /^>{7}(?: |$)/;
+// Seven "|" and no label. Git labels its base marker, and an empty table row
+// looks the same, so inside a conflict this line cannot be told apart.
+const BARE_BASE = /^\|{7} *$/;
+
+// What a person reads when a conflict is refused.
+const LOOKALIKE_MESSAGE =
+  "This conflict cannot be resolved with a button: a line inside it looks like one of Git's own marker lines. Open the file and resolve it by hand.";
+const STRAY_MESSAGE =
+  "This file cannot be resolved with a button: a line outside its conflicts looks like one of Git's own marker lines. Open the file and resolve it by hand.";
+const INCOMPLETE_MESSAGE =
+  "This conflict cannot be resolved with a button: one of Git's marker lines is missing. Open the file and resolve it by hand.";
+const NO_CONFLICT_MESSAGE =
+  "No conflict was found in this file. Open the file and resolve it by hand.";
+const UNREADABLE_MESSAGE =
+  "This file could not be read as text. Open the file and resolve it by hand.";
+const UNKNOWN_MODE_MESSAGE =
+  "This way of resolving a conflict is not known. Open the file and resolve it by hand.";
+
+// `error` is the technical reason, for logs and tests; `message` says what the
+// person should do.
+function refuse(error, message) {
+  return { ok: false, error, message };
+}
 
 // Splits text into line records that carry their own terminator, so the
 // original line-ending style (LF or CRLF, and a missing trailing newline) is
@@ -52,24 +80,25 @@ function joinLines(lines) {
 
 // Parses conflict-marker blocks out of `text`. Returns:
 //   { ok: true, hasConflicts: boolean, segments: [...] }
-//   { ok: false, error: string }
+//   { ok: false, error: string, message: string }
 // segments is an ordered list of:
 //   { type: "context", lines: [{content, term}, ...] }
 //   { type: "conflict", ours: [...], base: [...] | null, theirs: [...] }
-// Never throws — malformed/unterminated markers return ok:false instead.
+// Never throws — markers that are malformed, unterminated or readable in more
+// than one way return ok:false instead.
 function parseConflictBlocks(text) {
   if (typeof text !== "string") {
-    return { ok: false, error: "parseConflictBlocks: input must be a string" };
+    return refuse("parseConflictBlocks: input must be a string", UNREADABLE_MESSAGE);
   }
 
   let lines;
   try {
     lines = splitIntoLines(text);
   } catch (err) {
-    return {
-      ok: false,
-      error: `parseConflictBlocks: failed to split lines: ${err instanceof Error ? err.message : String(err)}`,
-    };
+    return refuse(
+      `parseConflictBlocks: failed to split lines: ${err instanceof Error ? err.message : String(err)}`,
+      UNREADABLE_MESSAGE,
+    );
   }
 
   const segments = [];
@@ -85,7 +114,7 @@ function parseConflictBlocks(text) {
   while (i < lines.length) {
     const line = lines[i];
 
-    if (line.content.startsWith(START)) {
+    if (START.test(line.content)) {
       flushContext();
       const ours = [];
       const base = [];
@@ -96,30 +125,49 @@ function parseConflictBlocks(text) {
       i++;
       while (i < lines.length) {
         const cur = lines[i];
-        if (cur.content.startsWith(START)) {
-          return {
-            ok: false,
-            error:
-              "parseConflictBlocks: nested or unterminated conflict marker (a new '<<<<<<<' appeared before the current block closed)",
-          };
+        if (START.test(cur.content)) {
+          return refuse(
+            "parseConflictBlocks: nested or unterminated conflict marker (a new '<<<<<<<' appeared before the current block closed)",
+            LOOKALIKE_MESSAGE,
+          );
         }
-        if (!sawSep && !sawBase && cur.content.startsWith(BASE)) {
+        if (BARE_BASE.test(cur.content)) {
+          return refuse(
+            "parseConflictBlocks: ambiguous line ('|||||||' without a label inside a conflict block)",
+            LOOKALIKE_MESSAGE,
+          );
+        }
+        // After the separator a labelled base marker is text of their side:
+        // Git writes the base section before the separator.
+        if (!sawSep && BASE.test(cur.content)) {
+          if (sawBase) {
+            return refuse(
+              "parseConflictBlocks: ambiguous conflict marker (a second '|||||||' before the '=======' separator)",
+              LOOKALIKE_MESSAGE,
+            );
+          }
           sawBase = true;
           i++;
           continue;
         }
-        if (!sawSep && cur.content.startsWith(SEP)) {
+        if (SEP.test(cur.content)) {
+          // One of the two is a side's own text, and nothing tells which.
+          if (sawSep) {
+            return refuse(
+              "parseConflictBlocks: ambiguous conflict marker (a second '=======' inside one conflict block)",
+              LOOKALIKE_MESSAGE,
+            );
+          }
           sawSep = true;
           i++;
           continue;
         }
-        if (cur.content.startsWith(END)) {
+        if (END.test(cur.content)) {
           if (!sawSep) {
-            return {
-              ok: false,
-              error:
-                "parseConflictBlocks: malformed conflict marker (missing '=======' separator before '>>>>>>>')",
-            };
+            return refuse(
+              "parseConflictBlocks: malformed conflict marker (missing '=======' separator before '>>>>>>>')",
+              INCOMPLETE_MESSAGE,
+            );
           }
           closed = true;
           i++;
@@ -133,11 +181,10 @@ function parseConflictBlocks(text) {
         i++;
       }
       if (!closed) {
-        return {
-          ok: false,
-          error:
-            "parseConflictBlocks: unterminated conflict marker (no matching '>>>>>>>' found)",
-        };
+        return refuse(
+          "parseConflictBlocks: unterminated conflict marker (no matching '>>>>>>>' found)",
+          INCOMPLETE_MESSAGE,
+        );
       }
       segments.push({
         type: "conflict",
@@ -152,14 +199,14 @@ function parseConflictBlocks(text) {
     // (no preceding "<<<<<<<") is malformed — never silently treated as
     // ordinary content.
     if (
-      line.content.startsWith(SEP) ||
-      line.content.startsWith(END) ||
-      line.content.startsWith(BASE)
+      SEP.test(line.content) ||
+      END.test(line.content) ||
+      BASE.test(line.content)
     ) {
-      return {
-        ok: false,
-        error: `parseConflictBlocks: malformed conflict marker ('${line.content.slice(0, 7)}' with no preceding '<<<<<<<')`,
-      };
+      return refuse(
+        `parseConflictBlocks: malformed conflict marker ('${line.content.slice(0, 7)}' with no preceding '<<<<<<<')`,
+        STRAY_MESSAGE,
+      );
     }
 
     contextBuf.push(line);
@@ -167,32 +214,43 @@ function parseConflictBlocks(text) {
   }
   flushContext();
 
-  const hasConflicts = segments.some((s) => s.type === "conflict");
+  // One merge writes every conflict in one style. A base section in only some of
+  // them means that a line of a side was read as a base marker.
+  const conflicts = segments.filter((s) => s.type === "conflict");
+  if (conflicts.some((c) => c.base) && conflicts.some((c) => !c.base)) {
+    return refuse(
+      "parseConflictBlocks: ambiguous conflict markers (only some of the conflict blocks have a '|||||||' base section)",
+      LOOKALIKE_MESSAGE,
+    );
+  }
+
+  const hasConflicts = conflicts.length > 0;
   return { ok: true, hasConflicts, segments };
 }
 
 // Resolves conflict markers in `text` by keeping "ours", "theirs", or "both"
 // (ours then theirs, concatenated) for every conflict block, verbatim context
-// otherwise. Returns { ok: true, content: string } or { ok: false, error }.
+// otherwise. Returns { ok: true, content: string } or
+// { ok: false, error, message }.
 // Refuses — never throws, never returns a partial result — when parsing
 // failed or found no conflict markers at all, or the mode is unrecognized.
 function resolveConflicts(text, mode) {
   if (mode !== "ours" && mode !== "theirs" && mode !== "both") {
-    return {
-      ok: false,
-      error: `resolveConflicts: unknown resolution mode "${mode}" (expected "ours", "theirs", or "both")`,
-    };
+    return refuse(
+      `resolveConflicts: unknown resolution mode "${mode}" (expected "ours", "theirs", or "both")`,
+      UNKNOWN_MODE_MESSAGE,
+    );
   }
 
   const parsed = parseConflictBlocks(text);
   if (!parsed.ok) {
-    return { ok: false, error: parsed.error };
+    return refuse(parsed.error, parsed.message);
   }
   if (!parsed.hasConflicts) {
-    return {
-      ok: false,
-      error: "resolveConflicts: no conflict markers found in the given text",
-    };
+    return refuse(
+      "resolveConflicts: no conflict markers found in the given text",
+      NO_CONFLICT_MESSAGE,
+    );
   }
 
   const out = [];

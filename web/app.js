@@ -5165,8 +5165,8 @@ class GitManager {
       const resolved = resolver ? resolver(getData.content, mode) : null;
       if (!resolved || !resolved.ok) {
         const message =
-          resolved?.error ||
-          "Could not parse conflict markers — resolve in the terminal";
+          resolved?.message ||
+          "This conflict cannot be resolved with a button. Open the file and resolve it by hand.";
         this.showCommitStatus(message, "error");
         return { ok: false, error: message };
       }
