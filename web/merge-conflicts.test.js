@@ -611,3 +611,25 @@ test("app.js: a refused conflict shows the message in the Git panel and saves no
   expect(await run(() => ({ ok: false, error: "technical" }))).toContain("resolve it by hand");
   expect(await run(undefined)).toContain("resolve it by hand");
 });
+
+// ── never throws ────────────────────────────────────────────────────────────
+
+test("a file of very many lines is resolved, not thrown on", () => {
+  const many = "\n".repeat(400000);
+  const conflict = lines("<<<<<<< HEAD", "our line", "=======", "their line", ">>>>>>> feature");
+  const result = resolveConflicts(many + conflict, "ours");
+  expect(result.ok).toBe(true);
+  expect(result.content).toBe(many + "our line\n");
+  // A side can be that long too.
+  const side = "x\n".repeat(400000);
+  const long = "<<<<<<< HEAD\n" + side + "=======\n" + side + ">>>>>>> feature\n";
+  const both = resolveConflicts(long, "both");
+  expect(both.ok).toBe(true);
+  expect(both.content).toBe(side + side);
+});
+
+test("a mode that is not a string is refused, not thrown on", () => {
+  const result = resolveConflicts("x", Symbol("ours"));
+  expect(result.ok).toBe(false);
+  expect(typeof result.message).toBe("string");
+});

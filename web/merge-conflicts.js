@@ -237,7 +237,7 @@ function parseConflictBlocks(text) {
 function resolveConflicts(text, mode) {
   if (mode !== "ours" && mode !== "theirs" && mode !== "both") {
     return refuse(
-      `resolveConflicts: unknown resolution mode "${mode}" (expected "ours", "theirs", or "both")`,
+      `resolveConflicts: unknown resolution mode "${String(mode)}" (expected "ours", "theirs", or "both")`,
       UNKNOWN_MODE_MESSAGE,
     );
   }
@@ -253,15 +253,20 @@ function resolveConflicts(text, mode) {
     );
   }
 
+  // Line by line: a long list spread into one push() call runs into the
+  // engine's limit on arguments and throws for a file of some hundred
+  // thousand lines.
   const out = [];
+  const add = (list) => {
+    for (const line of list) out.push(line);
+  };
   for (const seg of parsed.segments) {
     if (seg.type === "context") {
-      out.push(...seg.lines);
+      add(seg.lines);
       continue;
     }
-    if (mode === "ours") out.push(...seg.ours);
-    else if (mode === "theirs") out.push(...seg.theirs);
-    else out.push(...seg.ours, ...seg.theirs);
+    if (mode !== "theirs") add(seg.ours);
+    if (mode !== "ours") add(seg.theirs);
   }
 
   return { ok: true, content: joinLines(out) };
