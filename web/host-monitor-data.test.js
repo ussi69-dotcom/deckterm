@@ -2230,7 +2230,10 @@ describe("the server's health", () => {
     // By the figures the summary carries, as the server does: they are rounded there.
     expect(near(75, 80)).toEqual(["close, 5 °C left", true]);
     expect(near(74.9, 80)).toEqual(["6 °C left", false]);
-    expect(near(89.8, 90)).toEqual(["close, 1 °C left", true]);
+    // The distance to a hundredth, as the server rounds it: 64.4 - 5 is a hair more than 59.4.
+    expect(near(59.4, 64.4)).toEqual(["close, 5 °C left", true]);
+    expect(near(59.3, 64.4)).toEqual(["6 °C left", false]);
+    expect(near(79.81, 84.85)).toEqual(["6 °C left", false]);    expect(near(89.8, 90)).toEqual(["close, 1 °C left", true]);
     expect(near(90, 90)).toEqual(["reached", true]);
     expect(near(95, 90)).toEqual(["reached", true]);
     expect(near(null, 90)).toEqual(["n/a", false]);
@@ -2337,7 +2340,7 @@ describe("the server's health", () => {
         [concern("array-degraded", { array: "md0" }, 1), "The array md0 runs without 1 of its 2 devices", "The array md0 runs without 1 of its devices"],
         [concern("memory-uncorrected", {}, 3), "Memory errors that could not be corrected: 2 since the server started", "Memory errors that could not be corrected: 3 since the server started"],
         [concern("memory-corrected", {}, 14), "Memory errors were corrected: 14 lately", "Memory errors were corrected: 14 lately"],
-        [concern("sensor-hot", hot, 94), "NVMe nvme1 is close to its limit: 93 °C", "NVMe nvme1 is close to its limit: up to 94 °C"],
+        [concern("sensor-hot", hot, 94), "NVMe nvme1 is close to its limit: 93 °C", "NVMe nvme1 was close to its limit: 94 °C at most"],
         [concern("memory-pressure", {}, 31), "The server is short of memory: programs waited for it 23 % of the time", "The server is short of memory: programs waited for it up to 31 % of the time"],
       ]) {
         expect(concernText(each, now)).toBe(text);
@@ -2355,10 +2358,26 @@ describe("the server's health", () => {
       expect(degraded(1, {})).toBe("The array md0 runs without 1 of its devices");
       const at = told({ temperatures: [sensor("cpu-0", "cpu", "CPU 1", 101, 100)] });
       expect(concernText(concern("sensor-hot", { sensor: { id: "cpu-0", name: "CPU 1" } }, 101), at)).toBe("CPU 1 is at or past its limit: 101 °C");
-      expect(concernText(concern("sensor-hot", { sensor: { id: "cpu-0", name: "CPU 1" } }, null))).toBe("CPU 1 is close to its limit");
+      expect(concernText(concern("sensor-hot", { sensor: { id: "cpu-0", name: "CPU 1" } }, null))).toBe("CPU 1 was close to its limit");
       expect(concernText(concern("memory-uncorrected", {}, null))).toBe("There were memory errors that could not be corrected");
       expect(concernText(concern("memory-corrected", {}, null))).toBe("Memory errors were corrected");
       expect(concernText(concern("memory-pressure", {}, null))).toBe("The server is short of memory: programs waited for it");
+    });
+
+    test("a sensor whose concern holds is told as close only while it is", () => {
+      const hot = (figure, ...temperatures) =>
+        concernText(concern("sensor-hot", { sensor: { id: "cpu-0", name: "CPU 1" } }, figure), told({ temperatures }));
+      const cpu = (celsius, limitC = 90) => sensor("cpu-0", "cpu", "CPU 1", celsius, limitC);
+      expect(hot(87, cpu(84))).toBe("CPU 1 was close to its limit: 87 °C at most, now 84 °C");
+      expect(hot(null, cpu(84))).toBe("CPU 1 was close to its limit: now 84 °C");
+      expect(hot(87, cpu(87))).toBe("CPU 1 is close to its limit: 87 °C");
+      expect(hot(87, cpu(85))).toBe("CPU 1 is close to its limit: 85 °C");
+      expect(hot(60, cpu(59.4, 64.4))).toBe("CPU 1 is close to its limit: 59 °C");
+      // Not in the present answer, not read, or without a limit now.
+      expect(hot(87, sensor("cpu-1", "cpu", "CPU 2", 88, 90))).toBe("CPU 1 was close to its limit: 87 °C at most");
+      expect(hot(87, cpu(null))).toBe("CPU 1 was close to its limit: 87 °C at most");
+      expect(hot(87, cpu(86, null))).toBe("CPU 1 was close to its limit: 87 °C at most, now 86 °C");
+      expect(hot(null)).toBe("CPU 1 was close to its limit");
     });
 
     test("once it is over: in the past, with the worst", () => {

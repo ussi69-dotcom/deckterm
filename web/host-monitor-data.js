@@ -1216,9 +1216,11 @@
   }
 
   // This close to its limit a sensor is marked; the server calls it a concern then. By
-  // the figures of the summary as they are, which both go by.
+  // the figures of the summary, and their distance to a hundredth of a degree, as the
+  // server rounds it: the bare difference of two decimals can be a hair off.
   const CLOSE_C = 5;
-  const isClose = ({ celsius, limitC }) => known(celsius) !== null && known(limitC) !== null && celsius >= limitC - CLOSE_C;
+  const isClose = ({ celsius, limitC }) =>
+    known(celsius) !== null && known(limitC) !== null && Math.round((limitC - celsius) * 100) / 100 <= CLOSE_C;
 
   function roomText(sensor) {
     const { celsius, limitC } = sensor;
@@ -2278,13 +2280,20 @@
   const correctedText = (count, when = "") =>
     `Memory errors were corrected${known(count) === null ? "" : `: ${countText(count)}${when}`}`;
 
+  // The concern can hold for a few reads after the sensor is no longer close: "is" only
+  // while the table marks it, else what is known of the highest and of now.
   function sensorNow({ subject, figure }, summary) {
     const { id, name } = subject.sensor;
     const sensor = sensorsNow(summary).find((each) => each.id === id);
     const celsius = known(sensor?.celsius);
-    if (celsius === null) return `${name} is close to its limit${upTo(figure, degreesText)}`;
-    const reached = known(sensor.limitC) !== null && celsius >= sensor.limitC;
-    return `${name} is ${reached ? "at or past" : "close to"} its limit: ${degreesText(celsius)}`;
+    if (sensor && isClose(sensor)) {
+      return `${name} is ${celsius >= sensor.limitC ? "at or past" : "close to"} its limit: ${degreesText(celsius)}`;
+    }
+    const parts = [
+      known(figure) !== null && `${degreesText(figure)} at most`,
+      celsius !== null && `now ${degreesText(celsius)}`,
+    ].filter(Boolean);
+    return `${name} was close to its limit${parts.length > 0 ? `: ${parts.join(", ")}` : ""}`;
   }
 
   const waitedForMemory = (share, most = "") =>

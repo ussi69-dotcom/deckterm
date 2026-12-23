@@ -83,8 +83,13 @@ Decisions:
 - **Every line of the two charts has a colour of its own** from the cards' set and keeps its dash as a second sign; the legend
   shows both. A line's look goes by its place among all lines its chart can have, so a kind of sensor keeps it when
   another one comes or goes.
-- **A row is marked by the rule of the concern**: at most 5 °C under its limit, by the figures the summary carries, with a sign, strong text and the word "close";
-  at or past it the row says "reached". The rest is rounded up to whole degrees.
+- **A row is marked by the rule of the concern**: at most 5 °C under its limit, by the figures the summary carries and their
+  distance rounded to a hundredth of a degree, as the server rounds it, with a sign, strong text and the word "close"; at or past it the row says
+  "reached". The rest is rounded up to whole degrees.
+- **The first line says that a sensor "is close to its limit" only while its row is marked.** The concern can hold for up to two
+  reads longer; the sentence is then "CPU 1 was close to its limit: 87 °C at most, now 84 °C", without the part that is not
+  known. So it is, without "now", for a sensor that is not in the present answer. "Events" says the same of a concern that still
+  holds; its sentence for one that is over is "was close to its limit: up to 87 °C".
 - **All three kinds of temperatures and all five of pressure are asked for while the panel is there**, whichever sensors there are
   now, so a device that is gone still has its line in the range. A line the answer brings without any value is left out of
   the chart and its legend. Chips of no known kind are in the table and in no chart, as they have no series.
