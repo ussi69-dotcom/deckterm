@@ -112,6 +112,9 @@ Changed on 17 December 2026: each of the seven git reads now starts with the sta
 their limits are 6 s longer than the table says: 41 s for status and log, 61 s for diff, 21 s for
 branches, show, commit-files and stash.
 
+Changed on 23 December 2026: when `git log` fails, the log route asks one more git call (a status, to
+tell a repository with no commit yet from a failure), so its limit is 51 s.
+
 The upload middleware runs **before** the route's own permission checks: `S:11101` reads the body
 (and now sets the 35 s) after the sign-in gates (Cloudflare Access, the company sign-in gate, the
 browser boundary) and after the transfer budget, while the folder's grant

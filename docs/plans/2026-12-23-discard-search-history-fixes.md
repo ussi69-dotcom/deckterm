@@ -1,0 +1,94 @@
+# Discard, search and Git history: six defects of everyday use (delivery record)
+
+Built on `fix/discard-search-history`. Each fix came with tests that failed before it. Rules first, then the limits
+that stay.
+
+## 1. Git panel: Discard removed what stood in the way
+
+**What happened.** `git restore` removes whatever sits in the place of a file it writes back, or in the place of a
+folder above that file, and says nothing. With `docs/guide.md` tracked, the folder `docs` moved away and a file of
+the person's own named `docs` in its place, discarding the deletion of `docs/guide.md` removed that file. The mirror
+case loses more: a folder (with ignored files, or a repository of its own) in the place of a deleted tracked file is
+removed with everything in it. `git clean -f` errs the other way: it leaves an untracked folder that is a repository
+of its own, exits 0, and the route answered that the folder was removed.
+
+**The rules now** (`backend/git-discard-check.ts`, used by `POST /api/git/discard` after the status read and before
+any git write):
+
+- For every tracked entry that git can write back, the route looks at each part of the path, from the repository's
+  top folder down. A leading part that exists and is not a real folder (a file, a symbolic link, a special file) is
+  in the way. At the path itself a folder with something in it is in the way when the status says the file is
+  deleted or changed its type in the work tree; a submodule, which is rightly a folder, is not.
+- An untracked folder is a repository of its own when its `.git` is a file or a link, or a folder that holds `HEAD`.
+- Either case refuses the **whole** request with 409, a reason (`path_in_the_way`, `nested_repository`), the paths
+  and one sentence for the person. Nothing is restored and nothing is removed, also not the other paths of the same
+  request. A look that fails refuses too.
+- A requested path that is exactly an untracked file or link means "remove this one". The tracked entries that
+  status lists below that name (`docs/guide.md` for the file `docs`) are neither restored nor looked at, unless
+  another requested path names them or a folder above them.
+- The look reads folder listings through the same executor as the file routes, so it is the same with and without
+  per-user isolation, and no link is followed.
+- Some disks keep the spelling of a name but find it under another one (upper and lower case, two Unicode forms).
+  When only another spelling of a path part is listed, the route asks the disk once whether the tracked spelling is
+  there; if it is, the listed entry is what stands at that place.
+
+**Limits that stay.** Something that appears in the way between the look and git's own work is not protected. A
+repository deeper inside an untracked folder is not looked for: git keeps it and removes what is around it. Without
+per-user isolation, on a disk that takes two spellings for one name, a link that leads nowhere under another
+spelling counts as free. A `.git` folder that holds only `HEAD` is refused although git would remove the folder.
+
+## 2. Search: results lost to DeckTerm's own folder
+
+**What happened.** A search reads its folder with grep under three limits (500 results, 2 MB of output, 5 seconds)
+and checks every match afterwards. Matches in DeckTerm's own state folder are dropped by that check, but until then
+they counted against the limits, and the terminal logs in that folder match common words. A search from the home
+folder could answer "No results" although files of the person matched.
+
+**The rule now** (`searchOperands()` in `backend/server.ts`, without per-user isolation). When the search folder
+holds the state folder, grep is not given that folder: it gets the entries of the folders from the search folder
+down to the state folder, without the one that leads on to it. Of the state folder itself only the parts a search
+may return stay (task worktrees, an allowed root inside it). grep treats a path it is given differently from one it
+meets on its way, so only plain files and real folders are given (no link, pipe, socket or device), and no folder
+of an excluded name. The check of every match afterwards is unchanged and stays the authority.
+
+**When the old way is kept.** The search reads the state folder as before, and drops its matches afterwards, when
+going around it would take more than 4000 folder entries or paths, or more than 512 KB of paths, when a folder on
+the way cannot be listed, and when a folder on the way has a secret-looking name and holds plain files (for a path
+it is given, grep compares a name pattern with the whole path).
+
+**A limit that stays.** An entry that is a plain file at the look and becomes a link before grep reads it is
+followed by grep; the check of every match afterwards still decides what the answer may hold.
+
+## 3. Search: a folder named like an excluded one found nothing
+
+Search leaves out folders named `.git`, `node_modules`, `dist`, `build`, `.next`, `out`, `target`, `coverage`
+and `.cache`. grep applied those names to the folder the search starts in as well, so a search started in a folder
+named `build` answered "No results". The names now apply only below the folder a person searches in.
+
+## 4. Git history: real file names
+
+`GET /api/git/commit-files` lists a commit's files with one fixed `git diff-tree` form, which the root helper of
+per-user isolation allows as it is. Without `-z` git prints a name that holds a non-ASCII character, a double
+quote, a backslash or a control character in quotes with escapes, and the page then asked for a file of that quoted
+name. The server now reads such a name back exactly (`readGitPrintedName()`); a name that cannot be read back
+(bytes that are not valid UTF-8) is left out rather than returned as a wrong path.
+
+## 5. Git history: a failure is shown as a failure
+
+`GET /api/git/log` ignored git's failure and answered an empty list, which the page showed as "No commits". It now
+answers 400 with git's reason. A repository whose branch has no commit yet stays an empty list; it is told by the
+first line of `git status --porcelain -b`, which git does not translate and the root helper allows. On the page the
+history list, a commit's file list and the file timeline show the failure, also for an answer that holds no list,
+and the rows shown always belong to the folder shown: a late answer for another folder is dropped.
+
+## 6. Git history: a file name with two dots
+
+The history of a file refused every path that contains `..` anywhere, so `[...slug].tsx` and `a..b.txt` had no
+history. Only `..` as a whole part of the path is refused now.
+
+## Tests
+
+`backend/git-actions.test.ts` (discard, history routes and the two pure readers), `backend/files-search.test.ts`
+(the operand list and the routes), `web/git-history-view.test.js` (the page's history and timeline),
+`web/git-error.test.js` and `web/access-denied.test.js` (the refusal's sentence reaches the person),
+`backend/services/slow-answers.test.ts` (the log route's limit).
