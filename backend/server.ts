@@ -4715,7 +4715,9 @@ const SEARCH_MAX_STDOUT_BYTES = 2 * 1024 * 1024; // stop reading stdout past 2 M
 // isSecretSearchMatch() check below (which lower-cases and broadens). There is
 // no client flag to disable this; a privileged bypass (if ever introduced)
 // would stay a server-side boolean that is OFF with no client input.
-const SEARCH_SECRET_EXCLUDES = [
+// Exported for the test that keeps every glob in a shape that
+// secretGlobMatchesAFolderOf() understands.
+export const SEARCH_SECRET_EXCLUDES = [
   ".env",
   ".env.*",
   "*.pem",
@@ -5057,7 +5059,10 @@ function searchRootOperand(root: string): string {
 // when grep is given the file by name? For an operand grep compares a name
 // glob with the whole path and with what follows each slash, and "*" also
 // matches a slash, so a glob that ends in "*" matches as soon as one folder
-// of the path matches it.
+// of the path matches it. The shapes handled are "name", "*name", "name*" and
+// "*name*": a star at the start, at the end or at both, and no other
+// wildcard. A glob with a star in the middle ("foo*bar"), a "?" or a bracket
+// would be judged wrongly, so it needs a change here before it is added.
 function secretGlobMatchesAFolderOf(folder: string): boolean {
   const names = folder.split("/").filter(Boolean);
   return SEARCH_SECRET_EXCLUDES.some((glob) => {

@@ -549,6 +549,18 @@ test("state folder below a folder whose name looks like a secret: the plain file
   });
 });
 
+test("every secret-name glob has a shape that the check of the folders on the way understands", async () => {
+  // secretGlobMatchesAFolderOf reads a star only at the start or the end of a
+  // glob. A glob of another shape needs a change there first; without it the
+  // plain files of a folder it matches would be left out unseen.
+  const { SEARCH_SECRET_EXCLUDES } = await import("./server");
+  const understood = (glob: string) => /^\*?[^*?[\]\\/]+\*?$/.test(glob);
+  expect(["name", "*name", "name*", "*name*"].every(understood)).toBe(true);
+  expect(["foo*bar", "a?b", "[ab]c", "*", "a/b"].some(understood)).toBe(false);
+  expect(SEARCH_SECRET_EXCLUDES.length).toBeGreaterThan(0);
+  expect(SEARCH_SECRET_EXCLUDES.filter((glob) => !understood(glob))).toEqual([]);
+});
+
 test("state folder inside the root: a named pipe at the top does not hold up the search", async () => {
   await withStateFolderInside(".state", async (root) => {
     // grep waits for a writer when it is given a named pipe.
