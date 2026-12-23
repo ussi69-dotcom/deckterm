@@ -753,6 +753,35 @@ test("the operands of a search: the root alone, or everything in it but the stat
   }
 });
 
+test("the operands of a search: the bound also holds when the state folder adds more than one operand", async () => {
+  const { searchOperands } = await import("./server");
+  const root = await mkdtemp(join(allowedRoot, "operand-count-"));
+  const state = join(root, "state");
+  const shared = join(state, "shared");
+  const worktrees = join(state, "worktrees");
+  for (const folder of [shared, worktrees]) {
+    await mkdir(folder, { recursive: true });
+  }
+  await writeFile(join(root, "file.txt"), "x\n");
+  const list = (maxEntries: number) =>
+    searchOperands(root, [state], [allowedRoot, shared], {
+      maxEntries,
+      maxBytes: 1024 * 1024,
+    });
+  try {
+    // Two entries are read, the file and the state folder, and they give
+    // three operands: the file and two folders of the state folder.
+    expect((await list(3)).sort()).toEqual([
+      join(root, "file.txt"),
+      shared,
+      worktrees,
+    ]);
+    expect(await list(2)).toEqual([root]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("the operands of a search: too many entries or too long a list falls back to the root alone", async () => {
   const { searchOperands } = await import("./server");
   const root = await mkdtemp(join(allowedRoot, "operand-bounds-"));

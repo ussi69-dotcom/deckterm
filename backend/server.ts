@@ -5036,7 +5036,8 @@ function createSearchAccumulator(maxResults: number) {
 // --exclude-dir cannot leave out this one folder: below the root it compares
 // only the last name of a path, so it would skip every folder of that name.
 //
-// The bound of the operand list. Linux gives arguments and environment
+// The bound of the operand list; maxEntries holds for the entries read and
+// for the operands they give. Linux gives arguments and environment
 // together 2 MB with the usual 8 MB stack limit; a quarter of that leaves
 // room for the environment and for the pointer each argument costs. 4000
 // entries is far more than a home folder holds at its top and is listed in a
@@ -5169,7 +5170,11 @@ export async function searchOperands(
           operands.push(operand);
           bytes += Buffer.byteLength(operand) + 1;
         }
-        if (bytes > limits.maxBytes) return rootAlone;
+        // Counted again: the state folder is one entry and can give more than
+        // one operand.
+        if (operands.length > limits.maxEntries || bytes > limits.maxBytes) {
+          return rootAlone;
+        }
       }
     }
   } catch {
