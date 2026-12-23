@@ -69,9 +69,11 @@ export type HostMonitorStore = {
   ): HostHistory;
   /**
    * The figures of a stretch, exact to a minute, or to a quarter of an hour where
-   * the minutes no longer reach. A series with nothing in it is absent.
+   * the minutes no longer reach. A series with nothing in it is absent. untilS: how
+   * far the row that is still being written goes, by default to now; a caller that
+   * ends at the newest sample gives its moment.
    */
-  figuresIn(keys: string[], fromS: number, toS: number): Map<string, StretchFigures>;
+  figuresIn(keys: string[], fromS: number, toS: number, untilS?: number): Map<string, StretchFigures>;
   /**
    * Deletes up to PRUNE_BATCH_ROWS outdated rows and says how many it deleted. A
    * series with nothing left then gives its place back.
@@ -742,6 +744,7 @@ export function createHostMonitorStore({
     id: number,
     fromS: number,
     toS: number,
+    untilS: number,
   ) {
     const select = db.query<
       { covered: number | null; total: number; max: number },
@@ -754,7 +757,7 @@ export function createHostMonitorStore({
              / (min(bucket + ?4, ?6) - bucket + 0.0) AS covers
          FROM ${table} WHERE series_id = ?1 AND bucket >= ?7 AND bucket < ?8)`,
     );
-    const passedS = Math.max(toS, Math.floor(now() / 1000));
+    const passedS = Math.max(toS, untilS);
     return intervals.flatMap((entry, i) => {
       // The first one also stands for all that is older.
       const rowsFromS = Math.max(fromS - bucketS + 1, i === 0 ? 0 : entry.sinceS);
@@ -805,7 +808,7 @@ export function createHostMonitorStore({
       };
     },
 
-    figuresIn(keys, fromS, toS) {
+    figuresIn(keys, fromS, toS, untilS = Math.floor(now() / 1000)) {
       const found = new Map<string, StretchFigures>();
       if (!(fromS < toS)) return found;
       // The first full quarter whose minutes are all still there.
@@ -816,8 +819,8 @@ export function createHostMonitorStore({
         const id = ids.get(key);
         if (id === undefined) continue;
         const parts = [
-          ...(borderS > fromS ? tierFigures(QUARTERS, key, id, fromS, borderS) : []),
-          ...(toS > borderS ? tierFigures(MINUTES, key, id, borderS, toS) : []),
+          ...(borderS > fromS ? tierFigures(QUARTERS, key, id, fromS, borderS, untilS) : []),
+          ...(toS > borderS ? tierFigures(MINUTES, key, id, borderS, toS, untilS) : []),
         ];
         if (parts.length === 0) continue;
         const covered = parts.reduce((sum, part) => sum + part.covered, 0);

@@ -16,6 +16,7 @@ import {
   syntheticVolumes,
 } from "./services/host-monitor-synthetic";
 import type {
+  HostEnergy,
   HostEvents,
   HostHistory,
   HostQuietResult,
@@ -24,8 +25,8 @@ import type {
 } from "./services/host-monitor-types";
 
 // The routes of the host monitor (GET /api/host/summary, GET
-// /api/host/history, GET /api/host/runs, GET /api/host/events, POST /api/host/quiet): who may read,
-// what is audited and what reaches the monitor. The monitor is a small fake, so no timer, file or
+// /api/host/history, GET /api/host/runs, GET /api/host/events, GET /api/host/energy, POST
+// /api/host/quiet): who may read, what is audited and what reaches the monitor. The monitor is a small fake, so no timer, file or
 // card is involved; the real one has its own tests
 // (services/host-monitor.test.ts).
 //
@@ -87,6 +88,20 @@ const EVENTS: HostEvents = {
   truncated: false,
   unknown: [],
   holdersUnread: [],
+};
+
+const ENERGY: HostEnergy = {
+  atS: 4_600,
+  stretches: [
+    {
+      fromS: 1_000,
+      toS: 4_600,
+      all: { energyWh: 12.5, coveredS: 1_800, whole: false },
+      cards: [{ index: 0, energyWh: 12.5, coveredS: 1_800, whole: false }],
+    },
+  ],
+  all: { energyWh: 12.5, coveredS: 1_800, lengthS: 3_600, whole: false },
+  cards: [{ index: 0, energyWh: 12.5, coveredS: 1_800, lengthS: 3_600, whole: false }],
 };
 
 function summaryWith(mayQuiet: boolean): HostSummary {
@@ -171,6 +186,7 @@ function fakeMonitor(
     history: [] as Array<{ keys: string[]; rangeS: number }>,
     runs: [] as number[],
     events: [] as number[],
+    energy: [] as Array<{ edges: number[]; cards: number[] }>,
     setQuiet: [] as boolean[],
   };
   const monitor: HostMonitor = {
@@ -192,6 +208,10 @@ function fakeMonitor(
     events: (rangeS) => {
       calls.events.push(rangeS);
       return EVENTS;
+    },
+    energy: (edges, cards) => {
+      calls.energy.push({ edges, cards });
+      return ENERGY;
     },
     setQuiet: (quiet) => {
       calls.setQuiet.push(quiet);
@@ -262,6 +282,13 @@ const getRuns = (query = "?rangeS=3600") =>
   call(new ApiRequest(`http://deckterm.test/api/host/runs${query}`));
 const getEvents = (query = "?rangeS=3600") =>
   call(new ApiRequest(`http://deckterm.test/api/host/events${query}`));
+/** The hour up to now, on whole seconds. */
+const hourEdges = () => {
+  const nowS = Math.floor(Date.now() / 1000);
+  return [nowS - 3_600, nowS];
+};
+const getEnergy = (query = `?edges=${hourEdges()}&cards=0`) =>
+  call(new ApiRequest(`http://deckterm.test/api/host/energy${query}`));
 const quietInit = (body: string) => ({
   method: "POST",
   headers: { "content-type": "application/json" },
@@ -378,6 +405,13 @@ describe("before the first owner exists", () => {
     expect(body.reason).toBe("bootstrap_required");
     expect(fake.calls.events).toEqual([]);
   });
+
+  test("and the energy", async () => {
+    const { status, body } = await getEnergy();
+    expect(status).toBe(403);
+    expect(body.reason).toBe("bootstrap_required");
+    expect(fake.calls.energy).toEqual([]);
+  });
 });
 
 describe("with an owner", () => {
@@ -405,10 +439,12 @@ describe("with an owner", () => {
       expect(body).toEqual({ enabled: false });
     });
 
-    test("the history, the runs and the events answer 404", async () => {
+    test("the history, the runs, the events and the energy answer 404", async () => {
       expect((await getHistory()).status).toBe(404);
       expect((await getRuns()).status).toBe(404);
       expect((await getEvents()).status).toBe(404);
+      const energy = await getEnergy();
+      expect([energy.status, energy.body]).toEqual([404, { error: "The host monitor is off on this server." }]);
     });
 
     test("the quiet switch answers 404 and flips nothing", async () => {
@@ -658,6 +694,104 @@ describe("with an owner", () => {
         });
       }
       expect(fake.calls.events).toEqual([]);
+    });
+
+    test("the energy is told to the owner and to an administrator, with no audit row", async () => {
+      const [fromS, toS] = hourEdges();
+      const read = async () => {
+        const { status, body, audit } = await getEnergy(`?edges=${fromS},${toS}&cards=0,2`);
+        expect([status, body, audit]).toEqual([200, ENERGY, []]);
+      };
+      await read();
+      await actingAs({ role: "admin" }, read);
+      expect((await getEnergy(`?edges=${fromS},${toS}`)).status).toBe(200);
+      const edges = [fromS, toS];
+      expect(fake.calls.energy).toEqual([{ edges, cards: [0, 2] }, { edges, cards: [0, 2] }, { edges, cards: [] }]);
+    });
+
+    test("the energy of the example cards, read all the time up to now, is whole", async () => {
+      // The real monitor with its example provider; its clock is the test's, close to the
+      // real one, by which the route judges the edges.
+      const start = Math.floor(Date.now() / SYNTHETIC_CYCLE_MS) * SYNTHETIC_CYCLE_MS - SYNTHETIC_CYCLE_MS;
+      let now = start;
+      let nextId = 1;
+      const timers = new Map<number, { at: number; fn: () => void }>();
+      const monitor = createHostMonitor({
+        mode: "synthetic",
+        intervalMs: 5_000,
+        stateDir: await mkdtemp(join(workDir, "monitor-")),
+        now: () => now,
+        setTimer: (fn, ms) => {
+          timers.set(nextId, { at: now + ms, fn });
+          return nextId++;
+        },
+        clearTimer: (id) => void timers.delete(id as number),
+      });
+      await monitor.start();
+      for (;;) {
+        const [id, timer] = [...timers].sort((a, b) => a[1].at - b[1].at)[0]!;
+        if (timer.at > start + 15 * 60_000) break;
+        timers.delete(id);
+        now = timer.at;
+        timer.fn();
+      }
+      now = start + 15 * 60_000;
+      setHostMonitorForTests(monitor);
+      try {
+        const [fromS, atS] = [start / 1000, now / 1000];
+        const { status, body } = await getEnergy(`?edges=${fromS},${fromS + 600},${fromS + 3_600}&cards=0,3`);
+        expect(status).toBe(200);
+        expect(body.stretches.map((stretch: any) => [stretch.fromS, stretch.toS, stretch.all.whole])).toEqual([
+          [fromS, fromS + 600, true],
+          [fromS + 600, atS, true],
+        ]);
+        for (const { all } of body.stretches) {
+          expect(all.energyWh).toBeGreaterThan(0);
+          expect(all.energyWh).toBeLessThan(body.all.energyWh);
+        }
+        expect(body.all).toMatchObject({ lengthS: 900, whole: true });
+        expect(body.cards.map((card: any) => card.index)).toEqual([0, 3]);
+        for (const { energyWh } of body.cards) {
+          expect(energyWh).toBeGreaterThan(0);
+          expect(energyWh).toBeLessThan(body.all.energyWh);
+        }
+      } finally {
+        await monitor.stop();
+      }
+    });
+
+    test("a member and a turned-off administrator are refused the energy, with one audit row", async () => {
+      for (const [change, reason] of [
+        [{ role: "member" }, "missing_role"],
+        [{ role: "admin", disabled: true }, "user_disabled"],
+      ] as const) {
+        await actingAs(change, async () => {
+          // Refused before the query is looked at.
+          for (const query of [undefined, "?edges=nonsense"]) {
+            const { status, body, audit } = await getEnergy(query);
+            expect([status, body.reason]).toEqual([403, reason]);
+            expect(audit).toEqual([
+              { actor: "anonymous", action: "host.read", decision: "deny", reason, resourceType: "host", data: {} },
+            ]);
+          }
+        });
+      }
+      expect(fake.calls.energy).toEqual([]);
+    });
+
+    test("an energy request that asks for something else is a 400 with a short reason", async () => {
+      const [fromS, toS] = hourEdges();
+      for (const [query, error] of [
+        ["", "invalid_edges"],
+        [`?edges=${toS},${fromS}`, "invalid_edges"],
+        [`?edges=${fromS - 40 * 86_400},${toS}`, "invalid_edges"],
+        [`?edges=${fromS},${toS}&cards=0,0`, "invalid_cards"],
+        [`?edges=${fromS},${toS}&cards=gpu.0`, "invalid_cards"],
+      ]) {
+        const { status, body, audit } = await getEnergy(query);
+        expect([query, status, body, audit]).toEqual([query, 400, { error }, []]);
+      }
+      expect(fake.calls.energy).toEqual([]);
     });
 
     test("an administrator reads the summary and may flip the switch", async () => {

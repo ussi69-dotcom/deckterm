@@ -14,8 +14,8 @@
 // the network (docs/plans/2026-12-23-host-monitor-disks-design.md) and who uses the
 // server (docs/plans/2026-12-23-host-monitor-groups-design.md). What needs a look is
 // in the summary; what happened in the range is asked for with the history
-// (docs/plans/2026-12-23-host-monitor-watch-design.md). The energy of the range is
-// worked out here from the history (docs/plans/2026-12-23-host-monitor-energy-design.md).
+// (docs/plans/2026-12-23-host-monitor-watch-design.md). The energy of the
+// range is asked for by itself (docs/plans/2026-12-23-host-monitor-energy-design.md).
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported object below.
@@ -26,6 +26,8 @@
   const RUNS_EVERY_MS = 15_000;
   // The events come with the runs' lists and with every sample.
   const EVENTS_EVERY_MS = 15_000;
+  // The energy of a range with bars, and any that could not be read.
+  const ENERGY_EVERY_MS = 30_000;
   // For this long after an answer its open runs are taken to go on. Later
   // nobody knows, and the page must not say that they do.
   const RUNS_HOLD_MS = 45_000;
@@ -53,6 +55,7 @@
     free: "",
   };
   const RUNS_FAILED_TEXT = "The runs could not be read. Trying again.";
+  const ENERGY_FAILED_TEXT = "The energy could not be read. Trying again.";
   const EVENTS_FAILED_TEXT = "The events could not be read. Trying again.";
   const NO_EVENT_TEXT = "No event in this range";
   const EVENTS_OLD_TEXT = "What happened is not known now.";
@@ -195,6 +198,7 @@
   //   fetchRuns(rangeS, { signal }): the same for the runs; without it, or when
   //   the server has no such route, the view shows nothing of them;
   //   fetchEvents(rangeS, { signal }): the same for what happened;
+  //   fetchEnergy(edges, cards, { signal }): the same for the energy;
   //   onState(line): the state line changed ({ kind, text, demo, error };
   //   kind "ended": this person or this server has no Monitor).
   function createHostMonitorView({
@@ -203,6 +207,7 @@
     fetchHistory,
     fetchRuns = null,
     fetchEvents = null,
+    fetchEnergy = null,
     postQuiet,
     createChart = window.HostChart.createChart,
     setTimer = (fn, ms) => setTimeout(fn, ms),
@@ -217,6 +222,7 @@
     const historyRequest = createRequest();
     const runsRequest = createRequest();
     const eventsRequest = createRequest();
+    const energyRequest = createRequest();
     const quietRequest = createRequest();
 
     // The elements in the page; null while closed.
@@ -227,6 +233,8 @@
     let noRuns = fetchRuns === null;
     // The same for what happened.
     let noEvents = fetchEvents === null;
+    // And for the energy.
+    let noEnergy = fetchEnergy === null;
     let pollTimer = null;
     // The pause the waiting timer was set with.
     let pollEveryMs = null;
@@ -245,8 +253,6 @@
     let historyKeys;
     let historyFailed;
     let historyAskedAtMs;
-    // When the newest answer came: its last step goes on until then.
-    let historyAnsweredAtMs;
     // The lines of who uses the server that the last request asked for; null: one
     // that will have them all is still to be sent.
     let groupLinesAsked;
@@ -269,6 +275,13 @@
     let eventsAskedAtMs;
     let eventsAskedRangeS;
     let eventsAnsweredAtMs;
+    // The newest answer about the energy as the panel shows it (null: none), and the
+    // range it is for; whether the newest request failed; when and what was asked.
+    let energyShown;
+    let energyRangeS;
+    let energyFailed;
+    let energyAskedAtMs;
+    let energyAsked;
     // The list of events: whether it is open, and how many rows it has.
     let eventsOpen;
     let eventRowsShown;
@@ -320,7 +333,6 @@
       historyKeys = [];
       historyFailed = false;
       historyAskedAtMs = -Infinity;
-      historyAnsweredAtMs = -Infinity;
       groupLinesAsked = null;
       runs = null;
       runsRangeS = null;
@@ -334,6 +346,11 @@
       eventsAskedAtMs = -Infinity;
       eventsAskedRangeS = null;
       eventsAnsweredAtMs = -Infinity;
+      energyShown = null;
+      energyRangeS = null;
+      energyFailed = false;
+      energyAskedAtMs = -Infinity;
+      energyAsked = null;
       eventsOpen = false;
       eventRowsShown = EVENT_ROWS;
       summariesTaken = 0;
@@ -446,6 +463,7 @@
       historyAskedAtMs = now();
       groupLinesAsked = null;
       if (eventsDue()) void askEvents();
+      if (energyDue()) void askEnergy();
       if (runsDue()) {
         const asking = askRuns();
         // The runs of a new range name the engines that are gone by now: with
@@ -462,9 +480,7 @@
         }
       }
       const askedRangeS = rangeS;
-      // The lines of the energy first, so that they come in one answer: two that
-      // were given a moment apart would differ where nothing is missing.
-      const askedKeys = [...new Set([...data.energyKeys(cards(), mode), ...Object.values(keysNow()).flat()])];
+      const askedKeys = Object.values(keysNow()).flat();
       groupLinesAsked = groupLines();
       const asking = historyRequest.send((signal) =>
         data.chunk(askedKeys).map((keys) => fetchHistory(keys, askedRangeS, { signal })),
@@ -483,7 +499,6 @@
       }
       const newRange = historyRangeS !== null && historyRangeS !== askedRangeS;
       history = data.mergeHistories(answers.map(({ body }) => body));
-      historyAnsweredAtMs = now();
       historyRangeS = askedRangeS;
       historyKeys = askedKeys;
       if (newRange) {
@@ -549,6 +564,52 @@
       }
       drawEvents();
       waitForOldEvents();
+    }
+
+    // Each card is told only where the charts have a line of each too.
+    const energyCards = () => (mode === "cards" ? cards() : []);
+    const energyQuestion = () => `${rangeS}: ${energyCards()}`;
+
+    // Only while its panel is in view: another question at once, the same one with
+    // the points of a short range, and every 30 seconds for one with bars.
+    function energyDue() {
+      if (noEnergy || summary === null || isHidden() || cards().length === 0 || enlarged !== null) return false;
+      if (energyAsked !== energyQuestion()) return true;
+      const hasBars = data.barSpan(rangeS) !== null;
+      const { refreshMs } = data.tierFor(rangeS, intervalMs());
+      const everyMs = hasBars ? ENERGY_EVERY_MS : energyFailed ? Math.min(ENERGY_EVERY_MS, refreshMs) : refreshMs;
+      return !energyRequest.busy() && now() - energyAskedAtMs >= everyMs - TIMER_SLACK_MS;
+    }
+
+    async function askEnergy() {
+      const askedRangeS = rangeS;
+      const question = energyQuestion();
+      if (question !== energyAsked) energyFailed = false;
+      energyAsked = question;
+      energyAskedAtMs = now();
+      const edges = data.energyEdges(now() / 1000, askedRangeS);
+      const answers = await energyRequest.send((signal) => [fetchEnergy(edges, energyCards(), { signal })]);
+      // What was chosen meanwhile, on a hidden page, is asked for when it is due.
+      if (!answers || !ui || question !== energyQuestion()) return;
+      if (refused(answers)) return finish(REFUSED_TEXT);
+      const [{ ok, status, body }] = answers;
+      noEnergy = status === 404;
+      if (noEnergy) {
+        const focused = ui.energy.el.contains(doc.activeElement);
+        drawPlaces();
+        if (focused) focusRange();
+        return;
+      }
+      energyFailed = !ok || !Array.isArray(body?.stretches);
+      if (!energyFailed) {
+        energyShown = data.energyPanel(body, { rangeS: askedRangeS });
+        energyRangeS = askedRangeS;
+      } else if (energyRangeS !== askedRangeS) {
+        // Figures of another range must not stand under this one.
+        energyShown = null;
+        energyRangeS = null;
+      }
+      drawEnergy();
     }
 
     // As the runs' answer, and for the same time.
@@ -617,6 +678,7 @@
       if (summary) drawState();
       if (!summaryRequest.busy()) void askSummary();
       if (summary && !historyRequest.busy() && historyDue()) void askHistory();
+      if (energyDue()) void askEnergy();
       // The history of a long range is asked for too rarely to try again with it.
       if (runsFailedRangeS !== null && runsDue()) void askRuns();
       if (eventsFailedRangeS !== null && eventsDue()) void askEvents();
@@ -928,9 +990,6 @@
         stop: null,
         hovered: null,
         focused: null,
-        // What the panel was worked out of, and the result.
-        source: null,
-        shown: null,
       };
       return el;
     }
@@ -1326,7 +1385,7 @@
       ui.gpuPanels.hidden = none || serverEnlarged;
       ui.server.hidden = enlarged !== null && !serverEnlarged;
       for (const [series, { el }] of ui.panels) el.hidden = enlarged !== null && enlarged !== series;
-      ui.energy.el.hidden = enlarged !== null || (summary !== null && cards().length === 0);
+      ui.energy.el.hidden = noEnergy || enlarged !== null || (summary !== null && cards().length === 0);
       // An empty row would take room from the panel in view.
       for (const row of [ui.serverPanels, ui.extraPanels]) row.hidden = [...row.children].every((el) => el.hidden);
     }
@@ -2000,36 +2059,21 @@
       return answered ? nothing : "Loading";
     }
 
-    // Worked out once for every history: it is drawn again with every summary.
-    // Each card is told only where the charts ask for a line of each too.
-    function energyShown() {
-      const { source } = ui.energy;
-      const indexes = mode === "cards" ? cards() : [];
-      if (source?.history !== history || source.indexes !== indexes.join()) {
-        ui.energy.source = { history, indexes: indexes.join() };
-        ui.energy.shown = data.energyPanel(history, {
-          cards: indexes,
-          rangeS: historyRangeS,
-          intervalMs: intervalMs(),
-          toS: historyAnsweredAtMs / 1000,
-        });
-      }
-      return ui.energy.shown;
-    }
-
     function drawEnergy() {
       const { energy } = ui;
       const { el, value, row, legend, apart, hint, bars, cards: lines, texts } = energy;
-      const shown = energyShown();
+      const shown = energyShown;
       const text = shown?.value ?? "n/a";
       write(value, text);
       el.setAttribute("aria-label", `${data.ENERGY_PANEL.title}: ${text}`);
-      energy.words = shown?.note ?? missingText(isAnswered(data.energyKeys(cards(), mode)));
+      energy.words = [energyFailed ? ENERGY_FAILED_TEXT : "", shown?.note].filter(Boolean).join(" ") || "Loading";
+      // Those of another range stand back until the new ones are here.
+      el.dataset.waiting = String(shown !== null && energyRangeS !== rangeS);
 
       const focused = row.contains(doc.activeElement);
       const next = shown?.known ? shown.bars : [];
       row.hidden = next.length === 0;
-      row.setAttribute("aria-label", `Energy per ${historyRangeS > 86_400 ? "day" : "hour"}`);
+      row.setAttribute("aria-label", `Energy per ${data.barSpan(energyRangeS) ?? "hour"}`);
       texts.clear();
       const entries = arrange(row, bars, next.map(({ key }) => key), buildEnergyBar);
       next.forEach(({ key, state, share, text: name, label }, place) => {
@@ -2051,7 +2095,8 @@
       drawEnergyStop();
       if (focused && !row.contains(doc.activeElement)) (bars.get(energy.stop)?.el ?? el).focus({ preventScroll: true });
 
-      const list = shown?.cards ?? [];
+      // Only with a line per card in the charts is each told here.
+      const list = mode === "cards" ? (shown?.cards ?? []) : [];
       const cells = arrange(legend, lines, list.map(({ index }) => index), (index) => {
         const { mark, token, label } = list.find((card) => card.index === index);
         const entry = element("span", "legend-entry");
@@ -2063,10 +2108,13 @@
         entry.addEventListener("mouseleave", () => setHighlight(null));
         return { el: entry, amount };
       });
-      list.forEach((card, place) => write(cells[place].amount, card.text));
+      list.forEach(({ text: told, title }, place) => {
+        write(cells[place].amount, told);
+        cells[place].el.title = title;
+      });
       hint.hidden = mode === "cards" || !shown?.known;
       legend.hidden = !hint.hidden;
-      apart.hidden = !shown?.apart;
+      apart.hidden = list.length === 0 || !shown.apart;
       drawEnergyNote();
     }
 
@@ -2223,6 +2271,7 @@
       drawPlaces();
       drawLook();
       drawEvents();
+      if (energyDue()) void askEnergy();
       ui.view.scrollTop = series === null ? ui.scrollTop : 0;
       resize();
       if (focus) entry.enlarge.focus();
@@ -2310,7 +2359,7 @@
       runsTimer = null;
       if (eventsTimer !== null) clearTimer(eventsTimer);
       eventsTimer = null;
-      for (const request of [summaryRequest, historyRequest, runsRequest, eventsRequest, quietRequest]) request.drop();
+      for (const request of [summaryRequest, historyRequest, runsRequest, eventsRequest, energyRequest, quietRequest]) request.drop();
       if (!ui) return;
       const { panels, topObserver } = ui;
       topObserver?.disconnect();

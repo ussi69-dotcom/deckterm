@@ -484,6 +484,52 @@ export type HostEvents = {
   holdersUnread: Array<{ fromS: number; toS: number }>;
 };
 
+/**
+ * The energy of a stretch of time over one line of power, worked out from the
+ * monitor's own history as a run's is (HostRunUsage.energyWh).
+ */
+export type HostEnergyFigure = {
+  /**
+   * In watt-hours: the mean power times the length of the stretch when whole, else
+   * times coveredS alone, which is what was read. Null when nothing was read, never 0.
+   */
+  energyWh: number | null;
+  /** The seconds of the stretch the history has power figures for. */
+  coveredS: number;
+  /** At least 90 % of the stretch was read, so the figure stands for all of it. */
+  whole: boolean;
+};
+
+/**
+ * The same of the whole range, by the same rule and not by adding up the figures of
+ * the stretches: coveredS and lengthS are the sums of theirs, energyWh the mean over
+ * all that was read, times lengthS when whole, else times coveredS.
+ */
+export type HostEnergyTotal = HostEnergyFigure & { lengthS: number };
+
+/**
+ * GET /api/host/energy?edges=1800000000,1800003600&cards=0,1: the energy between
+ * each two neighbouring edges. "all" is the server's own line of all cards, so a
+ * card that was not asked for, or is gone by now, is in it too, for as long as it
+ * was read. cards: those that were asked for, in that order.
+ */
+export type HostEnergy = {
+  /** When this was worked out: seconds since the epoch. */
+  atS: number;
+  /**
+   * One per two edges, cut at the newest sample of the cards, or at atS when that is
+   * two sampling intervals old or older; one that begins later is empty (fromS = toS).
+   */
+  stretches: Array<{
+    fromS: number;
+    toS: number;
+    all: HostEnergyFigure;
+    cards: Array<{ index: number } & HostEnergyFigure>;
+  }>;
+  all: HostEnergyTotal;
+  cards: Array<{ index: number } & HostEnergyTotal>;
+};
+
 /** What a series measures; the page picks the unit and the wording from it. */
 export type HostSeriesKind =
   | "percent"

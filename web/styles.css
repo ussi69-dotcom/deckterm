@@ -5184,8 +5184,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* The range before, until the new one is here. */
-.host-monitor-view[data-waiting="true"] .host-monitor-panel[data-series="gpus.energy"] > :is(.host-monitor-energy-row, .host-monitor-energy-note, .host-monitor-legend, .host-monitor-energy-apart),
-.host-monitor-view[data-waiting="true"] .host-monitor-panel[data-series="gpus.energy"] .host-monitor-panel-value {
+.host-monitor-panel[data-waiting="true"] > :is(.host-monitor-energy-row, .host-monitor-energy-note, .host-monitor-legend, .host-monitor-energy-apart),
+.host-monitor-panel[data-waiting="true"] .host-monitor-panel-value {
   opacity: 0.4;
 }
 

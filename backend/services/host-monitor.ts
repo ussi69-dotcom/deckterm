@@ -61,6 +61,7 @@ import {
   PRUNE_BATCH_ROWS,
   createHostMonitorStore,
   type HostMonitorStore,
+  type StretchFigures,
 } from "./host-monitor-store";
 import {
   createSyntheticGpuProvider,
@@ -74,6 +75,9 @@ import { createHostWatch, type HostWatch } from "./host-monitor-watch";
 import type {
   GpuProvider,
   GpuReading,
+  HostEnergy,
+  HostEnergyFigure,
+  HostEnergyTotal,
   HostEngineFigures,
   HostConcernKind,
   HostEvents,
@@ -114,6 +118,11 @@ export type HostMonitor = {
   runs(rangeS: number): HostRuns;
   /** What needed a look when, and when runs began and ended. */
   events(rangeS: number): HostEvents;
+  /**
+   * The energy between each two neighbouring edges (seconds, ascending), of all
+   * cards and of the given ones. Arithmetic over the history: nothing is read for it.
+   */
+  energy(edges: number[], cards: number[]): HostEnergy;
   /**
    * Resolves when the reader has ended (or runs again), at the latest after
    * stopWaitMs; quietState says how far it came.
@@ -403,16 +412,26 @@ export function hostSeriesInfo(key: string, latest: Latest): HostSeriesInfo {
 }
 
 /**
- * From this share of a run on, a card counts as covered for all of it: a real
+ * From this share of a stretch on, a line counts as read for all of it: a real
  * reader's samples come a little further apart than the interval they stand for,
- * and its energy would always come out too low.
+ * and the energy would always come out too low. For runs and for GET /api/host/energy.
  */
 const COVERED_PERCENT = 90;
+/** What was read of a line in a stretch. */
+type Read = Pick<StretchFigures, "avg" | "coveredS">;
+/** Decided in whole seconds, as coveredS is told. */
+const isWhole = (coveredS: number, lengthS: number) =>
+  Math.floor(coveredS) * 100 >= lengthS * COVERED_PERCENT;
+/** What a line of power makes in a stretch: for all of it when whole, else for what was read. */
+const wattHours = ({ avg, coveredS }: Read, lengthS: number) =>
+  (avg * (isWhole(coveredS, lengthS) ? lengthS : coveredS)) / 3600;
+/** Two decimals are finer than any figure of the cards. */
+const tidy = (value: number | null) => (value === null ? null : Math.round(value * 100) / 100);
 
 /**
  * What the cards of a run did between two moments, and how fast the engine on
  * enginePort wrote meanwhile, from the history. The cards' figures are their
- * own, whoever else held them. Two decimals are finer than any of them.
+ * own, whoever else held them.
  */
 export function hostRunUsage(
   store: Pick<HostMonitorStore, "figuresIn">,
@@ -430,28 +449,76 @@ export function hostRunUsage(
     toS,
   );
   const known = (figure: string) => keysOf(figure).flatMap((key) => found.get(key) ?? []);
-  const tidy = (value: number | null) => (value === null ? null : Math.round(value * 100) / 100);
 
   const util = known("util");
   const power = known("power");
   const temp = known("temp");
   const tokens = enginePort === null ? undefined : found.get(tokensKey);
   const lengthS = Math.max(0, toS - fromS);
-  // Decided in whole seconds, as coveredS is told: under this share of the length
-  // it says that the energy of some card is not all there.
-  const poweredS = (coveredS: number) =>
-    Math.floor(coveredS) * 100 >= lengthS * COVERED_PERCENT ? lengthS : coveredS;
-  // The least-covered card, by the power, which the energy is made of.
+  // The least-covered card, by the power, which the energy is made of: under nine
+  // tenths of the length it says that the energy of some card is not all there.
   const powerCoverS = keysOf("power").map((key) => found.get(key)?.coveredS ?? 0);
   const busyS = sumOf(util.map(({ avg, coveredS }) => avg * coveredS));
   return {
     utilPercent: tidy(busyS === null ? null : busyS / sumOf(util.map((card) => card.coveredS))!),
     powerW: tidy(sumOf(power.map(({ avg }) => avg))),
-    energyWh: tidy(sumOf(power.map(({ avg, coveredS }) => (avg * poweredS(coveredS)) / 3600))),
+    energyWh: tidy(sumOf(power.map((line) => wattHours(line, lengthS)))),
     hottestC: temp.length === 0 ? null : Math.max(...temp.map(({ max }) => max)),
     coveredS: own.length === 0 ? 0 : Math.floor(Math.min(...powerCoverS)),
     lengthS,
     tokensOutPerS: tidy(tokens?.avg ?? null),
+  };
+}
+
+/**
+ * The energy between each two neighbouring edges, of all cards together and of
+ * those asked for, from the history. atS: now. untilS: no stretch goes on beyond
+ * it; earlier than now while the next sample is not due yet.
+ */
+export function hostEnergy(
+  store: Pick<HostMonitorStore, "figuresIn">,
+  edges: number[],
+  cards: number[],
+  atS: number,
+  untilS = atS,
+): HostEnergy {
+  const lines = ["gpus.power", ...cards.map((index) => `gpu.${index}.power`)];
+  const spans = edges.slice(1).map((edgeS, i) => {
+    const fromS = edges[i]!;
+    const toS = Math.max(fromS, Math.min(edgeS, untilS));
+    return { fromS, toS, found: store.figuresIn(lines, fromS, toS, untilS) };
+  });
+  const lengthS = spans.reduce((sum, { fromS, toS }) => sum + toS - fromS, 0);
+  const figureOf = (line: Read | undefined, ofS: number): HostEnergyFigure =>
+    line
+      ? {
+          energyWh: tidy(wattHours(line, ofS)),
+          coveredS: Math.floor(line.coveredS),
+          whole: isWhole(line.coveredS, ofS),
+        }
+      : { energyWh: null, coveredS: 0, whole: false };
+  // The range by the same rule as one stretch: its mean is over what was read of it.
+  const totalOf = (key: string): HostEnergyTotal => {
+    const parts = spans.flatMap(({ found }) => found.get(key) ?? []);
+    const coveredS = parts.reduce((sum, part) => sum + part.coveredS, 0);
+    const wattSeconds = parts.reduce((sum, part) => sum + part.avg * part.coveredS, 0);
+    const line = coveredS > 0 ? { avg: wattSeconds / coveredS, coveredS } : undefined;
+    return { ...figureOf(line, lengthS), lengthS };
+  };
+  const [allKey, ...cardKeys] = lines as [string, ...string[]];
+  return {
+    atS,
+    stretches: spans.map(({ fromS, toS, found }) => ({
+      fromS,
+      toS,
+      all: figureOf(found.get(allKey), toS - fromS),
+      cards: cards.map((index, place) => ({
+        index,
+        ...figureOf(found.get(cardKeys[place]!), toS - fromS),
+      })),
+    })),
+    all: totalOf(allKey),
+    cards: cards.map((index, place) => ({ index, ...totalOf(cardKeys[place]!) })),
   };
 }
 
@@ -473,6 +540,43 @@ export function parseHostHistoryQuery(
   const range = parseHostRangeS(rangeS);
   if (range === null) return { ok: false, error: "invalid_range" };
   return { ok: true, keys: [...new Set(list)], rangeS: range };
+}
+
+const DAY_S = 86_400;
+/** 30 days by the calendar have an hour more when the clock is set back in them. */
+const MAX_ENERGY_SPAN_S = 31 * DAY_S + 3_600;
+/** What the history keeps and a day, for a page whose clock is not the server's. */
+const MAX_ENERGY_AGE_S = 31 * DAY_S;
+
+/** Checks the query of GET /api/host/energy; nowS: the server's own time. */
+export function parseHostEnergyQuery(
+  edges: string | undefined,
+  cards: string | undefined,
+  nowS: number,
+): { ok: true; edges: number[]; cards: number[] } | { ok: false; error: string } {
+  const edgeTexts = (edges ?? "").split(",");
+  const seconds = edgeTexts.map(Number);
+  const [firstS, lastS] = [seconds[0]!, seconds.at(-1)!];
+  if (
+    edgeTexts.length < 2 ||
+    edgeTexts.length > 64 ||
+    !edgeTexts.every((edge) => /^\d{1,11}$/.test(edge)) ||
+    !seconds.every((edgeS, i) => i === 0 || edgeS > seconds[i - 1]!) ||
+    lastS - firstS > MAX_ENERGY_SPAN_S ||
+    firstS < nowS - MAX_ENERGY_AGE_S
+  ) {
+    return { ok: false, error: "invalid_edges" };
+  }
+  const cardTexts = cards ? cards.split(",") : [];
+  const indexes = cardTexts.map(Number);
+  if (
+    cardTexts.length > 32 ||
+    !cardTexts.every((card) => /^\d{1,3}$/.test(card)) ||
+    new Set(indexes).size < indexes.length
+  ) {
+    return { ok: false, error: "invalid_cards" };
+  }
+  return { ok: true, edges: seconds, cards: indexes };
 }
 
 /**
@@ -1213,6 +1317,19 @@ export function createHostMonitor({
         runsRecord?.unreadIn(answer.fromS, answer.toS),
       );
       return { ...answer, holdersUnread: unread ?? [whole] };
+    },
+
+    energy(edges, cards) {
+      const atMs = now();
+      // Up to the newest sample while the next one is not overdue: the seconds since
+      // then are not missing. After a pause or a silence it is now.
+      const sampled = gpusAtMs !== null && gpusAtMs <= atMs && atMs - gpusAtMs < 2 * intervalMs;
+      const [atS, untilS] = [atMs, sampled ? gpusAtMs! : atMs].map((ms) => Math.floor(ms / 1000)) as [number, number];
+      return (
+        attempt("the energy could not be read", () => store && hostEnergy(store, edges, cards, atS, untilS)) ??
+        // Without the history nothing is known of any stretch.
+        hostEnergy({ figuresIn: () => new Map() }, edges, cards, atS, untilS)
+      );
     },
 
     async setQuiet(quiet) {

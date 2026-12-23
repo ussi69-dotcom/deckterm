@@ -172,12 +172,42 @@ class FakeElement {
 
 const range = (count, fn) => Array.from({ length: count }, (_, i) => fn(i));
 
+// The server's answer to edges and cards. watts(fromS), read(fromS, toS): the power of
+// all cards in the stretch that begins then, and how many seconds of it were read; cards:
+// the power of one that is asked for, read as long as the rest.
+function energyOf({ watts = () => 200, read = (fromS, toS) => toS - fromS, card: ofCard = () => 100 } = {}) {
+  const figure = (power, coveredS, lengthS) => {
+    const whole = coveredS > 0 && coveredS * 100 >= lengthS * 90;
+    const energyWh = coveredS > 0 ? Math.round((power * (whole ? lengthS : coveredS)) / 36) / 100 : null;
+    return { energyWh, coveredS, whole };
+  };
+  return (edges, cards) => {
+    const spans = edges.slice(1).map((toS, i) => ({ fromS: edges[i], toS, coveredS: read(edges[i], toS) }));
+    const coveredS = spans.reduce((sum, span) => sum + span.coveredS, 0);
+    const lengthS = edges.at(-1) - edges[0];
+    const mean = spans.reduce((sum, span) => sum + watts(span.fromS) * span.coveredS, 0) / Math.max(1, coveredS);
+    return reply(200, {
+      atS: edges.at(-1),
+      stretches: spans.map(({ fromS, toS, coveredS: own }) => ({
+        fromS,
+        toS,
+        all: figure(watts(fromS), own, toS - fromS),
+        cards: cards.map((index) => ({ index, ...figure(ofCard(index), own, toS - fromS) })),
+      })),
+      all: { ...figure(mean, coveredS, lengthS), lengthS },
+      cards: cards.map((index) => ({ index, ...figure(ofCard(index), coveredS, lengthS), lengthS })),
+    });
+  };
+}
+
 // summaries, quietReplies: taken in order, the last one repeats; each may be a
 // function, an Error or a promise. Time moves only by advance().
 // runs(rangeS, count): the answer to a request for the runs; without it the view
 // is given no way to ask for them.
 // events(rangeS, count): the same for what happened.
-function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, events = null } = {}) {
+// energy(edges, cards, count): the answer about the energy, by default 100 W on each of
+// two cards, all of it read; null: no way to ask for it.
+function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, events = null, energy = energyOf() } = {}) {
   const state = {
     nowMs: START_MS + 3000,
     hidden: false,
@@ -188,6 +218,8 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     runSignals: [],
     askedEvents: [],
     eventSignals: [],
+    askedEnergy: [],
+    energySignals: [],
     quiet: [],
     charts: [],
     states: [],
@@ -203,8 +235,7 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
   const historyFor = (keys) => ({
     t: [START_MS / 1000 - 12, START_MS / 1000 - 6, START_MS / 1000],
     stepS: 6,
-    // The server's line of all cards is the sum of the two.
-    series: keys.map((key) => ({ key, avg: key === "gpus.power" ? [2, 4, 6] : [1, 2, 3] })),
+    series: keys.map((key) => ({ key, avg: [1, 2, 3] })),
   });
   let nextTimer = 0;
   const view = createHostMonitorView({
@@ -232,6 +263,13 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
         state.eventSignals.push(signal);
         state.askedEvents.push(rangeS);
         return events(rangeS, state.askedEvents.length);
+      }),
+    fetchEnergy:
+      energy &&
+      (async (edges, cards, { signal } = {}) => {
+        state.energySignals.push(signal);
+        state.askedEnergy.push({ edges, cards });
+        return energy(edges, cards, state.askedEnergy.length);
       }),
     postQuiet: async (quiet) => {
       state.quiet.push(quiet);
@@ -298,19 +336,13 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
 const SERVER_KEYS = ["host.cpu", "host.mem", "host.load"];
 const cardKeys = (...cards) =>
   ["util", "mem", "temp", "power"].flatMap((figure) => cards.map((index) => `gpu.${index}.${figure}`));
-// With a line per card: those of the energy come first, the server's own among them.
-const linesOf = (...cards) => [
-  ...cards.map((index) => `gpu.${index}.power`),
-  "gpus.power",
-  ...cardKeys(...cards).filter((key) => !key.endsWith(".power")),
-];
 
 describe("asking the server", () => {
   test("the summary first, then 15 minutes of history for the cards it names", async () => {
     const { state, open } = harness();
     await open();
     expect(state.summaries).toBe(1);
-    expect(state.asked).toEqual([[900, [...linesOf(0, 1), ...SERVER_KEYS]]]);
+    expect(state.asked).toEqual([[900, [...cardKeys(0, 1), ...SERVER_KEYS]]]);
   });
 
   test("both again every sample interval, one request at a time", async () => {
@@ -361,7 +393,7 @@ describe("asking the server", () => {
   test("eight cards make three requests", async () => {
     const { state, open } = harness({ summaries: [reply(200, answer({ gpus: range(8, (i) => card(i)) }))] });
     await open();
-    expect(state.asked.map(([, keys]) => keys.length)).toEqual([16, 16, 4]);
+    expect(state.asked.map(([, keys]) => keys.length)).toEqual([16, 16, 3]);
   });
 
   test("a hidden page asks nothing, and at once what is due when it is seen again", async () => {
@@ -541,14 +573,13 @@ describe("cards, summary and one card", () => {
     await click(all("tile")[1]);
     expect(pressed()).toEqual(["false", "true"]);
     expect(one("mode").value).toBe("1");
-    // The energy of all cards takes one line more.
-    expect(state.asked).toEqual([[900, ["gpus.power", ...cardKeys(1), ...SERVER_KEYS]]]);
+    expect(state.asked).toEqual([[900, [...cardKeys(1), ...SERVER_KEYS]]]);
     expect(chartOf("gpus.temp").inputs.at(-1).series.map((line) => line.key)).toEqual(["gpu.1.temp"]);
     expect(chartOf("host.cpu").inputs.at(-1).series.map((line) => line.key)).toEqual(["host.cpu"]);
     await click(all("tile")[1]);
     expect(pressed()).toEqual(["false", "false"]);
     expect(one("mode").value).toBe("cards");
-    expect(state.asked.at(-1)).toEqual([900, [...linesOf(0, 1), ...SERVER_KEYS]]);
+    expect(state.asked.at(-1)).toEqual([900, [...cardKeys(0, 1), ...SERVER_KEYS]]);
   });
 
   test("the choice above the charts does the same, and offers one line for all cards", async () => {
@@ -564,7 +595,7 @@ describe("cards, summary and one card", () => {
     select.value = "summary";
     select.fire("change");
     await settle();
-    expect(state.asked.at(-1)[1]).toEqual(["gpus.power", "gpus.util", "gpus.mem", "gpus.temp", ...SERVER_KEYS]);
+    expect(state.asked.at(-1)[1]).toEqual(["gpus.util", "gpus.mem", "gpus.temp", "gpus.power", ...SERVER_KEYS]);
     expect(chartOf("gpus.util").inputs.at(-1).series.map((line) => line.key)).toEqual(["gpus.util"]);
     select.value = "0";
     select.fire("change");
@@ -2141,7 +2172,7 @@ describe("the quiet switch", () => {
     const h = await pauseWith(done());
     expect(h.one("state-text").textContent).toBe("GPU sampling paused");
     expect(h.busy()).toEqual(["n/a", "n/a"]);
-    expect(h.values()).toEqual(["n/a", "n/a", "n/a", "n/a", "Total 0.1 Wh", "32%", "42 / 128 GiB", "3.24"]);
+    expect(h.values()).toEqual(["n/a", "n/a", "n/a", "n/a", "Total 47 Wh", "32%", "42 / 128 GiB", "3.24"]);
     expect(h.all("tile-note")[0].textContent).toMatch(/^Last reading \d\d:\d\d:\d\d$/);
     // What stays true without a reading stays.
     expect(h.all("tile")[0].getAttribute("aria-label")).toContain("memory n/a / 48 GiB");
@@ -2513,7 +2544,9 @@ describe("states", () => {
       expect(inputs.at(-1).series.flatMap(({ values }) => values).every((value) => value === null)).toBe(true);
     }
     expect(new Set(chartNotes(h))).toEqual(new Set(["The history could not be read. Trying again."]));
-    expect(new Set(h.all("legend-value").map((el) => el.textContent))).toEqual(new Set(["n/a"]));
+    // The energy has an answer of its own.
+    const ofCharts = h.all("panel").filter((el) => el.dataset.series !== "gpus.energy");
+    expect(new Set(ofCharts.flatMap((el) => el.find("host-monitor-legend-value")).map((el) => el.textContent))).toEqual(new Set(["n/a"]));
     expect(h.one("resolution").textContent).toBe("2 min averages");
     expect(h.one("view").dataset.waiting).toBe("false");
     // The empty charts have no moment to point at.
@@ -2575,11 +2608,11 @@ describe("states", () => {
     await h.advance(5000);
     expect(h.state.asked.length).toBe(2);
     expect(chartNotes(h)).toEqual(noData);
-    // Other lines have no answer yet; that of all cards' power was asked for before.
+    // Other lines have no answer yet.
     h.one("mode").value = "summary";
     h.one("mode").fire("change");
     await settle();
-    expect(chartNotes(h)).toEqual([...Array(3).fill("Loading"), "No data in this range", "", "", ""]);
+    expect(chartNotes(h)).toEqual([...Array(4).fill("Loading"), "", "", ""]);
   });
 
   test("a screen reader hears a change of state, not every reading", async () => {
@@ -2682,7 +2715,7 @@ describe("the engines' own figures", () => {
       expect(lines(page)).toEqual([null, null]);
       expect(page.all("holder-head").find((el) => el.dataset.part === "engine").hidden).toBe(true);
       expect([page.all("panel").length, page.state.charts.length, page.panel(PANEL)]).toEqual([8, 7, undefined]);
-      expect(page.state.asked).toEqual([[900, [...linesOf(0, 1), ...SERVER_KEYS]]]);
+      expect(page.state.asked).toEqual([[900, [...cardKeys(0, 1), ...SERVER_KEYS]]]);
     }
   });
 
@@ -2694,7 +2727,7 @@ describe("the engines' own figures", () => {
         "gpus.util", "gpus.mem", "gpus.temp", "gpus.power", "gpus.energy", PANEL,
       ]);
       expect(page.state.asked).toEqual([
-        [900, [...linesOf(0, 1), ...SERVER_KEYS, "engine.8000.out", "engine.8001.out"]],
+        [900, [...cardKeys(0, 1), ...SERVER_KEYS, "engine.8000.out", "engine.8001.out"]],
       ]);
       expect(labels(page)).toEqual(["vLLM · example-model-70b", "llama.cpp · small.gguf"]);
       expect(page.chartOf(PANEL).inputs.at(-1).series.map(({ color }) => color)).toEqual(["--chart-gpu-1", "--chart-gpu-0"]);
@@ -2725,7 +2758,7 @@ describe("the engines' own figures", () => {
       page.all("tile")[0].fire("mouseenter");
       expect(page.chartOf(PANEL).highlights).toEqual([]);
       await page.click(page.all("tile")[0]);
-      expect(page.state.asked.at(-1)[1]).toEqual(["gpus.power", ...cardKeys(0), ...SERVER_KEYS, "engine.8000.out"]);
+      expect(page.state.asked.at(-1)[1]).toEqual([...cardKeys(0), ...SERVER_KEYS, "engine.8000.out"]);
       expect(labels(page)).toEqual(["vLLM · example-model-70b"]);
       expect(valueOf(page)).toBe("150 tokens/s");
     });
@@ -2938,7 +2971,7 @@ describe("the disks and the network", () => {
       "host.cpu", "host.mem", "host.load", SPACE, "host.disk", "host.net",
     ]);
     expect(page.state.asked.flatMap(([, keys]) => keys)).toEqual([
-      ...linesOf(0, 1), ...SERVER_KEYS, "host.vol.root.fill", "host.vol.data.fill", ...FLOW_KEYS,
+      ...cardKeys(0, 1), ...SERVER_KEYS, "host.vol.root.fill", "host.vol.data.fill", ...FLOW_KEYS,
     ]);
     expect([SPACE, "host.disk", "host.net"].map((series) => valueOf(page, series))).toEqual([
       "Fullest 71% · /data", "Total 2 KiB/s", "n/a",
@@ -2967,7 +3000,7 @@ describe("the disks and the network", () => {
     await page.open();
     expect(page.all("panel").length).toBe(8);
     expect(page.one("extra-panels").hidden).toBe(true);
-    expect(page.state.asked).toEqual([[900, [...linesOf(0, 1), ...SERVER_KEYS]]]);
+    expect(page.state.asked).toEqual([[900, [...cardKeys(0, 1), ...SERVER_KEYS]]]);
   });
 
   test("a volume that comes gets its line, one that goes loses it", async () => {
@@ -3315,43 +3348,204 @@ describe("who uses the server", () => {
 describe("energy over time", () => {
   const PLACE = "gpus.energy";
   const END_S = START_MS / 1000;
-  // Every card at 300 W: on the 24 hours a step of two minutes, on the 7 days of a
-  // quarter of an hour, the last one just begun. The server's line is their sum.
-  const steady = (watts = () => 300, all = null) => (keys, rangeS) => {
-    const both = all ?? ((atS) => {
-      const known = [0, 1].map((index) => watts(`gpu.${index}.power`, atS)).filter((value) => value !== null);
-      return known.length ? known.reduce((a, b) => a + b, 0) : null;
-    });
-    const stepS = { 86_400: 120, 604_800: 900 }[rangeS] ?? 6;
-    const count = rangeS / stepS;
-    const t = range(count, (i) => END_S - (count - 1 - i) * stepS);
-    return reply(200, { t, stepS, series: keys.map((key) => ({ key, avg: t.map((atS) => (key === "gpus.power" ? both(atS) : watts(key, atS))) })) });
-  };
   // Words where the panel or a part of it is missing, so that a test says which.
   const textsOf = (page, name) => page.panel(PLACE)?.find("host-monitor-" + name).map((el) => el.textContent) ?? [PLACE + " is missing"];
   const valueOf = (page) => textsOf(page, "panel-value")[0];
   const bars = (page) => page.panel(PLACE)?.find("host-monitor-energy-bar") ?? [];
   const names = (page) => bars(page).map((el) => el.getAttribute("aria-label"));
   const noteOf = (page) => textsOf(page, "energy-note")[0];
+  const NO_BARS = "Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.";
+  const FAILED = "The energy could not be read. Trying again.";
   const day = async (options) => {
-    const page = harness({ history: steady(), ...options });
+    const page = harness(options);
     await page.open();
     await page.click(page.rangeButton("24 h"));
     return page;
   };
+  const choose = async (page, mode) => {
+    page.one("mode").value = mode;
+    page.one("mode").fire("change");
+    await settle();
+  };
+
+  describe("the request", () => {
+    test("once the cards are known: the edges of the range and each card", async () => {
+      const waiting = harness({ summaries: [new Promise(() => {})] });
+      await waiting.open();
+      expect(waiting.state.askedEnergy).toEqual([]);
+      const page = harness();
+      await page.open();
+      // 15 minutes up to now, from the next full minute on.
+      expect(page.state.askedEnergy).toEqual([{ edges: [END_S - 840, END_S + 3], cards: [0, 1] }]);
+      // The history has no line for it.
+      expect(page.state.asked).toEqual([[900, [...cardKeys(0, 1), ...SERVER_KEYS]]]);
+      await page.click(page.rangeButton("24 h"));
+      const { edges } = page.state.askedEnergy.at(-1);
+      expect([page.state.askedEnergy.length, edges.length, edges[0], edges.at(-1)]).toEqual([2, 26, END_S - 85_500, END_S + 3]);
+    });
+
+    test("a range without bars with every refresh of the history, one with bars every 30 seconds", async () => {
+      const page = harness();
+      await page.open();
+      const askedIn = async (ms) => {
+        const before = page.state.askedEnergy.length;
+        await page.advance(ms);
+        return page.state.askedEnergy.length - before;
+      };
+      expect(await askedIn(15_000)).toBe(3);
+      await page.click(page.rangeButton("6 h"));
+      expect([await askedIn(55_000), await askedIn(5000)]).toEqual([0, 1]);
+      for (const label of ["24 h", "7 d", "30 d"]) {
+        await page.click(page.rangeButton(label));
+        expect([await askedIn(25_000), await askedIn(5000), await askedIn(60_000)]).toEqual([0, 1, 2]);
+      }
+      // Rarer samples do not make it more often than that.
+      const slow = harness({ summaries: [reply(200, answer({ intervalMs: 20_000 }))] });
+      await slow.open();
+      await slow.click(slow.rangeButton("7 d"));
+      const before = slow.state.askedEnergy.length;
+      await slow.advance(120_000);
+      expect(slow.state.askedEnergy.length - before).toBe(3);
+    });
+
+    test("at once for another choice of cards and for a card that is new, not between two that ask for the same", async () => {
+      const page = harness({ summaries: [reply(200, answer()), reply(200, answer({ gpus: [card(0), card(1), card(2)] }))] });
+      await page.open();
+      await page.click(page.rangeButton("24 h"));
+      const asked = () => page.state.askedEnergy.splice(0).map(({ cards }) => cards);
+      asked();
+      await choose(page, "summary");
+      await choose(page, "1");
+      expect(asked()).toEqual([[]]);
+      await choose(page, "cards");
+      expect(asked()).toEqual([[0, 1]]);
+      await page.advance(5000);
+      expect(asked()).toEqual([[0, 1, 2]]);
+    });
+
+    test("never behind a closed Monitor, a hidden page or an enlarged chart", async () => {
+      const page = harness();
+      await page.open();
+      const quiet = async () => {
+        const before = page.state.askedEnergy.length;
+        await page.advance(60_000);
+        return page.state.askedEnergy.length - before;
+      };
+      const enlarge = () => page.panel("gpus.util").find("host-monitor-enlarge")[0];
+      await page.click(enlarge());
+      expect([page.panel(PLACE).hidden, await quiet()]).toEqual([true, 0]);
+      const before = page.state.askedEnergy.length;
+      await page.click(enlarge());
+      expect([page.panel(PLACE).hidden, page.state.askedEnergy.length - before]).toEqual([false, 1]);
+      page.state.hidden = true;
+      expect(await quiet()).toBe(0);
+      page.state.hidden = false;
+      page.view.wake();
+      await settle();
+      expect(page.state.askedEnergy.length - before).toBe(2);
+      page.view.close();
+      expect(await quiet()).toBe(0);
+      const none = harness({ summaries: [reply(200, answer({ provider: "none", gpus: [], atMs: null }))] });
+      await none.open();
+      await none.advance(60_000);
+      expect([none.panel(PLACE).hidden, none.state.askedEnergy]).toEqual([true, []]);
+    });
+
+    test("an answer to an older question is dropped", async () => {
+      const waiting = [];
+      const page = harness({ energy: (edges, cards) => new Promise((resolve) => waiting.push(() => resolve(energyOf()(edges, cards)))) });
+      await page.open();
+      await page.click(page.rangeButton("24 h"));
+      expect([waiting.length, page.state.energySignals[0].aborted]).toEqual([2, true]);
+      waiting[0]();
+      await settle();
+      expect([valueOf(page), noteOf(page)]).toEqual(["n/a", "Loading"]);
+      waiting[1]();
+      await settle();
+      expect([valueOf(page), bars(page).length]).toEqual(["Total 4.75 kWh", 25]);
+      // One that comes after the Monitor was closed changes nothing.
+      await page.click(page.rangeButton("7 d"));
+      page.view.close();
+      waiting[2]();
+      await settle();
+      expect(page.root.children).toEqual([]);
+    });
+
+    test("one that fails says so beside the last good figures, and is tried again", async () => {
+      let fails = false;
+      const page = harness({ energy: (...asked) => (fails ? reply(500, {}) : energyOf()(...asked)) });
+      await page.open();
+      const good = valueOf(page);
+      fails = true;
+      await page.advance(5000);
+      expect([valueOf(page), noteOf(page)]).toEqual([good, `${FAILED} ${NO_BARS}`]);
+      expect(textsOf(page, "legend-entry")).toHaveLength(2);
+      fails = false;
+      await page.advance(30_000);
+      expect(noteOf(page)).toBe(NO_BARS);
+      // From the start there is nothing to stay.
+      const never = harness({ energy: () => reply(200, { nonsense: true }) });
+      await never.open();
+      expect([valueOf(never), noteOf(never), textsOf(never, "legend-entry")]).toEqual(["n/a", FAILED, []]);
+      // The charts go on.
+      expect(never.chartOf("gpus.util").inputs.length).toBeGreaterThan(0);
+    });
+
+    test("a range that cannot be read leaves no figure of the one before", async () => {
+      const page = harness({ energy: (edges, cards) => (edges.at(-1) - edges[0] > 90_000 ? reply(500, {}) : energyOf()(edges, cards)) });
+      await page.open();
+      await page.click(page.rangeButton("24 h"));
+      expect(bars(page)).toHaveLength(25);
+      await page.click(page.rangeButton("7 d"));
+      expect([valueOf(page), bars(page).length, noteOf(page), textsOf(page, "legend-entry")]).toEqual(["n/a", 0, FAILED, []]);
+      // Back to one that can be: no word of the failure.
+      await page.click(page.rangeButton("24 h"));
+      expect([bars(page).length, noteOf(page)]).toEqual([25, "The first and the last bar are only a part of their hour."]);
+    });
+
+    test("a server without the route has no such panel and is not asked again; a refusal ends the Monitor", async () => {
+      const old = harness({ energy: () => reply(404, { error: "Not found" }) });
+      await old.open();
+      await old.advance(60_000);
+      expect([old.panel(PLACE).hidden, old.state.askedEnergy.length, old.panel("gpus.power").hidden]).toEqual([true, 1, false]);
+      const without = harness({ energy: null });
+      await without.open();
+      expect(without.panel(PLACE).hidden).toBe(true);
+      const refused = harness({ energy: () => reply(403, {}) });
+      await refused.open();
+      expect(refused.root.textContent).toBe("The Monitor is not available for this sign-in.");
+    });
+
+    test("figures of the range before stand back until the new ones are here", async () => {
+      let release = null;
+      const page = harness({
+        energy: (edges, cards, count) => (count === 2 ? new Promise((resolve) => (release = () => resolve(energyOf()(edges, cards)))) : energyOf()(edges, cards)),
+      });
+      await page.open();
+      const waits = () => page.panel(PLACE).dataset.waiting;
+      expect(waits()).toBe("false");
+      const before = valueOf(page);
+      await page.click(page.rangeButton("24 h"));
+      // The history of the new range is there already.
+      expect([waits(), valueOf(page), page.one("view").dataset.waiting]).toEqual(["true", before, "false"]);
+      release();
+      await settle();
+      expect([waits(), bars(page).length]).toEqual(["false", 25]);
+    });
+  });
 
   test("behind Power, with the total of the range and a line per card; no chart and no way to enlarge it", async () => {
-    const page = harness({ history: steady((key) => (key === "gpu.1.power" ? 100 : 300)) });
+    const page = harness({ energy: energyOf({ watts: () => 400, card: (index) => (index === 1 ? 100 : 300) }) });
     await page.open();
     expect(page.one("gpu-panels").children.map((el) => el.dataset.series).at(-1)).toBe(PLACE);
-    // 149 steps of 6 seconds, and the 3 seconds that have passed in the last.
-    expect(valueOf(page)).toBe("Total 100 Wh");
-    expect(page.panel(PLACE).getAttribute("aria-label")).toBe("Energy: Total 100 Wh");
-    expect(textsOf(page, "legend-entry")).toEqual(["●GPU 075 Wh", "■GPU 125 Wh"]);
+    // 14 minutes and 3 seconds.
+    expect(valueOf(page)).toBe("Total 94 Wh");
+    expect(page.panel(PLACE).getAttribute("aria-label")).toBe("Energy: Total 94 Wh");
+    expect(textsOf(page, "legend-entry")).toEqual(["●GPU 070 Wh", "■GPU 123 Wh"]);
     expect(page.panel(PLACE).find("host-monitor-mark").map((el) => el.style.color)).toEqual(["var(--chart-gpu-0)", "var(--chart-gpu-1)"]);
     expect(page.panel(PLACE).find("host-monitor-enlarge")).toEqual([]);
     expect(page.one("energy-row").hidden).toBe(true);
-    expect(noteOf(page)).toBe("Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.");
+    expect(noteOf(page)).toBe(NO_BARS);
     expect(textsOf(page, "sentence")[0]).toContain("estimate");
     expect(page.state.charts.length).toBe(7);
   });
@@ -3361,53 +3555,47 @@ describe("energy over time", () => {
     expect(bars(page)).toHaveLength(25);
     expect(page.one("energy-row").hidden).toBe(false);
     expect(page.one("energy-row").getAttribute("aria-label")).toBe("Energy per hour");
-    expect(names(page)[1]).toMatch(/^\d\d:00 to \d\d:00: 600 Wh$/);
-    expect(names(page)[0]).toMatch(/\(part of the hour\): 580 Wh$/);
+    expect(names(page)[1]).toMatch(/^\d\d:00 to \d\d:00: 200 Wh$/);
+    expect(names(page)[0]).toMatch(/\(part of the hour\): 150 Wh$/);
     expect(bars(page).map((el) => el.title)).toEqual(names(page));
     expect(new Set(bars(page).map((el) => el.getAttribute("role")))).toEqual(new Set(["img"]));
     const heights = page.all("energy-fill").map((el) => el.style.height);
-    expect([heights[0], heights[1]]).toEqual(["96.667%", "100%"]);
+    expect([heights[0], heights[1]]).toEqual(["75%", "100%"]);
     expect(textsOf(page, "energy-label").filter(Boolean).length).toBeGreaterThanOrEqual(4);
     expect(noteOf(page)).toBe("The first and the last bar are only a part of their hour.");
   });
 
-  test("at least, not known and zero look different without a colour", async () => {
-    // Of the second hour the first half is missing, the third is not there at all.
-    const hour = (atS) => Math.floor((atS - (END_S - 86_400)) / 3600);
-    const watts = (_key, atS) => {
-      if (hour(atS) === 2 || (hour(atS) === 1 && atS % 3600 < 1800)) return null;
-      return hour(atS) === 3 ? 0 : 300;
-    };
-    const page = await day({ history: steady(watts) });
+  // The place of the bar whose hour begins then.
+  const hour = (fromS) => Math.floor((fromS - (END_S - 86_400)) / 3600);
+
+  test("at least, not known and zero look different without a colour, and at least says how long was read", async () => {
+    // The second hour was read for half, the third not at all, and in the fourth nothing was drawn.
+    const read = (fromS, toS) => [toS - fromS, 1800, 0][hour(fromS)] ?? toS - fromS;
+    const page = await day({ energy: energyOf({ watts: (fromS) => (hour(fromS) === 3 ? 0 : 300), read }) });
     expect(bars(page).slice(0, 5).map((el) => el.dataset.state)).toEqual(["known", "least", "unknown", "known", "known"]);
-    expect(names(page).slice(1, 4).map((text) => text.split(": ")[1])).toEqual(["at least 260 Wh", "not known", "0 Wh"]);
+    expect(names(page).slice(1, 4).map((text) => text.split(": ")[1])).toEqual(["at least 150 Wh, read for 30 min of 1 h", "not known", "0 Wh"]);
     const shown = (name) => page.all(name).slice(0, 5).map((el) => !el.hidden);
     expect(shown("energy-fill")).toEqual([true, true, false, false, true]);
     expect(shown("energy-gap")).toEqual([false, false, true, false, false]);
   });
 
   test("at least nothing keeps its mark, where a known zero has none", async () => {
-    const hour = (atS) => Math.floor((atS - (END_S - 86_400)) / 3600);
-    const watts = (_key, atS) => {
-      if (hour(atS) === 1 && atS % 3600 < 1800) return null;
-      return [1, 3].includes(hour(atS)) ? 0 : 300;
-    };
-    const page = await day({ history: steady(watts) });
+    const energy = energyOf({ watts: (fromS) => ([1, 3].includes(hour(fromS)) ? 0 : 300), read: (fromS, toS) => (hour(fromS) === 1 ? 1800 : toS - fromS) });
+    const page = await day({ energy });
     const bar = (place) => [names(page)[place].split(": ")[1], bars(page)[place].dataset.state, page.all("energy-fill")[place].hidden];
-    expect(bar(1)).toEqual(["at least 0 Wh", "least", false]);
+    expect(bar(1)).toEqual(["at least 0 Wh, read for 30 min of 1 h", "least", false]);
     expect(bar(3)).toEqual(["0 Wh", "known", true]);
   });
 
-  test("a sample that has not come yet is not missing time: the view hands the server's interval on", async () => {
-    // Every 60 seconds, on the 5 minutes: no reading yet in the step that goes on.
-    const minute = (keys) => {
-      const t = range(5, (i) => END_S - 30 - (4 - i) * 61);
-      return reply(200, { t, stepS: 61, series: keys.map((key) => ({ key, avg: t.map((_, i) => (i === 4 ? null : key === "gpus.power" ? 600 : 300)) })) });
-    };
-    const page = harness({ summaries: [reply(200, answer({ intervalMs: 60_000 }))], history: minute });
+  test("a total and a card that are at least say how long was read of how long", async () => {
+    const page = harness({ energy: energyOf({ read: () => 240 }) });
     await page.open();
-    await page.click(page.rangeButton("5 min"));
-    expect(valueOf(page)).toBe("Total 41 Wh");
+    expect([valueOf(page), noteOf(page)]).toEqual(["at least 13 Wh", `Read for 4 of 14 min. ${NO_BARS}`]);
+    const titles = () => page.panel(PLACE).find("host-monitor-legend-entry").map((el) => el.title);
+    expect(titles()).toEqual(["GPU 0: at least 6.7 Wh, read for 4 of 14 min", "GPU 1: at least 6.7 Wh, read for 4 of 14 min"]);
+    const whole = harness();
+    await whole.open();
+    expect(whole.panel(PLACE).find("host-monitor-legend-entry").map((el) => el.title)).toEqual(["", ""]);
   });
 
   test("one stop for the keyboard; the arrows, Home and End go along the bars, and the text follows", async () => {
@@ -3443,30 +3631,16 @@ describe("energy over time", () => {
     expect(page.doc.activeElement).toBe(before[3]);
     await page.click(page.rangeButton("7 d"));
     expect(bars(page)).toHaveLength(8);
-    expect(names(page)[1]).toMatch(/^\w{3} \d+ \w{3}: 14\.4 kWh$/);
+    expect(names(page)[1]).toMatch(/^\w{3} \d+ \w{3}: 4\.80 kWh$/);
     expect(page.one("energy-row").getAttribute("aria-label")).toBe("Energy per day");
     // The bar with the keyboard went with its range.
     expect(page.doc.activeElement).toBe(bars(page)[0]);
     await page.click(page.rangeButton("5 min"));
     expect([bars(page).length, page.one("energy-row").hidden]).toEqual([0, true]);
     expect(page.doc.activeElement).toBe(page.panel(PLACE));
-    expect(valueOf(page)).toBe("Total 50 Wh");
+    expect(valueOf(page)).toMatch(/^Total 1\d Wh$/);
   });
 
-  test("the figures are of the moment the history came, not of every redrawing", async () => {
-    const page = await day();
-    const [last] = names(page).slice(-1);
-    await page.advance(30_000);
-    expect(names(page).at(-1)).toBe(last);
-    await page.advance(30_000);
-    expect(names(page).at(-1)).not.toBe(last);
-  });
-
-  const choose = async (page, mode) => {
-    page.one("mode").value = mode;
-    page.one("mode").fire("change");
-    await settle();
-  };
   const hintOf = (page) => page.one("energy-hint");
   // The sentence below the cards, null while it is not there to be read.
   const apartOf = (page) => {
@@ -3474,68 +3648,29 @@ describe("energy over time", () => {
     return el && !el.hidden ? el.textContent : null;
   };
 
-  test("one sentence below the cards says that they need not add up to the total, only where that is so", async () => {
-    const alike = harness({ history: steady() });
-    await alike.open();
-    expect([valueOf(alike), apartOf(alike)]).toEqual(["Total 150 Wh", null]);
-    // The second card was read for half of every step: the server's line has 450 W.
-    const page = harness({ history: steady(() => 300, () => 450) });
+  test("the total is the same whatever is chosen above the charts: the choice decides whether each card is listed", async () => {
+    // The third card is one the summary does not list.
+    const page = harness({ energy: energyOf({ watts: () => 300 }) });
     await page.open();
-    expect(valueOf(page)).toBe("at least 112 Wh");
-    expect(textsOf(page, "legend-entry")).toEqual(["●GPU 075 Wh", "■GPU 175 Wh"]);
-    expect(apartOf(page)).toBe("The cards' figures need not add up to the total: not every card was read all the time.");
-    // With no card told there is nothing to add up.
-    await choose(page, "summary");
-    expect([valueOf(page), apartOf(page)]).toEqual(["Total 112 Wh", null]);
-  });
-
-  test("with the summary or one card chosen the total is the server's, and a text says where each card is", async () => {
-    // The server's line has a third card's power, which the summary does not list.
-    const history = (keys, rangeS) => {
-      const body = steady()(keys, rangeS);
-      return { ...body, json: async () => {
-        const told = await body.json();
-        return { ...told, series: told.series.map((line) => (line.key === "gpus.power" ? { ...line, avg: line.avg.map(() => 800) } : line)) };
-      } };
-    };
-    const page = harness({ history });
-    await page.open();
-    expect([valueOf(page), hintOf(page)?.hidden]).toEqual(["at least 199 Wh", true]);
-    expect(textsOf(page, "legend-label")).toEqual(["GPU 0", "GPU 1"]);
+    const total = valueOf(page);
+    expect([total, hintOf(page).hidden, textsOf(page, "legend-label")]).toEqual(["Total 70 Wh", true, ["GPU 0", "GPU 1"]]);
+    expect(apartOf(page)).toBe(
+      "The cards' figures do not add up to the total: a card may have been read for less of the time, or the server has a card that is not listed here.",
+    );
     for (const mode of ["summary", "1"]) {
       await choose(page, mode);
-      expect([mode, valueOf(page), textsOf(page, "legend-label")]).toEqual([mode, "Total 199 Wh", []]);
+      expect([mode, valueOf(page), textsOf(page, "legend-label"), apartOf(page)]).toEqual([mode, total, [], null]);
       expect([hintOf(page).hidden, hintOf(page).textContent]).toEqual([false, 'Choose "Cards" above for each card\'s share.']);
     }
     await choose(page, "cards");
-    expect([hintOf(page).hidden, textsOf(page, "legend-label")]).toEqual([true, ["GPU 0", "GPU 1"]]);
-    // Without a figure there is nothing to share out.
-    const nothing = harness({ history: steady(() => null) });
-    await nothing.open();
-    await choose(nothing, "summary");
-    expect([valueOf(nothing), hintOf(nothing).hidden]).toEqual(["n/a", true]);
-  });
-
-  test("eight cards: whatever is chosen, at most one line more is asked for than the charts need", async () => {
-    const page = harness({ summaries: [reply(200, answer({ gpus: range(8, (i) => card(i)) }))], history: steady() });
-    await page.open();
-    const asked = () => page.state.asked.flatMap(([, keys]) => keys);
-    const all8 = range(8, (i) => i);
-    expect(asked()).toEqual([...linesOf(...all8), ...SERVER_KEYS]);
-    // In one answer with the cards' own lines, whose sum it is compared with.
-    expect(page.state.asked[0][1].slice(0, 9)).toEqual([...all8.map((i) => `gpu.${i}.power`), "gpus.power"]);
-    for (const [mode, keys] of [
-      ["summary", ["gpus.power", "gpus.util", "gpus.mem", "gpus.temp", ...SERVER_KEYS]],
-      ["5", ["gpus.power", ...cardKeys(5), ...SERVER_KEYS]],
-    ]) {
-      page.state.asked.length = 0;
-      await choose(page, mode);
-      expect(page.state.asked).toEqual([[900, keys]]);
-    }
+    expect([valueOf(page), hintOf(page).hidden, textsOf(page, "legend-label")]).toEqual([total, true, ["GPU 0", "GPU 1"]]);
+    const alike = harness();
+    await alike.open();
+    expect(apartOf(alike)).toBeNull();
   });
 
   test("a card's line in it brings that card forward in the charts", async () => {
-    const page = harness({ history: steady() });
+    const page = harness();
     await page.open();
     const last = () => ["gpus.util", "gpus.power"].map((series) => page.chartOf(series).highlights.at(-1));
     const entry = page.panel(PLACE).find("host-monitor-legend-entry")[1];
@@ -3545,41 +3680,15 @@ describe("energy over time", () => {
     expect(last()).toEqual([null, null]);
   });
 
-  test("a monitor that has just begun says that its readings are too few, not that there are none", async () => {
-    const page = await day({ history: steady((_key, atS) => (atS === END_S ? 300 : null)) });
-    expect([valueOf(page), noteOf(page)]).toEqual(["n/a", "Too few readings in this range for a figure."]);
-  });
-
   test("nothing known: n/a, and why", async () => {
-    const nothing = await day({ history: steady(() => null) });
-    expect([valueOf(nothing), noteOf(nothing), nothing.one("energy-row")?.hidden]).toEqual(["n/a", "No data in this range", true]);
-    const waiting = harness({ history: () => new Promise(() => {}) });
+    const nothing = await day({ energy: energyOf({ read: () => 0 }) });
+    expect([valueOf(nothing), noteOf(nothing), nothing.one("energy-row").hidden]).toEqual(["n/a", "No data in this range", true]);
+    // Without a figure there is nothing to share out.
+    await choose(nothing, "summary");
+    expect(hintOf(nothing).hidden).toBe(true);
+    const waiting = harness({ energy: () => new Promise(() => {}) });
     await waiting.open();
     expect([valueOf(waiting), noteOf(waiting)]).toEqual(["n/a", "Loading"]);
-    const failed = harness({ history: () => reply(500, {}) });
-    await failed.open();
-    expect([valueOf(failed), noteOf(failed)]).toEqual(["n/a", "The history could not be read. Trying again."]);
-  });
-
-  test("a range that cannot be read leaves no figure of the one before", async () => {
-    const page = await day({ history: (keys, rangeS) => (rangeS === 604_800 ? reply(500, {}) : steady()(keys, rangeS)) });
-    await page.click(page.rangeButton("7 d"));
-    expect([valueOf(page), bars(page).length]).toEqual(["n/a", 0]);
-    expect(noteOf(page)).toBe("The history could not be read. Trying again.");
-    expect(textsOf(page, "legend-entry")).toEqual([]);
-  });
-
-  test("a server without cards has no such panel, and an enlarged chart hides it", async () => {
-    const none = harness({ summaries: [reply(200, answer({ provider: "none", gpus: [], atMs: null }))] });
-    await none.open();
-    expect(none.panel(PLACE)?.hidden).toBe(true);
-    const page = harness({ history: steady() });
-    await page.open();
-    expect(page.panel(PLACE).hidden).toBe(false);
-    await page.click(page.panel("gpus.util").find("host-monitor-enlarge")[0]);
-    expect(page.panel(PLACE).hidden).toBe(true);
-    await page.click(page.panel("gpus.util").find("host-monitor-enlarge")[0]);
-    expect(page.panel(PLACE).hidden).toBe(false);
   });
 });
 

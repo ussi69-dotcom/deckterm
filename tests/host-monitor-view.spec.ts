@@ -290,11 +290,41 @@ const history = (keys: string[], rangeS: number) => {
       kind: "percent",
       top: 100,
       limit: null,
-      // The server's line of all cards' power is the sum of the four.
-      avg: t.map((_, i) => (key === "gpus.power" ? 4 : 1) * (20 + (i % 10))),
+      avg: t.map((_, i) => 20 + (i % 10)),
     })),
   };
 };
+
+// The energy between the edges: watts of all cards together, a quarter of it on each,
+// and how many seconds of the stretch were read.
+type Drawn = { watts: number; coveredS: number };
+const exampleEnergy = (edges: number[], cards: number[], drawn: (fromS: number, toS: number) => Drawn, unread: number | null) => {
+  const figure = ({ watts, coveredS }: Drawn, lengthS: number) => {
+    const whole = coveredS > 0 && coveredS * 100 >= lengthS * 90;
+    const energyWh = coveredS > 0 ? Math.round((watts * (whole ? lengthS : coveredS)) / 36) / 100 : null;
+    return { energyWh, coveredS, whole };
+  };
+  const spans = edges.slice(1).map((toS, i) => ({ fromS: edges[i], toS, ...drawn(edges[i], toS) }));
+  const lengthS = edges.at(-1)! - edges[0];
+  const coveredS = spans.reduce((sum, span) => sum + span.coveredS, 0);
+  const watts = spans.reduce((sum, span) => sum + span.watts * span.coveredS, 0) / Math.max(1, coveredS);
+  const ofCard = (index: number, all: Drawn, ofS: number) => ({
+    index,
+    ...figure({ watts: all.watts / 4, coveredS: index === unread ? 0 : all.coveredS }, ofS),
+  });
+  return {
+    atS: edges.at(-1)!,
+    stretches: spans.map((span) => ({
+      fromS: span.fromS,
+      toS: span.toS,
+      all: figure(span, span.toS - span.fromS),
+      cards: cards.map((index) => ofCard(index, span, span.toS - span.fromS)),
+    })),
+    all: { ...figure({ watts, coveredS }, lengthS), lengthS },
+    cards: cards.map((index) => ({ ...ofCard(index, { watts, coveredS }, lengthS), lengthS })),
+  };
+};
+const steadily = (fromS: number, toS: number): Drawn => ({ watts: 400, coveredS: toS - fromS });
 
 const surface = (page: Page) => page.locator("#monitor-panel");
 const surfaceWindow = (page: Page) =>
@@ -316,8 +346,11 @@ test.describe("the Monitor", () => {
   let groups: ReturnType<typeof exampleGroups> | null | undefined;
   // The history keys the server has nothing for.
   let silent: RegExp | null = null;
-  // Another power of all cards together in a step of the history, a quarter of it on each.
-  let drawn: ((step: number) => number | null) | null = null;
+  // What the cards drew between two edges; null: the energy cannot be read.
+  let drawn: ((fromS: number, toS: number) => Drawn) | null = steadily;
+  // The card whose power nobody read.
+  let unread: number | null = null;
+  let askedEnergy: { edges: number[]; cards: number[] }[] = [];
   // What a test changes in the summary's own fields.
   let cards: Partial<ReturnType<typeof summary>>;
   // The answer about the runs; null: a server without the route.
@@ -338,7 +371,9 @@ test.describe("the Monitor", () => {
     disks = null;
     groups = undefined;
     silent = null;
-    drawn = null;
+    drawn = steadily;
+    unread = null;
+    askedEnergy = [];
     cards = {};
     runs = null;
     askedRuns = [];
@@ -365,14 +400,22 @@ test.describe("the Monitor", () => {
         const rangeS = Number(query.get("rangeS"));
         asked.push({ keys, rangeS });
         const answer = history(keys, rangeS);
-        const series = answer.series.map((line) => {
-          if (silent?.test(line.key)) return { ...line, avg: line.avg.map(() => null) };
-          const power = drawn;
-          if (!power || !/^gpus?\.(\d\.)?power$/.test(line.key)) return line;
-          const share = line.key === "gpus.power" ? 1 : 4;
-          return { ...line, avg: line.avg.map((_, step) => (power(step) === null ? null : power(step)! / share)) };
-        });
+        const series = answer.series.map((line) =>
+          silent?.test(line.key) ? { ...line, avg: line.avg.map(() => null) } : line,
+        );
         return route.fulfill({ json: { ...answer, series } });
+      },
+    );
+    await page.route(
+      (url) => url.pathname === "/api/host/energy",
+      (route) => {
+        const query = new URL(route.request().url()).searchParams;
+        const numbers = (name: string) => (query.get(name) || "").split(",").filter(Boolean).map(Number);
+        const [edges, wanted] = [numbers("edges"), numbers("cards")];
+        askedEnergy.push({ edges, cards: wanted });
+        return drawn
+          ? route.fulfill({ json: exampleEnergy(edges, wanted, drawn, unread) })
+          : route.fulfill({ status: 500, json: { error: "Not now" } });
       },
     );
     await page.route(
@@ -448,9 +491,10 @@ test.describe("the Monitor", () => {
   // its own rhythm of one summary every ten seconds.
   const expectNoMoreRequests = async (page: Page) => {
     await page.waitForTimeout(200);
-    const before = { asked: asked.length, summaries };
+    const before = { asked: asked.length, energy: askedEnergy.length, summaries };
     await page.waitForTimeout(INTERVAL_MS * 4);
     expect(asked.length).toBe(before.asked);
+    expect(askedEnergy.length).toBe(before.energy);
     expect(summaries - before.summaries).toBeLessThanOrEqual(1);
   };
 
@@ -976,28 +1020,50 @@ test.describe("the Monitor", () => {
       expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
     });
 
-    test("the energy of a card nobody read is not known, and the sum is at least", async ({ page }) => {
-      silent = /^gpu\.3\.power$/;
+    test("energy that was read in part says at least and for how long; a card nobody read is not known", async ({ page }) => {
+      unread = 3;
+      drawn = (fromS, toS) => ({ watts: 400, coveredS: Math.floor((toS - fromS) / 2) });
       await open(page);
       await figure(page, "gpus.util").click();
       const energy = panel(page, "gpus.energy");
-      await expect(energy.locator(".host-monitor-panel-value")).toHaveText(/^at least \d+ Wh$/);
+      const value = energy.locator(".host-monitor-panel-value");
+      const note = energy.locator(".host-monitor-energy-note");
+      await expect(value).toHaveText(/^at least \d+ Wh$/);
+      await expect(note).toHaveText(/^Read for \d+ of \d+ min\. Choose 24 h/);
       await expect(energy.locator(".host-monitor-legend-value").last()).toHaveText("n/a");
+      await expect(energy.locator(".host-monitor-legend-entry").first()).toHaveAttribute("title", /^GPU 0: at least .* Wh, read for \d+ of \d+ min$/);
       // The server's line has the fourth card, so the cards told do not add up to it.
       const apart = energy.locator(".host-monitor-energy-apart");
-      await expect(apart).toHaveText(/^The cards' figures need not add up to the total/);
+      await expect(apart).toHaveText(/^The cards' figures do not add up to the total/);
       await expect(apart).toBeVisible();
       await surface(page).getByRole("radio", { name: "24 h" }).click();
-      await expect(energy.locator(".host-monitor-energy-bar").nth(1)).toHaveAttribute("data-state", "least");
-      silent = /^gpus?\.(\d\.)?power$/;
+      const second = energy.locator(".host-monitor-energy-bar").nth(1);
+      await expect(second).toHaveAttribute("data-state", "least");
+      await expect(second).toHaveAttribute("aria-label", /: at least 200 Wh, read for 30 min of 1 h$/);
+      drawn = () => ({ watts: 0, coveredS: 0 });
       await surface(page).getByRole("radio", { name: "7 d" }).click();
-      await expect(energy.locator(".host-monitor-energy-note")).toHaveText("No data in this range");
-      await expect(energy.locator(".host-monitor-panel-value")).toHaveText("n/a");
+      await expect(note).toHaveText("No data in this range");
+      await expect(value).toHaveText("n/a");
       await expect(energy.locator(".host-monitor-energy-row")).toBeHidden();
       await expect(apart).toBeHidden();
     });
 
-    test("the energy with the summary or one card chosen: the server's total, and where each card is", async ({ page }) => {
+    test("energy that cannot be read says so, and the last good figures of the range stay", async ({ page }) => {
+      await open(page);
+      await figure(page, "gpus.util").click();
+      const energy = panel(page, "gpus.energy");
+      const value = energy.locator(".host-monitor-panel-value");
+      const note = energy.locator(".host-monitor-energy-note");
+      await expect(value).toHaveText(/^Total \d+ Wh$/);
+      drawn = null;
+      await expect(note).toHaveText(/^The energy could not be read\. Trying again\./);
+      await expect(value).toHaveText(/^Total \d+ Wh$/);
+      await surface(page).getByRole("radio", { name: "24 h" }).click();
+      await expect(value).toHaveText("n/a");
+      await expect(note).toHaveText("The energy could not be read. Trying again.");
+    });
+
+    test("the energy with the summary or one card chosen: the same total, and where each card is", async ({ page }) => {
       await open(page);
       await figure(page, "gpus.util").click();
       const energy = panel(page, "gpus.energy");
@@ -1006,34 +1072,36 @@ test.describe("the Monitor", () => {
       await expect(energy.locator(".host-monitor-panel-value")).toHaveText(/^Total \d+ Wh$/);
       await expect(hint).toBeHidden();
       await expect(energy.locator(".host-monitor-energy-apart")).toBeHidden();
-      for (const [choice, others] of [
-        ["summary", /^gpu\.\d\.power$/],
-        ["1", /^gpu\.[023]\.power$/],
-      ] as const) {
+      for (const choice of ["summary", "1"]) {
         await mode.selectOption(choice);
         await expect(hint).toBeVisible();
         await expect(hint).toHaveText('Choose "Cards" above for each card\'s share.');
         await expect(energy.locator(".host-monitor-legend")).toBeHidden();
         await expect(energy.locator(".host-monitor-panel-value")).toHaveText(/^Total \d+ Wh$/);
-        // No line of a card that no chart shows is asked for.
-        asked = [];
-        await expect.poll(() => asked.length).toBeGreaterThan(2);
-        expect(asked.flatMap(({ keys }) => keys).filter((key) => others.test(key))).toEqual([]);
+        // No card is asked for that is not listed.
+        askedEnergy = [];
+        await expect.poll(() => askedEnergy.length).toBeGreaterThan(2);
+        expect(askedEnergy.flatMap(({ cards }) => cards)).toEqual([]);
       }
       await mode.selectOption("cards");
       await expect(hint).toBeHidden();
       await expect(energy.locator(".host-monitor-legend-label")).toHaveCount(4);
+      expect(askedEnergy.at(-1)!.cards).toEqual([0, 1, 2, 3]);
     });
 
     test("an hour of at least nothing has its mark, an hour of nothing has none", async ({ page }) => {
-      // The steps of the 24 hours are 24 minutes long. Nothing is drawn but at the
-      // end, and in the middle nothing was read.
-      drawn = (step) => (step >= 20 && step < 24 ? null : step > 50 ? 400 : 0);
+      // Nothing is drawn but in the last hours, and of some hours before only half was read.
+      const nowS = Date.now() / 1000;
+      drawn = (fromS, toS) => {
+        const ago = (nowS - fromS) / 3600;
+        const coveredS = ago > 10 && ago < 14 ? Math.floor((toS - fromS) / 2) : toS - fromS;
+        return { watts: ago < 4 ? 400 : 0, coveredS };
+      };
       await open(page);
       await figure(page, "gpus.util").click();
       await surface(page).getByRole("radio", { name: "24 h" }).click();
       const bars = panel(page, "gpus.energy").locator(".host-monitor-energy-bar");
-      const least = bars.and(page.locator('[data-state="least"][aria-label$=": at least 0 Wh"]')).first();
+      const least = bars.and(page.locator('[data-state="least"][aria-label*=": at least 0 Wh"]')).first();
       const mark = least.locator(".host-monitor-energy-fill");
       await expect(mark).toBeVisible();
       expect((await mark.boundingBox())!.height).toBeGreaterThanOrEqual(4);

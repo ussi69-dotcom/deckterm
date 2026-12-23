@@ -182,6 +182,7 @@ import { readProcessOwnerUid } from "./services/proc-owner";
 import { createCpuUsageMeter } from "./services/cpu-usage";
 import {
   createHostMonitor,
+  parseHostEnergyQuery,
   parseHostHistoryQuery,
   parseHostRangeS,
   quietNotSavedText,
@@ -13407,6 +13408,32 @@ export function createWebApp(
     const rangeS = parseHostRangeS(c.req.query("rangeS"));
     if (rangeS === null) return c.json({ error: "invalid_range" }, 400);
     return c.json(monitor.events(rangeS));
+  });
+
+  app.get("/api/host/energy", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.read",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+      });
+      return c.json(access.body, access.status);
+    }
+    const query = parseHostEnergyQuery(
+      c.req.query("edges"),
+      c.req.query("cards"),
+      Math.floor(Date.now() / 1000),
+    );
+    if (!query.ok) return c.json({ error: query.error }, 400);
+    return c.json(monitor.energy(query.edges, query.cards));
   });
 
   // The quiet switch: on, nothing queries the cards until it is flipped back.

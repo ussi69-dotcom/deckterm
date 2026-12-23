@@ -18,8 +18,10 @@ import type {
 import {
   createHostMonitor,
   createHostReader,
+  hostEnergy,
   hostRunUsage,
   hostSeriesInfo,
+  parseHostEnergyQuery,
   parseHostHistoryQuery,
   parseHostRangeS,
   quietNotSavedText,
@@ -2883,6 +2885,212 @@ describe("what the cards of a run did", () => {
   });
 });
 
+describe("the energy between edges", () => {
+  const S0 = T0 / 1000;
+  const HOUR_S = 3_600;
+  const NOTHING = { energyWh: null, coveredS: 0, whole: false };
+
+  /** A history with a sample every interval in the given seconds; its clock stands at nowS. */
+  function historyOf(nowS: number, stretches: Array<[fromS: number, toS: number, watts: Record<string, number>]>) {
+    const store = createHostMonitorStore({ dir: null, intervalMs: INTERVAL, now: () => (S0 + nowS) * 1000 });
+    for (const [fromS, toS, watts] of stretches) {
+      for (let s = fromS; s < toS; s += INTERVAL / 1000) store.record((S0 + s) * 1000, watts);
+    }
+    return store;
+  }
+  const energyOf = (store: Parameters<typeof hostEnergy>[0], edges: number[], cards: number[], nowS: number) =>
+    hostEnergy(store, edges.map((s) => S0 + s), cards, S0 + nowS);
+
+  test("reading that began late and stopped before now counts with what was read, not up to now", () => {
+    // 300 W for a quarter of an hour across the first edge, and nothing in the 50 minutes since.
+    const store = historyOf(6_900, [[3_000, 3_900, { "gpus.power": 300, "gpu.0.power": 300 }]]);
+    const figure = (energyWh: number, coveredS: number) => ({ energyWh, coveredS, whole: false });
+    expect(energyOf(store, [0, HOUR_S, 2 * HOUR_S], [0], 6_900)).toEqual({
+      atS: S0 + 6_900,
+      stretches: [
+        { fromS: S0, toS: S0 + HOUR_S, all: figure(50, 600), cards: [{ index: 0, ...figure(50, 600) }] },
+        // The second is cut at now.
+        { fromS: S0 + HOUR_S, toS: S0 + 6_900, all: figure(25, 300), cards: [{ index: 0, ...figure(25, 300) }] },
+      ],
+      all: { ...figure(75, 900), lengthS: 6_900 },
+      cards: [{ index: 0, ...figure(75, 900), lengthS: 6_900 }],
+    });
+  });
+
+  test("a pause across an edge is missing on both sides of it", () => {
+    const watts = { "gpus.power": 100 };
+    const store = historyOf(3 * HOUR_S, [[0, 3_000, watts], [6_600, 3 * HOUR_S, watts]]);
+    const { stretches, all } = energyOf(store, [0, HOUR_S, 2 * HOUR_S, 3 * HOUR_S], [], 3 * HOUR_S);
+    // A bar that is whole stands for all of its time, the sum only for what was read.
+    expect(stretches.map(({ all }) => all)).toEqual([
+      { energyWh: 83.33, coveredS: 3_000, whole: false },
+      { energyWh: 16.67, coveredS: 600, whole: false },
+      { energyWh: 100, coveredS: 3_600, whole: true },
+    ]);
+    expect(all).toEqual({ energyWh: 200, coveredS: 7_200, lengthS: 3 * HOUR_S, whole: false });
+  });
+
+  test("from nine tenths on a line stands for all of the stretch, by the rule of a run", () => {
+    const over = (coveredS: number) => {
+      const figuresIn = (keys: string[]) => new Map(keys.map((key) => [key, { avg: 100, max: 120, coveredS }]));
+      const { stretches, all } = energyOf({ figuresIn }, [0, HOUR_S], [0], HOUR_S);
+      const { index, ...card } = stretches[0]!.cards[0]!;
+      expect(index).toBe(0);
+      expect(card).toEqual(stretches[0]!.all);
+      expect(all).toEqual({ ...card, lengthS: HOUR_S });
+      expect(card.energyWh).toBe(hostRunUsage({ figuresIn }, [0], S0, S0 + HOUR_S).energyWh);
+      return [card.energyWh, card.coveredS, card.whole];
+    };
+    expect(over(3_546)).toEqual([100, 3_546, true]);
+    expect(over(3_240)).toEqual([100, 3_240, true]);
+    // Decided in whole seconds, and never rounded up.
+    expect(over(3_239.9)).toEqual([90, 3_239, false]);
+    expect(over(1_800)).toEqual([50, 1_800, false]);
+  });
+
+  describe("the sum over all stretches is a figure of the whole range, by the same rule", () => {
+    /** Stretches of one length, each at its own power and read for so many seconds. */
+    const over = (lengthS: number, parts: Array<{ avg: number; coveredS: number }>) => {
+      const figuresIn = (keys: string[], fromS: number) => {
+        const part = parts[(fromS - S0) / lengthS]!;
+        return new Map(part.coveredS === 0 ? [] : keys.map((key) => [key, { ...part, max: part.avg }]));
+      };
+      return energyOf({ figuresIn }, [...parts, null].map((_, i) => i * lengthS), [4], parts.length * lengthS);
+    };
+
+    test("twelve hours read for 54 minutes and twelve not at all: only what was read", () => {
+      const { stretches, all, cards } = over(HOUR_S, Array.from({ length: 24 }, (_, i) => ({ avg: 1_000, coveredS: i < 12 ? 3_240 : 0 })));
+      expect(stretches[0]!.all).toEqual({ energyWh: 1_000, coveredS: 3_240, whole: true });
+      const total = { energyWh: 10_800, coveredS: 12 * 3_240, lengthS: 24 * HOUR_S, whole: false };
+      expect(all).toEqual(total);
+      expect(cards).toEqual([{ index: 4, ...total }]);
+    });
+
+    test("30 days of which two were not read: it stands for all 30, at the mean of what was read", () => {
+      const day = 24 * HOUR_S;
+      const { all } = over(day, Array.from({ length: 30 }, (_, i) => ({ avg: i < 14 ? 100 : 200, coveredS: [3, 20].includes(i) ? 0 : day })));
+      // 13 days of 2.4 kWh and 15 of 4.8, and two more of their mean.
+      expect(all).toEqual({ energyWh: 110_571.43, coveredS: 28 * day, lengthS: 30 * day, whole: true });
+    });
+
+    test("nothing that is not whole says more than was read, and nothing at all is not zero", () => {
+      const seconds = [0, 1, 1_799.5, 3_239.9, 3_240, 3_600];
+      for (const a of seconds) {
+        for (const b of seconds) {
+          const parts = [{ avg: 300, coveredS: a }, { avg: 70, coveredS: b }];
+          const readWh = parts.map(({ avg, coveredS }) => (avg * coveredS) / 3_600);
+          const { stretches, all } = over(HOUR_S, parts);
+          const told = [...stretches.map((stretch) => stretch.all), all];
+          [...readWh, readWh[0]! + readWh[1]!].forEach((most, i) => {
+            const { energyWh, whole } = told[i]!;
+            if (most === 0) expect(told[i]).toMatchObject(NOTHING);
+            // Two decimals are told.
+            else if (!whole) expect(energyWh!).toBeLessThanOrEqual(most + 0.005);
+          });
+        }
+      }
+    });
+  });
+
+  test("every card by its own line; all cards by the server's, with one that nobody asked for", () => {
+    // Card 1 was read for half of the hour, card 7 is not among those asked for.
+    const store = historyOf(HOUR_S, [
+      [0, 1_800, { "gpu.0.power": 100, "gpu.1.power": 200, "gpu.7.power": 60, "gpus.power": 360 }],
+      [1_800, HOUR_S, { "gpu.0.power": 100, "gpus.power": 100 }],
+    ]);
+    const { all, cards } = energyOf(store, [0, HOUR_S], [1, 0, 5], HOUR_S);
+    expect(all).toEqual({ energyWh: 230, coveredS: 3_600, lengthS: 3_600, whole: true });
+    expect(cards).toEqual([
+      { index: 1, energyWh: 100, coveredS: 1_800, lengthS: 3_600, whole: false },
+      { index: 0, energyWh: 100, coveredS: 3_600, lengthS: 3_600, whole: true },
+      { index: 5, ...NOTHING, lengthS: 3_600 },
+    ]);
+  });
+
+  test("a real zero is zero, and a stretch that has not begun is not known and has no length", () => {
+    const store = historyOf(HOUR_S, [[0, HOUR_S, { "gpus.power": 0 }]]);
+    const { stretches, all } = energyOf(store, [0, HOUR_S, 2 * HOUR_S, 3 * HOUR_S], [2], HOUR_S);
+    expect(stretches.map(({ fromS, toS, all }) => [fromS - S0, toS - S0, all])).toEqual([
+      [0, HOUR_S, { energyWh: 0, coveredS: 3_600, whole: true }],
+      [HOUR_S, HOUR_S, NOTHING],
+      [2 * HOUR_S, 2 * HOUR_S, NOTHING],
+    ]);
+    expect(stretches[1]!.cards).toEqual([{ index: 2, ...NOTHING }]);
+    expect(all).toEqual({ energyWh: 0, coveredS: 3_600, lengthS: 3_600, whole: true });
+    // Nor is a range that is all in the time to come whole.
+    expect(energyOf(store, [2 * HOUR_S, 3 * HOUR_S], [], HOUR_S).all).toEqual({ ...NOTHING, lengthS: 0 });
+  });
+
+  test("nothing is missing because the next sample is not due: every range and every bar that ends now is whole", async () => {
+    for (let phase = 0; phase < 5; phase++) {
+      const fake = fakeProvider();
+      // A history of its own each time.
+      const h = setup({ gpuProvider: fake.provider, stateDir: mkdtempSync(join(stateDir, "phase-")) });
+      await h.monitor.start();
+      for (let s = 0; s < 380; s++) {
+        if (s % 5 === phase) fake.deliver([card(0)], h.clock.deps.now());
+        h.clock.advance(1_000);
+        const nowS = S0 + s + 1;
+        if (s < 300) continue;
+        const short = h.monitor.energy([S0, nowS], [0]);
+        expect([phase, s, short.all.whole, short.cards[0]!.whole]).toEqual([phase, s, true, true]);
+        // The newest bar began up to 80 seconds ago; before its first sample it is empty.
+        const { fromS, toS, all } = h.monitor.energy([S0, S0 + 300, nowS], []).stretches[1]!;
+        expect([phase, s, toS === fromS || all.whole]).toEqual([phase, s, true]);
+        if (s >= 305) expect(toS).toBeGreaterThan(fromS);
+      }
+      await h.monitor.stop();
+    }
+  });
+
+  test("a reader that is silent for two intervals leaves time that was not read", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    fake.deliver([card(0, { powerW: 360 })], h.clock.deps.now());
+    h.clock.advance(INTERVAL);
+    fake.deliver([card(0, { powerW: 360 })], h.clock.deps.now());
+    const ends = () => h.monitor.energy([S0, S0 + 60], []).stretches.map(({ toS, all }) => [toS - S0, all.coveredS, all.whole])[0];
+    h.clock.advance(2 * INTERVAL - 1_000);
+    expect(ends()).toEqual([5, 5, true]);
+    h.clock.advance(1_000);
+    expect(ends()).toEqual([15, 10, false]);
+    await h.monitor.stop();
+  });
+
+  test("the monitor answers from its history, the minute that goes on included", async () => {
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider });
+    await h.monitor.start();
+    const read = (ms: number) => {
+      for (let left = ms; left > 0; left -= INTERVAL) {
+        fake.deliver([card(0), card(1, { powerW: 260 })], h.clock.deps.now());
+        h.clock.advance(INTERVAL);
+      }
+    };
+    read(95_000);
+    const answer = h.monitor.energy([S0, S0 + 60, S0 + 300], [1]);
+    // The newest sample is five seconds old.
+    expect(answer.atS).toBe(S0 + 95);
+    expect(answer.stretches.map(({ toS, all, cards }) => [toS - S0, all, cards[0]!.energyWh])).toEqual([
+      [60, { energyWh: 6, coveredS: 60, whole: true }, 4.33],
+      [90, { energyWh: 3, coveredS: 30, whole: true }, 2.17],
+    ]);
+    expect(answer.all).toEqual({ energyWh: 9, coveredS: 90, lengthS: 90, whole: true });
+    // Nothing is read during a pause, and the figure does not grow with it.
+    await h.monitor.setQuiet(true);
+    h.clock.advance(120_000);
+    expect(h.monitor.energy([S0, S0 + 300], []).all).toEqual({ energyWh: 9.5, coveredS: 95, lengthS: 215, whole: false });
+    expect(h.failures).toEqual([]);
+    await h.monitor.stop();
+    // Without a history nothing is known, which is not a failure of the request.
+    expect(h.monitor.energy([S0, S0 + 60], [0])).toMatchObject({
+      stretches: [{ fromS: S0, toS: S0 + 60, all: NOTHING, cards: [{ index: 0, ...NOTHING }] }],
+      all: { ...NOTHING, lengthS: 60 },
+    });
+  });
+});
+
 describe("when something fails", () => {
   test("a reading older than three intervals is stale, the next one is not", async () => {
     const fake = fakeProvider();
@@ -3117,6 +3325,47 @@ describe("what a history request may ask", () => {
       });
     }
     expect(parseHostHistoryQuery("host.cpu", "2592000").ok).toBe(true);
+  });
+
+  describe("an energy request", () => {
+    const NOW_S = T0 / 1000;
+    const DAY_S = 86_400;
+    const parse = (edges: string | undefined, cards?: string) => parseHostEnergyQuery(edges, cards, NOW_S);
+
+    test("two to 64 ascending edges, and no card or up to 32", () => {
+      const from = NOW_S - 3_600;
+      const every = (count: number) => Array.from({ length: count }, (_, i) => from + i);
+      expect(parse(`${from},${NOW_S}`)).toEqual({ ok: true, edges: [from, NOW_S], cards: [] });
+      expect(parse(`${from},${NOW_S}`, "")).toMatchObject({ ok: true, cards: [] });
+      expect(parse(`${from},${NOW_S}`, "3,0,127")).toMatchObject({ ok: true, cards: [3, 0, 127] });
+      expect(parse(every(64).join(","))).toEqual({ ok: true, edges: every(64), cards: [] });
+      expect(parse(every(65).join(",")).ok).toBe(false);
+      const cards = (count: number) => Array.from({ length: count }, (_, i) => i).join(",");
+      expect(parse(`${from},${NOW_S}`, cards(32)).ok).toBe(true);
+      expect(parse(`${from},${NOW_S}`, cards(33))).toEqual({ ok: false, error: "invalid_cards" });
+    });
+
+    test("at most 31 days and an hour, from no earlier than a day before the history begins", () => {
+      const oldest = NOW_S - 31 * DAY_S;
+      const longest = 31 * DAY_S + 3_600;
+      expect(parse(`${oldest},${oldest + longest}`).ok).toBe(true);
+      const refused = { ok: false as const, error: "invalid_edges" };
+      expect(parse(`${oldest},${oldest + longest + 1}`)).toEqual(refused);
+      expect(parse(`${oldest - 1},${NOW_S}`)).toEqual(refused);
+    });
+
+    test("anything else is refused", () => {
+      const [a, b] = [NOW_S - 60, NOW_S];
+      for (const edges of [
+        undefined, "", ",", `${a}`, `${a},`, `${a},${a}`, `${b},${a}`, `${a},${b},${b}`, `${a}.5,${b}`,
+        `-${a},${b}`, ` ${a},${b}`, `${a},1e10`, `0x1,${b}`, `${a},100000000000`, "0,1",
+      ]) {
+        expect([edges, parse(edges)]).toEqual([edges, { ok: false, error: "invalid_edges" }]);
+      }
+      for (const cards of [",", "0,", "0,0", "0,00", "-1", "1.5", "a", " 1", "1000", "gpu.0"]) {
+        expect([cards, parse(`${a},${b}`, cards)]).toEqual([cards, { ok: false, error: "invalid_cards" }]);
+      }
+    });
   });
 
   test("the range alone follows the same rule", () => {

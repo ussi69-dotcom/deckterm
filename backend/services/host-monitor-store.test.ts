@@ -492,6 +492,16 @@ describe("the figures of a stretch", () => {
     });
   });
 
+  test("told until when it was sampled, the running minute is measured by that and not by now", () => {
+    const { store, at } = memoryStore();
+    // Samples at 4 and 9 seconds; the next one is due at 14.
+    for (const ms of [4_000, 9_000]) store.record(T0 + ms, { a: 10 });
+    at(T0 + 13_000);
+    const covered = (toS: number, untilS?: number) => store.figuresIn(["a"], S0, S0 + toS, untilS).get("a")!.coveredS;
+    expect(covered(9, S0 + 9)).toBe(9);
+    expect(covered(13)).toBe(10);
+  });
+
   test("what the minutes no longer reach comes from the quarters, and nothing counts twice", () => {
     const { store, at } = memoryStore();
     fill(store, 0, 15 * MINUTE, 10);

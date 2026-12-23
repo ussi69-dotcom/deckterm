@@ -119,7 +119,9 @@ Those who may read the monitor also get the **Monitor** (More menu, command pale
 the CPU, RAM or Disk chip): one tile per card and charts of the recorded history from 5 minutes to 30 days
 (`docs/plans/2026-12-22-host-monitor-view-design.md`), and how much energy the cards took in that time, in all, per card
 and per hour or day (`docs/plans/2026-12-23-host-monitor-energy-design.md`). It reads only what the sampler recorded and
-never causes a query of the cards. On a server without cards it shows the server's own charts.
+never causes a query of the cards. `GET /api/host/energy?edges=...&cards=0,1` answers with the energy between each two of 2 to
+64 moments (seconds since the epoch, ascending, within the last 31 days), of all cards and of up to 32 single ones, and with
+how long was read; it is open to those who may read the history. On a server without cards it shows the server's own charts.
 
 It also says **who uses the server**: processors in use, memory held and the number of tasks (processes and their
 threads) of each account, service and container, now and over time

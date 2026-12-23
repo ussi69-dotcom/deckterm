@@ -10867,6 +10867,10 @@ class TerminalManager {
         fetch(`/api/host/events?rangeS=${rangeS}`, {
           signal: hostMonitorSignal(signal),
         }),
+      fetchEnergy: (edges, cards, { signal } = {}) =>
+        fetch(`/api/host/energy?edges=${edges.join(",")}&cards=${cards.join(",")}`, {
+          signal: hostMonitorSignal(signal),
+        }),
       postQuiet: (quiet) =>
         fetch("/api/host/quiet", {
           method: "POST",
