@@ -270,8 +270,9 @@ function eventsOf(rows: EventRow[]): HostEventRows {
     } else if (Object.hasOwn(SUBJECTS, kind)) {
       const subject = SUBJECTS[kind as HostConcernKind](facts?.subject);
       const { figure = null, endedUnseen = false } = facts ?? {};
+      const givenUp = kind === "card-gone" && facts.noLongerExpected === true;
       if (!subject || !isFigureOrNull(figure) || typeof endedUnseen !== "boolean") continue;
-      concerns.push({ id, kind: kind as HostConcernKind, subject, beganAtS, endedAtS, endedUnseen, figure });
+      concerns.push({ id, kind: kind as HostConcernKind, subject, beganAtS, endedAtS, endedUnseen, figure, ...(givenUp && { noLongerExpected: true }) });
     }
   }
   return { concerns, happenings };
@@ -713,8 +714,9 @@ export function createHostMonitorStore({
           avg[row.step] = tidy(row.avg);
           min[row.step] = tidy(row.min);
           max[row.step] = tidy(row.max);
-          // The first interval also stands for all that is older.
-          const own = intervals.findLast(({ sinceS }) => sinceS <= row.newest) ?? intervals[0]!;
+          // The first interval also stands for all that is older. One that began inside
+          // the row is the row's: the next figure comes by it.
+          const own = intervals.findLast(({ sinceS }) => sinceS < row.newest + bucketS) ?? intervals[0]!;
           const everyMs = everyMsOf(key, own.intervalMs);
           if (everyMs > bucketS * 1000) carried[row.step] = Math.floor(everyMs / (stepS * 1000));
         }

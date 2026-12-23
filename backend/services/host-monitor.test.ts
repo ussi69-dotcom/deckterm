@@ -25,7 +25,7 @@ import {
   quietNotSavedText,
 } from "./host-monitor";
 import { createFlowReader } from "./host-monitor-disks";
-import type { GroupReader, GroupReading } from "./host-monitor-groups";
+import { groupFamily, type GroupReader, type GroupReading } from "./host-monitor-groups";
 import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
@@ -2032,17 +2032,37 @@ describe("who uses the server", () => {
     const label = () => h.summary().groups!.recorded.map((line) => line.label);
     await h.monitor.start();
     await turn();
-    expect(label()).toEqual(["job-*T*Z.service"]);
+    expect(label()).toEqual(["job-20260101T000000Z.service"]);
     list = [];
     await pass(h, 15_000);
-    expect([h.summary().groups!.list, label()]).toEqual([[], ["job-*T*Z.service"]]);
+    expect([h.summary().groups!.list, label()]).toEqual([[], ["job-20260101T000000Z.service"]]);
     await h.monitor.stop();
     await h.monitor.start();
     await turn();
     expect(label()).toEqual(["job-t-z-service"]);
     list = [job];
     await pass(h, 15_000);
-    expect(label()).toEqual(["job-*T*Z.service"]);
+    expect(label()).toEqual(["job-20260101T000000Z.service"]);
+    await h.monitor.stop();
+  });
+
+  test("a line whose name changes between two reads stays one line of the history", async () => {
+    const unit = (name: string, busy: number): HostGroup => ({ ...group(name, busy), family: groupFamily("service", name) });
+    const [web1, web2] = [unit("web1.service", 1), unit("web2.service", 3)];
+    let list = [web1];
+    const h = setup({ groups: "auto", createGroups: groupsAt(() => list).createGroups });
+    const { family } = web1;
+    const names: string[] = [];
+    await h.monitor.start();
+    await turn();
+    for (const next of [[web1, web2], [web1], [web2]]) {
+      names.push(...h.summary().groups!.recorded.map((line) => `${line.family} ${line.label}`));
+      list = next;
+      await pass(h, 15_000);
+    }
+    names.push(...h.summary().groups!.recorded.map((line) => `${line.family} ${line.label}`));
+    expect(names).toEqual(["web1.service", "web*.service", "web1.service", "web2.service"].map((name) => `${family} ${name}`));
+    expect(new Set(values(h, `group.${family}.cpu`))).toEqual(new Set([1, 4, 3]));
     await h.monitor.stop();
   });
 
@@ -2328,12 +2348,14 @@ describe("runs over time", () => {
 });
 
 describe("what needs a look", () => {
-  const start = async (over: Parameters<typeof setup>[0] = {}) => {
+  /** atMs: when it starts, after T0. */
+  const start = async (over: Parameters<typeof setup>[0] = {}, atMs = 0) => {
     const fake = fakeProvider();
     const h = setup({ gpuProvider: fake.provider, ...over });
+    h.clock.advance(atMs);
     await h.monitor.start();
     const kinds = () => h.summary().watch?.concerns.map(({ kind }) => kind);
-    let ms = 0;
+    let ms = atMs;
     /** Lets one interval pass, and the reader answer at its end. */
     const next = (...gpus: GpuReading[]) => {
       ms += INTERVAL;
@@ -2375,7 +2397,7 @@ describe("what needs a look", () => {
 
   test("a reader that is silent, not during a pause, and gone with the next answer", async () => {
     const h = await start();
-    h.next(card(0));
+    for (let i = 0; i < 3; i++) h.next(card(0));
     h.clock.advance(6 * INTERVAL);
     expect(h.kinds()).toEqual([]);
     h.clock.advance(INTERVAL);
@@ -2387,9 +2409,185 @@ describe("what needs a look", () => {
     await h.monitor.setQuiet(false);
     h.clock.advance(7 * INTERVAL);
     expect(h.kinds()).toEqual(["reader-silent"]);
-    h.fake.deliver([card(0)], T0 + 115_000);
+    for (let i = 0; i < 3; i++) h.fake.deliver([card(0)], T0 + 125_000 + i * INTERVAL);
     expect(h.kinds()).toEqual([]);
     await h.monitor.stop();
+  });
+
+  test("after a resume nothing is said to be well before the reader answered three times", async () => {
+    const h = await start();
+    for (let i = 0; i < 3; i++) h.next(card(0));
+    expect(h.kinds()).toEqual([]);
+    await h.monitor.setQuiet(true);
+    await h.monitor.setQuiet(false);
+    const told: unknown[] = [h.kinds()];
+    for (let i = 0; i < 3; i++) {
+      h.next(card(0, { tempC: 88, tempMarginC: 2 }));
+      told.push(h.kinds());
+    }
+    expect(told).toEqual([undefined, undefined, undefined, ["card-hot"]]);
+    await h.monitor.stop();
+
+    // The same when it was started in a pause.
+    const own = { stateDir: join(stateDir, "paused") };
+    const paused = await start(own);
+    await paused.monitor.setQuiet(true);
+    await paused.monitor.stop();
+    const later = await start(own, 60_000);
+    later.clock.advance(3 * INTERVAL);
+    expect(later.kinds()).toEqual([]);
+    await later.monitor.setQuiet(false);
+    const after: unknown[] = [later.kinds()];
+    for (let i = 0; i < 3; i++) {
+      later.clock.advance(INTERVAL);
+      later.fake.deliver([card(0)], T0 + 75_000 + (i + 1) * INTERVAL);
+      after.push(later.kinds());
+    }
+    expect(after).toEqual([undefined, undefined, undefined, []]);
+    await later.monitor.stop();
+  });
+
+  test("without cards there is no reader to wait for, after a start and after a resume", async () => {
+    const h = setup();
+    const kinds = () => h.summary().watch?.concerns;
+    await h.monitor.start();
+    const told: unknown[] = [];
+    for (let i = 0; i < 3; i++) {
+      told.push(kinds());
+      h.clock.advance(INTERVAL);
+    }
+    // The filesystems and the memory were looked at by the third sample.
+    expect(told).toEqual([undefined, undefined, []]);
+    await h.monitor.setQuiet(true);
+    expect(kinds()).toEqual([]);
+    await h.monitor.setQuiet(false);
+    expect(kinds()).toEqual([]);
+    h.clock.advance(INTERVAL);
+    expect(kinds()).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  test("the example says that nothing needs a look, after a start and after a resume", async () => {
+    const h = setup({ mode: "synthetic", gpuProvider: undefined });
+    await h.monitor.start();
+    h.clock.advance(3 * INTERVAL);
+    expect(h.summary().watch?.concerns).toEqual([]);
+    await h.monitor.setQuiet(true);
+    await h.monitor.setQuiet(false);
+    expect(h.summary().watch).toBeNull();
+    h.clock.advance(3 * INTERVAL);
+    expect(h.summary().watch?.concerns).toEqual([]);
+    await h.monitor.stop();
+  });
+
+  describe("a card that is gone, across restarts", () => {
+    const DAY = 86_400_000;
+    const both = [card(0), card(1)];
+    const gone = { kind: "card-gone", subject: { card: 1 } };
+
+    test("a restart after one answer without it: not known at first, then told", async () => {
+      const before = await start();
+      for (let i = 0; i < 3; i++) before.next(...both);
+      before.next(card(0));
+      await before.monitor.stop();
+      const h = await start({}, 60_000);
+      // The cards that were there last.
+      expect(h.summary().gpus.map(({ index }) => index)).toEqual([0]);
+      const told: unknown[] = [h.kinds()];
+      for (let i = 0; i < 3; i++) {
+        h.next(card(0));
+        told.push(h.kinds());
+      }
+      expect(told).toEqual([undefined, undefined, undefined, ["card-gone"]]);
+      expect(h.summary().watch!.concerns).toEqual([expect.objectContaining({ ...gone, beganAtS: T0 / 1000 + 65 })]);
+      await h.monitor.stop();
+    });
+
+    test("a restart after it was told: the same concern, until the card is back", async () => {
+      const before = await start();
+      before.next(...both);
+      for (let i = 0; i < 3; i++) before.next(card(0));
+      const [concern] = before.summary().watch!.concerns;
+      expect(concern).toMatchObject(gone);
+      await before.monitor.stop();
+      const h = await start({}, 60_000);
+      for (let i = 0; i < 5; i++) {
+        expect(h.summary().watch?.concerns).toEqual([concern!]);
+        h.next(card(0));
+      }
+      h.next(...both);
+      expect(h.kinds()).toEqual([]);
+      expect(h.monitor.events(3600).concerns).toEqual([expect.objectContaining({ id: concern!.id, endedAtS: T0 / 1000 + 90 })]);
+      await h.monitor.stop();
+    });
+
+    test("seven days after it was last seen it is no longer expected", async () => {
+      const before = await start();
+      for (let i = 0; i < 3; i++) before.next(...both);
+      for (let i = 0; i < 3; i++) before.next(card(0));
+      const [concern] = before.summary().watch!.concerns;
+      expect(concern).toMatchObject(gone);
+      await before.monitor.stop();
+      // Last seen 15 seconds after T0.
+      const h = await start({}, 7 * DAY + 5_000);
+      h.next(card(0));
+      expect(h.summary().watch?.concerns).toEqual([concern!]);
+      h.next(card(0));
+      h.next(card(0));
+      expect(h.kinds()).toEqual([]);
+      const told = h.monitor.events(8 * 86_400).concerns;
+      expect(told).toEqual([{ ...concern!, endedAtS: T0 / 1000 + 7 * 86_400 + 15, noLongerExpected: true }]);
+      await h.monitor.stop();
+      const later = await start({}, 7 * DAY + 60_000);
+      for (let i = 0; i < 4; i++) later.next(card(0));
+      expect(later.kinds()).toEqual([]);
+      await later.monitor.stop();
+    });
+
+    test("a list saved without times counts as seen at the start", async () => {
+      const store = createHostMonitorStore({ dir: stateDir, intervalMs: INTERVAL, now: () => T0 });
+      const facts = { name: "Example GPU 48GB", memoryTotalBytes: 48 * GIB, powerLimitW: 300 };
+      store.writeState("cards", JSON.stringify({ source: "nvidia-smi", cards: [0, 1].map((index) => ({ index, ...facts })) }));
+      store.close();
+      const h = await start({}, 30 * DAY);
+      expect(h.summary().gpus.map(({ index }) => index)).toEqual([0, 1]);
+      for (let i = 0; i < 3; i++) h.next(card(0));
+      expect(h.kinds()).toEqual(["card-gone"]);
+      await h.monitor.stop();
+    });
+
+    test("while the cards stay the same their time is written once an hour", async () => {
+      const MINUTE = 60_000;
+      const saved: string[] = [];
+      const h = await start({
+        intervalMs: MINUTE,
+        createStore: (opts) => {
+          const store = createHostMonitorStore(opts);
+          return {
+            ...store,
+            writeState: (key, value) => {
+              if (key === "cards") saved.push(value!);
+              store.writeState(key, value);
+            },
+          };
+        },
+      });
+      for (let i = 0; i <= 121; i++) h.fake.deliver(both, T0 + i * MINUTE);
+      const facts = { name: "Example GPU 48GB", memoryTotalBytes: 48 * GIB, powerLimitW: 300 };
+      expect(saved.map((text) => JSON.parse(text))).toEqual(
+        [0, 60, 120].map((minute) => ({
+          source: "nvidia-smi",
+          cards: [0, 1].map((index) => ({ index, ...facts, seenAtMs: T0 + minute * MINUTE, missing: false })),
+        })),
+      );
+      // One that is gone is written down at once, with the time it was seen last.
+      h.fake.deliver([card(0)], T0 + 122 * MINUTE);
+      expect(JSON.parse(saved.at(-1)!).cards).toMatchObject([
+        { index: 0, seenAtMs: T0 + 122 * MINUTE, missing: false },
+        { index: 1, seenAtMs: T0 + 121 * MINUTE, missing: true },
+      ]);
+      await h.monitor.stop();
+    });
   });
 
   test("a reader that is still silent after a restart is the same silence", async () => {
@@ -2398,13 +2596,14 @@ describe("what needs a look", () => {
     const [silent] = before.summary().watch!.concerns;
     await before.monitor.stop();
     const h = await start();
-    const now = () => h.summary().watch!.concerns.map(({ id }) => id);
+    const now = () => h.summary().watch?.concerns.map(({ id }) => id);
     h.clock.advance(5 * INTERVAL);
     expect(now()).toEqual([silent!.id]);
     h.clock.advance(5 * INTERVAL);
     expect(now()).toEqual([silent!.id]);
     h.fake.deliver([card(0)], T0 + 10 * INTERVAL);
-    expect(now()).toEqual([]);
+    // It is over; whether the card is well needs more answers.
+    expect(now()).toBeUndefined();
     expect(h.monitor.events(3600).concerns).toEqual([
       expect.objectContaining({ id: silent!.id, endedUnseen: false }),
     ]);
@@ -2443,7 +2642,7 @@ describe("what needs a look", () => {
       happenings: [],
       truncated: false,
       unknown: [{ fromS: toS - 60, toS }],
-      cardsUnread: [{ fromS: toS - 60, toS }],
+      holdersUnread: [{ fromS: toS - 60, toS }],
     });
     const store = createHostMonitorStore({ dir: stateDir, intervalMs: INTERVAL, now: () => T0 });
     expect(store.openConcerns()).toEqual([]);
@@ -2490,9 +2689,12 @@ describe("what needs a look", () => {
     await h.monitor.stop();
   });
 
-  test("a pause: the cards were not read, and a run that is there after it began unseen", async () => {
+  test("a pause: who held the cards was not read, and a run that is there after it began unseen, not before it", async () => {
     const S0 = T0 / 1000;
-    const holder = { ...syntheticHolders(T0 + 10 * 60_000)[0]!, startedAtS: S0 + 100 };
+    const [example] = syntheticHolders(T0 + 10 * 60_000);
+    // A container that is up for three days took a card meanwhile; another one was started.
+    const old = { ...example!, id: "c:old", startedAtS: S0 - 3 * 86_400 };
+    const fresh = { ...example!, id: "c:fresh", startedAtS: S0 + 100 };
     const h = await start();
     let ms = 0;
     const list = (afterMs: number, ...list: HostHolder[]) => {
@@ -2507,20 +2709,24 @@ describe("what needs a look", () => {
     h.clock.advance(600_000);
     ms += 600_000;
     await h.monitor.setQuiet(false);
-    list(30_000, holder);
-    const { happenings, cardsUnread, unknown } = h.monitor.events(640);
-    expect(happenings.map(({ kind, atS, unseen }) => [kind, atS - S0, unseen])).toEqual([["run-began", 100, true]]);
-    expect(cardsUnread).toEqual([{ fromS: S0 + 30, toS: S0 + 660 }]);
-    expect(cardsUnread).toEqual(h.monitor.runs(640).unknown);
+    list(30_000, old, fresh);
+    const { happenings, holdersUnread, unknown } = h.monitor.events(640);
+    // Of one second and one card: in no order that means anything.
+    expect(happenings.map(({ kind, atS, unseen, run }) => [run.id, kind, atS - S0, unseen]).sort()).toEqual([
+      ["c:fresh", "run-began", 660, true],
+      ["c:old", "run-began", 660, true],
+    ]);
+    expect(holdersUnread).toEqual([{ fromS: S0 + 30, toS: S0 + 660 }]);
+    expect(holdersUnread).toEqual(h.monitor.runs(640).unknown);
     expect(unknown).toEqual([]);
     await h.monitor.stop();
   });
 
-  test("a server without cards has none that were not read", async () => {
+  test("a server without cards has no holders that were not read", async () => {
     const h = setup();
     await h.monitor.start();
     h.clock.advance(60_000);
-    expect(h.monitor.events(3600).cardsUnread).toEqual([]);
+    expect(h.monitor.events(3600).holdersUnread).toEqual([]);
     await h.monitor.stop();
   });
 

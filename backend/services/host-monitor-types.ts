@@ -103,9 +103,10 @@ export type HostGroup = {
 export type HostGroupLine = {
   family: string;
   /**
-   * An account's name, "Containers", or a unit's name with a star for every part it
-   * gets anew at every start. Without a group since the monitor was started: what
-   * is left of the name in the family.
+   * An account's name, "Containers", or a unit's name: its real one while it is the
+   * only one of the family, else with a star for every part that differs or may be
+   * another one at every start. It may change from read to read; the family does not.
+   * Without a group since the monitor was started: what is left of the name in the family.
    */
   label: string;
 };
@@ -402,7 +403,7 @@ export type HostConcern = {
     card?: number;
     /** The filesystem's mount point. */
     volume?: string;
-    /** Its holder, and the last port, name and model that were known of it. */
+    /** Its holder, the last port that was known of it, and the name and model it began with. */
     engine?: { holderId: string; port: number; name: string | null; model: string | null };
   };
   /** The first and the last reading by which it held, in seconds since the epoch; null while it holds. */
@@ -410,6 +411,8 @@ export type HostConcern = {
   endedAtS: number | null;
   /** True when it ended while nothing was read: nobody knows when, only that it was over at endedAtS. */
   endedUnseen: boolean;
+  /** Only of a card that is gone, and only when it ended because the monitor gave the card up, not because it was back. */
+  noLongerExpected?: true;
   /**
    * The worst while it held: the highest temperature (°C), the highest fill (%),
    * the least free memory (%), the most requests waiting. Null for a kind without one.
@@ -431,8 +434,8 @@ export type HostHappening = {
   /** In seconds since the epoch. */
   atS: number;
   /**
-   * True when nothing was read as it happened. A run is then told as begun at its own
-   * start or, where that is not known, at the list that had it first.
+   * True when the holders were not read as it happened. A run is then told as begun at
+   * the list that had it first, the end of that time, and was already going.
    */
   unseen: boolean;
   /** The run as it was then; at its end with what it used. */
@@ -474,10 +477,11 @@ export type HostEvents = {
    */
   unknown: Array<{ fromS: number; toS: number }>;
   /**
-   * Stretches in which the cards were not read, as during a pause: the same as
-   * HostRuns.unknown, so they may overlap the ones above. Empty on a server without cards.
+   * Stretches in which the lists of who holds the cards were not read, as during a
+   * pause: the same as HostRuns.unknown, so they may overlap the ones above. They say
+   * nothing of the cards' own figures. Empty on a server without cards.
    */
-  cardsUnread: Array<{ fromS: number; toS: number }>;
+  holdersUnread: Array<{ fromS: number; toS: number }>;
 };
 
 /** What a series measures; the page picks the unit and the wording from it. */
@@ -611,8 +615,9 @@ export type HostSummary =
        */
       engines: HostEngineFigures[] | null;
       /**
-       * What needs a look now; null after a stop, and after a start until everything
-       * was looked at, unless something is known to need a look.
+       * What needs a look now; null after a stop, and after a start and, with cards, a
+       * pause until everything was looked at as often as the rules need, unless
+       * something is known to need a look.
        */
       watch: HostWatchNow | null;
       /** May this caller flip the quiet switch (owner or administrator)? */

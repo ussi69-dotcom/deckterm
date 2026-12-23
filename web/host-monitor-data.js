@@ -1027,12 +1027,14 @@
   }
 
   function groupsSentence(summary) {
-    const { processors, truncated } = summary.groups;
+    const { processors, truncated, restProcessorsBusy } = summary.groups;
+    // The rest is not known when a folder has more entries than are looked at.
+    const others = known(restProcessorsBusy) === null ? "the sums cover only the groups that were read" : "the others are in the rest";
     return (
       "From the system's own accounting of its control groups: programs that start and end within seconds are counted too, " +
       `1.0 is one processor fully busy (this server has ${countText(processors)}), ` +
       "and a line is drawn only while a group uses enough to be recorded." +
-      (truncated ? " There are more groups than are read: the others are in the rest." : "")
+      (truncated ? ` There are more groups than are read: ${others}.` : "")
     );
   }
 
@@ -1762,7 +1764,8 @@
     },
     "card-gone": {
       now: ({ subject }) => `GPU ${subject.card} is gone`,
-      past: ({ subject }) => `GPU ${subject.card} was gone`,
+      past: ({ subject, noLongerExpected }) =>
+        `GPU ${subject.card} was gone${noLongerExpected ? " and is no longer expected" : ""}`,
     },
     "reader-silent": {
       now: () => "The cards' reader is silent",
@@ -1811,7 +1814,7 @@
   function happeningText({ kind, unseen, run }) {
     const who = holderText(run, { short: true });
     const where = `${who} on ${run.cards.map((index) => `GPU ${index}`).join(", ")}`;
-    if (kind === "run-began" && unseen) return `A run was already going: ${where} (it began while nothing was read)`;
+    if (kind === "run-began" && unseen) return `A run was already going: ${where} (it began while the holders were not read)`;
     if (kind === "run-began") return `A run began: ${where}`;
     const beganS = Math.min(known(run.startedAtS) ?? run.firstSeenS, run.firstSeenS);
     const seconds = (run.endedUnseen ? run.lastSeenS : (known(run.endedAtS) ?? run.lastSeenS)) - beganS;
@@ -1840,12 +1843,12 @@
       .map(({ atS, ...row }) => ({ ...row, when: whenText(atS, range) }));
   }
 
-  // The stretches in which only the cards were not read. Where nothing was watched
+  // The stretches in which only the holders were not read. Where nothing was watched
   // they were not either, and that is said already; what is left beside such a
   // stretch is no longer than its own ends are exact.
-  function cardsOnlyUnread(answer, rangeS) {
+  function holdersOnlyUnread(answer, rangeS) {
     const exactS = rangeS <= 48 * 3600 ? 60 : 900;
-    let left = answer?.cardsUnread ?? [];
+    let left = answer?.holdersUnread ?? [];
     for (const { fromS, toS } of answer?.unknown ?? []) {
       left = left.flatMap((stretch) => {
         if (toS < stretch.fromS || fromS > stretch.toS) return [stretch];
@@ -1867,21 +1870,26 @@
   }
 
   // The time in which the monitor took no sample, and the time in which it did but
-  // the cards were not read: what happened then is not known. A sentence for each.
+  // the holders were not read, which says something of the runs only: how the cards
+  // were may be known, and a reader that is silent has a row of its own. A sentence
+  // for each. A run that began or ended in such a time is told by the next list,
+  // one that did both is not.
   function unwatchedText(answer, { rangeS }) {
     const range = { toS: answer?.toS, rangeS };
     const nothing = answer?.unknown ?? [];
-    const cards = cardsOnlyUnread(answer, rangeS);
+    const holders = holdersOnlyUnread(answer, rangeS);
     const sentences = [];
     if (nothing.length > 0) sentences.push(`Nothing was watched ${stretchesText(nothing, range)}: what happened then is not known.`);
-    if (cards.length > 0) sentences.push(`The cards were not read ${stretchesText(cards, range)}: what happened on them then is not known.`);
+    if (holders.length > 0) {
+      sentences.push(`Who held the cards was not read ${stretchesText(holders, range)}: runs that began or ended then are told later or not at all.`);
+    }
     return sentences.join(" ");
   }
 
   // The same in a few words, for the line that opens the list.
   function unwatchedMark(answer, { rangeS }) {
     if ((answer?.unknown ?? []).length > 0) return "not watched all the time";
-    return cardsOnlyUnread(answer, rangeS).length > 0 ? "cards not read all the time" : "";
+    return holdersOnlyUnread(answer, rangeS).length > 0 ? "holders not read all the time" : "";
   }
 
   // Does the answer have other concerns without an end than the summary says hold

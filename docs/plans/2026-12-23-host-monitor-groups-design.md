@@ -110,26 +110,18 @@ than three of its intervals or, after the clock was set back, lies in the future
 ## History
 
 A line belongs to a **family**: what is the same thing gets one line, also when it has a new name at every start. Units
-that differ only in the number at the end are one family too: `web1.service` and `web2.service` are the line `web*.service`. The table
+that differ only in a number are one family too: `web1.service` and `web2.service` are the line `web*.service`. The table
 shows each of them.
 
 | Group | Family |
 |---|---|
 | account | `account-<name>` |
 | all containers together | `containers` |
-| service and other | `unit-<name>`, with a `*` for every UUID as a whole, every run of 8 or more hexadecimal characters and every number that is not inside a word |
+| service and other | `unit-<name>`, with a `*` for every UUID as a whole, every run of 8 or more hexadecimal characters and every run of digits |
 
-A number is inside a word, and stays, only when it has one to three digits, a letter stands directly before it, and directly
-behind it stands a letter (`k3s.service`, `web2go.service`) or a hyphen and a word of at least two letters
-(`http2-proxy.service`, `web1-worker.service`). Every other number is replaced:
-
-- one of four or more digits;
-- one with no letter directly before it: `job-12.service`, and every part of a date and a time, so
-  `backup-2026-01-02T03-04-05.service` gives `backup-*-*-*T*-*-*.service` on every day, and the same with a `Z` at the end;
-- one before a dot, an at-sign, an underscore, the end, or a hyphen without such a word: `web1.service`, `run-u345.service`,
-  `a1-b22.service`, `run-p12-i34.service`.
-
-Before this rule every number was replaced. A line that an existing history has under such a name ends, and the new one begins.
+Every number counts, also one inside a word: a time has many ways of being written (`2026-01-02T03-04-05Z`, `03h04m05s`,
+hyphens escaped as `\x2d`), and one digit that stays would make a new family at nearly every start. What a person reads is
+the label, below, which has the digits back.
 
 The name is written in small letters, digits and hyphens, at most 40 characters. When something was lost by that, an
 underscore and six digits of the SHA-256 of the name (with its `*`) follow, within the 40. So `web.service` is
@@ -142,11 +134,17 @@ The **label** is what a family's line is called:
 |---|---|
 | of an account | the account's name |
 | of the containers | "Containers" |
-| of a unit | its name with every run that was replaced as `*`, at most 80 characters: `job-20260101T000000Z.service` gives `job-*T*Z.service` |
+| of a unit, when exactly one of the family is there at this read | its real name: `k3s.service`, `http2-proxy.service`, `job-20260101T000000Z.service` |
+| of units, when there are more | the name with every run that was replaced as `*`: `web*.service`, `job-*T*Z.service` |
+| one that no group has now | the one it had last |
 | one that no group has had since the monitor was started | the family without `unit-` or `account-` and without the hash |
 
-The labels are kept beside the reader for as long as the monitor runs, only for the families the history has, and are
-not stored.
+It has at most 80 characters. A read that may lack a group of the family (see "An incomplete read") makes no real name out
+of the one that is left: that one keeps its name if the line had it already, else the line has the pattern.
+
+So a label may be another one at every read. It is for the page alone: the family, its hash and its series never depend on
+it, and the page finds a line and its look by the family. The labels are kept beside the reader for as long as the monitor
+runs, only for the families the history has, and are not stored.
 
 | Series | Kind |
 |---|---|
@@ -255,8 +253,9 @@ names with a hash and the looks of the lines from the volumes; the panel, the ta
   with them; how long the listing takes is bounded only by the 2 seconds.
 - An id of fewer than 8 characters that mixes letters and digits is not known as one: units that get such an id at every
   start are a new family each time.
-- A short number inside a word stays also when it is a counter: `web1-worker.service` and `web2-worker.service` have a line
-  each, unlike `web1.service` and `web2.service`. A time of hours alone, as in `20260101T03Z`, looks the same and stays too.
+- Names that are only alike share a family when they differ in nothing but numbers: `http2-proxy.service` and
+  `http3-proxy.service` are the one line `http*-proxy.service` while both are there.
+- A line covers all units its family had in the range, also those from before the one whose name it has now.
 - A group that was made anew under its old name and has used more than the old one had is not told from the old one: its
   figure is then too low, and the difference is in the rest.
 - With 32 families in the history no new one is recorded, though the table shows it, until the last rows of one are gone.
@@ -274,8 +273,9 @@ given, so a test that does not name it reads nothing.
   listed before, one after a cut read, a count that went down, more than the server's processors, a long gap, files that
   are missing or broken, and the rest at each: also after a count that could not be read and after a listing that failed
   or was cut, at that read and at the next.
-- Families: units with a time in both ways of writing it, a UUID, an id, a short number or a digit inside a word in their names, names that look alike, the length of a key,
-  the same after a restart; their labels, with and without a group in this run.
+- Families: units with a time in every way of writing it, a UUID, an id or a number in their names, names that look alike, the length
+  of a key, the same after a restart; their labels, with one group, several and none, after an incomplete read, and one line
+  in the history while its label changes.
 - The bounds: a read that hangs, a slow listing, 4096 entries, 16 groups and 48 files at a time, nothing is thrown.
 - A read that failed in part: the family that is left out and the sums that are not known, then and at the read after; a
   cut read keeps its sums.

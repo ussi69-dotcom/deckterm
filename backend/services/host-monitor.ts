@@ -136,6 +136,10 @@ const GROUPS_MIN_SAMPLES = 3;
 const GROUPS_MIN_INTERVAL_MS = 15_000;
 const QUIET_STATE_KEY = "quietSinceMs";
 const CARDS_STATE_KEY = "cards";
+/** A card that is missing is expected for so long after it was last seen. */
+const CARD_KEEP_MS = 7 * 86_400_000;
+/** While nothing else changes, when the cards were last seen is written this often. */
+const CARDS_WRITE_EVERY_MS = 3_600_000;
 const LOG_TAG = "host-monitor";
 
 /** The server's figures without those that host-monitor-disks.ts reads. */
@@ -230,18 +234,36 @@ function totalsOf(gpus: GpuReading[]): Extract<HostSummary, { enabled: true }>["
   };
 }
 
+/** What stays true of a card without a reading. */
+type LastingFacts = Pick<GpuReading, "index" | "name" | "memoryTotalBytes" | "powerLimitW">;
+const lastingFactsOf = ({ index, name, memoryTotalBytes, powerLimitW }: LastingFacts): LastingFacts => ({
+  index,
+  name,
+  memoryTotalBytes,
+  powerLimitW,
+});
+
 /**
- * What stays true of the cards without a reading, as it is kept beside the
- * history. The source belongs to it: example cards must not stand in for real ones.
+ * A card as it is kept beside the history. missing: the reader's newest answer did
+ * not name it; it was last seen at seenAtMs.
  */
-function rememberedCards(source: string, gpus: GpuReading[]): string {
-  const cards = gpus.map(({ index, name, memoryTotalBytes, powerLimitW }) => ({
-    index,
-    name,
-    memoryTotalBytes,
-    powerLimitW,
-  }));
-  return JSON.stringify({ source, cards });
+type RememberedCard = LastingFacts & { seenAtMs: number; missing: boolean };
+
+/** The remembered cards after an answer of the reader, and those that are given up with it. */
+function cardsAfter(
+  before: RememberedCard[],
+  gpus: GpuReading[],
+  atMs: number,
+): { cards: RememberedCard[]; givenUp: number[] } {
+  const here = gpus.map((gpu) => ({ ...lastingFactsOf(gpu), seenAtMs: atMs, missing: false }));
+  const missing = before
+    .filter(({ index }) => !gpus.some((gpu) => gpu.index === index))
+    .map((card) => ({ ...card, missing: true }));
+  const isExpected = ({ seenAtMs }: RememberedCard) => atMs - seenAtMs < CARD_KEEP_MS;
+  return {
+    cards: [...here, ...missing.filter(isExpected)].sort((a, b) => a.index - b.index),
+    givenUp: missing.filter((card) => !isExpected(card)).map(({ index }) => index),
+  };
 }
 
 /** A card with what stays true of it, and every live figure null. */
@@ -250,7 +272,7 @@ function withoutReading({
   name,
   memoryTotalBytes,
   powerLimitW,
-}: Pick<GpuReading, "index" | "name" | "memoryTotalBytes" | "powerLimitW">): GpuReading {
+}: LastingFacts): GpuReading {
   return {
     index,
     name,
@@ -264,14 +286,18 @@ function withoutReading({
   };
 }
 
-/** The remembered cards; none from another source. */
-function cardsWithoutReading(source: string, saved: string): GpuReading[] {
+/** The remembered cards; none from another source. In a list from before their times were kept all count as seen now. */
+function cardsOf(source: string, saved: string, nowMs: number): RememberedCard[] {
   const value = JSON.parse(saved) as {
     source: string;
-    cards: Array<Pick<GpuReading, "index" | "name" | "memoryTotalBytes" | "powerLimitW">>;
+    cards: Array<LastingFacts & Partial<RememberedCard>>;
   };
   if (value.source !== source) return [];
-  return value.cards.map(withoutReading);
+  return value.cards.map((card) => ({
+    ...lastingFactsOf(card),
+    seenAtMs: Number.isFinite(card.seenAtMs) ? card.seenAtMs! : nowMs,
+    missing: card.missing === true,
+  }));
 }
 
 function gpuSeries(gpus: GpuReading[]): Record<string, number | null> {
@@ -629,7 +655,9 @@ export function createHostMonitor({
   let engineFigures: HostEngineFigures[] = [];
   let runsRecord: HostRunsRecord | null = null;
   let watch: HostWatch | null = null;
-  let savedCards: string | null = null;
+  /** The cards that were seen, also one that is missing now, and what of them is in the file since when. */
+  let cards: RememberedCard[] = [];
+  let cardsSaved: { facts: string; atMs: number } | null = null;
   let error: string | null = null;
   let quietSinceMs: number | null = null;
   // Since when readings are expected: silence during a pause is the switch's
@@ -657,12 +685,14 @@ export function createHostMonitor({
     attempt("a sample was not recorded", () => store?.record(atMs, values));
   }
 
-  function rememberCards(source: string): void {
-    const cards = rememberedCards(source, latest.gpus);
-    if (cards === savedCards) return;
+  /** Writes the remembered cards down. The source belongs to them: example cards must not stand in for real ones. */
+  function saveCards(source: string, atMs: number): void {
+    const facts = JSON.stringify([source, cards.map(({ seenAtMs, ...rest }) => rest)]);
+    const sinceMs = atMs - (cardsSaved?.atMs ?? 0);
+    if (facts === cardsSaved?.facts && sinceMs >= 0 && sinceMs < CARDS_WRITE_EVERY_MS) return;
     attempt("the list of cards was not saved", () => {
-      store?.writeState(CARDS_STATE_KEY, cards);
-      savedCards = cards;
+      store?.writeState(CARDS_STATE_KEY, JSON.stringify({ source, cards }));
+      cardsSaved = { facts, atMs };
     });
   }
 
@@ -670,12 +700,13 @@ export function createHostMonitor({
   function recallCards(): void {
     gpusAtMs = null;
     latest.gpus = [];
-    savedCards = null;
+    cards = [];
+    cardsSaved = null;
     if (!provider) return;
     attempt("the saved list of cards could not be read", () => {
       const saved = store?.readState(CARDS_STATE_KEY) ?? null;
-      if (saved !== null) latest.gpus = cardsWithoutReading(provider.id, saved);
-      savedCards = saved;
+      if (saved !== null) cards = cardsOf(provider.id, saved, now());
+      latest.gpus = cards.filter(({ missing }) => !missing).map(withoutReading);
     });
   }
 
@@ -731,7 +762,7 @@ export function createHostMonitor({
     const before = stored();
     const others = (store?.seriesCount() ?? 0) - before.length;
     record(read.atMs, familySeries(read.groups, before, others, read.unread));
-    groupsTold = { ...toldGroups(read), recorded: familyLabels(read.groups, familiesOf(stored())) };
+    groupsTold = { ...toldGroups(read), recorded: familyLabels(read.groups, familiesOf(stored()), read.unread) };
   }
 
   function dropGroups(): void {
@@ -835,9 +866,10 @@ export function createHostMonitor({
     attempt("what the engines wrote was not taken into the runs", () => runsRecord?.takeFigures(own));
   }
 
-  function startProvider(cards: GpuProvider): void {
+  function startProvider(reading: GpuProvider): void {
     phase = "running";
     dropReading();
+    tellWatch((each) => each.startCards());
     const run = ++providerRun;
     // A late word of a run that was asked to stop does not count.
     const current = () => phase === "running" && run === providerRun;
@@ -852,7 +884,7 @@ export function createHostMonitor({
       : null;
     engineReader = reader;
     try {
-      cards.start({
+      reading.start({
         intervalMs,
         onReading: (gpus, atMs) => {
           if (!current()) return;
@@ -860,8 +892,10 @@ export function createHostMonitor({
           gpusAtMs = atMs;
           error = null;
           record(atMs, gpuSeries(latest.gpus));
-          tellWatch((each) => each.takeCards(atMs, latest.gpus));
-          rememberCards(cards.id);
+          const after = cardsAfter(cards, latest.gpus, atMs);
+          cards = after.cards;
+          tellWatch((each) => each.takeCards(atMs, latest.gpus, after.givenUp));
+          saveCards(reading.id, atMs);
         },
         onError: (reason) => {
           if (!current()) return;
@@ -879,7 +913,7 @@ export function createHostMonitor({
             return;
           }
           attempt("the runs were not recorded", () => runsRecord?.record(newest));
-          if (cards.id === "synthetic") return takeEngineFigures(syntheticEngineFigures(newest));
+          if (reading.id === "synthetic") return takeEngineFigures(syntheticEngineFigures(newest));
           reader?.read(newest.list).then(
             (figures) => {
               if (figures && current()) takeEngineFigures(figures);
@@ -1053,10 +1087,10 @@ export function createHostMonitor({
   function openWatch(): void {
     const opened = store;
     if (!opened) return;
-    const cards = latest.gpus.map(({ index }) => index);
+    const remembered = cards.map(({ index }) => index);
     watch =
       attempt("the record of events could not be read", () =>
-        createHostWatch({ store: opened, intervalMs, holdersEveryMs, cards, now }),
+        createHostWatch({ store: opened, intervalMs, holdersEveryMs, cards: remembered, now }),
       ) ?? null;
     // What is not read in this run would hold for ever.
     const unread: HostConcernKind[] = [];
@@ -1174,11 +1208,11 @@ export function createHostMonitor({
         unknown: [whole],
       };
       // Without cards there is nothing that could have been read.
-      if (!provider) return { ...answer, cardsUnread: [] };
-      const unread = attempt("when the cards were read is not known", () =>
+      if (!provider) return { ...answer, holdersUnread: [] };
+      const unread = attempt("when the holders were read is not known", () =>
         runsRecord?.unreadIn(answer.fromS, answer.toS),
       );
-      return { ...answer, cardsUnread: unread ?? [whole] };
+      return { ...answer, holdersUnread: unread ?? [whole] };
     },
 
     async setQuiet(quiet) {

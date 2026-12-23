@@ -270,7 +270,7 @@ const exampleEvents = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => 
     truncated: false,
     unknown: [{ fromS: endS - rangeS, toS: endS - rangeS + 60 }],
     // The first minute is the same one; the later stretch is a pause.
-    cardsUnread: [
+    holdersUnread: [
       { fromS: endS - rangeS, toS: endS - rangeS + 60 },
       { fromS: endS - 250, toS: endS - 100 },
     ],
@@ -1264,6 +1264,59 @@ test.describe("the Monitor", () => {
       await expect.poll(() => titleIsClear("gpus.util")).toBe(true);
     });
 
+    test("the keyboard in the header leaves the content where it was scrolled to", async ({ page }) => {
+      watch = { atMs: Date.now(), concerns: [exampleConcern()] };
+      holders = exampleHolders();
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await expect(surface(page).locator(".host-monitor-look-item")).toHaveCount(1);
+      await expect(surface(page).locator(".host-monitor-holder")).toHaveCount(3);
+      // The jump of the figure is over with the first answer.
+      await expect(panel(page, "gpus.util")).not.toHaveClass(/is-called/);
+      await surface(page).locator(".host-monitor-view").evaluate((el) => {
+        el.scrollTop = Math.floor((el.scrollHeight - el.clientHeight) / 2);
+      });
+      const scrolled = async () => (await lookPlaces(page, "gpus.util")).scrolled;
+      const before = await scrolled();
+      // Far enough for a jump of the header's height to show.
+      expect(before).toBeGreaterThan(40);
+      const staysThere = async () => {
+        // A scroll that a focus causes is done before the next frame.
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+        expect(Math.abs((await scrolled()) - before)).toBeLessThanOrEqual(1);
+      };
+
+      const range = (name: string) => surface(page).getByRole("radio", { name, exact: true });
+      await range("15 min").focus();
+      await page.keyboard.press("ArrowRight");
+      await expect(range("1 h")).toBeFocused();
+      await expect(range("1 h")).toHaveAttribute("aria-checked", "true");
+      await expect.poll(() => asked.at(-1)?.rangeS).toBe(3600);
+      await staysThere();
+
+      const pause = surface(page).getByRole("button", { name: "Pause GPU sampling" });
+      const question = surface(page).getByRole("group", { name: "Pause GPU sampling?" });
+      await pause.focus();
+      await page.keyboard.press("Enter");
+      await expect(question.getByRole("button", { name: "Cancel" })).toBeFocused();
+      // The header is higher now: the browser may scroll on by that, never back.
+      expect(await scrolled()).toBeGreaterThanOrEqual(before - 1);
+      await page.keyboard.press("Enter");
+      await expect(question).toBeHidden();
+      await expect(pause).toBeFocused();
+      await staysThere();
+
+      await surfaceWindow(page).locator(".surface-window-close").focus();
+      await page.keyboard.press("Tab");
+      const inHeader = () => surface(page).locator(".host-monitor-bar").evaluate((el) => el.contains(document.activeElement));
+      expect(await inHeader()).toBe(true);
+      await staysThere();
+      await page.keyboard.press("Tab");
+      expect(await inHeader()).toBe(true);
+      await staysThere();
+      expect(quiet).toEqual([]);
+    });
+
     test("while nothing needs a look the line scrolls away", async ({ page }) => {
       watch = { atMs: Date.now(), concerns: [] };
       holders = exampleHolders();
@@ -1297,7 +1350,7 @@ test.describe("the Monitor", () => {
       await expect(cells('[data-part="held"]')).toHaveText(["still", "–", "–", "2 min"]);
       await expect(cells(".host-monitor-event-detail").nth(1)).toHaveText("Its cards: busy 87% on average, 192 Wh.");
       await expect(part.locator(".host-monitor-events-message")).toHaveText(
-        /^Nothing was watched from .+ to .+: what happened then is not known\. The cards were not read from .+ to .+: what happened on them then is not known\.$/,
+        /^Nothing was watched from .+ to .+: what happened then is not known\. Who held the cards was not read from .+ to .+: runs that began or ended then are told later or not at all\.$/,
       );
       await expect(part.locator(".host-monitor-more-events")).toBeHidden();
       const view = surface(page).locator(".host-monitor-view");

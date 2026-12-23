@@ -506,30 +506,11 @@ describe("the family of a group", () => {
     expect(runs).toEqual([run, run]);
   });
 
-  test("up to three digits stay behind a letter, with a letter or a hyphen and a word after them", () => {
-    const family = (name: string) => groupFamily("service", name);
-    expect(["http2-proxy.service", "k3s.service", "web2go.service", "web1-worker.service", "web123go.service"].map(family)).toEqual([
-      "unit-http2-proxy-service", "unit-k3s-service", "unit-web2go-service", "unit-web1-worker-service", "unit-web123go-service",
-    ]);
-    // Every other number is replaced, also one in the same name.
-    const replaced = (names: string[], pattern: string, slug: string) =>
-      expect(names.map(family)).toEqual(names.map(() => `unit-${slug}_${hash(pattern)}`));
-    replaced(["web1234go.service"], "web*go.service", "web-go-service");
-    replaced(["http2-proxy12.service", "http2-proxy7.service"], "http2-proxy*.service", "http2-proxy-service");
-    // No letter directly before it, whatever follows.
-    replaced(["job-12-backup.service", "job-7-backup.service"], "job-*-backup.service", "job-backup-service");
-    replaced(["job-2x.service", "job-31x.service"], "job-*x.service", "job-x-service");
-    replaced(["7zip.service"], "*zip.service", "zip-service");
-    // Before a hyphen with less than a word of two letters, an at-sign, an underscore, the end.
-    replaced(["run-p12-i34.service", "run-p12345-i67890.service"], "run-p*-i*.service", "run-p-i-service");
-    replaced(["web1@a.service"], "web*@a.service", "web-a-service");
-    replaced(["web1_a.service"], "web*_a.service", "web-a-service");
-    replaced(["web1", "web22"], "web*", "web");
-  });
+  /** All of these names are one family, that of the pattern. */
+  const one = (names: string[], pattern: string, slug: string) =>
+    expect(names.map((name) => groupFamily("service", name))).toEqual(names.map(() => `unit-${slug}_${hash(pattern)}`));
 
-  test("a time stamp keeps none of its digits: a daily job is one line", () => {
-    const one = (names: string[], pattern: string, slug: string) =>
-      expect(names.map((name) => groupFamily("service", name))).toEqual(names.map(() => `unit-${slug}_${hash(pattern)}`));
+  test("a time in a name, however it is written: every start is in the same family", () => {
     one(
       ["backup-2026-01-02T03-04-05.service", "backup-2026-01-03T03-04-05.service", "backup-2026-11-30T13-59-07.service"],
       "backup-*-*-*T*-*-*.service",
@@ -541,20 +522,36 @@ describe("the family of a group", () => {
       "backup-t-z-service",
     );
     one(["backup-20260101T000000Z.service", "backup-20260102T113015Z.service"], "backup-*T*Z.service", "backup-t-z-service");
+    one(["backup-20260101T03Z.service", "backup-20260102T14Z.service"], "backup-*T*Z.service", "backup-t-z-service");
+    // With the letters of its units, and with the hyphens as systemd escapes them.
+    one(
+      ["backup-2026-01-02T03h04m05s.service", "backup-2026-01-03T13h59m07s.service"],
+      "backup-*-*-*T*h*m*s.service",
+      "backup-t-h-m-s-service",
+    );
+    one(
+      ["job@2026\\x2d01\\x2d02T03\\x2d04\\x2d05Z.service", "job@2026\\x2d11\\x2d30T13\\x2d59\\x2d07Z.service"],
+      "job@*\\x*d*\\x*d*T*\\x*d*\\x*d*Z.service",
+      "job-x-d-x-d-t-x-d-x-d-z-service",
+    );
   });
 
-  test("an id as a whole, and a number at the end of a word: units that differ in nothing else are one line", () => {
-    const one = (names: string[], pattern: string, slug: string) =>
-      expect(names.map((name) => groupFamily("service", name))).toEqual(names.map(() => `unit-${slug}_${hash(pattern)}`));
+  test("an id as a whole, and every number: units that differ in nothing else are one line", () => {
     one(
       ["job-f81d4fae-7dec-11d0-a765-00a0c91e6bf6.service", "job-0b5e7a1c-abcd-4eef-beef-ffffffffffff.service", "job-F81D4FAE-7DEC-11D0-A765-00A0C91E6BF6.service"],
       "job-*.service",
       "job-service",
     );
     one(["job-12.service", "job-7.service"], "job-*.service", "job-service");
-    one(["run-u12.service", "run-u345.service", "run-u12345.service"], "run-u*.service", "run-u-service");
+    one(["run-u12.service", "run-u7.service", "run-u12345.service"], "run-u*.service", "run-u-service");
+    one(["run-p12-i34.service", "run-p12345-i67890.service"], "run-p*-i*.service", "run-p-i-service");
     one(["web1.service", "web2.service"], "web*.service", "web-service");
     one(["a1-b22.service", "a30-b4.service"], "a*-b*.service", "a-b-service");
+    // Also inside a word: names that are only alike share a family then.
+    one(["web1-worker.service", "web2-worker.service"], "web*-worker.service", "web-worker-service");
+    one(["http2-proxy.service", "http3-proxy.service"], "http*-proxy.service", "http-proxy-service");
+    one(["k3s.service", "k8s.service"], "k*s.service", "k-s-service");
+    one(["7zip.service"], "*zip.service", "zip-service");
   });
 
   test("a family with something replaced is never that of a real name", () => {
@@ -914,28 +911,56 @@ describe("what a line is called", () => {
       return label;
     });
 
-  test("an account by its name, all containers together, a unit with a star for what is new at every start", () => {
+  test("an account by its name, all containers together, a unit that is alone by its real name", () => {
     const groups = [
       of("account", "user-1000.slice", "Dev.One"),
       of("container", ID.slice(0, 12)),
+      of("container", "0a1b2c3d4e5f"),
       of("service", "job-20260101T000000Z.service"),
       of("service", "run-r0a1b2c3d4e5f.scope"),
       of("service", "web.service"),
       of("service", "http2-proxy.service"),
       of("service", "k3s.service"),
-      of("service", "web2go.service"),
-      of("service", "web1.service"),
+      of("service", "backup-2026-01-02T03h04m05s.service"),
+      of("service", "init.scope", "init"),
       of("other", "we\u0007b\u202e." + "w".repeat(90)),
     ];
-    const families = groups.map(({ family }) => family);
+    const families = [...new Set(groups.map(({ family }) => family))];
     const labels = createFamilyLabels();
     const names = [
-      "Dev.One", "Containers", "job-*T*Z.service", "run-r*.scope", "web.service",
-      "http2-proxy.service", "k3s.service", "web2go.service", "web*.service", "web." + "w".repeat(76),
+      "Dev.One", "Containers", "job-20260101T000000Z.service", "run-r0a1b2c3d4e5f.scope", "web.service",
+      "http2-proxy.service", "k3s.service", "backup-2026-01-02T03h04m05s.service", "init.scope", "web." + "w".repeat(76),
     ];
     expect(named(labels, groups, families)).toEqual(names);
     // They stay for this run when the groups have gone, in the order of the families.
     expect(named(labels, [], families.toReversed())).toEqual(names.toReversed());
+  });
+
+  test("several of one family by their pattern; the name follows what is listed, and none stays that is over", () => {
+    const labels = createFamilyLabels();
+    const [web1, web2, next] = ["web1.service", "web2.service", "web31.service"].map((name) => of("service", name));
+    const label = (...groups: HostGroup[]) => named(labels, groups, [web1!.family])[0];
+    expect([label(web1!), label(web1!, web2!), label(web2!), label(), label(next!), label(next!, web1!)]).toEqual([
+      "web1.service", "web*.service", "web2.service", "web2.service", "web31.service", "web*.service",
+    ]);
+    // Two that differ in nothing that changes: the pattern has no star.
+    const twice = [of("service", "lab.slice"), of("other", "lab.slice")];
+    expect(named(labels, twice, [twice[0]!.family])).toEqual(["lab.slice"]);
+  });
+
+  test("a read that may lack a group of the family makes no name out of the one that is left", () => {
+    const [web1, web2] = ["web1.service", "web2.service"].map((name) => of("service", name));
+    const family = web1!.family;
+    for (const unread of [[family], null]) {
+      const labels = createFamilyLabels();
+      const label = (groups: HostGroup[], left: string[] | null = []) => labels(groups, [family], left)[0]!.label;
+      expect([label([web1!], unread), label([web1!]), label([web1!], unread), label([web2!], unread)]).toEqual([
+        "web*.service", "web1.service", "web1.service", "web*.service",
+      ]);
+      expect([label([web1!, web2!]), label([web2!], unread), label([], unread), label([web2!])]).toEqual([
+        "web*.service", "web*.service", "web*.service", "web2.service",
+      ]);
+    }
   });
 
   test("of a family that no group of this run has had, what its key says", () => {
@@ -948,7 +973,7 @@ describe("what a line is called", () => {
   test("the name goes when the history has forgotten the family", () => {
     const labels = createFamilyLabels();
     const job = of("service", "job-20260101T000000Z.service");
-    expect(named(labels, [job], [job.family])).toEqual(["job-*T*Z.service"]);
+    expect(named(labels, [job], [job.family])).toEqual(["job-20260101T000000Z.service"]);
     named(labels, [], []);
     expect(named(labels, [], [job.family])).toEqual(["job-t-z-service"]);
   });

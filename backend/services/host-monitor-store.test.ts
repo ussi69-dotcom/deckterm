@@ -252,14 +252,17 @@ describe("a series rarer than the minutes", () => {
 
 describe("the rows of another interval in the minutes", () => {
   const MINUTE = 60_000;
-  /** An hour with one interval and an hour with another; the figure is the minute. */
-  function twoHours(first: number, second: number, recorded: (minute: number) => boolean) {
+  /**
+   * An hour with one interval and an hour with another; the figure is the minute.
+   * lateMs: so long after the full minute the second one begins, and so do its samples.
+   */
+  function twoHours(first: number, second: number, recorded: (minute: number) => boolean, lateMs = 0) {
     let now = T0;
     const open = (intervalMs: number) =>
       createHostMonitorStore({ dir, intervalMs, now: () => now, everyMsOf: (_key, every) => 3 * every });
     let store = open(first);
     for (let minute = 0; minute < 120; minute++) {
-      now = T0 + minute * MINUTE;
+      now = T0 + minute * MINUTE + (minute < 60 ? 0 : lateMs);
       if (minute === 60) {
         store.close();
         store = open(second);
@@ -281,6 +284,11 @@ describe("the rows of another interval in the minutes", () => {
   test("rows from when it came every 15 seconds are not carried on after the interval was made longer", () => {
     const drawn = twoHours(5_000, 60_000, (minute) => (minute < 60 ? minute <= 57 : minute % 3 === 0));
     expect(drawn).toEqual(minutes.map((minute) => (minute < 60 ? (minute <= 57 ? minute : null) : minute - (minute % 3))));
+  });
+
+  test("nor is there a hole after it was made longer in the middle of a minute", () => {
+    const drawn = twoHours(5_000, 60_000, (minute) => (minute < 60 ? minute <= 57 : minute % 3 === 0), 20_000);
+    expect(drawn.slice(57)).toEqual([57, null, null, ...minutes.slice(60).map((minute) => minute - (minute % 3))]);
   });
 });
 

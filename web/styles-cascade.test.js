@@ -1206,7 +1206,22 @@ test("a phone Sessions row keeps its name on one line beside the status", () => 
 test("the Monitor counts the margins that a jump to a part adds", () => {
   const view = readFileSync(fileURLToPath(new URL("./host-monitor-view.js", import.meta.url)), "utf8");
   const counted = Number(/const REVEAL_MARGIN_PX = (\d+);/.exec(view)[1]);
-  // Above and below, at every width.
-  expect(resolve(".host-monitor-panel", "scroll-margin", () => true)).toBe("var(--space-3) 0");
+  // Above, below what stays on top, and below, at every width.
+  expect(resolve(".host-monitor-panel", "scroll-margin", () => true)).toBe(
+    "calc(var(--host-monitor-top, 96px) + var(--space-3)) 0 var(--space-3)",
+  );
   expect(px(resolve(":root", "--space-3"))).toBe(counted);
+});
+
+test("the room for what stays on top belongs to what is scrolled to, never to the Monitor's whole view", () => {
+  // With a padding of the view, a focus in the header itself would scroll the content.
+  for (const property of ["scroll-padding", "scroll-padding-top", "scroll-padding-block", "scroll-padding-block-start"]) {
+    expect(resolve(".host-monitor-view", property, () => true)).toBeUndefined();
+  }
+  // The controls of the content are not left under it; the sentences are a part of it.
+  for (const control of ["button", "[tabindex]:not(.host-monitor-look-list)"]) {
+    expect(resolve(`.host-monitor-content ${control}`, "scroll-margin-top", () => true)).toBe("var(--host-monitor-top, 96px)");
+  }
+  const margins = rules.filter(({ decls }) => Object.keys(decls).some((name) => name.startsWith("scroll-margin")));
+  expect(margins.flatMap(({ selectors }) => selectors).filter((selector) => /monitor-(bar|look$|range|quiet|confirm|mode)/.test(selector))).toEqual([]);
 });

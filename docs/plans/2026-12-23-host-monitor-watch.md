@@ -30,12 +30,20 @@ Design: [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-
 - **A card that is gone is no longer told as hot**; that concern is closed as unseen.
 - **A filesystem that ten answers in a row do not name is closed as unseen.** The list leaves out one that did not answer and one that is
   not mounted any more, and does not say which. Without this rule an unmounted disk would be told as full for ever.
-- **Nothing waits at an engine whose holder is gone from the list**: that is an end that was seen. A list that only does not know its
-  port, engine or model is none. The engine's own figures count also when the list does not name its model.
-- **An open `card-hot` row of a card that is not remembered is closed at a start like a `card-gone` one**: nobody would ever read that card again.
-- **Three samples are enough for "Nothing needs a look"**, with an answer of the cards' reader. Only the rules counted in samples decide that; to wait
+- **Nothing waits at an engine whose holder is gone from the list, or is listed with another engine or model**: that is an end that was
+  seen. A list that only does not know its port, engine or model is none, but ten in a row without figures are an end nobody saw. The
+  engine's own figures count also when the list does not name its model.
+- **A concern keeps the name it began with.** Taking it from the newest list would say of a new engine what was true of the old one.
+- **A missing card stays in the monitor's list of cards for 7 days**, with the time it was last seen. A list rewritten from every answer
+  forgot a lost card with the next restart, and the line then said that nothing needs a look. The list stays readable by the code before it.
+- **After 7 days the concern ends as seen, with a mark of its own** (`noLongerExpected`): nothing was missed, the monitor gave the card up.
+- **An open row of a card that is not in that list at all is closed at a start**: nobody would ever read that card again.
+- **Three samples are enough for "Nothing needs a look"**, with three answers in a row of the cards' reader where there is one, since its last
+  start: with fewer a hot or missing card could not have been told yet. Only the rules counted in samples decide that; to wait
   for the two minutes of the engines' rule would hide the line for as long after every start.
-- **The unread stretches come from the record of runs**, unchanged. The page leaves out of them what it says already as "nothing was watched".
+- **A run that began unseen is told when it was first seen.** The start of its container can lie days before, where the lists were read and
+  did not have it.
+- **The unread stretches come from the record of runs**, unchanged, and are named for what they are: the holders' lists, not the cards' figures. The page leaves out of them what it says already as "nothing was watched".
 - **The time without samples comes from the history**, not from a record of its own: the rows are there already, and one
   query per answer finds the holes.
 - **The page's sentence has the figure of now while a concern holds.** "87 °C" beside "is hot" must be the present one; the worst is
@@ -71,8 +79,8 @@ Design: [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-
 
 ## Not verified
 
-- **The browser cases passed before the last changes** (what is not known, the time in which the cards were not read, the line that stays in
-  sight) and have to be run again.
+- **The browser cases passed before the last changes** (what is not known, the time in which the holders were not read, the line that stays in
+  sight, the keyboard in the header) and have to be run again.
 - **Real readings.** No concern of a real card, disk or engine was seen, and no real restart in the middle of one.
 
 ## Next

@@ -26,11 +26,11 @@ end once it is over, and one figure: the worst while it held.
 | Kind | Begins | Ends | Figure |
 |---|---|---|---|
 | `card-hot` | the card is within 5 degrees of the temperature at which it slows down, 3 samples in a row | more than 8 degrees below it, 3 samples in a row | highest temperature |
-| `card-gone` | a card the monitor remembers is not in 3 answers of the reader in a row | it is back | none |
+| `card-gone` | a card the monitor remembers is not in 3 answers of the reader in a row | it is back, or it was last seen 7 days ago | none |
 | `reader-silent` | the cards' reader gave no answer in more than 6 of the server's samples in a row | its next answer | none |
 | `volume-full` | a filesystem is at least 90 % full (the share `df` shows, before its rounding) | below 88 % | highest fill |
 | `memory-low` | less than 5 % of the server's memory is free of use, 3 samples in a row | more than 8 % free, 3 samples in a row | least free share |
-| `engine-waiting` | an engine has requests waiting and writes no token for 2 minutes | it writes, nothing waits, or its holder is gone | most requests waiting |
+| `engine-waiting` | an engine has requests waiting and writes no token for 2 minutes | it writes, nothing waits, its holder is gone or has another engine, or 10 lists in a row brought no figures of it | most requests waiting |
 
 The numbers are in one table in the code, `WATCH_RULES`.
 
@@ -44,23 +44,37 @@ held, and its end the first reading at which the weaker rule did.
 of samples. An engine whose rate is not known is not an engine that writes nothing. Readings that lie further apart than
 three of their intervals are not in a row.
 
-**An engine is known by its holder.** A list that has the holder but not its port, its program or its model changes nothing:
-the concern keeps the last ones that were known. It ends as gone only when a list that was read has no such holder.
+**An engine is known by its holder**, and a concern never outlives the engine it is about:
+
+- A list that has the holder but not its port, its engine or its model changes nothing. The concern keeps the engine and the
+  model it began with; only what was not known then is filled in.
+- When a list that was read has no such holder, or has it with another engine or another model, the concern is over at once,
+  under its old name. A container can live on and start something else.
+- When the holder stays but ten of its lists in a row bring no figures that say how the engine does, the concern ends as ended
+  unseen. An engine that was killed while another program of its container keeps the card is such a case.
 
 **A silence is counted in the server's own samples**, not by the clock, and begins with the first of them. So a clock that is
 set forward or a machine that stood still makes no silence, and a clock that is set back hides none.
 
-**A card that is gone needs a look until it is back**, or until the monitor's next start takes the cards as they are then. The
-cards the monitor remembers are the authority: at a start, what was open about a card that is not among them is closed as
-ended unseen, and the card is not looked for any more.
+**A card that is gone needs a look until it is back, for at most 7 days after it was last seen.** The monitor keeps a list of
+the cards in its file, each with the time it was last seen. A card the reader no longer names stays in it as missing. So a
+restart changes nothing: a concern that was told goes on as the same one, and one that was not told yet, because the server
+stopped after one or two answers without the card, is told after three answers from the start on. With the first answer
+without it 7 days or more after it was last seen, the card is dropped from the list and its concern ends: "GPU 1 was gone
+and is no longer expected" (`noLongerExpected`). A card that comes back later counts as new.
+
+While the cards stay the same their time is written once an hour; a card that goes missing or comes back is written at once.
+In a list from before the times were kept every card counts as seen at the start. A concern about a card the list does not
+have at all, as when it was lost, is closed at the start as ended unseen.
 
 **Where a rule does not apply.** A card that does not say when it slows down is never hot. The reader is not silent during
 a pause, while it is being stopped, and on a server without cards. Engines count only where their figures are read.
 
 A **happening** has a time and no length: a run was seen for the first time, or was found gone. Both come from the record of
 runs, with its times. A run that was there in the first list after the monitor started has no beginning in the list. One
-that is new in the first list after a pause or a long failure began while nothing was read (`unseen`): it is told at its own
-start where that is known, else at that list. One that ended while nothing was read says "ended unseen".
+that is new in the first list after a pause or a long failure began while the holders were not read (`unseen`): it is told at
+that list, the end of the unread time, as a run that was already going. Its holder's own start is no date for it: a container
+can be up for days before it takes a card. One that ended while nothing was read says "ended unseen".
 
 ## The record
 
@@ -86,12 +100,13 @@ database. A concern is a row from its beginning, with no end while it holds; a h
 
 The summary has `watch: { atMs, concerns } | null`: what holds now, the oldest first. An empty list means that nothing needs a
 look. It is null until that can be said: until there are as many samples of the server as the longest rule counted in samples
-needs (3) and, with cards, until their reader has answered once, is paused, or was found silent. What is known to need a look is
-told without waiting for that, also what still held at the start, from the first sample on.
+needs (3) and, with cards, until their reader has answered as often as the rules for a card need (3 in a row), is paused, or was
+found silent. The reader's answers count anew from every start and every resume. Without cards there is no reader to wait for.
+What is known to need a look is told without waiting for that, also what still held at the start, from the first sample on.
 
 `GET /api/host/events?rangeS=...` has the concerns that overlap the range and the happenings in it, oldest first, at most 500
 together. Of more the newest are kept, and what still holds is always there (`truncated`); a row that cannot be told, as of a kind from a newer version, does not count. `unknown` has the time without samples and
-the time before events were kept. `cardsUnread` has the stretches in which the cards were not read, as during a pause: the same as
+the time before events were kept. `holdersUnread` has the stretches in which the lists of who holds the cards were not read, as during a pause: the same as
 the unread stretches of `GET /api/host/runs`, empty on a server without cards. The range, who may read and
 what is audited are as for `GET /api/host/runs`.
 
@@ -107,7 +122,8 @@ named, and numbers. The Monitor shows all of these already. Someone who may not 
   times in a row: then nobody knows.
   While something needs a look the line stays in sight below the header when the content is scrolled, so somebody who opened the
   Monitor at a chart sees what the sign was about. It is as wide as the content and at most a third of the view high; more
-  sentences scroll inside it. A jump to a part ends below it. "Nothing needs a look" scrolls away with the rest.
+  sentences scroll inside it. A jump to a part ends below it. The room for that belongs to the parts and to the controls in the content,
+  not to the whole view, so the keyboard in the header never scrolls the content. "Nothing needs a look" scrolls away with the rest.
   When the sentences go while the keyboard is in them, it goes to the chosen range.
 - **"Events"** stands after the runs, closed at first, with its count: when, what, how long ("still" while it holds, "ended
   unseen" when nobody saw the end). The newest are first, ten rows and ten more with every press. It is asked for with the
@@ -115,7 +131,9 @@ named, and numbers. The Monitor shows all of these already. Someone who may not 
   When the concerns of a new summary are not those that are open in the list, it is asked for again with that summary, whatever the range. An answer holds as
   long as that of the runs; after that the list says that what happened is not known, and shows no rows.
 - **What was not watched** stands above the rows, in a sentence for each: the time in which nothing was watched, and the time in which
-  only the cards were not read. Where both hold only the first is said.
+  only the holders were not read, so that a run that began or ended then is told later or, when it did both, not at all. Where both hold only
+  the first is said. That sentence says nothing of the cards' own figures, which come from another query: a reader that is silent has
+  its own concern and its own row.
 - **The toolbar** has a warning sign on the corner of the GPU group while something needs a look; its name says how many
   things. On a server without cards it is on the CPU chip. It lies outside the flow, so no width changes.
 - **Colour.** A warning is neutral text with a warning sign, as everywhere in DeckTerm, and the words say what it is.
@@ -131,13 +149,15 @@ down. So every cycle of 20 minutes has one concern of about two minutes, and the
 - There is no notification outside the open page. The existing push service could carry the same events later.
 - The counters of a card's own errors are not read.
 - An event shorter than the samples its rule asks for is not seen.
-- A card that was taken out for good is told as gone until the monitor's next start after an answer without it: the monitor
-  cannot know that it is not to come back.
+- A card that was taken out on purpose is told as gone for 7 days after it was last seen: the monitor cannot know that it is
+  not to come back. A card that goes missing while the reader does not run for longer than that is never told.
 - "Nothing needs a look" does not wait for the two minutes of the rule for engines after a start.
 - What holds during a pause of the card reader stays as it was, with its last worst figure, and "Nothing needs a look" is
   then said without looking at the cards. The state above it says that the reader is paused.
 - A filesystem that is in none of ten answers in a row is taken as no longer mounted, and its concern as ended unseen. One
   that only did not answer for that long begins a new concern when it is back.
+- An engine that was killed while its container keeps a card is told as waiting for ten more lists, two and a half minutes at the
+  usual interval. When the same engine is started again with the same model, the concern goes on until the new one's figures end it.
 - Holders that share one engine's page are told as one engine. When the one it is told of ends, a concern that goes on begins anew.
 - A restart shorter than a minute, or a stretch without samples shorter than a quarter of an hour on ranges over 48 hours, may not be told.
 - In a browser without scroll anchoring the content below can move by the line's height when a concern begins or ends while somebody
@@ -148,8 +168,8 @@ down. So every cycle of 20 minutes has one concern of about two minutes, and the
 - The rules, on readings and times of the tests' own: each begins only after its samples in a row, holds at the edge, ends
   only by the weaker rule, keeps the worst figure, and is not changed by what is not known.
 - The record, on a temporary file: rows, the cap, restarts, writes that fail, the cap of an answer, rows of another shape.
-- The service with stand-in readers: the summary's field, the pause, a server without cards, nothing written after a stop,
-  a cycle of the example.
+- The service with stand-in readers: the summary's field, the pause and the answers after it, a server without cards after a
+  start and a resume, a missing card across restarts and after 7 days, nothing written after a stop, a cycle of the example.
 - The route: who may read, the range, the audit row, 404.
 - The page: the line, that it stays in sight only while something needs a look, every sentence in both forms, lengths, the order and the steps of the list, a server without the field or
   the route, the sign in the toolbar; in the browser with fixed answers.

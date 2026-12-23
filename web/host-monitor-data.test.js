@@ -1896,6 +1896,11 @@ describe("who uses the server", () => {
         "1.0 is one processor fully busy (this server has 64), and a line is drawn only while a group uses enough to be recorded.",
     );
     expect(groupsSentence(told({ truncated: true }))).toEndWith("There are more groups than are read: the others are in the rest.");
+    // A folder with too many entries: then the rest is not known either.
+    expect(groupsSentence(told({ truncated: true, restProcessorsBusy: null }))).toEndWith(
+      "There are more groups than are read: the sums cover only the groups that were read.",
+    );
+    expect(groupsSentence(told({ restProcessorsBusy: null }))).toBe(groupsSentence(told()));
   });
 
   describe("the lines", () => {
@@ -2125,6 +2130,9 @@ describe("what needs a look", () => {
     ]) {
       expect(concernText(concern(kind, subject, figure, over), summary())).toBe(text);
     }
+    // It did not come back: the monitor gave it up.
+    const givenUp = concern("card-gone", { card: 1 }, null, { ...over, beganAtS: AT_S - 7 * 86_400, noLongerExpected: true });
+    expect(concernText(givenUp, summary())).toBe("GPU 1 was gone and is no longer expected");
   });
 
   const run = (overrides = {}) => ({
@@ -2171,25 +2179,25 @@ describe("what needs a look", () => {
 
   test("a run that was already going when the holders were read again", () => {
     const [row] = eventRows(answer({ happenings: [{ id: "e", kind: "run-began", atS: AT_S - 900, unseen: true, run: run() }] }), { rangeS: 3600 });
-    expect(row.what).toBe("A run was already going: vLLM · example-model on GPU 0, GPU 1 (it began while nothing was read)");
+    expect(row.what).toBe("A run was already going: vLLM · example-model on GPU 0, GPU 1 (it began while the holders were not read)");
   });
 
-  test("the time in which only the cards were not read has a sentence of its own", () => {
+  test("the time in which only the holders were not read has a sentence of its own", () => {
     const at = (s) => clockText((AT_S - s) * 1000);
     const stretch = (from, to) => ({ fromS: AT_S - from, toS: AT_S - to });
-    const pause = answer({ cardsUnread: [stretch(2000, 1400)] });
+    const pause = answer({ holdersUnread: [stretch(2000, 1400)] });
     expect(unwatchedText(pause, { rangeS: 3600 })).toBe(
-      `The cards were not read from ${at(2000)} to ${at(1400)}: what happened on them then is not known.`,
+      `Who held the cards was not read from ${at(2000)} to ${at(1400)}: runs that began or ended then are told later or not at all.`,
     );
-    expect(unwatchedMark(pause, { rangeS: 3600 })).toBe("cards not read all the time");
-    // Where nothing was watched the cards were not either: that is said once.
-    const both = answer({ unknown: [stretch(3600, 2000)], cardsUnread: [stretch(3600, 1970), stretch(900, 600)] });
+    expect(unwatchedMark(pause, { rangeS: 3600 })).toBe("holders not read all the time");
+    // Where nothing was watched the holders were not read either: that is said once.
+    const both = answer({ unknown: [stretch(3600, 2000)], holdersUnread: [stretch(3600, 1970), stretch(900, 600)] });
     expect(unwatchedText(both, { rangeS: 3600 })).toBe(
       `Nothing was watched from ${at(3600)} to ${at(2000)}: what happened then is not known. ` +
-        `The cards were not read from ${at(900)} to ${at(600)}: what happened on them then is not known.`,
+        `Who held the cards was not read from ${at(900)} to ${at(600)}: runs that began or ended then are told later or not at all.`,
     );
     expect(unwatchedMark(both, { rangeS: 3600 })).toBe("not watched all the time");
-    expect(unwatchedMark(answer({ cardsUnread: [] }), { rangeS: 3600 })).toBe("");
+    expect(unwatchedMark(answer({ holdersUnread: [] }), { rangeS: 3600 })).toBe("");
     expect(unwatchedMark(null, { rangeS: 3600 })).toBe("");
   });
 

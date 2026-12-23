@@ -12,7 +12,7 @@ import type {
   HostVolume,
 } from "./host-monitor-types";
 import { HOST_MONITOR_FILE, createHostMonitorStore, type HostMonitorStore } from "./host-monitor-store";
-import { createHostWatch } from "./host-monitor-watch";
+import { WATCH_RULES, createHostWatch } from "./host-monitor-watch";
 
 const T0 = 1_800_000_000_000;
 const S0 = T0 / 1000;
@@ -139,6 +139,8 @@ function setup(cards: number[] = []) {
     volumes: (ms: number, ...list: HostVolume[]) => current.watch.takeVolumes(set(ms), list),
     engine: (ms: number, waiting: number | null, out: number | null, holders = [holder()]) =>
       current.watch.takeEngines(set(ms), holders.length === 0 ? [] : [figures(ms, waiting, out)], holders),
+    /** A list of the holders after which nothing is known of any engine. */
+    lists: (ms: number, ...holders: HostHolder[]) => current.watch.takeEngines(set(ms), [], holders),
     run: (kind: "run-began" | "run-ended", which: HostRun, unseen = false) => current.watch.takeRun(kind, which, unseen),
     drop: (ms: number, kinds: HostConcern["kind"][]) => current.watch.drop(set(ms), kinds),
     now: () => current.watch.now()?.concerns ?? [],
@@ -238,7 +240,7 @@ describe("a card that is gone", () => {
     expect(h.now().map(({ subject }) => subject)).toEqual([{ card: 3 }]);
   });
 
-  test("one that is not remembered any more at the next start is closed as unseen, and not looked for", () => {
+  test("one that the monitor does not know at the next start is closed as unseen, and not looked for", () => {
     const h = setup([0, 1]);
     for (let i = 0; i < 3; i++) h.cards(i * EVERY, at(0, 50));
     expect(h.kinds()).toEqual(["card-gone"]);
@@ -253,13 +255,15 @@ describe("a card that is gone", () => {
     expect(h.store().openConcerns()).toEqual([]);
   });
 
-  test("one that is still remembered at the next start goes on as the same concern", () => {
+  test("a restart keeps the card and its concern: told from the first sample on, and by the answers after it", () => {
     const h = setup([0, 1]);
     for (let i = 0; i < 3; i++) h.cards(i * EVERY, at(0, 50));
     const [gone] = h.now();
     h.restart();
     h.server(15_000);
-    expect(h.now().map(({ id }) => id)).toEqual([gone!.id]);
+    expect(h.now()).toEqual([gone!]);
+    for (let i = 4; i < 10; i++) h.cards(i * EVERY, at(0, 50));
+    expect(h.now()).toEqual([gone!]);
   });
 
   test("one that was hot is then no longer told as hot: nobody knows", () => {
@@ -415,6 +419,46 @@ describe("an engine that has requests waiting and writes nothing", () => {
     expect(h.now()).toEqual([]);
   });
 
+  test("one whose figures are not known in ten lists in a row, though its holder is listed: nobody knows when it ended", () => {
+    const h = setup();
+    const other = holder({ engine: null, model: null, enginePort: null, program: "python" });
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
+    const [before] = h.now();
+    // Nine without, one that says something, and the count begins anew.
+    for (let i = 9; i < 18; i++) h.lists(i * LISTS, other);
+    h.engine(18 * LISTS, 4, 0);
+    for (let i = 19; i < 28; i++) h.lists(i * LISTS, other);
+    expect(h.now()).toEqual([before!]);
+    // A page that says neither how many wait nor what is written counts as none.
+    h.engine(28 * LISTS, null, null);
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns).toEqual([{ ...before!, endedAtS: S0 + 420, endedUnseen: true }]);
+  });
+
+  test("another engine in the same container: the old one's concern is over at once, under its own name", () => {
+    const others = [
+      holder({ engine: "llama.cpp", model: "example-model-q4.gguf", enginePort: 8_080 }),
+      holder({ model: "example-org/another-model" }),
+    ];
+    const h = setup();
+    const last = () => h.query(2 * 3_600).concerns.at(-1);
+    const waitsFrom = (list: number) => {
+      for (let i = 0; i < 9; i++) h.engine((list + i) * LISTS, 4, 0);
+      return h.now()[0]!;
+    };
+    for (const [turn, other] of others.entries()) {
+      const before = waitsFrom(turn * 20);
+      h.lists((turn * 20 + 9) * LISTS, other);
+      expect(h.now()).toEqual([]);
+      expect(last()).toEqual({ ...before, endedAtS: S0 + (turn * 20 + 9) * 15, endedUnseen: false });
+    }
+    // Its figures were not known for a while before: nobody knows when it ended.
+    const before = waitsFrom(40);
+    for (let i = 49; i < 53; i++) h.lists(i * LISTS, holder({ engine: null, model: null }));
+    h.lists(53 * LISTS, others[0]!);
+    expect(last()).toEqual({ ...before, endedAtS: S0 + 53 * 15, endedUnseen: true });
+  });
+
   test("a list that does not say its port, its model or its engine is no end; one without its holder is", () => {
     const h = setup();
     for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
@@ -468,12 +512,32 @@ describe("before everything was looked at", () => {
     expect(h.told()).toEqual({ atMs: T0 + 10_000, concerns: [] });
   });
 
-  test("nor, with cards, until their reader answered, is paused or is found silent", () => {
+  test("nor, with cards, until their reader answered as often as their rules need, is paused or is found silent", () => {
+    const needed = Math.max(WATCH_RULES["card-hot"].beginSamples, WATCH_RULES["card-gone"].beginSamples);
     const answered = setup();
     for (let i = 0; i < 6; i++) answered.server(i * EVERY, 50, true);
-    expect(answered.told()).toBeNull();
-    answered.cards(26_000, at(0, 50));
+    for (let i = 1; i <= needed; i++) {
+      expect(answered.told()).toBeNull();
+      answered.cards(26_000 + i * EVERY, at(0, 50));
+    }
     expect(answered.told()?.concerns).toEqual([]);
+
+    // A card that is hot from the start is never told as nothing.
+    const hot = setup();
+    for (let i = 0; i < 3; i++) {
+      hot.server(i * EVERY, 50, true);
+      expect(hot.told()).toBeNull();
+      hot.cards(i * EVERY + 1_000, at(0, 88));
+    }
+    expect(hot.kinds()).toEqual(["card-hot"]);
+
+    // Answers that are too far apart for the rules do not count together.
+    const slow = setup();
+    for (let i = 0; i < 3; i++) slow.server(i * EVERY, 50, true);
+    for (const ms of [11_000, 16_000, 60_000, 65_000]) slow.cards(ms, at(0, 50));
+    expect(slow.told()).toBeNull();
+    slow.cards(70_000, at(0, 50));
+    expect(slow.told()?.concerns).toEqual([]);
 
     const paused = setup();
     for (let i = 0; i < 3; i++) paused.server(i * EVERY, 50, i < 2);
@@ -527,15 +591,15 @@ describe("the record", () => {
     });
   });
 
-  test("a run that began while nothing was read is told so, at its own start where that is known", () => {
+  test("a run that began while nothing was read is told so, when it was first seen", () => {
     const h = setup();
     h.run("run-began", run(), true);
-    h.run("run-began", run({ id: "c:two", startedAtS: null }), true);
+    h.run("run-began", run({ id: "c:two", startedAtS: null, firstSeenS: S0 + 5 }), true);
     h.run("run-began", run({ id: "c:three", firstSeenS: S0 + 15 }));
     h.at(MINUTE);
     expect(h.query().happenings.map(({ run: { id }, atS, unseen }) => [id, atS - S0, unseen])).toEqual([
-      ["c:one", -20, true],
-      ["c:two", 0, true],
+      ["c:one", 0, true],
+      ["c:two", 5, true],
       ["c:three", 15, false],
     ]);
   });

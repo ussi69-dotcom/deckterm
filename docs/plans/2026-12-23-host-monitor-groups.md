@@ -36,12 +36,12 @@ Design: [2026-12-23-host-monitor-groups-design.md](2026-12-23-host-monitor-group
 - **The hash of a family is of the name after its numbers were replaced.** Of the name itself it would be another one at
   every start, which is what a family is to prevent. What is replaced is a `*`, which no plain name has, so a pattern
   always has a hash and is never the family of a real name.
-- **A number is replaced whatever its length**, because a counter begins at 1. The price: units that differ only in it, such as
-  `web1.service` and `web2.service`, are one line. **Only up to three digits inside a word stay**, so that `http2-proxy.service`,
-  `k3s.service`, `web2go.service` and `web1-worker.service` are called by their names: a letter directly before them, and behind
-  them a letter or a hyphen with a word. The letter before is needed because of time stamps: in `backup-2026-01-02T03-04-05Z.service`
-  the day stands before a `T` and the seconds before a `Z`, and each would make a new line. The word after the hyphen needs two
-  letters because `run-p12-i34` has two counters.
+- **Every number is replaced, whatever its length and wherever it stands**, because a counter begins at 1 and a time can be written
+  as `03h04m05s` or with hyphens escaped as `\x2d`. The price: units that differ only in numbers are one line, `http2-proxy.service`
+  and `http3-proxy.service` too.
+- **The digits come back in the label, not in the family.** While exactly one unit of a family is there the line has its real name,
+  such as `k3s.service`; with more it has the pattern. A rule for digits that may stay in the family was tried and taken back: each
+  one found a way of writing a time that made a new line at every start.
 - **A family's name with its hash has at most 40 characters together**, so that every key fits the 64 a history request
   allows, an account's too.
 - **64 series are 32 families, and a family has the place of both of its series** from its first row on. A new one also
@@ -77,7 +77,7 @@ Design: [2026-12-23-host-monitor-groups-design.md](2026-12-23-host-monitor-group
 - **A unit that starts and ends between two reads is never seen as a group**: its use is in "Kernel and the rest".
 - **The list has the 14 busiest and, of the others, the 6 that hold the most memory**, so that a group that only holds
   memory is in the table when that is sorted by memory.
-- **Every family of the history is told with a label**, a unit's with `*` for what is new at every start. The page showed
+- **Every family of the history is told with a label**, which is worked out anew at every read and is nowhere a key. The page showed
   the key before, such as `web-service` for `web.service`. The labels live as long as the monitor runs. A unit's comes
   from its folder's name, as its family does, so the line of `init.scope` is "init.scope" and its row is "init".
 - **Tasks, not processes.** The system's count has the threads in it.

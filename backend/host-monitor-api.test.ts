@@ -86,7 +86,7 @@ const EVENTS: HostEvents = {
   happenings: [],
   truncated: false,
   unknown: [],
-  cardsUnread: [],
+  holdersUnread: [],
 };
 
 function summaryWith(mayQuiet: boolean): HostSummary {

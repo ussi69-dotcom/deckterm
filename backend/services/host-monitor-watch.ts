@@ -39,8 +39,8 @@ export const WATCH_RULES = {
   "volume-full": { beginPercent: 90, endPercent: 88, beginSamples: 1, endSamples: 1, goneAfterReads: 10 },
   /** The share of the server's memory that is free of use. */
   "memory-low": { beginFreePercent: 5, endFreePercent: 8, beginSamples: 3, endSamples: 3 },
-  /** Requests wait and no token is written. */
-  "engine-waiting": { beginAfterMs: 120_000, endSamples: 1 },
+  /** Requests wait and no token is written. Of an engine that is not known in so many lists of the holders in a row nobody can say that any more. */
+  "engine-waiting": { beginAfterMs: 120_000, endSamples: 1, goneAfterLists: 10 },
 } as const;
 
 /** Readings that lie further apart than this many of their intervals are not in a row. */
@@ -57,6 +57,8 @@ const MAX_WAITING = 1_000;
 
 /** So many samples a rule needs to begin: before that nobody can say that nothing needs a look. */
 const LONGEST_BEGIN = Math.max(...Object.values(WATCH_RULES).map((rule) => ("beginSamples" in rule ? rule.beginSamples : 1)));
+/** So many answers the cards' reader must give before the rules for a card can have begun. */
+const CARD_ANSWERS = Math.max(WATCH_RULES["card-hot"].beginSamples, WATCH_RULES["card-gone"].beginSamples);
 /** Since when the file keeps events, in milliseconds since the epoch. */
 const SINCE_STATE_KEY = "eventsSinceMs";
 
@@ -84,7 +86,7 @@ type Held = {
   seenMs: number | null;
   /** The readings in a row by which it would end. */
   ending: { sinceMs: number; count: number } | null;
-  /** Answers in a row that did not name it. */
+  /** Answers in a row that did not name it or, of an engine, said nothing of it. */
   absent: number;
 };
 type Row = { sinceMs: number; lastMs: number; count: number; figure: number | null };
@@ -194,18 +196,27 @@ export function createWatchRules({
     return requestsWaiting === null || tokensOutPerS === null ? "unknown" : "bad";
   }
 
+  /** Not when one of the two is not known. */
+  const isAnother = (before: string | null, now: string | null) => before !== null && now !== null && before !== now;
+
   const ofKind = (kind: HostConcernKind) =>
     [...held].filter(([, { concern }]) => concern.kind === kind);
 
   return {
-    /** An answer of the cards' reader. */
-    cards(atMs: number, gpus: GpuReading[]): HostConcern[] {
+    /** An answer of the cards' reader. givenUp: cards that are not in it and no longer expected. */
+    cards(atMs: number, gpus: GpuReading[], givenUp: number[]): HostConcern[] {
       const changed: HostConcern[] = [];
       unanswered = null;
       if (ofKind("reader-silent").length > 0) {
         changed.push(
           ...observe({ kind: "reader-silent", subject: {}, atMs, verdict: "good", everyMs: intervalMs, endSamples: 1 }),
         );
+      }
+      for (const card of givenUp) {
+        known.delete(card);
+        const gone = keyOf("card-gone", { card });
+        pending.delete(gone);
+        if (held.has(gone)) changed.push({ ...end(gone, atMs, false), noLongerExpected: true });
       }
       const here = new Set(gpus.map(({ index }) => index));
       for (const index of here) known.add(index);
@@ -299,21 +310,29 @@ export function createWatchRules({
 
     /** A round of the engines' figures and the holders it was for. */
     engines(atMs: number, figures: HostEngineFigures[], holders: HostHolder[]): HostConcern[] {
-      const rule = { kind: "engine-waiting", everyMs: holdersEveryMs, ...WATCH_RULES["engine-waiting"] } as const;
+      const { goneAfterLists, ...times } = WATCH_RULES["engine-waiting"];
+      const rule = { kind: "engine-waiting", everyMs: holdersEveryMs, ...times } as const;
       const changed: HostConcern[] = [];
       const listed = new Map(holders.map((holder) => [holder.id, holder]));
       const keyOfHolder = (holderId: string) =>
         keyOf(rule.kind, { engine: { holderId, port: 0, name: null, model: null } });
-      // What the list does not say of an engine stays as it was last known.
+      // Nothing waits at an engine that is gone, or whose holder has another one now.
       for (const [key, entry] of ofKind("engine-waiting")) {
-        const before = entry.concern.subject.engine!;
+        const { subject } = entry.concern;
+        const before = subject.engine!;
         const holder = listed.get(before.holderId);
-        if (!holder) continue;
+        if (!holder || isAnother(before.name, holder.engine) || isAnother(before.model, holder.model)) {
+          changed.push(...observe({ ...rule, subject, atMs, verdict: "good" }));
+          continue;
+        }
+        // Until its figures say something, below. What the list does not say of it
+        // stays as it was last known; what it is called stays as it began.
+        entry.absent++;
         const engine = {
           holderId: before.holderId,
           port: holder.enginePort ?? before.port,
-          name: holder.engine ?? before.name,
-          model: holder.model ?? before.model,
+          name: before.name ?? holder.engine,
+          model: before.model ?? holder.model,
         };
         held.set(key, { ...entry, concern: { ...entry.concern, subject: { engine } } });
       }
@@ -332,10 +351,9 @@ export function createWatchRules({
         const verdict = waitingVerdict(each);
         changed.push(...observe({ ...rule, subject, atMs: each.atMs, verdict, figure: each.requestsWaiting }));
       }
-      // Nothing waits at an engine that is gone.
-      for (const [, { concern }] of ofKind("engine-waiting")) {
-        if (listed.has(concern.subject.engine!.holderId)) continue;
-        changed.push(...observe({ ...rule, subject: concern.subject, atMs, verdict: "good" }));
+      // Whatever holds its cards now: of the engine nobody knows anything any more.
+      for (const [key, { absent }] of ofKind("engine-waiting")) {
+        if (absent >= goneAfterLists) changed.push(end(key, atMs, true));
       }
       return changed;
     },
@@ -359,18 +377,20 @@ export type HostWatch = {
    * Each takes one reading. They throw when what changed cannot be written; it is
    * then written with a later sample of the server.
    */
-  takeCards(atMs: number, gpus: GpuReading[]): void;
+  takeCards(atMs: number, gpus: GpuReading[], givenUp?: number[]): void;
+  /** The cards' reader starts anew, after a start or a pause: its answers count from here. */
+  startCards(): void;
   /** readerExpected: is the cards' reader to answer? Not during a pause, and not without cards. */
   takeServer(atMs: number, host: Pick<HostReading, "memoryUsedBytes" | "memoryTotalBytes">, readerExpected: boolean): void;
   takeVolumes(atMs: number, list: HostVolume[]): void;
   takeEngines(atMs: number, figures: HostEngineFigures[], holders: HostHolder[]): void;
-  /** A run the record of runs saw for the first time, or found gone; unseen: nothing was read when that happened. */
+  /** A run the record of runs saw for the first time, or found gone; unseen: the holders were not read when that happened. */
   takeRun(kind: HostHappening["kind"], run: HostRun, unseen: boolean): void;
   drop(atMs: number, kinds: HostConcernKind[]): void;
-  /** Null while nothing is known to need a look and not everything was looked at yet. */
+  /** Null while nothing is known to need a look and not everything that is read was looked at as often as its rules need. */
   now(): HostWatchNow | null;
-  /** Without the time in which the cards were not read: the record of runs has that. */
-  query(rangeS: number): Omit<HostEvents, "cardsUnread">;
+  /** Without the time in which the holders were not read: the record of runs has that. */
+  query(rangeS: number): Omit<HostEvents, "holdersUnread">;
   /** Writes what the file does not have yet: the last word before the store closes. */
   flush(): void;
 };
@@ -397,7 +417,7 @@ export function createHostWatch({
   >;
   intervalMs: number;
   holdersEveryMs: number;
-  /** The cards the monitor remembers. */
+  /** The cards the monitor remembers, those that are missing among them. */
   cards?: number[];
   now?: () => number;
   newId?: () => string;
@@ -411,7 +431,7 @@ export function createHostWatch({
   const openInFile = new Map(before.map((concern) => [concern.id, stateOf(concern)]));
   /** What the file does not have yet. */
   const unsaved = new Map<string, HostConcern>();
-  // A card the monitor does not remember any more is not there to be looked at.
+  // A card the monitor knows nothing of, as after its list was lost, is not looked for.
   for (const concern of before) {
     if (remembered(concern)) continue;
     const endedAtS = Math.max(concern.beganAtS, secondsOf(now()));
@@ -424,7 +444,9 @@ export function createHostWatch({
   /** The samples of the server, and what the last one said of the cards' reader. */
   let samples = 0;
   let readerExpected = false;
-  let cardsAnswered = false;
+  /** The reader's answers in a row since it was started, counted until there are enough, and the time of the last one. */
+  let cardAnswers = 0;
+  let cardsMs = -Infinity;
   let waiting: HostHappening[] = [];
   let figuresSavedMs = -Infinity;
   let lastMs: number | null = null;
@@ -486,16 +508,28 @@ export function createHostWatch({
     if (changed.length > 0) save();
   }
 
-  /** Could every rule have begun by now, and is it known how the cards' reader does? */
+  /**
+   * Could every rule have begun by now? The rules for the cards count only where
+   * their reader is to answer: not without cards, and not during a pause.
+   */
   function lookedAtAll(): boolean {
     if (samples < LONGEST_BEGIN) return false;
-    return !readerExpected || cardsAnswered;
+    return !readerExpected || cardAnswers >= CARD_ANSWERS;
   }
 
   return {
-    takeCards(atMs, gpus) {
-      cardsAnswered = true;
-      take(atMs, rules.cards(atMs, gpus));
+    takeCards(atMs, gpus, givenUp = []) {
+      if (cardAnswers < CARD_ANSWERS) {
+        const inRow = atMs >= cardsMs && atMs - cardsMs <= ROW_INTERVALS * rhythm.intervalMs;
+        cardAnswers = inRow ? cardAnswers + 1 : 1;
+        cardsMs = atMs;
+      }
+      take(atMs, rules.cards(atMs, gpus, givenUp));
+    },
+    startCards() {
+      readerExpected = true;
+      cardAnswers = 0;
+      cardsMs = -Infinity;
     },
     takeVolumes: (atMs, list) => take(atMs, rules.volumes(atMs, list)),
     takeEngines: (atMs, figures, holders) => take(atMs, rules.engines(atMs, figures, holders)),
@@ -520,9 +554,9 @@ export function createHostWatch({
     },
 
     takeRun(kind, run, unseen) {
-      // One that was already going began when it says so itself, if it does.
-      const beganAtS = unseen ? Math.min(run.startedAtS ?? run.firstSeenS, run.firstSeenS) : run.firstSeenS;
-      const atS = kind === "run-ended" ? (run.endedAtS ?? run.lastSeenS) : beganAtS;
+      // One that began unseen is told when it was first seen: its holder's own start may
+      // lie days before it took a card.
+      const atS = kind === "run-ended" ? (run.endedAtS ?? run.lastSeenS) : run.firstSeenS;
       waiting.push({ id: newId(), kind, atS, unseen, run: briefOf(run) });
       save();
     },

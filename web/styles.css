@@ -4356,8 +4356,6 @@ body.touch-input-mode .xterm .composition-view.active {
   height: 100%;
   overflow: auto;
   overscroll-behavior: contain;
-  /* Below what stays on top; the view measures it. */
-  scroll-padding-top: var(--host-monitor-top, 96px);
   background: var(--surface-0);
   color: var(--text);
   font-size: var(--type-caption-size);
@@ -4601,6 +4599,14 @@ body.touch-input-mode .xterm .composition-view.active {
   flex-direction: column;
   gap: var(--space-2);
   padding: var(--space-3);
+}
+
+/* A control that the keyboard reaches is not left under what stays on top. Not a
+   padding of the view: a focus in the bar or in the line, which are always in
+   sight, would then scroll the content. */
+.host-monitor-content button,
+.host-monitor-content [tabindex]:not(.host-monitor-look-list) {
+  scroll-margin-top: var(--host-monitor-top, 96px);
 }
 
 /* What needs a look: one line on top, then a sentence per thing. Neutral text with
@@ -4874,7 +4880,8 @@ body.touch-input-mode .xterm .composition-view.active {
   background: var(--surface-1);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  scroll-margin: var(--space-3) 0;
+  /* A jump ends below what stays on top; the view measures it. */
+  scroll-margin: calc(var(--host-monitor-top, 96px) + var(--space-3)) 0 var(--space-3);
 }
 
 .host-monitor-panel.is-called {

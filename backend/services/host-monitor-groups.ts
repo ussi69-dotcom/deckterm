@@ -83,21 +83,12 @@ function slugOf(name: string): string {
 }
 
 /**
- * An id as a whole, 8 or more hexadecimal characters, and every number but one of up
- * to three digits that stands directly behind a letter and has a letter, or a hyphen
- * and a word of two letters, directly behind it.
- */
-const CHANGING =
-  /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,}|\d{4,}|\d+(?!\d)(?<!\p{L}\d{1,3}(?=\p{L}|-\p{L}{2}))/giu;
-
-/**
  * A unit's name with "*" for every part that may be another one at every start: an
- * id, a number. What stays is a digit inside a word: "k3s", "web2go", "http2-proxy".
- * A date with a time keeps none ("2026-01-02T03-04-05Z"), and neither do two counters
- * ("run-p12-i34").
+ * id as a whole, a long run of hexadecimal characters, a number. A number inside a
+ * word too: "x2d04" and "03h04m" are parts of a time.
  */
 function patternOf(name: string): string {
-  return name.replace(CHANGING, "*");
+  return name.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{8,}|\d+/gi, "*");
 }
 
 /**
@@ -116,26 +107,39 @@ export function groupFamily(kind: HostGroup["kind"], name: string): string {
 const shownName = (name: string) =>
   [...name.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "")].slice(0, MAX_LABEL_CHARS).join("");
 
-/** What the line of a group's family is called. */
-function lineLabel({ id, kind, label }: HostGroup): string {
-  if (kind === "container") return CONTAINERS_LABEL;
-  if (kind === "account") return label;
-  // From the folder's name, as the family is: the label may be cut inside a number.
-  return shownName(patternOf(id.slice(kind.length + 1)));
-}
-
 /**
- * Names the lines of the history. A family keeps the name its groups had since the
- * start of the monitor; one that had none has what its key says.
+ * Names the lines of the history, anew at every read: a unit that is the only one of
+ * its family there by its real name, several by the pattern they share. A family that
+ * no group has now keeps the name it had last; one that had none since the start of
+ * the monitor has what its key says. The name is for the page alone: the family, and
+ * with it the series, never depends on it. unread: see GroupReading.
  */
-export function createFamilyLabels(): (groups: HostGroup[], families: string[]) => HostGroupLine[] {
+export function createFamilyLabels(): (
+  groups: HostGroup[],
+  families: string[],
+  unread?: GroupReading["unread"],
+) => HostGroupLine[] {
   const labels = new Map<string, string>();
 
-  return (groups, families) => {
+  /** own: the groups of the family that were read; mayLack: is there perhaps another one? */
+  function labelOf(family: string, own: HostGroup[], mayLack: boolean): string {
+    const { id, kind, label } = own[0]!;
+    if (kind === "container") return CONTAINERS_LABEL;
+    if (kind === "account") return label;
+    // The folder's name, which the family is made from: the label may be cut inside a number.
+    const name = id.slice(kind.length + 1);
+    const alone = own.length === 1 && (!mayLack || labels.get(family) === shownName(name));
+    return shownName(alone ? name : patternOf(name));
+  }
+
+  return (groups, families, unread = []) => {
     // Only those with a line are kept, whose number has a limit.
     const recorded = new Set(families);
     for (const family of labels.keys()) if (!recorded.has(family)) labels.delete(family);
-    for (const group of groups) if (recorded.has(group.family)) labels.set(group.family, lineLabel(group));
+    for (const [family, own] of Map.groupBy(groups, (group) => group.family)) {
+      if (!recorded.has(family)) continue;
+      labels.set(family, labelOf(family, own, unread === null || unread.includes(family)));
+    }
     return families.map((family) => ({ family, label: labels.get(family) ?? labelInKey(family) }));
   };
 }

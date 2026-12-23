@@ -3208,6 +3208,32 @@ describe("who uses the server", () => {
     expect(page.panel(PLACE).find("host-monitor-chart-note")[0].textContent).toBe("No group used enough in this range to be recorded");
   });
 
+  test("a line that gets another name is the same line: only its name changes, and nothing more is asked for", async () => {
+    const family = "unit-web-service_84f085";
+    const called = (label) => told(groups({ recorded: [...RECORDED, { family, label }] }));
+    const page = harness({ summaries: ["web1.service", "web*.service", "web2.service"].map(called) });
+    await page.open();
+    await page.click(page.rangeButton("24 h"));
+    const asked = page.state.asked.length;
+    const chart = page.chartOf(PLACE);
+    const line = () => {
+      const { key, color, dash } = chart.inputs.at(-1).series.at(-1);
+      return { key, color, dash };
+    };
+    const before = line();
+    expect(before.key).toBe(`group.${family}.cpu`);
+    const names = [namesOf(page)];
+    for (let i = 0; i < 2; i += 1) {
+      await page.advance(5000);
+      names.push(namesOf(page));
+      expect(line()).toEqual(before);
+    }
+    expect(names).toEqual(["web1.service", "web*.service", "web2.service"].map((name) => ["Containers", "dev", name]));
+    expect(page.chartOf(PLACE)).toBe(chart);
+    expect(chart.destroyed).toBeFalsy();
+    expect(page.state.asked.length).toBe(asked);
+  });
+
   test("lines the last request did not have are asked for with the next summary, whatever the range", async () => {
     const more = groups({ recorded: [...RECORDED, { family: "unit-backup-service", label: "backup.service" }] });
     const page = harness({
