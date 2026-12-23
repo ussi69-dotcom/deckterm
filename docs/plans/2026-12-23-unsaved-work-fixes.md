@@ -43,9 +43,13 @@ question about the person's own save.
 - one save request at a time per editor (`createSingleSave`). A save asked for while one runs sends nothing by
   itself; when the running one has succeeded and the text differs from what it sent, exactly one more goes out,
   with the new file time. Every caller gets the outcome of the last request. After a failed or refused save
-  nothing is sent by itself: the person was told, and the text stays unsaved;
+  nothing more is sent for that file by itself: the person was told, and the text stays unsaved. A save the
+  person asked for another file, opened in the window meanwhile, still goes out;
 - an answer belongs to the file it was sent for: when another file was opened in the window meanwhile, the answer
   does not touch that file's state;
+- a file time is taken from an answer only when the answer has one (`takeFileTime`). A save without
+  `expectedMtimeMs` is written without the check for changes on disk, so an answer whose body could not be read
+  must not clear the time: the old one stays, the next save is refused as changed, and the person is asked;
 - the "The file changed on disk" question works on the text the editor holds when the question is shown, not on
   the text at the moment of the refusal, so text typed in between is part of what "Keep mine" and "Save mine as a
   new file" write. While the question is open the editor cannot be typed into (a modal dialog). Text typed while
@@ -58,9 +62,11 @@ question about the person's own save.
 **What happened.** `open()` replaced the open file's view without a check, while `close()` asked "Discard unsaved
 changes?".
 
-**The rule now.** `open()` asks the same question before it loads anything, and again right before the old view is
-replaced when the text became unsaved while the other file was loading. It returns whether the new file is shown;
-`openFileInEditor` in `web/app.js` leaves the window and its title alone when it is not.
+**The rules now.** `open()` asks the same question before it loads anything. A yes counts for the text it was
+given for: right before the old view is replaced, `open()` asks again when the open file has unsaved text that is
+not that text (typed while the other file was loading). Only the newest `open()` is shown: one that loads late
+changes nothing, and closing the editor cancels a file that is still loading. `open()` returns whether the new
+file is shown; `openFileInEditor` in `web/app.js` leaves the window and its title alone when it is not.
 
 **The page is left.** No handler warned before a reload or a closed browser tab. One `beforeunload` handler now
 asks the browser to warn, only while the editor window or an editor tab holds unsaved text
@@ -78,21 +84,25 @@ line. The result was written and staged.
 
 | Marker | Shape |
 |---|---|
-| start | seven `<`, then the end of the line or a space and a label |
+| start | seven `<`, then the end of the line, or a space and a label (which may be empty) |
 | base (diff3, zdiff3) | seven `|`, then a space and a label |
 | separator | exactly seven `=` |
-| end | seven `>`, then the end of the line or a space and a label |
+| end | seven `>`, then the end of the line, or a space and a label (which may be empty) |
 
 A longer row, or a row with other text glued on, is ordinary text. A file that can be read in more than one way is
 refused and left as it is: a second line of exactly seven `=` inside one conflict, a row of seven `|` without a
 label inside a conflict, a second base marker before the separator, a base section in only some of the conflicts,
-and, as before, markers that are missing or out of order and an exact marker line outside any conflict. The Git
-panel offers no Accept buttons for a refused file; every refusal carries a plain sentence for the person.
+and, as before, markers that are missing or out of order and an exact marker line outside any conflict. A
+labelled base marker after the separator is text of their side: git writes the base section before the separator.
+The Git panel offers no Accept buttons for a refused file; every refusal carries a plain sentence for the person.
+The resolver does not throw on a file of very many lines.
 
 **Stated limits.** Reading the file alone cannot tell these apart:
 
-- a file with one conflict in git's default style whose "ours" holds a line shaped like a labelled base marker
-  (`||||||| text`) reads like a diff3 conflict, and the rest of "ours" is dropped;
+- a file in git's default style where the "ours" of every conflict (or of its only conflict) holds a line shaped
+  like a labelled base marker (`||||||| text`) reads like a diff3 file, and the rest of each "ours" is dropped;
+- a side that itself holds a whole conflict written out as text (an end marker, a start marker and a separator,
+  in that order, as in a document about conflicts) reads as two conflicts;
 - a file whose git attribute `conflict-marker-size` is not 7 has markers of another length: it gets no buttons,
   and if it also holds a complete seven-character conflict as its own text, the buttons would act on that text.
 
