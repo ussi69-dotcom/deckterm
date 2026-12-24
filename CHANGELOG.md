@@ -69,6 +69,8 @@ release candidate.
 - Per-user isolation: a start, or opening a session again, ends the row of a session that cannot be given back only once that session is proven stopped. This holds for a session without a usable record of its creation, for one opened before isolation was switched on, and for the last linked view of a session. Otherwise the session stays in the list, can be ended by hand, and the stop is tried again.
 - Per-user isolation: each start stops sessions that ran on in a person's own tmux server after their terminal had ended, at most 20 per person. Each one gets a row in the audit trail.
 - Per-user isolation: a page that waits for a session kept after its person's access was taken away no longer repeats that stop. A stop that DeckTerm started by itself ends nothing when the person has their access back by its turn.
+- In `cloudflare-tunnel` mode a disabled person can no longer use Setup, and the status answer, the settings overview and the doctor show them no folder paths. Everyone else in this mode uses Setup as before.
+- A program that prints a line looking like one of DeckTerm's own messages, for example `{"type":"exit"}`, no longer changes the state of the terminal view: the line is shown as text.
 
 ## [1.0.0-rc.19] - 2026-12-24
 
