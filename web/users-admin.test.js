@@ -1590,7 +1590,7 @@ for (const [detail, sentence] of [
   ],
   [
     "revocation_unproven",
-    "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Disable the person again to repeat that stop; ending this one session cannot prove it.",
+    "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Ending this one session cannot prove it. To repeat that stop, disable the person again through the API (PATCH /api/users/:id with disabled: true); the Users list has no button for that.",
   ],
 ]) {
   test(`a failed End (${detail}) shows its sentence, keeps the row and can be tried again`, async () => {

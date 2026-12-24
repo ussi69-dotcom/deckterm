@@ -1045,7 +1045,7 @@ test("session_stop_failed, revocation_unproven: disabling the person again repea
     { status: 503 },
   );
   expect(out).toEqual({
-    text: "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Disable the person again to repeat that stop; ending this one session cannot prove it.",
+    text: "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Ending this one session cannot prove it. To repeat that stop, disable the person again through the API (PATCH /api/users/:id with disabled: true); the Users list has no button for that.",
     showSetupCta: false,
     action: null,
     code: "session_stop_failed",
