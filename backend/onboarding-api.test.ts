@@ -1684,6 +1684,19 @@ test("ruling 4: Apply refuses, writing nothing, settings DeckTerm would not star
   expect(await readFile(envFile, "utf8")).toContain("CF_ACCESS_REQUIRED=1");
 });
 
+test("Apply does not switch the token check on with an audience setting that names no audience", async () => {
+  clearInheritedDoctorEnv();
+  const plain = fileOf("PORT=4174", "HOST=127.0.0.1", ORIGIN);
+  const { envFile, apply } = await applyFixture(".deckterm-apply-no-audience-", plain);
+  const err: any = await apply("cloudflare-access", { cfAccessTeamName: "example-team", cfAccessAud: " , " }).then(
+    () => null,
+    (caught) => caught,
+  );
+  expect(err?.reason).toBe("startup_check_failed");
+  expect(err?.message).toContain("CF_ACCESS_AUD names no audience");
+  expect(await readFile(envFile, "utf8")).toBe(plain);
+});
+
 test("ruling 4 at the route: 409 with reason startup_check_failed", async () => {
   clearInheritedDoctorEnv();
   const plain = fileOf("PORT=4174", "HOST=127.0.0.1", ORIGIN);

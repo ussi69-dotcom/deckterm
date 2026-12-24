@@ -198,6 +198,22 @@ describe("validateStartupConfig", () => {
     ]);
   });
 
+  test("an audience setting that names no audience is refused, in every publish mode", () => {
+    for (const mode of ["cloudflare-access", "cloudflare", "cloudflare-tunnel", "nginx", "direct", "local"]) {
+      for (const value of [",", " , ", ",,,"]) {
+        const found = errors({ ...COMPLETE_ACCESS, DECKTERM_PUBLISH_MODE: mode, CF_ACCESS_AUD: value });
+        expect({ mode, value, keys: found.map((p) => p.key) }).toEqual({ mode, value, keys: ["CF_ACCESS_AUD"] });
+        expect(found[0].problem).toContain("CF_ACCESS_AUD names no audience");
+      }
+    }
+    // Empty entries beside a real audience do no harm, and without the check
+    // the setting is not used.
+    expect(errors({ ...COMPLETE_ACCESS, CF_ACCESS_AUD: ` , ${AUD},` })).toEqual([]);
+    expect(
+      errors({ ...COMPLETE_ACCESS, DECKTERM_PUBLISH_MODE: "cloudflare-tunnel", CF_ACCESS_REQUIRED: "0", CF_ACCESS_AUD: "," }),
+    ).toEqual([]);
+  });
+
   test("a value that does not look like a mode name is never printed", () => {
     const pasted = "sk_live_0123456789abcdef";
     const found = errors({ ...COMPLETE_ACCESS, DECKTERM_PUBLISH_MODE: pasted });
