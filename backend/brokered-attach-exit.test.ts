@@ -1225,6 +1225,26 @@ describe("ending a brokered session", () => {
     expect(sharedAsked(id)).toEqual([`stopSessionExact:${sessionName(id)}`]);
   }, 15_000);
 
+  test("the row of an open terminal that is written late names the account it runs as", async () => {
+    const enzo = await openSession("enzo", 63047);
+    for (const [method, path] of [
+      ["POST", `/api/terminals/${enzo.id}/close-later`],
+      ["GET", "/api/terminals"],
+    ] as const) {
+      db.query("DELETE FROM terminal_sessions WHERE id = ?").run(enzo.id);
+      expect([path, (await ask("enzo-sub", method, path)).status]).toEqual([path, 200]);
+      expect(getTerminalSession(db, enzo.id)).toMatchObject({
+        actorUserId: enzo.userId,
+        cwd: workDir,
+        status: "active",
+        execKind: "brokered",
+        osUid: 63047,
+      });
+    }
+    expect((await ask("enzo-sub", "DELETE", `/api/terminals/${enzo.id}`)).status).toBe(200);
+    expect(sharedAsked(enzo.id)).toEqual([]);
+  }, 15_000);
+
   test("an End whose stop is still running when the person is disabled does not end the row, which is kept from then on", async () => {
     const zoe = await openSession("zoe", 63042);
     const held = holdExec(

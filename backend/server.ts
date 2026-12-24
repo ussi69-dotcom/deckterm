@@ -4510,8 +4510,9 @@ async function requireRole(
 }
 
 /** What a permission check needs of a terminal. An active session that no
- *  terminal of this process is attached to gives it from its row. */
-type TerminalRef = Pick<Terminal, "id" | "ownerId" | "cwd">;
+ *  terminal of this process is attached to gives it from its row (without
+ *  `exec`: the row already says how it runs). */
+type TerminalRef = Pick<Terminal, "id" | "ownerId" | "cwd" | "exec">;
 
 /** The open terminal with this id, or what its row says while the session is
  *  recorded active; null for an ended or unknown id. */
@@ -4534,6 +4535,9 @@ function ensureTerminalSessionRecorded(state: FoundationState, term: TerminalRef
     rootId: resolveFoundationRootIdForPath(state, term.cwd),
     cwd: term.cwd,
     status: "active",
+    // As when it was created: once its terminal is gone, only the row says
+    // that the session runs as a person's account, not in the shared server.
+    ...(term.exec ? { execKind: "brokered" as const, osUid: term.exec.uid } : {}),
   });
 }
 
