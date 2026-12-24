@@ -352,9 +352,15 @@ as `recheck`.
 
 An end of a session that fails leaves two rows as well: the `terminal.end` row of the permission check, and a second
 `terminal.end` row with the reason `change_failed`, whose details name the cause (`detail`) and whose session it is. A
-successful end adds no second row. The timers that end closed, idle and detached sessions have no permission check: they
-write one `change_failed` row for the first failure of a session, naming the timer (`by`), and none for the tries that
-follow. This row is tried once; if it cannot be written, the server logs `[sessions] audit write failed for <id>`.
+successful end adds no second row. The timers that end closed, idle and detached sessions, and the end of a linked
+view that is no longer connected (`linked-view`), have no permission check: they write one `change_failed` row for the
+first failure of a session, naming the timer (`by`), and none for the tries that follow. This row is tried once; if it
+cannot be written, the server logs `[sessions] audit write failed for <id>`.
+
+A linked view that is refused after its client has started leaves a `terminal.create` deny row with the reason, and
+its details name the terminal it was opened from (`linkedViewOf`). A session that a start under isolation found still
+running after its terminal had ended (§9.4) gets one `terminal.end` allow row with the reason `session_left_behind`.
+That row names the session's person, although DeckTerm stopped the session by itself.
 
 Not recorded: a person's own display settings (`PUT /api/settings`), a task's status change
 (edit, pause, reset), a terminal resize beyond its `terminal.write` gate row, a download (its
@@ -651,8 +657,8 @@ their terminals as well (403 `user_disabled`), and asking for it opens no sessio
 Without isolation the person's sessions run in DeckTerm's own tmux server, and each one is stopped
 there and its row ended on proof. What a disabled person still has running after that is tried again
 by the server itself, after 1 minute, 5 minutes and then every 15 minutes, until it has ended or the
-person is enabled again (`retry` is `automatic`), and it is not opened again meanwhile. In every
-other case `retry` is `manual`: somebody has to send the request again. Without isolation a kept
+person is enabled again (`retry` is `automatic`), and it is not opened again meanwhile, also not at
+a start. In every other case `retry` is `manual`: somebody has to send the request again. Without isolation a kept
 session gets one `terminal.revoked` deny row per request, with the reason `session_stop_failed` (or
 `session_record_failed` when it stopped but that could not be recorded) and the cause in `detail`;
 the server's own tries add no row until the session has ended, which writes an allow row.
@@ -662,6 +668,18 @@ does, because the end of one session proves less. An End of one of them asks nob
 `session_stop_failed` with the detail `revocation_unproven`, whatever kind of session it is and also after a restart; the
 timers leave it alone. The same holds for a session in the person's own tmux server whose row was kept because the stop
 was not proven. "Disable again" in Settings, Users (or `PATCH /api/users/:id` with `{"disabled":true}`) repeats the stop.
+
+Under isolation DeckTerm can also find by itself, at a start or when somebody asks for a recorded session, that the
+person is disabled, their link is suspended or their account has changed. It then takes the access away once for all
+of their sessions. When that stop is not proven, the rows stay active, and while the access is still taken away only a
+repeated request or the next start tries again: a page or a list that asks for such a session asks nobody and writes
+nothing. A stop that DeckTerm started by itself looks again once it is its turn on the account: when the person is
+enabled and their active link names the same account, it stops nothing and ends no row. An administrator's request is
+always carried out.
+
+A linked view is checked again once its client has started. When its person was disabled meanwhile, their active link
+no longer names the same account, or their access is being taken away, the view is refused, only its own client is
+taken down, and the terminal it was opened from goes on.
 
 An End of anyone's session is asked as the account the session was started as, and only while the active link of the
 person whose session it is names that account. The link is read again after the stop: when it was suspended, removed or
@@ -678,7 +696,11 @@ names (any re-link, even of the same account, breaks this); the Unix account sti
 recorded uid and gid and still meets the rules; the root helper proves that the tmux server on
 that account's socket is the one it started and recorded; and that server lists the session under
 its name with the recorded creation time. Every other session row is ended with one audit reason
-(`isolation_reconcile_*`). A person's tmux server is stopped at start-up only for a revocation
+(`isolation_reconcile_*`). For a session without a usable creation record, for a linked view and for
+a session opened before isolation was switched on, the session is stopped first and the row ends only
+when that is proven. Otherwise the row stays active, can be ended by hand, and the stop is tried again
+when somebody asks for the session and at the next start.
+A person's tmux server is stopped at start-up only for a revocation
 reason (a disabled person, a suspended link, a changed account, which also suspends the link),
 through the same path as on a running server. When the root helper gives no usable answer (a
 timeout, a host with only cgroup v1) the row is left active and unattached and judged again when
@@ -690,10 +712,26 @@ brought back under isolation, and a session started under isolation is never loo
 DeckTerm's own shared tmux server. Folders given as a person's home are loaded again from the
 database at start-up, only when they still pass the home checks.
 
+A linked view is never given back after a start, with and without isolation. It is judged after its person's
+other sessions: while something else uses its tmux session, only the view's row ends; else the session is
+stopped first, and the row ends on proof. When the stop is not proven, the server tries again by itself.
+
+Without isolation, a start attaches the sessions that DeckTerm's own tmux server still has, except a disabled
+person's. Apart from linked views it ends a row only when its session is proven missing. It does not end a
+session that was started under isolation: that row stays active and the shared tmux server is asked nothing
+about it.
+
+A session can run on in a person's own tmux server although its row has ended. Under isolation each start
+looks for such sessions once, after the port is open, on the server of every person who is enabled and has an
+active link. It stops a session only when the root helper proves the server, the session has the name of an
+ended row of that person that ran as the linked account, nothing uses it, and its creation time is the recorded
+one, if one was recorded. At most 20 sessions of a person are asked to stop at one start.
+
 When the connection to a terminal dies (its attach process is killed or exits), the session is
 not ended: DeckTerm asks the person's own tmux server, ends the row only when the session is
 proven gone, and otherwise attaches again (after 1, 5 and 30 seconds, then when a browser opens
-it). While an end of that session runs, the exit waits for its result first. A session that cannot be
+it). A linked view is not attached again: it ends by the rule above.
+While an end of that session runs, the exit waits for its result first. A session that cannot be
 opened at the moment answers 503 `session_unavailable`, after the same permission check as an open one.
 
 What does not survive:
@@ -701,8 +739,10 @@ What does not survive:
 - **A reboot of the machine** ends every session: the systemd units and the root helper's
   records live in memory-backed `/run`. Agents can be resumed from the session list.
 - Sessions that fail any of the checks above.
-- A session ended as "mapping changed" keeps running, unreachable, in the person's own tmux
-  server until their next revocation or a reboot.
+- A linked view, and what ran in its session when nothing else used it.
+- A session ended as "mapping changed" is not given back. When the person's active link names the account
+  the session ran as, the look for such sessions at a start stops it. Otherwise it keeps running,
+  unreachable, in that account until a stop of that account's tmux server or a reboot.
 
 Accepted limits: inside their own unit a person can replace their own tmux server or rename their
 own sessions. What that server says is the person's own word and decides only that person's own
@@ -843,14 +883,28 @@ another account could change (below).
     only taking the person's access away proves that everything they run through DeckTerm has stopped;
   - a program that detached itself from its tmux session or terminal survives an End;
   - without tmux, a session row that no terminal belongs to is ended without a stop, because the
-    server has no process it could find; for a session under isolation the root helper is asked;
+    server has no process it could find; for an End of a session under isolation the root helper is
+    asked, but a start without tmux ends every active row without a stop;
   - when the root helper cannot tell whether a session is still there, a failed stop stays failed, also
     when the session was already gone;
   - the timers' failed tries are counted in memory and forgotten at a restart;
-  - nobody can mark a session as ended by hand when its stop is not proven.
+  - nobody can mark a session as ended by hand when its stop is not proven, and no button forces an end.
+- **A session that will not stop.** Press End again first. With isolation on, disable the person or suspend
+  their link next: that stops everything they run through DeckTerm, and a stop that is not proven is reported.
+  With isolation off, end the process in the session's pane on the server, or restart the shared tmux server,
+  which ends everybody's sessions.
+- **Rows that end without a stop under isolation**:
+  - when a person has no link to a Unix account any more, or the link names another account than the one the
+    session ran as, DeckTerm has no account to act as; what ran there has to be stopped on the server. This
+    can arise when isolation was off, the link was removed, and isolation was switched on again;
+  - when another tmux server than the one the root helper started answers on a person's socket, that server is
+    asked nothing; what the person's first server still runs stays inside their account and its limits until
+    their access is taken away.
+- **Sessions whose row is gone**: the retention job deletes old ended rows together with their creation
+  records. The look at a start (§9.4) only counts a session of DeckTerm that has no row; it does not stop it.
 - **What taking access away does not end with isolation off**: a session that was started under
-  isolation. Neither the timers nor an End end it in this mode either, and `keptSessions` does not count
-  it. Settings, Users counts it while its row is active, so a disabled person's row can say that a
+  isolation. Neither the timers nor a start nor an End end it in this mode either, and `keptSessions`
+  does not count it. Settings, Users counts it while its row is active, so a disabled person's row can say that a
   session may still be running although "Disable again" does nothing for it. With isolation on again,
   disabling the person once more asks for the stop of their own tmux server, when they have a link to
   a Unix account, and ends the rows on that proof.

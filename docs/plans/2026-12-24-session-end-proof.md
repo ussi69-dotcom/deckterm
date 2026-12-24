@@ -1,8 +1,8 @@
 # Ending a session: "ended" only after the stop is proven (delivery record)
 
-The rules first, with the tests that hold them (section 10), then the limits that stay. This change covers ending a
-session on request, by the timers, at an attach client's exit and by taking a person's access away. The start-up checks
-are not changed by it.
+The rules first, with the tests that hold them (section 11), then the limits that stay. This change covers ending a
+session on request, by the timers, at an attach client's exit and by taking a person's access away. It also covers
+linked views, and what becomes of recorded sessions at a start or when somebody opens one again (section 10).
 
 ## 1. What happened, and what changes
 
@@ -46,8 +46,8 @@ session is missing. Everything else is a failure with one word for its cause, th
 
 ## 3. One end, in one order
 
-`endTerminalSession` in `backend/server.ts` serves the End request, the timers and, without per-user isolation, taking a
-person's access away:
+`endTerminalSession` in `backend/server.ts` serves the End request, the timers, the end of a linked view that has no
+attach client any more and, without per-user isolation, taking a person's access away:
 
 1. A second end of the same terminal joins the one that runs.
 2. A session that only taking the person's access away may end is refused at once.
@@ -55,7 +55,7 @@ person's access away:
    for both together. Ends of one tmux session run one after another, so a terminal and its linked view that are closed
    together leave no session behind.
 4. Right before the stop a timer's own condition is asked again: a tab that was opened again is left alone.
-5. When another open terminal, another active linked view or the terminal the session was made for uses the tmux
+5. When another open terminal, another active linked view or the active terminal the session was made for uses the tmux
    session, no stop is asked. Only this terminal ends, and the session goes on.
 6. The session is stopped as section 2 says.
 7. After a proven stop the row is ended, then the open pages are told, and the terminal and its attach client are taken
@@ -72,6 +72,12 @@ its session. If that end succeeded, the exit only cleans up, because what took t
 If the end failed and the attach client died anyway, the rule of before applies: the row ends only when the tmux
 session is proven missing, and otherwise the server attaches again.
 
+**A linked view is not attached again.** When its attach client exits, the view ends in the order above, with and
+without per-user isolation. While something else uses the tmux session, only the view's row ends. When nothing else uses
+it, the session is stopped first and the row ends on that proof. In both cases the view's pages get the exit frame. When
+the stop is not proven, the pages' sockets close without an exit frame, and the row stays active without a terminal. It
+can be ended by hand, and the server tries again (section 5).
+
 ## 4. The requests and their answers
 
 | Request | Answer | When |
@@ -85,10 +91,14 @@ session is proven missing, and otherwise the server attaches again.
 | | 404 | the terminal has ended or was never recorded |
 | `DELETE /api/terminals/:id/close-later` (Restore) | 200 `{"ok":true}`, or 404 as above | the scheduled end is cancelled |
 | `PATCH /api/users/:id` with `disabled` true; `POST /api/users/:id/review` and `POST /api/grants/review` with the decision `disable`; `POST /api/os-mappings/:userId/suspend` | 200 with `revocation` | the person's access is taken away; the field says what became of their sessions |
+| `POST /api/terminals/:id/linked-view` | 403, reason `user_disabled_postcheck` or `os_mapping_postcheck` | while the view's client started, the person was disabled, or their active link stopped naming the same Unix account |
+| | 503 | their access is being taken away at that moment, or the view's client has exited already: "The linked view was not opened. Try again." When the Unix account could not be checked, the answer is the one a new terminal gets |
+| | 503 | the view could not be recorded (section 9): "The linked view was not opened, because it could not be recorded. Try again." |
 | `GET /api/terminals` | 403, reason `user_disabled` | the person is disabled: nothing is listed, no session is opened again, and no audit row is written |
 
-The sentence of a 503 is in `message`. The three requests about a terminal work on an active session that no terminal
-in the server's memory belongs to. The permission check is the one for an open terminal, with the same refusals (403).
+The sentence of a 503 is in `message`; the two sentences about a linked view are in `error`. The three requests that end
+a terminal, schedule its end or cancel that work on an active session that no terminal in the server's memory belongs
+to. The permission check is the one for an open terminal, with the same refusals (403).
 
 `DELETE /api/terminals/:id` may stay silent for up to 55 seconds: 25 for the stop and the question after it, 25 for
 what has to finish first, and 5 as margin (`backend/services/slow-answers.ts`). A suspend without per-user isolation may
@@ -108,7 +118,13 @@ stay silent for 60 seconds for a person with up to four active sessions, and for
 **Audit rows.** The permission check writes its `terminal.end` row before the stop, as before. A successful end adds
 none. A failed one adds a second `terminal.end` row with the reason `change_failed`. Its details name the `detail` and
 whose session it is or, for a timer, the `detail` and which timer (`close-later`, `cleanup` or `reaper`). A timer has no
-permission check, so its only row is the one of its first failure; its later failures of that session add none.
+permission check, so its only row is the one of its first failure; its later failures of that session add none. The end
+of a linked view that nobody asked for is written in the same way, with the name `linked-view`.
+
+A linked view that is refused after its client has started leaves a `terminal.create` deny row with the reason
+`user_disabled_postcheck`, `os_mapping_postcheck` or `session_unavailable`. Its details name the terminal it was opened
+from (`linkedViewOf`). Only the view's own client is taken down, no active row of the view stays, and the terminal it
+was opened from goes on. A view that could not be recorded leaves a log line and no deny row.
 
 Taking a person's access away writes `terminal.revoked` rows. A session that ended gets an allow row with the reason the
 access was taken away. Without per-user isolation a session that is kept gets a deny row with the reason
@@ -125,7 +141,9 @@ terminals (`TERMINAL_IDLE_TIMEOUT_MS`) and the one for terminals nobody is attac
 - The timer for closed tabs reads the deadlines from the rows, so a session without a terminal in memory ends too.
 - A failed end is tried again after 1 minute, then after 5, then every 15 minutes, for as long as the timer's condition
   holds. The look for closed tabs, which runs at least every 10 seconds, hands over the due tries of all three timers.
-- At most four sessions are ended by the timers at once, and one whose end runs is not taken a second time, so a session
+- The end of a linked view that has no attach client any more is tried again at the same pace, and by the same look. The
+  tries stop when the view has ended, or when its person is disabled or loses their access: then that decides about it.
+- At most four sessions are ended in these ways at once, and one whose end runs is not taken a second time, so a session
   that does not stop holds up no other.
 - An End that a person asks for is never held back by this pace and does not count in it.
 - The first three failures of a session get a log line, later ones one an hour.
@@ -153,7 +171,8 @@ that is not there needs no stop. When tmux gives no answer, every row stays acti
 four sessions are stopped at once. A terminal without tmux loses its pages at once and stays in memory until its program
 has exited, because the program can be reached only through it. A session of nobody, the sessions of other people and a
 session started under per-user isolation are not touched. A new terminal that is refused because its person was disabled
-while it started ends in the same way. A disabled person's session is not opened again when somebody asks for it.
+while it started ends in the same way. A disabled person's session is not opened again, neither at a start nor when
+somebody asks for it.
 
 **Whose account is asked.** This and the next rule are for per-user isolation. The stop, and the question after it, go
 to the tmux server of the person whose session it is, whoever ends it, and only while that person's active link names
@@ -175,17 +194,30 @@ What to do: press "Disable again" in the person's row in Settings, Users, or Dis
 `PATCH /api/users/:id` with `{"disabled":true}` does the same. That repeats the stop of all their programs and ends the
 rows once it is proven.
 
+**When DeckTerm finds by itself that the access is gone.** Under per-user isolation a start, or somebody who asks for a
+recorded session, can find that the session's person is disabled, that their link is suspended, or that their Unix
+account has changed or no longer meets the rules (which suspends the link). Then their access is taken away as above, in
+one go for all of the person's sessions.
+
+- When the stop is not proven, the rows stay active. As long as the person is disabled or has no active link, a page
+  that waits for such a session, or a list, asks nobody again and writes nothing. A repeated request of an administrator
+  tries the stop again, and so does the next start.
+- Such a stop may have to wait for another action on the same Unix account. After that wait it looks again: when the
+  person is enabled and their active link names the same account, it stops nothing and ends no row. A request of an
+  administrator is always carried out.
+
 A failed lookup of a person's Unix account is logged at most once a minute per person and reason, because a page that
 waits for a session makes the server ask again and again.
 
 ## 7. A session that cannot be opened right now
 
 A row can be active while its session cannot be reached, for example because tmux or the account lookup gives no usable
-answer. Opening the terminal's socket (`/ws/terminals/:id`) then answers 503 with "This session is still running, but
-DeckTerm cannot open it right now." The page's question why the socket was refused (a POST to the same address) gets the
-same as JSON, with the reason `session_unavailable`. 404 stays for a terminal that has ended or was never recorded, and
-for every terminal without a process when DeckTerm runs without tmux. The permission to attach is decided first, so a
-person who may not attach gets the refusal of an open terminal. A disabled person is one of them and gets 403.
+answer, or because the row is a linked view that waits for its end (section 10). Opening the terminal's socket
+(`/ws/terminals/:id`) then answers 503 with "This session is still running, but DeckTerm cannot open it right now." The
+page's question why the socket was refused (a POST to the same address) gets the same as JSON, with the reason
+`session_unavailable`. 404 stays for a terminal that has ended or was never recorded, and for every terminal without a
+process when DeckTerm runs without tmux. The permission to attach is decided first, so a person who may not attach gets
+the refusal of an open terminal. A disabled person is one of them and gets 403.
 
 The page gives up on its question after 5 seconds, so the server waits at most 2.5 seconds for the session to come back
 before it answers it. The attempt goes on, and the next connection uses it.
@@ -231,23 +263,96 @@ before it answers it. The attempt goes on, and the next connection uses it.
 - **A disabled person with running sessions.** The row says "<n> of their sessions may still be running." and has
   "Disable again" beside Enable. It asks "Try again to stop everything this person still runs? They stay disabled." and
   sends the disable again.
-- **The audit trail.** A row for a session that could not be ended says why in a sentence. The Result column says
-  "Failed" for a change that was allowed and then failed, and for a session that could not be stopped when its person's
-  access was taken away. The filter for the result goes by the decision the row was written with.
+- **The audit trail.** A row for a session that could not be ended says why in a sentence, and names the timer or "the
+  clean-up of linked views that are no longer open" when nobody asked for the end. A session that was left behind
+  (section 10) reads "DeckTerm stopped its session, which was still running after the terminal had ended". The Result
+  column says "Failed" for a change that was allowed and then failed, and for a session that could not be stopped when
+  its person's access was taken away. The filter for the result goes by the decision the row was written with.
 
 ## 9. The record of a linked view's session
 
 A linked view uses another terminal's tmux session, so its session cannot be worked out from its own id. Migration 16 adds
 the table `terminal_linked_views` for that: the view's terminal id, the terminal it was opened from, the name of the tmux
-session, and the time. A view of a view gets the session of the first terminal. An end reads the table to find a view's
-session and to see whether another active view uses it; without a record it uses the session name of the open terminal.
-This release creates and reads the table and writes no records to it.
+session, and the time. A view of a view gets the session of the first terminal.
+
+Opening a linked view writes its session row and this record in one transaction, with and without per-user isolation:
+both are there, or neither. When they cannot be written, the view is not opened (section 4) and the terminal it was
+opened from goes on. An end reads the table to find a view's session and to see whether another active view uses it;
+without a record it uses the session name of the open terminal. The session list names a view's session from the record
+as well (`sharedSessionKey`), also when no terminal belongs to the view.
 
 The record is not a binding: it says nothing about a person or an account, and it never lets a session be given back
 after a restart. The retention job deletes a record in one transaction with its ended session row. The table is new and
-no existing table changes, so an older release runs on the same database and ignores it.
+no existing table changes, so an older release runs on the same database and ignores it. A start with tmux deletes the
+records whose session row is gone.
 
-## 10. Where the rules are tested
+## 10. At a start, and when a session is opened again
+
+When the server starts, it holds no terminals, only rows. It judges each active row: the session is attached again, or
+the row ends, or the row stays active because nothing is proven. A row that the start did not get to in its time
+(`DECKTERM_STARTUP_TMUX_TIMEOUT_MS`) stays active. The same rules apply later when somebody asks for an active session
+that no terminal belongs to, by opening its page or by reading their session list. This section is about a server that
+runs with tmux; without tmux every active row ends at a start (section 12).
+
+**A linked view is never opened again**, with and without per-user isolation. While another active row or another open
+terminal uses its tmux session, only the view's row ends. When nothing else uses it, the session is stopped first and
+the row ends on proof. A stop that is not proven leaves the row active; it can be ended by hand, and the server tries
+again (section 5). A page that asks for the view gets 503 `session_unavailable` while the row is active, and 404 after
+that.
+
+**Without per-user isolation:**
+
+- A row whose session is proven missing ends. When tmux gives no answer, the row stays.
+- A session that is there is attached again, except a disabled person's. The look for the sessions of disabled people
+  ends that one (section 5).
+- A session that was started under per-user isolation runs in a person's own server. The shared server is asked nothing
+  about it, and its row stays active, at a start and when somebody asks for it.
+- A session in the shared server whose own row has ended, and that no terminal and no active row uses, is stopped at a
+  start as section 2 says. A stop that is not proven is logged, and the next start tries again.
+
+**Under per-user isolation** a session is given back only when it passes every check in section 9.4 of
+`docs/security-model.md`. These rows are never given back, and each ends only once its stop is proven (section 12 names
+the exceptions):
+
+| Row | What is stopped first |
+|---|---|
+| A session with no record of its creation (a binding) | the unit of that terminal, through the root helper; then its tmux session, as the account the person is linked to |
+| A session whose binding names another session, person or account, or no creation time | its tmux session, as the account the person is linked to |
+| A linked view | its tmux session, when nothing else uses it. A start decides the person's other sessions under isolation first |
+| A session or a linked view opened before isolation was switched on | its tmux session in the shared server |
+
+- The tmux session of the first two kinds goes on while a linked view uses it; then only the row ends.
+- The stops in a person's own server wait for other actions on the same Unix account. While the person's access is being
+  taken away they leave the row alone.
+- A stop that is not proven leaves the row active and writes a log line. The row can be ended by hand. The stop is tried
+  again when somebody asks for the session, at the pace of section 5, and at the next start.
+- A row that ends in this way gets one `session.reconcile_denied` audit row. For a linked view its `detail` is
+  `linked_view`.
+- When the person is disabled, their link is suspended or their account has changed, their access is taken away instead
+  (section 6).
+- When the link was removed and made again for the same account, the row ends without a stop. The next look for
+  left-behind sessions, described below, stops its session.
+- Every other case is in the table of section 5.4 of `docs/plans/2026-12-12-isolation-survives-restart-design.md`.
+
+**Sessions that were left behind.** Under per-user isolation a tmux session can run on in a person's own server although
+its row has ended. No active row names it, so nobody could open or end it. Each start looks for such sessions once,
+after the port is open, and neither the start nor a request waits for that. It looks at the server of every person who
+is enabled, has an active link and whose Unix account passes the usual check. A session is stopped only when all of this
+holds, and it is asked again right before the stop:
+
+1. the root helper proves the server, as for giving a session back;
+2. the session has exactly the name made from the id of an ended row, and that row is this person's and ran as the
+   account their active link names;
+3. no terminal, no active row and no active linked view uses it;
+4. it was created at the time the row's binding says, if the row has a binding.
+
+No row changes. Each stopped session gets one `terminal.end` allow row with the reason `session_left_behind` and the
+session's name. The row is written under the name of the session's person, although DeckTerm acted by itself. A stop
+that is not proven is logged and tried again at the next start. A stop that gets no answer ends the look at that
+person's server for this start, and at most 20 sessions of one person are asked to stop at one start. A session with a
+name of this DeckTerm but without any row is only counted in the log line.
+
+## 11. Where the rules are tested
 
 | Rule | Test file |
 |---|---|
@@ -261,30 +366,50 @@ no existing table changes, so an older release runs on the same database and ign
 | The timer for closed tabs, its tries, four at once, Resume data, close-later and Restore by row | `backend/foundation-agent-resume.test.ts` |
 | The due deadlines and the sessions of disabled people read from the rows | `backend/foundation-c1.test.ts` |
 | 503 `session_unavailable`, the 2.5 seconds, the limited lookup warning | `backend/foundation-isolation-restart.test.ts` |
+| A linked view: its record, the refusals while it opens, the exit of its attach client | `backend/attach-exit-liveness.test.ts`; `backend/brokered-attach-exit.test.ts` |
+| A start and a session that is asked for again without isolation: linked views, sessions started under isolation, sessions whose row has ended, disabled people | `backend/attach-exit-liveness.test.ts` |
+| The same under isolation: rows without a usable binding, linked views, sessions opened before isolation, sessions left behind | `backend/foundation-isolation-restart.test.ts`; the decisions alone in `backend/services/isolation-adoption.test.ts` |
+| Taking access away when DeckTerm finds by itself that it is gone | `backend/brokered-attach-exit.test.ts` |
 | The table for linked views and its prune | `backend/foundation-schema-rollback.test.ts`, `backend/services/foundation-c1-multisession.test.ts`, `backend/services/retention.test.ts` |
 | The 55 seconds and the suspend's time; the log lines' texts | `backend/services/slow-answers.test.ts`; `backend/failure-log.test.ts` |
 | The page: waiting and the idle sentence; notices and list rows; refusals; End, Disable again and the warnings in Settings, Users; the audit trail | `web/reconnect-classify.test.js`; `web/session-actions.test.js`; `web/access-denied.test.js`; `web/users-admin.test.js`; `web/audit-trail.test.js` |
 
-## 11. Limits that stay
+## 12. Limits that stay
 
 - Under isolation an End trusts the answer of the person's own tmux server, which that person controls. Only taking the
   person's access away proves that everything they run through DeckTerm has stopped.
 - "Stopped" means that the tmux session, or the terminal's own program, is gone. A program that detached itself from it
   (with `setsid`, for example) survives an End.
 - Without tmux a session is a child of the server's own process. A row that no terminal belongs to then has nothing the
-  server could find, so it is ended without a stop. A session under per-user isolation is the exception: there the root
-  helper is asked.
+  server could find, so it is ended without a stop. An End of a session under per-user isolation is the exception: there
+  the root helper is asked. A start without tmux ends every active row without a stop, also under isolation; the
+  terminal line of such a session closed when the server stopped.
+- A linked view does not come back after a restart. When it was the last to use its session, what ran in that session is
+  ended with it.
+- Under isolation a row ends without a stop of its tmux session when its person has no link to a Unix account any more,
+  or the link names another account than the one the session ran as: DeckTerm has no account to act as. What still runs
+  there has to be stopped on the server. This can arise when isolation was off, the link was removed, and isolation was
+  switched on again. When the link names that account again, a later start finds the session as left behind.
+- When another tmux server than the one the root helper started answers on a person's socket, the row ends and that
+  server is asked nothing. What the person's first server still runs stays inside their account and its limits until
+  their access is taken away.
+- The look for left-behind sessions needs the ended row. The retention job deletes old ended rows together with their
+  bindings, and a session whose row is gone is only counted, never stopped.
 - When the root helper cannot tell whether a session is still there, a failed stop stays failed, also when the session
   was already gone.
 - The count of failed tries is kept in memory and forgotten at a restart. A closed tab's deadline is in its row, and
-  a disabled person's sessions are found by their rows, so these ends are then tried at once.
+  a disabled person's sessions and linked views are found by their rows, so these ends are then tried at once.
 - A failed stop of a terminal without tmux has already closed its terminal line, so the terminal that stays shows
   nothing new. It can be ended again.
 - When a person is enabled again after a stop that was not proven, a session kept for that reason can be ended once
-  DeckTerm has attached to it again, which the person's session list does, or after a restart.
+  DeckTerm has judged it again, which the person's session list asks for, or after a restart.
 - With isolation off, a session that was started under isolation is not ended by taking its person's access away, by the
-  timers or by an End, and `keptSessions` does not count it. Settings, Users counts it while its row is active, so a
-  disabled person's row can say that a session may still be running although "Disable again" does nothing for it in this
-  mode. With isolation on again, disabling the person once more asks for the stop of their own tmux server, when they
-  have a link to a Unix account, and ends the rows on that proof.
-- Nobody can mark a session as ended by hand when its stop is not proven.
+  timers, by a start or by an End, and `keptSessions` does not count it. Settings, Users counts it while its row is
+  active, so a disabled person's row can say that a session may still be running although "Disable again" does nothing
+  for it in this mode. With isolation on again, disabling the person once more asks for the stop of their own tmux
+  server, when they have a link to a Unix account, and ends the rows on that proof.
+- Nobody can mark a session as ended by hand when its stop is not proven, and there is no button that forces an end. For
+  a session that will not stop, an administrator presses End again first. With isolation on, the next step is to disable
+  the person or suspend their link: that stops everything they run through DeckTerm, and a stop that is not proven is
+  reported. With isolation off, the next step is on the server: end the process in the session's pane, or restart the
+  shared tmux server, which ends everybody's sessions.

@@ -18,7 +18,7 @@ The current product is shaped by four influences:
 - PTY sessions run behind Bun and can be backed by tmux
 - Existing tmux sessions are recovered on server startup
 - Reconnect replay restores scrollback after transient disconnects
-- Linked views allow multiple DeckTerm views into the same tmux session
+- Linked views allow multiple DeckTerm views into the same tmux session; a linked view does not come back after a server restart
 
 ### 2. Workspace-oriented terminal UI
 

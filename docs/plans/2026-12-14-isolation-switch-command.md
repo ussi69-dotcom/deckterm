@@ -186,6 +186,10 @@ from the row's id.
   shell may still run under the service account. (Leaving such a row active was considered and
   withdrawn: no route can end an active row without a live handle.) The audit row's data has
   `sharedSession`: `ended`, `already_gone`, `not_ended` or `no_tmux_backend`.
+  **Note, 2026-12-24.** This no longer holds. A session opened before isolation whose stop is not proven
+  stays in the list and can be ended by hand. The stop is tried again when somebody asks for the session
+  and at the next start, and no audit row says `not_ended` any more. This also replaces limit (3) below
+  and the same words in section 4. See `docs/plans/2026-12-24-session-end-proof.md`, section 10.
 - The start-up line counts them: "ended N (M opened before isolation, K of them with their
   tmux session ended)".
 - V6 of the isolation-survives-restart design holds as written: no legacy row is resurrected,
