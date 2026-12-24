@@ -9399,44 +9399,78 @@ async function stopAndRecordEnd(
 
   // The result of the stop does not carry why it failed.
   let error: unknown;
-  const target = sessionStopTarget(state, id, sessionName, (err) => {
-    error = err;
-  });
-  // A row that a revocation keeps waits for the proof that all the person's
-  // programs have stopped. That person controls the tmux server that would
-  // answer here, so its word never ends such a row, whoever asks for the end.
-  const keptFromPersonsServer = (): TerminalEndResult | null => {
-    if (target.kind !== "person_server" || !rowsKeptForRevocation.has(id)) return null;
+  const refusedWhileHeld = (): TerminalEndResult | null => {
+    if (!isHeldForRevocation(state, id)) return null;
     return options.mayStop && !options.mayStop()
       ? { ok: false, reason: "not_wanted" }
       : { ok: false, reason: "session_stop_failed", detail: "revocation_unproven" };
   };
-  const keptBefore = keptFromPersonsServer();
-  if (keptBefore) return keptBefore;
-  const stop = await stopSession(target, {
-    mayStop: options.mayStop,
-    limits: sessionEndSeams.limits,
-  });
+  const heldBefore = refusedWhileHeld();
+  if (heldBefore) return heldBefore;
+  const stop = await stopSession(
+    sessionStopTarget(state, id, sessionName, (err) => {
+      error = err;
+    }),
+    { mayStop: options.mayStop, limits: sessionEndSeams.limits },
+  );
   if (stop.outcome === "not_wanted") return { ok: false, reason: "not_wanted" };
+  // The person's access may have been taken away while the stop ran. Nothing
+  // is awaited from here to the row.
+  const heldMeanwhile = refusedWhileHeld();
+  if (heldMeanwhile) return heldMeanwhile;
   if (stop.outcome === "failed") {
     return { ok: false, reason: "session_stop_failed", detail: stop.detail, error };
   }
-  // The person's access may have been taken away while the stop ran. Nothing
-  // is awaited from here to the row.
-  const keptMeanwhile = keptFromPersonsServer();
-  if (keptMeanwhile) return keptMeanwhile;
 
   try {
     markTerminalSessionEnded(state.db, id);
   } catch (error) {
     return { ok: false, reason: "end_not_recorded", error };
   }
-  // Only a row whose stop this server can trust gets here while it is kept: a
-  // unit that the root helper proved gone, a process or a shared session.
+  // An id that is still noted gets here only when the root helper proved its
+  // unit gone, or the session was this server's own.
   rowsKeptForRevocation.delete(id);
   if (options.closedByItsPerson) dropAgentResume(state.db, id);
   takeDownEndedTerminal(id, row?.actorUserId ?? term?.ownerId ?? "", options.socketMessage);
   return { ok: true, outcome: stop.outcome };
+}
+
+/** Whether only a revocation may end this row: a person's access was taken
+ *  away, and their sessions end once all their programs are proven stopped
+ *  (repeating the disable tries that again). An end of one session proves less,
+ *  and a tmux server that the person controls would be asked for it. The
+ *  person's own row is read as well as the noted ids: it also holds after a
+ *  restart and for a session that never had a terminal in this process. */
+function isHeldForRevocation(state: FoundationState, id: string): boolean {
+  if (rowsKeptForRevocation.has(id) && sessionStopKind(state, id) === "person_server") {
+    return true;
+  }
+  if (!isOsIsolationEnabled(process.env)) return false;
+  const personId =
+    getTerminalSession(state.db, id)?.actorUserId ?? terminals.get(id)?.ownerId;
+  return Boolean(personId && getFoundationUserById(state.db, personId)?.disabled);
+}
+
+/** What kind of session a terminal, or an active row without one, stands for. */
+function sessionStopKind(
+  state: FoundationState,
+  id: string,
+): SessionStopTarget["kind"] {
+  const term = terminals.get(id);
+  const brokered = term
+    ? Boolean(term.exec)
+    : getTerminalSession(state.db, id)?.execKind === "brokered";
+  if (!brokered) {
+    return TMUX_BACKEND && tmuxTerminalBackend ? "shared_server" : "raw_process";
+  }
+  const inTmux = term
+    ? Boolean(term.sessionName)
+    : TMUX_BACKEND || hasBrokeredSessionBinding(state, id);
+  if (inTmux) return "person_server";
+  if (isOsIsolationEnabled(process.env)) return "raw_unit";
+  // Isolation is off, so the root helper is not asked. Without a terminal
+  // there is nobody else to ask either (account_unavailable).
+  return term ? "raw_process" : "person_server";
 }
 
 /** Which session is to be stopped, and through which server. */
@@ -9446,24 +9480,17 @@ function sessionStopTarget(
   sessionName: string,
   onStopError: (err: unknown) => void,
 ): SessionStopTarget {
-  const term = terminals.get(id);
-  const row = getTerminalSession(state.db, id);
   const noting = <T>(stop: Promise<T>) =>
     stop.catch((err) => {
       onStopError(err);
       throw err;
     });
   const usedElsewhere = () => tmuxSessionUsedElsewhere(state.db, sessionName, id);
-  const brokered = term ? Boolean(term.exec) : row?.execKind === "brokered";
-
-  if (brokered) {
-    const isolation = isOsIsolationEnabled(process.env);
-    const inTmux = term
-      ? Boolean(term.sessionName)
-      : TMUX_BACKEND || hasBrokeredSessionBinding(state, id);
-    if (!inTmux && isolation) {
+  const kind = sessionStopKind(state, id);
+  switch (kind) {
+    case "raw_unit":
       return {
-        kind: "raw_unit",
+        kind,
         terminalId: id,
         stopUnit: async (target) => {
           const failure = await brokerKillOutcome(target);
@@ -9471,11 +9498,12 @@ function sessionStopTarget(
           return failure;
         },
       };
-    }
-    if (inTmux || !term) {
-      const backend = isolation ? personsTmuxBackend(state.db, id) : null;
+    case "person_server": {
+      const backend = isOsIsolationEnabled(process.env)
+        ? personsTmuxBackend(state.db, id)
+        : null;
       return {
-        kind: "person_server",
+        kind,
         sessionName,
         usedElsewhere,
         backend: backend && {
@@ -9484,23 +9512,27 @@ function sessionStopTarget(
         },
       };
     }
-  } else if (TMUX_BACKEND && tmuxTerminalBackend) {
-    const backend = tmuxTerminalBackend;
-    return {
-      kind: "shared_server",
-      sessionName,
-      usedElsewhere,
-      backend: {
-        stopSessionExact: (name, ms) => noting(backend.stopSessionExact(name, ms)),
-        sessionLiveness: (name, ms) => backend.sessionLiveness(name, ms),
-      },
-    };
+    case "shared_server": {
+      const backend = tmuxTerminalBackend!;
+      return {
+        kind,
+        sessionName,
+        usedElsewhere,
+        backend: {
+          stopSessionExact: (name, ms) => noting(backend.stopSessionExact(name, ms)),
+          sessionLiveness: (name, ms) => backend.sessionLiveness(name, ms),
+        },
+      };
+    }
+    case "raw_process": {
+      const term = terminals.get(id);
+      return {
+        kind,
+        proc: term?.proc ?? GONE_PROCESS,
+        closeTerminal: () => term?.terminal.close(),
+      };
+    }
   }
-  return {
-    kind: "raw_process",
-    proc: term?.proc ?? GONE_PROCESS,
-    closeTerminal: () => term?.terminal.close(),
-  };
 }
 
 /** Without tmux a session is a child of this process: a row that no terminal
@@ -9657,20 +9689,17 @@ async function runAutomaticEnd(end: AutomaticEnd): Promise<void> {
   // Whoever leaves hands over its place.
   else await new Promise<void>((resolve) => automaticEndsWaiting.push(resolve));
   try {
+    const state = await getFoundationState();
     // Somebody ends it at this moment: theirs is not this timer's try.
     if (shutdownInProgress || terminalEnds.has(id)) return;
-    // A row that a revocation keeps is ended by that revocation, once the stop
-    // of all the person's programs is proven, and not on the word of a tmux
-    // server the person controls.
-    const wanted = () => !rowsKeptForRevocation.has(id) && end.wanted();
+    const wanted = () => !isHeldForRevocation(state, id) && end.wanted();
     const result = await endTerminalSession(id, { ...end.options, mayStop: wanted });
     if (result.ok) {
       end.onEnded();
       return;
     }
     if (result.reason === "not_wanted") return;
-    const { db } = await getFoundationState();
-    const row = getTerminalSession(db, id);
+    const row = getTerminalSession(state.db, id);
     // It exited by itself meanwhile.
     if (row?.status !== "active") return;
     const detail =
@@ -9679,7 +9708,7 @@ async function runAutomaticEnd(end: AutomaticEnd): Promise<void> {
     failedAutomaticEnds.set(id, wanted);
     if (log) end.logFailed(detail, result.error);
     if (failures === 1) {
-      recordFailedTerminalEnd(db, id, row.actorUserId, { by: end.by, detail });
+      recordFailedTerminalEnd(state.db, id, row.actorUserId, { by: end.by, detail });
     }
   } catch (err) {
     end.logFailed("unknown", err);

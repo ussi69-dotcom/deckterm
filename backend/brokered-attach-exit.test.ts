@@ -286,6 +286,8 @@ let startWebServer: (
 let stateDir = "";
 let workDir = "";
 const sharedCalls: string[] = [];
+// Sessions the shared tmux server ends when it is asked.
+const endedInSharedServer = new Set<string>();
 const ownerSub = "owner-sub";
 const NOW = Math.floor(Date.now() / 1000);
 
@@ -411,6 +413,9 @@ beforeAll(async () => {
       ...args: unknown[]
     ) => {
       sharedCalls.push(`${method}:${String(args[0])}`);
+      if (method === "stopSessionExact" && endedInSharedServer.has(String(args[0]))) {
+        return "ended";
+      }
       throw new Error(`the shared tmux backend was asked: ${method}`);
     }) as never);
   }
@@ -1121,6 +1126,103 @@ describe("ending a brokered session", () => {
     await setDisabledByOwner(yara.userId, true);
     expect(status(yara.id)).toBe("ended");
     expect(auditRows(yara.id).at(-1)).toEqual(["terminal.revoked", "allow", "user_disabled"]);
+  }, 15_000);
+
+  test("a disabled person's row that no terminal belongs to is held as well, also when nothing in this process remembers the disable", async () => {
+    const adam = await openSession("adam", 63043);
+    const lost = lostSession(adam, "adam", 1);
+    killAnswers.set(scopeKey(63043), 71);
+    await setDisabledByOwner(adam.userId, true);
+    expect(status(lost)).toBe("active");
+    // Disabled in the database only, as after a restart: no stop was tried
+    // here and no id was noted.
+    const bea = await openSession("bea", 63044);
+    const unseen = lostSession(bea, "bea", 1);
+    setUserDisabled(db, { userId: bea.userId, disabled: true });
+
+    for (const [id, userId] of [[lost, adam.userId], [unseen, bea.userId]] as const) {
+      const before = [execCalls.length, verifyCalls.length, killCalls.length];
+      const answer = await ask(ownerSub, "DELETE", `/api/terminals/${id}`);
+      expect([answer.status, answer.body.reason, answer.body.detail]).toEqual([
+        503,
+        "session_stop_failed",
+        "revocation_unproven",
+      ]);
+      expect([execCalls.length, verifyCalls.length, killCalls.length]).toEqual(before);
+      expect(status(id)).toBe("active");
+      expect(auditData(id, "change_failed")).toEqual([
+        { detail: "revocation_unproven", sessionOwnerId: userId },
+      ]);
+    }
+
+    // The disable, repeated with a stop that is proven, ends them.
+    killAnswers.delete(scopeKey(63043));
+    for (const { userId } of [adam, bea]) await setDisabledByOwner(userId, true);
+    expect([status(lost), status(unseen)]).toEqual(["ended", "ended"]);
+  }, 15_000);
+
+  test("the closed-tab timer leaves a disabled person's session alone and ends it once the person is enabled again", async () => {
+    const cleo = await openSession("cleo", 63045);
+    const lost = lostSession(cleo, "cleo", 1);
+    const { reapScheduledTerminalClosures } = await import("./server");
+    scheduleTerminalSessionTermination(db, lost, new Date());
+    killAnswers.set(scopeKey(63045), 71);
+    await setDisabledByOwner(cleo.userId, true);
+
+    const before = [execCalls.length, verifyCalls.length, killCalls.length];
+    const audited = auditRows(lost);
+    const lines: string[] = [];
+    const spies = (["log", "warn", "error"] as const).map((method) =>
+      spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(String).join(" "));
+      }),
+    );
+    try {
+      await reapScheduledTerminalClosures(Date.now() + 1_000);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    expect(status(lost)).toBe("active");
+    expect(getTerminalSession(db, lost)?.terminationScheduledAt).toBeTruthy();
+    expect([execCalls.length, verifyCalls.length, killCalls.length]).toEqual(before);
+    expect(auditRows(lost)).toEqual(audited);
+    expect(lines.filter((line) => line.includes(lost))).toEqual([]);
+
+    // The run above was not a failed try: nothing holds the next one back.
+    await setDisabledByOwner(cleo.userId, false);
+    await reapScheduledTerminalClosures(Date.now() + 1_000);
+    expect(status(lost)).toBe("ended");
+    expect(killsOf(lost).map((call) => call.uid)).toEqual([63045]);
+  }, 15_000);
+
+  test("a disabled person's row that reads like a session of the shared tmux server is held under isolation, and ended by an administrator without it", async () => {
+    const dina = await openSession("dina", 63046);
+    const id = "ae-dina-shared";
+    recordTerminalSession(db, {
+      id,
+      actorUserId: dina.userId,
+      cwd: workDir,
+      status: "active",
+      execKind: "legacy",
+    });
+    endedInSharedServer.add(sessionName(id));
+    setUserDisabled(db, { userId: dina.userId, disabled: true });
+    const held = await ask(ownerSub, "DELETE", `/api/terminals/${id}`);
+    expect([held.status, held.body.detail]).toEqual([503, "revocation_unproven"]);
+    expect(sharedAsked(id)).toEqual([]);
+    expect(status(id)).toBe("active");
+
+    process.env.DECKTERM_OS_ISOLATION = "0";
+    try {
+      expect(await ask(ownerSub, "DELETE", `/api/terminals/${id}`)).toEqual({
+        status: 200,
+        body: { ok: true },
+      });
+    } finally {
+      process.env.DECKTERM_OS_ISOLATION = "1";
+    }
+    expect(status(id)).toBe("ended");
+    expect(sharedAsked(id)).toEqual([`stopSessionExact:${sessionName(id)}`]);
   }, 15_000);
 
   test("an End whose stop is still running when the person is disabled does not end the row, which is kept from then on", async () => {
