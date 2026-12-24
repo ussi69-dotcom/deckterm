@@ -9922,8 +9922,12 @@ function tmuxBackendOf(
   );
 }
 
-// Before a replay: the window at the size the terminal has. A size tmux
-// refuses is logged and the replay goes on, at the size the window kept.
+// Before a replay: sets the window to the size the terminal has in one plain
+// step, so that the capture that follows has that size. The order that grows the
+// window before the attach client and shrinks it after belongs to the live
+// resize of a visible terminal (requestTerminalResize); here the window is
+// normally at that size already. A size tmux refuses is logged and the replay
+// goes on, at the size the window kept.
 async function syncTmuxSessionSize(
   term: Terminal,
   options: { waitForClient?: boolean } = {},
@@ -9944,12 +9948,13 @@ async function syncTmuxSessionSize(
 // tmux paint '│···' fill frames that wrapped into the browser's scrollback.
 type TerminalResizeRunner = {
   run: (size: { cols: number; rows: number }) => Promise<void>;
-  /** Whether the last size applied was taken. */
+  /** Whether the last size applied is known to have been taken. */
   taken: boolean;
 };
 const terminalResizeRunners = new WeakMap<Terminal, TerminalResizeRunner>();
 
-/** Resolves false when the terminal did not take the size (logged here). */
+/** Resolves false when it is not confirmed that the terminal took the size (a
+ *  failure is logged here). */
 async function requestTerminalResize(
   term: Terminal,
   cols: number,
@@ -16308,7 +16313,8 @@ export function createWebApp(
       return c.json(
         {
           error: "Resize failed",
-          message: "The terminal did not take the new size.",
+          message:
+            "The server could not confirm that the terminal took the new size.",
         },
         502,
       );

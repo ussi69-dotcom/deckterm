@@ -783,7 +783,14 @@ export class TmuxTerminalBackend implements TerminalBackend {
     }
   }
 
-  /** The exit code of resize-window; without its success the pane is left. */
+  /**
+   * Sizes the window, then its active pane; answers the exit code of
+   * resize-window alone, and without its success the pane is left. The window
+   * is what has the terminal's size: a window with one pane gives it that size
+   * at once, and resize-pane changes nothing there. In a window the person has
+   * split it only gives the active pane as much of the window as it can, so its
+   * failure leaves the window at the right size and the split as it was.
+   */
   private async resizeWindowAndPane(
     sessionName: string,
     cols: number,

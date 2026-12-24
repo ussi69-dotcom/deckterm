@@ -714,8 +714,10 @@ describe("the size of a brokered terminal", () => {
     try {
       const refused = await post(saul, "resize", { cols: 90, rows: 25 });
       expect(refused.status).toBe(502);
-      expect(refused.body.ok).toBeUndefined();
-      expect(refused.body.error).toBe("Resize failed");
+      expect(refused.body).toEqual({
+        error: "Resize failed",
+        message: "The server could not confirm that the terminal took the new size.",
+      });
       expect(errors.mock.calls.map((call) => String(call[0]))).toEqual([
         expect.stringContaining(`[terminal] resize failed for ${saul.id}: `),
       ]);

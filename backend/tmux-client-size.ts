@@ -160,8 +160,8 @@ export function planTmuxResize(
   return { growFirst: grows ? { cols, rows } : null, final };
 }
 
-/** tmux did not take a window's new size: the session is not there, or the
- *  request was refused or ran out of time before tmux saw it. */
+/** tmux did not confirm a window's new size: the session is not there, the
+ *  request was refused, or it ran out of time (tmux may have seen it then). */
 export class TmuxResizeRefusedError extends Error {
   constructor(exitCode: number | null) {
     super(`tmux did not resize the window (exit code ${exitCode})`);
@@ -184,19 +184,29 @@ export type TmuxResizeSteps = {
 /**
  * Resizes a session's window together with its live attach client in the order
  * of planTmuxResize. A refused grow step is not the end: the client still gets
- * its size and the last step decides. When that one is refused the window kept
- * its old size, and this throws TmuxResizeRefusedError.
+ * its size and the last step decides. When that one fails, this throws
+ * (TmuxResizeRefusedError for an exit code), unless the grow step had already
+ * put the window at exactly the final size: then the resize was taken.
  */
 export async function resizeTmuxInOrder(
   steps: TmuxResizeSteps,
   next: TmuxSize,
 ): Promise<void> {
   const plan = planTmuxResize(await steps.readWindowSize(), next);
-  if (plan.growFirst) await steps.resizeWindow(plan.growFirst);
+  const grow = plan.growFirst;
+  const taken =
+    grow !== null &&
+    (await steps.resizeWindow(grow)) === 0 &&
+    grow.cols === plan.final.cols &&
+    grow.rows === plan.final.rows;
   steps.resizeClient();
   await steps.waitForClient();
-  const code = await steps.resizeWindow(plan.final);
-  if (code !== 0) throw new TmuxResizeRefusedError(code);
+  try {
+    const code = await steps.resizeWindow(plan.final);
+    if (code !== 0) throw new TmuxResizeRefusedError(code);
+  } catch (err) {
+    if (!taken) throw err;
+  }
 }
 
 export function parseTmuxWindowSize(output: string): TmuxSize | null {
