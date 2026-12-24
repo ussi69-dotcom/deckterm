@@ -371,7 +371,9 @@ threading `exec` through every call site.
 - **`TerminalBackend` interface** (`terminal-backend.ts`): `createSession`/`attach` accept an
   optional `exec?: { uid: number; gid: number; osUsername: string }`. Absent ⇒ today's legacy
   path verbatim (invariant §7.1). The `Terminal` record stores the backend ref that created it so
-  attach/resize/capture/kill later route to the same backend.
+  attach/resize/capture/kill later route to the same backend. Resize, the size set before a
+  replay, the replay's capture and a linked view's first size follow this rule; a linked view
+  takes only the size from the person's own server, never the folder.
 - **Raw backend** (`raw-terminal-backend.ts`): when `exec` present, `attach` spawns
   `brokerSpawn({ session:id, username, uid, gid, cwd, profile:"pty", cols, rows,
 terminal:options.terminal, onExit })` instead of `Bun.spawn(shell, …)`; the broker chain (§3.3)

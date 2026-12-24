@@ -209,7 +209,7 @@ Core endpoints currently present:
 - `POST /api/terminals/:id/linked-view`
 - `GET /api/terminals`
 - `DELETE /api/terminals/:id`
-- `POST /api/terminals/:id/resize`
+- `POST /api/terminals/:id/resize` (answers 502 `Resize failed` when the server could not confirm that the terminal took the new size; the log then has a line `[terminal] resize failed for <id>`)
 - `WS /ws/terminals/:id`
 
 ### File APIs

@@ -250,6 +250,11 @@ Security-relevant configuration fails **closed**:
   nothing is started; the error is audited and the operation is not retried as anyone else.
 - A linked account that changed or stopped meeting the rules at use time (uid reused, account
   renamed or removed, group change) ⇒ the link is suspended, the request refused and audited.
+- A linked account that could not be checked (the system's account lookup failed, or gave no
+  answer within 3 seconds) ⇒ only that request is refused, with 503 `os_account_unchecked`, and
+  audited; the link and the running sessions stay as they are. A lookup that gave no answer in
+  time is not started again for 10 seconds; an answer is never remembered, so every request
+  checks the live account.
 - `cloudflare-tunnel` mode outside development on an address that is not loopback without
   `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` ⇒ refuses to start.
 - Isolation on with no owner, unreviewed admins, unreviewed wildcard grants, the legacy bypass,
@@ -335,6 +340,10 @@ tell).
 | Setup and the server | `onboarding.apply`, `onboarding.remediate`, `team.trusted_declared`, `policy.admin_see_and_end`, `multiuser.gate`, `broker.version`, `retention.prune` | As each happens. |
 | Tasks and push | `task.create`, `task.start`, `task.judge`, `task.run-checks`, `task.message`, `task.delete`, `push.subscribe`, `push.unsubscribe` | A task's refusals; a task that starts an agent records its terminal as `terminal.create`. `task.run-checks`, `task.message` and `push.subscribe` both (a subscription on a host that is no push service is a deny row with the host); `push.unsubscribe` allow. |
 | The trail itself | `audit.read` (refusals only), `audit.export` | Refusals, and one allow row per export. |
+
+A new terminal that is refused after it has started leaves two rows: the refusal with its reason,
+and `os_mapping_postcheck` for the terminal that was taken down, whose details name that reason
+as `recheck`.
 
 Not recorded: a person's own display settings (`PUT /api/settings`), a task's status change
 (edit, pause, reset), a terminal resize beyond its `terminal.write` gate row, a download (its
@@ -586,6 +595,8 @@ Setup doctor lines that show where grants and permissions disagree, are in
     by the owner (Suspend), when the account changed on the server since it was linked (removed,
     or its user or group number changed), when the account no longer meets the rules (the
     refusal names the rule), or while a removal could not finish (Remove link again retries).
+    A lookup that fails never suspends a link, and a link is neither made nor reactivated for an
+    account that could not be checked (503 `account_unchecked`).
 - **The rules an account must meet to be linked**: user id at least `DECKTERM_MIN_UID` (default
   1000) and not 0; primary group not 0; not the service account and not a member of its primary
   group; a member of `DECKTERM_OS_USERS_GROUP` (default `deckterm-users`); not a member of root's
@@ -604,7 +615,10 @@ Setup doctor lines that show where grants and permissions disagree, are in
   and it cannot see jobs scheduled for later (cron, at, timers of the person's own service
   manager) or files the person left behind (shell start-up files, keys). So an account one person
   has used is never given to another person: make a new account for the new person, and lock or
-  remove the old one with the system's own tools.
+  remove the old one with the system's own tools. The removal does not wait for the account
+  lookup: the home folders recorded for the link are revoked, and the server's log says when the
+  account's home could not be looked up, because a folder given outside that record may then be
+  left to the person.
 
 ### 9.3 Taking access away
 
@@ -629,7 +643,10 @@ its name with the recorded creation time. Every other session row is ended with 
 reason (a disabled person, a suspended link, a changed account, which also suspends the link),
 through the same path as on a running server. When the root helper gives no usable answer (a
 timeout, a host with only cgroup v1) the row is left active and unattached and judged again when
-it is next opened; it is never handed to anyone. A session started with isolation off is never
+it is next opened; it is never handed to anyone. A session whose account could not be checked at
+start-up (the lookup failed) is left the same way. An account that the lookup shows as gone, or
+with another user or group number than the link records, is acted on even when its groups could
+not be looked up: the link is suspended and the sessions are ended. A session started with isolation off is never
 brought back under isolation, and a session started under isolation is never looked up on
 DeckTerm's own shared tmux server. Folders given as a person's home are loaded again from the
 database at start-up, only when they still pass the home checks.
@@ -785,6 +802,11 @@ another account could change (below).
 - **Pasted images**: old images are removed only at the next paste, and a disable that lands
   while a paste is in flight does not stop that paste.
 - **Answer limits**: the answers of the file helper and of the git helper have no byte limit yet.
+- **Account lookups**: a directory service that is down in a way that makes the system's lookup
+  answer "not found" (or list fewer groups without an error) cannot be told from an account that
+  is gone or changed: the link is then suspended and the sessions are ended, as for a real
+  change. Only a lookup that fails or gives no answer is recognised as "could not be checked".
+  The lookups run one after another and the server waits for each, for 3 seconds at most.
 
 ### 9.8 Per-person limits
 

@@ -7,6 +7,12 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- Per-user isolation: a failed lookup of a person's Unix account no longer suspends their link or ends their sessions. A lookup that fails, or gives no answer within 3 seconds, refuses that one request with a sentence asking the person to try again; the link and the running sessions stay as they are, and a lookup that gave no answer is not started again for ten seconds. An account that is really gone or changed still suspends the link, as before.
+- Per-user isolation: a terminal now follows the size of its tile or phone screen, a reconnect shows the terminal's real screen again, and a linked view starts at the size of the terminal it shows. The resize request (`POST /api/terminals/:id/resize`) answers 502 when the server could not confirm that the terminal took the new size, instead of ok.
+- Resizing a terminal no longer squeezes the other panes of a split tmux window or ends a pane's zoom.
+
 ## [1.0.0-rc.19] - 2026-12-24
 
 ### Changed
