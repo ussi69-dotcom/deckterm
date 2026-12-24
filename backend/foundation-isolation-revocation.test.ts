@@ -333,6 +333,43 @@ test("disable under isolation ends a recorded brokered session with nothing in m
   ]);
 });
 
+test("disabling a person who is already disabled runs the stop again: a session kept because the first stop was not proven ends once one is", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const stops = [{ session: "term_abby_1" }, { tmuxServerUid: 61003 }];
+  try {
+    const abby = member("abby-sub");
+    createOsMapping(db, {
+      userId: abby,
+      osUsername: "dk-abby-x",
+      osUid: 61003,
+      osGid: 61003,
+      createdBy: "test",
+    });
+    recordedRow("term_abby_1", abby, 61003);
+
+    killCalls.length = 0;
+    killOutcome = async () => 71;
+    expect((await disable(abby)).status).toBe(200);
+    expect(killCalls).toEqual(stops);
+    expect(status("term_abby_1")).toBe("active");
+    expect(revokedReasons("term_abby_1")).toEqual([]);
+
+    // The person is disabled already, so this request changes nothing but the
+    // sessions.
+    killCalls.length = 0;
+    killOutcome = async () => 0;
+    const again = await disable(abby);
+    expect([again.status, (await again.json()).user.disabled]).toEqual([200, true]);
+    expect(killCalls).toEqual(stops);
+    expect(status("term_abby_1")).toBe("ended");
+    expect(revokedReasons("term_abby_1")).toEqual(["user_disabled"]);
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
 test("account drift under isolation ends the recorded sessions and stops the scope of the recorded uid", async () => {
   process.env.DECKTERM_OS_ISOLATION = "1";
   killCalls.length = 0;
