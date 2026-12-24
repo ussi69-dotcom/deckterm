@@ -10,6 +10,7 @@ import {
   getOsMappingVersion,
   initializeFoundationState,
   recordBrokeredSessionBinding,
+  recordLinkedViewSession,
   recordTerminalSession,
   setUserDisabled,
   suspendOsMapping,
@@ -46,6 +47,12 @@ process.env.DECKTERM_STARTUP_TMUX_TIMEOUT_MS = String(STARTUP_DEADLINE_MS);
 
 const realBrokerClient = await import("./services/broker-client");
 const SESSION_CREATED_FORMAT = "#{session_name}\t#{session_created}\t#{pid}";
+// The question whether one session is still there.
+const LIVENESS_FORMAT = "#{pid}\t#{session_name}";
+// Sessions their own tmux server refuses to end and then still lists, and
+// what every row looked like when each stop was asked.
+const sessionKillRefused = new Set<string>();
+const statusAtSessionKill = new Map<string, string | null>();
 type ExecCall = { uid: number; session: string; profileArgs: string[] };
 const execCalls: ExecCall[] = [];
 const spawnCalls: Array<{ uid: number; profileArgs: string[] }> = [];
@@ -84,6 +91,21 @@ mock.module("./services/broker-client", () => ({
       return answer === undefined
         ? { code: 1, stdout: "", stderr: "mocked refusal" }
         : { code: 0, stdout: answer, stderr: "" };
+    }
+    if (sub === "list-sessions" && flag === "-F" && format === LIVENESS_FORMAT) {
+      const { listenerPid } = (verifyAnswers.get(opts.uid) ?? {}) as { listenerPid?: number };
+      const names = ["other", ...sessionKillRefused];
+      return {
+        code: 0,
+        stdout: names.map((name) => `${listenerPid}\t${name}\n`).join(""),
+        stderr: "",
+      };
+    }
+    if (sub === "kill-session") {
+      statusAtSessionKill.set(opts.session, statusOf(opts.session.slice(`deckterm_${NAMESPACE}_`.length)));
+      if (sessionKillRefused.has(opts.session)) {
+        return { code: 1, stdout: "", stderr: "refused by this test" };
+      }
     }
     return { code: 0, stdout: "", stderr: "" };
   },
@@ -495,7 +517,7 @@ function auditRows(id: string): Array<[string, string, string]> {
   return (
     db
       .query(
-        "SELECT action, decision, reason FROM audit_events WHERE resource_id = ? ORDER BY id",
+        "SELECT action, decision, reason FROM audit_events WHERE resource_id = ? ORDER BY rowid",
       )
       .all(id) as Array<{ action: string; decision: string; reason: string }>
   ).map((r) => [r.action, r.decision, r.reason]);
@@ -521,6 +543,17 @@ const kills = (id: string, uid: number) =>
       call.profileArgs[0] === "kill-session" &&
       call.profileArgs.includes(sessionName(id)),
   );
+
+/** The terminals this person's list names. */
+async function listAs(name: string): Promise<string[]> {
+  const res = await app.fetch(
+    new Request("http://deckterm.test/api/terminals", {
+      headers: { "cf-access-jwt-assertion": await signJwt(`${name}-sub`) },
+    }),
+  );
+  expect(res.status).toBe(200);
+  return ((await res.json()) as Array<{ id: string }>).map((terminal) => terminal.id);
+}
 
 describe("start-up under isolation", () => {
   let users: Record<string, string> = {};
@@ -1180,7 +1213,7 @@ describe("two paths that prove the stop of the same row's unit end the row once 
 });
 
 describe("a row opened before isolation whose shared tmux session cannot be ended (14 December 2026)", () => {
-  test("the row is still ended, one log line names the session, and the audit row says it was not ended; a session already gone is asked no stop and logs nothing", async () => {
+  test("the row stays active and one log line names the session, without an audit row; a session already gone is asked no stop and logs nothing; once the session can be ended, an End ends both", async () => {
     process.env.DECKTERM_OS_ISOLATION = "1";
     db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
     const owner = person("legacyfail", 62301);
@@ -1204,9 +1237,9 @@ describe("a row opened before isolation whose shared tmux session cannot be ende
       warnSpy.mockRestore();
       errorSpy.mockRestore();
     }
-    expect(status("rs-legacy-fail")).toBe("ended");
+    expect(status("rs-legacy-fail")).toBe("active");
+    expect(auditRows("rs-legacy-fail")).toEqual([]);
     expect(status("rs-legacy-gone")).toBe("ended");
-    expect((auditData("rs-legacy-fail") as { sharedSession?: string }).sharedSession).toBe("not_ended");
     expect((auditData("rs-legacy-gone") as { sharedSession?: string }).sharedSession).toBe("already_gone");
     const lines = warnings.filter((line) => line.includes("its shell may still run under the service account"));
     expect(lines).toHaveLength(1);
@@ -1220,9 +1253,23 @@ describe("a row opened before isolation whose shared tmux session cannot be ende
         `stopSessionExact:${sessionName("rs-legacy-fail")}`,
       ].sort(),
     );
+
+    // Asked for again at once, the stop is not repeated.
+    const asked = sharedCalls.length;
+    expect(await listAs("legacyfail")).toContain("rs-legacy-fail");
+    expect(sharedCalls.slice(asked)).toEqual([]);
+    sharedKillAnswers.set(sessionName("rs-legacy-fail"), "ok");
+    const ended = await app.fetch(
+      new Request("http://deckterm.test/api/terminals/rs-legacy-fail", {
+        method: "DELETE",
+        headers: { "cf-access-jwt-assertion": await signJwt("legacyfail-sub") },
+      }),
+    );
+    expect([ended.status, await ended.json()]).toEqual([200, { ok: true }]);
+    expect(status("rs-legacy-fail")).toBe("ended");
   }, SLOW_MACHINE_TIMEOUT_MS);
 
-  test("a stop that never answers still ends the row inside the start-up deadline", async () => {
+  test("a stop that never answers leaves the row active, and the start goes on inside its deadline", async () => {
     process.env.DECKTERM_OS_ISOLATION = "1";
     db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
     const owner = person("legacyhang", 62302);
@@ -1236,8 +1283,8 @@ describe("a row opened before isolation whose shared tmux session cannot be ende
       warnSpy.mockRestore();
     }
     expect(Date.now() - started).toBeLessThan(STARTUP_DEADLINE_MS);
-    expect(status("rs-legacy-hang")).toBe("ended");
-    expect((auditData("rs-legacy-hang") as { sharedSession?: string }).sharedSession).toBe("not_ended");
+    expect(status("rs-legacy-hang")).toBe("active");
+    expect(auditRows("rs-legacy-hang")).toEqual([]);
   }, SLOW_MACHINE_TIMEOUT_MS);
 
   test("a row that was ended meanwhile is not stopped", async () => {
@@ -1341,5 +1388,173 @@ describe("a row opened before isolation whose shared tmux session cannot be ende
       ["session.reconcile_denied", "deny", "isolation_reconcile_legacy_row"],
     ]);
     expect((auditData("rs-legacy-twice") as { sharedSession?: string }).sharedSession).toBe("ended");
+  }, SLOW_MACHINE_TIMEOUT_MS);
+});
+
+describe("a start under isolation ends a row only once its session is proven stopped", () => {
+  let minutes = 0;
+  beforeAll(() => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    const started = Date.now();
+    serverModule.setSessionEndSeamsForTests({ now: () => started + minutes * 60_000 });
+  });
+  afterAll(() => serverModule.setSessionEndSeamsForTests());
+
+  /** The next start judges only the rows a test makes from here on. */
+  function fresh(name: string, uid: number): string {
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
+    const userId = person(name, uid);
+    verifyAnswers.set(uid, proven(uid, uid - 50_000));
+    return userId;
+  }
+
+  function view(id: string, userId: string, uid: number, source: string) {
+    recordLinkedViewSession(db, {
+      id,
+      actorUserId: userId,
+      cwd: workDir,
+      status: "active",
+      execKind: "brokered",
+      osUid: uid,
+      sourceTerminalId: source,
+      sourceSessionName: sessionName(source),
+    });
+  }
+
+  async function quietly<T>(run: () => Promise<T>): Promise<T> {
+    const spies = [
+      spyOn(console, "warn").mockImplementation(() => {}),
+      spyOn(console, "error").mockImplementation(() => {}),
+    ];
+    try {
+      return await run();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  }
+
+  const UNBOUND: Array<[string, string, string]> = [
+    ["session.reconcile_denied", "deny", "isolation_reconcile_unbound"],
+  ];
+
+  for (const [what, name, uid, spoil] of [
+    ["has no binding", "rowan", 62421, null],
+    ["has a binding without a creation time", "rufus", 62422, "tmux_session_created = 0"],
+    ["has a binding of another session", "ruben", 62423, "tmux_session_name = 'another'"],
+  ] as const) {
+    test(`a row that ${what}: its session is stopped as the linked account, then the row ends; a refused stop keeps the row until it is asked for again`, async () => {
+      const userId = fresh(name, uid);
+      const id = `rs-${name}-1`;
+      const kept = `rs-${name}-2`;
+      for (const each of [id, kept]) {
+        row(each, userId, uid);
+        if (!spoil) continue;
+        bind(each, userId, name, uid, NOW - 100);
+        db.query(`UPDATE brokered_session_bindings SET ${spoil} WHERE terminal_id = ?`).run(each);
+      }
+      sessionKillRefused.add(sessionName(kept));
+      await quietly(() => reconcileSessionsOnStartup(db));
+      expect(statusAtSessionKill.get(sessionName(id))).toBe("active");
+      expect([status(id), auditRows(id)]).toEqual(["ended", UNBOUND]);
+      expect(kills(id, uid)).toHaveLength(1);
+      expect([status(kept), auditRows(kept)]).toEqual(["active", []]);
+      expect(kills(kept, uid)).toHaveLength(1);
+      if (!spoil) expect(statusAtUnitKill.get(kept)).toBe("active");
+
+      // Asked for at once, no second stop; after a pause, the stop is repeated.
+      expect(await listAs(name)).toContain(kept);
+      expect(kills(kept, uid)).toHaveLength(1);
+      sessionKillRefused.delete(sessionName(kept));
+      minutes += 1;
+      await listAs(name);
+      expect(await until(() => status(kept) === "ended")).toBe(true);
+      expect(kills(kept, uid)).toHaveLength(2);
+      expect(auditRows(kept)).toEqual(UNBOUND);
+      expect(sharedCalls.filter((call) => call.includes(`rs-${name}`))).toEqual([]);
+    }, SLOW_MACHINE_TIMEOUT_MS);
+  }
+
+  test("a linked view whose source is given back ends alone; its session is not stopped and the source is attached", async () => {
+    const userId = fresh("vigo", 62430);
+    row("rs-vigo-1", userId, 62430);
+    bind("rs-vigo-1", userId, "vigo", 62430, NOW - 100);
+    listAnswers.set(62430, `${sessionName("rs-vigo-1")}\t${NOW - 100}\t12430\n`);
+    view("rs-vigo-view", userId, 62430, "rs-vigo-1");
+    await reconcileSessionsOnStartup(db);
+    expect([status("rs-vigo-view"), auditRows("rs-vigo-view")]).toEqual(["ended", UNBOUND]);
+    expect(auditData("rs-vigo-view")).toEqual({
+      execKind: "brokered",
+      osUid: 62430,
+      detail: "linked_view",
+    });
+    expect(status("rs-vigo-1")).toBe("active");
+    expect(await until(() => attachSpawnsOf("rs-vigo-1").length === 1)).toBe(true);
+    expect(kills("rs-vigo-1", 62430)).toEqual([]);
+    expect(kills("rs-vigo-view", 62430)).toEqual([]);
+    expect(killCalls).not.toContainEqual({ session: "rs-vigo-view" });
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("the last linked view of a session: the session is stopped by its own name, then the row ends; a refused stop keeps the row until it is asked for again", async () => {
+    const userId = fresh("viola", 62431);
+    for (const n of [1, 2]) {
+      row(`rs-viola-${n}`, userId, 62431);
+      db.query("UPDATE terminal_sessions SET status = 'ended' WHERE id = ?").run(`rs-viola-${n}`);
+      view(`rs-viola-view-${n}`, userId, 62431, `rs-viola-${n}`);
+    }
+    sessionKillRefused.add(sessionName("rs-viola-2"));
+    await quietly(() => reconcileSessionsOnStartup(db));
+    expect(kills("rs-viola-1", 62431)).toHaveLength(1);
+    expect([status("rs-viola-view-1"), auditRows("rs-viola-view-1")]).toEqual(["ended", UNBOUND]);
+    expect(kills("rs-viola-2", 62431)).toHaveLength(1);
+    expect([status("rs-viola-view-2"), auditRows("rs-viola-view-2")]).toEqual([
+      "active",
+      [["terminal.end", "allow", "change_failed"]],
+    ]);
+
+    await listAs("viola");
+    await Bun.sleep(100);
+    expect(kills("rs-viola-2", 62431)).toHaveLength(1);
+    expect(status("rs-viola-view-2")).toBe("active");
+    sessionKillRefused.delete(sessionName("rs-viola-2"));
+    minutes += 1;
+    await listAs("viola");
+    expect(await until(() => auditRows("rs-viola-view-2").length === 2)).toBe(true);
+    expect(status("rs-viola-view-2")).toBe("ended");
+    expect(kills("rs-viola-2", 62431)).toHaveLength(2);
+    expect(auditRows("rs-viola-view-2").at(-1)).toEqual(UNBOUND[0]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a linked view and its source without a binding at one start: the source is decided first, the session is stopped once, and both rows end", async () => {
+    const userId = fresh("vito", 62432);
+    row("rs-vito-1", userId, 62432);
+    view("rs-vito-view", userId, 62432, "rs-vito-1");
+    await reconcileSessionsOnStartup(db);
+    expect([status("rs-vito-1"), status("rs-vito-view")]).toEqual(["ended", "ended"]);
+    expect(kills("rs-vito-1", 62432)).toHaveLength(1);
+    // The source had ended by then: its session was kept for the view.
+    expect(statusAtSessionKill.get(sessionName("rs-vito-1"))).toBe("ended");
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a view opened before isolation is ended with the shared session its record names", async () => {
+    const userId = fresh("vlad", 62433);
+    row("rs-vlad-1", userId, 62433, "legacy");
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE id = 'rs-vlad-1'").run();
+    recordLinkedViewSession(db, {
+      id: "rs-vlad-view",
+      actorUserId: userId,
+      cwd: workDir,
+      status: "active",
+      execKind: "legacy",
+      sourceTerminalId: "rs-vlad-1",
+      sourceSessionName: sessionName("rs-vlad-1"),
+    });
+    sharedKillAnswers.set(sessionName("rs-vlad-1"), "ok");
+    const from = sharedCalls.length;
+    await reconcileSessionsOnStartup(db);
+    expect(sharedCalls.slice(from)).toEqual([
+      `sessionLivenessWithin:${sessionName("rs-vlad-1")}`,
+      `stopSessionExact:${sessionName("rs-vlad-1")}`,
+    ]);
+    expect(status("rs-vlad-view")).toBe("ended");
   }, SLOW_MACHINE_TIMEOUT_MS);
 });

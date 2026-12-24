@@ -118,6 +118,13 @@ export type AdoptionSessionList = {
  *  word and can be made as long as they like. */
 export const ADOPTION_SESSION_LIST_MAX_BYTES = 1024 * 1024;
 
+export type AdoptionEndEffect =
+  | "end"
+  | "stop_session_first"
+  | "end_view"
+  | "end_and_kill_session"
+  | "revoke";
+
 export type AdoptionExec = { uid: number; gid: number; osUsername: string };
 
 export type AdoptionDecision =
@@ -128,13 +135,17 @@ export type AdoptionDecision =
       /** What exactly failed, for the audit row's data and the log. */
       detail: string;
       /**
-       * "end": mark the row ended. "end_and_kill_session": the same, then
-       * kill that one tmux session as the mapped account (exec). "revoke":
+       * "end": mark the row ended. "stop_session_first": stop the row's tmux
+       * session as the mapped account (exec) and mark the row ended only when
+       * that is proven. "end_view": the same for a linked view, whose session
+       * is stopped only when nothing else uses it. "end_and_kill_session":
+       * mark the row ended, then kill the session that has its name now, as
+       * the mapped account. "revoke":
        * the person's revocation path (stop the mapping's scope under the
        * account lock, end the rows only on proof), after suspending the
        * mapping with suspendReason when that is set.
        */
-      effect: "end" | "end_and_kill_session" | "revoke";
+      effect: AdoptionEndEffect;
       suspendReason: string | null;
       exec: AdoptionExec | null;
       /**
@@ -194,7 +205,7 @@ export function parseAdoptionSessionList(
 function end(
   reason: AdoptionEndReason,
   detail: string,
-  effect: "end" | "end_and_kill_session" | "revoke" = "end",
+  effect: AdoptionEndEffect = "end",
   extra: { suspendReason?: string; exec?: AdoptionExec } = {},
 ): AdoptionDecision {
   return {
@@ -218,7 +229,7 @@ function end(
  * Precedence: a row that is not brokered is ended as such whoever it names;
  * a missing or disabled person wins over everything else (and is revoked
  * when a mapping still names an account); then the mapping, then the
- * account, then the binding.
+ * account, then the linked view's record or the binding.
  */
 export function decideBeforeServer(input: {
   row: AdoptionRow;
@@ -229,6 +240,8 @@ export function decideBeforeServer(input: {
   /** Read when the mapping is active, ignored otherwise; null when the
    *  account could not be checked. */
   account: AdoptionAccount | null;
+  /** The row has a linked view's record: it shows another terminal's session. */
+  linkedView: boolean;
   binding: AdoptionBinding;
 }): AdoptionDecision {
   const { row, user, mapping, binding, account } = input;
@@ -283,21 +296,27 @@ export function decideBeforeServer(input: {
     gid: mapping.osGid,
     osUsername: mapping.osUsername,
   };
-  // A2: a row made before the upgrade has no binding. Its session is killed
-  // as the mapped account only when the row was made under that same account.
-  if (!binding) {
+  // The session of a row can be asked about only as the account it runs as:
+  // without that account the row ends, and nothing says what became of the
+  // session.
+  const endOnProof = (detail: string) =>
+    row.osUid === mapping.osUid
+      ? end("isolation_reconcile_unbound", detail, "stop_session_first", { exec })
+      : end("isolation_reconcile_unbound", detail);
+  // A linked view has a record in place of a binding and is never given back.
+  if (input.linkedView) {
     return row.osUid === mapping.osUid
-      ? end("isolation_reconcile_unbound", "no_binding", "end_and_kill_session", {
-          exec,
-        })
-      : end("isolation_reconcile_unbound", "no_binding");
+      ? end("isolation_reconcile_unbound", "linked_view", "end_view", { exec })
+      : end("isolation_reconcile_mapping_changed", "mapping_differs_from_row");
   }
+  // A2: a row made before the upgrade has no binding.
+  if (!binding) return endOnProof("no_binding");
   if (
     binding.userId !== row.actorUserId ||
     binding.osUid !== row.osUid ||
     binding.tmuxSessionName !== input.expectedSessionName
   ) {
-    return end("isolation_reconcile_unbound", "binding_does_not_match_row");
+    return endOnProof("binding_does_not_match_row");
   }
   // A4 (identity): the mapping now must be the mapping the binding recorded,
   // version included, and the row must run under it.
@@ -312,7 +331,7 @@ export function decideBeforeServer(input: {
   }
   const created = binding.tmuxSessionCreated;
   if (created === null || !Number.isSafeInteger(created) || created < 1) {
-    return end("isolation_reconcile_unbound", "no_creation_time");
+    return endOnProof("no_creation_time");
   }
   return { kind: "verify", exec };
 }
@@ -380,6 +399,7 @@ export function decideBrokeredAdoption(input: {
   user: AdoptionUser;
   mapping: AdoptionMapping;
   account: AdoptionAccount | null;
+  linkedView: boolean;
   binding: AdoptionBinding;
   server: AdoptionServer;
   sessions: AdoptionSessionList | null;

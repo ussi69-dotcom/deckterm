@@ -2670,6 +2670,16 @@ const ADOPTION_LIST_TIMEOUT_MS = 5_000;
  *  follows does not write a second row for the same adoption. */
 const adoptionAuditedAtStartup = new Set<string>();
 
+function groupBy<T>(items: T[], keyOf: (item: T) => string): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const group = groups.get(keyOf(item));
+    if (group) group.push(item);
+    else groups.set(keyOf(item), [item]);
+  }
+  return groups;
+}
+
 async function mapWithLimit<T, R>(
   items: T[],
   limit: number,
@@ -2846,10 +2856,15 @@ function judgeIsolatedRowsLocally(
   };
 
   return rows.map((row) => {
-    const sessionName = buildTmuxSessionName({
-      namespace: TMUX_SESSION_NAMESPACE,
-      terminalId: row.id,
-    });
+    // A brokered row is given back only under the name made from its id. A
+    // view opened before isolation shows the session its record names.
+    const sessionName =
+      row.exec_kind === "brokered"
+        ? buildTmuxSessionName({
+            namespace: TMUX_SESSION_NAMESPACE,
+            terminalId: row.id,
+          })
+        : tmuxSessionNameOf(db, row.id);
     const person = personFacts(row.actor_user_id);
     const decision = decideBeforeServer({
       row: {
@@ -2862,6 +2877,7 @@ function judgeIsolatedRowsLocally(
       user: person.user,
       mapping: person.mapping,
       account: person.account,
+      linkedView: getLinkedViewRecord(db, row.id) !== null,
       binding:
         row.exec_kind === "brokered" ? readAdoptionBinding(db, row.id) : null,
     });
@@ -3005,9 +3021,11 @@ function startLegacySharedSessionStop(
  * Carries out judged decisions. "end": the row is marked ended with one
  * `session.reconcile_denied` audit row naming the reason. A row without a
  * binding first has its own broker unit stopped (it may be a terminal started
- * without tmux, review P2-1): only a proven stop ends it; otherwise it stays
- * active with one log line and no audit row, and is judged again later.
- * "revoke": once per person, the mapping is suspended first when the
+ * without tmux, review P2-1). "stop_session_first": the row's tmux session is
+ * stopped as the mapped account. "end_view": the end of a linked view. Only a
+ * proven stop ends such a row; otherwise it stays active with one log line
+ * and no audit row, and is judged again later, at the pace of the failed ends
+ * (stopRetries). "revoke": once per person, the mapping is suspended first when the
  * decision says so (drift, as the resolver does), then the person's
  * revocation path runs (killUserSessions: the scope of the mapping's own uid
  * is stopped under that uid's lock, and each row is ended with a
@@ -3015,8 +3033,8 @@ function startLegacySharedSessionStop(
  * disabled person's sign-in sessions are revoked too (review P2-2), as the
  * disable route does. "adopt": one `session.reconcile_adopted` allow row
  * (on a restore, unless start-up already wrote it). "unknown": nothing is
- * written. Sessions to kill (rows made before the upgrade, replaced
- * sessions) are killed in the background as the mapped account.
+ * written. Replaced sessions are killed in the background as the mapped
+ * account.
  * `stillWanted` turns false when start-up stopped waiting; nothing new is
  * started then.
  */
@@ -3040,31 +3058,24 @@ async function applyIsolationDecisions(
   const signInsRevoked = new Set<string>();
   const kills: Array<{ userId: string; exec: AdoptionExec; sessionName: string }> = [];
   type EndDecision = Extract<AdoptionDecision, { kind: "end" }>;
-  const unitStops: Array<{
+  type EndItem = {
     row: IsolationRecordedRow;
     sessionName: string;
     decision: EndDecision;
-  }> = [];
+  };
+  // Rows whose own unit or session is stopped first.
+  const ownStops: EndItem[] = [];
+  const views: EndItem[] = [];
   // Rows opened before isolation was switched on (not brokered): their
   // shared tmux session is ended first, then the row (14 December 2026).
-  const sharedStops: Array<{
-    row: IsolationRecordedRow;
-    sessionName: string;
-    decision: EndDecision;
-  }> = [];
-  const endRow = (
+  const sharedStops: EndItem[] = [];
+  const rowStillActive = (id: string) =>
+    getTerminalSession(db, id)?.status === "active";
+  const auditEnd = (
     row: IsolationRecordedRow,
-    sessionName: string,
     decision: EndDecision,
     sharedSession?: LegacySharedSessionOutcome,
-  ) => {
-    // Only the call that really ends the row writes its audit row: a restore
-    // and the tail of start-up (a unit stop proven after the deadline) can
-    // reach the same row (re-check of the review).
-    if (getTerminalSession(db, row.id)?.status !== "active") return;
-    markTerminalSessionEnded(db, row.id);
-    rowsKeptForRevocation.delete(row.id);
-    result.ended++;
+  ) =>
     writeAuditEvent(db, {
       actorUserId: row.actor_user_id,
       action: "session.reconcile_denied",
@@ -3079,6 +3090,26 @@ async function applyIsolationDecisions(
         ...(sharedSession ? { sharedSession } : {}),
       },
     });
+  // A page that waits asks again and again, so a stop that failed is paced and
+  // not every failure is logged.
+  const notProven = (id: string, line: string) => {
+    result.unknown++;
+    if (stopRetries.failed(id).log) console.warn(`[reconciliation] isolation: ${line}`);
+  };
+  const endRow = (
+    row: IsolationRecordedRow,
+    sessionName: string,
+    decision: EndDecision,
+    sharedSession?: LegacySharedSessionOutcome,
+  ) => {
+    // Only the call that really ends the row writes its audit row: a restore
+    // and the tail of start-up (a unit stop proven after the deadline) can
+    // reach the same row (re-check of the review).
+    if (!rowStillActive(row.id)) return;
+    markTerminalSessionEnded(db, row.id);
+    rowsKeptForRevocation.delete(row.id);
+    result.ended++;
+    auditEnd(row, decision, sharedSession);
     if (
       decision.effect === "end_and_kill_session" &&
       decision.exec &&
@@ -3136,8 +3167,12 @@ async function applyIsolationDecisions(
       }
       continue;
     }
-    if (decision.stopRowUnit) {
-      unitStops.push({ row, sessionName, decision });
+    if (decision.effect === "end_view") {
+      views.push({ row, sessionName, decision });
+      continue;
+    }
+    if (decision.stopRowUnit || decision.effect === "stop_session_first") {
+      ownStops.push({ row, sessionName, decision });
       continue;
     }
     if (decision.reason === "isolation_reconcile_legacy_row") {
@@ -3164,44 +3199,70 @@ async function applyIsolationDecisions(
     },
   );
 
-  // Rows without a binding (review P2-1): the row's own broker unit is
-  // stopped first and the row is ended only on proof. These stops come after
-  // the revocations, so a unit that is slow to stop never delays taking
-  // access away from a person.
-  await mapWithLimit(unitStops, ADOPTION_CONCURRENCY, async (item) => {
-    if (!stillWanted()) return;
-    const error = await brokerKillOutcome({ session: item.row.id });
-    if (error !== null) {
+  // Rows without a binding (review P2-1) and rows whose binding cannot be
+  // used: the row's own broker unit, then its tmux session is stopped, and the
+  // row is ended only on proof. These stops come after the revocations, so a
+  // stop that is slow never delays taking access away from a person.
+  await mapWithLimit(ownStops, ADOPTION_CONCURRENCY, async (item) => {
+    const { row, sessionName, decision } = item;
+    if (!stillWanted() || isAccessBeingTakenFrom(row.actor_user_id)) return;
+    if (!stopRetries.mayTry(row.id, "automatic")) {
       result.unknown++;
-      console.warn(
-        `[reconciliation] isolation: could not prove the unit of session ${item.row.id} stopped (${error}); leaving the row active, it is judged again later`,
-      );
       return;
     }
-    endRow(item.row, item.sessionName, item.decision);
+    // The person has their access: no revocation holds this row any more.
+    rowsKeptForRevocation.delete(row.id);
+    if (decision.stopRowUnit) {
+      const error = await brokerKillOutcome({ session: row.id });
+      if (error !== null) {
+        notProven(
+          row.id,
+          `could not prove the unit of session ${row.id} stopped (${error}); leaving the row active, it is judged again later`,
+        );
+        return;
+      }
+    }
+    if (!decision.exec) {
+      endRow(row, sessionName, decision);
+      return;
+    }
+    const failure = await stopSessionOfRow(db, row, sessionName, decision.exec, stillWanted, () =>
+      endRow(row, sessionName, decision),
+    );
+    if (failure !== null) {
+      notProven(
+        row.id,
+        `could not end tmux session ${sessionName} of uid ${decision.exec.uid} (${failure}); leaving the row active, it is judged again later`,
+      );
+    }
   });
 
   // Rows opened before isolation (not brokered, so V6 holds: nothing is
   // resurrected, and no brokered row is asked about on the shared tmux
   // server): the shell of such a terminal runs as the service account in the
   // shared tmux server, and DeckTerm never gives it back with isolation on.
-  // Its session is ended (bounded), then the row, whatever the stop did; the
-  // audit row says what became of the session. Before each stop: start-up
-  // still waits, and the row is still active. A row the lane did not reach
-  // stays active and is judged again when next opened.
-  const rowStillActive = (id: string) =>
-    getTerminalSession(db, id)?.status === "active";
+  // Its session is ended (bounded), then the row; the audit row says what
+  // became of the session. When the stop is not proven, the row stays active:
+  // it can be ended by hand and is judged again when next opened. Before each
+  // stop: start-up still waits, and the row is still active. A row the lane
+  // did not reach stays active too.
   await mapWithLimit(sharedStops, ADOPTION_CONCURRENCY, async (item) => {
     if (!stillWanted() || !rowStillActive(item.row.id)) return;
+    if (!stopRetries.mayTry(item.row.id, "automatic")) {
+      result.unknown++;
+      return;
+    }
     const outcome = await endLegacySharedSessionOfRow(
       item.sessionName,
       () => stillWanted() && rowStillActive(item.row.id),
     );
     if (outcome === "not_reached") return;
     if (outcome === "not_ended") {
-      console.warn(
-        `[reconciliation] isolation: could not end tmux session ${item.sessionName} of terminal ${item.row.id} (opened before isolation) in DeckTerm's shared tmux server; its shell may still run under the service account`,
+      notProven(
+        item.row.id,
+        `could not end tmux session ${item.sessionName} of terminal ${item.row.id} (opened before isolation) in DeckTerm's shared tmux server; its shell may still run under the service account; leaving the row active, it is judged again later`,
       );
+      return;
     }
     const before = result.ended;
     endRow(item.row, item.sessionName, item.decision, outcome);
@@ -3211,31 +3272,112 @@ async function applyIsolationDecisions(
     }
   });
 
+  // Linked views come last: what became of the terminal a view was opened from
+  // decides whether anything else still uses the session.
+  await mapWithLimit(views, ADOPTION_CONCURRENCY, async ({ row, decision }) => {
+    if (!stillWanted() || !rowStillActive(row.id) || viewEndsAsked.has(row.id)) return;
+    viewEndsAsked.add(row.id);
+    try {
+      const state = await getFoundationState();
+      // The person has their access: no revocation holds this row any more.
+      rowsKeptForRevocation.delete(row.id);
+      const end = endOfLinkedView(state, row.id);
+      await withOsUidLock(decision.exec!.uid, () =>
+        runAutomaticEnd({
+          ...end,
+          wanted: () => stillWanted() && end.wanted(),
+          onEnded: () => {
+            end.onEnded();
+            auditEnd(row, decision);
+          },
+        }),
+      );
+    } finally {
+      viewEndsAsked.delete(row.id);
+    }
+    if (rowStillActive(row.id)) result.unknown++;
+    else result.ended++;
+  });
+
   if (kills.length > 0) killAdoptionSessionsInBackground(db, kills);
   return result;
 }
 
+/** The linked views whose end waits for the account's lock or runs: the next
+ *  ask does not queue another one. */
+const viewEndsAsked = new Set<string>();
+
+/** Whether the person's active link names exactly this account. */
+function linkNamesAccount(db: Database, userId: string | null, exec: AdoptionExec): boolean {
+  const mapping = userId ? readAdoptionMapping(db, userId) : null;
+  return (
+    mapping?.status === "active" &&
+    mapping.osUid === exec.uid &&
+    mapping.osGid === exec.gid &&
+    mapping.osUsername === exec.osUsername
+  );
+}
+
 /**
- * Kills tmux sessions whose rows were just ended (made before the upgrade,
- * or replaced), one by one as the mapped account, through that account's own
- * backend, never as a scope stop. Each kill runs only if the person's mapping
- * still names exactly that account; a failure is logged and left alone.
+ * Stops the tmux session of a brokered row in the person's own server, as the
+ * account the person is linked to, and calls `end` when that is proven, or
+ * when a linked view uses the session and it goes on. Runs under the account's
+ * lock and in the line of the session's other ends. While the person's access
+ * is being taken away, that alone decides, also about a stop answered since.
+ * Null, or why the stop is not proven; null as well when it was not wanted.
+ */
+async function stopSessionOfRow(
+  db: Database,
+  row: IsolationRecordedRow,
+  sessionName: string,
+  exec: AdoptionExec,
+  stillWanted: () => boolean,
+  end: () => void,
+): Promise<string | null> {
+  const isTheirs = () =>
+    !isAccessBeingTakenFrom(row.actor_user_id) &&
+    linkNamesAccount(db, row.actor_user_id, exec);
+  return withOsUidLock(exec.uid, async () => {
+    const leaveLine = await takeSessionTurn(sessionName, sessionEndSeams.waitAheadMs);
+    if (!leaveLine) return "no_answer";
+    try {
+      const stop = await stopSession(
+        {
+          kind: "person_server",
+          sessionName,
+          usedElsewhere: () => tmuxSessionUsedElsewhere(db, sessionName, row.id),
+          backend: brokeredTmuxCache.get(exec),
+        },
+        {
+          mayStop: () =>
+            stillWanted() &&
+            isTheirs() &&
+            getTerminalSession(db, row.id)?.status === "active",
+          limits: sessionEndSeams.limits,
+        },
+      );
+      if (stop.outcome === "not_wanted" || !isTheirs()) return null;
+      if (stop.outcome === "failed") return stop.detail;
+      end();
+      return null;
+    } finally {
+      leaveLine();
+    }
+  });
+}
+
+/**
+ * Kills tmux sessions whose rows were just ended (replaced), one by one as the
+ * mapped account, through that account's own backend, never as a scope stop.
+ * Each kill runs only if the person's mapping still names exactly that
+ * account; a failure is logged and left alone.
  */
 function killAdoptionSessionsInBackground(
   db: Database,
   kills: Array<{ userId: string; exec: AdoptionExec; sessionName: string }>,
 ): void {
   void mapWithLimit(kills, ADOPTION_CONCURRENCY, async (kill) => {
-    const mapping = readAdoptionMapping(db, kill.userId);
-    if (
-      !mapping ||
-      mapping.status !== "active" ||
-      mapping.osUid !== kill.exec.uid ||
-      mapping.osGid !== kill.exec.gid ||
-      mapping.osUsername !== kill.exec.osUsername
-    ) {
-      return;
-    }
+    if (!linkNamesAccount(db, kill.userId, kill.exec)) return;
     try {
       await brokeredTmuxCache.get(kill.exec).kill(kill.sessionName);
     } catch (err) {
@@ -3254,8 +3396,9 @@ function killAdoptionSessionsInBackground(
  * STARTUP_TMUX_TIMEOUT_MS (review P1-2). Step 1: every decision that needs no
  * broker answer is applied before the first broker question is sent, so a
  * disabled person is revoked and a row with a local reason is ended whatever
- * any account's broker answers do (a row without a binding, which waits for
- * the stop of its own unit, is applied beside step 2, and a row opened
+ * any account's broker answers do (a row that waits for the stop of its own
+ * unit or session is applied beside step 2, a linked view once every other row
+ * of its person is decided, and a row opened
  * before isolation, which waits for the stop of its shared tmux session, is
  * applied in its own lane beside step 1). Step 2: the server facts per account; the
  * rows of one account are decided and applied as soon as that account's
@@ -3293,11 +3436,36 @@ async function reconcileIsolatedSessionsOnStartup(
     const accounts = groupAdoptionRowsByAccount(judged);
     for (const { items } of accounts.values()) totals.waiting += items.length;
     const local = judged.filter((item) => item.decision.kind !== "verify");
-    // A row without a binding waits for the stop of its own unit, which the
-    // person can make slow: those rows are applied beside step 2, so they
-    // hold back nobody else.
-    const needsUnitStop = (item: JudgedIsolationRow) =>
-      item.decision.kind === "end" && item.decision.stopRowUnit;
+    // A row without a usable binding waits for the stop of its own unit or
+    // session, which the person can make slow: those rows are applied beside
+    // step 2, so they hold back nobody else.
+    const needsOwnStop = (item: JudgedIsolationRow) =>
+      item.decision.kind === "end" &&
+      (item.decision.stopRowUnit || item.decision.effect === "stop_session_first");
+    const isView = (item: JudgedIsolationRow) =>
+      item.decision.kind === "end" && item.decision.effect === "end_view";
+    // A linked view waits until the other rows of its person are decided; one
+    // person's slow account delays only their own views.
+    const personOf = (item: JudgedIsolationRow) => item.row.actor_user_id ?? "";
+    const viewsOf = groupBy(local.filter(isView), personOf);
+    const undecided = new Map<string, number>();
+    const beside = judged.filter(
+      (item) => item.decision.kind === "verify" || needsOwnStop(item),
+    );
+    for (const item of beside) {
+      undecided.set(personOf(item), (undecided.get(personOf(item)) ?? 0) + 1);
+    }
+    const viewEnds: Promise<void>[] = [];
+    const endViewsWhenDecided = (person: string, decided: number) => {
+      const left = (undecided.get(person) ?? 0) - decided;
+      undecided.set(person, left);
+      const views = viewsOf.get(person);
+      if (left > 0 || !views) return;
+      viewsOf.delete(person);
+      viewEnds.push(
+        applyIsolationDecisions(db, views, { stillWanted, startup: true }).then(count),
+      );
+    };
     // A row opened before isolation waits for the stop of its shared tmux
     // session (two calls, each limited to a quarter of the deadline): applied
     // in its own lane beside step 1, so it holds back nobody else and nobody
@@ -3316,15 +3484,24 @@ async function reconcileIsolatedSessionsOnStartup(
       count(
         await applyIsolationDecisions(
           db,
-          local.filter((item) => !needsUnitStop(item) && !needsSharedStop(item)),
+          local.filter(
+            (item) => !needsOwnStop(item) && !needsSharedStop(item) && !isView(item),
+          ),
           { stillWanted, startup: true },
         ),
       );
+      for (const person of [...viewsOf.keys()]) endViewsWhenDecided(person, 0);
       await Promise.all([
-        applyIsolationDecisions(db, local.filter(needsUnitStop), {
-          stillWanted,
-          startup: true,
-        }).then(count),
+        mapWithLimit(
+          [...groupBy(local.filter(needsOwnStop), personOf)],
+          ADOPTION_CONCURRENCY,
+          async ([person, items]) => {
+            count(
+              await applyIsolationDecisions(db, items, { stillWanted, startup: true }),
+            );
+            endViewsWhenDecided(person, items.length);
+          },
+        ),
         mapWithLimit(
           [...accounts.values()],
           ADOPTION_CONCURRENCY,
@@ -3337,9 +3514,11 @@ async function reconcileIsolatedSessionsOnStartup(
               await applyIsolationDecisions(db, items, { stillWanted, startup: true }),
             );
             totals.waiting -= items.length;
+            for (const item of items) endViewsWhenDecided(personOf(item), 1);
           },
         ),
       ]);
+      await Promise.all(viewEnds);
     })();
     await Promise.all([sharedLane, stepsInOrder]);
   }, STARTUP_TMUX_TIMEOUT_MS);
@@ -3416,6 +3595,14 @@ async function restoreIsolatedSessionNow(
   const raced = terminals.get(id);
   if (raced) return raced;
   if (getTerminalSession(state.db, id)?.status !== "active") return null;
+  if (decision.kind === "end" && decision.effect === "end_view") {
+    // Not awaited: an end waits for the restore under way of its terminal,
+    // which is this one.
+    void applyIsolationDecisions(state.db, [judged]).catch((err) =>
+      console.error(`[reconciliation] isolation: ending linked view ${id} failed:`, err),
+    );
+    return null;
+  }
   const applied = await applyIsolationDecisions(state.db, [judged]);
   if (decision.kind !== "adopt" || applied.adopted.length !== 1) {
     // Isolation plan slice I8 (round 3): the retry state goes only with an
