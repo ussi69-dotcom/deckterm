@@ -119,6 +119,12 @@ Changed on 24 December 2026: the end of a terminal answers only when the stop is
 the stop and the question whether the session is still there (15 + 2 x 5), as long again for another end or a restore of
 the same session that has to finish first, and the 5 s margin ([2026-12-24-session-end-proof.md](2026-12-24-session-end-proof.md)).
 
+Also changed on 24 December 2026: without per-user isolation `POST /api/os-mappings/:userId/suspend` waits for the proof
+that each session of the person has stopped. A request without a body would be cut, so the route sets its own limit with
+`allowAnswerWithin` (`suspendAnswerSeconds`): 60 s for up to four active sessions, 95 s for five to eight, 130 s for nine
+to twelve, and so on. That is 10 s before the stops, 35 s for each four sessions, 10 s for the account's own tmux server
+and the 5 s margin. Past 255 s it has no idle limit until its own bound has passed.
+
 The upload middleware runs **before** the route's own permission checks: `S:11101` reads the body
 (and now sets the 35 s) after the sign-in gates (Cloudflare Access, the company sign-in gate, the
 browser boundary) and after the transfer budget, while the folder's grant

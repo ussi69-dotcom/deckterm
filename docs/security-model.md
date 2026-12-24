@@ -633,18 +633,34 @@ Setup doctor lines that show where grants and permissions disagree, are in
 
 ### 9.3 Taking access away
 
-Disabling a person, suspending or removing their link, and an account found changed all end
-every active session of that person, also those nobody has open, and ask the root helper to stop
-that person's tmux server unit. A session row ends only after the stop is proven; when a stop
-cannot be proven, the row stays active, the person stays blocked, and an audit row and a log line
-say so (disable and suspend still answer 200). Removing a link waits for the stop and keeps the
-link suspended until it is proven.
+Disabling a person, suspending or removing their link, and an account found changed first close
+every page the person has open, on their own terminals and on other people's, before any session is
+asked to stop. Then they end every active session of that person, also those nobody has open, and
+under isolation ask the root helper to stop that person's tmux server unit. A session row ends only
+after the stop is proven; when a stop cannot be proven, the row stays active, the person stays
+blocked, and an audit row and a log line say so. Disable and suspend still answer 200, and the
+answer's field `revocation` says whether every stop is proven (`stopped`), how many sessions are
+recorded as active (`keptSessions`) and who tries again (`retry`); Settings, Users shows a warning.
+Removing a link waits for the stop and keeps the link suspended until it is proven.
+
+While a person's access is being taken away under isolation, none of their sessions is opened again:
+a page that reconnects is answered at once, with 403 for a disabled person and 503
+`session_unavailable` for one whose link is being suspended.
+
+Without isolation the person's sessions run in DeckTerm's own tmux server, and each one is stopped
+there and its row ended on proof. What a disabled person still has running after that is tried again
+by the server itself, after 1 minute, 5 minutes and then every 15 minutes, until it has ended or the
+person is enabled again (`retry` is `automatic`), and it is not opened again meanwhile. In every
+other case `retry` is `manual`: somebody has to send the request again. Without isolation a kept
+session gets one `terminal.revoked` deny row per request, with the reason `session_stop_failed` (or
+`session_record_failed` when it stopped but that could not be recorded) and the cause in `detail`;
+the server's own tries add no row until the session has ended, which writes an allow row.
 
 Under isolation neither an End nor a timer ends a session of a disabled person: only the stop of all their programs
 does, because the end of one session proves less. An End of one of them asks nobody, changes nothing and answers 503
 `session_stop_failed` with the detail `revocation_unproven`, whatever kind of session it is and also after a restart; the
 timers leave it alone. The same holds for a session in the person's own tmux server whose row was kept because the stop
-was not proven. Disabling the person again (`PATCH /api/users/:id` with `{"disabled":true}`) repeats the stop.
+was not proven. "Disable again" in Settings, Users (or `PATCH /api/users/:id` with `{"disabled":true}`) repeats the stop.
 
 An End of anyone's session is asked as the account the session was started as, and only while the active link of the
 person whose session it is names that account. The link is read again after the stop: when it was suspended, removed or
@@ -829,7 +845,12 @@ another account could change (below).
     server has no process it could find; for a session under isolation the root helper is asked;
   - when the root helper cannot tell whether a session is still there, a failed stop stays failed, also
     when the session was already gone;
-  - the timers' failed tries are counted in memory and forgotten at a restart.
+  - the timers' failed tries are counted in memory and forgotten at a restart;
+  - nobody can mark a session as ended by hand when its stop is not proven.
+- **What taking access away does not reach with isolation off**: a session that was started under
+  isolation stays active, is counted in `keptSessions`, and is ended by nothing while isolation is
+  off. A linked view whose stop was not proven is found by the name of its tmux session, which the
+  server keeps in memory, so only until the server restarts.
 - **Groups of a running session**: a session keeps the groups it started with; removing a person
   from a group takes effect for new sessions only.
 - **Pasted images**: old images are removed only at the next paste, and a disable that lands

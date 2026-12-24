@@ -378,19 +378,31 @@ set. A session is marked as ended only when its stop is proven, and only then do
 - `[cleanup] Closed idle active terminal <id> (idle: ...)`
 - `[reaper] Reaped expired detached terminal <id> (inactive: ...)`
 
-When the stop is not proven, the session stays active and listed, and DeckTerm tries again after 1 minute, 5 minutes and
-then every 15 minutes, for as long as the timer's condition holds. After a restart the count starts anew. The journal has
-`could not end <id> (<detail>)` under the timer's tag (`[close-later]`, `[cleanup]` or `[reaper]`) for the first three
-failures of a session, then once an hour. An End that a person asked for logs the same text under `[sessions]` and is not
-tried again by itself. The details:
+Without per-user isolation the same look that ends closed tabs also ends what a disabled person still has running, with
+the line `[revocation] Ended terminal <id> of a disabled person`.
+
+When the stop is not proven, the session stays active and listed, and DeckTerm tries again after 1 minute, 5 minutes
+and then every 15 minutes, for as long as the timer's condition holds (for a disabled person: until they are enabled
+again). After a restart the count starts anew. The journal has `could not end <id> (<detail>)` under the timer's tag
+(`[close-later]`, `[cleanup]`, `[reaper]` or `[revocation]`) for the first three failures of a session, then once an
+hour. An End that a person asked for logs the same text under `[sessions]` and is not tried again by itself. The
+details:
 
 - `no_answer`, `unknown`: tmux or the root helper did not answer, or not usefully. Check that it runs.
 - `still_running`, `process_remains`: the session or its program is there after the stop.
 - `account_unavailable`: the session runs as a Unix account that is not the person's linked account now.
-- `revocation_unproven` (an End only): the person's access was taken away; disable the person again to repeat the stop
-  (`PATCH /api/users/:id` with `{"disabled":true}`; Settings, Users has no button for it).
-- `end_not_recorded` (a timer only): the session stopped, but the database could not be written. An End logs
+- `revocation_unproven` (an End only): the person's access was taken away; press Disable, or Disable again, in the
+  person's row in Settings, Users to repeat the stop.
+- `end_not_recorded` (not for an End): the session stopped, but the database could not be written. An End logs
   `[sessions] failed to mark session <id> ended` for this.
+
+Disabling a person or suspending their Unix account link closes their pages at once, whatever the stops do. When a stop
+is not proven, the person's row in Settings, Users shows a warning, and the answer of the request says so in
+`revocation`. Without per-user isolation DeckTerm keeps trying for a disabled person. With isolation on it does not try
+again while it runs: the journal has `[revocation] could not prove the processes of user <id> stopped`, and somebody
+has to press Disable, or Disable again. Check first that the root helper answers. The sessions list in Settings, Users
+shows every running session, also one that no terminal in the server belongs to ("Not connected"), and offers End for
+each.
 
 ### When a session cannot be opened
 
