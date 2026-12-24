@@ -14399,10 +14399,10 @@ export function createWebApp(
       });
       if (!isolation) {
         try {
-          const code = await brokerKill({ tmuxServerUid: suspendMapping.osUid });
-          if (code !== 0) outcome.stopped = false;
+          // No session of the person runs under that account's server now, so
+          // the answer does not depend on this stop.
+          await brokerKill({ tmuxServerUid: suspendMapping.osUid });
         } catch (err) {
-          outcome.stopped = false;
           logFailure("os-mapping", `brokerKill tmux-server failed for ${userId}`, err);
         }
       }

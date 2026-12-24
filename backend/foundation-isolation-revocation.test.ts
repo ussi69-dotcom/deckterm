@@ -1716,15 +1716,46 @@ test("isolation off: a suspend that leaves the person enabled is not tried again
     keptSessions: 0,
     retry: "manual",
   });
-  // The account's own tmux server is asked to stop here too.
-  killOutcome = async () => 71;
+});
+
+test("isolation off: a suspend whose sessions all ended says stopped, also when the root helper cannot stop the account's own tmux server", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  const person = member("answer-helper-sub");
+  createOsMapping(db, {
+    userId: person,
+    osUsername: "dk-answer-helper",
+    osUid: 61196,
+    osGid: 61196,
+    createdBy: "test",
+  });
+  const errors = spyOn(console, "error").mockImplementation(() => {});
   try {
-    expect((await (await suspend(person)).json()).revocation).toEqual({
-      stopped: false,
-      keptSessions: 0,
-      retry: "manual",
-    });
+    for (const [n, fails] of [
+      [1, async () => 71],
+      [2, async () => {
+        throw new Error("no root helper here");
+      }],
+    ] as const) {
+      const id = `term_answer_helper_${n}`;
+      recordTerminalSession(db, {
+        id,
+        actorUserId: person,
+        cwd: process.env.HOME || "/tmp",
+        status: "active",
+      });
+      killCalls.length = 0;
+      killOutcome = fails;
+      expect([(await (await suspend(person)).json()).revocation, status(id), killCalls]).toEqual([
+        { stopped: true, keptSessions: 0, retry: "manual" },
+        "ended",
+        [{ tmuxServerUid: 61196 }],
+      ]);
+    }
+    expect(errors.mock.calls.map((call) => call.join(" "))).toEqual([
+      `[os-mapping] brokerKill tmux-server failed for ${person}: Error: no root helper here`,
+    ]);
   } finally {
+    errors.mockRestore();
     killOutcome = async () => 0;
   }
 });
