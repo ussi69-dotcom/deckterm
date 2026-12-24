@@ -42,23 +42,8 @@ So the page shows a container by the first 12 characters of its id, not by its n
 host hides other accounts' processes, or a process ended between the two reads, the holder is
 still listed with its cards and memory, and the fields that could not be read are "n/a".
 
-The driver can name a process once more after it has ended. Without a rule for that, the end of a container's engine would look
-like a new holder without a name, and would be recorded as a run that lasts one list. So a process of which the process table has
-nothing any more, but which it could read in the list just before, is kept under the holder it had there, for **one list only**:
-
-- What is remembered of a list are the processes that the table could read in it. A kept process is not among them: when the driver lists
-  it once more and the table still has nothing of it, it is a holder of its own with the fields "n/a". That is then a real sign:
-  something dead still holds memory on a card. The memory also ends with every pause, stop and failed read.
-- A holder that has processes the table can read is built from those, as always. A kept process only adds its cards and its memory to it,
-  so a container that was started again shows its settings of now. There is one exception: when those processes name no engine and the
-  holder had one in the list before, the engine, the model and the settings stay as they were. The engine's main process then ended before
-  its workers, and the run would otherwise be recorded without its engine. It holds only for a list in which the driver still names a
-  process that has ended: when the workers end one list after another, each such list hands the engine on once more, and a worker that is
-  listed with no ended process beside it is a holder without an engine. The record of runs keeps the run's engine all the same (see
-  "Storage" in [2026-12-22-host-monitor-runs-design.md](2026-12-22-host-monitor-runs-design.md)).
-- A holder made only of kept processes keeps the facts it had in the list before, with the cards and the memory as the driver says now.
-  Only its engine's port and page of figures are left out: there is no engine behind it to ask, and its port must not stand in the way of the next
-  engine on that port.
+The driver can name a process once more after it has ended. It then keeps the holder it was under: see "Added later: a process is read
+once", which replaced an earlier rule that kept it for one list only.
 
 ### Engines, models and settings
 
@@ -137,9 +122,9 @@ the summary they already read; no new route.
   the driver lists no process (and not in the container's own group) is not recognised; the
   holder then shows its program name.
 - A process id that another process takes over between two reads of one list is not detected;
-  the wrong facts then last until the next list.
-- A read of the process table that never returns ends the refreshes; the page then says that
-  who holds the cards is not known.
+  the wrong facts then last for as long as that number is listed.
+- A read of the process table that never returns ends the refreshes, also those after a pause;
+  the page then says that who holds the cards is not known.
 
 ## Tests
 
@@ -152,3 +137,43 @@ the summary they already read; no new route.
 - The service and the route: holders in the summary, "not known" in each of its cases, nothing
   after the quiet switch, who may read it.
 - The page: tile lines and the table on a stand-in page, and in a browser with fixed answers.
+
+## Added later: a process is read once
+
+At first every list read the files of every listed process again. Now a process is read when the driver **first** lists it, and the
+lists after that open no file for it: nothing under `/proc`, no control group, no account file, no network table. What changes from
+list to list, the cards and the memory on each, is in the driver's list itself.
+
+- A process is known by its number and its start time. One that leaves the list is forgotten.
+- A new process of a container that is known already is read together with those processes of the container that were not read yet
+  (at most 64). When they name an engine, it replaces the one before, so a container that was started again shows its settings of now.
+  When they name none, the container keeps the engine it had.
+- After a pause, a failed list or a restart of the card reader, lists may have been missed. Then one file is read for each listed process
+  that is known, for its start time. The same start time: what was known stays. Another one, or none: it is a new process and is read as one.
+- What the first read could not tell stays "n/a" for as long as the process is listed: the container (the process is then a holder of its
+  own), the start time, the engine, the model, the account, the engine's port. It is not asked again, also not when an engine stops.
+  An answer that comes after the time limit of the list still counts as the first read.
+- One exception: a process whose start time could not be read cannot be told from another one. It counts as new at the next check of the
+  start times and is read again then. Such a check comes at most once per list, and a list that the driver fails opens nothing.
+- A known process opens no file in a list that contains a new one either. A new process outside a container whose parent is known, with the
+  same account, takes the engine and its port from what is known of the parent, and the search for port forwarders leaves the known processes out.
+- What is known is kept in the server's memory, by process, and is handed from one list to the next. It ends with the server. Nothing
+  of it is written to the history file beyond what the record of runs has always kept.
+
+These limits come with this rule:
+
+- **A process that is dead but still listed by the driver keeps its holder, its engine and its port** for as long as it is listed, or until
+  the start times are read again (after a pause, a failed list, or when the card reader was started again); it is then a holder of its own
+  without an engine. Until then its run goes on, so the run's end, its busy share and its energy include the dead time. Before, such a
+  process was kept for one list and then shown as something unknown that holds memory; that sign is lost. Its engine's page is still asked
+  for, and another engine on the same port is not asked meanwhile.
+- **A container keeps its engine and its port while one of its known processes stays listed**, also after the engine itself has ended. So the
+  watch's rule that three lists without an engine end a concern can fire only once the holder has left the list or its processes were
+  read anew ([the watch's design](2026-12-23-host-monitor-watch-design.md)).
+- **A second engine started beside a living one in the same container takes over the holder's engine, model and settings** when it is read.
+  Before, the oldest engine won.
+- **A listed process beyond the 64th of a container gets no facts**, and counts as new after every pause or failed list.
+- **A process number that another process gets between two lists is not noticed**: the new process is shown with the facts of the old one
+  until the number leaves the list, or until the start times are read again.
+- **When the first read fails, a long run has no engine and no model to its end**, unless the start time was missed too and a check has
+  the process read again.

@@ -15,7 +15,8 @@ Design: [2026-12-23-host-monitor-records-design.md](2026-12-23-host-monitor-reco
 6. **`backend/settings-check.ts`, `backend/server.ts`.** `DECKTERM_HOST_MONITOR_RUN_RECORDS` is a checked setting of a new kind, a folder.
 7. **`backend/services/host-monitor-holders.ts`, `host-monitor-nvidia.ts`.** A repair of its own: a process that the driver still lists and
    the process table no longer has stays with the holder it was under in the list before, for one list only and only when the table could
-   read it in that list. After that it is a holder of its own.
+   read it in that list. After that it is a holder of its own. Replaced since: a process is read once and keeps its holder
+   while it is listed; see "Added later: a process is read once" in the design of the holders.
 8. **Documents.** `CLAUDE.md`, `docs/configuration.md`, `.env.example`, the design of the holders.
 
 ## Decided while building
@@ -34,6 +35,7 @@ Design: [2026-12-23-host-monitor-records-design.md](2026-12-23-host-monitor-reco
 - **The folders of finished records count towards the 4,000**, or the bound would move with every pass.
 - **The time of change is the system's own (`ctime`)**: a file with an older date that is moved into place is noticed too.
 - **The start of a record falls back to its end** where only that is given; a record without either comes last.
+- The next three points, and the one on a failed list, held until then (the change named in point 7 above).
 - **A holder's facts come from the processes that can be read**, when it has any; a process that is only kept adds its cards and its memory. Taking
   the facts of the list before instead would show a container that was started again with its old settings.
 - **Except the engine, the model and the settings, where those processes name no engine** and the holder had one in the list before: these

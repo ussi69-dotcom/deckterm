@@ -233,6 +233,14 @@ export function createNvidiaSmiProvider({
   let run: { stop: () => Promise<unknown> } | null = null;
   // Set while a stopped child is still going away: the next one waits for it.
   let stopping: Promise<void> | null = null;
+  // What is known of the processes in the newest list that could be read. A process is
+  // read once, so this outlives a pause and a failed list, and ends with the provider.
+  let listed: ListedProcesses | undefined;
+  // Lists may have been missed since then: the next one checks that each process is still the same.
+  let unsure = false;
+  // Reading the facts about the processes; it cannot be ended from here, and a pause
+  // does not end it either. What comes late counts too.
+  let reading: Promise<unknown> = Promise.resolve();
 
   function createRun({
     intervalMs,
@@ -306,6 +314,7 @@ export function createNvidiaSmiProvider({
         return;
       }
       child = started;
+      unsure = true;
       firstSampleAtMs = null;
       const reader = started.stdout.getReader();
       let ended = false;
@@ -389,10 +398,6 @@ export function createNvidiaSmiProvider({
     let turnTimer: unknown = null;
     let limitTimer: unknown = null;
     let positions: Map<string, number> | null = null;
-    // Whose the processes were that could be read in the list before. A run of lists ends with every pause, and this with it.
-    let listed: ListedProcesses | undefined;
-    // Reading the facts about the processes; it cannot be ended from here.
-    let reading: Promise<unknown> = Promise.resolve();
 
     const cancelLimit = () => {
       if (limitTimer !== null) clearTimer(limitTimer);
@@ -463,10 +468,7 @@ export function createNvidiaSmiProvider({
     const askPositions = async () =>
       cardPositions(await ask("--query-gpu=index,uuid", "--format=csv,noheader"));
 
-    async function readHolders(): Promise<HostHolders> {
-      // A list that fails leaves nothing for the next one.
-      const before = listed;
-      listed = undefined;
+    async function readHolders(check: boolean): Promise<HostHolders> {
       positions ??= await askPositions();
       const rows = cardProcesses(
         await ask(
@@ -483,36 +485,52 @@ export function createNvidiaSmiProvider({
         return { gpuIndex, ...row };
       });
       if (stopped) throw new ListFailure("stopped");
-      const facts = listHolders(known, system, before);
-      reading = facts.catch(() => {});
-      const read = await withinLimit(facts);
-      listed = read.listed;
-      return { atMs, list: read.list };
+      // Behind a read from before a pause that is still going on: no process is read twice.
+      const facts = reading.then(() => {
+        if (stopped) throw new ListFailure("stopped");
+        return listHolders(known, system, listed, check);
+      });
+      reading = facts.then(
+        (read) => {
+          listed = read.listed;
+        },
+        () => {},
+      );
+      const { list } = await withinLimit(facts);
+      return { atMs, list };
     }
 
     async function turn(): Promise<void> {
       turnTimer = null;
       if (stopped) return;
+      const check = unsure;
+      unsure = false;
       let holders: HostHolders | null = null;
       let reason = "";
       try {
-        holders = await readHolders();
+        holders = await readHolders(check);
       } catch (err) {
         reason = err instanceof ListFailure ? err.message : "no answer";
       }
       if (stopped) return;
       // Never two at once: what hangs is waited for, also after it was given up.
       // A read of /proc that never returns so ends the refreshes, on purpose:
-      // each further one could hang as well. The list is then not known.
+      // each further one could hang as well. The list is then not known, also after a pause.
       void Promise.all([gone, reading]).then(() => {
         if (!stopped) turnTimer = setTimer(() => void turn(), everyMs);
       });
-      if (!holders) onError(`process list: ${reason}`);
+      if (!holders) {
+        unsure = true;
+        onError(`process list: ${reason}`);
+      }
       onHolders(holders);
     }
 
     return {
-      launch: () => void turn(),
+      launch() {
+        unsure = true;
+        void turn();
+      },
       async stop(): Promise<void> {
         stopped = true;
         if (turnTimer !== null) clearTimer(turnTimer);
