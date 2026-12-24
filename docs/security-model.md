@@ -303,7 +303,7 @@ refusal, `missing_role`, and the refusal is itself audited as `audit.read` or `a
   space or control characters, or that starts with a tab, carriage return or line feed, gets a
   leading apostrophe, so a spreadsheet shows it as text and never runs it) or JSON Lines for
   tools (one row per line). One export at a time per person and two for the whole server; a
-  further request gets 429 `export_busy` and writes no row. At most 50,000 rows per export; the answer's headers say
+  further request gets 429 `export_busy` and writes no row. A HEAD request for the export takes no slot and writes no row; it answers the export's headers without the row count. At most 50,000 rows per export; the answer's headers say
   how many rows it holds (`X-DeckTerm-Audit-Rows`), the limit (`X-DeckTerm-Audit-Limit`) and
   whether the limit left older rows out (`X-DeckTerm-Audit-Limit-Reached: 1`). Each export
   writes one `audit.export` row: who, the range and filter, the format and how many rows. The
@@ -340,6 +340,11 @@ tell).
 | Setup and the server | `onboarding.apply`, `onboarding.remediate`, `team.trusted_declared`, `policy.admin_see_and_end`, `multiuser.gate`, `broker.version`, `retention.prune` | As each happens. |
 | Tasks and push | `task.create`, `task.start`, `task.judge`, `task.run-checks`, `task.message`, `task.delete`, `push.subscribe`, `push.unsubscribe` | A task's refusals; a task that starts an agent records its terminal as `terminal.create`. `task.run-checks`, `task.message` and `push.subscribe` both (a subscription on a host that is no push service is a deny row with the host); `push.unsubscribe` allow. |
 | The trail itself | `audit.read` (refusals only), `audit.export` | Refusals, and one allow row per export. |
+
+`actor_user_id` is the person's id also where the sign-in has an id of its own; only a login that
+belongs to no person, or whose identity is in conflict, is named by the login's id. Rows of
+search, replace, the file list, the editor's save, folder access, resolved conflicts and isolation
+refusals written by earlier releases can hold the login's id of an invited person.
 
 A new terminal that is refused after it has started leaves two rows: the refusal with its reason,
 and `os_mapping_postcheck` for the terminal that was taken down, whose details name that reason

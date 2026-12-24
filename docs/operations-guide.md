@@ -274,7 +274,9 @@ To cut a release:
 
 1. On `dev`, pick the next number by [Semantic Versioning](https://semver.org/spec/v2.0.0.html): the first one is
    `1.0.0-rc.1`; then a fix raises the last number, a new feature the middle one, and a change that needs
-   people to act before they upgrade the first one.
+   people to act before they upgrade the first one. The number may not end in a dash and 7 to 40 hex digits
+   (`2.0.0-20261224`, for example): that form is kept for installs made from a git checkout, which an upgrade
+   never orders, and the release check refuses it.
 2. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>`, read it as a first-time
    user would, and put a new empty `## [Unreleased]` above it.
 3. Set `version` in `package.json` to the same number and run `bun run scripts/check-release-metadata.ts`

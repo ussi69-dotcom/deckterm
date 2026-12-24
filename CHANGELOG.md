@@ -12,6 +12,9 @@ release candidate.
 - Per-user isolation: a failed lookup of a person's Unix account no longer suspends their link or ends their sessions. A lookup that fails, or gives no answer within 3 seconds, refuses that one request with a sentence asking the person to try again; the link and the running sessions stay as they are, and a lookup that gave no answer is not started again for ten seconds. An account that is really gone or changed still suspends the link, as before.
 - Per-user isolation: a terminal now follows the size of its tile or phone screen, a reconnect shows the terminal's real screen again, and a linked view starts at the size of the terminal it shows. The resize request (`POST /api/terminals/:id/resize`) answers 502 when the server could not confirm that the terminal took the new size, instead of ok.
 - Resizing a terminal no longer squeezes the other panes of a split tmux window or ends a pane's zoom.
+- The audit trail now shows an invited person's searches, replaces, editor saves and refused actions under that person's name and finds them when you filter by the person. Rows written by earlier releases keep the login's id.
+- A HEAD request for the audit export no longer blocks later exports, and a HEAD request for a file download no longer blocks the person's next downloads for half a minute. Downloading a named pipe is refused at once instead of hanging.
+- A server installed from a git checkout of a pre-release can upgrade to a later published release again; `upgrade.sh` had refused it as older than the running one. This works from the first release that contains the fix, because an upgrade runs the installed release's own script.
 
 ## [1.0.0-rc.19] - 2026-12-24
 

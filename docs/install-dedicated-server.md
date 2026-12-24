@@ -745,7 +745,8 @@ bash ~/apps/deckterm/current/scripts/upgrade.sh --archive <folder>/deckterm-<ver
 What you should see at the end: "Done: DeckTerm <version> is running (current ->
 releases/<version>)." A refusal ends with "Nothing was installed" and a "Next:"
 line. `upgrade.sh` only moves forward: a release that is already installed or
-older than the running one is refused (use `rollback.sh`). Every step and what
+older than the running one is refused (use `rollback.sh`); a release installed
+from a git checkout is not ordered against published ones. Every step and what
 each check proves: `docs/upgrade-and-backup-runbook.md`, section 8.
 
 **When a release names a newer Bun.** `upgrade.sh` installs DeckTerm's own
