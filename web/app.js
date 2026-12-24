@@ -619,6 +619,11 @@ class ReconnectingWebSocket {
     this.refusalCheck =
       window.ReconnectClassify?.createRefusalCheckGate?.() || null;
     this.refusal = null;
+    // The session runs, but the server cannot open it right now: the page
+    // waits for it (reconnect-classify.js, planWaitingTry). `waiting` is what
+    // the last failed try found, `waitingSince` when the wait began.
+    this.waiting = false;
+    this.waitingSince = null;
     this.connect();
   }
 
@@ -632,6 +637,8 @@ class ReconnectingWebSocket {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.stopHeartbeat();
+    // The wait's next try is under way: its countdown is over.
+    if (this.waiting) this.callbacks.onStatusChange("waiting", { delay: 0 });
 
     const previousSocket = this.ws;
     this.ws = null;
@@ -655,6 +662,8 @@ class ReconnectingWebSocket {
       if (!this.isCurrentSocket(socket)) return;
       socketOpened = true;
       this.refusalCheck?.reset();
+      this.waiting = false;
+      this.waitingSince = null;
       this.restartSince = null;
       this.restartTries = 0;
       this.startHeartbeat(socket);
@@ -911,13 +920,16 @@ class ReconnectingWebSocket {
     // and the server may come back only to report the terminal as ended —
     // without re-checking, the client would churn to 10/10 "Connection lost"
     // instead of switching to the accurate dead/blocked overlay.
-    if (this.retryCount >= 3) {
+    if (this.retryCount >= (window.ReconnectClassify?.ASK_FROM_TRY ?? 3)) {
+      // Once the page has waited for this session, every try asks again.
+      if (this.waitingSince !== null) this.refusalCheck?.reset();
       this.classifyReconnect().then((outcome) => {
         if (
           !this.isCurrentSocket(socket) ||
           generation !== this.reconnectGeneration
         )
           return;
+        this.waiting = outcome === "waiting";
         const currentBehavior =
           this.callbacks.getReconnectBehavior?.() || "auto";
         if (currentBehavior !== "auto") {
@@ -957,12 +969,33 @@ class ReconnectingWebSocket {
           this.callbacks.onStatusChange("refused", this.refusal);
           return;
         }
-        // Genuinely transient — continue reconnecting.
-        this.callbacks.onStatusChange("reconnecting", {
-          attempt: this.retryCount,
-          maxRetries: this.maxRetries,
-          delay,
-        });
+        let nextDelay = delay;
+        if (this.waiting) {
+          const plan = window.ReconnectClassify.planWaitingTry({
+            waitingSince: this.waitingSince,
+            now: Date.now(),
+            retryCount: this.retryCount,
+            maxRetries: this.maxRetries,
+          });
+          this.waitingSince = plan.waitingSince;
+          this.retryCount = plan.retryCount;
+          if (plan.giveUp) {
+            this.waiting = false;
+            this.awaitingReconnectReady = false;
+            this.discardQueuedInput({ notify: true });
+            this.callbacks.onStatusChange("failed");
+            return;
+          }
+          nextDelay = plan.delay;
+          this.callbacks.onStatusChange("waiting", { delay: nextDelay });
+        } else {
+          // Genuinely transient — continue reconnecting.
+          this.callbacks.onStatusChange("reconnecting", {
+            attempt: this.retryCount,
+            maxRetries: this.maxRetries,
+            delay,
+          });
+        }
         if (!this.isCurrentSocket(socket)) return;
         this.reconnectTimer = setTimeout(() => {
           if (
@@ -971,7 +1004,7 @@ class ReconnectingWebSocket {
             (this.callbacks.getReconnectBehavior?.() || "auto") === "auto"
           )
             this.connect();
-        }, delay);
+        }, nextDelay);
       });
       return;
     }
@@ -1000,6 +1033,7 @@ class ReconnectingWebSocket {
     const classify = window.ReconnectClassify;
     if (classify?.askWhyRefused && this.refusalCheck?.take()) {
       const answer = await classify.askWhyRefused(fetch, this.url);
+      this.refusalCheck.note?.(answer);
       const outcome = classify.classifyRefusalCheck({
         ...answer,
         companySignIn: Boolean(this.callbacks.isCompanySignIn?.()),
@@ -1013,6 +1047,7 @@ class ReconnectingWebSocket {
     let catalogStatus = 0;
     let terminalInCatalog = false;
     let terminalEnded = false;
+    let terminalDetached = false;
     let bootstrapped = null;
     let signInEnded = false;
     try {
@@ -1038,6 +1073,7 @@ class ReconnectingWebSocket {
         terminalEnded = Boolean(
           entry && !window.SessionActions.isSessionLive(entry),
         );
+        terminalDetached = entry?.status === "detached";
       }
     } catch {
       // Network error — treat as transient, keep retrying.
@@ -1061,6 +1097,8 @@ class ReconnectingWebSocket {
       catalogStatus,
       terminalInCatalog,
       terminalEnded,
+      terminalDetached,
+      checkUnanswered: Boolean(this.refusalCheck?.unanswered?.()),
       bootstrapped,
       signInEnded,
     });
@@ -1210,7 +1248,10 @@ class ReconnectingWebSocket {
   }
 
   retry() {
-    this.retryCount = 0;
+    this.retryCount =
+      window.ReconnectClassify?.retryStartCount?.({ waiting: this.waiting }) ??
+      0;
+    this.waitingSince = null;
     this.refusalCheck?.reset();
     this.intentionallyClosed = false;
     this.awaitingReconnectReady = false;
@@ -13892,6 +13933,8 @@ class TerminalManager {
     if (normalized === "connecting" || normalized === "reconnecting") {
       return normalized;
     }
+    // Waiting for a session the server cannot open yet: still trying.
+    if (normalized === "waiting") return "reconnecting";
     if (
       [
         "disconnected",
@@ -19436,6 +19479,20 @@ class TerminalManager {
     // below; none for a wait of a second or less, reconnect-classify.js).
     const secondsLeft =
       window.ReconnectClassify.reconnectSecondsLeft ?? (() => 0);
+    // The sentence of the two overlays that count down to the next try.
+    const countdownMessage = (left) =>
+      status === "waiting"
+        ? window.ReconnectClassify.formatWaitingForSession({
+            secondsLeft: left,
+          })
+        : formatAttempt({
+            attempt: extra.attempt,
+            maxRetries: extra.maxRetries,
+            secondsLeft: left,
+          });
+    const firstCountdown = ["reconnecting", "waiting"].includes(status)
+      ? countdownMessage(secondsLeft({ delayMs: extra.delay }))
+      : "";
     const overlayConfigs = {
       connected: { hidden: true },
       // While the connection is down the overlay shows the look's Offline
@@ -19443,12 +19500,18 @@ class TerminalManager {
       // not an emoji.
       reconnecting: {
         mark: "offline",
-        message: formatAttempt({
-          attempt: extra.attempt,
-          maxRetries: extra.maxRetries,
-          secondsLeft: secondsLeft({ delayMs: extra.delay }),
-        }),
+        message: firstCountdown,
         actions: "",
+      },
+      // The session runs, but the server cannot open it right now; the page
+      // tries again by itself (ReconnectingWebSocket).
+      waiting: {
+        mark: "offline",
+        message: firstCountdown,
+        actions: `
+        <button class="btn" data-overlay-action="retry">Retry</button>
+        <button class="btn" data-overlay-action="close">Close</button>
+      `,
       },
       reconnect_prompt: {
         mark: "offline",
@@ -19562,18 +19625,14 @@ class TerminalManager {
         }
       };
 
-      if (status === "reconnecting" && extra.delay > 1000) {
+      if (firstCountdown && extra.delay > 1000) {
         const startedAt = Date.now();
         t.reconnectCountdownTimer = setInterval(() => {
           const left = secondsLeft({
             delayMs: extra.delay,
             elapsedMs: Date.now() - startedAt,
           });
-          message.textContent = formatAttempt({
-            attempt: extra.attempt,
-            maxRetries: extra.maxRetries,
-            secondsLeft: left,
-          });
+          message.textContent = countdownMessage(left);
           if (left <= 0) {
             clearInterval(t.reconnectCountdownTimer);
             t.reconnectCountdownTimer = null;

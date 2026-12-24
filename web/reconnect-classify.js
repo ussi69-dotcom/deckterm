@@ -18,6 +18,11 @@
 //               present but the server isn't bootstrapped (the WS-attach gate
 //               rejects permanently — if a bypass were active the socket would
 //               have opened). Surface a setup/permission overlay, stop retrying.
+//   "waiting" — the server did not say why it refused the connection
+//               (`checkUnanswered`, see createRefusalCheckGate), but its list
+//               has the terminal as running with nothing attached to it
+//               (`terminalDetached`): the server cannot open the session right
+//               now. Wait for it (planWaitingTry).
 //   "retry"   — anything ambiguous (server hiccup, unknown bootstrap state,
 //               terminal present on a bootstrapped server) → keep reconnecting.
 function classifyReconnectFailure({
@@ -25,6 +30,8 @@ function classifyReconnectFailure({
   catalogStatus,
   terminalInCatalog,
   terminalEnded,
+  terminalDetached = false,
+  checkUnanswered = false,
   bootstrapped,
   signInEnded = false,
 }) {
@@ -38,6 +45,7 @@ function classifyReconnectFailure({
   // succeed, so it is "gone" regardless of the bootstrap state.
   if (terminalEnded) return "gone";
   if (bootstrapped === false) return "blocked";
+  if (checkUnanswered && terminalDetached) return "waiting";
   return "retry";
 }
 
@@ -126,7 +134,8 @@ const OUTPUT_OVERFLOW_CLOSE_CODE = 1013;
 // own path and query, which the server answers with the upgrade's own checks
 // as JSON and never opens (backend/server.ts, the /ws/terminals/ branch).
 // Asked at most once per series: an open connection or a manual Retry starts
-// a new one. Never in a loop.
+// a new one. Never in a loop. The one exception is a session the page waits
+// for ("waiting" below): there every try, 30 seconds apart, asks again.
 
 /** The path and query of a terminal socket URL, for the POST that asks why
  *  it was refused; null for a value that is not a URL. */
@@ -139,17 +148,30 @@ function refusalCheckUrl(wsUrl) {
   }
 }
 
-/** One check per failed series: take() is true once, until reset(). */
+/** One check per failed series: take() is true once, until reset(). note()
+ *  keeps what the check brought, and unanswered() says for the rest of the
+ *  series whether the server left the question open: no answer at all, or a
+ *  503 whose body is not DeckTerm's JSON (a proxy that writes its own page
+ *  for a 503 hides the reason). */
 function createRefusalCheckGate() {
   let asked = false;
+  let open = false;
   return {
     take() {
       if (asked) return false;
       asked = true;
       return true;
     },
+    note({ status, payload } = {}) {
+      const code = Number(status) || 0;
+      open = code === 0 || (code === 503 && !payload);
+    },
+    unanswered() {
+      return open;
+    },
     reset() {
       asked = false;
+      open = false;
     },
   };
 }
@@ -219,21 +241,72 @@ async function askWhyRefused(
 //               stop and show the reason.
 //   "blocked" - bootstrap_required: no owner yet (the setup overlay).
 //   "gone"    - 404: the terminal is not there any more.
+//   "waiting" - 503 with the reason session_unavailable: the session still
+//               runs, but the server cannot open it right now. Wait for it
+//               (planWaitingTry).
 //   "retry"   - no answer, 200 (the server would accept it now), a server
 //               error or a 403 without a reason: today's reconnecting.
 function classifyRefusalCheck({ status, payload, companySignIn }) {
   const code = Number(status) || 0;
   if (code === 401) return companySignIn ? "signin" : "refused";
   if (code === 404) return "gone";
+  const reason =
+    payload && typeof payload === "object" && typeof payload.reason === "string"
+      ? payload.reason
+      : "";
+  if (code === 503 && reason === "session_unavailable") return "waiting";
   if (code === 403) {
-    const reason =
-      payload && typeof payload === "object" && typeof payload.reason === "string"
-        ? payload.reason
-        : "";
     if (reason === "bootstrap_required") return "blocked";
     return reason ? "refused" : "retry";
   }
   return "retry";
+}
+
+// Waiting for a session that runs but cannot be opened right now: one try
+// every 30 seconds for up to an hour. Each try asks the server again, so the
+// terminal opens as soon as it can, and only a 404 says that it is gone.
+const WAITING_TRY_DELAY_MS = 30_000;
+const WAITING_WINDOW_MS = 60 * 60_000;
+
+/** The step after a failed try that ended in "waiting". `waitingSince` is
+ *  when the wait began (null: now), `retryCount` the count with this try in
+ *  it. The try is taken off the count again, so a wait of any length leaves
+ *  the ten tries of a real outage untouched. After the hour it gives up like
+ *  a series whose tries are used up ("Connection lost" with Retry). */
+function planWaitingTry({ waitingSince, now, retryCount, maxRetries }) {
+  const since = waitingSince ?? now;
+  if (now - since >= WAITING_WINDOW_MS) {
+    return {
+      giveUp: true,
+      delay: null,
+      waitingSince: null,
+      retryCount: maxRetries,
+    };
+  }
+  return {
+    giveUp: false,
+    delay: WAITING_TRY_DELAY_MS,
+    waitingSince: since,
+    retryCount: Math.max(0, retryCount - 1),
+  };
+}
+
+// The page asks the server why from the third failed try of a series on.
+const ASK_FROM_TRY = 3;
+
+/** The number of failed tries a manual Retry starts from: none, but while the
+ *  page waits for a session the next failed try asks the server at once. */
+function retryStartCount({ waiting = false } = {}) {
+  return waiting ? ASK_FROM_TRY - 1 : 0;
+}
+
+/** The overlay's sentence while the page waits for a session. */
+function formatWaitingForSession({ secondsLeft } = {}) {
+  const next =
+    Number.isFinite(secondsLeft) && secondsLeft > 0
+      ? `in ${secondsLeft} s`
+      : "now";
+  return `This session is still running, but DeckTerm cannot open it right now. Trying again ${next}.`;
 }
 
 /** The overlay's sentence for a refused connection: refusalText's (web/
@@ -296,6 +369,7 @@ function nextReconnectChip(previous, { status, attempt, maxRetries } = {}) {
 }
 
 const ReconnectClassify = {
+  ASK_FROM_TRY,
   OUTPUT_OVERFLOW_CLOSE_CODE,
   REFUSAL_CHECK_TIMEOUT_MS,
   askWhyRefused,
@@ -304,13 +378,16 @@ const ReconnectClassify = {
   classifySocketClose,
   createRefusalCheckGate,
   formatReconnectAttempt,
+  formatWaitingForSession,
   isServerRestartClose,
   nextReconnectChip,
+  planWaitingTry,
   reconnectNowDecision,
   reconnectSecondsLeft,
   refusalCheckUrl,
   refusedOverlayMessage,
   restartReconnectDelay,
+  retryStartCount,
   SERVER_RESTART_CLOSE_CODE,
 };
 
