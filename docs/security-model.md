@@ -643,8 +643,8 @@ answer's field `revocation` says whether every stop is proven (`stopped`), how m
 recorded as active (`keptSessions`) and who tries again (`retry`); Settings, Users shows a warning.
 Removing a link waits for the stop and keeps the link suspended until it is proven.
 
-While a person's access is being taken away under isolation, none of their sessions is opened again:
-a page that reconnects is answered at once, with 403 for a disabled person and 503
+While a person's access is being taken away, none of their sessions in tmux is opened again, with and
+without isolation: a page that reconnects is answered at once, with 403 for a disabled person and 503
 `session_unavailable` for one whose link is being suspended.
 
 Without isolation the person's sessions run in DeckTerm's own tmux server, and each one is stopped
@@ -847,10 +847,12 @@ another account could change (below).
     when the session was already gone;
   - the timers' failed tries are counted in memory and forgotten at a restart;
   - nobody can mark a session as ended by hand when its stop is not proven.
-- **What taking access away does not reach with isolation off**: a session that was started under
-  isolation stays active, is counted in `keptSessions`, and is ended by nothing while isolation is
-  off. A linked view whose stop was not proven is found by the name of its tmux session, which the
-  server keeps in memory, so only until the server restarts.
+- **What taking access away does not end with isolation off**: a session that was started under
+  isolation. Neither the timers nor an End end it in this mode either, and `keptSessions` does not count
+  it. Settings, Users counts it while its row is active, so a disabled person's row can say that a
+  session may still be running although "Disable again" does nothing for it. With isolation on again,
+  disabling the person once more asks for the stop of their own tmux server, when they have a link to
+  a Unix account, and ends the rows on that proof.
 - **Groups of a running session**: a session keeps the groups it started with; removing a person
   from a group takes effect for new sessions only.
 - **Pasted images**: old images are removed only at the next paste, and a disable that lands

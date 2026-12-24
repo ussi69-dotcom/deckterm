@@ -225,7 +225,7 @@ For the owner and administrators; the two reviews and the suspend are for the ow
 - `GET /api/admin/sessions` (every running session; `connected` is false for one that no terminal in the server belongs to, which comes with only what its record holds)
 - `PATCH /api/users/:id` with `{"disabled":true}`, `POST /api/users/:id/review` and `POST /api/grants/review` with the decision `disable`, and `POST /api/os-mappings/:userId/suspend` take a person's access away and answer 200 with `revocation`:
   - `stopped`: every stop the request asked for is proven
-  - `keptSessions`: how many sessions of the person are recorded as active after it
+  - `keptSessions`: how many sessions of the person are still recorded as active after the request; with isolation off, a session started under isolation is not counted
   - `retry`: `automatic` when the server tries again by itself (a disabled person, without per-user isolation), else `manual`: send the request again (after `POST /api/grants/review` send `PATCH /api/users/:id` instead)
 
 ### File APIs

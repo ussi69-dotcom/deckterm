@@ -97,7 +97,8 @@ stay silent for 60 seconds for a person with up to four active sessions, and for
 
 - `stopped`: whether every stop the request asked for is proven. Without per-user isolation a suspend speaks only of the
   person's sessions. The account's own tmux server is told to stop as well, but a call that fails is only logged.
-- `keptSessions`: how many sessions of the person are recorded as active after the request.
+- `keptSessions`: how many sessions of the person are still recorded as active after the request. With isolation off, a
+  session started under isolation is not counted.
 - `retry`: `automatic` when the server tries again by itself, which it does for a disabled person without per-user
   isolation; else `manual`. The same request sent again then repeats the stop. `POST /api/grants/review` is the
   exception, because it works only on somebody who is not in the list of people yet: repeat it with
@@ -141,9 +142,9 @@ terminals (`TERMINAL_IDLE_TIMEOUT_MS`) and the one for terminals nobody is attac
 link close every page the person has open, on their own terminals and on other people's, before any session is asked to
 stop. Under per-user isolation a disable and a suspend do this also before they wait for another action on the same
 Unix account or for a terminal of the person that is just starting. Their terminals leave the server's memory before
-the first stop as well (without tmux see below). While this runs, a page of a disabled person that reconnects is
-answered 403 at once, and under isolation a page of a person whose link is being suspended is answered 503
-`session_unavailable` at once.
+the first stop as well (without tmux see below). While this runs, none of their sessions in tmux is opened again, with
+and without isolation. A page of theirs that reconnects is answered at once: 403 for a disabled person, 503
+`session_unavailable` for one whose link is being suspended.
 
 **Without per-user isolation** every active session of the person is then stopped on the shared server, also one that no
 terminal in memory belongs to, and its row ends only on proof. The server first asks tmux once which sessions it has. One
@@ -278,8 +279,9 @@ no existing table changes, so an older release runs on the same database and ign
   nothing new. It can be ended again.
 - When a person is enabled again after a stop that was not proven, a session kept for that reason can be ended once
   DeckTerm has attached to it again, which the person's session list does, or after a restart.
-- When a person's access is taken away and the stop of a linked view is not proven, the server remembers in memory which
-  tmux session the view used. It can find that session through the view only until it restarts.
-- With isolation off, a session that was started under isolation is not touched when its person is disabled. It stays
-  active and is counted in `keptSessions`, and nothing ends it while isolation is off.
+- With isolation off, a session that was started under isolation is not ended by taking its person's access away, by the
+  timers or by an End, and `keptSessions` does not count it. Settings, Users counts it while its row is active, so a
+  disabled person's row can say that a session may still be running although "Disable again" does nothing for it in this
+  mode. With isolation on again, disabling the person once more asks for the stop of their own tmux server, when they
+  have a link to a Unix account, and ends the rows on that proof.
 - Nobody can mark a session as ended by hand when its stop is not proven.
