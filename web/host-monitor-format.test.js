@@ -325,6 +325,19 @@ describe("the state of the group", () => {
     expect(view.note).toBe("Pausing: the card reader was told to stop and has not ended yet");
   });
 
+  test("a read that the pause still waits for is named as the place of the reads names it", () => {
+    const noteOf = (stillOpen) =>
+      quietAs("stopping", { paused: { switchSinceMs: 1000, fileSinceMs: null, file: "none", stillOpen } }).note;
+    expect(noteOf([])).toBe("Pausing: the card reader was told to stop and has not ended yet");
+    expect(noteOf(["engines"])).toBe("Pausing. Still open: the engines' own figures");
+    expect(noteOf(["engines", "card-list"])).toBe("Pausing. Still open: which processes hold memory on the cards; the engines' own figures");
+    // One that this page has no word for.
+    expect(noteOf(["something-new"])).toBe("Pausing: a read of the server has not come back yet");
+    const view = quietAs("stopping", { paused: { stillOpen: ["engines"] } });
+    expect([view.state, view.mark]).toEqual(["pausing", "pausing"]);
+    expect(figureTooltip(view, view.figures[0])).toBe(`Pausing. Still open: the engines' own figures. ${view.figures[0].title}`);
+  });
+
   test("a reader that could not be stopped is a fault, and may still be reading", () => {
     const view = quietAs("failed", { error: "timeout" });
     expect([view.state, view.mark]).toEqual(["failed", "cannot stop"]);

@@ -153,7 +153,9 @@ type HostReadsWindow = {
   answers **zeros** for all that was paused. Its end is also cut at the last minute that is written completely.
 - **One table for all of it**, by the border of `answeredSpan` (host-monitor-store.ts:174): minutes, else quarters of an hour.
 - **0 or not known.** `server` is read with every sample, also in a pause, so its rows say when the Monitor counted:
-  `sampledS` is `figuresIn` of that series. With 0 seconds every count is null; else a kind without a row has 0.
+  `sampledS` adds up its whole rows: a row that lacks at most one sample (and one more for every hundred that are due in
+  it) counts as a whole, because a sample that comes late loses no count: the counts wait for the next one. A row that
+  lacks more counts the time of its samples. With 0 seconds every count is null; else a kind without a row has 0.
 - **Errors**: 400 `invalid_span`; 503 `history_unreadable`; 404 where the Monitor is off, as for the other routes.
 
 **The pauses** are kept as a list under the key `pauses` of the table `state`, beside the switch: the newest 200 of the
@@ -170,7 +172,8 @@ in the record of a measurement. An older page shows its first tab for that addre
 tab and also while nobody may pause; the same words in the question that the pause button asks; and "What the Monitor
 reads now" in a run's detail. They are there only when the summary has `paused`: an older server is not asked in vain.
 
-It is asked for when it opens and every 15 seconds while it is open and the page is visible; closed, never.
+It is asked for when it opens, every 15 seconds while it is open and the page is visible, and at once after the server's
+answer to the switch, from which the 15 seconds begin anew; closed, never.
 
 **Heading:** "What the Monitor reads". Below it one of these lines:
 
@@ -178,14 +181,16 @@ It is asked for when it opens and every 15 seconds while it is open and the page
 - "Paused on this page since 10:00:02: nothing reads the cards.", or "Paused by the host since 10:00:02: nothing reads
   the cards.", or for both "Paused by the host since 10:00:02, and on this page: nothing reads the cards."
 - "Paused: the pause file could not be checked. Nothing reads the cards."
-- Not in force yet: "Pausing. Still open: which processes hold memory on the cards."
+- Not in force yet: "Pausing. Still open: which processes hold memory on the cards." This also where a server says "on"
+  and names something that is still open.
 - "Cannot stop the reader: it may still be reading the cards."
 
 Then: "Counted since the Monitor started, 24 Dec 08:12. Open pages do not change these counts." With example data:
 "These are the turns of the example: nothing of this server is read."
 
-**The card reader:** "Process" 4711 (or "none now"), "Started", "Interval", "Started so often". **Then three tables**,
-so that reads of the driver stand apart: "Asks the cards' driver", "Asks the engines", "Reads files of the server".
+**The card reader:** "Process" 4711 (or "none now"; "not known" where one was started and its number is not known),
+"Started", "Interval", "Started so often". The example has no card reader and no such section. **Then three tables**, so
+that reads of the driver stand apart: "Asks the cards' driver", "Asks the engines", "Reads files of the server".
 
 | Kind | What it reads | How often |
 |---|---|---|
@@ -206,8 +211,8 @@ The columns: "What", "How often" (with its limit: "at most 2 s per file", "no li
 
 **The words of a state:** "Off by the deployment"; "Not there on this server"; "Paused on this page", "Paused by the
 host", "Paused by the host and on this page"; "Failing since 10:02"; "Reading", or "Reading; the last one was
-incomplete". `pause-file` without the setting reads "No pause file is set". `lastAtMs` null is "none yet", any other
-null "not known".
+incomplete". `pause-file` without the setting reads "No pause file is set". What is off has no pace: "not read".
+`lastAtMs` null is "none yet", any other null "not known".
 
 **Pauses:** "By the host: 24 Dec 10:00:02 to 11:00:07", "still going on", "over by 11:00:07, nobody saw the end". **Not
 counted here**, always the same: "Other parts of DeckTerm read the server too, and no pause stops them: the small CPU,
@@ -217,9 +222,14 @@ terminal, and DeckTerm's check of its own free disk space."
 ## The sentence for one run
 
 A run's detail gets a last section, "What the Monitor read meanwhile". It is **worked out from the window, and nothing
-is written with a run**. It asks from the run's first sight to its end or to now, or to its last sight when nobody saw
-the end; for a run known from its record alone from the record's start to its end, so a run during a pause has its
-sentence too.
+is written with a run**. It asks from the run's first sight to its end, or to now while it goes on; for a run known from
+its record alone from the record's start to its end, so a run during a pause has its sentence too. A pause begins after
+the last sight of a run, so the time does not end with that sight:
+
+- **Nobody saw its end:** until it was found gone, "the 47 whole minutes of this run until 10:48, when the run was found
+  gone".
+- **Nobody reads now whether it goes on:** until now, with its last sight, "the 49 whole minutes of this run so far
+  (last seen 10:41)".
 
 > Between 24 Dec 10:01 and 10:41 (UTC+1), the 40 whole minutes of this run, the Monitor read: the cards 480 times, their
 > list of processes 157 times, processes 2 times (11 files), engines 157 times, run records 40 times, and the server's
@@ -230,13 +240,19 @@ sentence too.
 - **Paused:** "It read nothing of the cards for 12 min 3 s: paused by the host from 10:10:02 to 10:22:05." The time is
   that in which either cause was in force, counted once. For the whole run: "It was paused by the host for all of this
   run."
+- **Paused, but not known:** where the list of pauses does not reach back to the beginning of the run and has none in
+  it, "Whether it was paused is not known", never "It was not paused"; where it has one, that there may have been more.
 - **Not counted all the time:** "For 3 of these 40 minutes nothing is known: the Monitor did not run, or did not count."
+  What is missing is the length of the window less `sampledS` (which takes a row that lacks one sample as a whole: "The
+  route"), and the page explains no share of it away: under two intervals of the samples, at most a minute, nothing is
+  said, as so much can be missing at the ends without a gap; from there "a part of a minute"; from a whole minute on how
+  many.
 - **No count at all:** "Not known: the Monitor did not count its reads then." · "This run is too short: no whole minute
   lies inside it." · "No whole quarter of an hour lies inside this run, and minutes are kept for 48 hours only." · "Its
   record gives no usable times." The pauses are told all the same, as their times are exact.
 
-A run that goes on is asked for again at the pace of its other figures, at most once a minute; an ended one until its
-last whole minute is in the answer.
+A run that goes on, or of which nobody reads now whether it does, is asked for again at the pace of its other figures,
+at most once a minute; an ended one until its last whole minute is in the answer.
 
 **What each choice cannot tell.** The window: the part of a minute at each end, and after 48 hours all but whole
 quarters of an hour. Counts written with a run's end: any other window, a quiet time in which no run was seen, and older
@@ -328,6 +344,10 @@ what is read on the server: whoever measures there is told before.
 
 - Up to 5 seconds pass before the file is seen, 7 when the look hangs; then the reader ends, killed after one second. A
   read of the process table that hangs keeps the state at "stopping" for as long as it hangs.
+- A file of `volumes` or `health` that hangs is given up alone and is not seen as open; no pause ends these two kinds.
+- A stop of the Monitor that is shorter than about two samples cannot be seen in `sampledS`.
+- Where the process table hides the processes of other accounts altogether, a process that may not be seen looks like one
+  that has ended, and the look at the processes reads as whole.
 - After a crash of DeckTerm its old card reader can outlive it for a moment, and the new one knows nothing of it.
 - The start-up's search for the program and the Monitor's writes to its own files are not counted.
 - A window in quarters of an hour drops up to a quarter at each end; after 48 hours a run of under half an hour can have

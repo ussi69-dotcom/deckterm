@@ -212,6 +212,21 @@
     unchecked: "Paused: the pause file could not be checked. Nothing reads the cards",
   };
 
+  // Asked for only when it is needed: that file needs this one through the data's.
+  function resolveReads() {
+    if (typeof window !== "undefined" && window.HostMonitorReads) return window.HostMonitorReads;
+    return typeof require !== "undefined" ? require("./host-monitor-reads") : null;
+  }
+
+  // Told to pause and not in force yet: the card reader has not ended, or another read that
+  // the pause ends has not come back. paused: the summary's; an older server sends none.
+  function pausingNote(paused) {
+    const stillOpen = paused?.stillOpen ?? [];
+    if (stillOpen.length === 0) return "Pausing: the card reader was told to stop and has not ended yet";
+    const open = resolveReads()?.openText(stillOpen) ?? "";
+    return open === "" ? "Pausing: a read of the server has not come back yet" : `Pausing. Still open: ${open}`;
+  }
+
   function readerFault(error) {
     const reason = error === "no answer" ? "" : ` (${error})`;
     return `card reader gives no answer${reason}`;
@@ -235,7 +250,7 @@
       return {
         state: "pausing",
         mark: "pausing",
-        note: "Pausing: the card reader was told to stop and has not ended yet",
+        note: pausingNote(summary.paused),
       };
     }
     if (quietState === "failed") {

@@ -338,9 +338,11 @@
     const waitingText = () => data.stateLine(null, { missedPolls: view.missed }).text;
 
     // What the Monitor read during this run, by what is known for the ask that belongs to it.
-    function tellRunReads(run, times) {
-      const { answer = null, failed = false } = view.runReadsFor(reads.runReads(run, times).ask) ?? {};
-      return reads.runReads(run, times, { answer, failed });
+    // nowS: the server's time of now, as the newest answers have it.
+    function tellRunReads(run, times, nowS) {
+      const ofNow = { nowS, intervalMs: view.summary.intervalMs };
+      const { answer = null, failed = false } = view.runReadsFor(reads.runReads(run, times, ofNow).ask) ?? {};
+      return reads.runReads(run, times, { ...ofNow, answer, failed });
     }
 
     function tellReads() {
@@ -353,16 +355,21 @@
 
     function tellRun() {
       if (view.summary === null) return { ...PLAIN, title: "Run", message: waitingText() };
+      const { runs, range } = runsAndRange();
+      const oneRange = view.one && view.oneRange();
       let readsAsk = null;
       const readsOf = (run, times) => {
-        const { ask, section } = tellRunReads(run, times);
+        // The run is from one of these two answers.
+        const nowS = Math.max(range?.toS ?? 0, (oneRange ?? view.one)?.toS ?? 0);
+        const { ask, section } = tellRunReads(run, times, nowS);
         readsAsk = ask;
         return section;
       };
       const told = runDetail(view.detail.ref, {
-        ...runsAndRange(),
+        runs,
+        range,
         one: view.one,
-        oneRange: view.one && view.oneRange(),
+        oneRange,
         failed: view.oneFailed || (view.noOne && view.runsFailedRangeS === view.rangeS),
         figure: view.compareFigure,
         references,
