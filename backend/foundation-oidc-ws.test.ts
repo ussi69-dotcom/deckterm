@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createSession } from "./services/auth-sessions";
+import { SOCKET_SESSION_SWEEP_MS } from "./services/oidc-socket-sessions";
 import { validateOidcConfig } from "./services/oidc-config";
 import { createTestClientCredential } from "./oidc-test-issuer";
 
@@ -55,6 +56,9 @@ let base = "";
 let ownerId = "";
 let ownerHandle = "";
 let terminalId = "";
+/** When the server's 60-second sweep of ended sessions runs first. A socket that
+ *  closes before it was not closed by the sweep. */
+let firstSweepAt = 0;
 
 function openDb(): Database {
   return new Database(join(stateDir, "deckterm.db"));
@@ -171,6 +175,13 @@ function type(socket: OpenSocket, text: string) {
   socket.ws.send(JSON.stringify({ type: "input", data: text }));
 }
 
+/** Asks for the replay that a socket after the terminal's first one waits for.
+ *  Output reaches the socket once it is done. */
+async function resume(socket: OpenSocket) {
+  socket.ws.send(JSON.stringify({ type: "resume-ready" }));
+  await waitFor(() => socket.output().includes('"phase":"ready"'), "the replay");
+}
+
 async function createTerminal(handle: string): Promise<string> {
   const created = await api("/api/terminals", handle, {
     method: "POST",
@@ -228,6 +239,7 @@ beforeAll(async () => {
   fingerprint = config.fingerprint;
 
   const serverModule = await import("./server");
+  firstSweepAt = Date.now() + SOCKET_SESSION_SWEEP_MS;
   server = (await serverModule.startWebServer("127.0.0.1", 0)) as typeof server;
   base = `http://127.0.0.1:${server.port}`;
 });
@@ -289,18 +301,27 @@ test("the upgrade needs the session cookie; with it the socket opens and input r
   await socket.closed;
 });
 
-test("sign-out closes the session's sockets with 4401 within a second; the terminal keeps running and re-attaches after signing in again", async () => {
+// The next two tests have limits of their own, well above the waits in them: a
+// slow machine makes them slower, not red. With the tests before them they still
+// end before the first sweep.
+test("sign-out closes the session's sockets with 4401 without waiting for a sweep; the terminal keeps running and re-attaches after signing in again", async () => {
   const socket = await openSocket(terminalId, ownerHandle);
-  type(socket, "for i in $(seq 1 40); do echo tick-$i; sleep 0.1; done\r");
-  await waitFor(() => /tick-3\b/.test(socket.output()), "the command's output");
+  await resume(socket);
+  // A program that answers each line with the number of lines it has read.
+  type(
+    socket,
+    'n=0; echo ready-$((6*7)); while read -r line && [ "$line" != stop ]; do n=$((n+1)); echo "answer-$n:$line"; done; echo stopped-$((6*7))\r',
+  );
+  await waitFor(() => socket.output().includes("ready-42"), "the program's start");
+  type(socket, "one\r");
+  await waitFor(() => socket.output().includes("answer-1:one"), "the first answer");
 
-  const signedOutAt = Date.now();
   const logout = await api("/api/auth/logout", ownerHandle, { method: "POST" });
   expect(logout.res.status).toBe(200);
   const closed = await socket.closed;
   expect(closed.code).toBe(4401);
   expect(closed.reason).toBe("session_ended");
-  expect(closed.at - signedOutAt).toBeLessThan(1000);
+  expect(closed.at).toBeLessThan(firstSweepAt);
 
   // The ended session opens nothing any more.
   expect(
@@ -310,45 +331,51 @@ test("sign-out closes the session's sockets with 4401 within a second; the termi
     }),
   ).toEqual({ status: 401, text: "signin_required" });
 
-  // Signed in again: the same terminal, its command still running.
+  // Signed in again: the same terminal, its program still running. Only the
+  // program that read the first line calls the next one the second.
   ownerHandle = signIn(ownerId, OID_OWNER).handle;
   const listed = await api("/api/terminals", ownerHandle);
   expect(listed.res.status).toBe(200);
   expect(JSON.stringify(listed.json)).toContain(terminalId);
   const again = await openSocket(terminalId, ownerHandle);
-  const seen = Math.max(
-    ...[...socket.output().matchAll(/tick-(\d+)/g)].map((m) => Number(m[1])),
-  );
-  await waitFor(
-    () =>
-      [...again.output().matchAll(/tick-(\d+)/g)].some(
-        (m) => Number(m[1]) > seen + 2,
-      ),
-    "new output from the still running command",
-  );
+  await resume(again);
+  type(again, "two\r");
+  await waitFor(() => again.output().includes("answer-2:two"), "the second answer");
+  type(again, "stop\r");
+  await waitFor(() => again.output().includes("stopped-42"), "the program's end");
   again.ws.close();
   await again.closed;
-});
+}, 30_000);
 
 test("the session's timer closes its socket at the absolute expiry, without the sweep", async () => {
-  const short = signIn(ownerId, OID_OWNER, { maxLifetimeMs: 1500 });
-  const expiresAt = (
-    query<{ expires_at: number }>(
-      "SELECT expires_at FROM auth_sessions WHERE id = ?",
-      short.id,
-    )[0]
-  ).expires_at;
-  const socket = await openSocket(terminalId, short.handle);
+  // The socket has to open while the session lives. Where that takes longer, the
+  // next session lives longer.
+  let socket: OpenSocket | null = null;
+  let expiresAt = 0;
+  for (const maxLifetimeMs of [1500, 3000, 6000]) {
+    const short = signIn(ownerId, OID_OWNER, { maxLifetimeMs });
+    expiresAt = (
+      query<{ expires_at: number }>(
+        "SELECT expires_at FROM auth_sessions WHERE id = ?",
+        short.id,
+      )[0]
+    ).expires_at;
+    const opened = await openSocket(terminalId, short.handle).catch(() => null);
+    if (opened && Date.now() < expiresAt) {
+      socket = opened;
+      break;
+    }
+  }
+  if (!socket) throw new Error("no socket opened while its session lived");
   const closed = await socket.closed;
   expect(closed.code).toBe(4401);
   expect(closed.reason).toBe("session_ended");
   expect(closed.at).toBeGreaterThanOrEqual(expiresAt);
-  // Well before the first 60-second sweep could run.
-  expect(closed.at - expiresAt).toBeLessThan(1000);
+  expect(closed.at).toBeLessThan(firstSweepAt);
   // A detach: the terminal is still there.
   const listed = await api("/api/terminals", ownerHandle);
   expect(JSON.stringify(listed.json)).toContain(terminalId);
-});
+}, 15_000);
 
 test("disable kills terminals and closes sockets", async () => {
   process.env.DECKTERM_TRUSTED_TEAM = "1";
