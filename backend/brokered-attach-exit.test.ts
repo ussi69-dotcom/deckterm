@@ -2014,6 +2014,144 @@ describe("with the web server started", () => {
     }
   }, 15_000);
 
+  // What the owner's request answers; one that fails counts as well.
+  const ownerRequest = async (method: string, path: string, body: object) =>
+    (
+      await app.fetch(
+        new Request(`http://deckterm.test${path}`, {
+          method,
+          headers: {
+            "content-type": "application/json",
+            "cf-access-jwt-assertion": await signJwt(ownerSub),
+          },
+          body: JSON.stringify(body),
+        }),
+      )
+    ).status;
+  const suspendLink = (userId: string) =>
+    ownerRequest("POST", `/api/os-mappings/${userId}/suspend`, { reason: "test" });
+  const disablePerson = (userId: string) =>
+    ownerRequest("PATCH", `/api/users/${userId}`, { disabled: true });
+
+  for (const [what, name, uid, takeAway, refusal, reason] of [
+    [
+      "suspended",
+      "zora",
+      63081,
+      suspendLink,
+      [503, "session_unavailable"],
+      "os_mapping_suspended:test",
+    ],
+    ["disabled", "zeno", 63082, disablePerson, [403, "user_disabled"], "user_disabled"],
+  ] as const) {
+    test(`a page of a ${what} person that reconnects while their sessions are being stopped is refused at once, and nothing is stopped twice`, async () => {
+      const first = await openSession(name, uid);
+      const second = await openSession(name, uid, { userId: first.userId, n: 2 });
+      const page = await openSocket(second.id, `${name}-sub`);
+      const typed: string[] = [];
+      const write = spyOn(second.attach.terminal!, "write").mockImplementation(((data: unknown) => {
+        typed.push(typeof data === "string" ? data : new TextDecoder().decode(data as Uint8Array));
+        return 0;
+      }) as never);
+      const held = holdExec(
+        (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(first.id),
+      );
+      const taken = takeAway(first.userId);
+      let reopened = "not answered";
+      let question: unknown = "not answered";
+      try {
+        expect(await until(() => held.waiting.length === 1)).toBe(true);
+        expect(await until(() => page.ws.readyState === WebSocket.CLOSED, 2000)).toBe(true);
+        void openSocket(second.id, `${name}-sub`).then(
+          ({ ws }) => {
+            reopened = "opened";
+            ws.send(JSON.stringify({ type: "input", data: "after" }));
+          },
+          (err: Error) => (reopened = err.message),
+        );
+        void fetch(`http://127.0.0.1:${server.port}/ws/terminals/${second.id}`, {
+          method: "POST",
+          headers: {
+            origin: "https://deckterm.example.test",
+            "cf-access-jwt-assertion": await signJwt(`${name}-sub`),
+          },
+        }).then(async (res) => {
+          question = [res.status, ((await res.json()) as { reason?: string }).reason];
+        });
+        // At once: the stop of the first terminal is still held.
+        await until(() => reopened !== "not answered" && question !== "not answered", 1000);
+        expect([reopened, question]).toEqual(["socket refused", [...refusal]]);
+        await Bun.sleep(100);
+        expect(typed).toEqual([]);
+        expect(attachSpawnsOf(second.id)).toHaveLength(1);
+        expect(killsOf(second.id)).toEqual([]);
+        expect([status(first.id), status(second.id)]).toEqual(["active", "active"]);
+      } finally {
+        for (const release of held.waiting.splice(0)) release();
+        expect(await taken).toBe(200);
+        write.mockRestore();
+      }
+      // A second revocation would come after the first one.
+      await Bun.sleep(200);
+      expect(
+        killCalls.filter((target) => JSON.stringify(target) === scopeKey(uid)),
+      ).toHaveLength(1);
+      for (const { id } of [first, second]) {
+        expect(killsOf(id)).toHaveLength(1);
+        expect(status(id)).toBe("ended");
+        expect(auditRows(id).filter(([action]) => action === "terminal.revoked")).toEqual([
+          ["terminal.revoked", "allow", reason],
+        ]);
+      }
+      expect(
+        userAudit(first.userId).filter(([action]) => action === "tmux_server.stop"),
+      ).toEqual([["tmux_server.stop", "allow", reason]]);
+    }, 15_000);
+  }
+
+  test("a person's sessions open again once the taking away is over, also when it failed with an error, and a second one stops them again", async () => {
+    const zack = await openSession("zack", 63083);
+    const stops = () => killCalls.filter((target) => JSON.stringify(target) === scopeKey(63083));
+    // Its stop is not proven, and then the request fails on top of that.
+    killAnswers.set(scopeKey(63083), 71);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    const { Database } = await import("bun:sqlite");
+    const query = Database.prototype.query;
+    const failing = spyOn(Database.prototype, "query").mockImplementation(function (
+      this: InstanceType<typeof Database>,
+      sql: string,
+    ) {
+      if (/^SELECT count\(\*\) AS n FROM terminal_sessions/.test(sql)) {
+        throw new Error("no count in this test");
+      }
+      return query.call(this, sql);
+    } as never);
+    let answered: number;
+    try {
+      answered = await disablePerson(zack.userId);
+    } finally {
+      failing.mockRestore();
+      errors.mockRestore();
+      killAnswers.delete(scopeKey(63083));
+    }
+    expect(answered).toBe(500);
+    expect(stops()).toHaveLength(1);
+    expect(status(zack.id)).toBe("active");
+    await setDisabledByOwner(zack.userId, false);
+    expect((await ask("zack-sub", "GET", "/api/terminals")).status).toBe(200);
+    expect(await until(() => attachSpawnsOf(zack.id).length === 2)).toBe(true);
+
+    // The same after one that went well, and after the link was given back.
+    expect(await suspendLink(zack.userId)).toBe(200);
+    expect(stops()).toHaveLength(2);
+    expect(status(zack.id)).toBe("ended");
+    reactivateOsMapping(db, { userId: zack.userId });
+    const later = await openSession("zack", 63083, { userId: zack.userId, n: 2 });
+    expect(await suspendLink(zack.userId)).toBe(200);
+    expect(stops()).toHaveLength(3);
+    expect(status(later.id)).toBe("ended");
+  }, 15_000);
+
   test("a page that reconnects gets the screen of the person's own tmux server, at that window's size, also when the resize is refused", async () => {
     const wanda = await openSession("wanda", 63021);
     const name = sessionName(wanda.id);

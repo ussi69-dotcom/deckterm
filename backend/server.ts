@@ -2539,6 +2539,10 @@ async function restoreRecordedTmuxSessionNow(
   // Isolation plan slice I7: under isolation no row is probed or attached
   // through the shared tmux server; the adoption decision judges it.
   if (isOsIsolationEnabled(process.env)) {
+    // While a person's access is being taken away, that alone decides about
+    // their sessions. Judging the row here would start the same once more, and
+    // whoever asks would wait for both.
+    if (isAccessBeingTakenFrom(recordedSession.actorUserId)) return null;
     return restoreIsolatedSessionNow(state, recordedSession, sessionName);
   }
   // A disabled person's session is not opened again: it is to be ended
@@ -9973,6 +9977,11 @@ async function killSingleTerminal(term: Terminal, reason: string): Promise<void>
   rowsKeptForRevocation.add(term.id);
   closeSocketsOfRevoked(term, reason);
   removeRevoked(term);
+  await stopSessionOfRevoked(term);
+}
+
+/** Asks once for the stop of its session, then ends its attach client. */
+async function stopSessionOfRevoked(term: Terminal): Promise<void> {
   try {
     await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
   } catch (err) {
@@ -10091,7 +10100,14 @@ async function killOwnedTerminalsFor(
   for (const term of owned) rowsKeptForRevocation.add(term.id);
   // Each stop below may take long: no page of the person waits for it.
   closePagesOf(state, userId, reason);
-  for (const term of owned) await killSingleTerminal(term, reason);
+  // All of them leave the server's memory before the first stop, so a page that
+  // reconnects meanwhile finds nothing to attach to. Each attach client goes
+  // on until its own session has been asked to stop.
+  for (const term of owned) {
+    removeRevoked(term);
+    forgetTmuxReattach(term.id);
+  }
+  for (const term of owned) await stopSessionOfRevoked(term);
 }
 
 /** Closes every page on a terminal the person owns, and every page they have
@@ -10264,9 +10280,24 @@ async function killUserSessions(
       revokeError = err;
     }
   }
-  const outcome = await revokeUserSessionsUnderLock(state, userId, reason, opts);
+  const running = { userId };
+  revocationsRunning.add(running);
+  let outcome: RevocationOutcome;
+  try {
+    outcome = await revokeUserSessionsUnderLock(state, userId, reason, opts);
+  } finally {
+    revocationsRunning.delete(running);
+  }
   if (revokeFailed) throw revokeError;
   return outcome;
+}
+
+/** Each revocation that runs at this moment, from the closing of the person's
+ *  pages to the last stop. */
+const revocationsRunning = new Set<{ userId: string }>();
+
+function isAccessBeingTakenFrom(userId: string | null): boolean {
+  return [...revocationsRunning].some((running) => running.userId === userId);
 }
 
 async function revokeUserSessionsUnderLock(
@@ -10450,21 +10481,6 @@ async function endRecordedSharedSessionsFor(
   userId: string,
   reason: string,
 ): Promise<RevocationStops> {
-  // The timer leaves this person's sessions to this request meanwhile.
-  const running = { userId };
-  sharedRevocationsRunning.add(running);
-  try {
-    return await endSharedSessionsNow(state, userId, reason);
-  } finally {
-    sharedRevocationsRunning.delete(running);
-  }
-}
-
-async function endSharedSessionsNow(
-  state: FoundationState,
-  userId: string,
-  reason: string,
-): Promise<RevocationStops> {
   const attached = new Set<string>();
   takeAwayTerminalsOf(state, userId, reason, attached);
   const { livenessMs } = { ...SESSION_STOP_LIMITS, ...sessionEndSeams.limits };
@@ -10593,9 +10609,6 @@ async function endRefusedTerminal(
   await endRevokedSession(state, { id: term.id, userId: term.ownerId, reason, attached: true });
 }
 
-/** People whose sessions a request is ending at this moment. */
-const sharedRevocationsRunning = new Set<{ userId: string }>();
-
 /** The sessions that disabled people still have while per-user isolation is
  *  off: those whose stop was not proven, and those of a server that stopped in
  *  the middle of a disable. The timer for closed tabs ends them, until the
@@ -10611,7 +10624,8 @@ function endsOfDisabledPeople(state: FoundationState): AutomaticEnd[] {
       wanted: () =>
         isPersonDisabled(state, userId) &&
         getTerminalSession(state.db, id)?.status === "active" &&
-        ![...sharedRevocationsRunning].some((running) => running.userId === userId),
+        // A request that is ending them at this moment does it alone.
+        !isAccessBeingTakenFrom(userId),
       onEnded: () => {
         recordRevokedSession(state, session);
         console.log(`[revocation] Ended terminal ${id} of a disabled person`);
