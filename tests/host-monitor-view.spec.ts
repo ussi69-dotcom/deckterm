@@ -252,6 +252,8 @@ type RunRecord = {
   numbers: { name: string; value: number }[];
 };
 type RunRecords = { readAtS: number | null; incomplete: boolean };
+// A run known from such a record alone: no list of holders had it.
+type RecordedRun = { id: string; startedAtS: number | null; endedAtS: number | null; container: string | null; record: RunRecord };
 
 const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
   const at = (share: number) => Math.round(endS - (1 - share) * rangeS);
@@ -290,6 +292,9 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
     truncated: false,
     unknown: [{ fromS: at(0.5), toS: at(0.6) }],
     records: undefined as RunRecords | null | undefined,
+    // Not sent by a server from before runs that are known from their record alone.
+    recorded: undefined as RecordedRun[] | undefined,
+    recordedTruncated: undefined as boolean | undefined,
   };
 };
 
@@ -361,6 +366,32 @@ const exampleRecorded = (more: Partial<RunRecord> = {}) => {
 
 // What needs a look: the first card is hot, and a filesystem was full. A run began
 // and ended meanwhile, and at the start of the range nothing was watched.
+// The series above, of which the monitor missed three runs: one more on 16, one on 64, and
+// one whose record gives no end. more: what a test changes in their records.
+const exampleMissed = (more: Partial<RunRecord> = {}) => {
+  const answered = exampleRecorded();
+  return (rangeS: number) => {
+    const answer = answered(rangeS);
+    const missed = (label: string, value: string, rate: number, fromS: number, toS: number | null): RecordedRun => ({
+      id: `r:${label}`,
+      startedAtS: answer.toS - fromS,
+      endedAtS: toS === null ? null : answer.toS - toS,
+      container: null,
+      record: {
+        label, kind: "measured", final: toS !== null, valid: true, why: [], marks: [],
+        axis: "batch-size", value, reference: value === "16",
+        numbers: [{ name: "tokens_per_s", value: rate }],
+        ...more,
+      },
+    });
+    return {
+      ...answer,
+      recorded: [missed("16-03", "16", 408, 18_000, 16_200), missed("64-01", "64", 500, 14_400, 12_600), missed("64-02", "64", 1, 11_000, null)],
+      recordedTruncated: false,
+    };
+  };
+};
+
 const exampleConcern = (endS = Math.floor(Date.now() / 1000)) => ({
   id: "hot",
   kind: "card-hot",
@@ -1090,6 +1121,81 @@ test.describe("the Monitor", () => {
         await expect(rows.locator('[data-part="who"]')).toHaveText(["16-02 · vLLM", "32-02 · vLLM", "16-01 · vLLM", "32-01 · vLLM", "warm-up · vLLM"]);
         await expect(rows.first()).toHaveAttribute("title", /Its own record: 16-02; batch-size 16 \(reference\); it counts; tokens per s 404, first token s 0\.4\./);
         await expect(lane(page).first()).toHaveAttribute("title", /^warm-up · vLLM · .*Not counted: its record says "warm-up"\.$/);
+      });
+
+      test("runs known from their record alone: a lane of their own, rows that say so, and a place along the axis", async ({ page }) => {
+        runs = exampleMissed();
+        await openComparison(page, "Runs compared (3 configurations)");
+        const band = surface(page).locator(".host-monitor-runs");
+        await expect(band.locator(".host-monitor-run-card")).toHaveText(["●GPU 0", "■GPU 1", "▲GPU 2", "◆GPU 3", "○Recorded only"]);
+        const own = band.getByRole("group", { name: "Recorded only", exact: true });
+        const stretches = own.locator(".host-monitor-run-segment");
+        await expect(stretches).toHaveText(["16-03", "64-01"]);
+        await expect(stretches.first()).toHaveAttribute("title", /^16-03, from the record only: the Monitor did not watch this run\. From .*, for 30 min\.$/);
+        // Told apart from a run that was seen by more than a colour.
+        const look = (locator: ReturnType<typeof lane>) =>
+          locator.evaluate((el) => [getComputedStyle(el).borderTopStyle, getComputedStyle(el).borderTopWidth]);
+        expect(await look(stretches.first())).toEqual(["dashed", "1px"]);
+        expect((await look(lane(page).first()))[1]).toBe("0px");
+        // The name of the lane keeps to its place, and the lanes to one width.
+        const box = async (locator: ReturnType<typeof lane>) => (await locator.boundingBox())!;
+        const [name, track, first] = [
+          await box(own.locator(".host-monitor-run-card-label")), await box(own.locator(".host-monitor-run-track")), await box(band.locator(".host-monitor-run-track").first()),
+        ];
+        expect(name.x + name.width).toBeLessThanOrEqual(track.x);
+        expect([track.x, track.width]).toEqual([first.x, first.width]);
+
+        // Its stretch leads to its row by the keyboard.
+        await lane(page).first().focus();
+        for (let i = 0; i < 4 && !(await own.evaluate((el) => el.contains(document.activeElement))); i += 1) await page.keyboard.press("ArrowDown");
+        // The nearest in time to the first run that was seen.
+        await expect(stretches.nth(1)).toBeFocused();
+        await page.keyboard.press("ArrowLeft");
+        await expect(stretches.first()).toBeFocused();
+        await page.keyboard.press("End");
+        await expect(stretches.nth(1)).toBeFocused();
+        await page.keyboard.press("Enter");
+        const rows = surface(page).locator(".host-monitor-earlier-run");
+        await expect(rows).toHaveCount(8);
+        const row = rows.filter({ hasText: "64-01" });
+        await expect(row).toBeInViewport();
+        await expect(row).toHaveAttribute("data-lit", "true");
+        const part = (name: string) => row.locator(`[data-part="${name}"]`);
+        for (const unknown of ["model", "cards", "memory"]) await expect(part(unknown)).toHaveText("n/a");
+        await expect(part("source")).toHaveText(
+          'From the record only: the Monitor did not watch this run. Its own record: batch-size 64; it counts; kind "measured"; tokens per s 500.',
+        );
+        await expect(rows.filter({ hasText: "64-02" }).locator('[data-part="ended"]')).toHaveText("n/a");
+        await expect(surface(page).locator(".host-monitor-earlier-note")).toBeHidden();
+
+        // Along the axis: one more run on 16, and a value that nobody saw.
+        const told = async (place: number) => Promise.all(["who", "runs", "middle"].map((name) => cell(page, place, name).innerText()));
+        expect([await told(0), await told(1), await told(2)]).toEqual([
+          ["vLLM · 2 cards · 16", "3", "404"], ["vLLM · 2 cards · 32", "2 of 3", "442"], ["Recorded only · 64", "1", "500"],
+        ]);
+        await expect(compare(page)).toContainText("2 of 7 compared runs are known from their records only");
+        await configurations(page).first().getByRole("button").click();
+        const trial = compare(page).locator(".host-monitor-compared-run").filter({ hasText: "16-03" });
+        await expect(trial.locator('[data-part="steady"]')).toHaveText("n/a");
+        await expect(trial.locator('[data-part="said"]')).toHaveText("from the record only");
+        // The Monitor's own figure leaves them out.
+        await compare(page).getByRole("radio", { name: "Mean power" }).click();
+        await expect(configurations(page)).toHaveCount(2);
+        await expect(cell(page, 0, "runs")).toHaveText("2");
+        await expect(compare(page)).toContainText("2 runs known from their records only are not compared by this figure");
+        const view = surface(page).locator(".host-monitor-view");
+        expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+      });
+
+      test("more of them than are answered: a line under the list", async ({ page }) => {
+        const answered = exampleMissed();
+        runs = (rangeS) => ({ ...answered(rangeS), recordedTruncated: true });
+        await openComparison(page, "Runs compared (3 configurations)");
+        await surface(page).getByRole("button", { name: "Earlier runs (8+)" }).click();
+        const note = surface(page).locator(".host-monitor-earlier-note");
+        await expect(note).toHaveText("Not every run known from its record only is shown: choose a shorter range.");
+        const [below, table] = [(await note.boundingBox())!, (await surface(page).getByRole("table", { name: "Earlier runs" }).boundingBox())!];
+        expect(below.y).toBeGreaterThanOrEqual(table.y + table.height - 1);
       });
 
       test("a server that reads no records: the comparison and the list are as they were", async ({ page }) => {
@@ -2119,6 +2225,31 @@ test.describe("the Monitor", () => {
       const radio = compare.getByRole("radio").first();
       const [inside, height] = await radio.evaluate((el) => [el.scrollHeight <= el.clientHeight + 1, el.getBoundingClientRect().height]);
       expect([inside, height]).toEqual([true, 44]);
+    });
+
+    test("runs known from their record alone: the lane and the rows keep inside the screen", async ({ page }) => {
+      const long = (length: number) => "x".repeat(length);
+      runs = exampleMissed({ label: long(80), axis: long(60), marks: [long(160)], numbers: [{ name: long(40), value: 1234.5 }] });
+      await open(page);
+      await openToolsSheet(page);
+      await page.locator("#tools-sheet-monitor").tap();
+      await surface(page).locator(".host-monitor-range-menu").selectOption("21600");
+      const own = surface(page).getByRole("group", { name: "Recorded only", exact: true });
+      const stretch = own.locator(".host-monitor-run-segment").first();
+      expect((await stretch.boundingBox())!.height).toBe(44);
+      await stretch.tap();
+      const rows = surface(page).locator(".host-monitor-earlier-run");
+      await expect(rows).toHaveCount(8);
+      await expect(rows.locator('[data-part="source"]').filter({ visible: true })).toHaveCount(3);
+      const right = await surface(page)
+        .locator(".host-monitor-run-card-label, .host-monitor-run-track, .host-monitor-run-segment, .host-monitor-earlier-run > *")
+        .evaluateAll((els) => els.map((el) => el.getBoundingClientRect().right));
+      expect(right.length).toBeGreaterThan(40);
+      expect(Math.max(...right)).toBeLessThanOrEqual(390);
+      const [name, track] = [(await own.locator(".host-monitor-run-card-label").boundingBox())!, (await own.locator(".host-monitor-run-track").boundingBox())!];
+      expect(name.x + name.width).toBeLessThanOrEqual(track.x);
+      const view = surface(page).locator(".host-monitor-view");
+      expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
     });
 
     test("the server's health: the table and the charts one below the other inside the screen", async ({ page }) => {

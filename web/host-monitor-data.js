@@ -1383,12 +1383,17 @@
   // HostRuns, the answer of /api/host/runs: a run is a holder from the first
   // list the monitor saw it in to the last. All times are the server's.
   const runsOf = (answer) => (Array.isArray(answer?.runs) ? answer.runs : []);
+  // The runs known from their harness's record alone (HostRecordedRun): the monitor saw no
+  // holder for them, so nothing of their cards, engine or model is known. Its id is the
+  // key. A server from before them sends no such field.
+  const recordedOf = (answer) => (Array.isArray(answer?.recorded) ? answer.recorded : []);
   // The holder's id alone may come back after a stretch nobody saw.
   const runKey = ({ id, firstSeenS }) => `${id}@${firstSeenS}`;
   // A start this little before the first sight is the time until the next list
   // was read.
   const FIRST_SIGHT_S = 60;
   const CUT_TEXT = "Not every run of this range is shown: choose a shorter range.";
+  const RECORDED_CUT_TEXT = "Not every run known from its record only is shown: choose a shorter range.";
 
   function shareOfRange(atS, { fromS, toS }) {
     const share = ((atS - fromS) / (toS - fromS)) * 100;
@@ -1594,18 +1599,90 @@
     return null;
   }
 
-  // Everything a run's record says, in one sentence.
-  function recordText(run) {
+  // Everything a run's record says, in one sentence. alone: it is all that is known of the
+  // run, whose label is said already: also what the first reason not to count leaves out.
+  function recordText(run, { alone = false } = {}) {
     const { record } = run;
     const why = whyNotByRecord(run);
     const parts = [
-      record.label,
+      alone ? "" : record.label,
       axisOf(run) === null ? "" : `${axisOf(run)} ${axisValueOf(run)}${record.reference ? " (reference)" : ""}`,
       why === null ? "it counts" : `not counted: ${why}`,
+      ...(alone ? unsaidByReason(record) : []),
       record.numbers.map(({ name, value }) => `${inWords(name)} ${recordNumber(value)}`).join(", "),
       markedText(record),
     ];
     return `Its own record: ${parts.filter(Boolean).join("; ")}.`;
+  }
+
+  // The kind and the validity a record gives, without what whyNotByRecord says of it.
+  function unsaidByReason({ final, kind, valid, why }) {
+    const kindSaid = kind === null || (final && kind !== MEASURED);
+    const validSaid = final && (kind === null || kind === MEASURED);
+    const validity = { true: "valid", false: ["not valid", why.join(", ")].filter(Boolean).join(": ") }[valid];
+    return [kindSaid ? "" : `kind "${kind}"`, validSaid ? "" : (validity ?? "not said whether valid")];
+  }
+
+  // ------------------------------------- runs known from their record alone
+
+  const FROM_RECORD = "from the record only";
+  const NOT_WATCHED = `${FROM_RECORD}: the Monitor did not watch this run`;
+
+  const recordedName = ({ record, container }) => record.label || (container ? `Container ${container}` : "Unnamed run");
+
+  // The times the record gives; one that it does not give is not known, nor is the length.
+  function recordedTimes(run, range) {
+    const [startS, endS] = [known(run.startedAtS), known(run.endedAtS)];
+    const both = startS !== null && endS !== null && endS >= startS;
+    return {
+      startS,
+      endS,
+      both,
+      began: startS === null ? NOT_REPORTED : whenText(startS, range),
+      ended: endS === null ? NOT_REPORTED : whenText(endS, range),
+      length: both ? runningText(endS - startS) : NOT_REPORTED,
+    };
+  }
+
+  // As runText, for such a run.
+  function recordedText(run, range, { full = false } = {}) {
+    const { startS, endS, both, began, ended, length } = recordedTimes(run, range);
+    let times = `From ${began} to ${ended}${both ? `, for ${length}` : ""}.`;
+    if (startS === null && endS === null) times = "Its record gives no times.";
+    else if (endS === null) times = `Began ${began}, its record gives no end.`;
+    else if (startS === null) times = `Ended ${ended}, its record gives no beginning.`;
+    const sentences = [`${recordedName(run)}, ${NOT_WATCHED}.`, times];
+    const notCounted = whyNotByRecord(run);
+    if (full) sentences.push(recordText(run, { alone: true }));
+    else if (notCounted !== null) sentences.push(`Not counted: ${notCounted}.`);
+    if (startS !== null && startS < range.fromS) sentences.push("Began before this range.");
+    return sentences.join(" ");
+  }
+
+  // The lane of the runs whose record gives both times, below the cards' lanes; none when
+  // there is no such run in the range. What was not read says nothing of them.
+  function recordedLane(answer, range) {
+    const rowEnds = [];
+    const segments = recordedOf(answer)
+      .filter((run) => recordedTimes(run, range).both)
+      .sort((a, b) => a.startedAtS - b.startedAtS || (a.id < b.id ? -1 : 1))
+      .flatMap((run) => {
+        const place = placeInRange(run.startedAtS, run.endedAtS, range);
+        if (!place) return [];
+        return [
+          {
+            key: run.id,
+            ...place,
+            row: freeRow(rowEnds, run.startedAtS, run.endedAtS),
+            state: "recorded",
+            before: run.startedAtS < range.fromS,
+            label: recordedName(run),
+            text: recordedText(run, range),
+          },
+        ];
+      });
+    if (segments.length === 0) return [];
+    return [{ index: "recorded", label: "Recorded only", mark: "○", token: "--secondary", rows: rowEnds.length, segments, unread: [] }];
   }
 
   // The label its harness gave a run leads where the run is named.
@@ -1636,9 +1713,18 @@
     return sentences.join(" ");
   }
 
-  // One lane per card shown, with places in percent of the range. fromS, toS:
-  // the range drawn, which is the charts' own; it may end a little after the
-  // answer. row: runs that share a card at the same time lie below each other.
+  // The first row of a lane that is free from startS on, which is taken until endS.
+  function freeRow(rowEnds, startS, endS) {
+    const free = rowEnds.findIndex((takenS) => takenS <= startS);
+    const row = free === -1 ? rowEnds.length : free;
+    rowEnds[row] = endS;
+    return row;
+  }
+
+  // One lane per card shown, with places in percent of the range, and one for the runs
+  // known from their record alone. fromS, toS: the range drawn, which is the charts' own;
+  // it may end a little after the answer. row: runs that share a card at the same time lie
+  // below each other.
   function runBand(answer, { cards, rangeS, fromS = answer.fromS, toS = answer.toS, old = false }) {
     const range = { fromS, toS, rangeS, old };
     const runs = [...runsOf(answer)].sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1));
@@ -1657,15 +1743,12 @@
         // An open run is there now, whatever the clock says of its beginning.
         const place = open && run.firstSeenS > toS ? { left: 100, width: 0 } : placeInRange(run.firstSeenS, end.toS, range);
         if (!place) return [];
-        const free = rowEnds.findIndex((endS) => endS <= run.firstSeenS);
-        const row = free === -1 ? rowEnds.length : free;
-        // Nothing follows a run that has not ended.
-        rowEnds[row] = open ? Infinity : end.toS;
         return [
           {
             key: runKey(run),
             ...place,
-            row,
+            // Nothing follows a run that has not ended.
+            row: freeRow(rowEnds, run.firstSeenS, open ? Infinity : end.toS),
             state: end.state,
             before: run.firstSeenS < fromS,
             label: holderText(run, { short: true }),
@@ -1675,14 +1758,17 @@
       });
       return { ...namedCard(index), rows: Math.max(1, rowEnds.length), segments, unread };
     });
+    const recorded = recordedLane(answer, range);
     const note = answer.truncated ? CUT_TEXT : "";
     let empty = "";
-    if (unread.length === 0 && lanes.every(({ segments }) => segments.length === 0)) {
+    if (unread.length === 0 && recorded.length === 0 && lanes.every(({ segments }) => segments.length === 0)) {
       const elsewhere = runs.length > 0 && lanes.length === 1;
-      empty = note || (elsewhere ? `No run on ${lanes[0].label} in this range` : "No run in this range");
+      // One with less than two times is in the list of runs only.
+      const none = recordedOf(answer).length > 0 ? "The Monitor saw no run in this range" : "No run in this range";
+      empty = note || (elsewhere ? `No run on ${lanes[0].label} in this range` : none);
     }
     return {
-      lanes,
+      lanes: [...lanes, ...recorded],
       fromText: whenText(fromS, range),
       toText: whenText(toS, range),
       unread: unread.length > 0,
@@ -1854,9 +1940,13 @@
     });
   }
 
+  // only: the run is known from its record alone, whose word it is that it is over.
+  const hasEnded = ({ run, only }) => known(run.endedAtS) !== null || Boolean(only && run.record.final);
+
   // Why a run does not count for a figure; null: it does.
-  function whyNot({ run, state }, figure) {
-    if (known(run.endedAtS) === null) return state === "running" ? "still running" : "no end seen yet";
+  function whyNot(entry, figure) {
+    const { run, state, only } = entry;
+    if (!only && !hasEnded(entry)) return state === "running" ? "still running" : "no end seen yet";
     if (figure.ofRecord && !run.record) return "no record";
     const byRecord = whyNotByRecord(run);
     if (byRecord !== null) return byRecord;
@@ -1868,7 +1958,7 @@
   }
 
   // Whether it is a measurement by its own record, whatever the figure.
-  const countsByRecord = ({ run }) => Boolean(run.record) && known(run.endedAtS) !== null && whyNotByRecord(run) === null;
+  const countsByRecord = (entry) => Boolean(entry.run.record) && hasEnded(entry) && whyNotByRecord(entry.run) === null;
 
   // The container of a run, whose second control-group folder has "#2" after its id.
   const containerOf = ({ id }) => id.split("#")[0];
@@ -1925,7 +2015,7 @@
     const alike = others.filter(({ run }) => run.engine === configuration.run.engine);
     const names = [...new Set(alike.flatMap(({ settings }) => [...settings.keys()]))];
     const differing = names.filter((name) => new Set(alike.map(({ settings }) => settings.get(name))).size > 1);
-    const headOf = ({ run }) => [labelOf(run), run.engine, cardsText(run)].filter(Boolean).join(" · ");
+    const headOf = ({ run, only }) => (only ? RECORDED_ONLY : [labelOf(run), run.engine, cardsText(run)].filter(Boolean).join(" · "));
     const head = headOf(configuration);
     const varied = ({ run }) => (axisOf(run) === null ? "" : axisValueOf(run));
     // How many settings it takes until the other one differs; 0: it is this one.
@@ -1947,6 +2037,8 @@
     return [more > 0 ? `${text} and ${more} more` : text, value].filter(Boolean).join(" · ");
   }
 
+  // What a configuration is called of which no run was seen.
+  const RECORDED_ONLY = "Recorded only";
   const cardsText = ({ cards }) => `${cards.length} ${cards.length === 1 ? "card" : "cards"}`;
 
   // How a configuration stands against the reference of its group.
@@ -1963,6 +2055,56 @@
     return `${sign}${size}, ${order}`;
   }
 
+  // The runs known from their record alone, each with the runs of its axis and value: with
+  // a configuration of groups, or in one of their own (only) beside it. Their engine, model
+  // and settings are not known: where the axis was varied for more than one model, or more
+  // than one configuration has the value, nobody can say which it was.
+  //   groups: [key, entries] of the configurations that were seen.
+  function withRecorded(groups, recorded) {
+    const configurations = groups.map(([key, own]) => ({ key, only: false, model: own[0].run.model, run: own[0].run, own: [...own] }));
+    const seen = [...configurations];
+    for (const entry of recorded) {
+      const [axis, value] = [axisOf(entry.run), entry.run.record.value];
+      const alike = seen.filter(({ run }) => axisOf(run) === axis);
+      const models = [...new Set(alike.map(({ model }) => model))];
+      const model = models.length === 1 ? models[0] : null;
+      const same = model === null ? [] : alike.filter(({ run }) => run.record.value === value);
+      const key = same.length === 1 ? same[0].key : JSON.stringify(["recorded", axis, value]);
+      const there = configurations.find((configuration) => configuration.key === key);
+      if (there) there.own.push(entry);
+      else configurations.push({ key, only: true, model, run: entry.run, own: [entry] });
+    }
+    const beganS = ({ run, only }) => (only ? (known(run.startedAtS) ?? run.endedAtS) : run.firstSeenS);
+    return configurations
+      .filter(({ own }) => own.some(hasEnded))
+      .map((configuration) => ({ ...configuration, own: configuration.own.sort((a, b) => beganS(a) - beganS(b)) }));
+  }
+
+  // What is to be said of the runs known from their record alone.
+  //   recorded: all of them that have ended; compared: those that are, of all.
+  function recordedSentences({ recorded, compared, all, ofRecord }) {
+    const one = (count) => count === 1;
+    const are = (count) => `known from ${one(count) ? "its record" : "their records"} only`;
+    if (!ofRecord) {
+      const count = recorded.length;
+      if (count === 0) return [];
+      return [`${count} ${one(count) ? "run" : "runs"} ${are(count)} ${one(count) ? "is" : "are"} not compared by this figure: the Monitor did not watch ${one(count) ? "it" : "them"}.`];
+    }
+    const [count, without] = [compared, recorded.filter(({ run }) => axisOf(run) === null).length];
+    return [
+      count === 0
+        ? ""
+        : `${count} of ${all} compared ${one(all) ? "run" : "runs"} ${one(count) ? "is" : "are"} ${are(count)}: ${
+            one(count)
+              ? "its engine, model and settings are not known, and it stands with the runs of its axis and value"
+              : "their engine, model and settings are not known, and they stand with the runs of their axis and value"
+          }.`,
+      without === 0
+        ? ""
+        : `${without} ${one(without) ? "run" : "runs"} ${are(without)} ${one(without) ? "was left out: its record names" : "were left out: their records name"} no axis.`,
+    ];
+  }
+
   // Everything the comparison shows, or null when there is nothing to compare and from
   // a server that knows no steady part.
   //   figure: the name of the choice that was made, or null; one that these runs do not
@@ -1970,12 +2112,19 @@
   //   references: a group's key -> that of the configuration that was chosen for it;
   //   range: { rangeS, fromS, toS, old } as the band is drawn with.
   function compareRuns(answer, { figure: wanted = null, references = new Map(), range }) {
-    if (!runsOf(answer).some(({ steady }) => steady !== undefined)) return null;
-    const hasEnded = ({ run }) => known(run.endedAtS) !== null;
     const entries = runsOf(answer)
       .map((run) => ({ run, key: runKey(run), same: configurationKey(run), ...endOfRun(run, answer, range) }))
       .sort((a, b) => a.run.firstSeenS - b.run.firstSeenS || (a.run.id < b.run.id ? -1 : 1));
-    if (!entries.some((entry) => entry.same !== null && hasEnded(entry))) return null;
+    const onlyRecorded = recordedOf(answer).map((run) => ({ run, key: run.id, only: true }));
+    // By the axis and the value alone it is known what such a run stands beside.
+    const recorded = onlyRecorded.filter(({ run }) => axisOf(run) !== null);
+    const tellsSteady = entries.some(({ run }) => run.steady !== undefined);
+    if (
+      !(tellsSteady && entries.some((entry) => entry.same !== null && hasEnded(entry))) &&
+      !recorded.some((entry) => hasEnded(entry) && entry.run.record.numbers.length > 0)
+    ) {
+      return null;
+    }
 
     const parts = new Set(entries.filter((entry) => partOfOneEngine(entry, entries)));
     const together = new Map();
@@ -1988,7 +2137,7 @@
     const inOrder = entries.filter((entry) => compared.includes(entry));
     const countedWith = oneRunPerRecord(inOrder);
     // Whether a figure of the records can count this very run.
-    const isMeasurement = (entry) => countedWith.get(containerOf(entry.run)) === entry;
+    const isMeasurement = (entry) => (entry.only ? countsByRecord(entry) : countedWith.get(containerOf(entry.run)) === entry);
     const reasonOf = (entry, figure) => {
       const why = whyNot(entry, figure);
       if (why !== null || !figure.ofRecord || isMeasurement(entry)) return why;
@@ -1998,21 +2147,27 @@
     const tellTokens = compared.some(({ run }) => known(run.steady?.tokensOutPerS) !== null);
     // What the harness measured itself comes first, by the oldest run that has it: a
     // warm-up's numbers push out none of a measurement's.
-    const numbers = [...inOrder.filter(countsByRecord), ...inOrder].flatMap(({ run }) => run.record?.numbers ?? []);
+    const withRecord = [...inOrder, ...recorded];
+    const numbers = [...withRecord.filter(countsByRecord), ...withRecord].flatMap(({ run }) => run.record?.numbers ?? []);
     const allNames = [...new Set(numbers.map(({ name }) => name))];
     const recordNames = allNames.slice(0, OFFERED_NUMBERS);
     const notOffered = allNames.length - recordNames.length;
+    // The monitor's own figures are of the runs it saw.
+    const ownFigures = compared.length > 0 || recordNames.length === 0 ? Object.entries(COMPARED) : [];
     const figures = new Map([
       ...recordNames.map((name) => [recordChoice(name), recordFigure(name)]),
-      ...Object.entries(COMPARED).filter(([, { ofTokens }]) => tellTokens || !ofTokens),
+      ...ownFigures.filter(([, { ofTokens }]) => tellTokens || !ofTokens),
     ]);
-    const counts = (name) => compared.some((entry) => reasonOf(entry, figures.get(name)) === null);
-    const usual = tellTokens && counts("tokens") ? "tokens" : "power";
-    const chosen = figures.has(wanted) ? wanted : (recordNames.map(recordChoice).find(counts) ?? usual);
+    const countsIn = (list) => (name) => figures.has(name) && list.some((entry) => reasonOf(entry, figures.get(name)) === null);
+    const usual = tellTokens && countsIn(compared)("tokens") ? "tokens" : "power";
+    const ofRecords = recordNames.map(recordChoice);
+    // By what counts in the runs that were seen, and only then by what the others have.
+    const first = [...ofRecords, usual].find(countsIn(compared)) ?? ofRecords.find(countsIn(recorded));
+    const chosen = [wanted, first, usual, ofRecords[0]].find((name) => figures.has(name));
     const figure = figures.get(chosen);
     const withUnit = (value) => `${figure.write(value)}${figure.unit}`;
 
-    const configurations = groups.map(([key, own]) => {
+    const configurations = withRecorded(groups, figure.ofRecord ? recorded : []).map(({ key, only, model, run, own }) => {
       const list = own.map((entry) => {
         const why = reasonOf(entry, figure);
         return { ...entry, why, value: valueIn(entry.run, figure) };
@@ -2021,8 +2176,10 @@
       const statistics = values.length > 0 ? statisticsOf(values, figure.differences) : null;
       return {
         key,
-        run: own[0].run,
-        settings: settingsOf(own[0].run),
+        only,
+        model,
+        run,
+        settings: settingsOf(run),
         list,
         statistics,
         saidToBe: own.some(({ run }) => run.record?.reference),
@@ -2031,12 +2188,12 @@
     });
 
     // Of each model the runs without an axis, then those of one axis after the other.
-    const parted = [...new Set(configurations.map(({ run }) => run.model))].flatMap((model) => {
-      const axes = [...new Set(configurations.filter(({ run }) => run.model === model).map(({ run }) => axisOf(run)))];
+    const parted = [...new Set(configurations.map(({ model }) => model))].flatMap((model) => {
+      const axes = [...new Set(configurations.filter((one) => one.model === model).map(({ run }) => axisOf(run)))];
       return [...axes.filter((axis) => axis === null), ...axes.filter((axis) => axis !== null)].map((axis) => ({ model, axis }));
     });
     const models = parted.map(({ model, axis }) => {
-      const unordered = configurations.filter(({ run }) => run.model === model && axisOf(run) === axis);
+      const unordered = configurations.filter((one) => one.model === model && axisOf(one.run) === axis);
       const key = groupKey(model, axis);
       // A warm-up can say it too: only one with a run that counts is it.
       const byRecords = unordered.find(({ saidToBe, measured }) => saidToBe && measured);
@@ -2058,7 +2215,7 @@
         // The two ends of the strips' one scale.
         scale: counted.length > 0 ? [withUnit(least), withUnit(most)] : null,
         configurations: own.map((configuration) => {
-          const { key, run, settings, list, statistics } = configuration;
+          const { key, only, run, settings, list, statistics } = configuration;
           const isReference = configuration === reference;
           const apartValue = statistics?.apart ? statistics[statistics.apart] : null;
           const isApart = ({ why, value }) => why === null && value === apartValue;
@@ -2070,10 +2227,7 @@
             key,
             label: configurationLabel(configuration, own),
             title: [
-              labelOf(run),
-              run.engine,
-              model,
-              cardsText(run),
+              ...(only ? [RECORDED_ONLY, "engine, model and settings not known"] : [labelOf(run), run.engine, model, cardsText(run)]),
               ...[...settings].map((pair) => pair.join(" ")),
               axis === null ? "" : `${axis} ${axisValueOf(run)}`,
             ].filter(Boolean).join(" · "),
@@ -2097,11 +2251,12 @@
             list: list.map((entry) => ({
               key: entry.key,
               label: entry.run.record?.label ?? NOT_REPORTED,
-              cards: entry.run.cards.map(namedCard),
-              started: runTimes(entry.run, answer, range).began,
+              cards: entry.only ? [] : entry.run.cards.map(namedCard),
+              started: (entry.only ? recordedTimes(entry.run, range) : runTimes(entry.run, answer, range)).began,
               figure: entry.value === null ? NOT_REPORTED : withUnit(entry.value),
-              steady: steadyText(entry, range),
+              steady: entry.only ? NOT_REPORTED : steadyText(entry, range),
               said: [
+                entry.only ? FROM_RECORD : "",
                 entry.why === null ? "" : `not counted: ${entry.why}`,
                 isApart(entry) ? "apart" : "",
                 entry.run.beganUnseen ? "beginning not seen" : "",
@@ -2111,7 +2266,7 @@
                 entry.run.record ? markedText(entry.run.record) : "",
               ].filter(Boolean).join("; "),
               // What the band says of it.
-              text: runText(entry.run, answer, range),
+              text: entry.only ? recordedText(entry.run, range) : runText(entry.run, answer, range),
             })),
           };
         }),
@@ -2120,7 +2275,9 @@
 
     const unnamed = entries.filter((entry) => entry.same === null && hasEnded(entry)).length;
     const labelled = compared.some(({ run }) => labelOf(run) !== "");
-    const varied = compared.some(({ run }) => axisOf(run) !== null);
+    const shown = configurations.flatMap(({ list }) => list);
+    const varied = shown.some(({ run }) => axisOf(run) !== null);
+    const shownEnded = shown.filter(hasEnded);
     const by = `${labelled ? "label, " : ""}engine, model, number of cards`;
     const alone = configurations.every(({ statistics }) => (statistics?.count ?? 0) < 2);
     const count = configurations.length;
@@ -2129,11 +2286,17 @@
       figure: chosen,
       choices: [...figures].map(([name, { label }]) => ({ name, label })),
       // Whether a run here has a record of its own, and so a label.
-      recorded: compared.some(({ run }) => Boolean(run.record)),
+      recorded: shown.some(({ run }) => Boolean(run.record)),
       models,
       sentences: [
         alone && range.rangeS < RANGES.at(-1).seconds ? LONGER_TEXT : "",
         figure.ofRecord ? OF_RECORD_TEXT : STEADY_TEXT,
+        ...recordedSentences({
+          recorded: onlyRecorded.filter(hasEnded),
+          compared: shownEnded.filter(({ only }) => only).length,
+          all: shownEnded.length,
+          ofRecord: figure.ofRecord,
+        }),
         CHANCE_TEXT,
         tellTokens || count === 0 || recordNames.length > 0 ? "" : NO_TOKENS_TEXT,
         notOffered > 0
@@ -2331,13 +2494,21 @@
     return [...segments].sort((a, b) => apart(a) - apart(b) || middle(a) - middle(b))[0];
   }
 
-  // The runs that ended, the newest first.
+  // The runs that ended, and those known from their record alone, the newest first. Of
+  // such a one the end counts, or the beginning where no end is given.
   function runRows(answer, { rangeS, fromS = answer?.fromS, toS = answer?.toS }) {
     const range = { fromS, toS, rangeS };
-    return runsOf(answer)
+    const seen = runsOf(answer)
       .filter(({ endedAtS }) => known(endedAtS) !== null)
-      .sort((a, b) => b.endedAtS - a.endedAtS || b.firstSeenS - a.firstSeenS || (a.id < b.id ? -1 : 1))
-      .map((run) => {
+      .map((run) => ({ run, endS: run.endedAtS, startS: run.firstSeenS }));
+    const recorded = recordedOf(answer).map((run) => {
+      const [startS, endS] = [known(run.startedAtS), known(run.endedAtS)];
+      return { run, only: true, endS: endS ?? startS ?? 0, startS: startS ?? endS ?? 0 };
+    });
+    return [...seen, ...recorded]
+      .sort((a, b) => b.endS - a.endS || b.startS - a.startS || (a.run.id < b.run.id ? -1 : 1))
+      .map(({ run, only }) => {
+        if (only) return recordedRow(run, range);
         const { state, length, began, ended } = runTimes(run, answer, range);
         return {
           key: runKey(run),
@@ -2352,8 +2523,28 @@
           text: runText(run, answer, range, { full: true }),
           // What the band says of it.
           line: runText(run, answer, range),
+          // Its record has a line of its own only where nothing else is known of the run.
+          source: "",
         };
       });
+  }
+
+  function recordedRow(run, range) {
+    const { began, ended, length } = recordedTimes(run, range);
+    return {
+      key: run.id,
+      who: recordedName(run),
+      model: NOT_REPORTED,
+      cards: [],
+      started: began,
+      ended,
+      duration: length,
+      memory: NOT_REPORTED,
+      ...usageFigures(null),
+      text: recordedText(run, range, { full: true }),
+      line: recordedText(run, range),
+      source: `${NOT_WATCHED[0].toUpperCase()}${NOT_WATCHED.slice(1)}. ${recordText(run, { alone: true })}`,
+    };
   }
 
   // ---------------------------------------------------- what needs a look
@@ -2667,6 +2858,7 @@
     HOLDERS_PLACE,
     PANELS,
     RANGES,
+    RECORDED_CUT_TEXT,
     SUMMARY_STYLE,
     axisFor,
     barSpan,

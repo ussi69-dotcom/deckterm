@@ -117,6 +117,8 @@
     ["hottest", "Hottest"],
     ["covered", "Figures for"],
     ["wrote", "Wrote"],
+    // A line under the row, only for a run that is known from its record alone.
+    ["source", "Run record"],
   ];
 
   // The same for the configurations of one model.
@@ -1221,7 +1223,9 @@
       const { table, list, heads } = buildTable("earlier", "earlier-cell", "Earlier runs", RUN_COLUMNS);
       Object.assign(ui, { earlierList: list, earlierHeads: heads });
       ui.moreRuns = button("more-runs", "Show more", showMoreRuns);
-      ui.earlier.append(table, ui.moreRuns);
+      ui.earlierNote = element("p", "earlier-note", data.RECORDED_CUT_TEXT);
+      ui.earlierNote.hidden = true;
+      ui.earlier.append(table, ui.moreRuns, ui.earlierNote);
       return [ui.runsToggle, ui.earlier];
     }
 
@@ -1247,7 +1251,8 @@
     // The table of a group, a model or an axis of one, and below it the one of its
     // configurations that is opened.
     function buildComparedModel({ key, model, axis }) {
-      const name = axis === null ? model : `${model} · ${axis}`;
+      // Without a model: runs that are known from their records alone.
+      const name = [model ?? "Model not known", axis].filter((part) => part !== null).join(" · ");
       const el = element("section", "compare-model");
       const { table, list, heads } = buildTable("compare", "compare-cell", `Runs compared, ${name}`, COMPARE_COLUMNS);
       const scale = buildScaleEnds();
@@ -1939,6 +1944,7 @@
       drawBand(drawn && data.runBand(answer, drawn));
       drawEarlier(drawn ? data.runRows(answer, drawn) : [], {
         truncated: answer?.truncated,
+        recordedTruncated: answer?.recordedTruncated,
         usage: data.tellsUsage(answer),
         tokens: data.tellsTokens(answer),
       });
@@ -1994,6 +2000,8 @@
       ui.runLanes.hidden = instead !== "";
       ui.runsKey.hidden = !band?.unread;
       if (!band) return;
+      // The name of that lane is longer than a card's.
+      ui.runLanes.dataset.recorded = String(band.lanes.some(({ index }) => index === "recorded"));
       write(ui.runEdges[0], band.fromText);
       write(ui.runEdges[1], band.toText);
       // The key names the unread stretches: over a segment they take no pointer.
@@ -2105,7 +2113,7 @@
     function buildEarlierRow(key) {
       const row = buildRow("earlier-run", "earlier", RUN_COLUMNS);
       pointAtRun(row.el, key);
-      row.shownCards = "";
+      row.shownCards = null;
       return row;
     }
 
@@ -2113,13 +2121,16 @@
       const indexes = held.map(({ index }) => index).join();
       if (indexes === row.shownCards) return;
       row.shownCards = indexes;
-      row.cards.replaceChildren(...held.map((card) => cardName(name, card)));
+      if (held.length > 0) row.cards.replaceChildren(...held.map((card) => cardName(name, card)));
+      else row.cards.textContent = "n/a";
     }
 
-    // truncated: older runs than these are not in the answer. usage, tokens:
-    // whether the answer says what a run used and what its engine wrote.
-    function drawEarlier(all, { truncated = false, usage = false, tokens = false }) {
-      write(ui.runsToggleText, `Earlier runs (${all.length}${truncated ? "+" : ""})`);
+    // truncated: older runs than these are not in the answer; recordedTruncated: the same
+    // of those known from their record alone. usage, tokens: whether the answer says what
+    // a run used and what its engine wrote.
+    function drawEarlier(all, { truncated = false, recordedTruncated = false, usage = false, tokens = false }) {
+      write(ui.runsToggleText, `Earlier runs (${all.length}${truncated || recordedTruncated ? "+" : ""})`);
+      ui.earlierNote.hidden = !recordedTruncated;
       ui.earlierKeys = all.map(({ key }) => key);
       // Newer runs do not push the row with the focus off the list.
       const focusedRow = all.findIndex(({ key }) => {
@@ -2130,11 +2141,13 @@
       const rows = arrange(ui.earlierList, ui.earlierRows, next.map(({ key }) => key), buildEarlierRow);
       next.forEach((run, place) => {
         const row = rows[place];
-        for (const part of ["who", "model", "started", "ended", "duration", "memory", ...USAGE_PARTS, ...TOKEN_PARTS]) write(row[part], run[part]);
+        for (const part of ["who", "model", "started", "ended", "duration", "memory", "source", ...USAGE_PARTS, ...TOKEN_PARTS]) write(row[part], run[part]);
+        row.source.hidden = run.source === "";
         drawRunCards(row, run.cards, "earlier-card");
         row.el.title = run.text;
         ui.runTexts.set(run.key, run.line);
       });
+      ui.earlierHeads.source.hidden = next.every(({ source }) => source === "");
       showUsage(ui.earlier, [ui.earlierHeads, ...rows], usage);
       ui.earlier.dataset.tokens = String(tokens);
       for (const row of [ui.earlierHeads, ...rows]) {
@@ -2295,7 +2308,7 @@
       const row = buildRow("compared-run", "compared", COMPARED_COLUMNS, { focusable: false });
       row.open = button("compared-open", "", () => selectRun(row.open, key));
       row.started.append(row.open);
-      row.shownCards = "";
+      row.shownCards = null;
       pointAtRun(row.el, key, row.open);
       return row;
     }

@@ -2977,6 +2977,131 @@ describe("a run's own record", () => {
   });
 });
 
+// A run that no list of holders had: all that is known of it is what its harness wrote.
+const alone = (overrides = {}, record = {}) => ({
+  id: "r:7b1e5a90c3d2",
+  startedAtS: at(14, 18),
+  endedAtS: at(14, 24),
+  container: "7b1e5a90c3d2",
+  record: recordOf(record),
+  ...overrides,
+});
+const ONLY = "from the record only: the Monitor did not watch this run";
+
+describe("runs known from their record alone", () => {
+  const FACTS = 'batch-size 16; it counts; kind "measured"; tokens per s 1,840, first token s 0.422';
+  const rows = (runs, recorded, overrides = {}) => runRows(answerOf(runs, { recorded, ...overrides }), { rangeS: 900 });
+
+  describe("the list", () => {
+    test("they stand in order of time with the others", () => {
+      const seen = [run({ id: "c:early", firstSeenS: at(14, 16), endedAtS: at(14, 17) }), run({ id: "c:late", endedAtS: at(14, 28) })];
+      const recorded = [
+        alone({ id: "r:start", startedAtS: at(14, 20), endedAtS: null }),
+        alone({ id: "r:both" }),
+        alone({ id: "r:end", startedAtS: null, endedAtS: at(14, 16, 30) }),
+      ];
+      expect(rows(seen, recorded).map(({ key }) => key.split("@")[0])).toEqual(["c:late", "r:both", "r:start", "c:early", "r:end"]);
+    });
+
+    test("a row says where it is from, and what the record says", () => {
+      const [row] = rows([], [alone()]);
+      expect(row).toMatchObject({ key: "r:7b1e5a90c3d2", who: "16-02", started: "14:18:00", ended: "14:24:00", duration: "6 min" });
+      expect(row.source).toBe(`From the record only: the Monitor did not watch this run. Its own record: ${FACTS}.`);
+      expect(row.text).toBe(`16-02, ${ONLY}. From 14:18:00 to 14:24:00, for 6 min. Its own record: ${FACTS}.`);
+      expect(row.line).toBe(`16-02, ${ONLY}. From 14:18:00 to 14:24:00, for 6 min.`);
+    });
+
+    test("what only the Monitor could know is not known, beside a run of which it is", () => {
+      const seen = run({ usage: usage({ coveredS: 360, lengthS: 360, tokensOutPerS: 1500, tokensOut: 540_000 }) });
+      const own = rows([seen], [alone()]).find(({ key }) => key.startsWith("r:"));
+      expect(own).toMatchObject({
+        model: "n/a", cards: [], memory: "n/a", busy: "n/a", energy: "n/a", power: "n/a", hottest: "n/a", tokens: "n/a", covered: "", wrote: "",
+      });
+    });
+
+    test("one time or none: the other is not known, and neither is the length", () => {
+      const told = (overrides) => {
+        const [{ started, ended, duration, line }] = rows([], [alone(overrides)]);
+        return [started, ended, duration, line.replace(`16-02, ${ONLY}. `, "")];
+      };
+      expect(told({ endedAtS: null })).toEqual(["14:18:00", "n/a", "n/a", "Began 14:18:00, its record gives no end."]);
+      expect(told({ startedAtS: null })).toEqual(["n/a", "14:24:00", "n/a", "Ended 14:24:00, its record gives no beginning."]);
+      expect(told({ startedAtS: null, endedAtS: null })).toEqual(["n/a", "n/a", "n/a", "Its record gives no times."]);
+      expect(told({ startedAtS: at(14, 0) })[3]).toBe("From 14:00:00 to 14:24:00, for 24 min. Began before this range.");
+    });
+
+    test("kind and validity are both said, whichever of them keeps it from counting", () => {
+      const facts = (record) => rows([], [alone({}, { axis: null, value: null, numbers: [], ...record })])[0].source.split("Its own record: ")[1];
+      expect(facts({ kind: null })).toBe("it counts.");
+      expect(facts({ kind: "warm-up" })).toBe('not counted: its record says "warm-up"; valid.');
+      expect(facts({ kind: "warm-up", valid: false, why: ["too short"] })).toBe('not counted: its record says "warm-up"; not valid: too short.');
+      expect(facts({ valid: false, why: ["two requests failed", "too short"] })).toBe(
+        'not counted: its record says not valid: two requests failed, too short; kind "measured".',
+      );
+      expect(facts({ final: false, valid: null, marks: ["short queue"] })).toBe(
+        'not counted: its record is not finished; kind "measured"; not said whether valid; marked: short queue.',
+      );
+    });
+
+    test("without a label it is called by its container, or has no name", () => {
+      const who = (overrides) => rows([], [alone(overrides, { label: null })])[0].who;
+      expect([who(), who({ container: null })]).toEqual(["Container 7b1e5a90c3d2", "Unnamed run"]);
+    });
+  });
+
+  describe("the lane", () => {
+    const laneOf = (recorded, options = {}) => bandOf([run()], { recorded, ...options }).lanes[2];
+
+    test("one more lane below the cards' lanes, with a stretch per run", () => {
+      const { lanes, empty } = bandOf([run()], { recorded: [alone()] });
+      expect(lanes.map(({ index, label }) => [index, label])).toEqual([[0, "GPU 0"], [1, "GPU 1"], ["recorded", "Recorded only"]]);
+      expect(lanes[2].segments).toEqual([
+        {
+          key: "r:7b1e5a90c3d2", left: 20, width: 40, row: 0, state: "recorded", before: false, label: "16-02",
+          text: `16-02, ${ONLY}. From 14:18:00 to 14:24:00, for 6 min.`,
+        },
+      ]);
+      expect([lanes[2].rows, lanes[2].unread, empty]).toEqual([1, [], ""]);
+      // Its look is no card's.
+      expect(lanes.slice(0, 2).map(({ token }) => token)).not.toContain(lanes[2].token);
+    });
+
+    test("only runs with both times, inside the range", () => {
+      const without = [
+        alone({ endedAtS: null }), alone({ startedAtS: null }), alone({ startedAtS: null, endedAtS: null }),
+        alone({ startedAtS: at(12, 0), endedAtS: at(12, 30) }), alone({ startedAtS: at(14, 24), endedAtS: at(14, 18) }),
+      ];
+      expect(laneOf(without)).toBeUndefined();
+      expect(laneOf([...without, alone({ id: "r:cut", startedAtS: at(14, 0) })]).segments).toMatchObject([{ key: "r:cut", left: 0, width: 60, before: true }]);
+    });
+
+    test("runs at the same time lie below each other, in the order of their start", () => {
+      const lane = laneOf([alone({ id: "r:c", startedAtS: at(14, 25), endedAtS: at(14, 26) }), alone({ id: "r:b", startedAtS: at(14, 20) }), alone({ id: "r:a" })]);
+      expect(lane.segments.map(({ key, row }) => [key, row])).toEqual([["r:a", 0], ["r:b", 1], ["r:c", 0]]);
+      expect(lane.rows).toBe(2);
+    });
+
+    test("an unread stretch is on the cards' lanes only", () => {
+      const { lanes } = bandOf([], { recorded: [alone()], unknown: [{ fromS: at(14, 18), toS: at(14, 24) }] });
+      expect(lanes.map(({ unread }) => unread.length)).toEqual([1, 1, 0]);
+    });
+
+    test("without a lane nothing says that there was no run", () => {
+      expect(bandOf([], { recorded: [alone({ endedAtS: null })] }).empty).toBe("The Monitor saw no run in this range");
+      expect(bandOf([], { recorded: [alone()] }).empty).toBe("");
+      expect(bandOf([], { recorded: [] }).empty).toBe("No run in this range");
+    });
+  });
+
+  test("a server without the fields: as before", () => {
+    const seen = [run(), run({ id: "c:two", ...held })];
+    expect(bandOf(seen)).toEqual(bandOf(seen, { recorded: [], recordedTruncated: false }));
+    expect(bandOf(seen).lanes).toHaveLength(2);
+    expect(rows(seen, undefined)).toEqual(rows(seen, []));
+    expect(rows(seen, undefined).map(({ source }) => source)).toEqual([""]);
+  });
+});
+
 describe("runs compared", () => {
   const MIN = 60;
   const BASE_S = at(8, 0);
@@ -3833,6 +3958,124 @@ describe("runs compared", () => {
       const without = before.map((one) => ({ ...one, record: null }));
       expect(compare(without, { records: null })).toEqual(compare(before));
       expect(compare(before).models.map(({ axis }) => axis)).toEqual([null]);
+    });
+  });
+
+  describe("with runs known from their record alone", () => {
+    const RATE = "record:tokens_per_s";
+    const numbers = (rate) => [{ name: "tokens_per_s", value: rate }];
+    const seen = (i, value, rate, record = {}, more = {}) =>
+      trial(i, {}, { record: recordOf({ label: `${value}-0${i}`, value, numbers: numbers(rate), ...record }), ...more });
+    // The i-th of the same series, while the monitor did not watch.
+    const missed = (i, value, rate, record = {}, more = {}) => {
+      const startedAtS = BASE_S + i * 20 * MIN;
+      return alone(
+        { id: `r:${i}`, startedAtS, endedAtS: startedAtS + 13 * MIN, ...more },
+        { label: `${value}-0${i}`, value, numbers: numbers(rate), ...record },
+      );
+    };
+    const together = (runs, recorded, options = {}) => compare(runs, { records: { readAtS: TO_S, incomplete: false }, recorded, ...options });
+    const table = (compared) => compared.models.map(({ model, axis, configurations: own }) => [model, axis, own.map(({ label, runs }) => [label, runs])]);
+    const MODEL = "example-org/example-model-70b";
+    const SEEN = [seen(0, "16", 1000), seen(2, "8", 900)];
+
+    test("they count among the runs of their value with the harness's figure", () => {
+      const compared = together(SEEN, [missed(1, "16", 1020), missed(3, "8", 920)]);
+      expect(compared.figure).toBe(RATE);
+      expect(table(compared)).toEqual([[MODEL, "batch-size", [["vLLM · 2 cards · 16", "2"], ["vLLM · 2 cards · 8", "2"]]]]);
+      const [sixteen] = configurations(compared);
+      expect([sixteen.middle, sixteen.range]).toEqual(["1,010", "1,000 to 1,020"]);
+      expect(sixteen.runKeys).toEqual([`c:0@${BASE_S}`, "r:1"]);
+      expect(sixteen.list[1]).toEqual({
+        key: "r:1", label: "16-01", cards: [], started: "08:20", figure: "1,020", steady: "n/a", said: "from the record only",
+        text: `16-01, ${ONLY}. From 08:20 to 08:33, for 13 min.`,
+      });
+    });
+
+    test("one line says how many of the compared runs they are", () => {
+      const line = (runs, recorded, options) => together(runs, recorded, options).sentences.filter((text) => /record only|records only/.test(text));
+      expect(line(SEEN, [missed(1, "16", 1020)])).toEqual([
+        "1 of 3 compared runs is known from its record only: its engine, model and settings are not known, and it stands with the runs of its axis and value.",
+      ]);
+      expect(line(SEEN, [missed(1, "16", 1020), missed(3, "8", 920, { kind: "warm-up" })])).toEqual([
+        "2 of 4 compared runs are known from their records only: their engine, model and settings are not known, and they stand with the runs of their axis and value.",
+      ]);
+      expect(line(SEEN, [])).toEqual([]);
+    });
+
+    test("the Monitor's own figures never take them, and say so", () => {
+      const recorded = [missed(1, "16", 1020), missed(3, "32", 1100)];
+      const own = together(SEEN, recorded, { figure: "power" });
+      const before = together(SEEN, [], { figure: "power" });
+      expect(own.models).toEqual(before.models);
+      expect(own.line).toBe(before.line);
+      expect(own.sentences).toContain("2 runs known from their records only are not compared by this figure: the Monitor did not watch them.");
+      expect(own.choices).toEqual(before.choices);
+    });
+
+    test("a value that the Monitor saw no run of has a row of its own, which names no engine", () => {
+      const compared = together(SEEN, [missed(1, "32", 1100)]);
+      expect(table(compared)).toEqual([[MODEL, "batch-size", [["vLLM · 2 cards · 16", "1"], ["vLLM · 2 cards · 8", "1"], ["Recorded only · 32", "1"]]]]);
+      const own = configurations(compared)[2];
+      expect(own).toMatchObject({ title: "Recorded only · engine, model and settings not known · batch-size 32", settings: [] });
+      expect(own.against).toBe("+10.0 %, too few runs to say more");
+    });
+
+    test("where two configurations have the value, or two models the axis, nobody says which it was", () => {
+      const other = { settings: [setting("max-num-seqs", "256")] };
+      expect(table(together([seen(0, "16", 1000), seen(1, "16", 900, {}, other)], [missed(2, "16", 1020)]))[0][2]).toEqual([
+        ["vLLM · 2 cards · max-num-seqs 128 · 16", "1"], ["vLLM · 2 cards · max-num-seqs 256 · 16", "1"], ["Recorded only · 16", "1"],
+      ]);
+      expect(table(together([seen(0, "16", 1000), seen(1, "16", 900, {}, { model: "example-org/other" })], [missed(2, "16", 1020)]))).toEqual([
+        [MODEL, "batch-size", [["vLLM · 2 cards · 16", "1"]]],
+        ["example-org/other", "batch-size", [["vLLM · 2 cards · 16", "1"]]],
+        [null, "batch-size", [["Recorded only · 16", "1"]]],
+      ]);
+    });
+
+    test("a series that the Monitor missed as a whole is compared by its records, without the Monitor's figures", () => {
+      const compared = together([], [missed(0, "16", 1000), missed(1, "8", 900, { reference: true }), missed(2, "16", 1020)]);
+      expect(table(compared)).toEqual([[null, "batch-size", [["Recorded only · 8", "1"], ["Recorded only · 16", "2"]]]]);
+      expect(compared.choices).toEqual([{ name: RATE, label: "tokens per s (run record)" }]);
+      expect(compared.line).toBe("Runs compared (2 configurations)");
+      expect(configurations(compared)[0].isReference).toBe(true);
+      // A figure chosen earlier that these runs do not have gives way.
+      expect(together([], [missed(0, "16", 1000)], { figure: "busy" }).figure).toBe(RATE);
+      // None of them counts: still a figure of theirs.
+      expect(together([], [missed(0, "16", 1000, { kind: "warm-up" })]).figure).toBe(RATE);
+    });
+
+    test("one that does not count says why, and one that is not finished is only listed", () => {
+      const [sixteen] = configurations(together([seen(0, "16", 1000)], [
+        missed(1, "16", 1, { valid: false, why: ["too short"] }),
+        missed(2, "16", 1, { final: false }, { endedAtS: null }),
+        missed(3, "16", 1040, {}, { endedAtS: null }),
+      ]));
+      expect([sixteen.runs, sixteen.middle]).toEqual(["2 of 3", "1,020"]);
+      expect(sixteen.list.map(({ said }) => said)).toEqual([
+        "", "from the record only; not counted: its record says not valid: too short", "from the record only; not counted: its record is not finished", "from the record only",
+      ]);
+      expect(together([], [missed(2, "16", 1, { final: false }, { endedAtS: null })])).toBeNull();
+    });
+
+    test("a record without an axis stands in the list of runs only", () => {
+      const none = missed(1, null, 1000, { axis: null });
+      expect(together([], [none])).toBeNull();
+      const compared = together(SEEN, [none]);
+      expect(compared.models).toEqual(together(SEEN, []).models);
+      expect(compared.sentences).toContain("1 run known from its record only was left out: its record names no axis.");
+    });
+
+    test("runs that the Monitor saw keep their own figure at first", () => {
+      const compared = together([trial(0), trial(1)], [missed(2, "16", 1000)]);
+      expect(compared.figure).toBe("power");
+      expect(compared.choices[0].name).toBe(RATE);
+      // Where none of those counts, the records' comes first.
+      expect(together([trial(0, null)], [missed(2, "16", 1000)]).figure).toBe(RATE);
+    });
+
+    test("a server without the field: as before", () => {
+      expect(together(SEEN, undefined)).toEqual(together(SEEN, []));
     });
   });
 

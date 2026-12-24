@@ -1889,6 +1889,129 @@ describe("runs over time", () => {
     });
   });
 
+  describe("runs known from their record alone", () => {
+    const record = (overrides = {}) => ({
+      label: "16-02", kind: null, final: true, valid: true, why: [], marks: [], axis: "batch-size", value: "16", reference: false,
+      numbers: [{ name: "tokens_per_s", value: 1840 }], ...overrides,
+    });
+    // A third of the range of fifteen minutes, from its middle on.
+    const missed = (overrides = {}, words = {}) => ({
+      id: "r:7b1e5a90c3d2", startedAtS: NOW_S - 450, endedAtS: NOW_S - 150, container: "7b1e5a90c3d2", record: record(words), ...overrides,
+    });
+    const withMissed = (runs, recorded, overrides = {}) => withRuns((rangeS) => runsReply(rangeS, runs, { recorded, recordedTruncated: false, ...overrides }));
+    const cell = (row, name) => row.children.find((el) => el.dataset.part === name);
+    const ONLY = "16-02, from the record only: the Monitor did not watch this run.";
+    const note = ({ one }) => (one("earlier-note").hidden ? "" : one("earlier-note").textContent);
+
+    test("one more lane, whose stretch leads to the row of the run", async () => {
+      const page = withMissed([ended()], [missed()]);
+      await page.open();
+      expect(page.all("run-card").map((el) => el.textContent)).toEqual(["●GPU 0", "■GPU 1", "○Recorded only"]);
+      expect(page.all("run-lane").at(-1).getAttribute("aria-label")).toBe("Recorded only");
+      const [stretch] = segments(page, 2);
+      expect([stretch.dataset.state, stretch.textContent, stretch.style.width]).toEqual(["recorded", "16-02", "33.333%"]);
+      expect(stretch.title).toStartWith(ONLY);
+      expect(stretch.getAttribute("aria-label")).toBe(stretch.title);
+      await page.click(stretch);
+      expect([toggle(page), listOpen(page)]).toEqual(["Earlier runs (2)", true]);
+      expect(lit(rowsOf(page))).toEqual([true, false]);
+      expect(page.one("run-text").textContent).toBe(stretch.title);
+    });
+
+    test("the keyboard reaches it from the cards' lanes", async () => {
+      const page = withMissed([ended()], [missed()]);
+      await page.open();
+      const [seen, stretch] = [segments(page, 1)[0], segments(page, 2)[0]];
+      seen.focus();
+      seen.fire("keydown", { key: "ArrowDown" });
+      expect(page.doc.activeElement).toBe(stretch);
+      expect([seen.tabIndex, stretch.tabIndex]).toEqual([-1, 0]);
+      stretch.fire("keydown", { key: "ArrowUp" });
+      expect(page.doc.activeElement).toBe(seen);
+    });
+
+    test("its row says so in words, and what only the Monitor could know is not known", async () => {
+      const usage = { utilPercent: 87, powerW: 640, energyWh: 48, hottestC: 78, coveredS: 270, lengthS: 270 };
+      const page = withMissed([ended({ usage })], [missed()]);
+      await page.open();
+      await openList(page);
+      expect(shownHeads(page)).toContain("Run record");
+      const [own, seen] = rowsOf(page);
+      expect(["who", "model", "cards", "memory", "busy", "energy"].map((name) => cell(own, name).textContent)).toEqual(["16-02", "n/a", "n/a", "n/a", "n/a", "n/a"]);
+      expect(cell(own, "source").textContent).toBe(
+        "From the record only: the Monitor did not watch this run. Its own record: batch-size 16; it counts; tokens per s 1,840.",
+      );
+      expect(own.title).toStartWith(ONLY);
+      expect([cell(own, "source").hidden, cell(seen, "source").hidden]).toEqual([false, true]);
+      expect(["busy", "energy"].map((name) => cell(seen, name).textContent)).toEqual(["87%", "48 Wh"]);
+    });
+
+    test("one with a single time is in the list only", async () => {
+      const page = withMissed([], [missed({ endedAtS: null })]);
+      await page.open();
+      expect(message(page)).toBe("The Monitor saw no run in this range");
+      expect(page.one("run-lanes").hidden).toBe(true);
+      expect(toggle(page)).toBe("Earlier runs (1)");
+    });
+
+    test("more than were answered: one line under the list", async () => {
+      const page = withMissed([ended()], [missed()], { recordedTruncated: true });
+      await page.open();
+      expect(toggle(page)).toBe("Earlier runs (2+)");
+      expect(note(page)).toBe("Not every run known from its record only is shown: choose a shorter range.");
+      expect(page.one("earlier").children.at(-1)).toBe(page.one("earlier-note"));
+      expect(message(page)).toBe("");
+    });
+
+    test("compared along the axis, in a table that names no model", async () => {
+      const page = withMissed([], [missed(), missed({ id: "r:two", startedAtS: NOW_S - 100, endedAtS: NOW_S - 50 }, { label: "8-01", value: "8" })]);
+      await page.open();
+      await page.click(page.one("compare-toggle"));
+      expect(page.all("compare-model-name").map((el) => el.textContent)).toEqual(["Model not known · batch-size"]);
+      expect(page.all("compare-name").map((el) => el.textContent)).toEqual(["Recorded only · 16", "Recorded only · 8"]);
+      await page.click(page.all("compare-name")[0]);
+      const [only] = page.all("compared-run");
+      expect(["label", "cards", "figure", "steady", "said"].map((name) => cell(only, name).textContent)).toEqual([
+        "16-02", "n/a", "1,840", "n/a", "from the record only",
+      ]);
+      expect(page.all("compare-sentence").map((el) => el.textContent).join(" ")).toContain("2 of 2 compared runs are known from their records only");
+      await page.click(page.all("compared-open")[0]);
+      expect(listOpen(page)).toBe(true);
+    });
+
+    test("the words of a record are text", async () => {
+      const MARKUP = "<b>bold</b>";
+      const page = withMissed([], [missed({}, { label: MARKUP, axis: MARKUP, value: MARKUP, marks: [MARKUP] })]);
+      await page.open();
+      await openList(page);
+      const [own] = rowsOf(page);
+      expect([cell(own, "who").textContent, cell(own, "who").children.length]).toEqual([MARKUP, 0]);
+      expect([cell(own, "source").textContent.includes(MARKUP), cell(own, "source").children.length]).toEqual([true, 0]);
+      expect(segments(page, 2)[0].textContent).toBe(MARKUP);
+    });
+
+    test("a server without the fields: no lane, no line, no column of them", async () => {
+      const page = withRuns([ended()]);
+      await page.open();
+      await openList(page);
+      expect(page.all("run-lane")).toHaveLength(2);
+      expect([toggle(page), note(page)]).toEqual(["Earlier runs (1)", ""]);
+      expect(shownHeads(page)).not.toContain("Run record");
+      expect(cell(rowsOf(page)[0], "source").hidden).toBe(true);
+    });
+
+    test("they come and go with the answers, and the keyboard stays in the panel", async () => {
+      const page = withRuns((rangeS, count) => runsReply(rangeS, [ended()], count === 1 ? { recorded: [missed()], recordedTruncated: true } : {}));
+      await page.open();
+      const [stretch] = segments(page, 2);
+      stretch.focus();
+      await page.advance(15_000);
+      expect(page.all("run-lane")).toHaveLength(2);
+      expect(page.doc.activeElement).toBe(segments(page, 1)[0]);
+      expect(note(page)).toBe("");
+    });
+  });
+
   describe("runs compared", () => {
     const LAST_S = NOW_S - 60;
     // The run that ended i times a minute before the last one: thirteen minutes long.
