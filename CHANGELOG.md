@@ -7,6 +7,19 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.19] - 2026-12-24
+
+### Changed
+
+- One library the page ships is updated: the fallback diff view (diff2html 3.8.16 to 3.8.17), which now keeps quotation marks in the names of binary files of a diff. Its style sheet is unchanged. The tools DeckTerm is built and tested with are updated as well (TypeScript 7.0 to 7.1, Playwright 1.66.0 to 1.66.1); they are not part of a release.
+
+### Fixed
+
+- Git panel: Discard could remove a file or folder you had put in the place of what it restores: discarding the deletion of `docs/guide.md` removed your own file named `docs`, and a folder in the place of a deleted file was removed with everything in it. Discard now looks first, changes nothing and names what is in the way. Deleting such an untracked file from the panel removes only that file and no longer brings back the tracked files of the folder it replaced. Discard also says so when an untracked folder is a Git repository of its own, instead of reporting it as removed.
+- Search: a search, or a replace preview, from a folder that holds DeckTerm's own state folder (such as the home folder) no longer answers "No results" or stops early because of matches in that folder, which were never shown.
+- Search: a search, or a replace preview, started in a folder named `build`, `dist`, `out`, `target`, `node_modules` or another name that search leaves out now reads that folder instead of answering "No results"; folders of such names below it are still left out.
+- Git history: files with accented letters, quotes or backslashes in their names are listed under their real names, the history of a file such as `[...slug].tsx` opens, and the page says why when history cannot be read instead of showing an empty or outdated list.
+
 ## [1.0.0-rc.18] - 2026-12-23
 
 ### Added

@@ -1,0 +1,279 @@
+import { posix } from "node:path";
+import { FsExecError, type DirEntry, type FsExecutor } from "./services/fs-executor";
+
+/**
+ * What the Git panel's Discard looks at before it changes anything.
+ *
+ * `git restore` removes whatever sits in the place of a file it writes back,
+ * or in the place of a folder above that file, and says nothing: a file of
+ * the person's own named "docs" is gone once docs/guide.md is restored, and so
+ * is a folder with all its files (ignored ones too) in the place of a tracked
+ * file. `git clean -f` is the opposite: it leaves an untracked folder that is
+ * a repository of its own where it is and exits 0, as if it had removed it.
+ * So the route asks here first and refuses the whole request.
+ */
+export type DiscardRefusal = {
+  reason: "path_in_the_way" | "nested_repository";
+  /** What the refusal is about, as git status writes it: a folder ends with a slash. */
+  paths: string[];
+  /** One sentence for the person; it names the first of the paths. */
+  message: string;
+};
+
+type Kind = DirEntry["kind"];
+
+/**
+ * Whether git has something to write back for this status entry. An entry
+ * that is gone from the index has no content there, and an unmerged one is
+ * refused by git itself before it restores anything.
+ */
+function canBeRestored(rawStatus: string): boolean {
+  return rawStatus[0] !== "D" && rawStatus !== "AA" && !rawStatus.includes("U");
+}
+
+/**
+ * The status entries a discard acts on. A requested path that is exactly an
+ * untracked file or link means "remove this one": git also lists the tracked
+ * entries below that path (docs/guide.md for a file named docs that sits in
+ * the folder's place), but nobody asked to restore those. They stay only when
+ * another requested path names them or a folder above them. A path that
+ * cannot be compared with the listed ones (an absolute one, or one that leads
+ * out of the top folder) counts as naming everything, so nothing is left out.
+ */
+export function entriesToDiscard<Entry extends { rawStatus: string; path: string }>(
+  requested: string[],
+  entries: Entry[],
+): Entry[] {
+  // Status ends an untracked folder with a slash.
+  const files = new Set(
+    entries
+      .filter(({ rawStatus, path }) => rawStatus === "??" && !path.endsWith("/"))
+      .map(({ path }) => path),
+  );
+  const alone = requested.filter((path) => files.has(path));
+  if (alone.length === 0) return entries;
+  const others = requested
+    .filter((path) => !files.has(path))
+    .map((path) => posix.normalize(path).replace(/\/+$/, ""));
+  // An absolute path of slashes only is "" here.
+  if (others.some((path) => path === "" || /^(\/|\.$|\.\.(\/|$))/.test(path))) {
+    return entries;
+  }
+  return entries.filter(
+    ({ rawStatus, path }) =>
+      rawStatus === "??" ||
+      !alone.some((file) => path.startsWith(`${file}/`)) ||
+      others.some((other) => path === other || path.startsWith(`${other}/`)),
+  );
+}
+
+/**
+ * Looks at the paths of a discard, given from the folder `top` (the
+ * repository's top folder, itself given from the granted folder `root`).
+ * Returns the refusal, or null when nothing is in the way. A look that fails
+ * (no permission, a busy root helper) throws: the caller must not go on then.
+ *
+ * What sits at a place is read from the listing of its folder, because a
+ * listing tells a link from the folder it leads to both directly and through
+ * the root helper; statPath follows a link in one of the two. Folders are
+ * listed from the top down and only below real folders, so no link is ever
+ * followed.
+ *
+ * Some disks keep the spelling of a name but find it under another one too
+ * (upper and lower case, or two Unicode forms of a letter). There a file
+ * "DOCS" is in the way of docs/guide.md although no "docs" is listed. So when
+ * only another spelling is listed, statPath is asked once whether the tracked
+ * one is there. One case is missed: without per-user isolation statPath says
+ * "not there" for a link that leads nowhere, so on such a disk a dead link
+ * under another spelling counts as free.
+ */
+export async function checkDiscard(
+  fx: Pick<FsExecutor, "list" | "statPath">,
+  root: string,
+  top: string,
+  asked: {
+    tracked: Array<{ rawStatus: string; path: string }>;
+    untracked?: string[];
+  },
+): Promise<DiscardRefusal | null> {
+  const fromRoot = (place: string) => [top, place].filter(Boolean).join("/");
+  const listed = new Map<string, Map<string, Kind>>();
+  // The entries of a folder below `top`; none when it is not there.
+  const entriesOf = async (folder: string): Promise<Map<string, Kind>> => {
+    let entries = listed.get(folder);
+    if (!entries) {
+      entries = new Map();
+      try {
+        for (const { name, kind } of await fx.list(root, fromRoot(folder))) {
+          entries.set(name, kind);
+        }
+      } catch (err) {
+        throwUnlessMissing(err);
+      }
+      listed.set(folder, entries);
+    }
+    return entries;
+  };
+
+  // The listed names of a folder by their folded form. Made once per folder,
+  // at the first name that is not listed as it is written, so that many such
+  // names in one large folder cost one pass over its listing, not one each.
+  const foldedOf = new Map<string, Map<string, string[]>>();
+  const spellingsOf = async (folder: string, part: string): Promise<string[]> => {
+    let folded = foldedOf.get(folder);
+    if (!folded) {
+      folded = new Map();
+      for (const name of (await entriesOf(folder)).keys()) {
+        const key = foldName(name);
+        const same = folded.get(key);
+        if (same) same.push(name);
+        else folded.set(key, [name]);
+      }
+      foldedOf.set(folder, folded);
+    }
+    return folded.get(foldName(part)) ?? [];
+  };
+
+  const found = new Map<string, string[]>();
+  // The listed names that `part` in `folder` can mean: itself, otherwise
+  // the other spellings when the disk takes one of them for it.
+  const namesOf = async (folder: string, part: string): Promise<string[]> => {
+    const entries = await entriesOf(folder);
+    if (entries.has(part)) return [part];
+    const place = folder ? `${folder}/${part}` : part;
+    let names = found.get(place);
+    if (!names) {
+      names = await spellingsOf(folder, part);
+      if (names.length > 0) {
+        try {
+          await fx.statPath(root, fromRoot(place));
+        } catch (err) {
+          throwUnlessMissing(err);
+          names = []; // this disk tells the spellings apart
+        }
+      }
+      found.set(place, names);
+    }
+    return names;
+  };
+
+  const blocking = new Map<string, string>();
+  for (const { rawStatus, path } of asked.tracked) {
+    if (!canBeRestored(rawStatus)) continue;
+    const parts = path.split("/").filter(Boolean);
+    // The path so far, as git tracks it and as the disk spells it.
+    let place = "";
+    let onDisk = "";
+    for (const [i, part] of parts.entries()) {
+      const entries = await entriesOf(place);
+      const names = await namesOf(place, part);
+      const spelled = names.map((name) => (onDisk ? `${onDisk}/${name}` : name));
+      place = place ? `${place}/${part}` : part;
+      if (names.length === 0) break; // free: git creates the rest
+      if (names.length > 1) {
+        const either = spelled.map((name) => `"${name}"`).join(" and ");
+        const message = `This disk takes one of ${either} for "${place}", and DeckTerm cannot tell which. Move or delete them, then discard again.`;
+        names.forEach((name, n) =>
+          blocking.set(entries.get(name) === "dir" ? `${spelled[n]}/` : spelled[n], message),
+        );
+        break;
+      }
+      const kind = entries.get(names[0]) as Kind;
+      onDisk = spelled[0];
+      const sameName =
+        names[0] === part
+          ? ""
+          : `: this disk takes "${onDisk}" and "${place}" for the same name`;
+      if (i < parts.length - 1) {
+        if (kind === "dir") continue;
+        blocking.set(
+          onDisk,
+          `"${onDisk}" is ${WHAT_IT_IS[kind]} now, where the folder of "${path}" has to be${sameName}. ${MOVE_IT}`,
+        );
+        break;
+      }
+      // The path itself. A folder there is in the way of a file only when the
+      // status says that the file is gone (D) or became something else (T): a
+      // submodule is rightly a folder and is listed as modified. An empty
+      // folder holds nothing that could be lost. Anything but a folder at
+      // this very path is the change the person discards.
+      if (
+        kind === "dir" &&
+        /[DT]/.test(rawStatus[1] ?? "") &&
+        (await entriesOf(place)).size > 0
+      ) {
+        blocking.set(
+          `${onDisk}/`,
+          `"${onDisk}" is a folder with something in it now, where a file has to be${sameName}. ${MOVE_IT}`,
+        );
+      }
+    }
+  }
+  const [first] = blocking.values();
+  if (first !== undefined) {
+    return {
+      reason: "path_in_the_way",
+      paths: [...blocking.keys()],
+      message: first,
+    };
+  }
+
+  // A .git folder counts as soon as it holds HEAD: its objects and refs may
+  // lie elsewhere, where a file "commondir" in it points. A .git file or link
+  // (a second work tree, a submodule) always counts, a pipe or the like never,
+  // as git sees it. What HEAD or the file say is not read, so a few folders
+  // that git would remove are refused too. A repository deeper in an untracked folder is not looked for: git clean keeps it and
+  // removes what is around it.
+  const nested: string[] = [];
+  for (const path of asked.untracked ?? []) {
+    if (!path.endsWith("/")) continue; // a file
+    const folder = path.slice(0, -1);
+    const dotGit = (await entriesOf(folder)).get(".git");
+    if (dotGit === undefined || dotGit === "other") continue;
+    if (dotGit === "dir" && !(await entriesOf(`${folder}/.git`)).has("HEAD")) continue;
+    nested.push(path);
+  }
+  if (nested.length > 0) {
+    return {
+      reason: "nested_repository",
+      paths: nested,
+      message: `"${nested[0].slice(0, -1)}" is a Git repository of its own, so Discard does not remove it. Delete it in Files if you no longer need it.`,
+    };
+  }
+  return null;
+}
+
+/**
+ * One form for all spellings of a name that some disk may take for the same:
+ * decomposed Unicode letters, characters without a shape of their own left
+ * out, and capitals made from small letters, so that a letter whose
+ * capital is two letters ("ß", "SS") meets them. It may put together more than a disk does,
+ * which costs one question to the disk; a pair it missed would never be asked.
+ */
+function foldName(name: string): string {
+  return name
+    .normalize("NFD")
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+    .toLowerCase()
+    .toUpperCase()
+    .normalize("NFD");
+}
+
+/** Goes on when the place is not there: the root helper's word for it, or the
+ *  system's own. Any other failure means that the look was not possible. */
+function throwUnlessMissing(err: unknown): void {
+  const code = (err as { code?: string } | null)?.code;
+  if (code === "not_found" || code === "ENOENT") return;
+  if (code === "EACCES" || code === "EPERM") {
+    throw new FsExecError("permission", "cannot look at a folder of the discard");
+  }
+  throw err;
+}
+
+const MOVE_IT = "Move or delete it, then discard again.";
+
+const WHAT_IT_IS: Record<Exclude<Kind, "dir">, string> = {
+  file: "a file",
+  symlink: "a symbolic link",
+  other: "a special file",
+};

@@ -752,6 +752,9 @@ const PINNED_VARIABLE_REASONS = [
   // git-readonly.ts GIT_STATE_FOLDER_REASON, answered by every git route
   // (server.ts, gitStateFolderRefusal).
   "git_state_folder",
+  // git-discard-check.ts, answered by the discard route.
+  "path_in_the_way",
+  "nested_repository",
   // The Unix account link routes: reactivate (drift, ineligible:<rule>) and
   // unlink (`reason: failure`).
   "drift",
@@ -774,6 +777,10 @@ const NOT_EXPLAINED_HERE = {
   // The same: "Git is not available in this repository: The folder of this
   // repository holds ...". Checked below to be sentences.
   git_state_folder: "server sentence",
+  // The same: "Discard refused: "docs" is a file now ...". What the page
+  // shows is checked in web/git-error.test.js.
+  path_in_the_way: "server sentence",
+  nested_repository: "server sentence",
   // Test runs only (the Playwright actor namespace).
   e2e_run_actor: "tests only",
   e2e_run_cookie_invalid: "tests only",

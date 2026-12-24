@@ -81,6 +81,13 @@ function resolveFormatGitError() {
   return null;
 }
 
+// One line for a failed answer: the server's error and its reason.
+function failureText(body, status) {
+  const format = resolveFormatGitError();
+  const fallback = `HTTP ${status}`;
+  return format ? format(body, fallback) : body?.error || fallback;
+}
+
 // ── DOM controller ────────────────────────────────────────────────────────────
 
 // Options:
@@ -121,13 +128,24 @@ class GitHistoryViewController {
     this.root = null; // the mounted container element
     this._loaded = false; // true after first successful fetch
     this._loading = false;
-    this._rows = []; // last-fetched historyRows
+    this._loadId = 0; // counts the loads: only the newest one's answer is used
     this._error = null;
+    this._startFolder(null);
+  }
+
+  // Empties the list for `cwd`: rows, expanded commits and their files all
+  // belong to one folder.
+  _startFolder(cwd) {
+    this._listCwd = cwd;
+    this._rows = []; // last-fetched historyRows
     // Repo-scope expand state: a commit row expands to the files it changed
     // (each opens a single-file commit diff). fullHash -> [{status, path}].
     this._expanded = new Set();
     this._commitFiles = new Map();
     this._filesLoading = new Set();
+    // fullHash -> why its file list could not be read. Not kept like a list:
+    // expanding the commit again asks again.
+    this._filesErrors = new Map();
   }
 
   get terminalManager() {
@@ -172,9 +190,14 @@ class GitHistoryViewController {
   // ── Data ─────────────────────────────────────────────────────────────────
 
   async _load() {
-    if (this._loading) return;
     const cwd = this.cwd;
+    // The same folder is being asked already. Another folder starts a load of
+    // its own, and the answer of the one before is dropped when it comes.
+    if (this._loading && cwd === this._listCwd) return;
+    const loadId = ++this._loadId;
+    if (cwd !== this._listCwd) this._startFolder(cwd);
     if (!cwd) {
+      this._loading = false;
       this._error = "No repository context";
       this._render();
       return;
@@ -199,26 +222,30 @@ class GitHistoryViewController {
       const res = await fetchFn(url);
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
+        if (loadId !== this._loadId) return;
         if (body && body.reason === "git_top_changed") this.onGitTopChanged();
         // The server's reason, too (a file history refused from a folder
         // whose top folder cannot be used says what to do instead).
-        const format = resolveFormatGitError();
-        throw new Error(
-          format
-            ? format(body, `HTTP ${res.status}`)
-            : body.error || `HTTP ${res.status}`,
-        );
+        throw new Error(failureText(body, res.status));
       }
       const data = await res.json();
-      this._rows = historyRows(data.commits || []);
+      if (loadId !== this._loadId) return;
+      // An answer without a list says nothing about the history.
+      if (!Array.isArray(data?.commits)) {
+        throw new Error("The server's answer could not be read.");
+      }
+      this._rows = historyRows(data.commits);
       this._loaded = true;
       this._error = null;
     } catch (err) {
+      if (loadId !== this._loadId) return;
       this._error = err instanceof Error ? err.message : String(err);
       this._rows = [];
     } finally {
-      this._loading = false;
-      this._render();
+      if (loadId === this._loadId) {
+        this._loading = false;
+        this._render();
+      }
     }
   }
 
@@ -262,11 +289,15 @@ class GitHistoryViewController {
   }
 
   // The expanded file list for a commit (repo scope). Renders a loading/empty
-  // state until the commit-files fetch resolves; each file opens a single-file
-  // commit diff on click.
+  // state until the commit-files fetch resolves, and the reason when it failed;
+  // each file opens a single-file commit diff on click.
   _fileListHtml(fullHash) {
     if (this._filesLoading.has(fullHash)) {
       return '<div class="ide-history-files"><p class="ide-scm-empty">Loading files…</p></div>';
+    }
+    const error = this._filesErrors.get(fullHash);
+    if (error) {
+      return `<div class="ide-history-files"><p class="ide-history-error ide-scm-empty">${_esc(error)}</p></div>`;
     }
     const files = this._commitFiles.get(fullHash);
     if (!files) return '<div class="ide-history-files"></div>';
@@ -305,7 +336,7 @@ class GitHistoryViewController {
         relPath: fileEl.dataset.path,
         mode: "commit",
         commit: fileEl.dataset.commit,
-        cwd: this.cwd,
+        cwd: this._listCwd,
       });
       return;
     }
@@ -323,7 +354,7 @@ class GitHistoryViewController {
         relPath: this.path,
         mode: "commit",
         commit: fullHash,
-        cwd: this.cwd,
+        cwd: this._listCwd,
       });
       return;
     }
@@ -341,27 +372,35 @@ class GitHistoryViewController {
     this._render();
   }
 
-  // Fetch the files changed in a commit (repo scope expand). Cached per commit.
+  // Fetch the files changed in a commit (repo scope expand). Cached per commit;
+  // a failure is shown and not cached.
   async _loadCommitFiles(fullHash) {
     if (this._filesLoading.has(fullHash)) return;
-    this._filesLoading.add(fullHash);
+    // These belong to the folder shown now. When the folder changes while the
+    // answer is on its way, the list has new ones and this answer goes unseen.
+    const loading = this._filesLoading;
+    const lists = this._commitFiles;
+    const errors = this._filesErrors;
+    loading.add(fullHash);
+    errors.delete(fullHash);
     this._render();
     try {
       const fetchFn = this._fetchImpl;
-      const cwd = this.cwd;
+      const cwd = this._listCwd;
       if (!fetchFn || !cwd) throw new Error("no fetch/cwd");
       const res = await fetchFn(
         `/api/git/commit-files?cwd=${encodeURIComponent(cwd)}&commit=${encodeURIComponent(fullHash)}`,
       );
       const data = await res.json().catch(() => ({}));
-      this._commitFiles.set(
-        fullHash,
-        res.ok && Array.isArray(data.files) ? data.files : [],
-      );
-    } catch {
-      this._commitFiles.set(fullHash, []);
+      if (!res.ok) throw new Error(failureText(data, res.status));
+      if (!Array.isArray(data?.files)) {
+        throw new Error("The server's answer could not be read.");
+      }
+      lists.set(fullHash, data.files);
+    } catch (err) {
+      errors.set(fullHash, err instanceof Error ? err.message : String(err));
     } finally {
-      this._filesLoading.delete(fullHash);
+      loading.delete(fullHash);
       this._render();
     }
   }

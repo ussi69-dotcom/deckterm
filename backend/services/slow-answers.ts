@@ -117,10 +117,11 @@ export const SLOW_ANSWER_SECONDS = {
   // status: then the status call and the two calls that decide the top
   // folder (6 + 3 x 10 = 36, + 5 = 41); diff: two top-folder calls, the
   // diff, a status and a --no-index diff (6 + 5 x 10 = 56, + 5 = 61); log
-  // with a path: 3 calls (41); the others make one call (6 + 10 + 5 = 21).
+  // with a path: two top-folder calls, the log and, when that fails, a status
+  // (6 + 4 x 10 = 46, + 5 = 51); the others make one call (6 + 10 + 5 = 21).
   "GET /api/git/status": GIT_STATE_FOLDER_RULE + 3 * GIT_CALL + MARGIN,
   "GET /api/git/diff": GIT_STATE_FOLDER_RULE + 5 * GIT_CALL + MARGIN,
-  "GET /api/git/log": GIT_STATE_FOLDER_RULE + 3 * GIT_CALL + MARGIN,
+  "GET /api/git/log": GIT_STATE_FOLDER_RULE + 4 * GIT_CALL + MARGIN,
   "GET /api/git/branches": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
   "GET /api/git/show": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
   "GET /api/git/commit-files": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,

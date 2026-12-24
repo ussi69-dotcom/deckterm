@@ -3807,6 +3807,10 @@ class GitManager {
       rightView: "diff", // 'diff' | 'timeline'
       timelineEntries: [],
       timelinePath: null,
+      timelineCwd: null, // the folder the timeline was asked in
+      historyCwd: null, // the folder `commits` belongs to
+      historyLoading: false,
+      historyError: null,
       selectedCommit: null,
       collapsedFolders: new Set(),
       loading: false,
@@ -3817,6 +3821,8 @@ class GitManager {
     // refresh() (stale cwd) must not clobber the state/DOM a newer refresh()
     // already wrote. See refresh() below.
     this._refreshGeneration = 0;
+    // Counts the timeline requests: only the newest one's answer is shown.
+    this._timelineRequest = 0;
     this.init();
   }
 
@@ -4482,6 +4488,17 @@ class GitManager {
     const generation = ++this._refreshGeneration;
     const stale = () => generation !== this._refreshGeneration;
 
+    // The commit list and the file timeline belong to one folder: another
+    // folder starts with empty ones, not with the rows of the one before.
+    if (this.state.historyCwd !== cwd) {
+      this.state.historyCwd = cwd;
+      this.state.commits = [];
+      this.state.historyError = null;
+      this.state.historyLoading = true;
+      this.renderHistory();
+      this.clearTimeline();
+    }
+
     try {
       // Fetch status through the shared, deduping GitStatusStore instead of a
       // raw fetch. refreshStatus() force-refetches + repopulates the cache +
@@ -4544,6 +4561,12 @@ class GitManager {
           this.updateDiffModeUI();
         }
       }
+      if (
+        this.state.rightView === "timeline" &&
+        this.state.timelineCwd !== cwd
+      ) {
+        void this.showTimeline(this.state.selectedPath);
+      }
 
       // Keep explorer git decorations in sync with the panel. The store's
       // refreshStatus() above already repopulated the cache + emitted
@@ -4553,17 +4576,8 @@ class GitManager {
 
       if (stale()) return;
 
-      // Fetch commit history
-      const logRes = await fetch(
-        `/api/git/log?cwd=${encodeURIComponent(cwd)}&limit=30`,
-      );
-      const logData = await logRes.json();
+      await this.loadHistory(cwd, stale);
       if (stale()) return;
-
-      if (!logData.error) {
-        this.state.commits = logData.commits || [];
-        this.renderHistory();
-      }
 
       // Fetch stash list (pop/apply/drop UI lives in #git-stashes)
       const stashRes = await fetch(
@@ -4578,9 +4592,44 @@ class GitManager {
       }
     } catch (err) {
       console.error("Git refresh error:", err);
+      // The history was never asked for: say so instead of loading for ever.
+      if (!stale() && this.state.historyLoading) {
+        this.state.historyLoading = false;
+        this.state.historyError = "Failed to load history";
+        this.renderHistory();
+      }
     } finally {
       if (!stale()) this.state.loading = false;
     }
+  }
+
+  // Asks for the commit list of `cwd` and shows it, or why it could not be
+  // read. An answer that a newer refresh() has overtaken is dropped.
+  async loadHistory(cwd, stale) {
+    let commits = [];
+    let error = null;
+    try {
+      const res = await fetch(
+        `/api/git/log?cwd=${encodeURIComponent(cwd)}&limit=30`,
+      );
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        error = formatGitError(data, "Git log failed");
+      } else if (Array.isArray(data.commits)) {
+        commits = data.commits;
+      } else {
+        // An answer without a list says nothing about the history.
+        error = "The server's answer could not be read.";
+      }
+    } catch (err) {
+      console.error("Git history error:", err);
+      error = "Failed to load history";
+    }
+    if (stale()) return;
+    this.state.commits = commits;
+    this.state.historyError = error;
+    this.state.historyLoading = false;
+    this.renderHistory();
   }
 
   // The status probe failed. A folder outside any repository is a normal
@@ -4597,6 +4646,9 @@ class GitManager {
     this.state.notRepository = notRepository;
     this.state.files = { merge: [], staged: [], changes: [], untracked: [] };
     this.state.commits = [];
+    // The history was not asked for, so it does not claim "No commits".
+    this.state.historyError = notRepository ? null : this.state.error;
+    this.state.historyLoading = false;
     this.state.stashes = [];
     this.state.sync = { upstream: null, ahead: 0, behind: 0 };
     this.state.branches.current = "";
@@ -5513,6 +5565,19 @@ class GitManager {
     });
   }
 
+  // Empties the timeline; an answer still on its way is dropped when it comes.
+  clearTimeline() {
+    this._timelineRequest += 1;
+    this.state.timelineEntries = [];
+    this.state.timelinePath = null;
+    this.state.timelineCwd = null;
+    const container = this.panel.querySelector("#git-timeline");
+    if (container) {
+      container.innerHTML =
+        '<p class="muted centered">Select a file to see its history</p>';
+    }
+  }
+
   // Per-file timeline: lists the commit history of the selected file and lets
   // the user diff any revision against its previous revision (root commit ->
   // empty tree). Reuses renderMergeDiff for the diff itself.
@@ -5525,12 +5590,12 @@ class GitManager {
     const resolvedPath = path || this.state.selectedPath;
 
     if (!resolvedPath) {
-      this.state.timelineEntries = [];
-      this.state.timelinePath = null;
-      container.innerHTML =
-        '<p class="muted centered">Select a file to see its history</p>';
+      this.clearTimeline();
       return;
     }
+    const cwd = this.state.cwd || this.currentCwd;
+    const request = ++this._timelineRequest;
+    this.state.timelineCwd = cwd;
 
     // The status could not tell the top folder: say so in place, ask nothing.
     if (this.state.rootUnknown) {
@@ -5542,14 +5607,21 @@ class GitManager {
 
     container.innerHTML = '<p class="muted centered">Loading history…</p>';
     try {
-      const cwd = this.state.cwd || this.currentCwd;
       const params = new URLSearchParams({ cwd, path: resolvedPath });
       withGitTopParam(params, seenTop);
       const res = await fetch(`/api/git/log?${params.toString()}`);
       const data = await res.json();
+      // Another file or another folder is shown by now.
+      if (request !== this._timelineRequest) return;
       if (data.error) {
         container.innerHTML = `<p class="error">${this.escapeHtml(formatGitError(data, "Git log failed"))}</p>`;
         if (isGitTopChanged(data)) void this.refresh();
+        return;
+      }
+      // An answer without a list says nothing about the file's history.
+      if (!Array.isArray(data.commits)) {
+        container.innerHTML =
+          '<p class="error">The server\'s answer could not be read.</p>';
         return;
       }
       const entries = window.GitTimeline.buildTimelineEntries(data.commits);
@@ -5557,6 +5629,7 @@ class GitManager {
       this.state.timelinePath = resolvedPath;
       this.renderTimeline(resolvedPath);
     } catch (err) {
+      if (request !== this._timelineRequest) return;
       console.error("Timeline error:", err);
       container.innerHTML = '<p class="error">Failed to load history</p>';
     }
@@ -5794,6 +5867,14 @@ class GitManager {
   renderHistory() {
     const container = this.panel.querySelector("#git-history");
 
+    if (this.state.historyLoading) {
+      container.innerHTML = '<p class="muted centered">Loading history…</p>';
+      return;
+    }
+    if (this.state.historyError) {
+      container.innerHTML = `<p class="error">${this.escapeHtml(this.state.historyError)}</p>`;
+      return;
+    }
     if (this.state.commits.length === 0) {
       container.innerHTML = '<p class="muted centered">No commits</p>';
       return;

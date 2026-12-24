@@ -3,7 +3,9 @@
 //
 // The fixture holds only the OSC 7501 escape sequences, in order, of a real
 // pipe-pane log recorded on 12 December 2026 (Claude Code 2.1.346's probe,
-// then two Codex 0.177.1 runs under tmux 3.8). No screen text.
+// then two Codex 0.177.1 runs under tmux 3.8). No screen text. A second
+// fixture holds the sequences of one Codex 0.180.0 session, recorded the same
+// way on 23 December 2026.
 
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -18,6 +20,11 @@ import {
 
 const FIXTURE = readFileSync(
   join(import.meta.dir, "fixtures", "program-status", "codex-0.177.1-session.bin"),
+  "latin1",
+);
+
+const FIXTURE_180 = readFileSync(
+  join(import.meta.dir, "fixtures", "program-status", "codex-0.180.0-session.bin"),
   "latin1",
 );
 
@@ -60,6 +67,26 @@ describe("the real capture", () => {
 
   test("gives both Codex runs in order and ignores Claude's probe", () => {
     expect(parseAll([FIXTURE])).toEqual([...CODEX_RUN, ...CODEX_RUN_2]);
+  });
+
+  // Two prompts, each with an approval that was refused, then /quit. No
+  // update question: 0.180.0 was the newest version that day.
+  test("a Codex 0.180.0 session reports in the same grammar", () => {
+    expect(
+      FIXTURE_180.replace(/\x1b\]7501;[^\x07\x1b]*(?:\x07|\x1b\\)/g, ""),
+    ).toBe("");
+    const turn: ProgramStatusReport[] = [
+      { state: "working", id: "", app: "codex", kind: null },
+      { state: "blocked", id: "", app: "codex", kind: "permission" },
+      { state: "working", id: "", app: "codex", kind: null },
+      { state: "idle", id: "", app: "codex", kind: null },
+    ];
+    expect(parseAll([FIXTURE_180])).toEqual([
+      { state: "idle", id: "", app: "codex", kind: null },
+      ...turn,
+      ...turn,
+      { state: "clear", id: "", app: null, kind: null },
+    ]);
   });
 
   test("Codex's trust prompt from a bare terminal", () => {

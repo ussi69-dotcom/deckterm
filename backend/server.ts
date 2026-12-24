@@ -506,6 +506,7 @@ import { readPushExtraHosts } from "./services/push-endpoint-hosts";
 import {
   holdsStateFolder,
   isReservedStatePath,
+  STATE_FOLDER_OPEN_SUBFOLDER,
   stateFoldersOfGitWorkTree,
 } from "./services/state-folder-guard";
 import {
@@ -650,6 +651,11 @@ import {
   GIT_TOP_UNKNOWN_REASON,
   hardenGitInvocation,
 } from "./git-readonly";
+import {
+  checkDiscard,
+  entriesToDiscard,
+  type DiscardRefusal,
+} from "./git-discard-check";
 import {
   TMUX_REATTACH_BACKOFF_MS,
   planTmuxReattach,
@@ -4709,7 +4715,9 @@ const SEARCH_MAX_STDOUT_BYTES = 2 * 1024 * 1024; // stop reading stdout past 2 M
 // isSecretSearchMatch() check below (which lower-cases and broadens). There is
 // no client flag to disable this; a privileged bypass (if ever introduced)
 // would stay a server-side boolean that is OFF with no client input.
-const SEARCH_SECRET_EXCLUDES = [
+// Exported for the test that keeps every glob in a shape that
+// secretGlobMatchesAFolderOf() understands.
+export const SEARCH_SECRET_EXCLUDES = [
   ".env",
   ".env.*",
   "*.pem",
@@ -5022,6 +5030,182 @@ function createSearchAccumulator(maxResults: number) {
   };
 }
 
+// What grep is given to read when the search root holds DeckTerm's own state
+// folder. Every match in that folder is thrown away afterwards
+// (resolveAllowedPath), but until then it counts against the result, output
+// and time limits, and the terminal logs in it match common words, so they
+// could use up a limit before grep reached a file of the person. grep's
+// --exclude-dir cannot leave out this one folder: below the root it compares
+// only the last name of a path, so it would skip every folder of that name.
+//
+// The bound of the operand list; maxEntries holds for the entries read and
+// for the operands they give. Linux gives arguments and environment
+// together 2 MB with the usual 8 MB stack limit; a quarter of that leaves
+// room for the environment and for the pointer each argument costs. 4000
+// entries is far more than a home folder holds at its top and is listed in a
+// fraction of a second.
+const SEARCH_OPERAND_LIMITS = { maxEntries: 4000, maxBytes: 512 * 1024 };
+
+// The search root as grep's one operand. grep compares the names of
+// --exclude-dir also with the last name of an operand and would skip a root
+// named "build" as a whole, but those names are meant for folders below the
+// place a person searches in. A slash at the end keeps the root from matching;
+// what grep does below it and the paths it prints stay the same.
+function searchRootOperand(root: string): string {
+  return SEARCH_EXCLUDE_DIRS.includes(basename(root)) ? `${root}/` : root;
+}
+
+// Would one of the secret-name globs hide every plain file of this folder
+// when grep is given the file by name? For an operand grep compares a name
+// glob with the whole path and with what follows each slash, and "*" also
+// matches a slash, so a glob that ends in "*" matches as soon as one folder
+// of the path matches it. The shapes handled are "name", "*name", "name*" and
+// "*name*": a star at the start, at the end or at both, and no other
+// wildcard. A glob with a star in the middle ("foo*bar"), a "?" or a bracket
+// would be judged wrongly, so it needs a change here before it is added.
+function secretGlobMatchesAFolderOf(folder: string): boolean {
+  const names = folder.split("/").filter(Boolean);
+  return SEARCH_SECRET_EXCLUDES.some((glob) => {
+    if (!glob.endsWith("*")) return false;
+    const text = glob.replaceAll("*", "");
+    return names.some((name) =>
+      glob.startsWith("*") ? name.includes(text) : name.startsWith(text),
+    );
+  });
+}
+
+// The parts of the state folder that isReservedStatePath does not refuse: the
+// task worktrees, and the allowed roots that lie in it. A search from above
+// returns their matches, so they stay operands. A part inside another one is
+// left out (its files would be read twice), as is one grep would not reach by
+// itself: a link, or a folder below an excluded one.
+async function openPartsOfStateFolder(
+  state: string,
+  allowedRoots: readonly string[],
+): Promise<string[]> {
+  const parts = [
+    join(state, STATE_FOLDER_OPEN_SUBFOLDER),
+    ...allowedRoots.filter((root) => holdsStateFolder(state, [root])),
+  ];
+  const open: string[] = [];
+  for (const part of new Set(parts)) {
+    if (parts.some((other) => holdsStateFolder(other, [part]))) continue;
+    const names = relative(state, part).split("/");
+    if (names.some((name) => SEARCH_EXCLUDE_DIRS.includes(name))) continue;
+    const st = await lstat(part).catch(() => null);
+    if (st?.isDirectory()) open.push(part);
+  }
+  return open;
+}
+
+// The operands of a search from `root` (links resolved): the root alone
+// (searchRootOperand), as long as grep would not read a state folder below
+// it. Otherwise the folders from the root down to the state folder are
+// listed, and every entry becomes an operand but the one that leads on to the
+// state folder; the list is empty when there is no other. grep treats an operand differently from a file it
+// meets below one, so an entry it would have passed over is left out here:
+// - a symbolic link (an operand is followed),
+// - a pipe, socket or device (an operand is read, and a pipe has no end),
+// - an excluded folder (an operand is opened before its name is compared, and
+//   one that cannot be read would end grep with exit code 2).
+// Files with secret-looking names stay in the list: the globs of the main
+// pass hide them and the count pass looks for them.
+//
+// Falls back to the root alone, so that grep reads the state folder and the
+// limits apply to its matches too, when the list is over its bound, when a
+// folder on the way cannot be listed, and when a name glob would hide the
+// plain files of a folder on the way (secretGlobMatchesAFolderOf).
+//
+// One gap stays: an entry that is a plain file when it is looked at here and
+// a link by the time grep reads it is followed by grep; the check of every
+// match afterwards (resolveAllowedPath, and the secret-name rule on the
+// resolved path) still decides what the answer may hold.
+//
+// `stateFolders` and `allowedRoots` have their links resolved. Exported for
+// tests.
+export async function searchOperands(
+  root: string,
+  stateFolders: readonly string[],
+  allowedRoots: readonly string[],
+  limits: { maxEntries: number; maxBytes: number } = SEARCH_OPERAND_LIMITS,
+): Promise<string[]> {
+  const held = stateFolders.filter((state) => {
+    if (!holdsStateFolder(root, [state])) return false;
+    // An administrator who names the folder as a root asked for its files.
+    if (allowedRoots.includes(state)) return false;
+    // Below an excluded folder grep never gets to the state folder.
+    const names = relative(root, state).split("/");
+    return !names.some((name) => SEARCH_EXCLUDE_DIRS.includes(name));
+  });
+  const rootAlone = [searchRootOperand(root)];
+  if (held.length === 0) return rootAlone;
+
+  const operands: string[] = [];
+  let entries = 0;
+  let bytes = 0;
+  const folders = [root]; // grows by the next folder on the way
+  try {
+    for (const folder of folders) {
+      const filesHidden = secretGlobMatchesAFolderOf(folder);
+      for await (const entry of await opendir(folder)) {
+        entries += 1;
+        if (entries > limits.maxEntries) return rootAlone;
+        const path = join(folder, entry.name);
+        let st;
+        try {
+          st = await lstat(path);
+        } catch (err) {
+          // Gone since the listing, or a name that is not UTF-8 text (its
+          // matches have no usable path in the answer either).
+          if ((err as { code?: string }).code === "ENOENT") continue;
+          throw err;
+        }
+        let add: string[] = [];
+        if (st.isFile()) {
+          if (filesHidden) return rootAlone;
+          add = [path];
+        } else if (
+          st.isDirectory() &&
+          !SEARCH_EXCLUDE_DIRS.includes(entry.name)
+        ) {
+          if (held.includes(path)) {
+            add = await openPartsOfStateFolder(path, allowedRoots);
+          } else if (holdsStateFolder(path, held)) {
+            folders.push(path);
+          } else {
+            add = [path];
+          }
+        }
+        for (const operand of add) {
+          operands.push(operand);
+          bytes += Buffer.byteLength(operand) + 1;
+        }
+        // Counted again: the state folder is one entry and can give more than
+        // one operand.
+        if (operands.length > limits.maxEntries || bytes > limits.maxBytes) {
+          return rootAlone;
+        }
+      }
+    }
+  } catch {
+    return rootAlone;
+  }
+  return operands;
+}
+
+// searchOperands() with the state folder and the allowed roots of this server.
+async function currentSearchOperands(root: string): Promise<string[]> {
+  const stateFolders = new Set<string>();
+  for (const folder of await getStateFolderPaths()) {
+    try {
+      stateFolders.add(await realpath(folder));
+    } catch {
+      // Not there: nothing in it to leave out.
+    }
+  }
+  return searchOperands(root, [...stateFolders], await getAllowedRealRoots());
+}
+
 async function runScopedSearch(opts: {
   ownerId: string;
   root: string;
@@ -5060,6 +5244,43 @@ async function runScopedSearch(opts: {
     // before it registers (it compares the map entry with its own).
     inFlightSearches.delete(ownerId);
   }
+  // Registered before the folders are listed, so that a newer search that
+  // arrives meanwhile stops this one and not the other way round.
+  const procs: ReturnType<typeof Bun.spawn>[] = [];
+  inFlightSearches.set(ownerId, procs);
+  const unregister = () => {
+    if (inFlightSearches.get(ownerId) === procs) {
+      inFlightSearches.delete(ownerId);
+    }
+  };
+
+  let operands: string[];
+  try {
+    operands = await currentSearchOperands(root);
+  } catch {
+    operands = [searchRootOperand(root)];
+  }
+  const stoppedBeforeStart = inFlightSearches.get(ownerId) !== procs;
+  if (stoppedBeforeStart || operands.length === 0) {
+    // A newer search came meanwhile, or there is nothing to read: grep
+    // without an operand would read its working folder, which is the root. A
+    // pattern grep refuses is still told.
+    unregister();
+    return {
+      matches: [],
+      truncated: stoppedBeforeStart,
+      superseded: stoppedBeforeStart,
+      secretFilesLeftOut: 0,
+      secretCountComplete: !stoppedBeforeStart,
+      cutShort: stoppedBeforeStart,
+      invalidPattern: stoppedBeforeStart
+        ? null
+        : await grepPatternRefusal(query, regex),
+    };
+  }
+  // With one plain file as its only operand grep prints no file name, which
+  // the parser needs; -H always prints it. (-l prints names anyway.)
+  const nameArgs = operands.length === 1 && operands[0] === root ? [] : ["-H"];
 
   const excludeArgs: string[] = [];
   for (const glob of SEARCH_SECRET_EXCLUDES)
@@ -5076,12 +5297,13 @@ async function runScopedSearch(opts: {
   const args = [
     GREP_BINARY,
     "-rnIZ",
+    ...nameArgs,
     regex ? "-E" : "-F",
     ...excludeArgs,
     ...excludeDirArgs,
     "-e",
     query,
-    root,
+    ...operands,
   ];
   // Names-only count pass: the same match-deciding options (recursion without
   // following symlinks, binary skip, -F/-E, the excluded directories, the
@@ -5096,7 +5318,7 @@ async function runScopedSearch(opts: {
     ...excludeDirArgs,
     "-e",
     query,
-    root,
+    ...operands,
   ];
 
   const spawnOptions = {
@@ -5115,10 +5337,15 @@ async function runScopedSearch(opts: {
   // a full pipe, and is not parsed: it names files (also with line breaks)
   // and the searched folder. A refused pattern is told by grepPatternRefusal()
   // instead. The count pass keeps ignoring its own.
-  const proc = Bun.spawn(args, { ...spawnOptions, stderr: "pipe" as const });
+  let proc;
+  try {
+    proc = Bun.spawn(args, { ...spawnOptions, stderr: "pipe" as const });
+  } catch (err) {
+    unregister();
+    throw err;
+  }
   const mainStderr = readBoundedStderr(proc);
-  const procs: ReturnType<typeof Bun.spawn>[] = [proc];
-  inFlightSearches.set(ownerId, procs);
+  procs.push(proc);
 
   let truncated = false;
   let mainDone = false;
@@ -5309,9 +5536,7 @@ async function runScopedSearch(opts: {
       }
     }
     await Promise.all(procs.map((p) => p.exited.catch(() => undefined)));
-    if (inFlightSearches.get(ownerId) === procs) {
-      inFlightSearches.delete(ownerId);
-    }
+    unregister();
   }
 }
 
@@ -5877,6 +6102,73 @@ export function parseGitStatusPorcelainZ(output: string): {
     entries.push({ rawStatus, path, ...(oldPath ? { oldPath } : {}) });
   }
   return { header, entries };
+}
+
+const GIT_NAME_ESCAPES: Readonly<Record<string, number>> = Object.freeze({
+  a: 0x07,
+  b: 0x08,
+  t: 0x09,
+  n: 0x0a,
+  v: 0x0b,
+  f: 0x0c,
+  r: 0x0d,
+  '"': 0x22,
+  "\\": 0x5c,
+});
+
+// Reads one file name as git prints it in a listing without -z. A name with a
+// control character, a double quote, a backslash or (core.quotePath, on by
+// default) a non-ASCII byte is printed in double quotes, with C escapes and
+// three-digit octal bytes; any other name is printed as it is. Returns the
+// real name, or null for a quoted name that cannot be read back exactly:
+// bytes that are not valid UTF-8, a broken escape, quotes that do not close.
+export function readGitPrintedName(field: string): string | null {
+  if (!field.startsWith('"')) return field;
+  if (field.length < 2 || !field.endsWith('"')) return null;
+  const inner = field.slice(1, -1);
+  // Every part of the quoted text is an escape or a run of plain characters.
+  const part = /\\([abtnvfr"\\]|[0-3][0-7]{2})|[^"\\]+/y;
+  const bytes: Uint8Array[] = [];
+  while (part.lastIndex < inner.length) {
+    const match = part.exec(inner);
+    if (!match) return null;
+    const escape = match[1];
+    bytes.push(
+      escape === undefined
+        ? new TextEncoder().encode(match[0])
+        : Uint8Array.of(GIT_NAME_ESCAPES[escape] ?? Number.parseInt(escape, 8)),
+    );
+  }
+  try {
+    // ignoreBOM keeps a byte order mark, which belongs to the name.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      Buffer.concat(bytes),
+    );
+  } catch {
+    return null;
+  }
+}
+
+// Parses the --name-status lines of git diff-tree: "<STATUS>\t<path>", for a
+// rename or copy "R100\t<old>\t<new>", of which the new name is taken. A tab
+// inside a name is always escaped, so the tabs in a line only separate its
+// fields. A name that cannot be told exactly is left out rather than returned
+// as a wrong path, as parseGitStatusPorcelainZ does; U+FFFD in the line itself
+// is such a name too (git printed its bytes unquoted and they were decoded
+// lossily).
+export function parseGitNameStatus(
+  output: string,
+): Array<{ status: string; path: string }> {
+  const files: Array<{ status: string; path: string }> = [];
+  for (const line of output.split("\n")) {
+    const fields = line.split("\t");
+    const status = fields[0].charAt(0);
+    const field = status === "R" || status === "C" ? fields[2] : fields[1];
+    if (!status || !field || field.includes("\uFFFD")) continue;
+    const path = readGitPrintedName(field);
+    if (path) files.push({ status, path });
+  }
+  return files;
 }
 
 export function classifyGitStatusFailure(exitCode: number, stderr: string) {
@@ -17998,6 +18290,20 @@ export function createWebApp(
     return runGit(at, args, undefined, GIT_PROBE_ENV);
   }
 
+  // Whether git says that the current branch has no commit yet. Asked through
+  // the header of the porcelain status, which git never translates and which
+  // the root helper allows. A branch that is there but damaged gets another
+  // header or a failed status, and so reads as false.
+  async function gitHasNoCommitYet(git: GitCwd): Promise<boolean> {
+    const status = await runGit(
+      git,
+      ["status", "--porcelain", "-b"],
+      undefined,
+      GIT_PROBE_ENV,
+    );
+    return status.ok && status.output.startsWith("## No commits yet on ");
+  }
+
   // The optional top folder a path call names (`gitTop`, see gitCwdAtTop):
   // absent or null is "not given"; any other value but a string is refused.
   function readSeenGitTop(
@@ -19225,7 +19531,9 @@ export function createWebApp(
       return c.json(g.body, { status: g.status as any });
     }
 
-    if (path && (path.startsWith("/") || path.includes(".."))) {
+    // Only ".." as a whole part leads out of a folder; "a..b.txt" and
+    // "[...slug].tsx" are ordinary names.
+    if (path && (path.startsWith("/") || path.split("/").includes(".."))) {
       return c.json({ error: "Invalid path" }, 400);
     }
     // After the input check, before the first git call: its git calls may
@@ -19253,7 +19561,16 @@ export function createWebApp(
         "--",
       ];
       if (path) args.push(...gitPathspecs(g.git.ctx.kind, [path]));
-      const { output } = await runGit(g.git, args);
+      const { ok, output, stderr } = await runGit(g.git, args);
+      if (!ok) {
+        // git log fails in a repository that has no commit yet; that is an
+        // empty history. Any other failure is answered as one.
+        if (await gitHasNoCommitYet(g.git)) return c.json({ commits: [], cwd });
+        return c.json(
+          { error: "Git log failed", message: stderr.trim() || "git failed" },
+          400,
+        );
+      }
 
       const commits = output
         .trim()
@@ -19327,20 +19644,9 @@ export function createWebApp(
         400,
       );
     }
-    // Lines are "<STATUS>\t<path>" (renames/copies: "R100\t<old>\t<new>").
-    const files = res.output
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => {
-        const parts = line.split("\t");
-        const status = (parts[0] || "").charAt(0);
-        // For renames/copies the destination path is the LAST tab field.
-        const path = parts[parts.length - 1] || "";
-        return path ? { status, path } : null;
-      })
-      .filter(Boolean);
-    return c.json({ files, cwd, commit });
+    // Without -z git prints some names in quotes: the root helper allows only
+    // this form of the call, so the names are read back here.
+    return c.json({ files: parseGitNameStatus(res.output), cwd, commit });
   });
 
   // POST /api/git/checkout { cwd, branch }
@@ -19558,10 +19864,35 @@ export function createWebApp(
     const tracked: string[] = [];
     // A rename record contributes only its new path: the old one is gone
     // from the index, so `restore --worktree` would reject it.
-    for (const { rawStatus, path } of parseGitStatusPorcelainZ(status.output)
-      .entries) {
+    // An untracked file asked for by its own path is only removed: the
+    // tracked files that status lists below its name are not touched.
+    const entries = entriesToDiscard(
+      paths,
+      parseGitStatusPorcelainZ(status.output).entries,
+    );
+    for (const { rawStatus, path } of entries) {
       (rawStatus === "??" ? untracked : tracked).push(path);
     }
+    // git restore removes what sits in the way of a file it writes back, so
+    // the route looks first, as the person, and refuses the whole request; an
+    // untracked repository, which git clean would silently keep, is refused too.
+    // Something that appears in the way between this look and git's own work
+    // is still lost.
+    let refusal: DiscardRefusal | null;
+    try {
+      refusal = await checkDiscard(
+        getFsExecutor(g.git.ctx),
+        g.git.root,
+        g.git.reldir,
+        {
+          tracked: entries.filter(({ rawStatus }) => rawStatus !== "??"),
+          untracked,
+        },
+      );
+    } catch (err) {
+      return fsErrorResponse(c, err, "Discard refused");
+    }
+    if (refusal) return c.json({ error: "Discard refused", ...refusal }, 409);
     // The counts come from the status read above, before anything changes.
     const discardChange = await beginPanelChange(c, "git.discard", g.rootId, {
       tracked: tracked.length,
