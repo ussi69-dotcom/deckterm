@@ -153,6 +153,11 @@ function setup(cards: number[] = []) {
         { memoryUsedBytes: free === null ? null : (100 - free) * GIB, memoryTotalBytes: 100 * GIB },
         expected,
       ),
+    /** A list of the holders as it comes; null: it could not be read. */
+    holders: (ms: number, list: HostHolder[] | null) => {
+      const atMs = set(ms);
+      current.watch.takeHolders(list && { atMs, list });
+    },
     volumes: (ms: number, ...list: HostVolume[]) => current.watch.takeVolumes(set(ms), list),
     engine: (ms: number, waiting: number | null, out: number | null, holders = [holder()]) =>
       current.watch.takeEngines(set(ms), holders.length === 0 ? [] : [figures(ms, waiting, out)], holders),
@@ -339,6 +344,226 @@ describe("a card that is gone", () => {
     expect(h.query().concerns).toEqual([
       expect.objectContaining({ kind: "card-hot", endedAtS: S0 + 20, endedUnseen: true }),
     ]);
+  });
+});
+
+describe("a card that reads busy while nothing holds it", () => {
+  const MIB = 1024 ** 2;
+  /** Fully busy, no memory in use, the power of a card that works. */
+  const busy = (over: Partial<GpuReading> = {}, index = 0): GpuReading => ({
+    ...card(index, 40, 50),
+    utilPercent: 100,
+    memoryUsedBytes: 3 * MIB,
+    powerW: 210,
+    ...over,
+  });
+  const holdsCard = (index: number) => holder({ cards: [{ index, memoryUsedBytes: 10 * GIB, processes: 1 }] });
+  /** An answer of the reader every 5 s, both ends included, and every 15 s a list before it; undefined: no list comes. */
+  const pass = (h: ReturnType<typeof setup>, fromMs: number, toMs: number, gpu: GpuReading, list?: HostHolder[] | null) => {
+    for (let ms = fromMs; ms <= toMs; ms += EVERY) {
+      if (list !== undefined && (ms - fromMs) % LISTS === 0) h.holders(ms, list);
+      h.cards(ms, gpu);
+    }
+  };
+
+  test("begins after a minute of such answers, also when the watch starts into it, and tells since the first", () => {
+    const h = setup();
+    // Nobody was ever seen on it.
+    pass(h, 0, 55_000, busy(), []);
+    expect(h.kinds()).toEqual([]);
+    h.holders(60_000, []);
+    h.cards(60_000, busy());
+    expect(h.now()).toEqual([
+      {
+        id: expect.any(String),
+        kind: "card-unheld",
+        subject: { card: 0 },
+        beganAtS: S0,
+        endedAtS: null,
+        endedUnseen: false,
+        figure: 210,
+      },
+    ]);
+    expect(h.store().openConcerns()).toEqual(h.now());
+  });
+
+  test("a minute is not enough without three answers", () => {
+    const rules = createWatchRules({ intervalMs: MINUTE, holdersEveryMs: MINUTE });
+    const answer = (ms: number) => {
+      rules.holders({ atMs: T0 + ms, list: [] });
+      return rules.cards(T0 + ms, [busy()], []).map(({ kind }) => kind);
+    };
+    expect([answer(0), answer(MINUTE), answer(2 * MINUTE)]).toEqual([[], [], ["card-unheld"]]);
+  });
+
+  test("one answer in between begins the minute anew", () => {
+    const h = setup();
+    pass(h, 0, 40_000, busy(), []);
+    h.cards(45_000, busy({ utilPercent: 89 }));
+    pass(h, 50_000, 105_000, busy(), []);
+    expect(h.kinds()).toEqual([]);
+    pass(h, 110_000, 110_000, busy(), []);
+    expect(h.now()).toEqual([expect.objectContaining({ kind: "card-unheld", beganAtS: S0 + 50 })]);
+  });
+
+  test("never while the holders are not known: no list, one that could not be read, one that is too old", () => {
+    const none = setup();
+    pass(none, 0, 5 * MINUTE, busy());
+    expect(none.kinds()).toEqual([]);
+
+    // The last list named nobody, and that is no longer true.
+    const failed = setup();
+    pass(failed, 0, 40_000, busy(), []);
+    pass(failed, 45_000, 5 * MINUTE, busy(), null);
+    expect(failed.kinds()).toEqual([]);
+
+    const old = setup();
+    old.holders(0, []);
+    pass(old, 0, 5 * MINUTE, busy());
+    expect(old.kinds()).toEqual([]);
+
+    // A clock that was set back: the list seems to come from later.
+    const later = setup();
+    later.holders(10 * MINUTE, []);
+    pass(later, 0, 5 * MINUTE, busy());
+    expect(later.kinds()).toEqual([]);
+  });
+
+  test("never with more memory in use than a card that nobody uses has, or when that or the busy share is not known", () => {
+    const after = (over: Partial<GpuReading>) => {
+      const h = setup();
+      pass(h, 0, 2 * MINUTE, busy(over), []);
+      return h.kinds();
+    };
+    expect(after({ memoryUsedBytes: 256 * MIB })).toEqual(["card-unheld"]);
+    expect(after({ memoryUsedBytes: 256 * MIB + 1 })).toEqual([]);
+    expect(after({ memoryUsedBytes: null })).toEqual([]);
+    expect(after({ utilPercent: null })).toEqual([]);
+    expect(after({ utilPercent: 90 })).toEqual(["card-unheld"]);
+    expect(after({ utilPercent: 89 })).toEqual([]);
+  });
+
+  test("never while somebody is listed on the card; a holder of another card does not count", () => {
+    const own = setup();
+    pass(own, 0, 2 * MINUTE, busy(), [holdsCard(0)]);
+    expect(own.kinds()).toEqual([]);
+    const other = setup();
+    pass(other, 0, 2 * MINUTE, busy(), [holdsCard(1)]);
+    expect(other.now()).toEqual([expect.objectContaining({ kind: "card-unheld", subject: { card: 0 } })]);
+  });
+
+  test.each([
+    ["a holder that appears", busy(), [holdsCard(0)]],
+    ["memory in use", busy({ memoryUsedBytes: 10 * GIB }), []],
+  ])("%s ends it with the third answer", (_, gpu, list) => {
+    const h = setup();
+    pass(h, 0, 70_000, busy(), []);
+    pass(h, 75_000, 80_000, gpu, list);
+    expect(h.kinds()).toEqual(["card-unheld"]);
+    h.cards(85_000, gpu);
+    expect(h.kinds()).toEqual([]);
+    expect(h.query().concerns).toEqual([
+      expect.objectContaining({ kind: "card-unheld", beganAtS: S0, endedAtS: S0 + 75, endedUnseen: false }),
+    ]);
+  });
+
+  test.each([
+    ["with a list that names nobody", []],
+    ["also while the holders are not known", null],
+  ])("less than half busy for three answers ends it, %s; between the two rules it holds", (_, list) => {
+    const h = setup();
+    pass(h, 0, 70_000, busy(), []);
+    const [begun] = h.now();
+    expect(h.kinds()).toEqual(["card-unheld"]);
+    pass(h, 75_000, 80_000, busy({ utilPercent: 49 }), list);
+    pass(h, 85_000, 130_000, busy({ utilPercent: 50 }), []);
+    pass(h, 135_000, 140_000, busy({ utilPercent: 49 }), list);
+    expect(h.now()).toEqual([begun!]);
+    h.cards(145_000, busy({ utilPercent: 0 }));
+    expect(h.kinds()).toEqual([]);
+    expect(h.query().concerns).toEqual([
+      expect.objectContaining({ kind: "card-unheld", endedAtS: S0 + 135, endedUnseen: false }),
+    ]);
+  });
+
+  test("what is not known does not end it: no list, no busy share, no memory", () => {
+    const h = setup();
+    pass(h, 0, 60_000, busy(), []);
+    const [begun] = h.now();
+    expect(h.kinds()).toEqual(["card-unheld"]);
+    pass(h, 65_000, 3 * MINUTE, busy(), null);
+    pass(h, 185_000, 4 * MINUTE, busy({ utilPercent: null }), []);
+    pass(h, 245_000, 5 * MINUTE, busy({ memoryUsedBytes: null }), []);
+    pass(h, 305_000, 6 * MINUTE, busy(), []);
+    expect(h.now()).toEqual([begun!]);
+  });
+
+  test("the figure is the highest power while it holds; none where the card does not tell it", () => {
+    const h = setup();
+    [200, 214, 205].forEach((powerW, i) => pass(h, i * 30_000, i * 30_000 + 25_000, busy({ powerW }), []));
+    expect(h.now()[0]).toMatchObject({ kind: "card-unheld", figure: 214 });
+    pass(h, 90_000, 90_000, busy({ powerW: 231.5 }), []);
+    pass(h, 95_000, 95_000, busy({ powerW: null }), []);
+    expect(h.now()[0]).toMatchObject({ figure: 231.5 });
+    const none = setup();
+    pass(none, 0, 60_000, busy({ powerW: null }), []);
+    expect(none.now()[0]).toMatchObject({ kind: "card-unheld", figure: null });
+  });
+
+  test("a card that is told as gone is no longer told as this either", () => {
+    const h = setup();
+    pass(h, 0, 60_000, busy(), []);
+    expect(h.kinds()).toEqual(["card-unheld"]);
+    for (let ms = 65_000; ms <= 75_000; ms += EVERY) h.cards(ms);
+    expect(h.kinds()).toEqual(["card-gone"]);
+    expect(h.query().concerns[0]).toMatchObject({ kind: "card-unheld", endedAtS: S0 + 75, endedUnseen: true });
+  });
+
+  test("nor is one that is given up", () => {
+    const lost = setup([0]);
+    pass(lost, 0, 60_000, busy(), []);
+    expect(lost.kinds()).toEqual(["card-unheld"]);
+    lost.giveUp(7 * 24 * 60 * MINUTE, 0);
+    expect(lost.now()).toEqual([]);
+    expect(lost.query().concerns).toEqual([
+      expect.objectContaining({ kind: "card-unheld", endedAtS: S0 + 7 * 86_400, endedUnseen: true }),
+    ]);
+  });
+
+  test("the minute before it goes with a card that is gone", () => {
+    const h = setup();
+    pass(h, 0, 30_000, busy(), []);
+    h.giveUp(35_000, 0);
+    pass(h, 40_000, 95_000, busy(), []);
+    expect(h.kinds()).toEqual([]);
+  });
+
+  test("over a pause of the reader nobody saw its end, however short the pause", () => {
+    const h = setup();
+    pass(h, 0, 60_000, busy(), []);
+    h.startCards();
+    h.cards(65_000, busy({ utilPercent: 0 }));
+    expect(h.query().concerns).toEqual([
+      expect.objectContaining({ kind: "card-unheld", endedAtS: S0 + 65, endedUnseen: true }),
+    ]);
+  });
+
+  test("the list from before a pause of the reader counts no more after it", () => {
+    const early = setup();
+    pass(early, 0, 45_000, busy(), []);
+    early.startCards();
+    pass(early, 50_000, 60_000, busy());
+    expect(early.kinds()).toEqual([]);
+  });
+
+  test("a restart: one that still holds goes on as the same row", () => {
+    const h = setup([0]);
+    pass(h, 0, 60_000, busy(), []);
+    const [begun] = h.now();
+    expect(h.kinds()).toEqual(["card-unheld"]);
+    h.restart("crash");
+    pass(h, 2 * MINUTE, 3 * MINUTE, busy(), []);
+    expect(h.now()).toEqual([begun!]);
   });
 });
 

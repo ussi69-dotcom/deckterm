@@ -737,6 +737,19 @@ describe("who holds the cards", () => {
     expect(page.all("tile")[2].getAttribute("aria-label")).toContain(", in use, but no process is listed.");
   });
 
+  test("a card that reads busy while nothing holds it: a sentence on top, and its tile says it", async () => {
+    const stuck = gpus.map((gpu, index) => (index === 2 ? { ...gpu, utilPercent: 100, memoryUsedBytes: 0, powerW: 215 } : gpu));
+    const beganAtS = START_MS / 1000 - 240;
+    const unheld = { id: "unheld", kind: "card-unheld", subject: { card: 2 }, beganAtS, endedAtS: null, endedUnseen: false, figure: 231 };
+    const own = { gpus: stuck, holders: { atMs: START_MS, list: [] }, watch: { atMs: START_MS, concerns: [unheld] } };
+    const page = harness({ summaries: [reply(200, answer(own))] });
+    await page.open();
+    expect(page.all("look-item").map(seenText)).toEqual(["GPU 2 reads busy, but nothing holds it: 215 W · for 4 min"]);
+    expect(lines(page)).toEqual(["Free", "Free", "Busy, nothing holds it", "Free"]);
+    expect(page.all("tile-holder")[2].title).toBe("This card reads busy and draws 215 W, but nothing holds it.");
+    expect(page.all("tile")[2].getAttribute("aria-label")).toMatch(/power 215 .*, reads busy, but nothing holds it\./);
+  });
+
   test("a refresh keeps the rows and changes only their text", async () => {
     const later = engine({ cards: [{ index: 0, memoryUsedBytes: 43 * GIB, processes: 1 }, { index: 1, memoryUsedBytes: 40 * GIB, processes: 1 }] });
     const page = harness({ summaries: [held(engine(), script()), held(script(), later)] });

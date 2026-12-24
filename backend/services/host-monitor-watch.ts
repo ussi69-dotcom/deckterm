@@ -21,6 +21,7 @@ import type {
   HostHappening,
   HostHealth,
   HostHolder,
+  HostHolders,
   HostReading,
   HostRun,
   HostTemperature,
@@ -37,6 +38,20 @@ export const WATCH_RULES = {
   "card-hot": { beginMarginC: 5, endMarginC: 8, beginSamples: 3, endSamples: 3 },
   /** Answers of the reader without a card that was there before. */
   "card-gone": { beginSamples: 3, endSamples: 1 },
+  /**
+   * The card reads busy, next to none of its memory is in use, and the newest list of the
+   * holders names none on it. idleBytes: a card that draws a screen is busy without a
+   * listed holder too, but has memory in use. The minute: after a job's end a card is idle
+   * within seconds, and the lists come every 15 s.
+   */
+  "card-unheld": {
+    beginPercent: 90,
+    endPercent: 50,
+    idleBytes: 256 * 1024 * 1024,
+    beginAfterMs: 60_000,
+    beginSamples: 3,
+    endSamples: 3,
+  },
   /** Samples of the server in a row without an answer of the reader; ends with the next answer. */
   "reader-silent": { afterSamples: 6 },
   /** The share "df" shows. A filesystem that is in none of so many answers is no longer followed. */
@@ -98,7 +113,8 @@ const MAX_WAITING = 1_000;
 /**
  * So many samples of the server there are before it is said that nothing needs a look: the
  * most that a rule needs to begin. The rarer reads are not waited for: neither the three of
- * the server's health for "memory-pressure" nor the two minutes for "engine-waiting".
+ * the server's health for "memory-pressure" nor the two minutes for "engine-waiting"; nor
+ * is the minute for "card-unheld".
  */
 const LONGEST_BEGIN = Math.max(...Object.values(WATCH_RULES).map((rule) => ("beginSamples" in rule ? rule.beginSamples : 1)));
 /** So many answers the cards' reader must give before the rules for a card can have begun. */
@@ -203,6 +219,8 @@ export function createWatchRules({
   const held = new Map<string, Held>();
   const pending = new Map<string, Row>();
   const known = new Set(cards);
+  /** The cards that the newest list of the holders names, and its time; null: not known. */
+  let taken: { atMs: number; cards: Set<number> } | null = null;
   /** The samples in a row since which the reader gave no answer. */
   let unanswered: { sinceMs: number; lastMs: number; count: number } | null = null;
   for (const concern of before) {
@@ -279,6 +297,20 @@ export function createWatchRules({
     const { beginMarginC, endMarginC } = WATCH_RULES["card-hot"];
     if (tempMarginC <= beginMarginC) return "bad";
     return tempMarginC > endMarginC ? "good" : "between";
+  }
+
+  /**
+   * One known reading against it is enough for "good"; a list that is too old, or from
+   * later than the answer because the clock was set back, is not known.
+   */
+  function unheldVerdict({ index, utilPercent, memoryUsedBytes }: GpuReading, atMs: number): Verdict {
+    const { beginPercent, endPercent, idleBytes } = WATCH_RULES["card-unheld"];
+    const isFresh = taken !== null && Math.abs(atMs - taken.atMs) <= ROW_INTERVALS * holdersEveryMs;
+    const isHeld = isFresh ? taken!.cards.has(index) : null;
+    if (utilPercent !== null && utilPercent < endPercent) return "good";
+    if (isHeld || (memoryUsedBytes !== null && memoryUsedBytes > idleBytes)) return "good";
+    if (utilPercent === null || memoryUsedBytes === null || isHeld === null) return "unknown";
+    return utilPercent >= beginPercent ? "bad" : "between";
   }
 
   function waitingVerdict({ requestsWaiting, tokensOutPerS }: HostEngineFigures): Verdict {
@@ -358,11 +390,13 @@ export function createWatchRules({
     model: before.model ?? holder.model,
   });
 
-  /** How hot a card is that is not read any more, nobody knows. */
-  function endHot(card: number, atMs: number): HostConcern[] {
-    const hot = keyOf("card-hot", { card });
-    pending.delete(hot);
-    return held.has(hot) ? [end(hot, atMs, true)] : [];
+  /** How hot or how busy a card is that is not read any more, nobody knows. */
+  function endOfCard(card: number, atMs: number): HostConcern[] {
+    return (["card-hot", "card-unheld"] as const).flatMap((kind) => {
+      const key = keyOf(kind, { card });
+      pending.delete(key);
+      return held.has(key) ? [end(key, atMs, true)] : [];
+    });
   }
 
   const ofKind = (kind: HostConcernKind) =>
@@ -389,7 +423,7 @@ export function createWatchRules({
         const gone = keyOf("card-gone", { card });
         pending.delete(gone);
         if (held.has(gone)) changed.push({ ...end(gone, atMs, false), noLongerExpected: true });
-        changed.push(...endHot(card, atMs));
+        changed.push(...endOfCard(card, atMs));
       }
       const here = new Set(gpus.map(({ index }) => index));
       for (const index of here) known.add(index);
@@ -404,10 +438,11 @@ export function createWatchRules({
         });
         if (!gone) continue;
         changed.push(gone);
-        if (gone.endedAtS === null) changed.push(...endHot(card, atMs));
+        if (gone.endedAtS === null) changed.push(...endOfCard(card, atMs));
       }
       for (const gpu of gpus) {
         const { beginSamples, endSamples } = WATCH_RULES["card-hot"];
+        const unheld = WATCH_RULES["card-unheld"];
         changed.push(
           ...observe({
             kind: "card-hot",
@@ -419,9 +454,28 @@ export function createWatchRules({
             beginSamples,
             endSamples,
           }),
+          ...observe({
+            kind: "card-unheld",
+            subject: { card: gpu.index },
+            atMs,
+            verdict: unheldVerdict(gpu, atMs),
+            figure: gpu.powerW,
+            everyMs: intervalMs,
+            beginSamples: unheld.beginSamples,
+            beginAfterMs: unheld.beginAfterMs,
+            endSamples: unheld.endSamples,
+          }),
         );
       }
       return changed;
+    },
+
+    /** Each list as it comes, for the next answers of the cards' reader; null: it could not be read. */
+    holders(newest: HostHolders | null): void {
+      taken = newest && {
+        atMs: newest.atMs,
+        cards: new Set(newest.list.flatMap(({ cards }) => cards.map(({ index }) => index))),
+      };
     },
 
     /**
@@ -429,7 +483,8 @@ export function createWatchRules({
      * since its last answer nobody saw the moment, however short the pause was.
      */
     readerStarts(): void {
-      for (const kind of ["card-hot", "card-gone", "engine-waiting"] as const) {
+      taken = null;
+      for (const kind of ["card-hot", "card-gone", "card-unheld", "engine-waiting"] as const) {
         for (const [, entry] of ofKind(kind)) entry.seenMs = null;
       }
     },
@@ -645,6 +700,12 @@ export type HostWatch = {
   startCards(): void;
   /** readerExpected: is the cards' reader to answer? Not during a pause, and not without cards. */
   takeServer(atMs: number, host: Pick<HostReading, "memoryUsedBytes" | "memoryTotalBytes">, readerExpected: boolean): void;
+  /**
+   * A list of the holders as soon as it comes, whether engines are read or not; null: it
+   * could not be read, so the one before is no longer true. Changes nothing by itself: the
+   * next answer of the cards' reader is judged with it.
+   */
+  takeHolders(holders: HostHolders | null): void;
   takeVolumes(atMs: number, list: HostVolume[]): void;
   /** unanswered: the holders whose engine's page was asked after this list and did not come. */
   takeEngines(atMs: number, figures: HostEngineFigures[], holders: HostHolder[], unanswered?: string[]): void;
@@ -852,6 +913,7 @@ export function createHostWatch({
       cardAnswers = 0;
       cardsMs = -Infinity;
     },
+    takeHolders: (holders) => rules.holders(holders),
     takeVolumes: (atMs, list) => take(atMs, rules.volumes(atMs, list)),
     takeEngines: (atMs, figures, holders, unanswered = []) =>
       take(atMs, rules.engines(atMs, figures, holders, unanswered)),

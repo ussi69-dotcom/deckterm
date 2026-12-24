@@ -263,6 +263,7 @@ const EVENT_COLUMNS = "id, kind, began_at_s AS beganAtS, ended_at_s AS endedAtS,
 const SUBJECTS: Record<HostConcernKind, (subject: any) => HostConcern["subject"] | null> = {
   "card-hot": cardSubject,
   "card-gone": cardSubject,
+  "card-unheld": cardSubject,
   "reader-silent": () => ({}),
   "memory-low": () => ({}),
   "volume-full": (subject) => (isText(subject?.volume) ? { volume: subject.volume } : null),

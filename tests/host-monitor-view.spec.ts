@@ -1829,6 +1829,25 @@ test.describe("the Monitor", () => {
       }
     });
 
+    test("a card that reads busy while nothing holds it: a sentence on top, and its tile says it", async ({ page }) => {
+      const gpus = summary().gpus.map((gpu) => (gpu.index === 1 ? { ...gpu, utilPercent: 100, memoryUsedBytes: 0, powerW: 215 } : gpu));
+      cards = { gpus };
+      holders = { atMs: Date.now(), list: [] };
+      watch = { atMs: Date.now(), concerns: [{ ...exampleConcern(), id: "unheld", kind: "card-unheld", subject: { card: 1 }, figure: 231 }] };
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("1 thing needs a look");
+      const link = surface(page).getByRole("button", { name: "GPU 1 reads busy, but nothing holds it: 215 W · for 4 min" });
+      await expect(link).toBeVisible();
+      const lines = surface(page).locator(".host-monitor-tile-holder");
+      await expect(lines).toHaveText(["No process listed", "Busy, nothing holds it", "Free", "Free"]);
+      await expect(lines.nth(1)).toHaveAttribute("title", "This card reads busy and draws 215 W, but nothing holds it.");
+      // It fits its tile: nothing of it is cut.
+      expect(await lines.nth(1).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+      await link.click();
+      await expect(surface(page).getByRole("group", { name: "Cards", exact: true })).toBeFocused();
+    });
+
     test("opened by a GPU figure while something needs a look: the line is in sight and the part's title below it", async ({ page }) => {
       watch = { atMs: Date.now(), concerns: [exampleConcern()] };
       holders = exampleHolders();

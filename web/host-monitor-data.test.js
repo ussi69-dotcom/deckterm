@@ -36,6 +36,7 @@ import {
   holderRows,
   holderUsage,
   isServerPanel,
+  isUnheld,
   legendFor,
   limitsFor,
   mergeHistories,
@@ -697,6 +698,32 @@ describe("who holds a card, in a tile's line", () => {
     const inUse = { memoryUsedBytes: 44 * GIB, utilPercent: 95 };
     expect(text(holders(holder()), 0, inUse)).toBe("vLLM · example-model-70b");
     expect(text(null, 0, inUse)).toBe("n/a");
+  });
+
+  test("a card that needs a look because it reads busy and nothing holds it: that, and its power in full", () => {
+    const watch = (...concerns) => summary({ watch: { atMs: 1_000_000_000, concerns } });
+    const unheld = { kind: "card-unheld", subject: { card: 2 }, endedAtS: null };
+    const told = (value) => {
+      const own = { memoryUsedBytes: 0, utilPercent: 100, powerW: 214.6, unheld: isUnheld(value, 2) };
+      return holderLine(holders(), 2, own);
+    };
+    expect(told(watch(unheld))).toEqual({
+      text: "Busy, nothing holds it",
+      title: "This card reads busy and draws 215 W, but nothing holds it.",
+      spoken: "reads busy, but nothing holds it",
+    });
+    expect(holderLine(holders(), 2, { utilPercent: 100, powerW: null, unheld: true }).title).toBe("This card reads busy, but nothing holds it.");
+    // Another card, another kind, no answer about it.
+    for (const value of [watch({ ...unheld, subject: { card: 1 } }), watch({ ...unheld, kind: "card-hot" }), watch(), summary({ watch: null }), summary(), null]) {
+      expect(told(value).text).toBe("No process listed");
+    }
+    // A holder that is listed by now, a list that is not known and a missing card come first.
+    const now = { utilPercent: 100, unheld: true };
+    expect(text(holders(holder()), 0, now)).toBe("vLLM · example-model-70b");
+    expect(text(null, 0, now)).toBe("n/a");
+    expect(text(holders(), 0, { ...now, missing: true })).toBe("n/a");
+    // Idle again: the concern holds for two more answers.
+    expect(text(holders(), 0, { ...now, utilPercent: 0 })).toBe("Free");
   });
 
   test("the tile names the model without what stands before its last slash", () => {
@@ -2415,6 +2442,7 @@ describe("the server's health", () => {
       const older = {
         "card-hot": CARDS_PLACE,
         "card-gone": CARDS_PLACE,
+        "card-unheld": CARDS_PLACE,
         "reader-silent": CARDS_PLACE,
         "volume-full": "host.volumes",
         "memory-low": "host.mem",
@@ -2474,7 +2502,7 @@ describe("what needs a look", () => {
 
   test("while it holds the figure is that of now; the worst where that is not known", () => {
     const now = summary({
-      gpus: [card(2, { tempC: 87 })],
+      gpus: [card(2, { tempC: 87, utilPercent: 100, powerW: 214.6 })],
       host: { memoryUsedBytes: 96.4 * GIB, memoryTotalBytes: 100 * GIB },
       volumes: { atMs: 1, list: [{ id: "data", mount: "/data", fillPercent: 92.3, usedBytes: 1, totalBytes: 2 }] },
       engines: [{ holderId: "c:one", port: 8000, requestsWaiting: 12 }],
@@ -2482,6 +2510,7 @@ describe("what needs a look", () => {
     const unknown = summary({ gpus: [card(2, NO_FIGURES)], host: {}, volumes: null, engines: null });
     for (const [each, text, without] of [
       [concern("card-hot", { card: 2 }, 88), "GPU 2 is hot: 87 °C, 3 °C under where it slows down", "GPU 2 is hot: up to 88 °C"],
+      [concern("card-unheld", { card: 2 }, 231), "GPU 2 reads busy, but nothing holds it: 215 W", "GPU 2 reads busy, but nothing holds it: up to 231 W"],
       [concern("volume-full", { volume: "/data" }, 95), "/data is 93 % full", "/data is full: up to 95 %"],
       [concern("memory-low", {}, 2.5), "Memory is nearly used up: 3 % free", "Memory is nearly used up: down to 2 % free"],
       [concern("engine-waiting", { engine }, 20), "vLLM · example-model has 12 requests waiting and writes nothing", "vLLM · example-model has up to 20 requests waiting and writes nothing"],
@@ -2557,6 +2586,8 @@ describe("what needs a look", () => {
     for (const [kind, subject, figure, text] of [
       ["card-hot", { card: 2 }, 88, "GPU 2 was hot: up to 88 °C"],
       ["card-gone", { card: 1 }, null, "GPU 1 was gone"],
+      ["card-unheld", { card: 2 }, 231, "GPU 2 read busy, but nothing held it: up to 231 W"],
+      ["card-unheld", { card: 2 }, null, "GPU 2 read busy, but nothing held it"],
       ["reader-silent", {}, null, "The cards' reader was silent"],
       ["volume-full", { volume: "/data" }, 92.1, "/data was up to 93 % full"],
       ["memory-low", {}, 0.4, "Memory was nearly used up: down to under 1 % free"],

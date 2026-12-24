@@ -27,12 +27,18 @@ end once it is over, and one figure: the worst while it held.
 |---|---|---|---|
 | `card-hot` | the card is within 5 degrees of the temperature at which it slows down, 3 samples in a row | more than 8 degrees below it, 3 samples in a row | highest temperature |
 | `card-gone` | a card the monitor remembers is not in 3 answers of the reader in a row | it is back, or it was last seen 7 days ago | none |
+| `card-unheld` | for 60 seconds and at least 3 samples in a row the card reads at least 90 % busy, has at most 256 MiB of its memory in use, and the newest list of the holders, not older than three of its intervals, names none on it | under 50 % busy, more memory in use, or a holder on it, 3 samples in a row | highest power |
 | `reader-silent` | the cards' reader gave no answer in more than 6 of the server's samples in a row | its next answer | none |
 | `volume-full` | a filesystem is at least 90 % full (the share `df` shows, before its rounding) | below 88 % | highest fill |
 | `memory-low` | less than 5 % of the server's memory is free of use, 3 samples in a row | more than 8 % free, 3 samples in a row | least free share |
 | `engine-waiting` | an engine has requests waiting and writes no token for 2 minutes | it writes, nothing waits, its holder is gone or has another engine or model, or 3 lists in a row have it without an engine or with one that has no page of figures | most requests waiting |
 
 The numbers are in one table in the code, `WATCH_RULES`.
+
+**A card that works while nothing holds it.** The bound on the memory leaves out a card that draws a screen, which is busy without a
+listed holder but has memory in use, and a job that has just begun, whose memory grows before a list names it. The minute is there because a healthy
+card is idle within seconds after a job's end, while the lists come only every 15 seconds. A card can keep reading busy after its last process
+ended, so `card-unheld` states a contradiction between two readings and is no diagnosis: the monitor resets nothing and asks nothing more because of it.
 
 **Why two rules.** A figure at the edge goes back and forth across it. With one threshold every crossing would be an
 event. Between the two rules a concern stays what it is: one that holds goes on, one that does not hold does not begin.

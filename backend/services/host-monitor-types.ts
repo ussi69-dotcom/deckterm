@@ -577,6 +577,8 @@ export type HostConcernKind =
   | "card-hot"
   /** A card that was there before is not in the reader's answers. */
   | "card-gone"
+  /** A card reads busy while no holder is listed on it and next to none of its memory is in use. */
+  | "card-unheld"
   /** The cards' reader gives no answer. */
   | "reader-silent"
   | "volume-full"
@@ -627,9 +629,10 @@ export type HostConcern = {
    */
   noFigures?: "unanswered" | "unknown";
   /**
-   * The worst while it held: the highest temperature (°C), the highest fill (%),
-   * the least free memory (%), the most requests waiting, the most missing devices, the
-   * highest count of uncorrected errors, how many corrected ones were counted meanwhile,
+   * The worst while it held: the highest temperature (°C), the highest power of a card
+   * that nothing holds (W), the highest fill (%), the least free memory (%), the most
+   * requests waiting, the most missing devices, the highest count of
+   * uncorrected errors, how many corrected ones were counted meanwhile,
    * the highest memory pressure (%). Null for a kind without one, for an array of which
    * only "not running" is known, and for corrected errors of which only the time is known.   */
   figure: number | null;

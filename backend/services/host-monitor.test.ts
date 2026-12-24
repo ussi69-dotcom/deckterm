@@ -3331,6 +3331,74 @@ describe("what needs a look", () => {
     });
   });
 
+  describe("a card that reads busy while nothing holds it", () => {
+    const stuck = card(0, { utilPercent: 100, memoryUsedBytes: 3 * 1024 ** 2, powerW: 210 });
+    const holds = (index: number): HostHolder => ({
+      ...{ id: "c:one", kind: "container", container: "one", account: "root", own: false, startedAtS: T0 / 1000 - 60 },
+      ...{ engine: null, model: null, program: "python", settings: [], enginePort: null, enginePage: false },
+      cards: [{ index, memoryUsedBytes: 10 * GIB, processes: 1 }],
+    });
+    /** So many answers of the reader; with every third a list, unless there is none. */
+    const pass = (h: Awaited<ReturnType<typeof start>>, answers: number, list?: HostHolder[] | null) => {
+      for (let i = 0; i < answers; i++) {
+        if (list !== undefined && i % 3 === 0) {
+          h.fake.deliverHolders(list && { atMs: h.clock.deps.now(), list });
+        }
+        h.next(stuck, card(1));
+      }
+    };
+
+    test("the lists reach the rule also where no engine is read; a holder ends it", async () => {
+      const h = await start();
+      pass(h, 12, [holds(1)]);
+      expect(h.kinds()).toEqual([]);
+      pass(h, 1, [holds(1)]);
+      expect(h.summary().watch!.concerns).toEqual([
+        expect.objectContaining({ kind: "card-unheld", subject: { card: 0 }, beganAtS: T0 / 1000 + 5, figure: 210 }),
+      ]);
+      pass(h, 3, [holds(0)]);
+      expect(h.kinds()).toEqual([]);
+      expect(h.monitor.events(3600).concerns).toEqual([
+        expect.objectContaining({ kind: "card-unheld", endedAtS: T0 / 1000 + 70, endedUnseen: false }),
+      ]);
+      await h.monitor.stop();
+    });
+
+    test("without a list, after one that failed, and after a pause the holders are not known", async () => {
+      const none = await start();
+      pass(none, 30);
+      expect(none.kinds()).toEqual([]);
+      await none.monitor.stop();
+
+      const h = await start({ stateDir: join(stateDir, "failed") });
+      pass(h, 9, []);
+      pass(h, 30, null);
+      expect(h.kinds()).toEqual([]);
+      pass(h, 9, []);
+      await h.monitor.setQuiet(true);
+      await h.monitor.setQuiet(false);
+      pass(h, 6);
+      expect(h.kinds()).toEqual([]);
+      pass(h, 13, []);
+      expect(h.kinds()).toEqual(["card-unheld"]);
+      await h.monitor.stop();
+    });
+
+    test("a server without cards closes it as ended unseen", async () => {
+      const before = await start();
+      pass(before, 13, []);
+      expect(before.kinds()).toEqual(["card-unheld"]);
+      await before.monitor.stop();
+      const h = setup();
+      h.clock.advance(120_000);
+      await h.monitor.start();
+      expect(h.monitor.events(3600).concerns).toEqual([
+        expect.objectContaining({ kind: "card-unheld", endedAtS: T0 / 1000 + 120, endedUnseen: true }),
+      ]);
+      await h.monitor.stop();
+    });
+  });
+
   test("a reader that is still silent after a restart is the same silence", async () => {
     const before = await start();
     before.clock.advance(7 * INTERVAL);

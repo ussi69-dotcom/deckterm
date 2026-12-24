@@ -1692,6 +1692,8 @@
           missing: !reported.has(tile.index),
           memoryUsedBytes: reported.get(tile.index)?.memoryUsedBytes,
           utilPercent: reported.get(tile.index)?.utilPercent,
+          powerW: reported.get(tile.index)?.powerW,
+          unheld: data.isUnheld(summary, tile.index),
         });
         write(shown.busy, tile.busy.text);
         write(shown.memory, tile.memory.text);

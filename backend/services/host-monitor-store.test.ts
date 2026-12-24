@@ -1284,6 +1284,25 @@ describe("events", () => {
     store.close();
   });
 
+  test("a card that reads busy while nothing holds it is kept with its card and its power; without a card it is left out", () => {
+    const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    const unheld: HostConcern = {
+      id: "unheld",
+      kind: "card-unheld",
+      subject: { card: 2 },
+      beganAtS: S0 - 300,
+      endedAtS: null,
+      endedUnseen: false,
+      figure: 214.5,
+    };
+    const over: HostConcern = { ...unheld, id: "over", beganAtS: S0 - 900, endedAtS: S0 - 600, figure: null };
+    store.saveEvents({ concerns: [over, unheld, { ...unheld, id: "odd", subject: {} }], happenings: [] });
+    expect(store.openConcerns()).toEqual([unheld]);
+    const { concerns } = store.eventsIn(S0 - 3_600, S0, 100);
+    expect(concerns.sort((a, b) => a.beganAtS - b.beganAtS)).toEqual([over, unheld]);
+    store.close();
+  });
+
   test("a closed concern whose facts are broken text is not told as one whose end was seen: it is left out, the others stay", () => {
     const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
     const silent = (id: string, endedAtS: number): HostConcern => ({

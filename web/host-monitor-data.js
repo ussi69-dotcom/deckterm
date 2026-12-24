@@ -1014,13 +1014,22 @@
   // null when the server does not say. missing: the card is not in the reading,
   // so a list without it does not make it free. memoryUsedBytes, utilPercent:
   // what the card itself reports, or null. The list is read less often than
-  // these figures, so a card they show in use is not called free either.
-  function holderLine(holders, index, { missing = false, memoryUsedBytes = null, utilPercent = null } = {}) {
+  // these figures, so a card they show in use is not called free either. unheld:
+  // the server says that this contradiction has lasted (isUnheld); powerW: for its title.
+  function holderLine(holders, index, { missing = false, memoryUsedBytes = null, utilPercent = null, powerW = null, unheld = false } = {}) {
     if (holders === undefined) return null;
     const own = holdersOf(holders).filter((holder) => cardsHeld(holder).some((held) => held.index === index));
     if (own.length === 0) {
       if (holders === null || missing) {
         return { text: NOT_REPORTED, title: "", spoken: `held by ${NOT_REPORTED}` };
+      }
+      if (unheld && known(utilPercent) > 0) {
+        const draws = known(powerW) === null ? "" : ` and draws ${wattsText(powerW)}`;
+        return {
+          text: "Busy, nothing holds it",
+          title: `This card reads busy${draws}, but nothing holds it.`,
+          spoken: "reads busy, but nothing holds it",
+        };
       }
       if ((known(memoryUsedBytes) ?? 0) >= UNEXPLAINED_MEMORY_BYTES || (known(utilPercent) ?? 0) > 0) {
         return {
@@ -2576,6 +2585,15 @@
     return `GPU ${subject.card} is hot: ${degreesText(temp)}${distance}`;
   }
 
+  function unheldNow({ subject, figure }, summary) {
+    const power = known(cardOf(summary, subject.card)?.powerW);
+    return `GPU ${subject.card} reads busy, but nothing holds it${power === null ? upTo(figure, wattsText) : `: ${wattsText(power)}`}`;
+  }
+
+  // Does the server say of this card that it reads busy while nothing holds it?
+  const isUnheld = (summary, index) =>
+    (summary?.watch?.concerns ?? []).some(({ kind, subject }) => kind === "card-unheld" && subject.card === index);
+
   function fullNow({ subject, figure }, summary) {
     const fill = known(volumesNow(summary).find(({ mount }) => mount === subject.volume)?.fillPercent);
     if (fill !== null) return `${subject.volume} is ${fullText(fill)} full`;
@@ -2679,6 +2697,11 @@
       now: ({ subject }) => `GPU ${subject.card} is gone`,
       past: ({ subject, noLongerExpected }) =>
         `GPU ${subject.card} was gone${noLongerExpected ? " and is no longer expected" : ""}`,
+      panel: CARDS_PLACE,
+    },
+    "card-unheld": {
+      now: unheldNow,
+      past: ({ subject, figure }) => `GPU ${subject.card} read busy, but nothing held it${upTo(figure, wattsText)}`,
       panel: CARDS_PLACE,
     },
     "reader-silent": {
@@ -2886,6 +2909,7 @@
     holderUsage,
     isCardPanel,
     isServerPanel,
+    isUnheld,
     keysFor,
     legendFor,
     limitsFor,

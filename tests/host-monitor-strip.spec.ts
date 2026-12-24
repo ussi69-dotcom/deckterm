@@ -259,6 +259,17 @@ test.describe("GPU group in the toolbar", () => {
     await expect(sign(page, "#host-gpu-stats")).toBeHidden();
   });
 
+  test("a card that reads busy while nothing holds it is a thing that needs a look like any other", async ({ page }) => {
+    const gpus = LIVE.gpus.map((gpu) => (gpu.index === 1 ? { ...gpu, utilPercent: 100, memoryUsedBytes: 0, powerW: 215 } : gpu));
+    const concerns = [{ id: "unheld", kind: "card-unheld", subject: { card: 1 }, figure: 231 }];
+    answer = { json: { ...LIVE, gpus, watch: { atMs: Date.now(), concerns } } };
+    await open(page);
+    await expect(group(page).getByRole("img", { name: "1 thing needs a look" })).toBeVisible();
+    answer = { json: { ...LIVE, watch: watching(0) } };
+    await askAgain(page);
+    await expect(sign(page, "#host-gpu-stats")).toBeHidden();
+  });
+
   test("on a server without cards the sign is on the CPU chip, and comes and goes", async ({ page }) => {
     const alone = { ...LIVE, provider: "none", gpus: [] };
     answer = { json: { ...alone, watch: watching(1) } };

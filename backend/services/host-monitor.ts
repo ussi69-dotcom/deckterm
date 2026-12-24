@@ -1246,6 +1246,7 @@ export function createHostMonitor({
         onHolders: (newest) => {
           if (!current()) return;
           holders = newest;
+          tellWatch((each) => each.takeHolders(newest));
           if (!newest) {
             // Such a list says nothing about any run, and no engine is asked after it.
             reader?.abandon();
@@ -1461,7 +1462,7 @@ export function createHostMonitor({
       ) ?? null;
     // What is not read in this run would hold for ever.
     const unread: HostConcernKind[] = [];
-    if (!provider) unread.push("card-hot", "card-gone", "reader-silent");
+    if (!provider) unread.push("card-hot", "card-gone", "card-unheld", "reader-silent");
     if (!readsEngines && provider?.id !== "synthetic") unread.push("engine-waiting");
     if (health === "off") unread.push(...HEALTH_CONCERNS);
     tellWatch((each) => each.drop(now(), unread));
