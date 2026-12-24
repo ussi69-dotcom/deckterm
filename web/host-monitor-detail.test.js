@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RANGES } from "./host-monitor-data";
-import { cardDetail, findRun, parseAddress, runCase, runDetail, writeAddress } from "./host-monitor-detail";
+import { chartInput, legendFor, panelForSeries, RANGES, tierFor } from "./host-monitor-data";
+import { askDue, cardDetail, findRun, parseAddress, runCase, runDetail, writeAddress } from "./host-monitor-detail";
 
 const GIB = 1024 * 1024 * 1024;
 const REF = "3f9a0c51d2e7";
@@ -852,6 +852,357 @@ describe("the detail of a card", () => {
         empty: "None among the runs that were answered; the server left some out.", rows: [], parts: [], link: LINK,
       });
       expect(notesOf(recent(answer([ended(1)], { truncated: true })))).toEqual([CUT]);
+    });
+  });
+});
+
+describe("figures over time", () => {
+  const DAY_S = 86_400;
+  const OLD_SERVER = "Charts over a run's own time are not here yet: the server answers history only up to now.";
+  const NOTHING = "Nothing was recorded in that time.";
+  const QUARTERS = "Only averages over quarters of an hour are left for that time.";
+  const card = (index, overrides = {}) => ({
+    index, name: "Example GPU 48GB", utilPercent: 0, memoryUsedBytes: 0, memoryTotalBytes: 48 * GIB, powerW: 30, powerLimitW: 300, tempC: 40, tempLimitC: 90, ...overrides,
+  });
+  const holder = (id, cards, overrides = {}) => ({
+    id, kind: "container", container: "7b1e5a90c3d2", account: "root", own: false, startedAtS: TO_S - 3600, engine: "vLLM", model: "example-org/example-model-70b",
+    program: "python3", settings: [], enginePort: null, cards: cards.map((index) => ({ index, memoryUsedBytes: 40 * GIB, processes: 1 })), ...overrides,
+  });
+  const summary = (overrides = {}) => ({
+    enabled: true, provider: "nvidia-smi", quiet: false, quietState: "off", quietSinceMs: null, intervalMs: 5000, atMs: TO_S * 1000, stale: false, error: null,
+    gpus: [card(0), card(1)], totals: {}, host: {}, holders: { atMs: TO_S * 1000, list: [] }, watch: { atMs: TO_S * 1000, concerns: [] }, mayQuiet: true, ...overrides,
+  });
+
+  // What the server answers to one request: a value and its figures for every key; values has
+  // others by their key, null for a line without anything.
+  const answerTo = (ask, values = {}, overrides = {}) => {
+    const toS = Math.min(ask.toS, TO_S);
+    const valueOf = (key) => (values[key] === undefined ? 5 : values[key]);
+    return {
+      t: [ask.fromS, ask.fromS + 60], stepS: 60, fromS: ask.fromS, toS,
+      series: ask.keys.map((key) => ({
+        key, avg: [valueOf(key), null], figures: valueOf(key) === null ? null : { avg: valueOf(key), max: valueOf(key) + 2, coveredS: toS - ask.fromS },
+      })),
+      ...overrides,
+    };
+  };
+  const without = ({ fromS, toS, ...rest }) => rest;
+  const sent = (ask, overrides = {}) => ({ ask, askedAtMs: 0, failed: false, answer: null, ...overrides });
+  // The section once every request of it has the answer that make(ask, place) gives.
+  const answered = (tell, make = (ask) => answerTo(ask)) => tell(new Map(tell(new Map()).asks.map((ask, place) => [ask.id, sent(ask, { answer: make(ask, place) })])));
+  const statesOf = ({ charts }) => charts.map(({ id, state }) => [id, state]);
+
+  describe("over a run's time", () => {
+    const over = (own, { runs = answer([own]), range = RANGE, now = summary() } = {}) => (history) =>
+      sectionOf(runDetail(REF, { runs, range, summary: now, history }), "time");
+    const asks = (own, options) => over(own, options)(new Map()).asks;
+    const spanOf = (own, options) => asks(own, options).map(({ fromS, toS, final }) => [fromS, toS, final])[0];
+
+    test("one request per chart, each with the keys of the run's cards", () => {
+      const section = over(run({ cards: [0, 2] }))(new Map());
+      expect(section).toMatchObject({ id: "time", heading: "Over its time", empty: "", parts: [], rows: [], link: null });
+      expect(section.asks.map(({ keys }) => keys)).toEqual([
+        ["gpu.0.util", "gpu.2.util"], ["gpu.0.mem", "gpu.2.mem"], ["gpu.0.power", "gpu.2.power"], ["gpu.0.temp", "gpu.2.temp"],
+      ]);
+      expect(section.charts.map(({ id, title, keys, ask, state, text }) => [id, title, keys, ask, state, text])).toEqual(
+        [["busy", "GPU busy"], ["mem", "GPU memory"], ["power", "Power"], ["temp", "Temperature"]].map(([id, title], place) => [
+          id, title, section.asks[place].keys, section.asks[place].id, "loading", "Loading",
+        ]),
+      );
+      expect(new Set(section.asks.map(({ id }) => id)).size).toBe(4);
+    });
+
+    test("the tokens only where the engine's port is known", () => {
+      const own = over(run({ enginePort: 8000 }))(new Map());
+      expect(own.charts.at(-1)).toMatchObject({ id: "tokens", title: "Tokens per second", keys: ["engine.8000.out"] });
+      expect(own.asks.at(-1).keys).toEqual(["engine.8000.out"]);
+      for (const enginePort of [null, undefined, 0, 70_000]) {
+        expect(over(run({ enginePort }))(new Map()).charts.map(({ id }) => id)).toEqual(["busy", "mem", "power", "temp"]);
+      }
+    });
+
+    test("without a card and a port there is nothing to ask", () => {
+      expect(over(run({ cards: [] }))(new Map())).toMatchObject({
+        empty: "There are no charts: neither its cards nor its engine's port are known.", asks: [], charts: [],
+      });
+      expect(over(run({ cards: [], enginePort: 8000 }))(new Map()).charts.map(({ id }) => id)).toEqual(["tokens"]);
+    });
+
+    test("a run that ended: the whole minutes from its first to its last sight, once", () => {
+      expect(spanOf(run())).toEqual([at(14, 18), at(14, 24), true]);
+      expect(spanOf(run({ firstSeenS: at(14, 18, 59), lastSeenS: at(14, 24) }))).toEqual([at(14, 18), at(14, 25), true]);
+      // By its last sight, not by when it was found gone.
+      expect(spanOf(run({ lastSeenS: at(14, 21, 5), endedUnseen: true }))).toEqual([at(14, 18), at(14, 22), true]);
+    });
+
+    test("one that is shorter than a minute is still asked for a whole one", () => {
+      expect(spanOf(run({ firstSeenS: at(14, 20, 10), lastSeenS: at(14, 20, 30), endedAtS: at(14, 20, 40) }))).toEqual([at(14, 20), at(14, 21), true]);
+      expect(spanOf(run({ firstSeenS: at(14, 20), lastSeenS: at(14, 20), endedAtS: at(14, 20, 5) }))).toEqual([at(14, 20), at(14, 21), true]);
+      expect(spanOf(run({ firstSeenS: at(14, 20, 50), lastSeenS: at(14, 21, 10), endedAtS: at(14, 21, 20) }))).toEqual([at(14, 20), at(14, 22), true]);
+    });
+
+    test("one that goes on: until the end of this minute, at the pace of a range of its length, never under a minute", () => {
+      expect(spanOf(run(going))).toEqual([at(14, 18), at(14, 31), false]);
+      // The summary can be newer than the runs.
+      expect(spanOf(run(going), { now: summary({ atMs: at(14, 31, 5) * 1000 }) })).toEqual([at(14, 18), at(14, 32), false]);
+      expect(spanOf(run(going), { now: null })).toEqual([at(14, 18), at(14, 31), false]);
+      for (const [lengthS, refreshMs] of [[600, 60_000], [2 * 3600, 60_000], [3 * DAY_S, 300_000]]) {
+        const [ask] = asks(run({ ...going, firstSeenS: TO_S - lengthS }));
+        expect([lengthS, ask.refreshMs]).toEqual([lengthS, refreshMs]);
+        expect(ask.refreshMs).toBe(Math.max(60_000, tierFor(ask.toS - ask.fromS, 5000).refreshMs));
+      }
+      // A span's answer has steps of a minute at the shortest: a faster sampler asks no more often.
+      expect(asks(run(going), { now: summary({ intervalMs: 2000 }) })[0].refreshMs).toBe(60_000);
+    });
+
+    test("while nobody knows whether it goes on, only until its last sight", () => {
+      const own = run({ ...going, lastSeenS: at(14, 25) });
+      expect(spanOf(own, { runs: answer([own], { unknown: [{ fromS: at(14, 25), toS: TO_S }] }) })).toEqual([at(14, 18), at(14, 26), true]);
+    });
+
+    test("its requests keep their ids while it goes on, and so does what was answered", () => {
+      const later = { range: { ...RANGE, toS: TO_S + 60 }, now: summary({ atMs: (TO_S + 60) * 1000 }) };
+      for (const firstSeenS of [at(14, 18), TO_S - 40 * DAY_S]) {
+        const own = run({ ...going, firstSeenS });
+        const [first, second] = [asks(own), asks(own, later)];
+        expect(second.map(({ id }) => id)).toEqual(first.map(({ id }) => id));
+        expect(second[0].toS).toBe(first[0].toS + 60);
+      }
+      // Another run of the same cards has others.
+      expect(asks(run({ firstSeenS: at(14, 17) }))[0].id).not.toBe(asks(run())[0].id);
+    });
+
+    test("never more than the 30 days that the server takes, which is said", () => {
+      const tell = over(run({ ...going, firstSeenS: TO_S - 40 * DAY_S }));
+      const [ask] = tell(new Map()).asks;
+      expect(ask.toS - ask.fromS).toBe(30 * DAY_S);
+      expect(notesOf(tell(new Map()))).toEqual(["Only the last 30 days are drawn: the history is kept no longer."]);
+      expect(notesOf(over(run(going))(new Map()))).toEqual([]);
+    });
+
+    test("of more than 16 cards the first 16, and how many are not drawn", () => {
+      const many = (count) => over(run({ cards: Array.from({ length: count }, (_, i) => i), enginePort: 8000 }))(new Map());
+      const section = many(17);
+      expect(section.asks.map(({ keys }) => keys.length)).toEqual([16, 16, 16, 16, 1]);
+      expect(section.asks[0].keys.at(-1)).toBe("gpu.15.util");
+      expect(notesOf(section)).toEqual(["1 of its 17 cards is not drawn: a chart has at most 16."]);
+      expect(notesOf(many(19))).toEqual(["3 of its 19 cards are not drawn: a chart has at most 16."]);
+      expect(notesOf(many(16))).toEqual([]);
+    });
+
+    test("a run known from its record alone has no charts, which is said", () => {
+      const section = over(null, { runs: answer([], { recorded: [alone()] }) })(new Map());
+      expect(section).toMatchObject({ empty: "There are no charts: all there is of this run is its record.", asks: [], charts: [], parts: [] });
+    });
+
+    test("an answer is drawn, each chart from its own", () => {
+      const tell = over(run({ enginePort: 8000 }));
+      const section = answered(tell);
+      expect([section.empty, section.parts]).toEqual(["", []]);
+      expect(statesOf(section)).toEqual([["busy", "drawn"], ["mem", "drawn"], ["power", "drawn"], ["temp", "drawn"], ["tokens", "drawn"]]);
+      for (const { keys, text, history } of section.charts) expect([history.series.map(({ key }) => key), text]).toEqual([keys, ""]);
+      // One answer is here, one failed, the others are on their way.
+      const [first, second] = tell(new Map()).asks;
+      const some = tell(new Map([[first.id, sent(first, { answer: answerTo(first) })], [second.id, sent(second, { failed: true })]]));
+      expect(statesOf(some).map(([, state]) => state)).toEqual(["drawn", "failed", "loading", "loading", "loading"]);
+      expect(some.charts[1]).toMatchObject({ text: "The history of that time could not be read. Trying again.", history: null });
+      // What was answered before stays when a later request fails.
+      expect(tell(new Map([[first.id, sent(first, { failed: true, answer: answerTo(first) })]])).charts[0].state).toBe("drawn");
+    });
+
+    test("an older server answers the last hour without its ends: never drawn, and not asked again", () => {
+      const section = answered(over(run(going)), (ask) => without(answerTo(ask)));
+      expect(section).toMatchObject({ empty: OLD_SERVER, parts: [], asks: [], charts: [] });
+      // Also when it is known from the first answer only.
+      const tell = over(run());
+      const [first] = tell(new Map()).asks;
+      expect(tell(new Map([[first.id, sent(first, { answer: without(answerTo(first)) })]]))).toMatchObject({ empty: OLD_SERVER, asks: [], charts: [] });
+    });
+
+    test("only quarters of an hour are left: said once, and only then", () => {
+      const tell = over(run());
+      expect(notesOf(answered(tell, (ask) => answerTo(ask, {}, { stepS: 900 })))).toEqual([QUARTERS]);
+      expect(notesOf(answered(tell))).toEqual([]);
+    });
+
+    test("nothing in any series: one sentence for all, or one in the chart it is about", () => {
+      const nothing = (ask) => answerTo(ask, Object.fromEntries(ask.keys.map((key) => [key, null])));
+      for (const make of [nothing, (ask) => answerTo(ask, {}, { series: [] })]) {
+        const section = answered(over(run(going)), make);
+        expect(section).toMatchObject({ empty: NOTHING, parts: [], charts: [] });
+        // It can still come.
+        expect(section.asks.length).toBe(4);
+      }
+      const { empty, charts } = answered(over(run({ enginePort: 8000 })), (ask, place) => (place === 4 ? nothing(ask) : answerTo(ask)));
+      expect([empty, charts.map(({ text }) => text)]).toEqual(["", ["", "", "", "", NOTHING]]);
+      expect(charts[4]).toMatchObject({ state: "nothing", history: null });
+      // One card of two with a figure is something, and 0 is one.
+      expect(answered(over(run({ cards: [0, 1] })), (ask) => answerTo(ask, { "gpu.0.util": null, "gpu.1.util": 0 })).charts[0].state).toBe("drawn");
+    });
+
+    test("a limit is the one set now, and of the run's own cards", () => {
+      const limits = (gpus, cards) => Object.fromEntries(over(run({ cards, enginePort: 8000 }), { now: summary({ gpus }) })(new Map()).charts.map((chart) => [chart.id, chart.limits]));
+      const other = card(1, { powerLimitW: 250 });
+      expect(limits([card(0), other], [0])).toEqual({
+        busy: [],
+        mem: [{ card: null, value: 48 * GIB, label: "Capacity 48 GiB, the limit set now" }],
+        power: [{ card: null, value: 300, label: "Limit 300 W, the limit set now" }],
+        temp: [{ card: null, value: 90, label: "Slows down at 90 °C, the limit set now" }],
+        tokens: [],
+      });
+      expect(limits([card(0), other], [0, 1]).power).toEqual([
+        { card: 0, value: 300, label: "GPU 0: limit 300 W, the limit set now" }, { card: 1, value: 250, label: "GPU 1: limit 250 W, the limit set now" },
+      ]);
+      expect(limits([card(0, { powerLimitW: null })], [0]).power).toEqual([]);
+      expect(over(run(), { now: null })(new Map()).charts.flatMap((chart) => chart.limits)).toEqual([]);
+    });
+
+    test("what is told of a chart is what the page draws one from, but for the cursor", () => {
+      const now = summary({
+        gpus: [card(0), card(1, { powerLimitW: 250 })],
+        holders: { atMs: TO_S * 1000, list: [holder("c:later", [1], { engine: "Other engine", enginePort: 8000 })] },
+      });
+      const { charts } = answered(over(run({ enginePort: 8000 }), { now }));
+      const inputs = charts.map((chart) => chartInput(panelForSeries(chart.series), chart));
+      expect(inputs.map(({ series }) => series.map(({ key }) => key))).toEqual(charts.map(({ keys }) => keys));
+      expect(inputs[2].limits).toEqual([{ value: 300, label: "" }]);
+      // The engine that has the port now is not the run's.
+      expect(legendFor(panelForSeries("engines.out"), charts[4]).map(({ label }) => label)).toEqual(["vLLM · example-model-70b"]);
+      // The charts of the covered tab have another cursor.
+      expect(new Set(charts.map(({ sync }) => sync))).toEqual(new Set(["host-monitor-detail"]));
+      for (const { syncKey } of inputs) expect(syncKey).not.toBe("host-monitor-detail");
+    });
+  });
+
+  describe("since a card's last release", () => {
+    const released = (overrides = {}) => run({ cards: [1], lastSeenS: at(14, 24), endedAtS: at(14, 24, 10), ...overrides });
+    const told = (runs, now = summary()) => (history) => cardDetail(1, { summary: now, runs, range: RANGE, history });
+    const since = (runs, now) => (history) => sectionOf(told(runs, now)(history), "time");
+    const usual = answer([released()]);
+
+    test("one request for its four lines, from the first whole minute after the release to now", () => {
+      const { sections } = told(usual)(new Map());
+      expect(sections.map(({ id }) => id)).toEqual(["holders", "release", "time", "margins", "runs"]);
+      const section = since(usual)(new Map());
+      expect(section).toMatchObject({ heading: "Since its last release", empty: "", parts: [], rows: [], link: null });
+      expect(section.asks).toEqual([
+        { id: expect.any(String), keys: ["gpu.1.util", "gpu.1.mem", "gpu.1.power", "gpu.1.temp"], fromS: at(14, 25), toS: at(14, 31), final: false, refreshMs: 60_000 },
+      ]);
+      expect(section.charts.map(({ id, keys, ask, state, sync }) => [id, keys, ask, state, sync])).toEqual(
+        [["busy", "util"], ["mem", "mem"], ["power", "power"], ["temp", "temp"]].map(([id, name]) => [
+          id, [`gpu.1.${name}`], section.asks[0].id, "loading", "host-monitor-detail",
+        ]),
+      );
+      expect(section.charts[2].limits).toEqual([{ card: null, value: 300, label: "Limit 300 W, the limit set now" }]);
+      // Released with the beginning of a minute: that one is whole.
+      expect(since(answer([released({ endedAtS: at(14, 24) })]))(new Map()).asks[0].fromS).toBe(at(14, 24));
+    });
+
+    test("the mean and the highest value are the server's, never worked out here", () => {
+      const figures = { "gpu.1.util": [3, 40], "gpu.1.mem": [2 * GIB, 6 * GIB], "gpu.1.power": [31, 95], "gpu.1.temp": [38, 52] };
+      // The points say something else.
+      const make = (ask) => ({
+        ...answerTo(ask),
+        series: ask.keys.map((key) => ({ key, avg: [1, 2], figures: { avg: figures[key][0], max: figures[key][1], coveredS: 300 } })),
+      });
+      const section = answered(since(usual), make);
+      expect(section.parts).toEqual([{
+        heading: "",
+        facts: [
+          { id: "busy", label: "GPU busy", text: "mean 3%, highest 40%", detail: "" },
+          { id: "mem", label: "GPU memory", text: "mean 2 GiB, highest 6 GiB", detail: "" },
+          { id: "power", label: "Power", text: "mean 31 W, highest 95 W", detail: "" },
+          { id: "temp", label: "Temperature", text: "mean 38 °C, highest 52 °C", detail: "" },
+        ],
+        notes: [],
+      }]);
+      expect(section.charts.map(({ state }) => state)).toEqual(Array(4).fill("drawn"));
+    });
+
+    test("figures that are not there are not known, and never 0", () => {
+      const section = answered(since(usual), (ask) => answerTo(ask, { "gpu.1.temp": null }));
+      expect(factsOf(section)).toMatchObject({ busy: "mean 5%, highest 7%", temp: "not known" });
+      expect(statesOf(section).at(-1)).toEqual(["temp", "nothing"]);
+      // Points without figures: they are not worked out from the points.
+      const bare = answered(since(usual), (ask) => {
+        const { series, ...rest } = answerTo(ask);
+        return { ...rest, series: series.map((line) => ({ ...line, figures: null })) };
+      });
+      expect(Object.values(factsOf(bare))).toEqual(Array(4).fill("not known"));
+    });
+
+    test("less than 90 % of the time that was answered: how much was read", () => {
+      const read = (coveredS) => {
+        const section = answered(since(usual), (ask) => {
+          const { series, ...rest } = answerTo(ask);
+          return { ...rest, series: series.map((line, place) => (place === 0 ? { ...line, figures: { ...line.figures, coveredS } } : line)) };
+        });
+        return section.parts[0].facts.map(({ detail }) => detail);
+      };
+      // Asked until 14:31, answered until 14:30: five minutes.
+      expect(read(0.89 * 300)).toEqual(["read for 4 of 5 min", "", "", ""]);
+      expect(read(0.9 * 300)).toEqual(["", "", "", ""]);
+    });
+
+    test("an older server, quarters only, and nothing at all", () => {
+      expect(answered(since(usual), (ask) => without(answerTo(ask)))).toMatchObject({
+        empty: "Its figures since then are not here yet: the server answers history only up to now.", parts: [], asks: [], charts: [],
+      });
+      expect(notesOf(answered(since(usual), (ask) => answerTo(ask, {}, { stepS: 900 })))).toEqual([QUARTERS]);
+      const nothing = answered(since(usual), (ask) => answerTo(ask, Object.fromEntries(ask.keys.map((key) => [key, null]))));
+      expect(nothing).toMatchObject({ empty: NOTHING, parts: [], charts: [] });
+      expect(nothing.asks.length).toBe(1);
+    });
+
+    test("held now, or no release that is known: no such section, and the one before says why", () => {
+      const why = (runs, now) => {
+        const { sections } = told(runs, now)(new Map());
+        return [sections.some(({ id }) => id === "time"), sections.find(({ id }) => id === "release").empty];
+      };
+      expect(why(usual, summary({ holders: { atMs: TO_S * 1000, list: [holder("c:new", [1])] } }))).toEqual([false, "Held now"]);
+      expect(why(answer([]))).toEqual([false, "No release in this range"]);
+      expect(why(usual, summary({ holders: null }))).toEqual([false, "Not known now"]);
+      expect(why(null)).toEqual([false, "Not known now"]);
+      const open = answer([released(), run({ ...going, id: "c:open", cards: [1] })]);
+      expect(why(open)).toEqual([false, "Not known now: a run that held this card has no end yet, and when it let the card go is not told."]);
+      expect(why(usual)).toEqual([true, ""]);
+      // Nor on a page that draws no charts.
+      expect(told(usual)(null).sections.map(({ id }) => id)).toEqual(["holders", "release", "margins", "runs"]);
+    });
+
+    test("in the minute of the release there is nothing to ask for yet", () => {
+      const late = answer([released({ lastSeenS: at(14, 29, 30), endedAtS: at(14, 29, 40) })]);
+      expect(since(late)(new Map())).toMatchObject({ empty: "The first whole minute since then has not begun yet.", asks: [], charts: [] });
+      // Five seconds into the next one.
+      const [ask] = since(late, summary({ atMs: (TO_S + 5) * 1000 }))(new Map()).asks;
+      expect([ask.fromS, ask.toS]).toEqual([TO_S, TO_S + 60]);
+    });
+
+    test("a release that nobody saw counts from when the run was found gone, which is said", () => {
+      const section = since(answer([released({ lastSeenS: at(14, 21), endedUnseen: true })]))(new Map());
+      expect(section.asks[0].fromS).toBe(at(14, 25));
+      expect(notesOf(section)).toEqual(["Nobody saw the release itself: this counts from when the run was found gone."]);
+    });
+  });
+
+  describe("when to ask", () => {
+    const ask = (overrides = {}) => ({ id: "a", keys: ["gpu.0.util"], fromS: at(14, 18), toS: at(14, 24), final: true, refreshMs: 60_000, ...overrides });
+    const due = (wanted, last, afterMs) => askDue(wanted, last && sent(wanted, last), { nowMs: afterMs, intervalMs: 5000 });
+
+    test("what was never asked for at once, and a run that ended only once", () => {
+      expect(due(ask(), undefined, 0)).toBe(true);
+      expect(due(ask(), {}, 3_600_000)).toBe(false);
+    });
+
+    test("a run that goes on at its pace, with half an interval of slack", () => {
+      const open = ask({ final: false });
+      expect([due(open, {}, 57_499), due(open, {}, 57_500)]).toEqual([false, true]);
+    });
+
+    test("once more when a run that went on is over, and again at the pace after a failure", () => {
+      expect(due(ask(), { ask: ask({ final: false }) }, 1)).toBe(true);
+      expect(due(ask(), { ask: ask({ toS: at(14, 23) }) }, 1)).toBe(true);
+      expect([due(ask(), { failed: true }, 1), due(ask(), { failed: true }, 60_000)]).toEqual([false, true]);
     });
   });
 });

@@ -1,5 +1,5 @@
 // The detail of a run and of a card in the Monitor, and the address of what it shows
-// (design: docs/plans/2026-12-24-host-monitor-details-design.md, its first slice), as
+// (design: docs/plans/2026-12-24-host-monitor-details-design.md, both slices), as
 // data. Pure; it touches neither the page nor the browser's history. Every rule about a
 // run, a card or a comparison is one of web/host-monitor-data.js or of
 // web/host-monitor-tabs.js; here is only what a detail says in which order.
@@ -42,6 +42,40 @@
 //     when the server sent none: then it is plain text.
 //   card: { index, label, mark, token }, as data.namedCard() gives it.
 //
+// FIGURES OVER TIME
+//
+// The section "time" of a detail that is given a history has two more fields:
+//   { ..., asks, charts }
+//     asks: [{ id, keys, fromS, toS, final, refreshMs }], the requests to
+//       GET /api/host/history?keys=&fromS=&toS=, at most 16 keys and from one minute to 30
+//       days each. id: stays the same while a run goes on. final: asked for once, as nothing
+//       comes after toS; else again every refreshMs, the pace of a range of that length and
+//       never under a minute, the shortest step of a span's answer.
+//       When to ask is said by askDue(). None when there is nothing to ask for, or no more.
+//     charts: [{ id, ask, series, title, sentence, sync, keys, mode, state, text, history,
+//       summary, runs, limits }], none while empty is said.
+//       id: "busy", "mem", "power", "temp" or "tokens". ask: the id of its request.
+//       series, title, sentence: those of its panel, data.panelForSeries(series).
+//       sync: the group whose charts share one cursor. It is the details' own and has to
+//         replace the syncKey that data.chartInput() gives, which is the other charts'.
+//       state: "drawn", or without a line "loading", "failed" or "nothing"; text says so in
+//         words, "" when drawn.
+//       history: the answer to draw, only when drawn, else null. With keys, mode, summary
+//         and runs it is what data.chartInput() and data.legendFor() take. summary has only
+//         the cards of this chart, so that limits and axis are not those of others.
+//       limits: [{ card, value, label }], label being its name on the page. card: null when
+//         it holds for all cards of the chart; else each is one card's, to be named while
+//         that card is pointed at, as data.limitsFor() does it.
+//   history, as both details take it: a Map from an ask's id to { ask, askedAtMs, failed,
+//     answer }: the request as it was sent last, when, whether that failed, and the newest
+//     answer or null. To be kept while the detail is open, also for an ask that is no longer
+//     listed, and emptied with it. Left out or null, the page draws no charts: a run's
+//     section is then only a sentence and a card has none.
+//
+// askDue(ask, last, { nowMs, intervalMs }) -> whether to send it now.
+//   last: what history has for its id, or undefined. A request that was given up has to be
+//   taken out of history, or it counts as sent.
+//
 // A RUN
 //
 // findRun(answer, ref) -> { run, count }: the run with this reference in an answer for the
@@ -51,7 +85,7 @@
 //   answer: the one that has the run. id: "both", "recorded" or "seen". line: the first
 //   line of the detail. why: for "seen" why no record is known now; for "recorded" that
 //   the run may also be listed as seen, where that can be; else "".
-// runDetail(ref, { runs, range, one, oneRange, failed, figure, references })
+// runDetail(ref, { runs, range, one, oneRange, failed, figure, references, summary, history })
 //   runs: the newest answer for the runs of the chosen range, or null.
 //   range: { rangeS, fromS, toS, old } of it, as data.runBand() is given it.
 //   one: the answer of GET /api/host/run for this very reference, or null while there is
@@ -60,6 +94,8 @@
 //     answer's own.
 //   failed: whether the last request for it could not be answered.
 //   figure, references: what is chosen under Measuring, as data.compareRuns() takes them.
+//   summary: the newest one, or null; for the pace, the limits and the time of now.
+//   history: see above.
 //   -> { state, text, ref, note, key, case, head, sections }
 //   state: "shown", or without a run "loading", "failed" (it could not be read) or
 //     "not-kept" (the server knows none, or could not look at every record; text says which).
@@ -76,7 +112,7 @@
 //
 // A CARD
 //
-// cardDetail(index, { summary, missedPolls, runs, range, told, events, lost })
+// cardDetail(index, { summary, missedPolls, runs, range, told, events, lost, history })
 //   summary: the newest one, or null. missedPolls: as everywhere on this page.
 //   runs, range: as above. events: the newest answer for the events, or null.
 //   told(id): whether runs can know this holder, as data.holderUsage() is given it. The view
@@ -86,6 +122,7 @@
 //     as known.
 //   lost: { gpu, note } of a card that was seen before and is not in the reading, as
 //     overview() is given it, or null.
+//   history: see above.
 //   -> { index, head, sections }
 //   head: { title, name, mark, token, state, text, note }. name: its model or "".
 //     state: "held", "free", "unlisted" (in use with no process listed), "missing" (from
@@ -94,6 +131,9 @@
 //     "holders": rows { key, ref, who, model, memory, running }, memory on this card; ref
 //       is null until the answer for the runs can know the holder and has its run.
 //     "release": one row, the run that was the last to hold the card, or its empty line.
+//     "time": only with a history, and only when "release" has its row; else the empty line
+//       of "release" says why. Its facts "busy", "mem", "power" and "temp" are the server's
+//       mean and highest value since that release, with how much was read as detail.
 //     "margins": the facts "temp", "power" and "mem", each with its distance as detail.
 //     "runs": at most ten rows, the newest first, and the link to all of them.
 
@@ -412,14 +452,187 @@
     });
   }
 
+  // ------------------------------------------------------- figures over time
+
+  // The cursor of the details' charts, apart from that of the Monitor's others.
+  const SYNC_KEY = "host-monitor-detail";
+  const MINUTE_S = 60;
+  const QUARTER_S = 900;
+  // The longest span the server takes, and as long as it keeps anything.
+  const LONGEST_SPAN_S = 30 * 86_400;
+  const USUAL_INTERVAL_MS = 5000;
+  // The charts of the cards, in their order; the tokens stand behind them.
+  const CARD_CHARTS = [
+    { id: "busy", series: "gpus.util" },
+    { id: "mem", series: "gpus.mem" },
+    { id: "power", series: "gpus.power" },
+    { id: "temp", series: "gpus.temp" },
+  ];
+  const TOKENS_CHART = { id: "tokens", series: data.ENGINE_PANEL.series };
+
   const NO_CHARTS = "Charts over a run's own time are not here yet: the server answers history only up to now.";
+  const NO_FIGURES_SINCE = "Its figures since then are not here yet: the server answers history only up to now.";
+  const NO_CHARTS_OF_RECORD = "There are no charts: all there is of this run is its record.";
+  const NOTHING_TO_DRAW = "There are no charts: neither its cards nor its engine's port are known.";
+  const NOTHING_RECORDED = "Nothing was recorded in that time.";
+  const ONLY_QUARTERS = "Only averages over quarters of an hour are left for that time.";
+  const ONLY_30_DAYS = "Only the last 30 days are drawn: the history is kept no longer.";
+  const NOT_BEGUN = "The first whole minute since then has not begun yet.";
+  const FOUND_GONE = "Nobody saw the release itself: this counts from when the run was found gone.";
+
+  const minuteOf = (atS) => Math.floor(atS / MINUTE_S) * MINUTE_S;
+
+  // The newest moment the server has told of. The runs can be older than the summary.
+  const nowOf = (atS, summary) => Math.max(atS, (known(summary?.atMs) ?? 0) / 1000);
+
+  // fromS, toS: whole minutes, at least one. The id has the beginning as it was before the
+  // cut to 30 days, which moves with now.
+  function askOf(keys, { fromS, toS, final }, summary) {
+    const askedFromS = Math.max(fromS, toS - LONGEST_SPAN_S);
+    // The pace of a range of that length, but never under a minute: a span is answered in
+    // steps of a minute at the shortest, so asking more often would bring nothing new.
+    const { refreshMs } = data.tierFor(toS - askedFromS, summary?.intervalMs || USUAL_INTERVAL_MS);
+    return { id: `${fromS} ${keys.join()}`, keys, fromS: askedFromS, toS, final, refreshMs: Math.max(refreshMs, MINUTE_S * 1000) };
+  }
+
+  // Half an interval of slack, as for the other charts: a timer that fires a little early
+  // must not cost a whole interval.
+  function askDue(ask, last, { nowMs, intervalMs }) {
+    if (!last) return true;
+    if (last.failed || !ask.final) return nowMs - last.askedAtMs >= ask.refreshMs - intervalMs / 2;
+    // What was asked for while the run went on can lack its end.
+    return !last.ask.final || last.ask.toS !== ask.toS;
+  }
+
+  // An older server ignores the span and answers the last hour, without its ends.
+  const ignoresSpans = (answer) => known(answer.fromS) === null;
+  const lineIn = (answer, key) => answer.series.find((line) => line.key === key) ?? null;
+
+  function chartState(last, keys) {
+    const answer = last?.answer ?? null;
+    if (answer === null) {
+      return last?.failed
+        ? { state: "failed", text: "The history of that time could not be read. Trying again.", history: null }
+        : { state: "loading", text: "Loading", history: null };
+    }
+    const some = keys.some((key) => (lineIn(answer, key)?.avg ?? []).some((value) => known(value) !== null));
+    return some ? { state: "drawn", text: "", history: answer } : { state: "nothing", text: NOTHING_RECORDED, history: null };
+  }
+
+  // Limits are not recorded: whenever the figures are from, it is the one of now.
+  function limitsNow(panel, summary) {
+    const named = (card) => ({ value, label }) => ({ card, value, label: `${label}, the limit set now` });
+    const shared = data.limitsFor(panel, { summary, mode: "cards" });
+    if (shared.length > 0) return shared.map(named(null));
+    return (summary?.gpus ?? []).flatMap(({ index }) =>
+      data.limitsFor(panel, { summary, mode: "cards", highlighted: index }).map(named(index)),
+    );
+  }
+
+  // summary: with the cards of this chart only.
+  function chartOf({ id, series }, keys, ask, { summary, runs, history }) {
+    const panel = data.panelForSeries(series);
+    return {
+      id, ask: ask.id, series, title: panel.title, sentence: panel.sentence, sync: SYNC_KEY, keys, mode: "cards",
+      ...chartState(history.get(ask.id), keys),
+      summary, runs, limits: limitsNow(panel, summary),
+    };
+  }
+
+  const withCards = (summary, cards) => summary && { ...summary, gpus: (summary.gpus ?? []).filter(({ index }) => cards.includes(index)) };
+
+  const timeSection = (heading, { empty = "", parts = [], asks = [], charts = [] }) => ({
+    ...section("time", heading, { empty, parts }), asks, charts,
+  });
+
+  // The section once it is known what is asked. span: as askOf() takes it. old: what is said
+  // of a server that ignores spans. factsOf(): the facts beside the charts. notes: what is to
+  // be said whatever the answers are.
+  function askedSection(heading, { asks, charts, span, history, old, factsOf = () => [], notes = [] }) {
+    const answers = asks.map(({ id }) => history.get(id)?.answer).filter(Boolean);
+    if (answers.some(ignoresSpans)) return timeSection(heading, { empty: old });
+    if (charts.every(({ state }) => state === "nothing")) return timeSection(heading, { empty: NOTHING_RECORDED, asks });
+    const facts = factsOf();
+    const told = [
+      ...notes,
+      ...(asks.some(({ fromS }) => fromS > span.fromS) ? [ONLY_30_DAYS] : []),
+      ...(answers.some(({ stepS }) => stepS === QUARTER_S) ? [ONLY_QUARTERS] : []),
+    ];
+    return timeSection(heading, { parts: facts.length + told.length > 0 ? [part("", facts, told)] : [], asks, charts });
+  }
+
+  // From the minute of a run's first sight to that of its last one, or of now.
+  function runSpan(run, times, summary) {
+    const going = times.state === "running";
+    const lastS = going ? nowOf(times.toS, summary) : run.lastSeenS;
+    return { fromS: minuteOf(run.firstSeenS), toS: minuteOf(Math.max(lastS, run.firstSeenS)) + MINUTE_S, final: !going };
+  }
+
+  function runTimeSection({ run, times, only }, { summary, history }) {
+    const heading = "Over its time";
+    if (history === null) return section("time", heading, { empty: NO_CHARTS });
+    if (only) return timeSection(heading, { empty: NO_CHARTS_OF_RECORD });
+    // A request has at most so many keys, and each chart is one request.
+    const [cards = []] = data.chunk(run.cards);
+    const runs = { runs: [run] };
+    const keys = data.keysFor({ mode: "cards", cards, ports: data.enginePorts(null, runs) });
+    const drawn = [...CARD_CHARTS, TOKENS_CHART].filter(({ series }) => keys[series].length > 0);
+    if (drawn.length === 0) return timeSection(heading, { empty: NOTHING_TO_DRAW });
+    const span = runSpan(run, times, summary);
+    // Behind the port of a run that is over there can be another engine by now.
+    const own = withCards(summary, cards);
+    const shown = own && span.final ? { ...own, holders: null, engines: null } : own;
+    const asks = drawn.map(({ series }) => askOf(keys[series], span, summary));
+    const charts = drawn.map((chart, place) => chartOf(chart, keys[chart.series], asks[place], { summary: shown, runs, history }));
+    const left = run.cards.length - cards.length;
+    const notes = left > 0 ? [`${left} of its ${run.cards.length} cards ${left === 1 ? "is" : "are"} not drawn: a chart has at most ${cards.length}.`] : [];
+    return askedSection(heading, { asks, charts, span, history, old: NO_CHARTS, notes });
+  }
+
+  // "9 of 13 min" when less than 90 % of the time was read, else "": by the rule for what
+  // the cards of a run did.
+  const partRead = (coveredS, { fromS, toS }) =>
+    data.usageFigures({ firstSeenS: fromS, startedAtS: null, usage: { coveredS, lengthS: toS - fromS } }).covered;
+
+  // The mean and the highest value of a line, as the server worked them out.
+  function figuresFact({ id, series, title, keys: [key] }, answer) {
+    const figures = lineIn(answer, key)?.figures ?? null;
+    if (figures === null) return fact(id, title, null);
+    const { format } = data.panelForSeries(series);
+    const read = partRead(figures.coveredS, answer);
+    return fact(id, title, `mean ${format(figures.avg)}, highest ${format(figures.max)}`, read ? `read for ${read}` : "");
+  }
+
+  // released: what lastRelease() gives. null: there is no such section.
+  function cardTimeSection(index, { released: { run, drawn }, summary, history }) {
+    if (history === null || run === null) return null;
+    const heading = "Since its last release";
+    const nowS = nowOf(drawn.toS, summary);
+    // Where nobody saw the end, the card was surely free from when the run was found gone.
+    const fromS = Math.ceil(run.endedAtS / MINUTE_S) * MINUTE_S;
+    if (fromS >= nowS) return timeSection(heading, { empty: NOT_BEGUN });
+    const span = { fromS, toS: minuteOf(nowS) + MINUTE_S, final: false };
+    const keys = data.keysFor({ mode: "cards", cards: [index] });
+    // One request for all four lines.
+    const ask = askOf(CARD_CHARTS.flatMap(({ series }) => keys[series]), span, summary);
+    const own = withCards(summary, [index]);
+    const charts = CARD_CHARTS.map((chart) => chartOf(chart, keys[chart.series], ask, { summary: own, runs: null, history }));
+    const answer = history.get(ask.id)?.answer ?? null;
+    return askedSection(heading, {
+      asks: [ask], charts, span, history, old: NO_FIGURES_SINCE,
+      factsOf: () => (answer === null ? [] : charts.map((chart) => figuresFact(chart, answer))),
+      notes: run.endedUnseen ? [FOUND_GONE] : [],
+    });
+  }
+
+  // -------------------------------------------------------- the run's detail
 
   const NOT_KEPT = "No run with this address is kept here. Runs are kept for up to 30 days after their end.";
   const SAME_ADDRESS = "Another run has the same address; this is the newer one.";
   const NOT_FOUND = "No run with this address was found; not every run record could be read.";
   const withoutRun = (state, text) => ({ state, text, ref: null, note: "", key: null, case: null, head: null, sections: [] });
 
-  function runDetail(ref, { runs = null, range = null, one = null, oneRange = null, failed = false, figure = null, references = new Map() } = {}) {
+  function runDetail(ref, { runs = null, range = null, one = null, oneRange = null, failed = false, figure = null, references = new Map(), summary = null, history = null } = {}) {
     if (!isRef(ref)) return withoutRun("not-kept", NOT_KEPT);
     const listed = findRun(runs, ref);
     // Its run can have another reference than the one that was asked for.
@@ -452,7 +665,7 @@
         variedSection(told),
         againstSection({ ...told, runs, range, figure, references }),
         cardsSection(told),
-        section("time", "Over its time", { empty: NO_CHARTS }),
+        runTimeSection(told, { summary, history }),
       ],
     };
   }
@@ -551,20 +764,27 @@
   }
 
   // The card was released when a run on it ended and no other run held it then. While none
-  // holds it that is the end of the run that ended last.
-  function releaseSection(now, index, { summary, runs, range, events, missedPolls }) {
-    const build = (told) => section("release", "After the last release", told);
-    if (now.state === "held") return build({ empty: "Held now" });
+  // holds it that is the end of the run that ended last. run: that one, or null with the
+  // reason in empty. drawn: the range of the runs.
+  function lastRelease(now, index, { runs, range }) {
+    const none = (empty) => ({ empty, run: null, drawn: null });
+    if (now.state === "held") return none("Held now");
     // Whatever the card's own state: somebody could hold it now.
-    if (!now.holdersKnown || !runs) return build({ empty: NOT_NOW });
+    if (!now.holdersKnown || !runs) return none(NOT_NOW);
     const [last] = runsOn(index, runs);
     // The runs that ended first are the ones a cut answer lacks.
-    if (!last) return build({ empty: runs.truncated ? NONE_ANSWERED : "No release in this range" });
+    if (!last) return none(runs.truncated ? NONE_ANSWERED : "No release in this range");
     // A run keeps every card it ever held, and the lists can be ahead of the runs.
     if (known(last.endedAtS) === null) {
-      return build({ empty: `${NOT_NOW}: a run that held this card has no end yet, and when it let the card go is not told.` });
+      return none(`${NOT_NOW}: a run that held this card has no end yet, and when it let the card go is not told.`);
     }
-    const drawn = rangeOf(runs, range);
+    return { empty: "", run: last, drawn: rangeOf(runs, range) };
+  }
+
+  function releaseSection(now, index, { released, summary, runs, events, missedPolls }) {
+    const build = (told) => section("release", "After the last release", told);
+    const { empty, run: last, drawn } = released;
+    if (last === null) return build({ empty });
     const row = runRow(last, runs, drawn);
     // Of an end that nobody saw it is only known that it came after the last sight.
     const sinceS = last.endedUnseen ? last.lastSeenS : last.endedAtS;
@@ -626,18 +846,26 @@
     return build({ rows, parts: cut ? [part("", [], [cut])] : [] });
   }
 
-  function cardDetail(index, { summary = null, missedPolls = 0, runs = null, range = null, told = () => true, events = null, lost = null } = {}) {
+  function cardDetail(index, { summary = null, missedPolls = 0, runs = null, range = null, told = () => true, events = null, lost = null, history = null } = {}) {
     const now = cardNow(summary, index, { missedPolls });
     const { label, mark, token } = data.namedCard(index);
-    const given = { summary, missedPolls, runs, range, told, events };
+    const released = lastRelease(now, index, { runs, range });
+    const given = { summary, missedPolls, runs, range, told, events, released, history };
+    const time = cardTimeSection(index, given);
     return {
       index,
       head: { title: label, name: now.gpu?.name || lost?.gpu?.name || "", mark, token, state: now.state, text: now.text, note: lost?.note ?? "" },
-      sections: [holdersSection(now, index, given), releaseSection(now, index, given), marginsSection(now, index, given), recentSection(index, given)],
+      sections: [
+        holdersSection(now, index, given),
+        releaseSection(now, index, given),
+        ...(time === null ? [] : [time]),
+        marginsSection(now, index, given),
+        recentSection(index, given),
+      ],
     };
   }
 
-  const HostMonitorDetail = { cardDetail, findRun, parseAddress, runCase, runDetail, writeAddress };
+  const HostMonitorDetail = { askDue, cardDetail, findRun, parseAddress, runCase, runDetail, writeAddress };
 
   if (typeof window !== "undefined") {
     window.HostMonitorDetail = HostMonitorDetail;
