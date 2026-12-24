@@ -23,7 +23,8 @@
 //
 // Where a folder is named, the records that a harness wrote about its runs are read
 // from it (host-monitor-records.ts), also under that switch, and answered beside the
-// runs they belong to. The monitor keeps no copy of them.
+// runs they belong to; one of a run that was never seen is answered by itself. The
+// monitor keeps no copy of them.
 //
 // All readings also go to the watch (host-monitor-watch.ts): what needs a look now,
 // and a record of it and of the runs' beginnings and ends in the same file. It reads
@@ -157,6 +158,8 @@ const PRUNE_MAX_BATCHES = 8;
 const STEADY_FILL_RUNS = 200;
 const STEADY_FILL_BATCH = 5;
 const STEADY_FILL_PAUSE_MS = 50;
+/** The most runs known from their records alone that one answer carries. */
+const MAX_RECORDED = 200;
 const STALE_INTERVALS = 3;
 /** Who holds the cards is asked for at most this often: every time is a query of its own. */
 const HOLDERS_MIN_INTERVAL_MS = 15_000;
@@ -1464,6 +1467,24 @@ export function createHostMonitor({
     tellWatch((each) => each.drop(now(), unread));
   }
 
+  /**
+   * The runs of a range that only a harness's records know of. When it cannot be asked
+   * which containers the monitor saw, none is told: it must not call a run unseen then.
+   */
+  function runsFromRecords(fromS: number, toS: number): Pick<HostRuns, "recorded" | "recordedTruncated"> {
+    const newestFirst =
+      attempt("the runs known from their records alone could not be worked out", () => {
+        const all = recordsReader?.recordedIn(fromS, toS) ?? [];
+        if (!runsRecord || all.length === 0) return [];
+        const seen = runsRecord.containersSeen(all.flatMap(({ container }) => container ?? []));
+        return all.filter(({ container }) => container === null || !seen.has(container));
+      }) ?? [];
+    return {
+      recorded: newestFirst.slice(0, MAX_RECORDED).reverse(),
+      recordedTruncated: newestFirst.length > MAX_RECORDED,
+    };
+  }
+
   return {
     mode,
 
@@ -1577,6 +1598,7 @@ export function createHostMonitor({
         ...answer,
         runs: answer.runs.map((run) => ({ ...run, record: recordsReader?.recordOf(run) ?? null })),
         records: readsRecords ? (recordsReader?.state() ?? { readAtS: null, incomplete: false }) : null,
+        ...runsFromRecords(answer.fromS, answer.toS),
       };
     },
 

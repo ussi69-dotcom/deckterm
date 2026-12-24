@@ -102,6 +102,11 @@ export type HostMonitorStore = {
   /** Is there a row of this holder that began in this second? */
   hasRun(id: string, firstSeenS: number): boolean;
   /**
+   * Which of these containers have a row of a run, whenever that was; each is named by the
+   * beginning of its id, in small hex digits. One read, which uses the key.
+   */
+  containersWithRuns(shortIds: string[]): string[];
+  /**
    * The runs that say nothing of a steady part, not even that they have none, and that
    * ended while minutes are kept: at most limit, those that ended last first.
    */
@@ -976,6 +981,16 @@ export function createHostMonitorStore({
       db
         .query<unknown, [string, number]>("SELECT 1 FROM runs WHERE id = ? AND first_seen_s = ?")
         .get(id, firstSeenS) !== null,
+
+    containersWithRuns: (shortIds) =>
+      db
+        .query<{ shortId: string }, [string]>(
+          // "g" comes after every hex digit, and "#" before them all.
+          `SELECT value AS shortId FROM json_each(?)
+           WHERE EXISTS (SELECT 1 FROM runs WHERE id >= 'c:' || value AND id < 'c:' || value || 'g')`,
+        )
+        .all(JSON.stringify(shortIds))
+        .map(({ shortId }) => shortId),
 
     runsWithoutSteady: (limit) =>
       runsOf(

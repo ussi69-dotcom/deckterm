@@ -948,6 +948,16 @@ describe("runs", () => {
     expect(store.unreadIn(S0 + 10, S0 + 20)).toEqual([{ fromS: S0 + 11, toS: S0 + 30 }]);
   });
 
+  test("a container is known by the beginning of its id for as long as one of its runs is kept", () => {
+    const { store } = memoryStore();
+    const long = (short: string) => `c:${short.padEnd(64, "0")}`;
+    const [first, second, other] = ["a1a1a1a1a1a1", "b2b2b2b2b2b2", "c3c3c3c3c3c3"] as const;
+    save(store, run(long(first), S0 - 100, S0 - 50), run(long(first), S0 - 40, null), run(`${long(second)}#2`, S0 - 90, S0 - 80));
+    save(store, run("p:42:1000", S0 - 100, null), run(long("a1a1a1a1a1a0"), S0 - 100, null), run("c:c3c3c3", S0 - 100, null));
+    expect(store.containersWithRuns([other, second, first, "a1a1a1a1a1af", "p:42"]).sort()).toEqual([first, second]);
+    expect(store.containersWithRuns([])).toEqual([]);
+  });
+
   test("go 30 days after their end, as do unread stretches; an open one stays", () => {
     const { store, at } = memoryStore();
     store.saveRuns({

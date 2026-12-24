@@ -10,7 +10,7 @@
 import { volumeId } from "./host-monitor-disks";
 import { enginePortOf } from "./host-monitor-engines";
 import { groupFamily, type GroupReading } from "./host-monitor-groups";
-import type { RunRecordsReader } from "./host-monitor-records";
+import { overlapping, type RunRecordsReader } from "./host-monitor-records";
 import type {
   GpuProvider,
   GpuReading,
@@ -21,6 +21,7 @@ import type {
   HostHolder,
   HostHolders,
   HostReading,
+  HostRecordedRun,
   HostRun,
   HostRunRecord,
   HostVolumes,
@@ -285,6 +286,39 @@ export function syntheticRunRecord({ id, kind }: Pick<HostRun, "id" | "kind">): 
   };
 }
 
+/** Every so often the example harness has two newer runs that never showed on a card. */
+const UNSEEN_EVERY_MS = 6 * 60 * MINUTE_MS;
+/** How long before that they began and ended: never within the last hour. */
+const UNSEEN_RUNS = [
+  {
+    containerPrefix: "2c3d",
+    fromMs: 100 * MINUTE_MS,
+    toMs: 82 * MINUTE_MS,
+    over: { label: "32-01", valid: true, why: [], numbers: [{ name: "tokens_per_s", value: 2_148.6 }, { name: "first_token_s", value: 0.371 }] },
+  },
+  {
+    containerPrefix: "3d4e",
+    fromMs: 78 * MINUTE_MS,
+    toMs: 64 * MINUTE_MS,
+    over: { label: "32-02", valid: false, why: ["fewer requests were answered than planned"], numbers: [{ name: "tokens_per_s", value: 1_312.4 }] },
+  },
+];
+
+/** The two newest runs of the example harness that no example run joins. */
+export function syntheticRecordedRuns(atMs: number): HostRecordedRun[] {
+  const turn = Math.floor(atMs / UNSEEN_EVERY_MS);
+  return UNSEEN_RUNS.map(({ containerPrefix, fromMs, toMs, over }) => {
+    const container = containerPrefix + (turn >>> 0).toString(16).padStart(8, "0");
+    return {
+      id: `r:${container}`,
+      startedAtS: (turn * UNSEEN_EVERY_MS - fromMs) / 1000,
+      endedAtS: (turn * UNSEEN_EVERY_MS - toMs) / 1000,
+      container,
+      record: { kind: "measured", final: true, marks: [], axis: RECORD_AXIS, value: "32", reference: false, ...over },
+    };
+  });
+}
+
 /** Stands where the reader of a folder stands on a real server; no folder is read. */
 export function createSyntheticRunRecords(now: () => number): RunRecordsReader {
   let readAtS: number | null = null;
@@ -294,6 +328,7 @@ export function createSyntheticRunRecords(now: () => number): RunRecordsReader {
     },
     end() {},
     recordOf: syntheticRunRecord,
+    recordedIn: (fromS, toS) => overlapping(syntheticRecordedRuns(now()), fromS, toS),
     state: () => ({ readAtS, incomplete: false }),
   };
 }

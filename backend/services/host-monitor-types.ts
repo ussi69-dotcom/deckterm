@@ -511,6 +511,22 @@ export type HostRunRecord = {
   numbers: Array<{ name: string; value: number }>;
 };
 
+/** A run known from a harness's record alone: the Monitor saw no holder for it. Nothing of the cards is known of it. */
+export type HostRecordedRun = {
+  /**
+   * Opaque and the same for one record from read to read: "r:" and the first 12 characters
+   * of the container's id, or "r:" and a short hash of the record's place when it names no
+   * container. Never a path.
+   */
+  id: string;
+  /** From the record's own times, in seconds since the epoch; null when it gives none or one that cannot be right. */
+  startedAtS: number | null;
+  endedAtS: number | null;
+  /** The first 12 characters of the container's id the record names, or null. */
+  container: string | null;
+  record: HostRunRecord;
+};
+
 /** A run as it is answered: always with the fields for its steady part and its record. Only a HostRun is stored. */
 export type HostRunAnswer = Omit<HostRun, "steady"> & {
   steady: HostRunSteadyAnswer | null;
@@ -537,6 +553,14 @@ export type HostRuns = {
   unknown: Array<{ fromS: number; toS: number }>;
   /** The folder of a harness's records; null when none is read. An older server sends no such field. */
   records: HostRunRecordsState | null;
+  /**
+   * The records that overlap the range and name no container of which the Monitor's whole
+   * record holds a run, oldest first. Empty while records is null. An older server sends
+   * neither this field nor the next one.
+   */
+  recorded: HostRecordedRun[];
+  /** True when there are more of these than the 200 that one answer carries; the newest are kept. */
+  recordedTruncated: boolean;
 };
 
 /** How far the records of a harness are known. */

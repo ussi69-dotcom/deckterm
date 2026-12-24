@@ -45,7 +45,7 @@ const MAX_WAITING = 1_000;
 export type HostHistoryUsage = Omit<HostRunUsage, "tokensOut" | "tokensOutMore">;
 
 /** The runs as they are recorded. The records of a harness are not kept here: the service puts them beside. */
-export type HostRunsRecorded = Omit<HostRuns, "runs" | "records"> & { runs: Array<Omit<HostRunAnswer, "record">> };
+export type HostRunsRecorded = Omit<HostRuns, "runs" | "records" | "recorded" | "recordedTruncated"> & { runs: Array<Omit<HostRunAnswer, "record">> };
 
 export type HostRunsRecord = {
   /** Takes the next list. Throws when it cannot be written; it is then written with a later one. */
@@ -55,6 +55,11 @@ export type HostRunsRecord = {
   query(rangeS: number): HostRunsRecorded;
   /** The stretches of a range in which the holders were not read, as in the answer of query. */
   unreadIn(fromS: number, toS: number): HostRuns["unknown"];
+  /**
+   * Which of these containers, each named by the beginning of its id, had a run at any time
+   * that is still recorded. A process is no container.
+   */
+  containersSeen(shortIds: string[]): Set<string>;
   /** Writes what the file does not have yet: the last word before the store closes. */
   flush(): void;
 };
@@ -158,7 +163,7 @@ export function createHostRunsRecord({
 }: {
   store: Pick<
     HostMonitorStore,
-    "openRuns" | "hasRun" | "runsIn" | "unreadIn" | "lastListAtMs" | "saveRuns"
+    "openRuns" | "hasRun" | "containersWithRuns" | "runsIn" | "unreadIn" | "lastListAtMs" | "saveRuns"
   >;
   /** The time between two lists as it was asked of the provider. */
   holdersEveryMs: number;
@@ -469,6 +474,14 @@ export function createHostRunsRecord({
         truncated: byEnd.length > MAX_RUNS,
         unknown: unreadIn(fromS, toS),
       };
+    },
+
+    containersSeen(shortIds) {
+      const seen = new Set(store.containersWithRuns(shortIds));
+      // The file may be behind.
+      const here = [...open.values(), ...unsaved.values()];
+      for (const shortId of shortIds) if (here.some(({ id }) => id.startsWith(`c:${shortId}`))) seen.add(shortId);
+      return seen;
     },
 
     flush() {

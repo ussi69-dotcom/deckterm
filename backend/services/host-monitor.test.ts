@@ -11,6 +11,7 @@ import type {
   HostHolder,
   HostHolders,
   HostReading,
+  HostRecordedRun,
   HostRun,
   HostSummary,
   HostVolume,
@@ -2484,8 +2485,8 @@ describe("a run's own record", () => {
     throw new Error("not to be read");
   };
   /** The reader as a stand-in: when it was asked, and how many were told to end. */
-  function standIn(read: () => Promise<void> = async () => {}) {
-    const calls = { roots: [] as string[], readAt: [] as number[], ended: 0 };
+  function standIn(read: () => Promise<void> = async () => {}, recorded: HostRecordedRun[] = []) {
+    const calls = { roots: [] as string[], readAt: [] as number[], ended: 0, ranges: [] as Array<[number, number]> };
     const createRecords: typeof createRunRecordsReader = ({ root, now }) => {
       calls.roots.push(root);
       let readAtS: number | null = null;
@@ -2497,6 +2498,10 @@ describe("a run's own record", () => {
         },
         end: () => void calls.ended++,
         recordOf: () => null,
+        recordedIn: (fromS, toS) => {
+          calls.ranges.push([fromS, toS]);
+          return recorded;
+        },
         state: () => ({ readAtS, incomplete: false }),
       };
     };
@@ -2515,12 +2520,12 @@ describe("a run's own record", () => {
     await h.monitor.start();
     fake.deliverHolders({ atMs: T0, list: LIST });
     await pass(h, 2 * MINUTE);
-    const { runs, records } = h.monitor.runs(3_600);
-    expect(records).toBeNull();
+    const { runs, records, recorded, recordedTruncated } = h.monitor.runs(3_600);
+    expect([records, recorded, recordedTruncated]).toEqual([null, [], false]);
     expect(runs.map(({ record }) => record)).toEqual([null, null]);
     expect(h.failures).toEqual([]);
     await h.monitor.stop();
-    expect(h.monitor.runs(60).records).toBeNull();
+    expect(h.monitor.runs(60)).toMatchObject({ records: null, recorded: [], recordedTruncated: false });
   });
 
   test("with a folder each container's run has its record, and the answer says how far they are known", async () => {
@@ -2552,6 +2557,98 @@ describe("a run's own record", () => {
     store.close();
   });
 
+  /** A record as the reader tells it, which began so many seconds before T0. */
+  const recordedRun = (container: string | null, beforeS: number, name = container): HostRecordedRun => ({
+    ...{ id: `r:${name}`, startedAtS: T0 / 1000 - beforeS, endedAtS: T0 / 1000 - beforeS + 5, container },
+    record: {
+      ...{ label: name, kind: null, final: true, valid: true, why: [], marks: [], axis: null, value: null },
+      ...{ reference: false, numbers: [] },
+    },
+  });
+
+  test("a record whose container the monitor never saw is told by itself, from the file to the answer", async () => {
+    const put = (folder: string, record: object) => {
+      mkdirSync(join(stateDir, "records", folder), { recursive: true });
+      writeFileSync(join(stateDir, "records", folder, "run.json"), JSON.stringify({ state: "final", valid: true, label: folder, ...record }));
+    };
+    const at = (beforeS: number) => new Date(T0 - beforeS * 1_000).toISOString();
+    put("seen", { container_id: ID, started_at: at(30) });
+    put("unseen", { container_id: "b2".repeat(32), started_at: at(600), ended_at: at(300) });
+    put("bare", { started_at: at(900) });
+    put("undated", { container_id: "c3".repeat(32) });
+    put("process", { container_id: "d4".repeat(32), started_at: at(1_200) });
+    put("before", { started_at: at(7_200), ended_at: at(3_700) });
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider, runRecords: join(stateDir, "records") });
+    await h.monitor.start();
+    fake.deliverHolders({ atMs: T0, list: [...LIST, holder(`p:${"d4".repeat(32)}`, "process")] });
+    for (let i = 0; i < 400 && h.monitor.runs(60).records!.readAtS === null; i++) await Bun.sleep(5);
+    const { runs, recorded, recordedTruncated } = h.monitor.runs(3_600);
+    expect(runs.map(({ record }) => record?.label)).toEqual(["seen", undefined, undefined]);
+    const { record: unseen, ...facts } = recorded.at(-1)!;
+    expect(facts).toEqual({ id: "r:b2b2b2b2b2b2", startedAtS: T0 / 1000 - 600, endedAtS: T0 / 1000 - 300, container: "b2b2b2b2b2b2" });
+    expect(unseen).toMatchObject({ label: "unseen", final: true, valid: true });
+    expect([recorded.map(({ record }) => record.label), recordedTruncated]).toEqual([["process", "bare", "unseen"], false]);
+    // No event is made of them, and with the reader gone nothing is told.
+    expect(JSON.stringify(h.monitor.events(3_600))).not.toMatch(/unseen|bare|b2b2/);
+    expect(h.failures).toEqual([]);
+    await h.monitor.stop();
+    expect(h.monitor.runs(3_600)).toMatchObject({ recorded: [], recordedTruncated: false });
+  });
+
+  test("a container with any run in the monitor's record is not told by its record alone, also one from before the range", async () => {
+    const [early, second, never] = ["a1a1a1a1a1a1", "b2b2b2b2b2b2", "c3c3c3c3c3c3"] as const;
+    // Newest first, as the reader gives them.
+    const reader = standIn(undefined, [recordedRun(never, 10), recordedRun(second, 20), recordedRun(early, 30)]);
+    const fake = fakeProvider();
+    const h = setup({ gpuProvider: fake.provider, runRecords: "/example", createRecords: reader.createRecords });
+    await h.monitor.start();
+    const told = () => h.monitor.runs(600).recorded.map(({ container }) => container);
+    expect(told()).toEqual([early, second, never]);
+    expect(reader.calls.ranges).toEqual([[T0 / 1000 - 600, T0 / 1000]]);
+    fake.deliverHolders({ atMs: T0, list: [holder(`c:${ID}`), holder(`c:${"b2".repeat(32)}#2`)] });
+    h.clock.advance(15_000);
+    fake.deliverHolders({ atMs: T0 + 15_000, list: [] });
+    h.clock.advance(3_600_000);
+    fake.deliverHolders({ atMs: T0 + 3_615_000, list: [] });
+    expect(h.monitor.runs(600).runs).toEqual([]);
+    expect(told()).toEqual([never]);
+    await h.monitor.stop();
+  });
+
+  test("of more than 200 the newest are told, oldest first, and that there are more", async () => {
+    const many = Array.from({ length: 202 }, (_, i) => recordedRun(null, i, String(i)));
+    // The oldest but one is that of a run the monitor saw: it takes no place.
+    many[200] = recordedRun("a1a1a1a1a1a1", 200);
+    for (const [list, first, truncated] of [[many, "199", true], [many.slice(0, 201), "199", false]] as const) {
+      const fake = fakeProvider();
+      const { createRecords } = standIn(undefined, [...list]);
+      const h = setup({ stateDir: join(stateDir, String(list.length)), gpuProvider: fake.provider, runRecords: "/example", createRecords });
+      await h.monitor.start();
+      fake.deliverHolders({ atMs: T0, list: LIST });
+      const { recorded, recordedTruncated } = h.monitor.runs(3_600);
+      expect([recorded.length, recorded[0]?.record.label, recorded.at(-1)?.record.label, recordedTruncated]).toEqual([200, first, "0", truncated]);
+      await h.monitor.stop();
+    }
+  });
+
+  test("when it cannot be asked which containers the monitor saw, none is called unseen", async () => {
+    const h = setup({
+      runRecords: "/example",
+      createRecords: standIn(undefined, [recordedRun("c3c3c3c3c3c3", 10)]).createRecords,
+      createStore: (opts) => ({
+        ...createHostMonitorStore({ ...opts, dir: null }),
+        containersWithRuns: () => {
+          throw new Error("cannot read");
+        },
+      }),
+    });
+    await h.monitor.start();
+    expect(h.monitor.runs(60)).toMatchObject({ recorded: [], recordedTruncated: false });
+    expect(h.failures).toEqual(["host-monitor: the runs known from their records alone could not be worked out"]);
+    await h.monitor.stop();
+  });
+
   test("with the sampler, once a minute and with every sample at most", async () => {
     for (const [intervalMs, everyMs] of [[1_000, 60_000], [5_000, 60_000], [7_000, 63_000], [60_000, 60_000]] as const) {
       const reader = standIn();
@@ -2566,12 +2663,13 @@ describe("a run's own record", () => {
   });
 
   test("under the quiet switch nothing is read, a pass that goes on is ended, and what was known stays", async () => {
-    const reader = standIn();
+    const reader = standIn(undefined, [recordedRun("c3c3c3c3c3c3", 10)]);
     const h = setup({ runRecords: "/example", createRecords: reader.createRecords });
     await h.monitor.start();
     await pass(h, MINUTE);
     expect(reader.calls).toMatchObject({ readAt: [0, MINUTE], ended: 0 });
     await h.monitor.setQuiet(true);
+    expect(h.monitor.runs(3_600).recorded.map(({ id }) => id)).toEqual(["r:c3c3c3c3c3c3"]);
     expect(reader.calls.ended).toBe(1);
     await pass(h, 5 * MINUTE);
     expect(reader.calls.readAt).toEqual([0, MINUTE]);
@@ -2621,6 +2719,11 @@ describe("a run's own record", () => {
         ["vLLM", true], ["llama.cpp", false], [null, false], ["vLLM", true], ["llama.cpp", false], [null, false],
       ]);
       for (const run of runs) expect(run.record).toEqual(syntheticRunRecord(run));
+      // Two more that no example run joins, some hours ago.
+      expect(h.monitor.runs(3_600).recorded).toEqual([]);
+      const { recorded, recordedTruncated } = h.monitor.runs(86_400);
+      expect(recorded.map(({ record }) => [record.axis, record.valid, record.why.length])).toEqual([["batch-size", true, 0], ["batch-size", false, 1]]);
+      expect(recordedTruncated).toBe(false);
       expect(h.failures).toEqual([]);
       await h.monitor.stop();
     }
@@ -2712,6 +2815,8 @@ describe("runs over time", () => {
       truncated: false,
       unknown: [{ fromS: S0 + 45, toS: S0 + 105 }],
       records: null,
+      recorded: [],
+      recordedTruncated: false,
     });
     await h.monitor.start();
     deliverFor(h, fake, 15_000, [holder("c:one")]);

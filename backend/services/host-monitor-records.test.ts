@@ -574,6 +574,105 @@ describe("what is told of a record", () => {
   });
 });
 
+describe("the records of a range", () => {
+  const S0 = T0 / 1000;
+  const HOUR_S = 3_600;
+  /** So many seconds from now as a harness writes it. */
+  const iso = (s: number) => new Date(T0 + s * 1_000).toISOString();
+  const timesIn = async (times: object, fromS = 0, toS = S0 + 10 * 86_400) => {
+    put("one", { ...FINAL, ...times });
+    return (await readOnce()).records.recordedIn(fromS, toS).map(({ startedAtS, endedAtS }) => [startedAtS, endedAtS]);
+  };
+
+  test("each with an id, its times, its container and what is told of it", async () => {
+    put("one", { ...FINAL, label: "one", started_at: iso(-600), ended_at: iso(-60), command: ["PRIVATE"] });
+    const { records } = await readOnce();
+    expect(records.recordedIn(S0 - HOUR_S, S0)).toEqual([
+      { id: "r:a1a1a1a1a1a1", startedAtS: S0 - 600, endedAtS: S0 - 60, container: "a1a1a1a1a1a1", record: records.recordOf(run())! },
+    ]);
+    expect(reader().records.recordedIn(0, S0)).toEqual([]);
+  });
+
+  test("a start and an end, only one of them, or a time that cannot be right", async () => {
+    expect(await timesIn({ started_at: iso(-600), ended_at: iso(-60) })).toEqual([[S0 - 600, S0 - 60]]);
+    expect(await timesIn({ started_at: iso(-600), ended_at: iso(-600) })).toEqual([[S0 - 600, S0 - 600]]);
+    expect(await timesIn({ started_at: iso(-600) })).toEqual([[S0 - 600, null]]);
+    expect(await timesIn({ ended_at: iso(-60) })).toEqual([[null, S0 - 60]]);
+    // As other languages write it.
+    expect(await timesIn({ started_at: "2027-01-15T08:50:00.123456+01:00" })).toEqual([[S0 - 600, null]]);
+    const wrong = ["yesterday", "2027-01-15", "2027-01-15T07:50:00Z or so", "2027-13-15T07:50:00Z", T0 - 600_000, "", null, "1999-12-31T23:59:59Z", iso(86_401)];
+    for (const each of wrong) {
+      expect([each, await timesIn({ started_at: each, ended_at: iso(-60) })]).toEqual([each, [[null, S0 - 60]]]);
+      expect([each, await timesIn({ started_at: iso(-600), ended_at: each })]).toEqual([each, [[S0 - 600, null]]]);
+    }
+    expect(await timesIn({ started_at: "2000-01-01T00:00:00Z", ended_at: iso(86_400) })).toEqual([[946_684_800, S0 + 86_400]]);
+  });
+
+  test("without any time that can be right it is in no range, also when its end lies before its start", async () => {
+    for (const times of [{}, { started_at: "yesterday" }, { started_at: iso(-60), ended_at: iso(-600) }]) {
+      expect([times, await timesIn(times)]).toEqual([times, []]);
+      // It is known all the same.
+      expect((await readOnce()).records.recordOf(run())).not.toBeNull();
+    }
+  });
+
+  test("one that overlaps the range is in it, one with a single time as a moment", async () => {
+    const both = { started_at: iso(-600), ended_at: iso(-300) };
+    for (const [times, from, to, there] of [
+      [both, -400, 0, true],
+      [both, -900, -500, true],
+      [both, -500, -400, true],
+      [both, -300, 0, true],
+      [both, -299, 0, false],
+      [both, -900, -600, true],
+      [both, -900, -601, false],
+      [{ started_at: iso(-600) }, -600, 0, true],
+      [{ started_at: iso(-600) }, -599, 0, false],
+      [{ ended_at: iso(-300) }, -900, -300, true],
+      [{ ended_at: iso(-300) }, -900, -301, false],
+    ] as const) {
+      expect([times, from, to, (await timesIn(times, S0 + from, S0 + to)).length === 1]).toEqual([times, from, to, there]);
+    }
+  });
+
+  test("the newest first, whatever the folders are called", async () => {
+    for (const [folder, digits, times] of [
+      ["a", "1a", { started_at: iso(-300) }],
+      ["b", "2a", { started_at: iso(-900), ended_at: iso(-10) }],
+      ["c", "3a", { ended_at: iso(-600) }],
+    ] as const) put(folder, { ...FINAL, container_id: id(digits), ...times });
+    const { records } = await readOnce();
+    expect(records.recordedIn(S0 - HOUR_S, S0).map(({ container }) => container?.slice(0, 2))).toEqual(["1a", "3a", "2a"]);
+  });
+
+  test("a record without a container has an id of its own that does not change and names no folder", async () => {
+    const bare = { state: "final", started_at: iso(-600) };
+    put("series/first", bare);
+    put("series/second", bare);
+    const h = await readOnce();
+    const idsOf = ({ records }: typeof h) => records.recordedIn(S0 - HOUR_S, S0).map((each) => each.id).sort();
+    const ids = idsOf(h);
+    expect(ids).toEqual([expect.stringMatching(/^r:[0-9a-f]{12}$/), expect.stringMatching(/^r:[0-9a-f]{12}$/)]);
+    expect(ids[0]).not.toBe(ids[1]);
+    await h.records.read();
+    expect(idsOf(h)).toEqual(ids);
+    expect(idsOf(await readOnce())).toEqual(ids);
+    const told = h.records.recordedIn(S0 - HOUR_S, S0);
+    expect(told.map(({ container }) => container)).toEqual([null, null]);
+    expect(JSON.stringify(told)).not.toMatch(/series|first|second|run-records/);
+  });
+
+  test("of several records for one container the one that started last, also when only an earlier one is in the range", async () => {
+    put("a", { ...FINAL, label: "early", started_at: iso(-900), ended_at: iso(-100) });
+    put("b", { ...FINAL, label: "late", started_at: iso(-600), ended_at: iso(-500), container_id: ID.slice(0, 12) });
+    put("c", { ...FINAL, label: "undated" });
+    put("d", { ...FINAL, label: "wrong date", started_at: "2099-01-01T00:00:00Z" });
+    const { records } = await readOnce();
+    const labels = (from: number) => records.recordedIn(S0 + from, S0).map(({ record }) => record.label);
+    expect([labels(-HOUR_S), labels(-200)]).toEqual([["late"], []]);
+  });
+});
+
 describe("the run a record belongs to", () => {
   const labelFor = async (record: object, of: Parameters<ReturnType<typeof reader>["records"]["recordOf"]>[0] = run()) => {
     rmSync(join(root, "one"), { recursive: true, force: true });

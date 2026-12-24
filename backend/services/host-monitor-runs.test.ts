@@ -133,6 +133,7 @@ function setup(
     },
     query: (rangeS = HOUR_S) => current.record.query(rangeS),
     runs: (rangeS = HOUR_S) => current.record.query(rangeS).runs,
+    seen: (shortIds: string[]) => current.record.containersSeen(shortIds),
     breakWrites: (on: boolean) => {
       broken = on;
     },
@@ -1311,4 +1312,24 @@ test("a run whose holder named no engine in the end is told with the engine it h
       },
     ],
   ]);
+});
+
+test("a container was seen when it had a run at any time, in the file or not yet; a process is none", () => {
+  const h = setup();
+  const long = (short: string) => short.padEnd(64, "0");
+  const [ended, second, open, never] = ["a1a1a1a1a1a1", "b2b2b2b2b2b2", "c3c3c3c3c3c3", "d4d4d4d4d4d4"] as const;
+  h.list(-10 * HOUR_S * 1000, holder({ id: `c:${long(ended)}` }), holder({ id: `c:${long(second)}#2` }));
+  h.list(-10 * HOUR_S * 1000 + EVERY);
+  h.breakWrites(true);
+  expect(() => h.list(0, holder({ id: `c:${long(open)}` }), holder({ id: `p:${never}`, kind: "process" }))).toThrow("disk full");
+  const all = [never, open, second, ended];
+  expect([...h.seen(all)].sort()).toEqual([ended, second, open]);
+  // One that ended and waits for the file.
+  expect(() => h.list(EVERY)).toThrow("disk full");
+  expect([...h.seen(all)].sort()).toEqual([ended, second, open]);
+  h.breakWrites(false);
+  h.list(2 * EVERY);
+  h.restart("crash");
+  expect([...h.seen(all)].sort()).toEqual([ended, second, open]);
+  expect([...h.seen([never])]).toEqual([]);
 });

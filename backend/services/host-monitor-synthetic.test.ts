@@ -3,6 +3,7 @@ import type { GpuReading, HostHolders } from "./host-monitor-types";
 import {
   SYNTHETIC_CYCLE_MS,
   createSyntheticGpuProvider,
+  createSyntheticRunRecords,
   syntheticEngineFigures,
   syntheticFlows,
   syntheticGpuReadings,
@@ -257,6 +258,35 @@ describe("example records of the runs", () => {
     }
     expect(Math.min(...figures("16", 0))).toBeGreaterThan(Math.max(...figures("8", 0)));
     expect(Math.max(...figures("16", 1))).toBeLessThan(Math.min(...figures("8", 1)));
+  });
+});
+
+describe("example runs that are known from their records alone", () => {
+  const HOUR_S = 3_600;
+  const recordedAt = (atMs: number, rangeS: number) => createSyntheticRunRecords(() => atMs).recordedIn(atMs / 1000 - rangeS, atMs / 1000);
+
+  test("two on the axis of the others: the newer one is not valid and says why, and none is that of an example run", () => {
+    const [notValid, valid, ...more] = recordedAt(START, 24 * HOUR_S);
+    expect(more).toEqual([]);
+    expect(valid!.record).toMatchObject({ axis: "batch-size", kind: "measured", final: true, valid: true, why: [], reference: false });
+    expect(notValid!.record).toMatchObject({ axis: "batch-size", kind: "measured", final: true, valid: false, why: [expect.any(String)] });
+    for (const { id, container, startedAtS, endedAtS } of [valid!, notValid!]) {
+      expect(container).toMatch(/^[0-9a-f]{12}$/);
+      expect(id).toBe(`r:${container}`);
+      // No example engine's container.
+      expect(container).not.toMatch(/^(0a1b|1b2c)/);
+      expect(endedAtS! - startedAtS!).toBeGreaterThan(60);
+    }
+    expect(valid!.endedAtS!).toBeLessThan(notValid!.startedAtS!);
+    expect(valid!.id).not.toBe(notValid!.id);
+  });
+
+  test("a day always has both, the last hour never one, and a moment always the same", () => {
+    for (let at = START; at < START + 26 * HOUR_S * 1000; at += 7 * MINUTE) {
+      expect([at, recordedAt(at, 24 * HOUR_S).length, recordedAt(at, HOUR_S).length]).toEqual([at, 2, 0]);
+    }
+    expect(recordedAt(START, 24 * HOUR_S)).toEqual(recordedAt(START, 24 * HOUR_S));
+    expect(recordedAt(START + MINUTE, 24 * HOUR_S)).toEqual(recordedAt(START, 24 * HOUR_S));
   });
 });
 

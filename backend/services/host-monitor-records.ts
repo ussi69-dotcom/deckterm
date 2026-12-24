@@ -8,10 +8,11 @@
 // Nothing is written and no link is followed. Nothing here throws: what cannot be read
 // is missing, and the answer says that something is.
 
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
-import type { HostRun, HostRunRecord, HostRunRecordsState } from "./host-monitor-types";
+import type { HostRecordedRun, HostRun, HostRunRecord, HostRunRecordsState } from "./host-monitor-types";
 
 /** How often the folder is read through, or with every sample when those are rarer. */
 export const RECORDS_EVERY_MS = 60_000;
@@ -42,6 +43,11 @@ const NUMBER_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,39}$/;
 const SHORT_ID_CHARS = 12;
 const CONTAINER_ID = /^[0-9a-f]{12,64}$/;
 
+/** A time that lies before this, or further ahead than clocks differ, is a mistake. */
+const EARLIEST_MS = Date.UTC(2000, 0, 1);
+const MOST_AHEAD_MS = 24 * 60 * 60_000;
+const ISO_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d(:?\d\d)?)?$/;
+
 export type RunRecordsReader = {
   /** Reads the folder through; while a pass goes on, that one is waited for. */
   read(): Promise<void>;
@@ -49,6 +55,8 @@ export type RunRecordsReader = {
   end(): void;
   /** The record that names this run's container. */
   recordOf(run: Pick<HostRun, "id" | "kind">): HostRunRecord | null;
+  /** The records that overlap a range by their own times, newest first; whether the monitor saw their runs is not known here. */
+  recordedIn(fromS: number, toS: number): HostRecordedRun[];
   state(): HostRunRecordsState;
 };
 
@@ -128,16 +136,44 @@ function numbersOf(value: unknown): HostRunRecord["numbers"] {
 
 /** A time as "2030-01-01T10:00:00Z" in milliseconds since the epoch, or null. */
 function timeOf(value: unknown): number | null {
-  const ms = typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:/.test(value) ? Date.parse(value) : NaN;
+  const ms = typeof value === "string" && ISO_TIME.test(value) ? Date.parse(value) : NaN;
   return Number.isFinite(ms) ? ms : null;
+}
+
+/** The times of a record as they are told, in seconds; null for one that cannot be right, and for both of a pair that cannot. */
+function toldTimes({ startedMs, endedMs }: Found, nowMs: number): Pick<HostRecordedRun, "startedAtS" | "endedAtS"> {
+  const told = (ms: number | null) =>
+    ms === null || ms < EARLIEST_MS || ms > nowMs + MOST_AHEAD_MS ? null : Math.floor(ms / 1000);
+  const [startedAtS, endedAtS] = [told(startedMs), told(endedMs)];
+  const reversed = startedAtS !== null && endedAtS !== null && endedMs! < startedMs!;
+  return reversed ? { startedAtS: null, endedAtS: null } : { startedAtS, endedAtS };
+}
+
+/**
+ * Those that overlap a range, the one that started last first. One with a single time is a
+ * moment, one without any is in no range. Of several with one id, and so of one container,
+ * only the one that started last counts, whether it is in the range or not.
+ */
+export function overlapping(all: HostRecordedRun[], fromS: number, toS: number): HostRecordedRun[] {
+  const beganAtS = (run: HostRecordedRun) => (run.startedAtS ?? run.endedAtS)!;
+  const seen = new Set<string>();
+  return all
+    .filter(({ startedAtS, endedAtS }) => startedAtS !== null || endedAtS !== null)
+    .sort((a, b) => beganAtS(b) - beganAtS(a))
+    .filter((run) => {
+      if (seen.has(run.id)) return false;
+      seen.add(run.id);
+      return beganAtS(run) <= toS && (run.endedAtS ?? run.startedAtS!) >= fromS;
+    });
 }
 
 const containerIdOf = (value: unknown) => (typeof value === "string" && CONTAINER_ID.test(value) ? value : null);
 
 type Found = {
   containerId: string | null;
-  /** When the run started or, where only that is said, ended; null when neither is. */
+  /** When the run started and ended, as the record says it; null where it does not. */
   startedMs: number | null;
+  endedMs: number | null;
   /** Null only for one of too many: then it is known that the file need not be read. */
   record: HostRunRecord | null;
 };
@@ -156,7 +192,8 @@ function recordIn(text: string): Found | null {
   const value = Number.isFinite(file.value) ? String(file.value) : file.value;
   return {
     containerId: containerIdOf(file.container_id) ?? containerIdOf(watch?.container),
-    startedMs: timeOf(file.started_at) ?? timeOf(file.ended_at),
+    startedMs: timeOf(file.started_at),
+    endedMs: timeOf(file.ended_at),
     record: {
       label: wordsOf(file.label, MAX_LABEL_CHARS),
       kind: wordsOf(file.kind, MAX_KIND_CHARS),
@@ -316,10 +353,9 @@ export function createRunRecordsReader({
 
   /** The records of a pass, those that started last first; of too many the others lose their words. */
   function inOrder(turn: Turn, found: Map<string, Known>): Array<[string, Known]> {
-    const all = [...found].sort(
-      ([a, one], [b, other]) =>
-        (other.startedMs ?? -Infinity) - (one.startedMs ?? -Infinity) || (a < b ? 1 : -1),
-    );
+    // The end says about when it was where no start is given.
+    const placeOf = ({ startedMs, endedMs }: Known) => startedMs ?? endedMs ?? -Infinity;
+    const all = [...found].sort(([a, one], [b, other]) => placeOf(other) - placeOf(one) || (a < b ? 1 : -1));
     if (all.length > MAX_RECORDS) turn.incomplete = true;
     return all.flatMap(([folder, each], place): Array<[string, Known]> => {
       if (place >= MAX_RECORDS) return [[folder, { ...each, containerId: null, record: null }]];
@@ -392,6 +428,18 @@ export function createRunRecordsReader({
       return (
         named.find(({ containerId }) => containerId!.startsWith(container) || container.startsWith(containerId!))?.record ?? null
       );
+    },
+
+    recordedIn(fromS, toS) {
+      const nowMs = now();
+      const all = [...known].flatMap(([folder, each]): HostRecordedRun[] => {
+        if (!each.record) return [];
+        const container = each.containerId?.slice(0, SHORT_ID_CHARS) ?? null;
+        // Where the record lies is not told, only that it is the same place as before.
+        const place = container ?? createHash("sha256").update(folder).digest("hex").slice(0, SHORT_ID_CHARS);
+        return [{ id: `r:${place}`, ...toldTimes(each, nowMs), container, record: each.record }];
+      });
+      return overlapping(all, fromS, toS);
     },
 
     state: () => state,
