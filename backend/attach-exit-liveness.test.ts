@@ -9,6 +9,8 @@ import {
   createInvitedUser,
   createOsMapping,
   initializeFoundationState,
+  markTerminalSessionEnded,
+  recordLinkedViewSession,
   recordTerminalSession,
   setUserDisabled,
 } from "./services/foundation-state";
@@ -2094,6 +2096,276 @@ test.skipIf(!TMUX_AVAILABLE)(
     inDatabase(h, (db) => db.query("DELETE FROM terminal_sessions WHERE id = ?").run(gone));
     h = await restartServer(h);
     expect(viewRecords(h)).toEqual([[kept, source, sessionName(h, source)]]);
+  },
+  60_000,
+);
+
+/** A linked view of this person whose source was closed: nothing else uses the
+ *  session, which goes by the source's name. */
+async function lastView(h: PeopleHarness, sub: string): Promise<{ source: string; view: string }> {
+  const source = await openTerminal(h, sub);
+  const view = await openView(h, source, await h.signedIn(sub));
+  const closed = await h.as(sub, `/api/terminals/${source}`, { method: "DELETE" });
+  expect(await closed.json()).toEqual({ ok: true, sessionKept: true });
+  return { source, view };
+}
+
+/** The active row of a linked view that no terminal of the server belongs to. */
+function viewWithoutTerminal(
+  h: PeopleHarness,
+  id: string,
+  userId: string,
+  source: string,
+): string {
+  recordLinkedViewSession(h.db, {
+    id,
+    actorUserId: userId,
+    cwd: h.workRoot,
+    status: "active",
+    execKind: "legacy",
+    sourceTerminalId: source,
+    sourceSessionName: sessionName(h, source),
+  });
+  return id;
+}
+
+/** The same for a view whose source has ended while the session runs on. */
+async function lastViewWithoutTerminal(h: PeopleHarness, id: string, userId: string) {
+  const source = await sessionWithoutTerminal(h, `${id}-source`, userId);
+  markTerminalSessionEnded(h.db, source);
+  return { source, view: viewWithoutTerminal(h, id, userId, source) };
+}
+
+async function askFor(h: PeopleHarness, sub: string, id: string): Promise<number> {
+  return (await h.as(sub, `/ws/terminals/${id}`, { method: "POST" })).status;
+}
+
+const failedEndRows = (h: PeopleHarness, id: string) =>
+  (
+    h.db
+      .query(
+        `SELECT data_json FROM audit_events
+         WHERE action = 'terminal.end' AND reason = 'change_failed' AND resource_id = ?
+         ORDER BY rowid`,
+      )
+      .all(id) as Array<{ data_json: string }>
+  ).map((row) => JSON.parse(row.data_json));
+
+async function listedFor(h: PeopleHarness, sub: string, id: string) {
+  const list = (await (await h.as(sub, "/api/terminals")).json()) as Array<
+    ListedTerminal & { endFailed?: boolean }
+  >;
+  return list.find((terminal) => terminal.id === id);
+}
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "after a restart a linked view whose source is still open is ended alone: the session and the source go on",
+  async () => {
+    let h = await startPeopleHarness();
+    h.person("ada-sub");
+    const source = await openTerminal(h, "ada-sub");
+    const view = await openView(h, source, await h.signedIn("ada-sub"));
+    const panePid = await panePidOf(h, source);
+    await stopServer(h);
+    h = await restartServer(h);
+    expect([dbStatus(h, view), dbStatus(h, source)]).toEqual(["ended", "active"]);
+    expect(await h.stopsAsked()).toEqual([]);
+    expect(await panePidOf(h, source)).toBe(panePid);
+    const ws = await attachWs(h, source, await h.signedIn("ada-sub"));
+    await expectShellRoundTrip(ws);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "after a restart the last linked view of a session keeps its row while the stop is refused, and the next start stops the session and ends the row",
+  async () => {
+    let h = await startPeopleHarness();
+    h.person("ada-sub");
+    // Another terminal keeps the tmux server running.
+    await openTerminal(h, OWNER);
+    const { source, view } = await lastView(h, "ada-sub");
+    await stopServer(h);
+    await h.set("refuse-stop", true);
+    h = await restartServer(h);
+    expect([dbStatus(h, view), dbStatus(h, source)]).toEqual(["active", "ended"]);
+    expect(await tmuxHasSession(h, source)).toBe(true);
+    // Nothing is attached to it, and one stop was asked, by the session's name.
+    expect(await attachClientPids(h, source)).toEqual([]);
+    expect(await h.stopsAsked()).toEqual([sessionName(h, source)]);
+    expect(h.output.join("")).toContain(`[sessions] could not end ${view} (still_running)`);
+    expect(failedEndRows(h, view)).toEqual([{ by: "linked-view", detail: "still_running" }]);
+
+    await stopServer(h);
+    await h.set("refuse-stop", false);
+    h = await restartServer(h);
+    expect(dbStatus(h, view)).toBe("ended");
+    expect(await tmuxHasSession(h, source)).toBe(false);
+    expect(await h.stopsAsked()).toEqual([sessionName(h, source), sessionName(h, source)]);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a start while tmux gives no answer keeps the row of the last linked view; once tmux answers, asking for the list stops the session and ends the row",
+  async () => {
+    let h = await startPeopleHarness();
+    h.person("ada-sub");
+    await openTerminal(h, OWNER);
+    const { source, view } = await lastView(h, "ada-sub");
+    await stopServer(h);
+    await h.set("silent", true);
+    h = await restartServer({
+      ...h,
+      env: { ...h.env, DECKTERM_STARTUP_TMUX_TIMEOUT_MS: "800" },
+    });
+    expect(dbStatus(h, view)).toBe("active");
+    await h.set("silent", false);
+    expect(await tmuxHasSession(h, source)).toBe(true);
+
+    await listedFor(h, "ada-sub", view);
+    await waitFor(() => dbStatus(h, view) === "ended", "the view's row to end");
+    expect(await tmuxHasSession(h, source)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a linked view without a terminal that is asked for again is ended alone while its source is active",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    const source = await openTerminal(h, "ada-sub");
+    const panePid = await panePidOf(h, source);
+    const view = viewWithoutTerminal(h, "ada-view", ada, source);
+    await askFor(h, "ada-sub", view);
+    await waitFor(() => dbStatus(h, view) === "ended", "the view's row to end");
+    expect(await askFor(h, "ada-sub", view)).toBe(404);
+    expect(dbStatus(h, source)).toBe("active");
+    expect(await panePidOf(h, source)).toBe(panePid);
+    expect(await attachClientPids(h, source)).toHaveLength(1);
+    expect(await h.stopsAsked()).toEqual([]);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "the last linked view of a session that is asked for again is not opened: its session is stopped, then its row ends",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    await openTerminal(h, OWNER);
+    const { source, view } = await lastViewWithoutTerminal(h, "ada-view", ada);
+    await h.set("refuse-stop", true);
+    expect(await askFor(h, "ada-sub", view)).toBe(503);
+    await waitFor(
+      () => h.output.join("").includes(`[sessions] could not end ${view} (still_running)`),
+      "the failed stop's log line",
+    );
+    // Asked again at once, no second stop is tried; the list says it is kept.
+    expect(await askFor(h, "ada-sub", view)).toBe(503);
+    expect(await listedFor(h, "ada-sub", view)).toMatchObject({
+      status: "detached",
+      sessionStatus: "active",
+      endFailed: true,
+    });
+    expect(await h.stopsAsked()).toEqual([sessionName(h, source)]);
+    expect(await attachClientPids(h, source)).toEqual([]);
+    expect(await tmuxHasSession(h, source)).toBe(true);
+
+    await h.set("refuse-stop", false);
+    await h.clockAt(1);
+    await waitFor(() => dbStatus(h, view) === "ended", "the view's row to end");
+    expect(await tmuxHasSession(h, source)).toBe(false);
+    expect(await askFor(h, "ada-sub", view)).toBe(404);
+    expect(h.output.join("")).toContain(`[sessions] Ended linked view ${view}`);
+
+    // One whose stop is refused can also be ended by its person.
+    const second = await lastViewWithoutTerminal(h, "ada-other", ada);
+    await h.set("refuse-stop", true);
+    await askFor(h, "ada-sub", second.view);
+    await waitFor(() => failedEndRows(h, second.view).length === 1, "the failed stop");
+    await h.set("refuse-stop", false);
+    const ended = await h.as("ada-sub", `/api/terminals/${second.view}`, { method: "DELETE" });
+    expect([ended.status, await ended.json()]).toEqual([200, { ok: true }]);
+    expect(dbStatus(h, second.view)).toBe("ended");
+    expect(await tmuxHasSession(h, second.source)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a linked view that a disable could not end is ended with its session when the person is enabled again and asks for it",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    await openTerminal(h, OWNER);
+    const { source, view } = await lastView(h, "ada-sub");
+    await h.set("refuse-stop", true);
+    expect((await setDisabled(h, ada, true)).revocation).toMatchObject({ keptSessions: 1 });
+    await setDisabled(h, ada, false);
+    await h.set("refuse-stop", false);
+    expect(dbStatus(h, view)).toBe("active");
+    expect(await tmuxHasSession(h, source)).toBe(true);
+
+    await h.clockAt(1);
+    await askFor(h, "ada-sub", view);
+    await waitFor(() => dbStatus(h, view) === "ended", "the view's row to end");
+    expect(await tmuxHasSession(h, source)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a linked view's end that waits for its turn asks for no stop once its person's access is being taken away",
+  async () => {
+    const h = await startPeopleHarness({ stopMs: 20_000 });
+    const ada = h.person("ada-sub");
+    const bob = h.person("bob-sub");
+    createOsMapping(h.db, {
+      userId: ada,
+      osUsername: "dk-ada-x",
+      osUid: 61201,
+      osGid: 61201,
+      createdBy: "test",
+    });
+    await openTerminal(h, OWNER);
+    // Four ends run at once; bob's take all places, and their stops wait.
+    const bobs: Array<{ source: string; view: string }> = [];
+    for (let n = 1; n <= 4; n++) bobs.push(await lastViewWithoutTerminal(h, `bob-${n}`, bob));
+    // Taking ada's access away stops her four older sessions first.
+    const adas: string[] = [];
+    for (let n = 1; n <= 4; n++) adas.push(await openTerminal(h, "ada-sub"));
+    const { source, view } = await lastViewWithoutTerminal(h, "ada-view", ada);
+    for (const id of [...bobs.map((b) => b.source), ...adas]) await h.hold(id, true);
+
+    await h.as("bob-sub", "/api/terminals");
+    await waitFor(async () => (await h.stopsAsked()).length === 4, "bob's four stops");
+    await askFor(h, "ada-sub", view);
+    const suspended = h.as(OWNER, `/api/os-mappings/${ada}/suspend`, {
+      method: "POST",
+      body: "{}",
+    });
+    await waitFor(async () => (await h.stopsAsked()).length === 8, "ada's four stops");
+    // The places are free: her view's end has its turn, while the request that
+    // takes her access away has not come to that session yet.
+    for (const { source } of bobs) await h.hold(source, false);
+    await waitFor(() => bobs.every((b) => dbStatus(h, b.view) === "ended"), "bob's views to end");
+    await Bun.sleep(400);
+    expect(await h.stopsAsked()).not.toContain(sessionName(h, source));
+    expect(dbStatus(h, view)).toBe("active");
+
+    for (const id of adas) await h.hold(id, false);
+    expect(((await (await suspended).json()) as any).revocation).toEqual({
+      stopped: true,
+      keptSessions: 0,
+      retry: "manual",
+    });
+    expect(dbStatus(h, view)).toBe("ended");
+    expect(await tmuxHasSession(h, source)).toBe(false);
+    expect(revokedRows(h, view)).toEqual([
+      expect.objectContaining({ decision: "allow", reason: "os_mapping_suspended:owner_suspended" }),
+    ]);
   },
   60_000,
 );

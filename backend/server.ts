@@ -2244,10 +2244,7 @@ export async function reconcileSessionsOnStartup(
       return 0;
     }
     for (const session of activeSessions) {
-      const sessionName = buildTmuxSessionName({
-        namespace: TMUX_SESSION_NAMESPACE,
-        terminalId: session.id,
-      });
+      const sessionName = tmuxSessionNameOf(db, session.id);
       // Only proof of absence ends a row. An unreachable tmux server (EACCES,
       // protocol mismatch after a tmux upgrade, a wedged server) used to read
       // as "every session is missing" and ended live sessions wholesale.
@@ -2305,7 +2302,6 @@ async function recoverTmuxSessions(): Promise<number> {
     if (prunedLogs > 0) {
       console.log(`[tmux] Removed ${prunedLogs} orphaned pipe log(s)`);
     }
-    if (sessions.length === 0) return 0;
 
     let recovered = 0;
     const state = await getFoundationState();
@@ -2322,6 +2318,7 @@ async function recoverTmuxSessions(): Promise<number> {
         console.error(`[tmux] Failed to recover session ${sessionName}:`, err);
       }
     }
+    if (!startupTmuxRecoveryAbandoned) await endLinkedViewsOfEarlierStart(state);
 
     return recovered;
   } catch (err) {
@@ -2336,6 +2333,19 @@ async function recoverTmuxSessions(): Promise<number> {
     console.log("[tmux] No existing sessions to recover");
     return 0;
   }
+}
+
+/** The linked views that were open before this start: none is opened again.
+ *  Each row ends, and with the last view of a session that session. One whose
+ *  stop is not proven stays active and is tried again. */
+async function endLinkedViewsOfEarlierStart(state: FoundationState): Promise<void> {
+  const views = listActiveSessionIds(state.db).filter(
+    (id) =>
+      !terminals.has(id) &&
+      isLinkedView(state.db, id) &&
+      getTerminalSession(state.db, id)?.execKind !== "brokered",
+  );
+  await Promise.all(views.map((id) => runAutomaticEnd(endOfLinkedView(state, id))));
 }
 
 async function recoverTmuxSession(
@@ -2355,10 +2365,10 @@ async function recoverTmuxSession(
   }
   if (recordedSession.status !== "active") {
     // Its row is ended, so no surface can ever reach this session again. It
-    // outlived its row only because another handle (a linked view) still
-    // used it when the row ended; once no handle in this process uses it,
-    // nothing would ever stop the shell or the agent in it.
-    if (!hasOtherTerminalForSession(sessionName)) {
+    // outlived its row only because another terminal (a linked view) still
+    // used it when the row ended; once neither a terminal nor an active view
+    // uses it, nothing would ever stop the shell or the agent in it.
+    if (!terminals.has(id) && !tmuxSessionUsedElsewhere(state.db, sessionName, id)) {
       console.warn(
         `[tmux] Session ${sessionName} outlived its ${recordedSession.status} row and no view uses it; ending it`,
       );
@@ -2546,10 +2556,6 @@ async function restoreRecordedTmuxSessionNow(
   recordedSession: RecordedTerminalSession,
 ): Promise<Terminal | null> {
   const id = recordedSession.id;
-  const sessionName = buildTmuxSessionName({
-    namespace: TMUX_SESSION_NAMESPACE,
-    terminalId: id,
-  });
   // While a person's access is being taken away, that alone decides about
   // their sessions. Under isolation, judging the row here would start the same
   // once more, and whoever asks would wait for both.
@@ -2557,11 +2563,22 @@ async function restoreRecordedTmuxSessionNow(
   // Isolation plan slice I7: under isolation no row is probed or attached
   // through the shared tmux server; the adoption decision judges it.
   if (isOsIsolationEnabled(process.env)) {
-    return restoreIsolatedSessionNow(state, recordedSession, sessionName);
+    const ownName = buildTmuxSessionName({
+      namespace: TMUX_SESSION_NAMESPACE,
+      terminalId: id,
+    });
+    return restoreIsolatedSessionNow(state, recordedSession, ownName);
   }
   // A disabled person's session is not opened again: it is to be ended
   // (endsOfDisabledPeople).
   if (isPersonDisabled(state, recordedSession.actorUserId)) return null;
+  // A linked view is not opened again: its row ends. Not awaited, because an
+  // end waits for the restore under way of its terminal, which is this one.
+  if (isLinkedView(state.db, id)) {
+    void runAutomaticEnd(endOfLinkedView(state, id));
+    return null;
+  }
+  const sessionName = tmuxSessionNameOf(state.db, id);
   const liveness = await tmuxSessionLiveness(sessionName);
   if (liveness === "unknown") {
     // Not proof the session ended: keep the row, try again on the next ask.
@@ -9532,6 +9549,15 @@ function tmuxSessionNameOf(db: Database, id: string): string {
   );
 }
 
+/** Whether a terminal shows the session of another one. */
+function isLinkedView(db: Database, id: string): boolean {
+  const ownName = buildTmuxSessionName({
+    namespace: TMUX_SESSION_NAMESPACE,
+    terminalId: id,
+  });
+  return tmuxSessionNameOf(db, id) !== ownName;
+}
+
 async function stopAndRecordEnd(
   state: FoundationState,
   id: string,
@@ -9887,8 +9913,9 @@ function failedEndsToRetry(state: FoundationState): AutomaticEnd[] {
 type AutomaticEnd = {
   id: string;
   /** The timer, as the log lines and the row of a failed end name it;
-   *  "revocation": what a disabled person still has. */
-  by: "close-later" | "cleanup" | "reaper" | "revocation";
+   *  "revocation": what a disabled person still has; "linked-view": a view
+   *  that has no attach client any more. */
+  by: "close-later" | "cleanup" | "reaper" | "revocation" | "linked-view";
   /** The timer's own condition, asked again right before the stop. */
   wanted: () => boolean;
   options?: Omit<TerminalEndOptions, "mayStop">;
@@ -9944,6 +9971,28 @@ async function runAutomaticEnd(end: AutomaticEnd): Promise<void> {
     if (next) next();
     else automaticEndsRunning--;
   }
+}
+
+/** The end of a linked view whose attach client is gone: it is not opened
+ *  again. While something else uses its tmux session, only the view's row
+ *  ends; else the session is stopped first. A person whose access is taken
+ *  away loses their sessions through that alone. */
+function endOfLinkedView(
+  state: FoundationState,
+  id: string,
+  options?: AutomaticEnd["options"],
+): AutomaticEnd {
+  const personId =
+    getTerminalSession(state.db, id)?.actorUserId ?? terminals.get(id)?.ownerId ?? null;
+  return {
+    id,
+    by: "linked-view",
+    wanted: () => !isAccessBeingTakenFrom(personId) && !isPersonDisabled(state, personId),
+    options,
+    onEnded: () => console.log(`[sessions] Ended linked view ${id}`),
+    logFailed: (detail, err) =>
+      logFailure("sessions", `could not end ${id} (${detail})`, err),
+  };
 }
 
 function openSocketCount(id: string): number {
