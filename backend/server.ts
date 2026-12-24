@@ -10056,6 +10056,11 @@ async function stopAndRecordEnd(
   rowsKeptForRevocation.delete(id);
   if (options.closedByItsPerson) dropAgentResume(state.db, id);
   takeDownEndedTerminal(id, row?.actorUserId ?? term?.ownerId ?? "", options.socketMessage);
+  // A stop that tmux answered has deleted the log already; one without an
+  // answer, or of a session that had ended before, has not.
+  if (target.kind === "shared_server" && stop.outcome !== "kept_for_view") {
+    await tmuxTerminalBackend?.deletePipeLog(sessionName);
+  }
   return { ok: true, outcome: stop.outcome };
 }
 
@@ -12803,6 +12808,12 @@ async function createManagedTerminal({
         const tornDown = registered && !terminals.has(id);
         if (liveness === "missing" || tornDown) {
           finalizeTerminalExit(exitCode, signalCode);
+          // The shell has exited, so no stop deleted what the session printed.
+          if (liveness === "missing" && !exec && tmuxTerminalBackend) {
+            await trackShutdownWrite(
+              tmuxTerminalBackend.deletePipeLog(probedSessionName),
+            );
+          }
         } else {
           detachDeadAttach(exitCode, signalCode, probedSessionName, liveness);
         }

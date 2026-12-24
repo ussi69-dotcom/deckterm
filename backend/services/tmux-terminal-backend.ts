@@ -999,8 +999,17 @@ export class TmuxTerminalBackend implements TerminalBackend {
     );
     if (res.timedOut) return "no_answer";
     if (res.code !== 0) return "failed";
-    await rm(this.getPipePath(sessionName), { force: true }).catch(() => {});
+    await this.deletePipeLog(sessionName);
     return "ended";
+  }
+
+  /**
+   * Deletes the pipe log of one session that is proven gone. The log is a full
+   * transcript of the session, and nothing reads it again. One that cannot be
+   * deleted now is left to pruneOrphanPipeLogs.
+   */
+  async deletePipeLog(sessionName: string): Promise<void> {
+    await rm(this.getPipePath(sessionName), { force: true }).catch(() => {});
   }
 
   /**

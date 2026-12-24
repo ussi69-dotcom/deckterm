@@ -357,6 +357,10 @@ async function attachClientPid(h: Harness, id: string): Promise<number> {
   return pids[0];
 }
 
+/** Whether the server still keeps the log of what this session printed. */
+const hasPipeLog = (h: Harness, id: string): Promise<boolean> =>
+  Bun.file(join(h.stateDir, "tmux", "pipes", `${sessionName(h, id)}.log`)).exists();
+
 interface WsHandle {
   ws: WebSocket;
   messages: string[];
@@ -531,6 +535,24 @@ test.skipIf(!TMUX_AVAILABLE)(
       (await listTerminals(h)).find((terminal) => terminal.id === id)
         ?.sessionStatus,
     ).toBe("ended");
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "when a shell exits, the log of its session is deleted and a running session keeps its own",
+  async () => {
+    const h = await startHarness();
+    const running = await createTerminal(h);
+    const id = await createTerminal(h);
+    const ws = await attachWs(h, id);
+    await expectShellRoundTrip(ws);
+    expect([await hasPipeLog(h, id), await hasPipeLog(h, running)]).toEqual([true, true]);
+
+    ws.ws.send(JSON.stringify({ type: "input", data: "exit\r" }));
+    await waitFor(() => dbStatus(h, id) === "ended", "the row to end");
+    await waitFor(async () => !(await hasPipeLog(h, id)), "the log of the ended session to go");
+    expect([dbStatus(h, running), await hasPipeLog(h, running)]).toEqual(["active", true]);
   },
   60_000,
 );
@@ -1267,10 +1289,11 @@ const OWNER = "owner-sub";
 type PeopleHarness = Harness & {
   /** What each stand-in switch does: "silent" (no answer to a stop or a
    *  question), "hang-stop" (a stop waits), "refuse-stop" (a stop fails),
+   *  "late-stop" (a stop is carried out, its answer does not come),
    *  "hang-start" (a new session waits), "hang-resize" (the sizing of a
    *  window waits, which an attach asks for before and after its client). */
   set: (
-    name: "silent" | "hang-stop" | "refuse-stop" | "hang-start" | "hang-resize",
+    name: "silent" | "hang-stop" | "refuse-stop" | "late-stop" | "hang-start" | "hang-resize",
     on: boolean,
   ) => Promise<void>;
   /** Moves the clock that paces the tries to this minute. */
@@ -1314,7 +1337,12 @@ async function startPeopleHarness({ stopMs = 400, withTmux = true } = {}): Promi
       '  *" resize-window "*) while [ -e "$control/hang-resize" ]; do sleep 0.05; done;;',
       '  *" kill-session "*)',
       '    while [ -e "$control/hang-stop" ] || [ -e "$control/hold${!#}" ]; do sleep 0.05; done',
-      '    if [ -e "$control/refuse-stop" ]; then echo "not now" >&2; exit 1; fi;;',
+      '    if [ -e "$control/refuse-stop" ]; then echo "not now" >&2; exit 1; fi',
+      '    if [ -e "$control/late-stop" ]; then',
+      `      '${Bun.which("tmux")}' "$@"`,
+      '      while [ -e "$control/late-stop" ]; do sleep 0.05; done',
+      "      exit 0",
+      "    fi;;",
       "esac",
       `exec '${Bun.which("tmux")}' "$@"`,
       "",
@@ -1572,6 +1600,25 @@ test.skipIf(!TMUX_AVAILABLE)(
       expect([id, dbStatus(h, id), await tmuxHasSession(h, id)]).toEqual([id, "active", true]);
       expect(revokedRows(h, id)).toEqual([]);
     }
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a stop whose answer does not come ends the row and deletes the session's log once tmux says the session is gone; a running session keeps its log",
+  async () => {
+    const h = await startPeopleHarness();
+    h.person("ada-sub");
+    const running = await openTerminal(h, OWNER);
+    const id = await openTerminal(h, "ada-sub");
+    expect([await hasPipeLog(h, id), await hasPipeLog(h, running)]).toEqual([true, true]);
+
+    await h.set("late-stop", true);
+    const ended = await h.as("ada-sub", `/api/terminals/${id}`, { method: "DELETE" });
+    expect([ended.status, (await ended.json()) as unknown]).toEqual([200, { ok: true }]);
+    expect([dbStatus(h, id), await tmuxHasSession(h, id)]).toEqual(["ended", false]);
+    expect(await hasPipeLog(h, id)).toBe(false);
+    expect([dbStatus(h, running), await hasPipeLog(h, running)]).toEqual(["active", true]);
   },
   60_000,
 );
@@ -2450,6 +2497,7 @@ test.skipIf(!TMUX_AVAILABLE)(
     expect(await tmuxHasSession(h, source)).toBe(false);
     expect(failedEndRows(h, view)).toEqual([]);
     expect(h.output.join("")).not.toContain("could not end");
+    await waitFor(async () => !(await hasPipeLog(h, source)), "the log of the session to go");
   },
   60_000,
 );
