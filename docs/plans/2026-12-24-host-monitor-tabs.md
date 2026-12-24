@@ -71,6 +71,28 @@ since a web file that is not a page is asked for again at every load.
 - **The chart library after a hidden move of the pointer.** A tab left by keyboard while the pointer rests on a chart, and a pointer that
   then moves away while that chart is hidden: the library may report the old place once when the tab is shown again.
 
+## Added later: one file per tab
+
+The view was one file of about 3,500 lines, one closure in which some 190 functions shared about 70 variables. It is now a core and
+eight parts. Nothing it does has changed.
+
+- `web/host-monitor-view.js` keeps the requests and their timers, the state line, the line on top, the tabs, the controls and
+  `open()` and `close()`.
+- `web/host-monitor-view-dom.js` has the element helpers, `web/host-monitor-view-charts.js` the chart panels that several tabs share,
+  and each tab has a file: `-overview`, `-measuring`, `-services`, `-cards`, `-server`, `-events`.
+- Two objects join them. `view` holds everything that changes and every function that another file calls. `kit` holds what never
+  changes: the options, the data module, the constants and the element helpers. A part is a function of the two: it defines its
+  functions and returns those that others call. The core puts them on `view` and refuses a name that is already there.
+- A call across files reads `view.fn()`. Inside a file no call changed.
+
+It was done in two steps, each proven by itself. First the variables became the properties of `view`, in place. Then the functions
+moved. After each step every function's body was compared with its body before, with the `view.` prefix taken out: they are equal.
+No test was changed, and a check of the type checker over the nine files reports no name that is used and declared nowhere.
+
+Not done, and on purpose: a tab is still built when the Monitor opens, not when it is first shown, and nothing is destroyed when a
+tab is left. What the tabs do rests on every part staying alive: a history that is kept, a chart built while its tab is hidden, a
+jump from a hidden tab.
+
 ## Next
 
-One file per tab with a tab built when it is first shown; an address for a tab and for a detail of a run and of a card.
+An address for a tab and for a detail of a run and of a card.
