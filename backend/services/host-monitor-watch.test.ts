@@ -498,6 +498,120 @@ describe("a card that reads busy while nothing holds it", () => {
     expect(h.now()).toEqual([begun!]);
   });
 
+  describe("while the card is read but the rule cannot decide", () => {
+    /** It holds; then so many ms in which the list cannot be read, or the busy share is not known. */
+    const gapped = (over: Partial<GpuReading>, list: HostHolder[] | null) => {
+      const h = setup();
+      pass(h, 0, 60_000, busy(), []);
+      const [begun] = h.now();
+      expect(h.kinds()).toEqual(["card-unheld"]);
+      pass(h, 65_000, 2 * MINUTE, busy(over), list);
+      return { h, begun: begun! };
+    };
+
+    test.each([
+      ["no list", {}, null],
+      ["no busy share", { utilPercent: null }, []],
+    ])("%s: one good answer after it ends nothing, and the same concern goes on", (_, over, list) => {
+      const { h, begun } = gapped(over, list);
+      pass(h, 125_000, 125_000, busy({ utilPercent: 49 }), []);
+      expect(h.now()).toEqual([begun]);
+      pass(h, 130_000, 4 * MINUTE, busy(), []);
+      expect(h.now()).toEqual([begun]);
+      expect(h.query().concerns).toEqual([begun]);
+    });
+
+    test("three good answers after it end it, and that end was seen", () => {
+      const { h, begun } = gapped({}, null);
+      pass(h, 125_000, 135_000, busy({ utilPercent: 0 }), null);
+      expect(h.query().concerns).toEqual([{ ...begun, endedAtS: S0 + 125, endedUnseen: false }]);
+    });
+
+    test("good answers before and after it are not in a row", () => {
+      const h = setup();
+      pass(h, 0, 60_000, busy(), []);
+      const [begun] = h.now();
+      pass(h, 65_000, 70_000, busy({ utilPercent: 0 }), []);
+      pass(h, 75_000, 95_000, busy({ utilPercent: null }), []);
+      pass(h, 100_000, 105_000, busy({ utilPercent: 0 }), []);
+      expect(h.now()).toEqual([begun!]);
+      h.cards(110_000, busy({ utilPercent: 0 }));
+      expect(h.query().concerns).toEqual([{ ...begun!, endedAtS: S0 + 100, endedUnseen: false }]);
+    });
+
+    test("a gap in the card's own readings still means that nobody saw the end, also when the first answer after it says nothing", () => {
+      const h = setup();
+      pass(h, 0, 60_000, busy(), []);
+      const [begun] = h.now();
+      h.cards(80_000, busy({ utilPercent: null }));
+      h.cards(85_000, busy({ utilPercent: null }));
+      h.cards(90_000, busy({ utilPercent: 0 }));
+      expect(h.query().concerns).toEqual([{ ...begun!, endedAtS: S0 + 90, endedUnseen: true }]);
+    });
+
+    test("before it begins such a time starts the minute again; one that is not longer than three answers does not", () => {
+      const long = setup();
+      pass(long, 0, 40_000, busy(), []);
+      pass(long, 45_000, 55_000, busy(), null);
+      pass(long, 60_000, 115_000, busy(), []);
+      expect(long.kinds()).toEqual([]);
+      pass(long, 120_000, 120_000, busy(), []);
+      expect(long.now()).toEqual([expect.objectContaining({ kind: "card-unheld", beganAtS: S0 + 60 })]);
+
+      const short = setup();
+      pass(short, 0, 40_000, busy(), []);
+      pass(short, 45_000, 50_000, busy(), null);
+      pass(short, 55_000, 60_000, busy(), []);
+      expect(short.now()).toEqual([expect.objectContaining({ kind: "card-unheld", beganAtS: S0 })]);
+    });
+  });
+
+  describe("a clock that is set back", () => {
+    const HOUR = 60 * MINUTE;
+
+    test.each([
+      ["by an hour", -HOUR],
+      ["by half a minute", 35_000],
+    ])("%s while it holds: it goes on, and ends by three answers, seen", (_, fromMs) => {
+      const h = setup();
+      pass(h, 0, 60_000, busy(), []);
+      const [begun] = h.now();
+      // The list is from before the change at first: from later than the answers.
+      pass(h, fromMs, fromMs + 25_000, busy());
+      pass(h, fromMs + 30_000, fromMs + 40_000, busy(), []);
+      pass(h, fromMs + 45_000, fromMs + 50_000, busy({ utilPercent: 0 }), []);
+      expect(h.now()).toEqual([begun!]);
+      h.cards(fromMs + 55_000, busy({ utilPercent: 0 }));
+      expect(h.now()).toEqual([]);
+      expect(h.store().openConcerns()).toEqual([]);
+      const endedAtS = Math.max(S0, S0 + (fromMs + 45_000) / 1000);
+      h.at(2 * MINUTE);
+      expect(h.query().concerns).toEqual([{ ...begun!, endedAtS, endedUnseen: false }]);
+    });
+
+    test.each([
+      ["by an hour", -HOUR],
+      ["by half a minute", 10_000],
+    ])("%s while its minute runs: the minute starts again", (_, fromMs) => {
+      const h = setup();
+      pass(h, 0, 40_000, busy(), []);
+      pass(h, fromMs, fromMs + 55_000, busy(), []);
+      expect(h.kinds()).toEqual([]);
+      pass(h, fromMs + 60_000, fromMs + 60_000, busy(), []);
+      expect(h.now()).toEqual([expect.objectContaining({ kind: "card-unheld", beganAtS: S0 + fromMs / 1000 })]);
+    });
+
+    test("also when the rule cannot decide until the clock is past the last answer again", () => {
+      const h = setup();
+      pass(h, 0, 40_000, busy(), []);
+      pass(h, 20_000, 40_000, busy(), null);
+      pass(h, 45_000, 100_000, busy(), []);
+      expect(h.kinds()).toEqual([]);
+      pass(h, 105_000, 105_000, busy(), []);
+      expect(h.now()).toEqual([expect.objectContaining({ beganAtS: S0 + 45 })]);
+    });
+  });
+
   test("the figure is the highest power while it holds; none where the card does not tell it", () => {
     const h = setup();
     [200, 214, 205].forEach((powerW, i) => pass(h, i * 30_000, i * 30_000 + 25_000, busy({ powerW }), []));
@@ -564,6 +678,38 @@ describe("a card that reads busy while nothing holds it", () => {
     h.restart("crash");
     pass(h, 2 * MINUTE, 3 * MINUTE, busy(), []);
     expect(h.now()).toEqual([begun!]);
+  });
+});
+
+describe("a thing that is read while its figure is not known for a while", () => {
+  type Reads = ReturnType<typeof setup>;
+  const HEALTH = 30_000;
+  const sensor = (celsius: number | null) => ({ id: "nvme-nvme0", kind: "nvme" as const, name: "NVMe nvme0", celsius, limitC: 80 });
+  const waits = (full: number | null) => ({
+    pressure: { cpu: { some: 0 }, memory: { some: 0, full }, io: { some: 0, full: 0 } },
+  });
+  test.each<[string, number, (h: Reads, ms: number, say: "bad" | "good" | "unknown") => void]>([
+    ["card-hot", EVERY, (h, ms, say) => h.cards(ms, say === "unknown" ? card(0, null, 5) : at(0, say === "bad" ? 88 : 81))],
+    ["memory-low", EVERY, (h, ms, say) => h.server(ms, { bad: 2, good: 9, unknown: null }[say])],
+    ["sensor-hot", HEALTH, (h, ms, say) => h.health(ms, { temperatures: [sensor({ bad: 78, good: 74, unknown: null }[say])] })],
+    ["memory-pressure", HEALTH, (h, ms, say) => h.health(ms, waits({ bad: 40, good: 0, unknown: null }[say]))],
+  ])("%s: one good reading after it ends nothing; three do, and that was seen", (kind, everyMs, read) => {
+    const h = setup();
+    let i = 0;
+    const say = (what: "bad" | "good" | "unknown", times: number) => {
+      for (let left = times; left > 0; left--) read(h, i++ * everyMs, what);
+    };
+    say("bad", 3);
+    const [begun] = h.now();
+    expect(h.kinds().map(String)).toEqual([kind]);
+    say("unknown", 5);
+    say("good", 1);
+    say("bad", 3);
+    expect(h.query().concerns).toEqual([begun!]);
+    say("unknown", 5);
+    const endedAtS = S0 + (i * everyMs) / 1000;
+    say("good", 3);
+    expect(h.query().concerns).toEqual([{ ...begun!, endedAtS, endedUnseen: false }]);
   });
 });
 

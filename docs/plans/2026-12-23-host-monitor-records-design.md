@@ -13,8 +13,7 @@ Monitor cannot see: a flag outside its list, or an environment variable. All the
 
 The harness knows better, and usually writes it down. This slice reads those notes, one small JSON file per run, and answers each
 with the run the Monitor saw itself: what the harness called the run, whether it counts it as a measurement, what it varied, and the
-figures it measured. A run that the Monitor did not see, because it was stopped or paused or because the run never showed on a card, is
-answered from its record alone and marked as such.
+figures it measured. A run to which no run in the Monitor's own record belongs is answered from its harness's record alone and marked as such.
 
 It only reads. It starts no run, asks no engine and writes nothing into the harness's folder.
 
@@ -56,7 +55,7 @@ The file is a JSON object. Only these keys are read, and each may be missing:
 | `valid` | `true` or `false`; anything else: the record does not say |
 | `why` | a list of texts, the reasons why a run is not valid; the first 3, at most 160 characters each |
 | `marks` | a list of texts, remarks on a run that still counts; the same |
-| `started_at`, `ended_at` | ISO times; one without a zone is read in the server's own. They tell which of several records is the latest, where the end counts when no start is given, and when a run was that the Monitor did not see |
+| `started_at`, `ended_at` | ISO times with their zone: `Z`, or hours and minutes such as `+02:00`. Without a zone, with another form of it (`+02`, `+0200`), or on a day that does not exist it counts as no time. They tell which of several records is the latest, where the end counts when no start is given, and when a run was that is known from its record alone |
 | `numbers` | an object of names and numbers, the harness's own figures; the first 12 |
 | `axis` | what the harness varied in this series of runs; at most 60 characters |
 | `value` | this run's value on that axis, a text or a number; at most 60 characters. Not told without an axis |
@@ -110,11 +109,13 @@ member `label` of a run names a configuration and is not set from a record, whos
 
 **What counts as not seen.** A record is answered in `recorded` when the Monitor's **whole** record of runs, not only the range that was asked,
 holds no run of the container it names. The first 12 characters of the id decide. A run at any other time, or one with a "#2", is enough: the
-record belongs to that run. A run of the kind "process" never counts. A record that names no container joins nothing and is answered here. When it
-cannot be asked which containers the Monitor saw, `recorded` is empty: a run is not called unseen on a guess.
+record belongs to that run. A run of the kind "process" never counts. A record that names no container joins nothing and is answered here.
 
-**When it was.** By the record's own times, since there are no others. A time that is no ISO time, lies before the year 2000 or more than a day
-after now is null, and so are both when the end lies before the start. A record overlaps the range by its two times; with only one it counts as a
+What the Monitor saw is not known while its history file cannot be used (it then keeps a history in memory only, which begins empty), nor when the
+file cannot be asked. `recorded` is then empty and `recordedTruncated` false, also for records without a container: a run is not called unseen on a guess.
+
+**When it was.** By the record's own times, since there are no others. When the end lies before the start both are null, whatever else is wrong with
+them. Else a time that is no time by the table above, or lies before the year 2000 or more than a day after now, is null. A record overlaps the range by its two times; with only one it counts as a
 moment. Of several records for one container the one that started last is taken, also when only an earlier one lies in the range.
 
 **What is told.** The times, the first 12 characters of the container's id, and the record as everywhere. No cards, no usage, no steady part, no
@@ -163,6 +164,12 @@ Only a reference of the first kind stands first in its table; a fall-back, or on
 
 At most 12 of the records' figures are offered, those of runs that count by their record first.
 
+A run of `recorded` is described as **known from its record only: no run the Monitor recorded belongs to it**. The page does not say that the
+Monitor did not watch: it may have watched and seen nothing on a card, have seen the run under another id, or have forgotten it since.
+
+Along an axis such a run is **never put into the row or the statistics of a configuration that the Monitor saw**. Its engine, model and settings are
+not known, so nobody can say that it is the same configuration. It stands in rows of its own.
+
 ## Example records
 
 With `DECKTERM_HOST_MONITOR=synthetic` no folder is read, whatever the setting says. Every run of the first example engine has a record that is a fixed
@@ -177,11 +184,12 @@ eight hours back: every six hours of the clock two new ones take the place of th
 - Only runs in a container are joined. An engine that a harness starts as a plain process has no record here.
 - A record without a container's id is joined to nothing. Where it is of a run that the Monitor did see, that run is told twice: as seen, and from
   its record alone.
-- A record without a time that can be right, whose run the Monitor did not see, is not answered.
+- A record without a time that can be right, whose run the Monitor did not see, is not answered. A harness that writes its times without a zone
+  has none.
 - Of a run known from its record alone nothing of the cards is known, not even whether it used one.
 - A run that the Monitor saw under another container's id than the record names is not recognised, and is told twice as well.
-- The Monitor forgets a run 30 days after its end, and earlier when it has more than 5,000. A record that is still there then reads as one of a run
-  it did not see, while its times lie in the range.
+- The Monitor forgets a run 30 days after its end, and earlier when it has more than 5,000. A record that is still there is then told as one
+  to which no recorded run belongs, while its times lie in the range.
 - A run that has just begun is told from its record until the first list of holders that has it. One whose record gives only a start is a moment,
   also while it goes on.
 - A container that holds a card, lets it go and takes it again makes two runs; both have the same record.
@@ -209,7 +217,7 @@ No test reads a real folder of records: each makes its own, with invented labels
 - The reader: where records are found and where not, links, a folder that becomes one, what is read again and what is not, files that do not
   parse, are too large or grow, the bounds, a read that hangs, a pass that is ended, a pass that fails, the cleaning of every word and number, the reference.
 - The join: whole and short ids, "#2", another container, a process, several records for one container.
-- The records of a range: both times, one, none, wrong and reversed ones, the edges of the range, ids that stay and tell no path.
+- The records of a range: both times, one, none, wrong and reversed ones, days that do not exist, zones, the edges of the range, ids that stay and tell no path.
 - Which containers were seen: in the file, not yet in it, after a restart, "#2", a process, and a run from before the range.
-- The service: off, on, the rhythm, the pause, a stop, a reader that fails, more than 200 runs known from records alone, the example mode.
+- The service: off, on, the rhythm, the pause, a stop, a reader that fails, a history file that cannot be used, more than 200 runs known from records alone, the example mode.
 - The route: the example records in the answer.

@@ -40,9 +40,9 @@ export const WATCH_RULES = {
   "card-gone": { beginSamples: 3, endSamples: 1 },
   /**
    * The card reads busy, next to none of its memory is in use, and the newest list of the
-   * holders names none on it. idleBytes: a card that draws a screen is busy without a
-   * listed holder too, but has memory in use. The minute: after a job's end a card is idle
-   * within seconds, and the lists come every 15 s.
+   * holders, which has compute processes only, names none on it. idleBytes: a card that
+   * draws a screen is busy without a listed process too, but mostly has more memory in use.
+   * The minute: after a job's end a card is idle within seconds, and the lists come every 15 s.
    */
   "card-unheld": {
     beginPercent: 90,
@@ -144,10 +144,14 @@ type Observation = {
 };
 type Held = {
   concern: HostConcern;
-  /** The last reading that said something of it; null: none since the start. */
+  /**
+   * The last reading of what it is about; one by which the rule could not decide counts only
+   * for the rules that need several readings to end. null: none yet since the start of the
+   * monitor or of the reader, or since a gap in the readings, by which the rule could decide.
+   */
   seenMs: number | null;
   /** The readings in a row by which it would end. */
-  ending: { sinceMs: number; count: number } | null;
+  ending: { sinceMs: number; lastMs: number; count: number } | null;
   /** Answers in a row that did not name it or, of an engine, brought no figure of it. */
   absent: number;
   /** Lists in a row that had an engine's holder without any engine, or with one that has no page of figures. */
@@ -258,6 +262,13 @@ export function createWatchRules({
       const started = pending.get(key);
       if (entry) entry.concern = { ...entry.concern, figure: worse(kind, entry.concern.figure, figure) };
       if (started) started.figure = worse(kind, started.figure, figure);
+      // It was read all the same, so an end that takes several readings is not left to the
+      // next one. After a gap in the readings the end stays one that nobody saw.
+      if (entry && endSamples > 1) {
+        entry.seenMs = entry.seenMs !== null && atMs - entry.seenMs <= apartMs ? atMs : null;
+      }
+      // The clock was set back: how long the rule cannot decide could not be told later.
+      if (started && atMs < started.lastMs) pending.delete(key);
       return [];
     }
     if (entry) {
@@ -271,7 +282,8 @@ export function createWatchRules({
       }
       // It ended while nothing was read, and nobody knows when.
       if (unwatched) return [end(key, atMs, true)];
-      entry.ending ??= { sinceMs: atMs, count: 0 };
+      if (!entry.ending || atMs - entry.ending.lastMs > apartMs) entry.ending = { sinceMs: atMs, lastMs: atMs, count: 0 };
+      entry.ending.lastMs = atMs;
       entry.ending.count++;
       return entry.ending.count < endSamples ? [] : [end(key, entry.ending.sinceMs, false)];
     }
@@ -511,11 +523,12 @@ export function createWatchRules({
     },
 
     memory(atMs: number, { memoryUsedBytes: used, memoryTotalBytes: total }: Pick<HostReading, "memoryUsedBytes" | "memoryTotalBytes">): HostConcern[] {
-      if (used === null || total === null || total <= 0) return [];
-      const free = Math.max(0, ((total - used) / total) * 100);
       const { beginFreePercent, endFreePercent, beginSamples, endSamples } = WATCH_RULES["memory-low"];
+      const rule = { kind: "memory-low", subject: {}, atMs, everyMs: intervalMs, beginSamples, endSamples } as const;
+      if (used === null || total === null || total <= 0) return observe({ ...rule, verdict: "unknown" });
+      const free = Math.max(0, ((total - used) / total) * 100);
       const verdict = free < beginFreePercent ? "bad" : free > endFreePercent ? "good" : "between";
-      return observe({ kind: "memory-low", subject: {}, atMs, verdict, figure: tidy(free), everyMs: intervalMs, beginSamples, endSamples });
+      return observe({ ...rule, verdict, figure: tidy(free) });
     },
 
     volumes(atMs: number, list: HostVolume[]): HostConcern[] {

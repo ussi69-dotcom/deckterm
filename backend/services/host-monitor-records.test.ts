@@ -600,16 +600,42 @@ describe("the records of a range", () => {
     expect(await timesIn({ ended_at: iso(-60) })).toEqual([[null, S0 - 60]]);
     // As other languages write it.
     expect(await timesIn({ started_at: "2027-01-15T08:50:00.123456+01:00" })).toEqual([[S0 - 600, null]]);
-    const wrong = ["yesterday", "2027-01-15", "2027-01-15T07:50:00Z or so", "2027-13-15T07:50:00Z", T0 - 600_000, "", null, "1999-12-31T23:59:59Z", iso(86_401)];
+    const wrong = ["yesterday", "2027-01-15", "2027-01-15T07:50:00Z or so", "2027-13-15T07:50:00Z", T0 - 600_000, "", null];
     for (const each of wrong) {
       expect([each, await timesIn({ started_at: each, ended_at: iso(-60) })]).toEqual([each, [[null, S0 - 60]]]);
       expect([each, await timesIn({ started_at: iso(-600), ended_at: each })]).toEqual([each, [[S0 - 600, null]]]);
     }
+    // Too early or too far ahead, but in the right order.
+    expect(await timesIn({ started_at: "1999-12-31T23:59:59Z", ended_at: iso(-60) })).toEqual([[null, S0 - 60]]);
+    expect(await timesIn({ started_at: iso(-600), ended_at: iso(86_401) })).toEqual([[S0 - 600, null]]);
     expect(await timesIn({ started_at: "2000-01-01T00:00:00Z", ended_at: iso(86_400) })).toEqual([[946_684_800, S0 + 86_400]]);
   });
 
+  test("a day that does not exist is no time, and not the day after", async () => {
+    for (const each of ["2026-02-29T10:00:00Z", "2026-02-31T10:00:00Z", "2026-04-31T10:00:00+02:00", "2026-01-00T10:00:00Z"]) {
+      expect([each, await timesIn({ started_at: each })]).toEqual([each, []]);
+    }
+    expect(await timesIn({ started_at: "2024-02-29T23:30:00-01:00" })).toEqual([[Date.UTC(2024, 2, 1, 0, 30) / 1000, null]]);
+  });
+
+  test("a time says its zone, as Z or as hours and minutes; any other is no time", async () => {
+    for (const zone of ["Z", "+00:00", "-00:00"]) {
+      expect([zone, await timesIn({ started_at: `2027-01-15T07:50:00${zone}` })]).toEqual([zone, [[S0 - 600, null]]]);
+    }
+    expect(await timesIn({ started_at: "2027-01-15T03:20:00-04:30" })).toEqual([[S0 - 600, null]]);
+    for (const zone of ["", "+02", "+0200", "z", " UTC", "+99:00"]) {
+      expect([zone, await timesIn({ started_at: `2027-01-15T07:50:00${zone}` })]).toEqual([zone, []]);
+    }
+  });
+
   test("without any time that can be right it is in no range, also when its end lies before its start", async () => {
-    for (const times of [{}, { started_at: "yesterday" }, { started_at: iso(-60), ended_at: iso(-600) }]) {
+    const reversed = [
+      { started_at: iso(-60), ended_at: iso(-600) },
+      // Also when one of the two would not be told anyway.
+      { started_at: iso(-600), ended_at: "1999-12-31T23:59:59Z" },
+      { started_at: iso(86_401), ended_at: iso(-60) },
+    ];
+    for (const times of [{}, { started_at: "yesterday" }, ...reversed]) {
       expect([times, await timesIn(times)]).toEqual([times, []]);
       // It is known all the same.
       expect((await readOnce()).records.recordOf(run())).not.toBeNull();

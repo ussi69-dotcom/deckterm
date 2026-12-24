@@ -1469,14 +1469,15 @@ export function createHostMonitor({
   }
 
   /**
-   * The runs of a range that only a harness's records know of. When it cannot be asked
-   * which containers the monitor saw, none is told: it must not call a run unseen then.
+   * The runs of a range that only a harness's records know of. While the history file cannot
+   * be used, or cannot be asked which containers the monitor saw, none is told: it must not
+   * call a run unseen then.
    */
   function runsFromRecords(fromS: number, toS: number): Pick<HostRuns, "recorded" | "recordedTruncated"> {
     const newestFirst =
       attempt("the runs known from their records alone could not be worked out", () => {
         const all = recordsReader?.recordedIn(fromS, toS) ?? [];
-        if (!runsRecord || all.length === 0) return [];
+        if (!runsRecord || !storeIsFile || all.length === 0) return [];
         const seen = runsRecord.containersSeen(all.flatMap(({ container }) => container ?? []));
         return all.filter(({ container }) => container === null || !seen.has(container));
       }) ?? [];

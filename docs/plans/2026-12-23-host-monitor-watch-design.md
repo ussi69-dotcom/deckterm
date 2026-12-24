@@ -27,7 +27,7 @@ end once it is over, and one figure: the worst while it held.
 |---|---|---|---|
 | `card-hot` | the card is within 5 degrees of the temperature at which it slows down, 3 samples in a row | more than 8 degrees below it, 3 samples in a row | highest temperature |
 | `card-gone` | a card the monitor remembers is not in 3 answers of the reader in a row | it is back, or it was last seen 7 days ago | none |
-| `card-unheld` | for 60 seconds and at least 3 samples in a row the card reads at least 90 % busy, has at most 256 MiB of its memory in use, and the newest list of the holders, not older than three of its intervals, names none on it | under 50 % busy, more memory in use, or a holder on it, 3 samples in a row | highest power |
+| `card-unheld` | for 60 seconds and at least 3 samples in a row the card reads at least 90 % busy, has at most 256 MiB of its memory in use, and the newest list of the holders, not older than three of its intervals, lists no process on it | under 50 % busy, more memory in use, or a process listed on it, 3 samples in a row | highest power |
 | `reader-silent` | the cards' reader gave no answer in more than 6 of the server's samples in a row | its next answer | none |
 | `volume-full` | a filesystem is at least 90 % full (the share `df` shows, before its rounding) | below 88 % | highest fill |
 | `memory-low` | less than 5 % of the server's memory is free of use, 3 samples in a row | more than 8 % free, 3 samples in a row | least free share |
@@ -35,10 +35,12 @@ end once it is over, and one figure: the worst while it held.
 
 The numbers are in one table in the code, `WATCH_RULES`.
 
-**A card that works while nothing holds it.** The bound on the memory leaves out a card that draws a screen, which is busy without a
-listed holder but has memory in use, and a job that has just begun, whose memory grows before a list names it. The minute is there because a healthy
+**A card that reads busy while no process is listed on it.** The bound on the memory leaves out a card that draws a screen, which is busy without a
+listed process but mostly has more memory in use, and a job that has just begun, whose memory grows before a list names it. The minute is there because a healthy
 card is idle within seconds after a job's end, while the lists come only every 15 seconds. A card can keep reading busy after its last process
 ended, so `card-unheld` states a contradiction between two readings and is no diagnosis: the monitor resets nothing and asks nothing more because of it.
+It is not raised on patchy evidence: when the rule could not decide for longer than three samples, as while the lists of the holders fail, the minute
+starts again. Once it holds, such a time neither ends it nor counts as time in which nobody looked (below).
 
 **Why two rules.** A figure at the edge goes back and forth across it. With one threshold every crossing would be an
 event. Between the two rules a concern stays what it is: one that holds goes on, one that does not hold does not begin.
@@ -50,6 +52,13 @@ held, and its end the first reading at which the weaker rule did.
 of samples. An engine whose rate is not known is not an engine that writes nothing. Readings that lie further apart than
 three of their intervals are not in a row. A figure that is known in a reading by which the rule cannot decide still counts for the
 worst: 25 waiting requests are 25, also when the rate of that reading is not known.
+
+**That something was read is kept apart from whether the rule could decide.** While a concern holds whose end needs several readings in a
+row (`card-hot`, `card-unheld`, `memory-low`, and `sensor-hot` and `memory-pressure` of the
+[server's health](2026-12-23-host-monitor-health-design.md)), readings without the figure do not make it unwatched: it still ends
+only by as many readings as its rule asks for, and that end was seen. Good readings with a longer time between them than three intervals are not in a row there
+either. Only a gap in the readings themselves, a pause or a restart means that nobody saw the end: then the first reading by which the rule can
+decide is enough. A clock that is set back ends no such concern by itself, and it starts the row or the minute before one again.
 
 **An engine is known by its holder**, and a concern never outlives the engine it is about:
 
@@ -176,7 +185,10 @@ down. So every cycle of 20 minutes has one concern of about two minutes, and the
 - A stored event whose facts cannot be read is left out of the list.
 - A card that was taken out on purpose is told as gone for 7 days after it was last seen: the monitor cannot know that it is
   not to come back. A card that goes missing while the reader does not run for longer than that is never told.
-- "Nothing needs a look" does not wait for the two minutes of the rule for engines after a start.
+- "Nothing needs a look" does not wait for the two minutes of the rule for engines after a start, nor for the minute of `card-unheld`.
+- The list of the holders names compute processes only. Work that only draws, reads at least 90 % busy and uses at most 256 MiB of the
+  card's memory raises `card-unheld` too. That is why the page says that no process is listed on the card, not that nothing holds it.
+- On a server whose list of the holders never comes the rule for `card-unheld` can never decide, and the line still says "Nothing needs a look".
 - What holds during a pause of the card reader stays as it was, with its last worst figure, and "Nothing needs a look" is
   then said without looking at the cards. The state above it says that the reader is paused.
 - A filesystem that is in none of ten answers in a row is taken as no longer mounted, and its concern as ended unseen. One

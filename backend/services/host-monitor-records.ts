@@ -46,7 +46,8 @@ const CONTAINER_ID = /^[0-9a-f]{12,64}$/;
 /** A time that lies before this, or further ahead than clocks differ, is a mistake. */
 const EARLIEST_MS = Date.UTC(2000, 0, 1);
 const MOST_AHEAD_MS = 24 * 60 * 60_000;
-const ISO_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d(:?\d\d)?)?$/;
+/** With its zone: without one nobody knows which moment it is. */
+const ISO_TIME = /^(\d{4}-\d\d-\d\d)T\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/;
 
 export type RunRecordsReader = {
   /** Reads the folder through; while a pass goes on, that one is waited for. */
@@ -136,17 +137,21 @@ function numbersOf(value: unknown): HostRunRecord["numbers"] {
 
 /** A time as "2030-01-01T10:00:00Z" in milliseconds since the epoch, or null. */
 function timeOf(value: unknown): number | null {
-  const ms = typeof value === "string" && ISO_TIME.test(value) ? Date.parse(value) : NaN;
+  const day = typeof value === "string" && ISO_TIME.exec(value)?.[1];
+  if (!day) return null;
+  // The 31st of February is no error to the parser, but another day.
+  const midnight = new Date(`${day}T00:00:00Z`);
+  const ms = Number.isFinite(midnight.getTime()) && midnight.toISOString().startsWith(day) ? Date.parse(value as string) : NaN;
   return Number.isFinite(ms) ? ms : null;
 }
 
 /** The times of a record as they are told, in seconds; null for one that cannot be right, and for both of a pair that cannot. */
 function toldTimes({ startedMs, endedMs }: Found, nowMs: number): Pick<HostRecordedRun, "startedAtS" | "endedAtS"> {
+  // First of all: of two that contradict each other nobody knows which one is wrong.
+  if (startedMs !== null && endedMs !== null && endedMs < startedMs) return { startedAtS: null, endedAtS: null };
   const told = (ms: number | null) =>
     ms === null || ms < EARLIEST_MS || ms > nowMs + MOST_AHEAD_MS ? null : Math.floor(ms / 1000);
-  const [startedAtS, endedAtS] = [told(startedMs), told(endedMs)];
-  const reversed = startedAtS !== null && endedAtS !== null && endedMs! < startedMs!;
-  return reversed ? { startedAtS: null, endedAtS: null } : { startedAtS, endedAtS };
+  return { startedAtS: told(startedMs), endedAtS: told(endedMs) };
 }
 
 /**

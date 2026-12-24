@@ -2632,6 +2632,27 @@ describe("a run's own record", () => {
     }
   });
 
+  test("while the history file cannot be used none is called unseen: what the monitor saw before is not known", async () => {
+    const bad = {
+      broken: (dir: string) => {
+        mkdirSync(dir);
+        writeFileSync(join(dir, HOST_MONITOR_FILE), "no database, only some text that is long enough".repeat(20));
+      },
+      "no folder": (dir: string) => writeFileSync(dir, ""),
+    };
+    for (const [name, make] of Object.entries(bad)) {
+      const dir = join(stateDir, name);
+      make(dir);
+      const { createRecords } = standIn(undefined, [recordedRun(null, 5, "bare"), recordedRun("c3c3c3c3c3c3", 10)]);
+      const h = setup({ stateDir: dir, runRecords: "/example", createRecords });
+      await h.monitor.start();
+      expect(h.failures).toEqual(["host-monitor: the history file cannot be used; history is kept in memory only"]);
+      const { records, recorded, recordedTruncated } = h.monitor.runs(60);
+      expect([name, records !== null, recorded, recordedTruncated]).toEqual([name, true, [], false]);
+      await h.monitor.stop();
+    }
+  });
+
   test("when it cannot be asked which containers the monitor saw, none is called unseen", async () => {
     const h = setup({
       runRecords: "/example",
