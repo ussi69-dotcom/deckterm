@@ -156,6 +156,8 @@ function buildUserRowView(user, currentUser, grants, context = {}) {
       (keptSessions > 0 || Boolean(revocationWarning)),
     // { section, text } of describeRevocation: stays until it is dismissed.
     revocationWarning,
+    // The pressed button while its request waits for the stops, else "".
+    stopping: context.stopping?.[user.id] || "",
     // Review actions are owner-only AND only meaningful while unreviewed.
     showReviewActions: isOwnerActor && needsReview,
     // Grant add/revoke follows the same owner_required gate as user mutation.
@@ -376,6 +378,7 @@ function buildUsersView({
   mappingsByUser,
   rowErrors,
   revocationWarnings,
+  stopping,
 } = {}) {
   const list = Array.isArray(users) ? users : [];
   const isOwner = currentUser?.role === "owner";
@@ -401,6 +404,7 @@ function buildUsersView({
         mappingsByUser,
         rowErrors,
         revocationWarnings,
+        stopping,
       }),
     ),
   };
@@ -616,13 +620,25 @@ function grantsSectionHtml(row) {
     </div>`;
 }
 
+// One of the row's buttons that take access away or give it back: `name` and
+// `value` are its data attribute. While the server stops what the person runs,
+// the pressed one says so and all of them are off, with the look of the
+// sessions list's End while it works.
+function accessButtonHtml(row, name, value, label, { danger = false, title = "" } = {}) {
+  const off = Boolean(row.stopping);
+  return `<button type="button" class="users-admin-btn small${danger ? " danger" : ""}${off ? " users-admin-session-btn" : ""}" ${name}="${value}" data-user-id="${esc(row.id)}"${title ? ` title="${esc(title)}"` : ""}${off ? " disabled" : ""}>${row.stopping === value ? "Stopping…" : label}</button>`;
+}
+
 function disableAgainHtml(row) {
   if (!row.showDisableAgain) return "";
   const what =
     resolveSharedModule("FeatureGuide", "./feature-guide")?.describeAction?.(
       "users-disable-again",
     ) || "";
-  return `<button type="button" class="users-admin-btn small danger" data-user-action="disable-again" data-user-id="${esc(row.id)}" title="${esc(what)}">Disable again</button>`;
+  return accessButtonHtml(row, "data-user-action", "disable-again", "Disable again", {
+    danger: true,
+    title: what,
+  });
 }
 
 function userRowHtml(row) {
@@ -642,13 +658,19 @@ function userRowHtml(row) {
   // While the review is open its three buttons are the only actions (its
   // own Disable included), so the row's Disable is not shown twice.
   const disableBtn = row.showDisableButton && !row.showReviewActions
-    ? `<button type="button" class="users-admin-btn small${row.disabled ? "" : " danger"}" data-user-action="toggle-disabled" data-user-id="${esc(row.id)}">${row.disabled ? "Enable" : "Disable"}</button>${disableAgainHtml(row)}`
+    ? accessButtonHtml(
+        row,
+        "data-user-action",
+        "toggle-disabled",
+        row.disabled ? "Enable" : "Disable",
+        { danger: !row.disabled },
+      ) + disableAgainHtml(row)
     : "";
   const reviewButtons = row.showReviewActions
     ? `<div class="users-admin-review-actions">
-         <button type="button" class="users-admin-btn small" data-user-review-action="keep_admin" data-user-id="${esc(row.id)}">Keep admin</button>
-         <button type="button" class="users-admin-btn small" data-user-review-action="make_member" data-user-id="${esc(row.id)}">Make member</button>
-         <button type="button" class="users-admin-btn small danger" data-user-review-action="disable" data-user-id="${esc(row.id)}">Disable</button>
+         ${accessButtonHtml(row, "data-user-review-action", "keep_admin", "Keep admin")}
+         ${accessButtonHtml(row, "data-user-review-action", "make_member", "Make member")}
+         ${accessButtonHtml(row, "data-user-review-action", "disable", "Disable", { danger: true })}
        </div>`
     : "";
   const keptSessionsHtml = row.keptSessionsText
@@ -754,7 +776,7 @@ function accountSectionHtml(row) {
   if (!account) return "";
   const id = esc(row.id);
   const button = (action, label, danger = false) =>
-    `<button type="button" class="users-admin-btn small${danger ? " danger" : ""}" data-account-action="${action}" data-user-id="${id}">${label}</button>`;
+    accessButtonHtml(row, "data-account-action", action, label, { danger });
   let body = "";
   if (account.state === "unknown") {
     body = `
@@ -1442,6 +1464,9 @@ class UsersAdminController {
     // access was taken away. Unlike a refusal it outlives a refresh: it goes
     // when it is dismissed, or when a later action settles it.
     this.revocationWarnings = {};
+    // userId -> the button pressed in that row (its data attribute's value)
+    // while the server stops what the person runs.
+    this.stopping = {};
     this.loading = false;
     this.error = null;
     this._bound = false;
@@ -1695,27 +1720,37 @@ class UsersAdminController {
 
   // Disable, the review that disables, and Suspend: runs the request and keeps
   // what its answer says about sessions that may still run. `notice` says that
-  // all went well, so it is not shown beside a warning.
-  async takeAccessAway(request, { userId, by, section, notice = null }) {
+  // all went well, so it is not shown beside a warning. The answer waits for
+  // the stops, so until the row shows it its buttons are off and `button`, the
+  // pressed one, says why.
+  async takeAccessAway(request, { userId, by, button, section, notice = null }) {
+    if (this.stopping[userId]) return false;
     const person = this.personLabel(userId);
     const user = this.users.find((u) => u.id === userId);
-    return this.runAction(
-      async () => {
-        const answer = await request();
-        const text = describeRevocation({ person, by, user, revocation: answer?.revocation });
-        if (text) this.revocationWarnings[userId] = { section, by, text };
-        else delete this.revocationWarnings[userId];
-        return answer;
-      },
-      () => (this.revocationWarnings[userId] ? null : notice),
-      { userId, section },
-    );
+    this.stopping[userId] = button;
+    this.render();
+    try {
+      return await this.runAction(
+        async () => {
+          const answer = await request();
+          const text = describeRevocation({ person, by, user, revocation: answer?.revocation });
+          if (text) this.revocationWarnings[userId] = { section, by, text };
+          else delete this.revocationWarnings[userId];
+          return answer;
+        },
+        () => (this.revocationWarnings[userId] ? null : notice),
+        { userId, section },
+      );
+    } finally {
+      delete this.stopping[userId];
+      this.render();
+    }
   }
 
-  disablePerson(userId) {
+  disablePerson(userId, button) {
     return this.takeAccessAway(
       () => updateUser(this.fetchImpl, userId, { disabled: true }),
-      { userId, by: "disable", section: "row" },
+      { userId, by: "disable", button, section: "row" },
     );
   }
 
@@ -1741,6 +1776,7 @@ class UsersAdminController {
       mappingsByUser: this.mappingsByUser,
       rowErrors: this.rowErrors,
       revocationWarnings: this.revocationWarnings,
+      stopping: this.stopping,
     });
     const searching = Boolean(this.filter.trim());
     if (searching) model.rows = filterUserRows(model.rows, this.filter);
@@ -1880,7 +1916,7 @@ class UsersAdminController {
       if (!this.confirmAction(`Are you sure you want to ${verb} this user?`))
         return;
       if (nextDisabled) {
-        await this.disablePerson(userId);
+        await this.disablePerson(userId, "toggle-disabled");
         return;
       }
       await this.runAction(
@@ -1904,7 +1940,7 @@ class UsersAdminController {
       ) {
         return;
       }
-      await this.disablePerson(againBtn.dataset.userId);
+      await this.disablePerson(againBtn.dataset.userId, "disable-again");
       return;
     }
 
@@ -1927,7 +1963,12 @@ class UsersAdminController {
       }
       const request = () => reviewUser(this.fetchImpl, userId, decision);
       if (decision === "disable") {
-        await this.takeAccessAway(request, { userId, by: "disable", section: "row" });
+        await this.takeAccessAway(request, {
+          userId,
+          by: "disable",
+          button: decision,
+          section: "row",
+        });
       } else {
         await this.runAction(request, null, { userId });
       }
@@ -2080,6 +2121,7 @@ class UsersAdminController {
       await this.takeAccessAway(() => suspendOsAccount(this.fetchImpl, userId), {
         userId,
         by: "suspend",
+        button: action,
         section: "account",
         notice: {
           key: "users-admin-account",

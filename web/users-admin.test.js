@@ -787,7 +787,7 @@ function routedFetch(routes) {
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, method, body });
     let answer = routes[`${method} ${path}`] ?? { status: 200, body: {} };
-    if (typeof answer === "function") answer = answer(body);
+    if (typeof answer === "function") answer = await answer(body);
     return new Response(JSON.stringify(answer.body ?? {}), {
       status: answer.status ?? 200,
       headers: { "Content-Type": "application/json" },
@@ -1992,3 +1992,93 @@ test("a warning stays until it is dismissed, is text, and a request that fails l
   expect(panel.row("member-1")).toContain("1 of their sessions may still be running.");
   expect(panel.row("member-1")).toContain('data-user-action="disable-again"');
 });
+
+// While the server stops what a person runs: the row's buttons that take
+// access away or give it back, as "label" or "label (off)".
+function accessButtons(html) {
+  return [...html.matchAll(/<button ([^>]*)>([^<]*)<\/button>/g)]
+    .filter(([, attributes]) =>
+      /data-(user-action|user-review-action|account-action)=/.test(attributes) &&
+      !attributes.includes("dismiss-warning"))
+    .map(([, attributes, label]) =>
+      / disabled$/.test(attributes.replace(/"[^"]*"/g, "")) ? `${label} (off)` : label);
+}
+
+for (const [name, attribute, request, person, linkStatus, during, before] of [
+  [
+    "Disable",
+    "data-user-action=toggle-disabled",
+    "PATCH /api/users/p1",
+    memberRow,
+    "active",
+    ["Stopping… (off)", "Suspend (off)", "Remove link (off)"],
+    ["Disable", "Suspend", "Remove link"],
+  ],
+  [
+    "Disable again",
+    "data-user-action=disable-again",
+    "PATCH /api/users/p1",
+    { ...memberRow, disabled: true, activeSessionCount: 1 },
+    "suspended",
+    ["Enable (off)", "Stopping… (off)", "Reactivate (off)", "Remove link (off)"],
+    ["Enable", "Disable again", "Reactivate", "Remove link"],
+  ],
+  [
+    "the review that disables",
+    "data-user-review-action=disable",
+    "POST /api/users/p1/review",
+    unreviewedAdminRow,
+    "active",
+    ["Keep admin (off)", "Make member (off)", "Stopping… (off)", "Suspend (off)", "Remove link (off)"],
+    ["Keep admin", "Make member", "Disable", "Suspend", "Remove link"],
+  ],
+  [
+    "Suspend",
+    "data-account-action=suspend",
+    "POST /api/os-mappings/p1/suspend",
+    memberRow,
+    "active",
+    ["Disable (off)", "Stopping… (off)", "Remove link (off)"],
+    ["Disable", "Suspend", "Remove link"],
+  ],
+]) {
+  test(`while ${name} waits for the stops, its button says Stopping… and the row's access buttons are off; the answer brings them back`, async () => {
+    const link = (userId) => ({ userId, osUsername: "alice", status: linkStatus, probe: null });
+    const panel = await usersPanel({
+      users: [ownerRow, { ...person, id: "p1" }, { ...person, id: "p2" }],
+      isolation: true,
+      mappings: [link("p1"), link("p2")],
+    });
+    const buttons = (id) => accessButtons(panel.row(id));
+    expect(buttons("p1")).toEqual(before);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    for (const answer of [{ body: {} }, refusal("account_unchecked", 503)]) {
+      let answerNow;
+      panel.routes[request] = () => new Promise((resolve) => (answerNow = resolve));
+      const pressed = panel.press(attribute, "p1");
+      await settle();
+      expect(buttons("p1")).toEqual(during);
+      // Nobody else's row changes, and drawing the list again keeps it.
+      expect(buttons("p2")).toEqual(before);
+      panel.controller.setFilter("");
+      expect(buttons("p1")).toEqual(during);
+
+      // Until the list is read again the row still shows the old state, so
+      // its buttons stay off that long.
+      const people = panel.routes["GET /api/users"];
+      let listNow;
+      panel.routes["GET /api/users"] = () => new Promise((resolve) => (listNow = () => resolve(people())));
+      answerNow(answer);
+      await settle();
+      if (!answer.status) {
+        expect(buttons("p1")).toEqual(during);
+        listNow();
+      }
+      await pressed;
+      panel.routes["GET /api/users"] = people;
+      expect(buttons("p1")).toEqual(before);
+      expect(panel.row("p1").includes('role="alert"')).toBe(Boolean(answer.status));
+    }
+  });
+}
