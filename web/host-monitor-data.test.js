@@ -45,12 +45,14 @@ import {
   panelForSeries,
   nearestInTime,
   readsEngines,
+  recordNumbers,
   resolutionText,
   runBand,
   runRows,
   sensorRows,
   shareOfRange,
   stateLine,
+  steadyFigures,
   tellsTokens,
   tellsUsage,
   tierFor,
@@ -3061,6 +3063,14 @@ describe("a run's own record", () => {
     );
   });
 
+  test("the harness's figures one by one, in the words of the sentence", () => {
+    expect(recordNumbers(recordOf())).toEqual([
+      { name: "tokens_per_s", label: "tokens per s", text: "1,840" },
+      { name: "first_token_s", label: "first token s", text: "0.422" },
+    ]);
+    expect(recordNumbers(recordOf({ numbers: [] }))).toEqual([]);
+  });
+
   test("without one everything reads as before", () => {
     const { record: _, ...before } = { ...rowOf(undefined) };
     expect(rowOf(null)).toEqual(before);
@@ -3680,6 +3690,83 @@ describe("runs compared", () => {
     });
   });
 
+  describe("what the detail of one run needs", () => {
+    const keyOf = (i) => `c:${i}@${BASE_S + i * 20 * MIN}`;
+    const power = (i, powerW, more = {}) => trial(i, { powerW }, more);
+
+    test("the reference of a group by its name, with the middle and the range of its runs", () => {
+      const runs = [power(0, 1000), power(1, 1010), power(2, 1020), power(3, 1050, other)];
+      const [{ reference }] = compare(runs).models;
+      expect(reference).toMatchObject({
+        key: configurationKey(runs[0]),
+        label: "vLLM · 2 cards · max-num-seqs 128",
+        statistics: { count: 3, middle: 1010, lowest: 1000, highest: 1020 },
+        middle: "1,010 W",
+        range: "1,000 to 1,020 W",
+      });
+      const chosen = new Map([[compare(runs).models[0].key, configurationKey(runs[3])]]);
+      expect(compare(runs, { references: chosen }).models[0].reference).toMatchObject({ key: configurationKey(runs[3]), middle: "1,050 W", range: "–" });
+    });
+
+    test("each run's own value, and how it stands against that reference", () => {
+      const [first, second] = configurations(
+        compare([power(0, 1000), power(1, 1010), power(2, 1020), power(3, 1050, other), power(4, null, other), power(5, 1010, other), power(6, 900, other)]),
+      );
+      expect(second.own).toEqual([
+        { key: keyOf(3), value: 1050, text: "1,050 W", why: null, difference: "+4.0 %", place: "above" },
+        { key: keyOf(4), value: null, text: "n/a", why: "figure not known", difference: null, place: null },
+        { key: keyOf(5), value: 1010, text: "1,010 W", why: null, difference: "0.0 %", place: "within" },
+        { key: keyOf(6), value: 900, text: "900 W", why: null, difference: "−10.9 %", place: "below" },
+      ]);
+      // Also a run of the reference itself.
+      expect(first.own[0]).toEqual({ key: keyOf(0), value: 1000, text: "1,000 W", why: null, difference: "−1.0 %", place: "within" });
+    });
+
+    test("a run that has a value and does not count is not placed", () => {
+      const short = trial(1, { powerW: 2000, coveredS: 300 }, other);
+      expect(configurations(compare([power(0, 1000), short]))[1].own[0]).toEqual({
+        key: keyOf(1), value: 2000, text: "2,000 W", why: "read for 5 of 9 min", difference: null, place: null,
+      });
+    });
+
+    test("a reference without a run that counts, and one of 0", () => {
+      const none = compare([power(0, null), power(1, 1000, other)]);
+      expect(none.models[0].reference).toMatchObject({ statistics: null, middle: "n/a", range: "n/a" });
+      expect(configurations(none)[1].own[0]).toMatchObject({ value: 1000, why: null, difference: null, place: null });
+      const zero = compare([power(0, 0), power(1, 5, other)]);
+      expect(configurations(zero)[1].own[0]).toMatchObject({ value: 5, difference: null, place: "above" });
+    });
+
+    test("why a run is in no group", () => {
+      const twin = (id) => trial(3, {}, { id, kind: "process", container: null, settings: [setting("max-num-seqs", "64"), setting("port", "9000")] });
+      const compared = compare([trial(0), trial(1, {}, { engine: null }), trial(2, null, { ...other, endedAtS: null }), twin("p:a"), twin("p:b")]);
+      const PARTS = "it ran at the same time as another run with the same settings, and they look like parts of one engine";
+      expect(compared.leftOut).toEqual([
+        { key: keyOf(1), why: "its engine or model is not known" },
+        { key: keyOf(2), why: "still running" },
+        { key: `p:a@${BASE_S + 60 * MIN}`, why: PARTS },
+        { key: `p:b@${BASE_S + 60 * MIN}`, why: PARTS },
+      ]);
+      expect(compare([trial(0)]).leftOut).toEqual([]);
+    });
+
+    test("the figures of a steady part, each with how much of it was read where that is not enough", () => {
+      const told = (run) => steadyFigures(run, answerOf([]), DAY);
+      expect(told(trial(0, tokens(1840, { coveredS: 300 })))).toEqual({
+        figures: [
+          { name: "tokens", label: "Tokens per second", text: "1,840/s" },
+          { name: "power", label: "Mean power", text: "1,000 W, read for 5 of 9 min" },
+          { name: "busy", label: "Busy", text: "90%, read for 5 of 9 min" },
+          { name: "hottest", label: "Hottest", text: "70 °C, read for 5 of 9 min" },
+        ],
+        when: "9 of 13 min, 08:03 to 08:12",
+        shared: false,
+      });
+      expect(told(trial(0)).figures[0].text).toBe("n/a");
+      expect(told(trial(0, null))).toBeNull();
+    });
+  });
+
   describe("the sentences", () => {
     test("two that are always there, and never a verdict", () => {
       const compared = compare([0, 1, 2, 3, 4, 5].map((i) => trial(i, { powerW: 1000 + i }, i % 2 ? other : {})));
@@ -4166,6 +4253,20 @@ describe("runs compared", () => {
       const notes = (options) => together(SEEN, [missed(1, "16", 1020)], options).models.map(({ note }) => note);
       expect(notes({ recordedTruncated: true })).toEqual(["", CUT]);
       expect([notes({ recordedTruncated: false }), notes({ recordedTruncated: true, figure: "power" })]).toEqual([["", ""], [""]]);
+    });
+
+    test("why one of them is in no table", () => {
+      const recorded = [
+        missed(1, null, 1000, { axis: null }), missed(3, "16", 1020), missed(4, "64", 1, { final: false }, { endedAtS: null }),
+      ];
+      expect(together(SEEN, recorded).leftOut).toEqual([
+        { key: "r:1", why: "its record names no axis" },
+        { key: "r:4", why: "its record is not finished" },
+      ]);
+      const NO_FIGURE = "the Monitor has no such figure of a run known from its record only";
+      expect(together(SEEN, recorded, { figure: "power" }).leftOut).toEqual([
+        { key: "r:1", why: "its record names no axis" }, { key: "r:3", why: NO_FIGURE }, { key: "r:4", why: NO_FIGURE },
+      ]);
     });
 
     test("a series that the Monitor missed as a whole is compared by its records, without the Monitor's figures", () => {

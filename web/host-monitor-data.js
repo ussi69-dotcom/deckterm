@@ -1635,11 +1635,14 @@
       axisOf(run) === null ? "" : `${axisOf(run)} ${axisValueOf(run)}${record.reference ? " (reference)" : ""}`,
       why === null ? "it counts" : `not counted: ${why}`,
       ...(alone ? unsaidByReason(record) : []),
-      record.numbers.map(({ name, value }) => `${inWords(name)} ${recordNumber(value)}`).join(", "),
+      recordNumbers(record).map(({ label, text }) => `${label} ${text}`).join(", "),
       markedText(record),
     ];
     return `Its own record: ${parts.filter(Boolean).join("; ")}.`;
   }
+
+  // The harness's own figures, in the record's order, each with its name in words.
+  const recordNumbers = ({ numbers }) => numbers.map(({ name, value }) => ({ name, label: inWords(name), text: recordNumber(value) }));
 
   // The kind and the validity a record gives, without what whyNotByRecord says of it.
   function unsaidByReason({ final, kind, valid, why }) {
@@ -2024,6 +2027,22 @@
     return `${partText({ coveredS: steady.toS - steady.fromS, lengthS: toS - run.firstSeenS })}, ${from} to ${until}`;
   }
 
+  // The figures of a run's steady part as the comparison writes them, or null without one:
+  // { figures: [{ name, label, text }], when, shared }. A figure that was read for less of
+  // that part than counts says for how much; shared: undefined when the server does not say.
+  function steadyFigures(run, answer, range) {
+    const { steady } = run;
+    if (!steady) return null;
+    const figures = ["tokens", "power", "busy", "hottest"].map((name) => {
+      const figure = COMPARED[name];
+      const value = figure.of(steady);
+      const read = coveredText({ coveredS: figure.readS(steady), lengthS: steady.toS - steady.fromS });
+      const text = value === null ? NOT_REPORTED : `${figure.write(value)}${figure.unit}${read && `, read for ${read}`}`;
+      return { name, label: figure.label, text };
+    });
+    return { figures, when: steadyText({ run, toS: endOfRun(run, answer, range).toS }, range), shared: steady.shared };
+  }
+
   // values: from the lowest to the highest, at least one. The spread is null for one
   // value and where it cannot be told. apart: "lowest", "highest" or null, when the
   // others lie within a third of the whole distance; that is never true of both.
@@ -2076,18 +2095,35 @@
   const RECORDED_ONLY = "Recorded only";
   const cardsText = ({ cards }) => `${cards.length} ${cards.length === 1 ? "card" : "cards"}`;
 
-  // How a configuration stands against the reference of its group.
-  function againstText(own, reference, { differences }) {
-    if (!reference) return "no run of the reference counts";
-    const difference = differences.of(own.middle - reference.middle, reference.middle);
+  // How far a value is from a base, with its sign.
+  function distanceText(value, base, { differences }) {
+    const difference = differences.of(value - base, base);
     const size = difference === null ? NOT_REPORTED : differences.write(Math.abs(difference));
     // What rounds to nothing has no direction.
     const sign = difference === null || parseFloat(size) === 0 ? "" : difference > 0 ? "+" : "−";
+    return `${sign}${size}`;
+  }
+
+  // How one run stands against the runs of the reference of its group; nulls for a run
+  // that does not count and beside a reference without one that does. difference: from
+  // their middle, null also where it cannot be told.
+  function runAgainst({ why, value }, reference, figure) {
+    if (why !== null || !reference) return { difference: null, place: null };
+    const difference = distanceText(value, reference.middle, figure);
+    let place = "within";
+    if (value > reference.highest) place = "above";
+    else if (value < reference.lowest) place = "below";
+    return { difference: difference === NOT_REPORTED ? null : difference, place };
+  }
+
+  // How a configuration stands against the reference of its group.
+  function againstText(own, reference, figure) {
+    if (!reference) return "no run of the reference counts";
     let order = "the runs overlap";
     if (Math.min(own.count, reference.count) < LEAST_FOR_ORDER) order = "too few runs to say more";
     else if (own.lowest > reference.highest) order = "every run above every run of the reference";
     else if (own.highest < reference.lowest) order = "every run below every run of the reference";
-    return `${sign}${size}, ${order}`;
+    return `${distanceText(own.middle, reference.middle, figure)}, ${order}`;
   }
 
   // The configurations in the order of their first run. Of the runs known from their record
@@ -2142,6 +2178,13 @@
   //   have gives way to the first they have;
   //   references: a group's key -> that of the configuration that was chosen for it;
   //   range: { rangeS, fromS, toS, old } as the band is drawn with.
+  // For the detail of one run it also has
+  //   of each group its reference: { key, label, statistics (statisticsOf, or null when none
+  //     of its runs counts), middle, range }, the last two as its row writes them;
+  //   of each configuration its own: { key, value, text, why, difference, place } per run:
+  //     its value of the figure (null: not known) and the same written, why it does not
+  //     count (null: it does), and runAgainst;
+  //   leftOut: { key, why } of each run of the answer that is in no group.
   function compareRuns(answer, { figure: wanted = null, references = new Map(), range }) {
     const entries = runsOf(answer)
       .map((run) => ({ run, key: runKey(run), same: configurationKey(run), ...endOfRun(run, answer, range) }))
@@ -2249,6 +2292,13 @@
         note: model === null ? recordedNote(answer) : "",
         // The two ends of the strips' one scale.
         scale: counted.length > 0 ? [withUnit(least), withUnit(most)] : null,
+        reference: {
+          key: reference.key,
+          label: configurationLabel(reference, own),
+          statistics: reference.statistics,
+          middle: reference.statistics ? withUnit(reference.statistics.middle) : NOT_REPORTED,
+          range: rangeText(reference.statistics, figure),
+        },
         configurations: own.map((configuration) => {
           const { key, only, run, settings, list, statistics } = configuration;
           const isReference = configuration === reference;
@@ -2283,6 +2333,13 @@
                 .map((entry) => ({ key: entry.key, left: placeOf(entry.value), apart: isApart(entry) })),
             },
             runKeys: list.map((entry) => entry.key),
+            own: list.map((entry) => ({
+              key: entry.key,
+              value: entry.value,
+              text: entry.value === null ? NOT_REPORTED : withUnit(entry.value),
+              why: entry.why,
+              ...runAgainst(entry, reference.statistics, figure),
+            })),
             list: list.map((entry) => ({
               key: entry.key,
               label: entry.run.record?.label ?? NOT_REPORTED,
@@ -2314,6 +2371,15 @@
     const shown = configurations.flatMap(({ list }) => list);
     const varied = shown.some(({ run }) => axisOf(run) !== null);
     const shownEnded = shown.filter(hasEnded);
+    const shownKeys = new Set(shown.map(({ key }) => key));
+    const whyLeftOut = (entry) => {
+      if (entry.only && axisOf(entry.run) === null) return "its record names no axis";
+      if (entry.only && !figure.ofRecord) return "the Monitor has no such figure of a run known from its record only";
+      if (!entry.only && entry.same === null) return "its engine or model is not known";
+      if (parts.has(entry)) return "it ran at the same time as another run with the same settings, and they look like parts of one engine";
+      // Its whole configuration has no run that ended.
+      return whyNot(entry, figure) ?? "no end seen yet";
+    };
     const by = `${labelled ? "label, " : ""}engine, model, number of cards`;
     const alone = configurations.every(({ statistics }) => (statistics?.count ?? 0) < 2);
     const count = configurations.length;
@@ -2324,6 +2390,7 @@
       // Whether a run here has a record of its own, and so a label.
       recorded: shown.some(({ run }) => Boolean(run.record)),
       models,
+      leftOut: [...entries, ...onlyRecorded].filter(({ key }) => !shownKeys.has(key)).map((entry) => ({ key: entry.key, why: whyLeftOut(entry) })),
       sentences: [
         alone && range.rangeS < RANGES.at(-1).seconds ? LONGER_TEXT : "",
         figure.ofRecord ? OF_RECORD_TEXT : STEADY_TEXT,
@@ -2916,14 +2983,18 @@
   const HostMonitorData = {
     CARDS_PLACE,
     CARD_STYLES,
+    CUT_TEXT,
     ENERGY_PANEL,
     ENGINE_PANEL,
     EXTRA_PANELS,
     FORMATS,
+    FROM_RECORD,
     GROUP_PANELS,
     HEALTH_PANELS,
     HEALTH_SERIES,
     HOLDERS_PLACE,
+    INCOMPLETE_TEXT,
+    NAMELESS,
     NOT_REPORTED,
     PANELS,
     RANGES,
@@ -2955,9 +3026,11 @@
     holderRows,
     holderText,
     holderUsage,
+    inCapital,
     isCardPanel,
     isServerPanel,
     keysFor,
+    known,
     legendFor,
     limitsFor,
     mergeHistories,
@@ -2967,6 +3040,9 @@
     newestValue,
     panelForSeries,
     readsEngines,
+    recordNumbers,
+    recordedName,
+    recordedTimes,
     resolutionText,
     runBand,
     runKey,
@@ -2975,6 +3051,7 @@
     sensorRows,
     shareOfRange,
     stateLine,
+    steadyFigures,
     styleOf,
     tellsTokens,
     tellsUsage,
@@ -2982,8 +3059,10 @@
     tiles,
     unheldState,
     unreadStretches,
+    unsaidByReason,
     unwatchedMark,
     unwatchedText,
+    usageFigures,
     valueAt,
     valueNow,
     watchLine,
