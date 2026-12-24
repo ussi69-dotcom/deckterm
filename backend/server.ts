@@ -9667,8 +9667,8 @@ function takeDownEndedTerminal(id: string, ownerId: string, socketMessage?: stri
     attempt(() => term.terminal.close());
     return;
   }
-  agentsChangedCoalescer.notify(ownerId);
-  notifyTerminalExit(ownerId, id);
+  attempt(() => agentsChangedCoalescer.notify(ownerId));
+  attempt(() => notifyTerminalExit(ownerId, id));
 }
 
 /** The session has ended, so a failure here must not read as a failed end. */

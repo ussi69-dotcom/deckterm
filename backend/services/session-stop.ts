@@ -16,7 +16,8 @@
 // Pure: every call that reaches tmux, the root helper, a process or the clock
 // is handed in. stopSession always settles and never rejects: each call has a
 // limit of its own here as well, whatever limit it keeps itself, and a call
-// that throws counts as a call that failed.
+// that throws counts as a call that failed. When not even a limit can be
+// started, nothing is proven: the result is failed, "unknown".
 
 /** The limits of one attempt, in milliseconds. */
 export type SessionStopLimits = {
@@ -154,8 +155,12 @@ function callWithin<T>(
   return new Promise((resolve) => {
     const cancel = startTimer(() => resolve({ kind: "no_answer" }), ms);
     const finish = (answer: Answer<T>) => {
-      cancel();
       resolve(answer);
+      try {
+        cancel();
+      } catch {
+        // the answer is there; a late timer changes nothing
+      }
     };
     try {
       call().then(
@@ -177,6 +182,17 @@ export async function stopSession(
   target: SessionStopTarget,
   options: SessionStopOptions = {},
 ): Promise<SessionStopResult> {
+  try {
+    return await stopOnce(target, options);
+  } catch {
+    return failed("unknown");
+  }
+}
+
+async function stopOnce(
+  target: SessionStopTarget,
+  options: SessionStopOptions,
+): Promise<SessionStopResult> {
   const startTimer = options.startTimer ?? startRealTimer;
   const limits = { ...SESSION_STOP_LIMITS, ...options.limits };
 
@@ -184,13 +200,9 @@ export async function stopSession(
   // still hold when the stop is asked. mayStop comes first: a terminal that
   // somebody opened again must stay as it is, also when its session has a
   // second view and would not be stopped anyway.
-  try {
-    if (options.mayStop && !options.mayStop()) return { outcome: "not_wanted" };
-    if ("usedElsewhere" in target && target.usedElsewhere()) {
-      return { outcome: "kept_for_view" };
-    }
-  } catch {
-    return failed("unknown");
+  if (options.mayStop && !options.mayStop()) return { outcome: "not_wanted" };
+  if ("usedElsewhere" in target && target.usedElsewhere()) {
+    return { outcome: "kept_for_view" };
   }
 
   switch (target.kind) {

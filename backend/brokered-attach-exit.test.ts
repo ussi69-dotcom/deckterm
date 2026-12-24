@@ -225,6 +225,24 @@ function die(call: SpawnCall, signal = 9) {
   call.onExit?.(call.proc, null, signal);
 }
 
+// Terminals whose exit the task runner's exit listener fails on.
+const exitListenerFails = new Set<string>();
+const realTaskRunner = await import("./task-runner");
+// Taken before the mock, as above.
+const realCreateTaskRunner = realTaskRunner.createTaskRunner;
+mock.module("./task-runner", () => ({
+  ...realTaskRunner,
+  createTaskRunner: (...args: Parameters<typeof realCreateTaskRunner>) => {
+    const runner = realCreateTaskRunner(...args);
+    const handle = runner.handleTerminalExit.bind(runner);
+    runner.handleTerminalExit = (ownerId, terminalId) => {
+      if (exitListenerFails.has(terminalId)) throw new Error("listener failed in this test");
+      return handle(ownerId, terminalId);
+    };
+    return runner;
+  },
+}));
+
 // Stand-in Unix accounts: names starting with "dk-ae-" resolve to an eligible
 // account from this table.
 const realEligibility = await import("./services/os-mapping-eligibility");
@@ -1408,6 +1426,28 @@ describe("ending a brokered session", () => {
     expect(killsOf(lost)).toEqual([]);
     await setDisabledByOwner(remy.userId, true);
     expect(status(lost)).toBe("ended");
+  }, 15_000);
+
+  test("an exit listener that throws, and whose log line fails as well, does not turn the end of a session without a terminal into a failed one", async () => {
+    const sven = await openSession("sven", 63076);
+    const lost = lostSession(sven, "sven", 1);
+    exitListenerFails.add(lost);
+    const lines: string[] = [];
+    const errors = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      lines.push(String(args[0]));
+      if (lines.at(-1)!.includes("an exit listener failed")) throw new Error("no log");
+    });
+    try {
+      expect(await ask("sven-sub", "DELETE", `/api/terminals/${lost}`)).toEqual({
+        status: 200,
+        body: { ok: true },
+      });
+    } finally {
+      errors.mockRestore();
+    }
+    expect(lines.some((line) => line.includes("an exit listener failed"))).toBe(true);
+    expect(status(lost)).toBe("ended");
+    expect(auditData(lost, "change_failed")).toEqual([]);
   }, 15_000);
 
   test("while an end runs nothing brings the session back, and an end waits for a restore that is under way", async () => {

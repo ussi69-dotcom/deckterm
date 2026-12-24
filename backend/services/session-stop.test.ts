@@ -471,6 +471,38 @@ describe("stopSession: askLiveness false", () => {
   });
 });
 
+describe("stopSession: always settles", () => {
+  const unknown = { outcome: "failed", detail: "unknown" } as const;
+
+  test("a timer that cannot be started gives a failed result, for every kind", async () => {
+    const raw = rawProcess("SIGTERM");
+    for (const { target } of [shared(), person(), raw, rawUnit(async () => null)]) {
+      expect(await stopSession(target, { startTimer: boom })).toEqual(unknown);
+    }
+    // The process was asked before the wait for its exit began.
+    expect(raw.calls).toEqual(["SIGTERM", "close"]);
+  });
+
+  test("a timer that cannot be started for the question after a failed stop gives a failed result", async () => {
+    for (const { target } of [
+      shared({ stop: async () => "failed", liveness: async () => "missing" }),
+      person({ kill: async () => boom(), liveness: async () => "missing" }),
+    ]) {
+      let started = 0;
+      const startTimer: StartTimer = () => (started++ === 0 ? () => {} : boom());
+      expect(await stopSession(target, { startTimer })).toEqual(unknown);
+      expect(started).toBe(2);
+    }
+  });
+
+  test("a timer that cannot be cancelled does not hold back the answer", async () => {
+    let result: unknown = "pending";
+    void stopSession(shared().target, { startTimer: () => boom }).then((r) => (result = r));
+    await settle();
+    expect(result).toEqual({ outcome: "stopped" });
+  });
+});
+
 describe("the pace of automatic tries", () => {
   function pacing() {
     let now = 1_000_000;
