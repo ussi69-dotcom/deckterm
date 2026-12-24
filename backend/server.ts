@@ -9705,13 +9705,14 @@ function recordFailedTerminalEnd(
 // --- Ends nobody asks for at that moment: the timers ------------------------
 //
 // A failed one is tried again by itself: after 1 minute, 5 minutes, then every
-// 15 (StopRetryPacing), for as long as the timer's own condition holds. An End
+// 15 (StopRetryPacing), for as long as the timer's own condition holds. The
+// look for closed tabs, which runs every few seconds, hands over the failed
+// ends of all timers, so a try does not wait for its timer's next run. An End
 // that a person asks for is never held back by this and never counted in it.
 
 const stopRetries = new StopRetryPacing(() => sessionEndSeams.now());
-/** Per terminal whose automatic end failed: whether that end is still wanted
- *  (a tab that was opened again, or a terminal in use, is not ended). */
-const failedAutomaticEnds = new Map<string, () => boolean>();
+/** Per terminal the automatic end that failed last, to be tried again. */
+const failedAutomaticEnds = new Map<string, AutomaticEnd>();
 
 /** Every row this server ends goes through here, so the failed tries of a
  *  terminal are forgotten whoever ended it, also when its shell exits. */
@@ -9723,8 +9724,28 @@ function markTerminalSessionEnded(db: Database, id: string) {
 
 /** The session list's `endFailed`: DeckTerm could not end this session yet and
  *  tries again. */
-function automaticEndIsRetried(id: string): boolean {
-  return failedAutomaticEnds.get(id)?.() ?? false;
+function automaticEndIsRetried(state: FoundationState, id: string): boolean {
+  const end = failedAutomaticEnds.get(id);
+  return end !== undefined && automaticEndIsWanted(state, end);
+}
+
+/** A tab that was opened again or a terminal in use is not ended, and neither
+ *  is a session that only a revocation may end. */
+function automaticEndIsWanted(state: FoundationState, end: AutomaticEnd): boolean {
+  return !isHeldForRevocation(state, end.id) && end.wanted();
+}
+
+/** The failed ends that are still wanted; runAutomaticEnd paces them. One that
+ *  is not is forgotten once its session has ended or has no terminal here. */
+function failedEndsToRetry(state: FoundationState): AutomaticEnd[] {
+  const ends: AutomaticEnd[] = [];
+  for (const [id, end] of failedAutomaticEnds) {
+    if (automaticEndIsWanted(state, end)) ends.push(end);
+    else if (!terminals.has(id) || getTerminalSession(state.db, id)?.status !== "active") {
+      failedAutomaticEnds.delete(id);
+    }
+  }
+  return ends;
 }
 
 type AutomaticEnd = {
@@ -9758,7 +9779,7 @@ async function runAutomaticEnd(end: AutomaticEnd): Promise<void> {
     const state = await getFoundationState();
     // Somebody ends it at this moment: theirs is not this timer's try.
     if (shutdownInProgress || terminalEnds.has(id)) return;
-    const wanted = () => !isHeldForRevocation(state, id) && end.wanted();
+    const wanted = () => automaticEndIsWanted(state, end);
     const result = await endTerminalSession(id, { ...end.options, mayStop: wanted });
     if (result.ok) {
       end.onEnded();
@@ -9771,7 +9792,7 @@ async function runAutomaticEnd(end: AutomaticEnd): Promise<void> {
     const detail =
       result.reason === "session_stop_failed" ? result.detail : result.reason;
     const { failures, log } = stopRetries.failed(id);
-    failedAutomaticEnds.set(id, wanted);
+    failedAutomaticEnds.set(id, end);
     if (log) end.logFailed(detail, result.error);
     if (failures === 1) {
       recordFailedTerminalEnd(state.db, id, row.actorUserId, { by: end.by, detail });
@@ -16265,7 +16286,7 @@ export function createWebApp(
 
           return {
             ...(stale ? { stale: true } : {}),
-            ...(automaticEndIsRetried(restoredTerm.id) ? { endFailed: true } : {}),
+            ...(automaticEndIsRetried(state, restoredTerm.id) ? { endFailed: true } : {}),
             ...serializeTerminal(restoredTerm, requestingClientId),
             needsYou: terminalNeedsYou(state, restoredTerm, ownerId),
             ...(await getTerminalTelemetry(
@@ -16291,7 +16312,7 @@ export function createWebApp(
         });
         return {
           ...(stale ? { stale: true } : {}),
-          ...(automaticEndIsRetried(recordedSession.id) ? { endFailed: true } : {}),
+          ...(automaticEndIsRetried(state, recordedSession.id) ? { endFailed: true } : {}),
           ...serialized,
           ...(await getTerminalTelemetry(
             {
@@ -16336,7 +16357,7 @@ export function createWebApp(
           }
           return {
             ...(stale ? { stale: true } : {}),
-            ...(automaticEndIsRetried(t.id) ? { endFailed: true } : {}),
+            ...(automaticEndIsRetried(state, t.id) ? { endFailed: true } : {}),
             ...serializeTerminal(t, requestingClientId),
             needsYou: terminalNeedsYou(state, t, ownerId),
             ...(await getTerminalTelemetry(
@@ -21290,12 +21311,14 @@ const activeStateOwners = new Set<{ release(): void }>();
 // Ends every session whose close-later restore window ran out (the user
 // closed its tab and did not come back). The deadlines are read from the rows,
 // so a session that no terminal is attached to ends as well. When a stop is not
-// proven, the row and its deadline stay and a later run tries again. Run by a
-// timer of startWebServer; exported so that a test can run it at a chosen time.
+// proven, the row and its deadline stay and a later run tries again; it also
+// tries the failed ends of the other timers again. Run by a timer of
+// startWebServer; exported so that a test can run it at a chosen time.
 export async function reapScheduledTerminalClosures(
   now: number = Date.now(),
 ): Promise<void> {
-  const { db } = await getFoundationState();
+  const state = await getFoundationState();
+  const { db } = state;
   const isDue = (id: string) => {
     const deadline = getTerminalSession(db, id)?.terminationScheduledAt;
     return Boolean(deadline) && parseSessionTimestamp(deadline!) <= now;
@@ -21323,6 +21346,8 @@ export async function reapScheduledTerminalClosures(
         logFailure("close-later", `could not end ${id} (${detail})`, err),
     });
   }
+  const due = new Set(ends.map((end) => end.id));
+  ends.push(...failedEndsToRetry(state).filter((end) => !due.has(end.id)));
   await Promise.all(ends.map(runAutomaticEnd));
 }
 

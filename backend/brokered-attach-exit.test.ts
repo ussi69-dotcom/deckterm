@@ -1108,6 +1108,28 @@ describe("ending a brokered session", () => {
     expect(status(ursa.id)).toBe("ended");
   }, 15_000);
 
+  test("a failed close that is no longer wanted is forgotten by the next look for closed tabs when no terminal belongs to it", async () => {
+    const tilda = await openSession("tilda", 63077);
+    const lost = lostSession(tilda, "tilda", 1);
+    const { reapScheduledTerminalClosures } = await import("./server");
+    const due = Date.now() + 16 * 60_000;
+    scheduleTerminalSessionTermination(db, lost, new Date());
+    killRefused.add(sessionName(lost));
+    await reapScheduledTerminalClosures(due);
+    expect(auditData(lost, "change_failed")).toHaveLength(1);
+    expect((await ask("tilda-sub", "DELETE", `/api/terminals/${lost}/close-later`)).status).toBe(200);
+    await reapScheduledTerminalClosures(due);
+    // Closed once more: the try that failed before says nothing about this one.
+    scheduleTerminalSessionTermination(db, lost, new Date());
+    const listed = await ask("tilda-sub", "GET", "/api/terminals");
+    const item = listed.body.find((t: { id: string }) => t.id === lost);
+    expect(item.sessionStatus).toBe("active");
+    expect(item).not.toHaveProperty("endFailed");
+    expect(killsOf(lost)).toHaveLength(1);
+    killRefused.delete(sessionName(lost));
+    expect((await ask("tilda-sub", "DELETE", `/api/terminals/${lost}`)).status).toBe(200);
+  }, 15_000);
+
   test("a row kept because a person's programs are not proven stopped is not ended by an administrator either: nobody is asked about its session, and the disable that is repeated ends it", async () => {
     const yara = await openSession("yara", 63041);
     killAnswers.set(scopeKey(63041), 71);
@@ -1848,6 +1870,58 @@ describe("with the web server started", () => {
       expect(await until(() => xena.attach.exited)).toBe(true);
     } finally {
       setSessionEndSeamsForTests();
+    }
+  }, 15_000);
+
+  test("a failed end of a detached and of an idle terminal is tried again by the look for closed tabs, once its pause is over; one that is in use again is neither tried nor listed as failed", async () => {
+    const { reapScheduledTerminalClosures, setSessionEndSeamsForTests } = await import("./server");
+    const jude = await openSession("jude", 63078);
+    const kira = await openSession("kira", 63079);
+    const idle = await openSocket(kira.id, "kira-sub");
+    let clock = 0;
+    setSessionEndSeamsForTests({ now: () => clock });
+    for (const { id } of [jude, kira]) killRefused.add(sessionName(id));
+    const kills = () => [killsOf(jude.id).length, killsOf(kira.id).length];
+    const item = async (name: string, id: string) =>
+      (await ask(`${name}-sub`, "GET", "/api/terminals")).body.find(
+        (t: { id: string }) => t.id === id,
+      );
+    let back: Awaited<ReturnType<typeof openSocket>> | undefined;
+    try {
+      await Bun.sleep(150);
+      await reapDetachedSessions!();
+      await cleanupIdleTerminals!();
+      expect(kills()).toEqual([1, 1]);
+      expect(await item("jude", jude.id)).toMatchObject({ endFailed: true });
+      expect(await item("kira", kira.id)).toMatchObject({ endFailed: true });
+
+      clock = 59_999;
+      await reapScheduledTerminalClosures();
+      expect(kills()).toEqual([1, 1]);
+      clock = 60_000;
+      await reapScheduledTerminalClosures();
+      expect(kills()).toEqual([2, 2]);
+
+      // Somebody opens the detached terminal; the idle one's stop now works.
+      back = await openSocket(jude.id, "jude-sub");
+      expect(await item("jude", jude.id)).not.toHaveProperty("endFailed");
+      killRefused.delete(sessionName(kira.id));
+      clock = 6 * 60_000;
+      await reapScheduledTerminalClosures();
+      expect(kills()).toEqual([2, 3]);
+      expect([status(jude.id), status(kira.id)]).toEqual(["active", "ended"]);
+      expect(await until(() => idle.received.text.includes('{"type":"idle_timeout"}'))).toBe(true);
+
+      // It is left again: the end that failed is wanted once more.
+      back.ws.close();
+      killRefused.delete(sessionName(jude.id));
+      await Bun.sleep(150);
+      await reapScheduledTerminalClosures();
+      expect(status(jude.id)).toBe("ended");
+    } finally {
+      setSessionEndSeamsForTests();
+      idle.ws.close();
+      back?.ws.close();
     }
   }, 15_000);
 
