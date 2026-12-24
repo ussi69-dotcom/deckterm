@@ -1379,6 +1379,37 @@ describe("ending a brokered session", () => {
     expect(status(kept.person.id)).toBe("ended");
   }, 15_000);
 
+  test("an end of a disabled person's session does not wait for a restore first: an End answers what holds the row, and the timer does not count a failed try", async () => {
+    const { reapScheduledTerminalClosures, setSessionEndSeamsForTests } = await import("./server");
+    const remy = await openSession("remy", 63075);
+    const lost = lostSession(remy, "remy", 1);
+    const restore = holdExec(
+      (call) => call.profileArgs[0] === "capture-pane" && call.session === sessionName(lost),
+    );
+    const list = ask("remy-sub", "GET", "/api/terminals");
+    expect(await until(() => restore.waiting.length === 1)).toBe(true);
+    scheduleTerminalSessionTermination(db, lost, new Date());
+    setUserDisabled(db, { userId: remy.userId, disabled: true });
+    setSessionEndSeamsForTests({ waitAheadMs: 50 });
+    try {
+      await reapScheduledTerminalClosures(Date.now() + 1_000);
+      expect(auditData(lost, "change_failed")).toEqual([]);
+      const answer = await ask(ownerSub, "DELETE", `/api/terminals/${lost}`);
+      expect([answer.status, answer.body.reason, answer.body.detail]).toEqual([
+        503,
+        "session_stop_failed",
+        "revocation_unproven",
+      ]);
+    } finally {
+      setSessionEndSeamsForTests();
+      for (const release of restore.waiting.splice(0)) release();
+      await list;
+    }
+    expect(killsOf(lost)).toEqual([]);
+    await setDisabledByOwner(remy.userId, true);
+    expect(status(lost)).toBe("ended");
+  }, 15_000);
+
   test("while an end runs nothing brings the session back, and an end waits for a restore that is under way", async () => {
     const rita = await openSession("rita", 63035);
     const lost = lostSession(rita, "rita", 1);

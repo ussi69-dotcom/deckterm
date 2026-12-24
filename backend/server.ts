@@ -9359,22 +9359,26 @@ async function runTerminalEnd(
   options: TerminalEndOptions,
 ): Promise<TerminalEndResult> {
   const waitUntil = Date.now() + sessionEndSeams.waitAheadMs;
-  const tooLate: TerminalEndResult = {
-    ok: false,
-    reason: "session_stop_failed",
-    detail: "no_answer",
-  };
   const state = await getFoundationState();
+  // No wait changes this answer, and running out of one must not hide it.
+  const held = refusedWhileHeld(state, id, options);
+  if (held) return held;
+  const tooLate = (): TerminalEndResult =>
+    refusedWhileHeld(state, id, options) ?? {
+      ok: false,
+      reason: "session_stop_failed",
+      detail: "no_answer",
+    };
   // A restore under way may still attach a terminal. No new one starts while
   // this end runs (restoreRecordedTmuxSession).
   const restore = tmuxRestoreFlights.get(id);
   if (restore) {
     const waited = await runWithDeadline(() => restore, waitUntil - Date.now());
-    if (!waited.ok && waited.timedOut) return tooLate;
+    if (!waited.ok && waited.timedOut) return tooLate();
   }
   const sessionName = tmuxSessionNameOf(state.db, id);
   const leaveLine = await takeSessionTurn(sessionName, waitUntil - Date.now());
-  if (!leaveLine) return tooLate;
+  if (!leaveLine) return tooLate();
   try {
     return await stopAndRecordEnd(state, id, sessionName, options);
   } finally {
@@ -9413,13 +9417,7 @@ async function stopAndRecordEnd(
     sessionStopKind(state, id) === "person_server" ? personsTmuxServer(state.db, id) : null;
   // The result of the stop does not carry why it failed.
   let error: unknown;
-  const refusedWhileHeld = (): TerminalEndResult | null => {
-    if (!isHeldForRevocation(state, id)) return null;
-    return options.mayStop && !options.mayStop()
-      ? { ok: false, reason: "not_wanted" }
-      : { ok: false, reason: "session_stop_failed", detail: "revocation_unproven" };
-  };
-  const heldBefore = refusedWhileHeld();
+  const heldBefore = refusedWhileHeld(state, id, options);
   if (heldBefore) return heldBefore;
   const target = sessionStopTarget(state, id, sessionName, personsServer, (err) => {
     error = err;
@@ -9439,7 +9437,7 @@ async function stopAndRecordEnd(
   // person linked to another account. The first says what will end the row, so
   // it comes first. The second takes the worth from whatever was answered as
   // the old account; for a session kept for another view nobody was asked.
-  const heldMeanwhile = refusedWhileHeld();
+  const heldMeanwhile = refusedWhileHeld(state, id, options);
   if (heldMeanwhile) return heldMeanwhile;
   if (
     target.kind === "person_server" &&
@@ -9463,6 +9461,19 @@ async function stopAndRecordEnd(
   if (options.closedByItsPerson) dropAgentResume(state.db, id);
   takeDownEndedTerminal(id, row?.actorUserId ?? term?.ownerId ?? "", options.socketMessage);
   return { ok: true, outcome: stop.outcome };
+}
+
+/** What an end answers while only a revocation may end the row; null when any
+ *  end may. A row that has ended is held by nothing. */
+function refusedWhileHeld(
+  state: FoundationState,
+  id: string,
+  options: TerminalEndOptions,
+): TerminalEndResult | null {
+  if (!openOrActiveTerminal(state, id) || !isHeldForRevocation(state, id)) return null;
+  return options.mayStop && !options.mayStop()
+    ? { ok: false, reason: "not_wanted" }
+    : { ok: false, reason: "session_stop_failed", detail: "revocation_unproven" };
 }
 
 /** Whether only a revocation may end this row: a person's access was taken
