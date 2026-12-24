@@ -1384,3 +1384,35 @@ test("app.js: a waiting terminal counts as reconnecting on its tile, its tab and
   const shown = nextReconnectChip(null, { status: "reconnecting", attempt: 3, maxRetries: 10 });
   expect(nextReconnectChip(shown, { status: "waiting" })).toBe(null);
 });
+
+// The server ends a terminal nothing happened in for a long time (off unless
+// a server sets it), tells the page with {type:"idle_timeout"} and closes.
+test("app.js: a session ended for being idle stops the terminal and is never drawn as output", () => {
+  const { Rws, Socket } = loadReconnectingWebSocket(async () => new Response("{}"));
+  const seen = [];
+  const drawn = [];
+  const rws = new Rws("ws://h/ws/terminals/t1?clientId=c", "t1", {
+    onMessage: (data) => drawn.push(data),
+    onStatusChange: (status, extra) => seen.push([status, extra]),
+  });
+  rws.startHeartbeat = () => {};
+  Socket.made[0].open();
+  Socket.made[0].onmessage({ data: JSON.stringify({ type: "idle_timeout" }) });
+  Socket.made[0].closeWith(1000);
+  expect(seen.at(-1)).toEqual(["dead", { reason: "idle_timeout" }]);
+  expect(drawn).toEqual([]);
+  expect(rws.reconnectTimer).toBe(null);
+  expect(rws.reconnectNow()).toBe("none");
+  expect(Socket.made).toHaveLength(1);
+});
+
+test("the overlay of an ended session says when it was ended for being idle", () => {
+  const { page, parts } = loadOverlayPage();
+  page.updateOverlay("t", "dead", { reason: "idle_timeout" });
+  expect(parts[".overlay-message"].textContent).toBe(
+    "This session was ended because nothing happened in it for a long time.",
+  );
+  expect(parts[".overlay-actions"].innerHTML).toContain('data-overlay-action="new-terminal"');
+  page.updateOverlay("t", "dead");
+  expect(parts[".overlay-message"].textContent).toBe("Terminal no longer exists");
+});

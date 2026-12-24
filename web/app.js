@@ -762,6 +762,16 @@ class ReconnectingWebSocket {
           this.callbacks.onStatusChange("dead");
           return;
         }
+        if (data.type === "idle_timeout") {
+          // The server ends a session nothing happened in for a long time;
+          // it closes the socket right after this.
+          this.intentionallyClosed = true;
+          this.awaitingReconnectReady = false;
+          this.discardQueuedInput({ notify: true });
+          this.stopHeartbeat(socket);
+          this.callbacks.onStatusChange("dead", { reason: "idle_timeout" });
+          return;
+        }
         if (data.type === "session_handoff") {
           this.intentionallyClosed = true;
           this.awaitingReconnectReady = false;
@@ -19536,7 +19546,9 @@ class TerminalManager {
       },
       dead: {
         icon: "💀",
-        message: "Terminal no longer exists",
+        message:
+          window.ReconnectClassify.endedOverlayMessage?.(extra) ??
+          "Terminal no longer exists",
         actions: `
         <button class="btn btn-primary" data-overlay-action="new-terminal">New Terminal</button>
         <button class="btn" data-overlay-action="close">Close</button>

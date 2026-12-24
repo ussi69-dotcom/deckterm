@@ -309,6 +309,15 @@ function formatWaitingForSession({ secondsLeft } = {}) {
   return `This session is still running, but DeckTerm cannot open it right now. Trying again ${next}.`;
 }
 
+/** The overlay's sentence for a terminal that has ended: why, when the server
+ *  said so (`reason`: the type of its frame). */
+function endedOverlayMessage(ended) {
+  if (ended?.reason === "idle_timeout") {
+    return "This session was ended because nothing happened in it for a long time.";
+  }
+  return "Terminal no longer exists";
+}
+
 /** The overlay's sentence for a refused connection: refusalText's (web/
  *  access-denied.js) with the terminal scope, or one plain line without it. */
 function refusedOverlayMessage({ status, payload }, refusalText) {
@@ -377,6 +386,7 @@ const ReconnectClassify = {
   classifyReconnectFailure,
   classifySocketClose,
   createRefusalCheckGate,
+  endedOverlayMessage,
   formatReconnectAttempt,
   formatWaitingForSession,
   isServerRestartClose,
