@@ -23,9 +23,9 @@
 // margin. It does not cover a wait with no timeout of its own (a lock, a
 // child process that keeps its output pipe open after it is told to stop) or
 // more work than the arithmetic counts; such a request can still be cut by
-// Bun as before. Two routes whose waits grow with the work and can pass Bun's
-// maximum of 255 s (unlinking an account with many terminals, a check run
-// without "Prefer: respond-async") get their bound from the route itself
+// Bun as before. Three routes whose waits grow with the work and can pass Bun's
+// maximum of 255 s (unlinking or suspending an account with many terminals, a
+// check run without "Prefer: respond-async") get their bound from the route itself
 // through allowAnswerWithin() below: past 255 s no idle limit until their own
 // bound has passed, then Bun's 10 s again.
 //
@@ -85,6 +85,14 @@ const BROKER_TMUX_CALL = 15;
  *  is still there (SESSION_STOP_LIMITS.livenessMs in session-stop.ts, 5,000
  *  ms). BROKER_TMUX_CALL is its helperStopMs. */
 const SESSION_LIVENESS_CALL = 5;
+/** One stop in DeckTerm's own tmux server (SESSION_STOP_LIMITS.sharedStopMs). */
+const SHARED_SESSION_STOP = 5;
+/** What one end of a session may wait for before its own stop: another end of
+ *  the same tmux session, or a restore (LONGEST_STOP_MS in server.ts). */
+const SESSION_END_AHEAD = BROKER_TMUX_CALL + 2 * SESSION_LIVENESS_CALL;
+/** Sessions of one person that are ended at the same time
+ *  (AUTOMATIC_ENDS_AT_ONCE in server.ts). */
+const SESSION_ENDS_AT_ONCE = 4;
 /** brokerKill's limit (BROKER_KILL_TIMEOUT_MS, services/broker-client.ts). */
 const BROKER_KILL = 10;
 /** One call to the identity provider (OIDC_REQUEST_TIMEOUT_MS,
@@ -103,6 +111,7 @@ export const COPIED_TIMEOUTS_MS = {
   GIT_STATE_FOLDER_CALL_MS: GIT_STATE_FOLDER_CALL * 1000,
   SESSION_STOP_HELPER_MS: BROKER_TMUX_CALL * 1000,
   SESSION_LIVENESS_MS: SESSION_LIVENESS_CALL * 1000,
+  SHARED_SESSION_STOP_MS: SHARED_SESSION_STOP * 1000,
 } as const;
 
 /** Each listed route and the seconds its request may stay silent. */
@@ -194,6 +203,22 @@ export function unlinkAnswerSeconds(terminals: number): number {
     ? Math.max(0, Math.ceil(terminals) - TERMINALS_PER_PERSON)
     : 0;
   return SLOW_ANSWER_SECONDS["DELETE /api/os-mappings/:userId"] + extra * BROKER_KILL;
+}
+
+/** The suspend route's bound without per-user isolation, for a person with
+ *  `sessions` active sessions: a restore under way (5), the question which
+ *  sessions there are (5), then for each four of them what runs ahead, the stop
+ *  and the question after it (25 + 5 + 5), and the stop of the account's own
+ *  tmux server (10). Only a request without a body needs it (see above). The
+ *  other requests that take a person's access away always have one. */
+export function suspendAnswerSeconds(sessions: number): number {
+  const rounds = Math.max(1, Math.ceil(sessions / SESSION_ENDS_AT_ONCE));
+  return (
+    2 * SESSION_LIVENESS_CALL +
+    rounds * (SESSION_END_AHEAD + SHARED_SESSION_STOP + SESSION_LIVENESS_CALL) +
+    BROKER_KILL +
+    MARGIN
+  );
 }
 
 /** The timers that end a request's "no limit" once its own bound has passed,

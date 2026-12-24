@@ -12,6 +12,7 @@ import {
   allowSlowAnswer,
   restoreBunIdleLimit,
   slowAnswerSeconds,
+  suspendAnswerSeconds,
   unlinkAnswerSeconds,
 } from "./slow-answers";
 import { UPLOAD_IDLE_TIMEOUT_MS } from "./transfers";
@@ -87,6 +88,7 @@ test("the copied timeouts still equal their sources", () => {
   expect(COPIED_TIMEOUTS_MS.GIT_STATE_FOLDER_CALL_MS).toBe(GIT_STATE_FOLDER_CALL_MS);
   expect(COPIED_TIMEOUTS_MS.SESSION_STOP_HELPER_MS).toBe(SESSION_STOP_LIMITS.helperStopMs);
   expect(COPIED_TIMEOUTS_MS.SESSION_LIVENESS_MS).toBe(SESSION_STOP_LIMITS.livenessMs);
+  expect(COPIED_TIMEOUTS_MS.SHARED_SESSION_STOP_MS).toBe(SESSION_STOP_LIMITS.sharedStopMs);
   // brokerExec's default is a parameter default, not a named constant.
   const source = readFileSync(join(import.meta.dir, "broker-client.ts"), "utf8");
   expect(source).toContain(`  timeoutMs = ${COPIED_TIMEOUTS_MS.BROKER_EXEC_DEFAULT_MS.toLocaleString("en-US").replace(",", "_")},`);
@@ -289,7 +291,17 @@ test("the unlink bound is the table's 150 s up to 10 terminals and 10 s more for
   expect(unlinkAnswerSeconds(21)).toBe(260);
 });
 
-// Where the two routes set it: after their permission checks, before the wait.
+test("the suspend bound grows with every four sessions of the person", () => {
+  // 5 + 5 before the stops, 35 for each four, 10 for the account's own tmux
+  // server, 5 as margin.
+  for (const sessions of [0, 1, 4]) expect(suspendAnswerSeconds(sessions)).toBe(60);
+  expect(suspendAnswerSeconds(5)).toBe(95);
+  expect(suspendAnswerSeconds(10)).toBe(130);
+  // Past Bun's maximum: the route then sets no idle limit.
+  expect(suspendAnswerSeconds(25)).toBe(270);
+});
+
+// Where the routes set it: after their permission checks, before the wait.
 const serverSource = readFileSync(join(import.meta.dir, "..", "server.ts"), "utf8");
 
 function routeBlock(start: string): string {
@@ -339,6 +351,25 @@ test("the unlink sets its bound a second time after the suspension, right before
   // The hook only sets a time limit, so it runs inside a try: a failure of
   // it must never stop the revocation.
   expect(revoke.slice(hook - 12, hook)).toContain("try {");
+});
+
+test("the suspend route sets its bound without isolation, after the owner gate and before the first stop", () => {
+  const block = routeBlock('app.post("/api/os-mappings/:userId/suspend"');
+  const gate = block.indexOf("if (!gate.ok) return");
+  const limit = block.indexOf("allowAnswerWithin(");
+  const stops = block.indexOf("await killUserSessions(");
+  expect(gate).toBeGreaterThan(-1);
+  expect(limit).toBeGreaterThan(gate);
+  expect(stops).toBeGreaterThan(limit);
+  expect(block.slice(gate, limit)).toContain("if (!isolation) {");
+  expect(block.indexOf("} finally {\n      restoreBunIdleLimit(c);")).toBeGreaterThan(stops);
+});
+
+test("the stops at once and the wait ahead of each that the suspend bound counts are the server's own", () => {
+  expect(serverSource).toContain("const AUTOMATIC_ENDS_AT_ONCE = 4;");
+  expect(serverSource).toContain(
+    "const LONGEST_STOP_MS =\n  SESSION_STOP_LIMITS.helperStopMs + 2 * SESSION_STOP_LIMITS.livenessMs;",
+  );
 });
 
 test("the check run sets its bound only without respond-async, after its permission checks", () => {

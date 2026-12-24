@@ -34,6 +34,7 @@ import {
   allowAnswerWithin,
   allowSlowAnswer,
   restoreBunIdleLimit,
+  suspendAnswerSeconds,
   unlinkAnswerSeconds,
 } from "./services/slow-answers";
 import {
@@ -10075,15 +10076,14 @@ async function endRefusedTmuxRowIfGone(
 
 /** Under per-user isolation: takes down every live terminal owned by `userId`.
  * Its row is ended by endRecordedBrokeredSessionsFor, only after its stop is
- * proven (hardening H1-3). */
+ * proven. */
 async function killOwnedTerminalsFor(userId: string, reason: string): Promise<void> {
   const owned = [...terminals.values()].filter(
     (term) => term.ownerId === userId,
   );
-  // Isolation plan slice I8 (round 3): every row of the snapshot is
-  // kept before the first await, so a terminal that exits by itself while an
-  // earlier one is being torn down does not end its row before the stop of
-  // the person's processes is proven.
+  // Every row of the snapshot is kept before the first await, so a terminal
+  // that exits by itself while an earlier one is being torn down does not end
+  // its row before the stop of the person's processes is proven.
   for (const term of owned) rowsKeptForRevocation.add(term.id);
   for (const term of owned) await killSingleTerminal(term, reason);
 }
@@ -14383,17 +14383,31 @@ export function createWebApp(
     // Under isolation killUserSessions stops the scope of the uid read
     // before the suspend (isolation plan I5); with isolation off the route
     // keeps its own call, unchanged.
-    const outcome = await killUserSessions(userId, `os_mapping_suspended:${reason}`, {
-      osUid: suspendMapping.osUid,
-    });
-    if (!isOsIsolationEnabled(process.env)) {
-      try {
-        const code = await brokerKill({ tmuxServerUid: suspendMapping.osUid });
-        if (code !== 0) outcome.stopped = false;
-      } catch (err) {
-        outcome.stopped = false;
-        logFailure("os-mapping", `brokerKill tmux-server failed for ${userId}`, err);
+    const isolation = isOsIsolationEnabled(process.env);
+    if (!isolation) {
+      // Each session is stopped and proven, which can outlast Bun's 10 s idle
+      // rule for a request without a body (services/slow-answers.ts).
+      allowAnswerWithin(
+        c,
+        suspendAnswerSeconds(countActiveTerminalSessions(state.db, userId)),
+      );
+    }
+    let outcome: RevocationOutcome;
+    try {
+      outcome = await killUserSessions(userId, `os_mapping_suspended:${reason}`, {
+        osUid: suspendMapping.osUid,
+      });
+      if (!isolation) {
+        try {
+          const code = await brokerKill({ tmuxServerUid: suspendMapping.osUid });
+          if (code !== 0) outcome.stopped = false;
+        } catch (err) {
+          outcome.stopped = false;
+          logFailure("os-mapping", `brokerKill tmux-server failed for ${userId}`, err);
+        }
       }
+    } finally {
+      restoreBunIdleLimit(c);
     }
     writeAuditEvent(state.db, {
       actorUserId: gate.ownerId,
