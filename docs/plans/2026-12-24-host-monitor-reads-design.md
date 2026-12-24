@@ -192,8 +192,11 @@ until the new counts are here, and one that fails does not bring the old words b
   and names something that is still open.
 - "Cannot stop the reader: it may still be reading the cards."
 
-Then: "Counted since the Monitor started, 24 Dec 08:12. Open pages do not change these counts." With example data:
-"These are the turns of the example: nothing of this server is read."
+Then: "Counted since the Monitor started, 24 Dec 08:12. Open pages do not change the Monitor's own counts; those of the
+other parts of DeckTerm follow the pages that are open." With example data: "These are the turns of the example: the
+Monitor itself reads nothing of this server. The other parts of DeckTerm, below, are counted as they are." An older
+server counts only the Monitor's own reads: "Open pages do not change these counts.", and "These are the turns of the
+example: nothing of this server is read."
 
 **The card reader:** "Process" 4711 (or "none now"; "not known" where one was started and its number is not known),
 "Started", "Interval", "Started so often". The example has no card reader and no such section. **Then three tables**, so
@@ -213,13 +216,30 @@ that reads of the driver stand apart: "Asks the cards' driver", "Asks the engine
 | `health` | Temperatures, software arrays, memory errors, pressure | every 30 s |
 | `pause-file` | Whether the pause file is there | every 5 s |
 
+**A fourth table, "Other parts of DeckTerm"**, stands before the pauses, where the server counts these. The line above its
+rows: "Read by DeckTerm outside the Monitor. No pause stops these."
+
+| Kind | What it reads | How often |
+|---|---|---|
+| `toolbar` | Processor, memory and disk figures for the toolbar | every 10 s for each page that is in view |
+| `process-list` | The list of all processes, by which DeckTerm tells which agent runs in a terminal | for the lists of an open page, when an agent says that it is done, and when a session is taken up again |
+| `self-check` | DeckTerm's check of itself: the free space of its own folder, a trial write, a question to its own terminal server | every 60 s, and when its health is asked for |
+| `own-tmux` | Questions to DeckTerm's own terminal server, a short program each | for each terminal in which an agent prints, and when a terminal is attached, resized or ended |
+| `operators` | The look for operator sessions | with the lists of an open page |
+| `list-git` | git for the folders in the list of terminals | for each folder at most once a minute, while a page asks for the list |
+
+The line below them comes from `operatorAlerts`: "Alerts for operator sessions are on: every 20 seconds the list of all
+processes is read and operator sessions are looked for, also while no page is open.", or "Alerts for operator sessions
+are off." A server that does not say it has no such line.
+
 The columns: "What", "How often" (with its limit: "at most 2 s per file", "no limit"), "State", "Last", "Times" ("1,204
 · 12 a minute", over the whole time, pauses included), "Failed", "Time taken" ("63 s, the longest 0.24 s").
 
 **The words of a state:** "Off by the deployment"; "Not there on this server"; "Paused on this page", "Paused by the
 host", "Paused by the host and on this page"; "Pausing"; "Stop not confirmed"; "Failing since 10:02"; "The last
 read failed (10:02)"; "A read of the last round failed (10:02)"; "Nothing read yet"; "Reading", or "Reading; the last one
-was incomplete". `pause-file` without the setting reads "No pause file is set". What is off has no pace: "not read". `lastAtMs` null is "none yet", any other null "not known".
+was incomplete". `pause-file` without the setting reads "No pause file is set". What is off has no pace: "not read". A part of
+DeckTerm that is not there reads "Not in this DeckTerm". `lastAtMs` null is "none yet", any other null "not known".
 
 - **Paused** is only what the pause has really ended. While a kind is in `stillOpen` it reads "Pausing", whatever
   `quietState` says. So do the cards until their reader has ended: with "on" it has; with "stopping" only where something
@@ -234,7 +254,11 @@ was incomplete". `pause-file` without the setting reads "No pause file is set". 
 
 **Pauses:** "By the host: 24 Dec 10:00:02 to 11:00:07", "still going on", "over by 11:00:07, nobody saw the end"; one
 of which it is not known either whether it came into force, "asked for 24 Dec 10:00:01, over by 11:00:07, nobody saw
-whether it was in force". **Not counted here**, always the same five sentences, each as the code does it today: that other parts of DeckTerm read the
+whether it was in force". **Not counted here**, two sentences: "Not counted: what a person starts by a click (git,
+search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; the start of
+the server; and DeckTerm's reads of its own logs and database." and "Where each
+person has an account of their own on the server, the questions to the terminal servers go through a helper and are not
+counted." With an older server, which counts nothing of the rest of DeckTerm, five sentences instead: that other parts of DeckTerm read the
 server too and no pause stops them; the toolbar's processor, memory and disk figures, every 10 seconds for a page that is in
 view; the list of all processes, for the lists of an open page (also one that is not in view), when an agent says that it is
 done, when a session is taken up again, and every 20 seconds where alerts for operator sessions are switched on; DeckTerm's
@@ -259,6 +283,13 @@ the last sight of a run, so the time does not end with that sight:
 
 - **The server's own files** are `server`, `flows`, `volumes`, `groups` and `health` added up; facts above the sentence
   tell each kind with its pace, count, failures, total and longest time. The look at the pause file is told there only.
+- **The other parts of DeckTerm** have a fact each, behind the Monitor's, and a second sentence behind the Monitor's: "Other
+  parts of DeckTerm meanwhile: the toolbar's figures 24 times, the list of all processes 9 times, its check of itself 4
+  times, questions to its own terminal server 120 times, looks for operator sessions 0 times, and git for the list of
+  terminals 3 times. None of these failed.", or "3 of these failed: the toolbar's figures 1 time, git for the list of
+  terminals 2 times." The pauses come after both and are the Monitor's alone, so they name it there: "The Monitor was not
+  paused." Without any known count of the six, and with an older server, there is no second sentence and the rest stays as
+  above.
 - **Without a read** a kind still tells what there is: its files, "processes 0 times (8 files)", as a read that was given up
   can come back in a later minute, and in the facts its failures, "0 times, 3 failed".
 - **Paused:** "It read nothing of the cards for 12 min 3 s: paused by the host from 10:10:02 to 10:22:05." The time is
@@ -273,15 +304,17 @@ the last sight of a run, so the time does not end with that sight:
   it, "Whether it was paused is not known", never "It was not paused"; where it has one, that there may have been more.
 - **Not counted all the time:** "For 1 min 30 s of these 3 minutes the Monitor has no samples, so its counts can be
   incomplete." Why is not said, as it is not known: the Monitor can have been off, or its samples could not be written; the
-  counts of such a time can be written later, with the next sample, and are then among those that are told. What is missing
+  counts of such a time can be written later, with the next sample, and are then among those that are told. Behind the
+  second sentence it reads "so these counts can be incomplete", as it holds for both. What is missing
   is the length of the window less `sampledS` (which takes a row that lacks one sample as a whole: "The route"), and the
   page explains no share of it away: under two intervals of the samples, at most a minute, nothing is said, as so much can
   be missing at the ends without a gap; from there it is told in minutes and seconds.
 - **No count at all:** "Not known: the Monitor has no samples for this time, so its counts are not told." · "This run is
   too short: no whole minute lies inside it." · "No whole quarter of an hour lies inside this run, and minutes are kept for 48 hours only." · "Its
   record gives no usable times." The pauses are told all the same, as their times are exact.
-- **Example data:** the note ends with "These are the turns of the example: nothing of this server is read.", and no start
-  of a card reader is told.
+- **Example data:** the note ends with "The Monitor's own counts are the turns of the example: it reads nothing of this
+  server. The other parts of DeckTerm are counted as they are.", with an older server "These are the turns of the example:
+  nothing of this server is read.", and no start of a card reader is told.
 
 **An answer holds only as far as it knows.** Its counts reach to its `toS`, its pauses to the second until which it was
 asked for, or to `pausesToS` where that is earlier. "So far" and "for all of this run" are said only when that is all of the
@@ -317,6 +350,45 @@ with one, and with ten that ask every GET route in turn, this one in both forms 
 - **The example provider**, made with the ledger as the real one is: the same hour, the same three counts.
 - **In the browser**, on the example: a minute with no Monitor open and one with three pages that change tabs differ by
   at most one read of a kind. No test runs the real program for the cards.
+
+## The other parts of DeckTerm, counted
+
+The rest of DeckTerm reads the server too. These reads are counted in the same ledger, told by the same route and kept in
+the same window, as six more kinds after the eleven, with `of: "deckterm"`: seventeen in all, with 37 series. **They are
+only counted.** Nothing is read anew or more often, and no pause ends them in this step: they are never "paused" and never
+in `stillOpen`.
+
+| Kind | What one read is | Where it is counted | Failed |
+|---|---|---|---|
+| `toolbar` | one request of `GET /api/stats`: processor, memory, disk | `readToolbarStats`, `backend/server.ts` | no processor figure; without the memory or the disk it is "part" |
+| `process-list` | one run of the program that lists all processes | `takeProcessSnapshot`, `backend/server.ts`, for all its callers | not started, an exit code other than 0, or an empty list |
+| `self-check` | one real run of the health checks; an answer that is shared is none | `createHealthMonitor`, `health-checks.ts` | the run broke off; a check that finds a fault has read |
+| `own-tmux` | one program that asks DeckTerm's own tmux server | `tmux-terminal-backend.ts` (two places), `backend/tmux-client-size.ts`, `backend/tmux-version.ts` | not started, or killed; any exit code is an answer |
+| `operators` | one round of looking for operators' sessions; a list that is shared is none | `discoverOperators`, `operator-sessions.ts` | no socket answered; some did not: "part" |
+| `list-git` | one git program for the list of terminals | `runGitCommand`, `backend/telemetry.ts` | not started, killed, or no list of worktrees; "no repository" is an answer |
+
+- **The way to the ledger** is `host-read-counter.ts`: the server puts the Monitor's ledger there when the Monitor starts
+  and takes it back at its stop. Without one nothing is counted. An error of the counting never reaches the place that reads.
+- **Not counted is not 0.** With every read of `server` a row of the series `reads.deckterm` says that the six were counted
+  too. Where a row of a window lacks it, also only in part, as an older version writes none, every figure of the six is null.
+- **Pace and limit.** Only `self-check` has a pace, 60 seconds; a page or a script that asks for the health can add runs.
+  The others are made for pages, events and timers: `everyMs` is null. Limits: 2 s per check, 5 s for most questions to tmux,
+  2 s per question to an operator's, 3 s for git, and none for the toolbar and the list of processes.
+- **Off** are `own-tmux` and `operators` without the tmux back end, and `operators` where its list is not available. A
+  failure reads as for the other kinds.
+- **`operatorAlerts`** in the answer says whether the timer that looks for operators every 20 seconds does anything here: it
+  needs the list and the keys for push messages. It is a yes or no, never a key.
+- **These counts do depend on who looks**: a page that is open asks for the toolbar's figures and for the lists. What the
+  section before this one says is about the eleven.
+- **With example cards** these six are real all the same.
+- **One thing can count twice**: a self-check asks the own tmux server, and a round of `operators` can start a list of all
+  processes. Each is a read of its kind.
+
+**Not counted:** what a person starts by a click (git, search, files, tasks, Setup), but where that asks the own tmux server
+the question is; the attached client of a terminal, which lives as long as the terminal; the server's start, up to the
+start of the Monitor; DeckTerm's reads of its own logs and its database; and, where people have separate accounts on the
+server, everything that goes through the root helper, their tmux servers above all: there `own-tmux` has only what is asked of
+the shared one.
 
 ## The pause from the host
 
@@ -407,6 +479,8 @@ what is read on the server: whoever measures there is told before.
 - More than 200 pauses in 30 days: the oldest are forgotten, and `pausesCut` says so.
 - The files of a read that was given up and came back in a later minute are counted in that later minute.
 - A row in which the sampling interval was changed can count as less than its length in `sampledS`.
+- A window that touches a time of an older version tells none of the counts of the other parts of DeckTerm, also not those of
+  the rest of it.
 - When the history cannot be written for longer than the ledger keeps counts, an hour, the oldest go, and a minute of
   which a part was written before can then count as whole.
 
@@ -460,8 +534,8 @@ Three writers can work at once: the types above are the contract, and the pages'
    makes it again at the service's start; the documentation says so.
 4. **A run's counts are not written with its end.** The window answers them; a record is quoted within the two days
    in which the minutes are kept.
-5. **The other reads of DeckTerm are said, not changed here**: the toolbar's figures for every open page, the list of
-   processes for the terminals, the check of free disk space. Stopping them in a pause is a slice of its own.
+5. **The other reads of DeckTerm are counted in this step, and held back by the host's pause in the next**: "The other
+   parts of DeckTerm, counted" names them.
 6. **"Paused" has one meaning for both causes**: the card reader's process has exited and no read that the pause ends
    is still open. The switch gets that much stricter.
 

@@ -14,6 +14,8 @@ const notesOf = ({ parts }) => parts.flatMap(({ notes }) => notes);
 const factsOf = ({ parts }) => parts.flatMap(({ facts }) => facts);
 
 const ORDER = ["cards", "card-list", "processes", "engines", "records", "server", "flows", "volumes", "groups", "health", "pause-file"];
+// What the rest of DeckTerm reads, which an older server does not count.
+const OTHERS = ["toolbar", "process-list", "self-check", "own-tmux", "operators", "list-git"];
 
 describe("what the Monitor reads", () => {
   // By its kind; the figures are those of an hour and forty minutes.
@@ -361,7 +363,97 @@ describe("what the Monitor reads", () => {
     });
   });
 
-  test("what is not counted is always the same five sentences: what is read, for whom, and how often", () => {
+  describe("a server that counts the other parts of DeckTerm too", () => {
+    const USUAL_OTHERS = { "self-check": { everyMs: 60_000, limitMs: 2000 }, "own-tmux": { limitMs: 5000 }, operators: { limitMs: 2000 }, "list-git": { limitMs: 3000 } };
+    const counting = (overrides = {}, changed = {}) => {
+      const own = answer(overrides, changed);
+      const others = OTHERS.map((kind) => read(kind, { of: "deckterm", everyMs: null, ...USUAL_OTHERS[kind], ...changed[kind] }));
+      return { ...own, operatorAlerts: false, reads: [...own.reads, ...others], ...overrides };
+    };
+    const table = (...args) => sectionOf(readsDetail(counting(...args)), "deckterm");
+    const other = (kind, overrides) => table({}, { [kind]: overrides }).rows.find(({ key }) => key === kind);
+
+    test("a fourth table before the pauses, with a line above its rows; the other three stay as they are", () => {
+      const [told, older] = [readsDetail(counting()), readsDetail(answer())];
+      expect(told.sections.map(({ id }) => id)).toEqual(["reader", "driver", "engines", "files", "deckterm", "pauses", "not-counted"]);
+      expect(table()).toMatchObject({ heading: "Other parts of DeckTerm", intro: "Read by DeckTerm outside the Monitor. No pause stops these.", empty: "" });
+      for (const id of ["reader", "driver", "engines", "files", "pauses"]) expect(sectionOf(told, id)).toEqual(sectionOf(older, id));
+      expect(told.sections.filter(({ intro }) => intro !== "").map(({ id }) => id)).toEqual(["deckterm"]);
+    });
+
+    test("its rows, in their order and words, with a text for every column", () => {
+      expect(table().rows.map(({ key, what, often }) => [key, what, often])).toEqual([
+        ["toolbar", "Processor, memory and disk figures for the toolbar", "every 10 s for each page that is in view · no limit"],
+        [
+          "process-list", "The list of all processes, by which DeckTerm tells which agent runs in a terminal",
+          "for the lists of an open page, when an agent says that it is done, and when a session is taken up again · no limit",
+        ],
+        [
+          "self-check", "DeckTerm's check of itself: the free space of its own folder, a trial write, a question to its own terminal server",
+          "every 60 s, and when its health is asked for · at most 2 s per check",
+        ],
+        [
+          "own-tmux", "Questions to DeckTerm's own terminal server, a short program each",
+          "for each terminal in which an agent prints, and when a terminal is attached, resized or ended · at most 5 s for most of them",
+        ],
+        ["operators", "The look for operator sessions", "with the lists of an open page · at most 2 s per question"],
+        ["list-git", "git for the folders in the list of terminals", "for each folder at most once a minute, while a page asks for the list · at most 3 s"],
+      ]);
+      for (const each of table().rows) for (const [name] of READ_COLUMNS) expect([each.key, name, typeof each[name]]).toEqual([each.key, name, "string"]);
+      expect(other("toolbar", {})).toMatchObject({ state: "Reading", last: "10:29:57", times: "1,204 · 12 a minute", failed: "0", took: "63 s, the longest 0.24 s" });
+    });
+
+    test("the words of a state: a part that is not there, a failure with and without a pace, and what is not known", () => {
+      for (const kind of OTHERS) expect([kind, other(kind, { state: "off" }).state, other(kind, { state: "off" }).often]).toEqual([kind, "Not in this DeckTerm", "not read"]);
+      const failing = { state: "failing", failingSinceMs: ms(10, 2, 40), lastAtMs: ms(10, 2, 40) };
+      for (const kind of OTHERS) expect([kind, other(kind, failing).state]).toEqual([kind, "The last read failed (10:02)"]);
+      expect(other("list-git", { ...failing, lastAtMs: ms(10, 29, 59) }).state).toBe("The last read failed (10:29)");
+      expect(other("self-check", { ...failing, lastAtMs: ms(10, 29) }).state).toBe("Failing since 10:02");
+      expect(other("operators", { times: 0, lastAtMs: null }).state).toBe("Nothing read yet");
+      expect(other("toolbar", { partly: true }).state).toBe("Reading; the last one was incomplete");
+      expect(other("toolbar", { times: null, failures: null, totalMs: null })).toMatchObject({ times: "not known", failed: "not known", took: "not known" });
+    });
+
+    test("no pause touches them", () => {
+      const pause = { quietState: "on", paused: pausedAs({ switchSinceMs: ms(10, 0) }) };
+      expect(table(pause).rows.map(({ state }) => state)).toEqual(OTHERS.map(() => "Reading"));
+      expect(readsDetail(counting(pause)).lines[0]).toBe("Paused on this page (asked for 10:00:00): nothing reads the cards.");
+    });
+
+    test("the line below it: whether operator sessions are looked for by a timer, and none where the server does not say", () => {
+      const alerts = (operatorAlerts) => notesOf(table({ operatorAlerts }));
+      expect(alerts(true)).toEqual([
+        "Alerts for operator sessions are on: every 20 seconds the list of all processes is read and operator sessions are looked for, also while no page is open.",
+      ]);
+      expect(alerts(false)).toEqual(["Alerts for operator sessions are off."]);
+      expect(table({ operatorAlerts: undefined }).parts).toEqual([]);
+    });
+
+    test("the lines below the title: which counts follow the open pages, and what is real beside the example", () => {
+      const COUNTED =
+        "Counted since the Monitor started, 3 Feb 08:50. Open pages do not change the Monitor's own counts; those of the other parts of DeckTerm follow the pages that are open.";
+      expect(readsDetail(counting()).lines).toEqual(["Reading. Nothing is paused.", COUNTED]);
+      expect(readsDetail(counting({ example: true })).lines.slice(1)).toEqual([
+        COUNTED,
+        "These are the turns of the example: the Monitor itself reads nothing of this server. The other parts of DeckTerm, below, are counted as they are.",
+      ]);
+    });
+
+    test("what is still not counted: two sentences, always the same", () => {
+      for (const overrides of [{}, { operatorAlerts: true }, { example: true }]) {
+        expect(notesOf(sectionOf(readsDetail(counting(overrides)), "not-counted"))).toEqual([
+          "Not counted: what a person starts by a click (git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; the start of the server; and DeckTerm's reads of its own logs and database.",
+          "Where each person has an account of their own on the server, the questions to the terminal servers go through a helper and are not counted.",
+        ]);
+      }
+    });
+
+    test("an older server has no such table", () => {
+      expect(sectionOf(readsDetail(answer()), "deckterm")).toBeUndefined();
+    });
+  });
+
+  test("with an older server what is not counted is always the same five sentences: what is read, for whom, and how often", () => {
     const SENTENCES = [
       "Other parts of DeckTerm read the server too. They are not counted here, and no pause stops them.",
       "For a page that is in view: the processor, memory and disk figures of the toolbar, every 10 seconds.",
@@ -735,6 +827,68 @@ describe("what the Monitor read during one run", () => {
     expect(unknown.text).toBe("not known");
   });
 
+  describe("what the other parts of DeckTerm read meanwhile", () => {
+    const OTHER_COUNTS = { toolbar: 24, "process-list": 9, "self-check": 4, "own-tmux": 120, operators: 0, "list-git": 3 };
+    const counting = (overrides = {}, changed = {}) => {
+      const own = window(overrides, changed);
+      const others = OTHERS.map((kind) => ({ kind, of: "deckterm", times: OTHER_COUNTS[kind], failures: 0, totalMs: 3000, longestMs: 240, files: null, ...changed[kind] }));
+      return { ...own, reads: [...own.reads, ...others] };
+    };
+    const TOLD =
+      "Other parts of DeckTerm meanwhile: the toolbar's figures 24 times, the list of all processes 9 times, its check of itself 4 times, questions to its own terminal server 120 times, looks for operator sessions 0 times, and git for the list of terminals 3 times.";
+    const NOT_KNOWN = Object.fromEntries(OTHERS.map((kind) => [kind, { times: null, failures: null, totalMs: null, longestMs: null }]));
+
+    test("a second sentence behind the Monitor's, which stays as it is, and before the pauses", () => {
+      const [first] = sentence(window()).split(" It was not paused.");
+      expect(sentence(counting())).toBe(`${first} ${TOLD} None of these failed. The Monitor was not paused.`);
+      // Their failures are none of the Monitor's, nor the other way round.
+      const failed = sentence(counting({}, { engines: { failures: 3 }, toolbar: { failures: 1 }, "list-git": { failures: 2 } }));
+      expect(failed).toContain(` times. 3 failed. ${TOLD} 3 of these failed: the toolbar's figures 1 time, git for the list of terminals 2 times. The Monitor was `);
+    });
+
+    test("the pauses are told of the Monitor by its name", () => {
+      const end = (overrides) => sentence(counting(overrides)).split(" None of these failed. ")[1];
+      expect(end({ pauses: [pause()] })).toBe("The Monitor read nothing of the cards for 12 min 3 s: paused by the host from 10:10:02 to 10:22:05.");
+      expect(end({ pausesToS: at(10, 30) })).toBe("Up to 10:30:00 the Monitor was not paused.");
+      expect(end({ pausesCut: true })).toBe("Whether the Monitor was paused is not known: the list of pauses does not reach back to the beginning of this run.");
+      expect(end({ pauses: undefined })).toBe("Whether the Monitor was paused is not known.");
+    });
+
+    test("time without a sample is told of all these counts", () => {
+      expect(sentence(counting({ sampledS: 2220 }))).toEndWith(
+        " None of these failed. For 3 min of these 40 minutes the Monitor has no samples, so these counts can be incomplete. The Monitor was not paused.",
+      );
+    });
+
+    test("a count that is not known is said so; where none is known there is no such sentence", () => {
+      const words = sentence(counting({}, { "own-tmux": { times: null, failures: null } }));
+      expect(words).toContain(", questions to its own terminal server (how often is not known), looks for operator sessions 0 times, ");
+      expect(words).toContain(" 3 times. How many of these failed is not known. The Monitor was not paused.");
+      expect(sentence(counting({}, NOT_KNOWN))).toBe(sentence(window()));
+      const { section } = told(run(), { answer: counting({ sampledS: 0 }, NOT_KNOWN) });
+      expect([section.empty, notesOf(section)]).toEqual(["Not known: the Monitor has no samples for this time, so its counts are not told.", ["It was not paused."]]);
+    });
+
+    test("a fact for each of them, behind the Monitor's; an older server has none", () => {
+      const facts = factsOf(told(run(), { answer: counting({}, { "own-tmux": { failures: 2 }, "list-git": { times: null } }) }).section);
+      expect(facts.map(({ id }) => id)).toEqual([...ORDER, "starts", ...OTHERS]);
+      const of = Object.fromEntries(facts.map((fact) => [fact.id, fact]));
+      expect(of.toolbar).toEqual({ id: "toolbar", label: "Processor, memory and disk figures for the toolbar", text: "24 times · 0.6 a minute", detail: "none failed, 3.00 s, the longest 0.24 s" });
+      expect(of["own-tmux"].detail).toBe("2 failed, 3.00 s, the longest 0.24 s");
+      expect([of.operators.text, of.operators.detail, of["list-git"].text]).toEqual(["0 times", "", "not known"]);
+      expect(factsOf(told(run(), { answer: window() }).section).map(({ id }) => id)).toEqual([...ORDER, "starts"]);
+    });
+
+    test("with example data they are real, and only the Monitor's are the example's", () => {
+      const TURNS =
+        "The Monitor's own counts are the turns of the example: it reads nothing of this server. The other parts of DeckTerm are counted as they are.";
+      const example = told(run(), { answer: counting(), example: true }).section;
+      expect(notesOf(example)[0]).toEndWith(` ${TOLD} None of these failed. The Monitor was not paused. ${TURNS}`);
+      expect(factsOf(example).map(({ id }) => id)).toEqual([...ORDER, ...OTHERS]);
+      expect(notesOf(told(run(), { answer: counting({ sampledS: 0 }), example: true }).section)).toEqual([`It was not paused. ${TURNS}`]);
+    });
+  });
+
   describe("time without a sample", () => {
     test("how many of them", () => {
       expect(sentence(window({ sampledS: 2220 }))).toContain(` None failed. For 3 min of these 40 minutes ${NO_SAMPLES} It was not paused.`);
@@ -981,12 +1135,12 @@ describe("both sides together", () => {
       const place = readsDetail(now);
       expect(place.lines).toEqual([
         "Reading. Nothing is paused.",
-        "Counted since the Monitor started, 3 Feb 10:00. Open pages do not change these counts.",
-        "These are the turns of the example: nothing of this server is read.",
+        "Counted since the Monitor started, 3 Feb 10:00. Open pages do not change the Monitor's own counts; those of the other parts of DeckTerm follow the pages that are open.",
+        "These are the turns of the example: the Monitor itself reads nothing of this server. The other parts of DeckTerm, below, are counted as they are.",
       ]);
-      expect(place.sections.map(({ id }) => id)).toEqual(["driver", "engines", "files", "pauses", "not-counted"]);
+      expect(place.sections.map(({ id }) => id)).toEqual(["driver", "engines", "files", "deckterm", "pauses", "not-counted"]);
       expect(rowsOf(place).map(({ key, times }) => [key, times.split(" ")[0]])).toEqual(
-        ["cards", "card-list", "engines", "processes", "records", "server", "flows", "volumes", "groups", "health", "pause-file"].map((kind) => [
+        ["cards", "card-list", "engines", "processes", "records", "server", "flows", "volumes", "groups", "health", "pause-file", ...OTHERS].map((kind) => [
           kind, String(now.reads.find((read) => read.kind === kind).times),
         ]),
       );
@@ -997,11 +1151,18 @@ describe("both sides together", () => {
       expect([rowOf(place, "cards").state, rowOf(place, "cards").failed, rowOf(place, "cards").last]).toEqual(["Reading", "0", "10:05:00"]);
       expect([rowOf(place, "pause-file").state, rowOf(place, "pause-file").often, rowOf(place, "pause-file").times]).toEqual(["No pause file is set", "not read", "0"]);
 
+      // Nobody told this Monitor of a tmux server or of operators, and nothing else of DeckTerm runs here.
+      expect(OTHERS.map((kind) => rowOf(place, kind).state)).toEqual([
+        "Nothing read yet", "Nothing read yet", "Nothing read yet", "Not in this DeckTerm", "Not in this DeckTerm", "Nothing read yet",
+      ]);
+      expect(rowOf(place, "self-check").often).toStartWith("every 60 s, and when its health is asked for · at most ");
+      expect(notesOf(sectionOf(place, "deckterm"))).toEqual(["Alerts for operator sessions are off."]);
+
       const before = readsDuring(at(10, 0, 20), at(10, 4, 40));
       // The end is in the answer, so nothing is asked for again.
       expect([before.ask, before.section.empty, notesOf(before.section).length]).toEqual([null, "", 1]);
       expect(notesOf(before.section)[0]).toMatch(
-        /^Between 3 Feb 10:01 and 10:04 \(UTC.*\), the 3 whole minutes of this run, the Monitor read: the cards 36 times, short questions to the cards' driver 12 times, processes \d+ times?( \(\d+ files?\))?, engines \d+ times?, run records 3 times, and the server's own files 93 times\. None failed\. It was not paused\.$/,
+        /^Between 3 Feb 10:01 and 10:04 \(UTC.*\), the 3 whole minutes of this run, the Monitor read: the cards 36 times, short questions to the cards' driver 12 times, processes \d+ times?( \(\d+ files?\))?, engines \d+ times?, run records 3 times, and the server's own files 93 times\. None failed\. Other parts of DeckTerm meanwhile: the toolbar's figures 0 times, .*, and git for the list of terminals 0 times\. None of these failed\. The Monitor was not paused\.$/,
       );
 
       await monitor.setQuiet(true);
@@ -1015,7 +1176,8 @@ describe("both sides together", () => {
       const [words] = notesOf(readsDuring(at(10, 0, 20), at(10, 8, 40)).section);
       // The last sample of the cards came with the switch.
       expect(words).toContain(", the 7 whole minutes of this run, the Monitor read: the cards 49 times, ");
-      expect(words).toEndWith(" None failed. It read nothing of the cards for 3 min 40 s: paused on this page from 10:05:00 on.");
+      expect(words).toContain(" None failed. Other parts of DeckTerm meanwhile: ");
+      expect(words).toEndWith(" None of these failed. The Monitor read nothing of the cards for 3 min 40 s: paused on this page from 10:05:00 on.");
       expect(failures).toEqual([]);
     } finally {
       await monitor.stop();

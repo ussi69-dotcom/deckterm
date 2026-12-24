@@ -15,15 +15,18 @@
 //   lines: whole sentences for below the title: the state, since when it counts, and with
 //     example data that it is the example's.
 //   facts: always empty. The card reader's four stand in a section, below its name.
-//   sections: { id, heading, empty, parts, rows, link } as in web/host-monitor-detail.js,
-//     always in this order:
+//   sections: { id, heading, intro, empty, parts, rows, link } as in web/host-monitor-detail.js,
+//     with intro, a line above the rows or "", always in this order:
 //     "reader": the facts "process", "started", "interval" and "starts". An example without a
 //       card reader has no such section.
 //     "driver", "engines", "files": the three tables, a row per kind, with
 //       rows [{ key, what, often, state, last, times, failed, took }], all of them texts.
 //       key: the kind. The parts and their headers are READ_COLUMNS.
+//     "deckterm": such a table for what the rest of DeckTerm reads, which no pause stops; its
+//       note says whether operators' sessions are looked for by a timer. An older server does
+//       not count these, and then there is no such section.
 //     "pauses": a note for each of the newest, the newest first.
-//     "not-counted": the one sentence that is always the same.
+//     "not-counted": what is not counted, in the sentences for such a server or an older one.
 //
 // runReads(run, times, { answer, asked, failed, nowS, intervalMs, example }) -> { ask, section }
 //   run, times: a run of either sort with its times, as runDetail() of
@@ -43,7 +46,8 @@
 //     and tells its pauses until its end. id: stays the same while the run goes on, and with
 //     its end. over: whether the run has ended.
 //   section: the one for runDetail(), with the id "reads". Its part has a fact per kind, with
-//     the kind as id, and "starts", which the example does not have; its first note is the
+//     the kind as id, and "starts", which the example does not have, and then one per kind of
+//     the rest of DeckTerm where the server counts them; its first note is the
 //     sentence, and others say what is not known yet. Without a count empty says why, and the
 //     note tells the pauses all the same, as their times are exact.
 //     link: { text, tab: null, detail: { kind: "reads" } }, the way to the place above. It
@@ -72,7 +76,7 @@
 
   const fact = (id, label, text, detail = "") => ({ id, label, text, detail });
   const part = (facts, notes = []) => ({ heading: "", facts, notes });
-  const section = (id, heading, { empty = "", parts = [], rows = [], link = null }) => ({ id, heading, empty, parts, rows, link });
+  const section = (id, heading, { intro = "", empty = "", parts = [], rows = [], link = null }) => ({ id, heading, intro, empty, parts, rows, link });
 
   // ----------------------------------------------------------------- figures
 
@@ -186,6 +190,45 @@
   const NAMED = KINDS.filter(({ name }) => name);
   const OWN_FILES = KINDS.filter(({ kind, name }) => !name && kind !== PAUSE_FILE);
 
+  // What the rest of DeckTerm reads, in the order of its table, of the facts and of its
+  // sentence for a run. No pause waits for any of them, so they have no words for that.
+  const OTHER_KINDS = [
+    {
+      kind: "toolbar", name: "the toolbar's figures",
+      what: "Processor, memory and disk figures for the toolbar",
+      often: () => "every 10 s for each page that is in view",
+    },
+    {
+      kind: "process-list", name: "the list of all processes",
+      what: "The list of all processes, by which DeckTerm tells which agent runs in a terminal",
+      often: () => "for the lists of an open page, when an agent says that it is done, and when a session is taken up again",
+    },
+    {
+      kind: "self-check", name: "its check of itself", per: " per check",
+      what: "DeckTerm's check of itself: the free space of its own folder, a trial write, a question to its own terminal server",
+      often: (ms) => `${every(ms)}, and when its health is asked for`,
+    },
+    {
+      // A few of these questions have no limit, and some a shorter one.
+      kind: "own-tmux", name: "questions to its own terminal server", per: " for most of them",
+      what: "Questions to DeckTerm's own terminal server, a short program each",
+      often: () => "for each terminal in which an agent prints, and when a terminal is attached, resized or ended",
+    },
+    {
+      kind: "operators", name: "looks for operator sessions", per: " per question",
+      what: "The look for operator sessions",
+      often: () => "with the lists of an open page",
+    },
+    {
+      kind: "list-git", name: "git for the list of terminals",
+      what: "git for the folders in the list of terminals",
+      often: () => "for each folder at most once a minute, while a page asks for the list",
+    },
+  ];
+  const isOther = (kind) => OTHER_KINDS.some((each) => each.kind === kind);
+  // Whether the server counts them; an older one does not.
+  const countsOthers = ({ reads }) => (reads ?? []).some(({ kind }) => isOther(kind));
+
   const openText = (stillOpen) => KINDS.filter(({ kind }) => stillOpen.includes(kind)).map(({ open }) => open).join("; ");
 
   const readOf = (answer, kind) => (answer.reads ?? []).find((read) => read.kind === kind) ?? null;
@@ -209,8 +252,22 @@
   ];
   const NOTHING_READS = "nothing reads the cards.";
   const EXAMPLE_TURNS = "These are the turns of the example: nothing of this server is read.";
-  // What the rest of DeckTerm reads of the server and starts by itself, as its code does it today. Each line is one
-  // sentence of the place; whoever changes one of these reads changes its line.
+  // What the rest of DeckTerm reads is real with example data too: where it is counted, that is said.
+  const EXAMPLE_BESIDE_OTHERS =
+    "These are the turns of the example: the Monitor itself reads nothing of this server. The other parts of DeckTerm, below, are counted as they are.";
+  const EXAMPLE_IN_RUN =
+    "The Monitor's own counts are the turns of the example: it reads nothing of this server. The other parts of DeckTerm are counted as they are.";
+  const OTHERS_TITLE = "Other parts of DeckTerm";
+  const OTHERS_INTRO = "Read by DeckTerm outside the Monitor. No pause stops these.";
+  const ALERTS_ON =
+    "Alerts for operator sessions are on: every 20 seconds the list of all processes is read and operator sessions are looked for, also while no page is open.";
+  const ALERTS_OFF = "Alerts for operator sessions are off.";
+  const NOT_COUNTED_HERE = [
+    "Not counted: what a person starts by a click (git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; the start of the server; and DeckTerm's reads of its own logs and database.",
+    "Where each person has an account of their own on the server, the questions to the terminal servers go through a helper and are not counted.",
+  ];
+  // The same for an older server, which counts nothing of the rest of DeckTerm: what that reads
+  // of the server and starts by itself.
   const OTHER_READS = [
     "Other parts of DeckTerm read the server too. They are not counted here, and no pause stops them.",
     "For a page that is in view: the processor, memory and disk figures of the toolbar, every 10 seconds.",
@@ -270,12 +327,16 @@
   }
 
   function linesOf(answer, failed) {
+    const others = countsOthers(answer);
+    const pages = others
+      ? "Open pages do not change the Monitor's own counts; those of the other parts of DeckTerm follow the pages that are open."
+      : "Open pages do not change these counts.";
     const lines = [
       stateText(answer),
-      `Counted since the Monitor started, ${orNotKnown(answer.sinceMs, (ms) => datedClock(ms, { seconds: false }))}. Open pages do not change these counts.`,
+      `Counted since the Monitor started, ${orNotKnown(answer.sinceMs, (ms) => datedClock(ms, { seconds: false }))}. ${pages}`,
     ];
     if (failed) lines.unshift(`The newest counts could not be read. Trying again. These are from ${datedClock(answer.atMs)}.`);
-    if (answer.example) lines.push(EXAMPLE_TURNS);
+    if (answer.example) lines.push(others ? EXAMPLE_BESIDE_OTHERS : EXAMPLE_TURNS);
     return lines;
   }
 
@@ -332,6 +393,7 @@
     const by = (cause) => (pausedBy ?? []).includes(cause);
     switch (state) {
       case "off":
+        if (isOther(kind)) return "Not in this DeckTerm";
         return kind === PAUSE_FILE ? "No pause file is set" : "Off by the deployment";
       case "not-there":
         return "Not there on this server";
@@ -369,9 +431,17 @@
     };
   }
 
+  const rowsOf = (answer, kinds) => kinds.map((each) => readRow(answer, each)).filter(Boolean);
+
   function tableSection(answer, [id, heading]) {
-    const rows = KINDS.filter(({ of }) => of === id).map((each) => readRow(answer, each)).filter(Boolean);
+    const rows = rowsOf(answer, KINDS.filter(({ of }) => of === id));
     return section(id, heading, { empty: rows.length > 0 ? "" : "Not known", rows });
+  }
+
+  function othersSection(answer) {
+    const { operatorAlerts } = answer;
+    const alerts = typeof operatorAlerts === "boolean" ? [part([], [operatorAlerts ? ALERTS_ON : ALERTS_OFF])] : [];
+    return section("deckterm", OTHERS_TITLE, { intro: OTHERS_INTRO, rows: rowsOf(answer, OTHER_KINDS), parts: alerts });
   }
 
   // One pause of the list. It holds from when the reads had stopped, not from when it was
@@ -405,6 +475,7 @@
     if (!answer) return failed ? without("failed", "The counts could not be read. Trying again.") : without("loading", "Loading");
     // One of the lines says already that these are the turns of the example.
     const readerTold = Boolean(answer.cardReader) || !answer.example;
+    const others = countsOthers(answer);
     return {
       state: "shown",
       text: "",
@@ -414,8 +485,9 @@
       sections: [
         ...(readerTold ? [readerSection(answer)] : []),
         ...TABLES.map((table) => tableSection(answer, table)),
+        ...(others ? [othersSection(answer)] : []),
         pausesSection(answer),
-        section("not-counted", "Not counted here", { parts: [part([], OTHER_READS)] }),
+        section("not-counted", "Not counted here", { parts: [part([], others ? NOT_COUNTED_HERE : OTHER_READS)] }),
       ],
     };
   }
@@ -568,11 +640,31 @@
     return failures === 0 ? "None failed." : `${countText(failures)} failed.`;
   }
 
+  // What the rest of DeckTerm read in the same time; "" where nothing of it is known, as from an
+  // older server.
+  function othersSentence(answer) {
+    const counts = OTHER_KINDS.map(({ kind, name }) => {
+      const read = readOf(answer, kind);
+      return { name, times: known(read?.times), failures: known(read?.failures) };
+    });
+    if (counts.every(({ times }) => times === null)) return "";
+    const told = counts.map(({ name, times }) => `${name} ${timesText(times)}`);
+    const failures = sumOf(answer, OTHER_KINDS, "failures");
+    let failed = "None of these failed.";
+    if (failures === null) failed = "How many of these failed is not known.";
+    else if (failures > 0) {
+      const which = counts.filter((each) => each.failures > 0).map((each) => `${each.name} ${timesText(each.failures)}`);
+      failed = `${countText(failures)} of these failed: ${which.join(", ")}.`;
+    }
+    return `${OTHERS_TITLE} meanwhile: ${told.slice(0, -1).join(", ")}, and ${told.at(-1)}. ${failed}`;
+  }
+
   // The time is worked out from the samples of the server, each of which stands for one
   // interval. At the ends of the window one or two can be missing without any gap: only so
   // much is not told.
   const USUAL_INTERVAL_MS = 5000;
-  function unknownSentence({ fromS, toS, sampledS }, intervalMs) {
+  // whose: whose counts are meant, the Monitor's or those of all sentences before it.
+  function unknownSentence({ fromS, toS, sampledS }, intervalMs, whose) {
     const lengthS = toS - fromS;
     const missedS = Math.max(0, lengthS - sampledS);
     const allowedS = Math.min((2 * (known(intervalMs) ?? USUAL_INTERVAL_MS)) / 1000, MINUTE_S);
@@ -580,7 +672,7 @@
     const total = Math.round(lengthS / MINUTE_S);
     // Why they are missing is not known, and counts of that time can be among those that are
     // told: they can be written later, with the next sample.
-    return `For ${exactLength(missedS * 1000)} of ${total === 1 ? "this minute" : `these ${howMany(total, "minute")}`} the Monitor has no samples, so its counts can be incomplete.`;
+    return `For ${exactLength(missedS * 1000)} of ${total === 1 ? "this minute" : `these ${howMany(total, "minute")}`} the Monitor has no samples, so ${whose} counts can be incomplete.`;
   }
 
   // "12 min 3 s", "1 h 5 s"
@@ -670,27 +762,28 @@
 
   // For what time the pauses are told, at the beginning of each sentence of them, as each can
   // be quoted alone; "It" when that is all of the run. Without counts no other sentence says
-  // which part of the run is meant, so this one does.
-  function timeOfPauses(told, span, besideMs) {
+  // which part of the run is meant, so this one does. who: "it" or "the Monitor".
+  function timeOfPauses(told, span, besideMs, who) {
     const clock = (atS) => datedClock(atS * 1000, { besideMs });
     const isOld = told.toS < span.toS;
-    if (told.fromS <= span.fromS) return isOld ? `Up to ${clock(told.toS)} it` : "It";
+    if (told.fromS <= span.fromS) return isOld ? `Up to ${clock(told.toS)} ${who}` : `${who[0].toUpperCase()}${who.slice(1)}`;
     const where = besideMs === null ? `In the part of this run from ${clock(told.fromS)} on` : "In this part of the run";
-    return isOld ? `${where}, up to ${clock(told.toS)}, it` : `${where} it`;
+    return isOld ? `${where}, up to ${clock(told.toS)}, ${who}` : `${where} ${who}`;
   }
 
   // told: the time that the answer knows, which ends before the run where it is an older one,
   // and begins after its beginning where the run is longer than what can be asked for.
-  // besideMs: a moment whose day is said already, or null.
-  function pausesSentence(answer, span, told, besideMs) {
-    if (!Array.isArray(answer.pauses) || told.toS <= told.fromS) return "Whether it was paused is not known.";
+  // besideMs: a moment whose day is said already, or null. who: "it", or "the Monitor" where the
+  // sentence before it is about the rest of DeckTerm, which no pause stops.
+  function pausesSentence(answer, span, told, besideMs, who = "it") {
+    if (!Array.isArray(answer.pauses) || told.toS <= told.fromS) return `Whether ${who} was paused is not known.`;
     const isAll = told.fromS <= span.fromS && told.toS >= span.toS;
-    const sentence = (text) => `${timeOfPauses(told, span, besideMs)} ${text}`;
+    const sentence = (text) => `${timeOfPauses(told, span, besideMs, who)} ${text}`;
     const pauses = pausesInside(answer, told);
     // Older ones were dropped, or the list was begun only later.
     const more = answer.pausesCut ? " There may have been more pauses: the list of them does not reach back to the beginning of this run." : "";
     if (pauses.length === 0) {
-      if (answer.pausesCut) return "Whether it was paused is not known: the list of pauses does not reach back to the beginning of this run.";
+      if (answer.pausesCut) return `Whether ${who} was paused is not known: the list of pauses does not reach back to the beginning of this run.`;
       const asked = answer.pauses.some(
         ({ askedMs, stoppedMs, endedMs, endUnseen }) =>
           known(stoppedMs) === null && !endUnseen && askedMs < told.toS * 1000 && (known(endedMs) ?? Infinity) > told.fromS * 1000,
@@ -750,18 +843,23 @@
     return fact(kind, what, `${timesText(times)}${rateText(times, answer.sampledS)}`, detail.filter(Boolean).join(", "));
   }
 
+  const exampleInRun = (answer) => (countsOthers(answer) ? EXAMPLE_IN_RUN : EXAMPLE_TURNS);
+
   function countedPart(answer, span, { told, intervalMs, example }, notes) {
     // The example has no card reader that could be started.
     const starts = example ? [] : [fact("starts", "The card reader was started", orNotKnown(answer.readerStarts, timesText))];
+    const others = othersSentence(answer);
     const sentence = [
       countsSentence(answer, span),
       failuresSentence(answer),
-      unknownSentence(answer, intervalMs),
-      pausesSentence(answer, span, told, answer.fromS * 1000),
+      others,
+      unknownSentence(answer, intervalMs, others === "" ? "its" : "these"),
+      pausesSentence(answer, span, told, answer.fromS * 1000, others === "" ? "it" : "the Monitor"),
       // In the same note, as this is what is quoted.
-      example ? EXAMPLE_TURNS : "",
+      example ? exampleInRun(answer) : "",
     ];
-    return part([...KINDS.map((each) => kindFact(answer, each)), ...starts], [sentence.filter(Boolean).join(" "), ...notes]);
+    const facts = (kinds) => kinds.map((each) => kindFact(answer, each));
+    return part([...facts(KINDS), ...starts, ...(countsOthers(answer) ? facts(OTHER_KINDS) : [])], [sentence.filter(Boolean).join(" "), ...notes]);
   }
 
   // One from while the run was taken to go on can count more than it: it is none of this run.
@@ -781,7 +879,7 @@
     const notes = ask === null ? [] : [missingText(answer, span, told.toS), failed ? FAILED_AGAIN : ""].filter(Boolean);
     const why = whyNoCount(answer, span);
     if (why !== "") {
-      const words = [pausesSentence(answer, span, told, null), example ? EXAMPLE_TURNS : ""];
+      const words = [pausesSentence(answer, span, told, null), example ? exampleInRun(answer) : ""];
       return { ask, section: build({ empty: why, parts: [part([], [words.filter(Boolean).join(" "), ...notes])] }) };
     }
     return { ask, section: build({ parts: [countedPart(answer, span, { told, intervalMs, example }, notes)] }) };
