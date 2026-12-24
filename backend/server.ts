@@ -20689,6 +20689,35 @@ export function badRequestWithoutHost(): Response {
   });
 }
 
+// A terminal whose recorded session is still active but could not be brought
+// back at this moment (the tmux server or the person's account gave no usable
+// answer): "not now", which a page may ask again, never "not there".
+const SESSION_UNAVAILABLE_SENTENCE =
+  "This session is still running, but DeckTerm cannot open it right now.";
+
+/** How long a page's question why its socket was refused waits for the
+ *  session to be brought back. The page gives up on the question after 5 s
+ *  (REFUSAL_CHECK_TIMEOUT_MS in web/reconnect-classify.js), and an account
+ *  that stays silent takes longer than that. */
+export const REFUSAL_CHECK_RESTORE_WAIT_MS = 2_500;
+let refusalCheckRestoreWaitMs = REFUSAL_CHECK_RESTORE_WAIT_MS;
+/** Test-only: the wait above, so no test waits for all of it. */
+export function setRefusalCheckRestoreWaitMsForTests(ms: number): void {
+  refusalCheckRestoreWaitMs = ms;
+}
+
+/** The restore as that question sees it: null when it takes longer than the
+ *  wait. The restore itself goes on, and the next attempt to open the
+ *  terminal joins it or finds the terminal. */
+async function restoreWithinRefusalCheck(
+  restore: () => Promise<Terminal | null>,
+): Promise<Terminal | null> {
+  const outcome = await runWithDeadline(restore, refusalCheckRestoreWaitMs);
+  if (outcome.ok) return outcome.value;
+  if (!outcome.timedOut) throw outcome.error;
+  return null;
+}
+
 export async function startWebServer(host: string, port: number) {
   const lease = acquireStateOwnership(DECKTERM_STATE_DIR);
   const ownership = {
@@ -21130,9 +21159,10 @@ async function startOwnedWebServer(
         // It runs the same checks in the same order and answers the reason
         // as JSON with the same status. Like an upgrade attempt, it follows
         // the path up to the attach decision, so it may bring a recorded
-        // session back into memory (restoreRecordedTmuxSessionSafely) and
-        // record a missing session row, and it writes deny rows (marked
-        // check). After the decision it stops: it never upgrades, writes no
+        // session back into memory (restoreRecordedTmuxSessionSafely, for
+        // which it waits at most REFUSAL_CHECK_RESTORE_WAIT_MS) and record a
+        // missing session row, and it writes deny rows (marked check). After
+        // the decision it stops: it never upgrades, writes no
         // allow row and does not cancel a scheduled close. The trusted-origin
         // rule above applies to it as to an upgrade (a page's POST carries an
         // Origin). The upgrade's own answers stay plain text.
@@ -21259,8 +21289,13 @@ async function startOwnedWebServer(
               actorId: ownerId,
               recordedOwnerId: recordedSession.actorUserId,
               requestUrl: req.url,
-              restore: () =>
-                restoreRecordedTmuxSessionSafely(state, recordedSession),
+              restore: () => {
+                const restore = () =>
+                  restoreRecordedTmuxSessionSafely(state, recordedSession);
+                return checkOnly
+                  ? restoreWithinRefusalCheck(restore)
+                  : restore();
+              },
             });
             if (!restored.ok) {
               return refuse(404, "Terminal not found", {
@@ -21271,13 +21306,21 @@ async function startOwnedWebServer(
           }
         }
 
-        if (!term) {
+        // Nothing to attach to. The row is read again, because the attempt
+        // above may have ended it. A row that is still active goes on to the
+        // attach decision first: whoever may not attach gets the refusal of
+        // an open terminal, everyone else 503 after it. Without tmux no
+        // session outlives its terminal, so there is nothing to wait for.
+        if (
+          !term &&
+          !(TMUX_BACKEND && getTerminalSession(state.db, id)?.status === "active")
+        ) {
           return refuse(404, "Terminal not found", {
             error: "Terminal not found",
           });
         }
 
-        if (!getTerminalSession(state.db, id)) {
+        if (term && !getTerminalSession(state.db, id)) {
           recordTerminalSession(state.db, {
             id,
             actorUserId: term.ownerId,
@@ -21312,6 +21355,15 @@ async function startOwnedWebServer(
               resourceId: id,
             }),
           );
+        }
+        // Allowed, but there is no terminal: try again later. Nothing is
+        // written, and a scheduled close stays scheduled.
+        if (!term) {
+          return refuse(503, SESSION_UNAVAILABLE_SENTENCE, {
+            error: "Session not available",
+            reason: "session_unavailable",
+            message: SESSION_UNAVAILABLE_SENTENCE,
+          });
         }
         // The check stops here: this caller's upgrade would pass the attach
         // decision (the disabled re-check below only closes a race window).

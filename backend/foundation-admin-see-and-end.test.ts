@@ -731,6 +731,38 @@ test("M8b: the socket check of a missing terminal answers 404 JSON; without a tr
   expect(untrusted).toMatchObject({ status: 403, text: "Untrusted WebSocket origin" });
 });
 
+test("without tmux nothing can be brought back: a missing terminal, an ended one and an active row with no terminal behind it answer 404, to its owner and to another person", async () => {
+  const db = openDb();
+  try {
+    for (const [id, actorUserId, status] of [
+      ["term_attach_ended", "anonymous", "ended"],
+      ["term_attach_ended_b", personB, "ended"],
+      ["term_attach_lost", "anonymous", "active"],
+      ["term_attach_lost_b", personB, "active"],
+    ] as const) {
+      recordTerminalSession(db, { id, actorUserId, cwd: allowedRoot, status });
+    }
+  } finally {
+    db.close();
+  }
+  for (const id of [
+    "term_attach_missing",
+    "term_attach_ended",
+    "term_attach_ended_b",
+    "term_attach_lost",
+    "term_attach_lost_b",
+  ]) {
+    const checked = await checkSocket(id);
+    expect([id, checked.status, checked.body]).toEqual([id, 404, { error: "Terminal not found" }]);
+    const res = await fetch(new URL(`/ws/terminals/${id}`, server!.url), {
+      headers: { Origin: "http://localhost:4174", connection: "Upgrade", upgrade: "websocket" },
+      signal: AbortSignal.timeout(3000),
+    });
+    expect([id, res.status, await res.text()]).toEqual([id, 404, "Terminal not found"]);
+    expect(auditRows("action = ? AND resource_id = ?", "terminal.attach", id)).toEqual([]);
+  }
+});
+
 test("M8b: the upgrade's own refusal keeps its plain answer", async () => {
   const id = await sharedForeignTerminal();
   const res = await asRole("admin", () =>

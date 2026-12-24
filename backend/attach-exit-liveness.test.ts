@@ -672,6 +672,57 @@ test.skipIf(!TMUX_AVAILABLE || RUNNING_AS_ROOT)(
   60_000,
 );
 
+test.skipIf(!TMUX_AVAILABLE || RUNNING_AS_ROOT)(
+  "opening a terminal while the tmux server cannot be reached answers 503 session_unavailable, and the same pane attaches once it can",
+  async () => {
+    let h = await startHarness();
+    const id = await createTerminal(h);
+    const panePid = await panePidOf(h, id);
+    await stopServer(h);
+    const sentence =
+      "This session is still running, but DeckTerm cannot open it right now.";
+    const socketUrl = () => `http://127.0.0.1:${h.port}/ws/terminals/${id}`;
+
+    // The tmux server keeps running; connect() now fails with EACCES.
+    await chmod(h.socket, 0o000);
+    try {
+      h = await restartServer(h);
+      const refused = await fetch(socketUrl(), {
+        headers: { connection: "Upgrade", upgrade: "websocket" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      expect([refused.status, await refused.text()]).toEqual([503, sentence]);
+      // The page asks why its socket was refused.
+      const asked = await fetch(socketUrl(), {
+        method: "POST",
+        signal: AbortSignal.timeout(10_000),
+      });
+      expect([asked.status, (await asked.json()) as unknown]).toEqual([
+        503,
+        {
+          error: "Session not available",
+          reason: "session_unavailable",
+          message: sentence,
+        },
+      ]);
+      expect(dbStatus(h, id)).toBe("active");
+      // Both asks together: one line about this session.
+      expect(
+        h.output.join("").split("not restoring it now, row stays active"),
+      ).toHaveLength(2);
+    } finally {
+      await chmod(h.socket, 0o700);
+    }
+
+    const again = await attachWs(h, id);
+    await pingPong(again);
+    expect(await panePidOf(h, id)).toBe(panePid);
+    expect(dbStatus(h, id)).toBe("active");
+    again.ws.close();
+  },
+  60_000,
+);
+
 test.skipIf(!TMUX_AVAILABLE)(
   "a truly missing tmux session still reconciles to ended at startup",
   async () => {
