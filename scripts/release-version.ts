@@ -11,15 +11,18 @@ const SEMVER_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+
  *  package.json (which may itself be a pre-release, such as 1.0.0-rc.3), a
  *  dash and 7 to 40 hex digits of the commit. It reads as a Semantic Version
  *  pre-release, but its order (by commit text) says nothing about which is
- *  newer, so the root helper's comparison never orders it. Any id that ends
- *  this way counts: a wrong "not ordered" only leaves the cautious answer. */
+ *  newer: 1.0.0-rc.17 would sort below 1.0.0-rc.3-0123456789ab, because a
+ *  number sorts below a text. So isOlderVersion never orders it. Any id that
+ *  ends this way counts. */
 export function isCheckoutReleaseId(id: string): boolean {
   return /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?-[0-9a-f]{7,40}$/.test(id);
 }
 
-/** True when both are Semantic Versions and a is older than b (a release id
- *  that is not a version, such as a commit-named one, is never ordered). */
+/** True when both are Semantic Versions and a is older than b. A release id
+ *  that is not a version, or that is a checkout's (a version and a commit),
+ *  is never ordered: false in both directions. */
 export function isOlderVersion(a: string, b: string): boolean {
   if (!SEMVER_PATTERN.test(a) || !SEMVER_PATTERN.test(b)) return false;
+  if (isCheckoutReleaseId(a) || isCheckoutReleaseId(b)) return false;
   return Bun.semver.order(a, b) < 0;
 }
