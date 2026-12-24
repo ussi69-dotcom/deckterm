@@ -242,6 +242,14 @@
     return seconds ? `${minutes}:${pad(at.getSeconds())}` : minutes;
   }
 
+  // "24 Dec 10:00:02"; without the day when that is the day of besideMs, a moment that
+  // stands beside it.
+  function datedClock(atMs, { besideMs = null, seconds = true } = {}) {
+    const at = new Date(atMs);
+    const sameDay = known(besideMs) !== null && new Date(besideMs).toDateString() === at.toDateString();
+    return `${sameDay ? "" : `${at.getDate()} ${MONTHS[at.getMonth()]} `}${clockText(atMs, { seconds })}`;
+  }
+
   // The moment under the cursor in the browser's own time zone: a sample's
   // second, or the span an average covers; with the day in longer ranges.
   function momentText(atS, { stepS, rangeS }) {
@@ -894,6 +902,21 @@
 
   // ---------------------------------------------------------------- state
 
+  // The cause of a pause, by the rule of the toolbar's tooltip. paused: as the summary has it.
+  const pauseCause = (paused) => resolveFormat().pauseCause(paused);
+
+  // Of a pause that holds. A server from before a pause by the host sends no cause.
+  function pausedText({ paused }, nowMs) {
+    const cause = pauseCause(paused);
+    if (cause === "unchecked") return "Paused: the pause file could not be checked";
+    if (cause === "both") return "Paused by the host and on this page";
+    if (cause !== "host") return "GPU sampling paused";
+    const sinceMs = known(paused.fileSinceMs);
+    // Without a time of now nobody can tell whether it was another day.
+    const since = sinceMs === null ? "" : ` since ${datedClock(sinceMs, { besideMs: known(nowMs) ?? sinceMs, seconds: false })}`;
+    return `Paused by the host${since}`;
+  }
+
   // What the reading and the switch say, in the words of the window's header.
   // The states are those of the toolbar's GPU group (describeHostSummary).
   function stateLine(summary, { missedPolls = 0, nowMs = null } = {}) {
@@ -917,7 +940,7 @@
       { missedPolls: unanswered ? missedPolls : 0 },
     );
     const line = (kind, text) => ({ kind, text, demo: synthetic });
-    if (state === "paused") return line("paused", "GPU sampling paused");
+    if (state === "paused") return line("paused", pausedText(summary, nowMs));
     if (state === "pausing") return line("pausing", "Pausing GPU sampling");
     if (state === "failed") {
       return line("cannot-stop", "Cannot stop the reader: it may still be reading the cards");
@@ -3011,6 +3034,7 @@
     compareRuns,
     concernText,
     configurationKey,
+    datedClock,
     energyEdges,
     energyPanel,
     engineLine,
@@ -3039,6 +3063,7 @@
     nearestInTime,
     newestValue,
     panelForSeries,
+    pauseCause,
     readsEngines,
     recordNumbers,
     recordedName,

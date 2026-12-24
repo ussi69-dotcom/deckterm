@@ -22,6 +22,7 @@ import {
   clockText,
   compareRuns,
   configurationKey,
+  datedClock,
   energyEdges,
   energyPanel,
   concernText,
@@ -527,6 +528,50 @@ describe("the state line", () => {
       ["pausing", "Pausing GPU sampling"],
       ["cannot-stop", "Cannot stop the reader: it may still be reading the cards"],
     ]);
+  });
+
+  describe("a pause whose cause the server tells", () => {
+    const moment = (hour, minute, day = 3) => new Date(2026, 1, day, hour, minute, 2).getTime();
+    const paused = (cause, { quietState = "on", nowMs = moment(10, 30) } = {}) =>
+      state(
+        { quiet: true, quietState, paused: { switchSinceMs: null, fileSinceMs: null, file: "absent", stillOpen: [], ...cause } },
+        { nowMs },
+      );
+    const present = { file: "present", fileSinceMs: moment(10, 0) };
+
+    test("each cause and both have their line, all of them paused", () => {
+      const line = (text) => ({ kind: "paused", text, demo: false });
+      expect(paused({ switchSinceMs: moment(10, 0) })).toEqual(line("GPU sampling paused"));
+      expect(paused({ switchSinceMs: moment(10, 0), file: "none" })).toEqual(line("GPU sampling paused"));
+      expect(paused(present)).toEqual(line("Paused by the host since 10:00"));
+      expect(paused({ ...present, switchSinceMs: moment(9, 0) })).toEqual(line("Paused by the host and on this page"));
+      for (const switchSinceMs of [null, moment(9, 0)]) {
+        expect(paused({ file: "unknown", fileSinceMs: moment(10, 0), switchSinceMs })).toEqual(line("Paused: the pause file could not be checked"));
+      }
+    });
+
+    test("since another day has its day, and a time that is not known is left out", () => {
+      expect(paused(present, { nowMs: moment(8, 0, 4) }).text).toBe("Paused by the host since 3 Feb 10:00");
+      expect(paused(present, { nowMs: null }).text).toBe("Paused by the host since 10:00");
+      expect(paused({ file: "present" }).text).toBe("Paused by the host");
+    });
+
+    test("not in force yet, or a reader that cannot be stopped: no cause makes it a pause", () => {
+      expect(paused(present, { quietState: "stopping" })).toMatchObject({ kind: "pausing", text: "Pausing GPU sampling" });
+      expect(paused(present, { quietState: "failed" }).kind).toBe("cannot-stop");
+    });
+
+    test("a server that tells no cause reads as before", () => {
+      for (const none of [undefined, null]) expect(state({ quiet: true, quietState: "on", paused: none }).text).toBe("GPU sampling paused");
+      expect(state({ paused: { switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [] } }).kind).toBe("live");
+    });
+  });
+
+  test("a clock time has its day unless it stands beside one of the same day", () => {
+    const [morning, evening, next] = [new Date(2026, 1, 3, 8, 5, 9), new Date(2026, 1, 3, 23, 0), new Date(2026, 1, 4, 0, 1)].map((date) => date.getTime());
+    expect(datedClock(morning)).toBe("3 Feb 08:05:09");
+    expect(datedClock(morning, { besideMs: evening })).toBe("08:05:09");
+    expect(datedClock(morning, { besideMs: next, seconds: false })).toBe("3 Feb 08:05");
   });
 
   test("a pause asked for without word of the reader is no pause yet", () => {

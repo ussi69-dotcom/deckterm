@@ -194,6 +194,24 @@
     );
   }
 
+  // Why the reads are paused, from the summary's field "paused": "switch" (on this page),
+  // "host" (by the pause file), "both", or "unchecked": the pause file could not be looked
+  // at, which counts as a pause whatever the switch says. null: no cause is told, as by a
+  // server from before that field.
+  function pauseCause(paused) {
+    const bySwitch = known(paused?.switchSinceMs) !== null;
+    if (paused?.file === "unknown") return "unchecked";
+    if (paused?.file === "present") return bySwitch ? "both" : "host";
+    return bySwitch ? "switch" : null;
+  }
+
+  const PAUSED_NOTE = "Paused: nothing reads the cards";
+  const PAUSED_NOTES = {
+    host: "Paused by the host: nothing reads the cards",
+    both: "Paused by the host and on this page: nothing reads the cards",
+    unchecked: "Paused: the pause file could not be checked. Nothing reads the cards",
+  };
+
   function readerFault(error) {
     const reason = error === "no answer" ? "" : ` (${error})`;
     return `card reader gives no answer${reason}`;
@@ -211,7 +229,7 @@
     // a reader the server says has ended (quietState "on") is called paused.
     const { quietState } = summary;
     if (quietState === "on") {
-      return { state: "paused", mark: "paused", note: "Paused: nothing reads the cards" };
+      return { state: "paused", mark: "paused", note: PAUSED_NOTES[pauseCause(summary.paused)] ?? PAUSED_NOTE };
     }
     if (quietState === "stopping") {
       return {
@@ -294,7 +312,7 @@
     return parts.join(" ");
   }
 
-  const HostMonitorFormat = { describeHostSummary, figureTooltip, lookCount, lookText, EXAMPLE_NOTE };
+  const HostMonitorFormat = { describeHostSummary, figureTooltip, lookCount, lookText, pauseCause, EXAMPLE_NOTE };
 
   if (typeof window !== "undefined") {
     window.HostMonitorFormat = HostMonitorFormat;
