@@ -158,12 +158,53 @@ export class OsAccountUncheckedError extends Error {
  */
 const OS_LOOKUP_TIMEOUT_MS = 3000;
 
+/**
+ * A lookup that ran into the time limit is not started again for this long.
+ * It blocked the whole server while it waited, and an open page asks again
+ * every few seconds, so without this pause one hanging directory would hold
+ * up everybody. It is kept per program and arguments: an account from the
+ * local files still answers while the directory hangs. Only a time-out is
+ * remembered. A lookup that failed at once costs nothing to repeat, and an
+ * answer is never kept, because every request must check the live account.
+ * All it can do is refuse a person for up to ten seconds longer than the
+ * directory was silent.
+ */
+const OS_LOOKUP_PAUSE_MS = 10_000;
+
+/** The lookups that ran into the time limit, each with the moment from which
+ *  it may be started again. */
+const pausedLookups = new Map<string, number>();
+// Monotonic, so a change of the system's clock never makes a pause longer.
+const monotonicClock = () => performance.now();
+let lookupClock: () => number = monotonicClock;
+
+/** Tests move the clock of the pause; without an argument the real one is
+ *  back. Either way every pause is forgotten. */
+export function setOsLookupClockForTests(now?: () => number): void {
+  pausedLookups.clear();
+  lookupClock = now ?? monotonicClock;
+}
+
+function pauseLookup(key: string): void {
+  const now = lookupClock();
+  for (const [other, until] of pausedLookups) {
+    if (until <= now) pausedLookups.delete(other);
+  }
+  pausedLookups.set(key, now + OS_LOOKUP_PAUSE_MS);
+}
+
 function runLookup(
   program: "getent" | "id",
   args: [string, string],
 ): { status: number; stdout: string; unchecked: (what: string) => Error } {
   const unchecked = (what: string) =>
     new OsAccountUncheckedError(`${program} ${args[0]}: ${what}`);
+  const key = JSON.stringify([program, ...args]);
+  if (lookupClock() < (pausedLookups.get(key) ?? -Infinity)) {
+    throw unchecked(
+      `not started again yet, it gave no answer in the last ${OS_LOOKUP_PAUSE_MS / 1000} seconds`,
+    );
+  }
   let res: SpawnSyncReturns<string>;
   try {
     res = spawnSync(program, args, {
@@ -177,11 +218,11 @@ function runLookup(
   }
   if (res.error) {
     const code = (res.error as NodeJS.ErrnoException).code;
-    throw unchecked(
-      code === "ETIMEDOUT"
-        ? `no answer within ${OS_LOOKUP_TIMEOUT_MS} ms`
-        : `could not be run (${code ?? "unknown error"})`,
-    );
+    if (code === "ETIMEDOUT") {
+      pauseLookup(key);
+      throw unchecked(`no answer within ${OS_LOOKUP_TIMEOUT_MS} ms`);
+    }
+    throw unchecked(`could not be run (${code ?? "unknown error"})`);
   }
   if (res.status === null) {
     throw unchecked(`ended by ${res.signal ?? "a signal"}`);

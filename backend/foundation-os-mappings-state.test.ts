@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type EligibilityPolicy,
@@ -10,6 +10,7 @@ import {
   gatherOsAccountFacts,
   resolveEligibilityPolicy,
 } from "./services/os-mapping-eligibility";
+import * as eligibilityModule from "./services/os-mapping-eligibility";
 import {
   createOsMapping,
   deleteOsMapping,
@@ -28,7 +29,14 @@ async function createTempDir(prefix: string) {
   return dir;
 }
 
+// Sets the clock of the memory of timed-out lookups and empties that memory.
+const setLookupClock = (now?: () => number) =>
+  (
+    eligibilityModule as { setOsLookupClockForTests?: (now?: () => number) => void }
+  ).setOsLookupClockForTests?.(now);
+
 afterEach(async () => {
+  setLookupClock();
   await Promise.all(
     tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
   );
@@ -174,6 +182,61 @@ test("account lookup: a lookup that does not answer is given up after a few seco
   expect(answer).toBe("unchecked");
   expect(Date.now() - started).toBeLessThan(7000);
 }, 20_000);
+
+test("account lookup: a lookup that ran into the time limit is not started again for ten seconds, others are asked as usual", async () => {
+  let clock = 1_000_000;
+  setLookupClock(() => clock);
+  const starts = join(await createTempDir(".deckterm-lookup-starts-"), "starts");
+  await writeFile(starts, "");
+  const started = async () => (await readFile(starts, "utf8")).split("\n").filter(Boolean);
+  // The stand-in writes down each start; only dkslow does not answer.
+  const getent = `echo "$2" >> '${starts}'
+if [ "$2" = dkslow ]; then exec sleep 8; fi
+${PASSWD_LINE}`;
+  const lookup = (name: string) =>
+    withPrograms({ getent, id: "echo 61002" }, () => {
+      const from = performance.now();
+      const answer = answerOf(() => gatherOsAccountFacts(name, []));
+      return {
+        answer: answer === "unchecked" ? answer : answer.exists,
+        ms: performance.now() - from,
+      };
+    });
+
+  expect((await lookup("dkslow")).answer).toBe("unchecked");
+  expect(await started()).toEqual(["dkslow"]);
+
+  clock += 9_999;
+  const second = await lookup("dkslow");
+  expect(second.answer).toBe("unchecked");
+  expect(second.ms).toBeLessThan(1000);
+  expect(await started()).toEqual(["dkslow"]);
+
+  // Another account is asked meanwhile, and its answer is not remembered.
+  expect((await lookup("dkother")).answer).toBe(true);
+  expect((await lookup("dkother")).answer).toBe(true);
+  expect(await started()).toEqual(["dkslow", "dkother", "dkother"]);
+
+  clock += 2;
+  expect((await lookup("dkslow")).answer).toBe("unchecked");
+  expect(await started()).toEqual(["dkslow", "dkother", "dkother", "dkslow"]);
+}, 30_000);
+
+test("account lookup: a lookup that failed at once is asked again the next time", async () => {
+  const starts = join(await createTempDir(".deckterm-lookup-starts-"), "starts");
+  const failing = `echo x >> '${starts}'; exit 1`;
+  for (let i = 0; i < 2; i++) {
+    const answer = await withPrograms({ getent: failing }, () =>
+      answerOf(() => gatherOsAccountFacts("dkacct", [])),
+    );
+    expect(answer).toBe("unchecked");
+  }
+  expect(await readFile(starts, "utf8")).toBe("x\nx\n");
+  const recovered = await withPrograms({ getent: PASSWD_LINE, id: "echo 61002" }, () =>
+    gatherOsAccountFacts("dkacct", []),
+  );
+  expect(recovered.exists).toBe(true);
+});
 
 test("account lookup: a failed id -G for an account that is there is 'could not be checked', not an account without groups", async () => {
   for (const [label, script] of [...FAILED_LOOKUPS, ["exit 2", "exit 2"]]) {
