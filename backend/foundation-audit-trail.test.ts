@@ -1260,6 +1260,66 @@ test("one export at a time per person: a second gets 429 export_busy and writes 
   await third.text();
 });
 
+// The framework answers HEAD by running the GET route and dropping the body
+// unread, so a stream made for it would never end and never give its slot back.
+const head = (path: string) =>
+  app.fetch(new Request(`http://deckterm.test${path}`, { method: "HEAD" }));
+
+for (const format of ["csv", "jsonl"] as const) {
+  const path = `/api/audit/export?format=${format}&${YEAR_2020}`;
+
+  test(`a HEAD request for a ${format} export leaves the slot free for the GET after it`, async () => {
+    expect((await head(path)).status).toBe(200);
+    const res = await get(path);
+    expect(res.status).toBe(200);
+    expect((await res.text()).trimEnd().split(/\r?\n/).length).toBe(
+      format === "csv" ? 11 : 10,
+    );
+  });
+
+  test(`two HEAD requests for a ${format} export leave the slot free for the GET after them`, async () => {
+    expect((await head(path)).status).toBe(200);
+    expect((await head(path)).status).toBe(200);
+    const res = await get(path);
+    expect(res.status).toBe(200);
+    await res.text();
+  });
+}
+
+test("a HEAD request for the export answers the GET's headers that need no row, and writes no row", async () => {
+  const path = `/api/audit/export?format=csv&limit=5&${YEAR_2020}`;
+  const before = countRows();
+  const res = await head(path);
+  expect(res.status).toBe(200);
+  expect(await res.text()).toBe("");
+  expect(countRows()).toBe(before);
+  // How many rows there are is known only after counting them.
+  expect(res.headers.has("x-deckterm-audit-rows")).toBe(false);
+  expect(res.headers.has("x-deckterm-audit-limit-reached")).toBe(false);
+
+  const full = await get(path);
+  expect(full.status).toBe(200);
+  for (const name of ["content-type", "cache-control", "x-deckterm-audit-limit"]) {
+    expect(res.headers.get(name)).toBe(full.headers.get(name)!);
+  }
+  const withoutTime = (value: string | null) => value?.replace(/\d{8}T\d{6}/, "TIME");
+  expect(withoutTime(res.headers.get("content-disposition"))).toBe(
+    'attachment; filename="deckterm-audit-TIMEZ.csv"',
+  );
+  expect(withoutTime(full.headers.get("content-disposition"))).toBe(
+    'attachment; filename="deckterm-audit-TIMEZ.csv"',
+  );
+  await full.text();
+});
+
+test("a HEAD request for the export is refused as the GET is: a member, an unknown format, a bad filter", async () => {
+  await asRole("member", async () => {
+    expect((await head("/api/audit/export?format=csv")).status).toBe(403);
+  });
+  expect((await head("/api/audit/export?format=xlsx")).status).toBe(400);
+  expect((await head("/api/audit/export?format=csv&decision=perhaps")).status).toBe(400);
+});
+
 test("the listing answers Cache-Control: no-store", async () => {
   const res = await get(`/api/audit?${YEAR_2020}`);
   expect(res.status).toBe(200);

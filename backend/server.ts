@@ -12256,6 +12256,25 @@ export function createWebApp(
         400,
       );
     }
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+    const headers = {
+      "Content-Type":
+        auditFormat === "csv"
+          ? "text/csv; charset=utf-8"
+          : "application/x-ndjson; charset=utf-8",
+      "Content-Disposition": `attachment; filename="deckterm-audit-${stamp}Z.${auditFormat}"`,
+      "Cache-Control": "no-store",
+      // The most rows one export answers.
+      "X-DeckTerm-Audit-Limit": String(parsed.limit),
+    };
+    // The framework answers HEAD by running this route and dropping the body
+    // unread. A stream made for it would never end nor be cancelled, and its
+    // slot would stay taken until a restart. So HEAD stops here, with the
+    // headers known without reading rows: no slot, no stream, and no
+    // audit.export row, since nothing is exported.
+    if (c.req.method === "HEAD") {
+      return new Response(null, { status: 200, headers });
+    }
     // One export at a time per person and two for the server (review P2-2):
     // a further request is refused before any query and writes no row. The
     // slot is freed when the stream ends, is cancelled or fails.
@@ -12299,20 +12318,13 @@ export function createWebApp(
       release();
       throw err;
     }
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
     return new Response(stream, {
       status: 200,
       headers: {
-        "Content-Type":
-          auditFormat === "csv"
-            ? "text/csv; charset=utf-8"
-            : "application/x-ndjson; charset=utf-8",
-        "Content-Disposition": `attachment; filename="deckterm-audit-${stamp}Z.${auditFormat}"`,
-        "Cache-Control": "no-store",
-        // How many rows the file holds, the most one export answers, and
-        // whether that limit left older matching rows out.
+        ...headers,
+        // How many rows the file holds, and whether the limit left older
+        // matching rows out.
         "X-DeckTerm-Audit-Rows": String(plan.rows),
-        "X-DeckTerm-Audit-Limit": String(parsed.limit),
         "X-DeckTerm-Audit-Limit-Reached": plan.limitReached ? "1" : "0",
       },
     });
