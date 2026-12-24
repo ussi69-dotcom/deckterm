@@ -424,6 +424,26 @@ test.describe("GPU group in the toolbar", () => {
     await expect(chosenTab(page)).toHaveText("Cards");
   });
 
+  test("the Monitor that a figure opened has the keyboard on a stop of the Tab key, never on a tab that is not chosen", async ({ page }) => {
+    // Here the tabs are the first controls: no switch, no holders and nothing that needs a look.
+    await open(page);
+    await figures(page).first().press("Enter");
+    await expect(chosenTab(page)).toHaveText("Cards");
+    const focus = () =>
+      page.locator("#monitor-panel").evaluate((el) => {
+        const held = document.activeElement as HTMLElement;
+        const otherTab = held.getAttribute("role") === "tab" && held.getAttribute("aria-selected") !== "true";
+        return { inside: el.contains(held), stop: held.tabIndex >= 0, otherTab };
+      });
+    await expect.poll(focus).toEqual({ inside: true, stop: true, otherTab: false });
+    await expect(page.locator("#monitor-panel .host-monitor-tile")).toHaveCount(4);
+    expect(await focus()).toEqual({ inside: true, stop: true, otherTab: false });
+    await chosenTab(page).focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(chosenTab(page)).toHaveText("Server");
+    await expect(chosenTab(page)).toBeFocused();
+  });
+
   test("a press on the sign opens the Monitor where what needs a look is told first", async ({ page }) => {
     const beganAtS = Math.floor(Date.now() / 1000) - 240;
     const watch = { atMs: Date.now(), concerns: [{ id: "gone", kind: "card-gone", subject: { card: 1 }, figure: null, beganAtS, endedAtS: null, endedUnseen: false }] };

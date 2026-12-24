@@ -687,6 +687,13 @@ test.describe("the Monitor", () => {
       ...exampleConcern(), id: `full ${i}`, kind: "volume-full", subject: { volume: `/data/${i}` }, figure: 92,
     }));
 
+  // The switch is on and the reader has ended: no card reports a figure.
+  const pause = () => {
+    const none = null as unknown as number;
+    const gpus = summary().gpus.map((gpu) => ({ ...gpu, utilPercent: none, memoryUsedBytes: none, powerW: none, tempC: none }));
+    cards = { quiet: true, quietState: "on", quietSinceMs: Date.now(), gpus };
+  };
+
   // Every part that a tab can have is there.
   const everything = () => {
     holders = exampleHolders();
@@ -710,6 +717,12 @@ test.describe("the Monitor", () => {
       { ...exampleConcern(), id: "reader", kind: "reader-silent", subject: {}, figure: null },
     ];
     watch = { atMs: Date.now(), concerns: concerns.slice(0, count) };
+  };
+
+  // So many summaries later, the last but one of which the page has drawn.
+  const summariesLater = async (count: number) => {
+    const before = summaries;
+    await expect.poll(() => summaries).toBeGreaterThanOrEqual(before + count);
   };
 
   // Nothing is asked for behind a closed surface. The toolbar's strip keeps
@@ -2381,14 +2394,22 @@ test.describe("the Monitor", () => {
       await expect(server).toContainText("1 thing on the server needs a look");
       await expect(look.locator(".host-monitor-overview-concern")).toContainText(["The array md0 runs without 1 of its 2 devices"]);
 
-      health = null;
+      // A server that does not send its health.
+      health = undefined;
       watch = { atMs: Date.now(), concerns: [] };
       await expect(server).toContainText("The server's health is not read here");
       await expect(look).toContainText("Nothing needs a look");
       await expect(look.locator(".host-monitor-overview-concern")).toHaveCount(0);
 
-      // What nobody says is not nothing.
+      // One that sends it, and does not know it now.
+      health = null;
+      await expect(server).toContainText("The server's health is not known");
+      await expect(server).not.toContainText("not read here");
+
       health = exampleHealth();
+      await expect(server).toContainText("The server reads healthy");
+
+      // What nobody says is not nothing.
       watch = undefined;
       await expect(server).toContainText("The server's health is not known now");
       await expect(look).toContainText("What needs a look is not known now");
@@ -2692,6 +2713,251 @@ test.describe("the Monitor", () => {
       await expectTab(page, "Cards");
       await expect(panel(page, "gpus.temp")).toHaveClass(/is-called/);
     });
+
+    for (const [name, press] of [
+      ["the mouse", (own: Locator) => own.click()],
+      ["the keyboard", (own: Locator) => own.press("Enter")],
+    ] as const) {
+      test(`opened from a figure by ${name}: the focus is on a stop of the Tab key, and the arrows go on from Cards`, async ({ page }) => {
+        await open(page);
+        await press(figure(page, "gpus.temp"));
+        await expectTab(page, "Cards");
+        const focus = () =>
+          surface(page).evaluate((el) => {
+            const held = document.activeElement as HTMLElement;
+            const otherTab = held.getAttribute("role") === "tab" && held.getAttribute("aria-selected") !== "true";
+            return { inside: el.contains(held), stop: held.tabIndex >= 0, otherTab };
+          });
+        const right = { inside: true, stop: true, otherTab: false };
+        await expect.poll(focus).toEqual(right);
+        // The first answers bring more controls, and take none from under the keyboard.
+        await expect(surface(page).locator(".host-monitor-tile")).toHaveCount(4);
+        await summariesLater(2);
+        expect(await focus()).toEqual(right);
+
+        await tab(page, "Cards").focus();
+        await page.keyboard.press("ArrowRight");
+        await expectTab(page, "Server");
+        await expect(tab(page, "Server")).toBeFocused();
+      });
+    }
+
+    test("how many things more, pressed deep in a long list of events: back to the first of what needs a look", async ({ page }) => {
+      everything();
+      const held = things(16);
+      watch = { atMs: Date.now(), concerns: held };
+      events = (rangeS) => {
+        const answer = exampleEvents(rangeS);
+        const [full] = answer.concerns;
+        const over = Array.from({ length: 60 }, (_, i) => ({ ...full, id: `over ${i}`, beganAtS: full.beganAtS - i }));
+        return { ...answer, concerns: [...held, ...over] };
+      };
+      await open(page);
+      await resizeWindow(page, 1920, LOW_PX);
+      await openMonitor(page);
+      await showTab(page, "Events");
+      const list = surface(page).locator(".host-monitor-event");
+      for (const count of [20, 30, 40]) {
+        await surface(page).locator(".host-monitor-more-events").click();
+        await expect(list).toHaveCount(count);
+      }
+      const more = linePart(page, "more");
+      await expect(more).toContainText("+15 more");
+      const top = ".host-monitor-look-line";
+      const first = surface(page).locator(".host-monitor-look").getByRole("button").first();
+      await expect(first).toContainText("/data/0 is full");
+      for (const press of [() => more.click(), () => more.press("Enter")]) {
+        await scrollToEnd(page);
+        const { scrolled, height } = await topNow(page);
+        expect(scrolled).toBeGreaterThan(height);
+        expect(await inSight(page, top)).toBe(false);
+        await press();
+        await expectTab(page, "Events");
+        await expect(first).toBeFocused();
+        await expect.poll(() => inSight(page, top)).toBe(true);
+      }
+    });
+
+    test("Overview while the reader is paused: an older answer without a run does not say that none is going on", async ({ page }) => {
+      const nobody = () => ({ atMs: Date.now(), list: [] });
+      holders = nobody();
+      runs = (rangeS) => ({ ...exampleRuns(rangeS), runs: [], unknown: [] });
+      await open(page);
+      await openMonitor(page);
+      const running = overview(page, "running");
+      await expect(running).toContainText("No run is going on");
+
+      // The answer for the runs stays as it was: what the summary says decides.
+      pause();
+      holders = null;
+      await expect(running).toContainText("Runs are not known now");
+      await expect(running).not.toContainText("No run is going on");
+      await summariesLater(3);
+      await expect(running).toContainText("Runs are not known now");
+      await expect(running).not.toContainText("No run is going on");
+
+      // The next answer after the pause can take the 15 seconds between two of them.
+      const askedBefore = askedRuns.length;
+      cards = {};
+      holders = nobody();
+      await expect.poll(() => askedRuns.length, { timeout: 20_000 }).toBeGreaterThan(askedBefore);
+      await expect(running).toContainText("No run is going on");
+      await expect(running).not.toContainText("Runs are not known now");
+    });
+
+    test("Services while the reader is paused: who holds the cards is not known, also with the empty list from before", async ({ page }) => {
+      const nobody = () => ({ atMs: Date.now(), list: [] });
+      holders = nobody();
+      await open(page);
+      await openMonitor(page);
+      await showTab(page, "Services");
+      const said = tabPanel(page, "Services").locator(".host-monitor-empty");
+      await expect(said).toHaveText("No process is listed on the cards");
+      pause();
+      for (const list of [nobody(), null]) {
+        holders = list;
+        await summariesLater(2);
+        await expect(said).toBeVisible();
+        await expect(said).toContainText("Who holds the cards is not known now");
+        await expect(said).not.toContainText("No process is listed");
+      }
+      cards = {};
+      holders = nobody();
+      await expect(said).toHaveText("No process is listed on the cards");
+    });
+
+    test("Cards, Overview and Cards again: the history of a long range is asked for once", async ({ page }) => {
+      events = exampleEvents;
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await expectTab(page, "Cards");
+      // The second request comes when the first one was answered.
+      await expect.poll(() => asked.length).toBeGreaterThan(1);
+      const requests = (rangeS: number) => asked.filter((each) => each.rangeS === rangeS).length;
+      const resolution = surface(page).locator(".host-monitor-resolution");
+      // The steps of the answer, and not those that the page expects before it is here.
+      const DAY_STEPS = "24 min averages";
+
+      // A day has a new step once a minute: this test is over before that. Its sixteen
+      // lines are one request.
+      await surface(page).getByRole("radio", { name: "24 h" }).click();
+      await expect(resolution).toHaveText(DAY_STEPS);
+      await summariesLater(2);
+      expect(requests(86400)).toBe(1);
+      await showTab(page, "Overview");
+      await summariesLater(2);
+      await showTab(page, "Cards");
+      await expect(resolution).toHaveText(DAY_STEPS);
+      await expect(panel(page, "gpus.util").locator(".host-monitor-chart-note")).toBeHidden();
+      await summariesLater(2);
+      expect(requests(86400)).toBe(1);
+
+      // Another range, chosen on a tab that asks for no history.
+      await showTab(page, "Events");
+      await surface(page).getByRole("radio", { name: "7 d" }).click();
+      await summariesLater(2);
+      expect(requests(604800)).toBe(0);
+      await showTab(page, "Cards");
+      await expect.poll(() => requests(604800)).toBe(1);
+      await summariesLater(2);
+      expect(requests(604800)).toBe(1);
+      expect(requests(86400)).toBe(1);
+    });
+
+    test("a range chosen on Events, then Measuring before its runs are here: the band waits, and has the new runs then", async ({ page }) => {
+      const NEW_MODEL = "example-org/new-model";
+      runs = (rangeS) => {
+        const answer = exampleRuns(rangeS);
+        if (rangeS === 900) return answer;
+        return { ...answer, runs: answer.runs.map((run) => ({ ...run, id: `${run.id}-new`, model: NEW_MODEL })) };
+      };
+      events = exampleEvents;
+      let heldBack = 0;
+      let release = () => {};
+      const released = new Promise<void>((done) => {
+        release = done;
+      });
+      await page.route(
+        (url) => url.pathname === "/api/host/runs" && url.searchParams.get("rangeS") === "3600",
+        async (route) => {
+          heldBack += 1;
+          await released;
+          return route.fallback();
+        },
+      );
+      await open(page);
+      await openMonitor(page);
+      await showTab(page, "Measuring");
+      await surface(page).locator(".host-monitor-runs-toggle").click();
+      const models = surface(page).locator('.host-monitor-earlier-run [data-part="model"]');
+      await expect(models).toHaveText(["example-org/example-model-70b", "example-org/example-model-70b"]);
+
+      await showTab(page, "Events");
+      await surface(page).getByRole("radio", { name: "1 h", exact: true }).click();
+      await showTab(page, "Measuring");
+      await expect.poll(() => heldBack).toBeGreaterThan(0);
+      // Older runs may stay, stepped back; or there are none and the band says why.
+      const band = () =>
+        surface(page).evaluate((el) => {
+          const shown = (selector: string) => [...el.querySelectorAll(selector)].filter((each) => each.getClientRects().length > 0);
+          const steppedBack = el.querySelector<HTMLElement>(".host-monitor-view")!.dataset.waitingRuns === "true";
+          const loading = shown(".host-monitor-runs-message").some(({ textContent }) => textContent === "Loading");
+          const rows = shown(".host-monitor-run-segment, .host-monitor-earlier-run").length;
+          return { waits: steppedBack || loading, tellsRuns: rows > 0 && !steppedBack };
+        });
+      await expect.poll(band).toEqual({ waits: true, tellsRuns: false });
+      await summariesLater(3);
+      expect(await band()).toEqual({ waits: true, tellsRuns: false });
+
+      release();
+      await expect(models).toHaveText([NEW_MODEL, NEW_MODEL]);
+      await expect.poll(band).toEqual({ waits: false, tellsRuns: true });
+    });
+
+    test("the keyboard leaves Cards while the pointer rests on a chart: Server tells the values of now", async ({ page }) => {
+      await open(page);
+      await figure(page, "gpus.util").click();
+      await expect(surface(page).locator(".host-monitor-tile")).toHaveCount(4);
+      // Where Server has its charts: a pointer over one of them would have a moment there.
+      await showTab(page, "Server");
+      await expect(tabPanel(page, "Server").locator(".u-over")).toHaveCount(3);
+      const taken = await tabPanel(page, "Server")
+        .locator(".u-over")
+        .evaluateAll((els) => els.map((el) => el.getBoundingClientRect()).map(({ left, right, top, bottom }) => ({ left, right, top, bottom })));
+      await showTab(page, "Cards");
+      await expect(tabPanel(page, "Cards").locator(".u-over")).toHaveCount(4);
+      const place = await tabPanel(page, "Cards")
+        .locator(".u-over")
+        .evaluateAll((els, others) => {
+          for (const el of els) {
+            const { left, top, width, height } = el.getBoundingClientRect();
+            for (const across of [0.5, 0.3, 0.7, 0.15, 0.85]) {
+              for (const down of [0.5, 0.25, 0.75, 0.1, 0.9]) {
+                const [x, y] = [left + width * across, top + height * down];
+                const free = others.every((other) => x < other.left - 4 || x > other.right + 4 || y < other.top - 4 || y > other.bottom + 4);
+                if (free && el.contains(document.elementFromPoint(x, y))) return { x, y };
+              }
+            }
+          }
+          return null;
+        }, taken);
+      expect(place).not.toBeNull();
+
+      const time = surface(page).locator(".host-monitor-time");
+      const view = surface(page).locator(".host-monitor-view");
+      await tab(page, "Cards").focus();
+      await expect(time).toHaveText("Values now");
+      await page.mouse.move(place!.x, place!.y, { steps: 3 });
+      await expect(time).toHaveText(/\d\d:\d\d/);
+      await expect(view).toHaveAttribute("data-cursor", "true");
+      await page.keyboard.press("ArrowRight");
+      await expectTab(page, "Server");
+      await expect(time).toHaveText("Values now");
+      await expect(view).toHaveAttribute("data-cursor", "false");
+      // Nor does a later answer bring the moment back.
+      await summariesLater(3);
+      await expect(time).toHaveText("Values now");
+    });
   });
 
   test.describe("on a phone", () => {
@@ -2701,6 +2967,13 @@ test.describe("the Monitor", () => {
       isMobile: true,
       deviceScaleFactor: 1,
     });
+
+    // A tab from its left to its right edge in the row, which scrolls sideways.
+    const inRow = (page: Page, label: Tab) =>
+      tab(page, label).evaluate((el) => {
+        const [own, row] = [el.getBoundingClientRect(), el.closest(".host-monitor-tabs")!.getBoundingClientRect()];
+        return own.left >= row.left - 1 && own.right <= row.right + 1;
+      });
 
     test("the action opens a full-height sheet, and closing it ends the requests", async ({ page }) => {
       runs = exampleRuns;
@@ -3012,11 +3285,7 @@ test.describe("the Monitor", () => {
       await expectTab(page, "Overview");
       const room = await tabs(page).evaluate((el) => el.scrollWidth - el.clientWidth);
       expect(room).toBeGreaterThan(0);
-      const inView = (label: Tab) =>
-        tab(page, label).evaluate((el) => {
-          const [own, row] = [el.getBoundingClientRect(), el.closest(".host-monitor-tabs")!.getBoundingClientRect()];
-          return own.left >= row.left - 1 && own.right <= row.right + 1;
-        });
+      const inView = (label: Tab) => inRow(page, label);
       expect(await inView("Overview")).toBe(true);
       expect(await inView("Events")).toBe(false);
       // Chosen by something else than a press on it, which would bring it into view by itself.
@@ -3039,6 +3308,58 @@ test.describe("the Monitor", () => {
         await showTab(page, label);
         expect(await scrollsSideways()).toEqual([expect.stringContaining("host-monitor-tabs")]);
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+      }
+    });
+
+    test("a tab that comes before the chosen one does not push it out of sight", async ({ page }) => {
+      runs = exampleRuns;
+      events = exampleEvents;
+      await open(page);
+      await openMonitor(page);
+      await expect(tabs(page).getByRole("tab")).toHaveText(["Overview", "Measuring", "Cards", "Server", "Events"]);
+      await showTab(page, "Events");
+      await expect.poll(() => inRow(page, "Events")).toBe(true);
+
+      holders = exampleHolders();
+      engines = [exampleFigures()];
+      await expect(tabs(page).getByRole("tab")).toHaveText([...TABS]);
+      await expectTab(page, "Events");
+      // Not all of them fit, so that the row had to follow.
+      expect(await tabs(page).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0);
+      await expect.poll(() => inRow(page, "Events")).toBe(true);
+      await summariesLater(2);
+      expect(await inRow(page, "Events")).toBe(true);
+    });
+
+    test("a run with a label of one long word keeps inside a screen of 320 pixels", async ({ page }) => {
+      const label = "x".repeat(60);
+      runs = (rangeS) => {
+        const answer = exampleRuns(rangeS);
+        for (const run of answer.runs) {
+          run.record = {
+            label, kind: "measured", final: false, valid: null, why: [], marks: [],
+            axis: null, value: null, reference: false, numbers: [],
+          };
+        }
+        return { ...answer, records: { readAtS: answer.toS - 20, incomplete: false } };
+      };
+      await resizeWindow(page, 320, 844);
+      await open(page);
+      await openMonitor(page);
+      await expectTab(page, "Overview");
+      const rows = surface(page).locator(".host-monitor-overview-run");
+      await expect(rows).toHaveCount(2);
+      await expect(rows.first()).toContainText(label);
+      const edges = await surface(page)
+        .locator(".host-monitor-overview-running, .host-monitor-overview-run, .host-monitor-overview-run > *")
+        .evaluateAll((els) =>
+          els.map((el) => el.getBoundingClientRect()).filter(({ width }) => width > 0).map(({ left, right }) => ({ left, right })),
+        );
+      expect(edges.length).toBeGreaterThan(6);
+      expect(Math.min(...edges.map(({ left }) => left))).toBeGreaterThanOrEqual(0);
+      expect(Math.max(...edges.map(({ right }) => right))).toBeLessThanOrEqual(320);
+      for (const part of [".setup-panel-shell", ".host-monitor-view"]) {
+        expect(await surface(page).locator(part).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
       }
     });
   });
