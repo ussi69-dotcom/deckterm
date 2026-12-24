@@ -256,6 +256,23 @@ describe("summary, monitor and the Setup doctor line", () => {
     expect(ledger.of("self-check")).toMatchObject({ times: 2, failures: 1, open: 0 });
   });
 
+  test("the result is stored in the very step in which the run ends, counted or not", async () => {
+    for (const ledger of [null, createHostReadsLedger()]) {
+      setHostReadsLedger(ledger);
+      let now = 1_000;
+      const monitor = createHealthMonitor({
+        run: () => Promise.resolve([ok("database")]),
+        now: () => now,
+        log: { error() {}, warn() {}, info() {} },
+      });
+      const asked = monitor.get();
+      // The clock goes on right after that step.
+      queueMicrotask(() => (now = 1_010));
+      expect((await asked).checkedAt).toBe(1_000);
+      expect(now).toBe(1_010);
+    }
+  });
+
   test("each change of a check's state is logged once", async () => {
     const lines: string[] = [];
     let state: HealthCheck["state"] = "ok";

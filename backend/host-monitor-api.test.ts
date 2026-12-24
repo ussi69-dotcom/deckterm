@@ -8,7 +8,7 @@ import { setUserDisabled, setUserRole } from "./services/foundation-state";
 import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
 import { toldGroups } from "./services/host-monitor-groups";
 import { HOST_READ_KINDS, HOST_READ_SOURCES, createHostReadsLedger } from "./services/host-monitor-reads";
-import { setHostReadsLedger } from "./services/host-read-counter";
+import { countHostRead, setHostReadsLedger } from "./services/host-read-counter";
 import { createHostMonitorStore } from "./services/host-monitor-store";
 import {
   SYNTHETIC_CYCLE_MS,
@@ -494,32 +494,78 @@ describe("what the server reads for its pages, counted", () => {
     throw new Error("not there");
   };
 
-  test("the toolbar's figures are one read, and say when a part was missing", async () => {
+  /** Stand-ins that write down what was asked of them, in its order. */
+  function toolbar(
+    over: { meminfo?: () => Promise<string>; statfs?: () => Promise<{ blocks: number; bfree: number }>; cpuUsage?: () => Promise<number> } = {},
+  ) {
+    const asked: string[] = [];
     const sources = {
-      cpuUsage: async () => 12.4,
-      totalmem: () => 1_024_000,
-      freemem: () => 102_400,
-      meminfo: async () => "MemTotal:  1000 kB\nMemAvailable:    250 kB\n",
-      statfs: async () => ({ blocks: 100, bfree: 40 }),
+      os: async () => {
+        asked.push("os");
+        return { totalmem: () => 1_024_000, freemem: () => 102_400 };
+      },
+      fs: async () => {
+        asked.push("fs");
+        return {
+          readFile: (path: string) => {
+            asked.push(path);
+            return over.meminfo?.() ?? Promise.resolve("MemTotal:  1000 kB\nMemAvailable:    250 kB\n");
+          },
+          statfs: (path: string) => {
+            asked.push(path);
+            return over.statfs?.() ?? Promise.resolve({ blocks: 100, bfree: 40 });
+          },
+        };
+      },
+      cpuUsage: () => {
+        asked.push("cpu");
+        return over.cpuUsage?.() ?? Promise.resolve(12.4);
+      },
     };
-    const whole = {
-      cpu: { usage: 12 },
-      memory: { percent: 75, availableBytes: 256_000, freeBytes: 102_400, totalBytes: 1_024_000 },
-      disk: { percent: 60 },
-    };
-    // Nobody counts: the same answer.
-    expect(await served.readToolbarStats(sources)).toEqual(whole);
+    return { asked, sources };
+  }
+  const WHOLE = {
+    cpu: { usage: 12 },
+    memory: { percent: 75, availableBytes: 256_000, freeBytes: 102_400, totalBytes: 1_024_000 },
+    disk: { percent: 60 },
+  };
+  /** The answer when only the free memory is known. */
+  const FREE_ONLY = { ...WHOLE.memory, percent: 90, availableBytes: 102_400 };
+
+  test("the toolbar's figures are one read, with the same answer whether somebody counts or not", async () => {
+    expect(await served.readToolbarStats(toolbar().sources)).toEqual(WHOLE);
     const ledger = counted();
-    expect(await served.readToolbarStats(sources)).toEqual(whole);
+    expect(await served.readToolbarStats(toolbar().sources)).toEqual(WHOLE);
     expect(ledger.of("toolbar")).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
-    expect(await served.readToolbarStats({ ...sources, meminfo: nothing, statfs: nothing })).toEqual({
-      cpu: { usage: 12 },
-      memory: { percent: 90, availableBytes: 102_400, freeBytes: 102_400, totalBytes: 1_024_000 },
-      disk: { percent: 0 },
-    });
-    expect(ledger.of("toolbar")).toMatchObject({ times: 2, failures: 0, lastOutcome: "part" });
-    await expect(served.readToolbarStats({ ...sources, cpuUsage: nothing })).rejects.toThrow("not there");
-    expect(ledger.of("toolbar")).toMatchObject({ times: 3, failures: 1, open: 0 });
+    await expect(served.readToolbarStats(toolbar({ cpuUsage: nothing }).sources)).rejects.toThrow("not there");
+    expect(ledger.of("toolbar")).toMatchObject({ times: 2, failures: 1, open: 0 });
+  });
+
+  test("both modules are there before the processor is read, and without one the request fails and nothing is read", async () => {
+    const { asked, sources } = toolbar();
+    await served.readToolbarStats(sources);
+    expect(asked).toEqual(["os", "fs", "cpu", "/proc/meminfo", "/"]);
+    const ledger = counted();
+    for (const module of ["os", "fs"] as const) {
+      const without = toolbar();
+      await expect(served.readToolbarStats({ ...without.sources, [module]: nothing })).rejects.toThrow("not there");
+      expect(without.asked).not.toContain("cpu");
+    }
+    expect(ledger.of("toolbar")).toMatchObject({ times: 0, open: 0 });
+  });
+
+  test("the toolbar's read is a part where a figure is a stand-in or no number, and the answer is as ever", async () => {
+    const ledger = counted();
+    const cases = [
+      [{ meminfo: nothing }, { ...WHOLE, memory: FREE_ONLY }],
+      [{ meminfo: async () => "MemTotal: 1000 kB\nMemFree: 100 kB\n" }, { ...WHOLE, memory: FREE_ONLY }],
+      [{ statfs: nothing }, { ...WHOLE, disk: { percent: 0 } }],
+      [{ statfs: async () => ({ blocks: 0, bfree: 0 }) }, { ...WHOLE, disk: { percent: NaN } }],
+    ] as const;
+    for (const [i, [over, answer]] of cases.entries()) {
+      expect(await served.readToolbarStats(toolbar(over).sources)).toEqual(answer);
+      expect([i, ledger.of("toolbar")]).toMatchObject([i, { times: i + 1, failures: 0, open: 0, lastOutcome: "part" }]);
+    }
   });
 
   test("the list of all processes: failed with an error, without a line and when it cannot be started", async () => {
@@ -547,6 +593,33 @@ describe("what the server reads for its pages, counted", () => {
     };
     await expect(served.takeProcessSnapshot(broken)).rejects.toThrow("no such program");
     expect(count()).toMatchObject({ times: 4, failures: 3, open: 0 });
+  });
+
+  test("the server's monitor lends its ledger from its start to its stop, and not when its start failed", async () => {
+    const isCounted = () => countHostRead("toolbar") !== null;
+    const unstarted = (): HostMonitor => ({ ...fakeMonitor().monitor, start: nothing });
+    const stop = served.runHostMonitor(fakeMonitor().monitor, createHostReadsLedger());
+    await Bun.sleep(1);
+    expect(isCounted()).toBe(true);
+    await stop();
+    expect(isCounted()).toBe(false);
+    await served.runHostMonitor(fakeMonitor("off").monitor, createHostReadsLedger())();
+    expect(isCounted()).toBe(false);
+
+    served.runHostMonitor(unstarted(), createHostReadsLedger());
+    await Bun.sleep(1);
+    expect(isCounted()).toBe(false);
+
+    // Neither the failed start nor the stop of an older one takes the ledger of a newer one away.
+    const stopOlder = served.runHostMonitor(unstarted(), createHostReadsLedger());
+    const newer = createHostReadsLedger();
+    const stopNewer = served.runHostMonitor(fakeMonitor().monitor, newer);
+    await Bun.sleep(1);
+    await stopOlder();
+    countHostRead("toolbar")!.end("whole");
+    expect(newer.of("toolbar").times).toBe(1);
+    await stopNewer();
+    expect(isCounted()).toBe(false);
   });
 
   test("without the tmux back end there is no own tmux server, no list of operators and no look for their alerts", () => {
