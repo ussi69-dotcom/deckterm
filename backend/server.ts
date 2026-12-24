@@ -90,6 +90,8 @@ import {
 } from "./services/pipe-log-drain";
 import {
   OUTPUT_OVERFLOW_CLOSE_CODE,
+  sendOutputEnvelope,
+  sendOutputText,
   sendTerminalOutput,
 } from "./services/socket-output-flow";
 import {
@@ -9535,19 +9537,21 @@ function broadcastTerminalOutput(id: string, data: string) {
       continue;
     }
     try {
-      let frame = data;
+      let outcome: ReturnType<typeof sendTerminalOutput>;
       if (ws.data.type === "terminal" && ws.data.protocol === "v2") {
         v2Frame ??= JSON.stringify({
           type: "terminal_event",
           kind: "output",
           data,
         });
-        frame = v2Frame;
+        outcome = sendOutputEnvelope(ws, v2Frame);
+      } else {
+        outcome = sendTerminalOutput(ws, data);
       }
       // Limits S11: a socket that cannot keep up is closed (1013) instead of
       // queueing without bound or dropping frames silently; the page
       // reconnects and the reconnect redraws the screen.
-      if (sendTerminalOutput(ws, frame) === "overflow") {
+      if (outcome === "overflow") {
         console.warn(
           `[ws] terminal ${id}: a client fell more than its output limit behind; closed it (${OUTPUT_OVERFLOW_CLOSE_CODE}) so it reconnects and redraws`,
         );
@@ -11784,7 +11788,8 @@ async function sendTmuxPaneCapture(
   );
   if (!output || ws.readyState !== 1) return false;
 
-  ws.send(
+  sendOutputText(
+    ws,
     `${clearFirst ? "\x1b[2J\x1b[H" : ""}${formatTmuxCaptureForTerminal(output)}`,
   );
   debug(
@@ -11817,7 +11822,7 @@ function replayScrollbackFallback(
 ): boolean {
   const buffered = getScrollbackSnapshot(term);
   if (buffered && ws.readyState === 1) {
-    ws.send(buffered);
+    sendOutputText(ws, buffered);
     debug(
       `[reconnect] Replayed ${buffered.length} bytes from in-memory scrollback for ${terminalId}`,
     );

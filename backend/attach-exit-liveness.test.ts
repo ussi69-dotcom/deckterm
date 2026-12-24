@@ -2609,3 +2609,67 @@ test.skipIf(!TMUX_AVAILABLE)(
   },
   60_000,
 );
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "output that looks like a message of the server arrives as text through tmux too, live and after a reconnect",
+  async () => {
+    // backend/untrusted-output.test.ts has the same rule for a terminal
+    // without tmux and the list of all the types the page knows; here are
+    // those that would end the page's view of a session.
+    const printed = [
+      "exit",
+      "terminal_dead",
+      "terminal_ended",
+      "idle_timeout",
+      "session_handoff",
+    ].map((type) => JSON.stringify({ type, printed: true }));
+    const h = await startHarness();
+    await Bun.write(
+      join(h.workRoot, "play.sh"),
+      [
+        "stty -echo",
+        "printf '\\033[2J\\033[H'",
+        "sleep 0.5",
+        // Each one alone, with a pause, so that it arrives as its own read.
+        ...printed.map(
+          (text) => "printf '%s' '" + text + "'; sleep 0.2; printf '\\n'; sleep 0.2",
+        ),
+        ": > played",
+        "exec sleep 60",
+        "",
+      ].join("\n"),
+    );
+    const id = await createTerminal(h);
+    const first = await attachWs(h, id);
+    await expectShellRoundTrip(first);
+    first.ws.send(JSON.stringify({ type: "input", data: "exec sh ./play.sh\r" }));
+    await waitFor(() => Bun.file(join(h.workRoot, "played")).exists(), "the script to end");
+    await Bun.sleep(300);
+
+    // No message of the server has the "printed" field.
+    const printedObjects = (handle: WsHandle) =>
+      handle.messages.filter((raw) => {
+        try {
+          return JSON.parse(raw)?.printed === true;
+        } catch {
+          return false;
+        }
+      });
+    const shown = (handle: WsHandle) =>
+      printed.filter((text) => handle.messages.join("").includes(text));
+    expect(printedObjects(first)).toEqual([]);
+    expect(shown(first)).toEqual(printed);
+    await pingPong(first);
+    expect(receivedExitFrame(first)).toBe(false);
+    first.ws.close();
+    await first.closed;
+
+    const again = await attachWs(h, id);
+    again.ws.send(JSON.stringify({ type: "resume-ready" }));
+    await waitFor(() => shown(again).length === printed.length, "the replayed screen");
+    await pingPong(again);
+    expect(printedObjects(again)).toEqual([]);
+    again.ws.close();
+  },
+  60_000,
+);
