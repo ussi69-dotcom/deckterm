@@ -211,6 +211,7 @@ test("an end that failed, and a session a revoke could not stop, say so in a sen
     ["close-later", "the timer for closed tabs"],
     ["cleanup", "the timer for idle terminals"],
     ["reaper", "the timer for terminals nobody is connected to"],
+    ["linked-view", "the clean-up of linked views that are no longer open"],
     ["something_new", "a timer"],
   ]) {
     expect(end({ by, detail: "still_running" })[2]).toBe(
