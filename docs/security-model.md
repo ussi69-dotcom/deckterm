@@ -643,7 +643,7 @@ answer's field `revocation` says whether every stop is proven (`stopped`), how m
 recorded as active (`keptSessions`) and who tries again (`retry`); Settings, Users shows a warning.
 Removing a link waits for the stop and keeps the link suspended until it is proven.
 
-While a person's access is being taken away, none of their sessions in tmux is opened again, with and
+While a person's access is being taken away, none of their sessions is opened again, with and
 without isolation: a page that reconnects is answered at once, with 403 for a disabled person and 503
 `session_unavailable` for one whose link is being suspended.
 

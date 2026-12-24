@@ -142,7 +142,7 @@ terminals (`TERMINAL_IDLE_TIMEOUT_MS`) and the one for terminals nobody is attac
 link close every page the person has open, on their own terminals and on other people's, before any session is asked to
 stop. Under per-user isolation a disable and a suspend do this also before they wait for another action on the same
 Unix account or for a terminal of the person that is just starting. Their terminals leave the server's memory before
-the first stop as well (without tmux see below). While this runs, none of their sessions in tmux is opened again, with
+the first stop as well (without tmux see below). While this runs, none of their sessions is opened again, with
 and without isolation. A page of theirs that reconnects is answered at once: 403 for a disabled person, 503
 `session_unavailable` for one whose link is being suspended.
 

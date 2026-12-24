@@ -59,7 +59,7 @@ release candidate.
 - Disabling a person or suspending their Unix account link closes all their open pages at once, before the first session is asked to stop, and marks a session as ended only when it has really stopped. Before, without per-user isolation, such a session was marked as ended even when its stop had failed, and one that no terminal in the server belonged to was left out.
 - Without per-user isolation, DeckTerm itself tries again to end what a disabled person still has running: after 1 minute, 5 minutes and then every 15 minutes, until the session has ended or the person is enabled again. A disabled person's session is no longer opened again meanwhile.
 - Per-user isolation: a disabled person's sessions are ended only by the disable itself, which proves that everything they run through DeckTerm has stopped. An End of one of them answers 503 with the detail `revocation_unproven` and changes nothing; "Disable again" in Settings, Users repeats the stop.
-- While a person's access is being taken away, none of their sessions in tmux is opened again, with and without per-user isolation: a page that reconnects is refused at once.
+- While a person's access is being taken away, none of their sessions is opened again, with and without per-user isolation: a page that reconnects is refused at once.
 - Per-user isolation: a failed lookup of a person's Unix account is logged at most once a minute per person and reason.
 
 ## [1.0.0-rc.19] - 2026-12-24
