@@ -1897,7 +1897,13 @@ class UsersAdminController {
 
     const againBtn = e.target.closest?.('[data-user-action="disable-again"]');
     if (againBtn) {
-      if (!this.confirmAction("Are you sure you want to disable this user?")) return;
+      if (
+        !this.confirmAction(
+          "Try again to stop everything this person still runs? They stay disabled.",
+        )
+      ) {
+        return;
+      }
       await this.disablePerson(againBtn.dataset.userId);
       return;
     }

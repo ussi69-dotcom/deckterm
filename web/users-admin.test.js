@@ -1591,7 +1591,7 @@ for (const [detail, sentence] of [
   ],
   [
     "revocation_unproven",
-    "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Ending this one session cannot prove it. Press Disable again for that person in the Users list to repeat the stop.",
+    "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Ending this one session cannot prove it. To repeat the stop, press Disable (or Disable again) for that person in the Users list.",
   ],
 ]) {
   test(`a failed End (${detail}) shows its sentence, keeps the row and can be tried again`, async () => {
@@ -1784,7 +1784,7 @@ test("a disabled person with running sessions: the row says how many and offers 
   expect(html).not.toContain(again);
 });
 
-test("Disable again sends the disable once more, asks what Disable asks, and shows what the answer says", async () => {
+test("Disable again sends the disable once more, asks about the stop, and shows what the answer says", async () => {
   const users = [ownerRow, { ...memberRow, disabled: true, activeSessionCount: 2 }];
   const answers = [
     { body: { user: {}, revocation: { stopped: false, keptSessions: 2, retry: "manual" } } },
@@ -1804,7 +1804,9 @@ test("Disable again sends the disable once more, asks what Disable asks, and sho
   expect(panel.calls.filter((c) => c.method === "PATCH")).toEqual([
     { path: "/api/users/member-1", method: "PATCH", body: { disabled: true } },
   ]);
-  expect(panel.asked).toEqual(["Are you sure you want to disable this user?"]);
+  expect(panel.asked).toEqual([
+    "Try again to stop everything this person still runs? They stay disabled.",
+  ]);
   expect(panel.warnings("member-1")).toEqual([
     [
       "row",
