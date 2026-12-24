@@ -472,7 +472,7 @@ test("a close that could not be scheduled says the terminal is still running", (
   }
 });
 
-test("the notices of a scheduled close and of a session that had ended keep their words", () => {
+test("the notices of a scheduled close keep their words", () => {
   const notice = SA.planCloseNotice;
   expect(notice({ outcome: "scheduled", label: "proj", batchSize: 1, terminationScheduledAt: 5 })).toEqual({
     kind: "info",
@@ -489,11 +489,22 @@ test("the notices of a scheduled close and of a session that had ended keep thei
     title: "proj closed",
     body: "It remains active in another client. You can restore it from Sessions.",
   });
-  expect(notice({ outcome: "ended", label: "proj", batchSize: 0 })).toEqual({
+  // Taken, but without a time for the end.
+  expect(notice({ outcome: "scheduled", label: "proj", batchSize: 1 })).toEqual({
     kind: "warning",
     title: "proj closed",
     body: "Automatic termination could not be scheduled. It remains in Sessions.",
   });
+});
+
+test("the notice of a session that had already ended says so, and speaks for that one only", () => {
+  for (const batchSize of [0, 1, 3]) {
+    expect(SA.planCloseNotice({ outcome: "ended", label: "proj", batchSize })).toEqual({
+      kind: "info",
+      title: "proj closed",
+      body: "It had already ended.",
+    });
+  }
 });
 
 // The part of closing that talks to the server (app.js, scheduleTerminalClose)
@@ -557,6 +568,11 @@ test("app.js: a scheduled close offers Undo, and a session that had ended is clo
   const gone = loadClosePage(() => new Response(JSON.stringify({ error: "Terminal not found" }), { status: 404 }));
   gone.page.closeUndoBatch = null;
   await gone.page.scheduleTerminalClose("t1", { label: "proj", canUndo: false });
-  expect(gone.toasts[0]).toMatchObject({ key: "session-close", kind: "warning", title: "proj closed" });
+  expect(gone.toasts[0]).toMatchObject({
+    key: "session-close",
+    kind: "info",
+    title: "proj closed",
+    body: "It had already ended.",
+  });
   expect(gone.toasts[0].actions.map((action) => action.label)).toEqual(["Sessions"]);
 });

@@ -190,8 +190,8 @@ function closeRequestOutcome({ status, result } = {}) {
 }
 
 // The words of the notice after a close. `batchSize` counts the terminals
-// closed together, which share one notice; a terminal that runs on is always
-// named by itself.
+// closed together, which share one notice; a terminal that runs on, or whose
+// session had already ended, is always named by itself.
 function planCloseNotice({
   outcome,
   label,
@@ -204,6 +204,15 @@ function planCloseNotice({
       kind: "warning",
       title: `${label} is still running`,
       body: "DeckTerm could not schedule its end. Open it from Sessions and close it again.",
+    };
+  }
+  // Nothing was left to end or to restore. Like a terminal that runs on, it is
+  // named by itself: the terminals closed with it may not have ended.
+  if (outcome === "ended") {
+    return {
+      kind: "info",
+      title: `${label} closed`,
+      body: "It had already ended.",
     };
   }
   const plural = batchSize > 1;
