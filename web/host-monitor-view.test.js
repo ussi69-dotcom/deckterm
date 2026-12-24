@@ -7623,6 +7623,15 @@ describe("the details", () => {
         readerStarts: 0, pauses: [], pausesCut: false,
       };
     };
+    // The same from a server that counts the other parts of DeckTerm too.
+    const OTHERS = ["toolbar", "process-list", "self-check", "own-tmux", "operators", "list-git"];
+    const countingBody = (overrides = {}) => {
+      const own = readsBody(overrides);
+      return {
+        ...own, operatorAlerts: false, ...overrides,
+        reads: [...own.reads, ...OTHERS.map((kind) => ({ ...own.reads[5], kind, of: "deckterm", everyMs: kind === "self-check" ? 60_000 : null }))],
+      };
+    };
     const readsReply = (...args) => reply(200, readsBody(...args));
     const windowReply = (fromS, toS) => reply(200, windowBody(fromS, toS));
     const never = () => new Promise(() => {});
@@ -7668,6 +7677,26 @@ describe("the details", () => {
         }
         expect(page.all("detail-link").filter(visible)).toEqual([]);
         expect([tabPanel(page, "overview").hidden, visible(page.one("controls"))]).toEqual([true, false]);
+      });
+
+      test("the other parts of DeckTerm: a fourth table with a line above its rows and one below, before the pauses", async () => {
+        // An older server first, as when it is updated meanwhile.
+        const page = withReads({ reads: (count) => (count === 1 ? readsReply() : reply(200, countingBody({ operatorAlerts: count === 2 }))) });
+        await page.open({ place: READS });
+        expect(sections(page)).toEqual(SECTIONS);
+        await page.advance(15_000);
+        const rules = readsDetail(countingBody({ operatorAlerts: true }));
+        expect([linesOf(page), sections(page)]).toEqual([rules.lines, [...SECTIONS.slice(0, 4), "deckterm", ...SECTIONS.slice(4)]]);
+        const { heading, intro, rows, parts } = rules.sections.find(({ id }) => id === "deckterm");
+        expect(inSection(page, "deckterm", "detail-rows-caption").map((el) => el.textContent)).toEqual([heading]);
+        expect(rowsOf(page, "deckterm").map((row) => row.children.map((cell) => cell.textContent))).toEqual(rows.map((row) => READ_COLUMNS.map(([part]) => row[part])));
+        const notes = () => inSection(page, "deckterm", "detail-note").map((el) => el.textContent);
+        expect(notes()).toEqual([intro, ...parts[0].notes]);
+        const order = section(page, "deckterm").children.filter(visible).map((el) => el.className.replace("host-monitor-", ""));
+        expect(order).toEqual(["detail-heading", "detail-note", "detail-rows-table", "detail-parts"]);
+        const before = rowsOf(page, "deckterm");
+        await page.advance(15_000);
+        expect([rowsOf(page, "deckterm"), notes()]).toEqual([before, [intro, "Alerts for operator sessions are off."]]);
       });
 
       test("a kind without a row, and a row that comes later", async () => {
@@ -7991,6 +8020,19 @@ describe("the details", () => {
         expect(inSection(page, "reads", "detail-fact").map((el) => el.dataset.fact)).toEqual([...KINDS.map(([kind]) => kind), "starts"]);
         await page.advance(300_000);
         expect([page.state.askedWindows.length, page.state.askedReads]).toEqual([1, 0]);
+      });
+
+      test("a server that counts the other parts of DeckTerm: a second sentence and their facts", async () => {
+        const counting = (fromS, toS) => {
+          const own = windowBody(fromS, toS);
+          return reply(200, { ...own, reads: [...own.reads, ...OTHERS.map((kind) => ({ kind, of: "deckterm", ...counts(kind, 7) }))] });
+        };
+        const page = withReads({ readsWindow: counting });
+        await page.open({ place: ofRun(OTHER) });
+        expect(notes(page)).toHaveLength(1);
+        expect(notes(page)[0]).toContain(" None failed. Other parts of DeckTerm meanwhile: the toolbar's figures 7 times, ");
+        expect(notes(page)[0]).toEndWith(" None of these failed. The Monitor was not paused.");
+        expect(inSection(page, "reads", "detail-fact").map((el) => el.dataset.fact)).toEqual([...KINDS.map(([kind]) => kind), "starts", ...OTHERS]);
       });
 
       test("one that goes on is asked for again every minute", async () => {

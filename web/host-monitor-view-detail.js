@@ -232,7 +232,7 @@
           if (section.detail === null) view.showTab(section.tab);
           else view.openDetail(section.detail, section.link);
         }),
-        table: null, caption: null, charts: null,
+        intro: null, table: null, caption: null, charts: null,
       };
       el.append(heading, section.empty);
       if (TABLES.has(id)) {
@@ -265,6 +265,17 @@
       section.el.insertBefore(table, section.parts);
     }
 
+    // The line above a section's rows; most sections have none.
+    function drawIntro(section, text) {
+      if (section.intro === null) {
+        if (text === "") return;
+        section.intro = element("p", "detail-note");
+        section.el.insertBefore(section.intro, section.empty);
+      }
+      write(section.intro, text);
+      section.intro.hidden = text === "";
+    }
+
     function drawRows({ table, list, columns, caption, rows: shown }, { id, heading, rows: told }) {
       if (caption) write(caption, heading);
       else table.setAttribute("aria-label", heading);
@@ -293,6 +304,7 @@
 
     function drawSection(section, told) {
       write(section.heading, told.heading);
+      drawIntro(section, told.intro ?? "");
       write(section.empty, told.empty);
       section.empty.hidden = told.empty === "";
       if (section.table === null && told.rows.length > 0) addReadTable(section, told.id);
