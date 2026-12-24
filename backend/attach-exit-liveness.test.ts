@@ -2022,6 +2022,10 @@ function inDatabase<T>(h: Harness, use: (db: Database) => T): T {
   }
 }
 
+/** A line of the server's log is read a moment after the server wrote it. */
+const waitForLog = (h: Harness, line: string) =>
+  waitFor(() => h.output.join("").includes(line), `the log line "${line}"`);
+
 /** The recorded views, the oldest first: [view, source, tmux session]. */
 const viewRecords = (h: Harness) =>
   inDatabase(h, (db) =>
@@ -2069,7 +2073,7 @@ test.skipIf(!TMUX_AVAILABLE)(
       503,
       { error: "The linked view was not opened, because it could not be recorded. Try again." },
     ]);
-    expect(h.output.join("")).toContain("[sessions] recording the linked view failed for ");
+    await waitForLog(h, "[sessions] recording the linked view failed for ");
     await waitFor(
       async () => (await attachClientPids(h, source)).length === 1,
       "the view's client to go",
@@ -2193,7 +2197,7 @@ test.skipIf(!TMUX_AVAILABLE)(
     // Nothing is attached to it, and one stop was asked, by the session's name.
     expect(await attachClientPids(h, source)).toEqual([]);
     expect(await h.stopsAsked()).toEqual([sessionName(h, source)]);
-    expect(h.output.join("")).toContain(`[sessions] could not end ${view} (still_running)`);
+    await waitForLog(h, `[sessions] could not end ${view} (still_running)`);
     expect(failedEndRows(h, view)).toEqual([{ by: "linked-view", detail: "still_running" }]);
 
     await stopServer(h);
@@ -2258,10 +2262,7 @@ test.skipIf(!TMUX_AVAILABLE)(
     const { source, view } = await lastViewWithoutTerminal(h, "ada-view", ada);
     await h.set("refuse-stop", true);
     expect(await askFor(h, "ada-sub", view)).toBe(503);
-    await waitFor(
-      () => h.output.join("").includes(`[sessions] could not end ${view} (still_running)`),
-      "the failed stop's log line",
-    );
+    await waitForLog(h, `[sessions] could not end ${view} (still_running)`);
     // Asked again at once, no second stop is tried; the list says it is kept.
     expect(await askFor(h, "ada-sub", view)).toBe(503);
     expect(await listedFor(h, "ada-sub", view)).toMatchObject({
@@ -2278,7 +2279,7 @@ test.skipIf(!TMUX_AVAILABLE)(
     await waitFor(() => dbStatus(h, view) === "ended", "the view's row to end");
     expect(await tmuxHasSession(h, source)).toBe(false);
     expect(await askFor(h, "ada-sub", view)).toBe(404);
-    expect(h.output.join("")).toContain(`[sessions] Ended linked view ${view}`);
+    await waitForLog(h, `[sessions] Ended linked view ${view}`);
 
     // One whose stop is refused can also be ended by its person.
     const second = await lastViewWithoutTerminal(h, "ada-other", ada);
@@ -2508,9 +2509,7 @@ test.skipIf(!TMUX_AVAILABLE)(
     expect(await tmuxHasSession(h, id)).toBe(true);
     expect(dbStatus(h, id)).toBe("ended");
     expect(await h.stopsAsked()).toEqual([sessionName(h, id)]);
-    expect(h.output.join("")).toContain(
-      `[tmux] could not end ${sessionName(h, id)} (still_running)`,
-    );
+    await waitForLog(h, `[tmux] could not end ${sessionName(h, id)} (still_running)`);
 
     await stopServer(h);
     await h.set("refuse-stop", false);
@@ -2536,14 +2535,15 @@ test.skipIf(!TMUX_AVAILABLE)(
     await waitFor(async () => (await h.stopsAsked()).length === 1, "the look's first try");
     expect(await h.stopsAsked()).toEqual([sessionName(h, id)]);
     expect(dbStatus(h, id)).toBe("active");
-    const log = h.output.join("");
-    expect(log).toContain(`Recovered session: ${sessionName(h, others)} `);
-    expect(log).not.toContain(`Recovered session: ${sessionName(h, id)} `);
+    await waitForLog(h, `Recovered session: ${sessionName(h, others)} `);
+    expect(h.output.join("")).not.toContain(`Recovered session: ${sessionName(h, id)} `);
 
     await h.set("refuse-stop", false);
     await h.clockAt(1);
     await waitFor(() => dbStatus(h, id) === "ended", "the row to end");
     expect(await tmuxHasSession(h, id)).toBe(false);
+    // The server writes this row right after the session's own.
+    await waitFor(() => revokedRows(h, id).length > 0, "the audit row");
     expect(revokedRows(h, id)).toEqual([
       expect.objectContaining(ENDED_AFTER_DISABLE),
     ]);
