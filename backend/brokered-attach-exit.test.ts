@@ -1623,6 +1623,55 @@ const scopeStops = (uid: number) =>
 const scopeStopFailedRows = (userId: string) =>
   userAudit(userId).filter(([, , reason]) => reason === "scope_stop_failed").length;
 
+describe("a linked view whose person loses their access while its client starts", () => {
+  for (const [what, name, uid, path, body, reason] of [
+    ["suspended", "yuri", 63095, "suspend", { reason: "test" }, "os_mapping_postcheck"],
+    ["disabled", "yola", 63096, "disable", { disabled: true }, "user_disabled_postcheck"],
+  ] as const) {
+    test(`${what}: the view is refused as a new terminal is, and nothing of it stays`, async () => {
+      const source = await openSession(name, uid);
+      const held = holdExec(
+        (call) => call.profileArgs[0] === "resize-window" && call.session === sessionName(source.id),
+      );
+      const opened = ask(`${name}-sub`, "POST", `/api/terminals/${source.id}/linked-view`);
+      expect(await until(() => held.waiting.length === 1)).toBe(true);
+      const taken = await app.fetch(
+        new Request(
+          path === "suspend"
+            ? `http://deckterm.test/api/os-mappings/${source.userId}/suspend`
+            : `http://deckterm.test/api/users/${source.userId}`,
+          {
+            method: path === "suspend" ? "POST" : "PATCH",
+            headers: {
+              "content-type": "application/json",
+              "cf-access-jwt-assertion": await signJwt(ownerSub),
+            },
+            body: JSON.stringify(body),
+          },
+        ),
+      );
+      expect(taken.status).toBe(200);
+      for (const release of held.waiting.splice(0)) release();
+      const answer = await opened;
+      expect([answer.status, answer.body.reason]).toEqual([403, reason]);
+
+      const attach = attachSpawnsOf(source.id)[1];
+      if (attach) expect(await until(() => attach.exited)).toBe(true);
+      await Bun.sleep(100);
+      expect(
+        db.query("SELECT id, status FROM terminal_sessions WHERE actor_user_id = ?").all(source.userId),
+      ).toEqual([{ id: source.id, status: "ended" }]);
+      expect(
+        db.query("SELECT * FROM terminal_linked_views WHERE source_terminal_id = ?").all(source.id),
+      ).toEqual([]);
+      const refused = db
+        .query("SELECT decision FROM audit_events WHERE action = 'terminal.create' AND reason = ? AND actor_user_id = ?")
+        .all(reason, source.userId);
+      expect(refused).toEqual([{ decision: "deny" }]);
+    }, 15_000);
+  }
+});
+
 // Round 3 of the slice: the fixes after the independent review.
 describe("after the review", () => {
   test("a re-attach refused while the revocation's stop keeps failing is bounded by the policy (three attempts), not retried every second", async () => {

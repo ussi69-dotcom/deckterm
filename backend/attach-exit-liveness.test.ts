@@ -1267,9 +1267,10 @@ const OWNER = "owner-sub";
 type PeopleHarness = Harness & {
   /** What each stand-in switch does: "silent" (no answer to a stop or a
    *  question), "hang-stop" (a stop waits), "refuse-stop" (a stop fails),
-   *  "hang-start" (a new session waits). */
+   *  "hang-start" (a new session waits), "hang-resize" (the sizing of a
+   *  window waits, which an attach asks for before and after its client). */
   set: (
-    name: "silent" | "hang-stop" | "refuse-stop" | "hang-start",
+    name: "silent" | "hang-stop" | "refuse-stop" | "hang-start" | "hang-resize",
     on: boolean,
   ) => Promise<void>;
   /** Moves the clock that paces the tries to this minute. */
@@ -1310,6 +1311,7 @@ async function startPeopleHarness({ stopMs = 400, withTmux = true } = {}): Promi
       "esac",
       'case " $* " in',
       '  *" new-session "*) while [ -e "$control/hang-start" ]; do sleep 0.05; done;;',
+      '  *" resize-window "*) while [ -e "$control/hang-resize" ]; do sleep 0.05; done;;',
       '  *" kill-session "*)',
       '    while [ -e "$control/hang-stop" ] || [ -e "$control/hold${!#}" ]; do sleep 0.05; done',
       '    if [ -e "$control/refuse-stop" ]; then echo "not now" >&2; exit 1; fi;;',
@@ -2547,6 +2549,63 @@ test.skipIf(!TMUX_AVAILABLE)(
     expect(revokedRows(h, id)).toEqual([
       expect.objectContaining(ENDED_AFTER_DISABLE),
     ]);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a linked view whose person is disabled while its client starts is refused as a new terminal is: only its client goes, nothing of it is recorded, and the source goes on",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    // A session of nobody, which an administrator may open: it does not end
+    // with the person.
+    const source = await sessionWithoutTerminal(h, "of-nobody", null);
+    await attachWs(h, source, await h.signedIn("ada-sub"));
+    const client = await attachClientPid(h, source);
+    const panePid = await panePidOf(h, source);
+    await h.set("hang-resize", true);
+    const asked = async () => (await h.calls()).split(" resize-window ").length;
+    const before = await asked();
+    const opened = h.as("ada-sub", `/api/terminals/${source}/linked-view`, { method: "POST" });
+    await waitFor(async () => (await asked()) > before, "the view's client to start");
+    expect((await setDisabled(h, ada, true)).status).toBe(200);
+    await h.set("hang-resize", false);
+    const refused = await opened;
+    expect([refused.status, ((await refused.json()) as { reason?: string }).reason]).toEqual([
+      403,
+      "user_disabled_postcheck",
+    ]);
+    expect(viewRecords(h)).toEqual([]);
+    expect(
+      h.db.query("SELECT id FROM terminal_sessions WHERE actor_user_id = ?").all(ada),
+    ).toEqual([]);
+    await waitFor(
+      async () => (await attachClientPids(h, source)).length === 1,
+      "the view's client to go",
+    );
+    expect(await attachClientPids(h, source)).toEqual([client]);
+    expect(dbStatus(h, source)).toBe("active");
+    expect(await panePidOf(h, source)).toBe(panePid);
+    expect(await h.stopsAsked()).toEqual([]);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "the list names the session a linked view without a terminal shows, not one made from the view's own id",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    await openTerminal(h, OWNER);
+    const { source, view } = await lastViewWithoutTerminal(h, "ada-view", ada);
+    await h.set("refuse-stop", true);
+    await askFor(h, "ada-sub", view);
+    await waitFor(() => failedEndRows(h, view).length === 1, "the failed stop");
+    expect(await listedFor(h, "ada-sub", view)).toMatchObject({
+      sessionStatus: "active",
+      sharedSessionKey: sessionName(h, source),
+    });
   },
   60_000,
 );

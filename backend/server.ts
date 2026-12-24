@@ -8978,16 +8978,14 @@ function summarizeAgentResume(
 }
 
 function serializeRecordedTerminalSession(
+  db: Database,
   session: RecordedTerminalSession,
   { resume = null }: { resume?: AgentResumeSummary | null } = {},
 ) {
   const status = getRecordedSessionCatalogStatus(session);
   const sharedSessionKey =
     TMUX_BACKEND && session.status === "active"
-      ? buildTmuxSessionName({
-          namespace: TMUX_SESSION_NAMESPACE,
-          terminalId: session.id,
-        })
+      ? tmuxSessionNameOf(db, session.id)
       : null;
 
   return {
@@ -17005,6 +17003,63 @@ export function createWebApp(
       sessionName: sourceTerm.sessionName,
       exec: linkExec.exec,
     });
+    // The person may have lost their access while the view's client started,
+    // as on the create path. Only that client is taken down: the session is the
+    // source's, and nothing of the view is recorded.
+    const refuseView = (reason: string, data: Record<string, unknown> = {}) => {
+      if (terminals.has(terminal.id)) takeDownEndedTerminal(terminal.id, ownerId);
+      rowsKeptForRevocation.delete(terminal.id);
+      // The session list writes the row of an open terminal that has none.
+      if (getTerminalSession(state.db, terminal.id)?.status === "active") {
+        markTerminalSessionEnded(state.db, terminal.id);
+      }
+      writeAuditEvent(state.db, {
+        actorUserId: ownerId,
+        action: "terminal.create",
+        resourceType: "terminal",
+        resourceId: terminal.id,
+        decision: "deny",
+        reason,
+        data: { cwd: terminal.cwd, linkedViewOf: sourceId, ...data },
+      });
+    };
+    const refuseDisabled = () => {
+      if (isFoundationLegacyBypassEnabled() || !isPersonDisabled(state, ownerId)) return null;
+      refuseView("user_disabled_postcheck");
+      return c.json(
+        foundationGateJson({
+          message: "DeckTerm account disabled",
+          reason: "user_disabled_postcheck",
+          capability: "terminal.create",
+          resourceType: "terminal",
+          resourceId: "*",
+        }),
+        403,
+      );
+    };
+    const disabled = refuseDisabled();
+    if (disabled) return disabled;
+    if (linkExec.exec) {
+      const { uid, gid } = linkExec.exec;
+      const recheck = await resolvePtyExecutionContext(state, actor, ownerId, sourceTerm.cwd);
+      if (!recheck.ok || recheck.exec?.uid !== uid || recheck.exec.gid !== gid) {
+        refuseView("os_mapping_postcheck", {
+          os_uid: uid,
+          ...(recheck.ok ? {} : { recheck: recheck.body.reason }),
+        });
+        if (!recheck.ok && recheck.status === 503) return c.json(recheck.body, 503);
+        return c.json({ error: "OS isolation denied", reason: "os_mapping_postcheck" }, 403);
+      }
+      const disabledSince = refuseDisabled();
+      if (disabledSince) return disabledSince;
+    }
+    // Nothing is awaited from here to the record.
+    if (isAccessBeingTakenFrom(ownerId) || !terminals.has(terminal.id)) {
+      refuseView("session_unavailable");
+      // The page shows `error` as it is.
+      return c.json({ error: "The linked view was not opened. Try again." }, 503);
+    }
+
     // The row and the name of the session it shows, both or neither: without
     // that name the session could not be found once this terminal is gone.
     try {
@@ -17140,7 +17195,7 @@ export function createWebApp(
               : getTerminalSession(state.db, recordedSession.id) ||
                 recordedSession
             : recordedSession;
-        const serialized = serializeRecordedTerminalSession(effectiveSession, {
+        const serialized = serializeRecordedTerminalSession(state.db, effectiveSession, {
           resume: summarizeAgentResume(state.db, ownerId, effectiveSession),
         });
         return {
