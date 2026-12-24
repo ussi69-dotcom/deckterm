@@ -220,6 +220,23 @@ detail's charts get another key, so that a pointer on them moves nothing on the 
 **A card since its last release.** The same request from the first full minute after the release to now: four lines, and
 for each the mean and the highest value. When less than 90 % of the time was read, it says how much.
 
+**As built.** Where the lines above were silent:
+
+- The minutes end where the figures say they do: a span is answered from the rows of a minute only when it begins at or
+  after the first full quarter of an hour whose minutes are all still there, the border `figuresIn` uses. So the steps
+  and the figures of one answer never disagree about it.
+- `t` has the start of every row the span touches: the first step may begin before `fromS`, by up to a minute or a
+  quarter of an hour. Steps are never merged; the longest answer has 2,880 of them for a series.
+- A span is asked from the whole minute of a run's first sight to the end of the whole minute of its last one, so it is
+  never under a minute. A run that goes on is asked again at the pace of a range of its length and never more often than
+  once a minute, the shortest step of an answer. A run that has just ended is asked once more, for its end.
+- A span longer than 30 days is cut to its last 30 days, and the detail says so.
+- One request for each chart of a run, with at most 16 of its cards; with more, the detail says how many are not drawn.
+  A card's four lines since its release are one request.
+- A server that ignores `fromS` and `toS` answers without them: such an answer is never drawn as a run's time, the
+  first slice's sentence stands, and nothing more is asked.
+- The detail's charts cannot be enlarged, and the moment under the cursor stands beside each chart's title.
+
 ## Not in it
 
 - Any action on a run or a card: nothing is started, stopped, labelled or reserved.
