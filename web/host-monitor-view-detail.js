@@ -340,9 +340,9 @@
     // What the Monitor read during this run, by what is known for the ask that belongs to it.
     // nowS: the server's time of now, as the newest answers have it.
     function tellRunReads(run, times, nowS) {
-      const ofNow = { nowS, intervalMs: view.summary.intervalMs };
-      const { answer = null, failed = false } = view.runReadsFor(reads.runReads(run, times, ofNow).ask) ?? {};
-      return reads.runReads(run, times, { ...ofNow, answer, failed });
+      const ofNow = { nowS, intervalMs: view.summary.intervalMs, example: view.summary.provider === "synthetic" };
+      const { answer = null, answered = null, failed = false } = view.runReadsFor(reads.runReads(run, times, ofNow).ask) ?? {};
+      return reads.runReads(run, times, { ...ofNow, answer, asked: answered, failed });
     }
 
     function tellReads() {

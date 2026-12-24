@@ -574,6 +574,7 @@ const exampleReadsWindow = (fromS: number, toS: number) => {
     reads: READ_KINDS.map(([kind, of]) => ({ kind, of, ...readCounts(kind, (last - first) / 5) })),
     readerStarts: 0,
     pauses: [],
+    pausesToS: Math.min(toS, Math.floor(Date.now() / 1000)),
     pausesCut: false,
   };
 };
