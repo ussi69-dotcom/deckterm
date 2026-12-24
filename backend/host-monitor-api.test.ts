@@ -1299,6 +1299,55 @@ describe("with an owner", () => {
       expect([status, body, audit]).toEqual([503, { error: "runs_unreadable" }, []]);
       expect(fake.calls.run).toEqual(["3f9a0c51d2e7"]);
     });
+
+    test("a run that is kept answers 503 too until the run records were read once", async () => {
+      // The real monitor without cards. What it would read of the machine is given here.
+      const at = SYNTHETIC_CYCLE_MS * 1_000;
+      const kept: HostRun = {
+        ...{ id: "c:a", kind: "container", container: "a", account: "dev", own: false, program: "vllm", enginePort: null },
+        ...{ engine: "vLLM", model: "example-org/example-model", settings: [], cards: [0], startedAtS: null },
+        ...{ firstSeenS: at / 1000 - 1_200, lastSeenS: at / 1000 - 300, endedAtS: at / 1000 - 300, endedUnseen: false },
+        ...{ peakMemoryBytes: null, usage: null, steady: null },
+      };
+      let readAtS: number | null = null;
+      const monitor = createHostMonitor({
+        mode: "auto",
+        intervalMs: 5_000,
+        stateDir: await mkdtemp(join(workDir, "monitor-")),
+        now: () => at,
+        gpuProvider: null,
+        readHost: () => ({ cpuPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, load1: null }),
+        readFlows: () => ({ diskReadBytesPerS: null, diskWrittenBytesPerS: null, netReceivedBytesPerS: null, netSentBytesPerS: null }),
+        readVolumes: async () => null,
+        runRecords: "/example",
+        createRecords: () => ({
+          read: async () => {},
+          end: () => {},
+          recordOf: () => null,
+          recordedIn: () => [],
+          state: () => ({ readAtS, incomplete: false }),
+        }),
+        createStore: (opts) => {
+          const store = createHostMonitorStore(opts);
+          store.saveRuns({ runs: [kept], unread: [], listAtMs: at });
+          return store;
+        },
+      });
+      await monitor.start();
+      setHostMonitorForTests(monitor);
+      try {
+        const [{ id, ref }] = (await getRuns()).body.runs;
+        expect(id).toBe("c:a");
+        const early = await getRun(`?ref=${ref}`);
+        expect([early.status, early.body, early.audit]).toEqual([503, { error: "runs_unreadable" }, []]);
+        readAtS = at / 1000;
+        const { status, body } = await getRun(`?ref=${ref}`);
+        expect(status).toBe(200);
+        expect(body).toMatchObject({ runs: [{ id, ref }], recorded: [], unique: true });
+      } finally {
+        await monitor.stop();
+      }
+    });
   });
 
   describe("the range of the events", () => {

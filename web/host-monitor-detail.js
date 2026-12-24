@@ -20,6 +20,8 @@
 // parseAddress(search) -> a place, or null when the Monitor is closed.
 //   search: location.search, with or without its "?". A value that is not in the design's
 //   table counts as left out: the usual range, all cards, the tab Overview, no detail.
+//   A reference in capital digits is the same one, as for the server; the place has it in
+//   small digits, and so has every address that is written.
 // writeAddress(search, place) -> the new query, "" or beginning with "?".
 //   place: as above, where only tab is needed; null: the Monitor is closed. Every other
 //   parameter of the page stays as it is written and in its order, ours stand behind them.
@@ -74,9 +76,14 @@
 //
 // A CARD
 //
-// cardDetail(index, { summary, missedPolls, runs, range, events, lost })
+// cardDetail(index, { summary, missedPolls, runs, range, told, events, lost })
 //   summary: the newest one, or null. missedPolls: as everywhere on this page.
 //   runs, range: as above. events: the newest answer for the events, or null.
+//   told(id): whether runs can know this holder, as data.holderUsage() is given it. The view
+//     must pass it: true only for a holder that has been listed without a break since before
+//     runs was asked for. One that left and came back keeps its id, and the run without an
+//     end that an older answer has of it is the earlier one. Left out, every holder counts
+//     as known.
 //   lost: { gpu, note } of a card that was seen before and is not in the reading, as
 //     overview() is given it, or null.
 //   -> { index, head, sections }
@@ -85,7 +92,7 @@
 //     the reading) or "unknown". text: the same in words, by the rules of its tile.
 //   sections, always in this order:
 //     "holders": rows { key, ref, who, model, memory, running }, memory on this card; ref
-//       is null until the answer for the runs has the holder's run.
+//       is null until the answer for the runs can know the holder and has its run.
 //     "release": one row, the run that was the last to hold the card, or its empty line.
 //     "margins": the facts "temp", "power" and "mem", each with its distance as detail.
 //     "runs": at most ten rows, the newest first, and the link to all of them.
@@ -116,6 +123,8 @@
 
   // As the server writes it.
   const isRef = (value) => typeof value === "string" && /^[0-9a-f]{12}$/.test(value);
+  // As the server takes it: capital digits too, which it makes small. null: it is none.
+  const refIn = (value) => (typeof value === "string" && isRef(value.toLowerCase()) ? value.toLowerCase() : null);
   // The position of a card, or null.
   const positionIn = (value) => (/^(0|[1-9]\d{0,3})$/.test(String(value)) ? Number(value) : null);
   const tabIn = (value) => tabs.TABS.find(({ id }) => id === value)?.id ?? FIRST_TAB;
@@ -123,7 +132,7 @@
   const modeIn = (value) => (value === "summary" ? value : (positionIn(value) ?? "cards"));
 
   function detailIn(kind, { ref, index }) {
-    if (kind === "run" && isRef(ref)) return { kind, ref };
+    if (kind === "run" && refIn(ref) !== null) return { kind, ref: refIn(ref) };
     if (kind === "card" && positionIn(index) !== null) return { kind, index: positionIn(index) };
     return null;
   }
@@ -162,6 +171,9 @@
 
   const NOT_KNOWN = "not known";
   const NOT_NOW = "Not known now";
+  // The server answers so many runs at most: what a cut answer lacks can still be there.
+  const AMONG_ANSWERED = "among the runs that were answered; the server left some out";
+  const NONE_ANSWERED = `None ${AMONG_ANSWERED}.`;
 
   const inWords = (text) => (text === null || text === undefined || text === "" || text === data.NOT_REPORTED ? NOT_KNOWN : text);
   const fact = (id, label, text, detail = "") => ({ id, label, text: inWords(text), detail });
@@ -319,12 +331,14 @@
     const among = `among the runs of ${rangeName(drawn)}`;
     const key = keyOf(run);
     if (![...runsIn(runs), ...recordedIn(runs)].some((each) => keyOf(each) === key)) {
-      const cut = only ? runs.recordedTruncated && data.RECORDED_CUT_TEXT : runs.truncated && data.CUT_TEXT;
-      return build({ empty: [`Not compared: it is not ${among}.`, cut].filter(Boolean).join(" ") });
+      const cut = only ? runs.recordedTruncated : runs.truncated;
+      return build({ empty: `Not compared: it is not ${cut ? AMONG_ANSWERED : among}.` });
     }
     const compared = data.compareRuns(runs, { figure, references, range: drawn });
+    // Either list that was cut can lack runs this one would stand beside.
+    const lacking = Boolean(runs.truncated || runs.recordedTruncated);
     if (!compared) {
-      const why = times.state === "running" ? "still running" : `there is nothing to compare ${among}`;
+      const why = times.state === "running" ? "still running" : `there is nothing to compare ${lacking ? AMONG_ANSWERED : among}`;
       return build({ empty: `Not compared: ${why}.` });
     }
     const [found] = compared.models.flatMap(({ reference, configurations }) =>
@@ -336,7 +350,12 @@
     let note = `Not compared: ${own.why}.`;
     if (own.why === null) {
       const distance = own.difference === null ? "" : `${own.difference} from the middle of the reference, `;
-      note = own.place === null ? "Not compared: no run of the reference counts." : `${data.inCapital(among)}: ${distance}${PLACES[own.place]}.`;
+      if (own.place === null) {
+        note = `Not compared: no run of the reference counts${lacking ? ` ${AMONG_ANSWERED}` : ""}.`;
+      } else {
+        const where = `${distance}${PLACES[own.place]}`;
+        note = lacking ? `${data.inCapital(where)}, ${AMONG_ANSWERED}.` : `${data.inCapital(among)}: ${where}.`;
+      }
     }
     return build({
       parts: [
@@ -446,12 +465,14 @@
   const MISSING = "Missing from the reading";
   const MOST_RUNS = 10;
 
-  // present: whether the cards' own figures are of now. gpu: the card in the reading, or
-  // null. held: the rows of its holders.
+  // present: whether the cards' own figures are of now. holdersKnown: whether it is known now
+  // who holds the cards, which a card that is missing from the reading does not tell. gpu:
+  // the card in the reading, or null. held: the rows of its holders.
   function cardNow(summary, index, { missedPolls }) {
     const present = PRESENT.includes(data.stateLine(summary, { missedPolls }).kind);
+    const holdersKnown = present && summary.holders !== undefined && tabs.knowsHolders(summary, { missedPolls });
     const gpu = (summary?.gpus ?? []).find((each) => each.index === index) ?? null;
-    const told = (state, text, { title = "", held = [] } = {}) => ({ state, text, title, held, present, gpu });
+    const told = (state, text, { title = "", held = [] } = {}) => ({ state, text, title, held, present, holdersKnown, gpu });
     if (!present) return told("unknown", NOT_NOW);
     const line = gpu
       ? tabs.cardLine(summary, gpu, { missedPolls })
@@ -460,17 +481,17 @@
     if (held.length > 0) return told("held", line.text, { title: line.title, held });
     if (!gpu) return told("missing", MISSING);
     if (line === null) return told("unknown", "This server does not say who holds its cards");
-    if (!tabs.knowsHolders(summary, { missedPolls })) return told("unknown", NOT_NOW);
+    if (!holdersKnown) return told("unknown", NOT_NOW);
     // As the line on top counts it: not free by its own figures, or by what the server
     // still says of it.
     return told(line.text === "Free" ? "free" : "unlisted", line.text, { title: line.title });
   }
 
-  function holdersSection(now, index, { runs }) {
-    const build = (told) => section("holders", "Who holds it now", told);
+  function holdersSection(now, index, { runs, told }) {
+    const build = (content) => section("holders", "Who holds it now", content);
     if (now.state !== "held") return build({ empty: now.title || now.text });
     const rows = now.held.map(({ id, who, model, cards, running }) => {
-      const run = runsIn(runs).find((each) => each.id === id && known(each.endedAtS) === null);
+      const run = told(id) ? runsIn(runs).find((each) => each.id === id && known(each.endedAtS) === null) : undefined;
       return {
         key: id,
         ref: refOf(run),
@@ -497,11 +518,14 @@
 
   // Whether the server found the card busy without a listed process after it was released.
   function busyNote(index, releasedS, { summary, runs, events, missedPolls }) {
+    // An answer that ends before the release says nothing of the time since then, also not by
+    // a concern that has no end in it: that one can have ended before the release.
+    const reaches = Boolean(events) && events.toS > releasedS;
     const isIt = ({ kind, subject }) => kind === "card-unheld" && subject.card === index;
     const now = (summary.watch?.concerns ?? []).filter(isIt);
     const before = (events?.concerns ?? [])
       .filter(isIt)
-      .filter(({ id, endedAtS }) => !now.some((concern) => concern.id === id) && (known(endedAtS) === null || endedAtS > releasedS));
+      .filter(({ id, endedAtS }) => !now.some((concern) => concern.id === id) && (known(endedAtS) === null ? reaches : endedAtS > releasedS));
     const found = [...before, ...now];
     if (found.length > 0) {
       const newest = found.reduce((last, concern) => (concern.beganAtS >= last.beganAtS ? concern : last));
@@ -511,9 +535,9 @@
     // Without a list of holders the server cannot find a card busy without one.
     const unwatched = [...(events?.unknown ?? []), ...(events?.holdersUnread ?? [])];
     const watched =
-      events &&
+      reaches &&
       events.fromS <= releasedS &&
-      events.toS >= Math.max(releasedS, runs.toS - EVENTS_SLACK_S) &&
+      events.toS >= runs.toS - EVENTS_SLACK_S &&
       !events.truncated &&
       !unwatched.some(({ toS }) => toS > releasedS) &&
       !data.eventsBehind(events, summary);
@@ -527,10 +551,11 @@
   function releaseSection(now, index, { summary, runs, range, events, missedPolls }) {
     const build = (told) => section("release", "After the last release", told);
     if (now.state === "held") return build({ empty: "Held now" });
-    if (now.state === "unknown" || !runs) return build({ empty: NOT_NOW });
+    // Whatever the card's own state: somebody could hold it now.
+    if (!now.holdersKnown || !runs) return build({ empty: NOT_NOW });
     const [last] = runsOn(index, runs);
     // The runs that ended first are the ones a cut answer lacks.
-    if (!last) return build({ empty: ["No release in this range", runs.truncated ? data.CUT_TEXT : ""].filter(Boolean).join(". ") });
+    if (!last) return build({ empty: runs.truncated ? NONE_ANSWERED : "No release in this range" });
     // A run keeps every card it ever held, and the lists can be ahead of the runs.
     if (known(last.endedAtS) === null) {
       return build({ empty: `${NOT_NOW}: a run that held this card has no end yet, and when it let the card go is not told.` });
@@ -591,20 +616,20 @@
     if (!runs) return build({ empty: NOT_NOW });
     const drawn = rangeOf(runs, range);
     const rows = runsOn(index, runs).slice(0, MOST_RUNS).map((run) => runRow(run, runs, drawn));
+    if (rows.length === 0) return build({ empty: runs.truncated ? NONE_ANSWERED : `No run on ${data.namedCard(index).label} in this range` });
     // The newest are kept, so what was cut matters only where there are fewer than fit.
     const cut = runs.truncated && rows.length < MOST_RUNS ? data.CUT_TEXT : "";
-    if (rows.length === 0) return build({ empty: [`No run on ${data.namedCard(index).label} in this range`, cut].filter(Boolean).join(". ") });
     return build({ rows, parts: cut ? [part("", [], [cut])] : [] });
   }
 
-  function cardDetail(index, { summary = null, missedPolls = 0, runs = null, range = null, events = null, lost = null } = {}) {
+  function cardDetail(index, { summary = null, missedPolls = 0, runs = null, range = null, told = () => true, events = null, lost = null } = {}) {
     const now = cardNow(summary, index, { missedPolls });
     const { label, mark, token } = data.namedCard(index);
-    const told = { summary, missedPolls, runs, range, events };
+    const given = { summary, missedPolls, runs, range, told, events };
     return {
       index,
       head: { title: label, name: now.gpu?.name || lost?.gpu?.name || "", mark, token, state: now.state, text: now.text, note: lost?.note ?? "" },
-      sections: [holdersSection(now, index, told), releaseSection(now, index, told), marginsSection(now, index, told), recentSection(index, told)],
+      sections: [holdersSection(now, index, given), releaseSection(now, index, given), marginsSection(now, index, given), recentSection(index, given)],
     };
   }
 

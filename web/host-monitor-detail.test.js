@@ -103,7 +103,7 @@ describe("addresses", () => {
       expect([search, parseAddress(search)]).toEqual([search, place()]);
     }
     // A detail of nothing is the tab under it.
-    for (const ref of ["", "3f9a0c51d2e", `${REF}0`, "3F9A0C51D2E7", "3f9a0c51d2eg", "c:one@1800000000"]) {
+    for (const ref of ["", "3f9a0c51d2e", `${REF}0`, "3f9a0c51d2eg", "3F9A0C51D2EG", "c:one@1800000000"]) {
       const search = `?monitor=run&run=${encodeURIComponent(ref)}&from=measuring`;
       expect([ref, parseAddress(search)]).toEqual([ref, place({ tab: "measuring" })]);
     }
@@ -111,6 +111,15 @@ describe("addresses", () => {
     // The other detail's own parameter does not help.
     expect(parseAddress(`?monitor=card&run=${REF}`).detail).toBeNull();
     expect(parseAddress(`?monitor=run&run=${REF}&from=run`).tab).toBe("overview");
+  });
+
+  test("a reference in capital digits is the same one, and is written in small ones", () => {
+    for (const ref of ["3F9A0C51D2E7", "3f9A0c51D2e7"]) {
+      const read = parseAddress(`?monitor=run&run=${ref}&from=measuring`);
+      expect(read).toEqual(place({ tab: "measuring", detail: { kind: "run", ref: REF } }));
+      expect(writeAddress("", read)).toBe(`?monitor=run&run=${REF}&from=measuring`);
+      expect(writeAddress("", place({ detail: { kind: "run", ref } }))).toBe(`?monitor=run&run=${REF}&from=overview`);
+    }
   });
 
   test("every other parameter stays as it is written, in its order", () => {
@@ -461,14 +470,32 @@ describe("the detail of a run", () => {
       expect(against(5, three, { recorded, figure: "power" }).empty).toBe("Not compared: the Monitor has no such figure of a run known from its record only.");
     });
 
-    test("outside the range, in a range that was cut, and while the runs are not here", () => {
+    test("outside the range, missing from an answer that was cut, and while the runs are not here", () => {
       const one = answer([trial(3, 1050)], { fromS: at(10, 0), unique: true });
       expect(against(3, three, { one }).empty).toBe("Not compared: it is not among the runs of the last 6 h.");
-      expect(against(3, three, { one, truncated: true }).empty).toBe(
-        "Not compared: it is not among the runs of the last 6 h. Not every run of this range is shown: choose a shorter range.",
-      );
+      // It can be in the range all the same.
+      const CUT = "Not compared: it is not among the runs that were answered; the server left some out.";
+      expect(against(3, three, { one, truncated: true }).empty).toBe(CUT);
+      // Seen runs and those known from their record alone are cut each by themselves.
+      expect(against(3, three, { one, recordedTruncated: true }).empty).toBe("Not compared: it is not among the runs of the last 6 h.");
+      const unseen = answer([], { recorded: [alone({ ref: "000000000003" })], unique: true });
+      expect(against(3, three, { one: unseen, recordedTruncated: true }).empty).toBe(CUT);
+      expect(against(3, three, { one: unseen, truncated: true }).empty).toBe("Not compared: it is not among the runs of the last 6 h.");
       const waiting = runDetail("000000000003", { runs: null, one });
       expect(sectionOf(waiting, "against").empty).toBe("Not known now: the runs to compare with are not here.");
+    });
+
+    test("beside an answer that was cut it speaks of the answered runs only, whichever list was cut", () => {
+      const ANSWERED = "among the runs that were answered; the server left some out";
+      for (const cut of [{ truncated: true }, { recordedTruncated: true }]) {
+        expect(against(3, [trial(3, 1050, { model: null })], cut).empty).toBe(`Not compared: there is nothing to compare ${ANSWERED}.`);
+        expect(notesOf(against(3, [trial(0, null), trial(3, 1050, more)], cut))).toEqual([`Not compared: no run of the reference counts ${ANSWERED}.`]);
+        expect(notesOf(against(3, [...three, trial(3, 1050, more)], cut))).toEqual([
+          `+4.0 % from the middle of the reference, above every run of the reference, ${ANSWERED}.`,
+        ]);
+      }
+      // What is said of the run itself needs no other run.
+      expect(against(3, [trial(3, null, { endedAtS: null, steady: null })], { truncated: true }).empty).toBe("Not compared: still running.");
     });
   });
 
@@ -606,6 +633,14 @@ describe("the detail of a card", () => {
       for (const ref of [undefined, "c:one"]) expect(sectionOf(detail(1, held, { runs: answer([run({ ...going, ref })]) }), "holders").rows[0].ref).toBeNull();
     });
 
+    test("a holder that the runs' answer cannot know yet leads to no run: the one with its id is an earlier one", () => {
+      const held = { holders: holders(holder("c:one", [1]), holder("c:two", [1])) };
+      const runs = answer([run({ ...going, cards: [1], record: record() }), run({ ...going, id: "c:two", ref: OTHER_REF, cards: [1] })]);
+      const rows = (options) => sectionOf(detail(1, held, { runs, ...options }), "holders").rows.map(({ ref, who }) => [ref, who]);
+      expect(rows({ told: (id) => id === "c:two" })).toEqual([[null, "vLLM"], [OTHER_REF, "vLLM"]]);
+      expect(rows({ told: () => true })).toEqual([[REF, "16-02 · vLLM"], [OTHER_REF, "vLLM"]]);
+    });
+
     test("a card that was seen before keeps its name, and a holder of it is still named", () => {
       const lost = { gpu: card(5, { tempC: null }), note: "Missing since 14:20:00" };
       expect(detail(5, {}, { lost }).head).toMatchObject({ name: "Example GPU 48GB", state: "missing", note: "Missing since 14:20:00" });
@@ -630,10 +665,19 @@ describe("the detail of a card", () => {
       expect(release({}, { runs: null }).empty).toBe("Not known now");
     });
 
-    test("none among the runs of a range that was cut, which may be missing it", () => {
-      expect(release({}, { runs: answer([], { truncated: true }) }).empty).toBe(
-        "No release in this range. Not every run of this range is shown: choose a shorter range.",
-      );
+    test("none among the runs of an answer that was cut: it is not said that there is none", () => {
+      expect(release({}, { runs: answer([], { truncated: true }) }).empty).toBe("None among the runs that were answered; the server left some out.");
+    });
+
+    test("while it is not known who holds the cards no release is named, also of a card that is missing", () => {
+      const missing = (overrides) => {
+        const told = detail(5, overrides, { runs: answer([run({ cards: [5] })]) });
+        const { empty, rows } = sectionOf(told, "release");
+        return [told.head.state, empty, rows.length];
+      };
+      // Not read now, and a server that does not say.
+      for (const holders of [null, undefined]) expect(missing({ holders })).toEqual(["missing", "Not known now", 0]);
+      expect(missing({})).toEqual(["missing", "", 1]);
     });
 
     test("the run that ended last on this card, when, and how the card reads now", () => {
@@ -679,6 +723,17 @@ describe("the detail of a card", () => {
       expect([said(TO_S - 30), said(TO_S)]).toEqual([[QUIET], [QUIET]]);
       // However short that is, a release after the events is not in them.
       expect(said(TO_S - 20, answer([run({ cards: [1], lastSeenS: TO_S - 15, endedAtS: TO_S - 10 })]))).toEqual([NOT_ALL]);
+    });
+
+    test("a concern without an end in events that end before the release says nothing of the time since then", () => {
+      // It held before the run took the card, and ended since these events were answered.
+      const open = unheld({ beganAtS: at(14, 16), endedAtS: null });
+      const said = (toS) => notesOf(release({}, { runs, events: events({ toS, concerns: [open] }) }));
+      expect([said(at(14, 17)), said(at(14, 24))]).toEqual([[NOT_ALL], [NOT_ALL]]);
+      // In events that reach past the release it still held after it.
+      const [found, ...others] = said(at(14, 24, 1));
+      expect(found).toStartWith("Since then: GPU 1 ");
+      expect(others).toEqual([]);
     });
 
     test("without the lists of holders the server could not have found it so", () => {
@@ -760,11 +815,13 @@ describe("the detail of a card", () => {
       expect(rows.map(({ key }) => key.split("@")[0])).toEqual([11, 10, 9, 8, 7, 6, 5, 4, 3, 2].map((i) => `c:${i}`));
     });
 
-    test("none, not known, and a range that was cut", () => {
+    test("none, not known, and an answer that was cut", () => {
       const CUT = "Not every run of this range is shown: choose a shorter range.";
       expect(recent(answer([ended(1, { cards: [0] })]))).toMatchObject({ empty: "No run on GPU 1 in this range", rows: [], link: LINK });
       expect(recent(null)).toMatchObject({ empty: "Not known now", link: LINK });
-      expect(recent(answer([], { truncated: true })).empty).toBe(`No run on GPU 1 in this range. ${CUT}`);
+      expect(recent(answer([], { truncated: true }))).toMatchObject({
+        empty: "None among the runs that were answered; the server left some out.", rows: [], parts: [], link: LINK,
+      });
       expect(notesOf(recent(answer([ended(1)], { truncated: true })))).toEqual([CUT]);
     });
   });

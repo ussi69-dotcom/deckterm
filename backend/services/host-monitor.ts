@@ -138,9 +138,10 @@ export type HostMonitor = {
   runs(rangeS: number): HostRuns;
   /**
    * The one run with this reference. That of a record leads to the newest run of the record's
-   * container once the monitor saw one, which is answered with its own reference. Null: it was
-   * not found, and the history cannot be read or no record was read yet, so nobody can say
-   * that it is not kept.
+   * container once the monitor saw one, which is answered with its own reference. Null: the
+   * records that this server reads were not read yet, so nobody can say which run is meant or
+   * that it is the only one; or it was not found and the history cannot be read, so nobody
+   * can say that it is not kept.
    */
   run(ref: string): HostOneRun | null;
   /** What needed a look when, and when runs began and ended. */
@@ -1641,6 +1642,11 @@ export function createHostMonitor({
       const look = (): HostOneRun | null => {
         const known = runsRecord;
         if (!known) return null;
+        const records = recordsState();
+        // Another run with this reference could be known from its record alone, or a record
+        // could lead to a newer one. Records of which only some could be read are no reason:
+        // the answer says so itself.
+        if (records !== null && records.readAtS === null) return null;
         const seen = known.find(({ id, firstSeenS }) => refOfRun({ id, firstSeenS }) === ref);
         const fits = ({ id }: HostRecordedRun) => refOfRun({ id }) === ref;
         const recorded = knownFromRecords(-Infinity, Infinity, fits);
@@ -1656,10 +1662,7 @@ export function createHostMonitor({
           ...recorded.map((run): Found => ({ beganAtS: run.startedAtS ?? run.endedAtS, runs: [], recorded: [run] })),
         ].sort((a, b) => (b.beganAtS ?? 0) - (a.beganAtS ?? 0));
         const newest = found[0];
-        const records = recordsState();
-        // Records of which only some could be read are no reason: the answer says so itself.
-        const wasRead = storeIsFile && (records === null || records.readAtS !== null);
-        if (!newest && !wasRead) return null;
+        if (!newest && !storeIsFile) return null;
         const toS = Math.floor(now() / 1000);
         // A clock that was set back, or another one in the record: a run may begin after now.
         const fromS = Math.min(newest?.beganAtS ?? toS, toS);
