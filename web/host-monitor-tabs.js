@@ -78,12 +78,19 @@
   // The states in which what was read last is not the present (stateLine).
   const OLD_STATES = ["stale", "paused"];
 
+  // Is it known now who holds the cards? Not without a list, and not while what was read
+  // last is not the present: an empty list says "nobody" only when it is of now.
+  function knowsHolders(summary, { missedPolls = 0 } = {}) {
+    if (!summary || summary.holders === null) return false;
+    return !OLD_STATES.includes(data.stateLine(summary, { missedPolls }).kind);
+  }
+
   // Who has the cards, and the tab that has more of it; null: there is nothing to say it
   // of, or the server does not tell. A card counts as held when a listed holder has it.
   function cardsPart(summary, { missedPolls = 0 } = {}) {
     const gpus = cardsOf(summary);
     if (gpus.length === 0 || summary.holders === undefined) return null;
-    if (summary.holders === null || OLD_STATES.includes(data.stateLine(summary, { missedPolls }).kind)) {
+    if (!knowsHolders(summary, { missedPolls })) {
       return { text: "Who has the cards is not known", title: "", tab: "services" };
     }
     // In the order of their first card, whatever the order of the answer.
@@ -121,7 +128,7 @@
     return { clear: false, text: first.text, panel: first.panel ?? null, more: others.length };
   }
 
-  const HostMonitorTabs = { TABS, asksOf, cardLine, cardsPart, lookPart, tabOf, tabsFor };
+  const HostMonitorTabs = { TABS, asksOf, cardLine, cardsPart, knowsHolders, lookPart, tabOf, tabsFor };
 
   if (typeof window !== "undefined") {
     window.HostMonitorTabs = HostMonitorTabs;

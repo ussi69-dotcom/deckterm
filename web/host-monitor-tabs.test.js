@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import * as data from "./host-monitor-data";
-import { TABS, asksOf, cardLine, cardsPart, lookPart, tabOf, tabsFor } from "./host-monitor-tabs";
+import { TABS, asksOf, cardLine, cardsPart, knowsHolders, lookPart, tabOf, tabsFor } from "./host-monitor-tabs";
 
 const GIB = 1024 * 1024 * 1024;
 const AT_S = 1_800_000_000;
@@ -234,6 +234,18 @@ describe("who has the cards, on top", () => {
     expect(cardsPart(summary({ holders: list }), { missedPolls: 2 }).text).toMatch(/^1 of 4 cards held/);
     // A reader that is only told to stop may still read.
     expect(cardsPart(summary({ holders: list, quiet: true, quietState: "stopping" })).text).toMatch(/^1 of 4 cards held/);
+  });
+
+  test("the rule behind it: who holds the cards is known only of the present", () => {
+    const list = holders();
+    expect(knowsHolders(summary({ holders: list }), { missedPolls: 2 })).toBe(true);
+    // A server that never tells of them says nothing is unknown either.
+    expect(knowsHolders(summary())).toBe(true);
+    expect(knowsHolders(null)).toBe(false);
+    expect(knowsHolders(summary({ holders: null }))).toBe(false);
+    expect(knowsHolders(summary({ holders: list, quiet: true, quietState: "on" }))).toBe(false);
+    expect(knowsHolders(summary({ holders: list, stale: true }))).toBe(false);
+    expect(knowsHolders(summary({ holders: list }), { missedPolls: 3 })).toBe(false);
   });
 
   test("example data reads like any other: the mark beside it says what it is", () => {

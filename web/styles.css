@@ -6402,7 +6402,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* Runs of the range before, until the new ones are here. */
-.host-monitor-view[data-waiting-runs="true"] :is(.host-monitor-run-track, .host-monitor-earlier-table, .host-monitor-compare-models) {
+.host-monitor-view[data-waiting-runs="true"] :is(.host-monitor-run-track, .host-monitor-earlier-table, .host-monitor-compare-models, .host-monitor-overview-run) {
   opacity: 0.4;
 }
 
@@ -7139,8 +7139,11 @@ body.touch-input-mode .xterm .composition-view.active {
   flex-wrap: wrap;
 }
 
+/* A label may be one long word. */
 .host-monitor-overview-run-who {
+  min-width: 0;
   font-weight: var(--weight-strong);
+  overflow-wrap: anywhere;
 }
 
 .host-monitor-overview-run[data-state="ended"] .host-monitor-overview-run-who {

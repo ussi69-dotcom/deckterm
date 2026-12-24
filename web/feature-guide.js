@@ -133,7 +133,7 @@
     tasks:
       "Give an agent a job. It works in its own terminal (optionally its own git worktree), your checks run, and a second agent reviews the result.",
     monitor:
-      "Overview: how things are. Measuring: runs and their own records compare under Runs. Then Services, Cards and Server with Server health; the past is under Events.",
+      "Cards and server, now and over time: one tab per question.",
     compose:
       "Write a longer message here, then send it to the terminal in one piece. Add a photo and the agent gets its file path with your words.",
     users:

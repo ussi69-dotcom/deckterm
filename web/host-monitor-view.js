@@ -320,6 +320,12 @@
     // The lines of who uses the server and of its health that the last request asked
     // for; null: one that will have them all is still to be sent.
     let laterLinesAsked;
+    // What was asked for and has no answer yet: { rangeS, keys }, with keys null while it
+    // waits for the runs that name the engines; null: nothing is on its way.
+    let historyComing;
+    // All of this for each tab with charts that was left: what it had is drawn when it is
+    // shown again (keepHistory).
+    let keptHistories;
     // Counts the times the history was asked for: an older one that still waits
     // for the runs gives way.
     let historyTurn = 0;
@@ -398,16 +404,22 @@
     let enlarged;
     let shownState;
 
-    function reset() {
-      summary = null;
-      missed = 0;
-      seen = new Map();
+    function noHistory() {
       history = null;
       historyRangeS = null;
       historyKeys = [];
       historyFailed = false;
       historyAskedAtMs = -Infinity;
       laterLinesAsked = null;
+      historyComing = null;
+    }
+
+    function reset() {
+      summary = null;
+      missed = 0;
+      seen = new Map();
+      noHistory();
+      keptHistories = new Map();
       runs = null;
       runsRangeS = null;
       runsFailedRangeS = null;
@@ -539,7 +551,9 @@
       return seen.size !== before;
     }
 
-    const holderIds = () => (summary?.holders?.list ?? []).map(({ id }) => id).sort().join();
+    // null: it is not known who holds the cards, which is not nobody.
+    const holderIds = () =>
+      tabs.knowsHolders(summary, { missedPolls: missed }) ? (summary.holders?.list ?? []).map(({ id }) => id).sort().join() : null;
 
     // A list that is not known lists nobody.
     function noteHolders() {
@@ -547,10 +561,10 @@
       listedSince = new Map(list.map(({ id }) => [id, listedSince.get(id) ?? summariesTaken]));
     }
 
-    // The first tab tells of the present: when somebody came or went, a long range does
-    // not wait for its next turn.
+    // The first tab tells of the present: when somebody came or went, or it is not known
+    // any more or known again, a long range does not wait for its next turn.
     function runsBehind() {
-      return tab === "overview" && runs !== null && runsAskedOf !== holderIds() && runsDue();
+      return tab === "overview" && runsAskedRangeS !== null && runsAskedOf !== holderIds() && runsDue();
     }
 
     // The list must not say "still" of what is over: it is asked again at once.
@@ -574,21 +588,21 @@
       if (energyDue()) void askEnergy();
       const askingRuns = runsDue() ? askRuns() : null;
       if (!asks().history) {
-        leaveHistory();
+        drawWaiting();
         return;
       }
-      if (askingRuns) {
-        // The runs of a new range name the engines that are gone by now: with
-        // them known first, one request brings the lines of all.
-        if (readsEngines && isHere(data.ENGINE_PANEL.series) && runsRangeS !== rangeS) {
-          historyRequest.drop();
-          drawWaiting();
-          await askingRuns;
-          if (!ui || turn !== historyTurn) return;
-          if (isHidden()) {
-            historyAskedAtMs = -Infinity;
-            return;
-          }
+      // The runs of a new range name the engines that are gone by now: with
+      // them known first, one request brings the lines of all.
+      if (askingRuns && namesEngines() && runsRangeS !== rangeS) {
+        historyRequest.drop();
+        historyComing = { rangeS, keys: null };
+        drawWaiting();
+        await askingRuns;
+        if (!ui || turn !== historyTurn) return;
+        historyComing = null;
+        if (isHidden()) {
+          historyAskedAtMs = -Infinity;
+          return;
         }
       }
       const askedRangeS = rangeS;
@@ -598,12 +612,14 @@
         return;
       }
       laterLinesAsked = laterLines();
+      historyComing = { rangeS: askedRangeS, keys: askedKeys };
       const asking = historyRequest.send((signal) =>
         data.chunk(askedKeys).map((keys) => fetchHistory(keys, askedRangeS, { signal })),
       );
       drawWaiting();
       const answers = await asking;
       if (!answers || !ui) return;
+      historyComing = null;
       if (refused(answers)) return finish(REFUSED_TEXT);
       historyFailed = answers.some(({ ok, body }) => !ok || !Array.isArray(body?.t));
       if (historyFailed) {
@@ -654,6 +670,21 @@
       }
       drawRuns();
       waitForOldRuns();
+      if (namesEngines()) drawNamedLines();
+    }
+
+    // Does the shown tab have the lines of the engines that the runs name?
+    const namesEngines = () => readsEngines && isHere(data.ENGINE_PANEL.series);
+
+    // The runs can come behind the history, when the tab was chosen while they were on
+    // their way: a line that nobody has asked for yet is asked for now, not with the next
+    // turn of a long range.
+    function drawNamedLines() {
+      const keys = keysHere();
+      const { rangeS: comingRangeS, keys: coming } = historyComing ?? {};
+      if (comingRangeS === rangeS && (coming === null || keys.every((key) => coming.includes(key)))) return;
+      if (runsRangeS === rangeS && !isAnswered(keys)) void askHistory();
+      else drawHistory();
     }
 
     // By the same rules as the runs, also on a server without cards.
@@ -772,17 +803,27 @@
       return { t: [nowS - rangeS, nowS], stepS: 0, series: [] };
     }
 
-    // The shown tab has no chart: its parts get the ends of the range.
-    function leaveHistory() {
+    // Before another tab is shown: this one keeps what it has. An answer that is still on
+    // its way is given up, and asked for on the way back.
+    function keepHistory() {
+      const askedAtMs = historyComing === null ? historyAskedAtMs : -Infinity;
       historyRequest.drop();
-      historyFailed = false;
-      historyKeys = [];
-      dropHistory();
+      historyTurn += 1;
+      if (asks().history) keptHistories.set(tab, { history, historyRangeS, historyKeys, historyFailed, askedAtMs, laterLinesAsked });
+      noHistory();
+    }
+
+    // What the shown tab had when it was left; a tab without charts has nothing.
+    function takeHistory() {
+      const kept = keptHistories.get(tab);
+      if (!kept) return;
+      ({ history, historyRangeS, historyKeys, historyFailed, askedAtMs: historyAskedAtMs, laterLinesAsked } = kept);
     }
 
     // Its charts have no line to ask for, which is an answer.
     function answerNothing() {
       historyRequest.drop();
+      historyComing = null;
       historyFailed = false;
       historyKeys = [];
       history = { ...rangeEnds(), stepS: data.tierFor(rangeS, intervalMs()).stepS };
@@ -1455,7 +1496,7 @@
       ui.lineMark.setAttribute("aria-hidden", "true");
       ui.lineText = element("span", "line-text");
       ui.lineLook.append(ui.lineMark, ui.lineText);
-      ui.lineMore = button("line-more", "", () => showTab("events"));
+      ui.lineMore = button("line-more", "", openEvents);
       line.append(buildStatus(), buildQuiet(), ui.lineCards, ui.lineLook, ui.lineMore);
       return line;
     }
@@ -1502,7 +1543,7 @@
       const { running, look, server } = ui.overview;
       ui.moreGoing = button("overview-more-runs", "", () => showTab("measuring"));
       running.el.append(ui.moreGoing);
-      ui.allConcerns = button("overview-all", "", () => showTab("events"));
+      ui.allConcerns = button("overview-all", "", openEvents);
       look.el.append(ui.allConcerns);
       ui.serverLine = button("overview-server-line", "", () => showTab("server"));
       ui.serverMark = element("span", "look-mark");
@@ -1843,7 +1884,7 @@
           if (!ui.holders.hidden) return "";
           if (summary === null) return waiting;
           if (summary.holders === undefined) return "";
-          return summary.holders === null ? "Who holds the cards is not known now" : "No process is listed on the cards";
+          return tabs.knowsHolders(summary, { missedPolls: missed }) ? "No process is listed on the cards" : "Who holds the cards is not known now";
         },
         events: () => {
           if (!ui.look.hidden || !ui.events.hidden) return "";
@@ -1875,7 +1916,12 @@
       ui.look.dataset.clear = String(items.length === 0);
       write(ui.lookMark, items.length === 0 ? "✓" : WARNING_SIGN);
       write(ui.lookText, text);
-      const rows = arrange(ui.lookList, ui.looks, items.map(({ id }) => id), () => ({ el: element("li", "look-item"), open: null }));
+      const rows = arrange(ui.lookList, ui.looks, items.map(({ id }) => id), () => {
+        const row = { el: element("li", "look-item"), open: null };
+        // It takes the keyboard from a press that leads here (openEvents).
+        row.el.tabIndex = -1;
+        return row;
+      });
       items.forEach((item, at) => {
         const row = rows[at];
         const place = item.panel && placeOf(item.panel);
@@ -1891,11 +1937,22 @@
 
     // From a sentence to the part it is about, and the keyboard with it: to the
     // button of a chart's panel, else to the part itself. One that is not there now
-    // leaves it where it is.
+    // leaves it where it is, and the top of its tab is shown.
     function openPlace(series) {
       focusSeries(series);
+      if (!isHere(series)) return;
       const place = placeOf(series);
-      if (place && !place.hidden && isHere(series)) (ui.panels.get(series)?.enlarge ?? place).focus({ preventScroll: true });
+      if (!place || place.hidden) ui.view.scrollTop = 0;
+      else (ui.panels.get(series)?.enlarge ?? place).focus({ preventScroll: true });
+    }
+
+    // To the top of Events, and the keyboard to the first thing that needs a look, when
+    // there is one.
+    function openEvents() {
+      showTab("events");
+      ui.view.scrollTop = 0;
+      const [first] = ui.lookList.children;
+      if (first && !ui.look.hidden) (first.children[0] ?? first).focus({ preventScroll: true });
     }
 
     // Where something that needs a look leads: without a place to the list of all.
@@ -1905,7 +1962,7 @@
     }
 
     function openConcern(panel) {
-      if (panel === null || tabOfConcern(panel) !== tabs.tabOf(panel)) showTab("events");
+      if (panel === null || tabOfConcern(panel) !== tabs.tabOf(panel)) openEvents();
       else openPlace(panel);
     }
 
@@ -2330,7 +2387,10 @@
       const inCompare = [ui.compareToggle, ui.compare].some((part) => part.contains(held));
       const answer = shownRuns();
       const drawn = answer ? { ...runRange(answer), cards: typeof mode === "number" ? [mode] : cards() } : null;
-      ui.view.dataset.waitingRuns = String(answer !== null && runsRangeS !== rangeS);
+      const waiting = answer !== null && runsRangeS !== rangeS;
+      ui.view.dataset.waitingRuns = String(waiting);
+      // A tab without charts waits for the runs only.
+      if (!asks().history) ui.view.dataset.waiting = String(waiting && asks().runs);
       ui.runTexts.clear();
       drawBand(drawn && data.runBand(answer, drawn));
       drawEarlier(drawn ? data.runRows(answer, drawn) : [], {
@@ -3026,7 +3086,7 @@
     function drawWaiting() {
       drawControls();
       // Lines of another range stay, stepped back, until the new ones are here.
-      ui.view.dataset.waiting = String(historyRangeS !== null && historyRangeS !== rangeS);
+      if (asks().history) ui.view.dataset.waiting = String(historyRangeS !== null && historyRangeS !== rangeS);
       for (const entry of panelsHere()) drawNote(entry);
       drawEnergy();
       drawRuns();
@@ -3145,7 +3205,9 @@
       if (next === tab) return;
       const held = doc.activeElement;
       leavePointers();
+      keepHistory();
       tab = next;
+      takeHistory();
       calledSeries = null;
       calledTop = null;
       if (enlarged !== null) setEnlarged(null, { focus: false });
@@ -3165,21 +3227,34 @@
     }
 
     // When the chosen tab is not offered any more, the first one takes its place.
+    // One that goes does not take the keyboard along, and with other tabs before it the
+    // chosen one stays in sight.
     function offerTabs() {
-      if (offered().includes(tab)) drawTabs();
-      else show("overview");
+      const ids = offered();
+      if (!ids.includes(tab)) {
+        show("overview");
+        return;
+      }
+      const held = doc.activeElement;
+      const same = [...ui.tabButtons].every(([id, el]) => el.hidden !== ids.includes(id));
+      drawTabs();
+      keepKeyboard(held);
+      // Without a change the row stays where somebody scrolled it to.
+      if (!same) revealTab();
     }
 
     function fillTab() {
       drawHistory();
       // The first answer asks for the rest, and so does a page that is seen again.
       if (summary === null) return;
+      // What the tab had when it was left is still what it needs, and not due yet.
+      const holds = asks().history && historyRangeS === rangeS && keysHere().join() === historyKeys.join() && !historyDue();
       if (isHidden()) {
-        historyAskedAtMs = -Infinity;
+        if (!holds) historyAskedAtMs = -Infinity;
         return;
       }
       if (eventsBehind()) void askEvents();
-      if (!asks().history || !isAnswered(keysHere()) || historyDue()) {
+      if (!holds) {
         void askHistory();
         return;
       }
@@ -3187,9 +3262,11 @@
       if (runsDue()) void askRuns();
     }
 
-    // Nothing says that the pointer left a part that is hidden now.
+    // Nothing says that the pointer left a part that is hidden now, a chart as little as a
+    // row.
     function leavePointers() {
       setHighlight(null);
+      cursor = null;
       pointedHolder = null;
       hoveredRun = null;
       focusedRun = null;
@@ -3209,6 +3286,8 @@
       const to = { ArrowLeft: place - 1, ArrowRight: place + 1, Home: 0, End: last }[event.key];
       if (to === undefined) return;
       event.preventDefault();
+      // A key that is held down would ask for tab after tab.
+      if (event.repeat) return;
       show(ids[(to + ids.length) % ids.length]);
       focusTab();
     }

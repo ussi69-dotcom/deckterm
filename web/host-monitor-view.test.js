@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { createHostMonitorView } from "./host-monitor-view";
 
 const GIB = 1024 * 1024 * 1024;
@@ -2737,12 +2738,6 @@ describe("ranges and the cursor", () => {
     expect(one("time").textContent).toBe("Values now");
     chartOf("gpus.util").onCursor(START_MS / 1000 - 12, 0);
     expect(legend("gpus.temp")).toEqual(["1 °C", "1 °C"]);
-    // It is the same moment on the other tab with charts, whose charts move it too.
-    await show("server");
-    expect(legend("host.cpu")).toEqual(["1%"]);
-    chartOf("gpus.util").onCursor(null, null);
-    expect(legend("host.cpu")).toEqual(["1%"]);
-    await show("cards");
     expect(one("time").textContent).toMatch(/^\d\d:\d\d:\d\d$/);
     // The value now stays the value now.
     expect(panel("gpus.temp").find("host-monitor-panel-value")[0].textContent).toBe("Hottest 51 °C · GPU 1");
@@ -5278,6 +5273,21 @@ describe("the tabs", () => {
       expect([shown(page), prevented]).toEqual(["overview", false]);
     });
 
+    test("a key that is held down goes one tab on, not through all of them", async () => {
+      const page = telling();
+      await page.open();
+      tabButton(page, "overview").focus();
+      let prevented = 0;
+      const press = (repeat) => page.doc.activeElement.fire("keydown", { key: "ArrowRight", repeat, preventDefault: () => (prevented += 1) });
+      press(false);
+      press(true);
+      press(true);
+      await settle();
+      // Nor does the page scroll with it.
+      expect([shown(page), page.doc.activeElement.dataset.tab, prevented]).toEqual(["measuring", "measuring", 3]);
+      expect(page.state.asked).toEqual([]);
+    });
+
     test("a press chooses and has the keyboard; the choice stays for as long as the page lives", async () => {
       const page = telling();
       await page.open();
@@ -5413,6 +5423,88 @@ describe("the tabs", () => {
       expect(page.chartOf("host.cpu").inputs.at(-1).series[0].values).toEqual([1]);
     });
 
+    describe("the history of a tab that was left", () => {
+      const noteOf = (page) => page.panel("gpus.util").find("host-monitor-chart-note")[0];
+      const lines = (page) => page.chartOf("gpus.util").inputs.at(-1).series.map(({ values }) => values);
+      const oneDay = async (options) => {
+        const page = telling(options);
+        await page.open({ tab: "cards" });
+        await page.click(page.rangeButton("24 h"));
+        page.state.asked.length = 0;
+        return page;
+      };
+
+      test("is drawn on the way back, and asked for again only when it is due", async () => {
+        const page = await oneDay();
+        await page.advance(20_000);
+        for (const id of ["overview", "server", "measuring"]) {
+          await page.show(id);
+          await page.show("cards");
+          expect([id, noteOf(page).hidden, page.one("view").dataset.waiting, lines(page)]).toEqual([id, true, "false", [[1, 2, 3], [1, 2, 3]]]);
+        }
+        const ofCards = () => page.state.asked.filter(([, keys]) => keys[0] === "gpu.0.util").length;
+        expect(ofCards()).toBe(0);
+        // At the range's own pace, counted from the last time they were asked for.
+        await page.advance(35_000);
+        expect(ofCards()).toBe(0);
+        await page.advance(5000);
+        expect(ofCards()).toBe(1);
+        await page.show("overview");
+        await page.advance(65_000);
+        expect(ofCards()).toBe(1);
+        await page.show("cards");
+        expect(ofCards()).toBe(2);
+      });
+
+      test("is asked for at once when the range or the choice of cards is another one", async () => {
+        const page = await oneDay();
+        await page.show("measuring");
+        await page.click(page.rangeButton("7 d"));
+        expect(page.state.asked).toEqual([]);
+        let release;
+        await page.show("cards");
+        expect(page.state.asked).toEqual([[604_800, cardKeys(0, 1)]]);
+        await page.show("measuring");
+        page.one("mode").value = "1";
+        page.one("mode").fire("change");
+        await settle();
+        await page.show("cards");
+        expect(page.state.asked).toEqual([[604_800, cardKeys(0, 1)], [604_800, cardKeys(1)]]);
+
+        // Until the new one is here the old lines step back.
+        const slow = await oneDay({ history: (keys, rangeS) => (rangeS === 604_800 ? new Promise((resolve) => (release = () => resolve(reply(200, { t: [1, 2], stepS: 6, series: keys.map((key) => ({ key, avg: [7, 8] })) })))) : reply(200, { t: [1, 2, 3], stepS: 6, series: keys.map((key) => ({ key, avg: [1, 2, 3] })) })) });
+        await slow.show("measuring");
+        await slow.click(slow.rangeButton("7 d"));
+        await slow.show("cards");
+        expect([slow.one("view").dataset.waiting, lines(slow)[0]]).toEqual(["true", [1, 2, 3]]);
+        release();
+        await settle();
+        expect([slow.one("view").dataset.waiting, lines(slow)[0]]).toEqual(["false", [7, 8]]);
+      });
+
+      test("one that was still on its way is asked for again", async () => {
+        const page = telling({ history: (keys, _rangeS, count) => (count === 1 ? new Promise(() => {}) : reply(200, { t: [1], stepS: 6, series: keys.map((key) => ({ key, avg: [1] })) })) });
+        await page.open({ tab: "cards" });
+        await page.show("overview");
+        expect(page.state.asked.length).toBe(1);
+        await page.show("cards");
+        expect([page.state.asked.length, lines(page)]).toEqual([2, [[1], [1]]]);
+      });
+
+      test("a hidden page asks for nothing on the way back, and only for what is due when it is seen again", async () => {
+        const page = await oneDay();
+        await page.show("overview");
+        page.state.hidden = true;
+        await page.show("cards");
+        page.state.hidden = false;
+        page.view.wake();
+        await settle();
+        expect(page.state.asked).toEqual([]);
+        await page.advance(60_000);
+        expect(page.state.asked.length).toBe(1);
+      });
+    });
+
     test("the range is one for all tabs, and Measuring draws it without any history", async () => {
       const page = telling({ runs: [run("c:one"), over("c:two", { cards: [1] })] });
       await page.open({ tab: "measuring" });
@@ -5443,6 +5535,78 @@ describe("the tabs", () => {
       release(runsReply(3600, []));
       await settle();
       expect([page.all("run-segment").length, page.one("view").dataset.waitingRuns, page.one("runs-message").textContent]).toEqual([0, "false", "No run in this range"]);
+    });
+
+    test("a tab without a history waits as long as the runs of the new range do", async () => {
+      const waits = (page) => [page.one("view").dataset.waiting, page.one("view").dataset.waitingRuns];
+      for (const id of ["measuring", "overview"]) {
+        let release;
+        const page = telling({ runs: (rangeS) => (rangeS === 900 ? runsReply(rangeS, [run("c:one")]) : new Promise((resolve) => (release = resolve))) });
+        await page.open({ tab: "measuring" });
+        expect([id, waits(page)]).toEqual([id, ["false", "false"]]);
+        await page.click(page.rangeButton("1 h"));
+        await page.show(id);
+        expect([id, waits(page)]).toEqual([id, ["true", "true"]]);
+        // What happened waits by itself.
+        await page.show("events");
+        expect(page.one("view").dataset.waiting).toBe("false");
+        await page.show(id);
+        release(runsReply(3600, []));
+        await settle();
+        expect([id, waits(page)]).toEqual([id, ["false", "false"]]);
+      }
+    });
+
+    describe("the engines' chart, chosen while the runs of a new range are on their way", () => {
+      const note = (page) => page.panel(ENGINE).find("host-monitor-chart-note")[0];
+      const MONTH_S = 30 * 86_400;
+      const pressed = async (answers, overrides = {}) => {
+        let release;
+        const page = telling({
+          summaries: [reply(200, full({ holders: { atMs: START_MS, list: [] }, engines: [], ...overrides }))],
+          runs: (rangeS, count) => (rangeS === 900 ? runsReply(rangeS, []) : count > 2 ? answers : new Promise((resolve) => (release = resolve))),
+        });
+        await page.open({ tab: "measuring" });
+        await page.click(page.rangeButton("30 d"));
+        await page.show("services");
+        expect(note(page).textContent).toBe(overrides.engines ? "" : "Loading");
+        return { page, release };
+      };
+
+      test("asks for the engines that the runs name as soon as they are there", async () => {
+        const gone = runsReply(MONTH_S, [over("c:old", { enginePort: 9000 })]);
+        const { page, release } = await pressed(gone);
+        expect(page.state.asked).toEqual([]);
+        release(gone);
+        await settle();
+        expect(page.state.asked).toEqual([[MONTH_S, ["engine.9000.out"]]]);
+        expect([note(page).hidden, page.chartOf(ENGINE).inputs.at(-1).series.length]).toEqual([true, 1]);
+        await page.advance(30_000);
+        expect(page.state.asked.length).toBe(1);
+      });
+
+      test("without one it says so, and nothing is asked twice", async () => {
+        const none = runsReply(MONTH_S, []);
+        const { page, release } = await pressed(none);
+        release(none);
+        await settle();
+        expect([page.state.asked, note(page).textContent]).toEqual([[], "No engine reported in this range"]);
+        // One that runs now is asked for before; the runs name no other.
+        const live = await pressed(none, { holders: { atMs: START_MS, list: [holder()] }, engines: [engine] });
+        live.release(none);
+        await settle();
+        expect(live.page.state.asked).toEqual([[MONTH_S, ["engine.8000.out"]]]);
+      });
+
+      test("runs that could not be read at first bring it with the next try", async () => {
+        const gone = runsReply(MONTH_S, [over("c:old", { enginePort: 9000 })]);
+        const { page, release } = await pressed(gone);
+        release(reply(500, {}));
+        await settle();
+        expect(page.state.asked).toEqual([]);
+        await page.advance(15_000);
+        expect([page.state.asked, note(page).hidden]).toEqual([[[MONTH_S, ["engine.9000.out"]]], true]);
+      });
     });
 
     test("no engine to ask for: no request, and the panel says so", async () => {
@@ -5568,6 +5732,49 @@ describe("the tabs", () => {
       await page.advance(5000);
       expect([shown(page), offered(page)]).toEqual(["server", IDS.filter((id) => id !== "services")]);
     });
+
+    test("one that goes with the keyboard on it gives it to the chosen tab", async () => {
+      const page = telling({ summaries: [reply(200, full()), reply(200, full({ holders: undefined, engines: undefined }))] });
+      await page.open({ tab: "server" });
+      // As a press does before it is released.
+      tabButton(page, "services").focus();
+      await page.advance(5000);
+      expect([shown(page), page.doc.activeElement === tabButton(page, "server")]).toEqual(["server", true]);
+      // Also when it is the runs' answer that takes it away.
+      const older = telling({ runs: (rangeS, count) => (count === 1 ? runsReply(rangeS, [run("c:one")]) : reply(404, {})) });
+      await older.open({ tab: "cards" });
+      tabButton(older, "measuring").focus();
+      await older.advance(15_000);
+      expect([offered(older).includes("measuring"), shown(older), older.doc.activeElement === tabButton(older, "cards")]).toEqual([false, "cards", true]);
+    });
+
+    test("one that comes before the chosen one leaves that in sight, and a row somebody moved stays", async () => {
+      const without = reply(200, full({ holders: undefined, engines: undefined }));
+      const page = telling({ summaries: [without, reply(200, full())] });
+      await page.open({ tab: "events" });
+      const list = page.one("tabs");
+      list.scrollLeft = 0;
+      list.rect = { left: 0, right: 200 };
+      tabButton(page, "events").rect = { left: 230, right: 300 };
+      await page.advance(5000);
+      expect([offered(page).includes("services"), list.scrollLeft]).toEqual([true, 100]);
+      list.scrollLeft = 20;
+      await page.advance(5000);
+      expect(list.scrollLeft).toBe(20);
+    });
+  });
+
+  test("a change of tab ends the cursor of the chart the pointer still rests on", async () => {
+    const page = telling();
+    await page.open({ tab: "cards" });
+    const legend = (series) => page.panel(series).find("host-monitor-legend-value").map((el) => el.textContent);
+    page.chartOf("gpus.util").onCursor(NOW_S - 12, 0);
+    expect([page.one("time").textContent === "Values now", legend("gpus.temp")]).toEqual([false, ["1 °C", "1 °C"]]);
+    for (const [id, series, values] of [["server", "host.cpu", ["3%"]], ["cards", "gpus.temp", ["3 °C", "3 °C"]]]) {
+      tabButton(page, page.one("view").dataset.tab).fire("keydown", { key: id === "server" ? "ArrowRight" : "ArrowLeft" });
+      await settle();
+      expect([shown(page), page.one("time").textContent, page.one("view").dataset.cursor, legend(series)]).toEqual([id, "Values now", "false", values]);
+    }
   });
 
   test("an enlarged chart ends with a change of tab", async () => {
@@ -5602,7 +5809,12 @@ describe("the tabs", () => {
     for (const id of ["overview", "measuring", "services", "events"]) expect([id, await words(waiting, id)]).toEqual([id, "Loading"]);
     const summary = (overrides) => ({ summaries: [reply(200, full(overrides))] });
     expect(await words(summary({ holders: null }), "services")).toBe("Who holds the cards is not known now");
-    expect(await words(summary({ holders: { atMs: START_MS, list: [] } }), "services")).toBe("No process is listed on the cards");
+    const nobody = { atMs: START_MS, list: [] };
+    expect(await words(summary({ holders: nobody }), "services")).toBe("No process is listed on the cards");
+    // A list that is old says nothing of now.
+    for (const old of [{ stale: true }, { quiet: true, quietState: "on" }]) {
+      expect(await words(summary({ holders: nobody, ...old }), "services")).toBe("Who holds the cards is not known now");
+    }
     expect(await words(summary({ provider: "none", gpus: [] }), "measuring")).toBe("Runs are read with the cards, and no card is known here");
     expect(await words({ ...summary({ watch: undefined }), events: null }, "events")).toBe("This server does not tell what happened");
     for (const id of ["overview", "measuring", "services", "events"]) expect([id, await words({}, id)]).toEqual([id, null]);
@@ -5662,6 +5874,39 @@ describe("the tabs", () => {
         await other.open();
         await other.click(part(other, "look"));
         expect(shown(other)).toBe("events");
+      }
+    });
+
+    test("a press goes to its place also on the tab that is shown already", async () => {
+      const lost = full({ watch: watch(...three) });
+      const page = telling({ summaries: [reply(200, lost)] });
+      await page.open({ tab: "events" });
+      const view = page.one("view");
+      const press = async (el) => {
+        view.scrollTop = 300;
+        el.focus();
+        await page.click(el);
+        return [shown(page), view.scrollTop];
+      };
+      // The first is about a disk this server tells nothing of: its sentence is text.
+      expect(await press(part(page, "more"))).toEqual(["events", 0]);
+      expect(page.doc.activeElement).toBe(page.all("look-item")[0]);
+      const hot = telling({ summaries: [reply(200, full({ watch: watch(three[1], three[2]) }))] });
+      for (const id of ["events", "overview"]) {
+        await hot.open({ tab: id });
+        part(hot, "more").focus();
+        await hot.click(part(hot, "more"));
+        expect([id, shown(hot), hot.doc.activeElement === hot.all("look-open")[0]]).toEqual([id, "events", true]);
+      }
+
+      // With nothing to look at, and nobody on the cards, the tab's top is the place.
+      const calm = telling({ summaries: [reply(200, full({ holders: { atMs: START_MS, list: [] }, quiet: true, quietState: "on" }))] });
+      for (const [id, name] of [["events", "look"], ["services", "cards"]]) {
+        await calm.open({ tab: id });
+        calm.one("view").scrollTop = 300;
+        part(calm, name).focus();
+        await calm.click(part(calm, name));
+        expect([id, shown(calm), calm.one("view").scrollTop, calm.doc.activeElement === part(calm, name)]).toEqual([id, id, 0, true]);
       }
     });
 
@@ -5800,6 +6045,56 @@ describe("the tabs", () => {
       expect([saying(old, "running"), rows(old, "run").length]).toEqual([["Runs are not known now"], 0]);
     });
 
+    describe("while it is not known who holds the cards", () => {
+      const nobody = (overrides = {}) => reply(200, full({ holders: { atMs: START_MS, list: [] }, ...overrides }));
+      const resting = reply(200, paused({ holders: null, engines: null, health, watch: watch() }));
+      const month = async (...summaries) => {
+        const page = telling({ summaries: [nobody(), ...summaries], runs: [] });
+        await page.open({ tab: "measuring" });
+        await page.click(page.rangeButton("30 d"));
+        await page.show("overview");
+        expect(saying(page, "running")).toEqual(["No run is going on"]);
+        return page;
+      };
+
+      test("no answer of before says that no run goes on", async () => {
+        for (const later of [resting, nobody({ holders: null }), nobody({ stale: true }), nobody({ quiet: true, quietState: "on" })]) {
+          const page = await month(later);
+          await page.advance(5000);
+          expect([saying(page, "running"), rows(page, "run")]).toEqual([["Runs are not known now"], []]);
+        }
+        const silent = await month(reply(500, {}));
+        await silent.advance(15_000);
+        expect(saying(silent, "running")).toEqual(["Runs are not known now"]);
+      });
+
+      test("a pause and its end ask for the runs again", async () => {
+        const page = await month(resting, resting, resting, resting, nobody());
+        const before = page.state.askedRuns.length;
+        await page.advance(15_000);
+        expect(page.state.askedRuns.length - before).toBe(1);
+        await page.advance(10_000);
+        expect([page.state.askedRuns.length - before, saying(page, "running")]).toEqual([1, ["No run is going on"]]);
+        await page.advance(5000);
+        expect(page.state.askedRuns.length - before).toBe(2);
+        await page.advance(60_000);
+        expect(page.state.askedRuns.length - before).toBe(2);
+      });
+    });
+
+    test("after a first request that failed, somebody who came is asked for once 15 seconds have passed", async () => {
+      const nobody = reply(200, full({ holders: { atMs: START_MS, list: [] } }));
+      const page = telling({
+        summaries: [nobody, nobody, reply(200, full())],
+        runs: (rangeS, count) => (count === 1 ? reply(500, {}) : runsReply(rangeS, [run("c:one")])),
+      });
+      await page.open();
+      await page.advance(10_000);
+      expect([page.state.askedRuns.length, saying(page, "running")]).toEqual([1, ["Runs are not known now"]]);
+      await page.advance(5000);
+      expect([page.state.askedRuns.length, rows(page, "run").length]).toEqual([2, 1]);
+    });
+
     test("a row that goes does not take the keyboard along", async () => {
       const page = telling({ runs: (rangeS, count) => runsReply(rangeS, count === 1 ? [run("c:one")] : []) });
       await page.open();
@@ -5863,4 +6158,23 @@ describe("the tabs", () => {
       for (const name of ["chart", "panel", "holders-table", "earlier-table", "holder-setting"]) expect([name, overview.find("host-monitor-" + name)]).toEqual([name, []]);
     });
   });
+});
+
+// The window around the view gives the keyboard to its first control: not to a tab that
+// is not the chosen one, which the Tab key passes by.
+test("the first control of a panel is one the Tab key stops at", () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const start = app.indexOf("\n  focusFirstPanelControl(");
+  const source = app.slice(start + 1, app.indexOf("\n  }\n", start) + 4);
+  const { focusFirstPanelControl } = new Function(`return ({${source}});`)();
+  const focused = [];
+  const control = (name, { tabIndex = 0, hidden = false, boxes = 1 } = {}) => ({
+    tabIndex, hidden, getClientRects: () => ({ length: boxes }), focus: () => focused.push(name),
+  });
+  const first = (...controls) => focusFirstPanelControl({ querySelectorAll: () => controls });
+  first(control("Overview", { tabIndex: -1 }), control("Services", { hidden: true }), control("Server", { boxes: 0 }), control("Cards"), control("range"));
+  expect(focused).toEqual(["Cards"]);
+  first(control("Overview", { tabIndex: -1 }));
+  first();
+  expect(focused).toEqual(["Cards"]);
 });

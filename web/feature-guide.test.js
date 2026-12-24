@@ -206,15 +206,12 @@ test("the Monitor has its lines, and What's what leaves out what is not offered"
   expect(text).toMatch(/GPU/);
   expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
   expect(describePaletteAction("open-monitor")).toBe(text);
-  // The panels that are named say what is found there.
-  expect(PANEL_INTROS.monitor).toMatch(/runs and their own records compare under Runs/);
-  expect(PANEL_INTROS.monitor).toMatch(/under Events/);
-  expect(PANEL_INTROS.monitor).toMatch(/Server health/);
   expect(text).toMatch(/health/);
-  // Both lines name the tabs, in their order.
-  for (const line of [text, PANEL_INTROS.monitor]) {
-    expect(line).toMatch(/Overview.*Measuring.*Services.*Cards.*Server.*Events/);
-  }
+  // It names the tabs, in their order; the panel shows them, and on a phone its line has
+  // to leave the room to them.
+  expect(text).toMatch(/Overview.*Measuring.*Services.*Cards.*Server.*Events/);
+  expect(PANEL_INTROS.monitor).toMatch(/one tab per question/);
+  expect(PANEL_INTROS.monitor.length).toBeLessThanOrEqual(70);
   const titles = (options) => buildWhatsWhat(KEYBOARD_SHORTCUTS, options).map((row) => row.title);
   expect(titles()).toContain("Monitor");
   expect(titles({ hidden: ["monitor"] })).toEqual(titles().filter((title) => title !== "Monitor"));

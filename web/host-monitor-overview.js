@@ -20,7 +20,7 @@
   }
 
   const data = resolveData();
-  const { cardLine, tabOf } = resolveTabs();
+  const { cardLine, knowsHolders, tabOf } = resolveTabs();
 
   const HEADINGS = {
     cards: "On the cards now",
@@ -58,9 +58,10 @@
 
   // The runs that go on, those that began last first, by the answer's own time; last:
   // the one that ended last, said only when none goes on. While nobody reads who holds
-  // the cards it is not known whether any does. id: the run's key in the band.
-  function runningNow(answer, rangeS) {
-    if (!answer) return { known: false };
+  // the cards it is not known whether any does; the summary may know that before the
+  // answer does. id: the run's key in the band.
+  function runningNow(summary, answer, { missedPolls, rangeS }) {
+    if (!answer || !knowsHolders(summary, { missedPolls })) return { known: false };
     const range = { fromS: answer.fromS, toS: answer.toS, rangeS };
     if (data.unreadStretches(answer, range).some(({ toS }) => toS === range.toS)) return { known: false };
     const going = answer.runs
@@ -91,14 +92,20 @@
     return { known: line !== null, items: items.slice(0, MOST_CONCERNS), more: Math.max(0, items.length - MOST_CONCERNS) };
   }
 
+  // Did the page get no answer for a while? Only that is asked of a summary without cards.
+  const unanswered = (missedPolls) => data.stateLine({ enabled: true, provider: "none" }, { missedPolls }).kind !== "none";
+
   // One sentence. What needs a look on the Server tab comes first: a full disk is told
   // also where the server's health is not read. Healthy is said only when both are known.
-  function serverNow(summary, line) {
+  // Without the field the server does not tell its health at all; null is one that is
+  // switched off or could not be read, and the page cannot tell which.
+  function serverNow(summary, line, { missedPolls }) {
     const count = (line?.items ?? []).filter(({ panel }) => tabOf(panel) === "server").length;
     if (count > 0) {
       return { state: "look", text: count === 1 ? "1 thing on the server needs a look" : `${count} things on the server need a look` };
     }
-    if (summary && !summary.health) return { state: "unread", text: "The server's health is not read here" };
+    if (summary && summary.health === undefined) return { state: "unread", text: "The server's health is not read here" };
+    if (summary && summary.health === null && !unanswered(missedPolls)) return { state: "unread", text: "The server's health is not known" };
     if (!line) return { state: "unread", text: "The server's health is not known now" };
     return { state: "fine", text: "The server reads healthy" };
   }
@@ -110,9 +117,9 @@
     const line = data.watchLine(summary, { missedPolls });
     return {
       cards: cardRows(summary, { missedPolls, lost }),
-      running: runningNow(runs, rangeS),
+      running: runningNow(summary, runs, { missedPolls, rangeS }),
       look: lookNow(line),
-      server: serverNow(summary, line),
+      server: serverNow(summary, line, { missedPolls }),
     };
   }
 

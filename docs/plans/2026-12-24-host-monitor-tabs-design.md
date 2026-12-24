@@ -31,13 +31,16 @@ stands on Server, with its heading.
 
 **Which tabs there are.** Overview, Server and Events always. Cards when the server has a card or a provider that may still find one.
 Services when the server tells of holders or engines, also when it says that they are not known. Measuring when it answers for its
-runs. Before the first summary all are offered. When the chosen tab goes, Overview takes its place.
+runs. Before the first summary all are offered. When the chosen tab goes, Overview takes its place. A tab that goes with the
+keyboard on it gives it to the chosen one, and one that comes to stand before the chosen one leaves that in sight.
 
 **Which one is shown.** The Monitor opens on Overview. The tab chosen last is kept while the page lives; it is no setting and is not
 stored. Whatever leads to a part (a figure in the toolbar, a sentence of what needs a look, a row of the Overview) shows the tab
-of that part first, then goes to it with the keyboard's focus as before.
+of that part first, then goes to it with the keyboard's focus as before, also when that tab is the shown one already. A place that is not there
+now leads to the top of its tab.
 
-**One state for all tabs.** The range, the choice of cards and the cursor are the same everywhere. The range's control is on every
+**One state for all tabs.** The range and the choice of cards are the same everywhere. The cursor of the charts ends with a change of
+tab: the tab that is shown then says the values of now. The range's control is on every
 tab but Overview, the choice of cards on Measuring, Cards and Server (the band's lanes, the charts and the energy follow it), the resolution and the time under the cursor on
 the tabs that ask for history. A choice of one card also leaves only its lane in the band on Measuring.
 An enlarged chart stays inside its tab, and a change of tab ends it.
@@ -55,13 +58,22 @@ Every tab asks for the summary. Beside it:
 | Server | the server's lines | yes | no | yes |
 | Events | no | no | yes | no |
 
-Showing a tab asks at once for what it needs and what is due. Leaving one causes no request. An answer that comes for a part that is
-hidden by then may be drawn or dropped; it is not asked for again because of that. A tab without history still has the two ends of the
-range for its parts. In a long range, whose runs are asked for every minute or more rarely, Overview asks for them again as soon as the
-list of holders is another one, at most every 15 seconds.
+Showing a tab asks at once for what it needs and what is due. Leaving one causes no request. A key that is held down on the row of tabs
+moves by one tab only.
 
-A tab none of whose parts is there says why in one line: nobody is listed on the cards, who holds them is not known, the server has no
-card to read runs with, or it does not tell what happened.
+Each tab with charts keeps its history when it is left. On the way back that is drawn, and asked for again only when it is due at the
+range's own pace, or when the range, the choice of cards or the lines are other ones by then; lines of another range step back until the
+new ones are here. An answer that is still on its way when the tab is left is given up, and asked for on the way back.
+
+A tab without history waits for the runs alone: after a new range the band, the lists and the rows of "Running now" of the one before
+step back until the runs of the new one are here. In a long range, whose runs are asked for every minute or more rarely, Overview asks for
+them again as soon as the list of holders is another one, or is not known any more or known again, at most every 15 seconds.
+
+The engines' lines on Services depend on the runs, which name the engines that are gone. When the runs come after the tab was shown and
+name one that was not asked for, its line is asked for at once.
+
+A tab none of whose parts is there says why in one line: nobody is listed on the cards, who holds them is not known (no list, an old
+one, or a paused reader), the server has no card to read runs with, or it does not tell what happened.
 
 All parts are built once and the panels of the other tabs are hidden. A chart that was built while hidden has no width, so the charts
 of a tab are resized when it is shown, before they are drawn.
@@ -79,8 +91,8 @@ It stays in view with the tabs below it, on every tab. In this order:
    - "2 of 4 cards in use, no process listed" when that is all there is;
    - "Who has the cards is not known" when the list is not known, the reader is paused, or the figures are old.
    Nothing is said when the server has no card or does not tell of holders.
-3. **What needs a look**: the first sentence, which leads to its place, and "+2 more", which leads to Events. With nothing to look at,
-   "Nothing needs a look". Nothing is said when it is not known.
+3. **What needs a look**: the first sentence, which leads to its place, and "+2 more", which leads to the top of Events and puts the
+   keyboard on the first sentence there. With nothing to look at, "Nothing needs a look". Nothing is said when it is not known.
 
 Until when somebody has the cards is not known to the page, so it is neither shown nor guessed.
 
@@ -97,13 +109,15 @@ where the rest is.
 2. **Running now**: at most four runs that go on, those that began last first, with their label or engine, model, cards, beginning and
    length, then "and 2 more". A press selects the run on Measuring; a choice of one card that would hide its lane ends with it.
    With none: "No run is going on" and when the last run ended. While there is no answer for the runs, the
-   answer is too old, or nobody reads who holds the cards: "Runs are not known now".
+   answer is too old, or nobody reads who holds the cards: "Runs are not known now". That is said as soon as the summary has no list of
+   holders, or is old or paused, whatever the last answer for the runs said.
 3. **Needs a look**: at most three sentences, then "All 7", which leads to Events. "Nothing needs a look" is said only when the
    server says so, else "What needs a look is not known now".
 4. **This server**: one sentence. "1 thing on the server needs a look" counts what holds now and has its place on the Server tab,
    and comes first: a full disk is told also where the server's health is not read. "The server reads healthy" needs both, a health that
-   is read and an answer for what needs a look. "The server's health is not read here" where the server does not tell its health, "The
-   server's health is not known now" when the page got no answer for a while.
+   is read and an answer for what needs a look. "The server's health is not read here" only where the server's answer has no field
+   for it, "The server's health is not known" where that field is empty (it is switched off, or there is no fresh reading: the page cannot
+   tell which), and "The server's health is not known now" when the page got no answer for a while, or none for what needs a look.
 
 A figure that is not known reads "n/a", never 0 and never the value of a neighbour. On a server without cards the first two sections are
 not there, and on one that does not answer for its runs the second is not. Before the first summary there is one line in place of all.
@@ -115,7 +129,8 @@ Two files, tested without a page. Both take every text and rule that exists from
 - **`web/host-monitor-tabs.js`** (`HostMonitorTabs`): `TABS`; `tabsFor(summary, { tellsRuns })`, the ids that are offered;
   `tabOf(place)`, the tab of a panel's series or of a named place, or null; `asksOf(tab)`; `cardsPart(summary, { missedPolls })` and
   `lookPart(summary, { missedPolls })`, the two parts of the line; `cardLine(summary, gpu, { missedPolls })`, a tile's line of who
-  holds the card.
+  holds the card; `knowsHolders(summary, { missedPolls })`, whether it is known now who holds the cards, the one rule for the line,
+  "Running now" and Services.
 - **`web/host-monitor-overview.js`** (`HostMonitorOverview`): `HEADINGS` and `overview(summary, runs, { missedPolls, nowMs, rangeS, lost })` with
   `cards`, `running`, `look` and `server`. `lost` are the cards that were seen before and are not in the reading, each
   `{ gpu, note }` with what its tile says of that. `runs` is null once the view no longer trusts what the answer says of the present, and
@@ -150,8 +165,8 @@ line on top may take more than one row.
 
 - The line knows only the cards of the newest reading. A card that is missing from it keeps its tile on Cards and its row on Overview; in
   the line it is told by what needs a look, once that holds.
-- The moment under a chart's cursor is still drawn across the band, and a card that is pointed at still marks its holders' rows, but these
-  stand on different tabs now and are not seen together.
+- The moment under a chart's cursor was drawn across the band, and a card that is pointed at marks its holders' rows. These stand on
+  different tabs now, and a change of tab ends both, so neither is seen any more.
 - "No run is going on" is said of the recorded runs. A card can read busy with no process listed at the same time; the line and
   the card's own row say that.
 - The runs are asked for more rarely than the summary, so for some seconds a new holder can stand on a card and not yet under
@@ -173,4 +188,6 @@ No test reads the machine it runs on.
 - The Overview for the same summaries: no, one and six runs that go on, only runs that ended, an end nobody saw, runs from their record
   alone, runs not known; no, three and seven things that need a look; a server that is healthy, that has something to look at, and whose
   health is not read or not known.
+- The page: what each tab asks for, a tab that was left and shown again, a new range on a tab without history, runs that come after
+  Services was shown, a tab that comes or goes, a press that leads to the tab that is shown, and a pause while nobody is on the cards.
 - The page loads both files after the data and before the view.

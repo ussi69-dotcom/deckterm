@@ -11006,7 +11006,7 @@ class TerminalManager {
       panel?.querySelectorAll?.(
         'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
       ) || [],
-    ).find((el) => !el.hidden && el.getClientRects().length > 0);
+    ).find((el) => !el.hidden && el.tabIndex >= 0 && el.getClientRects().length > 0);
     first?.focus({ preventScroll: true });
   }
 

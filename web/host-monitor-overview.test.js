@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { HEADINGS, overview } from "./host-monitor-overview";
 
 const GIB = 1024 * 1024 * 1024;
@@ -187,6 +188,19 @@ describe("running now", () => {
     expect(running([run()], { unknown: [{ fromS: at(14, 20), toS: at(14, 21) }] }).rows).toHaveLength(1);
   });
 
+  test("not known while the summary cannot say who holds the cards, whatever the answer said", () => {
+    const told = (overrides, options) => [[], [run()], [ended()]].map((runs) => of(summary(overrides), answer(runs), options).running.known);
+    const unknown = [false, false, false];
+    expect(told({ holders: null })).toEqual(unknown);
+    expect(told({ holders: holders(), quiet: true, quietState: "on" })).toEqual(unknown);
+    expect(told({ holders: holders(), stale: true })).toEqual(unknown);
+    expect(told({ holders: holders() }, { missedPolls: 3 })).toEqual(unknown);
+    expect(of(summary({ holders: null }), answer([ended()])).running).toEqual({ known: false });
+    // One request without an answer, or a reader that may still read, makes nothing old.
+    expect(told({ holders: holders() }, { missedPolls: 2 })).toEqual([true, true, true]);
+    expect(told({ holders: holders(), quiet: true, quietState: "stopping" })).toEqual([true, true, true]);
+  });
+
   test("none, and no run in the range at all", () => {
     expect(running([])).toEqual({ known: true, rows: [], more: 0, last: null });
   });
@@ -295,13 +309,35 @@ describe("this server", () => {
 
   test("without its health nothing is called healthy, and a full disk is still told", () => {
     expect(server({ health: undefined })).toEqual(UNREAD);
-    expect(server({ health: null })).toEqual(UNREAD);
+    // Switched off, or not read just now: the field does not say which.
+    expect(server({ health: null })).toEqual({ state: "unread", text: "The server's health is not known" });
+    expect(server({ health: null, watch: undefined }).text).toBe("The server's health is not known");
     expect(server({ health: null, watch: watch(full) }).text).toBe("1 thing on the server needs a look");
   });
 
   test("nor when it is not known what needs a look", () => {
     const NOT_NOW = { state: "unread", text: "The server's health is not known now" };
     expect(server({}, { missedPolls: 3 })).toEqual(NOT_NOW);
+    expect(server({ health: null }, { missedPolls: 3 })).toEqual(NOT_NOW);
     expect(server({ watch: null })).toEqual(NOT_NOW);
+  });
+});
+
+describe("the style sheet", () => {
+  const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  const bodyOf = (selector) => {
+    const start = css.indexOf(`\n${selector} {`);
+    return start === -1 ? "" : css.slice(start, css.indexOf("}", start));
+  };
+
+  test("a long name of one word breaks inside its row", () => {
+    const body = bodyOf(".host-monitor-overview-run-who");
+    expect(body).toContain("min-width: 0;");
+    expect(body).toContain("overflow-wrap: anywhere;");
+  });
+
+  test("the runs of the range before step back here as in the band", () => {
+    const [, parts] = css.match(/\n\.host-monitor-view\[data-waiting-runs="true"\] :is\(([^)]*)\) \{\s*opacity: 0\.4;/);
+    expect(parts.split(", ")).toContain(".host-monitor-overview-run");
   });
 });
