@@ -1538,3 +1538,107 @@ test("sessionErrorText: a refusal reads as a sentence, a bare HTTP failure witho
   expect(sessionErrorText("request_failed_403")).toBe("Could not load or end the session. Try again.");
   expect(sessionErrorText("terminal_session_not_found")).toContain("Reload the page");
 });
+
+// End in the Sessions list: what the panel says when the server could not
+// prove the stop, and when another view keeps the session.
+function sessionsPanel(answers) {
+  const queue = [...answers];
+  const { calls, fetchImpl } = routedFetch({
+    "GET /api/admin/sessions": { body: { sessions: [memberSession] } },
+    "DELETE /api/terminals/term_member": () => queue.shift(),
+  });
+  const toasts = [];
+  const controller = new UsersAdminController({
+    document: fakeDocument(),
+    fetchImpl,
+    currentUser: owner,
+    toast: { show: (t) => toasts.push(t) },
+  });
+  let shown = null;
+  controller.sessionsEl = {
+    replaceChildren: (node) => {
+      shown = node;
+    },
+    querySelector: () => null,
+  };
+  controller.sessions = [memberSession];
+  const alerts = () =>
+    shown.all().filter((n) => n.getAttribute?.("role") === "alert").map((n) => n.textContent);
+  const endButtons = () =>
+    shown.all().filter((n) => n.dataset?.sessionAction === "end" && !n.disabled);
+  const ends = () => calls.filter((c) => c.method === "DELETE").length;
+  return { controller, toasts, alerts, endButtons, ends };
+}
+
+function stopFailed(detail) {
+  return {
+    status: 503,
+    body: {
+      error: "Session not ended",
+      reason: "session_stop_failed",
+      message:
+        "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.",
+      detail,
+    },
+  };
+}
+
+for (const [detail, sentence] of [
+  [
+    "no_answer",
+    "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.",
+  ],
+  [
+    "revocation_unproven",
+    "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Disable the person again to repeat that stop; ending this one session cannot prove it.",
+  ],
+]) {
+  test(`a failed End (${detail}) shows its sentence, keeps the row and can be tried again`, async () => {
+    const panel = sessionsPanel([stopFailed(detail), { body: { ok: true } }]);
+    panel.controller.confirmingSessionId = "term_member";
+    await panel.controller.endSessionConfirmed("term_member");
+    expect(panel.alerts()).toEqual([sentence]);
+    expect(panel.toasts).toEqual([]);
+    expect(panel.endButtons().map((b) => b.dataset.sessionId)).toEqual(["term_member"]);
+
+    // The second try is sent, and its success takes the sentence away.
+    await panel.controller.endSessionConfirmed("term_member");
+    expect(panel.ends()).toBe(2);
+    expect(panel.alerts()).toEqual([]);
+    expect(panel.toasts).toHaveLength(1);
+  });
+}
+
+test("a failed End shows the server's own sentence for an end that was not recorded", async () => {
+  const message = "The session was closed, but its end could not be written down. End it once more.";
+  const panel = sessionsPanel([
+    { status: 503, body: { error: "Session end not recorded", reason: "end_not_recorded", message } },
+  ]);
+  await panel.controller.endSessionConfirmed("term_member");
+  expect(panel.alerts()).toEqual([message]);
+});
+
+test("End says when the session is still open in another view, and otherwise that it has ended", async () => {
+  const kept = sessionsPanel([{ body: { ok: true, sessionKept: true } }]);
+  await kept.controller.endSessionConfirmed("term_member");
+  expect(kept.toasts).toEqual([
+    {
+      key: "admin-session-ended",
+      kind: "info",
+      title: "Terminal closed",
+      body: "Its session is still open in another view.",
+    },
+  ]);
+  expect(kept.alerts()).toEqual([]);
+
+  const ended = sessionsPanel([{ body: { ok: true } }]);
+  await ended.controller.endSessionConfirmed("term_member");
+  expect(ended.toasts).toEqual([
+    {
+      key: "admin-session-ended",
+      kind: "success",
+      title: "Session ended",
+      body: "The session of Member One has ended.",
+    },
+  ]);
+});
