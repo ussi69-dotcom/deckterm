@@ -400,6 +400,7 @@ import {
 import {
   TmuxTerminalBackend,
   type TmuxPipeDelta,
+  type TmuxSessionListing,
   type TmuxSessionLiveness,
   TmuxNoAnswerError,
 } from "./services/tmux-terminal-backend";
@@ -497,6 +498,8 @@ import {
   listResumableEndedSessionsForActor,
   listTerminalSessionsForActor,
   listActiveLinkedViewIds,
+  countActiveTerminalSessions,
+  listActiveSharedSessionIds,
   listSessionIdsDueToClose,
   listWildcardGrantPrincipals,
   clearAgentSession,
@@ -9486,12 +9489,19 @@ async function runTerminalEnd(
   }
 }
 
+/** The tmux session of each terminal that was taken down before its session
+ *  was proven stopped (takeAwayTerminal). An id is forgotten where its row
+ *  ends (markTerminalSessionEnded). */
+const takenDownSessionNames = new Map<string, string>();
+
 /** The tmux session a terminal uses. A linked view uses its source's: its
- *  record names it, else the terminal attached to it does. A name made from a
- *  view's own id would be a session that never existed. */
+ *  record names it, else the terminal attached to it does, also after that
+ *  was taken down. A name made from a view's own id would be a session that
+ *  never existed. */
 function tmuxSessionNameOf(db: Database, id: string): string {
   return (
     getLinkedViewRecord(db, id)?.tmuxSessionName ??
+    takenDownSessionNames.get(id) ??
     terminals.get(id)?.sessionName ??
     buildTmuxSessionName({ namespace: TMUX_SESSION_NAMESPACE, terminalId: id })
   );
@@ -9820,6 +9830,7 @@ function markTerminalSessionEnded(db: Database, id: string) {
   writeTerminalSessionEnded(db, id);
   stopRetries.succeeded(id);
   failedAutomaticEnds.delete(id);
+  takenDownSessionNames.delete(id);
 }
 
 /** The session list's `endFailed`: DeckTerm could not end this session yet and
@@ -9968,31 +9979,14 @@ async function killSingleTerminal(
       logFailure("revocation", `markTerminalSessionEnded failed for ${term.id}`, err);
     }
   }
-  try {
-    closeTerminalSockets(term.id, reason);
-  } catch (err) {
-    logFailure("revocation", `closeTerminalSockets failed for ${term.id}`, err);
-  }
-  try {
-    removeTerminalState(term.id);
-  } catch (err) {
-    logFailure("revocation", `removeTerminalState failed for ${term.id}`, err);
-  }
+  closeSocketsOfRevoked(term, reason);
+  removeRevoked(term);
   try {
     await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
   } catch (err) {
     logFailure("revocation", `killTmuxSessionIfLast failed for ${term.id}`, err);
   }
-  try {
-    term.proc.kill();
-  } catch (err) {
-    logFailure("revocation", `proc.kill failed for ${term.id}`, err);
-  }
-  try {
-    term.terminal.close();
-  } catch (err) {
-    logFailure("revocation", `terminal.close failed for ${term.id}`, err);
-  }
+  closeClientOfRevoked(term);
   if (opts.keepRow) return;
   try {
     writeAuditEvent(state.db, {
@@ -10005,6 +9999,38 @@ async function killSingleTerminal(
     });
   } catch (err) {
     logFailure("revocation", `audit write failed for ${term.id}`, err);
+  }
+}
+
+// The steps that take a terminal down. One that fails (a process that has
+// exited, a socket that is closed) must not skip those after it.
+
+function closeSocketsOfRevoked(term: Terminal, reason: string) {
+  try {
+    closeTerminalSockets(term.id, reason);
+  } catch (err) {
+    logFailure("revocation", `closeTerminalSockets failed for ${term.id}`, err);
+  }
+}
+
+function removeRevoked(term: Terminal) {
+  try {
+    removeTerminalState(term.id);
+  } catch (err) {
+    logFailure("revocation", `removeTerminalState failed for ${term.id}`, err);
+  }
+}
+
+function closeClientOfRevoked(term: Terminal) {
+  try {
+    term.proc.kill();
+  } catch (err) {
+    logFailure("revocation", `proc.kill failed for ${term.id}`, err);
+  }
+  try {
+    term.terminal.close();
+  } catch (err) {
+    logFailure("revocation", `terminal.close failed for ${term.id}`, err);
   }
 }
 
@@ -10202,10 +10228,12 @@ async function withOsUidLock<T>(
 
 /**
  * The full revocation kill primitive (plan §5) — used when a user is
- * disabled. Enumerates owned terminals and runs the canonical DELETE
- * sequence on each, then sweeps every `terminalSockets` set closing any
- * socket authenticated as this user (a disabled user attached to someone
- * else's terminal). Runs the whole thing a **second time** (Codex #8,
+ * disabled. Takes down the terminals they own, then sweeps every
+ * `terminalSockets` set closing any socket authenticated as this user (a
+ * disabled user attached to someone else's terminal); each session's row
+ * ends only once its stop is proven. Without per-user isolation see
+ * endRecordedSharedSessionsFor. Under isolation the taking down runs a
+ * **second time** (Codex #8,
  * invariant §9.7): the disabling mutation already committed before this
  * runs, but a terminal create/attach that raced the mutation could still be
  * in flight — the pre-side-effect `disabled` re-check on create/attach/WS
@@ -10230,7 +10258,7 @@ async function killUserSessions(
     // the creates in flight (the unlink route sets its time limit there).
     beforeStops?: () => void;
   } = {},
-): Promise<RevocationOutcome | null> {
+): Promise<RevocationOutcome> {
   const state = await getFoundationState();
   // Company sign-in (slice O5a): disabling a person also ends their sign-in
   // sessions (none exist with company sign-in off). Review round 2: their
@@ -10268,7 +10296,7 @@ async function revokeUserSessionsUnderLock(
     ownCreates?: number;
     beforeStops?: () => void;
   },
-): Promise<RevocationOutcome | null> {
+): Promise<RevocationOutcome> {
   // Isolation plan I5: the uid whose tmux server scope is stopped is the
   // mapping's recorded uid, read before anything changes here. A caller that
   // changes or removes the mapping row passes the uid it read before that.
@@ -10313,7 +10341,7 @@ async function revokeUserSessions(
   scopeUid: number | null,
   ownCreates: number,
   beforeStops?: () => void,
-): Promise<RevocationOutcome | null> {
+): Promise<RevocationOutcome> {
   const isolation = isOsIsolationEnabled(process.env);
   // Hardening H1-4 (B2): wait (bounded) until no create of this person is in
   // flight; the caller has already made new creates refuse. A wait that runs
@@ -10337,26 +10365,228 @@ async function revokeUserSessions(
   } catch (err) {
     logFailure("os-mapping", `the time-limit hook failed for ${userId}`, err);
   }
-  await killOwnedTerminalsFor(state, userId, reason, isolation);
+  let stops: RevocationStops;
+  if (isolation) {
+    await killOwnedTerminalsFor(state, userId, reason, isolation);
+    closeAllSocketsFor(state, userId, reason);
+    await killOwnedTerminalsFor(state, userId, reason, isolation);
+    closeAllSocketsFor(state, userId, reason);
+    stops = await endRecordedBrokeredSessionsFor(
+      state,
+      userId,
+      reason,
+      scopeUid,
+      memoryUnits,
+      createsSettled,
+    );
+  } else {
+    stops = await endRecordedSharedSessionsFor(state, userId, reason);
+  }
+  return { ...stops, keptSessions: countActiveTerminalSessions(state.db, userId) };
+}
+
+/** What a revocation achieved. `stopped`: every stop it asked for was proven
+ *  (under isolation the broker answers 0 only on proof). `recordFailures`:
+ *  rows that could not be marked ended, or audit rows that could not be
+ *  written. `keptSessions`: the person's sessions that are still recorded
+ *  active after it. */
+type RevocationOutcome = RevocationStops & { keptSessions: number };
+type RevocationStops = { stopped: boolean; recordFailures: number };
+
+// Without per-user isolation a person's sessions run in DeckTerm's own tmux
+// server, or as its own programs. Their access ends first and waits for no
+// stop. Then each session is stopped, and its row ends only on proof; a row
+// whose stop is not proven stays active.
+
+/** Takes everything a person has open away from them, without waiting for
+ *  anything. The ids of their terminals are added to `attached`. */
+function takeAwayTerminalsOf(
+  state: FoundationState,
+  userId: string,
+  reason: string,
+  attached: Set<string>,
+): void {
+  for (const term of [...terminals.values()]) {
+    if (term.ownerId !== userId) continue;
+    attached.add(term.id);
+    takeAwayTerminal(state, term, reason);
+  }
   closeAllSocketsFor(state, userId, reason);
-  await killOwnedTerminalsFor(state, userId, reason, isolation);
-  closeAllSocketsFor(state, userId, reason);
-  if (!isolation) return null;
-  return endRecordedBrokeredSessionsFor(
-    state,
-    userId,
-    reason,
-    scopeUid,
-    memoryUnits,
-    createsSettled,
+}
+
+/** Closes a terminal's sockets and takes the terminal down; its session runs
+ *  until it is stopped. Two kinds stay in memory without sockets, because the
+ *  end of the session needs them: a terminal without tmux, whose program is
+ *  reached only through it, and one that has no active row to be found by. */
+function takeAwayTerminal(state: FoundationState, term: Terminal, reason: string): void {
+  closeSocketsOfRevoked(term, reason);
+  let recorded = false;
+  try {
+    ensureTerminalSessionRecorded(state, term);
+    recorded = getTerminalSession(state.db, term.id)?.status === "active";
+  } catch (err) {
+    logFailure("revocation", `recording the session failed for ${term.id}`, err);
+  }
+  if (!term.exec) {
+    if (!TMUX_BACKEND || !recorded) {
+      terminalSockets.get(term.id)?.clear();
+      return;
+    }
+    // Only the terminal knows which session a linked view shows.
+    if (term.sessionName) takenDownSessionNames.set(term.id, term.sessionName);
+  }
+  removeRevoked(term);
+  forgetTmuxReattach(term.id);
+  closeClientOfRevoked(term);
+}
+
+/** Ends a person's access and then every active session of theirs that is not
+ *  brokered, also one that no terminal belongs to. A brokered one left from a
+ *  time with isolation stays as it is: the root helper is not asked. */
+async function endRecordedSharedSessionsFor(
+  state: FoundationState,
+  userId: string,
+  reason: string,
+): Promise<RevocationStops> {
+  const attached = new Set<string>();
+  takeAwayTerminalsOf(state, userId, reason, attached);
+  const { livenessMs } = { ...SESSION_STOP_LIMITS, ...sessionEndSeams.limits };
+  // A restore under way may still open a terminal of theirs.
+  const restores = [...tmuxRestoreFlights]
+    .filter(([id]) => getTerminalSession(state.db, id)?.actorUserId === userId)
+    .map(([, restore]) => restore);
+  if (restores.length > 0) {
+    await runWithDeadline(() => Promise.allSettled(restores), livenessMs);
+    takeAwayTerminalsOf(state, userId, reason, attached);
+  }
+
+  let stopped = true;
+  let recordFailures = 0;
+  const ids = new Set<string>();
+  try {
+    for (const id of listActiveSharedSessionIds(state.db, userId)) ids.add(id);
+  } catch (err) {
+    stopped = false;
+    recordFailures++;
+    logFailure("revocation", `recorded session lookup failed for ${userId}`, err);
+  }
+  for (const term of terminals.values()) {
+    if (term.ownerId === userId && !term.exec) ids.add(term.id);
+  }
+  if (ids.size === 0) return { stopped, recordFailures };
+
+  // One question for all of them first: when tmux does not answer it, nothing
+  // more is asked, so the request does not wait for each session in turn.
+  const listing: TmuxSessionListing | null = tmuxTerminalBackend
+    ? await tmuxTerminalBackend
+        .listSessionLiveness(livenessMs)
+        .catch(() => ({ kind: "unknown" as const }))
+    : null;
+  await mapWithLimit([...ids], AUTOMATIC_ENDS_AT_ONCE, async (id) => {
+    const session = { id, userId, reason, attached: attached.has(id) };
+    const end = await endRevokedSession(state, session, listing);
+    if (!end.proven) stopped = false;
+    if (!end.recorded) recordFailures++;
+  });
+  return { stopped, recordFailures };
+}
+
+type RevokedSession = {
+  id: string;
+  userId: string;
+  reason: string;
+  /** Whether the server had a terminal attached to it. */
+  attached: boolean;
+};
+
+/** Ends one session of a person whose access was taken away, once it is proven
+ *  stopped, and writes one `terminal.revoked` row: allow when it ended, deny
+ *  when its row stays active. `listing`: the sessions the shared tmux server
+ *  has, when it was asked. */
+async function endRevokedSession(
+  state: FoundationState,
+  session: RevokedSession,
+  listing: TmuxSessionListing | null = null,
+): Promise<{ proven: boolean; recorded: boolean }> {
+  const { id } = session;
+  // Somebody else has ended it meanwhile, on the same proof.
+  if (!openOrActiveTerminal(state, id)) return { proven: true, recorded: true };
+  const result: TerminalEndResult =
+    listing?.kind === "unknown"
+      ? { ok: false, reason: "session_stop_failed", detail: "no_answer" }
+      : listing && !mayStillRun(state.db, id, listing)
+        ? endGoneSession(state, session)
+        : await endTerminalSession(id);
+  if (result.ok) return { proven: true, recorded: recordRevokedSession(state, session) };
+
+  const detail = result.reason === "session_stop_failed" ? result.detail : result.reason;
+  // A try of the timers that was due counts as made. One that comes earlier,
+  // because somebody asked again, does not put theirs off.
+  const log = !stopRetries.mayTry(id, "automatic") || stopRetries.failed(id).log;
+  if (log) {
+    const error = "error" in result ? result.error : undefined;
+    logFailure("revocation", `could not end ${id} (${detail})`, error);
+  }
+  const proven = result.reason === "end_not_recorded";
+  const recorded = recordRevokedSession(state, session, {
+    reason: proven ? "session_record_failed" : "session_stop_failed",
+    detail,
+  });
+  return { proven, recorded: recorded && !proven };
+}
+
+/** Whether a session may be running: tmux named it, or something in this
+ *  process deals with it since tmux was asked. */
+function mayStillRun(
+  db: Database,
+  id: string,
+  listing: Exclude<TmuxSessionListing, { kind: "unknown" }>,
+): boolean {
+  return (
+    (listing.kind === "listed" && listing.names.has(tmuxSessionNameOf(db, id))) ||
+    terminals.has(id) ||
+    terminalEnds.has(id) ||
+    tmuxRestoreFlights.has(id)
   );
 }
 
-/** What revocation under isolation achieved. `stopped`: every broker stop it
- *  asked for was proven (the broker answers 0 only on proof). `recordFailures`:
- *  rows that could not be marked ended, or audit rows that could not be
- *  written. */
-type RevocationOutcome = { stopped: boolean; recordFailures: number };
+/** The session is gone already, so only its row is left to end. */
+function endGoneSession(state: FoundationState, { id, userId }: RevokedSession): TerminalEndResult {
+  try {
+    markTerminalSessionEnded(state.db, id);
+  } catch (error) {
+    return { ok: false, reason: "end_not_recorded", outcome: "already_gone", error };
+  }
+  takeDownEndedTerminal(id, userId);
+  return { ok: true, outcome: "already_gone" };
+}
+
+/** False when the row could not be written. */
+function recordRevokedSession(
+  state: FoundationState,
+  { id, userId, reason, attached }: RevokedSession,
+  kept?: { reason: string; detail: string },
+): boolean {
+  try {
+    writeAuditEvent(state.db, {
+      actorUserId: userId,
+      action: "terminal.revoked",
+      resourceType: "terminal",
+      resourceId: id,
+      decision: kept ? "deny" : "allow",
+      reason: kept?.reason ?? reason,
+      data: {
+        ...(attached ? {} : { attached: false }),
+        ...(kept ? { detail: kept.detail } : {}),
+        ...(attached && !kept ? {} : { revocationReason: reason }),
+      },
+    });
+    return true;
+  } catch (err) {
+    logFailure("revocation", `audit write failed for ${id}`, err);
+    return false;
+  }
+}
 
 /** Hardening H1-3: whether a binding (written only for a brokered tmux
  *  session) exists for this terminal id. A failed lookup reads as "none",
@@ -10443,7 +10673,7 @@ async function endRecordedBrokeredSessionsFor(
   memoryUnits: string[] = [],
   // Hardening H1-4: false when the wait for the creates in flight ran out.
   createsSettled = true,
-): Promise<RevocationOutcome> {
+): Promise<RevocationStops> {
   let recordFailures = 0;
   let rows: Array<{ id: string }> = [];
   try {
@@ -14333,6 +14563,7 @@ export function createWebApp(
           stopped: Boolean(revocation?.stopped && second?.stopped),
           recordFailures:
             (revocation?.recordFailures ?? 0) + (second?.recordFailures ?? 0),
+          keptSessions: second.keptSessions,
         };
       }
       // Review fix B3: the mapping is deleted only when the stop is proven

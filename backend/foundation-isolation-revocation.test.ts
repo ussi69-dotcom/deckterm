@@ -1593,3 +1593,142 @@ test("status says notInvited only to a Cloudflare Access person without an accou
   expect(disabled.auth.user).toMatchObject({ id: known, disabled: true });
   expect("notInvited" in disabled.auth).toBe(false);
 });
+
+// --- Isolation off, without tmux: a terminal is a program of the server itself ---
+
+/** A stand-in program that ends only when `yields` is set. */
+type StubbornProgram = { asked: string[]; yields: boolean };
+
+async function openStubbornTerminal(sub: string, whileItStarts: () => void = () => {}) {
+  const { RawTerminalBackend } = await import("./services/raw-terminal-backend");
+  const program: StubbornProgram = { asked: [], yields: false };
+  const attach = spyOn(RawTerminalBackend.prototype, "attach").mockImplementation((async (
+    _name: string,
+    options: { onExit?: (proc: unknown, code: number | null, signal: number) => void },
+  ) => {
+    whileItStarts();
+    let exited!: () => void;
+    const proc = {
+      pid: 2 ** 22 + 1,
+      exitCode: null as number | null,
+      signalCode: null as string | null,
+      exited: new Promise<void>((resolve) => (exited = resolve)),
+      kill(signal = "SIGTERM") {
+        program.asked.push(signal);
+        if (!program.yields || proc.signalCode) return;
+        proc.signalCode = signal;
+        options.onExit?.(proc, null, 15);
+        exited();
+      },
+    };
+    return { proc, pipePath: null, pipeOffset: 0 };
+  }) as never);
+  try {
+    const res = await as(sub, "/api/terminals", {
+      method: "POST",
+      body: JSON.stringify({ cwd: process.env.HOME || "/tmp", cols: 80, rows: 24 }),
+    });
+    return { status: res.status, body: (await res.json()) as any, program };
+  } finally {
+    attach.mockRestore();
+  }
+}
+
+/** Short limits and a clock of its own for the tries; quiet log. */
+async function withQuickStops(
+  run: (seams: { errors: () => string[]; timerAt: (minute: number) => Promise<void> }) => Promise<void>,
+) {
+  const { reapScheduledTerminalClosures, setSessionEndSeamsForTests } = await import("./server");
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  let clock = 0;
+  setSessionEndSeamsForTests({ limits: { processExitMs: 20 }, now: () => clock });
+  try {
+    await run({
+      errors: () => errors.mock.calls.map((call) => call.join(" ")),
+      timerAt: async (minute) => {
+        clock = minute * 60_000;
+        await reapScheduledTerminalClosures();
+      },
+    });
+  } finally {
+    setSessionEndSeamsForTests();
+    errors.mockRestore();
+  }
+}
+
+function revokedRows(id: string) {
+  return (
+    db
+      .query(
+        "SELECT decision, reason, data_json FROM audit_events WHERE action = 'terminal.revoked' AND resource_id = ? ORDER BY rowid",
+      )
+      .all(id) as Array<{ decision: string; reason: string; data_json: string }>
+  ).map(({ decision, reason, data_json }) => [decision, reason, JSON.parse(data_json)]);
+}
+
+function admin(subject: string): string {
+  return createInvitedUser(db, {
+    provider: "cloudflare_access",
+    issuer: TEAM,
+    subject,
+    role: "admin",
+  }).user.id;
+}
+
+test("isolation off, without tmux: a disabled person's terminal is recorded as ended only once its program has exited", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  killCalls.length = 0;
+  const person = admin("raw-off-sub");
+  const { status: created, body, program } = await openStubbornTerminal("raw-off-sub");
+  expect(created).toBe(200);
+  const id = body.id as string;
+  await withQuickStops(async ({ errors }) => {
+    expect((await disable(person)).status).toBe(200);
+    expect(program.asked).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(status(id)).toBe("active");
+    expect(revokedRows(id)).toEqual([
+      ["deny", "session_stop_failed", { detail: "process_remains", revocationReason: "user_disabled" }],
+    ]);
+    expect(errors()).toContain(`[revocation] could not end ${id} (process_remains)`);
+
+    program.yields = true;
+    expect((await disable(person)).status).toBe(200);
+    expect(status(id)).toBe("ended");
+    expect(revokedRows(id).at(-1)).toEqual(["allow", "user_disabled", {}]);
+  });
+  // Nothing of this goes through the root helper.
+  expect(killCalls).toEqual([]);
+});
+
+test("isolation off: a session whose end cannot be recorded stays active, and its row in the audit trail says so", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  const person = member("unwritten-off-sub");
+  recordTerminalSession(db, {
+    id: "term_unwritten",
+    actorUserId: person,
+    cwd: process.env.HOME || "/tmp",
+    status: "active",
+  });
+  db.exec(
+    `CREATE TRIGGER no_end_of_unwritten BEFORE UPDATE OF status ON terminal_sessions
+     WHEN NEW.id = 'term_unwritten' AND NEW.status = 'ended'
+     BEGIN SELECT RAISE(ABORT, 'not now'); END`,
+  );
+  await withQuickStops(async () => {
+    try {
+      expect((await disable(person)).status).toBe(200);
+      expect(status("term_unwritten")).toBe("active");
+      expect(revokedRows("term_unwritten")).toEqual([
+        [
+          "deny",
+          "session_record_failed",
+          { attached: false, detail: "end_not_recorded", revocationReason: "user_disabled" },
+        ],
+      ]);
+    } finally {
+      db.exec("DROP TRIGGER no_end_of_unwritten");
+    }
+    expect((await disable(person)).status).toBe(200);
+    expect(status("term_unwritten")).toBe("ended");
+  });
+});

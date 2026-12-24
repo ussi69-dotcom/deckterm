@@ -4,15 +4,20 @@ import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
   cancelTerminalSessionTermination,
+  countActiveTerminalSessions,
+  createInvitedUser,
   getFoundationUserById,
   getTerminalSession,
+  listActiveSharedSessionIds,
   listSessionIdsDueToClose,
+  listSharedSessionsOfDisabledPeople,
   grantScopedCapability,
   hasScopedGrant,
   initializeFoundationState,
   markTerminalSessionEnded,
   recordTerminalSession,
   scheduleTerminalSessionTermination,
+  setUserDisabled,
 } from "./services/foundation-state";
 import {
   authorizeTerminalSessionAccess,
@@ -462,5 +467,47 @@ test("the sessions due to close are the active ones whose deadline has passed, t
   expect(listSessionIdsDueToClose(db, at("10:15:00"))).toEqual(["overdue", "due", "exact"]);
   cancelTerminalSessionTermination(db, "due");
   expect(listSessionIdsDueToClose(db, at("10:15:00"))).toEqual(["overdue", "exact"]);
+  db.close();
+});
+
+test("the active sessions of a person, and those of disabled people that are not brokered", async () => {
+  const stateDir = await createTempDir(".deckterm-c1-revoked-state-");
+  const { db } = await initializeFoundationState({ stateDir, allowedFileRoots: [], env: {} });
+  const person = (subject: string) =>
+    createInvitedUser(
+      db,
+      { provider: "cloudflare_access", issuer: "test-team", subject, role: "member" },
+      {},
+    ).user.id;
+  const ada = person("ada-sub");
+  const bob = person("bob-sub");
+  const row = (
+    id: string,
+    actorUserId: string | null,
+    execKind: "legacy" | "brokered" | null = null,
+  ) => recordTerminalSession(db, { id, actorUserId, cwd: "/tmp", status: "active", execKind });
+  row("a-old", ada);
+  row("a-shared", ada, "legacy");
+  row("a-brokered", ada, "brokered");
+  row("a-ended", ada, "legacy");
+  markTerminalSessionEnded(db, "a-ended");
+  row("b-shared", bob, "legacy");
+  row("nobody", null, "legacy");
+  row("no-account", "someone-without-a-row", "legacy");
+
+  expect(listActiveSharedSessionIds(db, ada).sort()).toEqual(["a-old", "a-shared"]);
+  expect(countActiveTerminalSessions(db, ada)).toBe(3);
+  expect(countActiveTerminalSessions(db, "someone-else")).toBe(0);
+
+  expect(listSharedSessionsOfDisabledPeople(db)).toEqual([]);
+  setUserDisabled(db, { userId: ada, disabled: true });
+  expect(
+    listSharedSessionsOfDisabledPeople(db).sort((a, b) => a.id.localeCompare(b.id)),
+  ).toEqual([
+    { id: "a-old", userId: ada },
+    { id: "a-shared", userId: ada },
+  ]);
+  setUserDisabled(db, { userId: ada, disabled: false });
+  expect(listSharedSessionsOfDisabledPeople(db)).toEqual([]);
   db.close();
 });

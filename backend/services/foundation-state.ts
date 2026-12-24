@@ -2024,6 +2024,46 @@ export function listSessionIdsDueToClose(
   return rows.map((row) => row.id);
 }
 
+/** The active sessions of a person that run in DeckTerm's own tmux server, or
+ *  as programs of DeckTerm itself: every one that is not brokered. */
+export function listActiveSharedSessionIds(db: Database, userId: string): string[] {
+  const rows = db
+    .query(
+      `SELECT id FROM terminal_sessions
+       WHERE actor_user_id = ? AND status = 'active'
+         AND exec_kind IS NOT 'brokered'
+       ORDER BY created_at, id`,
+    )
+    .all(userId) as Array<{ id: string }>;
+  return rows.map((row) => row.id);
+}
+
+/** The same for everybody whose account is disabled. A session that belongs to
+ *  no account is never among them. */
+export function listSharedSessionsOfDisabledPeople(
+  db: Database,
+): Array<{ id: string; userId: string }> {
+  return db
+    .query(
+      `SELECT s.id AS id, u.id AS userId
+       FROM terminal_sessions s JOIN users u ON u.id = s.actor_user_id
+       WHERE s.status = 'active' AND s.exec_kind IS NOT 'brokered'
+         AND u.disabled = 1
+       ORDER BY s.created_at, s.id`,
+    )
+    .all() as Array<{ id: string; userId: string }>;
+}
+
+/** How many sessions of a person are recorded active, brokered or not. */
+export function countActiveTerminalSessions(db: Database, userId: string): number {
+  const row = db
+    .query(
+      "SELECT count(*) AS n FROM terminal_sessions WHERE actor_user_id = ? AND status = 'active'",
+    )
+    .get(userId) as { n: number };
+  return row.n;
+}
+
 // A session row with its S3 agent row (alias s = terminal_sessions, a =
 // terminal_agent_sessions, LEFT JOINed: no agent row reads as NULLs).
 const SESSION_SELECT_COLUMNS = `s.id AS id, s.actor_user_id AS actor_user_id,

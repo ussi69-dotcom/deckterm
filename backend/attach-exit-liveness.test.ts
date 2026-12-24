@@ -1,9 +1,16 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import net from "node:net";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  bootstrapFirstAdmin,
+  createInvitedUser,
+  initializeFoundationState,
+  recordTerminalSession,
+  setUserDisabled,
+} from "./services/foundation-state";
 
 // False-ended catalog race (backlog P1, "Restart/session lifecycle REOPENED
 // 2026-07-19"). In tmux mode the PTY DeckTerm holds is a `tmux attach-session`
@@ -118,6 +125,8 @@ interface Harness {
   output: string[];
   /** The program the server is started from. */
   entry: string;
+  /** Added to the server's environment. */
+  env?: Record<string, string>;
 }
 
 function drain(
@@ -160,6 +169,7 @@ function spawnServer(h: Omit<Harness, "child">): Bun.Subprocess {
     CF_ACCESS_REQUIRED: "0",
     CF_ACCESS_TEAM_NAME: "",
     CF_ACCESS_AUD: "",
+    ...h.env,
   };
   const child = Bun.spawn(
     [process.execPath, "--no-env-file", "run", h.entry],
@@ -351,8 +361,14 @@ interface WsHandle {
   isClosed: () => boolean;
 }
 
-async function attachWs(h: Harness, id: string): Promise<WsHandle> {
-  const ws = new WebSocket(`ws://127.0.0.1:${h.port}/ws/terminals/${id}`);
+async function attachWs(
+  h: Harness,
+  id: string,
+  headers: Record<string, string> = {},
+): Promise<WsHandle> {
+  const ws = new WebSocket(`ws://127.0.0.1:${h.port}/ws/terminals/${id}`, {
+    headers,
+  } as unknown as string[]);
   const messages: string[] = [];
   const decoder = new TextDecoder();
   ws.addEventListener("message", (event) => {
@@ -1228,6 +1244,342 @@ test.skipIf(!TMUX_AVAILABLE)(
     });
     expect(dbStatus(h, source)).toBe("ended");
     expect(await tmuxHasSession(h, source)).toBe(true);
+  },
+  60_000,
+);
+
+// Taking a person's access away: they lose it at once, and each of their
+// sessions is recorded as ended only once tmux proved it gone.
+//
+// The server runs with real accounts here: a request carries a sign-in token
+// made with a key of this file, and the program below serves its public half
+// where the server looks for it. "tmux" on the server's path is a script that
+// notes every call and, when a file asks for it, holds or refuses it; all else
+// goes to the real tmux.
+
+const TEAM = "test-team";
+const AUD = "our-app";
+const OWNER = "owner-sub";
+
+type PeopleHarness = Harness & {
+  /** What each stand-in switch does: "silent" (no answer to a stop or a
+   *  question), "hang-stop" (a stop waits), "refuse-stop" (a stop fails). */
+  set: (name: "silent" | "hang-stop" | "refuse-stop", on: boolean) => Promise<void>;
+  /** Moves the clock that paces the tries to this minute. */
+  clockAt: (minute: number) => Promise<void>;
+  /** The session names the server asked tmux to end, in order. */
+  stopsAsked: () => Promise<string[]>;
+  signedIn: (sub: string) => Promise<Record<string, string>>;
+  as: (sub: string, path: string, init?: RequestInit) => Promise<Response>;
+  db: Database;
+  /** A person who may open terminals; returns the id of their account. */
+  person: (sub: string) => string;
+};
+
+async function startPeopleHarness({ stopMs = 400 } = {}): Promise<PeopleHarness> {
+  const root = await mkdtemp(join(tmpdir(), "dtlc-"));
+  runRoots.push(root);
+  const port = await getFreePort();
+  const namespace = `lc${port}`;
+  const stateDir = join(root, "s");
+  const control = join(root, "c");
+  const bin = join(root, "b");
+  const workRoot = join(root, "w");
+  const home = join(root, "h");
+  for (const dir of [control, bin, workRoot, home]) await mkdir(dir, { recursive: true });
+  await Bun.write(
+    join(bin, "tmux"),
+    [
+      "#!/bin/bash",
+      `control='${control}'`,
+      `printf '%s\\n' "$*" >> "$control/calls"`,
+      'case " $* " in',
+      '  *" kill-session "*|*" has-session "*|*" list-sessions "*)',
+      '    while [ -e "$control/silent" ]; do sleep 0.05; done;;',
+      "esac",
+      'case " $* " in',
+      '  *" kill-session "*)',
+      '    while [ -e "$control/hang-stop" ]; do sleep 0.05; done',
+      '    if [ -e "$control/refuse-stop" ]; then echo "not now" >&2; exit 1; fi;;',
+      "esac",
+      `exec '${Bun.which("tmux")}' "$@"`,
+      "",
+    ].join("\n"),
+  );
+  await chmod(join(bin, "tmux"), 0o755);
+
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  );
+  const jwk = {
+    ...(await crypto.subtle.exportKey("jwk", pair.publicKey)),
+    kid: "key-1",
+    use: "sig",
+  };
+  const entry = join(root, "server-entry.ts");
+  await Bun.write(
+    entry,
+    [
+      'import { readFileSync } from "node:fs";',
+      "const realFetch = globalThis.fetch;",
+      "globalThis.fetch = (async (input, init) =>",
+      `  String(input) === "https://${TEAM}.cloudflareaccess.com/cdn-cgi/access/certs"`,
+      `    ? Response.json({ keys: [${JSON.stringify(jwk)}] })`,
+      "    : realFetch(input, init)) as typeof fetch;",
+      "const minute = () => {",
+      `  try { return Number(readFileSync(${JSON.stringify(join(control, "minute"))}, "utf8")); }`,
+      "  catch { return 0; }",
+      "};",
+      `const server = await import(${JSON.stringify(join(REPO_ROOT, "backend", "server.ts"))});`,
+      "server.setSessionEndSeamsForTests({",
+      `  limits: { sharedStopMs: ${stopMs}, livenessMs: 400 },`,
+      "  now: () => minute() * 60_000,",
+      "});",
+      "await server.startWebServer(process.env.HOST, Number(process.env.PORT));",
+      "",
+    ].join("\n"),
+  );
+
+  const seed = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [workRoot],
+    env: {},
+  });
+  const token = (await readFile(join(stateDir, "bootstrap-token"), "utf8")).trim();
+  const bootstrapped = await bootstrapFirstAdmin({
+    state: seed,
+    stateDir,
+    actorUserId: OWNER,
+    actorEmail: `${OWNER}@example.test`,
+    token,
+    authIdentity: { provider: "cloudflare_access", providerSubject: OWNER },
+    env: {},
+  });
+  if (!bootstrapped.ok) throw new Error(`bootstrap failed: ${bootstrapped.error}`);
+  seed.db.close();
+
+  const base = {
+    port,
+    root,
+    stateDir,
+    workRoot,
+    home,
+    namespace,
+    socket: join(stateDir, "tmux", `deckterm_${namespace}.sock`),
+    output: [] as string[],
+    entry,
+    env: {
+      PATH: `${bin}:${process.env.PATH || "/usr/bin:/bin"}`,
+      DECKTERM_LEGACY_NO_BOOTSTRAP: "",
+      DECKTERM_TRUSTED_TEAM: "1",
+      CF_ACCESS_REQUIRED: "1",
+      CF_ACCESS_TEAM_NAME: TEAM,
+      CF_ACCESS_AUD: AUD,
+      TRUSTED_ORIGINS: `http://127.0.0.1:${port}`,
+      // The timer for closed tabs, which also tries the kept sessions again,
+      // looks at least twice per window.
+      DECKTERM_TAB_CLOSE_GRACE_MS: "500",
+    },
+  };
+  expect(base.socket.length).toBeLessThan(100);
+  tmuxSockets.push(base.socket);
+  const child = spawnServer(base);
+  await waitForHealth(base);
+
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const signedIn = async (sub: string) => {
+    const now = Math.floor(Date.now() / 1000);
+    const content = `${encode({ alg: "RS256", kid: "key-1" })}.${encode({
+      sub,
+      email: `${sub}@example.test`,
+      iss: `https://${TEAM}.cloudflareaccess.com`,
+      aud: [AUD],
+      iat: now,
+      exp: now + 3600,
+    })}`;
+    const signature = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      pair.privateKey,
+      Buffer.from(content),
+    );
+    return {
+      origin: `http://127.0.0.1:${port}`,
+      "x-deckterm-request": "1",
+      "cf-access-jwt-assertion": `${content}.${Buffer.from(signature).toString("base64url")}`,
+    };
+  };
+  const db = new Database(join(stateDir, "deckterm.db"));
+  db.exec("PRAGMA busy_timeout = 5000");
+  return {
+    ...base,
+    child,
+    db,
+    signedIn,
+    set: async (name, on) => {
+      if (on) await Bun.write(join(control, name), "");
+      else await rm(join(control, name), { force: true });
+    },
+    clockAt: async (minute) => {
+      await Bun.write(join(control, "minute"), String(minute));
+    },
+    stopsAsked: async () =>
+      (await readFile(join(control, "calls"), "utf8"))
+        .split("\n")
+        .flatMap((line) => line.match(/ kill-session -t =(\S+)/)?.[1] ?? []),
+    as: async (sub, path, init = {}) =>
+      fetch(`http://127.0.0.1:${port}${path}`, {
+        ...init,
+        headers: {
+          ...(init.body ? { "content-type": "application/json" } : {}),
+          ...(await signedIn(sub)),
+        },
+      }),
+    person: (sub) =>
+      createInvitedUser(db, {
+        provider: "cloudflare_access",
+        issuer: TEAM,
+        subject: sub,
+        role: "admin",
+      }).user.id,
+  };
+}
+
+async function openTerminal(h: PeopleHarness, sub: string): Promise<string> {
+  const res = await h.as(sub, "/api/terminals", {
+    method: "POST",
+    body: JSON.stringify({ cols: 80, rows: 24, cwd: h.workRoot }),
+  });
+  const body = (await res.json()) as { id: string };
+  expect([res.status, body]).toEqual([200, expect.objectContaining({ id: expect.any(String) })]);
+  return body.id;
+}
+
+/** A running session with an active row that no terminal of the server
+ *  belongs to. `userId` null: it belongs to no person. */
+async function sessionWithoutTerminal(
+  h: PeopleHarness,
+  id: string,
+  userId: string | null,
+): Promise<string> {
+  const made = await tmux(h, ["new-session", "-d", "-s", sessionName(h, id), "sleep 600"]);
+  expect(made).toMatchObject({ code: 0 });
+  recordTerminalSession(h.db, {
+    id,
+    actorUserId: userId,
+    cwd: h.workRoot,
+    status: "active",
+    execKind: "legacy",
+  });
+  return id;
+}
+
+async function setDisabled(h: PeopleHarness, userId: string, disabled: boolean) {
+  const res = await h.as(OWNER, `/api/users/${userId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ disabled }),
+  });
+  return { status: res.status, revocation: ((await res.json()) as any).revocation };
+}
+
+function revokedRows(h: PeopleHarness, id: string) {
+  return (
+    h.db
+      .query(
+        `SELECT decision, reason, data_json FROM audit_events
+         WHERE action = 'terminal.revoked' AND resource_id = ? ORDER BY rowid`,
+      )
+      .all(id) as Array<{ decision: string; reason: string; data_json: string }>
+  ).map(({ decision, reason, data_json }) => ({
+    decision,
+    reason,
+    data: JSON.parse(data_json),
+  }));
+}
+
+const ENDED_AFTER_DISABLE = { decision: "allow", reason: "user_disabled" };
+const keptAfterDisable = (detail: string) => ({
+  decision: "deny",
+  reason: "session_stop_failed",
+  data: expect.objectContaining({ detail, revocationReason: "user_disabled" }),
+});
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "disabling a person ends their session that no terminal belongs to, on the shared tmux server; a session of nobody and another person's go on",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    const othersOpen = await openTerminal(h, OWNER);
+    const open = await openTerminal(h, "ada-sub");
+    const lost = await sessionWithoutTerminal(h, "ada-lost", ada);
+    const nobodys = await sessionWithoutTerminal(h, "nobodys", null);
+    // Its session has ended already: nothing is left to stop.
+    recordTerminalSession(h.db, {
+      id: "ada-gone",
+      actorUserId: ada,
+      cwd: h.workRoot,
+      status: "active",
+      execKind: "legacy",
+    });
+
+    expect((await setDisabled(h, ada, true)).status).toBe(200);
+
+    for (const id of [open, lost, "ada-gone"]) {
+      expect([id, dbStatus(h, id)]).toEqual([id, "ended"]);
+    }
+    expect(await tmuxHasSession(h, open)).toBe(false);
+    expect(await tmuxHasSession(h, lost)).toBe(false);
+    expect((await h.stopsAsked()).sort()).toEqual(
+      [sessionName(h, open), sessionName(h, lost)].sort(),
+    );
+    expect(revokedRows(h, open)).toEqual([{ ...ENDED_AFTER_DISABLE, data: {} }]);
+    for (const id of [lost, "ada-gone"]) {
+      expect(revokedRows(h, id)).toEqual([
+        { ...ENDED_AFTER_DISABLE, data: { attached: false, revocationReason: "user_disabled" } },
+      ]);
+    }
+    for (const id of [othersOpen, nobodys]) {
+      expect([id, dbStatus(h, id), await tmuxHasSession(h, id)]).toEqual([id, "active", true]);
+      expect(revokedRows(h, id)).toEqual([]);
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a person who is disabled loses access before the first stop is answered",
+  async () => {
+    const h = await startPeopleHarness({ stopMs: 10_000 });
+    const ada = h.person("ada-sub");
+    const first = await openTerminal(h, "ada-sub");
+    const second = await openTerminal(h, "ada-sub");
+    const sockets: WsHandle[] = [];
+    for (const id of [first, second]) {
+      sockets.push(await attachWs(h, id, await h.signedIn("ada-sub")));
+    }
+
+    await h.set("hang-stop", true);
+    let answered = false;
+    const disabled = setDisabled(h, ada, true).finally(() => (answered = true));
+    await waitFor(async () => (await h.stopsAsked()).length > 0, "the first stop to be asked");
+    await waitFor(() => sockets.every((ws) => ws.isClosed()), "both sockets to close");
+    const refused = await h.as("ada-sub", "/api/terminals", {
+      method: "POST",
+      body: JSON.stringify({ cols: 80, rows: 24, cwd: h.workRoot }),
+    });
+    expect(refused.status).toBe(403);
+    expect(answered).toBe(false);
+    expect([dbStatus(h, first), dbStatus(h, second)]).toEqual(["active", "active"]);
+
+    await h.set("hang-stop", false);
+    expect((await disabled).status).toBe(200);
+    expect([dbStatus(h, first), dbStatus(h, second)]).toEqual(["ended", "ended"]);
   },
   60_000,
 );
