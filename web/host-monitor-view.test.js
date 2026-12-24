@@ -6519,6 +6519,63 @@ describe("the details", () => {
         await leaveItsRange(page);
         expect([title(page), message(page), page.state.askedOne]).toEqual(["Old engine · example-org/example-model", "", [THIRD, THIRD]]);
       });
+
+      describe("while it is still on its way", () => {
+        // The first request for the run alone is slow, and the runs have had it meanwhile.
+        const overtaken = async (again = (ref) => oneReply([old(ref)])) => {
+          const { slow, release } = later();
+          const page = telling({ runs: comesAndGoes, run: (ref, count) => (count === 1 ? slow : again(ref)) });
+          await page.open({ place: ofRun(THIRD) });
+          await page.advance(15_000);
+          expect([title(page), message(page), page.state.askedOne]).toEqual(["Third · example-org/example-model", "", [THIRD]]);
+          const answered = async (body) => {
+            release(body);
+            await settle();
+          };
+          return { page, answered };
+        };
+
+        test("and comes without the run when the runs lack it again: the run is asked for anew", async () => {
+          const second = later();
+          const { page, answered } = await overtaken(() => second.slow);
+          await leaveItsRange(page);
+          expect([message(page), page.state.askedOne]).toEqual(["Loading", [THIRD]]);
+          await answered(oneReply([]));
+          expect([message(page), page.state.askedOne]).toEqual(["Loading", [THIRD, THIRD]]);
+          second.release(oneReply([old(THIRD)]));
+          await settle();
+          expect([title(page), message(page), page.state.askedOne]).toEqual(["Old engine · example-org/example-model", "", [THIRD, THIRD]]);
+        });
+
+        test("the new answer counts, also when it has no run either", async () => {
+          const { page, answered } = await overtaken(() => oneReply([]));
+          await leaveItsRange(page);
+          await answered(oneReply([]));
+          await settle();
+          await page.advance(30_000);
+          expect([message(page), page.state.askedOne]).toEqual(["No run with this address is kept here. Runs are kept for up to 30 days after their end.", [THIRD, THIRD]]);
+        });
+
+        test("and says that two runs have the reference: it decides which is meant", async () => {
+          const { page, answered } = await overtaken();
+          await answered(oneReply([over("c:newer", { ref: THIRD, engine: "Newer" })], { unique: false }));
+          expect(title(page)).toBe("Newer · example-org/example-model");
+          await leaveItsRange(page);
+          expect([title(page), message(page), page.state.askedOne]).toEqual(["Newer · example-org/example-model", "", [THIRD]]);
+          expect(page.all("detail-line").map((el) => el.textContent)).toContain("Another run has the same address; this is the newer one.");
+        });
+
+        test("and has the run, seen or known from its record alone: it is used", async () => {
+          const record = { label: "16-02", kind: "measured", final: true, valid: true, why: [], marks: [], axis: null, value: null, reference: false, numbers: [] };
+          const missed = { id: "r:c:5d1c0e7a9b24", ref: THIRD, startedAtS: NOW_S - 89_000, endedAtS: NOW_S - 87_000, container: "5d1c0e7a9b24", record };
+          for (const [body, name] of [[oneReply([old(THIRD)]), "Old engine · example-org/example-model"], [oneReply([], { recorded: [missed] }), "16-02"]]) {
+            const { page, answered } = await overtaken();
+            await leaveItsRange(page);
+            await answered(body);
+            expect([title(page), message(page), page.state.askedOne]).toEqual([name, "", [THIRD]]);
+          }
+        });
+      });
     });
 
     test("not kept, and not readable for now, are two things", async () => {

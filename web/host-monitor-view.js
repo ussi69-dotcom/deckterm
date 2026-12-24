@@ -315,6 +315,9 @@
       oneAskedAtMs: undefined,
       oneAskedRef: undefined,
       oneAnsweredAtMs: undefined,
+      // Whether an answer for the runs had that run, exactly once, while the newest request
+      // for it alone was on its way: when that one's answer has no run, it is the older word.
+      oneOvertaken: undefined,
       // The same of the events.
       events: undefined,
       eventsRangeS: undefined,
@@ -466,15 +469,17 @@
       view.oneAskedAtMs = -Infinity;
       view.oneAskedRef = null;
       view.oneAnsweredAtMs = -Infinity;
+      view.oneOvertaken = false;
     }
 
     // Once the newest answer for the runs has the detail's run, an older one for it alone
     // must not come back when a later answer lacks it: it is asked for anew then. One that is
     // still on its way is waited for: of two runs with one reference it says which is meant,
-    // and then it goes on to decide.
+    // and then it goes on to decide. That it was overtaken is kept until it comes (askOne).
     function settleOne() {
-      if (view.detail?.kind !== "run" || runRequest.busy() || view.one?.unique === false) return;
-      if (details.findRun(runsTold(), view.detail.ref).count === 1) dropOne();
+      if (view.detail?.kind !== "run" || details.findRun(runsTold(), view.detail.ref).count !== 1) return;
+      if (runRequest.busy()) view.oneOvertaken = true;
+      else if (view.one?.unique !== false) dropOne();
     }
 
     function reset() {
@@ -772,6 +777,7 @@
       const { ref } = view.detail;
       view.oneAskedAtMs = now();
       view.oneAskedRef = ref;
+      view.oneOvertaken = false;
       const answers = await runRequest.send((signal) => [fetchRun(ref, { signal })]);
       // Closing the detail, or another one, gives it up (dropOne).
       if (!answers || !view.ui) return;
@@ -784,8 +790,13 @@
         view.one = body;
         view.oneAnsweredAtMs = now();
       }
-      settleOne();
+      // That it knows no such run is older than an answer for the runs that had it. If the
+      // runs lack it by now, it is asked for anew at once.
+      const outdated = !failed && view.oneOvertaken && body.runs.length === 0 && !body.recorded?.length;
+      if (outdated) dropOne();
+      else settleOne();
       view.drawDetail();
+      if (outdated && oneDue()) void askOne();
     }
 
     // The time of that answer. As in the band, a run that goes on in it is taken to do so

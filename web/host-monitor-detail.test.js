@@ -475,12 +475,14 @@ describe("the detail of a run", () => {
       expect(against(3, three, { one }).empty).toBe("Not compared: it is not among the runs of the last 6 h.");
       // It can be in the range all the same.
       const CUT = "Not compared: it is not among the runs that were answered; the server left some out.";
-      expect(against(3, three, { one, truncated: true }).empty).toBe(CUT);
-      // Seen runs and those known from their record alone are cut each by themselves.
-      expect(against(3, three, { one, recordedTruncated: true }).empty).toBe("Not compared: it is not among the runs of the last 6 h.");
       const unseen = answer([], { recorded: [alone({ ref: "000000000003" })], unique: true });
-      expect(against(3, three, { one: unseen, recordedTruncated: true }).empty).toBe(CUT);
-      expect(against(3, three, { one: unseen, truncated: true }).empty).toBe("Not compared: it is not among the runs of the last 6 h.");
+      expect(against(3, three, { one: unseen }).empty).toBe("Not compared: it is not among the runs of the last 6 h.");
+      // Seen runs and those known from their record alone are cut each by themselves; whichever
+      // was, the same is said of a run of either kind.
+      for (const cut of [{ truncated: true }, { recordedTruncated: true }]) {
+        expect(against(3, three, { one, ...cut }).empty).toBe(CUT);
+        expect(against(3, three, { one: unseen, ...cut }).empty).toBe(CUT);
+      }
       const waiting = runDetail("000000000003", { runs: null, one });
       expect(sectionOf(waiting, "against").empty).toBe("Not known now: the runs to compare with are not here.");
     });
@@ -734,6 +736,33 @@ describe("the detail of a card", () => {
       const [found, ...others] = said(at(14, 24, 1));
       expect(found).toStartWith("Since then: GPU 1 ");
       expect(others).toEqual([]);
+    });
+
+    describe("a concern that only an older summary still holds", () => {
+      // It ended before the run took the card, and the runs' answer is newer than the summary.
+      const short = answer([run({ cards: [1], firstSeenS: at(14, 23, 20), lastSeenS: at(14, 23, 55), endedAtS: at(14, 24) })]);
+      const ended = unheld({ beganAtS: at(14, 20), endedAtS: at(14, 23, 10) });
+      const watch = { atMs: TO_S * 1000, concerns: [{ ...ended, endedAtS: null }] };
+      const said = (atMs, told = { concerns: [ended] }) => notesOf(release({ atMs, watch }, { runs: short, events: events(told) }));
+      const HOLDS = "Since then: GPU 1 read busy with no process listed on it; being checked again.";
+
+      test("is not counted when the summary was read before the release, or nobody knows when", () => {
+        for (const atMs of [at(14, 23) * 1000, at(14, 24) * 1000, null, undefined]) expect([atMs, said(atMs)]).toEqual([atMs, [NOT_ALL]]);
+        // Nor without an answer for the events.
+        expect(notesOf(release({ atMs: at(14, 23) * 1000, watch }, { runs: short, events: null }))).toEqual([NOT_ALL]);
+      });
+
+      test("is counted when the summary was read after it", () => {
+        for (const atMs of [at(14, 24) * 1000 + 1, TO_S * 1000]) expect([atMs, said(atMs)]).toEqual([atMs, [HOLDS]]);
+      });
+
+      test("counts by the events all the same when they have it after the release", () => {
+        const atMs = at(14, 23) * 1000;
+        expect(said(atMs, { concerns: [{ ...ended, endedAtS: null }] })).toEqual([HOLDS]);
+        expect(said(atMs, { concerns: [{ ...ended, endedAtS: at(14, 26) }] })).toEqual([
+          "Since then: GPU 1 read busy, but no process was listed on it: up to 210 W.",
+        ]);
+      });
     });
 
     test("without the lists of holders the server could not have found it so", () => {

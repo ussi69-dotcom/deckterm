@@ -324,19 +324,18 @@
     within: "within the range of the reference's runs",
   };
 
-  function againstSection({ run, times, only, runs, range, figure, references }) {
+  function againstSection({ run, times, runs, range, figure, references }) {
     const build = (told) => section("against", "Against the reference", told);
     if (!runs) return build({ empty: `${NOT_NOW}: the runs to compare with are not here.` });
     const drawn = rangeOf(runs, range);
     const among = `among the runs of ${rangeName(drawn)}`;
+    // Either list that was cut can lack this run, or runs it would stand beside.
+    const lacking = Boolean(runs.truncated || runs.recordedTruncated);
     const key = keyOf(run);
     if (![...runsIn(runs), ...recordedIn(runs)].some((each) => keyOf(each) === key)) {
-      const cut = only ? runs.recordedTruncated : runs.truncated;
-      return build({ empty: `Not compared: it is not ${cut ? AMONG_ANSWERED : among}.` });
+      return build({ empty: `Not compared: it is not ${lacking ? AMONG_ANSWERED : among}.` });
     }
     const compared = data.compareRuns(runs, { figure, references, range: drawn });
-    // Either list that was cut can lack runs this one would stand beside.
-    const lacking = Boolean(runs.truncated || runs.recordedTruncated);
     if (!compared) {
       const why = times.state === "running" ? "still running" : `there is nothing to compare ${lacking ? AMONG_ANSWERED : among}`;
       return build({ empty: `Not compared: ${why}.` });
@@ -522,7 +521,12 @@
     // a concern that has no end in it: that one can have ended before the release.
     const reaches = Boolean(events) && events.toS > releasedS;
     const isIt = ({ kind, subject }) => kind === "card-unheld" && subject.card === index;
-    const now = (summary.watch?.concerns ?? []).filter(isIt);
+    // A concern of the summary counts only when that was read after the release: one that an
+    // older summary holds, or one of an unknown time, can have ended before it. Unless the
+    // events have it after the release, they are behind the summary or end too early, and it
+    // is not known for all of the time.
+    const readAtMs = known(summary.atMs);
+    const now = readAtMs !== null && readAtMs > releasedS * 1000 ? (summary.watch?.concerns ?? []).filter(isIt) : [];
     const before = (events?.concerns ?? [])
       .filter(isIt)
       .filter(({ id, endedAtS }) => !now.some((concern) => concern.id === id) && (known(endedAtS) === null ? reaches : endedAtS > releasedS));
