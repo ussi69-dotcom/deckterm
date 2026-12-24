@@ -46,6 +46,7 @@ const FAILURE_MESSAGES: ReadonlyArray<[tag: string, text: string]> = [
   ["sessions", "clearing the agent row failed for ${id}"],
   ["sessions", "cleanup failed for ${id}"],
   ["sessions", "audit write failed for ${id}"],
+  ["sessions", "recording the linked view failed for ${terminal.id}"],
   ["tasks", "transition audit failed"],
   ["tasks", "terminal-exit sync failed"],
   ["tasks", "judge-completion sync failed"],

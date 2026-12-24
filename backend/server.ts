@@ -597,7 +597,9 @@ import {
   reactivateOsMapping,
   recordBrokeredSessionBinding,
   getBrokeredSessionBinding,
+  deleteLinkedViewsWithoutSession,
   getLinkedViewRecord,
+  recordLinkedViewSession,
   recordIsolationDeny,
   recordOsMappingRoot,
   revokeRootUseGrant,
@@ -2192,6 +2194,15 @@ export async function reconcileSessionsOnStartup(
       );
     }
     return fixed;
+  }
+  // An older release deletes the row of a linked view without its record.
+  try {
+    deleteLinkedViewsWithoutSession(db);
+  } catch (err) {
+    console.error(
+      "[reconciliation] Deleting the records of linked views without a session failed:",
+      err,
+    );
   }
   let fixed = 0;
   try {
@@ -16863,15 +16874,30 @@ export function createWebApp(
       sessionName: sourceTerm.sessionName,
       exec: linkExec.exec,
     });
-    recordTerminalSession(state.db, {
-      id: terminal.id,
-      actorUserId: ownerId,
-      rootId: resolveFoundationRootIdForPath(state, terminal.cwd),
-      cwd: terminal.cwd,
-      status: "active",
-      execKind: linkExec.exec ? "brokered" : "legacy",
-      osUid: linkExec.exec?.uid ?? null,
-    });
+    // The row and the name of the session it shows, both or neither: without
+    // that name the session could not be found once this terminal is gone.
+    try {
+      recordLinkedViewSession(state.db, {
+        id: terminal.id,
+        actorUserId: ownerId,
+        rootId: resolveFoundationRootIdForPath(state, terminal.cwd),
+        cwd: terminal.cwd,
+        status: "active",
+        execKind: linkExec.exec ? "brokered" : "legacy",
+        osUid: linkExec.exec?.uid ?? null,
+        sourceTerminalId: sourceId,
+        sourceSessionName: sourceTerm.sessionName,
+      });
+    } catch (err) {
+      logFailure("sessions", `recording the linked view failed for ${terminal.id}`, err);
+      // Only the view's own client goes; the session is the source's.
+      takeDownEndedTerminal(terminal.id, ownerId);
+      // The page shows `error` as it is.
+      return c.json(
+        { error: "The linked view was not opened, because it could not be recorded. Try again." },
+        503,
+      );
+    }
 
     return c.json(serializeTerminal(terminal));
   });

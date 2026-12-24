@@ -241,7 +241,7 @@ async function stopServer(h: Harness): Promise<void> {
   childProcesses.delete(h.child);
 }
 
-async function restartServer(h: Harness): Promise<Harness> {
+async function restartServer<T extends Harness>(h: T): Promise<T> {
   const child = spawnServer(h);
   await waitForHealth(h);
   return { ...h, child };
@@ -279,7 +279,7 @@ function dbStatus(h: Harness, id: string): string | undefined {
   }
 }
 
-const sessionName = (h: Harness, id: string) => `deckterm_${h.namespace}_${id}`;
+const sessionName = (h: Pick<Harness, "namespace">, id: string) => `deckterm_${h.namespace}_${id}`;
 
 async function tmux(
   h: Harness,
@@ -1272,6 +1272,10 @@ type PeopleHarness = Harness & {
   ) => Promise<void>;
   /** Moves the clock that paces the tries to this minute. */
   clockAt: (minute: number) => Promise<void>;
+  /** Lets a stop of this one session wait, or go on. */
+  hold: (id: string, on: boolean) => Promise<void>;
+  /** Every call to tmux, one line each. */
+  calls: () => Promise<string>;
   /** The session names the server asked tmux to end, in order. */
   stopsAsked: () => Promise<string[]>;
   signedIn: (sub: string) => Promise<Record<string, string>>;
@@ -1305,7 +1309,7 @@ async function startPeopleHarness({ stopMs = 400, withTmux = true } = {}): Promi
       'case " $* " in',
       '  *" new-session "*) while [ -e "$control/hang-start" ]; do sleep 0.05; done;;',
       '  *" kill-session "*)',
-      '    while [ -e "$control/hang-stop" ]; do sleep 0.05; done',
+      '    while [ -e "$control/hang-stop" ] || [ -e "$control/hold${!#}" ]; do sleep 0.05; done',
       '    if [ -e "$control/refuse-stop" ]; then echo "not now" >&2; exit 1; fi;;',
       "esac",
       `exec '${Bun.which("tmux")}' "$@"`,
@@ -1439,6 +1443,12 @@ async function startPeopleHarness({ stopMs = 400, withTmux = true } = {}): Promi
     clockAt: async (minute) => {
       await Bun.write(join(control, "minute"), String(minute));
     },
+    hold: async (id, on) => {
+      const name = join(control, `hold=${sessionName(base, id)}`);
+      if (on) await Bun.write(name, "");
+      else await rm(name, { force: true });
+    },
+    calls: () => readFile(join(control, "calls"), "utf8"),
     stopsAsked: async () =>
       (await readFile(join(control, "calls"), "utf8"))
         .split("\n")
@@ -1979,3 +1989,111 @@ test("without tmux: a page that reconnects while its person's terminal is being 
     }
   }
 }, 60_000);
+
+// Linked views: a second terminal on another terminal's tmux session. The
+// record of a view names that session, so the server finds it without a
+// terminal in memory. A view is never opened again after a restart: when
+// nothing else uses its session, the session is stopped, and only then the
+// view's row ends.
+
+async function openView(
+  h: Harness,
+  source: string,
+  headers: Record<string, string> = {},
+): Promise<string> {
+  const res = await fetch(`http://127.0.0.1:${h.port}/api/terminals/${source}/linked-view`, {
+    method: "POST",
+    headers,
+  });
+  const body = (await res.json()) as { id: string };
+  expect([res.status, body]).toEqual([200, expect.objectContaining({ id: expect.any(String) })]);
+  return body.id;
+}
+
+function inDatabase<T>(h: Harness, use: (db: Database) => T): T {
+  const db = new Database(join(h.stateDir, "deckterm.db"));
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    return use(db);
+  } finally {
+    db.close();
+  }
+}
+
+/** The recorded views, the oldest first: [view, source, tmux session]. */
+const viewRecords = (h: Harness) =>
+  inDatabase(h, (db) =>
+    db
+      .query(
+        "SELECT terminal_id, source_terminal_id, tmux_session_name FROM terminal_linked_views ORDER BY rowid",
+      )
+      .values(),
+  );
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a linked view is recorded with the tmux session it shows, a view of a view with the session of the first terminal",
+  async () => {
+    const h = await startHarness();
+    const source = await createTerminal(h);
+    const view = await openView(h, source);
+    const second = await openView(h, view);
+    expect(viewRecords(h)).toEqual([
+      [view, source, sessionName(h, source)],
+      [second, view, sessionName(h, source)],
+    ]);
+    expect([dbStatus(h, view), dbStatus(h, second)]).toEqual(["active", "active"]);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a linked view that cannot be recorded is not opened: 503, no row, no second client, and the source goes on",
+  async () => {
+    const h = await startHarness();
+    const source = await createTerminal(h);
+    const ws = await attachWs(h, source);
+    const client = await attachClientPid(h, source);
+    inDatabase(h, (db) =>
+      db.exec(
+        `CREATE TRIGGER no_record_in_this_test BEFORE INSERT ON terminal_linked_views
+         BEGIN SELECT RAISE(ABORT, 'not now'); END`,
+      ),
+    );
+    const refused = await fetch(
+      `http://127.0.0.1:${h.port}/api/terminals/${source}/linked-view`,
+      { method: "POST" },
+    );
+    expect([refused.status, (await refused.json()) as unknown]).toEqual([
+      503,
+      { error: "The linked view was not opened, because it could not be recorded. Try again." },
+    ]);
+    expect(h.output.join("")).toContain("[sessions] recording the linked view failed for ");
+    await waitFor(
+      async () => (await attachClientPids(h, source)).length === 1,
+      "the view's client to go",
+    );
+    expect(await attachClientPids(h, source)).toEqual([client]);
+    expect((await listTerminals(h)).map((terminal) => terminal.id)).toEqual([source]);
+    await expectShellRoundTrip(ws);
+
+    inDatabase(h, (db) => db.exec("DROP TRIGGER no_record_in_this_test"));
+    const view = await openView(h, source);
+    expect(viewRecords(h)).toEqual([[view, source, sessionName(h, source)]]);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a start deletes the record of a linked view whose row is gone and keeps the others",
+  async () => {
+    let h = await startHarness();
+    const source = await createTerminal(h);
+    const kept = await openView(h, source);
+    const gone = await openView(h, source);
+    await stopServer(h);
+    inDatabase(h, (db) => db.query("DELETE FROM terminal_sessions WHERE id = ?").run(gone));
+    h = await restartServer(h);
+    expect(viewRecords(h)).toEqual([[kept, source, sessionName(h, source)]]);
+  },
+  60_000,
+);
