@@ -22043,15 +22043,7 @@ async function startOwnedWebServer(
           });
         }
 
-        if (term && !getTerminalSession(state.db, id)) {
-          recordTerminalSession(state.db, {
-            id,
-            actorUserId: term.ownerId,
-            rootId: resolveFoundationRootIdForPath(state, term.cwd),
-            cwd: term.cwd,
-            status: "active",
-          });
-        }
+        if (term) ensureTerminalSessionRecorded(state, term);
 
         const attachDecision = authorizeTerminalAttach(state.db, {
           actorUserId: ownerId,

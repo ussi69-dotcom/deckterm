@@ -1556,6 +1556,45 @@ describe("with the web server started", () => {
     return { ws, received };
   }
 
+  test("the socket route writes the missing row of an open terminal with the account it runs as, for the page's question and for the socket", async () => {
+    const ugo = await openSession("ugo", 63061);
+    const expectLateRow = () =>
+      expect(getTerminalSession(db, ugo.id)).toMatchObject({
+        actorUserId: ugo.userId,
+        cwd: workDir,
+        status: "active",
+        execKind: "brokered",
+        osUid: 63061,
+      });
+    const forget = () =>
+      db.query("DELETE FROM terminal_sessions WHERE id = ?").run(ugo.id);
+
+    forget();
+    const question = await fetch(
+      `http://127.0.0.1:${server.port}/ws/terminals/${ugo.id}`,
+      {
+        method: "POST",
+        headers: {
+          origin: "https://deckterm.example.test",
+          "cf-access-jwt-assertion": await signJwt("ugo-sub"),
+        },
+      },
+    );
+    expect([question.status, await question.json()]).toEqual([200, { ok: true }]);
+    expectLateRow();
+
+    forget();
+    const { ws } = await openSocket(ugo.id, "ugo-sub");
+    try {
+      expectLateRow();
+      expect((await ask("ugo-sub", "DELETE", `/api/terminals/${ugo.id}`)).status).toBe(200);
+      expect(status(ugo.id)).toBe("ended");
+      expect(sharedAsked(ugo.id)).toEqual([]);
+    } finally {
+      ws.close();
+    }
+  }, 15_000);
+
   test("the idle timer: a refused stop leaves the row, the terminal and its page as they were and is tried again when due; the page is told only once the session has ended", async () => {
     const { setSessionEndSeamsForTests } = await import("./server");
     const vito = await openSession("vito", 63038);
