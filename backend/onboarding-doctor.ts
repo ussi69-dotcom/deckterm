@@ -104,6 +104,27 @@ function isStrictAccessMode(mode: DoctorPublishMode): boolean {
   return mode === "cloudflare" || mode === "cloudflare-access";
 }
 
+/**
+ * A server in tunnel mode that also verifies Cloudflare's signed token itself
+ * keeps that check when the tunnel profile is applied to it: the profile then
+ * neither writes CF_ACCESS_REQUIRED nor shows it as 0. Only for a server that
+ * is in tunnel mode already. Every other profile without a token check, and
+ * the tunnel profile on a server in another mode, still asks for 0, so the
+ * check in front of the write (settingsWriteRefusal) sees it and refuses.
+ */
+function tunnelKeepsTokenCheck(
+  mode: DoctorPublishMode,
+  config: DoctorConfig,
+): boolean {
+  return (
+    mode === "cloudflare-tunnel" &&
+    config.publishMode === "cloudflare-tunnel" &&
+    config.cfAccessRequired &&
+    config.cfAccessTeamConfigured &&
+    config.cfAccessAudienceConfigured
+  );
+}
+
 export type DoctorCheck = {
   id: string;
   status: DoctorCheckStatus;
@@ -1174,7 +1195,7 @@ function buildApplyEnvUpdates({
     if (options.cfAccessAud) {
       updates.CF_ACCESS_AUD = String(options.cfAccessAud).trim();
     }
-  } else {
+  } else if (!tunnelKeepsTokenCheck(mode, config)) {
     updates.CF_ACCESS_REQUIRED = "0";
   }
 
@@ -1246,7 +1267,7 @@ function buildWizardEnv({
     `TRUSTED_ORIGINS=${origin}`,
   ];
 
-  if (isStrictAccessMode(mode)) {
+  if (isStrictAccessMode(mode) || tunnelKeepsTokenCheck(mode, config)) {
     lines.push(
       "CF_ACCESS_REQUIRED=1",
       "CF_ACCESS_TEAM_NAME=your-team-name",
@@ -1943,6 +1964,12 @@ export function redactDoctorPaths(
 // at the next deploy, and a person who really wants that has a shell on the
 // server.
 //
+// The rank says nothing about one thing: in tunnel mode it is 1 with the token
+// check (Access's signed token, verified by DeckTerm) on and with it off, so a
+// write that switches the check off there leaves the rank as it was. That
+// check therefore has a rule of its own beside the rank (tokenCheckOn and
+// settingsWriteRefusal below), in every publish mode.
+//
 // Ruling 4 (amendment): Apply also refuses settings that DeckTerm's own
 // start-up check (validateStartupConfig) would refuse, naming what is
 // missing, so a click can never leave a server that does not start.
@@ -1969,6 +1996,22 @@ export function signInCheckRank(values: SettingsValues): SignInCheckRank {
   if (values.DECKTERM_PUBLISH_MODE === "cloudflare-tunnel") return 1;
   if (deckTermChecksSignIn(values)) return 2;
   return 0;
+}
+
+/**
+ * True when these settings make DeckTerm verify Cloudflare Access's signed
+ * token on every request: CF_ACCESS_REQUIRED=1 with a team name and at least
+ * one audience. The server installs the check on the first two (createWebApp
+ * in server.ts), start-up refuses without all three (startup-config.ts), and
+ * the audience is split at commas as the server splits it: with none left a
+ * token made for any application of the team would pass.
+ */
+function tokenCheckOn(values: SettingsValues): boolean {
+  return (
+    values.CF_ACCESS_REQUIRED === "1" &&
+    Boolean((values.CF_ACCESS_TEAM_NAME || "").trim()) &&
+    splitCsv(values.CF_ACCESS_AUD).length > 0
+  );
 }
 
 /** The profile a set of settings names, as the doctor shows it. */
@@ -2037,6 +2080,16 @@ export function signInCheckLoweredMessage(
   return `Not applied: you asked for ${subject.name}, which ${subject.effect} less strictly ${than} (profile "${getProfileLabel(baselineProfile)}"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.`;
 }
 
+/** The write would leave the server without its own check of Access's signed token. */
+export function tokenCheckLostMessage(
+  subject: SettingsWriteSubject,
+  baseline: SettingsWriteBaseline = "running",
+): string {
+  const side =
+    baseline === "settings_file" ? "this server's settings file asks for it" : "this server makes it now";
+  return `Not applied: after ${subject.name} DeckTerm's own check of Cloudflare's signed token (CF_ACCESS_REQUIRED=1 with CF_ACCESS_TEAM_NAME and CF_ACCESS_AUD) would be switched off, while ${side}; DeckTerm does not lower its own sign-in check from the page, so if you want that, change CF_ACCESS_REQUIRED in the settings file on the server and restart DeckTerm.`;
+}
+
 /** Ruling 6: the write keeps DeckTerm's own sign-in check but drops per-person rights. */
 export function rightsCheckLoweredMessage(
   subject: SettingsWriteSubject,
@@ -2069,6 +2122,10 @@ export function startupCheckFailedMessage(
  *   not be lower than the higher of what the running process enforces (its
  *   own environment) and what the file enforces now (the file over that
  *   environment, the next start);
+ * - the token check: when the running process or the file verifies Access's
+ *   signed token, the settings after the write must verify it too, whatever
+ *   the rank says. The one exception is a change to company sign-in, which is
+ *   DeckTerm's own check as well (the same rank);
  * - ruling 4: DeckTerm's own start-up check must accept the settings after
  *   the write.
  * planCheckAndWrite runs it and writes; nothing else in this file writes
@@ -2112,6 +2169,20 @@ export function settingsWriteRefusal({
           SIGN_IN_CHECK_LOWERED,
           signInCheckLoweredMessage(subject, profileOfValues(baseline), side),
         );
+  }
+  // Not in tunnel mode: there company sign-in is no replacement, the e-mail
+  // header would name the person.
+  const companySignInTakesOver =
+    oidcSignInRequested(after) && after.DECKTERM_PUBLISH_MODE !== "cloudflare-tunnel";
+  if (
+    (tokenCheckOn(running) || tokenCheckOn(settings)) &&
+    !tokenCheckOn(after) &&
+    !companySignInTakesOver
+  ) {
+    return new OnboardingApplyRefusedError(
+      SIGN_IN_CHECK_LOWERED,
+      tokenCheckLostMessage(subject, tokenCheckOn(running) ? "running" : "settings_file"),
+    );
   }
   const port = Number.parseInt(after.PORT || "", 10);
   const errors = validateStartupConfig(after, {
