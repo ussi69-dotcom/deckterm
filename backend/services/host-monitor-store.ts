@@ -101,6 +101,10 @@ export type HostMonitorStore = {
   openRuns(): HostRun[];
   /** Is there a row of this holder that began in this second? */
   hasRun(id: string, firstSeenS: number): boolean;
+  /** What names each row of a run, whether the rest of the row fits or not. */
+  runKeys(): Array<Pick<HostRun, "id" | "firstSeenS">>;
+  /** The run of this holder that began in this second; null without a row, and for one that is not a run's. */
+  runAt(id: string, firstSeenS: number): HostRun | null;
   /**
    * Which of these containers have a row of a run, whenever that was; each is named by the
    * beginning of its id, in small hex digits. One read, which uses the key.
@@ -982,6 +986,18 @@ export function createHostMonitorStore({
       db
         .query<unknown, [string, number]>("SELECT 1 FROM runs WHERE id = ? AND first_seen_s = ?")
         .get(id, firstSeenS) !== null,
+
+    runKeys: () =>
+      db
+        .query<Pick<HostRun, "id" | "firstSeenS">, []>("SELECT id, first_seen_s AS firstSeenS FROM runs")
+        .all(),
+
+    runAt(id, firstSeenS) {
+      const row = db
+        .query<RunRow, [string, number]>(`SELECT ${RUN_COLUMNS} FROM runs WHERE id = ? AND first_seen_s = ?`)
+        .get(id, firstSeenS);
+      return row && runOf(row);
+    },
 
     containersWithRuns: (shortIds) =>
       db

@@ -21,6 +21,7 @@ import type {
   HostEnergy,
   HostEvents,
   HostHistory,
+  HostOneRun,
   HostQuietResult,
   HostRun,
   HostRuns,
@@ -28,7 +29,7 @@ import type {
 } from "./services/host-monitor-types";
 
 // The routes of the host monitor (GET /api/host/summary, GET
-// /api/host/history, GET /api/host/runs, GET /api/host/events, GET /api/host/energy, POST
+// /api/host/history, GET /api/host/runs, GET /api/host/run, GET /api/host/events, GET /api/host/energy, POST
 // /api/host/quiet): who may read, what is audited and what reaches the monitor. The monitor is a small fake, so no timer, file or
 // card is involved; the real one has its own tests
 // (services/host-monitor.test.ts).
@@ -75,6 +76,7 @@ const RUNS: HostRuns = {
   recorded: [
     {
       id: "r:c:c3c3c3c3c3c3",
+      ref: "3f9a0c51d2e7",
       startedAtS: 2_000,
       endedAtS: null,
       container: "c3c3c3c3c3c3",
@@ -94,6 +96,8 @@ const RUNS: HostRuns = {
   ],
   recordedTruncated: true,
 };
+
+const ONE_RUN: HostOneRun = { ...RUNS, fromS: 2_000, unknown: [], recordedTruncated: false, unique: true };
 
 const EVENTS: HostEvents = {
   fromS: 1_000,
@@ -206,11 +210,13 @@ const RESUMED: HostQuietResult = {
 function fakeMonitor(
   mode: HostMonitorMode = "synthetic",
   setQuietAnswer: () => ReturnType<HostMonitor["setQuiet"]> = async () => QUIET_RESULT,
+  runAnswer: HostOneRun | null = ONE_RUN,
 ) {
   const calls = {
     summary: [] as Array<{ mayQuiet: boolean }>,
     history: [] as Array<{ keys: string[]; rangeS: number }>,
     runs: [] as number[],
+    run: [] as string[],
     events: [] as number[],
     energy: [] as Array<{ edges: number[]; cards: number[] }>,
     setQuiet: [] as boolean[],
@@ -230,6 +236,10 @@ function fakeMonitor(
     runs: (rangeS) => {
       calls.runs.push(rangeS);
       return RUNS;
+    },
+    run: (ref) => {
+      calls.run.push(ref);
+      return runAnswer;
     },
     events: (rangeS) => {
       calls.events.push(rangeS);
@@ -306,6 +316,8 @@ const getHistory = (query = "?keys=gpus.util&rangeS=3600") =>
   call(new ApiRequest(`http://deckterm.test/api/host/history${query}`));
 const getRuns = (query = "?rangeS=3600") =>
   call(new ApiRequest(`http://deckterm.test/api/host/runs${query}`));
+const getRun = (query = "?ref=3f9a0c51d2e7") =>
+  call(new ApiRequest(`http://deckterm.test/api/host/run${query}`));
 const getEvents = (query = "?rangeS=3600") =>
   call(new ApiRequest(`http://deckterm.test/api/host/events${query}`));
 /** The hour up to now, on whole seconds. */
@@ -425,6 +437,13 @@ describe("before the first owner exists", () => {
     expect(fake.calls.runs).toEqual([]);
   });
 
+  test("and one run", async () => {
+    const { status, body } = await getRun();
+    expect(status).toBe(403);
+    expect(body.reason).toBe("bootstrap_required");
+    expect(fake.calls.run).toEqual([]);
+  });
+
   test("and the events", async () => {
     const { status, body } = await getEvents();
     expect(status).toBe(403);
@@ -471,6 +490,14 @@ describe("with an owner", () => {
       expect((await getEvents()).status).toBe(404);
       const energy = await getEnergy();
       expect([energy.status, energy.body]).toEqual([404, { error: "The host monitor is off on this server." }]);
+    });
+
+    test("one run answers 404, which is not the word for a run that is not kept", async () => {
+      for (const query of ["?ref=3f9a0c51d2e7", "?ref=wrong"]) {
+        const { status, body } = await getRun(query);
+        expect([status, body]).toEqual([404, { error: "The host monitor is off on this server." }]);
+      }
+      expect(fake.calls.run).toEqual([]);
     });
 
     test("the quiet switch answers 404 and flips nothing", async () => {
@@ -731,12 +758,30 @@ describe("with an owner", () => {
         expect([body.recorded, body.recordedTruncated]).toEqual([[], false]);
         const day = await getRuns("?rangeS=86400");
         expect([day.status, day.audit, day.body.recordedTruncated]).toEqual([200, [], false]);
-        const alone = { id: expect.stringMatching(/^r:c:[0-9a-f]{12}$/), startedAtS: expect.any(Number), endedAtS: expect.any(Number) };
+        const ref = expect.stringMatching(/^[0-9a-f]{12}$/);
+        const alone = { id: expect.stringMatching(/^r:c:[0-9a-f]{12}$/), ref, startedAtS: expect.any(Number), endedAtS: expect.any(Number) };
         expect(day.body.recorded).toEqual([true, false].map((valid) => ({
           ...alone,
           container: expect.stringMatching(/^[0-9a-f]{12}$/),
           record: expect.objectContaining({ axis: "batch-size", valid }),
         })));
+        // Each of them by its reference, as the list has it.
+        const shape = { toS: end / 1000, truncated: false, records: body.records, recordedTruncated: false, unique: true };
+        for (const run of body.runs) {
+          const one = await getRun(`?ref=${run.ref}`);
+          expect([one.status, one.audit]).toEqual([200, []]);
+          expect(one.body).toEqual({ ...shape, fromS: run.firstSeenS, runs: [run], recorded: [], unknown: [] });
+        }
+        for (const run of day.body.recorded) {
+          const one = await getRun(`?ref=${run.ref}`);
+          expect([one.status, one.audit]).toEqual([200, []]);
+          // The monitor began after them: who held the cards before that was not read.
+          const unknown = [{ fromS: run.startedAtS, toS: SYNTHETIC_CYCLE_MS }];
+          expect(one.body).toEqual({ ...shape, fromS: run.startedAtS, runs: [], recorded: [run], unknown });
+        }
+        const none = await getRun("?ref=0123456789ab");
+        expect([none.status, none.audit]).toEqual([200, []]);
+        expect(none.body).toEqual({ ...shape, fromS: shape.toS, runs: [], recorded: [], unknown: [] });
       };
       try {
         await owners();
@@ -809,6 +854,35 @@ describe("with an owner", () => {
         });
       }
       expect(fake.calls.runs).toEqual([]);
+    });
+
+    test("one run is told to the owner and to an administrator, with no audit row", async () => {
+      const read = async () => {
+        const { status, body, audit } = await getRun();
+        expect([status, body, audit]).toEqual([200, ONE_RUN, []]);
+      };
+      await read();
+      await actingAs({ role: "admin" }, read);
+      expect(fake.calls.run).toEqual(["3f9a0c51d2e7", "3f9a0c51d2e7"]);
+    });
+
+    test("a member and a turned-off administrator are refused one run, with one audit row", async () => {
+      for (const [change, reason] of [
+        [{ role: "member" }, "missing_role"],
+        [{ role: "admin", disabled: true }, "user_disabled"],
+      ] as const) {
+        await actingAs(change, async () => {
+          // Whether it is a reference at all is not told either, and it is not written down.
+          for (const query of ["?ref=3f9a0c51d2e7", "?ref=wrong"]) {
+            const { status, body, audit } = await getRun(query);
+            expect([status, body.reason]).toEqual([403, reason]);
+            expect(audit).toEqual([
+              { actor: "anonymous", action: "host.read", decision: "deny", reason, resourceType: "host", data: {} },
+            ]);
+          }
+        });
+      }
+      expect(fake.calls.run).toEqual([]);
     });
 
     test("the events are told to the owner and to an administrator, with no audit row", async () => {
@@ -1194,6 +1268,36 @@ describe("with an owner", () => {
       expect(status).toBe(200);
       expect(body).toEqual(RUNS);
       expect(fake.calls.runs).toEqual([rangeS]);
+    });
+  });
+
+  describe("the reference of one run", () => {
+    test.each(["", "?ref=", "?ref=3f9a0c51d2e", "?ref=3f9a0c51d2e70", "?ref=3f9a0c51d2eg", "?ref=3f9a0c51d2e7%0A", "?run=3f9a0c51d2e7"])(
+      "%p answers 400 and asks the monitor nothing",
+      async (query) => {
+        const { status, body } = await getRun(query);
+        expect([status, body]).toEqual([400, { error: "invalid_ref" }]);
+        expect(fake.calls.run).toEqual([]);
+      },
+    );
+
+    test("capital digits are the same reference", async () => {
+      expect((await getRun("?ref=3F9A0C51D2E7")).status).toBe(200);
+      expect(fake.calls.run).toEqual(["3f9a0c51d2e7"]);
+    });
+
+    test("one that is not kept answers 200 without a run", async () => {
+      const none: HostOneRun = { ...ONE_RUN, fromS: 4_600, recorded: [] };
+      useFake("synthetic", undefined, none);
+      const { status, body } = await getRun();
+      expect([status, body]).toEqual([200, none]);
+    });
+
+    test("runs that cannot be read answer 503, not that it is not kept", async () => {
+      useFake("synthetic", undefined, null);
+      const { status, body, audit } = await getRun();
+      expect([status, body, audit]).toEqual([503, { error: "runs_unreadable" }, []]);
+      expect(fake.calls.run).toEqual(["3f9a0c51d2e7"]);
     });
   });
 

@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostEngineFigures, HostHolder, HostRun, HostRunSteady, HostRunUsage } from "./host-monitor-types";
-import { createHostRunsRecord, type HostHistoryUsage } from "./host-monitor-runs";
+import { createHostRunsRecord, runRefOf, type HostHistoryUsage } from "./host-monitor-runs";
 import {
   HOST_MONITOR_FILE,
   createHostMonitorStore,
@@ -134,6 +135,9 @@ function setup(
     query: (rangeS = HOUR_S) => current.record.query(rangeS),
     runs: (rangeS = HOUR_S) => current.record.query(rangeS).runs,
     seen: (shortIds: string[]) => current.record.containersSeen(shortIds),
+    /** The runs with one of these keys, "<id>@<firstSeenS>". */
+    find: (...keys: string[]) => current.record.find(({ id, firstSeenS }) => keys.includes(`${id}@${firstSeenS}`)),
+    newestOf: (shortId: string) => current.record.newestOfContainer(shortId),
     breakWrites: (on: boolean) => {
       broken = on;
     },
@@ -1332,4 +1336,110 @@ test("a container was seen when it had a run at any time, in the file or not yet
   h.restart("crash");
   expect([...h.seen(all)].sort()).toEqual([ended, second, open]);
   expect([...h.seen([never])]).toEqual([]);
+});
+
+test("the reference of a run is the first 12 hexadecimal digits of the SHA-256 of its key", () => {
+  // The published example of SHA-256: "abc" is ba7816bf 8f01cfea and so on.
+  expect(runRefOf({ id: "abc" })).toBe("ba7816bf8f01");
+  const digits = (key: string) => createHash("sha256").update(Buffer.from(key, "utf8")).digest("hex").slice(0, 12);
+  expect(runRefOf({ id: "c:one", firstSeenS: S0 })).toBe(digits("c:one@1800000000"));
+  expect(runRefOf({ id: "c:one", firstSeenS: S0 + 1 })).toBe(digits("c:one@1800000001"));
+  expect(runRefOf({ id: "r:c:0a1b2c3d4e5f" })).toBe(digits("r:c:0a1b2c3d4e5f"));
+  expect(runRefOf({ id: "c:příklad", firstSeenS: S0 })).toBe(digits("c:příklad@1800000000"));
+});
+
+test("a run is found by its key as the list tells it: going on, ended, and long before any range", () => {
+  let asked = 0;
+  const h = setup(() => {
+    asked++;
+    return { utilPercent: 50, powerW: null, energyWh: null, hottestC: 60, coveredS: 10, lengthS: 10, tokensOutPerS: null };
+  });
+  h.list(0, holder(), holder({ id: "c:two" }));
+  h.list(EVERY, holder(), holder({ id: "c:two" }));
+  const [first] = h.runs();
+  expect(first).toMatchObject({ id: "c:one", endedAtS: null, usage: { utilPercent: 50 } });
+  const before = asked;
+  expect(h.find(`c:one@${S0}`)).toEqual([first!]);
+  // What it used so far is that of the list, not worked out again.
+  expect(asked).toBe(before);
+  h.list(2 * EVERY, holder({ id: "c:two" }));
+  // The same holder comes back: another run.
+  h.list(3 * EVERY, holder(), holder({ id: "c:two" }));
+  expect(h.find(`c:one@${S0}`)).toMatchObject([{ id: "c:one", firstSeenS: S0, endedAtS: S0 + 30 }]);
+  expect(h.find(`c:one@${S0 + 45}`)).toMatchObject([{ id: "c:one", firstSeenS: S0 + 45, endedAtS: null }]);
+  expect(h.find(`c:one@${S0 + 15}`, "c:one", "")).toEqual([]);
+  h.list(4 * EVERY);
+  h.at(20 * 24 * HOUR_S * 1000);
+  h.restart("crash");
+  expect(h.runs()).toEqual([]);
+  expect(h.find(`c:one@${S0}`, `c:two@${S0}`).map(({ id, endedAtS }) => [id, endedAtS]).sort()).toEqual([
+    ["c:one", S0 + 30],
+    ["c:two", S0 + 60],
+  ]);
+});
+
+test("a run that the file does not have yet is found, and one it has as still going is told as ended", () => {
+  const h = setup();
+  const key = (id: string, afterS: number) => `${id}@${S0 + afterS}`;
+  h.list(0, holder({ id: "c:kept" }));
+  h.breakWrites(true);
+  expect(() => h.list(EVERY, holder({ id: "c:kept" }), holder())).toThrow("disk full");
+  expect(h.find(key("c:one", 15))).toMatchObject([{ id: "c:one", endedAtS: null }]);
+  expect(() => h.list(2 * EVERY)).toThrow("disk full");
+  expect(h.openInFile()).toEqual(["c:kept"]);
+  expect(h.find(key("c:one", 15))).toMatchObject([{ id: "c:one", endedAtS: S0 + 30 }]);
+  expect(h.find(key("c:kept", 0))).toMatchObject([{ id: "c:kept", endedAtS: S0 + 30 }]);
+});
+
+test("a steady part says also in a run that was looked up whether it was shared", () => {
+  const part = (run: HostRun): HostRunSteady | null =>
+    run.id !== "c:one"
+      ? null
+      : { fromS: S0, toS: S0 + 30, coveredS: 30, utilPercent: 90, powerW: null, hottestC: null, tokensOutPerS: null, tokensCoveredS: null };
+  const h = setup(undefined, EVERY, part);
+  h.list(0, holder(), holder({ id: "c:two" }));
+  h.list(EVERY, holder(), holder({ id: "c:two" }));
+  h.list(2 * EVERY, holder(), holder({ id: "c:two" }));
+  h.list(3 * EVERY, holder({ id: "c:two" }));
+  h.restart("clean");
+  expect(h.find(`c:one@${S0}`)).toMatchObject([{ steady: { fromS: S0, toS: S0 + 30, shared: true } }]);
+});
+
+test("the newest run of a container is found by the beginning of its id, in the file or not yet", () => {
+  const h = setup();
+  const [short, never] = ["a1a1a1a1a1a1", "b2b2b2b2b2b2"] as const;
+  const id = `c:${short.padEnd(64, "0")}`;
+  h.list(0, holder({ id }), holder({ id: `p:${never}`, kind: "process" }));
+  expect(h.newestOf(short)).toMatchObject({ id, firstSeenS: S0, endedAtS: null });
+  h.list(EVERY);
+  expect(h.newestOf(short)).toMatchObject({ id, firstSeenS: S0, endedAtS: S0 + 15 });
+  h.breakWrites(true);
+  expect(() => h.list(2 * EVERY, holder({ id: `${id}#2` }))).toThrow("disk full");
+  expect(h.newestOf(short)).toMatchObject({ id: `${id}#2`, firstSeenS: S0 + 30, endedAtS: null });
+  expect(() => h.list(3 * EVERY)).toThrow("disk full");
+  expect(h.newestOf(short)).toMatchObject({ id: `${id}#2`, firstSeenS: S0 + 30, endedAtS: S0 + 45 });
+  expect(h.newestOf(never)).toBeNull();
+  h.breakWrites(false);
+  h.list(4 * EVERY);
+  const damage = (which: string) => {
+    const db = new Database(join(dir, HOST_MONITOR_FILE));
+    db.query("UPDATE runs SET facts = '{}' WHERE id = ?").run(which);
+    db.close();
+  };
+  // An older row that cannot be read takes nothing from the newest; that one itself is not passed over.
+  damage(id);
+  expect(h.newestOf(short)).toMatchObject({ id: `${id}#2`, endedAtS: S0 + 45 });
+  damage(`${id}#2`);
+  expect(() => h.newestOf(short)).toThrow();
+});
+
+test("a run whose row cannot be read is not told as one that is not there", () => {
+  const h = setup();
+  h.list(0, holder(), holder({ id: "c:two" }));
+  h.list(EVERY);
+  const db = new Database(join(dir, HOST_MONITOR_FILE));
+  db.query("UPDATE runs SET facts = '{}' WHERE id = 'c:one'").run();
+  db.close();
+  expect(() => h.find(`c:one@${S0}`)).toThrow();
+  expect(h.find(`c:two@${S0}`)).toHaveLength(1);
 });

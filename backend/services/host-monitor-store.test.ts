@@ -958,6 +958,25 @@ describe("runs", () => {
     expect(store.containersWithRuns([])).toEqual([]);
   });
 
+  test("one is read by its key; a row that is not a run's has a key and no run", () => {
+    const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    expect(store.runKeys()).toEqual([]);
+    const [first, again, other] = [run("c:a", S0 - 90, S0 - 50), run("c:a", S0 - 40, null), run("c:b", S0 - 90, S0 - 80)];
+    save(store, first, again, other, run("c:broken", S0 - 90, S0 - 80));
+    const db = new Database(join(dir, HOST_MONITOR_FILE));
+    db.query("UPDATE runs SET facts = 'no facts' WHERE id = 'c:broken'").run();
+    db.close();
+    const keys = store.runKeys().map(({ id, firstSeenS }) => `${id} ${firstSeenS - S0}`);
+    expect(keys.sort()).toEqual(["c:a -40", "c:a -90", "c:b -90", "c:broken -90"]);
+    // As the lists of runs have them, whenever they ended.
+    expect([store.runAt("c:a", S0 - 90), store.runAt("c:a", S0 - 40)]).toEqual(
+      store.runsIn(0, S0, 10).filter(({ id }) => id === "c:a"),
+    );
+    expect(store.runAt("c:b", S0 - 90)).toMatchObject({ id: "c:b", firstSeenS: S0 - 90, endedAtS: S0 - 80 });
+    expect([store.runAt("c:b", S0 - 40), store.runAt("c:none", S0 - 90), store.runAt("c:broken", S0 - 90)]).toEqual([null, null, null]);
+    store.close();
+  });
+
   test("go 30 days after their end, as do unread stretches; an open one stays", () => {
     const { store, at } = memoryStore();
     store.saveRuns({

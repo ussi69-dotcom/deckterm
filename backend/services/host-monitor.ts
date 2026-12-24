@@ -61,8 +61,10 @@ import { RECORDS_EVERY_MS, createRunRecordsReader, type RunRecordsReader } from 
 import {
   createHostRunsRecord,
   knownUntilS,
+  runRefOf,
   type HostHistoryUsage,
   type HostRunsRecord,
+  type HostRunsRecorded,
 } from "./host-monitor-runs";
 import {
   HOST_MONITOR_FILE,
@@ -97,8 +99,10 @@ import type {
   HostHealth,
   HostHistory,
   HostHolders,
+  HostOneRun,
   HostQuietResult,
   HostReading,
+  HostRecordedRun,
   HostRun,
   HostRuns,
   HostRunSteady,
@@ -132,6 +136,13 @@ export type HostMonitor = {
   history(keys: string[], rangeS: number): HostHistory;
   /** Who held the cards when, as far as the record knows. */
   runs(rangeS: number): HostRuns;
+  /**
+   * The one run with this reference. That of a record leads to the newest run of the record's
+   * container once the monitor saw one, which is answered with its own reference. Null: it was
+   * not found, and the history cannot be read or no record was read yet, so nobody can say
+   * that it is not kept.
+   */
+  run(ref: string): HostOneRun | null;
   /** What needed a look when, and when runs began and ended. */
   events(rangeS: number): HostEvents;
   /**
@@ -680,6 +691,11 @@ export function parseHostRangeS(rangeS: string | undefined): number | null {
   return range >= 60 && range <= 2_592_000 ? range : null;
 }
 
+/** The reference of a run in a request, in small digits; null when it is not one. */
+export function parseHostRunRef(ref: string | undefined): string | null {
+  return ref !== undefined && /^[0-9a-f]{12}$/i.test(ref) ? ref.toLowerCase() : null;
+}
+
 /** Checks the query of GET /api/host/history. */
 export function parseHostHistoryQuery(
   keys: string | undefined,
@@ -828,6 +844,7 @@ export function createHostMonitor({
   createHealth = createHostHealthReader,
   runRecords = null,
   createRecords = createRunRecordsReader,
+  refOfRun = runRefOf,
   logFailure = logFailureLine,
   createStore = createHostMonitorStore,
 }: {
@@ -874,6 +891,8 @@ export function createHostMonitor({
   runRecords?: string | null;
   /** The reader of that folder: a new one at every start, none in the example mode. */
   createRecords?: typeof createRunRecordsReader;
+  /** Only a test gives another one: no two keys with one reference are known. */
+  refOfRun?: typeof runRefOf;
   logFailure?: FailureLogger;
   createStore?: typeof createHostMonitorStore;
 }): HostMonitor {
@@ -1468,19 +1487,32 @@ export function createHostMonitor({
     tellWatch((each) => each.drop(now(), unread));
   }
 
+  const recordsState = () => (readsRecords ? (recordsReader?.state() ?? { readAtS: null, incomplete: false }) : null);
+
   /**
-   * The runs of a range that only a harness's records know of. While the history file cannot
-   * be used, or cannot be asked which containers the monitor saw, none is told: it must not
-   * call a run unseen then.
+   * The runs of a range that only a harness's records know of, newest first. While the history
+   * file cannot be used, or cannot be asked which containers the monitor saw (this throws
+   * then), none is told: it must not call a run unseen then.
    */
+  function knownFromRecords(fromS: number, toS: number, fits: (run: HostRecordedRun) => boolean = () => true) {
+    const all = (recordsReader?.recordedIn(fromS, toS) ?? []).filter(fits);
+    if (!runsRecord || !storeIsFile || all.length === 0) return [];
+    const seen = runsRecord.containersSeen(all.flatMap(({ container }) => container ?? []));
+    return all
+      .filter(({ container }) => container === null || !seen.has(container))
+      .map((run) => ({ ...run, ref: refOfRun({ id: run.id }) }));
+  }
+
+  /** A seen run as it is answered: with its reference, and with the record that names its container. */
+  const answerOf = (run: HostRunsRecorded["runs"][number]): HostRuns["runs"][number] => ({
+    ...run,
+    ref: refOfRun({ id: run.id, firstSeenS: run.firstSeenS }),
+    record: recordsReader?.recordOf(run) ?? null,
+  });
+
   function runsFromRecords(fromS: number, toS: number): Pick<HostRuns, "recorded" | "recordedTruncated"> {
     const newestFirst =
-      attempt("the runs known from their records alone could not be worked out", () => {
-        const all = recordsReader?.recordedIn(fromS, toS) ?? [];
-        if (!runsRecord || !storeIsFile || all.length === 0) return [];
-        const seen = runsRecord.containersSeen(all.flatMap(({ container }) => container ?? []));
-        return all.filter(({ container }) => container === null || !seen.has(container));
-      }) ?? [];
+      attempt("the runs known from their records alone could not be worked out", () => knownFromRecords(fromS, toS)) ?? [];
     return {
       recorded: newestFirst.slice(0, MAX_RECORDED).reverse(),
       recordedTruncated: newestFirst.length > MAX_RECORDED,
@@ -1598,10 +1630,52 @@ export function createHostMonitor({
       };
       return {
         ...answer,
-        runs: answer.runs.map((run) => ({ ...run, record: recordsReader?.recordOf(run) ?? null })),
-        records: readsRecords ? (recordsReader?.state() ?? { readAtS: null, incomplete: false }) : null,
+        runs: answer.runs.map(answerOf),
+        records: recordsState(),
         ...runsFromRecords(answer.fromS, answer.toS),
       };
+    },
+
+    run(ref) {
+      type Found = { beganAtS: number | null } & Pick<HostRuns, "runs" | "recorded">;
+      const look = (): HostOneRun | null => {
+        const known = runsRecord;
+        if (!known) return null;
+        const seen = known.find(({ id, firstSeenS }) => refOfRun({ id, firstSeenS }) === ref);
+        const fits = ({ id }: HostRecordedRun) => refOfRun({ id }) === ref;
+        const recorded = knownFromRecords(-Infinity, Infinity, fits);
+        // An address made from a record outlives the moment in which its container is seen.
+        for (const { container } of (recordsReader?.recordedIn(-Infinity, Infinity) ?? []).filter(fits)) {
+          const run = container === null ? null : known.newestOfContainer(container);
+          if (run && !seen.some(({ id, firstSeenS }) => id === run.id && firstSeenS === run.firstSeenS)) seen.push(run);
+        }
+        // The one that began later comes first. Of a record without a start the end counts,
+        // and one without any time is the oldest.
+        const found = [
+          ...seen.map((run): Found => ({ beganAtS: run.firstSeenS, runs: [answerOf(run)], recorded: [] })),
+          ...recorded.map((run): Found => ({ beganAtS: run.startedAtS ?? run.endedAtS, runs: [], recorded: [run] })),
+        ].sort((a, b) => (b.beganAtS ?? 0) - (a.beganAtS ?? 0));
+        const newest = found[0];
+        const records = recordsState();
+        // Records of which only some could be read are no reason: the answer says so itself.
+        const wasRead = storeIsFile && (records === null || records.readAtS !== null);
+        if (!newest && !wasRead) return null;
+        const toS = Math.floor(now() / 1000);
+        // A clock that was set back, or another one in the record: a run may begin after now.
+        const fromS = Math.min(newest?.beganAtS ?? toS, toS);
+        return {
+          fromS,
+          toS,
+          runs: newest?.runs ?? [],
+          truncated: false,
+          unknown: known.unreadIn(fromS, toS),
+          records,
+          recorded: newest?.recorded ?? [],
+          recordedTruncated: false,
+          unique: found.length < 2,
+        };
+      };
+      return attempt("the run of a reference could not be looked up", look) ?? null;
     },
 
     events(rangeS) {

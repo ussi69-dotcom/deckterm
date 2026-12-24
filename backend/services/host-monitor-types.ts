@@ -527,8 +527,19 @@ export type HostRecordedRun = {
   record: HostRunRecord;
 };
 
-/** A run as it is answered: always with the fields for its steady part and its record. Only a HostRun is stored. */
-export type HostRunAnswer = Omit<HostRun, "steady"> & {
+/**
+ * What names one run in an address and in GET /api/host/run: 12 hexadecimal digits worked
+ * out from the run's key (runRefOf in host-monitor-runs.ts), so that no holder's id gets
+ * there. It never changes. A name and not a secret: it gives no access. An older server
+ * sends none.
+ */
+export type HostRunRef = { ref: string };
+
+/** A run known from its record alone, as it is answered. */
+export type HostRecordedRunAnswer = HostRecordedRun & HostRunRef;
+
+/** A run as it is answered: always with its reference and the fields for its steady part and its record. Only a HostRun is stored. */
+export type HostRunAnswer = Omit<HostRun, "steady"> & HostRunRef & {
   steady: HostRunSteadyAnswer | null;
   /** Null: no record names this run's container. Always null while HostRuns.records is null. */
   record: HostRunRecord | null;
@@ -558,9 +569,22 @@ export type HostRuns = {
    * record holds a run, oldest first. Empty while records is null. An older server sends
    * neither this field nor the next one.
    */
-  recorded: HostRecordedRun[];
+  recorded: HostRecordedRunAnswer[];
   /** True when there are more of these than the 200 that one answer carries; the newest are kept. */
   recordedTruncated: boolean;
+};
+
+/**
+ * GET /api/host/run?ref=3f9a0c51d2e7: the one run with this reference, in runs or in
+ * recorded; neither has one when no such run is kept, as far as the records could be read
+ * (records.incomplete). The reference of a record whose container the monitor saw is answered
+ * with the newest run of that container, which has a reference of its own. The range goes
+ * from the run's beginning to now: from its first sight, or from its record's start or,
+ * without that, its end. It is empty (fromS = toS) without a run, and for a record without any time.
+ */
+export type HostOneRun = HostRuns & {
+  /** False when another run that is kept has the same reference; the one that began later is told. */
+  unique: boolean;
 };
 
 /** How far the records of a harness are known. */

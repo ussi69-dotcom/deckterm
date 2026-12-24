@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -28,6 +29,7 @@ import {
   parseHostEnergyQuery,
   parseHostHistoryQuery,
   parseHostRangeS,
+  parseHostRunRef,
   quietNotSavedText,
   steadyPart,
 } from "./host-monitor";
@@ -92,6 +94,9 @@ const card = (index: number, over: Partial<GpuReading> = {}): GpuReading => ({
   tempMarginC: 40,
   ...over,
 });
+
+/** The reference of a run as the design has it, worked out without the monitor's own function. */
+const refOf = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 12);
 
 let stateDir: string;
 beforeEach(() => {
@@ -2586,7 +2591,7 @@ describe("a run's own record", () => {
     const { runs, recorded, recordedTruncated } = h.monitor.runs(3_600);
     expect(runs.map(({ record }) => record?.label)).toEqual(["seen", undefined, undefined]);
     const { record: unseen, ...facts } = recorded.at(-1)!;
-    expect(facts).toEqual({ id: "r:c:b2b2b2b2b2b2", startedAtS: T0 / 1000 - 600, endedAtS: T0 / 1000 - 300, container: "b2b2b2b2b2b2" });
+    expect(facts).toEqual({ id: "r:c:b2b2b2b2b2b2", ref: refOf("r:c:b2b2b2b2b2b2"), startedAtS: T0 / 1000 - 600, endedAtS: T0 / 1000 - 300, container: "b2b2b2b2b2b2" });
     expect(unseen).toMatchObject({ label: "unseen", final: true, valid: true });
     expect([recorded.map(({ record }) => record.label), recordedTruncated]).toEqual([["process", "bare", "unseen"], false]);
     // No event is made of them, and with the reader gone nothing is told.
@@ -2748,6 +2753,279 @@ describe("a run's own record", () => {
       expect(h.failures).toEqual([]);
       await h.monitor.stop();
     }
+  });
+
+  describe("one run by its reference", () => {
+    const S0 = T0 / 1000;
+    const [ONE, PROCESS] = [refOf(`c:${ID}@${S0}`), refOf(`p:42:1000@${S0}`)];
+    const UNKNOWN = "0123456789ab";
+    const C3 = "c3c3c3c3c3c3";
+    const NOTHING = { runs: [], truncated: false, unknown: [], recorded: [], recordedTruncated: false, unique: true };
+
+    /** A monitor that has read the records once. */
+    async function started(recorded: HostRecordedRun[] = [], over: Parameters<typeof setup>[0] = {}) {
+      const fake = fakeProvider();
+      const h = setup({ gpuProvider: fake.provider, runRecords: "/example", createRecords: standIn(undefined, recorded).createRecords, ...over });
+      await h.monitor.start();
+      await turn();
+      /** So many seconds after T0 these hold the cards. */
+      const list = (afterS: number, ...held: HostHolder[]) => {
+        h.clock.advance(T0 + afterS * 1_000 - h.clock.deps.now());
+        fake.deliverHolders({ atMs: h.clock.deps.now(), list: held });
+      };
+      return { ...h, list };
+    }
+
+    test("every run has a reference from its first sight, and it never changes", async () => {
+      const h = await started([recordedRun(C3, 10)]);
+      const refs = () => {
+        const { runs, recorded } = h.monitor.runs(3_600);
+        return [runs.map(({ ref }) => ref), recorded.map(({ ref }) => ref)];
+      };
+      const told = [[ONE, PROCESS], [refOf(`r:c:${C3}`)]];
+      h.list(0, ...LIST);
+      expect(refs()).toEqual(told);
+      // Another card, another model and an earlier start than was known: the same run.
+      const changed = { model: "example-org/other-model", startedAtS: S0 - 50, cards: [0, 1].map((index) => ({ index, memoryUsedBytes: GIB, processes: 1 })) };
+      h.list(15, ...LIST.map((each) => ({ ...each, ...changed })));
+      expect(refs()).toEqual(told);
+      h.list(30);
+      expect(h.monitor.runs(3_600).runs.map(({ endedAtS }) => endedAtS)).toEqual([S0 + 30, S0 + 30]);
+      expect(refs()).toEqual(told);
+      await h.monitor.stop();
+      await h.monitor.start();
+      expect(refs()).toEqual(told);
+      await h.monitor.stop();
+    });
+
+    test("a run that goes on is answered as in the list, from its beginning to now", async () => {
+      const h = await started([recordedRun(C3, 10)]);
+      h.list(0, ...LIST);
+      h.list(15, ...LIST);
+      const { runs, records } = h.monitor.runs(3_600);
+      expect(h.monitor.run(ONE)).toEqual({ ...NOTHING, fromS: S0, toS: S0 + 15, records, runs: [runs[0]!] });
+      expect(h.monitor.run(PROCESS)).toEqual({ ...NOTHING, fromS: S0, toS: S0 + 15, records, runs: [runs[1]!] });
+      expect(h.failures).toEqual([]);
+      await h.monitor.stop();
+    });
+
+    test("one that ended is found long after it, with its record and what was not read since its beginning", async () => {
+      const record = recordedRun(C3, 0).record;
+      const { createRecords } = standIn();
+      const withRecord: typeof createRunRecordsReader = (opts) => ({
+        ...createRecords(opts),
+        recordOf: ({ kind }) => (kind === "container" ? record : null),
+      });
+      const h = await started([], { createRecords: withRecord });
+      h.list(0, ...LIST);
+      h.list(15, ...LIST);
+      h.list(30);
+      h.clock.advance(2 * 3_600_000);
+      expect(h.monitor.runs(3_600).runs).toEqual([]);
+      expect(h.monitor.run(ONE)).toMatchObject({
+        fromS: S0,
+        toS: S0 + 30 + 7_200,
+        runs: [{ id: `c:${ID}`, ref: ONE, endedAtS: S0 + 30, record: { label: C3 } }],
+        unknown: [{ fromS: S0 + 30, toS: S0 + 30 + 7_200 }],
+        recorded: [],
+        unique: true,
+      });
+      expect(h.monitor.run(PROCESS)!.runs).toMatchObject([{ id: "p:42:1000", record: null }]);
+      await h.monitor.stop();
+    });
+
+    test("one that the file does not have yet is found too", async () => {
+      const h = await started([], {
+        createStore: (opts) => ({
+          ...createHostMonitorStore(opts),
+          saveRuns: () => {
+            throw new Error("disk full");
+          },
+        }),
+      });
+      h.list(0, ...LIST);
+      expect(h.monitor.run(ONE)!.runs).toMatchObject([{ ref: ONE, endedAtS: null }]);
+      h.list(15);
+      expect(h.monitor.run(ONE)!.runs).toMatchObject([{ ref: ONE, endedAtS: S0 + 15 }]);
+      await h.monitor.stop();
+    });
+
+    test("one known from its record alone is found; once its container has a run, its reference leads there", async () => {
+      const open = { ...recordedRun(C3, 100), endedAtS: null };
+      const endOnly = { ...recordedRun(null, 100, "end"), startedAtS: null };
+      const undated = { ...recordedRun(null, 0, "undated"), startedAtS: null, endedAtS: null };
+      const ahead = { ...recordedRun(null, -500, "ahead"), endedAtS: null };
+      const h = await started([ahead, open, endOnly, undated]);
+      h.list(0);
+      // Before the first list nobody knows who held the cards.
+      for (const [run, fromS] of [[open, S0 - 100], [endOnly, S0 - 95], [undated, S0], [ahead, S0]] as const) {
+        const ref = refOf(run.id);
+        expect(h.monitor.run(ref)).toEqual({
+          ...NOTHING,
+          fromS,
+          toS: S0,
+          records: { readAtS: S0, incomplete: false },
+          recorded: [{ ...run, ref }],
+          unknown: fromS === S0 ? [] : [{ fromS, toS: S0 }],
+        });
+      }
+      const id = `c:${"c3".repeat(32)}`;
+      const seen = refOf(`${id}@${S0 + 15}`);
+      h.list(15, holder(id));
+      // With the run's own reference in it, from the run's own beginning.
+      const led = h.monitor.run(refOf(open.id));
+      expect(led).toMatchObject({ fromS: S0 + 15, toS: S0 + 15, runs: [{ id, ref: seen, endedAtS: null }], recorded: [], unique: true });
+      expect(led).toEqual(h.monitor.run(seen));
+      expect(h.failures).toEqual([]);
+      await h.monitor.stop();
+    });
+
+    test("a record's reference leads to the newest run of its container, also after its end and a restart", async () => {
+      const h = await started([recordedRun(C3, 10)]);
+      const id = `c:${"c3".repeat(32)}`;
+      const led = () => h.monitor.run(refOf(`r:c:${C3}`))!.runs.map(({ ref, endedAtS }) => [ref, endedAtS]);
+      h.list(0, holder(id));
+      expect(led()).toEqual([[refOf(`${id}@${S0}`), null]]);
+      h.list(15);
+      expect(led()).toEqual([[refOf(`${id}@${S0}`), S0 + 15]]);
+      h.list(30, holder(id));
+      h.list(45);
+      expect(led()).toEqual([[refOf(`${id}@${S0 + 30}`), S0 + 45]]);
+      await h.monitor.stop();
+      await h.monitor.start();
+      expect(led()).toEqual([[refOf(`${id}@${S0 + 30}`), S0 + 45]]);
+      await h.monitor.stop();
+    });
+
+    test("a run that a record leads to counts once, and beside another one with that reference it is not the only one", async () => {
+      const [id, process] = [`c:${"c3".repeat(32)}`, "p:42:1000"];
+      // The record and the process share a reference; the container's run has its own.
+      const h = await started([recordedRun(C3, 10)], { refOfRun: (run) => (run.id === id ? "c3c3c3c3c3c3" : UNKNOWN) });
+      h.list(0, holder(id));
+      expect(h.monitor.run(UNKNOWN)).toMatchObject({ runs: [{ id, ref: C3 }], unique: true });
+      h.list(15, holder(id), holder(process, "process"));
+      expect(h.monitor.run(UNKNOWN)).toMatchObject({ fromS: S0 + 15, runs: [{ id: process, ref: UNKNOWN }], unique: false });
+      await h.monitor.stop();
+      // Found by its own reference and through its record: one run.
+      const same = await started([recordedRun(C3, 10)], { stateDir: join(stateDir, "same"), refOfRun: () => UNKNOWN });
+      same.list(0, holder(id));
+      expect(same.monitor.run(UNKNOWN)).toMatchObject({ runs: [{ id }], recorded: [], unique: true });
+      await same.monitor.stop();
+    });
+
+    test("one that a list of 200 leaves out is found all the same", async () => {
+      const h = await started(Array.from({ length: 202 }, (_, i) => recordedRun(null, i, String(i))));
+      const ref = refOf("r:p:201");
+      expect(h.monitor.runs(3_600).recorded.map((run) => run.ref)).not.toContain(ref);
+      expect(h.monitor.run(ref)!.recorded).toMatchObject([{ id: "r:p:201", ref }]);
+      await h.monitor.stop();
+    });
+
+    test("one that is not kept is an answer without a run", async () => {
+      for (const runRecords of ["/example", null]) {
+        const h = await started([recordedRun(C3, 10)], { stateDir: join(stateDir, String(runRecords !== null)), runRecords });
+        h.list(0, ...LIST);
+        const records = runRecords === null ? null : { readAtS: S0, incomplete: false };
+        expect(h.monitor.run(UNKNOWN)).toEqual({ ...NOTHING, fromS: S0, toS: S0, records });
+        // A key is no reference.
+        expect(h.monitor.run(`c:${ID}@${S0}`)).toMatchObject({ runs: [], recorded: [] });
+        expect(h.failures).toEqual([]);
+        await h.monitor.stop();
+      }
+    });
+
+    test("of two with one reference the one that began later is answered, and that there is another", async () => {
+      const refOfRun = () => UNKNOWN;
+      const two = await started([], { stateDir: join(stateDir, "two"), refOfRun });
+      two.list(0, LIST[0]!);
+      expect(two.monitor.run(UNKNOWN)).toMatchObject({ runs: [{ id: LIST[0]!.id }], unique: true });
+      two.list(15, ...LIST);
+      expect(two.monitor.run(UNKNOWN)).toMatchObject({ fromS: S0 + 15, runs: [{ id: "p:42:1000" }], recorded: [], unique: false });
+      await two.monitor.stop();
+      // Beside a run that began at S0: what a record says of its own times.
+      const cases = [
+        { startedAtS: S0 - 10, endedAtS: S0 + 10, newer: false },
+        { startedAtS: S0 + 5, endedAtS: null, newer: true },
+        { startedAtS: null, endedAtS: S0 + 5, newer: true },
+        { startedAtS: null, endedAtS: S0 - 5, newer: false },
+        { startedAtS: null, endedAtS: null, newer: false },
+      ];
+      for (const [i, { newer, ...times }] of cases.entries()) {
+        const h = await started([{ ...recordedRun(C3, 0), ...times }], { stateDir: join(stateDir, String(i)), refOfRun });
+        h.list(0, LIST[0]!);
+        h.list(15, LIST[0]!);
+        const { runs, recorded, fromS, unique } = h.monitor.run(UNKNOWN)!;
+        expect([i, runs.length, recorded.length, fromS, unique]).toEqual([i, newer ? 0 : 1, newer ? 1 : 0, newer ? S0 + 5 : S0, false]);
+        await h.monitor.stop();
+      }
+    });
+
+    test("before the records were ever read none is told as not kept; when not all could be, the answer says so", async () => {
+      const { createRecords } = standIn(undefined, [recordedRun(C3, 10)]);
+      const cases = [
+        { readAtS: null, incomplete: false, answered: false },
+        // The first pass failed: nothing was read either.
+        { readAtS: null, incomplete: true, answered: false },
+        { readAtS: S0, incomplete: true, answered: true },
+      ];
+      for (const [i, { answered, ...records }] of cases.entries()) {
+        const h = await started([], {
+          stateDir: join(stateDir, String(i)),
+          createRecords: (opts) => ({ ...createRecords(opts), state: () => records }),
+        });
+        h.list(0, ...LIST);
+        expect(h.monitor.run(UNKNOWN)).toEqual(answered ? { ...NOTHING, fromS: S0, toS: S0, records } : null);
+        // What is known is told.
+        expect(h.monitor.run(ONE)).toMatchObject({ runs: [{ ref: ONE }], records, unique: true });
+        expect(h.failures).toEqual([]);
+        await h.monitor.stop();
+      }
+    });
+
+    test("when the history cannot be read, none is told as not kept", async () => {
+      const failing = (over: Partial<ReturnType<typeof createHostMonitorStore>>): Parameters<typeof setup>[0] => ({
+        createStore: (opts) => ({ ...createHostMonitorStore({ ...opts, dir: null }), ...over }),
+      });
+      const fail = () => {
+        throw new Error("cannot read");
+      };
+      const alone = refOf(`r:c:${C3}`);
+      for (const [over, ref] of [[{ runKeys: fail }, UNKNOWN], [{ runAt: fail }, ONE], [{ containersWithRuns: fail }, alone]] as const) {
+        const h = await started([recordedRun(C3, 10)], failing(over));
+        h.list(0, ...LIST);
+        expect(h.monitor.run(ref)).toBeNull();
+        expect(h.failures).toEqual(["host-monitor: the run of a reference could not be looked up"]);
+        await h.monitor.stop();
+        // Nor by a monitor that was stopped.
+        expect(h.monitor.run(ONE)).toBeNull();
+      }
+      // A file that is no database: the runs in it are not known.
+      const dir = join(stateDir, "broken");
+      mkdirSync(dir);
+      writeFileSync(join(dir, HOST_MONITOR_FILE), "no database, only some text that is long enough".repeat(20));
+      const h = await started([recordedRun(C3, 10)], { stateDir: dir });
+      expect([h.monitor.run(UNKNOWN), h.monitor.run(alone)]).toEqual([null, null]);
+      await h.monitor.stop();
+    });
+
+    test("the runs of the example have theirs through the same code", async () => {
+      const h = setup({ mode: "synthetic", gpuProvider: undefined, createRecords: never });
+      await h.monitor.start();
+      h.clock.advance(30 * MINUTE);
+      const { runs, recorded } = h.monitor.runs(86_400);
+      expect([runs.length, recorded.length]).toEqual([6, 2]);
+      for (const run of runs) {
+        expect(run.ref).toBe(refOf(`${run.id}@${run.firstSeenS}`));
+        expect(h.monitor.run(run.ref)).toMatchObject({ fromS: run.firstSeenS, runs: [run], recorded: [], unique: true });
+      }
+      for (const run of recorded) {
+        expect(run.ref).toBe(refOf(run.id));
+        expect(h.monitor.run(run.ref)).toMatchObject({ fromS: run.startedAtS, runs: [], recorded: [run], unique: true });
+      }
+      expect(h.monitor.run(UNKNOWN)).toMatchObject({ runs: [], recorded: [] });
+      expect(h.failures).toEqual([]);
+      await h.monitor.stop();
+    });
   });
 });
 
@@ -3082,6 +3360,7 @@ describe("runs over time", () => {
     const h = setup({ mode: "off", stateDir: join(stateDir, "not-there-yet") });
     await h.monitor.start();
     expect(h.monitor.runs(60).runs).toEqual([]);
+    expect(h.monitor.run("0123456789ab")).toBeNull();
     expect(existsSync(join(stateDir, "not-there-yet"))).toBe(false);
   });
 
@@ -4417,6 +4696,8 @@ describe("what a history request may ask", () => {
     expect(parseHostRangeS(undefined)).toBe(3600);
     expect(parseHostRangeS("60")).toBe(60);
     for (const range of ["", "59", "2592001", "1e3"]) expect(parseHostRangeS(range)).toBeNull();
+    expect(parseHostRunRef("3F9a0c51d2e7")).toBe("3f9a0c51d2e7");
+    for (const ref of [undefined, "", "3f9a0c51d2e", "3f9a0c51d2e70", "3f9a0c51d2eg", "3f9a0c51d2e7\n"]) expect(parseHostRunRef(ref)).toBeNull();
   });
 });
 

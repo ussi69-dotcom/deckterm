@@ -16,6 +16,7 @@
 // wrote"). It is kept in memory until the run's end is written: after a restart
 // of the server the engine's next page tells it again.
 
+import { createHash } from "node:crypto";
 import { MAX_RUNS as MAX_KEPT_RUNS, type HostMonitorStore } from "./host-monitor-store";
 import type {
   HostEngineFigures,
@@ -40,12 +41,15 @@ const MAX_RUNS = 200;
 const MAX_UNREAD = 200;
 /** The most ended runs that wait for a file that cannot be written. */
 const MAX_WAITING = 1_000;
+const REF_DIGITS = 12;
 
 /** What the history says of a run. How many tokens its engine wrote is not there. */
 export type HostHistoryUsage = Omit<HostRunUsage, "tokensOut" | "tokensOutMore">;
 
-/** The runs as they are recorded. The records of a harness are not kept here: the service puts them beside. */
-export type HostRunsRecorded = Omit<HostRuns, "runs" | "records" | "recorded" | "recordedTruncated"> & { runs: Array<Omit<HostRunAnswer, "record">> };
+/** The runs as they are recorded. The records of a harness are not kept here: the service puts them beside, and the references. */
+export type HostRunsRecorded = Omit<HostRuns, "runs" | "records" | "recorded" | "recordedTruncated"> & {
+  runs: Array<Omit<HostRunAnswer, "record" | "ref">>;
+};
 
 export type HostRunsRecord = {
   /** Takes the next list. Throws when it cannot be written; it is then written with a later one. */
@@ -53,6 +57,16 @@ export type HostRunsRecord = {
   /** Takes a round of the engines' figures, for the runs that are still going. */
   takeFigures(figures: HostEngineFigures[]): void;
   query(rangeS: number): HostRunsRecorded;
+  /**
+   * The runs whose key fits, whenever they were, as in the answer of query. Throws when
+   * they cannot be read, also when that is so of one that fits: it is there all the same.
+   */
+  find(fits: (run: Pick<HostRun, "id" | "firstSeenS">) => boolean): HostRunsRecorded["runs"];
+  /**
+   * The run that began last of the container whose id begins like this, as in the answer of
+   * query; null when it has none. Throws when it cannot be read.
+   */
+  newestOfContainer(shortId: string): HostRunsRecorded["runs"][number] | null;
   /** The stretches of a range in which the holders were not read, as in the answer of query. */
   unreadIn(fromS: number, toS: number): HostRuns["unknown"];
   /**
@@ -66,6 +80,16 @@ export type HostRunsRecord = {
 
 const secondsOf = (ms: number) => Math.floor(ms / 1000);
 const keyOf = (run: Pick<HostRun, "id" | "firstSeenS">) => `${run.firstSeenS} ${run.id}`;
+
+/**
+ * The short reference of a run (HostRunRef). firstSeenS: of a run that was seen; one that is
+ * known from its record alone has none, and its id is its key. The page tells runs apart by
+ * the same keys. The first sight of a run never changes, so neither does this.
+ */
+export function runRefOf({ id, firstSeenS }: { id: string; firstSeenS?: number }): string {
+  const key = firstSeenS === undefined ? id : `${id}@${firstSeenS}`;
+  return createHash("sha256").update(key, "utf8").digest("hex").slice(0, REF_DIGITS);
+}
 
 /** Until when a run that ended was there for certain: after a stretch without a list nobody knows when it ended. */
 export const knownUntilS = ({ endedAtS, endedUnseen, lastSeenS }: Pick<HostRun, "endedAtS" | "endedUnseen" | "lastSeenS">) =>
@@ -163,7 +187,15 @@ export function createHostRunsRecord({
 }: {
   store: Pick<
     HostMonitorStore,
-    "openRuns" | "hasRun" | "containersWithRuns" | "runsIn" | "unreadIn" | "lastListAtMs" | "saveRuns"
+    | "openRuns"
+    | "hasRun"
+    | "runKeys"
+    | "runAt"
+    | "containersWithRuns"
+    | "runsIn"
+    | "unreadIn"
+    | "lastListAtMs"
+    | "saveRuns"
   >;
   /** The time between two lists as it was asked of the provider. */
   holdersEveryMs: number;
@@ -254,6 +286,12 @@ export function createHostRunsRecord({
     const used = withUsage(run, untilS);
     usedSoFar.set(keyOf(run), { atMs: nowMs, untilS, usage: used.usage });
     return used;
+  }
+
+  /** A run with what it used, until now or until the holders were last read when it is still going. */
+  function withItsUsage(run: HostRun, nowMs: number): HostRun {
+    if (run.endedAtS !== null) return run;
+    return withUsageSoFar(run, nowMs, secondsOf(isGap(nowMs) ? lastListMs : nowMs));
   }
 
   /**
@@ -391,6 +429,19 @@ export function createHostRunsRecord({
     return answers;
   }
 
+  function find(fits: (run: Pick<HostRun, "id" | "firstSeenS">) => boolean): HostRunsRecorded["runs"] {
+    const nowMs = now();
+    const found = new Map<string, HostRun>();
+    for (const key of store.runKeys().filter(fits)) {
+      const run = store.runAt(key.id, key.firstSeenS);
+      if (!run) throw new Error("the row of a run does not fit");
+      found.set(keyOf(run), run);
+    }
+    // The file may be behind; what is known here counts.
+    for (const run of [...unsaved.values(), ...open.values()]) if (fits(run)) found.set(keyOf(run), run);
+    return answered([...found.values()].map((run) => withItsUsage(run, nowMs)));
+  }
+
   return {
     unreadIn,
 
@@ -461,19 +512,27 @@ export function createHostRunsRecord({
         (a, b) => endOf(b) - endOf(a) || b.firstSeenS - a.firstSeenS,
       );
 
-      const knownUntilS = isGap(nowMs) ? secondsOf(lastListMs) : toS;
       return {
         fromS,
         toS,
         runs: answered(
           byEnd
             .slice(0, MAX_RUNS)
-            .map((run) => (run.endedAtS === null ? withUsageSoFar(run, nowMs, knownUntilS) : run))
+            .map((run) => withItsUsage(run, nowMs))
             .sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1)),
         ),
         truncated: byEnd.length > MAX_RUNS,
         unknown: unreadIn(fromS, toS),
       };
+    },
+
+    find,
+
+    newestOfContainer(shortId) {
+      const newest = [...store.runKeys(), ...unsaved.values(), ...open.values()]
+        .filter(({ id }) => id.startsWith(`c:${shortId}`))
+        .sort((a, b) => b.firstSeenS - a.firstSeenS || (a.id < b.id ? -1 : 1))[0];
+      return newest ? find((run) => keyOf(run) === keyOf(newest))[0]! : null;
     },
 
     containersSeen(shortIds) {

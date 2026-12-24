@@ -186,6 +186,7 @@ import {
   parseHostEnergyQuery,
   parseHostHistoryQuery,
   parseHostRangeS,
+  parseHostRunRef,
   quietNotSavedText,
   type HostMonitor,
   type HostMonitorEngines,
@@ -13388,6 +13389,32 @@ export function createWebApp(
     const rangeS = parseHostRangeS(c.req.query("rangeS"));
     if (rangeS === null) return c.json({ error: "invalid_range" }, 400);
     return c.json(monitor.runs(rangeS));
+  });
+
+  // One of these runs by its short reference. One that is not kept is an answer
+  // without a run: 404 stays the word for a monitor that is off.
+  app.get("/api/host/run", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.read",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+      });
+      return c.json(access.body, access.status);
+    }
+    const ref = parseHostRunRef(c.req.query("ref"));
+    if (ref === null) return c.json({ error: "invalid_ref" }, 400);
+    const run = monitor.run(ref);
+    if (run === null) return c.json({ error: "runs_unreadable" }, 503);
+    return c.json(run);
   });
 
   app.get("/api/host/events", async (c) => {

@@ -172,6 +172,18 @@ once, at the run's end, or after a start for runs of the last 48 hours that have
 going, for one without five such minutes and for one of more than 24 hours. In an answer a steady part also says whether another
 run held one of its cards in that time (`shared`); that is worked out for each answer from the whole record and is not stored.
 
+Every run in that answer, one known from its record alone too, has a short reference (`ref`,
+`docs/plans/2026-12-24-host-monitor-details-design.md`): 12 hexadecimal digits worked out from its key, which stay the same
+for as long as the run is kept. It names a run in an address and gives no access. `GET /api/host/run?ref=3f9a0c51d2e7` answers
+with that one run, however long ago it was, to the same readers. The answer has the shape of the runs' with at most one run in
+it, its range goes from the run's beginning to now, and `unique` is `false` when another run has the same reference; the one
+that began later is told then. The reference of a run known from its record alone goes on to work once the monitor has seen
+the record's container: it is answered with the seen run, the newest one of that container, which carries its own `ref`. A run
+that is not kept is an answer without a run (status 200); when not every record of the harness could be read,
+`records.incomplete` in it says so. Anything but 12 hexadecimal digits is refused (400, `invalid_ref`). When the history cannot
+be read, or the run was not found and the records were never read yet, the answer is 503 (`runs_unreadable`), as nobody knows
+then whether it is kept.
+
 The Monitor's first line says **what needs a look** now, and its "Events" what did in the chosen range
 (`docs/plans/2026-12-23-host-monitor-watch-design.md`): a card within 5 degrees of the temperature at which it slows
 down, a card that is gone, a card reader that is silent, a filesystem at least 90 % full, less than 5 % of the memory
