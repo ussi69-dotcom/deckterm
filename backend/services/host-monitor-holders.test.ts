@@ -1149,6 +1149,47 @@ describe("a process that is read once", () => {
     expect(next.opened.filter((path) => path.startsWith("proc/50/"))).toEqual([]);
   });
 
+  test("a new process outside a container does not get the engine of a known parent inside one", async () => {
+    addProcess(50, { argv: ["vllm", "serve", "example-model"], uid: 0, cgroup });
+    addProcess(51, { argv: ["worker"], ppid: 50, cgroup });
+    put(procs, "50\n51\n");
+    const next = lists();
+    expect(await next([row(0, 51)])).toMatchObject([{ engine: "vLLM", account: "demo" }]);
+    // The parent's account is its own, the engine's is not.
+    addProcess(60, { argv: ["helper"], ppid: 51, cgroup });
+    rmSync(join(root, "proc/60/cgroup"));
+    expect(await next([row(0, 51), row(1, 60)])).toMatchObject([
+      { id: `c:${ID_A}`, engine: "vLLM" },
+      { id: "p:60:6000", account: "demo", engine: null, model: null, enginePage: false },
+    ]);
+    expect(next.opened.filter((path) => path.startsWith("proc/51/"))).toEqual([]);
+  });
+
+  test("a number that another process has by the time it is listed does not keep the old start", async () => {
+    for (const groupIsRead of [true, false]) {
+      addProcess(40, { argv: ["sh"], cgroup });
+      addProcess(51, { argv: ["worker"], cgroup });
+      put(procs, "40\n51\n");
+      const next = lists();
+      expect(await next([row(0, 51)])).toMatchObject([{ startedAtS: BOOT_S + 40 }]);
+      addProcess(40, { argv: ["python"], ticks: 99_000, cgroup });
+      if (!groupIsRead) rmSync(join(root, "cgroup"), { recursive: true });
+      // The oldest one that is still there is the known one beside it.
+      expect(await next([row(0, 51), row(0, 40)])).toMatchObject([{ program: "worker", startedAtS: BOOT_S + 51 }]);
+      expect(next.opened.filter((path) => path.startsWith("proc/51/"))).toEqual([]);
+    }
+  });
+
+  test("a number read anew whose start cannot be read proves nothing: the old start stands", async () => {
+    addProcess(40, { argv: ["sh"], cgroup });
+    addProcess(51, { argv: ["worker"], cgroup });
+    put(procs, "40\n51\n");
+    const next = lists();
+    expect(await next([row(0, 51)])).toMatchObject([{ startedAtS: BOOT_S + 40 }]);
+    rmSync(join(root, "proc/40/stat"));
+    expect(await next([row(0, 51), row(0, 40)])).toMatchObject([{ startedAtS: BOOT_S + 40 }]);
+  });
+
   test("a new process that names no engine leaves its container the one it had", async () => {
     addProcess(100, { argv: ["vllm", "serve", "example-model"], cgroup });
     const next = lists();

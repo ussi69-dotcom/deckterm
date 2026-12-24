@@ -148,6 +148,8 @@ list to list, the cards and the memory on each, is in the driver's list itself.
 - A new process of a container that is known already is read together with those processes of the container that were not read yet
   (at most 64). When they name an engine, it replaces the one before, so a container that was started again shows its settings of now.
   When they name none, the container keeps the engine it had.
+  When a number that was read before is read anew and both start times are known and differ, the earlier process no
+  longer counts for the container's start.
 - After a pause, a failed list or a restart of the card reader, lists may have been missed. Then one file is read for each listed process
   that is known, for its start time. The same start time: what was known stays. Another one, or none: it is a new process and is read as one.
 - What the first read could not tell stays "n/a" for as long as the process is listed: the container (the process is then a holder of its
@@ -157,6 +159,7 @@ list to list, the cards and the memory on each, is in the driver's list itself.
   start times and is read again then. Such a check comes at most once per list, and a list that the driver fails opens nothing.
 - A known process opens no file in a list that contains a new one either. A new process outside a container whose parent is known, with the
   same account, takes the engine and its port from what is known of the parent, and the search for port forwarders leaves the known processes out.
+  A known parent inside a container hands on nothing, because its container's engine may be another account's.
 - What is known is kept in the server's memory, by process, and is handed from one list to the next. It ends with the server. Nothing
   of it is written to the history file beyond what the record of runs has always kept.
 
@@ -177,3 +180,13 @@ These limits come with this rule:
   until the number leaves the list, or until the start times are read again.
 - **When the first read fails, a long run has no engine and no model to its end**, unless the start time was missed too and a check has
   the process read again.
+
+Known limits, left as they are:
+
+- A container that is started again while a process of the instance before is still listed keeps that instance's engine,
+  model and port, unless a new process names an engine, until none of its known processes is listed any more.
+- A control group that cannot be read counts as an empty one, so a living process of it can lose its account and program
+  for that holder.
+- The control groups a holder ever had are all opened again when a new process of it appears.
+- With a read of `/proc` that never returns, each pause and resume leaves one small waiting step, which ends with the
+  server.

@@ -468,7 +468,7 @@ export function createNvidiaSmiProvider({
     const askPositions = async () =>
       cardPositions(await ask("--query-gpu=index,uuid", "--format=csv,noheader"));
 
-    async function readHolders(check: boolean): Promise<HostHolders> {
+    async function readHolders(): Promise<HostHolders> {
       positions ??= await askPositions();
       const rows = cardProcesses(
         await ask(
@@ -485,9 +485,14 @@ export function createNvidiaSmiProvider({
         return { gpuIndex, ...row };
       });
       if (stopped) throw new ListFailure("stopped");
+      let givenUp = false;
       // Behind a read from before a pause that is still going on: no process is read twice.
       const facts = reading.then(() => {
         if (stopped) throw new ListFailure("stopped");
+        // Taken only here: the reader of the cards may have started again while the driver was asked.
+        // A list that was given up before this began has failed: the next one checks as well.
+        const check = unsure;
+        if (!givenUp) unsure = false;
         return listHolders(known, system, listed, check);
       });
       reading = facts.then(
@@ -496,19 +501,22 @@ export function createNvidiaSmiProvider({
         },
         () => {},
       );
-      const { list } = await withinLimit(facts);
-      return { atMs, list };
+      try {
+        const { list } = await withinLimit(facts);
+        return { atMs, list };
+      } catch (err) {
+        givenUp = true;
+        throw err;
+      }
     }
 
     async function turn(): Promise<void> {
       turnTimer = null;
       if (stopped) return;
-      const check = unsure;
-      unsure = false;
       let holders: HostHolders | null = null;
       let reason = "";
       try {
-        holders = await readHolders(check);
+        holders = await readHolders();
       } catch (err) {
         reason = err instanceof ListFailure ? err.message : "no answer";
       }

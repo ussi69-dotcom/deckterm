@@ -722,7 +722,8 @@ export async function listHolders(
 
   /**
    * The engine of a new process outside a container: its own command line, then its parents'.
-   * A parent that is known answers from what was read of it.
+   * A parent that is known answers from what was read of it, and only when it is outside a
+   * container too: a container's engine may have been found at a process of another account.
    */
   async function engineAbove(pid: number): Promise<EngineWithPort | null> {
     const uid = await processes.uid(pid);
@@ -733,7 +734,10 @@ export async function listHolders(
       const parent = await processes.parent(at);
       if (!parent || uid === null) return null;
       const known = same.has(parent) ? before.get(parent) : undefined;
-      if (known) return known.engine && known.processes.get(parent)?.uid === uid ? known : null;
+      if (known) {
+        const sameAccount = known.processes.get(parent)?.uid === uid;
+        return known.engine && !known.container && sameAccount ? known : null;
+      }
       if ((await processes.uid(parent)) !== uid) return null;
       at = parent;
     }
@@ -759,12 +763,23 @@ export async function listHolders(
       ? await withPort(await firstOf(byAge(added), ({ pid }) => engineAt(processes, pid)))
       : await engineAbove(fresh[0]!);
 
+    /** Was its number read anew just now, with another start? Then it is another process's. */
+    const isReplaced = ({ pid, ticks }: ProcessFacts): boolean => {
+      const now = added.find((each) => each.pid === pid)?.ticks ?? null;
+      return now !== null && ticks !== null && now !== ticks;
+    };
+    const earlier = [...read.values()].filter((each) => !isReplaced(each));
     // Started again, a container is as old as its processes of now. Only where neither an
     // engine nor the control group tells of a new start does the old one stand.
-    const older =
-      known && !started && members.size === 0
-        ? [known.oldest]
-        : [...read.values()].filter(({ pid }) => members.has(pid));
+    let older = earlier.filter(({ pid }) => members.has(pid));
+    if (known && !started && members.size === 0) {
+      const first = known.oldest;
+      const since = first.ticks ?? 0;
+      // Without the oldest one the next counts. What is older than it was had ended before.
+      older = isReplaced(first)
+        ? earlier.filter(({ ticks }) => (ticks ?? Infinity) >= since)
+        : [first];
+    }
     const oldest = byAge([...older, ...added])[0]!;
     // What is not in the container any more: its number may come again. While the driver still
     // lists it, it has ended, and the program and the account are those of the others.

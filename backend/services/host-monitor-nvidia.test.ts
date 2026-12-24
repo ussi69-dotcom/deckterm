@@ -832,6 +832,61 @@ describe("who holds the cards", () => {
       await h.provider.stop();
     });
 
+    test("a reader that was started again while the driver was asked counts for that list", async () => {
+      const h = await readOnce();
+      writeFileSync(join(folder, COMMAND), "tritonserver\0");
+      writeFileSync(join(folder, STAT), `42 (x) S ${"0 ".repeat(18)}900 0 0\n`);
+      await h.advance(EVERY);
+      expect(h.runs).toHaveLength(3);
+      h.reader.exit();
+      await h.advance(1_000);
+      expect(h.errors).toEqual(["exited", "reader restarted without the slow-down temperature"]);
+      await h.answer(ROW);
+      const another = { id: "p:42:900", engine: "Triton" };
+      expect(h.seen[1]!.list).toMatchObject([another]);
+      // Checked once: the list after it opens nothing.
+      h.opened.length = 0;
+      expect(await listAgain(h)).toMatchObject([another]);
+      expect(h.opened).toEqual([]);
+      await h.provider.stop();
+    });
+
+    test("a list that was given up before its read began leaves the check to the next one as well", async () => {
+      const h = holdersHarness();
+      h.held.file = COMMAND;
+      h.start();
+      await h.answer(MAP_ANSWER);
+      h.runs.at(-1)!.answer(ROW);
+      await h.until(() => h.held.waiting === 1);
+      await h.provider.stop();
+      h.start();
+      await h.advance(0);
+      await h.answer(MAP_ANSWER);
+      h.runs.at(-1)!.answer(ROW);
+      // It waits behind the read from before the pause, for longer than the limit.
+      await h.advance(5_000);
+      expect(h.seen).toEqual([null]);
+      expect(h.errors).toEqual(["process list: timeout"]);
+      expect(h.facts.begun).toBe(1);
+      h.held.file = "";
+      h.opened.length = 0;
+      h.held.release();
+      await h.until(() => h.timers.size === 1);
+      // The late step has run, and has looked at the start alone.
+      expect(h.facts.begun).toBe(2);
+      expect(h.opened).toEqual([STAT]);
+      // Another process gets the number before the next list.
+      writeFileSync(join(folder, COMMAND), "tritonserver\0");
+      writeFileSync(join(folder, STAT), `42 (x) S ${"0 ".repeat(18)}900 0 0\n`);
+      const another = { id: "p:42:900", engine: "Triton" };
+      expect(await listAgain(h)).toMatchObject([another]);
+      // That list was not given up, so the one after it opens nothing.
+      h.opened.length = 0;
+      expect(await listAgain(h)).toMatchObject([another]);
+      expect(h.opened).toEqual([]);
+      await h.provider.stop();
+    });
+
     test("another start after a pause is a new process", async () => {
       const h = await readOnce();
       await h.provider.stop();
