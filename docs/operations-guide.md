@@ -396,13 +396,13 @@ details:
 - `end_not_recorded` (not for an End): the session stopped, but the database could not be written. An End logs
   `[sessions] failed to mark session <id> ended` for this.
 
-Disabling a person or suspending their Unix account link closes their pages at once, whatever the stops do. When a stop
-is not proven, the person's row in Settings, Users shows a warning, and the answer of the request says so in
-`revocation`. Without per-user isolation DeckTerm keeps trying for a disabled person. With isolation on it does not try
-again while it runs: the journal has `[revocation] could not prove the processes of user <id> stopped`, and somebody
-has to press Disable, or Disable again. Check first that the root helper answers. The sessions list in Settings, Users
-shows every running session, also one that no terminal in the server belongs to ("Not connected"), and offers End for
-each.
+Disabling a person or suspending their Unix account link closes the terminals they have open in a browser at once,
+whatever the stops do. When a stop is not proven, the person's row in Settings, Users shows a warning, and the answer of
+the request says so in `revocation`. Without per-user isolation DeckTerm keeps trying for a disabled person. With
+isolation on it does not try again while it runs: the journal has
+`[revocation] could not prove the processes of user <id> stopped`, and somebody has to press Disable, or Disable again.
+Check first that the root helper answers. The sessions list in Settings, Users shows every running session, also one
+that no terminal in the server belongs to ("Not connected"), and offers End for each.
 
 ### When a session cannot be opened
 
