@@ -1281,7 +1281,7 @@ type PeopleHarness = Harness & {
   person: (sub: string) => string;
 };
 
-async function startPeopleHarness({ stopMs = 400 } = {}): Promise<PeopleHarness> {
+async function startPeopleHarness({ stopMs = 400, withTmux = true } = {}): Promise<PeopleHarness> {
   const root = await mkdtemp(join(tmpdir(), "dtlc-"));
   runRoots.push(root);
   const port = await getFreePort();
@@ -1348,7 +1348,7 @@ async function startPeopleHarness({ stopMs = 400 } = {}): Promise<PeopleHarness>
       "};",
       `const server = await import(${JSON.stringify(join(REPO_ROOT, "backend", "server.ts"))});`,
       "server.setSessionEndSeamsForTests({",
-      `  limits: { sharedStopMs: ${stopMs}, livenessMs: 400 },`,
+      `  limits: { sharedStopMs: ${stopMs}, livenessMs: 400, processExitMs: ${stopMs} },`,
       "  now: () => minute() * 60_000,",
       "});",
       "await server.startWebServer(process.env.HOST, Number(process.env.PORT));",
@@ -1386,6 +1386,7 @@ async function startPeopleHarness({ stopMs = 400 } = {}): Promise<PeopleHarness>
     entry,
     env: {
       PATH: `${bin}:${process.env.PATH || "/usr/bin:/bin"}`,
+      TMUX_BACKEND: withTmux ? "1" : "0",
       DECKTERM_LEGACY_NO_BOOTSTRAP: "",
       DECKTERM_TRUSTED_TEAM: "1",
       CF_ACCESS_REQUIRED: "1",
@@ -1861,3 +1862,89 @@ test.skipIf(!TMUX_AVAILABLE)(
   },
   60_000,
 );
+
+/** Puts a program into the terminal that only SIGKILL ends; returns its pid. */
+async function runStubbornProgram(handle: WsHandle): Promise<number> {
+  handle.ws.send(
+    JSON.stringify({
+      type: "input",
+      data: "trap '' TERM HUP; echo pid_$$_; exec sleep 60\r",
+    }),
+  );
+  const pid = () => handle.messages.join("").match(/pid_(\d+)_/)?.[1];
+  await waitFor(() => pid() !== undefined, "the program to say its pid");
+  await waitFor(
+    async () => (await readFile(`/proc/${pid()}/comm`, "utf8")).trim() === "sleep",
+    "the program to run",
+  );
+  return Number(pid());
+}
+
+test("without tmux: a page that reconnects while its person's terminal is being stopped is refused at once, also when the person stays enabled", async () => {
+  const h = await startPeopleHarness({ stopMs: 20_000, withTmux: false });
+  const ada = h.person("ada-sub");
+  createOsMapping(h.db, {
+    userId: ada,
+    osUsername: "dk-ada-y",
+    osUid: 61202,
+    osGid: 61202,
+    createdBy: "test",
+  });
+  const others = await openTerminal(h, OWNER);
+  const programs: number[] = [];
+  const openStubborn = async () => {
+    const id = await openTerminal(h, "ada-sub");
+    const page = await attachWs(h, id, await h.signedIn("ada-sub"));
+    const pid = await runStubbornProgram(page);
+    programs.push(pid);
+    return { id, page, pid };
+  };
+  const reconnect = async (id: string) => {
+    const since = Date.now();
+    const question = await h.as("ada-sub", `/ws/terminals/${id}`, { method: "POST" });
+    const { reason } = (await question.json()) as { reason?: string };
+    await expect(attachWs(h, id, await h.signedIn("ada-sub"))).rejects.toThrow(
+      "WS failed to open",
+    );
+    expect(Date.now() - since).toBeLessThan(2_000);
+    return [question.status, reason];
+  };
+  try {
+    const first = await openStubborn();
+    let answered = false;
+    const suspended = h
+      .as(OWNER, `/api/os-mappings/${ada}/suspend`, { method: "POST", body: "{}" })
+      .finally(() => (answered = true));
+    await first.page.closed;
+    expect(await reconnect(first.id)).toEqual([503, "session_unavailable"]);
+    // Another person's terminal opens as before.
+    await expectShellRoundTrip(await attachWs(h, others, await h.signedIn(OWNER)));
+    expect([answered, dbStatus(h, first.id)]).toEqual([false, "active"]);
+
+    process.kill(first.pid, "SIGKILL");
+    const answer = await suspended;
+    expect([answer.status, ((await answer.json()) as any).revocation]).toEqual([
+      200,
+      { stopped: true, keptSessions: 0, retry: "manual" },
+    ]);
+    expect(dbStatus(h, first.id)).toBe("ended");
+
+    // A new terminal of the person opens; a disabled person is refused as such.
+    const second = await openStubborn();
+    const disabled = setDisabled(h, ada, true);
+    await second.page.closed;
+    expect((await reconnect(second.id))[0]).toBe(403);
+    expect(dbStatus(h, second.id)).toBe("active");
+    process.kill(second.pid, "SIGKILL");
+    expect((await disabled).revocation).toMatchObject({ stopped: true, keptSessions: 0 });
+    expect(dbStatus(h, second.id)).toBe("ended");
+  } finally {
+    for (const pid of programs) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // it has ended
+      }
+    }
+  }
+}, 60_000);

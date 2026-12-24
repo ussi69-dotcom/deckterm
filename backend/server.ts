@@ -22829,9 +22829,10 @@ async function startOwnedWebServer(
             }),
           );
         }
-        // Allowed, but there is no terminal: try again later. Nothing is
-        // written, and a scheduled close stays scheduled.
-        if (!term) {
+        // Allowed, but there is no terminal, or only one that is being stopped
+        // because its owner's access is taken away: try again later. Nothing
+        // is written, and a scheduled close stays scheduled.
+        if (!term || isAccessBeingTakenFrom(term.ownerId)) {
           return refuse(503, SESSION_UNAVAILABLE_SENTENCE, {
             error: "Session not available",
             reason: "session_unavailable",
