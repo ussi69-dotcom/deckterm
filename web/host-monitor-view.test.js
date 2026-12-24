@@ -206,10 +206,11 @@ function energyOf({ watts = () => 200, read = (fromS, toS) => toS - fromS, card:
 // runs(rangeS, count): the answer to a request for the runs; without it the view
 // is given no way to ask for them.
 // events(rangeS, count): the same for what happened.
+// run(ref, count): the same for one run by its reference.
 // energy(edges, cards, count): the answer about the energy, by default 100 W on each of
 // two cards, all of it read; null: no way to ask for it.
 // tab: the one open() opens on when it is not told another place; without it the view's own.
-function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, events = null, energy = energyOf(), tab } = {}) {
+function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, run = null, events = null, energy = energyOf(), tab } = {}) {
   const state = {
     nowMs: START_MS + 3000,
     hidden: false,
@@ -218,6 +219,12 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     asked: [],
     askedRuns: [],
     runSignals: [],
+    askedOne: [],
+    oneSignals: [],
+    // What the page was told: each place with whether a detail was added, and how often
+    // somebody wanted to go back.
+    places: [],
+    backs: 0,
     askedEvents: [],
     eventSignals: [],
     askedEnergy: [],
@@ -258,6 +265,13 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
         state.runSignals.push(signal);
         state.askedRuns.push(rangeS);
         return runs(rangeS, state.askedRuns.length);
+      }),
+    fetchRun:
+      run &&
+      (async (ref, { signal } = {}) => {
+        state.oneSignals.push(signal);
+        state.askedOne.push(ref);
+        return run(ref, state.askedOne.length);
       }),
     fetchEvents:
       events &&
@@ -306,6 +320,10 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     now: () => state.nowMs,
     isHidden: () => state.hidden,
     onState: (line) => state.states.push(line),
+    onPlace: (place, { added }) => state.places.push([place, added]),
+    onBack: () => {
+      state.backs += 1;
+    },
   });
   const advance = async (ms) => {
     const end = state.nowMs + ms;
@@ -1222,6 +1240,8 @@ describe("runs over time", () => {
         ["cards", "tiles", "gpu-panels"],
         ["server", "server", "panel"],
         ["events", "empty", "look", "events"],
+        // The panel of a detail stands after the tabs' panels and is no tab.
+        [undefined, "detail-head", "detail-lines", "detail-facts", "detail-message", "detail-sections"],
       ]);
     });
 
@@ -5937,7 +5957,7 @@ describe("the tabs", () => {
       expect(sections.map((el) => el.getAttribute("aria-labelledby"))).toEqual(headings.map((el) => el.id));
     });
 
-    test("a row per card in the words of its tile, which leads to the tiles", async () => {
+    test("a row per card in the words of its tile, which leads to the card's detail", async () => {
       const page = telling();
       await page.open();
       const [first, second] = rows(page, "card");
@@ -5946,12 +5966,14 @@ describe("the tabs", () => {
       ]);
       expect(first.find("host-monitor-overview-holder")[0].title).toBe("vLLM · example-org/example-model");
       expect(first.getAttribute("aria-label")).toBe(
-        "GPU 0, Example GPU 48GB: busy 0%, memory 12 / 48 GiB, power 100 / 300 W, temperature 50 °C, held by vLLM · example-org/example-model. Opens Cards.",
+        "GPU 0, Example GPU 48GB: busy 0%, memory 12 / 48 GiB, power 100 / 300 W, temperature 50 °C, held by vLLM · example-org/example-model. Opens this card.",
       );
       expect(textOf(second.find("host-monitor-overview-holder")[0])).toBe("Free");
       first.focus();
       await page.click(first);
-      expect([shown(page), page.doc.activeElement === page.one("tiles"), page.one("tiles").scrolledInto]).toEqual(["cards", true, 1]);
+      const heading = page.one("detail-title");
+      expect([visible(page.one("detail")), heading.textContent, page.doc.activeElement === heading]).toEqual([true, "GPU 0", true]);
+      expect([tabPanel(page, "overview").hidden, page.one("view").dataset.tab]).toEqual([true, "overview"]);
     });
 
     test("a card that is missing from the newest reading keeps its row and says so, as its tile does", async () => {
@@ -5963,7 +5985,7 @@ describe("the tabs", () => {
       const text = textOf(before[1]);
       expect(text).toContain("Busyn/a");
       expect(text).toMatch(/Missing since \d\d:\d\d:\d\d$/);
-      expect(before[1].getAttribute("aria-label")).toMatch(/held by n\/a\. Missing since .*\. Opens Cards\.$/);
+      expect(before[1].getAttribute("aria-label")).toMatch(/held by n\/a\. Missing since .*\. Opens this card\.$/);
       expect(textOf(before[0])).not.toContain("Missing");
     });
 
@@ -6158,6 +6180,978 @@ describe("the tabs", () => {
       for (const name of ["chart", "panel", "holders-table", "earlier-table", "holder-setting"]) expect([name, overview.find("host-monitor-" + name)]).toEqual([name, []]);
     });
   });
+});
+
+describe("the details", () => {
+  const NOW_S = START_MS / 1000;
+  const [REF, OTHER, THIRD, FOURTH] = ["3f9a0c51d2e7", "0b1c2d3e4f5a", "9c8b7a6f5e4d", "123456789abc"];
+  const RUN_SECTIONS = ["result", "valid", "varied", "against", "cards", "time"];
+  const CARD_SECTIONS = ["holders", "release", "margins", "runs"];
+  const holder = (overrides = {}) => ({
+    id: "c:one", kind: "container", container: "3f2a9c1d7b4e", account: "root", own: false, startedAtS: NOW_S - 720, engine: "vLLM",
+    model: "example-org/example-model", program: "python3", settings: [], enginePort: null, enginePage: false,
+    cards: [{ index: 0, memoryUsedBytes: 4 * GIB, processes: 1 }], ...overrides,
+  });
+  const held = (...list) => ({ atMs: START_MS, list });
+  const full = (overrides = {}) =>
+    answer({ gpus: [card(0), card(1, { utilPercent: 0, memoryUsedBytes: 0 })], holders: held(holder()), watch: { atMs: START_MS, concerns: [] }, ...overrides });
+  // One that goes on, and one that ended, whose engine has another name.
+  const run = (id, overrides = {}) => ({
+    id, ref: REF, kind: "container", container: "3f2a9c1d7b4e", account: "root", own: false, engine: "vLLM", model: "example-org/example-model",
+    program: "python3", settings: [], enginePort: null, cards: [0], startedAtS: null, firstSeenS: NOW_S - 450, lastSeenS: NOW_S - 5, endedAtS: null,
+    endedUnseen: false, peakMemoryBytes: null, ...overrides,
+  });
+  const over = (id, overrides = {}) =>
+    run(id, { ref: OTHER, engine: "SGLang", firstSeenS: NOW_S - 800, lastSeenS: NOW_S - 550, endedAtS: NOW_S - 540, ...overrides });
+  const BOTH = [run("c:one"), over("c:two")];
+  const runsReply = (rangeS, runs, overrides = {}) =>
+    reply(200, { fromS: NOW_S - rangeS, toS: NOW_S, runs, truncated: false, unknown: [], ...overrides });
+  const oneReply = (runs, overrides = {}) => runsReply(90_000, runs, { unique: true, ...overrides });
+  // It ended a day ago: no answer for a short range has it.
+  const old = (ref, overrides = {}) =>
+    over("c:old", { ref, engine: "Old engine", firstSeenS: NOW_S - 89_000, lastSeenS: NOW_S - 87_010, endedAtS: NOW_S - 87_000, ...overrides });
+  const eventsReply = (rangeS) =>
+    reply(200, { fromS: NOW_S - rangeS, toS: NOW_S, concerns: [], happenings: [], truncated: false, unknown: [] });
+  const telling = ({ runs = BOTH, ...options } = {}) => {
+    const page = harness({
+      summaries: [reply(200, full())],
+      runs: typeof runs === "function" ? runs : (rangeS) => runsReply(rangeS, runs),
+      run: () => oneReply([]),
+      events: eventsReply,
+      ...options,
+    });
+    // The request for one run can be the third in a row.
+    const open = async (...args) => {
+      await page.open(...args);
+      await settle();
+    };
+    return { ...page, open };
+  };
+  const later = () => {
+    let release;
+    const slow = new Promise((resolve) => (release = resolve));
+    return { slow, release };
+  };
+
+  const place = (overrides = {}) => ({ tab: "overview", detail: null, rangeS: 900, mode: "cards", ...overrides });
+  const ofRun = (ref, overrides = {}) => place({ detail: { kind: "run", ref }, ...overrides });
+  const ofCard = (index, overrides = {}) => place({ detail: { kind: "card", index }, ...overrides });
+  const goTo = async (page, next) => {
+    page.view.goTo(next);
+    await settle();
+  };
+  const visible = (el) => el !== undefined && !el.hidden && (el.parent === null || visible(el.parent));
+  const textOf = (el) => (el.children.length ? el.children.filter(({ hidden }) => !hidden).map(textOf).join("") : el.textContent);
+  const tabButton = (page, id) => page.all("tab").find((el) => el.dataset.tab === id);
+  const tabPanel = (page, id) => page.all("tabpanel").find((el) => el.dataset.tab === id);
+  const isOpen = (page) => !page.one("detail").hidden;
+  const title = (page) => page.one("detail-title").textContent;
+  const message = (page) => (page.one("detail-message").hidden ? "" : page.one("detail-message").textContent);
+  const sections = (page) => page.all("detail-section").map((el) => el.dataset.section);
+  const section = (page, id) => page.all("detail-section").find((el) => el.dataset.section === id);
+  const inSection = (page, id, name) => section(page, id).find("host-monitor-" + name);
+  const lead = (row) => row.find("host-monitor-lead")[0];
+  const focusOn = (page) => page.doc.activeElement?.dataset.opens ?? page.doc.activeElement?.className.replace("host-monitor-", "");
+  const asked = ({ state }) => ({
+    summary: state.summaries,
+    history: state.asked.length,
+    runs: state.askedRuns.length,
+    one: state.askedOne.length,
+    events: state.askedEvents.length,
+    energy: state.askedEnergy.length,
+  });
+  const NOTHING = { summary: 0, history: 0, runs: 0, one: 0, events: 0, energy: 0 };
+  // What change() makes the view ask for.
+  const asking = async (page, change) => {
+    const before = asked(page);
+    await change();
+    return Object.fromEntries(Object.entries(asked(page)).map(([what, count]) => [what, count - before[what]]));
+  };
+
+  describe("what stands in them", () => {
+    test("a run: what it is on top, then six sections in their order, in place of the tab", async () => {
+      const page = telling();
+      await page.open();
+      expect([isOpen(page), sections(page)]).toEqual([false, []]);
+      await page.click(page.all("overview-run")[0]);
+      expect([isOpen(page), title(page), message(page)]).toEqual([true, "vLLM · example-org/example-model", ""]);
+      expect(sections(page)).toEqual(RUN_SECTIONS);
+      expect(page.one("detail-line").textContent).toBe("Seen by the Monitor; no record is known now");
+      const facts = page.one("detail-facts").children.map((el) => [el.dataset.fact, textOf(el)]);
+      expect(facts.map(([id]) => id)).toEqual(["label", "engine", "model", "cards", "account", "began", "ended", "length"]);
+      expect(Object.fromEntries(facts)).toMatchObject({ engine: "EnginevLLM", label: "Labelnot known", ended: "Endednot over yet", cards: "Cards●GPU 0" });
+      // A section with nothing to say gives its reason in one line.
+      expect(inSection(page, "result", "detail-empty").filter(visible).map((el) => el.textContent)).toEqual(["Not over yet"]);
+      expect(inSection(page, "valid", "detail-note").map((el) => el.textContent)).toContain("This server reads no run records.");
+      expect(visible(page.one("detail"))).toBe(true);
+      expect([visible(page.one("line")), visible(page.one("tabs")), visible(page.one("controls"))]).toEqual([true, true, false]);
+      expect([tabPanel(page, "overview").hidden, tabButton(page, "overview").getAttribute("aria-selected")]).toEqual([true, "true"]);
+      expect(page.one("detail").getAttribute("aria-labelledby")).toBe(page.one("detail-title").id);
+    });
+
+    test("a card: how it reads now, then four sections in their order", async () => {
+      const page = telling();
+      await page.open({ tab: "cards" });
+      await page.click(page.all("tile-details")[0]);
+      expect([title(page), textOf(page.one("detail-name")), sections(page)]).toEqual(["GPU 0", "Example GPU 48GB", CARD_SECTIONS]);
+      expect(page.one("detail-line").textContent).toBe("vLLM · example-model");
+      const [row] = inSection(page, "holders", "detail-row");
+      expect(["who", "model", "memory"].map((name) => row.children.find((el) => el.dataset.part === name).textContent)).toEqual([
+        "vLLM", "example-org/example-model", "4 GiB",
+      ]);
+      expect(inSection(page, "release", "detail-empty")[0].textContent).toBe("Held now");
+      const margins = inSection(page, "margins", "detail-fact");
+      expect(margins.map((el) => el.dataset.fact)).toEqual(["temp", "power", "mem"]);
+      for (const el of margins) expect(el.find("host-monitor-detail-more")[0].textContent).toContain("left against the limit set now");
+      expect(inSection(page, "runs", "detail-row").map((el) => lead(el).textContent)).toEqual(["vLLM", "SGLang"]);
+      expect(inSection(page, "runs", "detail-link").filter(visible).map((el) => el.textContent)).toEqual(["All under Measuring"]);
+    });
+
+    test("before the first summary a run's detail says what a card's says", async () => {
+      for (const [there, heading] of [[ofRun(REF), "Run"], [ofCard(0), "GPU 0"]]) {
+        const page = telling({ summaries: [new Error("no answer")] });
+        await page.open({ place: there });
+        expect([title(page), message(page), sections(page)]).toEqual([heading, "Loading", []]);
+        await page.advance(10_000);
+        expect([title(page), message(page)]).toEqual([heading, "The server does not answer. Trying again."]);
+      }
+    });
+
+    test("a refresh keeps the elements, and a row that goes gives the keyboard to the heading", async () => {
+      const page = telling({ runs: (rangeS, count) => runsReply(rangeS, count === 1 ? BOTH : [BOTH[0]]) });
+      await page.open({ tab: "cards" });
+      await page.click(page.all("tile-details")[0]);
+      const [stays, goes] = inSection(page, "runs", "detail-row");
+      lead(goes).focus();
+      await page.advance(5000);
+      expect(page.doc.activeElement).toBe(lead(goes));
+      await page.advance(10_000);
+      expect(inSection(page, "runs", "detail-row")).toEqual([stays]);
+      expect(page.doc.activeElement).toBe(page.one("detail-title"));
+    });
+
+    test("the words of a record are text", async () => {
+      const MARKUP = "<b>bold</b>";
+      const record = { label: MARKUP, kind: null, final: true, valid: true, why: [], marks: [MARKUP], axis: MARKUP, value: MARKUP, reference: false, numbers: [] };
+      const page = telling({ runs: [over("c:two", { record })] });
+      await page.open({ place: ofRun(OTHER) });
+      expect([title(page).startsWith(MARKUP), page.one("detail-title").children.length]).toEqual([true, 0]);
+      expect(inSection(page, "varied", "detail-text").map((el) => [el.textContent, el.children.length])).toEqual([[MARKUP, 0], [MARKUP, 0]]);
+    });
+  });
+
+  describe("what is asked for", () => {
+    test("the runs and, for a card, the events; nothing of the covered tab, which finds what it had", async () => {
+      const page = telling();
+      await page.open({ tab: "cards" });
+      const there = () => goTo(page, ofCard(0, { tab: "cards" }));
+      const back = () => goTo(page, place({ tab: "cards" }));
+      expect(await asking(page, there)).toEqual({ ...NOTHING, events: 1 });
+      expect(await asking(page, back)).toEqual(NOTHING);
+      await there();
+      expect(await asking(page, () => page.advance(10_000))).toEqual({ ...NOTHING, summary: 2 });
+      expect(await asking(page, () => page.advance(5000))).toEqual({ ...NOTHING, summary: 1, runs: 1, events: 1 });
+      // Its charts are due by now, and go on from here.
+      expect(await asking(page, back)).toEqual({ ...NOTHING, history: 1 });
+      expect(await asking(page, () => page.advance(5000))).toEqual({ ...NOTHING, summary: 1, history: 1 });
+    });
+
+    test("a run's detail asks for no events, and the energy under it for nothing", async () => {
+      const page = telling();
+      await page.open({ tab: "server" });
+      expect(await asking(page, () => goTo(page, ofRun(REF, { tab: "server" })))).toEqual(NOTHING);
+      expect(await asking(page, () => page.advance(15_000))).toEqual({ ...NOTHING, summary: 3, runs: 1 });
+    });
+
+    test("a history on its way for the covered tab is given up, and asked for on the way back", async () => {
+      const { slow, release } = later();
+      const page = telling({ history: (keys, _rangeS, count) => (count === 1 ? slow : reply(200, { t: [7], stepS: 6, series: keys.map((key) => ({ key, avg: [1] })) })) });
+      await page.open({ tab: "cards" });
+      await goTo(page, ofCard(0, { tab: "cards" }));
+      expect(page.state.signals[1].aborted).toBe(true);
+      release(reply(200, { t: [1], stepS: 6, series: [] }));
+      await settle();
+      expect(page.chartOf("gpus.util").inputs).toEqual([]);
+      expect(await asking(page, () => goTo(page, place({ tab: "cards" })))).toEqual({ ...NOTHING, history: 1 });
+      expect(page.chartOf("gpus.util").inputs.at(-1).t).toEqual([7]);
+    });
+
+    test("a card's detail that closes gives up the events on their way, and the Events tab asks at once", async () => {
+      const { slow, release } = later();
+      const page = telling({ events: (rangeS, count) => (count === 1 ? slow : eventsReply(rangeS)) });
+      await page.open({ tab: "cards" });
+      const timers = page.state.timers.size;
+      expect(await asking(page, () => goTo(page, ofCard(0, { tab: "cards" })))).toEqual({ ...NOTHING, events: 1 });
+      await goTo(page, place({ tab: "cards" }));
+      expect(page.state.eventSignals[0].aborted).toBe(true);
+      release(eventsReply(900));
+      await settle();
+      // Neither drawn nor waited for to get old.
+      expect([page.one("events").hidden, page.state.timers.size]).toEqual([true, timers]);
+      expect(await asking(page, () => page.show("events"))).toEqual({ ...NOTHING, events: 1 });
+      expect(page.one("events").hidden).toBe(false);
+    });
+
+    test("a card's events are given up for a run's detail too, but not for the Events tab", async () => {
+      const page = telling({ events: () => new Promise(() => {}) });
+      await page.open({ place: ofCard(0) });
+      await goTo(page, ofRun(REF));
+      expect(page.state.eventSignals[0].aborted).toBe(true);
+      const other = telling({ events: () => new Promise(() => {}) });
+      await other.open({ place: ofCard(0, { tab: "events" }) });
+      expect(await asking(other, () => goTo(other, place({ tab: "events" })))).toEqual(NOTHING);
+      expect(other.state.eventSignals[0].aborted).toBe(false);
+    });
+
+    test("in a long range the runs are asked again as soon as somebody came", async () => {
+      const nobody = reply(200, full({ holders: held() }));
+      const page = telling({ summaries: [nobody, nobody, nobody, nobody, reply(200, full())], runs: [] });
+      await page.open({ tab: "measuring" });
+      await page.click(page.rangeButton("30 d"));
+      await goTo(page, ofCard(0, { tab: "measuring", rangeS: 2_592_000 }));
+      expect((await asking(page, () => page.advance(15_000))).runs).toBe(0);
+      expect((await asking(page, () => page.advance(5000))).runs).toBe(1);
+      expect((await asking(page, () => page.advance(60_000))).runs).toBe(0);
+    });
+  });
+
+  describe("one run by its reference", () => {
+    test("is not asked for while the runs' answer has it", async () => {
+      const page = telling();
+      await page.open({ place: ofRun(OTHER, { tab: "measuring" }) });
+      await page.advance(30_000);
+      expect([title(page), page.state.askedOne]).toEqual(["SGLang · example-org/example-model", []]);
+    });
+
+    test("nor before the runs' answer is there", async () => {
+      const { slow, release } = later();
+      const page = telling({ runs: () => slow, run: (ref) => oneReply([old(ref)]) });
+      await page.open({ place: ofRun(THIRD) });
+      expect([message(page), page.state.askedOne]).toEqual(["Loading", []]);
+      release(runsReply(900, BOTH));
+      await settle();
+      expect([title(page), page.state.askedOne, sections(page)]).toEqual(["Old engine · example-org/example-model", [THIRD], RUN_SECTIONS]);
+    });
+
+    test("one that ended is asked for once, one that goes on as often as the runs", async () => {
+      const ended = telling({ run: (ref) => oneReply([old(ref)]) });
+      await ended.open({ place: ofRun(THIRD) });
+      await ended.advance(45_000);
+      expect(ended.state.askedOne).toEqual([THIRD]);
+      const going = telling({ run: (ref) => oneReply([run("c:far", { ref })]) });
+      await going.open({ place: ofRun(THIRD) });
+      await going.advance(10_000);
+      expect(going.state.askedOne).toHaveLength(1);
+      await going.advance(5000);
+      expect(going.state.askedOne).toHaveLength(2);
+      // Behind a closed detail nothing is asked for.
+      await goTo(going, place());
+      await going.advance(30_000);
+      expect(going.state.askedOne).toHaveLength(2);
+    });
+
+    test("is asked for when a page is seen again that was hidden as the runs came, and only once", async () => {
+      const { slow, release } = later();
+      const page = telling({ runs: () => slow, run: (ref) => oneReply([old(ref)]) });
+      // A range whose history is not due for a long time.
+      await page.open({ place: ofRun(THIRD, { rangeS: 2_592_000 }) });
+      page.state.hidden = true;
+      release(runsReply(2_592_000, BOTH));
+      await settle();
+      expect([message(page), page.state.askedOne]).toEqual(["Loading", []]);
+      page.state.hidden = false;
+      expect((await asking(page, async () => {
+        page.view.wake();
+        await settle();
+      })).one).toBe(1);
+      expect([page.state.askedOne, message(page), sections(page)]).toEqual([[THIRD], "", RUN_SECTIONS]);
+      await page.advance(30_000);
+      expect(page.state.askedOne).toEqual([THIRD]);
+    });
+
+    test("two runs with one reference: the server says which is meant", async () => {
+      const newer = over("c:three", { engine: "Newer", firstSeenS: NOW_S - 700 });
+      const page = telling({ runs: [over("c:two"), newer], run: () => oneReply([newer], { unique: false }) });
+      await page.open({ place: ofRun(OTHER) });
+      expect([page.state.askedOne, title(page)]).toEqual([[OTHER], "Newer · example-org/example-model"]);
+      expect(page.all("detail-line").map((el) => el.textContent)).toContain("Another run has the same address; this is the newer one.");
+    });
+
+    test("that word holds when a later answer for the runs has only the other one", async () => {
+      const newer = over("c:three", { engine: "Newer", firstSeenS: NOW_S - 700 });
+      const page = telling({
+        runs: (rangeS, count) => runsReply(rangeS, count === 1 ? [over("c:two"), newer] : [over("c:two")]),
+        run: () => oneReply([newer], { unique: false }),
+      });
+      await page.open({ place: ofRun(OTHER) });
+      await page.advance(15_000);
+      expect([page.state.askedRuns.length, page.state.askedOne, title(page)]).toEqual([2, [OTHER], "Newer · example-org/example-model"]);
+    });
+
+    describe("an answer that a newer one for the runs has overtaken", () => {
+      const NOT_FOUND = "No run with this address was found; not every run record could be read.";
+      const nothingFound = () => oneReply([], { records: { incomplete: true } });
+      // Only the second answer for the runs has the run.
+      const comesAndGoes = (rangeS, count) => runsReply(rangeS, count === 2 ? [...BOTH, over("c:third", { ref: THIRD, engine: "Third" })] : BOTH);
+      const leaveItsRange = async (page) => {
+        await goTo(page, ofRun(THIRD, { rangeS: 3600 }));
+        await settle();
+      };
+
+      test("is not used again: the run is asked for anew once the runs lack it", async () => {
+        const page = telling({ runs: comesAndGoes, run: (ref, count) => (count === 1 ? nothingFound() : oneReply([old(ref)])) });
+        await page.open({ place: ofRun(THIRD) });
+        expect(message(page)).toBe(NOT_FOUND);
+        await page.advance(15_000);
+        expect([title(page), message(page), page.state.askedOne]).toEqual(["Third · example-org/example-model", "", [THIRD]]);
+        await leaveItsRange(page);
+        expect([title(page), message(page), page.state.askedOne]).toEqual(["Old engine · example-org/example-model", "", [THIRD, THIRD]]);
+      });
+
+      test("nor when it comes only after them", async () => {
+        const { slow, release } = later();
+        const page = telling({ runs: comesAndGoes, run: (ref, count) => (count === 1 ? slow : oneReply([old(ref)])) });
+        await page.open({ place: ofRun(THIRD) });
+        await page.advance(15_000);
+        release(nothingFound());
+        await settle();
+        expect([title(page), message(page), page.state.askedOne]).toEqual(["Third · example-org/example-model", "", [THIRD]]);
+        await leaveItsRange(page);
+        expect([title(page), message(page), page.state.askedOne]).toEqual(["Old engine · example-org/example-model", "", [THIRD, THIRD]]);
+      });
+    });
+
+    test("not kept, and not readable for now, are two things", async () => {
+      const page = telling();
+      await page.open({ place: ofRun(THIRD) });
+      expect([message(page), sections(page)]).toEqual(["No run with this address is kept here. Runs are kept for up to 30 days after their end.", []]);
+      const failing = telling({ run: (ref, count) => (count === 1 ? reply(503, {}) : oneReply([old(ref)])) });
+      await failing.open({ place: ofRun(THIRD) });
+      expect(message(failing)).toBe("This run could not be read. Trying again.");
+      await failing.advance(10_000);
+      expect(failing.state.askedOne).toHaveLength(1);
+      await failing.advance(5000);
+      expect([failing.state.askedOne.length, message(failing), sections(failing)]).toEqual([2, "", RUN_SECTIONS]);
+    });
+
+    test("a page or a server that cannot be asked: the detail says so, not that the run is not kept", async () => {
+      const CANNOT = "The runs of the chosen range do not tell which run has this address, and this page cannot ask the server for one run alone.";
+      const without = telling({ run: null });
+      await without.open({ place: ofRun(THIRD) });
+      expect([message(without), without.state.askedOne]).toEqual([CANNOT, []]);
+      const older = telling({ run: () => reply(404, {}) });
+      await older.open({ place: ofRun(THIRD) });
+      expect(message(older)).toBe(CANNOT);
+      await goTo(older, place());
+      await goTo(older, ofRun(FOURTH));
+      await older.advance(20_000);
+      expect([message(older), older.state.askedOne]).toEqual([CANNOT, [THIRD]]);
+    });
+
+    test("a refusal ends the Monitor", async () => {
+      const page = telling({ run: () => reply(403, {}) });
+      await page.open({ place: ofRun(THIRD) });
+      expect(page.root.textContent).toBe("The Monitor is not available for this sign-in.");
+    });
+
+    test("a late answer for an address that was left is never shown", async () => {
+      const { slow, release } = later();
+      const page = telling({ run: (ref) => (ref === THIRD ? slow : oneReply([old(ref)])) });
+      await page.open({ place: ofRun(THIRD) });
+      await goTo(page, ofRun(FOURTH));
+      expect(page.state.oneSignals[0].aborted).toBe(true);
+      release(oneReply([over("c:late", { ref: THIRD, engine: "Late" })]));
+      await settle();
+      expect([title(page), page.state.askedOne]).toEqual(["Old engine · example-org/example-model", [THIRD, FOURTH]]);
+      // Nor one for a detail that is closed.
+      const closed = later();
+      const other = telling({ run: () => closed.slow });
+      await other.open({ place: ofRun(THIRD) });
+      await goTo(other, place());
+      expect(other.state.oneSignals[0].aborted).toBe(true);
+      closed.release(oneReply([old(THIRD)]));
+      await settle();
+      expect(isOpen(other)).toBe(false);
+    });
+
+    test("the reference of a record gives way to that of its run, without another entry", async () => {
+      const page = telling({ run: () => oneReply([old(FOURTH)]) });
+      await page.open({ place: ofRun(THIRD, { tab: "measuring" }) });
+      expect(page.state.places).toEqual([[ofRun(FOURTH, { tab: "measuring" }), false]]);
+      expect(sections(page)).toEqual(RUN_SECTIONS);
+      await page.advance(30_000);
+      expect([page.state.places.length, page.state.askedOne]).toEqual([1, [THIRD]]);
+    });
+  });
+
+  describe("the way back", () => {
+    test("the tab keeps its scroll place and its open list, and the pressed row gets the keyboard", async () => {
+      const page = telling();
+      await page.open({ tab: "measuring" });
+      await page.click(page.one("runs-toggle"));
+      const view = page.one("view");
+      view.scrollTop = 240;
+      await page.click(lead(page.one("earlier-run")));
+      expect([isOpen(page), view.scrollTop, page.doc.activeElement === page.one("detail-title")]).toEqual([true, 0, true]);
+      view.scrollTop = 50;
+      await page.advance(15_000);
+      await goTo(page, place({ tab: "measuring" }));
+      expect([isOpen(page), tabPanel(page, "measuring").hidden, view.scrollTop, page.one("earlier").hidden]).toEqual([false, false, 240, false]);
+      expect(page.doc.activeElement).toBe(lead(page.one("earlier-run")));
+      expect(visible(page.one("controls"))).toBe(true);
+    });
+
+    test("without the row the chosen tab gets it", async () => {
+      const page = telling({ runs: (rangeS, count) => runsReply(rangeS, count === 1 ? BOTH : [BOTH[0]]), run: () => oneReply([BOTH[1]]) });
+      await page.open({ tab: "measuring" });
+      await page.click(page.one("runs-toggle"));
+      await page.click(lead(page.one("earlier-run")));
+      await page.advance(15_000);
+      await goTo(page, place({ tab: "measuring" }));
+      expect(page.doc.activeElement).toBe(tabButton(page, "measuring"));
+    });
+
+    test("a detail that an address opened takes the keyboard, and leaves it to the chosen tab", async () => {
+      const page = telling();
+      const elsewhere = page.doc.createElement("textarea");
+      elsewhere.focus();
+      await page.open({ place: ofCard(0, { tab: "events" }) });
+      expect(page.doc.activeElement).toBe(page.one("detail-title"));
+      await goTo(page, place({ tab: "events" }));
+      expect(page.doc.activeElement).toBe(tabButton(page, "events"));
+      // Going back and forward takes it from nobody outside the Monitor.
+      elsewhere.focus();
+      await goTo(page, ofCard(0, { tab: "events" }));
+      await goTo(page, place({ tab: "events" }));
+      expect(page.doc.activeElement).toBe(elsewhere);
+    });
+
+    test("from detail to detail, one step back each time", async () => {
+      const page = telling();
+      await page.open();
+      const [row] = page.all("overview-run");
+      await page.click(row);
+      page.one("view").scrollTop = 70;
+      await page.click(page.one("detail-card"));
+      expect([title(page), sections(page)]).toEqual(["GPU 0", CARD_SECTIONS]);
+      await page.click(lead(inSection(page, "runs", "detail-row")[1]));
+      expect(title(page)).toBe("SGLang · example-org/example-model");
+      expect(page.state.places).toEqual([[ofRun(REF), true], [ofCard(0), true], [ofRun(OTHER), true]]);
+      await goTo(page, ofCard(0));
+      expect([title(page), focusOn(page)]).toEqual(["GPU 0", `runs c:two@${NOW_S - 800}`]);
+      await goTo(page, ofRun(REF));
+      expect([title(page), focusOn(page), page.one("view").scrollTop]).toEqual(["vLLM · example-org/example-model", "head card 0", 70]);
+      await goTo(page, place());
+      expect([isOpen(page), page.doc.activeElement === row, page.one("view").scrollTop]).toEqual([false, true, 0]);
+      expect(page.state.places).toHaveLength(3);
+    });
+
+    test("forward again from a run to its card: the heading gets the keyboard from the link that is gone", async () => {
+      const page = telling();
+      await page.open();
+      await page.click(page.all("overview-run")[0]);
+      await page.click(page.one("detail-card"));
+      await goTo(page, ofRun(REF));
+      expect(focusOn(page)).toBe("head card 0");
+      await goTo(page, ofCard(0));
+      expect([title(page), page.doc.activeElement === page.one("detail-title")]).toEqual(["GPU 0", true]);
+      // And the way back still knows the link.
+      await goTo(page, ofRun(REF));
+      expect(focusOn(page)).toBe("head card 0");
+    });
+
+    const isAt = (page) => [message(page), focusOn(page), page.one("view").scrollTop];
+    const WAITING = ["Loading", "detail-title", 0];
+    const RESTORED = ["", "head card 0", 70];
+
+    describe("to the detail of a run that the runs' answer does not have", () => {
+      // From that run, scrolled to 70, to its card. answers: those for the run alone after
+      // the first one, in their order.
+      const onItsCard = async (...answers) => {
+        const page = telling({ run: (ref, count) => (count === 1 ? oneReply([old(ref)]) : answers[count - 2]) });
+        await page.open({ place: ofRun(THIRD) });
+        page.one("view").scrollTop = 70;
+        await page.click(page.one("detail-card"));
+        expect([title(page), page.one("view").scrollTop]).toEqual(["GPU 0", 0]);
+        return page;
+      };
+
+      test("its scroll place and the pressed row are restored when the run is there, once", async () => {
+        const { slow, release } = later();
+        const page = await onItsCard(slow);
+        await goTo(page, ofRun(THIRD));
+        expect(isAt(page)).toEqual(WAITING);
+        release(oneReply([old(THIRD)]));
+        await settle();
+        expect([title(page), ...isAt(page)]).toEqual(["Old engine · example-org/example-model", ...RESTORED]);
+        page.one("view").scrollTop = 0;
+        page.one("detail-title").focus();
+        await page.advance(15_000);
+        expect(isAt(page)).toEqual(["", "detail-title", 0]);
+      });
+
+      test("who has scrolled or moved the keyboard meanwhile stays there", async () => {
+        const { slow, release } = later();
+        const page = await onItsCard(slow);
+        await goTo(page, ofRun(THIRD));
+        page.one("view").scrollTop = 12;
+        tabButton(page, "overview").focus();
+        release(oneReply([old(THIRD)]));
+        await settle();
+        expect([sections(page), page.one("view").scrollTop]).toEqual([RUN_SECTIONS, 12]);
+        expect(page.doc.activeElement).toBe(tabButton(page, "overview"));
+      });
+
+      test("also after forward and back again before the run was there", async () => {
+        const { slow, release } = later();
+        const page = await onItsCard(new Promise(() => {}), slow);
+        await goTo(page, ofRun(THIRD));
+        await goTo(page, ofCard(0));
+        expect([title(page), focusOn(page)]).toEqual(["GPU 0", "detail-title"]);
+        await goTo(page, ofRun(THIRD));
+        expect(isAt(page)).toEqual(WAITING);
+        release(oneReply([old(THIRD)]));
+        await settle();
+        expect(isAt(page)).toEqual(RESTORED);
+      });
+    });
+
+    describe("an open detail whose run leaves the runs' answer", () => {
+      // Scrolled to 70 and with the keyboard on a card of the run, which only the first answer
+      // for the runs has. release: answers the request for that run alone.
+      const leftAlone = async () => {
+        const { slow, release } = later();
+        const page = telling({
+          runs: (rangeS, count) => runsReply(rangeS, count === 1 ? [...BOTH, over("c:third", { ref: THIRD })] : BOTH),
+          run: () => slow,
+        });
+        await page.open({ place: ofRun(THIRD) });
+        expect([sections(page), page.state.askedOne]).toEqual([RUN_SECTIONS, []]);
+        page.one("view").scrollTop = 70;
+        page.one("detail-card").focus();
+        await page.advance(15_000);
+        expect([page.state.askedOne, sections(page), ...isAt(page)]).toEqual([[THIRD], [], ...WAITING]);
+        return { page, release };
+      };
+
+      test("gets its scroll place and its row back when the run is there again, once", async () => {
+        const { page, release } = await leftAlone();
+        release(oneReply([old(THIRD)]));
+        await settle();
+        expect([title(page), ...isAt(page)]).toEqual(["Old engine · example-org/example-model", ...RESTORED]);
+        page.one("view").scrollTop = 0;
+        page.one("detail-title").focus();
+        await page.advance(15_000);
+        expect(isAt(page)).toEqual(["", "detail-title", 0]);
+      });
+
+      test("who moved the keyboard out of it meanwhile stays there", async () => {
+        const { page, release } = await leftAlone();
+        tabButton(page, "overview").focus();
+        release(oneReply([old(THIRD)]));
+        await settle();
+        expect([sections(page), page.one("view").scrollTop]).toEqual([RUN_SECTIONS, 70]);
+        expect(page.doc.activeElement).toBe(tabButton(page, "overview"));
+      });
+    });
+
+    test("Back asks the page, and the detail stays until it answers", async () => {
+      const page = telling();
+      await page.open();
+      await page.click(page.all("overview-card")[0]);
+      await page.click(page.one("detail-back"));
+      expect([page.state.backs, isOpen(page), page.state.places.length]).toEqual([1, true, 1]);
+    });
+
+    test("Escape closes the innermost: an enlarged chart, the question, the menu, the detail, then the window", async () => {
+      const page = telling();
+      await page.open({ tab: "cards" });
+      const escape = () => page.one("view").fire("keydown", { key: "Escape" }).stopped;
+      await page.click(page.panel("gpus.util").find("host-monitor-enlarge")[0]);
+      expect([escape(), page.one("view").dataset.enlarged, page.state.backs]).toEqual([true, "false", 0]);
+      await page.click(page.all("tile-details")[0]);
+      await page.click(page.one("quiet-button"));
+      expect(page.one("confirm").hidden).toBe(false);
+      expect([escape(), page.one("confirm").hidden, page.state.backs]).toEqual([true, true, 0]);
+      await page.click(page.one("more"));
+      expect(page.one("quiet").dataset.menu).toBe("open");
+      expect([escape(), page.one("quiet").dataset.menu, page.state.backs]).toEqual([true, "closed", 0]);
+      expect([escape(), page.state.backs, isOpen(page)]).toEqual([true, 1, true]);
+      await goTo(page, place({ tab: "cards" }));
+      expect([escape(), page.state.backs]).toEqual([false, 1]);
+    });
+
+    test("an enlarged chart ends when a detail opens over it", async () => {
+      const page = telling();
+      await page.open({ tab: "cards" });
+      const view = page.one("view");
+      view.scrollTop = 90;
+      await page.click(page.panel("gpus.util").find("host-monitor-enlarge")[0]);
+      await goTo(page, ofCard(1, { tab: "cards" }));
+      expect([title(page), view.dataset.enlarged]).toEqual(["GPU 1", "false"]);
+      await goTo(page, place({ tab: "cards" }));
+      expect([page.one("tiles").hidden, view.scrollTop]).toEqual([false, 90]);
+    });
+  });
+
+  describe("the ways in", () => {
+    // The place that was told last, with whether an entry was added.
+    const opened = (page) => page.state.places.at(-1);
+
+    test("Overview: a run that goes on, the last one that ended, and a card", async () => {
+      const page = telling();
+      await page.open();
+      const [row] = page.all("overview-run");
+      expect(row.getAttribute("aria-label")).toEndWith(". Opens this run.");
+      await page.click(row);
+      expect(opened(page)).toEqual([ofRun(REF), true]);
+      await goTo(page, place());
+      await page.click(page.all("overview-card")[1]);
+      expect([opened(page), title(page)]).toEqual([[ofCard(1), true], "GPU 1"]);
+      const quiet = telling({ runs: [over("c:two")] });
+      await quiet.open();
+      await quiet.click(quiet.one("overview-run"));
+      expect(opened(quiet)).toEqual([ofRun(OTHER), true]);
+    });
+
+    test("Measuring, the band: a press shows the run's row, and Details below names the run pressed last", async () => {
+      const page = telling();
+      await page.open({ tab: "measuring" });
+      const details = page.one("run-details");
+      expect(visible(details)).toBe(false);
+      const of = (engine) => page.all("run-segment").find((el) => el.title.includes(engine));
+      await page.click(of("SGLang"));
+      expect([isOpen(page), page.one("earlier").hidden, page.one("earlier-run").dataset.lit]).toEqual([false, false, "true"]);
+      expect([visible(details), details.textContent]).toEqual([true, "Details of SGLang · example-model"]);
+      // Neither the pointer nor the focus on the way there changes it.
+      of("vLLM").fire("mouseenter");
+      of("vLLM").focus();
+      await page.advance(15_000);
+      expect(details.textContent).toBe("Details of SGLang · example-model");
+      await page.click(details);
+      expect(opened(page)).toEqual([ofRun(OTHER, { tab: "measuring" }), true]);
+      await goTo(page, place({ tab: "measuring" }));
+      expect(page.doc.activeElement).toBe(details);
+      await page.click(of("vLLM"));
+      expect(details.textContent).toBe("Details of vLLM · example-model");
+    });
+
+    test("Measuring, the band: the arrow keys on Details do not jump into the lanes", async () => {
+      const page = telling();
+      await page.open({ tab: "measuring" });
+      const [segment] = page.all("run-segment");
+      await page.click(segment);
+      const details = page.one("run-details");
+      details.focus();
+      let prevented = 0;
+      for (const key of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]) {
+        details.fire("keydown", { key, preventDefault: () => (prevented += 1) });
+        expect([key, page.doc.activeElement === details]).toEqual([key, true]);
+      }
+      expect(prevented).toBe(0);
+      // On a segment they go along the lane as before.
+      segment.focus();
+      segment.fire("keydown", { key: "End", preventDefault: () => (prevented += 1) });
+      expect([prevented, page.doc.activeElement.classList.contains("host-monitor-run-segment")]).toEqual([1, true]);
+    });
+
+    test("Measuring, an earlier run: its name has the row's stop of the Tab key", async () => {
+      const page = telling();
+      await page.open({ tab: "measuring" });
+      await page.click(page.one("runs-toggle"));
+      const row = page.one("earlier-run");
+      const name = lead(row);
+      expect([name.tagName, name.textContent, row.tabIndex]).toEqual(["button", "SGLang", -1]);
+      name.focus();
+      expect(row.dataset.lit).toBe("true");
+      name.fire("blur", {}, false);
+      expect(row.dataset.lit).toBe("false");
+      await page.click(name);
+      expect(opened(page)).toEqual([ofRun(OTHER, { tab: "measuring" }), true]);
+    });
+
+    test("Measuring, more earlier runs: the keyboard goes on at the name of the first new one", async () => {
+      const many = range(12, (i) => over(`c:${i}`, { ref: String(i).padStart(12, "0"), endedAtS: NOW_S - 100 - i }));
+      const page = telling({ runs: many });
+      await page.open({ tab: "measuring" });
+      await page.click(page.one("runs-toggle"));
+      page.one("more-runs").focus();
+      await page.click(page.one("more-runs"));
+      expect(page.doc.activeElement).toBe(lead(page.all("earlier-run")[10]));
+    });
+
+    test("Measuring, earlier runs: a name keeps the keyboard when a new run comes on top and the list grows", async () => {
+      const many = range(12, (i) => over(`c:${i}`, { ref: String(i).padStart(12, "0"), firstSeenS: NOW_S - 800 + i * 20, endedAtS: NOW_S - 790 + i * 20 }));
+      const page = telling({ runs: (rangeS, count) => runsReply(rangeS, count === 1 ? many.slice(0, 10) : many) });
+      await page.open({ tab: "measuring" });
+      await page.click(page.one("runs-toggle"));
+      // The oldest, at the end of the ten that are shown.
+      const name = lead(page.all("earlier-run")[9]);
+      name.focus();
+      await page.advance(15_000);
+      const rows = page.all("earlier-run");
+      expect([rows.length, lead(rows[11]) === name, page.doc.activeElement === name]).toEqual([12, true, true]);
+      expect(rows.map((row) => row.dataset.lit === "true").indexOf(true)).toBe(11);
+      // Each row has one stop for the Tab key, which is its name.
+      expect(rows.map((row) => [row.tabIndex, row.find("host-monitor-lead").length])).toEqual(rows.map(() => [-1, 1]));
+      expect(rows.some((row) => lead(row).tabIndex === -1)).toBe(false);
+      // Left again, it is a row like the others.
+      name.fire("blur", {}, false);
+      page.one("range-menu").focus();
+      await page.advance(15_000);
+      expect(page.all("earlier-run")).toHaveLength(10);
+    });
+
+    test("Measuring, earlier runs: a name gets the keyboard back when its row moves", async () => {
+      const [first, second] = [over("c:a", { ref: REF }), over("c:b", { endedAtS: NOW_S - 600 })];
+      const page = telling({ runs: (rangeS, count) => runsReply(rangeS, count === 1 ? [first, second] : [first, { ...second, endedAtS: NOW_S - 100 }]) });
+      await page.open({ tab: "measuring" });
+      await page.click(page.one("runs-toggle"));
+      const row = page.all("earlier-run")[1];
+      const name = lead(row);
+      name.focus();
+      // As in a browser: an element that is moved loses the keyboard.
+      row.remove = function () {
+        if (this.contains(page.doc.activeElement)) page.doc.activeElement = null;
+        FakeElement.prototype.remove.call(this);
+      };
+      await page.advance(15_000);
+      expect([page.all("earlier-run")[0] === row, page.doc.activeElement === name]).toEqual([true, true]);
+    });
+
+    // Long runs with a steady part, of two configurations.
+    const trial = (i, ref, value) => {
+      const endedAtS = NOW_S - 60 - (4 - i) * 1200;
+      const firstSeenS = endedAtS - 780;
+      return over(`c:${i}`, {
+        ref, cards: [0, 1], settings: [{ name: "max-num-seqs", value }], firstSeenS, lastSeenS: endedAtS - 5, endedAtS,
+        steady: {
+          fromS: firstSeenS + 180, toS: firstSeenS + 720, utilPercent: 90, powerW: 1000 + i, hottestC: 70,
+          coveredS: 540, tokensOutPerS: null, tokensCoveredS: null, shared: false,
+        },
+      });
+    };
+    const trials = [trial(0, REF, "128"), trial(1, OTHER, "256"), trial(2, THIRD, "128"), trial(3, FOURTH, "256")];
+    const compared = async (runs) => {
+      const page = telling({ runs });
+      await page.open({ tab: "measuring" });
+      await page.click(page.one("compare-toggle"));
+      await page.click(page.all("compare-name")[0]);
+      return page;
+    };
+
+    test("Measuring, a compared run", async () => {
+      const page = await compared(trials);
+      await page.click(page.all("compared-open")[1]);
+      expect(opened(page)).toEqual([ofRun(THIRD, { tab: "measuring" }), true]);
+      await goTo(page, place({ tab: "measuring" }));
+      // Its configuration is still the opened one.
+      expect(page.doc.activeElement).toBe(page.all("compared-open")[1]);
+    });
+
+    test("Cards: Details beside each tile; the tile itself chooses its card as before", async () => {
+      const page = telling();
+      await page.open({ tab: "cards" });
+      const [tile, details] = [page.all("tile")[1], page.all("tile-details")[1]];
+      expect([details.getAttribute("aria-label"), tile.contains(details)]).toEqual(["Details of GPU 1", false]);
+      await page.click(tile);
+      expect([isOpen(page), opened(page)]).toEqual([false, [place({ tab: "cards", mode: 1 }), false]]);
+      await page.click(details);
+      expect(opened(page)).toEqual([ofCard(1, { tab: "cards", mode: 1 }), true]);
+      await goTo(page, place({ tab: "cards", mode: 1 }));
+      expect([page.doc.activeElement === details, tile.getAttribute("aria-pressed")]).toEqual([true, "true"]);
+    });
+
+    test("Services: a holder's cards, and its name once the runs have one of it that goes on", async () => {
+      const { slow, release } = later();
+      const page = telling({ runs: () => slow });
+      await page.open({ tab: "services" });
+      const row = page.one("holder");
+      const who = row.children.find((el) => el.dataset.part === "who");
+      expect([who.textContent, lead(row)]).toEqual(["vLLM", undefined]);
+      release(runsReply(900, BOTH));
+      await settle();
+      expect([who.textContent, lead(row).tagName, row.tabIndex]).toEqual(["vLLM", "button", 0]);
+      await page.click(lead(row));
+      expect(opened(page)).toEqual([ofRun(REF, { tab: "services" }), true]);
+      await goTo(page, place({ tab: "services" }));
+      expect(page.doc.activeElement).toBe(lead(row));
+      await page.click(row.find("host-monitor-holder-open")[0]);
+      expect(opened(page)).toEqual([ofCard(0, { tab: "services" }), true]);
+      const gone = telling({ runs: [over("c:one")] });
+      await gone.open({ tab: "services" });
+      expect(lead(gone.one("holder"))).toBeUndefined();
+    });
+
+    test("a holder that left and came back does not lead to its earlier run", async () => {
+      const again = [run("c:one", { ref: THIRD, firstSeenS: NOW_S - 3 }), over("c:one", { ref: REF, firstSeenS: NOW_S - 450 })];
+      const ways = {
+        "the tab Services": [{ tab: "services" }, (page) => page.one("holder"), { tab: "services" }],
+        "a card's detail": [{ place: ofCard(0) }, (page) => inSection(page, "holders", "detail-row")[0], {}],
+      };
+      for (const [name, [where, rowOf, under]] of Object.entries(ways)) {
+        const page = telling({
+          summaries: [reply(200, full()), reply(200, full({ holders: held() })), reply(200, full())],
+          runs: (rangeS, count) => runsReply(rangeS, count === 1 ? BOTH : again),
+        });
+        await page.open(where);
+        expect([name, lead(rowOf(page))?.textContent]).toEqual([name, "vLLM"]);
+        // Gone and back, both after the runs were asked for.
+        await page.advance(10_000);
+        expect([name, page.state.askedRuns.length, lead(rowOf(page))]).toEqual([name, 1, undefined]);
+        await page.advance(5000);
+        await page.click(lead(rowOf(page)));
+        expect([name, opened(page)]).toEqual([name, [ofRun(THIRD, under), true]]);
+      }
+    });
+
+    test("a server that sends no reference: its rows lead where they led", async () => {
+      const bare = (runs) => runs.map((each) => ({ ...each, ref: undefined }));
+      const page = telling({ runs: bare(BOTH) });
+      await page.open();
+      expect(page.one("overview-run").getAttribute("aria-label")).toEndWith(". Opens this run under Measuring.");
+      await page.click(page.one("overview-run"));
+      expect([isOpen(page), page.state.places]).toEqual([false, [[place({ tab: "measuring" }), false]]]);
+      expect(page.doc.activeElement.classList.contains("host-monitor-run-segment")).toBe(true);
+      await page.click(page.all("run-segment").find((el) => el.title.includes("SGLang")));
+      const row = page.one("earlier-run");
+      expect([visible(page.one("run-details")), row.dataset.lit, row.tabIndex, lead(row)]).toEqual([false, "true", 0, undefined]);
+      await page.show("services");
+      expect(lead(page.one("holder"))).toBeUndefined();
+      // A card has its position, so its detail is there; a run in it is plain text.
+      await goTo(page, ofCard(0, { tab: "services" }));
+      expect(inSection(page, "runs", "detail-row").map((el) => [lead(el), el.children[0].textContent])).toEqual([[undefined, "vLLM"], [undefined, "SGLang"]]);
+      const older = await compared(bare(trials));
+      await older.click(older.all("compared-open")[1]);
+      expect([isOpen(older), older.one("earlier").hidden]).toEqual([false, false]);
+    });
+  });
+
+  describe("places", () => {
+    test("what a person changes is told once, as no new entry; what the page asks for is not", async () => {
+      const page = telling();
+      await page.open();
+      await page.click(tabButton(page, "measuring"));
+      await page.click(page.rangeButton("1 h"));
+      await page.click(tabButton(page, "cards"));
+      await page.click(page.all("tile")[1]);
+      const told = [
+        place({ tab: "measuring" }), place({ tab: "measuring", rangeS: 3600 }), place({ tab: "cards", rangeS: 3600 }),
+        place({ tab: "cards", rangeS: 3600, mode: 1 }),
+      ];
+      expect(page.state.places).toEqual(told.map((each) => [each, false]));
+      // The same again is no other place.
+      await page.click(tabButton(page, "cards"));
+      await page.click(page.rangeButton("1 h"));
+      await page.open({ series: "host.cpu" });
+      await goTo(page, ofCard(0, { tab: "services" }));
+      expect(page.state.places).toHaveLength(told.length);
+    });
+
+    test("a run without a reference on a card that is not chosen: two steps, told as one", async () => {
+      const page = telling({ runs: [{ ...BOTH[0], ref: undefined }] });
+      await page.open({ place: place({ mode: 1 }) });
+      await page.click(page.one("overview-run"));
+      expect(page.state.places).toEqual([[place({ tab: "measuring" }), false]]);
+    });
+
+    test("another tab, the line on top and a section's link leave the detail; the chosen tab goes back", async () => {
+      const page = telling();
+      await page.open();
+      await page.click(page.all("overview-card")[0]);
+      await page.click(tabButton(page, "overview"));
+      expect([page.state.backs, isOpen(page), page.state.places.length]).toEqual([1, true, 1]);
+      await page.click(tabButton(page, "events"));
+      expect([isOpen(page), page.state.places.at(-1), page.doc.activeElement === tabButton(page, "events")]).toEqual([false, [place({ tab: "events" }), false], true]);
+      await goTo(page, ofCard(0, { tab: "services" }));
+      await page.click(page.one("line-cards"));
+      expect([isOpen(page), page.state.places.at(-1), page.doc.activeElement === page.one("holders")]).toEqual([false, [place({ tab: "services" }), false], true]);
+      await goTo(page, ofCard(0, { tab: "services" }));
+      await page.click(inSection(page, "runs", "detail-link")[0]);
+      expect([isOpen(page), tabPanel(page, "measuring").hidden, page.state.places.at(-1)]).toEqual([false, false, [place({ tab: "measuring" }), false]]);
+      // A toolbar figure, by the page's own call.
+      await goTo(page, ofCard(0, { tab: "services" }));
+      page.view.focusSeries("host.cpu");
+      expect([isOpen(page), page.state.places.at(-1)]).toEqual([false, [place({ tab: "server" }), false]]);
+    });
+
+    test("open() begins at the place: one request for its range and cards", async () => {
+      const page = telling();
+      await page.open({ place: place({ tab: "cards", rangeS: 3600, mode: 1 }) });
+      expect([page.state.asked, page.state.askedRuns]).toEqual([[[3600, cardKeys(1)]], [3600]]);
+      expect([page.one("view").dataset.tab, page.one("mode").value, page.one("range-menu").value]).toEqual(["cards", "1", "3600"]);
+      expect(page.state.places).toEqual([]);
+      // Opened anew without one it is as always.
+      page.view.close();
+      await page.open();
+      expect([page.one("view").dataset.tab, page.one("mode").value, isOpen(page)]).toEqual(["cards", "cards", false]);
+    });
+
+    test("a card that is not here gives way to all of them, and a tab that is not offered to Overview; the page is told", async () => {
+      const page = harness({ summaries: [reply(200, full())] });
+      await page.open({ place: place({ tab: "cards", mode: 7 }) });
+      expect([page.state.asked, page.one("mode").value]).toEqual([[[900, cardKeys(0, 1)]], "cards"]);
+      const told = [[place({ tab: "cards" }), false]];
+      expect(page.state.places).toEqual(told);
+      await goTo(page, place({ tab: "cards", mode: 9 }));
+      expect(page.one("mode").value).toBe("cards");
+      told.push([place({ tab: "cards" }), false]);
+      expect(page.state.places).toEqual(told);
+      await goTo(page, place({ tab: "measuring" }));
+      expect(page.one("view").dataset.tab).toBe("overview");
+      told.push([place(), false]);
+      expect(page.state.places).toEqual(told);
+      // What can be taken as it is named is not told.
+      await goTo(page, place({ tab: "cards", mode: 1 }));
+      expect(page.state.places).toEqual(told);
+    });
+
+    test("a card and a tab in one address that are both not here are told once", async () => {
+      const page = harness({ summaries: [reply(200, answer())] });
+      await page.open({ place: place({ tab: "services", rangeS: 3600, mode: 7 }) });
+      expect(page.state.places).toEqual([[place({ rangeS: 3600 }), false]]);
+      await page.advance(15_000);
+      expect(page.state.places).toHaveLength(1);
+    });
+
+    test("a toolbar figure whose tab is not offered: the page is told that the shown one stays", async () => {
+      const page = harness({ summaries: [reply(200, answer({ provider: "none", gpus: [] }))] });
+      await page.open({ tab: "server" });
+      expect(page.state.places).toEqual([]);
+      await page.open({ series: "gpus.temp" });
+      expect([page.one("view").dataset.tab, page.state.places]).toEqual(["server", [[place({ tab: "server" }), false]]]);
+    });
+
+    test("goTo() changes the range and the choice of cards with the tab, and asks for them once", async () => {
+      const page = telling();
+      await page.open({ tab: "cards" });
+      const made = await asking(page, () => goTo(page, place({ tab: "cards", rangeS: 3600, mode: 0 })));
+      expect([made, page.state.asked.at(-1)]).toEqual([{ ...NOTHING, history: 1, runs: 1 }, [3600, cardKeys(0)]]);
+      expect(await asking(page, () => goTo(page, place({ tab: "cards", rangeS: 3600, mode: 0 })))).toEqual(NOTHING);
+      page.view.close();
+      await goTo(page, place({ tab: "events" }));
+      expect(page.root.children).toEqual([]);
+    });
+
+    test("the tab under a detail stops being offered: the detail stays, over Overview", async () => {
+      const page = telling({ runs: (rangeS, count) => (count === 1 ? runsReply(rangeS, BOTH) : reply(404, {})) });
+      await page.open({ place: ofCard(0, { tab: "measuring" }) });
+      await page.advance(15_000);
+      expect([isOpen(page), title(page), page.one("view").dataset.tab, tabPanel(page, "overview").hidden]).toEqual([true, "GPU 0", "overview", true]);
+      expect(page.state.places).toEqual([[ofCard(0), false]]);
+      await goTo(page, place());
+      expect([isOpen(page), tabPanel(page, "overview").hidden]).toEqual([false, false]);
+    });
+  });
+});
+
+test("a part of the view that did not load is named", () => {
+  const source = readFileSync(new URL("./host-monitor-view.js", import.meta.url), "utf8");
+  const page = { HostMonitorData: {}, HostMonitorTabs: {}, HostMonitorOverview: {}, HostMonitorDetail: {}, HostMonitorViewParts: { dom: () => ({}) } };
+  // As classic scripts have it: no module and no require.
+  new Function("window", "module", "require", source)(page, undefined, undefined);
+  const make = () => page.HostMonitorView.createHostMonitorView({ root: { ownerDocument: {} }, createChart: () => null });
+  expect(make).toThrow('The part "charts" of the Monitor\'s view did not load');
 });
 
 // The window around the view gives the keyboard to its first control: not to a tab that

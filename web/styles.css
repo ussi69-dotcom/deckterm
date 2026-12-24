@@ -7224,6 +7224,340 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 /* ===== end HOST MONITOR overview ===== */
 
+/* ===== HOST MONITOR: the detail of a run and of a card (web/host-monitor-view-detail.js) =====
+   A panel in place of the shown tab's content: "Back" with the heading, what the run or
+   the card is, then its sections below each other, those of a run in two columns from
+   1280 px. A section is a box as those of the tabs; its figures are a grid of names with
+   their values, its runs and holders a table with the same tracks in every row, and below
+   720 px a card for each. Also the ways in: a name that is a button reads as text. */
+.host-monitor-detail {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.host-monitor-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  align-items: center;
+  min-width: 0;
+}
+
+.host-monitor-detail-back,
+.host-monitor-detail-link,
+.host-monitor-detail-card,
+.host-monitor-tile-details,
+.host-monitor-run-details {
+  height: 26px;
+  margin: 0;
+  padding: 0 10px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:is(.host-monitor-detail-back, .host-monitor-detail-link, .host-monitor-detail-card, .host-monitor-tile-details, .host-monitor-run-details):hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.host-monitor-detail-back {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: var(--space-1);
+  align-items: center;
+  padding-left: 6px;
+}
+
+/* A label may be one long word. */
+.host-monitor-detail-title {
+  min-width: 0;
+  margin: 0;
+  font-size: var(--type-lead-size);
+  font-weight: var(--weight-strong);
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-detail-title:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.host-monitor-detail-name {
+  min-width: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+:is(.host-monitor-detail-line, .host-monitor-detail-note, .host-monitor-detail-empty) {
+  margin: 0;
+  color: var(--secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-detail-message {
+  margin: 0;
+  padding: var(--space-6);
+  color: var(--muted);
+  text-align: center;
+}
+
+/* Names above their values, as many beside each other as there is room for. */
+.host-monitor-detail-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+}
+
+.host-monitor-detail-fact {
+  min-width: 0;
+}
+
+.host-monitor-detail-label {
+  color: var(--muted);
+  /* A long name without a break must not widen a narrow sheet. */
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-detail-value {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-detail-more {
+  display: block;
+  color: var(--muted);
+}
+
+.host-monitor-detail-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.host-monitor-detail-card-name {
+  display: inline-flex;
+  gap: 5px;
+  align-items: baseline;
+}
+
+.host-monitor-detail-sections {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  align-items: start;
+}
+
+.host-monitor-detail-section {
+  min-width: 0;
+  padding: 6px var(--space-3) var(--space-2);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-detail-heading {
+  margin: 0 0 var(--space-1);
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-detail-parts {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.host-monitor-detail-part-heading {
+  margin: 0 0 var(--space-1);
+  color: var(--secondary);
+  font-size: var(--type-caption-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-detail-facts + .host-monitor-detail-notes {
+  margin-top: var(--space-2);
+}
+
+:is(.host-monitor-detail-rows-table, .host-monitor-detail-rows-head, .host-monitor-detail-rows-list) {
+  display: block;
+}
+
+.host-monitor-detail-rows-table + .host-monitor-detail-parts {
+  margin-top: var(--space-2);
+}
+
+.host-monitor-detail-rows-names,
+.host-monitor-detail-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 112px 132px 104px;
+  gap: 4px var(--space-3);
+  align-items: baseline;
+  padding: 5px 0;
+}
+
+[data-rows="holders"] :is(.host-monitor-detail-rows-names, .host-monitor-detail-row) {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 136px 88px;
+}
+
+.host-monitor-detail-row {
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-detail-rows-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.host-monitor-detail-rows-table th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-detail-link {
+  margin-top: var(--space-2);
+}
+
+/* A name that opens a run's detail, and a holder's card that opens the card's. */
+.host-monitor-lead,
+.host-monitor-holder-open {
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.host-monitor-lead {
+  overflow: hidden;
+  text-decoration: underline;
+  text-decoration-color: var(--muted);
+  text-overflow: ellipsis;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  white-space: inherit;
+}
+
+.host-monitor-lead:hover {
+  text-decoration-color: currentColor;
+}
+
+.host-monitor-holder-open {
+  display: block;
+  width: 100%;
+}
+
+.host-monitor-holder-open:hover {
+  text-decoration: underline;
+}
+
+/* Inside: the cells cut what stands out of them. */
+.host-monitor-view :is(.host-monitor-lead, .host-monitor-holder-open):focus-visible {
+  outline-offset: -2px;
+}
+
+/* A tile and the button to the card's detail below it. */
+.host-monitor-tile-place {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.host-monitor-tile-place .host-monitor-tile {
+  flex: 1 0 auto;
+}
+
+.host-monitor-tile-details {
+  align-self: flex-end;
+}
+
+.host-monitor-run-details {
+  max-width: 100%;
+  margin-top: var(--space-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container host-monitor (min-width: 1280px) {
+  .host-monitor-detail[data-kind="run"] .host-monitor-detail-sections {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container host-monitor (max-width: 719px) {
+  .host-monitor-detail-facts {
+    grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+  }
+
+  /* Read out, never seen: every figure of a card carries its own label. */
+  .host-monitor-detail-rows-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .host-monitor-detail-rows-list {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .host-monitor-detail-row,
+  [data-rows="holders"] .host-monitor-detail-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px var(--space-4);
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+
+  .host-monitor-detail-rows-table td:is([data-part="who"], [data-part="model"]) {
+    grid-column: 1 / -1;
+  }
+
+  .host-monitor-detail-rows-table td:not([data-part="who"])::before {
+    display: block;
+    color: var(--muted);
+    content: attr(data-label);
+  }
+
+  /* As high as a finger needs. */
+  .host-monitor-detail-back,
+  .host-monitor-detail-link,
+  .host-monitor-detail-card,
+  .host-monitor-tile-details,
+  .host-monitor-run-details {
+    height: 44px;
+    min-width: 44px;
+    font-size: var(--type-small-size);
+  }
+
+  .host-monitor-lead,
+  .host-monitor-holder-open {
+    min-width: 44px;
+    min-height: 44px;
+    font-size: var(--type-small-size);
+  }
+}
+/* ===== end HOST MONITOR details ===== */
+
 .status-dot {
   font-size: var(--type-caption-size);
   margin-left: 8px;

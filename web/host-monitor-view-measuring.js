@@ -175,9 +175,13 @@
       view.ui.runNote = element("p", "run-note");
       view.ui.runNote.hidden = true;
       view.ui.runText = element("p", "run-text", RUNS_SENTENCE);
+      view.ui.runDetails = button("run-details", "", () => {
+        view.openDetail({ kind: "run", ref: view.refOf(view.pressedRun) }, view.ui.runDetails);
+      });
+      view.ui.runDetails.hidden = true;
       const plot = element("div", "run-plot");
       plot.append(view.ui.laneList, over);
-      view.ui.runLanes.append(plot, edges, view.ui.runNote, view.ui.runText);
+      view.ui.runLanes.append(plot, edges, view.ui.runNote, view.ui.runText, view.ui.runDetails);
       view.ui.runBand.append(view.ui.runsMessage, view.ui.runLanes);
       el.append(view.ui.runBand, ...buildCompare(), ...buildEarlier());
       return el;
@@ -248,6 +252,7 @@
       drawRunMarks();
       drawRunCursor();
       view.drawOverview();
+      view.drawDetail();
     }
 
     // The keyboard was in this panel, on held. A row that only changed its place gets
@@ -256,7 +261,7 @@
     function keepFocus(held, inCompare) {
       const opened = [...view.ui.comparedModels.values()].map((model) => model.opened.el);
       const parts = [
-        view.ui.runLanes, view.ui.compareToggle, view.ui.compare, view.ui.compareChoice, ...opened,
+        view.ui.runLanes, view.ui.runDetails, view.ui.compareToggle, view.ui.compare, view.ui.compareChoice, ...opened,
         view.ui.runsToggle, view.ui.earlier, view.ui.moreRuns,
       ];
       const isShown = (el) => view.ui.runs.contains(el) && !parts.some((part) => part.hidden && part.contains(el));
@@ -295,6 +300,20 @@
       view.ui.laneOrder = arrange(view.ui.laneList, view.ui.lanes, [...named.keys()], (index) => buildLane(named.get(index)));
       band.lanes.forEach((lane, place) => drawLane(view.ui.laneOrder[place], lane));
       drawRunStop(focused);
+      drawRunDetails();
+    }
+
+    // The way from the band to a detail: a press on a segment shows the run's row, and
+    // this button names the run. It does not follow the pointer or the focus, which leave
+    // the segment on the way to it.
+    function drawRunDetails() {
+      const pressed = view.ui.laneOrder.flatMap(({ list }) => list).find(({ key }) => key === view.pressedRun);
+      const leads = pressed !== undefined && view.refOf(pressed.key) !== null;
+      view.ui.runDetails.hidden = !leads;
+      if (!leads) return;
+      view.ui.runDetails.dataset.opens = `band ${pressed.key}`;
+      view.ui.runDetails.title = pressed.text;
+      write(view.ui.runDetails, `Details of ${pressed.label}`);
     }
 
     // Keeps the band's one stop for the Tab key on a segment that is there. It
@@ -318,6 +337,8 @@
 
     function onRunKey(event) {
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !view.runStop) return;
+      // "Details" below the lanes stands in the band too, and has no neighbours.
+      if (event.target === view.ui.runDetails) return;
       const lanes = view.ui.laneOrder.filter(({ list }) => list.length > 0);
       const row = lanes.findIndex(({ index }) => index === view.runStop.index);
       const { list } = lanes[row];
@@ -369,7 +390,11 @@
         el.setAttribute("aria-label", text);
       });
       const entries = arrange(shown.segmentList, shown.segments, segments.map(({ key }) => key), (key) => {
-        const el = button("run-segment", "", () => selectRun(el, key));
+        const el = button("run-segment", "", () => {
+          view.pressedRun = key;
+          drawRunDetails();
+          selectRun(el, key);
+        });
         const label = element("span", "run-label");
         el.append(label);
         pointAtRun(el, key);
@@ -397,9 +422,26 @@
     function buildEarlierRow(key) {
       const row = buildRow("earlier-run", "earlier", RUN_COLUMNS);
       pointAtRun(row.el, key);
-      row.shownCards = null;
-      return row;
+      return Object.assign(row, { key, open: null, shownCards: null });
     }
+
+    // The run's name, which opens its detail and is then the row's stop for the Tab key; a
+    // server that sends no reference leaves that to the row.
+    function drawEarlierWho(row, who) {
+      const ref = view.refOf(row.key);
+      row.el.tabIndex = ref === null ? 0 : -1;
+      const made = (el) => {
+        for (const [type, key] of [["focus", row.key], ["blur", null]]) {
+          el.addEventListener(type, () => {
+            view.focusedRun = key;
+            drawRunMarks();
+          });
+        }
+      };
+      view.writeWho(row, who, ref, { place: "earlier", made });
+    }
+
+    const stopOf = (row) => row.open ?? row.el;
 
     function drawRunCards(row, held, name) {
       const indexes = held.map(({ index }) => index).join();
@@ -419,13 +461,14 @@
       // Newer runs do not push the row with the focus off the list.
       const focusedRow = all.findIndex(({ key }) => {
         const row = view.ui.earlierRows.get(key);
-        return row !== undefined && row.el === doc.activeElement;
+        return row !== undefined && row.el.contains(doc.activeElement);
       });
       const next = all.slice(0, Math.max(view.runRowsShown, focusedRow + 1));
       const rows = arrange(view.ui.earlierList, view.ui.earlierRows, next.map(({ key }) => key), buildEarlierRow);
       next.forEach((run, place) => {
         const row = rows[place];
-        for (const part of ["who", "model", "started", "ended", "duration", "memory", "source", ...USAGE_PARTS, ...TOKEN_PARTS]) write(row[part], run[part]);
+        drawEarlierWho(row, run.who);
+        for (const part of ["model", "started", "ended", "duration", "memory", "source", ...USAGE_PARTS, ...TOKEN_PARTS]) write(row[part], run[part]);
         row.source.hidden = run.source === "";
         drawRunCards(row, run.cards, "earlier-card");
         row.el.title = run.text;
@@ -592,7 +635,12 @@
 
     function buildComparedRun(key) {
       const row = buildRow("compared-run", "compared", COMPARED_COLUMNS, { focusable: false });
-      row.open = button("compared-open", "", () => selectRun(row.open, key));
+      row.open = button("compared-open", "", () => {
+        const ref = view.refOf(key);
+        if (ref === null) selectRun(row.open, key);
+        else view.openDetail({ kind: "run", ref }, row.open);
+      });
+      row.open.dataset.opens = `compared ${key}`;
       row.started.append(row.open);
       row.shownCards = null;
       pointAtRun(row.el, key, row.open);
@@ -605,7 +653,8 @@
       view.runRowsShown += RUN_ROWS;
       drawRuns();
       // The button took the focus with it.
-      if (focused && view.ui.moreRuns.hidden) view.ui.earlierList.children[before]?.focus();
+      const next = view.ui.earlierRows.get(view.ui.earlierKeys[before]);
+      if (focused && view.ui.moreRuns.hidden && next) stopOf(next).focus();
     }
 
     // A run that ended is shown in the list of them, whatever hides it there.
@@ -620,9 +669,13 @@
       reveal(view.ui.earlierRows.get(key).el);
     }
 
-    // From the first tab to a run: as a press on its segment in the band, or, without one,
-    // at its row in the list. A choice of one card may hide its lane.
+    // From the first tab to a run without a reference: as a press on its segment in the
+    // band, or, without one, at its row in the list. A choice of one card may hide its lane.
     function openRun(key) {
+      view.byPerson(() => showRun(key));
+    }
+
+    function showRun(key) {
       view.showTab("measuring");
       const segmentOf = () => [...view.ui.lanes.values()].find(({ segments }) => segments.has(key))?.segments.get(key).el;
       if (!segmentOf() && typeof view.mode === "number") view.setMode("cards");
@@ -632,7 +685,7 @@
         if (!view.ui.earlierKeys.includes(key)) reveal(segment);
       } else if (view.ui.earlierKeys.includes(key)) {
         selectRun(view.ui.runsToggle, key);
-        view.ui.earlierRows.get(key).el.focus({ preventScroll: true });
+        stopOf(view.ui.earlierRows.get(key)).focus({ preventScroll: true });
       }
     }
 
@@ -682,7 +735,7 @@
       if (at !== undefined) view.ui.runCursor.style.left = `${data.shareOfRange(at, runRange(answer))}%`;
     }
 
-    return { buildRuns, shownRuns, drawRuns, drawRunCards, openRun, drawRunMarks, drawRunCursor };
+    return { buildRuns, shownRuns, runRange, drawRuns, drawRunCards, openRun, drawRunMarks, drawRunCursor };
   }
 
   if (typeof window !== "undefined") {

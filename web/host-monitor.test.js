@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import FeatureGuide from "./feature-guide";
 import PaletteProviders from "./palette-providers";
 import HostMonitor, { createChipLinks, createHostMonitorStrip, createSummaryPoll } from "./host-monitor";
+import HostMonitorDetail from "./host-monitor-detail";
+import HostMonitorTabs from "./host-monitor-tabs";
 import NavigationSurface from "./navigation-surface";
 import ServerStatsFormat from "./server-stats-format";
 import ToolbarLayout from "./toolbar-layout";
@@ -1222,9 +1224,55 @@ describe("the strip on a page", () => {
     }));
 });
 
+// The address and the history of one browser tab, as far as the page uses them. back()
+// is only noted: a browser goes later, and tells the page then; here that is go().
+function fakeBrowser(url, state = null) {
+  const entries = [{ url, state }];
+  const browser = { entries, at: 0, calls: [], listeners: {}, refuses: false };
+  const here = () => new URL(entries[browser.at].url, "https://deckterm.example");
+  const write = (name, put) => (nextState, _title, nextUrl) => {
+    if (browser.refuses) throw new Error("too many changes");
+    put({ url: nextUrl, state: nextState });
+    browser.calls.push([name, nextUrl]);
+  };
+  browser.location = {
+    get href() {
+      return here().href;
+    },
+    get pathname() {
+      return here().pathname;
+    },
+    get search() {
+      return here().search;
+    },
+    get hash() {
+      return here().hash;
+    },
+  };
+  browser.history = {
+    get state() {
+      return entries[browser.at].state;
+    },
+    pushState: write("add", (entry) => {
+      entries.splice(browser.at + 1, entries.length, entry);
+      browser.at += 1;
+    }),
+    replaceState: write("replace", (entry) => {
+      entries[browser.at] = entry;
+    }),
+    back: () => browser.calls.push(["back"]),
+  };
+  browser.go = (steps) => {
+    browser.at += steps;
+    for (const fn of browser.listeners.popstate || []) fn({ state: browser.history.state });
+  };
+  return browser;
+}
+
 describe("the Monitor's window and sheet", () => {
-  function pageHarness({ windowed = true, hasView = true } = {}) {
+  function pageHarness({ windowed = true, hasView = true, viewError = "", url = "/", state = null } = {}) {
     const log = [];
+    const browser = fakeBrowser(url, state);
     const doc = { activeElement: null, createElement: (tag) => new FakeElement(tag, doc) };
     class HTMLElement extends FakeElement {}
     const control = (name) => {
@@ -1238,13 +1286,14 @@ describe("the Monitor's window and sheet", () => {
     };
     const root = new HTMLElement("div", doc);
     const closeButton = control("close");
+    const backdrop = control("backdrop");
     const panel = new HTMLElement("div", doc);
     panel.className = "setup-panel hidden";
     panel.classList.add = (name) => panel.classList.toggle(name, true);
     panel.classList.remove = (name) => panel.classList.toggle(name, false);
     panel.contains = () => false;
     panel.querySelector = (selector) =>
-      ({ "#monitor-panel-body": root, "#monitor-panel-close": closeButton })[selector] || null;
+      ({ "#monitor-panel-body": root, "#monitor-panel-close": closeButton, ".setup-panel-backdrop": backdrop })[selector] || null;
     doc.getElementById = (id) => (id === "monitor-panel" ? panel : null);
     const listeners = {};
     doc.addEventListener = (type, fn) => (listeners[type] ||= []).push(fn);
@@ -1268,14 +1317,26 @@ describe("the Monitor's window and sheet", () => {
         return { ok: true };
       },
       hostMonitorSignal: (signal) => signal || "deadline only",
+      location: browser.location,
+      history: browser.history,
+      console: { error: (...words) => log.push("console: " + words.join(" ")) },
       window: {
+        location: browser.location,
+        addEventListener: (type, fn) => (browser.listeners[type] ||= []).push(fn),
+        HostMonitorDetail,
+        HostMonitorTabs,
         hostMonitorStrip: { refresh: () => log.push("strip asks") },
         HostMonitorView: hasView && {
           createHostMonitorView: (options) => {
+            if (viewError) throw new Error(viewError);
             log.push("view made");
             page.options = options;
             return {
-              open: ({ series }) => log.push("view open " + series),
+              open: ({ series, place }) => {
+                page.openedAt = place;
+                log.push("view open " + series);
+              },
+              goTo: (place) => log.push(["view goes to", place]),
               close: () => log.push("view close"),
               resize: () => log.push("view resize"),
               wake: () => log.push("view wake"),
@@ -1286,7 +1347,22 @@ describe("the Monitor's window and sheet", () => {
     };
     const manager = Object.assign(
       appMethods(
-        ["setupMonitorPanel", "getMonitorPanel", "createMonitorView", "openMonitorPanel", "closeMonitorPanel"],
+        [
+          "setupMonitorPanel",
+          "getMonitorPanel",
+          "createMonitorView",
+          "openMonitorPanel",
+          "closeMonitorPanel",
+          "writeMonitorAddress",
+          "monitorPlaceFor",
+          "leaveMonitorDetail",
+          "followMonitorAddress",
+          "openMonitorFromAddress",
+          "consumeSessionBootParam",
+          "waitForBootstrap",
+          "reconcileSurfaceWindowsForViewport",
+          "closeOverlaySheetsForWindow",
+        ],
         page,
       ),
       {
@@ -1295,7 +1371,11 @@ describe("the Monitor's window and sheet", () => {
           manager.closeFromWindow = onClose;
           return windowed;
         },
-        isPanelInSurfaceWindow: () => windowed,
+        isPanelInSurfaceWindow: (el) => windowed && el === panel,
+        isWindowedSurfaces: () => windowed,
+        getSessionsPanel: () => null,
+        getSetupPanel: () => null,
+        openSessionFromDeepLink: (id) => log.push("session " + id),
         surfaceWindowManager: { close: (id) => log.push("window close " + id) },
         syncSurfaceButtonState: () => {},
         focusFirstPanelControl: () => log.push("focus first control"),
@@ -1306,7 +1386,7 @@ describe("the Monitor's window and sheet", () => {
         },
       },
     );
-    return { log, doc, page, panel, manager, control, listeners };
+    return { log, doc, page, panel, manager, control, listeners, browser, closeButton, backdrop };
   }
 
   test("a window opens with the view in it, and closing ends the view", async () => {
@@ -1361,7 +1441,7 @@ describe("the Monitor's window and sheet", () => {
     expect(panel.classList.contains("hidden")).toBe(true);
   });
 
-  test("the view's six requests", async () => {
+  test("the view's seven requests", async () => {
     const { log, page, manager } = pageHarness();
     await manager.openMonitorPanel();
     log.length = 0;
@@ -1369,6 +1449,7 @@ describe("the Monitor's window and sheet", () => {
     await page.options.fetchSummary({ signal });
     await page.options.fetchHistory(["gpu.0.util", "host.cpu"], 900, { signal });
     await page.options.fetchRuns(900, { signal });
+    await page.options.fetchRun("3f9a0c51d2e7", { signal });
     await page.options.fetchEvents(900, { signal });
     await page.options.fetchEnergy([1000, 4600], [0, 2], { signal });
     await page.options.postQuiet(true);
@@ -1376,6 +1457,7 @@ describe("the Monitor's window and sheet", () => {
       ["/api/host/summary", { signal }],
       ["/api/host/history?keys=gpu.0.util,host.cpu&rangeS=900", { signal }],
       ["/api/host/runs?rangeS=900", { signal }],
+      ["/api/host/run?ref=3f9a0c51d2e7", { signal }],
       ["/api/host/events?rangeS=900", { signal }],
       ["/api/host/energy?edges=1000,4600&cards=0,2", { signal }],
       [
@@ -1422,6 +1504,327 @@ describe("the Monitor's window and sheet", () => {
     expect(log).toEqual([]);
     page.options.onState({ kind: "ended" });
     expect(log).toEqual(["strip asks"]);
+  });
+
+  describe("its address", () => {
+    const REF = "3f9a0c51d2e7";
+    const place = (overrides = {}) => ({ tab: "overview", detail: null, rangeS: 900, mode: "cards", ...overrides });
+    const aRun = place({ tab: "measuring", detail: { kind: "run", ref: REF }, rangeS: 3600 });
+    const RUN_URL = `/?monitor=run&run=${REF}&from=measuring&range=3600`;
+    const aCard = place({ tab: "measuring", detail: { kind: "card", index: 2 }, rangeS: 3600 });
+    const CARD_URL = "/?monitor=card&card=2&from=measuring&range=3600";
+    const isOpen = ({ panel }) => !panel.classList.contains("hidden");
+
+    // A page that listens, with the Monitor closed.
+    function pageAt(url, options = {}) {
+      const h = pageHarness({ url, ...options });
+      h.manager.setupMonitorPanel();
+      return h;
+    }
+
+    // The same with the Monitor opened by its button, and nothing noted yet.
+    async function openPage(url = "/", options = {}) {
+      const h = pageAt(url, options);
+      await h.manager.openMonitorPanel();
+      h.log.length = 0;
+      h.browser.calls.length = 0;
+      return h;
+    }
+
+    // As the page starts: its other parameter first.
+    async function start(url, options) {
+      const h = pageAt(url, options);
+      const hasSession = h.manager.consumeSessionBootParam();
+      await h.manager.openMonitorFromAddress({ hasSession });
+      return h;
+    }
+
+    test("the button writes the shown tab into the entry, and foreign parameters stay", async () => {
+      const { page, manager, browser } = pageAt("/?debug=1#top");
+      await manager.openMonitorPanel();
+      expect(browser.calls).toEqual([["replace", "/?debug=1&monitor=overview#top"]]);
+      expect(page.openedAt).toBeUndefined();
+      await manager.openMonitorPanel({ series: "gpus.temp" });
+      expect(browser.calls.at(-1)).toEqual(["replace", "/?debug=1&monitor=cards#top"]);
+      // Pressed again it changes nothing.
+      await manager.openMonitorPanel();
+      expect(browser.calls.length).toBe(2);
+      manager.closeMonitorPanel();
+      expect(browser.calls.at(-1)).toEqual(["replace", "/?debug=1#top"]);
+      // The view shows the tab it had, and so says the address.
+      await manager.openMonitorPanel();
+      expect(browser.calls.at(-1)).toEqual(["replace", "/?debug=1&monitor=cards#top"]);
+      expect(browser.entries.length).toBe(1);
+    });
+
+    test("a change in the view replaces the entry and keeps its state; a detail adds one that says so", async () => {
+      const { page, browser } = await openPage("/?debug=1", { state: { other: 1 } });
+      page.options.onPlace(place({ tab: "measuring", rangeS: 3600, mode: "summary" }), { added: false });
+      expect(browser.calls).toEqual([["replace", "/?debug=1&monitor=measuring&range=3600&cards=summary"]]);
+      expect(browser.history.state).toEqual({ other: 1 });
+      page.options.onPlace(aRun, { added: true });
+      expect(browser.calls.at(-1)).toEqual(["add", `/?debug=1&${RUN_URL.slice(2)}`]);
+      expect(browser.entries.map(({ state }) => state)).toEqual([{ other: 1 }, { monitorAdded: true }]);
+      // Another reference of the same run: the entry is still the page's own.
+      page.options.onPlace({ ...aRun, detail: { kind: "run", ref: "0b1c2d3e4f5a" } }, { added: false });
+      expect(browser.calls.at(-1)[0]).toBe("replace");
+      expect(browser.location.search).toContain("run=0b1c2d3e4f5a");
+      expect(browser.entries.map(({ state }) => state)).toEqual([{ other: 1 }, { monitorAdded: true }]);
+    });
+
+    test("a figure of the toolbar leaves the detail and keeps the range; without one the detail stays", async () => {
+      const { page, manager, browser } = await openPage();
+      page.options.onPlace(aRun, { added: true });
+      browser.calls.length = 0;
+      await manager.openMonitorPanel();
+      expect(browser.calls).toEqual([]);
+      await manager.openMonitorPanel({ series: "host.cpu" });
+      expect(browser.calls).toEqual([["replace", "/?monitor=server&range=3600"]]);
+      // A new opening starts with the usual range.
+      manager.closeMonitorPanel();
+      await manager.openMonitorPanel();
+      expect(browser.location.search).toBe("?monitor=server");
+    });
+
+    test("Back in a detail goes one step in the browser, once, and the view follows it", async () => {
+      const { log, page, browser } = await openPage();
+      page.options.onPlace(place({ tab: "measuring", rangeS: 3600 }), { added: false });
+      page.options.onPlace(aRun, { added: true });
+      page.options.onPlace(aCard, { added: true });
+      browser.calls.length = 0;
+      page.options.onBack();
+      page.options.onBack();
+      expect(browser.calls).toEqual([["back"]]);
+      // The view is told only when the browser has gone.
+      expect(log).toEqual([]);
+      browser.go(-1);
+      expect(log).toEqual([["view goes to", aRun]]);
+      page.options.onBack();
+      expect(browser.calls).toEqual([["back"], ["back"]]);
+      browser.go(-1);
+      expect(log.at(-1)).toEqual(["view goes to", place({ tab: "measuring", rangeS: 3600 })]);
+      browser.go(1);
+      expect(log.at(-1)).toEqual(["view goes to", aRun]);
+      // Nothing was written on the way.
+      expect(browser.calls).toEqual([["back"], ["back"]]);
+      expect(browser.entries.map(({ url }) => url)).toEqual(["/?monitor=measuring&range=3600", RUN_URL, CARD_URL]);
+    });
+
+    test("Back in a detail that was opened from outside shows the tab under it", async () => {
+      const { log, page, browser } = await start(RUN_URL);
+      expect(page.openedAt).toEqual(aRun);
+      log.length = 0;
+      page.options.onBack();
+      expect(browser.calls).toEqual([["replace", "/?monitor=measuring&range=3600"]]);
+      expect(log).toEqual([["view goes to", place({ tab: "measuring", rangeS: 3600 })]]);
+    });
+
+    test("an entry that the page added is known as its own after a reload too", async () => {
+      const { log, page, browser } = await start(RUN_URL, { state: { monitorAdded: true } });
+      log.length = 0;
+      page.options.onBack();
+      expect(browser.calls).toEqual([["back"]]);
+      expect(log).toEqual([]);
+    });
+
+    test("a browser that refuses an entry: the view goes back to what the current one says", async () => {
+      const { log, page, manager, browser } = await openPage("/?monitor=overview");
+      browser.refuses = true;
+      page.options.onPlace(aRun, { added: true });
+      expect(browser.calls).toEqual([]);
+      expect(log).toEqual([["view goes to", place()]]);
+      expect(manager.monitorPlace).toEqual(place());
+      // The next one is added as always.
+      browser.refuses = false;
+      page.options.onPlace(aRun, { added: true });
+      expect(browser.calls).toEqual([["add", RUN_URL]]);
+      expect(log).toHaveLength(1);
+    });
+
+    test("a second detail whose entry is refused: the first one stays, and Back leaves that one only", async () => {
+      const { log, page, browser } = await openPage("/?monitor=overview");
+      page.options.onPlace(aRun, { added: true });
+      browser.refuses = true;
+      page.options.onPlace(aCard, { added: true });
+      expect(log).toEqual([["view goes to", aRun]]);
+      browser.calls.length = 0;
+      page.options.onBack();
+      expect(browser.calls).toEqual([["back"]]);
+      browser.go(-1);
+      expect(log.at(-1)).toEqual(["view goes to", place()]);
+    });
+
+    test("a refused change of the current entry moves nothing", async () => {
+      const { log, page, browser } = await openPage("/?monitor=overview");
+      browser.refuses = true;
+      page.options.onPlace(place({ tab: "events" }), { added: false });
+      expect([log, browser.calls, browser.location.search]).toEqual([[], [], "?monitor=overview"]);
+    });
+
+    test("where the view cannot show a place as it is named, the one it shows has the last word", async () => {
+      const h = pageAt("/?monitor=cards&cards=7");
+      const { createHostMonitorView } = h.page.window.HostMonitorView;
+      h.page.window.HostMonitorView.createHostMonitorView = (options) => ({
+        ...createHostMonitorView(options),
+        open: () => options.onPlace(place({ tab: "cards" }), { added: false }),
+      });
+      await h.manager.openMonitorFromAddress();
+      expect(h.browser.calls).toEqual([["replace", "/?monitor=cards"]]);
+      expect(h.manager.monitorPlace).toEqual(place({ tab: "cards" }));
+      // A figure of the toolbar whose tab is not there.
+      await h.manager.openMonitorPanel({ series: "host.cpu" });
+      expect(h.browser.location.search).toBe("?monitor=cards");
+      expect([h.browser.entries.length, h.log.filter(Array.isArray)]).toEqual([1, []]);
+    });
+
+    test("an address without a place leaves the open Monitor on its tab, and gets that place", async () => {
+      const h = await openPage();
+      h.browser.entries.unshift({ url: "/?debug=1", state: null });
+      h.browser.at = 1;
+      h.page.options.onPlace(aRun, { added: false });
+      h.browser.calls.length = 0;
+      h.browser.go(-1);
+      expect(h.log).toEqual([["view goes to", place({ tab: "measuring", rangeS: 3600 })]]);
+      // In the same entry: a reload opens the Monitor there again.
+      expect(h.browser.calls).toEqual([["replace", "/?debug=1&monitor=measuring&range=3600"]]);
+      expect([h.browser.at, h.browser.entries.length, h.browser.history.state]).toEqual([0, 2, null]);
+      expect(isOpen(h)).toBe(true);
+    });
+
+    test("going back never opens a closed Monitor; the entry loses its parameters", async () => {
+      const h = await openPage("/?debug=1");
+      h.page.options.onPlace(aRun, { added: true });
+      h.manager.closeMonitorPanel();
+      expect(h.browser.location.search).toBe("?debug=1");
+      h.log.length = 0;
+      h.browser.calls.length = 0;
+      h.browser.go(-1);
+      expect(h.browser.calls).toEqual([["replace", "/?debug=1"]]);
+      expect(h.log).toEqual([]);
+      expect(isOpen(h)).toBe(false);
+    });
+
+    test("every way to close it removes its parameters and no other", async () => {
+      const escape = { key: "Escape", preventDefault() {}, stopPropagation() {} };
+      const ways = {
+        "the window's own": [true, ({ manager }) => manager.closeFromWindow()],
+        "a window that became too narrow": [
+          true,
+          ({ manager }) => {
+            manager.isWindowedSurfaces = () => false;
+            manager.reconcileSurfaceWindowsForViewport();
+          },
+        ],
+        "the sheet's button": [false, ({ closeButton }) => closeButton.listeners.click()],
+        "beside the sheet": [false, ({ backdrop }) => backdrop.listeners.click()],
+        "Escape in the sheet": [false, ({ panel }) => panel.listeners.keydown(escape)],
+        "a window over the sheet": [false, ({ manager }) => manager.closeOverlaySheetsForWindow()],
+      };
+      for (const [name, [windowed, close]] of Object.entries(ways)) {
+        const h = await openPage("/?debug=1&q=a%20b#top", { windowed });
+        h.page.options.onPlace(aRun, { added: true });
+        close(h);
+        expect([name, isOpen(h), h.browser.calls.at(-1)]).toEqual([name, false, ["replace", "/?debug=1&q=a%20b#top"]]);
+      }
+    });
+
+    test("the page starts with the Monitor at the place of its address", async () => {
+      const h = await start(CARD_URL);
+      expect(isOpen(h)).toBe(true);
+      expect(h.page.openedAt).toEqual(aCard);
+      expect(h.browser.calls).toEqual([]);
+      const without = await start("/?debug=1");
+      expect(isOpen(without)).toBe(false);
+      expect(without.log).toEqual([]);
+      expect(without.browser.calls).toEqual([]);
+    });
+
+    test("an unknown tab and a reference that is not one count as left out", async () => {
+      const unknown = await start("/?monitor=nowhere");
+      expect(unknown.page.openedAt).toEqual(place());
+      expect(unknown.browser.location.search).toBe("?monitor=overview");
+      const malformed = await start("/?monitor=run&run=../x&from=events");
+      expect(malformed.page.openedAt).toEqual(place({ tab: "events" }));
+      expect(malformed.browser.location.search).toBe("?monitor=events");
+    });
+
+    test("a session in the address wins on a phone; a desktop follows both", async () => {
+      const phone = await start("/?session=abc&monitor=events&debug=1", { windowed: false });
+      expect(phone.log).toEqual(["session abc"]);
+      expect(isOpen(phone)).toBe(false);
+      expect(phone.browser.location.search).toBe("?debug=1");
+      const desktop = await start("/?session=abc&monitor=events&debug=1");
+      expect(desktop.log.slice(0, 2)).toEqual(["session abc", "view made"]);
+      expect(isOpen(desktop)).toBe(true);
+      expect(desktop.page.openedAt).toEqual(place({ tab: "events" }));
+      expect(desktop.browser.location.search).toBe("?debug=1&monitor=events");
+      // Without a session a phone follows the address too.
+      expect(isOpen(await start("/?monitor=events", { windowed: false }))).toBe(true);
+    });
+
+    test("it waits for the terminals, and what was done meanwhile counts", async () => {
+      const waiting = (url) => {
+        const h = pageAt(url);
+        let started;
+        h.manager.bootstrapPromise = new Promise((resolve) => {
+          started = resolve;
+        });
+        return { ...h, started, opening: h.manager.openMonitorFromAddress() };
+      };
+      const first = waiting(RUN_URL);
+      await settle();
+      expect(first.log).toEqual([]);
+      first.started();
+      await first.opening;
+      expect(first.page.openedAt).toEqual(aRun);
+
+      // Opened and closed by hand before that: it stays closed.
+      const second = waiting(RUN_URL);
+      await second.manager.openMonitorPanel();
+      second.manager.closeMonitorPanel();
+      second.log.length = 0;
+      second.started();
+      await second.opening;
+      expect(second.log).toEqual([]);
+      expect(isOpen(second)).toBe(false);
+
+      // Terminals that could not be started do not keep it closed.
+      const third = pageAt(RUN_URL);
+      third.manager.bootstrapPromise = Promise.reject(new Error("no terminal"));
+      await third.manager.openMonitorFromAddress();
+      expect(isOpen(third)).toBe(true);
+    });
+
+    test("a detail that took the focus keeps it", async () => {
+      const h = pageAt(RUN_URL);
+      const heading = h.control("heading");
+      h.panel.contains = (el) => el === heading;
+      const { createHostMonitorView } = h.page.window.HostMonitorView;
+      h.page.window.HostMonitorView.createHostMonitorView = (options) => {
+        const view = createHostMonitorView(options);
+        return { ...view, open: () => heading.focus() };
+      };
+      await h.manager.openMonitorFromAddress();
+      expect(h.doc.activeElement).toBe(heading);
+      expect(h.log.filter((line) => line.startsWith("focus"))).toEqual(["focus heading"]);
+    });
+
+    test("a view that cannot be made is told once, and nothing opens", async () => {
+      const h = await start("/?debug=1&monitor=events", { viewError: "a part is missing" });
+      await h.manager.openMonitorPanel();
+      expect(h.log).toEqual(["console: The Monitor did not load: a part is missing"]);
+      expect(isOpen(h)).toBe(false);
+      expect(h.browser.location.search).toBe("?debug=1");
+    });
+
+    test("the page reads it at its start, after the session", () => {
+      const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+      const from = app.indexOf("\n  initAgentsOverview() {");
+      const init = app.slice(from, app.indexOf("\n  }\n", from));
+      const session = init.indexOf("const hasSession = this.consumeSessionBootParam();");
+      expect(session).toBeGreaterThan(-1);
+      expect(init.indexOf("this.openMonitorFromAddress({ hasSession })")).toBeGreaterThan(session);
+    });
   });
 });
 
@@ -1498,9 +1901,16 @@ describe("where the Monitor is offered", () => {
     for (const part of ['aria-hidden="true"', 'class="setup-panel-backdrop"', 'id="monitor-panel-close"', 'id="monitor-panel-body"']) {
       expect(sheet).toContain(part);
     }
-    const order = ["host-chart.js", "host-monitor-data.js", "host-monitor-view.js", "app.js"].map((src) =>
-      html.indexOf('<script src="/' + src),
-    );
+    const order = [
+      "host-chart.js",
+      "host-monitor-data.js",
+      "host-monitor-tabs.js",
+      "host-monitor-detail.js",
+      "host-monitor-view-dom.js",
+      "host-monitor-view-detail.js",
+      "host-monitor-view.js",
+      "app.js",
+    ].map((src) => html.indexOf('<script src="/' + src));
     expect(order[0]).toBeGreaterThan(-1);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     // Plain chips in the page: only the strip's answer makes them buttons.

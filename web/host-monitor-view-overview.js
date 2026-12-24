@@ -1,5 +1,5 @@
-// The Monitor's Overview: its four sections of rows, each a way to the tab that has
-// more. What it says comes from web/host-monitor-overview.js.
+// The Monitor's Overview: its four sections of rows, each a way to a detail or to the tab
+// that has more. What it says comes from web/host-monitor-overview.js.
 // A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
@@ -11,7 +11,7 @@
       arrange, write,
     } = kit;
 
-    // The first tab: four sections of rows, each a way to the tab that has more.
+    // The first tab: four sections of rows, each a way to a detail or to the tab that has more.
     function buildOverview() {
       const part = (name) => {
         const el = element("section", `overview-${name}`);
@@ -98,13 +98,14 @@
         row.el.setAttribute(
           "aria-label",
           `GPU ${index}${name && `, ${name}`}: busy ${busy}, memory ${memory}, power ${power}, temperature ${temp}` +
-            `${holder ? `, ${holder.spoken}` : ""}.${note && ` ${note}.`} Opens Cards.`,
+            `${holder ? `, ${holder.spoken}` : ""}.${note && ` ${note}.`} Opens this card.`,
         );
       });
     }
 
     function buildOverviewCard(index) {
-      const el = button("overview-card", "", () => view.openPlace(data.CARDS_PLACE));
+      const el = button("overview-card", "", () => view.openDetail({ kind: "card", index }, el));
+      el.dataset.opens = `overview card ${index}`;
       const row = { el, model: element("span", "overview-model") };
       el.append(cardName("overview-name", data.namedCard(index)), row.model);
       for (const [part, label] of [["busy", "Busy"], ["memory", "Memory"], ["power", "Power"], ["temp", "Temp"]]) {
@@ -136,15 +137,23 @@
         write(row.lasted, last ? "" : `for ${run.lasted}`);
         for (const name of ["model", "cards", "since", "lasted"]) row[name].hidden = last !== null;
         const words = last ? run.text : [run.who, run.model, on && `on ${on}`, `since ${run.since}`, `for ${run.lasted}`].filter(Boolean).join(", ");
-        row.el.setAttribute("aria-label", `${words}. Opens this run under Measuring.`);
+        const where = view.refOf(run.id) === null ? "this run under Measuring" : "this run";
+        row.el.setAttribute("aria-label", `${words}. Opens ${where}.`);
       });
       view.ui.moreGoing.hidden = more === 0;
       write(view.ui.moreGoing, more === 0 ? "" : `and ${more} more`);
       view.ui.moreGoing.setAttribute("aria-label", `and ${more} more. Opens Measuring.`);
     }
 
+    // To the run's detail, or from a server that sends no reference to its row on Measuring.
     function buildOverviewRun(key) {
-      const row = { el: button("overview-run", "", () => view.openRun(key)), shownCards: null };
+      const el = button("overview-run", "", () => {
+        const ref = view.refOf(key);
+        if (ref === null) view.openRun(key);
+        else view.openDetail({ kind: "run", ref }, el);
+      });
+      el.dataset.opens = `overview run ${key}`;
+      const row = { el, shownCards: null };
       for (const part of ["who", "model", "cards", "since", "lasted"]) row[part] = element("span", `overview-run-${part}`);
       row.el.append(row.who, row.model, row.cards, row.since, row.lasted);
       return row;

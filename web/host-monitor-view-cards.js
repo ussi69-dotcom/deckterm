@@ -1,5 +1,5 @@
-// The tiles of the Monitor's tab Cards, one per card, and the marks that tie a card to
-// the rows of its holders.
+// The tiles of the Monitor's tab Cards, one per card, each with a button to the card's
+// detail beside it, and the marks that tie a card to the rows of its holders.
 // A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
@@ -11,7 +11,14 @@
     function buildTile(index) {
       const el = button("tile", "", () => view.setMode(view.mode === index ? "cards" : index));
       onPoint(el, (on) => view.setHighlight(on ? index : null));
-      const tile = { el };
+      // A tile is a button itself, so this one stands beside it.
+      const more = button("tile-details", "Details", () => view.openDetail({ kind: "card", index }, more));
+      more.dataset.opens = `tile ${index}`;
+      more.setAttribute("aria-label", `Details of GPU ${index}`);
+      const place = element("div", "tile-place");
+      place.append(el, more);
+      // place: the two of them, as they stand in the row of tiles.
+      const tile = { el, place };
       const { mark, token } = data.cardStyle(index);
       const head = element("span", "tile-head");
       const sign = element("span", "mark", mark);
@@ -72,7 +79,7 @@
       const gpus = view.cards().map((index) => reported.get(index) ?? { ...view.seen.get(index).gpu, ...NO_FIGURES });
       if (gpus.length !== view.ui.tiles.size) {
         for (const { index } of gpus) if (!view.ui.tiles.has(index)) view.ui.tiles.set(index, buildTile(index));
-        view.ui.tileRow.replaceChildren(...gpus.map(({ index }) => view.ui.tiles.get(index).el));
+        view.ui.tileRow.replaceChildren(...gpus.map(({ index }) => view.ui.tiles.get(index).place));
         view.ui.tileRow.dataset.count = String(gpus.length);
       } else if (gpus.length === 0) {
         write(view.ui.tileRow, view.summary ? "No card has reported yet" : line.text);

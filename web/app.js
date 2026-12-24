@@ -9382,6 +9382,8 @@ class TerminalManager {
     panel
       .querySelector("#monitor-panel-close")
       ?.addEventListener("click", close);
+    // The browser's Back and Forward, and a phone's back gesture.
+    window.addEventListener("popstate", () => this.followMonitorAddress());
     // Escape closes the sheet; in a window it is the window's own key. The
     // view keeps it for itself while something inside it is open.
     panel.addEventListener("keydown", (event) => {
@@ -9403,6 +9405,17 @@ class TerminalManager {
 
   getMonitorPanel() {
     return document.getElementById("monitor-panel");
+  }
+
+  // The keyboard is in the open Monitor. What focuses a terminal by itself (a
+  // reconnect, the second look of focusTerminal) then leaves it there.
+  monitorHasKeyboard() {
+    const panel = this.getMonitorPanel();
+    return Boolean(
+      panel &&
+        !panel.classList.contains("hidden") &&
+        panel.contains(document.activeElement),
+    );
   }
 
   getTaskPanel() {
@@ -10846,11 +10859,11 @@ class TerminalManager {
   }
 
   // The Monitor's view (web/host-monitor-view.js) and its requests; null
-  // when its script did not load.
+  // when its script, or that of a part of it, did not load.
   createMonitorView(root) {
     const create = window.HostMonitorView?.createHostMonitorView;
     if (!create) return null;
-    return create({
+    const options = {
       root,
       fetchSummary: ({ signal } = {}) =>
         fetch("/api/host/summary", { signal: hostMonitorSignal(signal) }),
@@ -10861,6 +10874,10 @@ class TerminalManager {
         ),
       fetchRuns: (rangeS, { signal } = {}) =>
         fetch(`/api/host/runs?rangeS=${rangeS}`, {
+          signal: hostMonitorSignal(signal),
+        }),
+      fetchRun: (ref, { signal } = {}) =>
+        fetch(`/api/host/run?ref=${encodeURIComponent(ref)}`, {
           signal: hostMonitorSignal(signal),
         }),
       fetchEvents: (rangeS, { signal } = {}) =>
@@ -10886,17 +10903,127 @@ class TerminalManager {
       onState: ({ kind }) => {
         if (kind === "ended") window.hostMonitorStrip?.refresh?.();
       },
-    });
+      onPlace: (place, { added = false } = {}) =>
+        this.writeMonitorAddress(place, { added }),
+      onBack: () => this.leaveMonitorDetail(),
+    };
+    try {
+      return create(options);
+    } catch (error) {
+      // Every press on the Monitor tries again; one line is enough.
+      if (!this.monitorViewFailed) {
+        console.error("The Monitor did not load:", error?.message);
+      }
+      this.monitorViewFailed = true;
+      return null;
+    }
+  }
+
+  // --- The Monitor's address (web/host-monitor-detail.js; design
+  // docs/plans/2026-12-24-host-monitor-details-design.md) ---------------------
+
+  // Writes what the Monitor shows into the page's query, or with null that it
+  // is closed; every other parameter stays. added: as a new entry in the
+  // browser's history, so that Back returns from it. That entry's state says
+  // that the page made it: only then is there surely a step to go back. When the
+  // browser refuses to add it, the view goes back to what the current one says.
+  writeMonitorAddress(place, { added = false } = {}) {
+    const address = window.HostMonitorDetail;
+    if (!address) return;
+    const search = address.writeAddress(location.search, place);
+    // Kept after a close too: the next opening shows the same tab.
+    if (place) this.monitorPlace = address.parseAddress(search);
+    if (search === location.search) return;
+    const url = `${location.pathname}${search}${location.hash}`;
+    try {
+      if (added) history.pushState({ monitorAdded: true }, "", url);
+      else history.replaceState(history.state, "", url);
+    } catch {
+      // Keep going: a browser may refuse many changes in a short time. But a
+      // detail without an entry of its own must not stand there: Back would
+      // leave the one before it too.
+      if (added) this.followMonitorAddress();
+    }
+  }
+
+  // What the view shows when it is opened without a place: the tab of the
+  // series, else the one shown last. An opening starts with the usual range
+  // and all cards; an open Monitor keeps its own, and a figure that leads to a
+  // tab leaves the detail.
+  monitorPlaceFor(series, wasHidden) {
+    const last = this.monitorPlace;
+    const home = window.HostMonitorTabs?.tabOf(series) ?? null;
+    const tab = home ?? last?.tab;
+    if (wasHidden || !last) return { tab, detail: null };
+    return { ...last, tab, detail: home === null ? last.detail : null };
+  }
+
+  // "Back" or Escape in a detail. One step in the browser where the page made
+  // the entry; popstate then shows the place. Else, as with an address opened
+  // from outside, the tab under the detail takes over the entry.
+  leaveMonitorDetail() {
+    // A second press before the browser has gone back would leave the page.
+    if (this.monitorGoesBack) return;
+    if (history.state?.monitorAdded === true) {
+      this.monitorGoesBack = true;
+      history.back();
+      return;
+    }
+    this.writeMonitorAddress({ ...this.monitorPlace, detail: null });
+    this.monitorView?.goTo(this.monitorPlace);
+  }
+
+  // The browser went back or forward. That never opens a closed Monitor, and
+  // an address without a place leaves an open one on its tab: the entry gets
+  // that place, or a reload of it would close the Monitor.
+  followMonitorAddress() {
+    this.monitorGoesBack = false;
+    const panel = this.getMonitorPanel();
+    if (!panel || panel.classList.contains("hidden")) {
+      this.writeMonitorAddress(null);
+      return;
+    }
+    const place = window.HostMonitorDetail?.parseAddress(location.search);
+    if (place) this.monitorPlace = place;
+    else this.writeMonitorAddress({ ...this.monitorPlace, detail: null });
+    this.monitorView?.goTo(this.monitorPlace);
+  }
+
+  // The address the page was loaded with. hasSession: it named a session too;
+  // on a phone that one wins, as the Monitor's sheet would cover its terminal.
+  async openMonitorFromAddress({ hasSession = false } = {}) {
+    const readPlace = () =>
+      window.HostMonitorDetail?.parseAddress(location.search);
+    if (!readPlace()) return;
+    if (hasSession && !this.isWindowedSurfaces()) {
+      this.writeMonitorAddress(null);
+      return;
+    }
+    // After the terminals, which take the focus, and after the saved layout: a
+    // restored IDE mode closes the Monitor's window. It is applied right after
+    // the settings are there, so the next task is late enough.
+    await this.waitForBootstrap().catch(() => {});
+    await this.settingsReady;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // Read again: by now somebody may have opened or closed the Monitor.
+    const place = readPlace();
+    if (!place || !this.getMonitorPanel()?.classList.contains("hidden")) return;
+    await this.openMonitorPanel({ place });
   }
 
   // Desktop: a SurfaceWindow; phones: a sheet. The view lives only while the
   // surface is open, so nothing is asked for behind a closed one. series: the
-  // panel to show, also when the Monitor is open already.
-  async openMonitorPanel({ series } = {}) {
+  // panel to show, also when the Monitor is open already. place: what to show
+  // instead, as an address says it.
+  async openMonitorPanel({ series, place } = {}) {
     const panel = this.getMonitorPanel();
     const root = panel?.querySelector("#monitor-panel-body");
     if (root) this.monitorView ||= this.createMonitorView(root);
-    if (!root || !this.monitorView) return;
+    if (!root || !this.monitorView) {
+      // It stays closed, and an address must not say otherwise.
+      this.writeMonitorAddress(null);
+      return;
+    }
 
     const wasHidden = panel.classList.contains("hidden");
     this.closeSurfacesForOpen("monitor");
@@ -10913,14 +11040,19 @@ class TerminalManager {
     );
     panel.classList.remove("hidden");
     panel.setAttribute("aria-hidden", "false");
+    // Written before the view opens: that may find that it cannot show this
+    // place, and then has the last word (onPlace).
+    this.writeMonitorAddress(place || this.monitorPlaceFor(series, wasHidden));
     // Shown first: the charts take their size from the page.
-    this.monitorView.open({ series });
+    this.monitorView.open({ series, place });
     this.syncSurfaceButtonState();
     if (!wasHidden) return;
     this.monitorResizeObserver ||= new ResizeObserver(() =>
       this.monitorView.resize(),
     );
     this.monitorResizeObserver.observe(root);
+    // A detail has put the focus on its own heading.
+    if (place?.detail && panel.contains(document.activeElement)) return;
     if (inWindow) this.focusFirstPanelControl(panel);
     else {
       panel
@@ -10935,6 +11067,8 @@ class TerminalManager {
     const inWindow = this.isPanelInSurfaceWindow(panel);
     this.monitorResizeObserver?.disconnect();
     this.monitorView?.close();
+    this.monitorGoesBack = false;
+    this.writeMonitorAddress(null);
     panel.classList.add("hidden");
     panel.setAttribute("aria-hidden", "true");
     if (inWindow) this.surfaceWindowManager?.close("monitor");
@@ -14138,9 +14272,13 @@ class TerminalManager {
 
     terminalState.terminal.focus();
 
-    const syncPromptVisibility = () => {
+    // later: a moment after the call. By then the Monitor may have opened from
+    // the page's address and taken the keyboard; it keeps it.
+    const syncPromptVisibility = (later = false) => {
       const textarea = this.getTerminalTextarea(terminalState);
-      textarea?.focus?.({ preventScroll: true });
+      if (!(later && this.monitorHasKeyboard())) {
+        textarea?.focus?.({ preventScroll: true });
+      }
 
       if (scrollToPrompt) {
         terminalState.terminal.scrollToBottom();
@@ -14153,11 +14291,11 @@ class TerminalManager {
 
     syncPromptVisibility();
     requestAnimationFrame(() => {
-      syncPromptVisibility();
+      syncPromptVisibility(true);
     });
 
     if (scrollToPrompt) {
-      setTimeout(syncPromptVisibility, 32);
+      setTimeout(() => syncPromptVisibility(true), 32);
     }
 
     if (syncSize) {
@@ -16133,9 +16271,11 @@ class TerminalManager {
       this.renderAgentsOverview();
     });
     // A boot URL `/?session=<id>` (push deep link with no window open).
-    void (this.bootstrapPromise || Promise.resolve()).then(() =>
-      this.consumeSessionBootParam(),
-    );
+    // The Monitor's place in the same URL comes after it.
+    void (this.bootstrapPromise || Promise.resolve()).then(() => {
+      const hasSession = this.consumeSessionBootParam();
+      return this.openMonitorFromAddress({ hasSession });
+    });
   }
 
   // Fullscreen hides the panel too: not eligible there, so the panel state,
@@ -16594,14 +16734,15 @@ class TerminalManager {
     return this.activateAgentSession(id);
   }
 
+  // Returns whether the URL named a session.
   consumeSessionBootParam() {
     let url;
     try {
       url = new URL(window.location.href);
     } catch {
-      return;
+      return false;
     }
-    if (!url.searchParams.has("session")) return;
+    if (!url.searchParams.has("session")) return false;
     const raw = url.searchParams.get("session");
     url.searchParams.delete("session");
     try {
@@ -16614,6 +16755,7 @@ class TerminalManager {
       // Keep going: the parameter is harmless if it stays.
     }
     void this.openSessionFromDeepLink(raw);
+    return true;
   }
 
   // --- Agents panel width (right-edge sash, IDE sidebar sash contract) ------
@@ -20132,6 +20274,9 @@ class TerminalManager {
           }
           return;
         }
+        // A reload that opens the Monitor from the address is a reconnect for
+        // the terminal behind it: the keyboard stays where it is.
+        if (this.monitorHasKeyboard()) return;
         this.focusTerminal(id, {
           syncSize: false,
           scrollToPrompt: platformDetector.hasTouch,

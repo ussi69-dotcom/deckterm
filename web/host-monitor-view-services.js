@@ -1,5 +1,5 @@
 // The Monitor's tab Services: who holds the cards, a row per holder with its settings,
-// its engine and what its cards did so far.
+// its engine and what its cards did so far. Its name leads to its run, its cards to theirs.
 // A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
@@ -23,7 +23,8 @@
 
   function servicesPart(view, kit) {
     const {
-      data, USAGE_PARTS, element, cardName, onPoint, arrange, write, buildSection, buildTable, buildRow,
+      doc, data, USAGE_PARTS, element, button, cardName, onPoint, arrange, write, buildSection, buildTable,
+      buildRow,
     } = kit;
 
     function buildHolders() {
@@ -39,7 +40,7 @@
 
     function buildHolderRow(id) {
       const row = buildRow("holder", "holder", HOLDER_COLUMNS);
-      Object.assign(row, { indexes: [], cardMemory: [], shownCards: "", shownSettings: "[]" });
+      Object.assign(row, { key: id, open: null, told: "", indexes: [], cardMemory: [], shownCards: "", shownSettings: "[]" });
       onPoint(row.el, (on) => {
         view.pointedHolder = on ? id : null;
         view.drawMarks();
@@ -58,13 +59,20 @@
         row.shownCards = indexes.join();
         row.indexes = indexes;
         row.cardMemory = held.map(() => element("span", "holder-card-memory"));
+        const focused = row.cards.contains(doc.activeElement);
         row.cards.replaceChildren(
           ...held.map((card, place) => {
-            const el = cardName("holder-card", card);
-            el.append(row.cardMemory[place]);
+            const { index } = card;
+            const el = button("holder-open", "", () => view.openDetail({ kind: "card", index }, el));
+            el.dataset.opens = `holder ${row.key} card ${index}`;
+            el.title = `Details of ${card.label}`;
+            const name = cardName("holder-card", card);
+            name.append(row.cardMemory[place]);
+            el.append(name);
             return el;
           }),
         );
+        if (focused) row.el.focus({ preventScroll: true });
       }
       held.forEach(({ memory }, place) => write(row.cardMemory[place], memory));
     }
@@ -93,7 +101,8 @@
       if (!view.ui.rows.has(view.pointedHolder)) view.pointedHolder = null;
       next.forEach((holder, place) => {
         const row = rows[place];
-        for (const part of ["who", "model", "memory", "container", "running"]) write(row[part], holder[part]);
+        for (const part of ["model", "memory", "container", "running"]) write(row[part], holder[part]);
+        row.told = holder.who;
         write(row.name, holder.account);
         // What a narrow column cuts.
         row.who.title = holder.who;
@@ -122,12 +131,18 @@
       }
     }
 
+    // The runs come by themselves, and with them the way from a holder to its run.
+    function drawHolderNames() {
+      for (const [id, row] of view.ui.rows) view.writeWho(row, row.told, view.refOfHolder(id), { place: "holder" });
+    }
+
     // What the cards of each holder did so far, from its run that is still
     // going: only while the answer about the runs is a fresh one, and only for
     // a holder that has been listed since before it was asked for.
     function drawHolderUsage() {
+      drawHolderNames();
       const fresh = view.runs !== null && !view.noRuns && view.runsHoldForMs() >= 0;
-      const used = data.holderUsage(view.summary?.holders, fresh ? view.runs : null, (id) => view.listedSince.get(id) <= view.runsAskedAfter);
+      const used = data.holderUsage(view.summary?.holders, fresh ? view.runs : null, view.runsKnow);
       showUsage(view.ui.holders, [view.ui.holderHeads, ...view.ui.rows.values()], used !== null);
       if (!used) return;
       for (const [id, row] of view.ui.rows) {

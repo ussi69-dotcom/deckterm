@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Locator, Page } from "@playwright/test";
 import {
   test,
@@ -10,9 +11,10 @@ import {
 
 // The Monitor: its window on desktop, its sheet on phones and the ways in
 // (docs/plans/2026-12-22-host-monitor-view-design.md), its line on top, its tabs and its
-// Overview (docs/plans/2026-12-24-host-monitor-tabs-design.md). The server's answers
-// are given here, so no card and no monitor on the instance under test takes
-// part. The view itself has unit tests (web/host-monitor-view.test.js).
+// Overview (docs/plans/2026-12-24-host-monitor-tabs-design.md), and the detail of a run and
+// of a card with its address (docs/plans/2026-12-24-host-monitor-details-design.md). The
+// server's answers are given here, so no card and no monitor on the instance under test
+// takes part. The view itself has unit tests (web/host-monitor-view.test.js).
 
 const BASE_URL = process.env.PW_BASE_URL || "http://localhost:4174";
 const GIB = 1024 ** 3;
@@ -299,6 +301,23 @@ const exampleRuns = (rangeS: number, endS = Math.floor(Date.now() / 1000)) => {
   };
 };
 
+// The short reference of a run. Of its id alone, unlike the server's: the times of these
+// examples can move on with the clock, and the run stays the same one.
+const refFor = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 12);
+const withRefs = (answer: ReturnType<typeof exampleRuns>) => {
+  const named = <T extends { id: string }>(run: T) => ({ ...run, ref: refFor(run.id) });
+  return { ...answer, runs: answer.runs.map((run) => named(run)), recorded: answer.recorded?.map((run) => named(run)) };
+};
+// One run by its reference, from its beginning to now; neither list has one that is not kept.
+const exampleRun = (answer: ReturnType<typeof withRefs>, ref: string) => {
+  const isIt = (run: { ref: string }) => run.ref === ref;
+  const [found, recorded] = [answer.runs.filter(isIt), (answer.recorded ?? []).filter(isIt)];
+  const fromS = found[0]?.firstSeenS ?? recorded[0]?.startedAtS ?? answer.toS;
+  return { ...answer, fromS, runs: found, recorded, truncated: false, unique: true };
+};
+// How long runs are kept: the range out of which one is looked up.
+const KEPT_S = 30 * 86400;
+
 // Two configurations of five runs each, mixed in time: thirteen minutes every half
 // hour, of which nine are steady. rates: the tokens per second of each run, in the
 // order of their start; null: no engine was read. Their times are worked out once, when
@@ -498,6 +517,24 @@ const showTab = async (page: Page, label: Tab) => {
   await tab(page, label).click();
   await expectTab(page, label);
 };
+// The detail of a run or of a card, which stands in place of the chosen tab's content.
+const detail = (page: Page) => surface(page).locator(".host-monitor-detail");
+const detailTitle = (page: Page) => detail(page).getByRole("heading", { level: 3 });
+const detailBack = (page: Page) => detail(page).getByRole("button", { name: "Back", exact: true });
+const detailCards = (page: Page) => detail(page).locator(".host-monitor-detail-card");
+const addressOf = (page: Page) => Object.fromEntries(new URL(page.url()).searchParams);
+// Open and with the keyboard on its heading; the line on top and the tabs stay, the controls
+// go. under: the tab it was opened from. address: all parameters of the page.
+const expectDetail = async (page: Page, under: Tab, title: string, address: Record<string, string>) => {
+  await expect(detailTitle(page)).toHaveText(title);
+  await expect(detailTitle(page)).toBeFocused();
+  await expect(tab(page, under)).toHaveAttribute("aria-selected", "true");
+  await expect(tabPanel(page, under)).toHaveJSProperty("hidden", true);
+  await expect(nowLine(page)).toBeVisible();
+  await expect(tabs(page)).toBeVisible();
+  await expect(surface(page).locator(".host-monitor-controls")).toBeHidden();
+  await expect.poll(() => addressOf(page)).toEqual(address);
+};
 // The line on top: who has the cards ("cards"), what needs a look ("look") and how many
 // things more ("more").
 const nowLine = (page: Page) => surface(page).getByRole("group", { name: "Now", exact: true });
@@ -531,6 +568,10 @@ test.describe("the Monitor", () => {
   // The answer about the runs; null: a server without the route.
   let runs: ((rangeS: number) => ReturnType<typeof exampleRuns>) | null = null;
   let askedRuns: number[] = [];
+  // Whether the runs have a reference, and the route for one run is there.
+  let tellsRefs = true;
+  // The references that were asked for one by one.
+  let askedRun: string[] = [];
   // What needs a look now; undefined: a server that does not send the field.
   let watch: { atMs: number; concerns: ReturnType<typeof exampleConcern>[] } | undefined;
   // The answer about what happened; null: a server without the route.
@@ -554,6 +595,8 @@ test.describe("the Monitor", () => {
     cards = {};
     runs = null;
     askedRuns = [];
+    tellsRefs = true;
+    askedRun = [];
     watch = undefined;
     events = null;
     askedEvents = [];
@@ -601,8 +644,18 @@ test.describe("the Monitor", () => {
       (route) => {
         const rangeS = Number(new URL(route.request().url()).searchParams.get("rangeS"));
         askedRuns.push(rangeS);
-        return runs
-          ? route.fulfill({ json: runs(rangeS) })
+        if (!runs) return route.fulfill({ status: 404, json: { error: "Not found" } });
+        const answer = runs(rangeS);
+        return route.fulfill({ json: tellsRefs ? withRefs(answer) : answer });
+      },
+    );
+    await page.route(
+      (url) => url.pathname === "/api/host/run",
+      (route) => {
+        const ref = new URL(route.request().url()).searchParams.get("ref") || "";
+        askedRun.push(ref);
+        return runs && tellsRefs
+          ? route.fulfill({ json: exampleRun(withRefs(runs(KEPT_S)), ref) })
           : route.fulfill({ status: 404, json: { error: "Not found" } });
       },
     );
@@ -631,8 +684,9 @@ test.describe("the Monitor", () => {
     );
   });
 
-  const open = async (page: Page) => {
-    await resetAppState(page, BASE_URL);
+  // query: what the address of the page has when it is loaded.
+  const open = async (page: Page, query = "") => {
+    await resetAppState(page, query ? new URL(query, BASE_URL).toString() : BASE_URL);
     await waitForTerminal(page);
     await expect.poll(() => summaries).toBeGreaterThan(0);
   };
@@ -704,6 +758,14 @@ test.describe("the Monitor", () => {
     health = exampleHealth();
     events = exampleEvents;
     watch = { atMs: Date.now(), concerns: [exampleConcern()] };
+  };
+  // The same with runs whose times stay, so that each is the same one in every answer. The
+  // first holder has a run that goes on.
+  const lasting = () => {
+    everything();
+    const endS = Math.floor(Date.now() / 1000);
+    runs = (rangeS) => exampleRuns(rangeS, endS);
+    holders!.list[0].id = "c:whole";
   };
   // Five things that need a look: two lead to the cards, three to the server. count: the first of them.
   const fiveThings = (count = 5) => {
@@ -1040,7 +1102,12 @@ test.describe("the Monitor", () => {
       await page.keyboard.press("Enter");
       await expect(rows.first()).toBeInViewport();
       await expect(rows.first()).toHaveAttribute("data-lit", "true");
-      // Tab leaves the band.
+      // Tab leaves the band, over the way to the detail of the run that was pressed.
+      await page.keyboard.press("Tab");
+      const details = band.locator(".host-monitor-run-details");
+      await expect(details).toBeFocused();
+      await expect(details).toHaveText("Details of vLLM · example-model-70b");
+      await expect(details).toHaveAttribute("title", / on GPU 2\. /);
       await page.keyboard.press("Tab");
       await expect(band.locator(".host-monitor-runs-toggle")).toBeFocused();
     });
@@ -1334,38 +1401,49 @@ test.describe("the Monitor", () => {
         await expect(surface(page).locator('.host-monitor-earlier-run [data-part="who"]').first()).toHaveText("vLLM");
       });
 
-      test("from a configuration to a run's row by keyboard", async ({ page }) => {
-        runs = exampleTrials();
-        await openComparison(page);
-        // Nothing that scrolls by gets under the pointer.
-        await page.mouse.move(0, 0);
-        await surface(page).locator(".host-monitor-compare-toggle").focus();
-        await page.keyboard.press("Tab");
-        const radio = (name: string) => compare(page).getByRole("radio", { name });
-        await expect(radio("Tokens per second")).toBeFocused();
-        await page.keyboard.press("ArrowRight");
-        await expect(radio("Tokens per Wh")).toBeFocused();
-        await expect(radio("Tokens per Wh")).toBeChecked();
-        await page.keyboard.press("Tab");
-        await page.keyboard.press("Tab");
-        const name = configurations(page).nth(1).getByRole("button");
-        await expect(name).toBeFocused();
-        await page.keyboard.press("Enter");
-        await expect(name).toHaveAttribute("aria-expanded", "true");
-        const trials = compare(page).locator(".host-monitor-compared-run");
-        await expect(trials).toHaveCount(5);
-        await expect(trials.first().locator('[data-part="steady"]')).toContainText("9 of 13 min, ");
-        await page.keyboard.press("Tab");
-        await expect(compare(page).getByRole("button", { name: "Compare against this" })).toBeFocused();
-        await page.keyboard.press("Tab");
-        await expect(trials.first().getByRole("button")).toBeFocused();
-        await page.keyboard.press("Enter");
-        // The oldest run but one of ten.
-        const row = surface(page).locator(".host-monitor-earlier-run").nth(8);
-        await expect(row).toBeInViewport();
-        await expect(row).toHaveAttribute("data-lit", "true");
-        await expect(lane(page).nth(1)).toHaveAttribute("data-lit", "true");
-      });
+      for (const [name, refs] of [
+        ["a run's detail", true],
+        ["a run's row, from a server that sends no reference", false],
+      ] as const) {
+        test(`from a configuration to ${name} by keyboard`, async ({ page }) => {
+          tellsRefs = refs;
+          runs = exampleTrials();
+          await openComparison(page);
+          // Nothing that scrolls by gets under the pointer.
+          await page.mouse.move(0, 0);
+          await surface(page).locator(".host-monitor-compare-toggle").focus();
+          await page.keyboard.press("Tab");
+          const radio = (name: string) => compare(page).getByRole("radio", { name });
+          await expect(radio("Tokens per second")).toBeFocused();
+          await page.keyboard.press("ArrowRight");
+          await expect(radio("Tokens per Wh")).toBeFocused();
+          await expect(radio("Tokens per Wh")).toBeChecked();
+          await page.keyboard.press("Tab");
+          await page.keyboard.press("Tab");
+          const configuration = configurations(page).nth(1).getByRole("button");
+          await expect(configuration).toBeFocused();
+          await page.keyboard.press("Enter");
+          await expect(configuration).toHaveAttribute("aria-expanded", "true");
+          const trials = compare(page).locator(".host-monitor-compared-run");
+          await expect(trials).toHaveCount(5);
+          await expect(trials.first().locator('[data-part="steady"]')).toContainText("9 of 13 min, ");
+          await page.keyboard.press("Tab");
+          await expect(compare(page).getByRole("button", { name: "Compare against this" })).toBeFocused();
+          await page.keyboard.press("Tab");
+          await expect(trials.first().getByRole("button")).toBeFocused();
+          await page.keyboard.press("Enter");
+          // The oldest run but one of ten.
+          if (refs) {
+            const address = { monitor: "run", run: refFor("c:trial-1"), from: "measuring", range: "21600" };
+            await expectDetail(page, "Measuring", "vLLM · example-org/example-model-70b", address);
+            return;
+          }
+          const row = surface(page).locator(".host-monitor-earlier-run").nth(8);
+          await expect(row).toBeInViewport();
+          await expect(row).toHaveAttribute("data-lit", "true");
+          await expect(lane(page).nth(1)).toHaveAttribute("data-lit", "true");
+        });
+      }
     });
 
     test("a server from before these figures has no columns for them", async ({ page }) => {
@@ -2336,7 +2414,7 @@ test.describe("the Monitor", () => {
       await showTab(page, "Overview");
       await closeWindow(page);
 
-      // Two that ended: the last of them leads to its row.
+      // Two that ended: the last of them leads to its detail.
       runs = (rangeS) => {
         const answer = exampleRuns(rangeS);
         return { ...answer, runs: answer.runs.slice(1, 3) };
@@ -2344,15 +2422,11 @@ test.describe("the Monitor", () => {
       await openMonitor(page);
       await expect(running).toContainText("No run is going on");
       const last = running.getByRole("button").filter({ hasText: /Last run ended .*\d\d:\d\d/ });
-      await expect(last).toHaveAccessibleName(/\bMeasuring\b/);
+      await expect(last).toHaveAccessibleName(/^Last run ended .* Opens this run\.$/);
       await last.click();
-      // Nothing under the pointer: it goes before what was selected.
-      await page.mouse.move(0, 0);
-      await expectTab(page, "Measuring");
-      const earlier = surface(page).locator(".host-monitor-earlier-run");
-      await expect(earlier).toHaveCount(2);
-      await expect(earlier.first()).toBeInViewport();
-      await expect(earlier.first()).toHaveAttribute("data-lit", "true");
+      const address = { monitor: "run", run: refFor("c:first"), from: "overview" };
+      await expectDetail(page, "Overview", "vLLM · example-org/example-model-70b", address);
+      await expect(detailCards(page)).toHaveText(["▲GPU 2"]);
       await showTab(page, "Overview");
       await closeWindow(page);
 
@@ -2430,24 +2504,33 @@ test.describe("the Monitor", () => {
         await expectTab(page, label);
         expect(await keyboardInside(page)).toBe(true);
       };
+      // To a detail, over which Overview stays the chosen tab.
+      const pressOpens = async (row: Locator, name: RegExp, title: string, address: Record<string, string>) => {
+        await showTab(page, "Overview");
+        await expect(row).toHaveAccessibleName(name);
+        await row.click();
+        await expectDetail(page, "Overview", title, { ...address, from: "overview" });
+      };
       const rowsOf = (part: "cards" | "running" | "look") => overview(page, part).getByRole("button");
 
       await expect(rowsOf("cards")).toHaveCount(4);
       for (const index of [0, 1, 2, 3]) {
-        await press(rowsOf("cards").nth(index), "Cards");
-        await expect(tileGroup(page)).toBeFocused();
-        await expect(tileGroup(page)).toHaveClass(/is-called/);
+        const name = new RegExp(`^GPU ${index}, .* Opens this card\\.$`);
+        await pressOpens(rowsOf("cards").nth(index), name, `GPU ${index}`, { monitor: "card", card: String(index) });
       }
 
-      // A run is selected as by a press on its stretch. The rows of a hidden tab have no role: Overview first.
+      // The rows of a hidden tab have no role: Overview first.
       await showTab(page, "Overview");
       await expect(rowsOf("running")).toHaveCount(2);
-      const selected = surface(page).locator(".host-monitor-run-segment:focus");
-      for (const [place, title] of [/ on GPU 2\. /, / on GPU 0 and GPU 1\. /].entries()) {
-        await press(rowsOf("running").nth(place), "Measuring");
-        await expect(selected).toHaveCount(1);
-        await expect(selected).toHaveAttribute("title", title);
-        await expect(selected).toHaveAttribute("data-lit", "true");
+      for (const [place, [name, id, held]] of (
+        [
+          [/, on GPU 2, .* Opens this run\.$/, "c:second", ["▲GPU 2"]],
+          [/, on GPU 0 and GPU 1, .* Opens this run\.$/, "c:whole", ["●GPU 0", "■GPU 1"]],
+        ] as const
+      ).entries()) {
+        const title = "vLLM · example-org/example-model-70b";
+        await pressOpens(rowsOf("running").nth(place), name, title, { monitor: "run", run: refFor(id) });
+        await expect(detailCards(page)).toHaveText([...held]);
       }
 
       // Three things that need a look, then all of them.
@@ -2958,6 +3041,545 @@ test.describe("the Monitor", () => {
       await summariesLater(3);
       await expect(time).toHaveText("Values now");
     });
+
+    test.describe("the details", () => {
+      const RUN_TITLE = "vLLM · example-org/example-model-70b";
+      const LAST_SENTENCE = "Charts over a run's own time are not here yet: the server answers history only up to now.";
+      const earlierRuns = (page: Page) => surface(page).locator(".host-monitor-earlier-run");
+      const section = (page: Page, name: string) => detail(page).getByRole("region", { name, exact: true });
+      const sections = (page: Page) => detail(page).getByRole("heading", { level: 4 });
+      const chooseRange = (page: Page, name: string) => surface(page).getByRole("radio", { name, exact: true }).click();
+      const reload = async (page: Page) => {
+        await page.reload();
+        await waitForTerminal(page);
+        await expect(surfaceWindow(page)).toBeVisible();
+      };
+
+      // Each way in: the row or button that opens the detail, and how to get to it from Overview.
+      type Way = {
+        name: string;
+        under: Tab;
+        title: string;
+        address: Record<string, string>;
+        given?: () => void;
+        go?: (page: Page) => Promise<void>;
+        row: (page: Page) => Locator;
+      };
+      const WAYS: Way[] = [
+        {
+          name: "a run on Overview",
+          under: "Overview",
+          title: RUN_TITLE,
+          address: { monitor: "run", run: refFor("c:whole") },
+          row: (page) => overview(page, "running").getByRole("button", { name: /, on GPU 0 and GPU 1, .* Opens this run\.$/ }),
+        },
+        {
+          name: "a card on Overview",
+          under: "Overview",
+          title: "GPU 2",
+          address: { monitor: "card", card: "2" },
+          row: (page) => overview(page, "cards").getByRole("button", { name: /^GPU 2, .* Opens this card\.$/ }),
+        },
+        {
+          name: "Details below the lanes, for the segment that was pressed",
+          under: "Measuring",
+          title: RUN_TITLE,
+          address: { monitor: "run", run: refFor("c:ended") },
+          go: async (page) => {
+            await showTab(page, "Measuring");
+            const segment = surface(page).getByRole("button", { name: / on GPU 3\. From / });
+            await expect(segment).toBeVisible();
+            await expect(surface(page).locator(".host-monitor-run-details")).toBeHidden();
+            await segment.click();
+          },
+          row: (page) => surface(page).getByRole("button", { name: "Details of vLLM · example-model-70b", exact: true }),
+        },
+        {
+          name: "the name of an earlier run",
+          under: "Measuring",
+          title: RUN_TITLE,
+          address: { monitor: "run", run: refFor("c:first") },
+          go: async (page) => {
+            await showTab(page, "Measuring");
+            await surface(page).getByRole("button", { name: "Earlier runs (2)" }).click();
+          },
+          row: (page) => earlierRuns(page).first().getByRole("button", { name: "vLLM", exact: true }),
+        },
+        {
+          name: "a compared run",
+          under: "Measuring",
+          title: RUN_TITLE,
+          address: { monitor: "run", run: refFor("c:trial-1"), range: "21600" },
+          given: () => {
+            runs = exampleTrials();
+          },
+          go: async (page) => {
+            await showTab(page, "Measuring");
+            await chooseRange(page, "6 h");
+            await surface(page).getByRole("button", { name: "Runs compared (2 configurations)" }).click();
+            await surface(page).locator(".host-monitor-compare").getByRole("button", { name: "max-num-seqs 256" }).click();
+          },
+          row: (page) => surface(page).locator(".host-monitor-compared-run").first().getByRole("button"),
+        },
+        {
+          name: "Details beside a tile",
+          under: "Cards",
+          title: "GPU 2",
+          address: { monitor: "card", card: "2" },
+          go: (page) => showTab(page, "Cards"),
+          row: (page) => tileGroup(page).getByRole("button", { name: "Details of GPU 2", exact: true }),
+        },
+        {
+          name: "the name of a holder",
+          under: "Services",
+          title: RUN_TITLE,
+          address: { monitor: "run", run: refFor("c:whole") },
+          go: (page) => showTab(page, "Services"),
+          row: (page) => surface(page).locator(".host-monitor-holder").first().locator('[data-part="who"]').getByRole("button", { name: "vLLM", exact: true }),
+        },
+        {
+          name: "a card of a holder",
+          under: "Services",
+          title: "GPU 1",
+          address: { monitor: "card", card: "1" },
+          go: (page) => showTab(page, "Services"),
+          row: (page) => surface(page).locator(".host-monitor-holder").first().locator('[data-part="cards"]').getByRole("button", { name: /GPU 1/ }),
+        },
+      ];
+      for (const { name, under, title, address, given, go, row } of WAYS) {
+        test(`${name} opens its detail, by the mouse and by the keyboard`, async ({ page }) => {
+          lasting();
+          given?.();
+          await open(page);
+          await openMonitor(page);
+          await expectTab(page, "Overview");
+          await go?.(page);
+          for (const press of [() => row(page).click(), () => row(page).press("Enter")]) {
+            await press();
+            await expectDetail(page, under, title, { ...address, from: under.toLowerCase() });
+            await detailBack(page).click();
+            await expectTab(page, under);
+            await expect(row(page)).toBeFocused();
+          }
+        });
+      }
+
+      test("a run's sections stand in one order, whether it was seen, recorded or both, and the first line says which", async ({ page }) => {
+        everything();
+        const answered = exampleMissed();
+        // The oldest run has no record.
+        runs = (rangeS) => {
+          const answer = answered(rangeS);
+          return { ...answer, runs: answer.runs.map((run) => (run.id === "c:trial-0" ? { ...run, record: null } : run)) };
+        };
+        await open(page);
+        await openMonitor(page);
+        await showTab(page, "Measuring");
+        await chooseRange(page, "6 h");
+        await surface(page).getByRole("button", { name: "Earlier runs (8)" }).click();
+        await expect(earlierRuns(page)).toHaveCount(8);
+
+        const inOrder = ["Result", "Valid or not, and why", "What was varied", "Against the reference", "Its cards", "Over its time"];
+        const model = detail(page).locator('[data-fact="model"] .host-monitor-detail-text');
+        const openRun = async (name: string, id: string, title: string, line: string) => {
+          const row = earlierRuns(page).getByRole("button", { name, exact: true });
+          await row.click();
+          await expectDetail(page, "Measuring", title, { monitor: "run", run: refFor(id), from: "measuring", range: "21600" });
+          await expect(detail(page).locator(".host-monitor-detail-line")).toHaveText([line]);
+          await expect(sections(page)).toHaveText(inOrder);
+          await expect(section(page, "Over its time")).toContainText(LAST_SENTENCE);
+          return async () => {
+            await detailBack(page).click();
+            await expectTab(page, "Measuring");
+            await expect(row).toBeFocused();
+          };
+        };
+
+        const leaveBoth = await openRun("32-01 · vLLM", "c:trial-1", `32-01 · ${RUN_TITLE}`, "Seen by the Monitor, with a record of its own");
+        await expect(model).toHaveText("example-org/example-model-70b");
+        await expect(detailCards(page)).toHaveText(["●GPU 0", "■GPU 1"]);
+        await expect(section(page, "Result")).toContainText("From its own record");
+        await expect(section(page, "Result")).toContainText("440");
+        await expect(section(page, "Valid or not, and why")).toContainText("It counts by its record.");
+        await expect(section(page, "What was varied")).toContainText("batch-size");
+        await expect(section(page, "Against the reference")).toContainText("Among the runs of the last 6 h: ");
+        await expect(section(page, "Against the reference")).toContainText("above every run of the reference");
+        await expect(section(page, "Its cards")).toContainText("40 GiB");
+        await leaveBoth();
+
+        const leaveRecorded = await openRun("64-01", "r:64-01", "64-01", "From the record only: no run the Monitor recorded belongs to it");
+        await expect(model).toHaveText("not known");
+        await expect(detailCards(page)).toHaveCount(0);
+        await expect(section(page, "Result")).toContainText("500");
+        await expect(section(page, "Its cards")).toContainText("Nothing is known of its cards: all there is of this run is its record.");
+        await leaveRecorded();
+
+        const leaveSeen = await openRun("vLLM", "c:trial-0", RUN_TITLE, "Seen by the Monitor; no record is known now");
+        await expect(detailCards(page)).toHaveText(["●GPU 0", "■GPU 1"]);
+        await expect(section(page, "Valid or not, and why")).toContainText("Nothing says whether this run is valid.");
+        await expect(section(page, "Valid or not, and why")).toContainText("No record that is known now names this run's container.");
+        await leaveSeen();
+        // Each of them was in the answer for the range.
+        expect(askedRun).toEqual([]);
+      });
+
+      test("from a card to its run and to the run's card: the sections in order, and Back goes one step each time", async ({ page }) => {
+        lasting();
+        await open(page);
+        await openMonitor(page);
+        const row = overview(page, "cards").locator(".host-monitor-overview-card").nth(2);
+        const run = detail(page).getByRole("table", { name: "Recent runs", exact: true }).getByRole("button").first();
+        const expectCard = async () => {
+          await expect(detailTitle(page)).toHaveText("GPU 2");
+          await expect(sections(page)).toHaveText(["Who holds it now", "After the last release", "Margins", "Recent runs"]);
+          await expect(section(page, "After the last release")).toContainText("Held now");
+          await expect(detail(page).getByRole("table", { name: "Recent runs", exact: true }).locator(".host-monitor-detail-row")).toHaveCount(2);
+        };
+        const cardAddress = { monitor: "card", card: "2", from: "overview" };
+        const runAddress = { monitor: "run", run: refFor("c:second"), from: "overview" };
+        await row.click();
+        await expectDetail(page, "Overview", "GPU 2", cardAddress);
+        await expectCard();
+        await run.click();
+        await expectDetail(page, "Overview", RUN_TITLE, runAddress);
+        await detailCards(page).click();
+        await expectDetail(page, "Overview", "GPU 2", cardAddress);
+
+        await detailBack(page).click();
+        await expect(detailTitle(page)).toHaveText(RUN_TITLE);
+        await expect(detailCards(page)).toBeFocused();
+        await expect.poll(() => addressOf(page)).toEqual(runAddress);
+        await detailBack(page).click();
+        await expectCard();
+        await expect(run).toBeFocused();
+        await expect.poll(() => addressOf(page)).toEqual(cardAddress);
+        await detailBack(page).click();
+        await expectTab(page, "Overview");
+        await expect(row).toBeFocused();
+        await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview" });
+      });
+
+      test("Back, the browser's Back and Escape return to the pressed row at the same place, and forward opens the detail again", async ({ page }) => {
+        everything();
+        runs = exampleTrials();
+        await open(page);
+        await resizeWindow(page, 1920, LOW_PX);
+        await openMonitor(page);
+        await showTab(page, "Measuring");
+        await chooseRange(page, "6 h");
+        await surface(page).getByRole("button", { name: "Runs compared (2 configurations)" }).click();
+        await surface(page).getByRole("button", { name: "Earlier runs (10)" }).click();
+        await expect(earlierRuns(page)).toHaveCount(10);
+        const row = earlierRuns(page).last().getByRole("button");
+        await scrollToEnd(page);
+        // In sight before the press, so that the press itself does not scroll.
+        await row.hover();
+        const before = (await topNow(page)).scrolled;
+        expect(before).toBeGreaterThan(40);
+
+        const address = { monitor: "run", run: refFor("c:trial-0"), from: "measuring", range: "21600" };
+        await row.click();
+        await expectDetail(page, "Measuring", RUN_TITLE, address);
+        expect((await topNow(page)).scrolled).toBe(0);
+        for (const leave of [() => detailBack(page).click(), () => page.goBack(), () => page.keyboard.press("Escape")]) {
+          await leave();
+          await expectTab(page, "Measuring");
+          await expect(detail(page)).toBeHidden();
+          await expect(row).toBeFocused();
+          await page.mouse.move(0, 0);
+          await expect.poll(async () => Math.abs((await topNow(page)).scrolled - before)).toBeLessThanOrEqual(1);
+          await expect.poll(() => addressOf(page)).toEqual({ monitor: "measuring", range: "21600" });
+          await page.goForward();
+          await expectDetail(page, "Measuring", RUN_TITLE, address);
+        }
+        await expect(surfaceWindow(page)).toBeVisible();
+      });
+
+      test("back to a run outside the chosen range that is answered late: its place and the pressed card are restored then", async ({ page }) => {
+        everything();
+        runs = exampleTrials();
+        let held: Promise<void> | null = null;
+        let release = () => {};
+        await page.route(
+          (url) => url.pathname === "/api/host/run",
+          async (route) => {
+            await held;
+            return route.fallback();
+          },
+        );
+        await resizeWindow(page, 1920, LOW_PX);
+        const ref = refFor("c:trial-0");
+        const address = { monitor: "run", run: ref, from: "measuring" };
+        await open(page, `?monitor=run&run=${ref}&from=measuring`);
+        await expectDetail(page, "Measuring", RUN_TITLE, address);
+        await expect(sections(page)).toHaveCount(6);
+
+        // The card right below what stays on top, so that the press itself does not scroll.
+        const CARD = ".host-monitor-detail-card";
+        await surface(page).locator(".host-monitor-view").evaluate((el, selector) => {
+          const { bottom } = el.querySelector(".host-monitor-bar")!.getBoundingClientRect();
+          el.scrollTop += el.querySelector(selector)!.getBoundingClientRect().top - bottom - 4;
+        }, CARD);
+        await expect.poll(() => inSight(page, CARD)).toBe(true);
+        const before = (await topNow(page)).scrolled;
+        expect(before).toBeGreaterThan(20);
+        const pressed = detailCards(page).first();
+        await pressed.click();
+        await expectDetail(page, "Measuring", "GPU 0", { monitor: "card", card: "0", from: "measuring" });
+        expect((await topNow(page)).scrolled).toBe(0);
+
+        held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        await detailBack(page).click();
+        await expectDetail(page, "Measuring", "Run", address);
+        await expect(detail(page).locator(".host-monitor-detail-message")).toHaveText("Loading");
+        await expect(sections(page)).toHaveCount(0);
+        expect((await topNow(page)).scrolled).toBe(0);
+
+        release();
+        await expect(sections(page)).toHaveCount(6);
+        await expect(pressed).toBeFocused();
+        await expect.poll(async () => Math.abs((await topNow(page)).scrolled - before)).toBeLessThanOrEqual(1);
+        expect(askedRun).toEqual([ref, ref]);
+      });
+
+      test("a browser that refuses another entry: the second detail does not open, and Back leaves the first one only", async ({ page }) => {
+        lasting();
+        await open(page);
+        await openMonitor(page);
+        const row = overview(page, "cards").locator(".host-monitor-overview-card").nth(2);
+        const cardAddress = { monitor: "card", card: "2", from: "overview" };
+        await row.click();
+        await expectDetail(page, "Overview", "GPU 2", cardAddress);
+
+        // As browsers do after too many of them in a short time.
+        await page.evaluate(() => {
+          const counted = window as unknown as { refusedEntries: number };
+          counted.refusedEntries = 0;
+          history.pushState = () => {
+            counted.refusedEntries += 1;
+            throw new Error("Too many entries");
+          };
+        });
+        const run = detail(page).getByRole("table", { name: "Recent runs", exact: true }).getByRole("button").first();
+        await run.click();
+        await expect.poll(() => page.evaluate(() => (window as unknown as { refusedEntries: number }).refusedEntries)).toBe(1);
+        await expect(detailTitle(page)).toHaveText("GPU 2");
+        await expect(run).toBeFocused();
+        expect(addressOf(page)).toEqual(cardAddress);
+
+        await detailBack(page).click();
+        await expectTab(page, "Overview");
+        await expect(detail(page)).toBeHidden();
+        await expect(row).toBeFocused();
+        await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview" });
+      });
+
+      test("a reload opens the Monitor on the tab or the detail of the address, and a foreign parameter stays", async ({ page }) => {
+        lasting();
+        await open(page, "?example=1");
+        await openMonitor(page);
+        await expect.poll(() => addressOf(page)).toEqual({ example: "1", monitor: "overview" });
+        await showTab(page, "Measuring");
+        await chooseRange(page, "1 h");
+        const onTab = { example: "1", monitor: "measuring", range: "3600" };
+        await expect.poll(() => addressOf(page)).toEqual(onTab);
+
+        await reload(page);
+        await expectTab(page, "Measuring");
+        await expect(surface(page).getByRole("radio", { name: "1 h", exact: true })).toBeChecked();
+        expect(addressOf(page)).toEqual(onTab);
+
+        await surface(page).getByRole("button", { name: "Earlier runs (2)" }).click();
+        await earlierRuns(page).first().getByRole("button").click();
+        const onDetail = { example: "1", monitor: "run", run: refFor("c:first"), from: "measuring", range: "3600" };
+        await expectDetail(page, "Measuring", RUN_TITLE, onDetail);
+
+        await reload(page);
+        await expectDetail(page, "Measuring", RUN_TITLE, onDetail);
+        // The page is a new one and knows no pressed row: the chosen tab has the keyboard.
+        await detailBack(page).click();
+        await expectTab(page, "Measuring");
+        await expect(tab(page, "Measuring")).toBeFocused();
+        await expect.poll(() => addressOf(page)).toEqual(onTab);
+      });
+
+      test("the address of a run that is not kept says so, and nothing more than that run is asked for", async ({ page }) => {
+        lasting();
+        const ref = "0123456789ab";
+        await open(page, `?example=1&monitor=run&run=${ref}&from=cards`);
+        await expectDetail(page, "Cards", "Run", { example: "1", monitor: "run", run: ref, from: "cards" });
+        const message = detail(page).locator(".host-monitor-detail-message");
+        const NOT_KEPT = "No run with this address is kept here. Runs are kept for up to 30 days after their end.";
+        await expect(message).toHaveText(NOT_KEPT);
+        await expect(sections(page)).toHaveCount(0);
+        // The runs are asked for again after 15 seconds: the one run is not.
+        await expect.poll(() => askedRuns.length, { timeout: 20_000 }).toBeGreaterThan(1);
+        await summariesLater(3);
+        expect(askedRun).toEqual([ref]);
+        const others = { history: asked.length, events: askedEvents.length, energy: askedEnergy.length };
+        expect(others).toEqual({ history: 0, events: 0, energy: 0 });
+        await expect(message).toHaveText(NOT_KEPT);
+
+        // The page did not add this entry: the tab in the address takes its place.
+        await detailBack(page).click();
+        await expectTab(page, "Cards");
+        await expect(tab(page, "Cards")).toBeFocused();
+        await expect.poll(() => addressOf(page)).toEqual({ example: "1", monitor: "cards" });
+      });
+
+      test("the address of a run outside the chosen range: it is asked for once and shown", async ({ page }) => {
+        everything();
+        runs = exampleTrials();
+        const ref = refFor("c:trial-0");
+        await open(page, `?monitor=run&run=${ref}&from=measuring`);
+        await expectDetail(page, "Measuring", RUN_TITLE, { monitor: "run", run: ref, from: "measuring" });
+        await expect(sections(page)).toHaveCount(6);
+        await expect(section(page, "Against the reference")).toContainText("Not compared: it is not among the runs of the last 15 min.");
+        await summariesLater(3);
+        expect(askedRun).toEqual([ref]);
+      });
+
+      test("the address of a card that is not here becomes that of all cards, in the same entry, and stays so after a reload", async ({ page }) => {
+        everything();
+        // How many entries there are before any code of the page runs.
+        await page.addInitScript(() => {
+          (window as unknown as { entriesAtStart: number }).entriesAtStart = history.length;
+        });
+        const entries = () =>
+          page.evaluate(() => ({ atStart: (window as unknown as { entriesAtStart: number }).entriesAtStart, now: history.length }));
+        const expectAllCards = async () => {
+          await expectTab(page, "Cards");
+          await expect(surface(page).locator(".host-monitor-tile")).toHaveCount(4);
+          await expect(surface(page).locator(".host-monitor-mode")).toHaveValue("cards");
+          await expect.poll(() => addressOf(page)).toEqual({ example: "1", monitor: "cards" });
+        };
+        await open(page, "?example=1&monitor=cards&cards=7");
+        await expectAllCards();
+        const { atStart, now } = await entries();
+        expect(now).toBe(atStart);
+
+        await reload(page);
+        await expectAllCards();
+        expect(await entries()).toEqual({ atStart, now: atStart });
+        // Nothing was asked for of a card that nobody has.
+        expect(asked.flatMap(({ keys }) => keys).filter((key) => key.startsWith("gpu.7."))).toEqual([]);
+      });
+
+      test("closing the Monitor takes its parameters away, and the browser's Back does not open it again", async ({ page }) => {
+        lasting();
+        await open(page, "?example=1");
+        await openMonitor(page);
+        await overview(page, "running").getByRole("button").first().click();
+        await expectDetail(page, "Overview", RUN_TITLE, { example: "1", monitor: "run", run: refFor("c:second"), from: "overview" });
+        await closeWindow(page);
+        await expect.poll(() => addressOf(page)).toEqual({ example: "1" });
+        // The entry before was the Monitor on Overview.
+        await page.goBack();
+        await expectNoMoreRequests(page);
+        await expect(surfaceWindow(page)).toBeHidden();
+        expect(addressOf(page)).toEqual({ example: "1" });
+      });
+
+      // asks: beside the summary, while the detail is open; the tab under it has a history.
+      for (const [name, under, asks] of [
+        ["a run's detail", "Services", ["runs"]],
+        ["a card's detail", "Cards", ["runs", "events"]],
+      ] as const) {
+        test(`ten seconds on ${name}: only what it shows is asked for`, async ({ page }) => {
+          lasting();
+          const counts = () => ({
+            runs: askedRuns.length, events: askedEvents.length, history: asked.length, energy: askedEnergy.length, one: askedRun.length,
+          });
+          await open(page);
+          await openMonitor(page);
+          await showTab(page, under);
+          await expect.poll(() => asked.length).toBeGreaterThan(0);
+          expect(askedEvents).toEqual([]);
+          if (under === "Services") await surface(page).locator('.host-monitor-holder [data-part="who"]').getByRole("button").first().click();
+          else await tileGroup(page).getByRole("button", { name: "Details of GPU 2", exact: true }).click();
+          await expect(detailTitle(page)).toBeFocused();
+          // What the tab asked for on the way is over.
+          await page.waitForTimeout(INTERVAL_MS);
+          const before = { ...counts(), summaries };
+          await page.waitForTimeout(10_000);
+          const after = counts();
+          expect(summaries - before.summaries).toBeGreaterThan(10);
+          expect({ history: after.history, energy: after.energy, one: after.one }).toEqual({ history: before.history, energy: 0, one: 0 });
+          if (name === "a run's detail") expect(after.events).toBe(0);
+          // The runs, and the events, have a pace of 15 seconds.
+          for (const what of asks) {
+            expect(after[what]).toBeGreaterThan(0);
+            await expect.poll(() => counts()[what], { timeout: 20_000 }).toBeGreaterThan(before[what]);
+          }
+          expect(asked.length).toBe(before.history);
+        });
+      }
+
+      test("a server that sends no reference: a run leads where it led before, and only a card has a detail", async ({ page }) => {
+        tellsRefs = false;
+        lasting();
+        await open(page);
+        await openMonitor(page);
+        const going = overview(page, "running").getByRole("button");
+        await expect(going).toHaveCount(2);
+        // Selected as by a press on its stretch.
+        const selected = surface(page).locator(".host-monitor-run-segment:focus");
+        for (const [place, title] of [/ on GPU 2\. /, / on GPU 0 and GPU 1\. /].entries()) {
+          await showTab(page, "Overview");
+          await expect(going.nth(place)).toHaveAccessibleName(/ Opens this run under Measuring\.$/);
+          await going.nth(place).click();
+          // Nothing under the pointer: it goes before what was selected.
+          await page.mouse.move(0, 0);
+          await expectTab(page, "Measuring");
+          await expect(selected).toHaveCount(1);
+          await expect(selected).toHaveAttribute("title", title);
+          await expect(selected).toHaveAttribute("data-lit", "true");
+        }
+
+        // A segment shows its row, which is a stop of the Tab key itself and has no button.
+        await surface(page).getByRole("button", { name: / on GPU 3\. From / }).click();
+        await page.mouse.move(0, 0);
+        await expect(earlierRuns(page)).toHaveCount(2);
+        await expect(earlierRuns(page).nth(1)).toHaveAttribute("data-lit", "true");
+        await expect(earlierRuns(page).nth(1)).toHaveAttribute("tabindex", "0");
+        await expect(earlierRuns(page).getByRole("button")).toHaveCount(0);
+        await expect(surface(page).locator(".host-monitor-run-details")).toBeHidden();
+        expect(addressOf(page)).toEqual({ monitor: "measuring" });
+
+        await showTab(page, "Services");
+        const holder = surface(page).locator(".host-monitor-holder").first();
+        await expect(holder.locator('[data-part="who"]')).toHaveText("vLLM");
+        await expect(holder.locator('[data-part="who"]').getByRole("button")).toHaveCount(0);
+        await holder.locator('[data-part="cards"]').getByRole("button", { name: /GPU 1/ }).click();
+        await expectDetail(page, "Services", "GPU 1", { monitor: "card", card: "1", from: "services" });
+        const recent = detail(page).getByRole("table", { name: "Recent runs", exact: true });
+        await expect(recent.locator(".host-monitor-detail-row")).toHaveCount(1);
+        await expect(recent.getByRole("button")).toHaveCount(0);
+        expect(askedRun).toEqual([]);
+      });
+
+      test("a server that sends no reference: the last run on Overview leads to its row on Measuring", async ({ page }) => {
+        tellsRefs = false;
+        runs = (rangeS) => {
+          const answer = exampleRuns(rangeS);
+          return { ...answer, runs: answer.runs.slice(1, 3) };
+        };
+        holders = exampleHolders();
+        await open(page);
+        await openMonitor(page);
+        const last = overview(page, "running").getByRole("button").filter({ hasText: /Last run ended .*\d\d:\d\d/ });
+        await expect(last).toHaveAccessibleName(/\bMeasuring\b/);
+        await last.click();
+        // Nothing under the pointer: it goes before what was selected.
+        await page.mouse.move(0, 0);
+        await expectTab(page, "Measuring");
+        await expect(earlierRuns(page)).toHaveCount(2);
+        await expect(earlierRuns(page).first()).toBeInViewport();
+        await expect(earlierRuns(page).first()).toHaveAttribute("data-lit", "true");
+      });
+    });
   });
 
   test.describe("on a phone", () => {
@@ -3360,6 +3982,59 @@ test.describe("the Monitor", () => {
       expect(Math.max(...edges.map(({ right }) => right))).toBeLessThanOrEqual(320);
       for (const part of [".setup-panel-shell", ".host-monitor-view"]) {
         expect(await surface(page).locator(part).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+      }
+    });
+
+    test("a run's and a card's detail keep inside a sheet of 320 pixels, and Back is high enough for a finger", async ({ page }) => {
+      const long = (length: number) => "x".repeat(length);
+      lasting();
+      const answered = runs!;
+      runs = (rangeS) => {
+        const answer = answered(rangeS);
+        const record: RunRecord = {
+          label: long(60), kind: "measured", final: true, valid: true, why: [], marks: [long(160)],
+          axis: long(60), value: long(60), reference: false,
+          // Two names side by side, as long as the server lets them be.
+          numbers: [{ name: long(40), value: 1234.5 }, { name: "y".repeat(40), value: 1 }],
+        };
+        return {
+          ...answer,
+          runs: answer.runs.map((run) => ({ ...run, record, usage: exampleUsage() })),
+          records: { readAtS: answer.toS - 20, incomplete: false },
+        };
+      };
+      await resizeWindow(page, 320, 844);
+      await open(page);
+      await openMonitor(page);
+      await expectTab(page, "Overview");
+      const runRow = surface(page).locator(".host-monitor-overview-run").first();
+      const cardRow = surface(page).locator(".host-monitor-overview-card").nth(2);
+      const runAddress = { monitor: "run", run: refFor("c:second"), from: "overview" };
+      for (const [row, title, address, count] of [
+        [runRow, `${long(60)} · vLLM · example-org/example-model-70b`, runAddress, 6],
+        [cardRow, "GPU 2", { monitor: "card", card: "2", from: "overview" }, 4],
+      ] as const) {
+        await row.tap();
+        await expectDetail(page, "Overview", title, address);
+        await expect(detail(page).getByRole("heading", { level: 4 })).toHaveCount(count);
+        // The tables' heads are only read out, and lie outside on purpose.
+        const edges = await detail(page)
+          .locator(
+            ".host-monitor-detail-head > *, .host-monitor-detail-line, .host-monitor-detail-fact > *, .host-monitor-detail-card, .host-monitor-detail-section, .host-monitor-detail-note, .host-monitor-detail-row > *",
+          )
+          .evaluateAll((els) =>
+            els.map((el) => el.getBoundingClientRect()).filter(({ width }) => width > 0).map(({ left, right }) => ({ left, right })),
+          );
+        expect(edges.length).toBeGreaterThan(10);
+        expect(Math.min(...edges.map(({ left }) => left))).toBeGreaterThanOrEqual(0);
+        expect(Math.max(...edges.map(({ right }) => right))).toBeLessThanOrEqual(320);
+        for (const part of [".setup-panel-shell", ".host-monitor-view"]) {
+          expect(await surface(page).locator(part).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+        }
+        expect((await detailBack(page).boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        await detailBack(page).tap();
+        await expectTab(page, "Overview");
+        await expect(row).toBeFocused();
       }
     });
   });

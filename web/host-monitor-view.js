@@ -26,9 +26,15 @@
 // there are, where a part lives and the words of the line and of the first tab come from
 // web/host-monitor-tabs.js and web/host-monitor-overview.js.
 //
+// A run and a card have a detail each (docs/plans/2026-12-24-host-monitor-details-design.md),
+// which takes the place of the tab's content. What is shown, with the range and the choice of
+// cards, is a place: the page keeps it in its address, tells it to open() or goTo(), and is
+// told by onPlace() when a person changed it here, or when it cannot be shown as it was named.
+//
 // The code of the parts is in files of its own beside this one, host-monitor-view-<part>.js:
-// the element helpers (dom), the chart panels (charts) and one for each tab. This one has what
-// they share: the state, the requests and their timers, the line, the tabs and the controls.
+// the element helpers (dom), the chart panels (charts), one for each tab and one for the
+// details. This one has what they share: the state, the requests and their timers, the line,
+// the tabs, the controls and the way from place to place.
 // Each part is a function that is given two objects and returns its functions: view, which has
 // everything that changes and every function that another file calls, and kit, which has what
 // never changes. They are joined when the view is made (createHostMonitorView).
@@ -125,6 +131,11 @@
     return typeof require !== "undefined" ? require("./host-monitor-overview") : null;
   }
 
+  function resolveDetails() {
+    if (typeof window !== "undefined" && window.HostMonitorDetail) return window.HostMonitorDetail;
+    return typeof require !== "undefined" ? require("./host-monitor-detail") : null;
+  }
+
   // The files of the parts, in the order in which they are joined.
   const PARTS = {
     dom: () => require("./host-monitor-view-dom"),
@@ -135,11 +146,14 @@
     cards: () => require("./host-monitor-view-cards"),
     server: () => require("./host-monitor-view-server"),
     events: () => require("./host-monitor-view-events"),
+    detail: () => require("./host-monitor-view-detail"),
   };
 
+  // Each part is a script of its own, and one of them alone can fail to load.
   function resolvePart(name) {
     if (typeof window !== "undefined" && window.HostMonitorViewParts?.[name]) return window.HostMonitorViewParts[name];
-    return typeof require !== "undefined" ? PARTS[name]() : null;
+    if (typeof require !== "undefined") return PARTS[name]();
+    throw new Error(`The part "${name}" of the Monitor's view did not load`);
   }
 
   function drawIcons(root) {
@@ -185,15 +199,26 @@
   //   postQuiet(quiet): answers as fetch() gives them;
   //   fetchRuns(rangeS, { signal }): the same for the runs; without it, or when
   //   the server has no such route, the view shows nothing of them;
+  //   fetchRun(ref, { signal }): the same for one run, by its reference; without it a
+  //   run that the runs' answer does not have cannot be shown, and its detail says so;
   //   fetchEvents(rangeS, { signal }): the same for what happened;
   //   fetchEnergy(edges, cards, { signal }): the same for the energy;
   //   onState(line): the state line changed ({ kind, text, demo, error };
-  //   kind "ended": this person or this server has no Monitor).
+  //   kind "ended": this person or this server has no Monitor);
+  //   onPlace(place, { added }): a person went to another place in the view: a tab, a
+  //   range, a choice of cards (added: false) or a detail that opens (added: true). Also
+  //   with added: false, and by nobody's doing, the place that is really shown: when a run
+  //   turned out to have another reference, and when the place that was asked for names a
+  //   card that is not here or a tab that is not offered (any more). The page writes that
+  //   into its address in place of what is there, and does not answer it with goTo().
+  //   place is what HostMonitorDetail.parseAddress() gives: { tab, detail, rangeS, mode };
+  //   onBack(): "Back" or Escape in a detail. The page answers with goTo(place).
   function createHostMonitorView({
     root,
     fetchSummary,
     fetchHistory,
     fetchRuns = null,
+    fetchRun = null,
     fetchEvents = null,
     fetchEnergy = null,
     postQuiet,
@@ -203,14 +228,18 @@
     now = Date.now,
     isHidden = () => false,
     onState,
+    onPlace = null,
+    onBack = null,
   }) {
     const doc = root.ownerDocument;
     const data = resolveData();
     const tabs = resolveTabs();
     const { HEADINGS, overview } = resolveOverview();
+    const details = resolveDetails();
     const summaryRequest = createRequest();
     const historyRequest = createRequest();
     const runsRequest = createRequest();
+    const runRequest = createRequest();
     const eventsRequest = createRequest();
     const energyRequest = createRequest();
     const quietRequest = createRequest();
@@ -224,6 +253,8 @@
       tab: "overview",
       // This server does not tell the runs; that stays so until the page is loaded anew.
       noRuns: fetchRuns === null,
+      // Nor one run by its reference.
+      noOne: fetchRun === null,
       // The same for what happened.
       noEvents: fetchEvents === null,
       // And for the energy.
@@ -267,6 +298,23 @@
       runsAskedRangeS: undefined,
       // When the newest answer came, and the timer for the moment it gets old.
       runsAnsweredAtMs: undefined,
+      // The detail in place of the tab's content: { kind: "run", ref }, { kind: "card",
+      // index } or null. And where the open details were opened from, the tab first: each
+      // { place, scrollTop, row }, by the names of nameOf() and the key of the pressed row.
+      detail: undefined,
+      trail: undefined,
+      // What is still to be restored in the open detail, { scrollTop, row } as in trail, while
+      // its run is asked for: after the way back to it (showPlace), or when the run left the
+      // runs' answer under it (drawDetail). Until the run is here there is nothing to scroll
+      // to and no row. null: nothing.
+      unrestored: undefined,
+      // The answer for the detail's run alone, or null; whether the newest request for it
+      // failed; when and for which reference it was asked for, and when it came.
+      one: undefined,
+      oneFailed: undefined,
+      oneAskedAtMs: undefined,
+      oneAskedRef: undefined,
+      oneAnsweredAtMs: undefined,
       // The same of the events.
       events: undefined,
       eventsRangeS: undefined,
@@ -295,6 +343,8 @@
       // The run under the pointer and the one with the focus, by key, or null.
       hoveredRun: undefined,
       focusedRun: undefined,
+      // The run whose segment in the band was pressed last, by key, or null.
+      pressedRun: undefined,
       // The segment that is the band's one stop for the Tab key: { index, key,
       // left, width } of its lane, its run and its place; null before the first.
       runStop: undefined,
@@ -344,6 +394,7 @@
       fetchSummary,
       fetchHistory,
       fetchRuns,
+      fetchRun,
       fetchEvents,
       fetchEnergy,
       postQuiet,
@@ -353,14 +404,18 @@
       now,
       isHidden,
       onState,
+      onPlace,
+      onBack,
       doc,
       data,
       tabs,
+      details,
       HEADINGS,
       overview,
       summaryRequest,
       historyRequest,
       runsRequest,
+      runRequest,
       eventsRequest,
       energyRequest,
       quietRequest,
@@ -403,7 +458,30 @@
       view.historyComing = null;
     }
 
+    // Nothing is known of the detail's run by itself, and nothing on its way is wanted.
+    function dropOne() {
+      runRequest.drop();
+      view.one = null;
+      view.oneFailed = false;
+      view.oneAskedAtMs = -Infinity;
+      view.oneAskedRef = null;
+      view.oneAnsweredAtMs = -Infinity;
+    }
+
+    // Once the newest answer for the runs has the detail's run, an older one for it alone
+    // must not come back when a later answer lacks it: it is asked for anew then. One that is
+    // still on its way is waited for: of two runs with one reference it says which is meant,
+    // and then it goes on to decide.
+    function settleOne() {
+      if (view.detail?.kind !== "run" || runRequest.busy() || view.one?.unique === false) return;
+      if (details.findRun(runsTold(), view.detail.ref).count === 1) dropOne();
+    }
+
     function reset() {
+      view.detail = null;
+      view.trail = [];
+      view.unrestored = null;
+      dropOne();
       view.summary = null;
       view.missed = 0;
       view.seen = new Map();
@@ -434,6 +512,7 @@
       view.runsAskedOf = "";
       view.hoveredRun = null;
       view.focusedRun = null;
+      view.pressedRun = null;
       view.runStop = null;
       view.readsEngines = false;
       view.extras = [];
@@ -463,10 +542,13 @@
     const intervalMs = () => view.summary?.intervalMs || DEFAULT_INTERVAL_MS;
     const cards = () => [...view.seen.keys()].sort((a, b) => a - b);
     const groupsPanel = () => data.GROUP_PANELS[view.groupChoice];
-    // The tabs there are now, what the shown one asks for, and whether a part is on it.
+    const hasCard = (mode) => typeof mode !== "number" || view.seen.has(mode);
+    // The tabs there are now, what is asked for what is shown, and whether a part is
+    // shown. The tab under a detail shows nothing and asks for nothing.
     const offered = () => tabs.tabsFor(view.summary, { tellsRuns: !view.noRuns });
-    const asks = () => tabs.asksOf(view.tab);
-    const isHere = (series) => tabs.tabOf(series) === view.tab;
+    const asks = () =>
+      view.detail === null ? tabs.asksOf(view.tab) : { history: false, runs: true, events: view.detail.kind === "card", energy: false };
+    const isHere = (series) => view.detail === null && tabs.tabOf(series) === view.tab;
     const panelsHere = () => [...view.ui.panels.values()].filter(({ panel }) => isHere(panel.series));
     const keysNow = () =>
       data.keysFor({
@@ -520,7 +602,7 @@
         if (live) view.seen.set(gpu.index, { gpu, atMs: next.atMs });
         else view.seen.set(gpu.index, { gpu, atMs: view.seen.get(gpu.index)?.atMs ?? null });
       }
-      offerTabs();
+      correctPlace();
       // Somebody else switched it: the question has no object any more.
       if (Boolean(next.quiet) === view.ui.askedQuiet) view.ui.confirm.hidden = true;
       view.readsEngines = data.readsEngines(next, view.readsEngines);
@@ -550,10 +632,11 @@
       view.listedSince = new Map(list.map(({ id }) => [id, view.listedSince.get(id) ?? view.summariesTaken]));
     }
 
-    // The first tab tells of the present: when somebody came or went, or it is not known
-    // any more or known again, a long range does not wait for its next turn.
+    // The first tab and a detail tell of the present: when somebody came or went, or it is
+    // not known any more or known again, a long range does not wait for its next turn.
     function runsBehind() {
-      return view.tab === "overview" && view.runsAskedRangeS !== null && view.runsAskedOf !== holderIds() && runsDue();
+      const ofNow = view.detail !== null || view.tab === "overview";
+      return ofNow && view.runsAskedRangeS !== null && view.runsAskedOf !== holderIds() && runsDue();
     }
 
     // The list must not say "still" of what is over: it is asked again at once.
@@ -576,6 +659,7 @@
       if (eventsDue()) void askEvents();
       if (energyDue()) void askEnergy();
       const askingRuns = runsDue() ? askRuns() : null;
+      if (oneDue()) void askOne();
       if (!asks().history) {
         view.drawWaiting();
         return;
@@ -648,7 +732,7 @@
       if (refused(answers)) return finish(REFUSED_TEXT);
       const [{ ok, status, body }] = answers;
       view.noRuns = status === 404;
-      if (view.noRuns) offerTabs();
+      if (view.noRuns) correctPlace();
       const failed = !ok || !Array.isArray(body?.runs);
       view.runsFailedRangeS = failed ? askedRangeS : null;
       if (!failed) {
@@ -656,10 +740,60 @@
         view.runsRangeS = askedRangeS;
         view.runsAnsweredAtMs = now();
         view.runsAskedAfter = askedAfter;
+        settleOne();
       }
       view.drawRuns();
       waitForOldRuns();
+      if (oneDue()) void askOne();
       if (namesEngines()) drawNamedLines();
+    }
+
+    // The runs as a detail tells of them, and whether those of the chosen range are still
+    // to come.
+    const runsTold = () => (view.noRuns ? null : view.shownRuns());
+    const runsComing = () =>
+      view.summary === null ||
+      (!view.noRuns && cards().length > 0 && view.runsRangeS !== view.rangeS && view.runsFailedRangeS !== view.rangeS);
+
+    const oneGoesOn = () => (view.one?.runs ?? []).some(({ endedAtS }) => data.known(endedAtS) === null);
+
+    // The run of a detail is asked for by itself only when the newest answer for the runs
+    // does not have it, or has two with its reference: once, and again as often as the
+    // runs while it goes on or could not be read.
+    function oneDue() {
+      if (view.noOne || view.detail?.kind !== "run" || isHidden() || runsComing()) return false;
+      if (details.findRun(runsTold(), view.detail.ref).count === 1) return false;
+      if (view.oneAskedRef !== view.detail.ref) return true;
+      if (runRequest.busy() || !(view.oneFailed || oneGoesOn())) return false;
+      return now() - view.oneAskedAtMs >= RUNS_EVERY_MS - TIMER_SLACK_MS;
+    }
+
+    async function askOne() {
+      const { ref } = view.detail;
+      view.oneAskedAtMs = now();
+      view.oneAskedRef = ref;
+      const answers = await runRequest.send((signal) => [fetchRun(ref, { signal })]);
+      // Closing the detail, or another one, gives it up (dropOne).
+      if (!answers || !view.ui) return;
+      if (refused(answers)) return finish(REFUSED_TEXT);
+      const [{ ok, status, body }] = answers;
+      view.noOne = status === 404;
+      const failed = !ok || !Array.isArray(body?.runs);
+      view.oneFailed = failed && !view.noOne;
+      if (!failed) {
+        view.one = body;
+        view.oneAnsweredAtMs = now();
+      }
+      settleOne();
+      view.drawDetail();
+    }
+
+    // The time of that answer. As in the band, a run that goes on in it is taken to do so
+    // only for a while. null: the answer's own time.
+    function oneRange() {
+      if (!oneGoesOn() || holdForMs(view.oneAnsweredAtMs, view.rangeS, view.oneFailed) >= 0) return null;
+      const { fromS, toS } = view.one;
+      return { rangeS: toS - fromS, fromS, toS: toS + (now() - view.oneAnsweredAtMs) / 1000, old: true };
     }
 
     // Does the shown tab have the lines of the engines that the runs name?
@@ -700,7 +834,16 @@
         view.eventsAnsweredAtMs = now();
       }
       view.drawEvents();
+      view.drawDetail();
       waitForOldEvents();
+    }
+
+    // Gives up an answer that is still on its way: who needs the events next asks at once.
+    function dropEvents() {
+      if (!eventsRequest.busy()) return;
+      eventsRequest.drop();
+      view.eventsAskedAtMs = -Infinity;
+      view.eventsAskedRangeS = null;
     }
 
     // Each card is told only where the charts have a line of each too.
@@ -809,8 +952,10 @@
       noHistory();
     }
 
-    // What the shown tab had when it was left; a tab without charts has nothing.
+    // What the shown tab had when it was left; a tab without charts has nothing, and
+    // neither has a detail.
     function takeHistory() {
+      if (view.detail !== null) return;
       const kept = view.keptHistories.get(view.tab);
       if (!kept) return;
       ({
@@ -865,6 +1010,8 @@
       if (energyDue()) void askEnergy();
       // The history of a long range is asked for too rarely to try again with it.
       if (view.runsFailedRangeS !== null && runsDue()) void askRuns();
+      // Nor is a run asked for with the runs that came while the page was hidden.
+      if ((view.oneFailed || view.oneAskedRef !== view.detail?.ref) && oneDue()) void askOne();
       if (view.eventsFailedRangeS !== null && eventsDue()) void askEvents();
     }
 
@@ -996,10 +1143,7 @@
       view.ui.tabList.setAttribute("aria-label", "Monitor");
       view.ui.tabList.addEventListener("keydown", onTabKey);
       for (const { id, label } of tabs.TABS) {
-        const el = button("tab", label, () => {
-          show(id);
-          focusTab();
-        });
+        const el = button("tab", label, () => pressTab(id));
         const panel = element("div", "tabpanel");
         el.id = `host-monitor-tab-${id}`;
         panel.id = `host-monitor-tabpanel-${id}`;
@@ -1079,7 +1223,7 @@
       };
       for (const [id, panel] of view.ui.tabPanels) panel.append(...parts[id]);
       const content = element("div", "content");
-      content.append(...view.ui.tabPanels.values());
+      content.append(...view.ui.tabPanels.values(), view.buildDetail());
       view.ui.view.append(view.ui.bar, content);
       drawTabs();
       view.ui.view.addEventListener("keydown", onKeydown);
@@ -1143,9 +1287,11 @@
       view.drawLook();
       view.drawEvents();
       view.drawOverview();
+      view.drawDetail();
     }
 
-    // Which tabs there are, which of them is shown, and what the bar has for it.
+    // Which tabs there are, which of them is shown, and what the bar has for it. A detail
+    // takes the place of the chosen tab's panel and of the controls.
     function drawTabs() {
       const ids = offered();
       for (const [id, el] of view.ui.tabButtons) {
@@ -1153,9 +1299,10 @@
         el.setAttribute("aria-selected", String(id === view.tab));
         el.tabIndex = id === view.tab ? 0 : -1;
       }
-      for (const [id, el] of view.ui.tabPanels) el.hidden = id !== view.tab;
+      for (const [id, el] of view.ui.tabPanels) el.hidden = id !== view.tab || view.detail !== null;
+      view.ui.detail.el.hidden = view.detail === null;
       view.ui.view.dataset.tab = view.tab;
-      view.ui.controls.hidden = view.tab === "overview";
+      view.ui.controls.hidden = view.tab === "overview" || view.detail !== null;
       view.ui.mode.hidden = view.ui.view.dataset.cards === "none" || !MODE_TABS.includes(view.tab);
       view.ui.resolution.hidden = !asks().history;
       view.ui.time.hidden = !asks().history;
@@ -1184,7 +1331,7 @@
       if (!held || held === doc.body) return;
       const { cards: rows, running, look } = view.ui.overview;
       const parts = [
-        ...view.ui.tabPanels.values(), ...view.ui.tabButtons.values(), view.ui.controls, view.ui.mode,
+        ...view.ui.tabPanels.values(), view.ui.detail.el, ...view.ui.tabButtons.values(), view.ui.controls, view.ui.mode,
         view.ui.lineCards, view.ui.lineLook, view.ui.lineMore,
         rows.el, running.el, look.el, view.ui.moreGoing, view.ui.allConcerns,
       ];
@@ -1318,55 +1465,222 @@
       write(view.ui.resolution, data.resolutionText(stepS, intervalMs()));
     }
 
-    // ------------------------------------------------------------- choosing
+    // --------------------------------------------------- from place to place
 
-    function setMode(next) {
+    // What is shown, as the page writes it into its address.
+    const placeNow = () => ({ tab: view.tab, detail: view.detail && { ...view.detail }, rangeS: view.rangeS, mode: view.mode });
+
+    // Tells the page what is really shown, which is no change that a person made.
+    const tellPlace = () => onPlace?.(placeNow(), { added: false });
+
+    // Tells the page when change() leads to another place. One press can take several
+    // steps, of which only the last is told. added: whether a detail opens with it.
+    let untold = false;
+    function byPerson(change, { added = false } = {}) {
+      if (untold) {
+        change();
+        return;
+      }
+      const before = JSON.stringify(placeNow());
+      untoldly(change);
+      if (view.ui && JSON.stringify(placeNow()) !== before) onPlace?.(placeNow(), { added });
+    }
+
+    // For what the page itself asks for: it knows the place.
+    function untoldly(change) {
+      const outer = untold;
+      untold = true;
+      try {
+        change();
+      } finally {
+        untold = outer;
+      }
+    }
+
+    function takeMode(next) {
       view.mode = next;
       view.startAxes({ server: false });
       view.drawTiles();
       drawValues();
       view.drawHistory();
-      void askHistory();
+    }
+
+    function setMode(next) {
+      byPerson(() => {
+        takeMode(next);
+        void askHistory();
+      });
+    }
+
+    function takeRange(seconds) {
+      view.rangeS = seconds;
+      view.runRowsShown = RUN_ROWS;
+      view.eventRowsShown = EVENT_ROWS;
     }
 
     function setRange(seconds) {
       if (seconds === view.rangeS) return;
-      view.rangeS = seconds;
-      view.runRowsShown = RUN_ROWS;
-      view.eventRowsShown = EVENT_ROWS;
-      void askHistory();
-      view.drawEvents();
+      byPerson(() => {
+        takeRange(seconds);
+        void askHistory();
+        view.drawEvents();
+      });
     }
 
-    // ------------------------------------------------------------ the tabs
+    const nameOf = (tab, detail) => (detail === null ? tab : `${detail.kind} ${detail.ref ?? detail.index}`);
 
-    // Shows one tab in place of the other, with what it needs: at once what is due, and
-    // nothing for the one that is left. The keyboard goes along only when what it was on
-    // is hidden now.
-    function show(next) {
-      if (next === view.tab) return;
+    // Shows one tab or detail in place of the other, with what it needs: at once what is
+    // due, and nothing for the one that is left. Says whether it did.
+    //   pressed: the row that opens the detail; without it the way can lead back.
+    //   focus: a detail that opens takes the keyboard from wherever it is on the page.
+    function showPlace({ tab, detail = null }, { pressed = null, focus = false } = {}) {
+      const [from, to] = [nameOf(view.tab, view.detail), nameOf(tab, detail)];
+      if (from === to) {
+        if (tab !== view.tab) changeUnder(tab);
+        return false;
+      }
       const held = doc.activeElement;
+      const nowhere = !held || held === doc.body;
+      const inDetail = view.ui.detail.el.contains(held);
+      const closes = view.detail !== null && detail === null;
+      const ofCard = view.detail?.kind === "card";
+      // Of a tab with an enlarged chart the place that it had without it.
+      const { scrollTop } = view.enlarged === null ? view.ui.view : view.ui;
       leavePointers();
       keepHistory();
-      view.tab = next;
+      const origin = takeOrigin(to, { tab, detail, back: pressed === null });
+      // A detail that is left before it was whole hands on what it had still to restore.
+      const left = view.unrestored ?? { scrollTop, row: view.rowOf(pressed ?? held) };
+      if (!origin && detail !== null && tab === view.tab) view.trail.push({ place: from, ...left });
+      view.unrestored = null;
+      view.tab = tab;
+      view.detail = detail;
+      dropOne();
+      if (ofCard && !asks().events) dropEvents();
       takeHistory();
       view.calledSeries = null;
       view.calledTop = null;
       if (view.enlarged !== null) view.setEnlarged(null, { focus: false });
       drawTabs();
       drawEmpties();
-      keepKeyboard(held);
-      view.ui.view.scrollTop = 0;
+      if (detail !== null) {
+        view.resetDetail();
+        view.drawDetail();
+      }
+      // The way back to a detail whose run is not here yet: drawDetail restores the rest.
+      const early = origin !== null && detail !== null && !view.detailIsWhole();
+      if (early) view.unrestored = { scrollTop: origin.scrollTop, row: nowhere || inDetail ? origin.row : null };
+      view.ui.view.scrollTop = early ? 0 : (origin?.scrollTop ?? 0);
+      if (detail !== null && !origin) {
+        // What was held in another detail is not in the page any more.
+        if (pressed || focus || nowhere || inDetail || view.ui.view.contains(held)) view.focusDetail();
+      } else if (closes || origin) {
+        // Who is in the bar, or not in the Monitor at all, stays there.
+        if ((nowhere || inDetail) && !view.focusRow(origin?.row ?? null)) (detail === null ? focusTab : view.focusDetail)();
+      } else keepKeyboard(held);
       revealTab();
       measureTop();
       // Built or left while hidden, a chart has no width.
       for (const { chart } of panelsHere()) chart.resize();
       fillTab();
+      return true;
+    }
+
+    // Where the detail that is left was opened from, when the way leads back there; the
+    // details that were opened after it are forgotten. A detail that is opened anew is
+    // one step further, also when it is one of those before.
+    function takeOrigin(to, { tab, detail, back }) {
+      if (tab !== view.tab) {
+        view.trail = [];
+        return null;
+      }
+      const at = back ? view.trail.map(({ place }) => place).lastIndexOf(to) : -1;
+      if (at === -1) {
+        if (detail === null) view.trail = [];
+        return null;
+      }
+      const [origin] = view.trail.splice(at);
+      return origin;
+    }
+
+    // Another tab under the same detail, which stays as it is.
+    function changeUnder(tab) {
+      const held = doc.activeElement;
+      view.tab = tab;
+      view.trail = [];
+      drawTabs();
+      keepKeyboard(held);
+      revealTab();
+    }
+
+    // A person goes to a tab, out of a detail too.
+    function show(tab) {
+      byPerson(() => showPlace({ tab }));
     }
 
     function showTab(id) {
       if (view.ui && offered().includes(id)) show(id);
     }
+
+    // The chosen tab leads out of a detail as "Back" does.
+    function pressTab(id) {
+      if (view.detail !== null && id === view.tab) {
+        goBack();
+        return;
+      }
+      show(id);
+      focusTab();
+    }
+
+    // el: the row or button that leads there.
+    function openDetail(detail, el) {
+      byPerson(() => showPlace({ tab: view.tab, detail }, { pressed: el }), { added: true });
+    }
+
+    // Out of a detail: the page knows the step before and answers with goTo().
+    function goBack() {
+      if (onBack) onBack();
+      else show(view.tab);
+    }
+
+    // The detail's run has another reference than the one it was asked for with.
+    function renameDetail(ref) {
+      view.detail = { kind: "run", ref };
+      view.oneAskedRef = ref;
+      tellPlace();
+    }
+
+    // Shows the place that the page names; onPlace is called for it only when another one
+    // had to be taken.
+    function goTo({ tab, detail = null, rangeS = view.rangeS, mode = view.mode }, { focus = false } = {}) {
+      if (!view.ui) return;
+      // Which cards and tabs there are is known with the first summary (takeSummary).
+      const nextMode = view.summary === null || hasCard(mode) ? mode : "cards";
+      const nextTab = offered().includes(tab) ? tab : "overview";
+      untoldly(() => {
+        const [oldRangeS, oldMode] = [view.rangeS, view.mode];
+        if (rangeS !== oldRangeS) takeRange(rangeS);
+        if (nextMode !== oldMode) takeMode(nextMode);
+        const moved = showPlace({ tab: nextTab, detail }, { focus });
+        if (view.rangeS === oldRangeS && view.mode === oldMode) return;
+        drawControls();
+        view.drawEvents();
+        // Before the first summary there is nothing to ask for; it asks for the rest.
+        if (!moved && view.summary !== null) void askHistory();
+      });
+      if (nextMode !== mode || nextTab !== tab) tellPlace();
+    }
+
+    // Which cards and tabs there are has changed. An address can name a card that is not
+    // here: then all of them are shown. The page is told once when the place is another one.
+    function correctPlace() {
+      const before = JSON.stringify(placeNow());
+      if (!hasCard(view.mode)) view.mode = "cards";
+      offerTabs();
+      if (JSON.stringify(placeNow()) !== before) tellPlace();
+    }
+
+    // ------------------------------------------------------------ the tabs
 
     // When the chosen tab is not offered any more, the first one takes its place.
     // One that goes does not take the keyboard along, and with other tabs before it the
@@ -1374,7 +1688,7 @@
     function offerTabs() {
       const ids = offered();
       if (!ids.includes(view.tab)) {
-        show("overview");
+        showPlace({ tab: "overview", detail: view.detail });
         return;
       }
       const held = doc.activeElement;
@@ -1430,8 +1744,7 @@
       event.preventDefault();
       // A key that is held down would ask for tab after tab.
       if (event.repeat) return;
-      show(ids[(to + ids.length) % ids.length]);
-      focusTab();
+      pressTab(ids[(to + ids.length) % ids.length]);
     }
 
     // Scrolls the row of tabs, and nothing around it, to the chosen one.
@@ -1520,6 +1833,7 @@
         closeMenu();
         focusQuiet();
       } else if (view.enlarged !== null) view.setEnlarged(null);
+      else if (view.detail !== null) goBack();
       else return;
       event.preventDefault();
       event.stopPropagation();
@@ -1538,7 +1852,7 @@
       view.runsTimer = null;
       if (view.eventsTimer !== null) clearTimer(view.eventsTimer);
       view.eventsTimer = null;
-      for (const request of [summaryRequest, historyRequest, runsRequest, eventsRequest, energyRequest, quietRequest]) request.drop();
+      for (const request of [summaryRequest, historyRequest, runsRequest, runRequest, eventsRequest, energyRequest, quietRequest]) request.drop();
       if (!view.ui) return;
       const { panels, topObserver } = view.ui;
       topObserver?.disconnect();
@@ -1553,26 +1867,34 @@
       onState?.({ kind: "ended", text, demo: false, error: "" });
     }
 
-    // series: the part to show, and with it its tab; tab: else the tab to show.
-    function open({ series, tab: wanted } = {}) {
+    // series: the part to show, and with it its tab; tab: else the tab to show; place: the
+    // tab, the range, the choice of cards and the detail to show. An open Monitor that is
+    // given none of them stays as it is.
+    function open({ series, tab: wanted, place = null } = {}) {
       if (view.ended !== null) {
         root.replaceChildren(element("p", "ended", view.ended));
         return;
       }
       const home = tabs.tabOf(series) ?? wanted;
-      if (!view.ui) {
-        reset();
-        if (offered().includes(home)) view.tab = home;
-        build();
-        drawModes();
-        drawReading();
-        view.drawWaiting();
-        revealTab();
-        measureTop();
-        tick();
-      }
-      showTab(home);
-      if (series) focusSeries(series);
+      untoldly(() => {
+        if (!view.ui) {
+          reset();
+          const first = home ?? place?.tab;
+          if (offered().includes(first)) view.tab = first;
+          build();
+          drawModes();
+          drawReading();
+          view.drawWaiting();
+          revealTab();
+          measureTop();
+          tick();
+        }
+        if (place) goTo(place, { focus: true });
+        showTab(home);
+        if (series) focusSeries(series);
+      });
+      // The page takes it that this tab is shown now.
+      if (home && !offered().includes(home)) tellPlace();
     }
 
     // The page is seen again: asks at once for what a tick would ask for.
@@ -1594,11 +1916,12 @@
     // Those of this file that the parts call.
     share({
       cards, groupsPanel, offered, asks, isHere, panelsHere, keysNow, askHistory, energyDue, askEnergy,
-      eventsHoldForMs, runsHoldForMs, keepKeyboard, focusTab, drawEmpty, drawEmpties, openPlace,
-      drawPlaces, focusRange, drawValues, drawControls, setMode, showTab, placeOf, resize,
+      eventsHoldForMs, runsHoldForMs, runsTold, runsComing, oneRange, keepKeyboard, focusTab, drawEmpty,
+      drawEmpties, openPlace, drawPlaces, focusRange, drawValues, drawControls, setMode, showTab,
+      byPerson, openDetail, renameDetail, goBack, placeOf, resize,
     });
 
-    return { open, close, resize, focusSeries, showTab, wake };
+    return { open, close, resize, focusSeries, goTo: (place) => goTo(place), showTab, wake };
   }
 
   const HostMonitorView = { createHostMonitorView };
