@@ -48,6 +48,9 @@ const LIVE = {
 const group = (page: Page) => page.locator("#host-gpu-stats");
 const figures = (page: Page) => group(page).locator('[data-action="monitor"]');
 
+// The tab that the Monitor shows.
+const chosenTab = (page: Page) => page.locator("#monitor-panel").getByRole("tab", { selected: true });
+
 const askAgain = (page: Page) =>
   page.evaluate(() => (window as any).hostMonitorStrip.refresh());
 
@@ -156,6 +159,11 @@ test.describe("GPU group in the toolbar", () => {
         requests += 1;
         return route.fulfill(answer);
       },
+    );
+    // What the Monitor asks for beside the summary, when a press opens it.
+    await page.route(
+      (url) => /^\/api\/host\/(history|runs|events|energy)$/.test(url.pathname),
+      (route) => route.fulfill({ status: 404, json: { error: "Not found" } }),
     );
     await resizeWindow(page, 1920, 900);
   });
@@ -412,6 +420,19 @@ test.describe("GPU group in the toolbar", () => {
     });
     await figures(page).first().click();
     expect(await page.evaluate(() => (window as any).__opened)).toEqual(["gpus.util"]);
+    // The Monitor shows the tab that has it.
+    await expect(chosenTab(page)).toHaveText("Cards");
+  });
+
+  test("a press on the sign opens the Monitor where what needs a look is told first", async ({ page }) => {
+    const beganAtS = Math.floor(Date.now() / 1000) - 240;
+    const watch = { atMs: Date.now(), concerns: [{ id: "gone", kind: "card-gone", subject: { card: 1 }, figure: null, beganAtS, endedAtS: null, endedUnseen: false }] };
+    answer = { json: { ...LIVE, watch } };
+    await open(page);
+    await sign(page, "#host-gpu-stats").click();
+    await expect(chosenTab(page)).toHaveText("Overview");
+    const line = page.locator("#monitor-panel").getByRole("group", { name: "Now", exact: true });
+    await expect(line).toContainText("GPU 1 is gone");
   });
 
   test("the tightest toolbar keeps the busy figure with its label and bars, and nothing hidden takes the focus", async ({ page }) => {
