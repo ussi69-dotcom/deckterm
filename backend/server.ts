@@ -439,7 +439,6 @@ import {
 import {
   createLatestWinsRunner,
   syncTmuxSessionClients,
-  TmuxResizeRefusedError,
 } from "./tmux-client-size";
 import {
   buildTmuxSessionName,
@@ -11610,26 +11609,6 @@ function tmuxBackendOf(
   );
 }
 
-// Before a replay: sets the window to the size the terminal has in one plain
-// step, so that the capture that follows has that size. The order that grows the
-// window before the attach client and shrinks it after belongs to the live
-// resize of a visible terminal (requestTerminalResize); here the window is
-// normally at that size already. A size tmux refuses is logged and the replay
-// goes on, at the size the window kept.
-async function syncTmuxSessionSize(
-  term: Terminal,
-  options: { waitForClient?: boolean } = {},
-): Promise<void> {
-  const backend = tmuxBackendOf(term);
-  if (!backend || !term.sessionName) return;
-  try {
-    await backend.resize(term.sessionName, term.cols, term.rows, options);
-  } catch (err) {
-    if (!(err instanceof TmuxResizeRefusedError)) throw err;
-    logFailure("terminal", `resize failed for ${term.id}`, err);
-  }
-}
-
 // One resize at a time per terminal, the last requested size wins (bug R1).
 // Unserialized resizes interleaved their steps (the window of one, the attach
 // client of another), and resizing the PTY before the tmux window let
@@ -11875,9 +11854,11 @@ async function completeTmuxReconnectReplay(
     }
 
     if (term.sessionName) {
-      await syncTmuxSessionSize(term, {
-        waitForClient: reason === "client-ready",
-      });
+      // The capture has the terminal's own size. Another view may have left the
+      // window larger, so this keeps the order of a live resize: its page gets no
+      // fill frame. A size tmux does not take is logged, and the replay goes on
+      // at the size the window kept.
+      await requestTerminalResize(term, term.cols, term.rows);
       const replayed = await sendTmuxPaneCapture(
         ws,
         term,

@@ -718,7 +718,9 @@ export class TmuxTerminalBackend implements TerminalBackend {
   // already shrunk — bug R1). Order: grow the window where it grows, resize
   // the client PTY and wait until tmux has taken the new client size, then
   // set the window to the final size (resizeTmuxInOrder). Callers serialize per
-  // terminal. Throws TmuxResizeRefusedError when tmux did not take the size.
+  // terminal. Throws TmuxResizeRefusedError when tmux did not take the size,
+  // and TmuxNoAnswerError when it does not answer: a page that reconnects waits
+  // for this before its replay.
   async resizeAttached(
     sessionName: string,
     cols: number,
@@ -734,6 +736,8 @@ export class TmuxTerminalBackend implements TerminalBackend {
         waitForClient: async () => {
           await syncTmuxSessionClients(sessionName, cols, rows, {
             socketPath: this.socketPath,
+            timeoutMs: this.queryTimeoutMs,
+            env: this.shellEnv,
           });
           await this.waitForClientSize(sessionName, cols, rows);
         },
@@ -745,7 +749,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
   private async readWindowSize(
     sessionName: string,
   ): Promise<{ cols: number; rows: number } | null> {
-    const proc = await this.spawnTmux(
+    const { stdout } = await this.queryTmux(
       [
         "display-message",
         "-p",
@@ -753,11 +757,9 @@ export class TmuxTerminalBackend implements TerminalBackend {
         sessionName,
         "#{window_width} #{window_height}",
       ],
-      { stdout: "pipe", stderr: "pipe" },
+      "display-message window size",
     );
-    const output = await new Response((proc as any).stdout).text();
-    await proc.exited;
-    return parseTmuxWindowSize(output);
+    return parseTmuxWindowSize(stdout);
   }
 
   // tmux learns a client's new size from SIGWINCH asynchronously; bounded
@@ -768,17 +770,11 @@ export class TmuxTerminalBackend implements TerminalBackend {
     rows: number,
   ): Promise<void> {
     for (let attempt = 0; attempt < 8; attempt++) {
-      const proc = await this.spawnTmux(
-        [
-          "list-clients",
-          "-F",
-          TMUX_CLIENT_SIZES_FORMAT,
-        ],
-        { stdout: "pipe", stderr: "pipe" },
+      const { stdout } = await this.queryTmux(
+        ["list-clients", "-F", TMUX_CLIENT_SIZES_FORMAT],
+        "list-clients",
       );
-      const output = await new Response((proc as any).stdout).text();
-      await proc.exited;
-      if (tmuxClientsHaveSize(output, sessionName, cols, rows)) return;
+      if (tmuxClientsHaveSize(stdout, sessionName, cols, rows)) return;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }

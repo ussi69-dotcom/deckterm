@@ -655,6 +655,51 @@ test.skipIf(!TMUX_AVAILABLE)(
 );
 
 test.skipIf(!TMUX_AVAILABLE)(
+  "a page that reconnects while a larger view of its session is open draws no fill frame in that view",
+  async () => {
+    const h = await startHarness();
+    const id = await createTerminal(h);
+    const view = await openView(h, id);
+    const page = await attachWs(h, id);
+    const larger = await attachWs(h, view);
+    await waitFor(
+      async () => (await attachClientPids(h, id)).length === 2,
+      "both attach clients",
+    );
+    const windowSize = async () =>
+      (
+        await tmux(h, [
+          "display-message",
+          "-p",
+          "-t",
+          `=${sessionName(h, id)}:`,
+          "#{window_width}x#{window_height}",
+        ])
+      ).out;
+    larger.ws.send(JSON.stringify({ type: "resize", cols: 140, rows: 45 }));
+    await waitFor(async () => (await windowSize()) === "140x45", "the view's size");
+    await expectShellRoundTrip(larger);
+    page.ws.close();
+    await page.closed;
+
+    const before = larger.messages.length;
+    const again = await attachWs(h, id);
+    again.ws.send(JSON.stringify({ type: "resume-ready" }));
+    await waitFor(
+      () => again.messages.some((raw) => raw.includes('"replay-complete"')),
+      "the replay",
+    );
+    expect(await windowSize()).toBe("80x24");
+    // What tmux still draws in the view has arrived with the answer to this.
+    await pingPong(larger);
+    await Bun.sleep(300);
+    // tmux fills the part of a client that its window does not cover with dots.
+    expect(larger.messages.slice(before).filter((raw) => raw.includes("·"))).toHaveLength(0);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
   "a linked view cannot be re-attached by id, so its attach exit still ends only the view",
   async () => {
     const h = await startHarness();
