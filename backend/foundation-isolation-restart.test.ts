@@ -924,6 +924,45 @@ describe("opening a session that cannot be restored right now", () => {
     expect(status("rs-petra-1")).toBe("active");
   }, SLOW_MACHINE_TIMEOUT_MS);
 
+  test("a lookup of a person's Unix account that keeps failing is logged once a minute, and one person's does not hold back another's", async () => {
+    for (const [name, uid] of [["vera", 62411], ["walt", 62412]] as const) {
+      const userId = person(name, uid);
+      row(`rs-${name}-1`, userId, uid);
+      bind(`rs-${name}-1`, userId, name, uid, NOW - 100);
+      failingLookups.add(`dk-rs-${name}`);
+    }
+    const realNow = Date.now.bind(Date);
+    let ahead = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => realNow() + ahead);
+    const lines: string[] = [];
+    const warnSpy = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      const line = args.map(String).join(" ");
+      if (line.includes("a lookup for a person's Unix account failed")) lines.push(line);
+    });
+    const failsFor = async (name: string) => {
+      expect(await check(`rs-${name}-1`, `${name}-sub`)).toEqual(UNAVAILABLE_CHECK);
+      return lines.length;
+    };
+    try {
+      expect(await failsFor("vera")).toBe(1);
+      expect(await failsFor("vera")).toBe(1);
+      expect(await failsFor("walt")).toBe(2);
+      ahead = 61_000;
+      expect(await failsFor("vera")).toBe(3);
+      expect(await failsFor("vera")).toBe(3);
+    } finally {
+      warnSpy.mockRestore();
+      clock.mockRestore();
+      failingLookups.delete("dk-rs-vera");
+      failingLookups.delete("dk-rs-walt");
+      db.query("UPDATE terminal_sessions SET status = 'ended' WHERE id IN ('rs-vera-1', 'rs-walt-1')").run();
+    }
+    expect(lines[0]).toStartWith(
+      "[reconciliation] isolation: a lookup for a person's Unix account failed (",
+    );
+    expect(new Set(lines).size).toBe(1);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
   test("another person, administrator or not, gets the refusal of an open terminal, word for word, and never learns that the session is unavailable", async () => {
     const rosa = person("rosa", 62402);
     person("sven", 62403);

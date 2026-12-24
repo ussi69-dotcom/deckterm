@@ -2605,6 +2605,25 @@ function readAdoptionBinding(db: Database, terminalId: string): AdoptionBinding 
   };
 }
 
+// A page that waits for a session asks again and again, and each ask looks the
+// person's account up. A lookup that keeps failing is logged at most once a
+// minute per person and reason.
+const ACCOUNT_LOOKUP_WARN_INTERVAL_MS = 60_000;
+const accountLookupWarnedAt = new Map<string, number>();
+
+function warnAccountLookupFailed(userId: string, reason: string) {
+  const now = Date.now();
+  for (const [key, at] of accountLookupWarnedAt) {
+    if (now - at >= ACCOUNT_LOOKUP_WARN_INTERVAL_MS) accountLookupWarnedAt.delete(key);
+  }
+  const key = `${userId}\u0000${reason}`;
+  if (accountLookupWarnedAt.has(key)) return;
+  accountLookupWarnedAt.set(key, now);
+  console.warn(
+    `[reconciliation] isolation: a lookup for a person's Unix account failed (${reason})`,
+  );
+}
+
 /** The live account probe resolveExecutionContext runs before every spawn:
  *  the same facts, the same protected paths and the same policy. Null when
  *  the account's facts could not be gathered; without a policy when only the
@@ -2612,6 +2631,7 @@ function readAdoptionBinding(db: Database, terminalId: string): AdoptionBinding 
  *  unless the facts alone show the account as gone or changed, so nothing is
  *  suspended or ended because a lookup failed. */
 function probeAdoptionAccount(
+  userId: string,
   mapping: NonNullable<AdoptionMapping>,
 ): AdoptionAccount | null {
   const stateDir =
@@ -2622,9 +2642,7 @@ function probeAdoptionAccount(
       return lookup();
     } catch (err) {
       if (!(err instanceof OsAccountUncheckedError)) throw err;
-      console.warn(
-        `[reconciliation] isolation: a lookup for a person's Unix account failed (${err.message})`,
-      );
+      warnAccountLookupFailed(userId, err.message);
       return null;
     }
   };
@@ -2707,7 +2725,7 @@ function judgeIsolatedRowsLocally(
         mapping,
         account:
           user && !user.disabled && mapping?.status === "active"
-            ? probeAdoptionAccount(mapping)
+            ? probeAdoptionAccount(userId, mapping)
             : null,
       };
       people.set(userId, found);
