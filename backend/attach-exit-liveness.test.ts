@@ -1183,3 +1183,51 @@ test.skipIf(!TMUX_AVAILABLE)(
   },
   60_000,
 );
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a terminal whose session stays open in another view and whose row cannot be written: 503 end_not_recorded says that nothing was stopped, and both terminals stay",
+  async () => {
+    const h = await startHarness();
+    const source = await createTerminal(h);
+    const res = await fetch(
+      `http://127.0.0.1:${h.port}/api/terminals/${source}/linked-view`,
+      { method: "POST" },
+    );
+    expect(res.status).toBe(200);
+    const view = ((await res.json()) as { id: string }).id;
+    const db = new Database(join(h.stateDir, "deckterm.db"));
+    try {
+      db.exec(
+        `CREATE TRIGGER no_end_in_this_test BEFORE UPDATE OF status ON terminal_sessions
+         WHEN NEW.id = '${source}' AND NEW.status = 'ended'
+         BEGIN SELECT RAISE(ABORT, 'not now'); END`,
+      );
+      expect(await endTerminal(h, source)).toEqual({
+        status: 503,
+        body: {
+          error: "Session end not recorded",
+          reason: "end_not_recorded",
+          message:
+            "This terminal's end could not be recorded. Its session is still open in another view. Try again.",
+        },
+      });
+      expect(await tmuxHasSession(h, source)).toBe(true);
+      expect(await attachClientPids(h, source)).toHaveLength(2);
+      const listed = await listTerminals(h);
+      for (const id of [source, view]) {
+        expect([id, dbStatus(h, id)]).toEqual([id, "active"]);
+        expect(listed.find((terminal) => terminal.id === id)?.status).toBe("active");
+      }
+      db.exec("DROP TRIGGER no_end_in_this_test");
+    } finally {
+      db.close();
+    }
+    expect(await endTerminal(h, source)).toEqual({
+      status: 200,
+      body: { ok: true, sessionKept: true },
+    });
+    expect(dbStatus(h, source)).toBe("ended");
+    expect(await tmuxHasSession(h, source)).toBe(true);
+  },
+  60_000,
+);

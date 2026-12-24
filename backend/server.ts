@@ -9243,9 +9243,15 @@ type TerminalEndResult =
       detail: SessionStopFailure | "revocation_unproven";
       error?: unknown;
     }
-  /** The session has stopped, but its row could not be written. The next end
-   *  finds it gone and only writes the row. */
-  | { ok: false; reason: "end_not_recorded"; error: unknown };
+  /** The row could not be written; the terminal is as it was. `outcome`: what
+   *  had become of the session. A stopped one is found gone by the next end,
+   *  which then only writes the row. */
+  | {
+      ok: false;
+      reason: "end_not_recorded";
+      outcome: "stopped" | "already_gone" | "kept_for_view";
+      error: unknown;
+    };
 
 type TerminalEndOptions = {
   /** Asked right before the stop: false leaves the session as it is. */
@@ -9429,7 +9435,7 @@ async function stopAndRecordEnd(
   try {
     markTerminalSessionEnded(state.db, id);
   } catch (error) {
-    return { ok: false, reason: "end_not_recorded", error };
+    return { ok: false, reason: "end_not_recorded", outcome: stop.outcome, error };
   }
   // An id that is still noted gets here only when the root helper proved its
   // unit gone, or the session was this server's own.
@@ -9539,8 +9545,11 @@ function sessionStopTarget(
   }
 }
 
-/** Without tmux a session is a child of this process: a row that no terminal
- *  belongs to has none any more. */
+/** For a row that no terminal belongs to while tmux is off. This is an
+ *  assumption, not a proof: without tmux a session is a child of the server's
+ *  own process and is reachable only through its terminal in memory. A row left
+ *  active without one has no process this server could find or stop (at a start
+ *  every such row is ended), so its row is ended without a stop. */
 const GONE_PROCESS: RawProcess = {
   exited: Promise.resolve(),
   exitCode: 0,
@@ -9732,6 +9741,8 @@ const SESSION_STOP_FAILED_SENTENCE =
   "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.";
 const END_NOT_RECORDED_SENTENCE =
   "The session was stopped, but that could not be recorded. Try again.";
+const VIEW_END_NOT_RECORDED_SENTENCE =
+  "This terminal's end could not be recorded. Its session is still open in another view. Try again.";
 
 // -----------------------------------------------------------------------
 // B3-S3 revocation kill primitive (plan §5, invariant §9.7).
@@ -16947,7 +16958,10 @@ export function createWebApp(
         {
           error: "Session end not recorded",
           reason: "end_not_recorded",
-          message: END_NOT_RECORDED_SENTENCE,
+          message:
+            result.outcome === "kept_for_view"
+              ? VIEW_END_NOT_RECORDED_SENTENCE
+              : END_NOT_RECORDED_SENTENCE,
         },
         503,
       );
