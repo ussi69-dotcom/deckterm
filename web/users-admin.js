@@ -207,7 +207,7 @@ function describeRevocation({ person, by, user, revocation }) {
   if (!revocation || typeof revocation !== "object") return "";
   const kept = revocation.keptSessions > 0 ? Number(revocation.keptSessions) : 0;
   if (revocation.stopped !== false && !kept) return "";
-  const lost = by === "suspend" ? "can no longer open terminals" : "can no longer sign in";
+  const lost = by === "suspend" ? "can no longer open terminals" : "is disabled";
   const left = kept
     ? `${kept} of their sessions could not be stopped and may still run.`
     : "DeckTerm could not prove that everything they ran has stopped.";

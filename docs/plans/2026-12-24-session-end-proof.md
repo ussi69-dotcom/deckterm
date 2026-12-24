@@ -220,7 +220,7 @@ before it answers it. The attempt goes on, and the next connection uses it.
 - **Taking access away in Settings, Users.** While the server stops the sessions, the pressed button says "Stopping…"
   and the row's access buttons are off. When not everything is proven stopped, a warning stays in the person's row
   until it is dismissed or a later action settles it; one that names sessions also goes when the list of people counts
-  no running session of that person any more. It says: "<name> can no longer sign in, but <n> of their sessions could
+  no running session of that person any more. It says: "<name> is disabled, but <n> of their sessions could
   not be stopped and may still run." After a Suspend it begins "<name> can no longer open terminals". With no session
   kept it says "but DeckTerm could not prove that everything they ran has stopped." The last sentence says what
   follows:

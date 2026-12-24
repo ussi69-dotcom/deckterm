@@ -1810,7 +1810,7 @@ test("Disable again sends the disable once more, asks about the stop, and shows 
   expect(panel.warnings("member-1")).toEqual([
     [
       "row",
-      "Member One can no longer sign in, but 2 of their sessions could not be stopped and may still run. Press Disable again to retry.",
+      "Member One is disabled, but 2 of their sessions could not be stopped and may still run. Press Disable again to retry.",
     ],
   ]);
 
@@ -1823,38 +1823,38 @@ test("Disable again sends the disable once more, asks about the stop, and shows 
   expect(panel.toasts).toEqual([]);
 });
 
-const CANNOT_SIGN_IN = "Member One can no longer sign in, but ";
+const IS_DISABLED = "Member One is disabled, but ";
 const CANNOT_OPEN = "Member One can no longer open terminals, but ";
 const NOT_PROVEN = "DeckTerm could not prove that everything they ran has stopped.";
 for (const [name, revocation, afterDisable, afterSuspend] of [
   [
     "one session kept, tried again by hand",
     { stopped: false, keptSessions: 1, retry: "manual" },
-    `${CANNOT_SIGN_IN}1 of their sessions could not be stopped and may still run. Press Disable again to retry.`,
+    `${IS_DISABLED}1 of their sessions could not be stopped and may still run. Press Disable again to retry.`,
     `${CANNOT_OPEN}1 of their sessions could not be stopped and may still run. Disable the person to stop everything they run.`,
   ],
   [
     "several kept, tried again by the server",
     { stopped: false, keptSessions: 3, retry: "automatic" },
-    `${CANNOT_SIGN_IN}3 of their sessions could not be stopped and may still run. DeckTerm keeps trying.`,
+    `${IS_DISABLED}3 of their sessions could not be stopped and may still run. DeckTerm keeps trying.`,
     `${CANNOT_OPEN}3 of their sessions could not be stopped and may still run. DeckTerm keeps trying.`,
   ],
   [
     "every stop proven, but a session is still recorded",
     { stopped: true, keptSessions: 1, retry: "manual" },
-    `${CANNOT_SIGN_IN}1 of their sessions could not be stopped and may still run. Press Disable again to retry.`,
+    `${IS_DISABLED}1 of their sessions could not be stopped and may still run. Press Disable again to retry.`,
     `${CANNOT_OPEN}1 of their sessions could not be stopped and may still run. Disable the person to stop everything they run.`,
   ],
   [
     "no session kept, the stop not proven",
     { stopped: false, keptSessions: 0, retry: "manual" },
-    `${CANNOT_SIGN_IN}${NOT_PROVEN} Press Disable again to retry.`,
+    `${IS_DISABLED}${NOT_PROVEN} Press Disable again to retry.`,
     `${CANNOT_OPEN}${NOT_PROVEN} Disable the person to stop everything they run.`,
   ],
   [
     "no session kept, not proven, tried again by the server",
     { stopped: false, keptSessions: 0, retry: "automatic" },
-    `${CANNOT_SIGN_IN}${NOT_PROVEN} DeckTerm keeps trying.`,
+    `${IS_DISABLED}${NOT_PROVEN} DeckTerm keeps trying.`,
     `${CANNOT_OPEN}${NOT_PROVEN} DeckTerm keeps trying.`,
   ],
   ["everything stopped", { stopped: true, keptSessions: 0, retry: "manual" }, null, null],
@@ -1976,7 +1976,7 @@ test("a warning stays until it is dismissed, is text, and a request that fails l
   expect(html).not.toContain("<i>");
   expect(html).toContain('class="users-admin-error users-admin-row-error" role="alert"');
   expect(panel.warnings("member-1")[0][1]).toContain(
-    "&lt;img src=x onerror=&quot;alert(1)&quot;&gt; can no longer sign in, but DeckTerm could not prove",
+    "&lt;img src=x onerror=&quot;alert(1)&quot;&gt; is disabled, but DeckTerm could not prove",
   );
 
   panel.routes["PATCH /api/users/member-1"] = refusal("account_unchecked", 503);
@@ -2115,7 +2115,7 @@ test("a warning that names no session stays until it is dismissed, and Disable a
   expect(panel.warnings("member-1")).toEqual([
     [
       "row",
-      "Member One can no longer sign in, but DeckTerm could not prove that everything they ran has stopped. Press Disable again to retry.",
+      "Member One is disabled, but DeckTerm could not prove that everything they ran has stopped. Press Disable again to retry.",
     ],
   ]);
   expect(accessButtons(panel.row("member-1"))).toEqual(["Enable", "Disable again"]);
