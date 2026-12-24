@@ -21,12 +21,30 @@ describe("decideSetupAccess", () => {
     }
   });
 
-  test("edge-tunnel mode lets anyone in", () => {
+  test("edge-tunnel mode lets in everyone who is not disabled, also a login with no person", () => {
     for (const user of [null, member]) {
       for (const bootstrapped of [false, true]) {
         expect(
           decideSetupAccess({ legacyBypass: false, edgeTunnel: true, bootstrapped, user }),
         ).toEqual({ allow: true, reason: "edge_trusted_tunnel" });
+      }
+    }
+  });
+
+  test("a disabled person and an identity conflict are refused before edge-tunnel mode lets anyone in", () => {
+    for (const bootstrapped of [false, true]) {
+      for (const edgeTunnel of [false, true]) {
+        const facts = { legacyBypass: false, edgeTunnel, bootstrapped };
+        for (const user of [owner, admin, member]) {
+          expect(decideSetupAccess({ ...facts, user: { ...user, disabled: true } })).toEqual({
+            allow: false,
+            reason: "user_disabled",
+          });
+        }
+        expect(decideSetupAccess({ ...facts, identityConflict: true, user: null })).toEqual({
+          allow: false,
+          reason: "identity_conflict",
+        });
       }
     }
   });
@@ -67,7 +85,7 @@ describe("decideSetupAccess", () => {
         }),
       ).toEqual({ allow: false, reason: "identity_conflict" });
     }
-    // The two open modes let anyone in before any person is looked at.
+    // The legacy bypass lets anyone in before any person is looked at.
     expect(
       decideSetupAccess({ legacyBypass: true, edgeTunnel: false, bootstrapped: true, identityConflict: true, user: null }),
     ).toEqual({ allow: true, reason: "legacy_bypass" });

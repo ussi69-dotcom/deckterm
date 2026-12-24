@@ -4717,9 +4717,8 @@ async function requireOnboardingAdmin(
   const decision = decideSetupAccess(facts);
   // Audit rows name whom the decision was about, as requireRole does: the
   // resolved person for a decision made on the person (role_admin,
-  // missing_role, user_disabled), the login's own id for one made before
-  // any person was found (the two open modes, bootstrap, an identity
-  // conflict).
+  // missing_role, user_disabled), the login's own id for every other one
+  // (the two open modes, bootstrap, an identity conflict).
   const auditActorId =
     decision.reason === "role_admin" ||
     decision.reason === "missing_role" ||
@@ -15655,8 +15654,8 @@ export function createWebApp(
     const forwardedProto = c.req.header("x-forwarded-proto") || cfVisitorScheme;
     // The admin-policy check names the administrators and counts other
     // people's sessions, so only an enabled owner or admin gets it. The role
-    // is asked on its own: the path rule below also answers "all" in tunnel
-    // mode and before bootstrap, for anyone.
+    // is asked on its own: the path rule below also answers "all" to people
+    // who are not administrators, in tunnel mode and before bootstrap.
     const brokerLine = brokerVersionDoctorCheck(
       isOsIsolationEnabled(process.env),
       brokerHandshakeAtStartup,
@@ -21073,27 +21072,30 @@ export function createWebApp(
   async function actorPathVisibility(c: any): Promise<PathVisibility> {
     const none: PathVisibility = { all: false, rootIds: new Set() };
     if (isFoundationLegacyBypassEnabled()) return { all: true };
-    if (isEdgeProtectedTunnelMode(process.env)) return { all: true };
     const state = await getFoundationState();
-    if (!isBootstrapComplete(state)) return none;
-    // Resolve like requireFoundationCapability: an owner/admin holds root.use
-    // through the role bundle (no grant rows exist for it), an invited
-    // user's grants are keyed by the canonical users.id, and disabled wins.
-    let ownerId: string;
+    // Resolve like requireFoundationCapability, in its order: an identity
+    // conflict and a disabled person see nothing, in the tunnel mode too,
+    // which otherwise shows everything (also to a login without a person).
+    // An owner/admin holds root.use through the role bundle (no grant rows
+    // exist for it), an invited user's grants are keyed by the canonical
+    // users.id.
+    let canonical: { ownerId: string; user: FoundationUser | null };
     try {
-      const canonical = resolveCanonicalOwnerId(state, getCurrentActor(c));
-      if (canonical.user?.disabled) return none;
-      if (
-        canonical.user &&
-        roleImpliesCapability(canonical.user.role, "root.use")
-      ) {
-        return { all: true };
-      }
-      ownerId = canonical.ownerId;
+      canonical = resolveCanonicalOwnerId(state, getCurrentActor(c));
     } catch (err) {
       if (err instanceof IdentityConflictError) return none;
       throw err;
     }
+    if (canonical.user?.disabled) return none;
+    if (isEdgeProtectedTunnelMode(process.env)) return { all: true };
+    if (!isBootstrapComplete(state)) return none;
+    if (
+      canonical.user &&
+      roleImpliesCapability(canonical.user.role, "root.use")
+    ) {
+      return { all: true };
+    }
+    const ownerId = canonical.ownerId;
     // One grant shows one root: the same per-root shape requireFileAccess
     // checks (hasScopedGrant also honours a "*" grant row).
     return {
