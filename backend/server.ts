@@ -3192,7 +3192,7 @@ async function applyIsolationDecisions(
       if (revocation.suspendReason) {
         suspendOsMapping(db, { userId, reason: revocation.suspendReason });
       }
-      await killUserSessions(userId, revocation.reason);
+      await revokeAsJudged(db, userId, revocation.reason);
       for (const id of revocation.ids) {
         if (getTerminalSession(db, id)?.status === "ended") result.ended++;
       }
@@ -3364,6 +3364,35 @@ async function stopSessionOfRow(
       leaveLine();
     }
   });
+}
+
+/** The revocations that a judging started, one per person at a time: the rows
+ *  of a person are often judged side by side, and the first one takes all of
+ *  the person's sessions. */
+const judgedRevocations = new Map<string, Promise<void>>();
+
+function revokeAsJudged(db: Database, userId: string, reason: string): Promise<void> {
+  const running = judgedRevocations.get(userId);
+  if (running) return running;
+  const revocation = (async () => {
+    const outcome = await killUserSessions(userId, reason, { judged: true });
+    if (outcome.stopped && outcome.recordFailures === 0) return;
+    // Nothing tries again by itself: a restore leaves these rows alone.
+    const kept = db.query(ACTIVE_BROKERED_ROWS_SQL).all(userId) as Array<{ id: string }>;
+    for (const { id } of kept) rowsKeptForRevocation.add(id);
+  })().finally(() => judgedRevocations.delete(userId));
+  judgedRevocations.set(userId, revocation);
+  return revocation;
+}
+
+/** Whether the person may use none of their sessions now: they are disabled,
+ *  or no active link names a Unix account of theirs. */
+function hasNoAccess(db: Database, userId: string | null): boolean {
+  return (
+    !userId ||
+    getFoundationUserById(db, userId)?.disabled !== false ||
+    getOsMapping(db, userId)?.status !== "active"
+  );
 }
 
 /**
@@ -3573,6 +3602,12 @@ async function restoreIsolatedSessionNow(
   sessionName: string,
 ): Promise<Terminal | null> {
   const id = recordedSession.id;
+  // A revocation has kept this row and the person's access is still taken
+  // away: only a repeated request, or a start, tries that stop again. Nobody
+  // is asked and nothing is written, however often a page asks.
+  if (rowsKeptForRevocation.has(id) && hasNoAccess(state.db, recordedSession.actorUserId)) {
+    return null;
+  }
   const [judged] = await judgeIsolatedRows(state.db, [
     {
       id,
@@ -10540,6 +10575,8 @@ async function killUserSessions(
     // Called once before the first terminal is stopped, after the wait for
     // the creates in flight (the unlink route sets its time limit there).
     beforeStops?: () => void;
+    // Started by judging a recorded session, not by a request.
+    judged?: boolean;
   } = {},
 ): Promise<RevocationOutcome> {
   const state = await getFoundationState();
@@ -10593,6 +10630,7 @@ async function revokeUserSessionsUnderLock(
     uidLockHeld?: boolean;
     ownCreates?: number;
     beforeStops?: () => void;
+    judged?: boolean;
   },
 ): Promise<RevocationOutcome> {
   // Isolation plan I5: the uid whose tmux server scope is stopped is the
@@ -10624,6 +10662,12 @@ async function revokeUserSessionsUnderLock(
   }
   return withOsUidLock(firstUid, () => {
     const now = getOsMapping(state.db, userId);
+    // Nobody asked for this one: when the person got their access back while it
+    // waited for the lock, what they started since is not stopped.
+    if (opts.judged && !hasNoAccess(state.db, userId) && now?.osUid === firstUid) {
+      const keptSessions = countActiveTerminalSessions(state.db, userId);
+      return Promise.resolve({ stopped: true, recordFailures: 0, keptSessions });
+    }
     const scopeUid = now && now.osUid === firstUid ? firstUid : null;
     return revokeUserSessions(
       state,

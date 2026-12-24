@@ -1623,6 +1623,104 @@ const scopeStops = (uid: number) =>
 const scopeStopFailedRows = (userId: string) =>
   userAudit(userId).filter(([, , reason]) => reason === "scope_stop_failed").length;
 
+describe("a judging that takes a person's access away", () => {
+  const suspendRoute = async (userId: string) =>
+    (
+      await app.fetch(
+        new Request(`http://deckterm.test/api/os-mappings/${userId}/suspend`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-access-jwt-assertion": await signJwt(ownerSub),
+          },
+          body: JSON.stringify({ reason: "test" }),
+        }),
+      )
+    ).status;
+
+  test("sessions without a terminal of a person whose link was suspended: the first list revokes once for all of them, and while they are kept nothing is asked again", async () => {
+    const yana = await openSession("yana", 63093);
+    const lost = [1, 2, 3].map((n) => lostSession(yana, "yana", n));
+    killAnswers.set(scopeKey(63093), 71);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // As after a server that stopped in the middle of the suspend.
+      suspendOsMapping(db, { userId: yana.userId, reason: "test" });
+      for (let n = 0; n < 3; n++) {
+        expect((await ask("yana-sub", "GET", "/api/terminals")).status).toBe(200);
+        await Bun.sleep(100);
+        expect([n, scopeStops(63093), scopeStopFailedRows(yana.userId)]).toEqual([n, 1, 1]);
+      }
+      expect(lost.map((id) => status(id))).toEqual(["active", "active", "active"]);
+    } finally {
+      errors.mockRestore();
+      killAnswers.delete(scopeKey(63093));
+    }
+    // The administrator's request tries again.
+    expect(await suspendRoute(yana.userId)).toBe(200);
+    expect(scopeStops(63093)).toBe(2);
+    expect(lost.map((id) => status(id))).toEqual(["ended", "ended", "ended"]);
+  }, 15_000);
+
+  test("one that waited for the account's lock stops nothing when the person has their access back by then; an administrator's request stops all the same", async () => {
+    const yves = await openSession("yves", 63094);
+    // A session without a binding: its stop holds the account's lock.
+    const unbound = "ae-yves-unbound";
+    recordTerminalSession(db, {
+      id: unbound,
+      actorUserId: yves.userId,
+      cwd: workDir,
+      status: "active",
+      execKind: "brokered",
+      osUid: 63094,
+    });
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(unbound),
+    );
+    const list = ask("yves-sub", "GET", "/api/terminals");
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+    const lost = lostSession(yves, "yves", 1);
+    suspendOsMapping(db, { userId: yves.userId, reason: "test" });
+    const judged = ask("yves-sub", "GET", "/api/terminals");
+    await Bun.sleep(300);
+    expect(scopeStops(63094)).toBe(0);
+    reactivateOsMapping(db, { userId: yves.userId });
+    for (const release of held.waiting.splice(0)) release();
+    await Promise.all([list, judged]);
+    await Bun.sleep(300);
+    expect(scopeStops(63094)).toBe(0);
+    expect(status(lost)).toBe("active");
+    expect(status(yves.id)).toBe("active");
+    expect(yves.attach.exited).toBe(false);
+    expect(auditRows(lost).filter(([action]) => action === "terminal.revoked")).toEqual([]);
+
+    // The same wait, but asked for by an administrator.
+    const again = "ae-yves-unbound-2";
+    recordTerminalSession(db, {
+      id: again,
+      actorUserId: yves.userId,
+      cwd: workDir,
+      status: "active",
+      execKind: "brokered",
+      osUid: 63094,
+    });
+    const heldAgain = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(again),
+    );
+    const second = ask("yves-sub", "GET", "/api/terminals");
+    expect(await until(() => heldAgain.waiting.length === 1)).toBe(true);
+    const request = suspendRoute(yves.userId);
+    await Bun.sleep(300);
+    expect(scopeStops(63094)).toBe(0);
+    reactivateOsMapping(db, { userId: yves.userId });
+    for (const release of heldAgain.waiting.splice(0)) release();
+    expect(await request).toBe(200);
+    await second;
+    expect(scopeStops(63094)).toBe(1);
+    expect(status(again)).toBe("ended");
+  }, 15_000);
+});
+
 describe("a linked view whose person loses their access while its client starts", () => {
   for (const [what, name, uid, path, body, reason] of [
     ["suspended", "yuri", 63095, "suspend", { reason: "test" }, "os_mapping_postcheck"],
@@ -1687,14 +1785,14 @@ describe("after the review", () => {
       await setDisabledByOwner(sami.userId, true);
       expect(scopeStops(63014)).toBe(1);
 
-      // Each of the three retries judges the row, revokes again and fails
-      // again; then the policy stops.
+      // The first retry judges the row and revokes once more; that keeps the
+      // row, so the other retries ask nobody. Then the policy stops.
       await Bun.sleep(3000);
-      expect(scopeStops(63014)).toBe(4);
-      expect(scopeStopFailedRows(sami.userId)).toBe(4);
+      expect(scopeStops(63014)).toBe(2);
+      expect(scopeStopFailedRows(sami.userId)).toBe(2);
       await Bun.sleep(1500);
-      expect(scopeStops(63014)).toBe(4);
-      expect(scopeStopFailedRows(sami.userId)).toBe(4);
+      expect(scopeStops(63014)).toBe(2);
+      expect(scopeStopFailedRows(sami.userId)).toBe(2);
       expect(status(sami.id)).toBe("active");
       expect(attachSpawnsOf(sami.id)).toHaveLength(1);
     } finally {
@@ -2308,6 +2406,49 @@ describe("with the web server started", () => {
     expect(await suspendLink(zack.userId)).toBe(200);
     expect(stops()).toHaveLength(3);
     expect(status(later.id)).toBe("ended");
+  }, 15_000);
+
+  test("a page that waits for the kept session of a suspended person, and their list, make nobody ask the root helper again", async () => {
+    const zita = await openSession("zita", 63092);
+    killAnswers.set(scopeKey(63092), 71);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await suspendLink(zita.userId)).toBe(200);
+      const stopRows = () =>
+        userAudit(zita.userId).filter(([action]) => action === "tmux_server.stop").length;
+      expect([scopeStops(63092), stopRows()]).toEqual([1, 1]);
+      // The exit of the terminal's own client asks once about the session.
+      await Bun.sleep(300);
+      const verified = verifyCalls.filter((call) => call.uid === 63092).length;
+      const rows = auditRows(zita.id).length;
+      for (let n = 0; n < 3; n++) {
+        const question = await fetch(`http://127.0.0.1:${server.port}/ws/terminals/${zita.id}`, {
+          method: "POST",
+          headers: {
+            origin: "https://deckterm.example.test",
+            "cf-access-jwt-assertion": await signJwt("zita-sub"),
+          },
+        });
+        expect([question.status, ((await question.json()) as { reason?: string }).reason]).toEqual([
+          503,
+          "session_unavailable",
+        ]);
+        const list = await ask("zita-sub", "GET", "/api/terminals");
+        expect(list.body).toEqual([expect.objectContaining({ id: zita.id, status: "detached" })]);
+      }
+      await Bun.sleep(200);
+      expect([scopeStops(63092), stopRows()]).toEqual([1, 1]);
+      expect(verifyCalls.filter((call) => call.uid === 63092)).toHaveLength(verified);
+      expect(auditRows(zita.id)).toHaveLength(rows);
+      expect(status(zita.id)).toBe("active");
+    } finally {
+      errors.mockRestore();
+      killAnswers.delete(scopeKey(63092));
+    }
+    // Only the repeated request tries again.
+    expect(await suspendLink(zita.userId)).toBe(200);
+    expect(scopeStops(63092)).toBe(2);
+    expect(status(zita.id)).toBe("ended");
   }, 15_000);
 
   test("a page that reconnects gets the screen of the person's own tmux server, at that window's size, also when the resize is refused", async () => {
