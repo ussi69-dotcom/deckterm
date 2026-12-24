@@ -9593,7 +9593,7 @@ function automaticEndIsRetried(id: string): boolean {
 
 type AutomaticEnd = {
   id: string;
-  /** The timer, as its log lines and the audit row name it. */
+  /** The timer, as the log lines and the row of a failed end name it. */
   by: "close-later" | "cleanup" | "reaper";
   /** The timer's own condition, asked again right before the stop. */
   wanted: () => boolean;
@@ -11542,6 +11542,10 @@ async function createManagedTerminal({
     // The output ends here: what the decoder held goes out before the exit.
     flushTerminalOutput(id, terminal);
     closeTerminalSockets(id, JSON.stringify({ type: "exit", code: exitCode }));
+    // A terminal this process has taken down on purpose: the row is written by
+    // what did that (an end writes it before, a revocation once its stop is
+    // proven). This exit only cleans up and tells the listeners.
+    const takenDown = registered && !terminals.has(id);
     // Isolation plan slice I8 (round 2): a row a revocation keeps until its
     // stop is proven is ended by that revocation, not by this exit.
     // Read here and again at the write itself (round 3): a revocation may
@@ -11549,12 +11553,14 @@ async function createManagedTerminal({
     // this exit stays kept for this handle even if a later handle clears the
     // mark before the write runs (the reviewer's re-check).
     const keptAtExit = rowsKeptForRevocation.has(id);
-    void trackShutdownWrite(getFoundationState()
-      .then((state) => {
-        if (keptAtExit || rowsKeptForRevocation.has(id)) return;
-        markTerminalSessionEnded(state.db, id);
-      })
-      .catch((err) => logFailure("sessions", `failed to mark session ${id} ended`, err)));
+    if (!takenDown) {
+      void trackShutdownWrite(getFoundationState()
+        .then((state) => {
+          if (keptAtExit || rowsKeptForRevocation.has(id)) return;
+          markTerminalSessionEnded(state.db, id);
+        })
+        .catch((err) => logFailure("sessions", `failed to mark session ${id} ended`, err)));
+    }
     latestHandleGeneration.delete(id);
     notifyTerminalExit(ownerId, id);
     removeTerminalState(id);
@@ -21182,6 +21188,86 @@ export async function reapScheduledTerminalClosures(
   await Promise.all(ends.map(runAutomaticEnd));
 }
 
+/** How long nothing has happened in an attached terminal, when that is longer
+ *  than its person's policy allows; else null. Detached terminals belong to
+ *  reapDetachedSessions. */
+function idleTooLongMs(id: string): number | null {
+  const term = terminals.get(id);
+  if (!term || openSocketCount(id) === 0) return null;
+  // Disabled unless the deployment configures a window. An attached terminal
+  // quiet at a prompt — an agent waiting for the operator to answer — is
+  // indistinguishable from an abandoned one, and ending it is the worse
+  // mistake. Resolved per owner because C3 makes the policy per user on this
+  // seam, so the check cannot move to the constant.
+  const { idleTimeoutMs } = resolveSessionPolicy(term.ownerId);
+  if (!isReaperEnabled(idleTimeoutMs)) return null;
+  // Idle measured from the later of input/output: a terminal actively
+  // streaming output (a running job on a tab left open) is not idle.
+  const idleMs = idleMsSince(term, Date.now());
+  return idleMs > idleTimeoutMs ? idleMs : null;
+}
+
+/** The same for a terminal nobody is attached to. */
+function detachedTooLongMs(id: string): number | null {
+  const term = terminals.get(id);
+  if (!term?.lastDetachedAt || openSocketCount(id) > 0) return null;
+  // Disabled unless the deployment configures a window. A closed laptop is not
+  // a closed session: the ✕ is how a user says they are done, and
+  // reapScheduledTerminalClosures handles that intention. See
+  // session-reaper-policy.ts.
+  const { detachedTtlMs } = resolveSessionPolicy(term.ownerId);
+  if (!isReaperEnabled(detachedTtlMs)) return null;
+  // Reap a detached session only once it has produced neither input NOR live
+  // output for the detached TTL. Basing this on inactivity (not on how long
+  // the browser has been gone) is what lets an unattended job run overnight
+  // with the browser closed without being reaped — live PTY output keeps
+  // `lastOutputAt` fresh via the persistent attach.
+  const inactiveMs = idleMsSince(term, Date.now());
+  return inactiveMs > detachedTtlMs ? inactiveMs : null;
+}
+
+async function cleanupIdleTerminals(): Promise<void> {
+  const ends: AutomaticEnd[] = [];
+  for (const [id, term] of terminals) {
+    const idleMs = idleTooLongMs(id);
+    if (idleMs === null) continue;
+    ends.push({
+      id,
+      by: "cleanup",
+      wanted: () => idleTooLongMs(id) !== null,
+      // Says why the page's terminal is gone, so it is sent only once it is.
+      options: { socketMessage: JSON.stringify({ type: "idle_timeout" }) },
+      onEnded: () =>
+        console.log(
+          `[cleanup] Closed idle active terminal ${id} (idle: ${Math.round(idleMs / 1000 / 60)}min, owner: ${term.ownerEmail})`,
+        ),
+      logFailed: (detail, err) =>
+        logFailure("cleanup", `could not end ${id} (${detail})`, err),
+    });
+  }
+  await Promise.all(ends.map(runAutomaticEnd));
+}
+
+async function reapDetachedSessions(): Promise<void> {
+  const ends: AutomaticEnd[] = [];
+  for (const [id, term] of terminals) {
+    const inactiveMs = detachedTooLongMs(id);
+    if (inactiveMs === null) continue;
+    ends.push({
+      id,
+      by: "reaper",
+      wanted: () => detachedTooLongMs(id) !== null,
+      onEnded: () =>
+        console.log(
+          `[reaper] Reaped expired detached terminal ${id} (inactive: ${Math.round(inactiveMs / 1000 / 60)}min, owner: ${term.ownerEmail})`,
+        ),
+      logFailed: (detail, err) =>
+        logFailure("reaper", `could not end ${id} (${detail})`, err),
+    });
+  }
+  await Promise.all(ends.map(runAutomaticEnd));
+}
+
 // What Bun.serve does with an error nobody caught, unless NODE_ENV is
 // "production" (no DeckTerm unit sets it): it answers with its development
 // page, which carries the error text, the lines of source around it, the
@@ -22379,125 +22465,6 @@ async function startOwnedWebServer(
       }
     })
     .catch(() => {});
-
-  const cleanupIdleTerminals = async () => {
-    const now = Date.now();
-
-    for (const [id, term] of terminals) {
-      const sockets = terminalSockets.get(id);
-      const activeSocketsCount = sockets ? sockets.size : 0;
-
-      // Only attached terminals; detached ones belong to reapDetachedSessions.
-      if (activeSocketsCount > 0) {
-        // Disabled unless the deployment configures a window. An attached
-        // terminal quiet at a prompt — an agent waiting for the operator to
-        // answer — is indistinguishable from an abandoned one, and ending it
-        // is the worse mistake. Resolved per owner because C3 makes the policy
-        // per user on this seam, so the check cannot move to the constant.
-        const { idleTimeoutMs } = resolveSessionPolicy(term.ownerId);
-        if (!isReaperEnabled(idleTimeoutMs)) continue;
-
-        // Idle measured from the later of input/output: a terminal actively
-        // streaming output (a running job on a tab left open) is not idle.
-        const idleTime = idleMsSince(term, now);
-
-        if (idleTime > idleTimeoutMs) {
-          console.log(
-            `[cleanup] Closing idle active terminal ${id} (idle: ${Math.round(idleTime / 1000 / 60)}min, owner: ${term.ownerEmail})`,
-          );
-          if (sockets) {
-            for (const ws of sockets) {
-              try {
-                ws.send(JSON.stringify({ type: "idle_timeout" }));
-                ws.close();
-              } catch {}
-            }
-          }
-
-          closeTerminalSockets(id);
-          removeTerminalState(id);
-          try {
-            await killTmuxSessionIfLast(
-              term.sessionName,
-              undefined,
-              term.backend,
-            );
-          } catch (err) {
-            if (term.sessionName) {
-              logFailure("cleanup", `tmux kill-session error for ${id}`, err);
-            }
-          }
-
-          try {
-            term.proc.kill();
-            term.terminal.close();
-          } catch (err) {
-            logFailure("cleanup", `cleanup failed for ${id}`, err);
-          }
-        }
-      }
-    }
-  };
-
-  const reapDetachedSessions = async () => {
-    const now = Date.now();
-    const state = await getFoundationState();
-
-    for (const [id, term] of terminals) {
-      const sockets = terminalSockets.get(id);
-      const activeSocketsCount = sockets ? sockets.size : 0;
-
-      // Only reap detached sessions (0 active connections)
-      if (activeSocketsCount === 0 && term.lastDetachedAt) {
-        // Disabled unless the deployment configures a window. A closed laptop
-        // is not a closed session: the ✕ is how a user says they are done, and
-        // reapScheduledTerminalClosures handles that intention. See
-        // session-reaper-policy.ts.
-        const { detachedTtlMs } = resolveSessionPolicy(term.ownerId);
-        if (!isReaperEnabled(detachedTtlMs)) continue;
-
-        // Reap a detached session only once it has produced neither input NOR
-        // live output for the detached TTL. Basing this on inactivity (not on
-        // how long the browser has been gone) is what lets an unattended job
-        // run overnight with the browser closed without being reaped — live
-        // PTY output keeps `lastOutputAt` fresh via the persistent attach.
-        const inactiveMs = idleMsSince(term, now);
-
-        if (inactiveMs > detachedTtlMs) {
-          console.log(
-            `[reaper] Reaping expired detached terminal ${id} (inactive: ${Math.round(inactiveMs / 1000 / 60)}min, owner: ${term.ownerEmail})`,
-          );
-
-          try {
-            await markTerminalSessionEnded(state.db, id);
-          } catch (err) {
-            logFailure("reaper", `failed to mark session ${id} ended in DB`, err);
-          }
-
-          removeTerminalState(id);
-
-          try {
-            await killTmuxSessionIfLast(
-              term.sessionName,
-              undefined,
-              term.backend,
-            );
-          } catch (err) {
-            if (term.sessionName) {
-              logFailure("reaper", `tmux kill-session error for ${id}`, err);
-            }
-          }
-
-          try {
-            term.proc.kill();
-            term.terminal.close();
-          } catch (err) {
-            logFailure("reaper", `cleanup error for ${id}`, err);
-          }
-        }
-      }
-    }
-  };
 
   const lifecycleTimers = [
     setInterval(cleanupClipboardImages, 15 * 60 * 1000),

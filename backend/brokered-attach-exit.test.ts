@@ -269,6 +269,7 @@ const ENV_KEYS = [
   "TMUX_SESSION_NAMESPACE",
   "DECKTERM_STARTUP_TMUX_TIMEOUT_MS",
   "TERMINAL_IDLE_TIMEOUT_MS",
+  "DECKTERM_ORPHAN_TTL_HOURS",
 ] as const;
 const previousEnv: Record<string, string | undefined> = {};
 for (const key of ENV_KEYS) previousEnv[key] = process.env[key];
@@ -360,6 +361,8 @@ beforeAll(async () => {
   // Read when the server loads: the idle reaper (run by hand in the last
   // block, never by its 5-minute timer here) treats 50 ms as idle.
   process.env.TERMINAL_IDLE_TIMEOUT_MS = "50";
+  // The same for the reaper of detached terminals: 72 ms.
+  process.env.DECKTERM_ORPHAN_TTL_HOURS = "0.00002";
 
   const seed = await initializeFoundationState({
     stateDir,
@@ -1274,6 +1277,7 @@ describe("with the web server started", () => {
   let server: { port?: number; stop: (force?: boolean) => unknown };
   let sigterm: ((signal: string) => void) | undefined;
   let cleanupIdleTerminals: (() => Promise<void>) | undefined;
+  let reapDetachedSessions: (() => Promise<void>) | undefined;
 
   beforeAll(async () => {
     const before = new Set(process.listeners("SIGTERM"));
@@ -1281,6 +1285,9 @@ describe("with the web server started", () => {
     globalThis.setInterval = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
       if (fn.name === "cleanupIdleTerminals") {
         cleanupIdleTerminals = fn as unknown as () => Promise<void>;
+      }
+      if (fn.name === "reapDetachedSessions") {
+        reapDetachedSessions = fn as unknown as () => Promise<void>;
       }
       return realSetInterval(fn, ms, ...rest);
     }) as typeof setInterval;
@@ -1353,6 +1360,101 @@ describe("with the web server started", () => {
     });
     return { ws, received };
   }
+
+  test("the idle timer: a refused stop leaves the row, the terminal and its page as they were and is tried again when due; the page is told only once the session has ended", async () => {
+    const { setSessionEndSeamsForTests } = await import("./server");
+    const vito = await openSession("vito", 63038);
+    const { ws, received } = await openSocket(vito.id, "vito-sub");
+    let clock = 0;
+    setSessionEndSeamsForTests({ now: () => clock });
+    killRefused.add(sessionName(vito.id));
+    try {
+      await Bun.sleep(150);
+      await cleanupIdleTerminals!();
+      expect(killsOf(vito.id)).toHaveLength(1);
+      await Bun.sleep(300);
+      expect(status(vito.id)).toBe("active");
+      expect(vito.attach.exited).toBe(false);
+      expect(ws.readyState).toBe(WebSocket.OPEN);
+      expect(received.text).not.toContain("idle_timeout");
+      expect(auditData(vito.id, "change_failed")).toEqual([
+        { by: "cleanup", detail: "still_running" },
+      ]);
+      const listed = await ask("vito-sub", "GET", "/api/terminals");
+      expect(listed.body.find((t: { id: string }) => t.id === vito.id)).toMatchObject({
+        endFailed: true,
+        status: "active",
+      });
+
+      // Not due yet, then due and refused again: no second audit row.
+      await cleanupIdleTerminals!();
+      expect(killsOf(vito.id)).toHaveLength(1);
+      clock = 60_000;
+      await cleanupIdleTerminals!();
+      expect(killsOf(vito.id)).toHaveLength(2);
+      expect(auditData(vito.id, "change_failed")).toHaveLength(1);
+
+      killRefused.delete(sessionName(vito.id));
+      clock = 6 * 60_000;
+      await cleanupIdleTerminals!();
+      expect(status(vito.id)).toBe("ended");
+      expect(await until(() => ws.readyState === WebSocket.CLOSED)).toBe(true);
+      expect(received.text).toContain('{"type":"idle_timeout"}');
+      expect(await until(() => vito.attach.exited)).toBe(true);
+      expect(attachSpawnsOf(vito.id)).toHaveLength(1);
+    } finally {
+      setSessionEndSeamsForTests();
+      ws.close();
+    }
+  }, 15_000);
+
+  test("the idle timer skips a terminal whose end is still running, and a person's own failed End is not one of its tries", async () => {
+    const wim = await openSession("wim", 63039);
+    const { ws } = await openSocket(wim.id, "wim-sub");
+    await Bun.sleep(150);
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(wim.id),
+    );
+    killRefused.add(sessionName(wim.id));
+    const end = ask("wim-sub", "DELETE", `/api/terminals/${wim.id}`);
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+    // The timer skips an id whose end is still running.
+    await cleanupIdleTerminals!();
+    expect(killsOf(wim.id)).toHaveLength(1);
+    for (const release of held.waiting.splice(0)) release();
+    expect((await end).status).toBe(503);
+    expect(auditData(wim.id, "change_failed")).toEqual([
+      { detail: "still_running", sessionOwnerId: wim.userId },
+    ]);
+    killRefused.delete(sessionName(wim.id));
+    expect((await ask("wim-sub", "DELETE", `/api/terminals/${wim.id}`)).status).toBe(200);
+    ws.close();
+  }, 15_000);
+
+  test("the timer for detached terminals: a refused stop keeps the row and the terminal, and the next due try ends them", async () => {
+    const { setSessionEndSeamsForTests } = await import("./server");
+    const xena = await openSession("xena", 63040);
+    let clock = 0;
+    setSessionEndSeamsForTests({ now: () => clock });
+    killRefused.add(sessionName(xena.id));
+    try {
+      await Bun.sleep(150);
+      expect(reapDetachedSessions).toBeDefined();
+      await reapDetachedSessions!();
+      expect(status(xena.id)).toBe("active");
+      expect(xena.attach.exited).toBe(false);
+      expect(auditData(xena.id, "change_failed")).toEqual([
+        { by: "reaper", detail: "still_running" },
+      ]);
+      killRefused.delete(sessionName(xena.id));
+      clock = 60_000;
+      await reapDetachedSessions!();
+      expect(status(xena.id)).toBe("ended");
+      expect(await until(() => xena.attach.exited)).toBe(true);
+    } finally {
+      setSessionEndSeamsForTests();
+    }
+  }, 15_000);
 
   /** Requests to resize or capture one session, in order. */
   const sizeAndScreen = (id: string, from: number) =>

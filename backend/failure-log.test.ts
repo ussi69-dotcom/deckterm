@@ -64,11 +64,8 @@ const FAILURE_MESSAGES: ReadonlyArray<[tag: string, text: string]> = [
   ["ws", "post-registration audit write failed for ${terminalId}"],
   ["tmux", "${scrollMessage.type} failed for ${terminalId}"],
   ["tmux", "scrollback ${direction} failed for ${terminalId}"],
-  ["cleanup", "tmux kill-session error for ${id}"],
-  ["cleanup", "cleanup failed for ${id}"],
-  ["reaper", "failed to mark session ${id} ended in DB"],
-  ["reaper", "tmux kill-session error for ${id}"],
-  ["reaper", "cleanup error for ${id}"],
+  ["cleanup", "could not end ${id} (${detail})"],
+  ["reaper", "could not end ${id} (${detail})"],
   ["tmux", "pipe pump failed"],
   ["operators", "blocked alert check failed"],
 ];
