@@ -418,24 +418,30 @@ function pauseOf(saved: any): HostPauseSpan | null {
  * The list of pauses. saved: as text() gave it, or null when there is none; throws when that
  * is no JSON. With the list goes since when it is complete: a time before that may have had
  * pauses that nobody wrote down. It is complete only from now on when it is begun now, when it
- * does not say since when, when an entry does not fit or contradicts itself, when two pauses of
- * one cause go on, of which the newest is kept, and when one goes on that was never in force:
- * whether it was is then not known.
+ * does not say since when, when an entry does not fit or contradicts itself, when a pause was not
+ * over as the next one of its cause began, of which the later one is kept, and when one goes on
+ * that was never in force: whether it was is then not known.
  */
 export function createHostPauses(saved: string | null, nowMs: number): HostPauses {
   const read: any = saved === null ? null : JSON.parse(saved);
   const entries: unknown[] = [read, read?.pauses].find(Array.isArray) ?? [];
   const fitting = entries.map(pauseOf).filter((pause) => pause !== null);
-  const isOpen = ({ endedMs }: HostPauseSpan) => endedMs === null;
-  /** The oldest first. */
-  let list = fitting.filter(
-    (pause, place) => !isOpen(pause) || !fitting.slice(place + 1).some((later) => isOpen(later) && later.by === pause.by),
-  );
+  /** When the next one of a cause began, seen from the newest one back. */
+  const nextAskedMs = new Map<PausedBy, number>();
+  /** The oldest first. Of one cause each was over when the next began, so only the newest can go on. */
+  let list = fitting
+    .toReversed()
+    .filter(({ by, askedMs, endedMs }) => {
+      const wasOver = (endedMs ?? Infinity) <= (nextAskedMs.get(by) ?? Infinity);
+      if (wasOver) nextAskedMs.set(by, askedMs);
+      return wasOver;
+    })
+    .reverse();
   const isWhole =
     isTime(read?.sinceMs) &&
     Array.isArray(read.pauses) &&
     list.length === entries.length &&
-    !list.some((pause) => isOpen(pause) && pause.stoppedMs === null);
+    !list.some(({ stoppedMs, endedMs }) => endedMs === null && stoppedMs === null);
   let sinceMs: number = isWhole ? read.sinceMs : nowMs;
 
   const goingOn = (by: PausedBy) => list.findLast((pause) => pause.by === by && pause.endedMs === null);

@@ -545,7 +545,7 @@ const readCounts = (kind: string, times: number) => ({
   longestMs: kind === "cards" ? null : 240,
   files: kind === "processes" ? 11 : null,
 });
-// Counted for a hundred minutes, with a pause of this page before.
+// Counted for a hundred minutes, with a pause of this page before the one that goes on.
 const exampleReads = (paused: Paused) => {
   const atMs = Date.now();
   const by = [...(paused.switchSinceMs === null ? [] : ["switch"]), ...(paused.file === "present" || paused.file === "unknown" ? ["file"] : [])];
@@ -560,7 +560,13 @@ const exampleReads = (paused: Paused) => {
       failingSinceMs: null, partly: false, lastAtMs: atMs - 3000, open: 0, ...readCounts(kind, 1200),
     })),
     cardReader: { pid: 4711, startedAtMs: atMs - 6_000_000, intervalMs: 5000, starts: 1 },
-    pauses: [{ by: "switch", askedMs: atMs - 3_000_000, stoppedMs: atMs - 2_999_000, endedMs: atMs - 2_400_000, endUnseen: false }],
+    pauses: [
+      ...by.map((cause) => {
+        const sinceMs = (cause === "file" ? paused.fileSinceMs : paused.switchSinceMs) ?? atMs;
+        return { by: cause, askedMs: sinceMs, stoppedMs: sinceMs, endedMs: null, endUnseen: false };
+      }),
+      { by: "switch", askedMs: atMs - 3_000_000, stoppedMs: atMs - 2_999_000, endedMs: atMs - 2_400_000, endUnseen: false },
+    ],
   };
 };
 // The whole minutes between two moments, all of them counted.

@@ -463,6 +463,33 @@ describe("the pauses", () => {
     expect(list.touching(now, now + DAY, now + DAY).pauses).toEqual([file]);
   });
 
+  test("one that goes on although a later one of its cause has ended is dropped, and the list is complete only from now on", () => {
+    const [open, closed] = [pause(T0, null), pause(T0 + 10 * MINUTE, T0 + 15 * MINUTE)];
+    const list = recalled(open, closed);
+    expect(list.newest(10, now)).toEqual([closed]);
+    expect([isCut(list, T0), isCut(list, now)]).toEqual([true, false]);
+    expect(list.touching(now, now + DAY, now + DAY).pauses).toEqual([]);
+    // Another cause may go on meanwhile.
+    const file = pause(T0, null, "file");
+    const both = recalled(file, closed);
+    expect([both.newest(10, now), isCut(both, T0)]).toEqual([[closed, file], false]);
+  });
+
+  test("two of one cause that ended and overlap, or stand in the wrong order: the later entry is kept, and the list is complete only from now on", () => {
+    const first = pause(T0, T0 + 10 * MINUTE);
+    for (const second of [pause(T0 + 10 * MINUTE - 1, T0 + 15 * MINUTE), pause(T0 - 5 * MINUTE, T0 - MINUTE)]) {
+      const list = recalled(first, second);
+      expect(list.newest(10, now)).toEqual([second]);
+      expect([isCut(list, T0 - 5 * MINUTE), isCut(list, now)]).toEqual([true, false]);
+      // What is kept has no contradiction left: a later start does not move the border again.
+      expect(createHostPauses(list.text(), now + DAY).touching(now, now + 1_000, now + DAY).cut).toBe(false);
+    }
+    // One that begins with the end of the one before does not overlap it.
+    const next = pause(T0 + 10 * MINUTE, T0 + 15 * MINUTE);
+    const whole = recalled(first, next);
+    expect([whole.newest(10, now), isCut(whole, T0)]).toEqual([[next, first], false]);
+  });
+
   test("one that goes on and was never in force leaves the time before now open; one that ended does not", () => {
     const asked = { ...pause(T0, null), stoppedMs: null };
     const list = recalled(asked);

@@ -7772,7 +7772,8 @@ describe("the details", () => {
           summaries: [told(), resting(BY_SWITCH)],
           quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })],
         };
-        const after = () => readsReply({ quietState: "on", paused: pausedAs(BY_SWITCH) });
+        const inForce = { by: "switch", askedMs: START_MS, stoppedMs: START_MS, endedMs: null, endUnseen: false };
+        const after = () => readsReply({ quietState: "on", paused: pausedAs(BY_SWITCH), pauses: [inForce] });
         const press = async (page) => {
           await page.click(page.one("quiet-button"));
           await page.click(page.one("confirm-pause"));
@@ -8068,7 +8069,7 @@ describe("the details", () => {
       test("how much may be missing goes by how often the server samples", async () => {
         for (const [intervalMs, words] of [
           [10_000, " None failed. It was not paused."],
-          [5000, " None failed. For 15 s of these 4 minutes nothing is known: no counts are kept for that time. It was not paused."],
+          [5000, " None failed. For 15 s of these 4 minutes the Monitor has no samples, so its counts can be incomplete. It was not paused."],
         ]) {
           const page = withReads({
             summaries: [told({ intervalMs })],
