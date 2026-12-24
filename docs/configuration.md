@@ -22,7 +22,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `ALLOWED_FILE_ROOTS` | the service account's home folder | Folders, separated by commas, that the Files, Git and search panels may use. |
 | `DECKTERM_ALLOW_ROOT_FILESYSTEM` | unset | `1` allows `/` itself in `ALLOWED_FILE_ROOTS`; otherwise it is refused. |
 | `TMUX_BACKEND` | unset (off) | `1` keeps every terminal in tmux, so sessions survive reconnects and restarts. The installer sets `1`. |
-| `TMUX_SESSION_NAMESPACE` | `p<PORT>` | Name part of DeckTerm's tmux socket and sessions; two instances must differ. |
+| `TMUX_SESSION_NAMESPACE` | `p<PORT>` | Name part of DeckTerm's tmux socket and sessions; two instances must differ. Sessions are found by this name: end them before changing it or `PORT`. |
 | `TMUX_REQUIRE_EXTERNAL_SERVER` | unset | `1`: never start the tmux server from the service; it must come from the optional tmux unit (`deploy/README.md`). |
 | `OPENCODE_WEB_MAX_TERMINALS` | `40` | Terminals on the whole server, for everyone together. |
 | `MAX_TERMINALS_PER_USER` | `10` | Terminals per person; never more than `OPENCODE_WEB_MAX_TERMINALS` (a higher value starts with a warning and the server-wide value applies). |

@@ -395,6 +395,11 @@ name of this DeckTerm but without any row is only counted in the log line.
   their access is taken away.
 - The look for left-behind sessions needs the ended row. The retention job deletes old ended rows together with their
   bindings, and a session whose row is gone is only counted, never stopped.
+- Under isolation a session's name carries `TMUX_SESSION_NAMESPACE`, which by default is made from `PORT`. After a
+  change of either on the same state folder a start asks for the session under the new name, finds none and ends the
+  row without a stop of the session that runs under the old name, and the look for left-behind sessions reads only
+  names of the new value. End the sessions before such a change; afterwards only a stop of the person's tmux server
+  or a reboot ends them.
 - When the root helper cannot tell whether a session is still there, a failed stop stays failed, also when the session
   was already gone.
 - The count of failed tries is kept in memory and forgotten at a restart. A closed tab's deadline is in its row, and

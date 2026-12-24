@@ -743,6 +743,10 @@ What does not survive:
 - A session ended as "mapping changed" is not given back. When the person's active link names the account
   the session ran as, the look for such sessions at a start stops it. Otherwise it keeps running,
   unreachable, in that account until a stop of that account's tmux server or a reboot.
+- A session started before `PORT` or `TMUX_SESSION_NAMESPACE` was changed. Its name carries the earlier
+  value. A start asks for it under the new name, finds none and ends the row, and the look for sessions
+  left behind reads only names of the new value. The session keeps running, unreachable, in that account
+  until a stop of that account's tmux server or a reboot. End the sessions before such a change.
 
 Accepted limits: inside their own unit a person can replace their own tmux server or rename their
 own sessions. What that server says is the person's own word and decides only that person's own
