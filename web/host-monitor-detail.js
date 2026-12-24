@@ -60,7 +60,11 @@
 //       sync: the group whose charts share one cursor. It is the details' own and has to
 //         replace the syncKey that data.chartInput() gives, which is the other charts'.
 //       state: "drawn", or without a line "loading", "failed" or "nothing"; text says so in
-//         words, "" when drawn.
+//         words, "" when drawn. For "nothing" text is one of three: nothing was recorded, the
+//         time is older than the history is kept, or nothing was recorded in the part of it
+//         that is still kept. When every chart is "nothing", empty says it for all of them.
+//         A chart that is drawn from later than asked for, as what is older is no longer kept,
+//         has that in the notes.
 //       stale: "", or that the answer behind the chart is an older one and until when it
 //         reaches: the newest request failed, or the run ended and the answer until its end
 //         is not here yet. The older answer stays drawn. The notes say it where there are
@@ -138,7 +142,8 @@
 //   lastHeld: { ids, atMs }, who held the card in the last list of holders that had somebody
 //     on it, and the time of that list; null when there was none since the page opened. The
 //     runs can be older than that: until they have the end of each of these holders, the
-//     newest run that ended on the card is not its last release.
+//     newest run that ended on the card is not its last release. An answer that was cut and
+//     lacks one of them may never have it: that is no wait, and no release is told then.
 //   history, spansIgnored: see above.
 //   -> { index, head, sections }
 //   head: { title, name, mark, token, state, text, note }. name: its model or "".
@@ -151,7 +156,8 @@
 //     "time": only with a history, and only when "release" has its row or waits for the
 //       record of the newest release, which both then say; else the empty line of "release"
 //       says why it is not there. Its facts "busy", "mem", "power" and "temp" are the server's
-//       mean and highest value since that release, with how much was read as detail.
+//       mean and highest value since that release, with how much was read as detail. Answered
+//       in quarters of an hour they can begin a little before it, which a note then says.
 //     "margins": the facts "temp", "power" and "mem", each with its distance as detail.
 //     "runs": at most ten rows, the newest first, and the link to all of them.
 
@@ -497,10 +503,15 @@
   const NO_CHARTS_OF_RECORD = "There are no charts: all there is of this run is its record.";
   const NOTHING_TO_DRAW = "There are no charts: neither its cards nor its engine's port are known.";
   const NOTHING_RECORDED = "Nothing was recorded in that time.";
+  const NO_LONGER_KEPT = "This time is older than the history is kept.";
+  const nothingFrom = (when) => `Nothing was recorded from ${when} on, and what is older is no longer kept.`;
+  const drawnFrom = (when) => `The charts of this time are drawn from ${when} on: what is older is no longer kept.`;
   const IN_QUARTERS =
     "The charts of this time are drawn in averages over quarters of an hour, because its beginning is older than the minutes are kept.";
   const WHOLE_STEPS =
     "The steps of these charts are whole minutes, or whole quarters of an hour: the first and the last can reach beyond the run.";
+  const BEFORE_RELEASE =
+    "The first step of these charts, and the highest values, can include up to a quarter of an hour from before the release.";
   const ONLY_30_DAYS = "Only the last 30 days are drawn: the history is kept no longer.";
   const NOT_BEGUN = "The first whole minute since then has not begun yet.";
   const FOUND_GONE = "Nobody saw the release itself: this counts from when the run was found gone.";
@@ -550,7 +561,18 @@
     return `${why} These reach until ${clock(last.answer.toS)}.`;
   }
 
-  function chartState(last, keys) {
+  // How much of the time that was asked for the server still keeps: "all", "part" or "none".
+  // It cuts a span at the first quarter of an hour that it keeps. One that begins where it was
+  // asked for is not cut, also when it is empty because none of it was over yet; and up to
+  // one step is only how the steps lie.
+  function keptOf({ ask, answered, answer }) {
+    const { fromS, toS } = answered ?? ask;
+    const laterS = answer.fromS - fromS;
+    if (laterS > 0 && answer.fromS >= Math.min(answer.toS, toS)) return "none";
+    return laterS > answer.stepS ? "part" : "all";
+  }
+
+  function chartState(last, keys, clock) {
     const answer = last?.answer ?? null;
     if (answer === null) {
       return last?.failed
@@ -558,7 +580,10 @@
         : { state: "loading", text: "Loading", history: null };
     }
     const some = keys.some((key) => (lineIn(answer, key)?.avg ?? []).some((value) => known(value) !== null));
-    return some ? { state: "drawn", text: "", history: answer } : { state: "nothing", text: NOTHING_RECORDED, history: null };
+    const kept = keptOf(last);
+    if (some && kept !== "none") return { state: "drawn", text: "", history: answer };
+    const text = { all: NOTHING_RECORDED, part: nothingFrom(clock(answer.fromS)), none: NO_LONGER_KEPT }[kept];
+    return { state: "nothing", text, history: null };
   }
 
   // Limits are not recorded: whenever the figures are from, it is the one of now. cards: all of
@@ -579,7 +604,7 @@
     const last = history.get(ask.id);
     return {
       id, ask: ask.id, series, title: panel.title, sentence: sentence ?? panel.sentence, sync: SYNC_KEY, keys, mode: "cards",
-      ...chartState(last, keys),
+      ...chartState(last, keys, clock),
       stale: staleText(last, ask, clock),
       summary, runs, limits: limitsNow(panel, summary, cards),
     };
@@ -594,22 +619,32 @@
   // The section once it is known what is asked. span: as askOf() takes it. old: what is said
   // of a server that ignores spans. factsOf(): the facts beside the charts. notes: what is to
   // be said whatever the answers are. ofSteps: what is to be said of the steps of lines.
-  function askedSection(heading, { asks, charts, span, history, spansIgnored, old, factsOf = () => [], notes = [], ofSteps = [] }) {
-    const answers = asks.map(({ id }) => history.get(id)?.answer).filter(Boolean);
+  // clock: clockOf().
+  function askedSection(heading, { asks, charts, span, history, spansIgnored, old, clock, factsOf = () => [], notes = [], ofSteps = [] }) {
+    const cameBack = asks.map(({ id }) => history.get(id)).filter((last) => last?.answer);
+    const answers = cameBack.map(({ answer }) => answer);
     if (spansIgnored || answers.some(ignoresSpans)) return timeSection(heading, { empty: old });
     const stale = [...new Set(charts.map((chart) => chart.stale).filter(Boolean))];
-    const always = [...notes, ...(asks.some(({ fromS }) => fromS > span.fromS) ? [ONLY_30_DAYS] : [])];
+    // Where the server kept less than was asked for, that is said instead of the 30 days.
+    const only30Days = asks.some(({ fromS }) => fromS > span.fromS) && cameBack.every((last) => keptOf(last) === "all");
+    const always = [...notes, ...(only30Days ? [ONLY_30_DAYS] : [])];
     const partsOf = (facts, told) => (facts.length + told.length > 0 ? [part("", facts, told)] : []);
     if (charts.every(({ state }) => state === "nothing")) {
-      return timeSection(heading, { empty: NOTHING_RECORDED, parts: partsOf([], [...stale, ...always]), asks });
+      const texts = charts.map(({ text }) => text);
+      const cut = texts.includes(NO_LONGER_KEPT) ? NO_LONGER_KEPT : texts.find((text) => text !== NOTHING_RECORDED);
+      return timeSection(heading, { empty: cut ?? NOTHING_RECORDED, parts: partsOf([], [...stale, ...always]), asks });
     }
     const facts = factsOf();
+    // A chart without a line says it of itself.
+    const drawn = charts.filter(({ state }) => state === "drawn").map(({ ask }) => history.get(ask));
+    const partFromS = drawn.filter((last) => keptOf(last) === "part").map(({ answer }) => answer.fromS);
     const told = [
       // Each chart says it of itself.
       ...(facts.length > 0 ? stale : []),
       ...always,
+      ...(partFromS.length > 0 ? [drawnFrom(clock(Math.max(...partFromS)))] : []),
       ...(answers.some(({ stepS }) => stepS === QUARTER_S) ? [IN_QUARTERS] : []),
-      ...(charts.some(({ state }) => state === "drawn") ? ofSteps : []),
+      ...(drawn.length > 0 ? ofSteps : []),
     ];
     return timeSection(heading, { parts: partsOf(facts, told), asks, charts });
   }
@@ -640,7 +675,7 @@
     const charts = drawn.map((chart, place) => chartOf(chart, keys[chart.series], asks[place], { cards, summary: shown, runs, history, clock }));
     const left = run.cards.length - cards.length;
     const notes = left > 0 ? [`${left} of its ${run.cards.length} cards ${left === 1 ? "is" : "are"} not drawn: a chart has at most ${cards.length}.`] : [];
-    return askedSection(heading, { asks, charts, span, history, spansIgnored, old: NO_CHARTS, notes, ofSteps: [WHOLE_STEPS] });
+    return askedSection(heading, { asks, charts, span, history, spansIgnored, old: NO_CHARTS, clock, notes, ofSteps: [WHOLE_STEPS] });
   }
 
   // "9 of 13 min" when less than 90 % of the time was read, else "": by the rule for what
@@ -674,10 +709,13 @@
     const clock = clockOf(drawn, summary);
     const charts = CARD_CHARTS.map((chart) => chartOf(chart, keys[chart.series], ask, { cards: [index], summary: own, runs: null, history, clock }));
     const answer = history.get(ask.id)?.answer ?? null;
+    // The step that the time begins inside of is there as a whole, and counts for the highest.
+    const early = answer?.stepS === QUARTER_S && Math.floor(answer.fromS / QUARTER_S) * QUARTER_S < run.endedAtS;
     return askedSection(heading, {
-      asks: [ask], charts, span, history, spansIgnored, old: NO_FIGURES_SINCE,
+      asks: [ask], charts, span, history, spansIgnored, old: NO_FIGURES_SINCE, clock,
       factsOf: () => (answer === null ? [] : charts.map((chart) => figuresFact(chart, answer))),
       notes: run.endedUnseen ? [FOUND_GONE] : [],
+      ofSteps: early ? [BEFORE_RELEASE] : [],
     });
   }
 
@@ -823,12 +861,19 @@
   // ended before the last list that had its holder; an end from before that list is of an
   // earlier run with the same id. Whoever is not in the answer and was last seen before it
   // begins had ended by then. lastHeld: as cardDetail() takes it.
-  function knowsRelease(runs, lastHeld) {
-    if (lastHeld === null) return true;
+  // "known", "waits", or "left-out": a cut answer lacks one of them, and as it lacks the runs
+  // that ended first, the next answers can lack it too. One that is there without an end is
+  // waited for all the same.
+  function lastEnds(runs, lastHeld) {
+    if (lastHeld === null) return "known";
     // The runs have whole seconds.
     const atS = Math.floor((known(lastHeld.atMs) ?? 0) / 1000);
-    const hasEnd = (id) => runsIn(runs).some((run) => run.id === id && known(run.endedAtS) !== null && run.endedAtS >= atS);
-    return atS < runs.fromS || lastHeld.ids.every(hasEnd);
+    if (atS < runs.fromS) return "known";
+    const goesOn = ({ endedAtS }) => known(endedAtS) === null;
+    const found = lastHeld.ids.map((id) => runsIn(runs).filter((run) => run.id === id && (goesOn(run) || run.endedAtS >= atS)));
+    if (found.every((own) => own.some((run) => !goesOn(run)))) return "known";
+    const open = found.some((own) => own.length > 0 && own.every(goesOn));
+    return runs.truncated && !open ? "left-out" : "waits";
   }
 
   // The card was released when a run on it ended and no other run held it then. While none
@@ -845,7 +890,10 @@
     if (last && known(last.endedAtS) === null) {
       return none(`${NOT_NOW}: a run that held this card has no end yet, and when it let the card go is not told.`);
     }
-    if (!knowsRelease(runs, lastHeld)) return none(WAITS_FOR_RELEASE, true);
+    const ends = lastEnds(runs, lastHeld);
+    if (ends === "waits") return none(WAITS_FOR_RELEASE, true);
+    // Any other run that ended on this card can be an older one.
+    if (ends === "left-out") return none(NONE_ANSWERED);
     // The runs that ended first are the ones a cut answer lacks.
     if (!last) return none(runs.truncated ? NONE_ANSWERED : "No release in this range");
     return { empty: "", run: last, drawn: rangeOf(runs, range), waits: false };

@@ -862,6 +862,8 @@ describe("figures over time", () => {
   const NOTHING = "Nothing was recorded in that time.";
   const QUARTERS = "The charts of this time are drawn in averages over quarters of an hour, because its beginning is older than the minutes are kept.";
   const STEPS = "The steps of these charts are whole minutes, or whole quarters of an hour: the first and the last can reach beyond the run.";
+  const TOO_OLD = "This time is older than the history is kept.";
+  const BEFORE_RELEASE = "The first step of these charts, and the highest values, can include up to a quarter of an hour from before the release.";
   const FAILED_UNTIL = "The newest figures could not be read. Trying again. These reach until";
   const WAITING_UNTIL = "The newest figures are not here yet. These reach until";
   const card = (index, overrides = {}) => ({
@@ -1104,6 +1106,59 @@ describe("figures over time", () => {
       expect(answered(over(run({ cards: [0, 1] })), (ask) => answerTo(ask, { "gpu.0.util": null, "gpu.1.util": 0 })).charts[0].state).toBe("drawn");
     });
 
+    describe("where the server no longer keeps all of the time", () => {
+      const nulls = (ask) => Object.fromEntries(ask.keys.map((key) => [key, null]));
+      // Both ends at the first quarter that is kept, and no step.
+      const gone = (ask) => answerTo(ask, {}, { t: [], stepS: 900, fromS: at(14, 45), toS: at(14, 45), series: ask.keys.map((key) => ({ key, avg: [], figures: null })) });
+      const long = (overrides = {}) => run({ firstSeenS: at(13, 0), ...overrides });
+      const from = (fromS, values = () => ({})) => (ask) => answerTo(ask, values(ask), { t: [fromS, fromS + 900], stepS: 900, fromS });
+
+      test("a time that is older than what is kept: that is said, not that nothing was recorded", () => {
+        const dueLater = ([ask], make) => [1, 60_000].map((nowMs) => askDue(ask, sent(ask, { answer: make(ask) }), { nowMs, intervalMs: 5000 }));
+        for (const make of [gone, (ask) => answerTo(ask, nulls(ask), { stepS: 900, fromS: ask.toS, toS: ask.toS + 900 })]) {
+          const over30Days = run({ firstSeenS: TO_S - 40 * DAY_S });
+          for (const own of [run(), over30Days]) {
+            const section = answered(over(own), make);
+            expect(section).toMatchObject({ empty: TOO_OLD, parts: [], charts: [] });
+            // Of a run that ended it is not asked again.
+            expect(dueLater(section.asks, make)).toEqual([false, false]);
+          }
+          const open = answered(over(run(going)), make);
+          expect([open.empty, open.asks.length]).toEqual([TOO_OLD, 4]);
+          expect(dueLater(open.asks, make)).toEqual([false, true]);
+        }
+        // One chart only: it says so itself.
+        const { empty, charts } = answered(over(run({ enginePort: 8000 })), (ask, place) => (place === 4 ? gone(ask) : answerTo(ask)));
+        expect([empty, charts[4].state, charts[4].text, charts[4].history]).toEqual(["", "nothing", TOO_OLD, null]);
+      });
+
+      test("a time whose beginning is no longer kept: from when on it is drawn", () => {
+        const drawnFrom = (when) => `The charts of this time are drawn from ${when} on: what is older is no longer kept.`;
+        const section = answered(over(long()), from(at(13, 30)));
+        expect([section.empty, notesOf(section)]).toEqual(["", [drawnFrom("13:30:00"), QUARTERS, STEPS]]);
+        // With the day in a longer range, as every time of the page.
+        expect(notesOf(answered(over(long(), { range: { ...RANGE, rangeS: DAY_S } }), from(at(13, 30))))[0]).toBe(drawnFrom("3 Feb, 13:30"));
+        // Up to one step is only how the steps lie.
+        expect(notesOf(answered(over(long()), from(at(13, 15))))).toEqual([QUARTERS, STEPS]);
+        // It is less than the last 30 days, which are then not named.
+        expect(notesOf(answered(over(long({ firstSeenS: TO_S - 40 * DAY_S })), from(at(14, 0))))).toEqual([drawnFrom("14:00:00"), QUARTERS, STEPS]);
+      });
+
+      test("nothing in the part that is still kept says nothing of the part before it", () => {
+        const NOTHING_FROM = "Nothing was recorded from 13:30:00 on, and what is older is no longer kept.";
+        expect(answered(over(long()), from(at(13, 30), nulls))).toMatchObject({ empty: NOTHING_FROM, parts: [], charts: [] });
+        const { charts } = answered(over(long({ enginePort: 8000 })), (ask, place) => (place === 4 ? from(at(13, 30), nulls)(ask) : answerTo(ask)));
+        expect(charts.map(({ text }) => text)).toEqual(["", "", "", "", NOTHING_FROM]);
+      });
+
+      test("an answer for all of the time without a value says that nothing was recorded", () => {
+        expect(answered(over(long()), (ask) => answerTo(ask, nulls(ask))).empty).toBe(NOTHING);
+        expect(answered(over(long()), from(at(13, 15), nulls)).empty).toBe(NOTHING);
+        // Empty because none of it was over yet: that is no time from long ago.
+        expect(answered(over(run(going)), (ask) => answerTo(ask, nulls(ask), { t: [], toS: ask.fromS })).empty).toBe(NOTHING);
+      });
+    });
+
     test("a limit is the one set now, and of the run's own cards", () => {
       const limits = (gpus, cards) => Object.fromEntries(over(run({ cards, enginePort: 8000 }), { now: summary({ gpus }) })(new Map()).charts.map((chart) => [chart.id, chart.limits]));
       const other = card(1, { powerLimitW: 250 });
@@ -1222,10 +1277,20 @@ describe("figures over time", () => {
       expect(answered(since(usual), (ask) => without(answerTo(ask)))).toMatchObject({
         empty: "Its figures since then are not here yet: the server answers history only up to now.", parts: [], asks: [], charts: [],
       });
-      expect(notesOf(answered(since(usual), (ask) => answerTo(ask, {}, { stepS: 900 })))).toEqual([QUARTERS]);
+      expect(notesOf(answered(since(usual), (ask) => answerTo(ask, {}, { stepS: 900 })))).toEqual([QUARTERS, BEFORE_RELEASE]);
       const nothing = answered(since(usual), (ask) => answerTo(ask, Object.fromEntries(ask.keys.map((key) => [key, null]))));
       expect(nothing).toMatchObject({ empty: NOTHING, parts: [], charts: [] });
       expect(nothing.asks.length).toBe(1);
+    });
+
+    test("in quarters of an hour the first step can begin before the release, which is said only then", () => {
+      const said = (own, stepS) => notesOf(answered(since(answer([released(own)])), (ask) => answerTo(ask, {}, { stepS })));
+      expect(said({}, 900)).toEqual([QUARTERS, BEFORE_RELEASE]);
+      expect(said({}, 60)).toEqual([]);
+      // Asked from the beginning of a quarter on: no step has anything from before the release.
+      for (const endedAtS of [at(14, 15), at(14, 14, 30)]) {
+        expect(said({ firstSeenS: at(14, 5), lastSeenS: at(14, 14, 20), endedAtS }, 900)).toEqual([QUARTERS]);
+      }
     });
 
     test("held now, or no release that is known: no such section, and the one before says why", () => {
@@ -1310,6 +1375,35 @@ describe("figures over time", () => {
         const { release, time } = shown(answer([released(), newer(), newer({ id: "c:beside" })]), both);
         expect(release.rows.length).toBe(1);
         expect(time.asks[0].fromS).toBe(at(14, 28));
+      });
+
+      describe("in an answer that was cut", () => {
+        const LEFT_OUT = "None among the runs that were answered; the server left some out.";
+        const cut = (...runs) => answer(runs, { truncated: true });
+        const told = (runs, held) => {
+          const { release, time } = shown(runs, held);
+          return [release.empty, release.rows.length, time?.empty, time?.asks.length];
+        };
+
+        test("a holder that is not in it is not waited for, and no older run is its release", () => {
+          const held = lastHeld(at(14, 27), "c:new");
+          for (const runs of [cut(released()), cut()]) expect(told(runs, held)).toEqual([LEFT_OUT, 0, undefined, undefined]);
+          // The run with its id ended before that list: it is an earlier one.
+          expect(told(cut(released()), lastHeld(at(14, 27), "c:one"))).toEqual([LEFT_OUT, 0, undefined, undefined]);
+          // One of two is missing.
+          expect(told(cut(released(), newer()), lastHeld(at(14, 27), "c:new", "c:beside"))).toEqual([LEFT_OUT, 0, undefined, undefined]);
+          // The same answer without a cut can still get it.
+          for (const runs of [usual, answer([])]) expect(told(runs, held)).toEqual([WAITS, 0, WAITS, 0]);
+        });
+
+        test("a holder that is in it without an end is waited for", () => {
+          // The lists can know of a card of a run before the runs do.
+          const open = newer({ ...going, cards: [0] });
+          expect(told(cut(released(), open), lastHeld(at(14, 27), "c:new"))).toEqual([WAITS, 0, WAITS, 0]);
+          expect(told(cut(released(), open), lastHeld(at(14, 27), "c:new", "c:beside"))).toEqual([WAITS, 0, WAITS, 0]);
+          // Once its end is there, it counts from it.
+          expect(shown(cut(released(), newer()), lastHeld(at(14, 27), "c:new")).time.asks[0].fromS).toBe(at(14, 28));
+        });
       });
 
       test("a holder that was seen last before the runs' answer begins had ended by then", () => {
