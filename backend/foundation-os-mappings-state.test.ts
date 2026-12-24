@@ -259,6 +259,31 @@ test("account lookup: a failed getent group is 'could not be checked', for the r
   }
 });
 
+test("account lookup: an answer of more than one line is unreadable, so 'could not be checked'", async () => {
+  const twoAccounts = await withPrograms(
+    { getent: `${PASSWD_LINE}; ${PASSWD_LINE}`, id: "echo 61002" },
+    () => answerOf(() => gatherOsAccountFacts("dkacct", [])),
+  );
+  expect(["passwd", twoAccounts]).toEqual(["passwd", "unchecked"]);
+  const twoGroups = await withPrograms(
+    { getent: 'echo "$2:x:61009:"; echo "$2:x:61010:"' },
+    () => answerOf(() => resolveEligibilityPolicy({ DECKTERM_OS_USERS_GROUP: "dkgroup" })),
+  );
+  expect(["group", twoGroups]).toEqual(["group", "unchecked"]);
+  const twoIdLines = await withPrograms(
+    { getent: PASSWD_LINE, id: "echo 61002; echo 61009" },
+    () => answerOf(() => gatherOsAccountFacts("dkacct", [])),
+  );
+  expect(["id", twoIdLines]).toEqual(["id", "unchecked"]);
+});
+
+test("account lookup: exit 2 with nothing but spaces and line ends is still 'not there'", async () => {
+  const gone = await withPrograms({ getent: "echo ' '; echo; exit 2" }, () =>
+    gatherOsAccountFacts("dkacct", []),
+  );
+  expect(gone.exists).toBe(false);
+});
+
 test("account lookup: exit 2 without output is 'not there', and a clean answer is 'there'", async () => {
   const gone = await withPrograms({ getent: "exit 2", id: "exit 1" }, () => [
     gatherOsAccountFacts("dkacct", []).exists,

@@ -127,12 +127,15 @@ export function evaluateOsAccountEligibility(
  * What counts as which answer (getent of glibc 2.39 and id of coreutils 9.4,
  * their manual pages and a trial with names that do not exist):
  * - `getent passwd|group <name>` exits 0 and prints the entry when it is
- *   there, and exits 2 without output when the key was not found. 1 (missing
+ *   there, and exits 2 without output when the key was not found (spaces and
+ *   line ends alone count as no output). 1 (missing
  *   arguments or unknown database) and 3 (no enumeration) say nothing about
  *   the account.
  * - `id -G <name>` exits 0 and prints the group ids. It exits 1 for a name
  *   that does not exist and for every other error alike, so its failure never
  *   means "no groups"; it is asked only after getent found the account.
+ * - Each of the three prints exactly one line; an answer of several lines is
+ *   not an entry.
  * - Everything else could not be checked: a program that could not be
  *   started, was ended by a signal or by the time limit, exited with another
  *   status or printed something that is not an entry.
@@ -232,6 +235,13 @@ function runLookup(
 
 const NUMERIC_ID = /^\d+$/;
 
+/** The one line a lookup that worked prints, or null when it printed none or
+ *  several. */
+function onlyLine(stdout: string): string | null {
+  const line = stdout.replace(/\n$/, "");
+  return line.trim() === "" || line.includes("\n") ? null : line.trim();
+}
+
 /** One entry of a getent database, split at its colons; null when getent says
  *  that the key is not there. */
 function getentEntry(
@@ -244,8 +254,9 @@ function getentEntry(
   const { status, stdout, unchecked } = runLookup("getent", [database, key]);
   if (status === 2 && stdout.trim() === "") return null;
   if (status !== 0) throw unchecked(`exit status ${status}`);
-  const parts = stdout.trim().split(":");
+  const parts = onlyLine(stdout)?.split(":");
   if (
+    !parts ||
     parts.length < fields ||
     numeric.some((index) => !NUMERIC_ID.test(parts[index]!))
   ) {
@@ -293,8 +304,8 @@ function memberGroupGids(username: string, primaryGid: number): number[] {
   // `id -G` prints all group ids (primary + supplementary) space-separated.
   const { status, stdout, unchecked } = runLookup("id", ["-G", username]);
   if (status !== 0) throw unchecked(`exit status ${status}`);
-  const tokens = stdout.trim().split(/\s+/);
-  if (tokens.some((token) => !NUMERIC_ID.test(token))) {
+  const tokens = onlyLine(stdout)?.split(/\s+/);
+  if (!tokens || tokens.some((token) => !NUMERIC_ID.test(token))) {
     throw unchecked("unreadable output");
   }
   return [...new Set([primaryGid, ...tokens.map(Number)])];
