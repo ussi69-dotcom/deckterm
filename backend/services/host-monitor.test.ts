@@ -1390,12 +1390,14 @@ describe("the engines' own figures", () => {
     expect(h.summary().engines).toBeNull();
     const again = h.monitor.setQuiet(true);
     end.ok();
-    expect((await again).quietState).toBe("on");
+    // The reader has ended, and the abandoned request has not let go yet.
+    expect((await again).quietState).toBe("stopping");
     await h.deliver(holder("c:a", 8000));
     h.clock.advance(600_000);
     // An answer that comes after all is not taken.
     h.requests[0]!.answer();
     await settle();
+    expect(h.summary().quietState).toBe("on");
     expect(h.summary().engines).toBeNull();
     expect(h.requests).toHaveLength(1);
     expect(h.monitor.history(["engine.8000.running"], 3600).series[0]!.avg.every((value) => value === null)).toBe(true);
@@ -4618,7 +4620,7 @@ describe("what the monitor reads", () => {
     await h.monitor.stop();
   });
 
-  test("a read that the pause ends is still open until it comes back; the state does not wait for it", async () => {
+  test("a read that the pause ends is still open until it comes back, and only then is the pause in force", async () => {
     const fake = fakeProvider();
     let release: (page: null) => void = () => {};
     const h = counting(() => ({
@@ -4633,13 +4635,61 @@ describe("what the monitor reads", () => {
     expect(h.one("engines")).toMatchObject({ state: "reading", open: 1, times: 0 });
     // Without a pause nothing is waited for.
     expect(h.monitor.reads().paused.stillOpen).toEqual([]);
-    expect(await h.monitor.setQuiet(true)).toMatchObject({ quietState: "on" });
+    // The request is answered when the reader has ended, and says that something is still open.
+    expect(await h.monitor.setQuiet(true)).toMatchObject({ requested: true, saved: true, quiet: true, quietState: "stopping" });
+    expect(fake.calls).toEqual(["start", "stop"]);
     expect(h.monitor.reads().paused.stillOpen).toEqual(["engines"]);
     expect(h.summary().paused.stillOpen).toEqual(["engines"]);
+    expect([h.monitor.reads().quietState, h.summary().quietState]).toEqual(["stopping", "stopping"]);
+    expect(h.monitor.reads().pauses).toMatchObject([{ askedMs: T0, stoppedMs: null, endedMs: null }]);
+    h.clock.advance(1_500);
     release(null);
     await turn();
     expect(h.monitor.reads().paused.stillOpen).toEqual([]);
+    expect([h.monitor.reads().quietState, h.summary().quietState]).toEqual(["on", "on"]);
+    expect(h.monitor.reads().pauses).toMatchObject([{ askedMs: T0, stoppedMs: T0 + 1_500, endedMs: null }]);
     expect(h.one("engines")).toMatchObject({ state: "paused", open: 0, times: 1, failures: 0 });
+    await h.monitor.stop();
+  });
+
+  test("the pause is in force with the last of all reads that it ends, also one that was given up; no other read counts", async () => {
+    const h = counting(() => ({ gpuProvider: fakeProvider().provider }));
+    await h.monitor.start();
+    const other = h.ledger.begin("groups");
+    const ended = (["card-list", "processes", "engines", "records"] as const).map((kind) => h.ledger.begin(kind));
+    ended[1]!.gaveUp();
+    await h.monitor.setQuiet(true);
+    for (const read of ended) {
+      expect(h.monitor.reads()).toMatchObject({ quietState: "stopping", pauses: [{ stoppedMs: null }] });
+      h.clock.advance(100);
+      read.end("part");
+    }
+    expect(h.monitor.reads()).toMatchObject({ quietState: "on", pauses: [{ askedMs: T0, stoppedMs: T0 + 400 }] });
+    other.end("whole");
+    await h.monitor.setQuiet(false);
+
+    // Over before the read came back: that pause was never in force.
+    const late = h.ledger.begin("processes");
+    await h.monitor.setQuiet(true);
+    h.clock.advance(100);
+    await h.monitor.setQuiet(false);
+    late.end("whole");
+    expect(h.monitor.reads().quietState).toBe("off");
+    expect(h.monitor.reads().pauses[0]).toMatchObject({ askedMs: T0 + 400, stoppedMs: null, endedMs: T0 + 500 });
+    await h.monitor.stop();
+  });
+
+  test("the example has no card reader, and a real one whose number is not known keeps its start", async () => {
+    const example = counting(() => ({ mode: "synthetic", gpuProvider: undefined }));
+    await example.monitor.start();
+    expect(example.monitor.reads().example).toBe(true);
+    expect(example.monitor.reads().cardReader).toBeNull();
+    await example.monitor.stop();
+    const h = counting(() => ({ gpuProvider: fakeProvider().provider }));
+    await h.monitor.start();
+    h.clock.advance(INTERVAL);
+    h.ledger.readerStarted(null);
+    expect(h.monitor.reads().cardReader).toEqual({ pid: null, startedAtMs: T0 + INTERVAL, intervalMs: INTERVAL, starts: 1 });
     await h.monitor.stop();
   });
 
@@ -4752,7 +4802,8 @@ describe("what the monitor reads", () => {
         expect([kind, Object.values(figures)]).toEqual([kind, [null, null, null, null, null]]);
       }
       // The counts of now begin with the start, those of before are still in the history.
-      expect(h.monitor.reads()).toMatchObject({ sinceMs: T0 + 40 * MINUTE, cardReader: { starts: 1 } });
+      expect(h.monitor.reads()).toMatchObject({ sinceMs: T0 + 40 * MINUTE, cardReader: null });
+      expect(h.ledger.reader().starts).toBe(1);
       expect(by(h.monitor.readsWindow(S0, S0 + 1_800)).server!.times).toBe(360);
       await h.monitor.stop();
     });
@@ -4927,6 +4978,49 @@ describe("what the monitor reads", () => {
       expect(h.summary()).toMatchObject({ quiet: true, quietSinceMs: T0 });
       expect(h.monitor.reads().pauses).toHaveLength(1);
       await h.monitor.stop();
+    });
+
+    /** Does the answer for this time say that there may have been more pauses? */
+    const isCut = ({ monitor }: Pick<ReturnType<typeof setup>, "monitor">, fromS: number, toS: number) =>
+      monitor.readsWindow(S0 + fromS, S0 + toS)!.pausesCut;
+
+    test("of a time before the first start with a list nobody says that there was no pause, and later starts keep that border", async () => {
+      const first = await startAt(2 * MINUTE);
+      expect([isCut(first, 0, 60), isCut(first, 119, 180), isCut(first, 120, 180)]).toEqual([true, true, false]);
+      await first.monitor.stop();
+      const second = await startAt(10 * MINUTE);
+      expect([isCut(second, 0, 60), isCut(second, 119, 180), isCut(second, 120, 180)]).toEqual([true, true, false]);
+      await second.monitor.stop();
+    });
+
+    test("nor of the time before that start when the switch was on already", async () => {
+      withFile((store) => store.writeState("quietSinceMs", String(T0)));
+      const h = await startAt(2 * MINUTE);
+      expect(h.monitor.readsWindow(S0, S0 + 60)).toMatchObject({
+        pauses: [{ askedMs: T0, stoppedMs: T0 + 2 * MINUTE, endedMs: null }],
+        pausesCut: true,
+      });
+      expect(isCut(h, 120, 180)).toBe(false);
+      await h.monitor.stop();
+    });
+
+    test("a list that had to be begun again, or that is kept in memory only, is complete only from then on", async () => {
+      withFile((store) => store.writeState("pauses", "{broken"));
+      const again = await startAt(MINUTE);
+      expect([isCut(again, 0, 60), isCut(again, 60, 120)]).toEqual([true, false]);
+      await again.monitor.stop();
+      // It was written down at once, though nothing was paused.
+      const next = await startAt(5 * MINUTE);
+      expect([isCut(next, 0, 60), isCut(next, 60, 120)]).toEqual([true, false]);
+      expect(next.failures).toEqual([]);
+      await next.monitor.stop();
+
+      const dir = join(stateDir, "unusable");
+      mkdirSync(dir);
+      writeFileSync(join(dir, HOST_MONITOR_FILE), "not a database, ".repeat(400));
+      const inMemory = await startAt(MINUTE, { stateDir: dir });
+      expect([isCut(inMemory, 0, 60), isCut(inMemory, 60, 120)]).toEqual([true, false]);
+      await inMemory.monitor.stop();
     });
 
     test("the newest ten are told with the counts of now, the newest first, and all of them in a window", async () => {
@@ -5267,7 +5361,7 @@ describe("what the monitor reads", () => {
 
 test("a request for the counts has no times at all, or both of a span of up to 30 days", () => {
   const FROM_S = T0 / 1000;
-  const span = (fromS: number, toS: number) => ({ ok: true, span: { fromS, toS } });
+  const span = (fromS: number, toS: number) => ({ ok: true as const, span: { fromS, toS } });
   expect(parseHostReadsQuery(undefined, undefined)).toEqual({ ok: true, span: null });
   for (const [fromS, toS] of [[FROM_S, FROM_S + 2_592_000], [FROM_S, FROM_S + 1], [FROM_S, FROM_S], [0, 60]] as const) {
     expect(parseHostReadsQuery(String(fromS), String(toS))).toEqual(span(fromS, toS));

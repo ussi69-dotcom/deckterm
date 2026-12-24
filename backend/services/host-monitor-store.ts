@@ -76,7 +76,7 @@ export type ReadsBetween = {
   fromS: number;
   toS: number;
   stepS: 60 | 900;
-  /** In how many of these seconds the monitor counted at all. */
+  /** In how many of these seconds the monitor counted at all; worked out row by row, see countedS. */
   sampledS: number;
   /** By key; a series without a row is absent. */
   sums: Map<string, HostReadSum>;
@@ -90,7 +90,10 @@ export type HostMonitorStore = {
   record(atMs: number, values: Record<string, number | null>, reads?: HostReadRow[]): void;
   /**
    * The counts between two moments: only from rows that lie inside as a whole and are
-   * written completely, all of one table, that of span().
+   * written completely, all of one table, that of span(). sampledS is the length of the rows
+   * in which the server was read as often as it was due, and of the others the time that
+   * their samples stand for. It is exact to two samples a row: a timer that is a little late
+   * every time loses one now and then, and that is no time in which nothing was counted.
    */
   readsBetween(fromS: number, toS: number): ReadsBetween;
   query(
@@ -934,6 +937,34 @@ export function createHostMonitorStore({
     });
   }
 
+  /**
+   * The seconds in which was counted, from whole rows of one table; both moments are edges of
+   * them. A row that lacks no more than one sample, and one more for every hundred that are
+   * due in it, counts as a whole; one that lacks more counts the interval of each sample it
+   * has, which is less than its length. By the interval of the row's own time, as in
+   * tierFigures, whose figures weigh by the samples and so stay as they are.
+   */
+  function countedS({ table, bucketS }: Tier, fromS: number, toS: number): number {
+    const id = ids.get(COUNTED_KEY);
+    if (id === undefined) return 0;
+    const lengthMs = bucketS * 1000;
+    const select = db.query<{ ms: number | null }, [number, number, number, number, number, number]>(
+      `SELECT sum(CASE WHEN count >= ?4 THEN ?5 ELSE count * ?6 END) AS ms
+       FROM ${table} WHERE series_id = ?1 AND bucket >= ?2 AND bucket < ?3`,
+    );
+    const parts = intervals.map((entry, i) => {
+      // The first one also stands for all that is older.
+      const rowsFromS = Math.max(fromS - bucketS + 1, i === 0 ? 0 : entry.sinceS);
+      const rowsToS = Math.min(toS, intervals[i + 1]?.sinceS ?? toS);
+      if (rowsFromS >= rowsToS) return 0;
+      const everyMs = everyMsOf(COUNTED_KEY, entry.intervalMs);
+      const due = lengthMs / everyMs;
+      const enough = due - 1 - Math.floor(due / 100);
+      return select.get(id, rowsFromS, rowsToS, enough, lengthMs, everyMs)!.ms ?? 0;
+    });
+    return Math.floor(parts.reduce((sum, ms) => sum + ms, 0) / 1000);
+  }
+
   /** Before anything was written in this run: the minute of the newest count may lack some. */
   function newestCountS(): number | null {
     const id = ids.get(COUNTED_KEY);
@@ -1043,8 +1074,7 @@ export function createHostMonitorStore({
         const { count, total, max } = (id !== undefined && select.get(id, firstS, lastS)) || { count: null, total: 0, max: 0 };
         if (count !== null) sums.set(key, { count, total, max });
       }
-      const sampledS = store.figuresIn([COUNTED_KEY], firstS, lastS).get(COUNTED_KEY)?.coveredS ?? 0;
-      return { fromS: firstS, toS: lastS, stepS: bucketS, sampledS: Math.floor(sampledS), sums };
+      return { fromS: firstS, toS: lastS, stepS: bucketS, sampledS: countedS(tier, firstS, lastS), sums };
     },
 
     minutesIn(keys, fromS, toS) {

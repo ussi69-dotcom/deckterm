@@ -1086,7 +1086,9 @@ export function createHostMonitor({
   let cardsSaved: { facts: string; atMs: number } | null = null;
   let error: string | null = null;
   let quietSinceMs: number | null = null;
-  let pauses = createHostPauses(null, now());
+  // Before the first start nothing is known of any pause: a list that is complete from no time
+  // on. The clock is not looked at here: whoever builds a monitor may not have it yet.
+  let pauses = createHostPauses(null, Number.POSITIVE_INFINITY);
   // Since when readings are expected: silence during a pause is the switch's
   // doing, not the cards'.
   let expectedSinceMs = 0;
@@ -1513,19 +1515,19 @@ export function createHostMonitor({
     });
   }
 
+  /** The kinds that a pause ends and that have a read which has not come back yet. */
+  const stillOpen = (): HostReadKind[] =>
+    quietSinceMs === null ? [] : ENDED_BY_SWITCH.filter((kind) => ledger.of(kind).open > 0);
+
+  /** In force only when the reader has ended and no read that the switch ends is still open. */
   function quietState(): QuietState {
     if (quietSinceMs === null) return "off";
-    return phase === "stopping" || phase === "failed" ? phase : "on";
+    if (phase === "stopping" || phase === "failed") return phase;
+    return stillOpen().length > 0 ? "stopping" : "on";
   }
 
   function currentPaused(): HostPaused {
-    const isOpen = (kind: HostReadKind) => ledger.of(kind).open > 0;
-    return {
-      switchSinceMs: quietSinceMs,
-      fileSinceMs: null,
-      file: "none",
-      stillOpen: quietSinceMs === null ? [] : ENDED_BY_SWITCH.filter(isOpen),
-    };
+    return { switchSinceMs: quietSinceMs, fileSinceMs: null, file: "none", stillOpen: stillOpen() };
   }
 
   /** Writes the list of pauses down; what fails is tried again with the next change and the next request. */
@@ -1533,23 +1535,28 @@ export function createHostMonitor({
     attempt("the list of pauses was not saved", () => store?.writeState(PAUSES_STATE_KEY, pauses.text()));
   }
 
-  /** Called whenever the reader may have ended: from now on the pause that was asked for holds. */
+  /** Called whenever the reader or a read may have ended: from now on the pause that was asked for holds. */
   function pauseInForce(): void {
     if (running && quietState() === "on" && pauses.inForce("switch", now())) savePauses();
   }
+  ledger.whenOneEnds(pauseInForce);
 
   /**
    * The pauses so far. One that goes on while the switch is off has ended unseen. A switch
-   * that is on without one was set before the list was kept, or could not be read.
+   * that is on without one was set before the list was kept, or could not be read. A list
+   * that is begun here is written down at once, as it is complete only from now on.
    */
   function recallPauses(): void {
     const atMs = now();
+    let saved: string | null = null;
     pauses =
-      attempt("the list of pauses could not be read", () =>
-        createHostPauses(store?.readState(PAUSES_STATE_KEY) ?? null, atMs),
-      ) ?? createHostPauses(null, atMs);
-    const isChanged = quietSinceMs === null ? pauses.end("switch", atMs, true) : pauses.begin("switch", quietSinceMs);
-    if (isChanged) savePauses();
+      attempt("the list of pauses could not be read", () => {
+        saved = store?.readState(PAUSES_STATE_KEY) ?? null;
+        return createHostPauses(saved, atMs);
+      }) ?? createHostPauses(null, atMs);
+    if (quietSinceMs === null) pauses.end("switch", atMs, true);
+    else pauses.begin("switch", quietSinceMs);
+    if (pauses.text() !== saved) savePauses();
   }
 
   /** Is this kind switched off by a setting? */
@@ -1964,7 +1971,8 @@ export function createHostMonitor({
         quietState: quietState(),
         paused: currentPaused(),
         reads: HOST_READ_KINDS.map(currentRead),
-        cardReader: provider ? { pid, startedAtMs, intervalMs, starts } : null,
+        // The example has no such program: nothing would ever have a number.
+        cardReader: provider && provider.id !== "synthetic" ? { pid, startedAtMs, intervalMs, starts } : null,
         pauses: pauses.newest(PAUSES_TOLD, atMs),
       };
     },

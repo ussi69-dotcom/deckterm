@@ -837,7 +837,8 @@ describe("the reader", () => {
       expect(ledger.of("engines")).toMatchObject({ times: 0, open: 2 });
       for (const { answer } of [...h.open.values()]) answer(null);
       await settle();
-      expect(ledger.of("engines")).toMatchObject({ times: 2, failures: 0, open: 0, lastOutcome: "part" });
+      // Counted, and no word about the state of the engines: the round was cut short.
+      expect(ledger.of("engines")).toMatchObject({ times: 2, failures: 0, open: 0, lastOutcome: null, failingSinceMs: null });
     });
 
     test("one that the end of its round finds under way has failed, once", async () => {
@@ -848,6 +849,32 @@ describe("the reader", () => {
       h.open.get(9001)!.answer(tokens(7));
       await settle();
       expect(ledger.of("engines")).toMatchObject({ times: 2, failures: 1, open: 0 });
+    });
+
+    test("the state is that of the whole round, whichever engine answers last", async () => {
+      let nowMs = T0;
+      const ledger = createHostReadsLedger({ now: () => nowMs });
+      const h = harness({}, { ledger });
+      const round = async (...answers: Array<[port: number, page: string | null]>) => {
+        nowMs += 15_000;
+        const reading = h.reader.read([holder("c:a", 9000), holder("c:b", 9001)]);
+        for (const [port, page] of answers) {
+          h.open.get(port)!.answer(page);
+          await settle();
+        }
+        await reading;
+        return ledger.of("engines");
+      };
+      const failing = { failingSinceMs: T0 + 15_000, lastOutcome: "failed" };
+      expect(await round([9000, tokens(1)], [9001, null])).toMatchObject({ times: 2, failures: 1, ...failing });
+      expect(await round([9001, null], [9000, tokens(2)])).toMatchObject({ times: 4, failures: 2, ...failing });
+      expect(await round([9000, tokens(3)], [9001, null])).toMatchObject({ times: 6, failures: 3, ...failing });
+      const good = { failingSinceMs: null, lastOutcome: "whole" };
+      expect(await round([9001, tokens(1)], [9000, tokens(4)])).toMatchObject({ times: 8, failures: 3, ...good });
+      // The engine that failed is gone, and nothing is asked any more: nothing fails now.
+      expect(await round([9001, null], [9000, null])).toMatchObject({ times: 10, failures: 5, failingSinceMs: T0 + 75_000 });
+      await h.reader.read([]);
+      expect(ledger.of("engines")).toMatchObject({ times: 10, failures: 5, ...good });
     });
   });
 

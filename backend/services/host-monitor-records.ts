@@ -232,9 +232,10 @@ const hanging = new Set<string>();
 
 /**
  * One pass: was something there that could not be read, was it told to end, and did the named
- * folder itself not come, because it is not there or cannot be listed?
+ * folder itself not come, because it is not there or cannot be listed? late: what it gave up
+ * and what may still hang.
  */
-type Turn = { incomplete: boolean; over: boolean; noRoot: "missing" | "failed" | null };
+type Turn = { incomplete: boolean; over: boolean; noRoot: "missing" | "failed" | null; late: Array<Promise<unknown>> };
 /** A record that was read. final: its file is never opened again. */
 type Known = Found & { final: boolean; stamp: string };
 
@@ -304,7 +305,10 @@ export function createRunRecordsReader({
     const asked = answer;
     return new Promise((resolve) => {
       const timer = setTimer(() => {
-        if (underWay.get(key) === asked) hanging.add(whole);
+        if (underWay.get(key) === asked) {
+          hanging.add(whole);
+          turn.late.push(asked);
+        }
         resolve(null);
       }, ANSWER_WAIT_MS);
       void asked.then((came) => {
@@ -432,18 +436,24 @@ export function createRunRecordsReader({
   return {
     read() {
       if (current) return current.reading;
-      const turn: Turn = { incomplete: false, over: false, noRoot: null };
+      const turn: Turn = { incomplete: false, over: false, noRoot: null, late: [] };
       const read = ledger?.begin("records");
+      // Counted when it has returned, but open for as long as a file or a folder of it hangs.
+      const count = (outcome: HostReadOutcome) => {
+        if (turn.late.length === 0) return read?.end(outcome);
+        read?.gaveUp(outcome);
+        void Promise.all(turn.late).then(() => read?.end(outcome));
+      };
       const reading = pass(turn)
         .catch((err) => {
-          read?.end(turn.over ? "part" : "failed");
+          count(turn.over ? "part" : "failed");
           // What was known stays, as of the pass before, but it is no longer all there is.
           if (!turn.over) state = { ...state, incomplete: true };
           turn.over = true;
           throw err;
         })
         .finally(() => {
-          read?.end(outcomeOf(turn));
+          count(outcomeOf(turn));
           if (current?.turn === turn) current = null;
         });
       current = { turn, reading };

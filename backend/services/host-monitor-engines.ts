@@ -12,7 +12,7 @@
 // names is taken from the answer. What cannot be read is not known, never 0.
 
 import { get } from "node:http";
-import type { HostOneRead, HostReadsLedger } from "./host-monitor-reads";
+import type { HostOneRead, HostReadRound, HostReadsLedger } from "./host-monitor-reads";
 import type { HostEngineFigures, HostHolder } from "./host-monitor-types";
 
 type Figure = "running" | "waiting" | "cache" | "out" | "in" | "firstSum" | "firstCount";
@@ -379,7 +379,8 @@ type Round = {
   reads: Map<number, PageRead>;
   unanswered: string[];
   lastPort: number;
-  /** Its requests, as they are counted. */
+  /** Its requests, as they are counted, and judged together. */
+  asked: HostReadRound | undefined;
   counted: HostOneRead[];
 };
 
@@ -412,9 +413,9 @@ export function createEngineReader({
   let lastPort = 0;
   let unanswered: string[] = [];
 
-  async function readPage(of: PageToAsk, { ending, reads, unanswered, counted }: Round): Promise<HostEngineFigures[]> {
+  async function readPage(of: PageToAsk, { ending, reads, unanswered, asked, counted }: Round): Promise<HostEngineFigures[]> {
     const { port, engine, holderIds } = of;
-    const request = ledger?.begin("engines");
+    const request = asked?.begin();
     if (request) counted.push(request);
     let text: string | null = null;
     try {
@@ -454,6 +455,8 @@ export function createEngineReader({
   }
 
   function abandon(): void {
+    // Its requests end as a part, which is no word about the engines.
+    round?.asked?.abandon();
     round?.ending.abort();
     round = null;
   }
@@ -462,7 +465,14 @@ export function createEngineReader({
     async read(holders) {
       if (stopped) return null;
       abandon();
-      const own: Round = { ending: new AbortController(), reads: new Map(), unanswered: [], lastPort, counted: [] };
+      const own: Round = {
+        ending: new AbortController(),
+        reads: new Map(),
+        unanswered: [],
+        lastPort,
+        asked: ledger?.round("engines"),
+        counted: [],
+      };
       round = own;
       const { signal } = own.ending;
       const ended = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
@@ -479,6 +489,7 @@ export function createEngineReader({
         await Promise.race([readPages(pages, found, own), ended]);
       } finally {
         clearTimeout(limit);
+        own.asked?.end();
       }
       // Abandoned meanwhile, by a newer list or by a stop.
       if (round !== own) return null;

@@ -819,8 +819,9 @@ export type HostSeriesInfo = {
 
 /**
  * Where the quiet switch stands. Only "on" promises that nothing queries the
- * cards: "stopping" means the reader was told to end and has not ended yet,
- * "failed" that it could not be stopped (it may still run).
+ * cards: "stopping" means the reader was told to end and has not ended yet, or a
+ * read that the switch ends has not come back, "failed" that the reader could not
+ * be stopped (it may still run).
  */
 export type QuietState = "off" | "stopping" | "on" | "failed";
 
@@ -881,7 +882,8 @@ export type HostRead = {
   of: "driver" | "engine" | "files";
   /**
    * The first that fits. "off": by a setting. "not-there": this server has no such thing.
-   * "failing": the newest one that ended failed, or the cards' program is silent.
+   * "failing": the newest one that ended failed, of the engines one of the newest round, or
+   * the cards' program is silent.
    */
   state: "off" | "not-there" | "paused" | "failing" | "reading";
   /** Empty unless paused. */
@@ -912,7 +914,7 @@ export type HostPauseSpan = {
   by: "switch" | "file";
   /** When it was asked for. */
   askedMs: number;
-  /** When it was in force: the reader had ended. Null: not yet, or it ended before that. */
+  /** When it was in force: the reader had ended and no read that it ends was open. Null: not yet, or it ended before that. */
   stoppedMs: number | null;
   /** Null while it goes on. */
   endedMs: number | null;
@@ -931,7 +933,7 @@ export type HostReads = {
   paused: HostPaused;
   /** All eleven, in the order of HostReadKind. */
   reads: HostRead[];
-  /** The program that reads the cards; pid and startedAtMs are null while there is none. Null without cards. */
+  /** The program that reads the cards; pid and startedAtMs are null while there is none, pid also when its number is not known. Null without cards and with example cards. */
   cardReader: { pid: number | null; startedAtMs: number | null; intervalMs: number; starts: number } | null;
   /** The newest ten, the newest first. */
   pauses: HostPauseSpan[];
@@ -948,7 +950,11 @@ export type HostReadsWindow = {
   fromS: number;
   toS: number;
   stepS: 60 | 900;
-  /** The seconds of it in which the monitor ran and counted. With 0 no count is known. */
+  /**
+   * The seconds of it in which the monitor ran and counted, exact to two samples a row: a row
+   * that lacks no more counts as a whole, one that lacks more counts the time of its samples.
+   * With 0 no count is known.
+   */
   sampledS: number;
   /** All eleven, in the order of HostReadKind. */
   reads: Array<{
@@ -964,7 +970,7 @@ export type HostReadsWindow = {
   readerStarts: number | null;
   /** Those that touch what was asked for, not only what was counted; the oldest first. */
   pauses: HostPauseSpan[];
-  /** Older ones are not kept any more: there may have been more. */
+  /** There may have been more: older ones are not kept, or it begins before the list of them does. */
   pausesCut: boolean;
 };
 

@@ -1197,7 +1197,7 @@ describe("with an owner", () => {
         expect(Object.keys(window.body).sort()).toEqual(Object.keys(READS_WINDOW).sort());
         for (const read of reads.body.reads) expect(Object.keys(read).sort()).toEqual(Object.keys(READS.reads[0]!).sort());
         for (const read of window.body.reads) expect(Object.keys(read).sort()).toEqual(Object.keys(READS_WINDOW.reads[0]!).sort());
-        expect(reads.body).toMatchObject({ example: true, cardReader: { pid: null, starts: 1 } });
+        expect(reads.body).toMatchObject({ example: true, cardReader: null });
         expect(window.body).toMatchObject({ fromS, toS, stepS: 60, sampledS: 600, readerStarts: 1, pauses: [], pausesCut: false });
         const timesOf = (body: any, kind: string) => body.reads.find((read: any) => read.kind === kind).times;
         expect([timesOf(reads.body, "server"), timesOf(window.body, "server")]).toEqual([121, 120]);

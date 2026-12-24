@@ -1687,6 +1687,60 @@ describe("the counts of the reads", () => {
     store.close();
   });
 
+  /** Reads of the server in the minute that begins there, all written at once. */
+  const count = (store: HostMonitorStore, minute: number, times: number) =>
+    store.record(T0 + minute * MINUTE, {}, times === 0 ? [] : [row(minute * MINUTE, "reads.server", times, 2 * times, 2)]);
+
+  test("a minute that lacks one sample was counted as a whole, one that lacks more only for the time of its samples", () => {
+    /** The seconds counted in an hour of minutes with 12 samples each, but for these. */
+    const hourWith = (others: Record<number, number>) => {
+      const { store, at } = memoryStore();
+      for (let minute = 0; minute < 60; minute++) count(store, minute, others[minute] ?? 12);
+      count(store, 60, 0);
+      at(T0 + HOUR);
+      const { sampledS, stepS } = store.readsBetween(S0, S0 + 3_600);
+      store.close();
+      return [stepS, sampledS];
+    };
+    // A timer that is a little late every time: no time in which nothing was counted.
+    expect(hourWith({ 7: 11, 20: 11, 41: 11 })).toEqual([60, 3_600]);
+    expect(hourWith({ 7: 11, 20: 11, 41: 10 })).toEqual([60, 3_590]);
+    expect(hourWith({ 7: 11, 20: 11, 41: 6 })).toEqual([60, 3_570]);
+    expect(hourWith({ 7: 11, 20: 11, 41: 0 })).toEqual([60, 3_540]);
+    // One that was filled twice is no longer for it.
+    expect(hourWith({ 7: 24, 41: 0 })).toEqual([60, 3_540]);
+  });
+
+  test("a quarter of an hour may lack two samples", () => {
+    const { store, at } = memoryStore();
+    count(store, 0, 178);
+    count(store, 15, 170);
+    const now = T0 + 2 * DAY + 20 * MINUTE;
+    store.record(now, {}, []);
+    at(now);
+    const sampled = (fromS: number, toS: number) => store.readsBetween(S0 + fromS, S0 + toS);
+    expect(sampled(0, 900)).toMatchObject({ stepS: 900, sampledS: 900 });
+    expect(sampled(900, 1_800)).toMatchObject({ stepS: 900, sampledS: 850 });
+    expect(sampled(0, 1_800)).toMatchObject({ stepS: 900, sampledS: 1_750 });
+    store.close();
+  });
+
+  test("how many samples a row lacks goes by the interval of its own time", () => {
+    const first = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    for (let minute = 0; minute < 10; minute++) count(first, minute, minute === 4 ? 6 : 12);
+    first.close();
+    let now = T0 + 10 * MINUTE;
+    const later = createHostMonitorStore({ dir, intervalMs: 20_000, now: () => now });
+    for (let minute = 10; minute < 20; minute++) count(later, minute, minute === 14 ? 1 : 3);
+    now = T0 + 20 * MINUTE;
+    count(later, 20, 0);
+    // Half a minute is missing of the fifth, and two of three samples of the fifteenth.
+    expect(later.readsBetween(S0, S0 + 600).sampledS).toBe(570);
+    expect(later.readsBetween(S0 + 600, S0 + 1_200).sampledS).toBe(560);
+    expect(later.readsBetween(S0, S0 + 1_200).sampledS).toBe(1_130);
+    later.close();
+  });
+
   test("a write that fails leaves nothing of itself, and the window ends before it until it is made up for", () => {
     let now = T0;
     const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => now });
