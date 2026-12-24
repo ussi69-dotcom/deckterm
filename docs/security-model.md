@@ -645,7 +645,8 @@ Removing a link waits for the stop and keeps the link suspended until it is prov
 
 While a person's access is being taken away, none of their sessions is opened again, with and
 without isolation: a page that reconnects is answered at once, with 403 for a disabled person and 503
-`session_unavailable` for one whose link is being suspended.
+`session_unavailable` for one whose link is being suspended. A disabled person is refused the list of
+their terminals as well (403 `user_disabled`), and asking for it opens no session again.
 
 Without isolation the person's sessions run in DeckTerm's own tmux server, and each one is stopped
 there and its row ended on proof. What a disabled person still has running after that is tried again

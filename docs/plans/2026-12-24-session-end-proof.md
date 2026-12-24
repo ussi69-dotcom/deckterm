@@ -85,6 +85,7 @@ session is proven missing, and otherwise the server attaches again.
 | | 404 | the terminal has ended or was never recorded |
 | `DELETE /api/terminals/:id/close-later` (Restore) | 200 `{"ok":true}`, or 404 as above | the scheduled end is cancelled |
 | `PATCH /api/users/:id` with `disabled` true; `POST /api/users/:id/review` and `POST /api/grants/review` with the decision `disable`; `POST /api/os-mappings/:userId/suspend` | 200 with `revocation` | the person's access is taken away; the field says what became of their sessions |
+| `GET /api/terminals` | 403, reason `user_disabled` | the person is disabled: nothing is listed, no session is opened again, and no audit row is written |
 
 The sentence of a 503 is in `message`. The three requests about a terminal work on an active session that no terminal
 in the server's memory belongs to. The permission check is the one for an open terminal, with the same refusals (403).
@@ -215,10 +216,11 @@ before it answers it. The attempt goes on, and the next connection uses it.
   session, the notice is "Terminal closed" with "Its session is still open in another view."
 - **The sessions list in Settings, Users.** It has every running session. One that no terminal in the server's memory
   belongs to is shown as "Not connected" with what its row holds, and it can be ended like any other. Nothing is asked
-  of tmux or the root helper for the list.
+  of tmux or the root helper for the list. Refresh reads the people as well as the sessions.
 - **Taking access away in Settings, Users.** While the server stops the sessions, the pressed button says "Stopping…"
   and the row's access buttons are off. When not everything is proven stopped, a warning stays in the person's row
-  until it is dismissed or a later action settles it: "<name> can no longer sign in, but <n> of their sessions could
+  until it is dismissed or a later action settles it; one that names sessions also goes when the list of people counts
+  no running session of that person any more. It says: "<name> can no longer sign in, but <n> of their sessions could
   not be stopped and may still run." After a Suspend it begins "<name> can no longer open terminals". With no session
   kept it says "but DeckTerm could not prove that everything they ran has stopped." The last sentence says what
   follows:
@@ -254,6 +256,7 @@ no existing table changes, so an older release runs on the same database and ign
 | Person's own server, whose account is asked, held sessions, the idle and detached timers, the exit of an attach client; pages closed before the first stop, a page that reconnects meanwhile | `backend/brokered-attach-exit.test.ts` |
 | The field `revocation` with and without isolation, terminals without tmux, the audit rows of sessions that are kept | `backend/foundation-isolation-revocation.test.ts` |
 | Running sessions counted per person; the row of a session without a terminal | `backend/foundation-users.test.ts`; `backend/services/admin-policy.test.ts` |
+| A disabled person gets no list of terminals | `backend/brokered-attach-exit.test.ts`; `backend/attach-exit-liveness.test.ts` |
 | Answers of DELETE and its audit rows, sessions without a terminal | `backend/foundation-admin-see-and-end.test.ts` |
 | The timer for closed tabs, its tries, four at once, Resume data, close-later and Restore by row | `backend/foundation-agent-resume.test.ts` |
 | The due deadlines and the sessions of disabled people read from the rows | `backend/foundation-c1.test.ts` |
