@@ -329,7 +329,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     // broker itself when it starts the per-user server (protocol 3); a
     // `set-option -g` from here was always refused.
     await this.hideStatusBar(sessionName);
-    await this.resizeWindowAndPane(sessionName, cols, rows);
+    await this.resizeWindow(sessionName, cols, rows);
     const { pipePath, pipeOffset } = await this.ensurePipeCapture(sessionName);
 
     return {
@@ -379,7 +379,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     options: TerminalBackendAttachOptions,
   ): Promise<TerminalBackendAttachResult> {
     await this.hideStatusBar(sessionName);
-    await this.resizeWindowAndPane(sessionName, options.cols, options.rows);
+    await this.resizeWindow(sessionName, options.cols, options.rows);
     const { pipePath, pipeOffset } = await this.ensurePipeCapture(sessionName);
 
     // The attach client is a PTY: hand the server-owned terminal to the broker
@@ -431,7 +431,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     rows: number,
     _options: { waitForClient?: boolean } = {},
   ): Promise<void> {
-    const code = await this.resizeWindowAndPane(
+    const code = await this.resizeWindow(
       sessionName,
       cols,
       rows,
@@ -439,7 +439,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     );
     if (code !== 0) throw new TmuxResizeRefusedError(code);
     // Client-size sync (tmux-client-size) opens the socket directly and is not
-    // available in brokered mode; the resize-window/pane above bound the pane.
+    // available in brokered mode; the resize-window above bounds the pane.
   }
 
   /**
@@ -458,7 +458,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
       {
         readWindowSize: () => this.readWindowSize(sessionName),
         resizeWindow: (size) =>
-          this.resizeWindowAndPane(
+          this.resizeWindow(
             sessionName,
             size.cols,
             size.rows,
@@ -507,27 +507,20 @@ export class BrokeredTmuxBackend implements TerminalBackend {
   }
 
   /**
-   * Sizes the window, then its active pane; answers the exit code of
-   * resize-window alone, and without its success the pane is left. The window
-   * is what has the terminal's size: a window with one pane gives it that size
-   * at once, and resize-pane changes nothing there. In a window the person has
-   * split it only gives the active pane as much of the window as it can, so its
-   * failure leaves the window at the right size and the split as it was.
+   * Sizes the window and answers the exit code. The panes are left to tmux, for
+   * the reason TmuxTerminalBackend.resizeWindow gives.
    */
-  private async resizeWindowAndPane(
+  private async resizeWindow(
     sessionName: string,
     cols: number,
     rows: number,
     timeoutMs?: number,
   ): Promise<number> {
-    const size = ["-t", sessionName, "-x", String(cols), "-y", String(rows)];
     const { code } = await this.control(
       sessionName,
-      ["resize-window", ...size],
+      ["resize-window", "-t", sessionName, "-x", String(cols), "-y", String(rows)],
       timeoutMs,
     );
-    if (code !== 0) return code;
-    await this.control(sessionName, ["resize-pane", ...size], timeoutMs);
     return code;
   }
 

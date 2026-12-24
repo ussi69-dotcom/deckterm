@@ -164,7 +164,7 @@ export function planTmuxResize(
  *  request was refused, or it ran out of time (tmux may have seen it then). */
 export class TmuxResizeRefusedError extends Error {
   constructor(exitCode: number | null) {
-    super(`tmux did not resize the window (exit code ${exitCode})`);
+    super(`tmux did not confirm the window's new size (exit code ${exitCode})`);
     this.name = "TmuxResizeRefusedError";
   }
 }

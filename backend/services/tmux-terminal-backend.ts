@@ -692,7 +692,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
     if (code !== 0) throw new TmuxResizeRefusedError(code);
   }
 
-  // Sizes the window, its pane and every client attached to it; answers the
+  // Sizes the window and every client attached to it; answers the
   // exit code of the window's resize. A create or an attach goes on whatever
   // it is: when the session is not there, the attach client itself ends.
   private async resizeSession(
@@ -701,7 +701,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
     rows: number,
     options: { waitForClient?: boolean } = {},
   ): Promise<number | null> {
-    const code = await this.resizeWindowAndPane(sessionName, cols, rows);
+    const code = await this.resizeWindow(sessionName, cols, rows);
 
     await syncTmuxSessionClients(sessionName, cols, rows, {
       waitForClient: options.waitForClient,
@@ -729,7 +729,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
       {
         readWindowSize: () => this.readWindowSize(sessionName),
         resizeWindow: (size) =>
-          this.resizeWindowAndPane(sessionName, size.cols, size.rows),
+          this.resizeWindow(sessionName, size.cols, size.rows),
         resizeClient,
         waitForClient: async () => {
           await syncTmuxSessionClients(sessionName, cols, rows, {
@@ -784,14 +784,12 @@ export class TmuxTerminalBackend implements TerminalBackend {
   }
 
   /**
-   * Sizes the window, then its active pane; answers the exit code of
-   * resize-window alone, and without its success the pane is left. The window
-   * is what has the terminal's size: a window with one pane gives it that size
-   * at once, and resize-pane changes nothing there. In a window the person has
-   * split it only gives the active pane as much of the window as it can, so its
-   * failure leaves the window at the right size and the split as it was.
+   * Sizes the window and answers the exit code. The panes are left to tmux: a
+   * single pane always fills its window, and a split keeps its layout. Sizing
+   * the active pane as well (resize-pane) would squeeze the other panes of a
+   * split window and end a pane's zoom.
    */
-  private async resizeWindowAndPane(
+  private async resizeWindow(
     sessionName: string,
     cols: number,
     rows: number,
@@ -799,11 +797,6 @@ export class TmuxTerminalBackend implements TerminalBackend {
     const { code } = await this.queryTmux(
       ["resize-window", "-t", sessionName, "-x", String(cols), "-y", String(rows)],
       "resize-window",
-    );
-    if (code !== 0) return code;
-    await this.queryTmux(
-      ["resize-pane", "-t", sessionName, "-x", String(cols), "-y", String(rows)],
-      "resize-pane",
     );
     return code;
   }

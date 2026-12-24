@@ -9943,8 +9943,8 @@ async function syncTmuxSessionSize(
 }
 
 // One resize at a time per terminal, the last requested size wins (bug R1).
-// Unserialized resizes interleaved their tmux steps (resize-window of one,
-// resize-pane of another), and resizing the PTY before the tmux window let
+// Unserialized resizes interleaved their steps (the window of one, the attach
+// client of another), and resizing the PTY before the tmux window let
 // tmux paint '│···' fill frames that wrapped into the browser's scrollback.
 type TerminalResizeRunner = {
   run: (size: { cols: number; rows: number }) => Promise<void>;
