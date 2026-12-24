@@ -11,6 +11,7 @@
 import { readdir, readlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { readStart } from "./host-monitor-holders";
+import type { HostReadOutcome, HostReadsLedger } from "./host-monitor-reads";
 import type { HostArray, HostHealth, HostTemperature } from "./host-monitor-types";
 
 /** How often the server's health is read, or with every sample when those are rarer. */
@@ -19,7 +20,7 @@ export const HEALTH_EVERY_MS = 30_000;
 export type HealthReader = { read(): Promise<HostHealth> };
 
 /** A file of a device that does not answer can take for ever. */
-const ANSWER_WAIT_MS = 2_000;
+export const ANSWER_WAIT_MS = 2_000;
 /** Over a longer time a mean says nothing of any moment in it. */
 const MAX_GAP_INTERVALS = 10;
 /** None of these files has more than a few lines. */
@@ -167,6 +168,7 @@ export function createHostHealthReader({
     return timer;
   },
   clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  ledger,
 }: {
   root?: string;
   now?: () => number;
@@ -180,6 +182,8 @@ export function createHostHealthReader({
   readLink?: (path: string) => Promise<string>;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
+  /** Where every read is counted: all of the files are one. */
+  ledger?: HostReadsLedger;
 } = {}): HealthReader {
   /** The number of every device that has one, among those of its sort. */
   const numbers = createMemory<{ sort: string; number: number }>(clock);
@@ -482,17 +486,31 @@ export function createHostHealthReader({
     };
   }
 
+  /** How a read that has returned is counted: failed is one that brought nothing at all. */
+  function outcomeOf({ incomplete, temperatures, arrays, memoryErrors, pressure }: HostHealth): HostReadOutcome {
+    if (!incomplete) return "whole";
+    return temperatures.length > 0 || arrays || memoryErrors || pressure ? "part" : "failed";
+  }
+
   return {
     async read() {
       const atMs = now();
       const turn: Turn = { incomplete: false };
-      const [temperatures, arrays, memoryErrors, pressure] = await Promise.all([
-        readTemperatures(turn),
-        readArrays(turn),
-        readMemoryErrors(turn),
-        readPressure(turn),
-      ]);
-      return { atMs, incomplete: turn.incomplete, temperatures, arrays, memoryErrors, pressure };
+      const counted = ledger?.begin("health");
+      try {
+        const [temperatures, arrays, memoryErrors, pressure] = await Promise.all([
+          readTemperatures(turn),
+          readArrays(turn),
+          readMemoryErrors(turn),
+          readPressure(turn),
+        ]);
+        const told: HostHealth = { atMs, incomplete: turn.incomplete, temperatures, arrays, memoryErrors, pressure };
+        counted?.end(outcomeOf(told));
+        return told;
+      } catch (err) {
+        counted?.end("failed");
+        throw err;
+      }
     },
   };
 }

@@ -1,0 +1,322 @@
+import { describe, expect, test } from "bun:test";
+import {
+  HOST_READ_KINDS,
+  HOST_READ_SERIES,
+  MAX_PAUSES,
+  countsOfWindow,
+  createHostPauses,
+  createHostReadsLedger,
+  type HostReadRow,
+} from "./host-monitor-reads";
+
+// The ledger alone, with a clock and a time of day of the test's own: nothing is read here.
+// That every reader counts what it really does is tested beside each reader.
+
+const T0 = 1_800_000_000_000;
+const S0 = T0 / 1000;
+const MINUTE = 60_000;
+const DAY = 86_400_000;
+
+/** The clock goes on by itself only here; the time of day may be set. */
+function setup() {
+  const at = { clockMs: 0, nowMs: T0 };
+  const ledger = createHostReadsLedger({ now: () => at.nowMs, clock: () => at.clockMs });
+  const pass = (ms: number) => {
+    at.clockMs += ms;
+    at.nowMs += ms;
+  };
+  /** The rows by key, of all minutes. */
+  const rowsOf = (key: string): HostReadRow[] => ledger.unwritten().filter((row) => row.key === key);
+  return { at, ledger, pass, rowsOf };
+}
+
+test("eleven kinds, in one order, and a fixed list of 24 series for them", () => {
+  expect(HOST_READ_KINDS).toEqual([
+    "cards", "card-list", "processes", "engines", "records", "server", "flows", "volumes", "groups", "health", "pause-file",
+  ]);
+  expect(HOST_READ_SERIES.size).toBe(24);
+  for (const key of ["reads.cards", "reads.card-list.failed", "reads.processes.files", "reads.cards.starts", "reads.pause-file"]) {
+    expect([key, HOST_READ_SERIES.has(key)]).toEqual([key, true]);
+  }
+});
+
+describe("one read", () => {
+  test("is open until its end, and then counted with its time", () => {
+    const { ledger, pass, rowsOf } = setup();
+    expect(ledger.of("health")).toEqual({
+      times: 0, failures: 0, totalMs: 0, longestMs: 0, files: 0, lastAtMs: null, failingSinceMs: null, lastOutcome: null, open: 0,
+    });
+    const read = ledger.begin("health");
+    expect(ledger.of("health")).toMatchObject({ times: 0, open: 1, lastAtMs: null });
+    expect(ledger.unwritten()).toEqual([]);
+    pass(40);
+    read.end("whole");
+    pass(1_000);
+    const second = ledger.begin("health");
+    pass(100);
+    second.end("part");
+    expect(ledger.of("health")).toMatchObject({
+      times: 2, failures: 0, totalMs: 140, longestMs: 100, lastAtMs: T0 + 1_140, failingSinceMs: null, lastOutcome: "part", open: 0,
+    });
+    expect(rowsOf("reads.health")).toEqual([{ atS: S0, key: "reads.health", count: 2, total: 140, max: 100 }]);
+    // No other kind has anything of it.
+    expect(HOST_READ_KINDS.filter((kind) => ledger.of(kind).times > 0)).toEqual(["health"]);
+  });
+
+  test("its time does not follow the time of day, which may be set meanwhile", () => {
+    const { at, ledger } = setup();
+    const read = ledger.begin("groups");
+    at.clockMs += 30;
+    at.nowMs -= 3_600_000;
+    read.end("whole");
+    expect(ledger.of("groups")).toMatchObject({ totalMs: 30, lastAtMs: T0 - 3_600_000 });
+  });
+
+  test("a failure is counted among the times, and failing begins with the first one since a good read", () => {
+    const { ledger, pass, rowsOf } = setup();
+    const end = (outcome: "whole" | "part" | "failed" | "missing") => {
+      pass(1_000);
+      ledger.begin("volumes").end(outcome);
+    };
+    end("whole");
+    end("failed");
+    end("failed");
+    expect(ledger.of("volumes")).toMatchObject({ times: 3, failures: 2, failingSinceMs: T0 + 2_000, lastOutcome: "failed" });
+    // What lacked something is no failure, and neither is what this server does not have.
+    for (const outcome of ["part", "missing", "whole"] as const) {
+      end("failed");
+      end(outcome);
+      expect(ledger.of("volumes")).toMatchObject({ failingSinceMs: null, lastOutcome: outcome });
+    }
+    expect(ledger.of("volumes")).toMatchObject({ times: 9, failures: 5 });
+    expect(rowsOf("reads.volumes.failed")).toMatchObject([{ count: 5, total: 5, max: 1 }]);
+  });
+
+  test("one that is given up fails at once, with the time it had, and stays open until it returns", () => {
+    const { ledger, pass, rowsOf } = setup();
+    const read = ledger.begin("groups");
+    pass(2_000);
+    read.gaveUp();
+    expect(ledger.of("groups")).toMatchObject({ times: 1, failures: 1, open: 1, totalMs: 2_000, failingSinceMs: T0 + 2_000 });
+    pass(60_000);
+    // It came back after all: nothing is counted twice, and it was no good read.
+    read.end("whole");
+    expect(ledger.of("groups")).toMatchObject({ times: 1, failures: 1, open: 0, totalMs: 2_000, failingSinceMs: T0 + 2_000, lastOutcome: "failed" });
+    expect(rowsOf("reads.groups")).toEqual([{ atS: S0, key: "reads.groups", count: 1, total: 2_000, max: 2_000 }]);
+  });
+
+  test("after its end nothing that is said of it counts", () => {
+    const { ledger } = setup();
+    const read = ledger.begin("engines");
+    read.end("whole");
+    read.gaveUp();
+    read.end("failed");
+    expect(ledger.of("engines")).toMatchObject({ times: 1, failures: 0, open: 0 });
+  });
+
+  test("the files are added up, also those of a read that was given up before", () => {
+    const { ledger, rowsOf } = setup();
+    ledger.begin("processes").end("whole", 6);
+    const late = ledger.begin("processes");
+    late.gaveUp();
+    late.end("part", 5);
+    expect(ledger.of("processes")).toMatchObject({ times: 2, files: 11 });
+    expect(rowsOf("reads.processes.files")).toMatchObject([{ count: 2, total: 11, max: 6 }]);
+  });
+});
+
+describe("the cards' program", () => {
+  test("its samples are counted without a time, its starts apart, and an end that nobody asked for is a failure", () => {
+    const { ledger, pass, rowsOf } = setup();
+    expect(ledger.reader()).toEqual({ pid: null, startedAtMs: null, starts: 0 });
+    ledger.readerStarted(4711);
+    pass(5_000);
+    ledger.sample();
+    ledger.sample();
+    expect(ledger.reader()).toEqual({ pid: 4711, startedAtMs: T0, starts: 1 });
+    expect(ledger.of("cards")).toMatchObject({ times: 2, failures: 0, totalMs: 0, longestMs: 0, open: 0, lastAtMs: T0 + 5_000 });
+    ledger.readerEnded(true);
+    expect(ledger.reader()).toEqual({ pid: null, startedAtMs: null, starts: 1 });
+    // The failure is the program's: no sample is counted with it.
+    expect(ledger.of("cards")).toMatchObject({ times: 2, failures: 1, failingSinceMs: T0 + 5_000 });
+    ledger.readerStarted(null);
+    ledger.sample();
+    expect(ledger.of("cards")).toMatchObject({ times: 3, failures: 1, failingSinceMs: null });
+    ledger.readerEnded(false);
+    expect(ledger.of("cards").failures).toBe(1);
+    expect(rowsOf("reads.cards.starts")).toMatchObject([{ count: 2 }]);
+    expect(rowsOf("reads.cards")).toEqual([{ atS: S0, key: "reads.cards", count: 3, total: 0, max: 0 }]);
+  });
+});
+
+describe("what waits for the history", () => {
+  test("each read by the minute in which it ended, until it is written", () => {
+    const { ledger, pass } = setup();
+    const long = ledger.begin("server");
+    pass(MINUTE - 1);
+    ledger.begin("flows").end("whole");
+    pass(1);
+    long.end("whole");
+    expect(ledger.unwritten()).toEqual([
+      { atS: S0, key: "reads.flows", count: 1, total: 0, max: 0 },
+      { atS: S0 + 60, key: "reads.server", count: 1, total: MINUTE, max: MINUTE },
+    ]);
+    // Asking does not write it.
+    expect(ledger.unwritten()).toHaveLength(2);
+    ledger.written();
+    expect(ledger.unwritten()).toEqual([]);
+    // The counts since the start stay.
+    expect(ledger.of("server").times).toBe(1);
+  });
+
+  test("of a history that cannot be written the last hour waits, and older minutes go as a whole", () => {
+    const { ledger, pass } = setup();
+    for (let minute = 0; minute < 70; minute++) {
+      ledger.begin("server").end("whole");
+      ledger.begin("flows").end("failed");
+      pass(MINUTE);
+    }
+    const minutes = (key: string) => ledger.unwritten().flatMap((row) => (row.key === key ? row.atS : []));
+    const last = Array.from({ length: 60 }, (_, i) => S0 + (10 + i) * 60);
+    expect(minutes("reads.server")).toEqual(last);
+    expect(minutes("reads.flows.failed")).toEqual(last);
+    expect(ledger.of("server").times).toBe(70);
+  });
+
+  test("a start counts anew; what is open stays open and what is not written waits on", () => {
+    const { ledger, pass } = setup();
+    ledger.readerStarted(1);
+    ledger.begin("server").end("failed");
+    const hanging = ledger.begin("health");
+    pass(5_000);
+    ledger.restart();
+    expect(ledger.sinceMs()).toBe(T0 + 5_000);
+    expect(ledger.reader().starts).toBe(0);
+    expect(ledger.of("server")).toMatchObject({ times: 0, failures: 0, lastAtMs: null, failingSinceMs: null, lastOutcome: null });
+    expect(ledger.of("health").open).toBe(1);
+    hanging.end("whole");
+    expect(ledger.of("health")).toMatchObject({ times: 1, open: 0 });
+    expect(ledger.unwritten().map(({ key }) => key)).toContain("reads.server.failed");
+  });
+
+  test("whoever asks gets a copy", () => {
+    const { ledger } = setup();
+    ledger.of("server").times = 99;
+    expect(ledger.of("server").times).toBe(0);
+  });
+});
+
+describe("the counts of a window", () => {
+  const sums = new Map([
+    ["reads.cards", { count: 480, total: 0, max: 0 }],
+    ["reads.cards.failed", { count: 1, total: 1, max: 1 }],
+    ["reads.cards.starts", { count: 2, total: 2, max: 1 }],
+    ["reads.processes", { count: 2, total: 30.004, max: 20 }],
+    ["reads.processes.files", { count: 2, total: 11.000000001, max: 6 }],
+  ]);
+  const of = (known: boolean) => {
+    const { reads, readerStarts } = countsOfWindow(sums, known);
+    return { readerStarts, reads, by: Object.fromEntries(reads.map(({ kind, ...rest }) => [kind, rest])) };
+  };
+
+  test("a kind without a row was read no time at all, which is a zero", () => {
+    const { reads, by, readerStarts } = of(true);
+    expect(reads.map(({ kind }) => kind)).toEqual([...HOST_READ_KINDS]);
+    expect(readerStarts).toBe(2);
+    // How long a sample took is not seen, and only the processes have files.
+    expect(by.cards).toEqual({ of: "driver", times: 480, failures: 1, totalMs: null, longestMs: null, files: null });
+    expect(by.processes).toEqual({ of: "files", times: 2, failures: 0, totalMs: 30, longestMs: 20, files: 11 });
+    expect(by.engines).toEqual({ of: "engine", times: 0, failures: 0, totalMs: 0, longestMs: 0, files: null });
+  });
+
+  test("where nothing was counted no figure is a zero", () => {
+    const { reads, readerStarts } = of(false);
+    expect(readerStarts).toBeNull();
+    for (const { kind, of: _, ...figures } of reads) {
+      expect([kind, Object.values(figures)]).toEqual([kind, [null, null, null, null, null]]);
+    }
+  });
+});
+
+describe("the pauses", () => {
+  const pause = (askedMs: number, endedMs: number | null, by: "switch" | "file" = "switch") => ({
+    by, askedMs, stoppedMs: askedMs, endedMs, endUnseen: false,
+  });
+
+  test("asked for, in force and ended, each with its time and once", () => {
+    const pauses = createHostPauses(null, T0);
+    expect(pauses.inForce("switch", T0)).toBe(false);
+    expect(pauses.end("switch", T0)).toBe(false);
+    expect(pauses.begin("switch", T0)).toBe(true);
+    expect(pauses.begin("switch", T0 + 1)).toBe(false);
+    expect(pauses.newest(10, T0)).toEqual([{ by: "switch", askedMs: T0, stoppedMs: null, endedMs: null, endUnseen: false }]);
+    expect(pauses.inForce("switch", T0 + 700)).toBe(true);
+    expect(pauses.inForce("switch", T0 + 900)).toBe(false);
+    expect(pauses.end("switch", T0 + 5_000)).toBe(true);
+    expect(pauses.end("switch", T0 + 6_000)).toBe(false);
+    pauses.begin("switch", T0 + 9_000);
+    pauses.end("switch", T0 + 9_500, true);
+    const both = [
+      { by: "switch" as const, askedMs: T0 + 9_000, stoppedMs: null, endedMs: T0 + 9_500, endUnseen: true },
+      { by: "switch" as const, askedMs: T0, stoppedMs: T0 + 700, endedMs: T0 + 5_000, endUnseen: false },
+    ];
+    // The newest first, and as they were kept.
+    expect(pauses.newest(10, T0 + DAY)).toEqual(both);
+    expect(pauses.newest(1, T0 + DAY)).toEqual([both[0]!]);
+    expect(createHostPauses(pauses.text(), T0 + DAY).newest(10, T0 + DAY)).toEqual(both);
+  });
+
+  test("two causes go on beside each other", () => {
+    const pauses = createHostPauses(null, T0);
+    pauses.begin("switch", T0);
+    expect(pauses.begin("file", T0 + 1_000)).toBe(true);
+    pauses.end("switch", T0 + 2_000);
+    expect(pauses.newest(10, T0).map(({ by, endedMs }) => [by, endedMs])).toEqual([["file", null], ["switch", T0 + 2_000]]);
+  });
+
+  test("a saved list that is broken throws, and an entry that does not fit is left out", () => {
+    expect(() => createHostPauses("{broken", T0)).toThrow();
+    const good = pause(T0, T0 + 1_000);
+    const saved = [good, null, 7, { ...good, by: "nobody" }, { ...good, askedMs: null }, { ...good, endedMs: "late" }, { ...good, endUnseen: 1 }];
+    expect(createHostPauses(JSON.stringify(saved), T0).newest(10, T0)).toEqual([good]);
+    expect(createHostPauses('{"a":1}', T0).newest(10, T0)).toEqual([]);
+    // Nothing else of an entry gets any further.
+    expect(createHostPauses(JSON.stringify([{ ...good, path: "/example" }]), T0).text()).not.toContain("example");
+  });
+
+  test("those that touch a stretch, the oldest first; one that only meets its edge does not", () => {
+    const list = [pause(T0, T0 + 1_000), pause(T0 + 5_000, T0 + 6_000), pause(T0 + 9_000, null)];
+    const pauses = createHostPauses(JSON.stringify(list), T0);
+    const touching = (fromMs: number, toMs: number) => pauses.touching(T0 + fromMs, T0 + toMs, T0 + DAY);
+    expect(touching(0, 20_000)).toEqual({ pauses: list, cut: false });
+    expect(touching(1_000, 5_000).pauses).toEqual([]);
+    expect(touching(999, 5_001).pauses).toEqual(list.slice(0, 2));
+    // One that goes on touches all that comes after it.
+    expect(touching(500_000, 600_000).pauses).toEqual([list[2]!]);
+    expect(touching(8_000, 9_000).pauses).toEqual([]);
+  });
+
+  test("the newest 200 of the last 30 days are kept, and one that goes on always; the answer says when there may have been more", () => {
+    const pauses = createHostPauses(null, T0);
+    pauses.begin("switch", T0);
+    for (let i = 1; i <= MAX_PAUSES + 5; i++) {
+      pauses.begin("file", T0 + i * 1_000);
+      pauses.end("file", T0 + i * 1_000 + 500);
+    }
+    pauses.begin("file", T0 + 1_000_000);
+    const now = T0 + 2_000_000;
+    const all = pauses.newest(1_000, now);
+    expect(all).toHaveLength(MAX_PAUSES);
+    // The switch's own is the oldest of all and still there, before the oldest that has ended.
+    expect(all.at(-1)).toMatchObject({ by: "switch", askedMs: T0, endedMs: null });
+    const oldest = all.at(-2)!.askedMs;
+    expect(oldest).toBeGreaterThan(T0 + 1_000);
+    expect(pauses.touching(oldest - 1, now, now).cut).toBe(true);
+    expect(pauses.touching(oldest, now, now).cut).toBe(false);
+    // After 30 days only what goes on is left.
+    const later = now + 30 * DAY;
+    expect(pauses.newest(1_000, later).map(({ endedMs }) => endedMs)).toEqual([null, null]);
+    expect(pauses.touching(later - 30 * DAY, later, later).cut).toBe(false);
+    expect(pauses.touching(later - 30 * DAY - 1, later, later).cut).toBe(true);
+  });
+});

@@ -190,6 +190,7 @@ import {
   parseHostEnergyQuery,
   parseHostHistoryQuery,
   parseHostRangeS,
+  parseHostReadsQuery,
   parseHostRunRef,
   quietNotSavedText,
   type HostMonitor,
@@ -15594,6 +15595,34 @@ export function createWebApp(
     );
     if (!query.ok) return c.json({ error: query.error }, 400);
     return c.json(monitor.energy(query.edges, query.cards));
+  });
+
+  // What the monitor reads, how often it did and what is paused: since its start, or
+  // between two times. The counts are the ones it keeps anyway; asking changes none.
+  app.get("/api/host/reads", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.read",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+      });
+      return c.json(access.body, access.status);
+    }
+    const query = parseHostReadsQuery(c.req.query("fromS"), c.req.query("toS"));
+    if (!query.ok) return c.json({ error: query.error }, 400);
+    if (query.span === null) return c.json(monitor.reads());
+    // An empty answer would say that nothing was read.
+    const counts = monitor.readsWindow(query.span.fromS, query.span.toS);
+    if (counts === null) return c.json({ error: "history_unreadable" }, 503);
+    return c.json(counts);
   });
 
   // The quiet switch: on, nothing queries the cards until it is flipped back.

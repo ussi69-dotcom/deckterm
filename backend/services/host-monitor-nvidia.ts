@@ -13,9 +13,19 @@
 //
 // stop() is a promise to the quiet switch: when it resolves, every child is
 // gone and nothing starts one again.
+//
+// With a ledger (host-monitor-reads.ts) the samples, the short runs and the reads of the
+// processes are counted here. Of the repeating child only its samples are seen.
 
 import { existsSync } from "node:fs";
-import { listHolders, type CardProcess, type HolderSystem, type ListedProcesses } from "./host-monitor-holders";
+import {
+  listHolders,
+  readStart,
+  type CardProcess,
+  type HolderSystem,
+  type ListedProcesses,
+} from "./host-monitor-holders";
+import type { HostOneRead, HostReadsLedger } from "./host-monitor-reads";
 import type { GpuProvider, GpuReading, HostHolders } from "./host-monitor-types";
 
 export const NVIDIA_QUERY_FIELDS: readonly string[] = [
@@ -45,7 +55,7 @@ const RESTART_MAX_MS = 60_000;
 const STABLE_RUN_MS = 30_000;
 const KILL_AFTER_MS = 1_000;
 /** How long one question about the processes may take. */
-const HOLDERS_LIMIT_MS = 5_000;
+export const HOLDERS_LIMIT_MS = 5_000;
 /** Far longer than any line of a card; what is longer is not one. */
 const MAX_LINE_CHARS = 4_096;
 
@@ -135,6 +145,8 @@ export function findNvidiaSmi(
 }
 
 export type NvidiaSmiChild = {
+  /** Its number, where that is known. */
+  pid?: number;
   stdout: ReadableStream<Uint8Array>;
   /** Settles when the process is gone. */
   exited: Promise<unknown>;
@@ -161,6 +173,7 @@ const CHILD_OPTIONS: Parameters<SpawnFn>[1] = {
 const spawnChild: SpawnFn = (argv, options) => {
   const proc = Bun.spawn(argv, options);
   return {
+    pid: proc.pid,
     stdout: proc.stdout,
     exited: proc.exited,
     kill: (signal) => proc.kill(signal),
@@ -196,6 +209,38 @@ async function readLines(
   }
 }
 
+/**
+ * What one look at the processes opens, counted as one read from its first file on: a look
+ * that opens none is no read.
+ */
+function countedLook(system: HolderSystem | undefined, ledger: HostReadsLedger | undefined) {
+  const readFile = system?.readFile ?? readStart;
+  let read: HostOneRead | null = null;
+  let opened = 0;
+  let came = 0;
+  const counting: typeof readStart = (path, maxBytes) => {
+    read ??= ledger!.begin("processes");
+    opened++;
+    const text = readFile(path, maxBytes);
+    text.then(
+      (start) => {
+        if (start !== null) came++;
+      },
+      () => {},
+    );
+    return text;
+  };
+  return {
+    system: ledger ? { ...system, readFile: counting } : system,
+    gaveUp(): void {
+      read?.gaveUp();
+    },
+    end(hasFailed: boolean): void {
+      read?.end(hasFailed || came === 0 ? "failed" : came < opened ? "part" : "whole", opened);
+    },
+  };
+}
+
 export type NvidiaSmiProvider = GpuProvider & {
   /** Lines that were not a card's line, since the provider was made. */
   droppedLines(): number;
@@ -212,6 +257,7 @@ export function createNvidiaSmiProvider({
   clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
   now = Date.now,
   system,
+  ledger,
 }: {
   binary?: string;
   spawn?: SpawnFn;
@@ -220,6 +266,8 @@ export function createNvidiaSmiProvider({
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
   now?: () => number;
+  /** Where what is read here is counted. */
+  ledger?: HostReadsLedger;
 } = {}): NvidiaSmiProvider {
   let dropped = 0;
   // An older driver refuses the whole query for the one field it does not know,
@@ -277,6 +325,7 @@ export function createNvidiaSmiProvider({
       firstSampleAtMs ??= sampleAtMs;
       if (sampleAtMs - firstSampleAtMs >= STABLE_RUN_MS) failures = 0;
       if (fields === NVIDIA_QUERY_FIELDS) fullQueryWorked = true;
+      ledger?.sample();
       onReading(gpus, sampleAtMs);
     };
 
@@ -310,9 +359,11 @@ export function createNvidiaSmiProvider({
       try {
         started = spawn(argv(), CHILD_OPTIONS);
       } catch {
+        ledger?.readerEnded(true);
         failed("cannot start");
         return;
       }
+      ledger?.readerStarted(started.pid ?? null);
       child = started;
       unsure = true;
       firstSampleAtMs = null;
@@ -336,6 +387,7 @@ export function createNvidiaSmiProvider({
         cancelSampleTimer();
         sample = [];
         reader.cancel().catch(() => {});
+        ledger?.readerEnded(!stopped);
         if (stopped) return;
         if (!fullQueryWorked) fields = FIELDS_WITHOUT_MARGIN;
         failed("exited");
@@ -398,6 +450,8 @@ export function createNvidiaSmiProvider({
     let turnTimer: unknown = null;
     let limitTimer: unknown = null;
     let positions: Map<string, number> | null = null;
+    /** The newest short run, as it is counted. */
+    let asked: HostOneRead | undefined;
 
     const cancelLimit = () => {
       if (limitTimer !== null) clearTimer(limitTimer);
@@ -414,17 +468,20 @@ export function createNvidiaSmiProvider({
       }).finally(cancelLimit);
     }
 
-    /** One short run of the program: its lines, when it ended well. */
-    async function ask(...args: string[]): Promise<string[]> {
+    /** One short run of the program: what answerIn finds in its lines, when it ended well. */
+    async function ask<T>(answerIn: (lines: string[]) => T, ...args: string[]): Promise<T> {
       if (stopped) throw new ListFailure("stopped");
+      const read = ledger?.begin("card-list");
+      asked = read;
       let started: NvidiaSmiChild;
       try {
         started = spawn([binary, ...args], CHILD_OPTIONS);
       } catch {
+        read?.end("failed");
         throw new ListFailure("cannot start");
       }
       child = started;
-      gone = new Promise((resolve) => {
+      const ended: Promise<void> = new Promise((resolve) => {
         started.exited.then(
           () => {
             child = null;
@@ -435,10 +492,11 @@ export function createNvidiaSmiProvider({
           },
         );
       });
+      gone = ended;
       const lines: string[] = [];
       let tooLong = false;
       const reader = started.stdout.getReader();
-      const read = readLines(
+      const output = readLines(
         reader,
         (line) => lines.push(line),
         () => {
@@ -446,35 +504,46 @@ export function createNvidiaSmiProvider({
         },
       );
       // Looked at only after a good end; a pipe that breaks before is no surprise.
-      read.catch(() => {});
+      output.catch(() => {});
       try {
         const rest = await withinLimit(
           started.exited.then((code) => {
             if (code !== 0) throw new ListFailure("exited");
-            return read;
+            return output;
           }),
         );
         lines.push(rest);
       } catch (err) {
-        if (child === started && !stopped) kill(started, "SIGKILL");
+        // One that a stop ended is no failure; one that is still there stays open until it is gone.
+        if (child !== started) read?.end(stopped ? "part" : "failed");
+        else if (!stopped) {
+          read?.gaveUp();
+          kill(started, "SIGKILL");
+        }
+        void ended.then(() => read?.end(stopped ? "part" : "failed"));
         throw err;
       } finally {
         reader.cancel().catch(() => {});
       }
-      if (tooLong) throw new ListFailure("unreadable answer");
-      return lines;
+      try {
+        if (tooLong) throw new ListFailure("unreadable answer");
+        const answer = answerIn(lines);
+        read?.end("whole");
+        return answer;
+      } catch (err) {
+        read?.end(stopped ? "part" : "failed");
+        throw err;
+      }
     }
 
-    const askPositions = async () =>
-      cardPositions(await ask("--query-gpu=index,uuid", "--format=csv,noheader"));
+    const askPositions = () => ask(cardPositions, "--query-gpu=index,uuid", "--format=csv,noheader");
 
     async function readHolders(): Promise<HostHolders> {
       positions ??= await askPositions();
-      const rows = cardProcesses(
-        await ask(
-          "--query-compute-apps=gpu_uuid,pid,used_memory,process_name",
-          "--format=csv,noheader,nounits",
-        ),
+      const rows = await ask(
+        cardProcesses,
+        "--query-compute-apps=gpu_uuid,pid,used_memory,process_name",
+        "--format=csv,noheader,nounits",
       );
       const atMs = now();
       // A card that was not there before.
@@ -486,6 +555,7 @@ export function createNvidiaSmiProvider({
       });
       if (stopped) throw new ListFailure("stopped");
       let givenUp = false;
+      const look = countedLook(system, ledger);
       // Behind a read from before a pause that is still going on: no process is read twice.
       const facts = reading.then(() => {
         if (stopped) throw new ListFailure("stopped");
@@ -493,19 +563,21 @@ export function createNvidiaSmiProvider({
         // A list that was given up before this began has failed: the next one checks as well.
         const check = unsure;
         if (!givenUp) unsure = false;
-        return listHolders(known, system, listed, check);
+        return listHolders(known, look.system, listed, check);
       });
       reading = facts.then(
         (read) => {
           listed = read.listed;
+          look.end(false);
         },
-        () => {},
+        () => look.end(true),
       );
       try {
         const { list } = await withinLimit(facts);
         return { atMs, list };
       } catch (err) {
         givenUp = true;
+        look.gaveUp();
         throw err;
       }
     }
@@ -545,6 +617,8 @@ export function createNvidiaSmiProvider({
         turnTimer = null;
         cancelLimit();
         if (child) await endChild(child, gone);
+        // Also one whose program had ended while its last lines were waited for.
+        asked?.end("part");
       },
     };
   }

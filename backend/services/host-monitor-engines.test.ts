@@ -7,6 +7,7 @@ import {
   figuresOf,
   parsePage,
 } from "./host-monitor-engines";
+import { createHostReadsLedger, type HostReadsLedger } from "./host-monitor-reads";
 
 // Every page here is constructed, and every request goes to a server of the
 // test's own on the local address, on a port the system picks.
@@ -425,7 +426,7 @@ test("the port of an engine that is read is the one on this server, never its se
 
 describe("the reader", () => {
   /** Pages by port; every request is remembered and answered by hand, or at once from pages. */
-  function harness(pages: Record<number, string | null | (() => string)> = {}, opts: { maxWindowMs?: number; roundMs?: number } = {}) {
+  function harness(pages: Record<number, string | null | (() => string)> = {}, opts: { maxWindowMs?: number; roundMs?: number; ledger?: HostReadsLedger } = {}) {
     let clockMs = 0;
     let nowMs = T0;
     const asked: number[] = [];
@@ -806,6 +807,48 @@ describe("the reader", () => {
     h.reader.stop();
     expect(await last).toBeNull();
     expect(h.signals.flatMap(({ aborted }, i) => (aborted ? [i] : []))).toEqual([3_000]);
+  });
+
+  describe("what is counted", () => {
+    test("one read for each request; no page, another engine's page and an error are failures", async () => {
+      const ledger = createHostReadsLedger();
+      const h = harness({ 8000: VLLM_TEXT, 8001: null, 8002: SGLANG_TEXT }, { ledger });
+      const list = [holder("c:a", 8000), holder("c:b", 8001), holder("c:c", 8002), holder("c:d", 8003, { engine: "TGI" })];
+      expect(await h.reader.read(list)).toHaveLength(1);
+      expect(h.asked).toEqual([8000, 8001, 8002]);
+      expect(ledger.of("engines")).toMatchObject({ times: 3, failures: 2, open: 0 });
+      const broken = createEngineReader({ ledger, fetchPage: () => Promise.reject(new Error("refused")) });
+      expect(await broken.read([holder("c:a", 8000)])).toEqual([]);
+      expect(ledger.of("engines")).toMatchObject({ times: 4, failures: 3, open: 0 });
+      await h.reader.read([]);
+      expect(ledger.of("engines").times).toBe(4);
+    });
+
+    test("a request that a pause or a newer list ends is no failure, and is open until it lets go", async () => {
+      const ledger = createHostReadsLedger();
+      const h = harness({}, { ledger });
+      const first = h.reader.read([holder("c:a", 9000)]);
+      await settle();
+      expect(ledger.of("engines")).toMatchObject({ times: 0, open: 1 });
+      const second = h.reader.read([holder("c:b", 9001)]);
+      expect(await first).toBeNull();
+      h.reader.stop();
+      expect(await second).toBeNull();
+      expect(ledger.of("engines")).toMatchObject({ times: 0, open: 2 });
+      for (const { answer } of [...h.open.values()]) answer(null);
+      await settle();
+      expect(ledger.of("engines")).toMatchObject({ times: 2, failures: 0, open: 0, lastOutcome: "part" });
+    });
+
+    test("one that the end of its round finds under way has failed, once", async () => {
+      const ledger = createHostReadsLedger();
+      const h = harness({ 9000: tokens(5) }, { roundMs: 20, ledger });
+      expect(await h.reader.read([holder("c:a", 9000), holder("c:b", 9001)])).toHaveLength(1);
+      expect(ledger.of("engines")).toMatchObject({ times: 2, failures: 1, open: 1 });
+      h.open.get(9001)!.answer(tokens(7));
+      await settle();
+      expect(ledger.of("engines")).toMatchObject({ times: 2, failures: 1, open: 0 });
+    });
   });
 
   test("a stop abandons what is in flight, and nothing starts after it", async () => {

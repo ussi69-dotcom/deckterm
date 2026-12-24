@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHostReadsLedger } from "./host-monitor-reads";
 import type { GpuReading, HostHolders } from "./host-monitor-types";
 import {
   SYNTHETIC_CYCLE_MS,
@@ -704,4 +705,51 @@ describe("the example server's health", () => {
       expect(io.some!).toBeGreaterThanOrEqual(io.full!);
     }
   });
+});
+
+test("the turns of the example are counted as the reads they stand for", async () => {
+  // While the example model loads: its holders are there from the first list on.
+  let now = START + 4 * MINUTE;
+  let timers: Array<{ fn: () => void; ms: number }> = [];
+  const ledger = createHostReadsLedger({ now: () => now });
+  const provider = createSyntheticGpuProvider({
+    now: () => now,
+    setTimer: (fn, ms) => timers.push({ fn, ms }),
+    clearTimer: () => {},
+    ledger,
+  });
+  const delivered = { cards: 0, lists: 0 };
+  const start = () => {
+    timers = [];
+    provider.start({
+      intervalMs: 5_000,
+      onReading: () => delivered.cards++,
+      onError: () => {},
+      holdersEveryMs: 15_000,
+      onHolders: () => delivered.lists++,
+    });
+  };
+  const holders = syntheticHolders(now).length;
+  expect(holders).toBe(3);
+  start();
+  expect(ledger.reader()).toEqual({ pid: null, startedAtMs: now, starts: 1 });
+  expect(ledger.of("processes")).toMatchObject({ times: 1, files: 5 * holders });
+  now += 15_000;
+  for (const { fn } of timers.splice(0)) fn();
+  expect([ledger.of("cards").times, ledger.of("card-list").times]).toEqual([delivered.cards, delivered.lists]);
+  expect(delivered).toEqual({ cards: 2, lists: 2 });
+  // The same ones: nothing would be read of them.
+  expect(ledger.of("processes").times).toBe(1);
+  await provider.stop();
+  expect(ledger.reader()).toEqual({ pid: null, startedAtMs: null, starts: 1 });
+  expect(ledger.of("cards").failures).toBe(0);
+  // After a pause each is checked by one file.
+  start();
+  expect(ledger.of("processes")).toMatchObject({ times: 2, files: 6 * holders });
+  expect(ledger.reader().starts).toBe(2);
+  await provider.stop();
+
+  const records = createSyntheticRunRecords(() => now, ledger);
+  await records.read();
+  expect(ledger.of("records")).toMatchObject({ times: 1, lastOutcome: "whole" });
 });

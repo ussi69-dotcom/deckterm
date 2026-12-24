@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { createInvitedUser, setUserDisabled, setUserRole } from "./services/foundation-state";
 import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
 import { toldGroups } from "./services/host-monitor-groups";
+import { HOST_READ_KINDS, HOST_READ_SOURCES } from "./services/host-monitor-reads";
 import { createHostMonitorStore } from "./services/host-monitor-store";
 import {
   SYNTHETIC_CYCLE_MS,
@@ -24,14 +25,16 @@ import type {
   HostHistorySpan,
   HostOneRun,
   HostQuietResult,
+  HostReads,
+  HostReadsWindow,
   HostRun,
   HostRuns,
   HostSummary,
 } from "./services/host-monitor-types";
 
 // The routes of the host monitor (GET /api/host/summary, GET
-// /api/host/history, GET /api/host/runs, GET /api/host/run, GET /api/host/events, GET /api/host/energy, POST
-// /api/host/quiet): who may read, what is audited and what reaches the monitor. The monitor is a small fake, so no timer, file or
+// /api/host/history, GET /api/host/runs, GET /api/host/run, GET /api/host/events, GET /api/host/energy, GET
+// /api/host/reads, POST /api/host/quiet): who may read, what is audited and what reaches the monitor. The monitor is a small fake, so no timer, file or
 // card is involved; the real one has its own tests
 // (services/host-monitor.test.ts).
 //
@@ -148,6 +151,54 @@ const ENERGY: HostEnergy = {
   cards: [{ index: 0, energyWh: 12.5, coveredS: 1_800, lengthS: 3_600, whole: false }],
 };
 
+const NOT_PAUSED: HostReads["paused"] = { switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [] };
+
+const READS: HostReads = {
+  atMs: 1_000_000,
+  sinceMs: 400_000,
+  example: false,
+  quietState: "off",
+  paused: NOT_PAUSED,
+  reads: HOST_READ_KINDS.map((kind): HostReads["reads"][number] => ({
+    kind,
+    of: HOST_READ_SOURCES[kind],
+    state: "reading",
+    pausedBy: [],
+    failingSinceMs: null,
+    partly: false,
+    everyMs: 5_000,
+    limitMs: null,
+    lastAtMs: 999_000,
+    open: 0,
+    times: 120,
+    failures: 1,
+    totalMs: 240,
+    longestMs: 9.5,
+    files: null,
+  })),
+  cardReader: { pid: 4_711, startedAtMs: 400_100, intervalMs: 5_000, starts: 1 },
+  pauses: [{ by: "switch", askedMs: 500_000, stoppedMs: 500_700, endedMs: 560_000, endUnseen: false }],
+};
+
+const READS_WINDOW: HostReadsWindow = {
+  fromS: 1_020,
+  toS: 4_560,
+  stepS: 60,
+  sampledS: 3_540,
+  reads: HOST_READ_KINDS.map((kind): HostReadsWindow["reads"][number] => ({
+    kind,
+    of: HOST_READ_SOURCES[kind],
+    times: 0,
+    failures: 0,
+    totalMs: 0,
+    longestMs: 0,
+    files: null,
+  })),
+  readerStarts: 0,
+  pauses: READS.pauses,
+  pausesCut: false,
+};
+
 function summaryWith(mayQuiet: boolean): HostSummary {
   return {
     enabled: true,
@@ -155,6 +206,7 @@ function summaryWith(mayQuiet: boolean): HostSummary {
     quiet: false,
     quietState: "off",
     quietSinceMs: null,
+    paused: NOT_PAUSED,
     intervalMs: 5_000,
     atMs: 1_000_000,
     stale: false,
@@ -227,6 +279,7 @@ function fakeMonitor(
   setQuietAnswer: () => ReturnType<HostMonitor["setQuiet"]> = async () => QUIET_RESULT,
   runAnswer: HostOneRun | null = ONE_RUN,
   spanAnswer: HostHistorySpan | null = SPAN,
+  windowAnswer: HostReadsWindow | null = READS_WINDOW,
 ) {
   const calls = {
     summary: [] as Array<{ mayQuiet: boolean }>,
@@ -236,6 +289,8 @@ function fakeMonitor(
     run: [] as string[],
     events: [] as number[],
     energy: [] as Array<{ edges: number[]; cards: number[] }>,
+    /** "now", or the times of a window. */
+    reads: [] as Array<"now" | { fromS: number; toS: number }>,
     setQuiet: [] as boolean[],
   };
   const monitor: HostMonitor = {
@@ -269,6 +324,14 @@ function fakeMonitor(
     energy: (edges, cards) => {
       calls.energy.push({ edges, cards });
       return ENERGY;
+    },
+    reads: () => {
+      calls.reads.push("now");
+      return READS;
+    },
+    readsWindow: (fromS, toS) => {
+      calls.reads.push({ fromS, toS });
+      return windowAnswer;
     },
     setQuiet: (quiet) => {
       calls.setQuiet.push(quiet);
@@ -349,6 +412,7 @@ const hourEdges = () => {
 };
 const getEnergy = (query = `?edges=${hourEdges()}&cards=0`) =>
   call(new ApiRequest(`http://deckterm.test/api/host/energy${query}`));
+const getReads = (query = "") => call(new ApiRequest(`http://deckterm.test/api/host/reads${query}`));
 const quietInit = (body: string) => ({
   method: "POST",
   headers: { "content-type": "application/json" },
@@ -485,6 +549,14 @@ describe("before the first owner exists", () => {
     expect(body.reason).toBe("bootstrap_required");
     expect(fake.calls.energy).toEqual([]);
   });
+
+  test("and what the monitor reads, now and between two times", async () => {
+    for (const query of ["", "?fromS=1000&toS=4600"]) {
+      const { status, body } = await getReads(query);
+      expect([status, body.reason]).toEqual([403, "bootstrap_required"]);
+    }
+    expect(fake.calls.reads).toEqual([]);
+  });
 });
 
 describe("with an owner", () => {
@@ -531,6 +603,14 @@ describe("with an owner", () => {
         expect([status, body]).toEqual([404, { error: "The host monitor is off on this server." }]);
       }
       expect(fake.calls.run).toEqual([]);
+    });
+
+    test("what is read answers 404, also between two times that would be refused", async () => {
+      for (const query of ["", "?fromS=1000&toS=4600", "?fromS=1000"]) {
+        const { status, body } = await getReads(query);
+        expect([status, body]).toEqual([404, { error: "The host monitor is off on this server." }]);
+      }
+      expect(fake.calls.reads).toEqual([]);
     });
 
     test("the quiet switch answers 404 and flips nothing", async () => {
@@ -1042,6 +1122,120 @@ describe("with an owner", () => {
       expect(fake.calls.energy).toEqual([]);
     });
 
+    test("what the monitor reads is told to the owner and to an administrator, with no audit row", async () => {
+      const read = async () => {
+        const now = await getReads();
+        expect([now.status, now.body, now.audit]).toEqual([200, READS, []]);
+        const window = await getReads("?fromS=1000&toS=4600");
+        expect([window.status, window.body, window.audit]).toEqual([200, READS_WINDOW, []]);
+      };
+      await read();
+      await actingAs({ role: "admin" }, read);
+      const both = ["now", { fromS: 1_000, toS: 4_600 }] as const;
+      expect(fake.calls.reads).toEqual([...both, ...both]);
+    });
+
+    test("a member and a turned-off administrator are refused what is read, with one audit row for each request", async () => {
+      for (const [change, reason] of [
+        [{ role: "member" }, "missing_role"],
+        [{ role: "admin", disabled: true }, "user_disabled"],
+      ] as const) {
+        await actingAs(change, async () => {
+          // Refused before the times are looked at.
+          for (const query of ["", "?fromS=1000&toS=4600", "?fromS=nonsense"]) {
+            const { status, body, audit } = await getReads(query);
+            expect([status, body.reason]).toEqual([403, reason]);
+            expect(audit).toEqual([
+              { actor: "anonymous", action: "host.read", decision: "deny", reason, resourceType: "host", data: {} },
+            ]);
+          }
+        });
+      }
+      expect(fake.calls.reads).toEqual([]);
+    });
+
+    test("the answers of a real monitor name no path, command, account, port or device, and asking any route changes no count", async () => {
+      // The real monitor with its example provider; its clock stands still while the routes are asked.
+      let now = SYNTHETIC_CYCLE_MS * 1_000;
+      const end = now + 10 * 60_000;
+      let nextId = 1;
+      const timers = new Map<number, { at: number; every: number | null; fn: () => void }>();
+      const add = (fn: () => void, ms: number, every: number | null) => {
+        timers.set(nextId, { at: now + ms, every, fn });
+        return nextId++;
+      };
+      const drop = (id: unknown) => void timers.delete(id as number);
+      const monitor = createHostMonitor({
+        mode: "synthetic",
+        groups: "auto",
+        health: "auto",
+        intervalMs: 5_000,
+        stateDir: await mkdtemp(join(workDir, "monitor-")),
+        now: () => now,
+        setTimer: (fn, ms) => add(fn, ms, null),
+        clearTimer: drop,
+        setRepeat: (fn, ms) => add(fn, ms, ms),
+        clearRepeat: drop,
+      });
+      await monitor.start();
+      for (;;) {
+        const [id, timer] = [...timers].sort((a, b) => a[1].at - b[1].at)[0]!;
+        if (timer.at > end) break;
+        now = timer.at;
+        if (timer.every === null) timers.delete(id);
+        else timer.at += timer.every;
+        timer.fn();
+      }
+      now = end;
+      setHostMonitorForTests(monitor);
+      try {
+        const [fromS, toS] = [end / 1000 - 600, end / 1000];
+        const both = async () => [await getReads(), await getReads(`?fromS=${fromS}&toS=${toS}`)] as const;
+        const [reads, window] = await both();
+        expect([reads.status, window.status]).toEqual([200, 200]);
+        expect(Object.keys(reads.body).sort()).toEqual(Object.keys(READS).sort());
+        expect(Object.keys(window.body).sort()).toEqual(Object.keys(READS_WINDOW).sort());
+        for (const read of reads.body.reads) expect(Object.keys(read).sort()).toEqual(Object.keys(READS.reads[0]!).sort());
+        for (const read of window.body.reads) expect(Object.keys(read).sort()).toEqual(Object.keys(READS_WINDOW.reads[0]!).sort());
+        expect(reads.body).toMatchObject({ example: true, cardReader: { pid: null, starts: 1 } });
+        expect(window.body).toMatchObject({ fromS, toS, stepS: 60, sampledS: 600, readerStarts: 1, pauses: [], pausesCut: false });
+        const timesOf = (body: any, kind: string) => body.reads.find((read: any) => read.kind === kind).times;
+        expect([timesOf(reads.body, "server"), timesOf(window.body, "server")]).toEqual([121, 120]);
+
+        const told = JSON.stringify([reads.body, window.body]);
+        const holders = syntheticHolders(end);
+        expect(holders).toHaveLength(3);
+        const names = [
+          ...holders.flatMap(({ id, container, account, model, program }) => [id, container, account, model, program]),
+          ...syntheticVolumes(end).list.map(({ mount }) => mount),
+          ...syntheticHealth(end).temperatures.map(({ name }) => name),
+          ...syntheticGroups(end).groups.map(({ label }) => label),
+        ];
+        for (const name of names) if (name !== null) expect([name, told.includes(name)]).toEqual([name, false]);
+
+        const ref = (await getRuns()).body.runs[0].ref;
+        for (let i = 0; i < 5; i++) {
+          for (const { status } of [
+            await getSummary(),
+            await getHistory(),
+            await getSpan(`?keys=gpus.util&fromS=${fromS}&toS=${toS}`),
+            await getRuns(),
+            await getRun(`?ref=${ref}`),
+            await getEvents(),
+            await getEnergy(),
+            ...(await both()),
+          ]) {
+            expect(status).toBe(200);
+          }
+        }
+        const [readsAfter, windowAfter] = await both();
+        expect(readsAfter.body).toEqual(reads.body);
+        expect(windowAfter.body).toEqual(window.body);
+      } finally {
+        await monitor.stop();
+      }
+    });
+
     test("an administrator reads the summary and may flip the switch", async () => {
       await actingAs({ role: "admin" }, async () => {
         const { status, body } = await getSummary();
@@ -1489,6 +1683,38 @@ describe("with an owner", () => {
     ])("%p asks the monitor for %p seconds", async (query, rangeS) => {
       expect((await getEvents(query)).status).toBe(200);
       expect(fake.calls.events).toEqual([rangeS]);
+    });
+  });
+
+  describe("the times of the counts", () => {
+    test.each([
+      "?fromS=1000",
+      "?toS=4600",
+      "?fromS=&toS=4600",
+      "?fromS=4600&toS=1000",
+      "?fromS=1000&toS=2593001",
+      "?fromS=-1000&toS=4600",
+      "?fromS=1e3&toS=4600",
+      "?fromS=1000&toS=4600%0A",
+      "?fromS=now&toS=later",
+    ])("%p answers 400 and asks the monitor nothing", async (query) => {
+      const { status, body, audit } = await getReads(query);
+      expect([status, body, audit]).toEqual([400, { error: "invalid_span" }, []]);
+      expect(fake.calls.reads).toEqual([]);
+    });
+
+    test("both reach the monitor as they were sent, also 30 days apart and less than a minute", async () => {
+      for (const [fromS, toS] of [[1_000, 2_593_000], [1_000, 1_030]] as const) {
+        expect((await getReads(`?fromS=${fromS}&toS=${toS}`)).status).toBe(200);
+        expect(fake.calls.reads.at(-1)).toEqual({ fromS, toS });
+      }
+    });
+
+    test("a history that cannot be read answers 503, not that nothing was read; the counts of now are answered", async () => {
+      useFake("synthetic", undefined, undefined, undefined, null);
+      const { status, body, audit } = await getReads("?fromS=1000&toS=4600");
+      expect([status, body, audit]).toEqual([503, { error: "history_unreadable" }, []]);
+      expect((await getReads()).body).toEqual(READS);
     });
   });
 

@@ -4,7 +4,8 @@ import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostConcern, HostRun, HostRunSteady, HostRunUsage, HostSeriesInfo } from "./host-monitor-types";
-import { HOST_MONITOR_FILE, createHostMonitorStore } from "./host-monitor-store";
+import type { HostReadRow } from "./host-monitor-reads";
+import { HOST_MONITOR_FILE, createHostMonitorStore, type HostMonitorStore } from "./host-monitor-store";
 
 // A full hour, so that minute, quarter and merged steps all start here.
 const T0 = 1_800_000_000_000;
@@ -1597,5 +1598,153 @@ describe("the file", () => {
     const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
     store.close();
     expect(() => store.close()).not.toThrow();
+  });
+});
+
+describe("the counts of the reads", () => {
+  const S0 = T0 / 1000;
+  const MINUTE = 60_000;
+  /** What ended at that time under one key. */
+  const row = (ms: number, key: string, count: number, total: number, max: number): HostReadRow => ({
+    atS: S0 + Math.floor(ms / MINUTE) * 60,
+    key,
+    count,
+    total,
+    max,
+  });
+  /** A sample every five seconds, each with one read of the server that took 2 ms. */
+  const sample = (store: HostMonitorStore, fromMs: number, toMs: number) => {
+    for (let ms = fromMs; ms < toMs; ms += 5_000) {
+      store.record(T0 + ms, { "host.mem": 1 }, [row(ms, "reads.server", 1, 2, 2)]);
+    }
+  };
+
+  test("each into the rows of its own minute; a window has the whole minutes inside it, and no more", () => {
+    const { store, at } = memoryStore();
+    sample(store, 0, 3 * MINUTE);
+    // Reads of the minute before that come with the first sample of the next, some at once.
+    store.record(T0 + 3 * MINUTE, {}, [row(2 * MINUTE, "reads.engines", 4, 10, 5), row(3 * MINUTE, "reads.engines", 1, 100, 100)]);
+    store.record(T0 + 3 * MINUTE + 1, {}, [row(2 * MINUTE, "reads.engines", 2, 20, 15)]);
+    sample(store, 3 * MINUTE, 10 * MINUTE);
+    at(T0 + 10 * MINUTE);
+    const { sums, ...all } = store.readsBetween(S0 + 20, S0 + 600);
+    // The first minute was not asked for as a whole, and the last one may still get some.
+    expect(all).toEqual({ fromS: S0 + 60, toS: S0 + 540, stepS: 60, sampledS: 480 });
+    expect(sums.get("reads.server")).toMatchObject({ count: 96, max: 2 });
+    expect(sums.get("reads.server")!.total).toBeCloseTo(192, 6);
+    expect(sums.get("reads.engines")).toMatchObject({ count: 7, max: 100 });
+    expect(sums.get("reads.engines")!.total).toBeCloseTo(130, 6);
+    const third = store.readsBetween(S0 + 120, S0 + 180).sums.get("reads.engines")!;
+    expect([third.count, third.max]).toEqual([6, 15]);
+    expect(third.total).toBeCloseTo(30, 6);
+    // Nothing of this kind was read: there is no row, which is not a zero yet.
+    expect(sums.has("reads.engines.failed")).toBe(false);
+    store.close();
+  });
+
+  test("without a whole minute inside, or ahead of now, nothing is counted", () => {
+    const { store, at } = memoryStore();
+    sample(store, 0, 10 * MINUTE);
+    at(T0 + 10 * MINUTE);
+    for (const [fromS, toS, at] of [[70, 110, 120], [61, 179, 120], [120, 120, 120]] as const) {
+      const { sums, ...none } = store.readsBetween(S0 + fromS, S0 + toS);
+      expect([fromS, none]).toEqual([fromS, { fromS: S0 + at, toS: S0 + at, stepS: 60, sampledS: 0 }]);
+      expect(sums.size).toBe(0);
+    }
+    const ahead = store.readsBetween(S0 + 3_600, S0 + 7_200);
+    expect([ahead.fromS, ahead.sampledS]).toEqual([ahead.toS, 0]);
+    store.close();
+  });
+
+  test("quarters of an hour for all of it where the minutes do not reach any more", () => {
+    const { store, at } = memoryStore();
+    sample(store, 0, 60 * MINUTE);
+    const now = 2 * DAY + 20 * MINUTE;
+    // The first quarter whose minutes are all still kept begins half an hour after T0.
+    store.record(T0 + now, {}, []);
+    at(T0 + now);
+    const { sums, ...old } = store.readsBetween(S0 + 60, S0 + 3_600);
+    expect(old).toEqual({ fromS: S0 + 900, toS: S0 + 3_600, stepS: 900, sampledS: 2_700 });
+    expect(sums.get("reads.server")!.count).toBe(540);
+    const { sums: minutes, ...recent } = store.readsBetween(S0 + 1_800, S0 + 1_860);
+    expect(recent).toEqual({ fromS: S0 + 1_800, toS: S0 + 1_860, stepS: 60, sampledS: 60 });
+    expect(minutes.get("reads.server")!.count).toBe(12);
+    // Less than a quarter, and before that border: no whole row.
+    expect(store.readsBetween(S0 + 60, S0 + 900)).toMatchObject({ fromS: S0 + 900, toS: S0 + 900, stepS: 900, sampledS: 0 });
+    store.close();
+  });
+
+  test("a time in which the monitor did not count is not sampled", () => {
+    const { store, at } = memoryStore();
+    sample(store, 0, 5 * MINUTE);
+    // As one that ran, but did not count.
+    for (let ms = 5 * MINUTE; ms < 10 * MINUTE; ms += 5_000) store.record(T0 + ms, { "host.mem": 1 });
+    sample(store, 10 * MINUTE, 15 * MINUTE);
+    store.record(T0 + 15 * MINUTE, {}, []);
+    at(T0 + 15 * MINUTE);
+    expect(store.readsBetween(S0, S0 + 900).sampledS).toBe(600);
+    expect(store.readsBetween(S0 + 300, S0 + 600)).toMatchObject({ toS: S0 + 600, sampledS: 0 });
+    store.close();
+  });
+
+  test("a write that fails leaves nothing of itself, and the window ends before it until it is made up for", () => {
+    let now = T0;
+    const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => now });
+    sample(store, 0, MINUTE);
+    const other = new Database(join(dir, HOST_MONITOR_FILE));
+    other.exec("CREATE TRIGGER full BEFORE INSERT ON quarters BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    const late = [row(MINUTE, "reads.server", 1, 2, 2), row(MINUTE, "reads.flows", 1, 3, 3)];
+    expect(() => store.record(T0 + 2 * MINUTE, { "host.mem": 1 }, late)).toThrow();
+    now = T0 + 2 * MINUTE;
+    expect(store.seriesKeys("reads.")).toEqual(["reads.server"]);
+    expect(store.readsBetween(S0, S0 + 120)).toMatchObject({ fromS: S0, toS: S0, sampledS: 0 });
+    other.exec("DROP TRIGGER full");
+    other.close();
+    store.record(T0 + 2 * MINUTE, { "host.mem": 1 }, late);
+    const { sums, toS } = store.readsBetween(S0, S0 + 120);
+    expect(toS).toBe(S0 + 120);
+    expect(sums.get("reads.server")!.count).toBe(13);
+    expect(sums.get("reads.flows")).toEqual({ count: 1, total: 3, max: 3 });
+    store.close();
+  });
+
+  test("on a full file they have places of their own and take none; a key outside the list has none", () => {
+    const { store } = memoryStore();
+    store.record(T0, Object.fromEntries(Array.from({ length: 256 }, (_, i) => [`s${i}`, i])));
+    store.record(T0 + 5_000, {}, [row(5_000, "reads.server", 1, 2, 2), row(5_000, "reads.unknown", 1, 2, 2)]);
+    expect([store.seriesCount(), store.ignoredCount(), store.seriesKeys("reads.")]).toEqual([256, 0, ["reads.server"]]);
+    store.record(T0 + 10_000, { next: 1 }, []);
+    expect(store.ignoredCount()).toBe(1);
+    store.close();
+
+    // The other way round the counts leave all 256 to the others.
+    const second = memoryStore().store;
+    second.record(T0, {}, [row(0, "reads.server", 1, 2, 2), row(0, "reads.flows", 1, 2, 2)]);
+    second.record(T0, Object.fromEntries(Array.from({ length: 256 }, (_, i) => [`s${i}`, i])));
+    expect([second.seriesCount(), second.ignoredCount()]).toEqual([256, 0]);
+    second.close();
+  });
+
+  test("a reopened file has its counts; the last minute counts only once something was written after it", () => {
+    const first = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    sample(first, 0, 150_000);
+    first.close();
+    const now = T0 + 10 * MINUTE;
+    const again = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => now });
+    expect(again.readsBetween(S0, S0 + 600)).toMatchObject({ fromS: S0, toS: S0 + 120, sampledS: 120 });
+    again.record(now, {}, []);
+    const { sums, ...all } = again.readsBetween(S0, S0 + 600);
+    expect(all).toEqual({ fromS: S0, toS: S0 + 600, stepS: 60, sampledS: 150 });
+    expect(sums.get("reads.server")!.count).toBe(30);
+    again.close();
+  });
+
+  test("old counts go with the other rows", () => {
+    const { store, at } = memoryStore();
+    sample(store, 0, MINUTE);
+    at(T0 + 31 * DAY);
+    while (store.prune() > 0);
+    expect(store.seriesKeys("reads.")).toEqual([]);
+    store.close();
   });
 });

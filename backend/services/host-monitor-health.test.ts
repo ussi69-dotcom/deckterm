@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { HEALTH_EVERY_MS, createHostHealthReader } from "./host-monitor-health";
 import { readStart } from "./host-monitor-holders";
+import { createHostReadsLedger } from "./host-monitor-reads";
 import type { HostHealth } from "./host-monitor-types";
 import { createWatchRules } from "./host-monitor-watch";
 
@@ -630,5 +631,34 @@ describe("what cannot be read", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect((await reader(over).after(0)).temperatures).toMatchObject([{ celsius: 30 }]);
     expect(opened).toBe(2);
+  });
+});
+
+describe("what is counted", () => {
+  test("one read for all files together: whole, incomplete, or failed when it brings nothing at all", async () => {
+    const ledger = createHostReadsLedger();
+    const health = () => ledger.of("health");
+    chip(0, "nvme", "nvme0", { temp1_input: 30_000 });
+    const h = reader({ ledger });
+    await h.after(0);
+    expect(health()).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    remove("sys/block");
+    expect((await h.after(30_000)).incomplete).toBe(true);
+    expect(health()).toMatchObject({ times: 2, failures: 0, lastOutcome: "part" });
+    remove("sys/class");
+    await h.after(30_000);
+    expect(health()).toMatchObject({ times: 3, failures: 1, open: 0, lastOutcome: "failed" });
+  });
+
+  test("a folder that hangs keeps its read open until the limit", async () => {
+    const ledger = createHostReadsLedger();
+    const h = reader({
+      ledger,
+      listFolder: (path) => (path.endsWith("sys/block") ? new Promise(() => {}) : readdir(path)),
+    });
+    const reading = h.after(0);
+    expect(ledger.of("health")).toMatchObject({ times: 0, open: 1 });
+    await h.giveUp(reading);
+    expect(ledger.of("health")).toMatchObject({ times: 1, failures: 1, open: 0 });
   });
 });

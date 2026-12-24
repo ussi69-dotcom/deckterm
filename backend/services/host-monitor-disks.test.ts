@@ -9,6 +9,7 @@ import {
   volumeMounts,
   type StatFs,
 } from "./host-monitor-disks";
+import { createHostReadsLedger } from "./host-monitor-reads";
 
 // Every file here stands in for one of /proc and /sys, and statfs is always a
 // function of the test's own: the machine the tests run on is never read.
@@ -623,5 +624,78 @@ describe("what goes to the disks and over the network", () => {
     const h = setup();
     h.read();
     expect(Object.keys(h.after(INTERVAL)).sort()).toEqual(Object.keys(NOTHING).sort());
+  });
+});
+
+describe("what is counted", () => {
+  test("the mount table and all filesystems are one read; whole, incomplete or failed by what came", async () => {
+    const room = { bsize: 4096, blocks: 1000, bfree: 400, bavail: 300 };
+    const ledger = createHostReadsLedger();
+    let broken: string[] = [];
+    let asked = 0;
+    const read = createVolumeReader({
+      procRoot: root,
+      ledger,
+      statfs: async (mount) => {
+        asked++;
+        if (broken.includes(mount)) throw new Error("input/output error");
+        return room;
+      },
+    });
+    const volumes = () => ledger.of("volumes");
+    put("self/mounts", table(mountLine("/dev/sda2", "/"), mountLine("/dev/sdb1", "/data")));
+    await read(T0);
+    expect(asked).toBe(2);
+    expect(volumes()).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    broken = ["/data"];
+    await read(T0);
+    expect(volumes()).toMatchObject({ times: 2, failures: 0, lastOutcome: "part" });
+    broken = ["/", "/data"];
+    await read(T0);
+    expect(volumes()).toMatchObject({ times: 3, failures: 1, lastOutcome: "failed" });
+    // No filesystem that counts is an answer.
+    put("self/mounts", table(mountLine("tmpfs", "/", "tmpfs")));
+    await read(T0);
+    expect(volumes()).toMatchObject({ times: 4, failures: 1, lastOutcome: "whole" });
+    rmSync(join(root, "self/mounts"));
+    expect(await read(T0)).toBeNull();
+    expect(volumes()).toMatchObject({ times: 5, failures: 2, open: 0, lastOutcome: "failed" });
+  });
+
+  test("a disk that hangs makes its read incomplete after the limit, and holds none open", async () => {
+    const ledger = createHostReadsLedger();
+    const limits: Array<() => void> = [];
+    const read = createVolumeReader({
+      procRoot: root,
+      ledger,
+      statfs: (mount) =>
+        mount === "/" ? Promise.resolve({ bsize: 4096, blocks: 1000, bfree: 400, bavail: 300 }) : new Promise(() => {}),
+      setTimer: (fn) => limits.push(fn),
+      clearTimer: () => {},
+    });
+    put("self/mounts", table(mountLine("/dev/sda2", "/"), mountLine("/dev/sdb1", "/data")));
+    const reading = read(T0);
+    while (limits.length < 2) await Bun.sleep(1);
+    expect(ledger.of("volumes")).toMatchObject({ times: 0, open: 1 });
+    for (const giveUp of limits) giveUp();
+    expect((await reading)!.list).toHaveLength(1);
+    expect(ledger.of("volumes")).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "part" });
+  });
+
+  test("both files of counters are one read; without one it is incomplete, without both it has failed", () => {
+    const ledger = createHostReadsLedger();
+    const read = createFlowReader({ procRoot: join(root, "proc"), sysRoot: join(root, "sys"), intervalMs: 5_000, ledger });
+    const flows = () => ledger.of("flows");
+    put("proc/diskstats", "   8      0 sda 1 2 3 4 5 6 7 8 9 10 11\n");
+    put("proc/net/dev", "eth0:1 2 3 4 5 6 7 8 9\n");
+    // The first read has no rate, but it is a whole one.
+    read();
+    expect(flows()).toMatchObject({ times: 1, failures: 0, lastOutcome: "whole" });
+    rmSync(join(root, "proc/net/dev"));
+    read();
+    expect(flows()).toMatchObject({ times: 2, failures: 0, lastOutcome: "part" });
+    rmSync(join(root, "proc/diskstats"));
+    read();
+    expect(flows()).toMatchObject({ times: 3, failures: 1, open: 0, lastOutcome: "failed" });
   });
 });

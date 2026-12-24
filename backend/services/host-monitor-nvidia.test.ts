@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { readStart, type HolderSystem } from "./host-monitor-holders";
+import { createHostReadsLedger, type HostReadsLedger } from "./host-monitor-reads";
 import type { GpuReading, HostHolders } from "./host-monitor-types";
 import {
   NVIDIA_QUERY_FIELDS,
@@ -120,7 +121,11 @@ const settle = async () => {
   for (let i = 0; i < 3; i++) await new Promise((resolve) => setTimeout(resolve, 0));
 };
 
-function harness({ ignoreTerm = false, failStarts = 0 } = {}) {
+function harness({
+  ignoreTerm = false,
+  failStarts = 0,
+  ledger,
+}: { ignoreTerm?: boolean; failStarts?: number; ledger?: HostReadsLedger } = {}) {
   let now = 1_000_000;
   let nextId = 1;
   let startsToFail = failStarts;
@@ -156,6 +161,7 @@ function harness({ ignoreTerm = false, failStarts = 0 } = {}) {
       exit,
     });
     return {
+      pid: 4_000 + children.length,
       stdout,
       exited,
       kill: (signal) => {
@@ -167,6 +173,7 @@ function harness({ ignoreTerm = false, failStarts = 0 } = {}) {
   const provider = createNvidiaSmiProvider({
     binary: "/opt/example/reader",
     spawn,
+    ledger,
     now: () => now,
     setTimer: (fn, ms) => {
       timers.set(nextId, { at: now + ms, ms, fn });
@@ -311,6 +318,44 @@ describe("the card reader process", () => {
     await h.advance(29_850);
     await sample();
     expect(await exitAndPause()).toBe(1_000);
+  });
+
+  test("every sample is counted when it is delivered, every start, and an exit that nobody asked for as a failure", async () => {
+    const ledger = createHostReadsLedger({ now: () => 7_000, clock: () => 0 });
+    const h = harness({ ledger });
+    h.start();
+    expect(ledger.reader()).toEqual({ pid: 4_001, startedAtMs: 7_000, starts: 1 });
+    h.children[0]!.write(`a warning\n${LINE_0}\n${LINE_1}\n${LINE_0}\n${LINE_1}\n`);
+    await h.advance(150);
+    expect(h.samples).toHaveLength(2);
+    expect(ledger.of("cards")).toMatchObject({ times: 2, failures: 0, lastOutcome: "whole" });
+    h.children[0]!.exit();
+    await settle();
+    expect(ledger.reader()).toEqual({ pid: null, startedAtMs: null, starts: 1 });
+    expect(ledger.of("cards")).toMatchObject({ times: 2, failures: 1, failingSinceMs: 7_000 });
+    await h.advance(1_000);
+    expect(ledger.reader()).toMatchObject({ pid: 4_002, starts: 2 });
+    h.children[1]!.write(LINE_0 + "\n");
+    await h.advance(150);
+    expect(ledger.of("cards")).toMatchObject({ times: h.samples.length, failures: 1, failingSinceMs: null });
+    // Half a sample that a stop cuts is none, and the stop is no failure.
+    h.children[1]!.write(LINE_0 + "\n");
+    await settle();
+    await h.provider.stop();
+    expect(ledger.reader()).toEqual({ pid: null, startedAtMs: null, starts: 2 });
+    expect(ledger.of("cards")).toMatchObject({ times: 3, failures: 1, failingSinceMs: null });
+  });
+
+  test("a program that cannot be started is a failure and no start", async () => {
+    const ledger = createHostReadsLedger();
+    const h = harness({ failStarts: 1, ledger });
+    h.start();
+    expect(ledger.reader().starts).toBe(0);
+    expect(ledger.of("cards")).toMatchObject({ times: 0, failures: 1 });
+    await h.advance(1_000);
+    expect(ledger.reader().starts).toBe(1);
+    await h.provider.stop();
+    expect(ledger.of("cards").failures).toBe(1);
   });
 
   const WITHOUT_MARGIN = "reader restarted without the slow-down temperature";
@@ -506,7 +551,11 @@ describe("who holds the cards", () => {
   afterEach(() => rmSync(folder, { recursive: true, force: true }));
 
   /** The provider with stand-in children; h.runs are the short ones, without the repeating reader. */
-  function holdersHarness({ deaf = false, failStarts = 0 } = {}) {
+  function holdersHarness({
+    deaf = false,
+    failStarts = 0,
+    ledger,
+  }: { deaf?: boolean; failStarts?: number; ledger?: HostReadsLedger } = {}) {
     let now = 1_000_000;
     let nextId = 1;
     const timers = new Map<number, { at: number; fn: () => void }>();
@@ -564,6 +613,7 @@ describe("who holds the cards", () => {
     const provider = createNvidiaSmiProvider({
       binary: "/opt/example/reader",
       spawn,
+      ledger,
       system: {
         get procRoot() {
           facts.begun++;
@@ -1062,6 +1112,142 @@ describe("who holds the cards", () => {
     await settle();
     expect(h.facts.begun).toBe(0);
     expect(h.seen).toEqual([]);
+  });
+
+  describe("what is counted", () => {
+    const ROW = "GPU-aaaa, 42, 1, x\n";
+    const COMMAND = "proc/42/cmdline";
+    /** All that is read of a process on its own whose command line names an engine. */
+    function putProcess() {
+      const put = (file: string, text: string) => {
+        mkdirSync(join(folder, file, ".."), { recursive: true });
+        writeFileSync(join(folder, file), text);
+      };
+      put("proc/stat", "btime 1700000000\n");
+      put("proc/42/cgroup", "0::/\n");
+      put("proc/42/stat", `42 (ollama) S ${"0 ".repeat(18)}700 0 0\n`);
+      put("proc/42/status", "Name:\tollama\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\n");
+      put(COMMAND, "ollama\0serve\0");
+      put("passwd", "dev:x:1000:1000::/home/dev:/bin/sh\n");
+    }
+
+    test("every short run of the program; one that fails or says nothing usable is a failure", async () => {
+      const ledger = createHostReadsLedger();
+      const h = holdersHarness({ failStarts: 1, ledger });
+      const list = () => ledger.of("card-list");
+      h.start();
+      await h.until(() => h.seen.length === 1);
+      expect(list()).toMatchObject({ times: 1, failures: 1, open: 0 });
+      await h.advance(EVERY);
+      expect(list()).toMatchObject({ times: 1, open: 1 });
+      await h.answer(MAP_ANSWER);
+      expect(list()).toMatchObject({ times: 2, failures: 1, open: 1, failingSinceMs: null, lastOutcome: "whole" });
+      // No rows are an answer.
+      await h.answer("");
+      expect(list()).toMatchObject({ times: 3, failures: 1, open: 0 });
+      for (const [text, code] of [["", 9], ["GPU-aaaa, 42\n", 0]] as const) {
+        await h.advance(EVERY);
+        await h.answer(text, code);
+      }
+      expect(list()).toMatchObject({ times: 5, failures: 3, open: 0, lastOutcome: "failed" });
+      // The one that could not be started is no run of the stand-in.
+      expect(list().times).toBe(h.runs.length + 1);
+      expect(ledger.of("processes").times).toBe(0);
+      await h.provider.stop();
+    });
+
+    test("a run that hangs fails after its limit, once, and stays open until it is gone", async () => {
+      const ledger = createHostReadsLedger();
+      const h = holdersHarness({ deaf: true, ledger });
+      h.start();
+      await h.advance(4_999);
+      expect(ledger.of("card-list")).toMatchObject({ times: 0, open: 1 });
+      await h.advance(1);
+      expect(ledger.of("card-list")).toMatchObject({ times: 1, failures: 1, open: 1 });
+      h.runs[0]!.exit();
+      await h.advance(0);
+      expect(ledger.of("card-list")).toMatchObject({ times: 1, failures: 1, open: 0 });
+    });
+
+    test("a run that a stop ends is no failure, and none is open when the stop has ended", async () => {
+      const ledger = createHostReadsLedger();
+      const h = holdersHarness({ deaf: true, ledger });
+      h.start();
+      const stopping = h.provider.stop();
+      h.reader.exit();
+      await settle();
+      expect(ledger.of("card-list")).toMatchObject({ times: 0, open: 1 });
+      h.runs[0]!.exit();
+      await stopping;
+      expect(ledger.of("card-list")).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "part" });
+      await settle();
+      expect(ledger.of("card-list")).toMatchObject({ times: 1, failures: 0, open: 0 });
+    });
+
+    test("a look at the processes with its files, only when one is new, and at its start alone after a pause", async () => {
+      putProcess();
+      const ledger = createHostReadsLedger();
+      const h = holdersHarness({ ledger });
+      const looks = () => ledger.of("processes");
+      h.start();
+      await h.answer(MAP_ANSWER);
+      await h.answer(ROW);
+      expect(h.seen).toMatchObject([{ list: [{ engine: "Ollama", account: "dev" }] }]);
+      expect(h.opened.length).toBeGreaterThan(3);
+      expect(looks()).toMatchObject({ times: 1, failures: 0, files: h.opened.length, open: 0, lastOutcome: "whole" });
+      for (let i = 0; i < 3; i++) {
+        await h.advance(EVERY);
+        await h.answer(ROW);
+      }
+      expect(looks()).toMatchObject({ times: 1, files: h.opened.length });
+      const before = h.opened.length;
+      await h.provider.stop();
+      h.start();
+      await h.advance(0);
+      await h.answer(MAP_ANSWER);
+      await h.answer(ROW);
+      expect(h.opened).toHaveLength(before + 1);
+      expect(looks()).toMatchObject({ times: 2, failures: 0, files: before + 1 });
+      await h.provider.stop();
+    });
+
+    test("a look that misses a file is incomplete, and one that brings nothing has failed", async () => {
+      putProcess();
+      rmSync(join(folder, "passwd"));
+      const ledger = createHostReadsLedger();
+      const h = holdersHarness({ ledger });
+      h.start();
+      await h.answer(MAP_ANSWER);
+      await h.answer(ROW);
+      expect(ledger.of("processes")).toMatchObject({ times: 1, failures: 0, lastOutcome: "part" });
+      await h.advance(EVERY);
+      // Nothing is there of this one.
+      await h.answer("GPU-aaaa, 43, 1, x\n");
+      expect(h.seen[1]!.list).toHaveLength(1);
+      expect(ledger.of("processes")).toMatchObject({ times: 2, failures: 1, lastOutcome: "failed", files: h.opened.length });
+      await h.provider.stop();
+    });
+
+    test("a look that hangs fails after its limit and stays open, also over a pause, until it comes back", async () => {
+      putProcess();
+      const ledger = createHostReadsLedger();
+      const h = holdersHarness({ ledger });
+      const looks = () => ledger.of("processes");
+      h.held.file = COMMAND;
+      h.start();
+      await h.answer(MAP_ANSWER);
+      h.runs.at(-1)!.answer(ROW);
+      await h.until(() => h.held.waiting === 1);
+      expect(looks()).toMatchObject({ times: 0, open: 1 });
+      await h.advance(5_000);
+      expect(looks()).toMatchObject({ times: 1, failures: 1, open: 1 });
+      await h.provider.stop();
+      expect(looks().open).toBe(1);
+      expect(ledger.of("card-list").open).toBe(0);
+      h.held.release();
+      await h.until(() => looks().open === 0);
+      expect(looks()).toMatchObject({ times: 1, failures: 1, files: h.opened.length });
+    });
   });
 
   test("the name keeps its commas, and only the program is taken from it", async () => {

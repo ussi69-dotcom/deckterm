@@ -30,6 +30,10 @@
 // and a record of it and of the runs' beginnings and ends in the same file. It reads
 // nothing itself.
 //
+// Every read is counted where it is made (host-monitor-reads.ts), and the counts go into
+// the history with the next sample. reads() and readsWindow() tell them and what is paused;
+// asking changes none. The pauses are kept as a list beside the switch.
+//
 // Nothing a provider, the store or a host read throws reaches the caller; it
 // is logged, and the figure is missing.
 
@@ -38,9 +42,10 @@ import * as os from "node:os";
 import { join } from "node:path";
 import { logFailure as logFailureLine, type FailureLogger } from "../failure-log";
 import { cpuUsagePercentBetween, sampleCpuTimes, type CpuTimes } from "./cpu-usage";
-import { createFlowReader, createVolumeReader } from "./host-monitor-disks";
+import { STATFS_WAIT_MS, createFlowReader, createVolumeReader } from "./host-monitor-disks";
 import {
   GROUP_SERIES_PREFIX,
+  READ_WAIT_MS as GROUPS_WAIT_MS,
   createFamilyLabels,
   createFamilyRecord,
   createGroupReader,
@@ -49,15 +54,36 @@ import {
   type GroupReader,
   type GroupReading,
 } from "./host-monitor-groups";
-import { HEALTH_EVERY_MS, createHostHealthReader, type HealthReader } from "./host-monitor-health";
 import {
+  ANSWER_WAIT_MS as HEALTH_WAIT_MS,
+  HEALTH_EVERY_MS,
+  createHostHealthReader,
+  type HealthReader,
+} from "./host-monitor-health";
+import {
+  PAGE_TIMEOUT_MS,
   createEngineReader,
   enginePortOf,
   type EngineReader,
   type FetchEnginePage,
 } from "./host-monitor-engines";
-import { createNvidiaSmiProvider, findNvidiaSmi } from "./host-monitor-nvidia";
-import { RECORDS_EVERY_MS, createRunRecordsReader, type RunRecordsReader } from "./host-monitor-records";
+import { HOLDERS_LIMIT_MS, createNvidiaSmiProvider, findNvidiaSmi } from "./host-monitor-nvidia";
+import {
+  HOST_READ_KINDS,
+  HOST_READ_SOURCES,
+  countsOfWindow,
+  createHostPauses,
+  createHostReadsLedger,
+  tidyMs,
+  type HostReadsCounts,
+  type HostReadsLedger,
+} from "./host-monitor-reads";
+import {
+  ANSWER_WAIT_MS as RECORDS_WAIT_MS,
+  RECORDS_EVERY_MS,
+  createRunRecordsReader,
+  type RunRecordsReader,
+} from "./host-monitor-records";
 import {
   createHostRunsRecord,
   knownUntilS,
@@ -77,6 +103,7 @@ import {
 import {
   createSyntheticGpuProvider,
   createSyntheticRunRecords,
+  exampleTurn,
   syntheticEngineFigures,
   syntheticFlows,
   syntheticGroups,
@@ -101,8 +128,13 @@ import type {
   HostHistorySpan,
   HostHolders,
   HostOneRun,
+  HostPaused,
   HostQuietResult,
+  HostRead,
+  HostReadKind,
   HostReading,
+  HostReads,
+  HostReadsWindow,
   HostRecordedRun,
   HostRun,
   HostRuns,
@@ -157,6 +189,13 @@ export type HostMonitor = {
    * cards and of the given ones. Arithmetic over the history: nothing is read for it.
    */
   energy(edges: number[], cards: number[]): HostEnergy;
+  /** What is read now, how often since the start of the monitor, and what is paused. */
+  reads(): HostReads;
+  /**
+   * How often was read between two moments (seconds), from the history. Null: it cannot be
+   * read, so nobody can say.
+   */
+  readsWindow(fromS: number, toS: number): HostReadsWindow | null;
   /**
    * Resolves when the reader has ended (or runs again), at the latest after
    * stopWaitMs; quietState says how far it came.
@@ -187,6 +226,30 @@ const VOLUMES_EVERY_MS = 60_000;
 const GROUPS_MIN_SAMPLES = 3;
 const GROUPS_MIN_INTERVAL_MS = 15_000;
 const QUIET_STATE_KEY = "quietSinceMs";
+const PAUSES_STATE_KEY = "pauses";
+/** The newest pauses that are told with the counts of now. */
+const PAUSES_TOLD = 10;
+/** The reads that the quiet switch ends. */
+const ENDED_BY_SWITCH: readonly HostReadKind[] = ["cards", "card-list", "processes", "engines", "records"];
+/** Those that ask the cards, or follow from who holds them: without cards there are none. */
+const NEED_CARDS: readonly HostReadKind[] = ["cards", "card-list", "processes", "engines"];
+/** The look at the pause file: its pace and its limit. No such file is set yet, so nothing looks. */
+const PAUSE_FILE_EVERY_MS = 5_000;
+const PAUSE_FILE_WAIT_MS = 2_000;
+/** After this a read is given up, or one file or answer of it; null: it has no limit. */
+const READ_LIMITS_MS: Readonly<Record<HostReadKind, number | null>> = {
+  cards: null,
+  "card-list": HOLDERS_LIMIT_MS,
+  processes: HOLDERS_LIMIT_MS,
+  engines: PAGE_TIMEOUT_MS,
+  records: RECORDS_WAIT_MS,
+  server: null,
+  flows: null,
+  volumes: STATFS_WAIT_MS,
+  groups: GROUPS_WAIT_MS,
+  health: HEALTH_WAIT_MS,
+  "pause-file": PAUSE_FILE_WAIT_MS,
+};
 const CARDS_STATE_KEY = "cards";
 /** A card that is missing is expected for so long after it was last seen. */
 const CARD_KEEP_MS = 7 * 86_400_000;
@@ -732,6 +795,20 @@ export function parseHostHistoryQuery(
   return { ok: true, keys: [...new Set(list)], rangeS: range };
 }
 
+/**
+ * Checks the query of GET /api/host/reads: no times at all, or both of a span. One that is
+ * shorter than any row of the history is answered too: with no count, and with the pauses.
+ */
+export function parseHostReadsQuery(
+  fromS: string | undefined,
+  toS: string | undefined,
+): { ok: true; span: { fromS: number; toS: number } | null } | { ok: false; error: string } {
+  if (fromS === undefined && toS === undefined) return { ok: true, span: null };
+  const [from, to] = [fromS, toS].map((text) => (/^\d{1,10}$/.test(text ?? "") ? Number(text) : NaN)) as [number, number];
+  const fits = to >= from && to - from <= MAX_SPAN_S;
+  return fits ? { ok: true, span: { fromS: from, toS: to } } : { ok: false, error: "invalid_span" };
+}
+
 const DAY_S = 86_400;
 /** 30 days by the calendar have an hour more when the clock is set back in them. */
 const MAX_ENERGY_SPAN_S = 31 * DAY_S + 3_600;
@@ -799,12 +876,15 @@ export function createHostReader({
   totalmem = os.totalmem,
   freemem = os.freemem,
   load1 = () => os.loadavg()[0] ?? null,
+  ledger,
 }: {
   cpus?: () => Parameters<typeof sampleCpuTimes>[0];
   meminfo?: () => string;
   totalmem?: () => number;
   freemem?: () => number;
   load1?: () => number | null;
+  /** Where every read is counted: all of these figures are one. */
+  ledger?: HostReadsLedger;
 } = {}): () => HostOwnReading {
   let previous: CpuTimes | null = null;
 
@@ -818,7 +898,7 @@ export function createHostReader({
     return freemem();
   };
 
-  return () => {
+  const readAll = (): HostOwnReading => {
     const times = sampleCpuTimes(cpus());
     const cpuPercent = previous ? cpuUsagePercentBetween(previous, times) : null;
     previous = times;
@@ -830,6 +910,18 @@ export function createHostReader({
       load1: load1(),
     };
   };
+
+  return () => {
+    const read = ledger?.begin("server");
+    try {
+      const own = readAll();
+      read?.end("whole");
+      return own;
+    } catch (err) {
+      read?.end("failed");
+      throw err;
+    }
+  };
 }
 
 export function createHostMonitor({
@@ -837,6 +929,7 @@ export function createHostMonitor({
   intervalMs,
   stateDir,
   now = Date.now,
+  ledger = createHostReadsLedger({ now }),
   setTimer,
   clearTimer,
   setRepeat = (fn, ms) => {
@@ -851,15 +944,15 @@ export function createHostMonitor({
   createCardReader = ({ enginePorts }) => {
     const binary = findNvidiaSmi();
     return binary
-      ? createNvidiaSmiProvider({ binary, now, setTimer, clearTimer, system: { enginePorts } })
+      ? createNvidiaSmiProvider({ binary, now, setTimer, clearTimer, system: { enginePorts }, ledger })
       : null;
   },
   fetchEnginePage,
   engineClock,
-  readHost = createHostReader(),
+  readHost = createHostReader({ ledger }),
   createFlows = createFlowReader,
   readFlows,
-  readVolumes = createVolumeReader({ setTimer, clearTimer }),
+  readVolumes = createVolumeReader({ setTimer, clearTimer, ledger }),
   groups = "off",
   createGroups = createGroupReader,
   health = "off",
@@ -874,6 +967,11 @@ export function createHostMonitor({
   intervalMs: number;
   stateDir: string;
   now?: () => number;
+  /**
+   * Where the reads are counted. The readers that are made here get it; one that is given
+   * as a whole counts only when it was made with the same.
+   */
+  ledger?: HostReadsCounts;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
   setRepeat?: (fn: () => void, ms: number) => unknown;
@@ -904,6 +1002,7 @@ export function createHostMonitor({
     everyMs: number;
     setTimer?: (fn: () => void, ms: number) => unknown;
     clearTimer?: (timer: unknown) => void;
+    ledger?: HostReadsLedger;
   }) => GroupReader;
   /** Is the server's health read? In the example mode: is there an example of it? */
   health?: HostMonitorHealth;
@@ -919,7 +1018,7 @@ export function createHostMonitor({
   createStore?: typeof createHostMonitorStore;
 }): HostMonitor {
   function defaultProvider(): GpuProvider | null {
-    if (mode === "synthetic") return createSyntheticGpuProvider({ now, setTimer, clearTimer });
+    if (mode === "synthetic") return createSyntheticGpuProvider({ now, setTimer, clearTimer, ledger });
     // Where engines are not read, nothing is read to find their pages either.
     return mode === "auto" ? createCardReader({ enginePorts: engines === "auto" }) : null;
   }
@@ -987,6 +1086,7 @@ export function createHostMonitor({
   let cardsSaved: { facts: string; atMs: number } | null = null;
   let error: string | null = null;
   let quietSinceMs: number | null = null;
+  let pauses = createHostPauses(null, now());
   // Since when readings are expected: silence during a pause is the switch's
   // doing, not the cards'.
   let expectedSinceMs = 0;
@@ -1010,6 +1110,15 @@ export function createHostMonitor({
 
   function record(atMs: number, values: Record<string, number | null>): void {
     attempt("a sample was not recorded", () => store?.record(atMs, values));
+  }
+
+  /** The same with the reads that ended since the last time; what is not written is tried again. */
+  function recordWithCounts(atMs: number, values: Record<string, number | null>): void {
+    attempt("a sample was not recorded", () => {
+      if (!store) return;
+      store.record(atMs, values, ledger.unwritten());
+      ledger.written();
+    });
   }
 
   /** Writes the remembered cards down. The source belongs to them: example cards must not stand in for real ones. */
@@ -1045,6 +1154,10 @@ export function createHostMonitor({
   /** The newest answer of the cards' reader, or since when one is expected. */
   const readerSinceMs = () => Math.max(gpusAtMs ?? 0, expectedSinceMs);
 
+  /** Its answers stay away for longer than they may, and the switch is not the reason. */
+  const isSilent = () =>
+    running && provider !== null && quietSinceMs === null && now() - readerSinceMs() > STALE_INTERVALS * intervalMs;
+
   /** Is the reader to answer? The first sample comes just before it is started. */
   const readerExpected = () =>
     provider !== null && quietSinceMs === null && (phase === "running" || phase === "idle");
@@ -1053,14 +1166,14 @@ export function createHostMonitor({
     const atMs = now();
     const own =
       attempt("the server's own figures could not be read", () =>
-        mode === "synthetic" ? syntheticHost(atMs) : readHost(),
+        mode === "synthetic" ? exampleTurn(ledger, "server", () => syntheticHost(atMs)) : readHost(),
       ) ?? NO_OWN_READING;
     const flows =
       attempt("what goes to the disks and over the network could not be read", () =>
-        mode === "synthetic" ? syntheticFlows(atMs) : flowsOfRun(),
+        mode === "synthetic" ? exampleTurn(ledger, "flows", () => syntheticFlows(atMs)) : flowsOfRun(),
       ) ?? NO_FLOWS;
     latest.host = { ...own, ...flows };
-    record(atMs, hostSeries(latest.host));
+    recordWithCounts(atMs, hostSeries(latest.host));
     tellWatch((each) => each.takeServer(atMs, own, readerExpected()));
     sampleVolumes(atMs);
     // Counted in samples: by the time since the read before, one that comes a
@@ -1087,7 +1200,7 @@ export function createHostMonitor({
   }
 
   function sampleHealth(atMs: number): void {
-    if (mode === "synthetic") takeHealth(syntheticHealth(atMs));
+    if (mode === "synthetic") takeHealth(exampleTurn(ledger, "health", () => syntheticHealth(atMs)));
     else if (healthReader) void askHealth(healthReader);
   }
 
@@ -1120,7 +1233,7 @@ export function createHostMonitor({
   }
 
   function sampleGroups(atMs: number): void {
-    if (mode === "synthetic") takeGroups(syntheticGroups(atMs));
+    if (mode === "synthetic") takeGroups(exampleTurn(ledger, "groups", () => syntheticGroups(atMs)));
     else if (groupsReader) void askGroups(groupsReader, atMs);
   }
 
@@ -1165,7 +1278,7 @@ export function createHostMonitor({
     const minute = Math.floor(atMs / VOLUMES_EVERY_MS);
     if (minute === volumesMinute) return;
     volumesMinute = minute;
-    if (mode === "synthetic") takeVolumes(syntheticVolumes(atMs));
+    if (mode === "synthetic") takeVolumes(exampleTurn(ledger, "volumes", () => syntheticVolumes(atMs)));
     else void askVolumes(atMs);
   }
 
@@ -1261,6 +1374,7 @@ export function createHostMonitor({
           now,
           clock: engineClock,
           maxWindowMs: STALE_INTERVALS * holdersEveryMs,
+          ledger,
         })
       : null;
     engineReader = reader;
@@ -1295,7 +1409,12 @@ export function createHostMonitor({
             return;
           }
           attempt("the runs were not recorded", () => runsRecord?.record(newest));
-          if (reading.id === "synthetic") return takeEngineFigures(syntheticEngineFigures(newest));
+          if (reading.id === "synthetic") {
+            const figures = syntheticEngineFigures(newest);
+            // One for each page, as a real server would ask for them.
+            for (const _ of new Set(figures.map(({ port }) => port))) exampleTurn(ledger, "engines", () => {});
+            return takeEngineFigures(figures);
+          }
           reader?.read(newest.list).then(
             (figures) => {
               if (figures && current()) takeEngineFigures(figures, reader.unanswered());
@@ -1336,6 +1455,7 @@ export function createHostMonitor({
     }
     const ended = (next: "idle" | "failed") => {
       phase = next;
+      pauseInForce();
       // Someone may have resumed meanwhile. A stop that failed is not repeated
       // here: the next request does that, or the monitor's own stop.
       if (running && quietSinceMs === null) settleProvider();
@@ -1396,6 +1516,96 @@ export function createHostMonitor({
   function quietState(): QuietState {
     if (quietSinceMs === null) return "off";
     return phase === "stopping" || phase === "failed" ? phase : "on";
+  }
+
+  function currentPaused(): HostPaused {
+    const isOpen = (kind: HostReadKind) => ledger.of(kind).open > 0;
+    return {
+      switchSinceMs: quietSinceMs,
+      fileSinceMs: null,
+      file: "none",
+      stillOpen: quietSinceMs === null ? [] : ENDED_BY_SWITCH.filter(isOpen),
+    };
+  }
+
+  /** Writes the list of pauses down; what fails is tried again with the next change and the next request. */
+  function savePauses(): void {
+    attempt("the list of pauses was not saved", () => store?.writeState(PAUSES_STATE_KEY, pauses.text()));
+  }
+
+  /** Called whenever the reader may have ended: from now on the pause that was asked for holds. */
+  function pauseInForce(): void {
+    if (running && quietState() === "on" && pauses.inForce("switch", now())) savePauses();
+  }
+
+  /**
+   * The pauses so far. One that goes on while the switch is off has ended unseen. A switch
+   * that is on without one was set before the list was kept, or could not be read.
+   */
+  function recallPauses(): void {
+    const atMs = now();
+    pauses =
+      attempt("the list of pauses could not be read", () =>
+        createHostPauses(store?.readState(PAUSES_STATE_KEY) ?? null, atMs),
+      ) ?? createHostPauses(null, atMs);
+    const isChanged = quietSinceMs === null ? pauses.end("switch", atMs, true) : pauses.begin("switch", quietSinceMs);
+    if (isChanged) savePauses();
+  }
+
+  /** Is this kind switched off by a setting? */
+  function isOff(kind: HostReadKind): boolean {
+    if (kind === "engines") return engines === "off" && mode !== "synthetic";
+    if (kind === "records") return !readsRecords;
+    if (kind === "groups") return groups === "off";
+    if (kind === "health") return health === "off";
+    return kind === "pause-file";
+  }
+
+  const readEveryMs: Readonly<Record<HostReadKind, number | null>> = {
+    cards: intervalMs,
+    "card-list": holdersEveryMs,
+    // Only when a process is new, and once after a pause.
+    processes: null,
+    engines: holdersEveryMs,
+    records: recordsEverySamples(intervalMs) * intervalMs,
+    server: intervalMs,
+    flows: intervalMs,
+    volumes: Math.max(VOLUMES_EVERY_MS, intervalMs),
+    groups: groupsEveryMs,
+    health: healthEveryMs,
+    "pause-file": PAUSE_FILE_EVERY_MS,
+  };
+
+  function currentRead(kind: HostReadKind): HostRead {
+    const count = ledger.of(kind);
+    // Their program says nothing: no read failed, but there should have been some.
+    const silentSinceMs = kind === "cards" && isSilent() ? readerSinceMs() + STALE_INTERVALS * intervalMs : null;
+    const failingSinceMs = count.failingSinceMs ?? silentSinceMs;
+    const stateOf = (): HostRead["state"] => {
+      if (isOff(kind)) return "off";
+      if (count.lastOutcome === "missing" || (!provider && NEED_CARDS.includes(kind))) return "not-there";
+      if (quietSinceMs !== null && ENDED_BY_SWITCH.includes(kind)) return "paused";
+      return failingSinceMs === null ? "reading" : "failing";
+    };
+    const state = stateOf();
+    const hasTime = kind !== "cards";
+    return {
+      kind,
+      of: HOST_READ_SOURCES[kind],
+      state,
+      pausedBy: state === "paused" ? ["switch"] : [],
+      failingSinceMs,
+      partly: count.lastOutcome === "part",
+      everyMs: readEveryMs[kind],
+      limitMs: READ_LIMITS_MS[kind],
+      lastAtMs: count.lastAtMs,
+      open: count.open,
+      times: count.times,
+      failures: count.failures,
+      totalMs: hasTime ? tidyMs(count.totalMs) : null,
+      longestMs: hasTime ? tidyMs(count.longestMs) : null,
+      files: kind === "processes" ? count.files : null,
+    };
   }
 
   /** Why there is no fresh reading; a reader that did not end comes first. */
@@ -1548,7 +1758,9 @@ export function createHostMonitor({
       if (mode === "off" || running) return;
       running = true;
       error = null;
+      ledger.restart();
       openStore();
+      recallPauses();
       openRunsRecord();
       recallCards();
       openWatch();
@@ -1556,12 +1768,12 @@ export function createHostMonitor({
       fillSteady();
       // A new one: its first rate must not be a mean over the time it stood still.
       if (mode === "auto") {
-        flowsOfRun = readFlows ?? createFlows({ intervalMs });
-        if (groups === "auto") groupsReader = createGroups({ everyMs: groupsEveryMs, setTimer, clearTimer });
-        if (health === "auto") healthReader = createHealth({ everyMs: healthEveryMs, now, setTimer, clearTimer });
-        if (runRecords !== null) recordsReader = createRecords({ root: runRecords, now, setTimer, clearTimer });
+        flowsOfRun = readFlows ?? createFlows({ intervalMs, ledger });
+        if (groups === "auto") groupsReader = createGroups({ everyMs: groupsEveryMs, setTimer, clearTimer, ledger });
+        if (health === "auto") healthReader = createHealth({ everyMs: healthEveryMs, now, setTimer, clearTimer, ledger });
+        if (runRecords !== null) recordsReader = createRecords({ root: runRecords, now, setTimer, clearTimer, ledger });
       } else {
-        recordsReader = createSyntheticRunRecords(now);
+        recordsReader = createSyntheticRunRecords(now, ledger);
       }
       familySeries = createFamilyRecord();
       familyLabels = createFamilyLabels();
@@ -1570,6 +1782,7 @@ export function createHostMonitor({
       repeats = [setRepeat(sampleHost, intervalMs), setRepeat(prune, PRUNE_EVERY_MS)];
       expectedSinceMs = now();
       settleProvider();
+      pauseInForce();
     },
 
     async stop() {
@@ -1594,6 +1807,8 @@ export function createHostMonitor({
       runsRecord = null;
       attempt("the last of the events was not saved", () => watch?.flush());
       watch = null;
+      // The reads that ended since the last sample.
+      recordWithCounts(now(), {});
       const closing = store;
       store = null;
       attempt("the history file was not closed", () => closing?.close());
@@ -1609,9 +1824,10 @@ export function createHostMonitor({
         quiet,
         quietState: quietState(),
         quietSinceMs,
+        paused: currentPaused(),
         intervalMs,
         atMs: gpusAtMs,
-        stale: running && provider !== null && !quiet && now() - readerSinceMs() > STALE_INTERVALS * intervalMs,
+        stale: isSilent(),
         error: currentError(),
         gpus: latest.gpus.map(({ tempMarginC, ...gpu }) => ({
           ...gpu,
@@ -1738,11 +1954,39 @@ export function createHostMonitor({
       );
     },
 
+    reads() {
+      const atMs = now();
+      const { pid, startedAtMs, starts } = ledger.reader();
+      return {
+        atMs,
+        sinceMs: ledger.sinceMs(),
+        example: mode === "synthetic",
+        quietState: quietState(),
+        paused: currentPaused(),
+        reads: HOST_READ_KINDS.map(currentRead),
+        cardReader: provider ? { pid, startedAtMs, intervalMs, starts } : null,
+        pauses: pauses.newest(PAUSES_TOLD, atMs),
+      };
+    },
+
+    readsWindow(fromS, toS) {
+      const look = (): HostReadsWindow | null => {
+        if (!store) return null;
+        const { sums, ...counted } = store.readsBetween(fromS, toS);
+        const { pauses: touching, cut } = pauses.touching(fromS * 1000, toS * 1000, now());
+        return { ...counted, ...countsOfWindow(sums, counted.sampledS > 0), pauses: touching, pausesCut: cut };
+      };
+      return attempt("the counts of the reads could not be read", look) ?? null;
+    },
+
     async setQuiet(quiet) {
       let saved = false;
       if (running) {
         if (quiet !== (quietSinceMs !== null)) {
-          quietSinceMs = quiet ? now() : null;
+          const atMs = now();
+          quietSinceMs = quiet ? atMs : null;
+          if (quiet) pauses.begin("switch", atMs);
+          else pauses.end("switch", atMs);
           error = null;
           if (!quiet) dropReading();
           else {
@@ -1753,7 +1997,9 @@ export function createHostMonitor({
         }
         // Written on every call, so that asking again repairs a failed write.
         saved = saveQuiet();
+        savePauses();
         settleProvider();
+        pauseInForce();
         await untilStopped();
       }
       // requested and saved are this request's own; the rest is the state now,
