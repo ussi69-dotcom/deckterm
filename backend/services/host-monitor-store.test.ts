@@ -826,6 +826,66 @@ describe("a span of history", () => {
     expect(series[0]!.avg.filter((value) => value !== null)).toHaveLength(2);
   });
 
+  test("thirty days that begin inside a quarter have no step more: they begin at the next one, and so do the figures", () => {
+    const { store, at } = memoryStore();
+    store.record(T0, { a: 100 });
+    store.record(T0 + QUARTER, { a: 1 });
+    store.record(T0 + 30 * DAY, { a: 3 });
+    at(T0 + 30 * DAY + 400_000);
+    const { fromS, toS, t, stepS, series } = spanOf(store, 400, 400 + 30 * 86_400);
+    expect([fromS, toS, stepS]).toEqual([S0 + 900, S0 + 400 + 30 * 86_400, 900]);
+    expect([t.length, t[0], t.at(-1)]).toEqual([2_880, S0 + 900, S0 + 30 * 86_400]);
+    expect([series[0]!.avg[0], series[0]!.avg.at(-1)]).toEqual([1, 3]);
+    // The hundred lies in the quarter that was dropped.
+    expect(series[0]!.figures).toEqual({ avg: 2, max: 3, coveredS: 10 });
+  });
+
+  test("what is older than the quarters are kept for is cut, whether its rows are gone yet or not", () => {
+    const { store, at } = memoryStore();
+    [1, 2, 3].forEach((a, i) => store.record(T0 + i * QUARTER, { a }));
+    // The second quarter is just old enough to stay.
+    at(T0 + 30 * DAY + QUARTER);
+    expect(spanOf(store, 0, 2_700)).toMatchObject({ fromS: S0 + 900, t: [S0 + 900, S0 + 1_800], series: [{ avg: [2, 3] }] });
+    at(T0 + 30 * DAY + QUARTER + 1_000);
+    for (const prune of [false, true]) {
+      // The three minutes and the first two quarters.
+      if (prune) expect(store.prune()).toBe(5);
+      expect(spanOf(store, 0, 2_700)).toEqual({
+        fromS: S0 + 1_800,
+        toS: S0 + 2_700,
+        t: [S0 + 1_800],
+        stepS: 900,
+        series: [{ ...info("a"), min: [3], avg: [3], max: [3], figures: { avg: 3, max: 3, coveredS: 5 } }],
+      });
+      // One that lies wholly before is empty, as one that lies ahead is.
+      for (const toS of [900, 1_800]) {
+        expect(spanOf(store, 0, toS)).toEqual({
+          fromS: S0 + 1_800,
+          toS: S0 + 1_800,
+          t: [],
+          stepS: 900,
+          series: [{ ...info("a"), min: [], avg: [], max: [], figures: null }],
+        });
+      }
+    }
+  });
+
+  test("steps and figures are of one moment, also when the minutes stop reaching as far meanwhile", () => {
+    let moment = T0;
+    let looks = 0;
+    // Every look at the clock is a millisecond after the one before.
+    const store = createHostMonitorStore({ dir: null, intervalMs: 5_000, now: () => moment + looks++ });
+    fill(store, 0, 5 * MINUTE, 90);
+    fill(store, 5 * MINUTE, QUARTER, 30);
+    // The last moment in which the minutes of the first quarter are all kept.
+    moment = T0 + 2 * DAY;
+    looks = 0;
+    const { stepS, series } = spanOf(store, 0, 300);
+    expect(stepS).toBe(60);
+    // The quarter's mean would be 50.
+    expect(series[0]).toMatchObject({ avg: [90, 90, 90, 90, 90], figures: { avg: 90, max: 90, coveredS: 300 } });
+  });
+
   test("a series that comes more rarely than the minutes is a line, as in a range", () => {
     let now = T0;
     const store = createHostMonitorStore({ dir: null, intervalMs: MINUTE, everyMsOf: () => 3 * MINUTE, now: () => now });

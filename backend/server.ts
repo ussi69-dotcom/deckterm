@@ -14580,11 +14580,11 @@ export function createWebApp(
       c.req.query("toS"),
     );
     if (!query.ok) return c.json({ error: query.error }, 400);
-    return c.json(
-      "fromS" in query
-        ? monitor.historySpan(query.keys, query.fromS, query.toS)
-        : monitor.history(query.keys, query.rangeS),
-    );
+    if (!("fromS" in query)) return c.json(monitor.history(query.keys, query.rangeS));
+    // An empty answer would say that nothing was recorded.
+    const span = monitor.historySpan(query.keys, query.fromS, query.toS);
+    if (span === null) return c.json({ error: "history_unreadable" }, 503);
+    return c.json(span);
   });
 
   app.get("/api/host/runs", async (c) => {

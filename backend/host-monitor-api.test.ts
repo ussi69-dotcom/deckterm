@@ -226,6 +226,7 @@ function fakeMonitor(
   mode: HostMonitorMode = "synthetic",
   setQuietAnswer: () => ReturnType<HostMonitor["setQuiet"]> = async () => QUIET_RESULT,
   runAnswer: HostOneRun | null = ONE_RUN,
+  spanAnswer: HostHistorySpan | null = SPAN,
 ) {
   const calls = {
     summary: [] as Array<{ mayQuiet: boolean }>,
@@ -251,7 +252,7 @@ function fakeMonitor(
     },
     historySpan: (keys, fromS, toS) => {
       calls.historySpan.push({ keys, fromS, toS });
-      return SPAN;
+      return spanAnswer;
     },
     runs: (rangeS) => {
       calls.runs.push(rangeS);
@@ -1469,6 +1470,15 @@ describe("with an owner", () => {
       expect(fake.calls.history).toEqual([]);
       expect((await getHistory()).body).toEqual(HISTORY);
       expect(fake.calls.historySpan).toHaveLength(1);
+    });
+
+    test("a span that cannot be read answers 503, not that nothing was recorded; a range is answered as before", async () => {
+      useFake("synthetic", undefined, undefined, null);
+      const { status, body, audit } = await getSpan();
+      expect([status, body, audit]).toEqual([503, { error: "history_unreadable" }, []]);
+      expect(fake.calls.historySpan).toEqual([{ keys: ["gpus.util"], fromS: 1_000, toS: 1_110 }]);
+      const range = await getHistory();
+      expect([range.status, range.body]).toEqual([200, HISTORY]);
     });
   });
 });

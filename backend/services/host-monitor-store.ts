@@ -74,7 +74,8 @@ export type HostMonitorStore = {
   ): HostHistory;
   /**
    * The steps between two moments, all from one table and never from memory, and of
-   * every series what figuresIn says of the same stretch. An end ahead of now is cut.
+   * every series what figuresIn says of the same stretch. What lies ahead of now is cut,
+   * and so is what lies before the first quarter of an hour that is kept.
    */
   span(
     keys: string[],
@@ -86,9 +87,10 @@ export type HostMonitorStore = {
    * The figures of a stretch, exact to a minute, or to a quarter of an hour where
    * the minutes no longer reach. A series with nothing in it is absent. untilS: how
    * far the row that is still being written goes, by default to now; a caller that
-   * ends at the newest sample gives its moment.
+   * ends at the newest sample gives its moment. nowS: the moment that says how far the
+   * minutes reach, by default now; one that has looked at the clock already gives its own.
    */
-  figuresIn(keys: string[], fromS: number, toS: number, untilS?: number): Map<string, StretchFigures>;
+  figuresIn(keys: string[], fromS: number, toS: number, untilS?: number, nowS?: number): Map<string, StretchFigures>;
   /**
    * The whole minutes between two moments, from the rows of a minute alone: only
    * those that figuresIn takes from these rows too, so none after 48 hours.
@@ -158,15 +160,21 @@ export type HostMonitorStore = {
  */
 const minutesFromS = (nowS: number) => Math.ceil((nowS - MINUTES.keepS) / QUARTERS.bucketS) * QUARTERS.bucketS;
 
+/** The first quarter that prune() leaves; rows before it may still be there, but only until it comes to them. */
+const quartersFromS = (nowS: number) =>
+  Math.ceil((Math.floor(nowS) - QUARTERS.keepS) / QUARTERS.bucketS) * QUARTERS.bucketS;
+
 /**
- * A span as it is answered: cut at the second of now, and with the one table its steps
- * come from: the minutes when it begins where figuresIn takes them too, else the
- * quarters for all of it. One that lies ahead is empty.
+ * A span as it is answered: cut at the second of now and at the first quarter that is
+ * kept, and with the one table its steps come from: the minutes when it begins where
+ * figuresIn takes them too, else the quarters for all of it. One that lies wholly ahead
+ * or wholly before is empty. Both tables begin at a full row, so no span touches more
+ * rows than its table keeps: 2880 of either.
  */
-export function answeredSpan(fromS: number, toS: number, nowS: number): { fromS: number; toS: number; tier: Tier } {
-  const endS = Math.min(toS, Math.floor(nowS));
-  const startS = Math.min(fromS, endS);
-  return { fromS: startS, toS: endS, tier: startS >= minutesFromS(nowS) ? MINUTES : QUARTERS };
+function answeredSpan(fromS: number, toS: number, nowS: number): { fromS: number; toS: number; tier: Tier } {
+  const cut = (atS: number) => Math.max(quartersFromS(nowS), Math.min(atS, Math.floor(nowS)));
+  const startS = cut(fromS);
+  return { fromS: startS, toS: cut(toS), tier: startS >= minutesFromS(nowS) ? MINUTES : QUARTERS };
 }
 
 export type HostEventRows = { concerns: HostConcern[]; happenings: HostHappening[] };
@@ -911,7 +919,9 @@ export function createHostMonitorStore({
     },
 
     span(keys, fromS, toS, info) {
-      const { tier, ...answered } = answeredSpan(fromS, toS, now() / 1000);
+      // One moment for all of it: between two the minutes may stop reaching as far.
+      const nowS = now() / 1000;
+      const { tier, ...answered } = answeredSpan(fromS, toS, nowS);
       const stepS = tier.bucketS;
       const t: number[] = [];
       // Every row that figuresIn takes: also the one the span begins inside of, and the
@@ -919,7 +929,7 @@ export function createHostMonitorStore({
       const firstS = Math.floor(answered.fromS / stepS) * stepS;
       for (let atS = firstS; answered.fromS < answered.toS && atS < answered.toS; atS += stepS) t.push(atS);
       const columns = tierColumns(tier, keys, t, stepS);
-      const figures = store.figuresIn(keys, answered.fromS, answered.toS);
+      const figures = store.figuresIn(keys, answered.fromS, answered.toS, Math.floor(nowS), nowS);
       return {
         ...answered,
         t,
@@ -928,10 +938,10 @@ export function createHostMonitorStore({
       };
     },
 
-    figuresIn(keys, fromS, toS, untilS = Math.floor(now() / 1000)) {
+    figuresIn(keys, fromS, toS, untilS = Math.floor(now() / 1000), nowS = now() / 1000) {
       const found = new Map<string, StretchFigures>();
       if (!(fromS < toS)) return found;
-      const borderS = Math.min(toS, Math.max(fromS, minutesFromS(now() / 1000)));
+      const borderS = Math.min(toS, Math.max(fromS, minutesFromS(nowS)));
       for (const key of keys) {
         const id = ids.get(key);
         if (id === undefined) continue;

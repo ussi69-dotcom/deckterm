@@ -269,7 +269,7 @@ describe("synthetic, end to end", () => {
     await h.monitor.start();
     h.clock.advance(10 * 60_000);
     const S0 = T0 / 1000;
-    const { series, ...rest } = h.monitor.historySpan(["gpu.0.util", "gpus.power"], S0 + 60, S0 + 86_400);
+    const { series, ...rest } = h.monitor.historySpan(["gpu.0.util", "gpus.power"], S0 + 60, S0 + 86_400)!;
     expect(rest).toEqual({
       fromS: S0 + 60,
       toS: S0 + 600,
@@ -4575,7 +4575,7 @@ describe("when something fails", () => {
   });
 });
 
-test("a span that cannot be read has no step and no figures, and says what was asked", async () => {
+test("a span that cannot be read is no answer, and a range is still one without steps", async () => {
   const S0 = T0 / 1000;
   const h = setup({
     createStore: (opts) => ({
@@ -4583,14 +4583,30 @@ test("a span that cannot be read has no step and no figures, and says what was a
       span: () => {
         throw new Error("disk full");
       },
+      query: () => {
+        throw new Error("disk full");
+      },
     }),
   });
   await h.monitor.start();
-  const unread = { t: [], series: [{ key: "host.cpu", kind: "percent" as const, top: 100, limit: null, avg: [], figures: null }] };
-  expect(h.monitor.historySpan(["host.cpu"], S0 - 600, S0 + 600)).toEqual({ fromS: S0 - 600, toS: S0, stepS: 60, ...unread });
-  expect(h.monitor.historySpan(["host.cpu"], S0 - 864_000, S0)).toMatchObject({ stepS: 900, ...unread });
+  const range = { t: [], stepS: 5, series: [{ key: "host.cpu", kind: "percent" as const, top: 100, limit: null, avg: [] }] };
+  expect(h.monitor.historySpan(["host.cpu"], S0 - 600, S0 + 600)).toBeNull();
+  expect(h.monitor.historySpan(["host.cpu"], S0 - 864_000, S0)).toBeNull();
   expect(h.failures).toContain("host-monitor: history could not be read");
+  expect(h.monitor.history(["host.cpu"], 600)).toEqual(range);
   await h.monitor.stop();
+});
+
+test("without a history a span is no answer either; one in which nothing was recorded is", async () => {
+  const S0 = T0 / 1000;
+  const h = setup();
+  const span = () => h.monitor.historySpan(["host.cpu"], S0 - 600, S0);
+  expect(span()).toBeNull();
+  await h.monitor.start();
+  expect(span()).toMatchObject({ fromS: S0 - 600, toS: S0, stepS: 60, series: [{ figures: null }] });
+  await h.monitor.stop();
+  expect(span()).toBeNull();
+  expect(h.monitor.history(["host.cpu"], 600)).toMatchObject({ t: [], series: [{ avg: [] }] });
 });
 
 test("old history is cleared at the start and once an hour, batch by batch", async () => {

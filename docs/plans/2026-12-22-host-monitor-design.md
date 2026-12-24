@@ -121,12 +121,16 @@ for all cards together, `host.cpu|mem|load`.
 
 Instead of `rangeS`, which ends now, the history also takes a **span**: `fromS` and `toS`, both, in seconds since the
 epoch, from one minute to 30 days long; anything else, or a span together with `rangeS`, is 400 `invalid_span`. An end
-in the future is cut at now, and what is left may be shorter than a minute or hold no step at all. All steps come from
+in the future is cut at now, and a beginning before the first full quarter that is still kept (30 days) is cut at that
+quarter; what is left may be shorter than a minute or hold no step at all. All steps come from
 one table of the file, never from memory: from the minutes (`stepS` 60) when the span begins at or after the first full
 quarter whose minutes are all still kept, else from the quarters (`stepS` 900) for the whole span; `t` has the start of every row the span touches, and a series is null where nothing
 was recorded. The answer also has `fromS` and `toS` as they were answered, and every series has `figures`: its mean
 (`avg`), its highest value (`max`) and the seconds that have a value (`coveredS`) over that span, exact to a minute, or
-to a quarter of an hour where the minutes no longer reach; null when it has nothing in it.
+to a quarter of an hour where the minutes no longer reach; null when it has nothing in it. An answer has at most 2,880
+steps, as many as 30 days have quarters and 48 hours have minutes: 30 days up to now that begin inside a quarter are
+answered from the next quarter on, and `fromS` and the figures follow. A span that cannot be read is no answer: 503
+`history_unreadable`, where a range is answered without steps.
 
 ## The card reader
 

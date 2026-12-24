@@ -948,11 +948,19 @@ export type HostHistory = {
  * range that ends now. All its steps come from one table: from the rows of a minute
  * (stepS 60) when the span begins at or after the first full quarter of an hour whose
  * minutes are all still kept, else, for the whole span, from the rows of a quarter of an
- * hour (stepS 900). The figures change from quarters to minutes at that same border. t has the start of every row the span touches, so the
- * first may lie before fromS, and none when nothing of the span lies before now.
+ * hour (stepS 900). The figures change from quarters to minutes at that same border. t has
+ * the start of every row the span touches, so the first may lie before fromS, and none when
+ * nothing of the span lies between the first quarter that is kept (30 days) and now. There
+ * are at most 2880 steps, as many as 30 days have quarters and 48 hours have minutes: a span
+ * of 30 days that begins inside a quarter begins at the next one instead. A history that
+ * cannot be read is no answer: 503, history_unreadable.
  */
 export type HostHistorySpan = Omit<HostHistory, "series"> & {
-  /** What was answered: no later than now. A span that lies ahead begins and ends now. */
+  /**
+   * What was answered, by steps and figures alike: no later than now and no earlier than the
+   * first full quarter of an hour that is still kept. A span that lies wholly ahead begins and
+   * ends now, one that lies wholly before begins and ends at that quarter.
+   */
   fromS: number;
   toS: number;
   series: Array<

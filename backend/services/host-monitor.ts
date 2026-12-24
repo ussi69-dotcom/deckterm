@@ -70,7 +70,6 @@ import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
   PRUNE_BATCH_ROWS,
-  answeredSpan,
   createHostMonitorStore,
   type HostMonitorStore,
   type StretchFigures,
@@ -136,8 +135,11 @@ export type HostMonitor = {
   stop(): Promise<void>;
   summary(opts: { mayQuiet: boolean }): HostSummary;
   history(keys: string[], rangeS: number): HostHistory;
-  /** The history between two moments (seconds), cut at now, with every series' figures over it. */
-  historySpan(keys: string[], fromS: number, toS: number): HostHistorySpan;
+  /**
+   * The history between two moments (seconds), cut at now and at what is kept, with every
+   * series' figures over it. Null: it cannot be read, so nobody can say what was recorded.
+   */
+  historySpan(keys: string[], fromS: number, toS: number): HostHistorySpan | null;
   /** Who held the cards when, as far as the record knows. */
   runs(rangeS: number): HostRuns;
   /**
@@ -1640,12 +1642,7 @@ export function createHostMonitor({
 
     historySpan(keys, fromS, toS) {
       const info = (key: string) => hostSeriesInfo(key, latest);
-      const unread = (): HostHistorySpan => {
-        const { tier, ...answered } = answeredSpan(fromS, toS, now() / 1000);
-        const series = keys.map((key) => ({ ...info(key), avg: [], figures: null }));
-        return { ...answered, t: [], stepS: tier.bucketS, series };
-      };
-      return attempt("history could not be read", () => store?.span(keys, fromS, toS, info)) ?? unread();
+      return attempt("history could not be read", () => store?.span(keys, fromS, toS, info)) ?? null;
     },
 
     runs(rangeS) {
