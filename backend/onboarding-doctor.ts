@@ -13,6 +13,7 @@ import {
 import { buildPathRedactor } from "./services/path-visibility";
 import type { BrokerHandshakeResult } from "./services/broker-client";
 import { resolveTrustedPath } from "./services/trusted-path";
+import { normalizeAudienceList } from "./cloudflare-access-guards";
 import { parseEnvFile, writeEnvFileUpdates } from "./env-file";
 import {
   PUBLISH_MODES,
@@ -1968,7 +1969,9 @@ export function redactDoctorPaths(
 // check (Access's signed token, verified by DeckTerm) on and with it off, so a
 // write that switches the check off there leaves the rank as it was. That
 // check therefore has a rule of its own beside the rank (tokenCheckOn and
-// settingsWriteRefusal below), in every publish mode.
+// settingsWriteRefusal below), in every publish mode. A running check is also
+// not pointed at another team or application from the page: tokens of those
+// would then be let in, which is the same loss.
 //
 // Ruling 4 (amendment): Apply also refuses settings that DeckTerm's own
 // start-up check (validateStartupConfig) would refuse, naming what is
@@ -2010,8 +2013,17 @@ function tokenCheckOn(values: SettingsValues): boolean {
   return (
     values.CF_ACCESS_REQUIRED === "1" &&
     Boolean((values.CF_ACCESS_TEAM_NAME || "").trim()) &&
-    splitCsv(values.CF_ACCESS_AUD).length > 0
+    normalizeAudienceList(values.CF_ACCESS_AUD).length > 0
   );
+}
+
+/** Whose tokens the check accepts: the team name and the set of audiences, in
+ *  a form where spaces, order and repeats make no difference. */
+function tokenCheckTarget(values: SettingsValues): string {
+  return JSON.stringify([
+    (values.CF_ACCESS_TEAM_NAME || "").trim(),
+    [...new Set(normalizeAudienceList(values.CF_ACCESS_AUD))].sort(),
+  ]);
 }
 
 /** The profile a set of settings names, as the doctor shows it. */
@@ -2090,6 +2102,11 @@ export function tokenCheckLostMessage(
   return `Not applied: after ${subject.name} DeckTerm's own check of Cloudflare's signed token (CF_ACCESS_REQUIRED=1 with CF_ACCESS_TEAM_NAME and CF_ACCESS_AUD) would be switched off, while ${side}; DeckTerm does not lower its own sign-in check from the page, so if you want that, change CF_ACCESS_REQUIRED in the settings file on the server and restart DeckTerm.`;
 }
 
+/** The write would make the running check accept another team's or application's tokens. */
+export function tokenCheckMovedMessage(subject: SettingsWriteSubject): string {
+  return `Not applied: ${subject.name} would change the team name or the audience (CF_ACCESS_TEAM_NAME, CF_ACCESS_AUD) of the check of Cloudflare's signed token that this server makes now; DeckTerm does not change them from the page while that check runs, so if you want that, change them in the settings file on the server and restart DeckTerm.`;
+}
+
 /** Ruling 6: the write keeps DeckTerm's own sign-in check but drops per-person rights. */
 export function rightsCheckLoweredMessage(
   subject: SettingsWriteSubject,
@@ -2125,7 +2142,11 @@ export function startupCheckFailedMessage(
  * - the token check: when the running process or the file verifies Access's
  *   signed token, the settings after the write must verify it too, whatever
  *   the rank says. The one exception is a change to company sign-in, which is
- *   DeckTerm's own check as well (the same rank);
+ *   DeckTerm's own check as well (the same rank). While the running process
+ *   verifies the token, the write must also leave the team name and the
+ *   audiences as the settings have them. Limit: when only the settings file
+ *   asks for the check, before the restart that starts it, both can still be
+ *   entered and corrected from the page;
  * - ruling 4: DeckTerm's own start-up check must accept the settings after
  *   the write.
  * planCheckAndWrite runs it and writes; nothing else in this file writes
@@ -2183,6 +2204,13 @@ export function settingsWriteRefusal({
       SIGN_IN_CHECK_LOWERED,
       tokenCheckLostMessage(subject, tokenCheckOn(running) ? "running" : "settings_file"),
     );
+  }
+  if (
+    tokenCheckOn(running) &&
+    tokenCheckOn(after) &&
+    tokenCheckTarget(after) !== tokenCheckTarget(settings)
+  ) {
+    return new OnboardingApplyRefusedError(SIGN_IN_CHECK_LOWERED, tokenCheckMovedMessage(subject));
   }
   const port = Number.parseInt(after.PORT || "", 10);
   const errors = validateStartupConfig(after, {

@@ -1464,17 +1464,109 @@ test("in every publish mode a write that switches the token check off, or takes 
       outcomes[name] = refusal ? `${refusal.reason}, sentence: ${saysSo}` : "allowed";
       expected[name] = "sign_in_check_lowered, sentence: true";
     }
-    // Another team name or audience keeps the check on.
-    expect(
-      settingsWriteRefusal({
-        env: settings,
-        settings,
-        updates: { CF_ACCESS_AUD: "example-audience,second-audience" },
-        subject: { name: "the write", effect: "checks sign-ins" },
-      }),
-    ).toBeNull();
   }
   expect(outcomes).toEqual(expected);
+});
+
+// While the running server verifies the token, the page may not point that
+// check at another team or another application either.
+
+const tokenCheckMoved = (subject: string) =>
+  `Not applied: ${subject} would change the team name or the audience (CF_ACCESS_TEAM_NAME, CF_ACCESS_AUD) of the check of Cloudflare's signed token that this server makes now; DeckTerm does not change them from the page while that check runs, so if you want that, change them in the settings file on the server and restart DeckTerm.`;
+
+test("a write that names another team or other audiences is refused while the running server checks the token, and allowed while only the settings file asks for the check", async () => {
+  const { settingsWriteRefusal } = await import("./onboarding-doctor");
+  const outcomes: Record<string, string> = {};
+  const expected: Record<string, string> = {};
+  const moved = `sign_in_check_lowered: ${tokenCheckMoved("the write")}`;
+  for (const mode of ["cloudflare-tunnel", "cloudflare-access"]) {
+    const settings = {
+      PORT: "4174",
+      HOST: "127.0.0.1",
+      DECKTERM_PUBLISH_MODE: mode,
+      TRUSTED_ORIGINS: "https://deckterm.example.com",
+      ...TOKEN_CHECK,
+      CF_ACCESS_AUD: "first-audience,second-audience",
+    };
+    const cases: Array<[string, Record<string, string>, string]> = [
+      ["another team", { CF_ACCESS_TEAM_NAME: "other-team" }, moved],
+      ["another audience", { CF_ACCESS_AUD: "other-audience" }, moved],
+      ["an added audience", { CF_ACCESS_AUD: "first-audience,second-audience,third-audience" }, moved],
+      ["an audience less", { CF_ACCESS_AUD: "first-audience" }, moved],
+      ["another order and spaces", { CF_ACCESS_AUD: " second-audience , first-audience ,", CF_ACCESS_TEAM_NAME: " example-team " }, "allowed"],
+      ["nothing changed", { CF_ACCESS_REQUIRED: "1", HOST: "127.0.0.1" }, "allowed"],
+    ];
+    const outcome = (env: Record<string, string>, updates: Record<string, string>) => {
+      const refusal = settingsWriteRefusal({ env, settings, updates, subject: { name: "the write", effect: "checks sign-ins" } });
+      return refusal ? `${refusal.reason}: ${refusal.message}` : "allowed";
+    };
+    for (const [name, updates, whileRunning] of cases) {
+      outcomes[`${mode}, running, ${name}`] = outcome(settings, updates);
+      expected[`${mode}, running, ${name}`] = whileRunning;
+      outcomes[`${mode}, file only, ${name}`] = outcome({ ...settings, CF_ACCESS_REQUIRED: "0" }, updates);
+      expected[`${mode}, file only, ${name}`] = "allowed";
+    }
+  }
+  expect(outcomes).toEqual(expected);
+});
+
+test("before the restart that starts the token check, the team name and the audience can still be entered and corrected through Setup", async () => {
+  clearInheritedDoctorEnv();
+  const { envFile, apply } = await applyFixture(
+    ".deckterm-token-first-",
+    fileOf("PORT=4174", "HOST=127.0.0.1", "DECKTERM_PUBLISH_MODE=cloudflare-tunnel", "CF_ACCESS_REQUIRED=0", ORIGIN),
+  );
+  // The running server is in tunnel mode without the check the whole time.
+  const env = { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel", CF_ACCESS_REQUIRED: "0" };
+  await apply("cloudflare-access", { cfAccessTeamName: "exmaple-team", cfAccessAud: "wrong-audience" }, env);
+  await apply("cloudflare-access", { cfAccessTeamName: "example-team", cfAccessAud: "example-audience" }, env);
+  const lines = (await readFile(envFile, "utf8")).split("\n");
+  expect(lines).toContain("CF_ACCESS_REQUIRED=1");
+  expect(lines).toContain("CF_ACCESS_TEAM_NAME=example-team");
+  expect(lines).toContain("CF_ACCESS_AUD=example-audience");
+});
+
+test("POST /api/onboarding/apply and /remediate answer another team name for a running token check with 409 and the sentence, before anything is written", async () => {
+  clearInheritedDoctorEnv();
+  const { createWebApp } = await import("./server");
+  const app = createWebApp();
+  const attempt = async (path: string, content: string, body: Record<string, string>) => {
+    const { dir, envFile } = await applyFixture(".deckterm-token-moved-route-", content);
+    process.env.DECKTERM_DOCTOR_SCRIPT = join(dir, "doctor.sh");
+    process.env.DECKTERM_DOCTOR_ENV = envFile;
+    // The running server's own settings: tunnel mode with the token check on.
+    Object.assign(process.env, TOKEN_CHECK, { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" });
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/onboarding/${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Cf-Access-Authenticated-User-Email": "person@example.com" },
+        body: JSON.stringify(body),
+      }),
+    );
+    expect(await readFile(envFile, "utf8")).toBe(content);
+    return { status: res.status, body: await res.json() };
+  };
+  expect(
+    await attempt("apply", TUNNEL_TOKEN_CHECK_ON, { profile: "cloudflare-access", cfAccessTeamName: "other-team" }),
+  ).toEqual({
+    status: 409,
+    body: {
+      reason: "sign_in_check_lowered",
+      error: tokenCheckMoved('the profile "Cloudflare Tunnel + Access JWT (strict)"'),
+    },
+  });
+  // The fix is offered when the settings file says 0, here changed by hand.
+  expect(
+    await attempt("remediate", TUNNEL_TOKEN_CHECK_ON.replace("CF_ACCESS_REQUIRED=1", "CF_ACCESS_REQUIRED=0"), {
+      remediationId: "cloudflare-access",
+      profile: "cloudflare-access",
+      cfAccessTeamName: "other-team",
+      cfAccessAud: "example-audience",
+    }),
+  ).toEqual({
+    status: 409,
+    body: { reason: "sign_in_check_lowered", error: tokenCheckMoved('the fix "Configure Cloudflare Access"') },
+  });
 });
 
 test("a tunnel server without the token check applies the tunnel profile as before, can switch the check on, and tunnel mode has one rank either way", async () => {
