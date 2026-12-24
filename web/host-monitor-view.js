@@ -1260,8 +1260,9 @@
       // The cells beside it say the same in words.
       heads.strip.setAttribute("aria-hidden", "true");
       const opened = buildOpened(key);
-      el.append(element("h4", "compare-model-name", name), table, opened.el);
-      return { el, list, scale, opened, rows: new Map() };
+      const note = element("p", "compare-note");
+      el.append(element("h4", "compare-model-name", name), note, table, opened.el);
+      return { el, note, list, scale, opened, rows: new Map() };
     }
 
     function buildScaleEnds() {
@@ -1314,10 +1315,12 @@
       const edges = element("div", "run-edges");
       ui.runEdges = [element("span", "run-edge"), element("span", "run-edge")];
       edges.append(...ui.runEdges);
+      ui.runNote = element("p", "run-note");
+      ui.runNote.hidden = true;
       ui.runText = element("p", "run-text", RUNS_SENTENCE);
       const plot = element("div", "run-plot");
       plot.append(ui.laneList, over);
-      ui.runLanes.append(plot, edges, ui.runText);
+      ui.runLanes.append(plot, edges, ui.runNote, ui.runText);
       ui.runBand.append(ui.runsMessage, ui.runLanes);
       el.append(ui.runBand, ...buildCompare(), ...buildEarlier());
       return el;
@@ -1546,7 +1549,7 @@
       // An old answer says nothing of the present, so it is not shown as if it did.
       const old = events !== null && eventsHoldForMs() < 0;
       const told = old ? null : events;
-      const all = data.eventRows(told, { rangeS: eventsRangeS, summary });
+      const all = data.eventRows(told, { rangeS: eventsRangeS, summary, missedPolls: missed });
       const unwatched = data.unwatchedText(told, { rangeS: eventsRangeS });
       const mark = old ? "not known" : data.unwatchedMark(told, { rangeS: eventsRangeS });
       const count = told ? ` (${all.length}${told.truncated ? "+" : ""})` : "";
@@ -1693,7 +1696,7 @@
           memoryUsedBytes: reported.get(tile.index)?.memoryUsedBytes,
           utilPercent: reported.get(tile.index)?.utilPercent,
           powerW: reported.get(tile.index)?.powerW,
-          unheld: data.isUnheld(summary, tile.index),
+          unheld: data.unheldState(summary, tile.index, { missedPolls: missed }),
         });
         write(shown.busy, tile.busy.text);
         write(shown.memory, tile.memory.text);
@@ -2004,6 +2007,8 @@
       if (!band) return;
       // The name of that lane is longer than a card's.
       ui.runLanes.dataset.recorded = String(band.lanes.some(({ index }) => index === "recorded"));
+      write(ui.runNote, band.recordedNote);
+      ui.runNote.hidden = band.recordedNote === "";
       write(ui.runEdges[0], band.fromText);
       write(ui.runEdges[1], band.toText);
       // The key names the unread stretches: over a segment they take no pointer.
@@ -2216,7 +2221,9 @@
     }
 
     // said: the figure's name, and whether the runs have labels.
-    function drawComparedModel(shown, { scale, configurations }, said) {
+    function drawComparedModel(shown, { note, scale, configurations }, said) {
+      write(shown.note, note);
+      shown.note.hidden = note === "";
       drawScaleEnds(shown.scale, scale);
       const rows = arrange(shown.list, shown.rows, configurations.map(({ key }) => key), (key) => buildConfiguration(key, shown.opened.el.id));
       configurations.forEach((configuration, place) => {

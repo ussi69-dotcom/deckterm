@@ -1170,15 +1170,19 @@ test.describe("the Monitor", () => {
         await expect(rows.filter({ hasText: "64-02" }).locator('[data-part="ended"]')).toHaveText("n/a");
         await expect(surface(page).locator(".host-monitor-earlier-note")).toBeHidden();
 
-        // Along the axis: rows of their own, in the order of time behind the reference; the
-        // runs that were seen are told as without them.
+        // Along the axis: a table of their own, which names no model, behind that of the runs
+        // that were seen; each has its own reference.
+        await expect(compare(page).locator(".host-monitor-compare-model-name")).toHaveText(["example-org/example-model-70b · batch-size", "Model not known · batch-size"]);
         const told = async (place: number) => Promise.all(["who", "runs", "middle"].map((name) => cell(page, place, name).innerText()));
         expect([await told(0), await told(1), await told(2), await told(3)]).toEqual([
-          ["vLLM · 2 cards · 16", "2", "402"], ["Recorded only · 16", "1", "408"],
-          ["Recorded only · 64", "1", "500"], ["vLLM · 2 cards · 32", "2 of 3", "442"],
+          ["vLLM · 2 cards · 16", "2", "402"], ["vLLM · 2 cards · 32", "2 of 3", "442"],
+          ["Recorded only · 16", "1", "408"], ["Recorded only · 64", "1", "500"],
         ]);
+        await expect(cell(page, 0, "against")).toHaveText("reference");
+        await expect(cell(page, 2, "against")).toHaveText("reference");
+        await expect(compare(page).locator(".host-monitor-compare-note").filter({ visible: true })).toHaveCount(0);
         await expect(compare(page)).toContainText("2 of 7 compared runs are known from their records only");
-        await configurations(page).nth(1).getByRole("button").click();
+        await configurations(page).nth(2).getByRole("button").click();
         const trial = compare(page).locator(".host-monitor-compared-run").filter({ hasText: "16-03" });
         await expect(trial.locator('[data-part="steady"]')).toHaveText("n/a");
         await expect(trial.locator('[data-part="said"]')).toHaveText(
@@ -1193,13 +1197,16 @@ test.describe("the Monitor", () => {
         expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
       });
 
-      test("more of them than are answered: a line under the list", async ({ page }) => {
+      test("more of them than are answered: a line under the list, by the lane and in their table", async ({ page }) => {
         const answered = exampleMissed();
         runs = (rangeS) => ({ ...answered(rangeS), recordedTruncated: true });
         await openComparison(page, "Runs compared (4 configurations)");
         await surface(page).getByRole("button", { name: "Earlier runs (8+)" }).click();
+        const CUT = "Not every run known from its record only is shown: choose a shorter range.";
         const note = surface(page).locator(".host-monitor-earlier-note");
-        await expect(note).toHaveText("Not every run known from its record only is shown: choose a shorter range.");
+        await expect(note).toHaveText(CUT);
+        await expect(surface(page).locator(".host-monitor-run-note")).toHaveText(CUT);
+        await expect(compare(page).locator(".host-monitor-compare-note").filter({ visible: true })).toHaveText([CUT]);
         const [below, table] = [(await note.boundingBox())!, (await surface(page).getByRole("table", { name: "Earlier runs" }).boundingBox())!];
         expect(below.y).toBeGreaterThanOrEqual(table.y + table.height - 1);
       });
@@ -1852,6 +1859,12 @@ test.describe("the Monitor", () => {
       expect(await lines.nth(1).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
       await link.click();
       await expect(surface(page).getByRole("group", { name: "Cards", exact: true })).toBeFocused();
+
+      // A process is listed on it again, and the concern is not over yet.
+      const [again] = exampleHolders().list;
+      holders = { atMs: Date.now(), list: [{ ...again, cards: [{ index: 1, memoryUsedBytes: GIB, processes: 1 }] }] };
+      await expect(surface(page).getByRole("button", { name: "GPU 1 read busy with no process listed on it; being checked again · for 4 min" })).toBeVisible();
+      await expect(lines.nth(1)).toHaveText(/^\u26A0\uFE0E vLLM/);
     });
 
     test("opened by a GPU figure while something needs a look: the line is in sight and the part's title below it", async ({ page }) => {

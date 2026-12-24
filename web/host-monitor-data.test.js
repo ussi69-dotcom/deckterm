@@ -36,7 +36,7 @@ import {
   holderRows,
   holderUsage,
   isServerPanel,
-  isUnheld,
+  unheldState,
   legendFor,
   limitsFor,
   mergeHistories,
@@ -703,27 +703,39 @@ describe("who holds a card, in a tile's line", () => {
   test("a card that needs a look because it reads busy and no process is listed on it: that, and its power in full", () => {
     const watch = (...concerns) => summary({ watch: { atMs: 1_000_000_000, concerns } });
     const unheld = { kind: "card-unheld", subject: { card: 2 }, endedAtS: null };
+    const stuck = card(2, { memoryUsedBytes: 0, utilPercent: 100, powerW: 214.6 });
     const told = (value) => {
-      const own = { memoryUsedBytes: 0, utilPercent: 100, powerW: 214.6, unheld: isUnheld(value, 2) };
-      return holderLine(holders(), 2, own);
+      const now = value && { ...value, gpus: [stuck], holders: holders() };
+      return holderLine(holders(), 2, { ...stuck, unheld: unheldState(now, 2) });
     };
     expect(told(watch(unheld))).toEqual({
       text: "Busy, no process listed",
       title: "This card reads busy and draws 215 W, but no process is listed on it.",
       spoken: "reads busy, but no process is listed on it",
     });
-    expect(holderLine(holders(), 2, { utilPercent: 100, powerW: null, unheld: true }).title).toBe("This card reads busy, but no process is listed on it.");
+    expect(holderLine(holders(), 2, { utilPercent: 100, powerW: null, unheld: "now" }).title).toBe("This card reads busy, but no process is listed on it.");
     // Another card, another kind, no answer about it.
     for (const value of [watch({ ...unheld, subject: { card: 1 } }), watch({ ...unheld, kind: "card-hot" }), watch(), summary({ watch: null }), summary(), null]) {
       expect(told(value).text).toBe("No process listed");
     }
-    // A holder that is listed by now, a list that is not known and a missing card come first.
-    const now = { utilPercent: 100, unheld: true };
-    expect(text(holders(holder()), 0, now)).toBe("vLLM · example-model-70b");
-    expect(text(null, 0, now)).toBe("n/a");
-    expect(text(holders(), 0, { ...now, missing: true })).toBe("n/a");
-    // Idle again: the concern holds for two more answers.
-    expect(text(holders(), 0, { ...now, utilPercent: 0 })).toBe("Free");
+  });
+
+  test("a concern that what is read now does not bear out: the ordinary line with its mark", () => {
+    const again = (list, own = {}) => holderLine(list, 0, { utilPercent: 100, ...own, unheld: "checked" });
+    const CHECKED = "This card read busy with no process listed on it; being checked again.";
+    expect(again(holders(holder()))).toEqual({
+      text: "⚠\uFE0E vLLM · example-model-70b",
+      title: `vLLM · example-org/example-model-70b. ${CHECKED}`,
+      spoken: "held by vLLM · example-org/example-model-70b, read busy with no process listed on it, being checked again",
+    });
+    expect(again(holders(), { utilPercent: 0 })).toEqual({
+      text: "⚠\uFE0E Free", title: CHECKED, spoken: "free, read busy with no process listed on it, being checked again",
+    });
+    expect(again(holders(), { utilPercent: 1 }).text).toBe("⚠\uFE0E No process listed");
+    expect(again(null).text).toBe("⚠\uFE0E n/a");
+    expect(again(holders(), { missing: true }).text).toBe("⚠\uFE0E n/a");
+    // A server that does not say who holds the cards has no such line at all.
+    expect(again(undefined)).toBeNull();
   });
 
   test("the tile names the model without what stands before its last slash", () => {
@@ -2503,6 +2515,7 @@ describe("what needs a look", () => {
   test("while it holds the figure is that of now; the worst where that is not known", () => {
     const now = summary({
       gpus: [card(2, { tempC: 87, utilPercent: 100, powerW: 214.6 })],
+      holders: { atMs: 1, list: [] },
       host: { memoryUsedBytes: 96.4 * GIB, memoryTotalBytes: 100 * GIB },
       volumes: { atMs: 1, list: [{ id: "data", mount: "/data", fillPercent: 92.3, usedBytes: 1, totalBytes: 2 }] },
       engines: [{ holderId: "c:one", port: 8000, requestsWaiting: 12 }],
@@ -2510,7 +2523,7 @@ describe("what needs a look", () => {
     const unknown = summary({ gpus: [card(2, NO_FIGURES)], host: {}, volumes: null, engines: null });
     for (const [each, text, without] of [
       [concern("card-hot", { card: 2 }, 88), "GPU 2 is hot: 87 °C, 3 °C under where it slows down", "GPU 2 is hot: up to 88 °C"],
-      [concern("card-unheld", { card: 2 }, 231), "GPU 2 reads busy, but no process is listed on it: 215 W", "GPU 2 reads busy, but no process is listed on it: up to 231 W"],
+      [concern("card-unheld", { card: 2 }, 231), "GPU 2 reads busy, but no process is listed on it: 215 W", "GPU 2 read busy with no process listed on it; being checked again"],
       [concern("volume-full", { volume: "/data" }, 95), "/data is 93 % full", "/data is full: up to 95 %"],
       [concern("memory-low", {}, 2.5), "Memory is nearly used up: 3 % free", "Memory is nearly used up: down to 2 % free"],
       [concern("engine-waiting", { engine }, 20), "vLLM · example-model has 12 requests waiting and writes nothing", "vLLM · example-model has up to 20 requests waiting and writes nothing"],
@@ -2522,6 +2535,53 @@ describe("what needs a look", () => {
     expect(concernText(concern("card-hot", { card: 2 }, 91), summary({ gpus: [card(2, { tempC: 90 })] }))).toBe(
       "GPU 2 is hot: 90 °C, at or past where it slows down",
     );
+  });
+
+  describe("a busy card without a listed process", () => {
+    const unheld = concern("card-unheld", { card: 2 }, 231);
+    const AGAIN = "GPU 2 read busy with no process listed on it; being checked again";
+    const reads = (gpu = {}, overrides = {}) =>
+      watching([unheld], { gpus: [card(2, { utilPercent: 100, powerW: 214.6, ...gpu })], holders: holders(), ...overrides });
+    const on = (index) => holders(holder({ cards: [{ index, memoryUsedBytes: GIB, processes: 1 }] }));
+    const both = (value, options) => [concernText(unheld, value, options), unheldState(value, 2, options)];
+
+    test("the present tense while the newest list names nobody on it and it is at least half busy", () => {
+      const now = (power = "215 W") => [`GPU 2 reads busy, but no process is listed on it: ${power}`, "now"];
+      expect(both(reads())).toEqual(now());
+      expect(both(reads({ utilPercent: 50 }))).toEqual(now());
+      expect(both(reads({ powerW: null }))).toEqual(now("up to 231 W"));
+      // A process on another card says nothing of this one, nor do two requests without an answer.
+      expect(both(reads({}, { holders: on(1) }))).toEqual(now());
+      expect(both(reads(), { missedPolls: 2 })).toEqual(now());
+    });
+
+    test("else what was found last, and that it is checked again", () => {
+      for (const [name, value] of [
+        ["a process is listed on it again", reads({}, { holders: on(2) })],
+        ["the lists fail", reads({}, { holders: null })],
+        ["next to idle", reads({ utilPercent: 1 })],
+        ["just under half busy", reads({ utilPercent: 49 })],
+        ["its busy share is not known", reads({ utilPercent: null })],
+        ["the card is not in the reading", reads({}, { gpus: [card(1)] })],
+        ["the reading is old", reads({}, { stale: true })],
+        ["the reader failed", reads({}, { error: "timeout" })],
+      ]) {
+        expect([name, ...both(value)]).toEqual([name, AGAIN, "checked"]);
+      }
+      expect(concernText(unheld)).toBe(AGAIN);
+      expect(watchLine(reads({ utilPercent: 1 })).items[0].text).toBe(`${AGAIN} · for 4 min`);
+    });
+
+    test("a page without an answer for long knows neither", () => {
+      expect(both(reads(), { missedPolls: 3 })).toEqual([AGAIN, null]);
+    });
+
+    test("in the events the same words", () => {
+      const answer = { fromS: AT_S - 3600, toS: AT_S, happenings: [], truncated: false, unknown: [], concerns: [unheld] };
+      const what = (value, options) => eventRows(answer, { rangeS: 3600, summary: value, ...options })[0].what;
+      expect(what(reads())).toBe("GPU 2 reads busy, but no process is listed on it: 215 W");
+      expect([what(reads({}, { holders: on(2) })), what(reads(), { missedPolls: 3 })]).toEqual([AGAIN, AGAIN]);
+    });
   });
 
   test("the queue of now is that of the concern's engine, never of another one on its port", () => {
@@ -3120,6 +3180,12 @@ describe("runs known from their record alone", () => {
       const lane = laneOf([alone({ id: "r:c", startedAtS: at(14, 25), endedAtS: at(14, 26) }), alone({ id: "r:b", startedAtS: at(14, 20) }), alone({ id: "r:a" })]);
       expect(lane.segments.map(({ key, row }) => [key, row])).toEqual([["r:a", 0], ["r:b", 1], ["r:c", 0]]);
       expect(lane.rows).toBe(2);
+    });
+
+    test("beside the lane it is said when not all of them were answered", () => {
+      const told = (options) => bandOf([run()], { recorded: [alone()], ...options }).recordedNote;
+      expect(told({ recordedTruncated: true })).toBe("Not every run known from its record only is shown: choose a shorter range.");
+      expect([told({ recordedTruncated: false }), told({})]).toEqual(["", ""]);
     });
 
     test("an unread stretch is on the cards' lanes only", () => {
@@ -4020,13 +4086,14 @@ describe("runs compared", () => {
     const MODEL = "example-org/example-model-70b";
     const SEEN = [seen(0, "16", 1000), seen(2, "8", 900)];
 
-    test("they stand along the axis with the harness's figure, in one row of their own per value", () => {
+    test("they are compared in a table of their own per axis, behind those of the runs that were seen", () => {
       const compared = together(SEEN, [missed(1, "16", 1020), missed(3, "8", 920), missed(4, "16", 1040)]);
       expect(compared.figure).toBe(RATE);
       expect(table(compared)).toEqual([
-        [MODEL, "batch-size", [["vLLM · 2 cards · 16", "1"], ["Recorded only · 16", "2"], ["vLLM · 2 cards · 8", "1"], ["Recorded only · 8", "1"]]],
+        [MODEL, "batch-size", [["vLLM · 2 cards · 16", "1"], ["vLLM · 2 cards · 8", "1"]]],
+        [null, "batch-size", [["Recorded only · 16", "2"], ["Recorded only · 8", "1"]]],
       ]);
-      const sixteen = configurations(compared)[1];
+      const sixteen = configurations(compared)[2];
       expect([sixteen.middle, sixteen.range]).toEqual(["1,030", "1,020 to 1,040"]);
       expect(sixteen.runKeys).toEqual(["r:1", "r:4"]);
       expect(sixteen.list[0]).toEqual({
@@ -4035,13 +4102,10 @@ describe("runs compared", () => {
       });
     });
 
-    test("a configuration that was seen is told as without them", () => {
+    test("the tables of the runs that were seen are the same with and without them", () => {
       const more = [...SEEN, seen(4, "16", 1010), seen(5, "8", 910)];
-      const told = (recorded) =>
-        configurations(together(more, recorded))
-          .filter(({ label }) => label.startsWith("vLLM"))
-          .map(({ strip: _, ...rest }) => rest);
-      expect(told([missed(1, "16", 1), missed(3, "8", 9000)])).toEqual(told([]));
+      const told = (recorded) => together(more, recorded).models.filter(({ model }) => model !== null);
+      expect(told([missed(-1, "16", 1, { reference: true }), missed(3, "8", 9000)])).toEqual(told([]));
     });
 
     test("one whose record names no container says so among the remarks", () => {
@@ -4054,28 +4118,23 @@ describe("runs compared", () => {
       const reference = (runs, recorded) => configurations(together(runs, recorded)).filter(({ isReference }) => isReference).map(({ label }) => label);
       const said = { reference: true };
 
-      test("without one that the records name it is the oldest, also when no run of it was seen", () => {
+      test("each kind of table has one of its own: the oldest, or the one its records name", () => {
         const runs = [seen(1, "16", 1000), seen(2, "8", 900)];
-        expect(reference(runs, [missed(0, "32", 1100)])).toEqual(["Recorded only · 32"]);
-        expect(reference(runs, [missed(3, "32", 1100)])).toEqual(["vLLM · 2 cards · 16"]);
-        // The rows are in this order too.
-        expect(table(together(runs, [missed(0, "32", 1100)]))[0][2].map(([label]) => label)).toEqual(["Recorded only · 32", "vLLM · 2 cards · 16", "vLLM · 2 cards · 8"]);
-      });
-
-      test("where the records name one that was seen and one that was not, it is the seen one", () => {
-        const runs = [seen(1, "16", 1000), seen(2, "8", 900, said)];
-        expect(reference(runs, [missed(0, "8", 890, said)])).toEqual(["vLLM · 2 cards · 8"]);
-        expect(reference([seen(1, "16", 1000)], [missed(2, "8", 890, said)])).toEqual(["Recorded only · 8"]);
+        const older = [missed(3, "64", 1200), missed(0, "32", 1100)];
+        expect(reference(runs, older)).toEqual(["vLLM · 2 cards · 16", "Recorded only · 32"]);
+        expect(table(together(runs, older))[1][2].map(([label]) => label)).toEqual(["Recorded only · 32", "Recorded only · 64"]);
+        expect(reference(runs, [missed(0, "32", 1100), missed(3, "8", 890, said)])).toEqual(["vLLM · 2 cards · 16", "Recorded only · 8"]);
+        expect(reference([runs[0], seen(2, "8", 900, said)], [missed(0, "8", 890)])).toEqual(["vLLM · 2 cards · 8", "Recorded only · 8"]);
       });
     });
 
     test("one line says how many of the compared runs they are", () => {
       const line = (runs, recorded, options) => together(runs, recorded, options).sentences.filter((text) => /record only|records only/.test(text));
       expect(line(SEEN, [missed(1, "16", 1020)])).toEqual([
-        "1 of 3 compared runs is known from its record only: its engine, model and settings are not known, so it stands in a row of its own, by its axis and value.",
+        "1 of 3 compared runs is known from its record only: its engine, model and settings are not known, so it is compared in a table of its own, by its axis and value.",
       ]);
       expect(line(SEEN, [missed(1, "16", 1020), missed(3, "8", 920, { kind: "warm-up" })])).toEqual([
-        "2 of 4 compared runs are known from their records only: their engine, model and settings are not known, so they stand in rows of their own, by their axis and value.",
+        "2 of 4 compared runs are known from their records only: their engine, model and settings are not known, so they are compared in tables of their own, by their axis and value.",
       ]);
       expect(line(SEEN, [])).toEqual([]);
     });
@@ -4090,24 +4149,23 @@ describe("runs compared", () => {
       expect(own.choices).toEqual(before.choices);
     });
 
-    test("a value that the Monitor saw no run of has a row of its own, which names no engine", () => {
-      const compared = together(SEEN, [missed(1, "32", 1100)]);
-      expect(table(compared)).toEqual([[MODEL, "batch-size", [["vLLM · 2 cards · 16", "1"], ["Recorded only · 32", "1"], ["vLLM · 2 cards · 8", "1"]]]]);
-      const own = configurations(compared)[1];
-      expect(own).toMatchObject({ title: "Recorded only · engine, model and settings not known · batch-size 32", settings: [] });
-      expect(own.against).toBe("+10.0 %, too few runs to say more");
+    test("its row names no engine, and stands against the others of its kind", () => {
+      const [, , first, second] = configurations(together(SEEN, [missed(1, "16", 1000), missed(3, "32", 1100)]));
+      expect(second).toMatchObject({ title: "Recorded only · engine, model and settings not known · batch-size 32", settings: [] });
+      expect([first.against, second.against]).toEqual(["reference", "+10.0 %, too few runs to say more"]);
     });
 
-    test("two configurations with the value leave one such row, and two models with the axis a table without a model", () => {
-      const other = { settings: [setting("max-num-seqs", "256")] };
-      expect(table(together([seen(0, "16", 1000), seen(1, "16", 900, {}, other)], [missed(2, "16", 1020)]))[0][2]).toEqual([
-        ["vLLM · 2 cards · max-num-seqs 128 · 16", "1"], ["vLLM · 2 cards · max-num-seqs 256 · 16", "1"], ["Recorded only · 16", "1"],
+    test("another axis is another table, also where no run of it was seen", () => {
+      expect(table(together(SEEN, [missed(1, "16", 1020), missed(3, "2", 700, { axis: "queue-depth" })])).slice(1)).toEqual([
+        [null, "batch-size", [["Recorded only · 16", "1"]]], [null, "queue-depth", [["Recorded only · 2", "1"]]],
       ]);
-      expect(table(together([seen(0, "16", 1000), seen(1, "16", 900, {}, { model: "example-org/other" })], [missed(2, "16", 1020)]))).toEqual([
-        [MODEL, "batch-size", [["vLLM · 2 cards · 16", "1"]]],
-        ["example-org/other", "batch-size", [["vLLM · 2 cards · 16", "1"]]],
-        [null, "batch-size", [["Recorded only · 16", "1"]]],
-      ]);
+    });
+
+    test("their tables say when not all of them were answered, and no other table does", () => {
+      const CUT = "Not every run known from its record only is shown: choose a shorter range.";
+      const notes = (options) => together(SEEN, [missed(1, "16", 1020)], options).models.map(({ note }) => note);
+      expect(notes({ recordedTruncated: true })).toEqual(["", CUT]);
+      expect([notes({ recordedTruncated: false }), notes({ recordedTruncated: true, figure: "power" })]).toEqual([["", ""], [""]]);
     });
 
     test("a series that the Monitor missed as a whole is compared by its records, without the Monitor's figures", () => {

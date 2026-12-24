@@ -1015,21 +1015,37 @@
   // so a list without it does not make it free. memoryUsedBytes, utilPercent:
   // what the card itself reports, or null. The list is read less often than
   // these figures, so a card they show in use is not called free either. unheld:
-  // the server says that this contradiction has lasted (isUnheld); powerW: for its title.
-  function holderLine(holders, index, { missing = false, memoryUsedBytes = null, utilPercent = null, powerW = null, unheld = false } = {}) {
+  // whether the server says that this contradiction has lasted (unheldState); powerW: for
+  // its title.
+  function holderLine(holders, index, { unheld = null, powerW = null, ...own } = {}) {
     if (holders === undefined) return null;
+    if (unheld === "now") {
+      const draws = known(powerW) === null ? "" : ` and draws ${wattsText(powerW)}`;
+      return {
+        text: "Busy, no process listed",
+        title: `This card reads busy${draws}, but no process is listed on it.`,
+        spoken: "reads busy, but no process is listed on it",
+      };
+    }
+    const line = ordinaryLine(holders, index, own);
+    if (unheld === null) return line;
+    return {
+      text: `${WARNING_SIGN} ${line.text}`,
+      title: [line.title.replace(/\.$/, ""), `This card ${UNHELD_BEFORE}; being checked again.`].filter(Boolean).join(". "),
+      spoken: `${line.spoken}, ${UNHELD_BEFORE}, being checked again`,
+    };
+  }
+
+  // What was found last of a card that is being checked again.
+  const UNHELD_BEFORE = "read busy with no process listed on it";
+  // As a character of the text, not as a picture.
+  const WARNING_SIGN = "\u26A0\uFE0E";
+
+  function ordinaryLine(holders, index, { missing = false, memoryUsedBytes = null, utilPercent = null }) {
     const own = holdersOf(holders).filter((holder) => cardsHeld(holder).some((held) => held.index === index));
     if (own.length === 0) {
       if (holders === null || missing) {
         return { text: NOT_REPORTED, title: "", spoken: `held by ${NOT_REPORTED}` };
-      }
-      if (unheld && known(utilPercent) > 0) {
-        const draws = known(powerW) === null ? "" : ` and draws ${wattsText(powerW)}`;
-        return {
-          text: "Busy, no process listed",
-          title: `This card reads busy${draws}, but no process is listed on it.`,
-          spoken: "reads busy, but no process is listed on it",
-        };
       }
       if ((known(memoryUsedBytes) ?? 0) >= UNEXPLAINED_MEMORY_BYTES || (known(utilPercent) ?? 0) > 0) {
         return {
@@ -1403,6 +1419,7 @@
   const FIRST_SIGHT_S = 60;
   const CUT_TEXT = "Not every run of this range is shown: choose a shorter range.";
   const RECORDED_CUT_TEXT = "Not every run known from its record only is shown: choose a shorter range.";
+  const recordedNote = (answer) => (answer?.recordedTruncated ? RECORDED_CUT_TEXT : "");
 
   function shareOfRange(atS, { fromS, toS }) {
     const share = ((atS - fromS) / (toS - fromS)) * 100;
@@ -1790,6 +1807,8 @@
       unread: unread.length > 0,
       // Said beside the runs there are; empty is said in place of the lanes.
       note,
+      // The same of the runs on the lane "Recorded only".
+      recordedNote: recordedNote(answer),
       empty,
     };
   }
@@ -2072,19 +2091,16 @@
   }
 
   // The configurations in the order of their first run. Of the runs known from their record
-  // alone the engine, the model and the settings are not known, so none of them is put with
-  // a configuration that was seen, whose figures it would move: they have rows of their own
-  // (only), one per value of an axis. Such a row stands in the table of the model whose
-  // axis it is, or in one without a model where that is not a single one.
+  // alone the engine, the model and the settings are not known, and the same name of an axis
+  // does not say that it was the same experiment: they are compared with each other only
+  // (only), in tables without a model, with one row per value of an axis.
   //   groups: [key, entries] of the configurations that were seen.
   function withRecorded(groups, recorded) {
     const seen = groups.map(([key, own]) => ({ key, only: false, model: own[0].run.model, run: own[0].run, own }));
     const alone = new Map();
     for (const entry of recorded) {
-      const [axis, value] = [axisOf(entry.run), entry.run.record.value];
-      const key = JSON.stringify(["recorded", axis, value]);
-      const models = new Set(seen.filter(({ run }) => axisOf(run) === axis).map(({ model }) => model));
-      const row = alone.get(key) ?? { key, only: true, model: models.size === 1 ? [...models][0] : null, run: entry.run, own: [] };
+      const key = JSON.stringify(["recorded", axisOf(entry.run), entry.run.record.value]);
+      const row = alone.get(key) ?? { key, only: true, model: null, run: entry.run, own: [] };
       row.own.push(entry);
       alone.set(key, row);
     }
@@ -2111,8 +2127,8 @@
         ? ""
         : `${count} of ${all} compared ${one(all) ? "run" : "runs"} ${one(count) ? "is" : "are"} ${are(count)}: ${
             one(count)
-              ? "its engine, model and settings are not known, so it stands in a row of its own, by its axis and value"
-              : "their engine, model and settings are not known, so they stand in rows of their own, by their axis and value"
+              ? "its engine, model and settings are not known, so it is compared in a table of its own, by its axis and value"
+              : "their engine, model and settings are not known, so they are compared in tables of their own, by their axis and value"
           }.`,
       without === 0
         ? ""
@@ -2213,9 +2229,7 @@
       const unordered = configurations.filter((one) => one.model === model && axisOf(one.run) === axis);
       const key = groupKey(model, axis);
       // A warm-up can say it too: only one with a run that counts is it.
-      // One that was seen goes before one whose engine and settings nobody knows.
-      const named = unordered.filter(({ saidToBe, measured }) => saidToBe && measured);
-      const byRecords = named.find(({ only }) => !only) ?? named[0];
+      const byRecords = unordered.find(({ saidToBe, measured }) => saidToBe && measured);
       // It stands first in a group with an axis, whatever is chosen on the page.
       const own = axis === null || !byRecords ? unordered : [byRecords, ...unordered.filter((one) => one !== byRecords)];
       const reference =
@@ -2231,6 +2245,8 @@
         key,
         model,
         axis,
+        // The reference can be among those that were left out.
+        note: model === null ? recordedNote(answer) : "",
         // The two ends of the strips' one scale.
         scale: counted.length > 0 ? [withUnit(least), withUnit(most)] : null,
         configurations: own.map((configuration) => {
@@ -2596,14 +2612,32 @@
     return `GPU ${subject.card} is hot: ${degreesText(temp)}${distance}`;
   }
 
-  function unheldNow({ subject, figure }, summary) {
+  // At least so busy a card still counts as busy; the server ends the concern below it.
+  const STILL_BUSY_PERCENT = 50;
+
+  // Does what the page has now say itself that this card is busy and that no process is
+  // listed on it? The server sends no list of holders that is too old.
+  function readsUnheld(summary, index, options) {
+    if (!summary || stateLine(summary, options).kind !== "live" || !Array.isArray(summary.holders?.list)) return false;
+    if (holdersOf(summary.holders).some((holder) => cardsHeld(holder).some((held) => held.index === index))) return false;
+    return (known(cardOf(summary, index)?.utilPercent) ?? 0) >= STILL_BUSY_PERCENT;
+  }
+
+  // Whether the server says of this card that it reads busy while no process is listed on
+  // it: "now" while what is read bears that out, "checked" while it does not, which is
+  // before the concern ends and while the lists fail; null when it does not say so.
+  function unheldState(summary, index, { missedPolls = 0 } = {}) {
+    if (missedPolls >= STALE_AFTER_MISSES) return null;
+    const holds = (summary?.watch?.concerns ?? []).some(({ kind, subject }) => kind === "card-unheld" && subject.card === index);
+    if (!holds) return null;
+    return readsUnheld(summary, index, { missedPolls }) ? "now" : "checked";
+  }
+
+  function unheldNow({ subject, figure }, summary, options) {
+    if (!readsUnheld(summary, subject.card, options)) return `GPU ${subject.card} ${UNHELD_BEFORE}; being checked again`;
     const power = known(cardOf(summary, subject.card)?.powerW);
     return `GPU ${subject.card} reads busy, but no process is listed on it${power === null ? upTo(figure, wattsText) : `: ${wattsText(power)}`}`;
   }
-
-  // Does the server say of this card that it reads busy while no process is listed on it?
-  const isUnheld = (summary, index) =>
-    (summary?.watch?.concerns ?? []).some(({ kind, subject }) => kind === "card-unheld" && subject.card === index);
 
   function fullNow({ subject, figure }, summary) {
     const fill = known(volumesNow(summary).find(({ mount }) => mount === subject.volume)?.fillPercent);
@@ -2765,11 +2799,11 @@
     },
   };
 
-  function concernText(concern, summary = null) {
+  function concernText(concern, summary = null, { missedPolls = 0 } = {}) {
     const texts = CONCERN_TEXTS[concern.kind];
     // A kind that only a newer server knows.
     if (!texts) return "Something else needs a look";
-    return known(concern.endedAtS) === null ? texts.now(concern, summary) : texts.past(concern);
+    return known(concern.endedAtS) === null ? texts.now(concern, summary, { missedPolls }) : texts.past(concern);
   }
 
   // The line on top and one sentence per concern, with the part it leads to where
@@ -2784,7 +2818,7 @@
       text: format.lookText(count),
       items: concerns.map((concern) => {
         const panel = CONCERN_TEXTS[concern.kind]?.panel;
-        const text = `${concernText(concern, summary)} · for ${heldText(atMs / 1000 - concern.beganAtS)}`;
+        const text = `${concernText(concern, summary, { missedPolls })} · for ${heldText(atMs / 1000 - concern.beganAtS)}`;
         return { id: concern.id, text, ...(panel && { panel }) };
       }),
     };
@@ -2802,14 +2836,14 @@
 
   // The range's concerns and happenings, the newest first; of one second in the
   // order of the answer. held: how long it held. detail: what a run used.
-  function eventRows(answer, { rangeS, summary = null }) {
+  function eventRows(answer, { rangeS, summary = null, missedPolls = 0 }) {
     if (!answer) return [];
     const range = { toS: answer.toS, rangeS };
     const concerns = answer.concerns.map((concern) => {
       const { id, beganAtS, endedAtS, endedUnseen } = concern;
       const length = endedUnseen ? "ended unseen" : heldText(endedAtS - beganAtS);
       const holds = known(endedAtS) === null;
-      return { key: id, atS: beganAtS, what: concernText(concern, summary), held: holds ? "still" : length, detail: "" };
+      return { key: id, atS: beganAtS, what: concernText(concern, summary, { missedPolls }), held: holds ? "still" : length, detail: "" };
     });
     const happenings = answer.happenings.map((happening) => {
       const { id, atS, kind, run } = happening;
@@ -2920,7 +2954,6 @@
     holderUsage,
     isCardPanel,
     isServerPanel,
-    isUnheld,
     keysFor,
     legendFor,
     limitsFor,
@@ -2941,6 +2974,7 @@
     tellsUsage,
     tierFor,
     tiles,
+    unheldState,
     unwatchedMark,
     unwatchedText,
     valueAt,

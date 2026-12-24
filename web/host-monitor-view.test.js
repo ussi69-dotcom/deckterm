@@ -750,6 +750,19 @@ describe("who holds the cards", () => {
     expect(page.all("tile")[2].getAttribute("aria-label")).toMatch(/power 215 .*, reads busy, but no process is listed on it\./);
   });
 
+  test("a holder is listed on that card again: the sentence is of what was found, the tile of what is read", async () => {
+    const stuck = gpus.map((gpu, index) => (index === 2 ? { ...gpu, utilPercent: 100, memoryUsedBytes: 0, powerW: 215 } : gpu));
+    const unheld = { id: "unheld", kind: "card-unheld", subject: { card: 2 }, beganAtS: START_MS / 1000 - 240, endedAtS: null, endedUnseen: false, figure: 231 };
+    const told = (list) => reply(200, answer({ gpus: stuck, holders: { atMs: START_MS, list }, watch: { atMs: START_MS, concerns: [unheld] } }));
+    const page = harness({ summaries: [told([]), told([engine({ cards: [{ index: 2, memoryUsedBytes: GIB, processes: 1 }] })])] });
+    await page.open();
+    expect(lines(page)[2]).toBe("Busy, no process listed");
+    await page.advance(5000);
+    expect(page.all("look-item").map(seenText)).toEqual(["GPU 2 read busy with no process listed on it; being checked again · for 4 min"]);
+    expect(lines(page)[2]).toStartWith("⚠\uFE0E vLLM");
+    expect(page.all("tile")[2].getAttribute("aria-label")).toMatch(/held by vLLM.*, read busy with no process listed on it, being checked again\./);
+  });
+
   test("a refresh keeps the rows and changes only their text", async () => {
     const later = engine({ cards: [{ index: 0, memoryUsedBytes: 43 * GIB, processes: 1 }, { index: 1, memoryUsedBytes: 40 * GIB, processes: 1 }] });
     const page = harness({ summaries: [held(engine(), script()), held(script(), later)] });
@@ -1993,6 +2006,19 @@ describe("runs over time", () => {
       expect(note(page)).toBe("Not every run known from its record only is shown: choose a shorter range.");
       expect(page.one("earlier").children.at(-1)).toBe(page.one("earlier-note"));
       expect(message(page)).toBe("");
+    });
+
+    test("more than were answered: the lane and the table of them say it too, until it is over", async () => {
+      const seen = ended({ steady: null, record: record() });
+      const page = withRuns((rangeS, count) => runsReply(rangeS, [seen], { recorded: [missed()], recordedTruncated: count === 1 }));
+      await page.open();
+      await page.click(page.one("compare-toggle"));
+      const CUT = "Not every run known from its record only is shown: choose a shorter range.";
+      const shown = (name) => page.all(name).map((el) => (el.hidden ? "" : el.textContent));
+      expect(page.all("compare-model-name").map((el) => el.textContent)).toEqual(["example-org/example-model-70b · batch-size", "Model not known · batch-size"]);
+      expect([shown("run-note"), shown("compare-note")]).toEqual([[CUT], ["", CUT]]);
+      await page.advance(15_000);
+      expect([shown("run-note"), shown("compare-note")]).toEqual([[""], ["", ""]]);
     });
 
     test("compared along the axis, in a table that names no model", async () => {

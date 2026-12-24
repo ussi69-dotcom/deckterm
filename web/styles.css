@@ -6302,6 +6302,11 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--muted);
 }
 
+.host-monitor-run-note {
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+}
+
 .host-monitor-run-text {
   /* The place of two lines, so that pointing at a run moves nothing below. */
   min-height: 2.7em;
@@ -6482,6 +6487,11 @@ body.touch-input-mode .xterm .composition-view.active {
   font-size: var(--type-small-size);
   font-weight: var(--weight-strong);
   overflow-wrap: anywhere;
+}
+
+.host-monitor-compare-note {
+  margin: 0 0 var(--space-1);
+  color: var(--muted);
 }
 
 :is(.host-monitor-compare-table, .host-monitor-compare-head, .host-monitor-compare-list),
