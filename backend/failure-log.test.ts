@@ -20,6 +20,7 @@ const FAILURE_MESSAGES: ReadonlyArray<[tag: string, text: string]> = [
   ["reconnect", "tmux refresh capture failed for ${terminalId}"],
   ["reconnect", "redraw resize failed for ${terminalId}"],
   ["tmux", "kill-session failed for ${sessionName}"],
+  ["tmux", "could not end ${sessionName} (${stop.detail})"],
   ["revocation", "markTerminalSessionEnded failed for ${term.id}"],
   ["revocation", "closeTerminalSockets failed for ${term.id}"],
   ["revocation", "removeTerminalState failed for ${term.id}"],

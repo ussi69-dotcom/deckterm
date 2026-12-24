@@ -2206,7 +2206,7 @@ export async function reconcileSessionsOnStartup(
   }
   let fixed = 0;
   try {
-    const activeSessions = db
+    const recordedSessions = db
       .query(
         "SELECT id, actor_user_id, exec_kind, os_uid FROM terminal_sessions WHERE status = 'active'",
       )
@@ -2227,8 +2227,13 @@ export async function reconcileSessionsOnStartup(
     // resurrected under isolation, and nothing here asks the shared tmux
     // server (B2 §4.4.3, Codex #8 + integrated-review #3/#6 still hold).
     if (isOsIsolationEnabled(process.env)) {
-      return await reconcileIsolatedSessionsOnStartup(db, activeSessions);
+      return await reconcileIsolatedSessionsOnStartup(db, recordedSessions);
     }
+    // A session started under isolation runs in a person's own tmux server.
+    // The shared one knows nothing of it, so its row is left as it is.
+    const activeSessions = recordedSessions.filter(
+      (session) => session.exec_kind !== "brokered",
+    );
     // Limits S11: ONE bounded list-sessions call decides every row. A probe
     // per row (each allowed 5 s) kept the port closed for rows x 5 s when the
     // tmux server did not answer. No answer leaves every row as it is.
@@ -2363,16 +2368,19 @@ async function recoverTmuxSession(
     );
     return false;
   }
+  // Its session is in a person's own tmux server, not in this one.
+  if (recordedSession.execKind === "brokered") return false;
   if (recordedSession.status !== "active") {
     // Its row is ended, so no surface can ever reach this session again. It
     // outlived its row only because another terminal (a linked view) still
-    // used it when the row ended; once neither a terminal nor an active view
-    // uses it, nothing would ever stop the shell or the agent in it.
+    // used it when the row ended, or because its stop failed; once neither a
+    // terminal nor an active view uses it, nothing would ever stop the shell
+    // or the agent in it.
     if (!terminals.has(id) && !tmuxSessionUsedElsewhere(state.db, sessionName, id)) {
       console.warn(
         `[tmux] Session ${sessionName} outlived its ${recordedSession.status} row and no view uses it; ending it`,
       );
-      await killTmuxSessionIfLast(sessionName);
+      await stopSessionOfEndedRow(state, recordedSession, sessionName);
     } else {
       console.warn(
         `[tmux] Inactive database session found for ${sessionName} (${recordedSession.status}), skipping recovery`,
@@ -2381,12 +2389,36 @@ async function recoverTmuxSession(
     return false;
   }
   if (terminals.has(id)) return false;
+  // A disabled person's session is not opened again: it is to be ended
+  // (endsOfDisabledPeople).
+  const personId = recordedSession.actorUserId;
+  if (isPersonDisabled(state, personId) || isAccessBeingTakenFrom(personId)) return false;
 
   await attachRecordedTmuxSession(state, recordedSession, sessionName);
   console.log(
     `[tmux] Recovered session: ${sessionName} -> terminal ${id} (root: ${recordedSession.rootId || "unknown"})`,
   );
   return true;
+}
+
+/** Stops a session that only an ended row names. There is no row left to keep
+ *  active, so a stop that is not proven is logged and the next start tries
+ *  again. */
+async function stopSessionOfEndedRow(
+  state: FoundationState,
+  { id, actorUserId }: RecordedTerminalSession,
+  sessionName: string,
+): Promise<void> {
+  let error: unknown;
+  const target = sessionStopTarget(state, id, sessionName, null, (err) => {
+    error = err;
+  });
+  const stop = await stopSession(target, {
+    mayStop: () => !terminals.has(id) && !isAccessBeingTakenFrom(actorUserId),
+    limits: sessionEndSeams.limits,
+  });
+  if (stop.outcome !== "failed") return;
+  logFailure("tmux", `could not end ${sessionName} (${stop.detail})`, error);
 }
 
 function resolveRecoveredOwnerEmail(
@@ -2572,6 +2604,9 @@ async function restoreRecordedTmuxSessionNow(
   // A disabled person's session is not opened again: it is to be ended
   // (endsOfDisabledPeople).
   if (isPersonDisabled(state, recordedSession.actorUserId)) return null;
+  // A session started under isolation runs in a person's own tmux server: the
+  // shared one is not asked about it, and its row stays as it is.
+  if (recordedSession.execKind === "brokered") return null;
   // A linked view is not opened again: its row ends. Not awaited, because an
   // end waits for the restore under way of its terminal, which is this one.
   if (isLinkedView(state.db, id)) {

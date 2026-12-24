@@ -2450,3 +2450,103 @@ test.skipIf(!TMUX_AVAILABLE)(
   },
   60_000,
 );
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "without per-user isolation a session started under it is left alone, at a start and when it is asked for: its row stays active and tmux is asked nothing about it",
+  async () => {
+    let h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    const id = "ada-walled";
+    recordTerminalSession(h.db, {
+      id,
+      actorUserId: ada,
+      cwd: h.workRoot,
+      status: "active",
+      execKind: "brokered",
+      osUid: 61201,
+    });
+    const view = "ada-walled-view";
+    recordLinkedViewSession(h.db, {
+      id: view,
+      actorUserId: ada,
+      cwd: h.workRoot,
+      status: "active",
+      execKind: "brokered",
+      osUid: 61201,
+      sourceTerminalId: id,
+      sourceSessionName: sessionName(h, id),
+    });
+    const open = await openTerminal(h, "ada-sub");
+    await stopServer(h);
+    h = await restartServer(h);
+    expect([id, view, open].map((each) => dbStatus(h, each))).toEqual([
+      "active",
+      "active",
+      "active",
+    ]);
+
+    expect(await listedFor(h, "ada-sub", id)).toMatchObject({ sessionStatus: "active" });
+    expect(await askFor(h, "ada-sub", id)).toBe(503);
+    expect(await askFor(h, "ada-sub", view)).toBe(503);
+    expect([id, view].map((each) => dbStatus(h, each))).toEqual(["active", "active"]);
+    expect(await h.calls()).not.toContain(sessionName(h, id));
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a session whose row has ended and that nothing uses is stopped at a start; a refused stop is logged and the next start tries again",
+  async () => {
+    let h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    await openTerminal(h, OWNER);
+    const id = await sessionWithoutTerminal(h, "ada-left", ada);
+    markTerminalSessionEnded(h.db, id);
+    await stopServer(h);
+    await h.set("refuse-stop", true);
+    h = await restartServer(h);
+    expect(await tmuxHasSession(h, id)).toBe(true);
+    expect(dbStatus(h, id)).toBe("ended");
+    expect(await h.stopsAsked()).toEqual([sessionName(h, id)]);
+    expect(h.output.join("")).toContain(
+      `[tmux] could not end ${sessionName(h, id)} (still_running)`,
+    );
+
+    await stopServer(h);
+    await h.set("refuse-stop", false);
+    h = await restartServer(h);
+    expect(await tmuxHasSession(h, id)).toBe(false);
+    expect(await h.stopsAsked()).toEqual([sessionName(h, id), sessionName(h, id)]);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a disabled person's session is not attached at a start, and the look for the sessions of disabled people ends it",
+  async () => {
+    let h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    const others = await openTerminal(h, OWNER);
+    const id = await sessionWithoutTerminal(h, "ada-lost", ada);
+    await stopServer(h);
+    // As after a server that stopped in the middle of the disable.
+    setUserDisabled(h.db, { userId: ada, disabled: true });
+    await h.set("refuse-stop", true);
+    h = await restartServer(h);
+    await waitFor(async () => (await h.stopsAsked()).length === 1, "the look's first try");
+    expect(await h.stopsAsked()).toEqual([sessionName(h, id)]);
+    expect(dbStatus(h, id)).toBe("active");
+    const log = h.output.join("");
+    expect(log).toContain(`Recovered session: ${sessionName(h, others)} `);
+    expect(log).not.toContain(`Recovered session: ${sessionName(h, id)} `);
+
+    await h.set("refuse-stop", false);
+    await h.clockAt(1);
+    await waitFor(() => dbStatus(h, id) === "ended", "the row to end");
+    expect(await tmuxHasSession(h, id)).toBe(false);
+    expect(revokedRows(h, id)).toEqual([
+      expect.objectContaining(ENDED_AFTER_DISABLE),
+    ]);
+  },
+  60_000,
+);
