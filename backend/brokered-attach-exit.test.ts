@@ -1203,6 +1203,60 @@ describe("ending a brokered session", () => {
     expect([status(lost), status(unseen)]).toEqual(["ended", "ended"]);
   }, 15_000);
 
+  test("a disabled person gets no list of terminals, and nobody is asked about their kept session; enabled again they get the row and it opens", async () => {
+    const olle = await openSession("olle", 63084);
+    killAnswers.set(scopeKey(63084), 71);
+    await setDisabledByOwner(olle.userId, true);
+    expect(await until(() => olle.attach.exited)).toBe(true);
+    await Bun.sleep(300);
+    expect(status(olle.id)).toBe("active");
+    const asked = () => [
+      execCalls.filter((call) => call.uid === 63084).length,
+      verifyCalls.filter((call) => call.uid === 63084).length,
+      spawnCalls.filter((call) => call.uid === 63084).length,
+      killCalls.length,
+    ];
+    const audited = () =>
+      db.query("SELECT count(*) AS n FROM audit_events WHERE actor_user_id = ?").get(olle.userId);
+    const before = { asked: asked(), audited: audited() };
+
+    const listed = await ask("olle-sub", "GET", "/api/terminals");
+    expect(listed).toEqual({
+      status: 403,
+      body: {
+        error: "DeckTerm account disabled",
+        message: "The current user is missing the required DeckTerm capability grant.",
+        reason: "user_disabled",
+        capability: "terminal.attach",
+        resourceType: "terminal",
+        resourceId: "*",
+      },
+    });
+    // Time for a restore, had one been started. A page asks for the list again
+    // and again, so the refusal leaves no audit row either.
+    await Bun.sleep(300);
+    expect({ asked: asked(), audited: audited() }).toEqual(before);
+    expect(status(olle.id)).toBe("active");
+    // The answer a new terminal is refused with, but for the right it names.
+    expect(await ask("olle-sub", "POST", "/api/terminals")).toEqual({
+      status: 403,
+      body: { ...listed.body, capability: "terminal.create" },
+    });
+    // An administrator's list still has the session.
+    const everyone = await ask(ownerSub, "GET", "/api/admin/sessions");
+    expect(everyone.status).toBe(200);
+    expect(everyone.body.sessions.map((s: { id: string }) => s.id)).toContain(olle.id);
+
+    killAnswers.delete(scopeKey(63084));
+    await setDisabledByOwner(olle.userId, false);
+    const again = await ask("olle-sub", "GET", "/api/terminals");
+    expect(again.status).toBe(200);
+    expect(again.body.map((t: { id: string }) => t.id)).toEqual([olle.id]);
+    expect(await until(() => attachSpawnsOf(olle.id).length === 2)).toBe(true);
+    await setDisabledByOwner(olle.userId, true);
+    expect(status(olle.id)).toBe("ended");
+  }, 15_000);
+
   test("the closed-tab timer leaves a disabled person's session alone and ends it once the person is enabled again", async () => {
     const cleo = await openSession("cleo", 63045);
     const lost = lostSession(cleo, "cleo", 1);

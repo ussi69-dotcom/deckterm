@@ -1729,6 +1729,37 @@ test.skipIf(!TMUX_AVAILABLE)(
 );
 
 test.skipIf(!TMUX_AVAILABLE)(
+  "a disabled person gets no list of terminals, and tmux is asked nothing for it; enabled again they get the kept session",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    const id = await openTerminal(h, "ada-sub");
+    await h.set("refuse-stop", true);
+    expect((await setDisabled(h, ada, true)).revocation).toMatchObject({ keptSessions: 1 });
+    const tmuxCalls = () => readFile(join(h.root, "c", "calls"), "utf8");
+    const before = await tmuxCalls();
+
+    const refused = await h.as("ada-sub", "/api/terminals");
+    expect([refused.status, ((await refused.json()) as { reason?: string }).reason]).toEqual([
+      403,
+      "user_disabled",
+    ]);
+    expect(await tmuxCalls()).toBe(before);
+    expect(await attachClientPids(h, id)).toEqual([]);
+    expect(dbStatus(h, id)).toBe("active");
+
+    expect((await setDisabled(h, ada, false)).status).toBe(200);
+    const listed = await h.as("ada-sub", "/api/terminals");
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toEqual([
+      expect.objectContaining({ id, sessionStatus: "active" }),
+    ]);
+    expect(await attachClientPids(h, id)).toHaveLength(1);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
   "a disabled person's session is not attached again when it is asked for, and is ended by the timer",
   async () => {
     const h = await startPeopleHarness();

@@ -16889,10 +16889,10 @@ export function createWebApp(
     // bypass still resolves to the raw actor id (no user rows), unchanged.
     const actor = getCurrentActor(c);
     let ownerId: string;
+    let user: FoundationUser | null = null;
     try {
-      ownerId = isFoundationLegacyBypassEnabled()
-        ? actor.id
-        : resolveCanonicalOwnerId(state, actor).ownerId;
+      if (isFoundationLegacyBypassEnabled()) ownerId = actor.id;
+      else ({ ownerId, user } = resolveCanonicalOwnerId(state, actor));
     } catch (err) {
       if (err instanceof IdentityConflictError) {
         return c.json(
@@ -16904,6 +16904,21 @@ export function createWebApp(
         );
       }
       throw err;
+    }
+    // A disabled person is refused as on the other terminal routes, before a
+    // row is read or a restore is started. No audit row: an open page asks for
+    // the list every few seconds.
+    if (user?.disabled) {
+      return c.json(
+        foundationGateJson({
+          message: "DeckTerm account disabled",
+          reason: "user_disabled",
+          capability: "terminal.attach",
+          resourceType: "terminal",
+          resourceId: "*",
+        }),
+        403,
+      );
     }
     const recordedSessions = listCatalogSessions(state.db, ownerId);
     const seenIds = new Set<string>();
