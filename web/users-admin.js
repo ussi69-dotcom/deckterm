@@ -1078,16 +1078,27 @@ function buildSessionRows(sessions, { currentUserId = null, now = Date.now() } =
 
 // What the sessions section says when loading or ending fails: `failure` is
 // a code, a sentence, or the refusal of an End as { reason, detail, message },
-// whose sentence can depend on all three.
-function sessionErrorText(failure) {
+// whose sentence can depend on all three. With per-user isolation on, a stop
+// without proof has one more way out, which reaches every program of the
+// person; a cause with a sentence of its own already says what to do.
+function sessionErrorText(failure, { isolation = false } = {}) {
   if (!failure) return "";
   const refusal = typeof failure === "object" ? failure : { reason: failure };
   const error = refusal.reason;
   if (error === "session_gone") return "This session has already ended.";
-  const denial = resolveSharedModule(
+  const describe = resolveSharedModule(
     "AccessDenied",
     "./access-denied",
-  )?.describeAccessDenied?.(refusal);
+  )?.describeAccessDenied;
+  const denial = describe?.(refusal);
+  if (
+    isolation &&
+    denial?.text &&
+    error === "session_stop_failed" &&
+    denial.text === describe({ reason: error }).text
+  ) {
+    return `${denial.text} If it keeps failing, disable the person or suspend their Unix account link; that stops everything they run through DeckTerm.`;
+  }
   if (denial?.text) return denial.text;
   if (Object.hasOwn(ERROR_SENTENCES, error)) return ERROR_SENTENCES[error];
   // A code (or "request_failed_403") is never shown as it is.
@@ -1097,8 +1108,8 @@ function sessionErrorText(failure) {
 
 // ── Sessions list: DOM renderer (text nodes only) ──────────────────────────
 //
-// rows from buildSessionRows; state: { loading, error, confirmingId,
-// endingId }. Returns one <section> element. Every value goes in through
+// rows from buildSessionRows; state: { loading, error, isolation,
+// confirmingId, endingId }. Returns one <section> element. Every value goes in through
 // textContent or a data attribute, never through innerHTML.
 function renderSessionsSection(doc, rows, state = {}) {
   const el = (tag, className, text) => {
@@ -1145,7 +1156,11 @@ function renderSessionsSection(doc, rows, state = {}) {
   );
 
   if (state.error) {
-    const alert = el("p", "users-admin-error", sessionErrorText(state.error));
+    const alert = el(
+      "p",
+      "users-admin-error",
+      sessionErrorText(state.error, { isolation: state.isolation }),
+    );
     alert.setAttribute("role", "alert");
     section.appendChild(alert);
   }
@@ -1746,6 +1761,7 @@ class UsersAdminController {
       searching: Boolean(this.filter.trim()),
       loading: this.sessionsLoading,
       error: this.sessionsError,
+      isolation: this.isolation,
       confirmingId: this.confirmingSessionId,
       endingId: this.endingSessionId,
     });

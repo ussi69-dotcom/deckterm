@@ -1541,11 +1541,12 @@ test("sessionErrorText: a refusal reads as a sentence, a bare HTTP failure witho
 
 // End in the Sessions list: what the panel says when the server could not
 // prove the stop, and when another view keeps the session.
-function sessionsPanel(answers) {
+function sessionsPanel(answers, routes = {}) {
   const queue = [...answers];
   const { calls, fetchImpl } = routedFetch({
     "GET /api/admin/sessions": { body: { sessions: [memberSession] } },
     "DELETE /api/terminals/term_member": () => queue.shift(),
+    ...routes,
   });
   const toasts = [];
   const controller = new UsersAdminController({
@@ -1641,6 +1642,37 @@ test("End says when the session is still open in another view, and otherwise tha
       body: "The session of Member One has ended.",
     },
   ]);
+});
+
+test("a failed End under per-user isolation says what else stops the programs, unless its cause has its own sentence", async () => {
+  const general =
+    "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.";
+  const further =
+    " If it keeps failing, disable the person or suspend their Unix account link; that stops everything they run through DeckTerm.";
+  const alertAfterEnd = async (detail, isolation) => {
+    const panel = sessionsPanel([stopFailed(detail)], {
+      "GET /api/foundation/status": { body: { roots: [], isolation: { enabled: isolation } } },
+    });
+    await panel.controller.refresh();
+    await panel.controller.endSessionConfirmed("term_member");
+    expect(panel.endButtons().map((b) => b.dataset.sessionId)).toEqual(["term_member"]);
+    return panel.alerts();
+  };
+  for (const detail of ["no_answer", "still_running", "unknown", "process_remains"]) {
+    expect(await alertAfterEnd(detail, true)).toEqual([general + further]);
+    expect(await alertAfterEnd(detail, false)).toEqual([general]);
+  }
+  for (const detail of ["revocation_unproven", "account_unavailable"]) {
+    const [text] = await alertAfterEnd(detail, true);
+    expect(text).not.toContain("If it keeps failing");
+    expect(await alertAfterEnd(detail, false)).toEqual([text]);
+  }
+  // Nothing else that can fail in the list gets it.
+  const { sessionErrorText } = require("./users-admin.js");
+  expect(sessionErrorText({ reason: "end_not_recorded" }, { isolation: true })).toBe(
+    "The session was stopped, but that could not be recorded. Try again.",
+  );
+  expect(sessionErrorText("session_gone", { isolation: true })).toBe("This session has already ended.");
 });
 
 test("a running session with no terminal shows as Not connected, with End as its only action", () => {

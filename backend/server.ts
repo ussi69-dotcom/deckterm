@@ -13255,7 +13255,7 @@ export function createWebApp(
     return c.json({ users });
   });
 
-  // Admin see-and-end, slice 5: one row per running session, metadata only:
+  // An administrator sees and ends: one row per running session, metadata only:
   // the terminals in memory, then the sessions recorded as running that none
   // of them belongs to (`connected` false), which End can end as well.
   // Rows come from the allow-list serializer and fields already in memory or
