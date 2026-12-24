@@ -570,6 +570,7 @@ import {
 import {
   gatherOsAccountFacts,
   evaluateOsAccountEligibility,
+  lookupOsAccountHome,
   OsAccountUncheckedError,
   osMappingProtectedPathsFor,
   resolveEligibilityPolicy,
@@ -13604,18 +13605,21 @@ export function createWebApp(
     // after a restart too; the account's home in the live root list stays a
     // second source (a home mapped while isolation was off has no record).
     // The account lookup is the second source only and runs before the
-    // transaction: when the account is already gone or could not be checked,
+    // transaction. It needs the passwd entry alone, not the account's groups.
+    // When the account is already gone or could not be looked up, the removal
+    // goes on (it cuts the person off and must not wait for a directory) and
     // the recorded home roots are still revoked.
-    let facts: { home: string } = { home: "" };
+    let accountHome = "";
     try {
-      facts = gatherOsAccountFacts(
-        mapping.osUsername,
-        osMappingProtectedPaths(),
-      );
+      accountHome = lookupOsAccountHome(mapping.osUsername) ?? "";
     } catch (err) {
-      logFailure("os-mapping", `account lookup failed for ${userId}`, err);
+      logFailure(
+        "os-mapping",
+        `removing the link of ${userId}: the home folder of the Unix account could not be looked up, so a folder given outside the record may be left to this person (see Settings, Users)`,
+        err,
+      );
     }
-    const homeCanon = facts.home ? canonicalizeLexical(facts.home) : null;
+    const homeCanon = accountHome ? canonicalizeLexical(accountHome) : null;
     const accountHomeRootId = homeCanon
       ? (state.roots.find((r) => canonicalizeLexical(r.path) === homeCanon)
           ?.id ?? null)
@@ -13639,7 +13643,7 @@ export function createWebApp(
               resourceId: rootId,
               decision: "allow",
               reason: "os_mapping_deleted",
-              data: { userId, home: facts.home },
+              data: { userId, home: accountHome },
             });
           }
         }

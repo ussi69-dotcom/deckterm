@@ -271,6 +271,14 @@ function getentPasswd(username: string): {
   };
 }
 
+/** The account's home folder from its passwd entry alone, for a caller that
+ *  needs nothing about its groups; null when the account is not there or its
+ *  entry names no home. Throws OsAccountUncheckedError when that could not be
+ *  checked. */
+export function lookupOsAccountHome(username: string): string | null {
+  return getentPasswd(username)?.home || null;
+}
+
 /** Resolve a group NAME to its numeric gid via getent; null if it doesn't
  *  exist. Throws OsAccountUncheckedError when that could not be checked. */
 export function resolveGroupGid(groupName: string): number | null {

@@ -9,6 +9,7 @@ import {
   createOsMapping,
   grantScopedCapability,
   initializeFoundationState,
+  recordOsMappingRoot,
   recordTerminalSession,
   setUserDisabled,
   suspendOsMapping,
@@ -386,7 +387,7 @@ const pathBefore = process.env.PATH;
 let lookupDir = "";
 
 /** Puts stand-in `getent` and `id` first on PATH; null takes them away. */
-function setLookups(mode: Lookups | null): void {
+function setLookups(mode: Lookups | null, home = "/nonexistent-dk-un-home"): void {
   if (mode === null) {
     process.env.PATH = pathBefore;
     return;
@@ -400,7 +401,7 @@ function setLookups(mode: Lookups | null): void {
       ? "exit 3"
       : mode.startsWith("account gone")
         ? "exit 2"
-        : `echo "$2:x:${LOOKUP_UID}:${LOOKUP_UID}::/nonexistent-dk-un-home:/bin/bash"`;
+        : `echo "$2:x:${LOOKUP_UID}:${LOOKUP_UID}::${home}:/bin/bash"`;
   const group = mode.endsWith("group fails") ? "exit 1" : `echo "$2:x:${LOOKUP_GROUP}:"`;
   const programs = {
     getent: `case "$1:$2" in passwd:*) ${passwd};; group:deckterm-users) ${group};; *) exit 2;; esac`,
@@ -908,6 +909,32 @@ function deleteMapping(userId: string): Promise<Response> {
   return as(ownerSub, `/api/os-mappings/${userId}`, { method: "DELETE" });
 }
 
+/** The one folder this server has registered. */
+function homeRoot(): { id: string; path: string } {
+  return db
+    .query("SELECT id, path FROM project_roots WHERE path = ?")
+    .get(realpathSync(process.env.HOME || "/tmp")) as { id: string; path: string };
+}
+
+function grantHome(userId: string, rootId: string): void {
+  grantScopedCapability(db, {
+    userId,
+    capability: "root.use",
+    resourceType: "root",
+    resourceId: rootId,
+  });
+}
+
+function hasHomeGrant(userId: string, rootId: string): boolean {
+  return (
+    db
+      .query(
+        "SELECT 1 FROM scoped_grants WHERE user_id = ? AND capability = 'root.use' AND resource_id = ?",
+      )
+      .get(userId, rootId) !== null
+  );
+}
+
 function auditRows(action: string, resourceId: string) {
   return db
     .query(
@@ -965,6 +992,48 @@ test("B2: delete blocks the mapping before its first broker call; a re-check dur
     { session: "term_lena_late" },
     { tmuxServerUid: 61140 },
   ]);
+});
+
+test("removing a link needs only the account's passwd entry: a failed group lookup still revokes a home that has no record", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killOutcome = async () => 0;
+  const zoe = member("zoe-sub");
+  const home = homeRoot();
+  linkToLookupAccount(zoe, "dk-un-zoe");
+  // Given as the account's home while isolation was off: no record of it.
+  grantHome(zoe, home.id);
+  try {
+    setLookups("groups fail", home.path);
+    expect((await deleteMapping(zoe)).status).toBe(200);
+  } finally {
+    setLookups(null);
+  }
+  expect(mappingStatus(zoe)).toBeNull();
+  expect(hasHomeGrant(zoe, home.id)).toBe(false);
+});
+
+test("removing a link goes on when the account's home cannot be looked up: recorded homes are revoked and one log line says so", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killOutcome = async () => 0;
+  const abe = member("abe-sub");
+  const home = homeRoot();
+  linkToLookupAccount(abe, "dk-un-abe");
+  grantHome(abe, home.id);
+  recordOsMappingRoot(db, { userId: abe, rootId: home.id });
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    setLookups("passwd fails", home.path);
+    expect((await deleteMapping(abe)).status).toBe(200);
+    const lines = errors.mock.calls.map((c) => c.map(String).join(" ")).filter((l) => l.includes(abe));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("the home folder of the Unix account could not be looked up");
+    expect(lines[0]).toContain("getent passwd: exit status 3");
+  } finally {
+    errors.mockRestore();
+    setLookups(null);
+  }
+  expect(mappingStatus(abe)).toBeNull();
+  expect(hasHomeGrant(abe, home.id)).toBe(false);
 });
 
 test("B3: a delete whose scope stop fails or times out keeps the mapping blocked and refuses; a later delete retries", async () => {
