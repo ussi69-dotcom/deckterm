@@ -2018,6 +2018,40 @@ describe("upload, trash, offboarding and caps under isolation", () => {
     }
   }, 90000);
 
+  test("the answer to a disable says that all of bob's sessions were stopped, and the users list counts none of his", async () => {
+    // Product rule: PATCH /api/users/:id {disabled: true} answers with revocation (revocationAnswer), and GET /api/users counts a person's active rows (activeSessionCount), backend/server.ts.
+    const bobUid = h.unixUid("dtbob");
+    const id = await newTerminal(PERSONAS.bob, BOB_HOME);
+    const countsOfBob = async () => {
+      const res = await h.fetchAs(PERSONAS.owner, "/api/users");
+      expect(res.status).toBe(200);
+      const { users } = (await res.json()) as {
+        users: Array<{ id: string; liveTerminalCount: number; activeSessionCount: number }>;
+      };
+      const bob = users.find((user) => user.id === userIds.bob);
+      return { live: bob?.liveTerminalCount, active: bob?.activeSessionCount };
+    };
+    try {
+      expect(await countsOfBob()).toEqual({ live: 1, active: 1 });
+      expect(scopeActive(bobUid)).toBe(true);
+
+      const disable = await setDisabled(userIds.bob, true);
+      expect(disable.status).toBe(200);
+      expect((await disable.json()).revocation).toEqual({
+        stopped: true,
+        keptSessions: 0,
+        retry: "manual",
+      });
+      expect(await countsOfBob()).toEqual({ live: 0, active: 0 });
+      // What the answer says is so.
+      expect(rowStatus(id)).toBe("ended");
+      expect(scopeActive(bobUid)).toBe(false);
+    } finally {
+      const enable = await setDisabled(userIds.bob, false);
+      expect(enable.status).toBe(200);
+    }
+  }, 90000);
+
   test("terminal caps hold with two people: alice stops at the per-person cap, bob at the server-wide cap, and an ended terminal frees its place", async () => {
     // Product rule: getTerminalCreationError (backend/server.ts) refuses a create with 429 at MAX_TERMINALS_PER_USER per person and OPENCODE_WEB_MAX_TERMINALS for the server, counting live terminals.
     // Start from no live terminal of anyone: end alice's (her shell above
