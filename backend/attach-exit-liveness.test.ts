@@ -7,6 +7,7 @@ import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
   createInvitedUser,
+  createOsMapping,
   initializeFoundationState,
   recordTerminalSession,
   setUserDisabled,
@@ -1312,6 +1313,9 @@ async function startPeopleHarness({ stopMs = 400 } = {}): Promise<PeopleHarness>
     ].join("\n"),
   );
   await chmod(join(bin, "tmux"), 0o755);
+  // The root helper is called through sudo: here it only says yes.
+  await Bun.write(join(bin, "sudo"), "#!/bin/sh\nexit 0\n");
+  await chmod(join(bin, "sudo"), 0o755);
 
   const pair = await crypto.subtle.generateKey(
     {
@@ -1795,6 +1799,65 @@ test.skipIf(!TMUX_AVAILABLE)(
     await h.clockAt(1);
     await waitFor(() => dbStatus(h, id) === "ended", "the row to end");
     expect(await tmuxHasSession(h, id)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a page that reconnects while its person's sessions are being stopped is refused at once, also when the person stays enabled",
+  async () => {
+    const h = await startPeopleHarness({ stopMs: 10_000 });
+    const ada = h.person("ada-sub");
+    createOsMapping(h.db, {
+      userId: ada,
+      osUsername: "dk-ada-x",
+      osUid: 61201,
+      osGid: 61201,
+      createdBy: "test",
+    });
+    // Four sessions are stopped at once, so the fifth waits for its turn.
+    const ids: string[] = [];
+    for (let n = 0; n < 5; n++) ids.push(await openTerminal(h, "ada-sub"));
+    await h.set("hang-stop", true);
+    const suspended = h.as(OWNER, `/api/os-mappings/${ada}/suspend`, {
+      method: "POST",
+      body: "{}",
+    });
+    await waitFor(async () => (await h.stopsAsked()).length === 4, "four stops to be asked");
+    const asked = await h.stopsAsked();
+    const waiting = ids.find((id) => !asked.includes(sessionName(h, id)))!;
+
+    for (const id of [waiting, ids.find((other) => other !== waiting)!]) {
+      const since = Date.now();
+      const question = await h.as("ada-sub", `/ws/terminals/${id}`, { method: "POST" });
+      expect([question.status, ((await question.json()) as { reason?: string }).reason]).toEqual([
+        503,
+        "session_unavailable",
+      ]);
+      await expect(attachWs(h, id, await h.signedIn("ada-sub"))).rejects.toThrow(
+        "WS failed to open",
+      );
+      expect(Date.now() - since).toBeLessThan(2_000);
+    }
+    expect(await attachClientPids(h, waiting)).toEqual([]);
+    expect(await h.stopsAsked()).toHaveLength(4);
+    expect(ids.map((id) => dbStatus(h, id))).toEqual(ids.map(() => "active"));
+
+    await h.set("hang-stop", false);
+    const answer = await suspended;
+    expect([answer.status, ((await answer.json()) as any).revocation]).toEqual([
+      200,
+      { stopped: true, keptSessions: 0, retry: "manual" },
+    ]);
+    for (const id of ids) {
+      expect([dbStatus(h, id), await tmuxHasSession(h, id)]).toEqual(["ended", false]);
+      expect(revokedRows(h, id)).toEqual([
+        { decision: "allow", reason: "os_mapping_suspended:owner_suspended", data: {} },
+      ]);
+    }
+
+    const later = await openTerminal(h, "ada-sub");
+    await expectShellRoundTrip(await attachWs(h, later, await h.signedIn("ada-sub")));
   },
   60_000,
 );

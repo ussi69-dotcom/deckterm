@@ -2539,13 +2539,13 @@ async function restoreRecordedTmuxSessionNow(
     namespace: TMUX_SESSION_NAMESPACE,
     terminalId: id,
   });
+  // While a person's access is being taken away, that alone decides about
+  // their sessions. Under isolation, judging the row here would start the same
+  // once more, and whoever asks would wait for both.
+  if (isAccessBeingTakenFrom(recordedSession.actorUserId)) return null;
   // Isolation plan slice I7: under isolation no row is probed or attached
   // through the shared tmux server; the adoption decision judges it.
   if (isOsIsolationEnabled(process.env)) {
-    // While a person's access is being taken away, that alone decides about
-    // their sessions. Judging the row here would start the same once more, and
-    // whoever asks would wait for both.
-    if (isAccessBeingTakenFrom(recordedSession.actorUserId)) return null;
     return restoreIsolatedSessionNow(state, recordedSession, sessionName);
   }
   // A disabled person's session is not opened again: it is to be ended
@@ -2565,11 +2565,12 @@ async function restoreRecordedTmuxSessionNow(
   }
 
   // Re-check after the probe: another path may have attached the id or
-  // ended the row meanwhile, or the person was disabled.
+  // ended the row meanwhile, or the person's access is being taken away.
   const raced = terminals.get(id);
   if (raced) return raced;
   if (getTerminalSession(state.db, id)?.status !== "active") return null;
   if (isPersonDisabled(state, recordedSession.actorUserId)) return null;
+  if (isAccessBeingTakenFrom(recordedSession.actorUserId)) return null;
 
   return attachRecordedTmuxSession(state, recordedSession, sessionName);
 }
