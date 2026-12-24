@@ -39,6 +39,10 @@ No read of the cards or of the server is new, and nothing new is recorded.
   out" stands where a whole answer would say "none in this range", and the comparison speaks of the answered runs only.
 - **Whether the holders are known is asked apart from a card's own state.** A card that is missing from the reading names no last
   release while nobody knows who holds the cards.
+- **A concern that only an older summary still holds does not count** for "after the last release": the summary must have been
+  read after the release.
+- **An answer for one run that was on its way** while the runs' answer had that run, and that comes without it, is not kept: the
+  run is asked for anew as soon as the runs lack it.
 - **A reference in capital digits is the same one**; what the page writes is in small ones.
 - **The way back restores the scroll place and the pressed row**, also when the run it leads to has to be asked for first. An open
   detail whose run leaves the runs' answer and is asked for anew gets them back in the same way.
@@ -48,7 +52,7 @@ No read of the cards or of the server is new, and nothing new is recorded.
 
 Two readings of the change without running it, and one review by a second reviewer who saw only the design and the diff. The second
 reviewer's ten findings: nine were repaired, and one is left for later (references and keys are worked out more than once per
-request). The nine are the seven decisions above from "the address says what is shown" to "the way back restores", the status
+request). Its second reading called three of the nine partly repaired; one more repair closed them, and a third reading confirmed it. The nine are the seven decisions above from "the address says what is shown" to "the way back restores", the status
 before the records were read, and a concern without an end that only an older answer of the events still had.
 
 ## Tests
