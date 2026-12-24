@@ -997,6 +997,33 @@ test("the timer ends at most four sessions at once and takes none twice", async 
   }
 });
 
+test("a tab that is opened again while the timer's end of it waits keeps its agent data when its shell then exits by itself", async () => {
+  const stubborn: Array<{ id: string; program: StubbornProgram }> = [];
+  for (let n = 0; n < 5; n++) {
+    const made = await stubbornAgentTerminal(`proj-wait-${n}`, U2);
+    // The closes come due in this order.
+    await Bun.sleep(5);
+    await post(`/api/terminals/${made.id}/close-later`);
+    stubborn.push(made);
+  }
+  const last = stubborn.pop()!;
+  await withClosedTabTimer(async (timerAt) => {
+    // The first four take their time; the fifth waits for a place.
+    const run = timerAt(0);
+    await waitFor(() => stubborn.every(({ program }) => program.asked === 1));
+    expect(await json(await cancelClose(last.id))).toEqual({ ok: true });
+    last.program.exit();
+    await waitFor(() => rowNow(last.id)?.status === "ended");
+    await run;
+  }, 200);
+  expect(last.program.asked).toBe(0);
+  expect(rowNow(last.id)).toMatchObject({ agentName: "claude", agentSessionId: U2 });
+  for (const { id, program } of stubborn) {
+    program.yields = true;
+    await deleteTerminal(id);
+  }
+});
+
 test("closing later and Restore work on an active session with no terminal behind it", async () => {
   const id = "lost-close-later";
   withDb((db) => {

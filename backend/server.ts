@@ -9402,7 +9402,9 @@ async function stopAndRecordEnd(
   const term = terminals.get(id);
   const row = getTerminalSession(state.db, id);
   if (!term && row?.status !== "active") {
-    // Somebody else ended it while this end waited.
+    // It ended while this end waited. An end that is no longer wanted then
+    // changes nothing: a tab that was opened again keeps its resume data.
+    if (options.mayStop && !options.mayStop()) return { ok: false, reason: "not_wanted" };
     if (options.closedByItsPerson) dropAgentResume(state.db, id);
     return { ok: true, outcome: "already_gone" };
   }
