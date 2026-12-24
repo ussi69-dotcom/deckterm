@@ -107,9 +107,9 @@ function isStrictAccessMode(mode: DoctorPublishMode): boolean {
 
 /**
  * A server in tunnel mode that also verifies Cloudflare's signed token itself
- * keeps that check when the tunnel profile is applied to it: the profile then
- * neither writes CF_ACCESS_REQUIRED nor shows it as 0. Only for a server that
- * is in tunnel mode already. Every other profile without a token check, and
+ * keeps that check when the tunnel profile is applied to it: Apply then does
+ * not write CF_ACCESS_REQUIRED. Only for a server that is in tunnel mode
+ * already. Every other profile without a token check, and
  * the tunnel profile on a server in another mode, still asks for 0, so the
  * check in front of the write (settingsWriteRefusal) sees it and refuses.
  */
@@ -120,11 +120,22 @@ function tunnelKeepsTokenCheck(
   return (
     mode === "cloudflare-tunnel" &&
     config.publishMode === "cloudflare-tunnel" &&
+    tokenCheckConfigured(config)
+  );
+}
+
+/** The settings ask for the token check and hold both values it needs. */
+function tokenCheckConfigured(config: DoctorConfig): boolean {
+  return (
     config.cfAccessRequired &&
     config.cfAccessTeamConfigured &&
     config.cfAccessAudienceConfigured
   );
 }
+
+/** Example values, shown and written only where a server has none of its own. */
+const EXAMPLE_ACCESS_TEAM_NAME = "your-team-name";
+const EXAMPLE_ACCESS_AUD = "your-cloudflare-access-application-aud";
 
 export type DoctorCheck = {
   id: string;
@@ -1268,11 +1279,23 @@ function buildWizardEnv({
     `TRUSTED_ORIGINS=${origin}`,
   ];
 
-  if (isStrictAccessMode(mode) || tunnelKeepsTokenCheck(mode, config)) {
+  // A token check that is on stays on in the text for every profile but
+  // company sign-in, which replaces it (start-up refuses the two together).
+  // The report never holds the team name or the audience, only whether they
+  // are set, so a value the server has is named in a comment, not shown.
+  if (
+    isStrictAccessMode(mode) ||
+    (tokenCheckConfigured(config) && profile !== "nginx-oidc")
+  ) {
+    const keep = (key: string) => `# ${key}: already set on this server; keep its value`;
     lines.push(
       "CF_ACCESS_REQUIRED=1",
-      "CF_ACCESS_TEAM_NAME=your-team-name",
-      "CF_ACCESS_AUD=your-cloudflare-access-application-aud",
+      config.cfAccessTeamConfigured
+        ? keep("CF_ACCESS_TEAM_NAME")
+        : `CF_ACCESS_TEAM_NAME=${EXAMPLE_ACCESS_TEAM_NAME}`,
+      config.cfAccessAudienceConfigured
+        ? keep("CF_ACCESS_AUD")
+        : `CF_ACCESS_AUD=${EXAMPLE_ACCESS_AUD}`,
     );
   } else {
     lines.push("CF_ACCESS_REQUIRED=0");
@@ -1472,10 +1495,15 @@ function buildWizardRemediations({
       title: "Configure Cloudflare Access",
       detail:
         "Cloudflare Tunnel should require Access JWT validation before DeckTerm accepts requests.",
+      // A value that is set is left out, so the fix keeps it.
       env: {
         CF_ACCESS_REQUIRED: "1",
-        CF_ACCESS_TEAM_NAME: "your-team-name",
-        CF_ACCESS_AUD: "your-cloudflare-access-application-aud",
+        ...(config.cfAccessTeamConfigured
+          ? {}
+          : { CF_ACCESS_TEAM_NAME: EXAMPLE_ACCESS_TEAM_NAME }),
+        ...(config.cfAccessAudienceConfigured
+          ? {}
+          : { CF_ACCESS_AUD: EXAMPLE_ACCESS_AUD }),
       },
     });
   }
@@ -2387,14 +2415,12 @@ async function planOnboardingRemediation(
 
   const updates: Record<string, string> = { ...found.env };
 
-  // Handle placeholders
+  // Handle placeholders. Only spaces count as no value given.
   if (remediationId === "cloudflare-access") {
-    if (options.cfAccessTeamName) {
-      updates.CF_ACCESS_TEAM_NAME = String(options.cfAccessTeamName).trim();
-    }
-    if (options.cfAccessAud) {
-      updates.CF_ACCESS_AUD = String(options.cfAccessAud).trim();
-    }
+    const teamName = String(options.cfAccessTeamName || "").trim();
+    const audience = String(options.cfAccessAud || "").trim();
+    if (teamName) updates.CF_ACCESS_TEAM_NAME = teamName;
+    if (audience) updates.CF_ACCESS_AUD = audience;
   } else if (remediationId === "trusted-origins" && options.publicOrigin) {
     updates.TRUSTED_ORIGINS = String(options.publicOrigin).trim();
   }

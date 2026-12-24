@@ -582,6 +582,45 @@ test("onboarding doctor API does not propose to switch the token check off on a 
   }
 });
 
+test("the settings to copy by hand never switch off a token check that is on, and show no example team name or audience for one that is set", async () => {
+  clearInheritedDoctorEnv();
+  const { dir, envFile } = await applyFixture(".deckterm-snippet-kept-", "");
+  process.env.DECKTERM_DOCTOR_SCRIPT = join(dir, "doctor.sh");
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  const { createWebApp } = await import("./server");
+  const app = createWebApp();
+  const accessLines = async (content: string, profile: string) => {
+    await writeFile(envFile, content);
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/onboarding/doctor?profile=${profile}`),
+    );
+    const { wizard } = await res.json();
+    return wizard.snippets.env.split("\n").filter((line: string) => line.includes("CF_ACCESS_"));
+  };
+  const kept = [
+    "CF_ACCESS_REQUIRED=1",
+    "# CF_ACCESS_TEAM_NAME: already set on this server; keep its value",
+    "# CF_ACCESS_AUD: already set on this server; keep its value",
+  ];
+  const strictOn = TUNNEL_TOKEN_CHECK_ON.replace("cloudflare-tunnel", "cloudflare-access");
+  for (const [content, profile] of [
+    [TUNNEL_TOKEN_CHECK_ON, "cloudflare-tunnel"],
+    [TUNNEL_TOKEN_CHECK_ON, "cloudflare-access"],
+    [strictOn, "cloudflare-access"],
+    [strictOn, "cloudflare-tunnel"],
+    [strictOn, "nginx"],
+    [strictOn, "direct"],
+  ]) {
+    expect({ profile, lines: await accessLines(content, profile) }).toEqual({ profile, lines: kept });
+  }
+  // Only what is missing is shown as an example value.
+  expect(
+    await accessLines(strictOn.replace("CF_ACCESS_AUD=example-audience\n", ""), "cloudflare-access"),
+  ).toEqual([kept[0], kept[1], "CF_ACCESS_AUD=your-cloudflare-access-application-aud"]);
+  // Company sign-in replaces the token check: a server uses exactly one of them.
+  expect(await accessLines(strictOn, "nginx-oidc")).toEqual(["CF_ACCESS_REQUIRED=0"]);
+});
+
 test("legacy DECKTERM_PUBLISH_MODE=cloudflare keeps strict Access semantics for backward compatibility", async () => {
   clearInheritedDoctorEnv();
   const dir = await createTempDir(".deckterm-onboarding-legacy-cloudflare-");
@@ -1726,6 +1765,36 @@ test("a Setup fix that keeps or raises who checks sign-ins still works", async (
   const kept = await keep.remediate("bind-localhost", { profile: "cloudflare-tunnel" });
   expect(kept.success).toBe(true);
   expect(await readFile(keep.envFile, "utf8")).toContain("HOST=127.0.0.1");
+});
+
+test("the Cloudflare Access fix keeps the team name and audience that are already set when the request names none", async () => {
+  clearInheritedDoctorEnv();
+  const strictOff = TUNNEL_FILE.replace("cloudflare-tunnel", "cloudflare-access");
+  const linesOf = async (envFile: string) => (await readFile(envFile, "utf8")).split("\n").filter((line) => line.startsWith("CF_ACCESS_"));
+
+  // Nothing named, or only spaces: both values stay and are not listed as written.
+  for (const inputs of [{}, { cfAccessTeamName: " ", cfAccessAud: " " }]) {
+    const both = await remediateFixture(".deckterm-fix-values-both-", strictOff);
+    const kept = await both.remediate("cloudflare-access", { profile: "cloudflare-access", ...inputs });
+    expect(await linesOf(both.envFile)).toEqual(["CF_ACCESS_REQUIRED=1", ...ACCESS_KEYS]);
+    expect(kept.applied).toEqual(["CF_ACCESS_REQUIRED"]);
+  }
+
+  // The same click while the running server checks the token.
+  const running = await remediateFixture(".deckterm-fix-values-running-", TUNNEL_FILE);
+  const again = await running.remediate(
+    "cloudflare-access",
+    { profile: "cloudflare-access" },
+    { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel", ...TOKEN_CHECK },
+  );
+  expect(again.applied).toEqual(["CF_ACCESS_REQUIRED"]);
+  expect(await linesOf(running.envFile)).toEqual(["CF_ACCESS_REQUIRED=1", ...ACCESS_KEYS]);
+
+  // A named value still replaces the one that is set; the other one stays.
+  const named = await remediateFixture(".deckterm-fix-values-named-", strictOff);
+  const changed = await named.remediate("cloudflare-access", { profile: "cloudflare-access", cfAccessAud: "new-audience" });
+  expect(changed.applied).toEqual(["CF_ACCESS_REQUIRED", "CF_ACCESS_AUD"]);
+  expect(await linesOf(named.envFile)).toEqual(["CF_ACCESS_REQUIRED=1", ACCESS_KEYS[0], "CF_ACCESS_AUD=new-audience"]);
 });
 
 test("a Setup fix whose result DeckTerm would refuse to start with is refused and writes nothing", async () => {
