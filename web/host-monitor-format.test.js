@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describeHostSummary, figureTooltip } from "./host-monitor-format";
+import { describeHostSummary, figureTooltip, pauseCause } from "./host-monitor-format";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -282,6 +282,41 @@ describe("the state of the group", () => {
       note: "Paused: nothing reads the cards",
     });
     expect(quietAs("on").mark).toBe("paused");
+  });
+
+  describe("whose pause it is, where the server tells", () => {
+    const causeOf = (overrides) => ({ switchSinceMs: null, fileSinceMs: null, file: "absent", stillOpen: [], ...overrides });
+    const CAUSES = [
+      [{ switchSinceMs: 1000 }, "switch", "Paused: nothing reads the cards"],
+      [{ switchSinceMs: 1000, file: "none" }, "switch", "Paused: nothing reads the cards"],
+      [{ file: "present", fileSinceMs: 1000 }, "host", "Paused by the host: nothing reads the cards"],
+      [{ file: "present", fileSinceMs: 1000, switchSinceMs: 1000 }, "both", "Paused by the host and on this page: nothing reads the cards"],
+      [{ file: "unknown", fileSinceMs: 1000 }, "unchecked", "Paused: the pause file could not be checked. Nothing reads the cards"],
+      [{ file: "unknown", switchSinceMs: 1000 }, "unchecked", "Paused: the pause file could not be checked. Nothing reads the cards"],
+    ];
+
+    test("the tooltip begins with it", () => {
+      for (const [told, cause, note] of CAUSES) {
+        const paused = causeOf(told);
+        expect([told, pauseCause(paused)]).toEqual([told, cause]);
+        const view = quietAs("on", { paused });
+        expect([view.state, view.mark, view.note]).toEqual(["paused", "paused", note]);
+        expect(figureTooltip(view, view.figures[0])).toBe(`${note}. These are the last figures read. ${view.figures[0].title}`);
+      }
+    });
+
+    test("without a cause it reads as before", () => {
+      for (const paused of [undefined, null, causeOf({}), causeOf({ file: "none" })]) {
+        expect(pauseCause(paused)).toBeNull();
+        expect(quietAs("on", { paused }).note).toBe("Paused: nothing reads the cards");
+      }
+    });
+
+    test("a cause alone is no pause: only the server's word that the reader has ended", () => {
+      const paused = causeOf({ file: "present", fileSinceMs: 1000 });
+      expect(quietAs("stopping", { paused }).state).toBe("pausing");
+      expect(quietAs("failed", { paused }).state).toBe("failed");
+    });
   });
 
   test("a reader that was told to stop and has not ended is pausing, not paused", () => {
