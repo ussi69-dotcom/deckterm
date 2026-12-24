@@ -401,7 +401,7 @@ const OTHER_REFUSALS = Object.freeze({
     action: "retry",
     byDetail: {
       revocation_unproven: {
-        text: "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Ending this one session cannot prove it. To repeat that stop, disable the person again through the API (PATCH /api/users/:id with disabled: true); the Users list has no button for that.",
+        text: "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Ending this one session cannot prove it. Press Disable again for that person in the Users list to repeat the stop.",
       },
       account_unavailable: {
         text: "This session could not be ended: it runs as a Unix account that is not this person's linked account now, so DeckTerm has nobody to act as. Give the person back the link to that account and end it again, or stop its programs on the server.",

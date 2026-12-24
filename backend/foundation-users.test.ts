@@ -249,6 +249,31 @@ test("GET /api/users lists the bootstrapped owner", async () => {
   expect(typeof owner.liveTerminalCount).toBe("number");
 });
 
+test("GET /api/users gives every person the number of their running sessions, with or without a terminal", async () => {
+  const { body } = await invite("member", "member-with-sessions");
+  const id = body.user.id as string;
+  const db = openDb();
+  try {
+    for (const [session, status] of [
+      ["term_count_1", "active"],
+      ["term_count_2", "active"],
+      ["term_count_3", "ended"],
+    ] as const) {
+      recordTerminalSession(db, { id: session, actorUserId: id, cwd: allowedRoot, status });
+    }
+    const res = await app.fetch(new Request("http://deckterm.test/api/users"));
+    expect(res.status).toBe(200);
+    const users = (await json(res)).users as any[];
+    const person = users.find((u) => u.id === id);
+    // No terminal in the server belongs to them, so the live count is 0.
+    expect([person.activeSessionCount, person.liveTerminalCount]).toEqual([2, 0]);
+    expect(users.find((u) => u.id === "anonymous").activeSessionCount).toBe(0);
+  } finally {
+    db.query("DELETE FROM terminal_sessions WHERE actor_user_id = ?").run(id);
+    db.close();
+  }
+});
+
 test("POST /api/users invites a member with a matching issuer", async () => {
   const { res, body } = await invite("member", "member-subject-1", {
     email: "member1@example.com",

@@ -481,6 +481,7 @@ import {
   bootstrapTokenExpiresAt,
   appendTerminalEvent,
   cancelTerminalSessionTermination,
+  countActiveSessionsByPerson,
   createInvitedUser,
   deletePushSubscriptionForUser,
   disableOrphanGrantPrincipal,
@@ -13244,9 +13245,12 @@ export function createWebApp(
         (terminalCounts.get(term.ownerId) || 0) + 1,
       );
     }
+    const sessionCounts = countActiveSessionsByPerson(state.db);
     const users = listFoundationUsers(state.db).map((user) => ({
       ...user,
       liveTerminalCount: terminalCounts.get(user.id) || 0,
+      // Running sessions by their rows, with or without a terminal here.
+      activeSessionCount: sessionCounts.get(user.id) || 0,
     }));
     return c.json({ users });
   });

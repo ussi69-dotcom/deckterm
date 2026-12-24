@@ -1590,7 +1590,7 @@ for (const [detail, sentence] of [
   ],
   [
     "revocation_unproven",
-    "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Ending this one session cannot prove it. To repeat that stop, disable the person again through the API (PATCH /api/users/:id with disabled: true); the Users list has no button for that.",
+    "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Ending this one session cannot prove it. Press Disable again for that person in the Users list to repeat the stop.",
   ],
 ]) {
   test(`a failed End (${detail}) shows its sentence, keeps the row and can be tried again`, async () => {
@@ -1666,4 +1666,295 @@ test("a running session with no terminal shows as Not connected, with End as its
   expect(statusOf({ ...memberSession, connected: true }).textContent).toBe("Needs you");
   expect(statusOf(memberSession).textContent).toBe("Needs you");
   expect(statusOf({ ...memberSession, status: null, connected: true }).textContent).toBe("—");
+});
+
+// What a person whose access was taken away may still run.
+
+// The panel with real answers: the people, and what each request says.
+async function usersPanel({ users, isolation = false, mappings = [], routes = {} }) {
+  const all = {
+    "GET /api/users": () => ({ body: { users } }),
+    "GET /api/foundation/status": { body: { roots: FOLDERS, isolation: { enabled: isolation } } },
+    "GET /api/os-mappings": () => ({ body: { mappings } }),
+    ...routes,
+  };
+  const { calls, fetchImpl } = routedFetch(all);
+  const toasts = [];
+  const asked = [];
+  const controller = new UsersAdminController({
+    fetchImpl,
+    currentUser: owner,
+    toast: { show: (t) => toasts.push(t) },
+  });
+  controller.root = {};
+  controller.usersEl = { innerHTML: "" };
+  controller.confirmAction = (text) => {
+    asked.push(text);
+    return true;
+  };
+  await controller.refresh();
+  const row = (id) => rowHtml(controller.usersEl.innerHTML, id);
+  const warnings = (id) =>
+    [...row(id).matchAll(/<span data-revocation-warning="(\w+)">([^<]*)<\/span>/g)].map((m) => [m[1], m[2]]);
+  // A click on the button of that person's row; it has to be there.
+  const press = async (attribute, id) => {
+    const [name, value] = attribute.split("=");
+    const button = `${name}="${value}" data-user-id="${id}"`;
+    expect(row(id)).toContain(button);
+    const key = name.replace("data-", "").replace(/-(\w)/g, (_, c) => c.toUpperCase());
+    await controller.onClick({
+      target: {
+        closest: (selector) =>
+          selector === `[${name}="${value}"]` || selector === `[${name}]`
+            ? { dataset: { [key]: value, userId: id } }
+            : null,
+      },
+    });
+  };
+  return { controller, calls, toasts, asked, row, warnings, press, routes: all };
+}
+
+test("a disabled person with running sessions: the row says how many and offers Disable again beside Enable; nobody else's does", async () => {
+  const { describeAction } = require("./feature-guide.js");
+  const users = [
+    { ...ownerRow, activeSessionCount: 2 },
+    { ...memberRow, activeSessionCount: 3 },
+    { ...member2Row, disabled: true, activeSessionCount: 2 },
+    { ...member3Row, disabled: true, activeSessionCount: 1 },
+    { ...member3Row, id: "member-4", disabled: true, activeSessionCount: 0 },
+    // A server that does not say it.
+    { ...member3Row, id: "member-5", disabled: true },
+  ];
+  const panel = await usersPanel({ users });
+  const again = 'data-user-action="disable-again"';
+  expect(panel.row("member-2")).toContain(">2 of their sessions may still be running.<");
+  expect(panel.row("member-3")).toContain(">1 of their sessions may still be running.<");
+  for (const id of ["member-2", "member-3"]) {
+    const html = panel.row(id);
+    expect(html).toMatch(/data-user-action="toggle-disabled"[^>]*>Enable<\/button><button[^>]*data-user-action="disable-again"[^>]*>Disable again</);
+    expect(html).toContain(`title="${describeAction("users-disable-again")}"`);
+  }
+  expect(describeAction("users-disable-again")).not.toBe("");
+  for (const id of ["owner-1", "member-1", "member-4", "member-5"]) {
+    expect(panel.row(id)).not.toContain("may still be running");
+    expect(panel.row(id)).not.toContain(again);
+  }
+
+  // An administrator reads it for another administrator, and may not act.
+  const html = usersAdminHtml(
+    buildUsersView({
+      currentUser: admin,
+      users: [{ ...reviewedAdminRow, disabled: true, activeSessionCount: 1 }],
+      grantsByUser: {},
+    }),
+  );
+  expect(html).toContain("1 of their sessions may still be running.");
+  expect(html).not.toContain(again);
+});
+
+test("Disable again sends the disable once more, asks what Disable asks, and shows what the answer says", async () => {
+  const users = [ownerRow, { ...memberRow, disabled: true, activeSessionCount: 2 }];
+  const answers = [
+    { body: { user: {}, revocation: { stopped: false, keptSessions: 2, retry: "manual" } } },
+    { body: { user: {}, revocation: { stopped: true, keptSessions: 0, retry: "manual" } } },
+  ];
+  const panel = await usersPanel({
+    users,
+    isolation: true,
+    routes: {
+      "PATCH /api/users/member-1": () => {
+        users[1].activeSessionCount = answers.length > 1 ? 2 : 0;
+        return answers.shift();
+      },
+    },
+  });
+  await panel.press("data-user-action=disable-again", "member-1");
+  expect(panel.calls.filter((c) => c.method === "PATCH")).toEqual([
+    { path: "/api/users/member-1", method: "PATCH", body: { disabled: true } },
+  ]);
+  expect(panel.asked).toEqual(["Are you sure you want to disable this user?"]);
+  expect(panel.warnings("member-1")).toEqual([
+    [
+      "row",
+      "Member One can no longer sign in, but 2 of their sessions could not be stopped and may still run. Press Disable again to retry.",
+    ],
+  ]);
+
+  // The next one proves it: the warning, the line and the button go.
+  await panel.press("data-user-action=disable-again", "member-1");
+  expect(panel.calls.filter((c) => c.method === "PATCH")).toHaveLength(2);
+  expect(panel.warnings("member-1")).toEqual([]);
+  expect(panel.row("member-1")).not.toContain("may still be running");
+  expect(panel.row("member-1")).not.toContain("disable-again");
+  expect(panel.toasts).toEqual([]);
+});
+
+const CANNOT_SIGN_IN = "Member One can no longer sign in, but ";
+const CANNOT_OPEN = "Member One can no longer open terminals, but ";
+const NOT_PROVEN = "DeckTerm could not prove that everything they ran has stopped.";
+for (const [name, revocation, afterDisable, afterSuspend] of [
+  [
+    "one session kept, tried again by hand",
+    { stopped: false, keptSessions: 1, retry: "manual" },
+    `${CANNOT_SIGN_IN}1 of their sessions could not be stopped and may still run. Press Disable again to retry.`,
+    `${CANNOT_OPEN}1 of their sessions could not be stopped and may still run. Disable the person to stop everything they run.`,
+  ],
+  [
+    "several kept, tried again by the server",
+    { stopped: false, keptSessions: 3, retry: "automatic" },
+    `${CANNOT_SIGN_IN}3 of their sessions could not be stopped and may still run. DeckTerm keeps trying.`,
+    `${CANNOT_OPEN}3 of their sessions could not be stopped and may still run. DeckTerm keeps trying.`,
+  ],
+  [
+    "every stop proven, but a session is still recorded",
+    { stopped: true, keptSessions: 1, retry: "manual" },
+    `${CANNOT_SIGN_IN}1 of their sessions could not be stopped and may still run. Press Disable again to retry.`,
+    `${CANNOT_OPEN}1 of their sessions could not be stopped and may still run. Disable the person to stop everything they run.`,
+  ],
+  [
+    "no session kept, the stop not proven",
+    { stopped: false, keptSessions: 0, retry: "manual" },
+    `${CANNOT_SIGN_IN}${NOT_PROVEN} Press Disable again to retry.`,
+    `${CANNOT_OPEN}${NOT_PROVEN} Disable the person to stop everything they run.`,
+  ],
+  [
+    "no session kept, not proven, tried again by the server",
+    { stopped: false, keptSessions: 0, retry: "automatic" },
+    `${CANNOT_SIGN_IN}${NOT_PROVEN} DeckTerm keeps trying.`,
+    `${CANNOT_OPEN}${NOT_PROVEN} DeckTerm keeps trying.`,
+  ],
+  ["everything stopped", { stopped: true, keptSessions: 0, retry: "manual" }, null, null],
+  ["a server that does not say", undefined, null, null],
+]) {
+  test(`taking access away, ${name}: what Disable, the review and Suspend say`, async () => {
+    const link = { userId: "member-1", osUsername: "alice", status: "active", probe: null };
+    const users = [ownerRow, { ...memberRow }];
+    const panel = await usersPanel({
+      users,
+      isolation: true,
+      mappings: [link],
+      routes: {
+        "PATCH /api/users/member-1": (body) => {
+          users[1].disabled = body.disabled;
+          return { body: { user: {}, ...(body.disabled ? { revocation } : {}) } };
+        },
+        "POST /api/os-mappings/member-1/suspend": () => {
+          link.status = "suspended";
+          return { body: { mapping: {}, revocation } };
+        },
+        "POST /api/os-mappings/member-1/reactivate": () => {
+          link.status = "active";
+          return { body: { mapping: {} } };
+        },
+      },
+    });
+    await panel.press("data-account-action=suspend", "member-1");
+    expect(panel.warnings("member-1")).toEqual(afterSuspend ? [["account", afterSuspend]] : []);
+    // "Link suspended" says that all is well, so it does not stand beside a warning.
+    expect(panel.toasts.map((t) => t.title)).toEqual(afterSuspend ? [] : ["Link suspended"]);
+    await panel.press("data-account-action=reactivate", "member-1");
+    expect(panel.warnings("member-1")).toEqual([]);
+
+    await panel.press("data-user-action=toggle-disabled", "member-1");
+    expect(panel.warnings("member-1")).toEqual(afterDisable ? [["row", afterDisable]] : []);
+    // The button the warning names is there while it stands.
+    if (afterDisable) expect(panel.row("member-1")).toContain('data-user-action="disable-again"');
+    // Reading the list again keeps the warning; Enable takes it away.
+    await panel.controller.refresh();
+    expect(panel.warnings("member-1")).toHaveLength(afterDisable ? 1 : 0);
+    await panel.press("data-user-action=toggle-disabled", "member-1");
+    expect(panel.warnings("member-1")).toEqual([]);
+
+    // The review of an administrator that disables them.
+    const admins = [ownerRow, { ...unreviewedAdminRow, displayName: "Member One" }];
+    const review = await usersPanel({
+      users: admins,
+      routes: {
+        "POST /api/users/admin-2/review": () => {
+          Object.assign(admins[1], { disabled: true, multiuserReviewedAt: "2026-12-12T10:00:00.000Z" });
+          return { body: { user: {}, revocation } };
+        },
+      },
+    });
+    await review.press("data-user-review-action=disable", "admin-2");
+    expect(review.warnings("admin-2")).toEqual(afterDisable ? [["row", afterDisable]] : []);
+  });
+}
+
+test("the warning after a Suspend names what the page offers: Disable again for a disabled person, the link itself for the owner", async () => {
+  const revocation = { stopped: false, keptSessions: 1, retry: "manual" };
+  const links = ["owner-1", "member-1"].map((userId) => ({
+    userId,
+    osUsername: userId === "owner-1" ? "olga" : "alice",
+    status: "active",
+    probe: null,
+  }));
+  const suspend = (link) => () => {
+    link.status = "suspended";
+    return { body: { mapping: {}, revocation } };
+  };
+  const panel = await usersPanel({
+    users: [ownerRow, { ...memberRow, disabled: true, activeSessionCount: 0 }],
+    isolation: true,
+    mappings: links,
+    routes: {
+      "POST /api/os-mappings/owner-1/suspend": suspend(links[0]),
+      "POST /api/os-mappings/member-1/suspend": suspend(links[1]),
+      "DELETE /api/os-mappings/member-1": { body: { ok: true } },
+    },
+  });
+  await panel.press("data-account-action=suspend", "member-1");
+  expect(panel.warnings("member-1")[0][1]).toEndWith(" Press Disable again to retry.");
+  expect(panel.row("member-1")).toContain('data-user-action="disable-again"');
+  // A link is removed only once everything under it is stopped.
+  await panel.press("data-account-action=remove", "member-1");
+  expect(panel.warnings("member-1")).toEqual([]);
+
+  await panel.press("data-account-action=suspend", "owner-1");
+  expect(panel.warnings("owner-1")).toEqual([
+    [
+      "account",
+      "Owner Person can no longer open terminals, but 1 of their sessions could not be stopped and may still run. Reactivate the link and press Suspend again to retry.",
+    ],
+  ]);
+  expect(panel.row("owner-1")).toContain('data-account-action="reactivate"');
+  expect(panel.row("owner-1")).not.toContain('data-user-action="disable-again"');
+});
+
+test("a warning stays until it is dismissed, is text, and a request that fails leaves it", async () => {
+  const name = '<img src=x onerror="alert(1)">';
+  const users = [ownerRow, { ...memberRow, displayName: name }];
+  const panel = await usersPanel({
+    users,
+    routes: {
+      "PATCH /api/users/member-1": () => {
+        Object.assign(users[1], { disabled: true, activeSessionCount: 1 });
+        return {
+          body: { user: {}, revocation: { stopped: false, keptSessions: "<b>1</b>", retry: "<i>" } },
+        };
+      },
+    },
+  });
+  await panel.press("data-user-action=toggle-disabled", "member-1");
+  const html = panel.row("member-1");
+  expect(html).not.toContain("<img");
+  expect(html).not.toContain("<b>");
+  expect(html).not.toContain("<i>");
+  expect(html).toContain('class="users-admin-error users-admin-row-error" role="alert"');
+  expect(panel.warnings("member-1")[0][1]).toContain(
+    "&lt;img src=x onerror=&quot;alert(1)&quot;&gt; can no longer sign in, but DeckTerm could not prove",
+  );
+
+  panel.routes["PATCH /api/users/member-1"] = refusal("account_unchecked", 503);
+  await panel.press("data-user-action=disable-again", "member-1");
+  expect(panel.warnings("member-1")).toHaveLength(1);
+  expect(panel.row("member-1")).toContain('data-row-error="row"');
+
+  const sent = panel.calls.length;
+  await panel.press("data-user-action=dismiss-warning", "member-1");
+  expect(panel.warnings("member-1")).toEqual([]);
+  expect(panel.calls.length).toBe(sent);
+  // What the list itself knows stays.
+  expect(panel.row("member-1")).toContain("1 of their sessions may still be running.");
+  expect(panel.row("member-1")).toContain('data-user-action="disable-again"');
 });

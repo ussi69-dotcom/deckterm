@@ -119,6 +119,10 @@ function buildUserRowView(user, currentUser, grants, context = {}) {
   const managed = canManageTarget(currentUser, user);
   const needsReview =
     user.role === "admin" && !isTargetOwner && !user.multiuserReviewedAt;
+  // Sessions of a disabled person that the server still records as running.
+  const keptSessions =
+    user.disabled && user.activeSessionCount > 0 ? Number(user.activeSessionCount) : 0;
+  const revocationWarning = context.revocationWarnings?.[user.id] || null;
   return {
     id: user.id,
     email: user.email || "",
@@ -140,6 +144,18 @@ function buildUserRowView(user, currentUser, grants, context = {}) {
     // "admin" as a destination, only a same-tier no-op ("member").
     roleOptions: isOwnerActor ? ["member", "admin"] : ["member"],
     showDisableButton: !isTargetOwner && managed,
+    keptSessionsText: keptSessions
+      ? `${keptSessions} of their sessions may still be running.`
+      : "",
+    // Beside Enable: the same disable again, which repeats the stop. Also
+    // while a warning stands, because the warning may tell to press it.
+    showDisableAgain:
+      Boolean(user.disabled) &&
+      !isTargetOwner &&
+      managed &&
+      (keptSessions > 0 || Boolean(revocationWarning)),
+    // { section, text } of describeRevocation: stays until it is dismissed.
+    revocationWarning,
     // Review actions are owner-only AND only meaningful while unreviewed.
     showReviewActions: isOwnerActor && needsReview,
     // Grant add/revoke follows the same owner_required gate as user mutation.
@@ -177,6 +193,40 @@ function rowErrorHtml(row, section) {
   if (!row.rowError || row.rowError.section !== section) return "";
   return `
         <p class="users-admin-error users-admin-row-error" role="alert" data-row-error="${esc(section)}">${esc(row.rowError.text)}</p>`;
+}
+
+// What the page says after a person's access was taken away and the server
+// could not prove that everything they ran has stopped; "" when it could, or
+// when the answer says nothing about it. `revocation` is that field of the
+// answer: { stopped, keptSessions, retry }. `by`: "disable" or "suspend" (the
+// Unix account link). The user is the person as the list knew them before.
+function describeRevocation({ person, by, user, revocation }) {
+  if (!revocation || typeof revocation !== "object") return "";
+  const kept = revocation.keptSessions > 0 ? Number(revocation.keptSessions) : 0;
+  if (revocation.stopped !== false && !kept) return "";
+  const lost = by === "suspend" ? "can no longer open terminals" : "can no longer sign in";
+  const left = kept
+    ? `${kept} of their sessions could not be stopped and may still run.`
+    : "DeckTerm could not prove that everything they ran has stopped.";
+  let next = "Press Disable again to retry.";
+  if (revocation.retry === "automatic") {
+    next = "DeckTerm keeps trying.";
+  } else if (by === "suspend" && !user?.disabled) {
+    // A suspended link offers no Suspend. Disabling the person repeats the
+    // stop; the owner cannot be disabled.
+    next =
+      user?.role === "owner"
+        ? "Reactivate the link and press Suspend again to retry."
+        : "Disable the person to stop everything they run.";
+  }
+  return `${person} ${lost}, but ${left} ${next}`;
+}
+
+function revocationWarningHtml(row, section) {
+  if (!row.revocationWarning || row.revocationWarning.section !== section) return "";
+  return `
+        <p class="users-admin-error users-admin-row-error" role="alert"><span data-revocation-warning="${esc(section)}">${esc(row.revocationWarning.text)}</span>
+          <button type="button" class="users-admin-btn small" data-user-action="dismiss-warning" data-user-id="${esc(row.id)}">Dismiss</button></p>`;
 }
 
 // ── Folders: what a person can do where, in words ──────────────────────────
@@ -325,6 +375,7 @@ function buildUsersView({
   isolation,
   mappingsByUser,
   rowErrors,
+  revocationWarnings,
 } = {}) {
   const list = Array.isArray(users) ? users : [];
   const isOwner = currentUser?.role === "owner";
@@ -349,6 +400,7 @@ function buildUsersView({
         showAccounts,
         mappingsByUser,
         rowErrors,
+        revocationWarnings,
       }),
     ),
   };
@@ -564,6 +616,15 @@ function grantsSectionHtml(row) {
     </div>`;
 }
 
+function disableAgainHtml(row) {
+  if (!row.showDisableAgain) return "";
+  const what =
+    resolveSharedModule("FeatureGuide", "./feature-guide")?.describeAction?.(
+      "users-disable-again",
+    ) || "";
+  return `<button type="button" class="users-admin-btn small danger" data-user-action="disable-again" data-user-id="${esc(row.id)}" title="${esc(what)}">Disable again</button>`;
+}
+
 function userRowHtml(row) {
   const reviewBadge = row.needsReview
     ? '<span class="users-admin-badge warn" data-testid="needs-review">Needs review</span>'
@@ -581,7 +642,7 @@ function userRowHtml(row) {
   // While the review is open its three buttons are the only actions (its
   // own Disable included), so the row's Disable is not shown twice.
   const disableBtn = row.showDisableButton && !row.showReviewActions
-    ? `<button type="button" class="users-admin-btn small${row.disabled ? "" : " danger"}" data-user-action="toggle-disabled" data-user-id="${esc(row.id)}">${row.disabled ? "Enable" : "Disable"}</button>`
+    ? `<button type="button" class="users-admin-btn small${row.disabled ? "" : " danger"}" data-user-action="toggle-disabled" data-user-id="${esc(row.id)}">${row.disabled ? "Enable" : "Disable"}</button>${disableAgainHtml(row)}`
     : "";
   const reviewButtons = row.showReviewActions
     ? `<div class="users-admin-review-actions">
@@ -589,6 +650,10 @@ function userRowHtml(row) {
          <button type="button" class="users-admin-btn small" data-user-review-action="make_member" data-user-id="${esc(row.id)}">Make member</button>
          <button type="button" class="users-admin-btn small danger" data-user-review-action="disable" data-user-id="${esc(row.id)}">Disable</button>
        </div>`
+    : "";
+  const keptSessionsHtml = row.keptSessionsText
+    ? `
+        <p class="users-admin-detail-text users-admin-detail-warn">${esc(row.keptSessionsText)}</p>`
     : "";
   const identityLabel = row.email || row.displayName || row.id;
   // The name line only when it says something the e-mail does not: a person
@@ -612,7 +677,7 @@ function userRowHtml(row) {
       <td class="users-admin-actions-cell" data-label="Actions"><div class="users-admin-cell-inline">${disableBtn}${reviewButtons}</div></td>
     </tr>
     <tr class="users-admin-grants-row" data-user-details="${esc(row.id)}">
-      <td colspan="5">${rowErrorHtml(row, "row")}${accountSectionHtml(row)}${foldersSectionHtml(row)}
+      <td colspan="5">${keptSessionsHtml}${revocationWarningHtml(row, "row")}${rowErrorHtml(row, "row")}${accountSectionHtml(row)}${foldersSectionHtml(row)}
         <details class="users-admin-advanced"${row.rowError?.section === "grants" ? " open" : ""}>
           <summary>Individual permissions (advanced)</summary>
           ${grantsSectionHtml(row)}${rowErrorHtml(row, "grants")}
@@ -724,7 +789,7 @@ function accountSectionHtml(row) {
   }
   return `
       <div class="users-admin-detail users-admin-account" data-user-account="${id}">
-        <p class="users-admin-detail-title">Unix account</p>${body}${rowErrorHtml(row, "account")}
+        <p class="users-admin-detail-title">Unix account</p>${body}${revocationWarningHtml(row, "account")}${rowErrorHtml(row, "account")}
       </div>`;
 }
 
@@ -1358,6 +1423,10 @@ class UsersAdminController {
     // userId -> { section, reason }: a refused action pressed in that row,
     // shown in the row; cleared by the row's next action or a refresh.
     this.rowErrors = {};
+    // userId -> { section, by, text }: what may still run after a person's
+    // access was taken away. Unlike a refusal it outlives a refresh: it goes
+    // when it is dismissed, or when a later action settles it.
+    this.revocationWarnings = {};
     this.loading = false;
     this.error = null;
     this._bound = false;
@@ -1609,6 +1678,32 @@ class UsersAdminController {
     return true;
   }
 
+  // Disable, the review that disables, and Suspend: runs the request and keeps
+  // what its answer says about sessions that may still run. `notice` says that
+  // all went well, so it is not shown beside a warning.
+  async takeAccessAway(request, { userId, by, section, notice = null }) {
+    const person = this.personLabel(userId);
+    const user = this.users.find((u) => u.id === userId);
+    return this.runAction(
+      async () => {
+        const answer = await request();
+        const text = describeRevocation({ person, by, user, revocation: answer?.revocation });
+        if (text) this.revocationWarnings[userId] = { section, by, text };
+        else delete this.revocationWarnings[userId];
+        return answer;
+      },
+      () => (this.revocationWarnings[userId] ? null : notice),
+      { userId, section },
+    );
+  }
+
+  disablePerson(userId) {
+    return this.takeAccessAway(
+      () => updateUser(this.fetchImpl, userId, { disabled: true }),
+      { userId, by: "disable", section: "row" },
+    );
+  }
+
   // Settings search typed on the Users tab: shows the matching rows of what
   // is already loaded. It never fetches.
   setFilter(query) {
@@ -1630,6 +1725,7 @@ class UsersAdminController {
       isolation: this.isolation,
       mappingsByUser: this.mappingsByUser,
       rowErrors: this.rowErrors,
+      revocationWarnings: this.revocationWarnings,
     });
     const searching = Boolean(this.filter.trim());
     if (searching) model.rows = filterUserRows(model.rows, this.filter);
@@ -1767,11 +1863,33 @@ class UsersAdminController {
       const verb = nextDisabled ? "disable" : "enable";
       if (!this.confirmAction(`Are you sure you want to ${verb} this user?`))
         return;
+      if (nextDisabled) {
+        await this.disablePerson(userId);
+        return;
+      }
       await this.runAction(
-        () => updateUser(this.fetchImpl, userId, { disabled: nextDisabled }),
+        async () => {
+          await updateUser(this.fetchImpl, userId, { disabled: false });
+          // They may sign in again, so what they run is theirs to run.
+          delete this.revocationWarnings[userId];
+        },
         null,
         { userId },
       );
+      return;
+    }
+
+    const againBtn = e.target.closest?.('[data-user-action="disable-again"]');
+    if (againBtn) {
+      if (!this.confirmAction("Are you sure you want to disable this user?")) return;
+      await this.disablePerson(againBtn.dataset.userId);
+      return;
+    }
+
+    const dismissBtn = e.target.closest?.('[data-user-action="dismiss-warning"]');
+    if (dismissBtn) {
+      delete this.revocationWarnings[dismissBtn.dataset.userId];
+      this.render();
       return;
     }
 
@@ -1785,9 +1903,12 @@ class UsersAdminController {
       ) {
         return;
       }
-      await this.runAction(() => reviewUser(this.fetchImpl, userId, decision), null, {
-        userId,
-      });
+      const request = () => reviewUser(this.fetchImpl, userId, decision);
+      if (decision === "disable") {
+        await this.takeAccessAway(request, { userId, by: "disable", section: "row" });
+      } else {
+        await this.runAction(request, null, { userId });
+      }
       return;
     }
 
@@ -1934,19 +2055,26 @@ class UsersAdminController {
       ) {
         return;
       }
-      await this.runAction(
-        () => suspendOsAccount(this.fetchImpl, userId),
-        {
+      await this.takeAccessAway(() => suspendOsAccount(this.fetchImpl, userId), {
+        userId,
+        by: "suspend",
+        section: "account",
+        notice: {
           key: "users-admin-account",
           kind: "success",
           title: "Link suspended",
           body: `The link of ${person} to ${account} is suspended. Reactivate it to let them work again.`,
         },
-        { userId, section: "account" },
-      );
+      });
     } else if (action === "reactivate") {
       await this.runAction(
-        () => reactivateOsAccount(this.fetchImpl, userId),
+        async () => {
+          await reactivateOsAccount(this.fetchImpl, userId);
+          // A warning about a disable stays: that person is still disabled.
+          if (this.revocationWarnings[userId]?.by === "suspend") {
+            delete this.revocationWarnings[userId];
+          }
+        },
         {
           key: "users-admin-account",
           kind: "success",
@@ -1966,7 +2094,11 @@ class UsersAdminController {
       // A removal that was refused may leave the link blocked (suspended):
       // read the list again so the row shows it.
       await this.runAction(
-        () => unlinkOsAccount(this.fetchImpl, userId),
+        async () => {
+          await unlinkOsAccount(this.fetchImpl, userId);
+          // The server removes a link only once everything under it is stopped.
+          delete this.revocationWarnings[userId];
+        },
         {
           key: "users-admin-account",
           kind: "success",
@@ -2097,6 +2229,7 @@ const UsersAdminModule = {
   buildFolderAccess,
   buildAccountView,
   describeUsersError,
+  describeRevocation,
   describeInviteOutcome,
   loadFoundationStatus,
   listOsMappings,
@@ -2148,6 +2281,7 @@ if (typeof exports !== "undefined") {
   exports.buildFolderAccess = buildFolderAccess;
   exports.buildAccountView = buildAccountView;
   exports.describeUsersError = describeUsersError;
+  exports.describeRevocation = describeRevocation;
   exports.describeInviteOutcome = describeInviteOutcome;
   exports.loadFoundationStatus = loadFoundationStatus;
   exports.listOsMappings = listOsMappings;

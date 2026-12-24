@@ -90,6 +90,9 @@
       "Make yourself the owner of this new server with its one-time token, so it can open terminals",
     "sign-out":
       "Sign out of DeckTerm on this browser; your terminals keep running until you sign in again",
+    // Settings, Users: beside Enable, for a disabled person (web/users-admin.js).
+    "users-disable-again":
+      "Try once more to stop everything a disabled person still runs; they stay disabled",
   });
 
   // Keyed by the command-palette action ids registered in app.js. Rows that
