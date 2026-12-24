@@ -1594,6 +1594,141 @@ test("status says notInvited only to a Cloudflare Access person without an accou
   expect("notInvited" in disabled.auth).toBe(false);
 });
 
+// --- What the answer says about the sessions of a person whose access is taken ---
+
+const suspend = (userId: string) =>
+  as(ownerSub, `/api/os-mappings/${userId}/suspend`, { method: "POST", body: "{}" });
+const reviewDisable = (userId: string) =>
+  as(ownerSub, `/api/users/${userId}/review`, {
+    method: "POST",
+    body: JSON.stringify({ decision: "disable" }),
+  });
+const reviewGrantsDisable = (principalId: string) =>
+  as(ownerSub, "/api/grants/review", {
+    method: "POST",
+    body: JSON.stringify({ principalId, decision: "disable" }),
+  });
+
+test("under isolation, disable, review and suspend say how many sessions were kept, and the same request again repeats the stop", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const [name, osUid, request] of [
+      ["disable", 61190, disable],
+      ["review", 61191, reviewDisable],
+      ["suspend", 61192, suspend],
+    ] as const) {
+      const person = member(`answer-${name}-sub`);
+      createOsMapping(db, {
+        userId: person,
+        osUsername: `dk-answer-${name}`,
+        osUid,
+        osGid: osUid,
+        createdBy: "test",
+      });
+      const id = `term_answer_${name}`;
+      recordedRow(id, person, osUid);
+      const answer = async () => {
+        killCalls.length = 0;
+        const res = await request(person);
+        return [name, res.status, (await res.json()).revocation, status(id), killCalls];
+      };
+      const stops = [{ session: id }, { tmuxServerUid: osUid }];
+      killOutcome = async () => 71;
+      expect(await answer()).toEqual([
+        name,
+        200,
+        { stopped: false, keptSessions: 1, retry: "manual" },
+        "active",
+        stops,
+      ]);
+      killOutcome = async () => 0;
+      expect(await answer()).toEqual([
+        name,
+        200,
+        { stopped: true, keptSessions: 0, retry: "manual" },
+        "ended",
+        stops,
+      ]);
+    }
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
+test("under isolation, a grants review that disables says how many sessions were kept; the stop is repeated by disabling that person, not by the same review", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const orphan = "orphan-answer";
+    // As a grant from before accounts had rows.
+    db.exec("PRAGMA foreign_keys = OFF");
+    grantScopedCapability(db, {
+      userId: orphan,
+      capability: "terminal.create",
+      resourceType: "*",
+      resourceId: "*",
+    });
+    db.exec("PRAGMA foreign_keys = ON");
+    recordedRow("term_orphan_1", orphan, 61193);
+    const res = await reviewGrantsDisable(orphan);
+    // No link says which account was theirs, so there is nothing to stop by.
+    expect([res.status, (await res.json()).revocation]).toEqual([
+      200,
+      { stopped: false, keptSessions: 1, retry: "manual" },
+    ]);
+    const again = await reviewGrantsDisable(orphan);
+    expect([again.status, (await again.json()).reason]).toEqual([400, "not_orphan"]);
+    killCalls.length = 0;
+    expect((await (await disable(orphan)).json()).revocation).toMatchObject({ keptSessions: 1 });
+    expect(killCalls).toEqual([{ session: "term_orphan_1" }]);
+  } finally {
+    errors.mockRestore();
+  }
+});
+
+test("a request that takes no access away says nothing about sessions", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const person = member("answer-none-sub");
+  for (const [path, method, body] of [
+    [`/api/users/${person}`, "PATCH", { disabled: false }],
+    [`/api/users/${person}/review`, "POST", { decision: "make_member" }],
+  ] as const) {
+    const res = await as(ownerSub, path, { method, body: JSON.stringify(body) });
+    expect([path, res.status, "revocation" in (await res.json())]).toEqual([path, 200, false]);
+  }
+});
+
+test("isolation off: a suspend that leaves the person enabled is not tried again by itself, and says so", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  const person = member("answer-off-sub");
+  createOsMapping(db, {
+    userId: person,
+    osUsername: "dk-answer-off",
+    osUid: 61194,
+    osGid: 61194,
+    createdBy: "test",
+  });
+  killOutcome = async () => 0;
+  expect((await (await suspend(person)).json()).revocation).toEqual({
+    stopped: true,
+    keptSessions: 0,
+    retry: "manual",
+  });
+  // The account's own tmux server is asked to stop here too.
+  killOutcome = async () => 71;
+  try {
+    expect((await (await suspend(person)).json()).revocation).toEqual({
+      stopped: false,
+      keptSessions: 0,
+      retry: "manual",
+    });
+  } finally {
+    killOutcome = async () => 0;
+  }
+});
+
 // --- Isolation off, without tmux: a terminal is a program of the server itself ---
 
 /** A stand-in program that ends only when `yields` is set. */

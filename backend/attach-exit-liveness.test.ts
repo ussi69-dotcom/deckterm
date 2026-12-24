@@ -1583,3 +1583,33 @@ test.skipIf(!TMUX_AVAILABLE)(
   },
   60_000,
 );
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a disabled person's session is kept while tmux gives no answer, and the answer says so",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    const id = await openTerminal(h, "ada-sub");
+
+    await h.set("silent", true);
+    expect(await setDisabled(h, ada, true)).toEqual({
+      status: 200,
+      revocation: { stopped: false, keptSessions: 1, retry: "automatic" },
+    });
+    expect(dbStatus(h, id)).toBe("active");
+    expect(revokedRows(h, id)).toEqual([keptAfterDisable("no_answer")]);
+    expect(h.output.join("")).toContain(`[revocation] could not end ${id} (no_answer)`);
+    // One question for all sessions, and no stop after it got no answer.
+    expect(await h.stopsAsked()).toEqual([]);
+
+    // Asked again, the stop is tried again.
+    await h.set("silent", false);
+    expect(await setDisabled(h, ada, true)).toEqual({
+      status: 200,
+      revocation: { stopped: true, keptSessions: 0, retry: "automatic" },
+    });
+    expect(dbStatus(h, id)).toBe("ended");
+    expect(await tmuxHasSession(h, id)).toBe(false);
+  },
+  60_000,
+);

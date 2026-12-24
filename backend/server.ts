@@ -10393,6 +10393,21 @@ async function revokeUserSessions(
 type RevocationOutcome = RevocationStops & { keptSessions: number };
 type RevocationStops = { stopped: boolean; recordFailures: number };
 
+/** What a request that took a person's access away says about their sessions.
+ *  `retry`: "automatic" when the timer tries the kept ones again
+ *  (reapScheduledTerminalClosures), "manual" when only the same request, sent
+ *  again, does. */
+function revocationAnswer(
+  state: FoundationState,
+  userId: string,
+  { stopped, keptSessions }: RevocationOutcome,
+): { stopped: boolean; keptSessions: number; retry: "automatic" | "manual" } {
+  const retried =
+    !isOsIsolationEnabled(process.env) &&
+    Boolean(getFoundationUserById(state.db, userId)?.disabled);
+  return { stopped, keptSessions, retry: retried ? "automatic" : "manual" };
+}
+
 // Without per-user isolation a person's sessions run in DeckTerm's own tmux
 // server, or as its own programs. Their access ends first and waits for no
 // stop. Then each session is stopped, and its row ends only on proof; a row
@@ -13623,10 +13638,15 @@ export function createWebApp(
     // The kill primitive runs AFTER the transaction commits (plan §5.1):
     // state before kill.
     if (wantsDisabled === true) {
-      await killUserSessions(targetId, "user_disabled", {
+      const outcome = await killUserSessions(targetId, "user_disabled", {
         actorUserId: gate.ownerId,
       });
-    } else if (wasAdmin && wantsRole === "member") {
+      return c.json({
+        user: updated,
+        revocation: revocationAnswer(state, targetId, outcome),
+      });
+    }
+    if (wasAdmin && wantsRole === "member") {
       await closeUserForeignAttachments(targetId, "role_demoted");
     }
 
@@ -13706,10 +13726,15 @@ export function createWebApp(
     })();
 
     if (decision === "disable") {
-      await killUserSessions(targetId, "user_disabled", {
+      const outcome = await killUserSessions(targetId, "user_disabled", {
         actorUserId: gate.ownerId,
       });
-    } else if (decision === "make_member") {
+      return c.json({
+        user: updated,
+        revocation: revocationAnswer(state, targetId, outcome),
+      });
+    }
+    if (decision === "make_member") {
       await closeUserForeignAttachments(targetId, "role_demoted");
     }
 
@@ -13797,12 +13822,15 @@ export function createWebApp(
     })();
 
     if (decision === "disable") {
-      await killUserSessions(principalId, "user_disabled", {
+      const outcome = await killUserSessions(principalId, "user_disabled", {
         actorUserId: gate.ownerId,
       });
-    } else {
-      await closeUserForeignAttachments(principalId, "grant_revoked");
+      return c.json({
+        user: updated,
+        revocation: revocationAnswer(state, principalId, outcome),
+      });
     }
+    await closeUserForeignAttachments(principalId, "grant_revoked");
 
     return c.json({ user: updated });
   });
@@ -14329,13 +14357,15 @@ export function createWebApp(
     // Under isolation killUserSessions stops the scope of the uid read
     // before the suspend (isolation plan I5); with isolation off the route
     // keeps its own call, unchanged.
-    await killUserSessions(userId, `os_mapping_suspended:${reason}`, {
+    const outcome = await killUserSessions(userId, `os_mapping_suspended:${reason}`, {
       osUid: suspendMapping.osUid,
     });
     if (!isOsIsolationEnabled(process.env)) {
       try {
-        await brokerKill({ tmuxServerUid: suspendMapping.osUid });
+        const code = await brokerKill({ tmuxServerUid: suspendMapping.osUid });
+        if (code !== 0) outcome.stopped = false;
       } catch (err) {
+        outcome.stopped = false;
         logFailure("os-mapping", `brokerKill tmux-server failed for ${userId}`, err);
       }
     }
@@ -14347,7 +14377,10 @@ export function createWebApp(
       decision: "allow",
       reason,
     });
-    return c.json({ mapping: getOsMapping(state.db, userId) });
+    return c.json({
+      mapping: getOsMapping(state.db, userId),
+      revocation: revocationAnswer(state, userId, outcome),
+    });
   });
 
   app.post("/api/os-mappings/:userId/reactivate", async (c) => {
