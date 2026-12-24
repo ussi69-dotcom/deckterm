@@ -16470,6 +16470,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   outline-offset: 2px;
 }
 
+.users-admin-btn:disabled,
 .users-admin-session-btn:disabled {
   cursor: default;
   opacity: 0.6;

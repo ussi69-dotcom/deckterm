@@ -2050,6 +2050,7 @@ for (const [name, attribute, request, person, linkStatus, during, before] of [
       mappings: [link("p1"), link("p2")],
     });
     const buttons = (id) => accessButtons(panel.row(id));
+    const sheet = await Bun.file(new URL("./styles.css", import.meta.url)).text();
     expect(buttons("p1")).toEqual(before);
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -2059,6 +2060,10 @@ for (const [name, attribute, request, person, linkStatus, during, before] of [
       const pressed = panel.press(attribute, "p1");
       await settle();
       expect(buttons("p1")).toEqual(during);
+      // They look off by the sheet's rule for a disabled button and keep their
+      // size: the sessions list's class makes them larger on a phone.
+      expect(panel.row("p1")).not.toContain("users-admin-session-btn");
+      expect(sheet).toMatch(/\.users-admin-btn:disabled,\s*\.users-admin-session-btn:disabled \{\s*cursor: default;\s*opacity: 0\.6;\s*\}/);
       // Nobody else's row changes, and drawing the list again keeps it.
       expect(buttons("p2")).toEqual(before);
       panel.controller.setFilter("");

@@ -622,11 +622,10 @@ function grantsSectionHtml(row) {
 
 // One of the row's buttons that take access away or give it back: `name` and
 // `value` are its data attribute. While the server stops what the person runs,
-// the pressed one says so and all of them are off, with the look of the
-// sessions list's End while it works.
+// the pressed one says so and all of them are off.
 function accessButtonHtml(row, name, value, label, { danger = false, title = "" } = {}) {
   const off = Boolean(row.stopping);
-  return `<button type="button" class="users-admin-btn small${danger ? " danger" : ""}${off ? " users-admin-session-btn" : ""}" ${name}="${value}" data-user-id="${esc(row.id)}"${title ? ` title="${esc(title)}"` : ""}${off ? " disabled" : ""}>${row.stopping === value ? "Stopping…" : label}</button>`;
+  return `<button type="button" class="users-admin-btn small${danger ? " danger" : ""}" ${name}="${value}" data-user-id="${esc(row.id)}"${title ? ` title="${esc(title)}"` : ""}${off ? " disabled" : ""}>${row.stopping === value ? "Stopping…" : label}</button>`;
 }
 
 function disableAgainHtml(row) {
