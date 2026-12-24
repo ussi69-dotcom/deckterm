@@ -15,6 +15,8 @@ release candidate.
 - The audit trail now shows an invited person's searches, replaces, editor saves and refused actions under that person's name and finds them when you filter by the person. Rows written by earlier releases keep the login's id.
 - A HEAD request for the audit export no longer blocks later exports, and a HEAD request for a file download no longer blocks the person's next downloads for half a minute. Downloading a named pipe is refused at once instead of hanging.
 - A server installed from a git checkout of a pre-release can upgrade to a later published release again; `upgrade.sh` had refused it as older than the running one. This works from the first release that contains the fix, because an upgrade runs the installed release's own script.
+- Setup: on a server that verifies Cloudflare's signed token itself (`CF_ACCESS_REQUIRED=1`), Setup can no longer switch that check off or, while it runs, point it at another team or audience. In `cloudflare-tunnel` mode "Apply safe settings" used to switch it off without saying so. The Cloudflare Access fix and the settings text to copy no longer put example values in place of a team name and audience that are set.
+- Start-up refuses `CF_ACCESS_REQUIRED=1` with a `CF_ACCESS_AUD` of only commas and spaces. Such a server would have accepted a token made for any application of the Cloudflare team.
 
 ## [1.0.0-rc.19] - 2026-12-24
 
