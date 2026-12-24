@@ -880,8 +880,9 @@ function usersAdminHtml(model, state = {}) {
 // ── Sessions list: an administrator sees and ends (pure parts) ─────────────
 //
 // docs/plans/2026-12-12-admin-see-and-end-design.md sections 4 and 7. One row
-// per live session from GET /api/admin/sessions (metadata only: person,
-// start, agent, status, someone attached, the allowed root's name). The only
+// per running session from GET /api/admin/sessions (metadata only: person,
+// start, agent, status, someone attached, the allowed root's name, and whether
+// a terminal in the server belongs to it). The only
 // action is End, behind a confirmation that names the person. There is no
 // Open and no Attach: the server refuses both on another person's terminal.
 // Unlike the users table, this list is built with DOM calls and textContent,
@@ -974,6 +975,9 @@ function buildSessionRows(sessions, { currentUserId = null, now = Date.now() } =
         ? s.status
         : null;
       const startedAt = Number(s.startedAt) || 0;
+      // It runs, but no terminal in the server belongs to it, so its state is
+      // not known. End works on it like on any other.
+      const connected = s.connected !== false;
       return {
         id: String(s.id),
         person,
@@ -982,8 +986,13 @@ function buildSessionRows(sessions, { currentUserId = null, now = Date.now() } =
         since: formatSessionAge(startedAt, now),
         agent:
           typeof s.agentName === "string" && s.agentName ? s.agentName : "None",
-        status: statusKind ? SESSION_STATUS_LABELS[statusKind] : "",
-        statusKind,
+        status: !connected
+          ? "Not connected"
+          : statusKind
+            ? SESSION_STATUS_LABELS[statusKind]
+            : "",
+        // "Not connected" has the quiet look of an idle one.
+        statusKind: connected ? statusKind : "idle",
         attached: s.attached === true ? "Yes" : "No",
         folder: typeof s.folder === "string" ? s.folder : "",
         actions: [

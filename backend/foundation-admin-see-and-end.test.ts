@@ -31,6 +31,7 @@ const TEST_ISSUER = "test-team";
 const ALLOWED_ADMIN_SESSION_KEYS = [
   "agentName",
   "attached",
+  "connected",
   "displayName",
   "email",
   "folder",
@@ -780,6 +781,69 @@ test("GET /api/admin/sessions: admin sees another person's session with only all
   );
   expect(audited).toContain("allow:role_admin");
   expect(audited).toContain("deny:missing_role");
+});
+
+test("GET /api/admin/sessions: a running session with no terminal is listed once, as not connected, and End works from its id", async () => {
+  const open = await sharedForeignTerminal();
+  const db = openDb();
+  try {
+    for (const [id, status] of [
+      ["term_list_lost_b", "active"],
+      ["term_list_ended_b", "ended"],
+    ] as const) {
+      recordTerminalSession(db, {
+        id,
+        actorUserId: personB,
+        cwd: join(allowedRoot, "client-a"),
+        status,
+        now: new Date("2026-12-12T10:00:30.000Z"),
+      });
+    }
+    recordAgentSession(db, "term_list_lost_b", {
+      agentName: "claude",
+      sessionId: crypto.randomUUID(),
+      cwd: allowedRoot,
+    });
+  } finally {
+    db.close();
+  }
+  const list = async (): Promise<any[]> => {
+    const res = await app.fetch(new Request("http://deckterm.test/api/admin/sessions"));
+    expect(res.status).toBe(200);
+    return (await json(res)).sessions;
+  };
+
+  const sessions = await asRole("admin", list);
+  const ids = sessions.map((entry) => entry.id);
+  expect(ids.length).toBe(new Set(ids).size);
+  expect(ids).not.toContain("term_list_ended_b");
+  expect(sessions.find((entry) => entry.id === open)?.connected).toBe(true);
+  const lost = sessions.find((entry) => entry.id === "term_list_lost_b");
+  expect(lost).toEqual({
+    id: "term_list_lost_b",
+    userId: personB,
+    displayName: null,
+    email: null,
+    startedAt: Date.parse("2026-12-12T10:00:30.000Z"),
+    lastActivityAt: Date.parse("2026-12-12T10:00:00.000Z"),
+    agentName: "claude",
+    status: null,
+    running: false,
+    folder: allowedRoot.split("/").pop(),
+    attached: false,
+    connected: false,
+  });
+  expect(Object.keys(lost).sort()).toEqual(ALLOWED_ADMIN_SESSION_KEYS);
+  expect(JSON.stringify(sessions)).not.toContain(allowedRoot);
+
+  const refused = await asRole("member", () =>
+    Promise.resolve(app.fetch(new Request("http://deckterm.test/api/admin/sessions"))),
+  );
+  expect([refused.status, (await json(refused)).reason]).toEqual([403, "missing_role"]);
+
+  const ended = await asRole("admin", () => deleteTerminal(lost.id));
+  expect([ended.status, await json(ended)]).toEqual([200, { ok: true }]);
+  expect((await list()).map((entry) => entry.id)).not.toContain("term_list_lost_b");
 });
 
 test("doctor: the admin-see-and-end check reaches an administrator, never a member", async () => {

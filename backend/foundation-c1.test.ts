@@ -4,10 +4,12 @@ import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
   cancelTerminalSessionTermination,
+  countActiveSessionsByPerson,
   countActiveTerminalSessions,
   createInvitedUser,
   getFoundationUserById,
   getTerminalSession,
+  listActiveSessionIds,
   listActiveSharedSessionIds,
   listSessionIdsDueToClose,
   listSharedSessionsOfDisabledPeople,
@@ -444,6 +446,39 @@ test("foundation C1 ignores the legacy anonymous user when deciding bootstrap co
     ),
   ).toBe(true);
   state.db.close();
+});
+
+test("the active sessions are listed, the oldest first, and counted per person; ended ones and those of nobody count for no one", async () => {
+  const stateDir = await createTempDir(".deckterm-c1-active-state-");
+  const projectRoot = await createTempDir(".deckterm-c1-active-root-");
+  const { db } = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [projectRoot],
+    env: {},
+  });
+  expect(listActiveSessionIds(db)).toEqual([]);
+  expect(countActiveSessionsByPerson(db)).toEqual(new Map());
+  for (const [id, actorUserId, minute] of [
+    ["second", "user_a", "02"],
+    ["first", "user_b", "01"],
+    ["third", "user_a", "03"],
+    ["nobodys", null, "04"],
+    ["ended", "user_a", "00"],
+    ["only_ended", "user_c", "00"],
+  ] as const) {
+    recordTerminalSession(db, {
+      id,
+      actorUserId,
+      cwd: projectRoot,
+      status: "active",
+      now: new Date(`2026-05-13T10:${minute}:00Z`),
+    });
+  }
+  markTerminalSessionEnded(db, "ended");
+  markTerminalSessionEnded(db, "only_ended");
+  expect(listActiveSessionIds(db)).toEqual(["first", "second", "third", "nobodys"]);
+  expect(countActiveSessionsByPerson(db)).toEqual(new Map([["user_a", 2], ["user_b", 1]]));
+  db.close();
 });
 
 test("the sessions due to close are the active ones whose deadline has passed, the longest overdue first", async () => {

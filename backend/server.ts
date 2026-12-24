@@ -500,6 +500,7 @@ import {
   listTerminalSessionsForActor,
   listActiveLinkedViewIds,
   countActiveTerminalSessions,
+  listActiveSessionIds,
   listActiveSharedSessionIds,
   listSessionIdsDueToClose,
   listSharedSessionsOfDisabledPeople,
@@ -578,6 +579,7 @@ import {
   adminPolicyBootLine,
   countAdminPolicy,
   evaluateAdminPolicyCheck,
+  serializeRecordedSessionForAdmin,
   serializeSessionForAdmin,
   terminalEndedFrame,
   type AdminPolicyCounts,
@@ -13249,9 +13251,12 @@ export function createWebApp(
     return c.json({ users });
   });
 
-  // Admin see-and-end, slice 5: one row per live terminal, metadata only.
-  // Rows come from the allow-list serializer and fields already in memory;
-  // no runtime sync, pipe read or pane capture runs for this list.
+  // Admin see-and-end, slice 5: one row per running session, metadata only:
+  // the terminals in memory, then the sessions recorded as running that none
+  // of them belongs to (`connected` false), which End can end as well.
+  // Rows come from the allow-list serializer and fields already in memory or
+  // in the session's row; no runtime sync, pipe read, pane capture or question
+  // to tmux or the root helper runs for this list.
   app.get("/api/admin/sessions", async (c) => {
     const gate = await requireRole(c, ["owner", "admin"], "sessions.list");
     if (!gate.ok) return c.json(gate.body, gate.status as never);
@@ -13267,6 +13272,18 @@ export function createWebApp(
         attached: getTerminalSocketStats(term).activeConnectionCount > 0,
       });
     });
+    for (const id of listActiveSessionIds(state.db)) {
+      const recorded = terminals.has(id) ? null : getTerminalSession(state.db, id);
+      if (!recorded) continue;
+      sessions.push(
+        serializeRecordedSessionForAdmin(recorded, {
+          person: recorded.actorUserId
+            ? getFoundationUserById(state.db, recorded.actorUserId)
+            : null,
+          roots: state.roots,
+        }),
+      );
+    }
     return c.json({ sessions });
   });
 

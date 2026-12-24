@@ -2007,6 +2007,27 @@ export function cancelTerminalSessionTermination(
   ).run(isoDate(now), id);
 }
 
+/** Every active session, the oldest first. */
+export function listActiveSessionIds(db: Database): string[] {
+  const rows = db
+    .query("SELECT id FROM terminal_sessions WHERE status = 'active' ORDER BY created_at, id")
+    .all() as Array<{ id: string }>;
+  return rows.map((row) => row.id);
+}
+
+/** How many active sessions each person has. Someone with none is not in it,
+ *  and neither is a session of nobody. */
+export function countActiveSessionsByPerson(db: Database): Map<string, number> {
+  const rows = db
+    .query(
+      `SELECT actor_user_id AS person, COUNT(*) AS sessions FROM terminal_sessions
+       WHERE status = 'active' AND actor_user_id IS NOT NULL
+       GROUP BY actor_user_id`,
+    )
+    .all() as Array<{ person: string; sessions: number }>;
+  return new Map(rows.map((row) => [row.person, row.sessions]));
+}
+
 /** The active sessions whose close deadline has passed, the longest overdue
  *  first. */
 export function listSessionIdsDueToClose(

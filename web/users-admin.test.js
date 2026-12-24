@@ -1642,3 +1642,28 @@ test("End says when the session is still open in another view, and otherwise tha
     },
   ]);
 });
+
+test("a running session with no terminal shows as Not connected, with End as its only action", () => {
+  const lost = { ...memberSession, status: null, agentName: null, attached: false, connected: false };
+  const [row] = buildSessionRows([lost], { currentUserId: "owner-1", now: NOW });
+  expect(row.status).toBe("Not connected");
+  expect(row.actions.map((a) => a.kind)).toEqual(["end"]);
+
+  const statusOf = (session) => {
+    const section = renderSessionsSection(
+      fakeDocument(),
+      buildSessionRows([session], { currentUserId: "owner-1", now: NOW }),
+    );
+    const buttons = section.all().filter((n) => n.tagName === "BUTTON" && n.dataset.sessionId);
+    expect(buttons.map((b) => [b.textContent, b.dataset.sessionAction])).toEqual([["End", "end"]]);
+    return section.all().find((n) => n.dataset?.label === "Status");
+  };
+  const cell = statusOf(lost);
+  expect(cell.textContent).toBe("Not connected");
+  // The quiet badge the list already has for an idle agent.
+  expect(cell.children[0].className).toBe("users-admin-badge users-admin-session-status idle");
+  // A connected one, and one of a server that does not say, show their state.
+  expect(statusOf({ ...memberSession, connected: true }).textContent).toBe("Needs you");
+  expect(statusOf(memberSession).textContent).toBe("Needs you");
+  expect(statusOf({ ...memberSession, status: null, connected: true }).textContent).toBe("—");
+});
