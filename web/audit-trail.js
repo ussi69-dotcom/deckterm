@@ -123,6 +123,26 @@
     team_requires_isolation: "Needs per-user isolation",
     legacy_path_resolution: "Path checked",
     editor_save: "Saved in the editor",
+    session_stop_failed: "The session may still run",
+  });
+
+  // Why a session could not be ended (the `detail` of such a row), as the
+  // second half of a sentence.
+  const STOP_FAILURE_CAUSES = Object.freeze({
+    no_answer: "the stop got no answer in time",
+    still_running: "the session is still running",
+    unknown: "whether the session still runs could not be told",
+    account_unavailable: "it runs as a Unix account that is not the person's linked account now",
+    process_remains: "its program did not exit",
+    revocation_unproven: "the stop of everything the person ran is not proven yet",
+    end_not_recorded: "the session was stopped, but that could not be recorded",
+  });
+
+  // The timers that end sessions by themselves (the `by` of such a row).
+  const END_TIMERS = Object.freeze({
+    "close-later": "the timer for closed tabs",
+    cleanup: "the timer for idle terminals",
+    reaper: "the timer for terminals nobody is connected to",
   });
 
   // Suggestions for the action filter; a value ending in "." matches every
@@ -218,6 +238,36 @@
     return typeof value === "string" ? value : value == null ? "" : String(value);
   }
 
+  // A session that could not be ended, as a sentence with the cause from the
+  // row's data. Null for every other row, and for one that names no cause:
+  // those show the short words of their reason.
+  function describeFailedEnd(row, action, reason) {
+    const data = row.data && typeof row.data === "object" ? row.data : {};
+    const detail = typeof data.detail === "string" ? data.detail : "";
+    if (!detail) return null;
+    const cause = Object.hasOwn(STOP_FAILURE_CAUSES, detail) ? STOP_FAILURE_CAUSES[detail] : detail;
+    if (action === "terminal.revoked" && reason === "session_stop_failed") {
+      return `The person's access was taken away, but this session may still run: ${cause}.`;
+    }
+    if (action !== "terminal.end" || reason !== "change_failed") return null;
+    if (data.by) {
+      const by = text(data.by);
+      const timer = Object.hasOwn(END_TIMERS, by) ? END_TIMERS[by] : "a timer";
+      return `The end by ${timer} failed: ${cause}.`;
+    }
+    const owner = text(data.sessionOwnerId);
+    // Their own session: the row's person is already named.
+    const whose = owner && owner !== text(row.actorId) ? ` It is a session of ${owner}.` : "";
+    return `The end failed: ${cause}.${whose}`;
+  }
+
+  function describeAction(action, reason) {
+    if (action === "terminal.revoked" && reason === "session_stop_failed") {
+      return "Terminal not ended by a revoke";
+    }
+    return Object.hasOwn(ACTION_LABELS, action) ? ACTION_LABELS[action] : action;
+  }
+
   // Rows from GET /api/audit -> what the table shows. Pure. Reads only the
   // fields it names; every one is shown as text.
   function buildAuditRows(rows, { formatTime = defaultFormatTime } = {}) {
@@ -240,7 +290,7 @@
           who: actorName || actorId || "No signed-in person",
           // The id under the name, unless the name is the id itself.
           whoId: actorName && actorId && actorName !== actorId ? actorId : "",
-          what: Object.hasOwn(ACTION_LABELS, action) ? ACTION_LABELS[action] : action,
+          what: describeAction(action, reason),
           actionCode: action,
           onWhat: [
             Object.hasOwn(RESOURCE_LABELS, resourceType)
@@ -252,7 +302,9 @@
             .join(" "),
           result: allowed ? "Allowed" : row.decision === "deny" ? "Refused" : text(row.decision),
           resultKind: allowed ? "allow" : "deny",
-          why: Object.hasOwn(REASON_LABELS, reason) ? REASON_LABELS[reason] : reason,
+          why:
+            describeFailedEnd(row, action, reason) ??
+            (Object.hasOwn(REASON_LABELS, reason) ? REASON_LABELS[reason] : reason),
           reasonCode: reason,
         };
       });
