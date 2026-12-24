@@ -1959,3 +1959,29 @@ test("isolation off: a terminal of a person who was disabled while it started is
     expect(status(id)).toBe("ended");
   });
 });
+
+test("isolation off: a brokered session left from a time with isolation stays as it is and is not counted; one of the server's own that is kept is", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  killCalls.length = 0;
+  const person = admin("leftover-sub");
+  recordedRow("term_leftover", person, 61197);
+  const revocation = async () => (await (await disable(person)).json()).revocation;
+  await withQuickStops(async () => {
+    expect(await revocation()).toEqual({ stopped: true, keptSessions: 0, retry: "automatic" });
+
+    setUserDisabled(db, { userId: person, disabled: false });
+    const { status: created, body, program } = await openStubbornTerminal("leftover-sub");
+    expect(created).toBe(200);
+    expect(await revocation()).toEqual({ stopped: false, keptSessions: 1, retry: "automatic" });
+    expect(status(body.id)).toBe("active");
+
+    program.yields = true;
+    expect(await revocation()).toEqual({ stopped: true, keptSessions: 0, retry: "automatic" });
+    expect(status(body.id)).toBe("ended");
+  });
+  expect([status("term_leftover"), revokedRows("term_leftover"), killCalls]).toEqual([
+    "active",
+    [],
+    [],
+  ]);
+});

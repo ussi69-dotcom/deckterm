@@ -10388,6 +10388,7 @@ async function revokeUserSessions(
     logFailure("os-mapping", `the time-limit hook failed for ${userId}`, err);
   }
   let stops: RevocationStops;
+  let keptSessions: number;
   if (isolation) {
     await killOwnedTerminalsFor(state, userId, reason);
     closeAllSocketsFor(state, userId, reason);
@@ -10401,17 +10402,21 @@ async function revokeUserSessions(
       memoryUnits,
       createsSettled,
     );
+    keptSessions = countActiveTerminalSessions(state.db, userId);
   } else {
     stops = await endRecordedSharedSessionsFor(state, userId, reason);
+    // A brokered one left from a time with isolation is not counted: nothing
+    // ends it in this mode, neither this request nor the timer.
+    keptSessions = listActiveSharedSessionIds(state.db, userId).length;
   }
-  return { ...stops, keptSessions: countActiveTerminalSessions(state.db, userId) };
+  return { ...stops, keptSessions };
 }
 
 /** What a revocation achieved. `stopped`: every stop it asked for was proven
  *  (under isolation the broker answers 0 only on proof). `recordFailures`:
  *  rows that could not be marked ended, or audit rows that could not be
  *  written. `keptSessions`: the person's sessions that are still recorded
- *  active after it. */
+ *  active after it, of those that a revocation ends in this mode. */
 type RevocationOutcome = RevocationStops & { keptSessions: number };
 type RevocationStops = { stopped: boolean; recordFailures: number };
 
