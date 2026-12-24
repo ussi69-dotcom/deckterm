@@ -1218,8 +1218,9 @@ test("the room for what stays on top belongs to what is scrolled to, never to th
   for (const property of ["scroll-padding", "scroll-padding-top", "scroll-padding-block", "scroll-padding-block-start"]) {
     expect(resolve(".host-monitor-view", property, () => true)).toBeUndefined();
   }
-  // The controls of the content are not left under it; the sentences are a part of it.
-  for (const control of ["button", "[tabindex]:not(.host-monitor-look-list)"]) {
+  // The controls of the content are not left under it, the sentences of what needs a look among them:
+  // they are a part of the content now, on a tab of their own.
+  for (const control of ["button", "[tabindex]"]) {
     expect(resolve(`.host-monitor-content ${control}`, "scroll-margin-top", () => true)).toBe("var(--host-monitor-top, 96px)");
   }
   const margins = rules.filter(({ decls }) => Object.keys(decls).some((name) => name.startsWith("scroll-margin")));
@@ -1258,16 +1259,16 @@ test("the cards and the holders: a jump to them ends as at a panel, with the sam
   expect(room).toBe("calc(var(--host-monitor-top, 96px) + var(--space-3))");
   // What takes the focus and is no part to jump to has the bare height.
   expect(roomAbove([".host-monitor-holder", "[tabindex]"])).toBe("var(--host-monitor-top, 96px)");
-  expect(roomAbove([".host-monitor-look-list", "[tabindex]"])).toBeUndefined();
+  expect(roomAbove([".host-monitor-look-list", "[tabindex]"])).toBe("var(--host-monitor-top, 96px)");
   for (const part of [".host-monitor-tiles", ".host-monitor-holders"]) {
     expect({ part, room: roomAbove([part, "[tabindex]"]) }).toEqual({ part, room });
     expect(resolve(`${part}.is-called`, "outline")).toBe(resolve(".host-monitor-panel.is-called", "outline"));
   }
 });
 
-test("the server's health: a jump ends as at every panel, and its sentence on top scrolls nothing", () => {
+test("the server's health: a jump ends as at every panel, and a sentence that leads to it is not left under what stays on top", () => {
   expect(roomAbove([".host-monitor-panel", '[data-series="host.health"]', "[tabindex]"])).toBe(roomAbove([".host-monitor-panel"]));
-  expect(roomAbove(["button", ".host-monitor-look-open"])).toBe("0");
+  expect(roomAbove(["button", ".host-monitor-look-open"])).toBe("var(--host-monitor-top, 96px)");
   const narrow = containerRules("host-monitor").filter(({ maxWidth }) => maxWidth === 719);
   const at = (selector, prop) => narrow.filter((rule) => rule.selectors.includes(selector) && prop in rule.decls).at(-1)?.decls[prop];
   expect(at(".host-monitor-look-open", "min-height")).toBe("44px");

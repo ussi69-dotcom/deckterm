@@ -4341,13 +4341,13 @@ body.touch-input-mode .xterm .composition-view.active {
 /* ===== end MONITOR SURFACE ===== */
 
 /* ===== HOST MONITOR: the Monitor's view (web/host-monitor-view.js) =====
-   One scrolling view that fills the element it is given. Its own width decides
-   the layout (container queries), so the same rules hold in a window, docked
-   and on a phone. From wide to narrow: server panels beside the cards' panels
-   and those of the disks and the network in a row below both from 1280 px, the
-   server's health and who uses it always over the whole width below all of them, two
-   columns of tiles below 900 px, one column of charts below 720 px. Colour says
-   which card (--chart-gpu-N), never how loaded it is. */
+   One scrolling view that fills the element it is given: a bar that stays on top,
+   with the line of how things are, the tabs and the shown tab's controls, and below
+   it the panel of that tab. The view's own width decides the layout (container
+   queries), so the same rules hold in a window, docked and on a phone. From wide to
+   narrow: the tabs and the controls in one row from 1280 px, two columns of tiles
+   below 900 px, one column of charts below 720 px. Colour says which card
+   (--chart-gpu-N), never how loaded it is. */
 .host-monitor-view {
   container: host-monitor / inline-size;
   position: relative;
@@ -4374,7 +4374,8 @@ body.touch-input-mode .xterm .composition-view.active {
   text-align: center;
 }
 
-/* The bar on top: the state and the quiet switch, then what the charts show. */
+/* The bar on top: the line, the question of the quiet switch, the tabs and what the
+   charts show. */
 .host-monitor-bar {
   position: sticky;
   top: 0;
@@ -4388,13 +4389,114 @@ body.touch-input-mode .xterm .composition-view.active {
   border-bottom: 1px solid var(--border);
 }
 
+/* How things are, in one row: the collection, who has the cards, what needs a look. A
+   long part is cut (its title has all of it); the state wraps instead. */
+.host-monitor-line {
+  display: flex;
+  flex: 1 0 100%;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+
+.host-monitor-line-cards,
+.host-monitor-line-look,
+.host-monitor-line-more {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 28px;
+  margin: 0;
+  padding: 0 10px;
+  overflow: hidden;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.host-monitor-line-look {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-line-look[data-clear="true"] {
+  color: var(--secondary);
+  font-weight: inherit;
+}
+
+.host-monitor-line-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.host-monitor-line-more {
+  flex: 0 0 auto;
+}
+
+:is(.host-monitor-line-cards, .host-monitor-line-look, .host-monitor-line-more):hover {
+  background: var(--surface-3);
+}
+
+/* The tabs: one row, which alone scrolls sideways where it does not fit. The chosen
+   one has a line under it and strong text, so that no colour is needed to find it. */
+.host-monitor-tabs {
+  display: flex;
+  flex: 0 1 auto;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  overflow: auto hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.host-monitor-tab {
+  flex: 0 0 auto;
+  height: 28px;
+  margin: 0;
+  padding: 0 10px;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
+  font: inherit;
+  font-size: var(--type-small-size);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.host-monitor-tab:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.host-monitor-tab[aria-selected="true"] {
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  box-shadow: inset 0 -2px 0 var(--text);
+  color: var(--text);
+  font-weight: var(--weight-strong);
+}
+
+/* Inside: the row cuts what stands out of it. */
+.host-monitor-view .host-monitor-tab:focus-visible {
+  outline-offset: -2px;
+}
+
 .host-monitor-status {
   display: flex;
-  flex: 1 1 0;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   align-items: center;
   gap: 2px var(--space-2);
   min-width: 0;
+  max-width: 40%;
   min-height: 28px;
   font-size: var(--type-small-size);
 }
@@ -4597,23 +4699,35 @@ body.touch-input-mode .xterm .composition-view.active {
   display: flex;
   flex: 1 0 auto;
   flex-direction: column;
-  gap: var(--space-2);
   padding: var(--space-3);
 }
 
+/* The parts of one tab below each other. */
+.host-monitor-tabpanel {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* Why a tab has nothing to show. */
+.host-monitor-empty {
+  margin: 0;
+  padding: var(--space-6);
+  color: var(--muted);
+  text-align: center;
+}
+
 /* A control that the keyboard reaches is not left under what stays on top. Not a
-   padding of the view: a focus in the bar or in the line, which are always in
-   sight, would then scroll the content. */
+   padding of the view: a focus in the bar, which is always in sight, would then
+   scroll the content. */
 .host-monitor-content button,
-.host-monitor-content [tabindex]:not(.host-monitor-look-list) {
+.host-monitor-content [tabindex] {
   scroll-margin-top: var(--host-monitor-top, 96px);
 }
 
-.host-monitor-content .host-monitor-look-open {
-  scroll-margin-top: 0;
-}
-
-/* What needs a look: one line on top, then a sentence per thing. Neutral text with
+/* What needs a look, all of it: how much, then a sentence per thing. Neutral text with
    a sign, as every warning here; the words say it. */
 .host-monitor-look {
   display: flex;
@@ -4628,16 +4742,6 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .host-monitor-look[data-clear="true"] {
   color: var(--secondary);
-}
-
-/* While something does, the line stays in sight below the bar, at most a third of
-   the view high. The view measures both heights; the pixel closes the seam that
-   rounding can leave. */
-.host-monitor-look[data-clear="false"] {
-  position: sticky;
-  top: calc(var(--host-monitor-bar, 48px) - 1px);
-  z-index: 1;
-  max-height: calc(var(--host-monitor-height, 100vh) / 3);
 }
 
 .host-monitor-look-line {
@@ -4657,9 +4761,6 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .host-monitor-look-list {
-  flex: 0 1 auto;
-  min-height: 0;
-  overflow-y: auto;
   margin: 4px 0 0;
   padding: 0 0 0 20px;
   list-style: none;
@@ -4852,7 +4953,6 @@ body.touch-input-mode .xterm .composition-view.active {
   opacity: 0.6;
 }
 
-.host-monitor-charts,
 .host-monitor-server {
   display: flex;
   flex: 1 0 auto;
@@ -5104,20 +5204,17 @@ body.touch-input-mode .xterm .composition-view.active {
   display: inline;
 }
 
-/* The engines' panel stands alone in its row, and its lines have long names. */
-.host-monitor-panel[data-series="engines.out"] {
-  grid-column: 1 / -1;
-}
-
+/* The engines' panel stands alone below the holders, and its lines have long names. */
 .host-monitor-panel[data-series="engines.out"] .host-monitor-legend {
   grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
 }
 
-/* The energy of the range: a bar per hour or day over the whole width. A bar with
+/* The energy of the range: a bar per hour or day over the whole width, below all of the
+   server's own parts. A bar with
    an open, dashed top and stripes is a least figure, also when that is zero; a "?"
    on the ground line is a time nobody knows of. */
 .host-monitor-panel[data-series="gpus.energy"] {
-  grid-column: 1 / -1;
+  flex: 0 0 auto;
 }
 
 .host-monitor-panel[data-series="gpus.energy"] .host-monitor-legend {
@@ -5258,29 +5355,16 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 @container host-monitor (min-width: 1280px) {
-  .host-monitor-status {
-    order: 1;
-    flex: 0 1 auto;
-  }
-
+  /* Beside the tabs. */
   .host-monitor-controls {
-    order: 2;
     flex: 1 1 0;
   }
 
-  .host-monitor-quiet {
-    order: 3;
-  }
-
-  .host-monitor-confirm {
-    order: 4;
-  }
-
   .host-monitor-content {
-    gap: var(--space-3);
     padding: var(--space-4);
   }
 
+  .host-monitor-tabpanel,
   .host-monitor-tiles,
   .host-monitor-gpu-panels,
   .host-monitor-server,
@@ -5289,45 +5373,9 @@ body.touch-input-mode .xterm .composition-view.active {
     gap: var(--space-3);
   }
 
-  .host-monitor-charts {
-    display: grid;
-    grid-template-columns: minmax(0, 13fr) minmax(0, 5fr);
-    gap: var(--space-3);
-  }
-
-  .host-monitor-server-row {
-    display: none;
-  }
-
-  .host-monitor-server-panels {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  /* Six panels in one column would be twice as high as the cards' panels: the
-     second three stand below both, so the section itself draws no box. */
-  .host-monitor-view:not([data-cards="none"], [data-enlarged="true"]) .host-monitor-server {
-    display: contents;
-  }
-
-  .host-monitor-extra-panels {
-    grid-column: 1 / -1;
-  }
-
+  /* The tiles and the four charts of the cards in one window. */
   .host-monitor-chart-frame {
-    height: 104px;
-  }
-
-  .host-monitor-view[data-cards="none"] .host-monitor-charts,
-  .host-monitor-view[data-enlarged="true"] .host-monitor-charts {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .host-monitor-view[data-cards="none"] .host-monitor-server-panels {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .host-monitor-view[data-enlarged="true"] .host-monitor-server-panels {
-    grid-template-columns: minmax(0, 1fr);
+    height: 136px;
   }
 }
 
@@ -5375,6 +5423,38 @@ body.touch-input-mode .xterm .composition-view.active {
 
   .host-monitor-server-row {
     column-gap: 14px;
+  }
+
+  /* The line in two rows: the state with its switch, then the two ways in. */
+  .host-monitor-line {
+    flex-wrap: wrap;
+  }
+
+  .host-monitor-status {
+    flex: 1 1 0;
+    max-width: none;
+  }
+
+  .host-monitor-line-cards,
+  .host-monitor-line-look {
+    flex: 1 1 0;
+  }
+
+  /* Closes the first row, whatever is in the second, and takes back its own gap. */
+  .host-monitor-line::before {
+    order: 1;
+    flex: 0 0 100%;
+    margin-top: calc(-1 * var(--space-2));
+    content: "";
+  }
+
+  :is(.host-monitor-line-cards, .host-monitor-line-look, .host-monitor-line-more) {
+    order: 2;
+    height: 44px;
+  }
+
+  .host-monitor-tab {
+    height: 44px;
   }
 
   /* The switch opens under the button that names it. */
@@ -6941,6 +7021,205 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 }
 /* ===== end HOST MONITOR events ===== */
+
+/* ===== HOST MONITOR: the first tab (web/host-monitor-view.js) =====
+   Four sections of compact rows on one screen, each row a button to the tab that has
+   more: the cards over the whole width, the runs and what needs a look beside each
+   other, the server in one line. Below 900 px all of them below each other, and below
+   720 px a card's figures in two columns under its name. */
+.host-monitor-tabpanel[data-tab="overview"]:not([hidden]) {
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+
+.host-monitor-overview-cards,
+.host-monitor-overview-running,
+.host-monitor-overview-look,
+.host-monitor-overview-server {
+  min-width: 0;
+  padding: 6px 0 var(--space-1);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-overview-cards,
+.host-monitor-overview-server,
+.host-monitor-tabpanel[data-tab="overview"] > .host-monitor-empty {
+  grid-column: 1 / -1;
+}
+
+/* Alone in its row on a server without cards. */
+.host-monitor-overview-running[hidden] + .host-monitor-overview-look {
+  grid-column: 1 / -1;
+}
+
+.host-monitor-overview-title {
+  margin: 0;
+  padding: 0 var(--space-3) var(--space-1);
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-overview-none {
+  margin: 0;
+  padding: 5px var(--space-3);
+  color: var(--secondary);
+}
+
+:is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all) {
+  display: flex;
+  gap: 2px var(--space-3);
+  align-items: baseline;
+  width: 100%;
+  min-height: 28px;
+  margin: 0;
+  padding: 5px var(--space-3);
+  background: transparent;
+  border: 0;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+:is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all):hover {
+  background: var(--surface-3);
+}
+
+.host-monitor-view :is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all):focus-visible {
+  outline-offset: -2px;
+}
+
+/* The same tracks in every row, so that the figures line up. */
+.host-monitor-overview-card {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 3fr) 80px 160px 144px 80px minmax(0, 4fr);
+}
+
+.host-monitor-overview-name {
+  display: flex;
+  gap: 5px;
+  align-items: baseline;
+  font-weight: var(--weight-strong);
+}
+
+:is(.host-monitor-overview-model, .host-monitor-overview-holder, .host-monitor-overview-run-model) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:is(.host-monitor-overview-model, .host-monitor-overview-run-model, .host-monitor-overview-label) {
+  color: var(--muted);
+}
+
+.host-monitor-overview-label {
+  margin-right: 5px;
+}
+
+:is(.host-monitor-overview-busy, .host-monitor-overview-memory, .host-monitor-overview-power, .host-monitor-overview-temp) {
+  white-space: nowrap;
+}
+
+.host-monitor-overview-note {
+  grid-column: 2 / -1;
+  color: var(--muted);
+}
+
+/* Old figures step back here as in the tiles. */
+.host-monitor-view[data-state="stale"] :is(.host-monitor-overview-value, .host-monitor-overview-holder) {
+  opacity: 0.6;
+}
+
+.host-monitor-overview-run {
+  flex-wrap: wrap;
+}
+
+.host-monitor-overview-run-who {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-overview-run[data-state="ended"] .host-monitor-overview-run-who {
+  font-weight: inherit;
+}
+
+.host-monitor-overview-run-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-2);
+}
+
+.host-monitor-overview-run-card {
+  display: inline-flex;
+  gap: 4px;
+  align-items: baseline;
+  white-space: nowrap;
+}
+
+:is(.host-monitor-overview-run-since, .host-monitor-overview-run-lasted) {
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+:is(.host-monitor-overview-concern, .host-monitor-overview-server-line) {
+  gap: 6px;
+}
+
+.host-monitor-overview-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-overview-server[data-state="look"] .host-monitor-overview-text {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-overview-server .host-monitor-look-mark:empty {
+  display: none;
+}
+
+:is(.host-monitor-overview-more-runs, .host-monitor-overview-all) {
+  color: var(--secondary);
+}
+
+@container host-monitor (max-width: 899px) {
+  .host-monitor-tabpanel[data-tab="overview"]:not([hidden]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* The holder below the figures. */
+  .host-monitor-overview-card {
+    grid-template-columns: 72px minmax(0, 1fr) 80px 150px 136px 80px;
+  }
+
+  .host-monitor-overview-holder {
+    grid-column: 2 / -1;
+  }
+}
+
+@container host-monitor (max-width: 719px) {
+  :is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all) {
+    min-height: 44px;
+    font-size: var(--type-small-size);
+  }
+
+  :is(.host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all) {
+    align-items: center;
+  }
+
+  .host-monitor-overview-card {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  :is(.host-monitor-overview-holder, .host-monitor-overview-note) {
+    grid-column: 1 / -1;
+  }
+}
+/* ===== end HOST MONITOR overview ===== */
 
 .status-dot {
   font-size: var(--type-caption-size);

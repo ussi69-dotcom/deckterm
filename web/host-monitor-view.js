@@ -19,6 +19,12 @@
 // range is asked for by itself (docs/plans/2026-12-23-host-monitor-energy-design.md).
 // The runs of one configuration are compared with what the runs' answer says
 // (docs/plans/2026-12-23-host-monitor-compare-design.md): nothing more is asked for.
+//
+// A line on top and six tabs (docs/plans/2026-12-24-host-monitor-tabs-design.md): every
+// part is built once and stands on the panel of its tab, and the panels of the other tabs
+// are hidden. Beside the summary only what the shown tab needs is asked for. Which tabs
+// there are, where a part lives and the words of the line and of the first tab come from
+// web/host-monitor-tabs.js and web/host-monitor-overview.js.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported object below.
@@ -39,6 +45,9 @@
   // How many earlier runs the table shows, and how many each press adds.
   const RUN_ROWS = 10;
   const EVENT_ROWS = 10;
+  // The tabs with something that follows the choice of cards: the lanes of the band, the
+  // charts and tiles, and the energy.
+  const MODE_TABS = ["measuring", "cards", "server"];
   // The room left beside a row or a part that is scrolled to; for a part it is the
   // style sheet's scroll-margin.
   const REVEAL_MARGIN_PX = 12;
@@ -192,6 +201,16 @@
     return typeof require !== "undefined" ? require("./host-monitor-data") : null;
   }
 
+  function resolveTabs() {
+    if (typeof window !== "undefined" && window.HostMonitorTabs) return window.HostMonitorTabs;
+    return typeof require !== "undefined" ? require("./host-monitor-tabs") : null;
+  }
+
+  function resolveOverview() {
+    if (typeof window !== "undefined" && window.HostMonitorOverview) return window.HostMonitorOverview;
+    return typeof require !== "undefined" ? require("./host-monitor-overview") : null;
+  }
+
   function drawIcons(root) {
     if (typeof window !== "undefined") window.lucide?.createIcons?.({ root });
   }
@@ -256,6 +275,8 @@
   }) {
     const doc = root.ownerDocument;
     const data = resolveData();
+    const tabs = resolveTabs();
+    const { HEADINGS, overview } = resolveOverview();
     const summaryRequest = createRequest();
     const historyRequest = createRequest();
     const runsRequest = createRequest();
@@ -267,6 +288,8 @@
     let ui = null;
     // The one line that is left when there is nothing to show for good.
     let ended = null;
+    // The shown tab. It stays the chosen one until the page is loaded anew.
+    let tab = "overview";
     // This server does not tell the runs; that stays so until the page is loaded anew.
     let noRuns = fetchRuns === null;
     // The same for what happened.
@@ -332,6 +355,8 @@
     let summariesTaken;
     let listedSince;
     let runsAskedAfter;
+    // Who held the cards when they were asked for.
+    let runsAskedOf;
     // The run under the pointer and the one with the focus, by key, or null.
     let hoveredRun;
     let focusedRun;
@@ -400,11 +425,12 @@
       energyFailed = false;
       energyAskedAtMs = -Infinity;
       energyAsked = null;
-      eventsOpen = false;
+      eventsOpen = true;
       eventRowsShown = EVENT_ROWS;
       summariesTaken = 0;
       listedSince = new Map();
       runsAskedAfter = 0;
+      runsAskedOf = "";
       hoveredRun = null;
       focusedRun = null;
       runStop = null;
@@ -436,6 +462,11 @@
     const intervalMs = () => summary?.intervalMs || DEFAULT_INTERVAL_MS;
     const cards = () => [...seen.keys()].sort((a, b) => a - b);
     const groupsPanel = () => data.GROUP_PANELS[groupChoice];
+    // The tabs there are now, what the shown one asks for, and whether a part is on it.
+    const offered = () => tabs.tabsFor(summary, { tellsRuns: !noRuns });
+    const asks = () => tabs.asksOf(tab);
+    const isHere = (series) => tabs.tabOf(series) === tab;
+    const panelsHere = () => [...ui.panels.values()].filter(({ panel }) => isHere(panel.series));
     const keysNow = () =>
       data.keysFor({
         mode,
@@ -445,10 +476,12 @@
         volumes,
         groups: summary?.groups ? { panel: groupsPanel(), families } : null,
       });
+    // Those of the shown tab's panels: only they are asked for.
+    const keysHere = () => Object.entries(keysNow()).flatMap(([series, keys]) => (isHere(series) ? keys : []));
     // The lines that a later summary may bring.
     const laterLines = () => {
       const keys = keysNow();
-      return [groupsPanel(), ...data.HEALTH_PANELS].flatMap(({ series }) => keys[series] ?? []);
+      return [groupsPanel(), ...data.HEALTH_PANELS].flatMap(({ series }) => (isHere(series) && keys[series]) || []);
     };
     // Is there one that the last request did not have?
     const newLaterLines = () => laterLinesAsked !== null && laterLines().some((key) => !laterLinesAsked.includes(key));
@@ -486,12 +519,13 @@
         if (live) seen.set(gpu.index, { gpu, atMs: next.atMs });
         else seen.set(gpu.index, { gpu, atMs: seen.get(gpu.index)?.atMs ?? null });
       }
+      offerTabs();
       // Somebody else switched it: the question has no object any more.
       if (Boolean(next.quiet) === ui.askedQuiet) ui.confirm.hidden = true;
       readsEngines = data.readsEngines(next, readsEngines);
       extras = data.extraPanels(next);
       volumes = next.volumes?.list ?? volumes;
-      placePanel(data.ENGINE_PANEL, readsEngines, ui.gpuPanels, "gpus.power");
+      placePanel(data.ENGINE_PANEL, readsEngines, ui.enginePanels);
       for (const panel of data.EXTRA_PANELS) placePanel(panel, extras.includes(panel), ui.extraPanels, "host.load");
       families = next.groups?.recorded.map(({ family }) => family) ?? families;
       placePanel(groupsPanel(), Boolean(next.groups), ui.server, "host.load", buildGroups);
@@ -499,12 +533,13 @@
       if (seen.size !== before) drawModes();
       drawReading();
       drawHistory();
-      // The list must not say "still" of what is over: it is asked again at once.
-      const behind = eventsRangeS === rangeS && data.eventsBehind(events, next);
-      if (behind && !noEvents && !eventsRequest.busy()) void askEvents();
+      if (runsBehind()) void askRuns();
+      if (eventsBehind()) void askEvents();
       if (calledSeries !== null) focusSeries(calledSeries);
       return seen.size !== before;
     }
+
+    const holderIds = () => (summary?.holders?.list ?? []).map(({ id }) => id).sort().join();
 
     // A list that is not known lists nobody.
     function noteHolders() {
@@ -512,6 +547,20 @@
       listedSince = new Map(list.map(({ id }) => [id, listedSince.get(id) ?? summariesTaken]));
     }
 
+    // The first tab tells of the present: when somebody came or went, a long range does
+    // not wait for its next turn.
+    function runsBehind() {
+      return tab === "overview" && runs !== null && runsAskedOf !== holderIds() && runsDue();
+    }
+
+    // The list must not say "still" of what is over: it is asked again at once.
+    function eventsBehind() {
+      if (noEvents || !asks().events || eventsRequest.busy()) return false;
+      return eventsRangeS === rangeS && data.eventsBehind(events, summary);
+    }
+
+    // Asks for what the shown tab has over the range: a tab without charts keeps the
+    // same pace, and asks for the rest only.
     async function askHistory() {
       historyTurn += 1;
       const turn = historyTurn;
@@ -523,14 +572,18 @@
       laterLinesAsked = null;
       if (eventsDue()) void askEvents();
       if (energyDue()) void askEnergy();
-      if (runsDue()) {
-        const asking = askRuns();
+      const askingRuns = runsDue() ? askRuns() : null;
+      if (!asks().history) {
+        leaveHistory();
+        return;
+      }
+      if (askingRuns) {
         // The runs of a new range name the engines that are gone by now: with
         // them known first, one request brings the lines of all.
-        if (readsEngines && runsRangeS !== rangeS) {
+        if (readsEngines && isHere(data.ENGINE_PANEL.series) && runsRangeS !== rangeS) {
           historyRequest.drop();
           drawWaiting();
-          await asking;
+          await askingRuns;
           if (!ui || turn !== historyTurn) return;
           if (isHidden()) {
             historyAskedAtMs = -Infinity;
@@ -539,7 +592,11 @@
         }
       }
       const askedRangeS = rangeS;
-      const askedKeys = Object.values(keysNow()).flat();
+      const askedKeys = keysHere();
+      if (askedKeys.length === 0) {
+        answerNothing();
+        return;
+      }
       laterLinesAsked = laterLines();
       const asking = historyRequest.send((signal) =>
         data.chunk(askedKeys).map((keys) => fetchHistory(keys, askedRangeS, { signal })),
@@ -570,7 +627,7 @@
 
     // For another range at once; for the same one not faster than it changes.
     function runsDue() {
-      if (noRuns || cards().length === 0) return false;
+      if (noRuns || !asks().runs || cards().length === 0) return false;
       if (runsAskedRangeS !== rangeS) return true;
       return !runsRequest.busy() && now() - runsAskedAtMs >= RUNS_EVERY_MS - TIMER_SLACK_MS;
     }
@@ -580,12 +637,13 @@
       runsAskedAtMs = now();
       runsAskedRangeS = askedRangeS;
       const askedAfter = summariesTaken;
+      runsAskedOf = holderIds();
       const answers = await runsRequest.send((signal) => [fetchRuns(askedRangeS, { signal })]);
       if (!answers || !ui) return;
       if (refused(answers)) return finish(REFUSED_TEXT);
       const [{ ok, status, body }] = answers;
       noRuns = status === 404;
-      if (noRuns) leaveRuns();
+      if (noRuns) offerTabs();
       const failed = !ok || !Array.isArray(body?.runs);
       runsFailedRangeS = failed ? askedRangeS : null;
       if (!failed) {
@@ -600,7 +658,7 @@
 
     // By the same rules as the runs, also on a server without cards.
     function eventsDue() {
-      if (noEvents) return false;
+      if (noEvents || !asks().events) return false;
       if (eventsAskedRangeS !== rangeS) return true;
       return !eventsRequest.busy() && now() - eventsAskedAtMs >= EVENTS_EVERY_MS - TIMER_SLACK_MS;
     }
@@ -632,7 +690,7 @@
     // Only while its panel is in view: another question at once, the same one with
     // the points of a short range, and every 30 seconds for one with bars.
     function energyDue() {
-      if (noEnergy || summary === null || isHidden() || cards().length === 0 || enlarged !== null) return false;
+      if (noEnergy || !asks().energy || summary === null || isHidden() || cards().length === 0 || enlarged !== null) return false;
       if (energyAsked !== energyQuestion()) return true;
       const hasBars = data.barSpan(rangeS) !== null;
       const { refreshMs } = data.tierFor(rangeS, intervalMs());
@@ -708,11 +766,34 @@
       }, runsHoldForMs() + 1);
     }
 
+    // The chosen range's two ends, without a line.
+    function rangeEnds() {
+      const nowS = now() / 1000;
+      return { t: [nowS - rangeS, nowS], stepS: 0, series: [] };
+    }
+
+    // The shown tab has no chart: its parts get the ends of the range.
+    function leaveHistory() {
+      historyRequest.drop();
+      historyFailed = false;
+      historyKeys = [];
+      dropHistory();
+    }
+
+    // Its charts have no line to ask for, which is an answer.
+    function answerNothing() {
+      historyRequest.drop();
+      historyFailed = false;
+      historyKeys = [];
+      history = { ...rangeEnds(), stepS: data.tierFor(rangeS, intervalMs()).stepS };
+      historyRangeS = rangeS;
+      drawHistory();
+    }
+
     // The lines of another range must not stand under the one that is chosen
     // now: empty charts over its time take their place.
     function dropHistory() {
-      const nowS = now() / 1000;
-      history = { t: [nowS - rangeS, nowS], stepS: 0, series: [] };
+      history = rangeEnds();
       historyRangeS = null;
       startAxes();
       drawHistory();
@@ -951,8 +1032,8 @@
 
     // A panel that is there only while the server has figures for it: the
     // engines', those of data.EXTRA_PANELS and who uses the server. neighbour: the
-    // panel that takes the keyboard when this one goes with it.
-    function placePanel(panel, wanted, parent, neighbour, build = buildPanel) {
+    // panel on the same tab that takes the keyboard when this one goes with it.
+    function placePanel(panel, wanted, parent, neighbour = null, build = buildPanel) {
       const { series } = panel;
       const entry = ui.panels.get(series);
       if (wanted === Boolean(entry)) return;
@@ -968,17 +1049,13 @@
       entry.el.remove();
     }
 
-    // The cards' tiles and the holders are only hidden; the first chart there is gets
-    // the keyboard then.
-    function leaveCards(el) {
-      leavePlace(el, ui.view.dataset.cards === "none" ? "host.cpu" : "gpus.util");
-    }
-
     // What an element that goes for good takes with it: the enlarged chart in it, and
-    // the keyboard, which the panel of neighbour gets.
-    function leavePlace(el, neighbour) {
+    // the keyboard, which the panel of neighbour gets, or the chosen range without one.
+    function leavePlace(el, neighbour = null) {
       if (enlarged !== null && el.contains(ui.panels.get(enlarged).el)) setEnlarged(null, { focus: false });
-      if (el.contains(doc.activeElement)) ui.panels.get(neighbour).enlarge.focus({ preventScroll: true });
+      if (!el.contains(doc.activeElement)) return;
+      if (neighbour === null) focusRange();
+      else ui.panels.get(neighbour).enlarge.focus({ preventScroll: true });
     }
 
     function dropPanel({ panel, chart }) {
@@ -1326,8 +1403,7 @@
       return el;
     }
 
-    // What needs a look: one line, and one sentence per thing. The line stays on top
-    // for as long as there is one (measureTop).
+    // What needs a look in full: one line, and one sentence per thing.
     function buildLook() {
       ui.look = element("section", "look");
       ui.look.hidden = true;
@@ -1366,8 +1442,91 @@
       return ui.events;
     }
 
+    // Who has the cards and what needs a look first, each a way to its place.
+    function buildLine() {
+      const line = element("div", "line");
+      line.setAttribute("role", "group");
+      line.setAttribute("aria-label", "Now");
+      ui.lineCards = button("line-cards", "", () => {
+        openPlace(tabs.cardsPart(summary, { missedPolls: missed }).tab === "cards" ? data.CARDS_PLACE : data.HOLDERS_PLACE);
+      });
+      ui.lineLook = button("line-look", "", () => openConcern(tabs.lookPart(summary, { missedPolls: missed }).panel));
+      ui.lineMark = element("span", "look-mark");
+      ui.lineMark.setAttribute("aria-hidden", "true");
+      ui.lineText = element("span", "line-text");
+      ui.lineLook.append(ui.lineMark, ui.lineText);
+      ui.lineMore = button("line-more", "", () => showTab("events"));
+      line.append(buildStatus(), buildQuiet(), ui.lineCards, ui.lineLook, ui.lineMore);
+      return line;
+    }
+
+    function buildTabs() {
+      ui.tabList = element("div", "tabs");
+      ui.tabList.setAttribute("role", "tablist");
+      ui.tabList.setAttribute("aria-label", "Monitor");
+      ui.tabList.addEventListener("keydown", onTabKey);
+      for (const { id, label } of tabs.TABS) {
+        const el = button("tab", label, () => {
+          show(id);
+          focusTab();
+        });
+        const panel = element("div", "tabpanel");
+        el.id = `host-monitor-tab-${id}`;
+        panel.id = `host-monitor-tabpanel-${id}`;
+        el.dataset.tab = id;
+        panel.dataset.tab = id;
+        el.setAttribute("role", "tab");
+        el.setAttribute("aria-controls", panel.id);
+        panel.setAttribute("role", "tabpanel");
+        panel.setAttribute("aria-labelledby", el.id);
+        ui.tabButtons.set(id, el);
+        ui.tabPanels.set(id, panel);
+      }
+      ui.tabList.append(...ui.tabButtons.values());
+      return ui.tabList;
+    }
+
+    // The first tab: four sections of rows, each a way to the tab that has more.
+    function buildOverview() {
+      const part = (name) => {
+        const el = element("section", `overview-${name}`);
+        const heading = element("h3", "overview-title", HEADINGS[name]);
+        heading.id = `host-monitor-overview-title-${name}`;
+        el.setAttribute("aria-labelledby", heading.id);
+        const none = element("p", "overview-none");
+        const list = element("div", "overview-rows");
+        el.append(heading, none, list);
+        return { el, none, list, rows: new Map() };
+      };
+      ui.overview = Object.fromEntries(Object.keys(HEADINGS).map((name) => [name, part(name)]));
+      const { running, look, server } = ui.overview;
+      ui.moreGoing = button("overview-more-runs", "", () => showTab("measuring"));
+      running.el.append(ui.moreGoing);
+      ui.allConcerns = button("overview-all", "", () => showTab("events"));
+      look.el.append(ui.allConcerns);
+      ui.serverLine = button("overview-server-line", "", () => showTab("server"));
+      ui.serverMark = element("span", "look-mark");
+      ui.serverMark.setAttribute("aria-hidden", "true");
+      ui.serverText = element("span", "overview-text");
+      ui.serverLine.append(ui.serverMark, ui.serverText);
+      server.none.hidden = true;
+      server.list.append(ui.serverLine);
+      return Object.values(ui.overview).map(({ el }) => el);
+    }
+
+    // What a tab says while none of its parts is there.
+    function buildEmpty(id) {
+      const el = element("p", "empty");
+      el.hidden = true;
+      ui.empty.set(id, el);
+      return el;
+    }
+
     function build() {
       ui = {
+        tabButtons: new Map(),
+        tabPanels: new Map(),
+        empty: new Map(),
         panels: new Map(),
         tiles: new Map(),
         rows: new Map(),
@@ -1398,20 +1557,29 @@
       };
       ui.view = element("div", "view");
       ui.bar = element("div", "bar");
-      ui.bar.append(buildStatus(), buildQuiet(), buildControls(), buildConfirm());
+      ui.controls = buildControls();
+      ui.bar.append(buildLine(), buildConfirm(), buildTabs(), ui.controls);
       ui.tileRow = element("div", "tiles", "Loading");
       ui.tileRow.setAttribute("role", "group");
       ui.tileRow.setAttribute("aria-label", "Cards");
       // It takes the focus from a sentence that leads here, as the holders do.
       ui.tileRow.tabIndex = -1;
       ui.gpuPanels = element("div", "gpu-panels");
-      ui.gpuPanels.append(...data.PANELS.filter((panel) => !data.isServerPanel(panel)).map(buildPanel), buildEnergy());
-      const charts = element("div", "charts");
-      charts.append(ui.gpuPanels, buildServer());
+      ui.gpuPanels.append(...data.PANELS.filter((panel) => !data.isServerPanel(panel)).map(buildPanel));
+      ui.enginePanels = element("div", "engine-panels");
+      const parts = {
+        overview: [buildEmpty("overview"), ...buildOverview()],
+        measuring: [buildEmpty("measuring"), buildRuns()],
+        services: [buildEmpty("services"), buildHolders(), ui.enginePanels],
+        cards: [ui.tileRow, ui.gpuPanels],
+        server: [buildServer(), buildEnergy()],
+        events: [buildEmpty("events"), buildLook(), buildEvents()],
+      };
+      for (const [id, panel] of ui.tabPanels) panel.append(...parts[id]);
       const content = element("div", "content");
-      // The band is next to the charts: they share the time and the cursor.
-      content.append(buildLook(), ui.tileRow, buildHolders(), buildRuns(), buildEvents(), charts);
+      content.append(...ui.tabPanels.values());
       ui.view.append(ui.bar, content);
+      drawTabs();
       ui.view.addEventListener("keydown", onKeydown);
       ui.view.addEventListener("click", (event) => {
         if (!ui?.quiet.contains(event.target)) closeMenu();
@@ -1460,13 +1628,9 @@
     function drawReading() {
       drawState();
       drawQuiet();
-      const none = summary?.provider === "none" && seen.size === 0;
-      // Its button back would go with the GPU panels.
-      if (none && enlarged !== null && !data.isServerPanel(data.panelForSeries(enlarged))) {
-        setEnlarged(null, { focus: false });
-      }
-      ui.view.dataset.cards = none ? "none" : "some";
-      ui.mode.hidden = none;
+      ui.view.dataset.cards = summary?.provider === "none" && seen.size === 0 ? "none" : "some";
+      drawTabs();
+      drawLine();
       drawHolders();
       drawHealth();
       drawPlaces();
@@ -1476,6 +1640,217 @@
       drawValues();
       drawLook();
       drawEvents();
+      drawOverview();
+    }
+
+    // Which tabs there are, which of them is shown, and what the bar has for it.
+    function drawTabs() {
+      const ids = offered();
+      for (const [id, el] of ui.tabButtons) {
+        el.hidden = !ids.includes(id);
+        el.setAttribute("aria-selected", String(id === tab));
+        el.tabIndex = id === tab ? 0 : -1;
+      }
+      for (const [id, el] of ui.tabPanels) el.hidden = id !== tab;
+      ui.view.dataset.tab = tab;
+      ui.controls.hidden = tab === "overview";
+      ui.mode.hidden = ui.view.dataset.cards === "none" || !MODE_TABS.includes(tab);
+      ui.resolution.hidden = !asks().history;
+      ui.time.hidden = !asks().history;
+    }
+
+    function drawLine() {
+      const held = doc.activeElement;
+      const who = tabs.cardsPart(summary, { missedPolls: missed });
+      const look = tabs.lookPart(summary, { missedPolls: missed });
+      ui.lineCards.hidden = who === null;
+      write(ui.lineCards, who?.text ?? "");
+      ui.lineCards.title = who?.title ?? "";
+      ui.lineLook.hidden = look === null;
+      ui.lineLook.dataset.clear = String(look?.clear ?? true);
+      // What a narrow line cuts.
+      ui.lineLook.title = look?.text ?? "";
+      write(ui.lineMark, look?.clear ? "✓" : WARNING_SIGN);
+      write(ui.lineText, look?.text ?? "");
+      ui.lineMore.hidden = !look?.more;
+      write(ui.lineMore, look?.more ? `+${look.more} more` : "");
+      keepKeyboard(held);
+    }
+
+    // The keyboard was on held: when that is gone or hidden now, the shown tab gets it.
+    function keepKeyboard(held) {
+      if (!held || held === doc.body) return;
+      const { cards: rows, running, look } = ui.overview;
+      const parts = [
+        ...ui.tabPanels.values(), ...ui.tabButtons.values(), ui.controls, ui.mode, ui.lineCards, ui.lineLook, ui.lineMore,
+        rows.el, running.el, look.el, ui.moreGoing, ui.allConcerns,
+      ];
+      if (parts.some((part) => part.hidden && part.contains(held))) focusTab();
+    }
+
+    function focusTab() {
+      ui.tabButtons.get(tab).focus({ preventScroll: true });
+    }
+
+    // The runs as they are of the present: none once they are too old for that.
+    const runsNow = () => (runs !== null && !noRuns && runsHoldForMs() >= 0 ? runs : null);
+
+    function drawOverview() {
+      const held = doc.activeElement;
+      const { cards: ofCards, running, look, server } = ui.overview;
+      const inside = Object.values(ui.overview).some(({ el }) => el.contains(held));
+      const line = data.stateLine(summary, { missedPolls: missed, nowMs: now() });
+      const reported = new Set((summary?.gpus ?? []).map(({ index }) => index));
+      const lost = offered().includes("cards") ? cards().filter((index) => !reported.has(index)) : [];
+      const told = overview(summary, runsNow(), {
+        missedPolls: missed,
+        rangeS: runsRangeS,
+        lost: lost.map((index) => ({
+          gpu: { ...seen.get(index).gpu, ...NO_FIGURES },
+          note: tileNote({ index, live: false }, false, line),
+        })),
+      });
+      // Before the first summary nothing is told of, not even that it is not known.
+      ofCards.el.hidden = summary === null || told.cards === null;
+      running.el.hidden = ofCards.el.hidden || noRuns;
+      look.el.hidden = summary === null;
+      server.el.hidden = summary === null;
+      drawOverviewCards(ofCards, told.cards ?? []);
+      drawOverviewRuns(running, told.running);
+      drawOverviewLook(look, told.look);
+      server.el.dataset.state = told.server.state;
+      write(ui.serverMark, { fine: "✓", look: WARNING_SIGN }[told.server.state] ?? "");
+      write(ui.serverText, told.server.text);
+      ui.serverLine.setAttribute("aria-label", `${told.server.text}. Opens Server.`);
+      drawEmpty("overview", summary === null ? line.text : "");
+      if (!inside) return;
+      // A row that only changed its place gets the keyboard back.
+      const stays = Object.values(ui.overview).some(({ el }) => el.contains(held));
+      if (!stays) focusTab();
+      else if (doc.activeElement !== held) held.focus({ preventScroll: true });
+      keepKeyboard(held);
+    }
+
+    function writeNone({ none }, text) {
+      write(none, text);
+      none.hidden = text === "";
+    }
+
+    function drawOverviewCards({ none, list, rows: shown }, told) {
+      none.hidden = true;
+      const rows = arrange(list, shown, told.map(({ index }) => index), buildOverviewCard);
+      told.forEach(({ index, name, busy, memory, power, temp, holder, note = "" }, place) => {
+        const row = rows[place];
+        for (const [part, text] of Object.entries({ busy, memory, power, temp })) write(row[part], text);
+        write(row.model, name);
+        row.model.title = name;
+        write(row.holder, holder?.text ?? "");
+        row.holder.title = holder?.title ?? "";
+        write(row.note, note);
+        row.note.hidden = note === "";
+        row.el.setAttribute(
+          "aria-label",
+          `GPU ${index}${name && `, ${name}`}: busy ${busy}, memory ${memory}, power ${power}, temperature ${temp}` +
+            `${holder ? `, ${holder.spoken}` : ""}.${note && ` ${note}.`} Opens Cards.`,
+        );
+      });
+    }
+
+    function buildOverviewCard(index) {
+      const el = button("overview-card", "", () => openPlace(data.CARDS_PLACE));
+      const row = { el, model: element("span", "overview-model") };
+      el.append(cardName("overview-name", data.namedCard(index)), row.model);
+      for (const [part, label] of [["busy", "Busy"], ["memory", "Memory"], ["power", "Power"], ["temp", "Temp"]]) {
+        const cell = element("span", `overview-${part}`);
+        row[part] = element("span", "overview-value");
+        cell.append(element("span", "overview-label", label), row[part]);
+        el.append(cell);
+      }
+      row.holder = element("span", "overview-holder");
+      row.note = element("span", "overview-note");
+      el.append(row.holder, row.note);
+      return row;
+    }
+
+    // The runs that go on, or with none of them the last one that ended.
+    function drawOverviewRuns(part, { known, rows: going = [], more = 0, last = null }) {
+      writeNone(part, known ? (going.length === 0 ? "No run is going on" : "") : "Runs are not known now");
+      const told = last ? [last] : going;
+      const rows = arrange(part.list, part.rows, told.map(({ id }) => id), buildOverviewRun);
+      told.forEach((run, place) => {
+        const row = rows[place];
+        row.el.dataset.state = last ? "ended" : "running";
+        const on = (run.cards ?? []).map(({ label }) => label).join(" and ");
+        write(row.who, last ? run.text : run.who);
+        write(row.model, run.model ?? "");
+        row.model.title = run.model ?? "";
+        drawRunCards(row, run.cards ?? [], "overview-run-card");
+        write(row.since, last ? "" : `since ${run.since}`);
+        write(row.lasted, last ? "" : `for ${run.lasted}`);
+        for (const name of ["model", "cards", "since", "lasted"]) row[name].hidden = last !== null;
+        const words = last ? run.text : [run.who, run.model, on && `on ${on}`, `since ${run.since}`, `for ${run.lasted}`].filter(Boolean).join(", ");
+        row.el.setAttribute("aria-label", `${words}. Opens this run under Measuring.`);
+      });
+      ui.moreGoing.hidden = more === 0;
+      write(ui.moreGoing, more === 0 ? "" : `and ${more} more`);
+      ui.moreGoing.setAttribute("aria-label", `and ${more} more. Opens Measuring.`);
+    }
+
+    function buildOverviewRun(key) {
+      const row = { el: button("overview-run", "", () => openRun(key)), shownCards: null };
+      for (const part of ["who", "model", "cards", "since", "lasted"]) row[part] = element("span", `overview-run-${part}`);
+      row.el.append(row.who, row.model, row.cards, row.since, row.lasted);
+      return row;
+    }
+
+    function drawOverviewLook(part, { known, items, more }) {
+      writeNone(part, known ? (items.length === 0 ? "Nothing needs a look" : "") : "What needs a look is not known now");
+      const rows = arrange(part.list, part.rows, items.map(({ id }) => id), () => {
+        const row = { panel: null, text: element("span", "overview-text") };
+        row.el = button("overview-concern", "", () => openConcern(row.panel));
+        const mark = element("span", "look-mark", WARNING_SIGN);
+        mark.setAttribute("aria-hidden", "true");
+        row.el.append(mark, row.text);
+        return row;
+      });
+      items.forEach(({ text, panel }, place) => {
+        const row = rows[place];
+        row.panel = panel;
+        write(row.text, text);
+        row.el.setAttribute("aria-label", `${text}. Opens ${tabs.TABS.find(({ id }) => id === tabOfConcern(panel)).label}.`);
+      });
+      const all = items.length + more;
+      ui.allConcerns.hidden = all === 0;
+      write(ui.allConcerns, `All ${all}`);
+      ui.allConcerns.setAttribute("aria-label", `All ${all}. Opens Events.`);
+    }
+
+    function drawEmpty(id, text) {
+      const el = ui.empty.get(id);
+      write(el, text);
+      el.hidden = text === "";
+    }
+
+    // Why a tab has none of its parts to show.
+    function drawEmpties() {
+      const waiting = summary === null ? data.stateLine(null, { missedPolls: missed }).text : "Loading";
+      const words = {
+        measuring: () => {
+          if (!ui.runs.hidden) return "";
+          return summary && cards().length === 0 ? "Runs are read with the cards, and no card is known here" : waiting;
+        },
+        services: () => {
+          if (!ui.holders.hidden) return "";
+          if (summary === null) return waiting;
+          if (summary.holders === undefined) return "";
+          return summary.holders === null ? "Who holds the cards is not known now" : "No process is listed on the cards";
+        },
+        events: () => {
+          if (!ui.look.hidden || !ui.events.hidden) return "";
+          return summary && noEvents ? "This server does not tell what happened" : waiting;
+        },
+      };
+      for (const [id, wordsOf] of Object.entries(words)) drawEmpty(id, enlarged === null ? wordsOf() : "");
     }
 
     function drawLook() {
@@ -1483,25 +1858,17 @@
       const focused = ui.look.contains(doc.activeElement);
       ui.look.hidden = line === null || enlarged !== null;
       if (line) writeLook(line);
-      measureTop();
+      drawEmpties();
       // The sentences took the keyboard with them.
       if (focused && (ui.look.hidden || ui.lookList.hidden || !ui.look.contains(doc.activeElement))) focusRange();
     }
 
-    // The line stays below the bar while something needs a look.
-    const lookHeight = () => (ui.look.hidden || ui.look.dataset.clear === "true" ? 0 : ui.look.offsetHeight);
-    // How much of the view what stays on top covers.
-    const topHeight = () => ui.bar.offsetHeight + lookHeight();
+    // How much of the view what stays on top covers: the line, the tabs and the controls.
+    const topHeight = () => ui.bar.offsetHeight;
 
-    // Tells the style sheet the heights it cannot know: where the line stays, how
-    // high it may get, and where what is scrolled to must end.
+    // Tells the style sheet the height it cannot know: where what is scrolled to must end.
     function measureTop() {
-      if (!ui) return;
-      ui.view.style.setProperty("--host-monitor-height", `${ui.view.clientHeight}px`);
-      ui.view.style.setProperty("--host-monitor-bar", `${ui.bar.offsetHeight}px`);
-      ui.view.style.setProperty("--host-monitor-top", `${topHeight()}px`);
-      // Sentences that do not fit scroll inside the line, also with the keyboard.
-      ui.lookList.tabIndex = ui.lookList.scrollHeight > ui.lookList.clientHeight ? 0 : -1;
+      if (ui) ui.view.style.setProperty("--host-monitor-top", `${topHeight()}px`);
     }
 
     function writeLook({ text, items }) {
@@ -1512,7 +1879,7 @@
       items.forEach((item, at) => {
         const row = rows[at];
         const place = item.panel && placeOf(item.panel);
-        const leads = Boolean(place && !place.hidden);
+        const leads = Boolean(place && !place.hidden && offered().includes(tabs.tabOf(item.panel)));
         if (leads !== (row.open !== null)) {
           row.open = leads ? button("look-open", "", () => openPlace(item.panel)) : null;
           row.el.replaceChildren(...(leads ? [row.open] : []));
@@ -1523,10 +1890,23 @@
     }
 
     // From a sentence to the part it is about, and the keyboard with it: to the
-    // button of a chart's panel, else to the part itself.
+    // button of a chart's panel, else to the part itself. One that is not there now
+    // leaves it where it is.
     function openPlace(series) {
       focusSeries(series);
-      (ui.panels.get(series)?.enlarge ?? placeOf(series))?.focus({ preventScroll: true });
+      const place = placeOf(series);
+      if (place && !place.hidden && isHere(series)) (ui.panels.get(series)?.enlarge ?? place).focus({ preventScroll: true });
+    }
+
+    // Where something that needs a look leads: without a place to the list of all.
+    function tabOfConcern(panel) {
+      const home = panel === null ? null : tabs.tabOf(panel);
+      return offered().includes(home) ? home : "events";
+    }
+
+    function openConcern(panel) {
+      if (panel === null || tabOfConcern(panel) !== tabs.tabOf(panel)) showTab("events");
+      else openPlace(panel);
     }
 
     function buildEventRow() {
@@ -1544,6 +1924,7 @@
       ui.events.hidden = noEvents || !known || enlarged !== null;
       // It goes for good: the keyboard goes on to what is below it.
       if (focused && noEvents) ui.rangeButtons.find(({ tabIndex }) => tabIndex === 0).focus({ preventScroll: true });
+      drawEmpties();
       if (ui.events.hidden) return;
       const failed = eventsFailedRangeS === rangeS;
       // An old answer says nothing of the present, so it is not shown as if it did.
@@ -1591,8 +1972,8 @@
       const noTiles = none || enlarged !== null;
       const noHolders = noTiles || ui.rows.size === 0;
       // Before they are hidden: a browser may take the focus away with that.
-      if (noTiles) leaveCards(ui.tileRow);
-      if (noHolders) leaveCards(ui.holders);
+      if (noTiles) leavePlace(ui.tileRow);
+      if (noHolders) leavePlace(ui.holders);
       ui.tileRow.hidden = noTiles;
       ui.holders.hidden = noHolders;
       ui.compareToggle.hidden = ui.compared === null;
@@ -1616,7 +1997,8 @@
       }
       ui.energy.el.hidden = noEnergy || enlarged !== null || (summary !== null && cards().length === 0);
       // An empty row would take room from the panel in view.
-      for (const row of [ui.serverPanels, ui.extraPanels]) row.hidden = [...row.children].every((el) => el.hidden);
+      for (const row of [ui.serverPanels, ui.extraPanels, ui.enginePanels]) row.hidden = [...row.children].every((el) => el.hidden);
+      drawEmpties();
     }
 
     function buildTile(index) {
@@ -1771,7 +2153,7 @@
       const holders = summary?.holders;
       const next = data.holderRows(holders);
       // The list goes with its last row, which may have the keyboard.
-      if (next.length === 0) leaveCards(ui.holders);
+      if (next.length === 0) leavePlace(ui.holders);
       const rows = arrange(ui.holderList, ui.rows, next.map(({ id }) => id), buildHolderRow);
       // Nothing says that the pointer left a row that is gone.
       if (!ui.rows.has(pointedHolder)) pointedHolder = null;
@@ -1906,8 +2288,12 @@
     }
 
     // The runs to show: those of the chosen range or, until its answer is here,
-    // of the range the charts still show.
-    const shownRuns = () => (runs && (runsRangeS === rangeS || runsRangeS === historyRangeS) ? runs : null);
+    // of the range the charts still show; without charts of the one before, unless the
+    // new one could not be read.
+    const shownRuns = () => {
+      const before = asks().history ? runsRangeS === historyRangeS : runsFailedRangeS !== rangeS;
+      return runs && (runsRangeS === rangeS || before) ? runs : null;
+    };
 
     // The charts' own time, so that a moment has one place in both. The answer
     // may be a little newer: the last step of an average began earlier. old: the
@@ -1962,11 +2348,7 @@
       if (focused) keepFocus(held, inCompare);
       drawRunMarks();
       drawRunCursor();
-    }
-
-    // The panel goes for good: a keyboard that is in it goes to the chosen range.
-    function leaveRuns() {
-      if (ui.runs.contains(doc.activeElement)) focusRange();
+      drawOverview();
     }
 
     // The chosen range, which a narrow window has as a menu.
@@ -2343,10 +2725,26 @@
       reveal(ui.earlierRows.get(key).el);
     }
 
+    // From the first tab to a run: as a press on its segment in the band, or, without one,
+    // at its row in the list. A choice of one card may hide its lane.
+    function openRun(key) {
+      showTab("measuring");
+      const segmentOf = () => [...ui.lanes.values()].find(({ segments }) => segments.has(key))?.segments.get(key).el;
+      if (!segmentOf() && typeof mode === "number") setMode("cards");
+      const segment = segmentOf();
+      if (segment) {
+        selectRun(segment, key);
+        if (!ui.earlierKeys.includes(key)) reveal(segment);
+      } else if (ui.earlierKeys.includes(key)) {
+        selectRun(ui.runsToggle, key);
+        ui.earlierRows.get(key).el.focus({ preventScroll: true });
+      }
+    }
+
     // Scrolls the Monitor, and nothing around it, as far as el needs.
     function reveal(el) {
       const { top, bottom } = el.getBoundingClientRect();
-      const above = ui.bar.getBoundingClientRect().bottom + lookHeight() - top;
+      const above = ui.bar.getBoundingClientRect().bottom - top;
       const below = bottom - ui.view.getBoundingClientRect().bottom;
       if (above > 0) ui.view.scrollTop -= above + REVEAL_MARGIN_PX;
       else if (below > 0) ui.view.scrollTop += below + REVEAL_MARGIN_PX;
@@ -2629,21 +3027,22 @@
       drawControls();
       // Lines of another range stay, stepped back, until the new ones are here.
       ui.view.dataset.waiting = String(historyRangeS !== null && historyRangeS !== rangeS);
-      for (const entry of ui.panels.values()) drawNote(entry);
+      for (const entry of panelsHere()) drawNote(entry);
       drawEnergy();
       drawRuns();
     }
 
     function drawLegends() {
-      for (const entry of ui.panels.values()) drawLegend(entry);
+      for (const entry of panelsHere()) drawLegend(entry);
       const at = cursor === null ? null : (history?.t[cursor] ?? null);
       ui.view.dataset.cursor = String(at !== null);
       write(ui.time, at === null ? "Values now" : data.momentText(at, { stepS: history.stepS, rangeS: historyRangeS }));
       drawRunCursor();
     }
 
+    // The charts of the other tabs are drawn when their tab is shown.
     function drawHistory() {
-      for (const entry of ui.panels.values()) drawChart(entry);
+      for (const entry of panelsHere()) drawChart(entry);
       drawLegends();
       drawWaiting();
     }
@@ -2706,7 +3105,7 @@
     function moveCursor(entry, index) {
       // The charts behind an enlarged one keep older samples, and charts that
       // were emptied have none.
-      if (!ui || entry.el.hidden || historyRangeS === null || index === cursor) return;
+      if (!ui || !isHere(entry.panel.series) || entry.el.hidden || historyRangeS === null || index === cursor) return;
       cursor = index;
       drawLegends();
     }
@@ -2737,6 +3136,91 @@
       if (focus) entry.enlarge.focus();
     }
 
+    // ------------------------------------------------------------ the tabs
+
+    // Shows one tab in place of the other, with what it needs: at once what is due, and
+    // nothing for the one that is left. The keyboard goes along only when what it was on
+    // is hidden now.
+    function show(next) {
+      if (next === tab) return;
+      const held = doc.activeElement;
+      leavePointers();
+      tab = next;
+      calledSeries = null;
+      calledTop = null;
+      if (enlarged !== null) setEnlarged(null, { focus: false });
+      drawTabs();
+      drawEmpties();
+      keepKeyboard(held);
+      ui.view.scrollTop = 0;
+      revealTab();
+      measureTop();
+      // Built or left while hidden, a chart has no width.
+      for (const { chart } of panelsHere()) chart.resize();
+      fillTab();
+    }
+
+    function showTab(id) {
+      if (ui && offered().includes(id)) show(id);
+    }
+
+    // When the chosen tab is not offered any more, the first one takes its place.
+    function offerTabs() {
+      if (offered().includes(tab)) drawTabs();
+      else show("overview");
+    }
+
+    function fillTab() {
+      drawHistory();
+      // The first answer asks for the rest, and so does a page that is seen again.
+      if (summary === null) return;
+      if (isHidden()) {
+        historyAskedAtMs = -Infinity;
+        return;
+      }
+      if (eventsBehind()) void askEvents();
+      if (!asks().history || !isAnswered(keysHere()) || historyDue()) {
+        void askHistory();
+        return;
+      }
+      if (energyDue()) void askEnergy();
+      if (runsDue()) void askRuns();
+    }
+
+    // Nothing says that the pointer left a part that is hidden now.
+    function leavePointers() {
+      setHighlight(null);
+      pointedHolder = null;
+      hoveredRun = null;
+      focusedRun = null;
+      hoveredConfiguration = null;
+      focusedConfiguration = null;
+      Object.assign(ui.energy, { hovered: null, focused: null });
+      drawMarks();
+      drawRunMarks();
+      drawEnergyNote();
+    }
+
+    function onTabKey(event) {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const ids = offered();
+      const place = ids.indexOf(tab);
+      const last = ids.length - 1;
+      const to = { ArrowLeft: place - 1, ArrowRight: place + 1, Home: 0, End: last }[event.key];
+      if (to === undefined) return;
+      event.preventDefault();
+      show(ids[(to + ids.length) % ids.length]);
+      focusTab();
+    }
+
+    // Scrolls the row of tabs, and nothing around it, to the chosen one.
+    function revealTab() {
+      const { left, right } = ui.tabButtons.get(tab).getBoundingClientRect();
+      const row = ui.tabList.getBoundingClientRect();
+      if (left < row.left) ui.tabList.scrollLeft -= row.left - left;
+      else if (right > row.right) ui.tabList.scrollLeft += right - row.right;
+    }
+
     // The parts that a jump can lead to beside the panels with a chart, by their names;
     // the server's health has two charts in it.
     const otherPlaces = () => ({
@@ -2744,13 +3228,17 @@
       [data.HOLDERS_PLACE]: ui.holders,
       [data.HEALTH_SERIES]: ui.health?.el,
     });
-    const placeOf = (series) => ui && (ui.panels.get(series)?.el ?? otherPlaces()[series]);
+    const placeOf = (series) => ui.panels.get(series)?.el ?? otherPlaces()[series];
 
+    // Shows the tab of the place first. One on a tab that is not offered leads nowhere.
     function focusSeries(series) {
+      const home = tabs.tabOf(series);
+      if (!ui || !offered().includes(home)) return;
+      show(home);
       const called = placeOf(series);
       // Which panels there are, and what stands above them, is known with the first answer.
-      calledSeries = ui && summary === null ? series : null;
-      calledTop = ui?.view.scrollTop ?? null;
+      calledSeries = summary === null ? series : null;
+      calledTop = ui.view.scrollTop;
       if (!called) return;
       if (enlarged !== null && enlarged !== series) setEnlarged(null);
       if (calledTimer !== null) clearTimer(calledTimer);
@@ -2844,19 +3332,25 @@
       onState?.({ kind: "ended", text, demo: false, error: "" });
     }
 
-    function open({ series } = {}) {
+    // series: the part to show, and with it its tab; tab: else the tab to show.
+    function open({ series, tab: wanted } = {}) {
       if (ended !== null) {
         root.replaceChildren(element("p", "ended", ended));
         return;
       }
+      const home = tabs.tabOf(series) ?? wanted;
       if (!ui) {
         reset();
+        if (offered().includes(home)) tab = home;
         build();
         drawModes();
         drawReading();
         drawWaiting();
+        revealTab();
+        measureTop();
         tick();
       }
+      showTab(home);
       if (series) focusSeries(series);
     }
 
@@ -2871,11 +3365,12 @@
     }
 
     function resize() {
+      if (ui) revealTab();
       measureTop();
       for (const { chart } of ui?.panels.values() || []) chart.resize();
     }
 
-    return { open, close, resize, focusSeries, wake };
+    return { open, close, resize, focusSeries, showTab, wake };
   }
 
   const HostMonitorView = { createHostMonitorView };

@@ -211,6 +211,10 @@ test("the Monitor has its lines, and What's what leaves out what is not offered"
   expect(PANEL_INTROS.monitor).toMatch(/under Events/);
   expect(PANEL_INTROS.monitor).toMatch(/Server health/);
   expect(text).toMatch(/health/);
+  // Both lines name the tabs, in their order.
+  for (const line of [text, PANEL_INTROS.monitor]) {
+    expect(line).toMatch(/Overview.*Measuring.*Services.*Cards.*Server.*Events/);
+  }
   const titles = (options) => buildWhatsWhat(KEYBOARD_SHORTCUTS, options).map((row) => row.title);
   expect(titles()).toContain("Monitor");
   expect(titles({ hidden: ["monitor"] })).toEqual(titles().filter((title) => title !== "Monitor"));
