@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -20,6 +20,8 @@ import {
   type OperatorDiscoveryDeps,
   type OperatorInfo,
 } from "./services/operator-sessions";
+import { createHostReadsLedger } from "./services/host-monitor-reads";
+import { setHostReadsLedger } from "./services/host-read-counter";
 import { parseProcessTable } from "./services/runtime-sync-cache";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : 1000;
@@ -216,6 +218,41 @@ function fakeDeps(
 }
 
 describe("discovery", () => {
+  afterEach(() => setHostReadsLedger(null));
+
+  test("the host monitor counts one read for a round, with what it brought, and none for a shared list", async () => {
+    const ledger = createHostReadsLedger();
+    setHostReadsLedger(ledger);
+    const socket = { isSocket: true, uid: 7 };
+    const count = () => ledger.of("operators");
+    const deps = fakeDeps({
+      entries: { "op-a": socket, "op-b": socket },
+      panes: { a: "1\t100\t0\t/home/u/a\ta", b: "1\t200\t0\t/home/u/b\tb" },
+    });
+    const cache = createOperatorDiscoveryCache(() => discoverOperators(deps), { now: () => 0 });
+    const [list] = await Promise.all([cache.get(), cache.get()]);
+    expect(list.map(({ name }) => name)).toEqual(["a", "b"]);
+    await cache.get();
+    expect(count()).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    // That there is none is an answer.
+    expect(await discoverOperators(fakeDeps())).toEqual([]);
+    expect(count()).toMatchObject({ times: 2, failures: 0, lastOutcome: "whole" });
+
+    const run = deps.run;
+    const mute = { ok: false, stdout: "", unanswered: true as const };
+    deps.run = async (argv) => (argv.includes("=b:") ? mute : run(argv));
+    expect((await discoverOperators(deps)).map(({ unreadable }) => unreadable)).toEqual([undefined, true]);
+    expect(count()).toMatchObject({ times: 3, failures: 0, lastOutcome: "part" });
+    deps.run = async () => mute;
+    expect(await discoverOperators(deps)).toHaveLength(2);
+    expect(count()).toMatchObject({ times: 4, failures: 1 });
+    deps.run = async () => {
+      throw new Error("broken");
+    };
+    await expect(discoverOperators(deps)).rejects.toThrow("broken");
+    expect(count()).toMatchObject({ times: 5, failures: 2, open: 0 });
+  });
+
   test("candidates: sockets of the service uid with a valid name only", async () => {
     const deps = fakeDeps({
       entries: {

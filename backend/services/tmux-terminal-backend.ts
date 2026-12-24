@@ -29,6 +29,7 @@ import {
   tmuxPipeCommandLiteral,
 } from "../tmux-format";
 import { runBoundedCommand, type BoundedCommandResult } from "./bounded-command";
+import { countHostRead } from "./host-read-counter";
 import { decodeLogBytes, logTextEndOffset } from "./terminal-output-decoder";
 import { PIPE_LOG_READ_CAP_BYTES } from "./pipe-log-drain";
 import {
@@ -824,6 +825,10 @@ export class TmuxTerminalBackend implements TerminalBackend {
    * arrives once the client is gone. The client hands its stdout to the
    * server, so a client killed while the server is wedged leaves the pipe
    * open: the read after exit is bounded too (services/bounded-command.ts).
+   *
+   * Here and in spawnTmux the host monitor's counts of the questions to DeckTerm's own tmux
+   * server are taken (host-read-counter.ts). The tmux servers of people with accounts of their
+   * own are asked through the root helper (brokered-tmux-backend.ts); those are not counted.
    */
   private async runBoundedTmux(
     args: string[],
@@ -835,14 +840,25 @@ export class TmuxTerminalBackend implements TerminalBackend {
   ): Promise<BoundedCommandResult> {
     await this.ensureSocketDirectory();
     const config = this.configFile ? ["-f", this.configFile] : [];
-    return runBoundedCommand(["tmux", ...config, "-S", this.socketPath, ...args], {
-      env: this.shellEnv,
-      // From / like every tmux client (TMUX_CLIENT_CWD).
-      cwd: TMUX_CLIENT_CWD,
-      timeoutMs,
-      signal,
-      stderr,
-    });
+    // With a signal that is aborted already no program is started.
+    const read = signal?.aborted ? null : countHostRead("own-tmux");
+    let outcome: "whole" | "part" | "failed" = "failed";
+    try {
+      const res = await runBoundedCommand(["tmux", ...config, "-S", this.socketPath, ...args], {
+        env: this.shellEnv,
+        // From / like every tmux client (TMUX_CLIENT_CWD).
+        cwd: TMUX_CLIENT_CWD,
+        timeoutMs,
+        signal,
+        stderr,
+      });
+      // Any exit code is tmux's answer. One that its caller called off did not fail.
+      if (res.code !== null) outcome = "whole";
+      else if (signal?.aborted && !res.timedOut) outcome = "part";
+      return res;
+    } finally {
+      read?.end(outcome);
+    }
   }
 
   /** A bounded tmux call that throws TmuxNoAnswerError on no answer. */
@@ -1335,10 +1351,25 @@ export class TmuxTerminalBackend implements TerminalBackend {
       env: options?.env ?? this.shellEnv,
     };
     const config = this.configFile ? ["-f", this.configFile] : [];
-    return Bun.spawn(
-      ["tmux", ...config, "-S", this.socketPath, ...args],
-      spawnOptions,
-    );
+    // The attach client lives as long as its terminal is open: it is no question.
+    const read = args[0] === "attach-session" ? null : countHostRead("own-tmux");
+    let proc: Subprocess;
+    try {
+      proc = Bun.spawn(
+        ["tmux", ...config, "-S", this.socketPath, ...args],
+        spawnOptions,
+      );
+    } catch (err) {
+      read?.end("failed");
+      throw err;
+    }
+    if (read) {
+      proc.exited.then(
+        () => read.end(proc.signalCode == null ? "whole" : "failed"),
+        () => read.end("failed"),
+      );
+    }
+    return proc;
   }
 
   private async ensureSocketDirectory(): Promise<void> {

@@ -3,6 +3,8 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syncTmuxSessionClients } from "../tmux-client-size";
+import { createHostReadsLedger } from "./host-monitor-reads";
+import { setHostReadsLedger } from "./host-read-counter";
 import { TmuxTerminalBackend } from "./tmux-terminal-backend";
 
 // Limits S11, part 3: a tmux server that does not answer must not freeze the
@@ -12,6 +14,7 @@ import { TmuxTerminalBackend } from "./tmux-terminal-backend";
 
 const roots: string[] = [];
 afterEach(async () => {
+  setHostReadsLedger(null);
   await Promise.all(roots.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -27,14 +30,14 @@ async function silentTmux(): Promise<{ dir: string; env: Record<string, string> 
   return { dir, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir } };
 }
 
-function backend(dir: string, env: Record<string, string>) {
+function backend(dir: string, env: Record<string, string>, queryTimeoutMs = 300) {
   return new TmuxTerminalBackend({
     namespace: "noans",
     socketPath: join(dir, "t.sock"),
     pipeDir: join(dir, "pipes"),
     shellCommandResolver: async () => ["/bin/sh"],
     env,
-    queryTimeoutMs: 300,
+    queryTimeoutMs,
   });
 }
 
@@ -149,4 +152,74 @@ test("the client-size sync gives up on a server that does not answer", async () 
     }),
   );
   expect(result).toMatchObject({ settled: true, ok: true, value: 0 });
+});
+
+// The host monitor counts every program that asks DeckTerm's own tmux server something
+// (services/host-read-counter.ts). The stand-in writes down how often it was started.
+async function countedTmux(body: string, shebang = "#!/bin/sh") {
+  const { dir, env } = await silentTmux();
+  const log = join(dir, "calls");
+  await writeFile(log, "");
+  await writeFile(join(dir, "bin", "tmux"), `${shebang}\necho "$*" >> '${log}'\n${body}\n`);
+  const ledger = createHostReadsLedger();
+  setHostReadsLedger(ledger);
+  const calls = async () => (await readFile(log, "utf8")).split("\n").filter(Boolean);
+  return { dir, env, calls, count: () => ledger.of("own-tmux") };
+}
+
+test("each question is counted once, and any exit code is an answer", async () => {
+  const h = await countedTmux('case "$*" in\n  *has-session*) exit 1 ;;\n  *capture-pane*) echo text ;;\nesac');
+  const b = backend(h.dir, h.env, 5_000);
+  // One through each of the two ways to start tmux, and the question for the clients.
+  expect(await b.capture("deckterm_noans_c")).toBe("text\n");
+  expect(await b.sessionLiveness("deckterm_noans_c")).toBe("unknown");
+  await b.kill("deckterm_noans_c");
+  expect(await syncTmuxSessionClients("deckterm_noans_c", 80, 24, { socketPath: join(h.dir, "t.sock"), env: h.env })).toBe(0);
+  expect(await h.calls()).toHaveLength(4);
+  expect(h.count()).toMatchObject({ times: 4, failures: 0, open: 0, lastOutcome: "whole" });
+});
+
+test("an attach counts its questions and not its client, which lives as long as the terminal", async () => {
+  const h = await countedTmux('case "$*" in\n  *pane_pipe*) echo "0 1" ;;\n  *attach-session*) exec /bin/sleep 30 ;;\nesac');
+  const b = backend(h.dir, h.env, 5_000);
+  const { proc } = await b.attach("deckterm_noans_t", { cols: 80, rows: 24, cwd: h.dir } as any);
+  try {
+    const questions = (await h.calls()).filter((line) => !line.includes("attach-session"));
+    expect(questions.length).toBeGreaterThan(2);
+    expect(h.count()).toMatchObject({ times: questions.length, failures: 0, open: 0 });
+  } finally {
+    proc.kill("SIGKILL");
+    await proc.exited;
+  }
+  expect(h.count()).toMatchObject({ failures: 0, open: 0 });
+});
+
+test("no answer in time and a tmux that cannot be started have failed, and the callers are told as before", async () => {
+  const silent = await countedTmux("exec /bin/sleep 30");
+  const b = backend(silent.dir, silent.env);
+  await expect(b.capture("deckterm_noans_f")).rejects.toThrow("did not answer");
+  expect(await b.sessionLiveness("deckterm_noans_f", 200)).toBe("unknown");
+  const clients = { socketPath: join(silent.dir, "t.sock"), timeoutMs: 200, env: silent.env };
+  expect(await syncTmuxSessionClients("deckterm_noans_f", 80, 24, clients)).toBe(0);
+  expect(silent.count()).toMatchObject({ times: 3, failures: 3, open: 0 });
+
+  const none = await countedTmux("", "#!/nonexistent/deckterm-no-such-program");
+  const lost = backend(none.dir, none.env);
+  expect(await lost.captureVisible("deckterm_noans_f")).toBeNull();
+  await expect(lost.kill("deckterm_noans_f")).rejects.toThrow();
+  expect(none.count()).toMatchObject({ times: 2, failures: 2, open: 0 });
+});
+
+test("a question that its caller calls off did not fail, and one that was called off before is none", async () => {
+  const h = await countedTmux("exec /bin/sleep 30");
+  const b = backend(h.dir, h.env);
+  expect(await b.readScrollState("deckterm_noans_o", { signal: AbortSignal.abort() })).toBeNull();
+  expect(h.count()).toMatchObject({ times: 0, open: 0 });
+  const off = new AbortController();
+  const asked = b.readScrollState("deckterm_noans_o", { signal: off.signal });
+  await Bun.sleep(50);
+  expect(h.count()).toMatchObject({ times: 0, open: 1 });
+  off.abort();
+  expect(await asked).toBeNull();
+  expect(h.count()).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "part" });
 });

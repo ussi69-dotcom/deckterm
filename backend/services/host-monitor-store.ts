@@ -21,7 +21,13 @@
 import { Database } from "bun:sqlite";
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
-import { HOST_READ_SERIES, readSeries, type HostReadRow, type HostReadSum } from "./host-monitor-reads";
+import {
+  HOST_READ_SERIES,
+  OTHERS_COUNTED_SERIES,
+  readSeries,
+  type HostReadRow,
+  type HostReadSum,
+} from "./host-monitor-reads";
 import type {
   HostConcern,
   HostConcernKind,
@@ -78,6 +84,11 @@ export type ReadsBetween = {
   stepS: 60 | 900;
   /** In how many of these seconds the monitor counted at all; worked out row by row, see countedS. */
   sampledS: number;
+  /**
+   * Were the reads of the rest of DeckTerm counted all that time? Not where one of the rows
+   * is, also only in part, from a version that did not count them, nor where there is none.
+   */
+  othersCounted: boolean;
   /** By key; a series without a row is absent. */
   sums: Map<string, HostReadSum>;
 };
@@ -965,6 +976,21 @@ export function createHostMonitorStore({
     return Math.floor(parts.reduce((sum, ms) => sum + ms, 0) / 1000);
   }
 
+  /** See ReadsBetween: with each count of the server's figures there is one of the marker, in the same row. */
+  function othersCounted({ table }: Tier, fromS: number, toS: number): boolean {
+    const [id, markerId] = [ids.get(COUNTED_KEY), ids.get(OTHERS_COUNTED_SERIES)];
+    if (id === undefined || markerId === undefined) return false;
+    const { counted, marked } = db
+      .query<{ counted: number; marked: number }, [number, number, number, number]>(
+        `SELECT count(*) AS counted, count(CASE WHEN marker.count >= own.count THEN 1 END) AS marked
+         FROM ${table} AS own
+         LEFT JOIN ${table} AS marker ON marker.series_id = ?2 AND marker.bucket = own.bucket
+         WHERE own.series_id = ?1 AND own.bucket >= ?3 AND own.bucket < ?4`,
+      )
+      .get(id, markerId, fromS, toS)!;
+    return counted > 0 && marked === counted;
+  }
+
   /** Before anything was written in this run: the minute of the newest count may lack some. */
   function newestCountS(): number | null {
     const id = ids.get(COUNTED_KEY);
@@ -1074,7 +1100,12 @@ export function createHostMonitorStore({
         const { count, total, max } = (id !== undefined && select.get(id, firstS, lastS)) || { count: null, total: 0, max: 0 };
         if (count !== null) sums.set(key, { count, total, max });
       }
-      return { fromS: firstS, toS: lastS, stepS: bucketS, sampledS: countedS(tier, firstS, lastS), sums };
+      return {
+        ...{ fromS: firstS, toS: lastS, stepS: bucketS },
+        sampledS: countedS(tier, firstS, lastS),
+        othersCounted: othersCounted(tier, firstS, lastS),
+        sums,
+      };
     },
 
     minutesIn(keys, fromS, toS) {

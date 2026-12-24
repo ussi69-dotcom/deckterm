@@ -1,6 +1,9 @@
-import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHostReadsLedger } from "./services/host-monitor-reads";
+import { setHostReadsLedger } from "./services/host-read-counter";
 import {
   classifyAgentOutputPhase,
   createGitProjectRootDetector,
@@ -1443,4 +1446,71 @@ test("latestOscTitleSinceCommandStart recovers the running program's last title 
   // start of the tail is ignored.
   expect(latestOscTitleSinceCommandStart("ix the bug\x07out" + t("Fix the bug"), { wholeLog: false })).toBe("Fix the bug");
   expect(latestOscTitleSinceCommandStart("", { wholeLog: false })).toBe(null);
+});
+
+// The host monitor counts each git program that is started for the list of terminals. `git` is
+// a stand-in on PATH here: no real git runs.
+describe("git for the list, counted", () => {
+  const path = process.env.PATH;
+  let dir = "";
+  afterEach(() => {
+    setHostReadsLedger(null);
+    if (path === undefined) delete process.env.PATH;
+    else process.env.PATH = path;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function withGit(body: (dir: string) => string, shebang = "#!/bin/sh") {
+    dir = mkdtempSync(join(tmpdir(), "dk-list-git-"));
+    mkdirSync(join(dir, "bin"));
+    writeFileSync(join(dir, "bin", "git"), `${shebang}\n${body(dir)}\n`, { mode: 0o755 });
+    process.env.PATH = `${join(dir, "bin")}:/usr/bin:/bin`;
+    const ledger = createHostReadsLedger();
+    setHostReadsLedger(ledger);
+    const resolveAllowedPath = async (inputPath: string) => inputPath;
+    return {
+      dir,
+      root: createGitProjectRootDetector({ resolveAllowedPath }),
+      isWorktree: createGitWorktreeDetector({ resolveAllowedPath }),
+      count: () => ledger.of("list-git"),
+    };
+  }
+
+  test("an answer counts once, and what is still known not again", async () => {
+    const h = withGit((own) => `echo '${own}'`);
+    expect(await Promise.all([h.root(h.dir), h.root(h.dir)])).toEqual([h.dir, h.dir]);
+    await h.root(h.dir);
+    expect(h.count()).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+  });
+
+  test("a folder that is in no repository is an answer", async () => {
+    const h = withGit(() => 'echo "fatal: not a git repository" >&2\nexit 128');
+    expect([await h.root(h.dir), await h.isWorktree(h.dir)]).toEqual([null, false]);
+    expect(h.count()).toMatchObject({ times: 2, failures: 0, open: 0, lastOutcome: "whole" });
+  });
+
+  test("a list of worktrees that git refuses has failed", async () => {
+    const h = withGit((own) => `case "$*" in *worktree*) exit 1 ;; esac\necho '${own}/.git'`);
+    expect(await h.isWorktree(h.dir)).toBe(false);
+    expect(h.count()).toMatchObject({ times: 2, failures: 1, open: 0 });
+  });
+
+  test("one that is killed, and one that cannot be started, have failed", async () => {
+    const killed = withGit(() => "kill -KILL $$");
+    expect(await killed.root(killed.dir)).toBeNull();
+    expect(killed.count()).toMatchObject({ times: 1, failures: 1, open: 0 });
+    rmSync(dir, { recursive: true, force: true });
+    const none = withGit(() => "", "#!/nonexistent/deckterm-no-such-program");
+    expect(await none.root(none.dir)).toBeNull();
+    expect(none.count()).toMatchObject({ times: 1, failures: 1, open: 0 });
+  });
+
+  test("one that does not answer has failed at its limit", async () => {
+    const h = withGit(() => "exec /bin/sleep 20");
+    const asked = h.root(h.dir);
+    await Bun.sleep(50);
+    expect(h.count()).toMatchObject({ times: 0, open: 1 });
+    expect(await asked).toBeNull();
+    expect(h.count()).toMatchObject({ times: 1, failures: 1, open: 0 });
+  }, 15_000);
 });

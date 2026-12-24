@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,12 +14,15 @@ import {
   summarizeHealth,
   type HealthCheck,
 } from "./services/health-checks";
+import { createHostReadsLedger } from "./services/host-monitor-reads";
+import { setHostReadsLedger } from "./services/host-read-counter";
 import { askTmuxServerVersion } from "./tmux-version";
 
 // Part A of the operator-visibility work (audit of 11 December, item R2):
 // each check failing in turn, each bounded in time, and the cached monitor.
 
 const root = mkdtempSync(join(tmpdir(), "dk-health-unit-"));
+afterEach(() => setHostReadsLedger(null));
 afterAll(() => {
   try {
     chmodSync(join(root, "locked"), 0o700);
@@ -223,6 +226,34 @@ describe("summary, monitor and the Setup doctor line", () => {
     now += 2_000;
     await monitor.get();
     expect(runs).toBe(2);
+  });
+
+  test("the host monitor counts each real run once, and a shared answer never", async () => {
+    const ledger = createHostReadsLedger();
+    setHostReadsLedger(ledger);
+    let now = 0;
+    let broken = false;
+    const fault: HealthCheck = { id: "disk-space", state: "failing", detail: "d" };
+    const monitor = createHealthMonitor({
+      run: async () => {
+        await Bun.sleep(1);
+        if (broken) throw new Error("no checks");
+        return [fault];
+      },
+      cacheMs: 5_000,
+      now: () => now,
+      log: { error() {}, warn() {}, info() {} },
+    });
+    const both = Promise.all([monitor.get(), monitor.get()]);
+    expect(ledger.of("self-check")).toMatchObject({ times: 0, open: 1 });
+    // A check that finds a fault has read: the run did not fail.
+    expect((await both)[0]).toMatchObject({ status: "failing", checks: [fault] });
+    await monitor.get();
+    expect(ledger.of("self-check")).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    now += 6_000;
+    broken = true;
+    await expect(monitor.get()).rejects.toThrow("no checks");
+    expect(ledger.of("self-check")).toMatchObject({ times: 2, failures: 1, open: 0 });
   });
 
   test("each change of a check's state is logged once", async () => {

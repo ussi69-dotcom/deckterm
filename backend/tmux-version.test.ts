@@ -1,7 +1,7 @@
 // Installer plan, slice 9 (docs/plans/2026-12-12-first-run-and-installer.md):
 // the one home of the tmux version rule. Every program here is a stand-in on a
 // temporary PATH; no test starts, stops or asks a real tmux server.
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import net from "node:net";
@@ -23,9 +23,12 @@ import {
   tmuxVersionVerdict,
 } from "./tmux-version";
 import { runOnboardingDoctor } from "./onboarding-doctor";
+import { createHostReadsLedger } from "./services/host-monitor-reads";
+import { setHostReadsLedger } from "./services/host-read-counter";
 
 const boxes: string[] = [];
 const servers: net.Server[] = [];
+afterEach(() => setHostReadsLedger(null));
 afterAll(() => {
   for (const server of servers) server.close();
   for (const box of boxes) rmSync(box, { recursive: true, force: true });
@@ -184,6 +187,27 @@ describe("asking the running tmux server through DeckTerm's socket", () => {
     expect(
       await askTmuxServerVersion({ binary: join(hung.bin, "tmux"), socketPath: socket, env: { PATH: hung.bin }, timeoutMs: 300 }),
     ).toEqual({ status: "no_answer" });
+  });
+
+  test("the host monitor counts the question to the server, and none to the tmux program itself", async () => {
+    const ledger = createHostReadsLedger();
+    setHostReadsLedger(ledger);
+    const dir = box();
+    const socket = join(dir, "s.sock");
+    const ask = ({ bin }: { bin: string }, timeoutMs = 5_000) =>
+      askTmuxServerVersion({ binary: join(bin, "tmux"), socketPath: socket, env: { PATH: bin }, timeoutMs });
+    const good = await fakeTmux(join(dir, "a"), 'echo "tmux 3.8"');
+    await askTmuxClientVersion({ path: good.bin, timeoutMs: 5_000 });
+    // Without a socket no program is started.
+    expect(await ask(good)).toEqual({ status: "none" });
+    expect(ledger.of("own-tmux")).toMatchObject({ times: 0, open: 0 });
+    await socketAt(socket);
+    expect(await ask(good)).toEqual({ status: "answered", version: "3.8" });
+    // An error that tmux itself tells is an answer.
+    expect(await ask(await fakeTmux(join(dir, "b"), "true", "exit 1"))).toEqual({ status: "unreachable" });
+    expect(ledger.of("own-tmux")).toMatchObject({ times: 2, failures: 0, open: 0 });
+    expect(await ask(await fakeTmux(join(dir, "c"), "true", "exec /bin/sleep 20"), 300)).toEqual({ status: "no_answer" });
+    expect(ledger.of("own-tmux")).toMatchObject({ times: 3, failures: 1, open: 0 });
   });
 
   test("gatherTmuxFacts asks the server only when the client's version was read", async () => {

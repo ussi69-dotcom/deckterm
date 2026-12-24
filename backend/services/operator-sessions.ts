@@ -16,6 +16,7 @@
 import { lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { RuleAgent, ScreenRuleInput, ScreenRuleResult } from "../agent-screen-rules";
+import { countHostRead } from "./host-read-counter";
 import {
   collectProcessTreeArgs,
   type ProcessSnapshot,
@@ -337,6 +338,23 @@ async function probeOperatorPane(
  * this one evaluation only: never logged, never stored.
  */
 export async function discoverOperators(
+  deps: OperatorDiscoveryDeps,
+): Promise<OperatorInfo[]> {
+  // One round is one read for the host monitor, however many sockets it asks.
+  const read = countHostRead("operators");
+  let outcome: "whole" | "part" | "failed" = "failed";
+  try {
+    const found = await lookForOperators(deps);
+    // A row without a folder is a socket that gave no answer.
+    const hasAnswer = found.length === 0 || found.some(({ cwd }) => cwd !== "");
+    if (hasAnswer) outcome = found.some(({ unreadable }) => unreadable) ? "part" : "whole";
+    return found;
+  } finally {
+    read?.end(outcome);
+  }
+}
+
+async function lookForOperators(
   deps: OperatorDiscoveryDeps,
 ): Promise<OperatorInfo[]> {
   const names = await listOperatorCandidates(deps);

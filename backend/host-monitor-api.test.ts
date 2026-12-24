@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { setUserDisabled, setUserRole } from "./services/foundation-state";
 import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
 import { toldGroups } from "./services/host-monitor-groups";
-import { HOST_READ_KINDS, HOST_READ_SOURCES } from "./services/host-monitor-reads";
+import { HOST_READ_KINDS, HOST_READ_SOURCES, createHostReadsLedger } from "./services/host-monitor-reads";
+import { setHostReadsLedger } from "./services/host-read-counter";
 import { createHostMonitorStore } from "./services/host-monitor-store";
 import {
   SYNTHETIC_CYCLE_MS,
@@ -48,6 +49,7 @@ let workDir: string;
 let stateDir: string;
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 let setHostMonitorForTests: (monitor: HostMonitor | null) => void;
+let served: typeof import("./server");
 
 const PRESERVED_ENV = [
   "DECKTERM_STATE_DIR",
@@ -159,6 +161,7 @@ const READS: HostReads = {
   example: false,
   quietState: "off",
   paused: NOT_PAUSED,
+  operatorAlerts: false,
   reads: HOST_READ_KINDS.map((kind): HostReads["reads"][number] => ({
     kind,
     of: HOST_READ_SOURCES[kind],
@@ -457,6 +460,7 @@ beforeAll(async () => {
   process.env.TMUX_BACKEND = "0";
 
   const server = await import("./server");
+  served = server;
   setHostMonitorForTests = server.setHostMonitorForTests;
   app = server.createWebApp();
   // Opens the foundation state, so that its database exists for the counts.
@@ -467,6 +471,7 @@ beforeEach(() => useFake());
 
 afterEach(() => {
   setHostMonitorForTests(null);
+  setHostReadsLedger(null);
   delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
 });
 
@@ -476,6 +481,77 @@ afterAll(async () => {
     if (previousEnv[key] === undefined) delete process.env[key];
     else process.env[key] = previousEnv[key];
   }
+});
+
+// The reads of the server itself, with stand-ins for what they would ask of this machine.
+describe("what the server reads for its pages, counted", () => {
+  const counted = () => {
+    const ledger = createHostReadsLedger();
+    setHostReadsLedger(ledger);
+    return ledger;
+  };
+  const nothing = async (): Promise<never> => {
+    throw new Error("not there");
+  };
+
+  test("the toolbar's figures are one read, and say when a part was missing", async () => {
+    const sources = {
+      cpuUsage: async () => 12.4,
+      totalmem: () => 1_024_000,
+      freemem: () => 102_400,
+      meminfo: async () => "MemTotal:  1000 kB\nMemAvailable:    250 kB\n",
+      statfs: async () => ({ blocks: 100, bfree: 40 }),
+    };
+    const whole = {
+      cpu: { usage: 12 },
+      memory: { percent: 75, availableBytes: 256_000, freeBytes: 102_400, totalBytes: 1_024_000 },
+      disk: { percent: 60 },
+    };
+    // Nobody counts: the same answer.
+    expect(await served.readToolbarStats(sources)).toEqual(whole);
+    const ledger = counted();
+    expect(await served.readToolbarStats(sources)).toEqual(whole);
+    expect(ledger.of("toolbar")).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    expect(await served.readToolbarStats({ ...sources, meminfo: nothing, statfs: nothing })).toEqual({
+      cpu: { usage: 12 },
+      memory: { percent: 90, availableBytes: 102_400, freeBytes: 102_400, totalBytes: 1_024_000 },
+      disk: { percent: 0 },
+    });
+    expect(ledger.of("toolbar")).toMatchObject({ times: 2, failures: 0, lastOutcome: "part" });
+    await expect(served.readToolbarStats({ ...sources, cpuUsage: nothing })).rejects.toThrow("not there");
+    expect(ledger.of("toolbar")).toMatchObject({ times: 3, failures: 1, open: 0 });
+  });
+
+  test("the list of all processes: failed with an error, without a line and when it cannot be started", async () => {
+    const program = (text: string, exitCode: number | Promise<number>) => () => ({
+      stdout: new Response(text).body!,
+      exited: Promise.resolve(exitCode),
+    });
+    const ledger = counted();
+    const count = () => ledger.of("process-list");
+    let exit!: (code: number) => void;
+    const asked = served.takeProcessSnapshot(program("1 0 init\n7 1 sh -l\n", new Promise((resolve) => (exit = resolve))));
+    await Bun.sleep(1);
+    // It has no time limit: it is open for as long as it runs.
+    expect(count()).toMatchObject({ times: 0, open: 1 });
+    exit(0);
+    expect([...(await asked).argsByPid]).toEqual([[1, "init"], [7, "sh -l"]]);
+    expect(count()).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    // The callers get what they got before.
+    expect((await served.takeProcessSnapshot(program("1 0 init\n", 1))).argsByPid.size).toBe(1);
+    expect(count()).toMatchObject({ times: 2, failures: 1 });
+    expect((await served.takeProcessSnapshot(program("", 0))).argsByPid.size).toBe(0);
+    expect(count()).toMatchObject({ times: 3, failures: 2 });
+    const broken = () => {
+      throw new Error("no such program");
+    };
+    await expect(served.takeProcessSnapshot(broken)).rejects.toThrow("no such program");
+    expect(count()).toMatchObject({ times: 4, failures: 3, open: 0 });
+  });
+
+  test("without the tmux back end there is no own tmux server, no list of operators and no look for their alerts", () => {
+    expect(served.hostDeckTermParts()).toEqual({ tmux: false, operators: false, operatorAlerts: false });
+  });
 });
 
 describe("before the first owner exists", () => {

@@ -41,7 +41,9 @@ import { existsSync, readFileSync } from "node:fs";
 import * as os from "node:os";
 import { join } from "node:path";
 import { logFailure as logFailureLine, type FailureLogger } from "../failure-log";
+import { GIT_COMMAND_TIMEOUT_MS } from "../telemetry";
 import { cpuUsagePercentBetween, sampleCpuTimes, type CpuTimes } from "./cpu-usage";
+import { HEALTH_CHECK_TIMEOUT_MS, HEALTH_JOURNAL_INTERVAL_MS } from "./health-checks";
 import { STATFS_WAIT_MS, createFlowReader, createVolumeReader } from "./host-monitor-disks";
 import {
   GROUP_SERIES_PREFIX,
@@ -112,6 +114,8 @@ import {
   syntheticVolumes,
 } from "./host-monitor-synthetic";
 import { HEALTH_CONCERNS, createHostWatch, type HostWatch } from "./host-monitor-watch";
+import { OPERATOR_TMUX_TIMEOUT_MS } from "./operator-sessions";
+import { TMUX_QUERY_TIMEOUT_MS } from "./tmux-terminal-backend";
 import type {
   GpuProvider,
   GpuReading,
@@ -249,7 +253,27 @@ const READ_LIMITS_MS: Readonly<Record<HostReadKind, number | null>> = {
   groups: GROUPS_WAIT_MS,
   health: HEALTH_WAIT_MS,
   "pause-file": PAUSE_FILE_WAIT_MS,
+  toolbar: null,
+  "process-list": null,
+  // Each check for itself.
+  "self-check": HEALTH_CHECK_TIMEOUT_MS,
+  // That of most questions; some have a shorter one, and a few none.
+  "own-tmux": TMUX_QUERY_TIMEOUT_MS,
+  // Each question of a round.
+  operators: OPERATOR_TMUX_TIMEOUT_MS,
+  "list-git": GIT_COMMAND_TIMEOUT_MS,
 };
+
+/** Which of the parts of DeckTerm that read the machine beside the monitor are there. */
+export type HostDeckTermParts = {
+  /** Its own tmux server. */
+  tmux: boolean;
+  /** The list of the operators' sessions. */
+  operators: boolean;
+  /** The timer that looks for them for their alerts. */
+  operatorAlerts: boolean;
+};
+const NO_PARTS: HostDeckTermParts = { tmux: false, operators: false, operatorAlerts: false };
 const CARDS_STATE_KEY = "cards";
 /** A card that is missing is expected for so long after it was last seen. */
 const CARD_KEEP_MS = 7 * 86_400_000;
@@ -959,6 +983,7 @@ export function createHostMonitor({
   createHealth = createHostHealthReader,
   runRecords = null,
   createRecords = createRunRecordsReader,
+  deckTermParts = () => NO_PARTS,
   refOfRun = runRefOf,
   logFailure = logFailureLine,
   createStore = createHostMonitorStore,
@@ -1012,6 +1037,8 @@ export function createHostMonitor({
   runRecords?: string | null;
   /** The reader of that folder: a new one at every start, none in the example mode. */
   createRecords?: typeof createRunRecordsReader;
+  /** Asked whenever the counts of now are: what is there of the rest of DeckTerm. */
+  deckTermParts?: () => HostDeckTermParts;
   /** Only a test gives another one: no two keys with one reference are known. */
   refOfRun?: typeof runRefOf;
   logFailure?: FailureLogger;
@@ -1574,8 +1601,10 @@ export function createHostMonitor({
     if (pauses.text() !== saved) savePauses();
   }
 
-  /** Is this kind switched off by a setting? */
-  function isOff(kind: HostReadKind): boolean {
+  /** Is this kind switched off by a setting, or is the part of DeckTerm not there that makes it? */
+  function isOff(kind: HostReadKind, parts: HostDeckTermParts): boolean {
+    if (kind === "own-tmux") return !parts.tmux;
+    if (kind === "operators") return !parts.operators;
     if (kind === "engines") return engines === "off" && mode !== "synthetic";
     if (kind === "records") return !readsRecords;
     if (kind === "groups") return groups === "off";
@@ -1596,15 +1625,22 @@ export function createHostMonitor({
     groups: groupsEveryMs,
     health: healthEveryMs,
     "pause-file": PAUSE_FILE_EVERY_MS,
+    // Made for pages, events and timers of other parts, so without a pace that could be told.
+    toolbar: null,
+    "process-list": null,
+    "self-check": HEALTH_JOURNAL_INTERVAL_MS,
+    "own-tmux": null,
+    operators: null,
+    "list-git": null,
   };
 
-  function currentRead(kind: HostReadKind): HostRead {
+  function currentRead(kind: HostReadKind, parts: HostDeckTermParts): HostRead {
     const count = ledger.of(kind);
     // Their program says nothing: no read failed, but there should have been some.
     const silentSinceMs = kind === "cards" && isSilent() ? readerSinceMs() + STALE_INTERVALS * intervalMs : null;
     const failingSinceMs = count.failingSinceMs ?? silentSinceMs;
     const stateOf = (): HostRead["state"] => {
-      if (isOff(kind)) return "off";
+      if (isOff(kind, parts)) return "off";
       if (count.lastOutcome === "missing" || (!provider && NEED_CARDS.includes(kind))) return "not-there";
       if (quietSinceMs !== null && ENDED_BY_SWITCH.includes(kind)) return "paused";
       return failingSinceMs === null ? "reading" : "failing";
@@ -1979,13 +2015,15 @@ export function createHostMonitor({
     reads() {
       const atMs = now();
       const { pid, startedAtMs, starts } = ledger.reader();
+      const parts = deckTermParts();
       return {
         atMs,
         sinceMs: ledger.sinceMs(),
         example: mode === "synthetic",
         quietState: quietState(),
         paused: currentPaused(),
-        reads: HOST_READ_KINDS.map(currentRead),
+        operatorAlerts: parts.operatorAlerts,
+        reads: HOST_READ_KINDS.map((kind) => currentRead(kind, parts)),
         // The example has no such program: nothing would ever have a number.
         cardReader: provider && provider.id !== "synthetic" ? { pid, startedAtMs, intervalMs, starts } : null,
         pauses: pauses.newest(PAUSES_TOLD, atMs),
@@ -1995,12 +2033,13 @@ export function createHostMonitor({
     readsWindow(fromS, toS) {
       const look = (): HostReadsWindow | null => {
         if (!store) return null;
-        const { sums, ...counted } = store.readsBetween(fromS, toS);
+        const { sums, othersCounted, ...counted } = store.readsBetween(fromS, toS);
         const atMs = now();
         // What lies ahead is not known: neither that nothing is paused in it, nor that a pause goes on.
         const pausesToS = Math.min(toS, Math.floor(atMs / 1000));
         const { pauses: touching, cut } = pauses.touching(fromS * 1000, pausesToS * 1000, atMs);
-        return { ...counted, ...countsOfWindow(sums, counted.sampledS > 0), pauses: touching, pausesToS, pausesCut: cut };
+        const counts = countsOfWindow(sums, counted.sampledS > 0, othersCounted);
+        return { ...counted, ...counts, pauses: touching, pausesToS, pausesCut: cut };
       };
       return attempt("the counts of the reads could not be read", look) ?? null;
     },
