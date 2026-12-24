@@ -2296,9 +2296,9 @@ const startupTmuxNoAnswer = new Set<string>();
 // Recover existing tmux sessions on startup (for TMUX_BACKEND)
 async function recoverTmuxSessions(): Promise<number> {
   if (!TMUX_BACKEND) return 0;
-  // B2: legacy recovery walks the SHARED tmux socket as the service account —
-  // never do that under isolation (reconcile already ended pre-existing rows;
-  // brokered recovery is a per-uid concern deferred past B2).
+  // This walk reads the SHARED tmux socket as the service account. Under
+  // isolation a person's sessions live in their own server and are judged
+  // row by row (reconcileIsolatedSessionsOnStartup), never here.
   if (isOsIsolationEnabled(process.env)) return 0;
 
   try {
