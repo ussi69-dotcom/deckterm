@@ -44,7 +44,10 @@ const FAILURE_MESSAGES: ReadonlyArray<[tag: string, text: string]> = [
   ["tasks", "terminal-exit sync failed"],
   ["tasks", "judge-completion sync failed"],
   ["os-mapping", "brokerKill tmux-server failed for ${userId}"],
-  ["os-mapping", "account lookup failed for ${userId}"],
+  [
+    "os-mapping",
+    "removing the link of ${userId}: the home folder of the Unix account could not be looked up, so a folder given outside the record may be left to this person (see Settings, Users)",
+  ],
   ["os-mapping", "mapping delete failed for ${userId}"],
   ["tasks", "message PTY write failed"],
   ["tasks", "message outcome append failed for ${msgId}"],

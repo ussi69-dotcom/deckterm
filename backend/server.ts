@@ -13613,11 +13613,7 @@ export function createWebApp(
     try {
       accountHome = lookupOsAccountHome(mapping.osUsername) ?? "";
     } catch (err) {
-      logFailure(
-        "os-mapping",
-        `removing the link of ${userId}: the home folder of the Unix account could not be looked up, so a folder given outside the record may be left to this person (see Settings, Users)`,
-        err,
-      );
+      logFailure("os-mapping", `removing the link of ${userId}: the home folder of the Unix account could not be looked up, so a folder given outside the record may be left to this person (see Settings, Users)`, err);
     }
     const homeCanon = accountHome ? canonicalizeLexical(accountHome) : null;
     const accountHomeRootId = homeCanon
