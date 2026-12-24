@@ -527,6 +527,9 @@ test("an account that could not be checked: a new terminal is refused, the runni
     // refused and its own unit is stopped and its row ended, nothing else.
     setLookups("works");
     onSpawn = () => setLookups("groups fail");
+    const lastRow = (
+      db.query("SELECT MAX(rowid) AS id FROM audit_events").get() as { id: number }
+    ).id;
     const late = await create();
     onSpawn = null;
     expect(late.status).toBe(503);
@@ -534,6 +537,29 @@ test("an account that could not be checked: a new terminal is refused, the runni
     const lateId = (spawnCalls.at(-1) as { session: string }).session;
     expect(killCalls).toEqual([{ session: lateId }]);
     expect(status(lateId)).toBe("ended");
+    // Two deny rows: the re-check's own, and the taken-down terminal's, which
+    // names the re-check's reason.
+    const denied = db
+      .query(
+        "SELECT resource_id, reason, data_json FROM audit_events WHERE rowid > ? AND action = 'terminal.create' AND decision = 'deny' ORDER BY rowid",
+      )
+      .all(lastRow) as Array<{ resource_id: string | null; reason: string; data_json: string }>;
+    const denials = denied.map((r) => ({
+      terminal: r.resource_id,
+      reason: r.reason,
+      data: JSON.parse(r.data_json),
+    }));
+    expect(denials).toHaveLength(2);
+    expect(denials[0]).toMatchObject({
+      terminal: null,
+      reason: "os_account_unchecked",
+      data: { failedLookup: "id -G: exit status 1" },
+    });
+    expect(denials[1]).toMatchObject({
+      terminal: lateId,
+      reason: "os_mapping_postcheck",
+      data: { os_uid: LOOKUP_UID, recheck: "os_account_unchecked" },
+    });
     expect(status(running)).toBe("active");
     expect(wholeMapping(yara)).toEqual(before);
 

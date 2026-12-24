@@ -15299,7 +15299,12 @@ export function createWebApp(
           resourceId: terminal.id,
           decision: "deny",
           reason: "os_mapping_postcheck",
-          data: { cwd: resolvedCwd, os_uid: exec.uid },
+          // The re-check wrote its own deny row; its reason ties the two.
+          data: {
+            cwd: resolvedCwd,
+            os_uid: exec.uid,
+            ...(recheck.ok ? {} : { recheck: recheck.body.reason }),
+          },
         });
         if (unchecked) return fail(c.json(recheck.body, recheck.status));
         return fail(c.json(
