@@ -2369,3 +2369,84 @@ test.skipIf(!TMUX_AVAILABLE)(
   },
   60_000,
 );
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "when the attach client of the last linked view dies, the session is stopped with it and the view's page is told that it ended",
+  async () => {
+    const h = await startHarness();
+    await createTerminal(h);
+    const source = await createTerminal(h);
+    const view = await openView(h, source);
+    const ws = await attachWs(h, view);
+    expect(await endTerminal(h, source)).toEqual({
+      status: 200,
+      body: { ok: true, sessionKept: true },
+    });
+    await waitFor(
+      async () => (await attachClientPids(h, source)).length === 1,
+      "the source's client to go",
+    );
+    process.kill(await attachClientPid(h, source), "SIGKILL");
+
+    await waitFor(ws.isClosed, "the view's socket to close");
+    await waitFor(() => dbStatus(h, view) === "ended", "the view's row to end");
+    expect(receivedExitFrame(ws)).toBe(true);
+    expect(await tmuxHasSession(h, source)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "when the attach client of the last linked view dies and the stop is refused, the row stays active without a terminal and a later try ends both",
+  async () => {
+    const h = await startPeopleHarness();
+    h.person("ada-sub");
+    await openTerminal(h, OWNER);
+    const { source, view } = await lastView(h, "ada-sub");
+    const ws = await attachWs(h, view, await h.signedIn("ada-sub"));
+    await waitFor(
+      async () => (await attachClientPids(h, source)).length === 1,
+      "the source's client to go",
+    );
+    await h.set("refuse-stop", true);
+    process.kill(await attachClientPid(h, source), "SIGKILL");
+
+    await waitFor(ws.isClosed, "the view's socket to close");
+    expect(receivedExitFrame(ws)).toBe(false);
+    expect(dbStatus(h, view)).toBe("active");
+    expect(await tmuxHasSession(h, source)).toBe(true);
+    expect(await listedFor(h, "ada-sub", view)).toMatchObject({
+      status: "detached",
+      sessionStatus: "active",
+      endFailed: true,
+    });
+    expect(failedEndRows(h, view)).toEqual([{ by: "linked-view", detail: "still_running" }]);
+    expect(await h.stopsAsked()).toEqual([sessionName(h, source)]);
+
+    await h.set("refuse-stop", false);
+    await h.clockAt(1);
+    await waitFor(() => dbStatus(h, view) === "ended", "the view's row to end");
+    expect(await tmuxHasSession(h, source)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "when the shell of the last linked view exits, the page gets its exit frame and the row ends",
+  async () => {
+    const h = await startPeopleHarness();
+    h.person("ada-sub");
+    await openTerminal(h, OWNER);
+    const { source, view } = await lastView(h, "ada-sub");
+    const ws = await attachWs(h, view, await h.signedIn("ada-sub"));
+    await expectShellRoundTrip(ws);
+    ws.ws.send(JSON.stringify({ type: "input", data: "exit\r" }));
+    await waitFor(ws.isClosed, "the view's socket to close");
+    await waitFor(() => dbStatus(h, view) === "ended", "the view's row to end");
+    expect(receivedExitFrame(ws)).toBe(true);
+    expect(await tmuxHasSession(h, source)).toBe(false);
+    expect(failedEndRows(h, view)).toEqual([]);
+    expect(h.output.join("")).not.toContain("could not end");
+  },
+  60_000,
+);

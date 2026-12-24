@@ -8,6 +8,7 @@ import {
   bootstrapFirstAdmin,
   createInvitedUser,
   createOsMapping,
+  getLinkedViewRecord,
   getOsMappingVersion,
   getTerminalSession,
   initializeFoundationState,
@@ -1560,6 +1561,60 @@ describe("ending a brokered session", () => {
     // What the restore attached was taken down with it.
     expect(attachSpawnsOf(second)).toHaveLength(1);
     expect(await until(() => attachSpawnsOf(second)[0].exited)).toBe(true);
+  }, 15_000);
+});
+
+describe("a linked view of a brokered session", () => {
+  /** A linked view whose source was closed; its own attach client. */
+  async function lastView(name: string, uid: number) {
+    const source = await openSession(name, uid);
+    const opened = await ask(`${name}-sub`, "POST", `/api/terminals/${source.id}/linked-view`);
+    expect([opened.status, status(opened.body.id)]).toEqual([200, "active"]);
+    const attach = attachSpawnsOf(source.id)[1];
+    expect(await ask(`${name}-sub`, "DELETE", `/api/terminals/${source.id}`)).toEqual({
+      status: 200,
+      body: { ok: true, sessionKept: true },
+    });
+    expect(killsOf(source.id)).toEqual([]);
+    return { source, view: opened.body.id as string, attach };
+  }
+
+  test("it is recorded with the session it shows; when the attach client of the last one dies, the session is stopped in the person's own server, then the row ends", async () => {
+    const { source, view, attach } = await lastView("vega", 63090);
+    expect(getLinkedViewRecord(db, view)).toMatchObject({
+      sourceTerminalId: source.id,
+      tmuxSessionName: sessionName(source.id),
+    });
+    expect(getTerminalSession(db, view)).toMatchObject({ execKind: "brokered", osUid: 63090 });
+
+    die(attach);
+    expect(await until(() => status(view) === "ended")).toBe(true);
+    expect(killsOf(source.id).map((call) => call.uid)).toEqual([63090]);
+    expect(sharedAsked(source.id)).toEqual([]);
+  }, 15_000);
+
+  test("a refused stop keeps the row of the last one active, and an End repeats the stop", async () => {
+    const { source, view, attach } = await lastView("wade", 63091);
+    killRefused.add(sessionName(source.id));
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      die(attach);
+      expect(await until(() => auditData(view, "change_failed").length === 1)).toBe(true);
+      expect(auditData(view, "change_failed")).toEqual([
+        { by: "linked-view", detail: "still_running" },
+      ]);
+    } finally {
+      errors.mockRestore();
+    }
+    expect(status(view)).toBe("active");
+    killRefused.delete(sessionName(source.id));
+    expect(await ask("wade-sub", "DELETE", `/api/terminals/${view}`)).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    expect(status(view)).toBe("ended");
+    expect(killsOf(source.id).map((call) => call.uid)).toEqual([63091, 63091]);
+    expect(sharedAsked(source.id)).toEqual([]);
   }, 15_000);
 });
 

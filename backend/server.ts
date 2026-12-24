@@ -12227,6 +12227,43 @@ async function createManagedTerminal({
     terminal.close();
   };
 
+  // The attach client of a linked view has exited. While something else uses
+  // the session, only the view ends; else the session is stopped first, and a
+  // stop that is not proven keeps the row active, without a terminal.
+  const endExitedView = async (
+    exitCode: number,
+    signalCode: number | NodeJS.Signals | null | undefined,
+    sessionName: string,
+  ) => {
+    await handleSettled;
+    const state = await getFoundationState();
+    const isHeld = () => registered && terminals.get(id)?.terminal === terminal;
+    if (isHeld() && !shutdownInProgress) {
+      // The output ends here: it goes out before the exit frame.
+      flushTerminalOutput(id, terminal);
+      await runAutomaticEnd(
+        endOfLinkedView(state, id, {
+          socketMessage: JSON.stringify({ type: "exit", code: exitCode }),
+        }),
+      );
+      // Somebody else may be ending it at this moment.
+      await runningEndOf(id, sessionName);
+    }
+    if (shutdownInProgress) return;
+    if (!isHeld()) {
+      // Whatever took the terminal down has written the row or will: this only
+      // cleans up and tells the exit listeners.
+      finalizeTerminalExit(exitCode, signalCode);
+      return;
+    }
+    console.warn(
+      `[lifecycle] attach client for linked view ${id} exited (code=${exitCode}, signal=${signalCode ?? "none"}) and tmux session ${sessionName} is not proven stopped; detaching, row stays active`,
+    );
+    closeTerminalSockets(id);
+    removeTerminalState(id);
+    terminal.close();
+  };
+
   // An end of this session that runs decides first. When it succeeds, the
   // terminal is gone and its row written; when it fails, the terminal is
   // still there and this exit is judged like any other.
@@ -12259,20 +12296,30 @@ async function createManagedTerminal({
     // tmux: the PTY is a `tmux attach-session` client, and its exit is not
     // proof the session ended — detach-client, a stray or child-first kill,
     // or the OOM killer all leave the pane running. Probe before any DB
-    // write; only a session proven missing is a terminal exit. Raw terminals,
-    // and linked views (a second client on another terminal's session, which
-    // restore cannot re-attach), keep the direct path.
+    // write; only a session proven missing is a terminal exit. Raw terminals
+    // keep the direct path; a linked view (a second client on another
+    // terminal's session) is not attached again and ends on its own path.
     const probedSessionName = activeSessionName;
-    const reattachable =
-      TMUX_BACKEND &&
-      probedSessionName !== undefined &&
-      probedSessionName ===
-        buildTmuxSessionName({
-          namespace: TMUX_SESSION_NAMESPACE,
-          terminalId: id,
-        });
-    if (!reattachable) {
+    if (!TMUX_BACKEND || probedSessionName === undefined) {
       finalizeTerminalExit(exitCode, signalCode);
+      return;
+    }
+    const ownSessionName = buildTmuxSessionName({
+      namespace: TMUX_SESSION_NAMESPACE,
+      terminalId: id,
+    });
+    if (probedSessionName !== ownSessionName) {
+      // With isolation off a brokered handle keeps the direct path.
+      if (exec && !isOsIsolationEnabled(process.env)) {
+        finalizeTerminalExit(exitCode, signalCode);
+        return;
+      }
+      void endExitedView(exitCode, signalCode, probedSessionName).catch((err) => {
+        console.error(
+          `[lifecycle] attach exit handling failed for ${id}:`,
+          err,
+        );
+      });
       return;
     }
     let probe: Promise<TmuxSessionLiveness>;
