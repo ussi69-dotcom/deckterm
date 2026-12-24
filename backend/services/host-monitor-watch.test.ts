@@ -566,6 +566,42 @@ describe("a card that reads busy while nothing holds it", () => {
     });
   });
 
+  test.each([
+    ["the figures of its memory", { memoryUsedBytes: null }, []],
+    ["the holders", {}, null],
+  ])("a busy share that is known to be too low begins the minute anew, also when %s are not known", (_, missing, list) => {
+    const h = setup();
+    pass(h, 0, 50_000, busy(), []);
+    h.holders(55_000, list);
+    h.cards(55_000, busy({ utilPercent: 70, ...missing }));
+    pass(h, 60_000, 115_000, busy(), []);
+    expect(h.kinds()).toEqual([]);
+    pass(h, 120_000, 120_000, busy(), []);
+    expect(h.now()).toEqual([expect.objectContaining({ kind: "card-unheld", beganAtS: S0 + 60 })]);
+  });
+
+  test("a list from later than the answer is not known, but for one interval of the reader", () => {
+    const h = setup();
+    h.holders(30_000, []);
+    // The clock was set back by half a minute, and no other list comes.
+    pass(h, 0, 2 * MINUTE, busy());
+    expect(h.kinds()).toEqual([]);
+
+    // A list and an answer of the same moment, stamped in either order.
+    const close = setup();
+    for (let ms = 0; ms <= MINUTE; ms += EVERY) {
+      close.holders(ms + EVERY, []);
+      close.cards(ms, busy());
+    }
+    expect(close.now()).toEqual([expect.objectContaining({ kind: "card-unheld", beganAtS: S0 })]);
+    const ahead = setup();
+    for (let ms = 0; ms <= 2 * MINUTE; ms += EVERY) {
+      ahead.holders(ms + EVERY + 1, []);
+      ahead.cards(ms, busy());
+    }
+    expect(ahead.kinds()).toEqual([]);
+  });
+
   describe("a clock that is set back", () => {
     const HOUR = 60 * MINUTE;
 
@@ -688,27 +724,64 @@ describe("a thing that is read while its figure is not known for a while", () =>
   const waits = (full: number | null) => ({
     pressure: { cpu: { some: 0 }, memory: { some: 0, full }, io: { some: 0, full: 0 } },
   });
-  test.each<[string, number, (h: Reads, ms: number, say: "bad" | "good" | "unknown") => void]>([
+  /** Every kind that takes several good readings to end: how far apart its readings are, and one of them. */
+  const KINDS: [string, number, (h: Reads, ms: number, say: "bad" | "good" | "unknown") => void][] = [
     ["card-hot", EVERY, (h, ms, say) => h.cards(ms, say === "unknown" ? card(0, null, 5) : at(0, say === "bad" ? 88 : 81))],
     ["memory-low", EVERY, (h, ms, say) => h.server(ms, { bad: 2, good: 9, unknown: null }[say])],
     ["sensor-hot", HEALTH, (h, ms, say) => h.health(ms, { temperatures: [sensor({ bad: 78, good: 74, unknown: null }[say])] })],
     ["memory-pressure", HEALTH, (h, ms, say) => h.health(ms, waits({ bad: 40, good: 0, unknown: null }[say]))],
-  ])("%s: one good reading after it ends nothing; three do, and that was seen", (kind, everyMs, read) => {
+    [
+      "card-unheld",
+      EVERY,
+      (h, ms, say) => {
+        h.holders(ms, []);
+        const utilPercent = { bad: 100, good: 0, unknown: null }[say];
+        h.cards(ms, { ...card(0, 40, 50), utilPercent, memoryUsedBytes: 0 });
+      },
+    ],
+  ];
+
+  test.each(KINDS)("%s: one good reading after it ends nothing; three do, and that was seen", (kind, everyMs, read) => {
     const h = setup();
     let i = 0;
     const say = (what: "bad" | "good" | "unknown", times: number) => {
       for (let left = times; left > 0; left--) read(h, i++ * everyMs, what);
     };
-    say("bad", 3);
+    // The longest of them, a minute at every 5 s.
+    say("bad", 13);
     const [begun] = h.now();
     expect(h.kinds().map(String)).toEqual([kind]);
     say("unknown", 5);
     say("good", 1);
-    say("bad", 3);
+    say("bad", 13);
     expect(h.query().concerns).toEqual([begun!]);
     say("unknown", 5);
     const endedAtS = S0 + (i * everyMs) / 1000;
     say("good", 3);
+    expect(h.query().concerns).toEqual([{ ...begun!, endedAtS, endedUnseen: false }]);
+  });
+
+  test.each(KINDS)("%s: good readings from before and after a clock that is set back are not in a row", (kind, everyMs, read) => {
+    const h = setup();
+    const say = (what: "bad" | "good" | "unknown", from: number, to = from) => {
+      for (let i = from; i <= to; i++) read(h, i * everyMs, what);
+    };
+    say("bad", 0, 12);
+    const [begun] = h.now();
+    expect(h.kinds().map(String)).toEqual([kind]);
+    say("good", 13, 14);
+    say("unknown", 15, 19);
+    // Back, first with a reading by which the rule cannot decide.
+    say("unknown", 7);
+    say("good", 8, 9);
+    expect(h.now()).toEqual([begun!]);
+    // And back once more, now with a good one.
+    say("good", 2, 3);
+    expect(h.now()).toEqual([begun!]);
+    say("good", 4);
+    expect(h.now()).toEqual([]);
+    h.at(20 * everyMs);
+    const endedAtS = S0 + (2 * everyMs) / 1000;
     expect(h.query().concerns).toEqual([{ ...begun!, endedAtS, endedUnseen: false }]);
   });
 });

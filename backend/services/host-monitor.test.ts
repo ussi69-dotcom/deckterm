@@ -2559,7 +2559,7 @@ describe("a run's own record", () => {
 
   /** A record as the reader tells it, which began so many seconds before T0. */
   const recordedRun = (container: string | null, beforeS: number, name = container): HostRecordedRun => ({
-    ...{ id: `r:${name}`, startedAtS: T0 / 1000 - beforeS, endedAtS: T0 / 1000 - beforeS + 5, container },
+    ...{ id: container ? `r:c:${container}` : `r:p:${name}`, startedAtS: T0 / 1000 - beforeS, endedAtS: T0 / 1000 - beforeS + 5, container },
     record: {
       ...{ label: name, kind: null, final: true, valid: true, why: [], marks: [], axis: null, value: null },
       ...{ reference: false, numbers: [] },
@@ -2586,7 +2586,7 @@ describe("a run's own record", () => {
     const { runs, recorded, recordedTruncated } = h.monitor.runs(3_600);
     expect(runs.map(({ record }) => record?.label)).toEqual(["seen", undefined, undefined]);
     const { record: unseen, ...facts } = recorded.at(-1)!;
-    expect(facts).toEqual({ id: "r:b2b2b2b2b2b2", startedAtS: T0 / 1000 - 600, endedAtS: T0 / 1000 - 300, container: "b2b2b2b2b2b2" });
+    expect(facts).toEqual({ id: "r:c:b2b2b2b2b2b2", startedAtS: T0 / 1000 - 600, endedAtS: T0 / 1000 - 300, container: "b2b2b2b2b2b2" });
     expect(unseen).toMatchObject({ label: "unseen", final: true, valid: true });
     expect([recorded.map(({ record }) => record.label), recordedTruncated]).toEqual([["process", "bare", "unseen"], false]);
     // No event is made of them, and with the reader gone nothing is told.
@@ -2690,7 +2690,7 @@ describe("a run's own record", () => {
     await pass(h, MINUTE);
     expect(reader.calls).toMatchObject({ readAt: [0, MINUTE], ended: 0 });
     await h.monitor.setQuiet(true);
-    expect(h.monitor.runs(3_600).recorded.map(({ id }) => id)).toEqual(["r:c3c3c3c3c3c3"]);
+    expect(h.monitor.runs(3_600).recorded.map(({ id }) => id)).toEqual(["r:c:c3c3c3c3c3c3"]);
     expect(reader.calls.ended).toBe(1);
     await pass(h, 5 * MINUTE);
     expect(reader.calls.readAt).toEqual([0, MINUTE]);

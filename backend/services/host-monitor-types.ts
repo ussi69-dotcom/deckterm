@@ -514,9 +514,9 @@ export type HostRunRecord = {
 /** A run known from a harness's record alone: the Monitor saw no holder for it. Nothing of the cards is known of it. */
 export type HostRecordedRun = {
   /**
-   * Opaque and the same for one record from read to read: "r:" and the first 12 characters
-   * of the container's id, or "r:" and a short hash of the record's place when it names no
-   * container. Never a path.
+   * Opaque and the same for one record from read to read: "r:c:" and the first 12 characters
+   * of the container's id, or "r:p:" and a short hash of the record's place when it names no
+   * container. The two kinds cannot meet. Never a path.
    */
   id: string;
   /** From the record's own times, in seconds since the epoch; null when it gives none or one that cannot be right. */

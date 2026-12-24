@@ -81,7 +81,7 @@ name, or whose value is not a finite number, is left out. So is a number whose s
 
 By the container's id and by nothing else. The id of a run of the kind "container" is the container's own, and so is the record's; the
 shorter of the two, of at least 12 characters, must be the beginning of the other. The "#2" that a run has when two folders of the
-system carry one id does not count. Of several records for one container the one that started last is taken.
+system carry one id does not count. Of several records for one container the one that started last is taken, by the times that are believed (below).
 
 **Not by time.** The harness notes a start before the engine is there and an end after it is gone, while the Monitor sees a run from its first list to its
 last, up to a quarter of a minute later. Runs follow each other within seconds, and two may go on at once on different cards. A
@@ -116,11 +116,13 @@ file cannot be asked. `recorded` is then empty and `recordedTruncated` false, al
 
 **When it was.** By the record's own times, since there are no others. When the end lies before the start both are null, whatever else is wrong with
 them. Else a time that is no time by the table above, or lies before the year 2000 or more than a day after now, is null. A record overlaps the range by its two times; with only one it counts as a
-moment. Of several records for one container the one that started last is taken, also when only an earlier one lies in the range.
+moment. Of several records for one container the one that started last is taken, also when only an earlier one lies in the range. A record without a container is
+never dropped for another one.
 
 **What is told.** The times, the first 12 characters of the container's id, and the record as everywhere. No cards, no usage, no steady part, no
-engine and no model: the record does not say them. No event is written for such a run. Its `id` is "r:" and the container's 12 characters, or
-"r:" and 12 characters of a hash of the folder's path below the named one. It stays the same from read to read and never shows the path.
+engine and no model: the record does not say them. No event is written for such a run. Its `id` is "r:c:" and the container's 12 characters, or
+"r:p:" and 12 characters of a hash of the folder's path below the named one: two kinds that cannot meet, whatever a record names as its container.
+It stays the same from read to read and never shows the path.
 
 During a pause what was read before is still answered.
 
@@ -141,8 +143,10 @@ the next pass comes within a minute. A stop ends the pass, and every start reads
 - What was known of a record or of a sub-folder stays while it cannot be read. When the named folder itself cannot be listed, nothing is known.
 
 **Bounds.** At most 4,000 folders are looked at in a pass, the named one among them and those of finished records too: level by level, the last by name first,
-since names often begin with a date or a number. At most 2,000 records are kept, those that started last. Of the sub-folders of one folder no more are taken
-than the pass may still look at. Beyond any of these the answer is `incomplete`. Of a record beyond the 2,000 only its file's stamp and its start are remembered, so that it is not read
+since names often begin with a date or a number. At most 2,000 records are kept, those that started last by the times
+that are believed (the rule under "When it was"). A record without such a time comes after all that have one, so a wrong date pushes no other record out; while there is room it is kept
+and still belongs to the run of its container. Of the sub-folders of one folder no more are taken
+than the pass may still look at. Beyond any of these the answer is `incomplete`. Of a record beyond the 2,000 only its file's stamp and its times are remembered, so that it is not read
 again and again. Every list, look and read is given up after 2 seconds, alone; one that has not answered is not asked again before it did,
 also not by the reader of the next start in the same process, and while 64 of them hang nothing else is asked. The look at where a record's folder really lies shares
 the 2 seconds of the read behind it. Should a pass fail for a reason of its own, what was known stays and the answer is `incomplete`.
@@ -168,7 +172,10 @@ A run of `recorded` is described as **known from its record only: no run the Mon
 Monitor did not watch: it may have watched and seen nothing on a card, have seen the run under another id, or have forgotten it since.
 
 Along an axis such a run is **never put into the row or the statistics of a configuration that the Monitor saw**. Its engine, model and settings are
-not known, so nobody can say that it is the same configuration. It stands in rows of its own.
+not known, so nobody can say that it is the same configuration. Such runs form tables of their own, one per axis, named "Model not known · " and the
+axis, and are compared only with each other. No seen run is compared against one of them, and none of them against a seen run.
+
+When `recordedTruncated` says that not every such run is answered, the comparison and the lane of these runs say so too.
 
 ## Example records
 
@@ -215,9 +222,9 @@ eight hours back: every six hours of the clock two new ones take the place of th
 No test reads a real folder of records: each makes its own, with invented labels, figures and ids.
 
 - The reader: where records are found and where not, links, a folder that becomes one, what is read again and what is not, files that do not
-  parse, are too large or grow, the bounds, a read that hangs, a pass that is ended, a pass that fails, the cleaning of every word and number, the reference.
+  parse, are too large or grow, the bounds, wrong dates among too many records, a read that hangs, a pass that is ended, a pass that fails, the cleaning of every word and number, the reference.
 - The join: whole and short ids, "#2", another container, a process, several records for one container.
-- The records of a range: both times, one, none, wrong and reversed ones, days that do not exist, zones, the edges of the range, ids that stay and tell no path.
+- The records of a range: both times, one, none, wrong and reversed ones, days that do not exist, zones, the edges of the range, ids that stay, tell no path and cannot be taken by another record.
 - Which containers were seen: in the file, not yet in it, after a restart, "#2", a process, and a run from before the range.
 - The service: off, on, the rhythm, the pause, a stop, a reader that fails, a history file that cannot be used, more than 200 runs known from records alone, the example mode.
 - The route: the example records in the answer.

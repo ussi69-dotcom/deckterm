@@ -41,6 +41,9 @@ card is idle within seconds after a job's end, while the lists come only every 1
 ended, so `card-unheld` states a contradiction between two readings and is no diagnosis: the monitor resets nothing and asks nothing more because of it.
 It is not raised on patchy evidence: when the rule could not decide for longer than three samples, as while the lists of the holders fail, the minute
 starts again. Once it holds, such a time neither ends it nor counts as time in which nobody looked (below).
+A list counts as known from one interval of the cards' reader before its own time, as a list and an answer of one moment may be stamped in either order,
+until three of its intervals after it; one from further ahead, as after the clock was set back, is not known.
+A busy share that is known to be under 90 % starts the minute again, whatever else is not known in that reading.
 
 **Why two rules.** A figure at the edge goes back and forth across it. With one threshold every crossing would be an
 event. Between the two rules a concern stays what it is: one that holds goes on, one that does not hold does not begin.
@@ -59,6 +62,7 @@ row (`card-hot`, `card-unheld`, `memory-low`, and `sensor-hot` and `memory-press
 only by as many readings as its rule asks for, and that end was seen. Good readings with a longer time between them than three intervals are not in a row there
 either. Only a gap in the readings themselves, a pause or a restart means that nobody saw the end: then the first reading by which the rule can
 decide is enough. A clock that is set back ends no such concern by itself, and it starts the row or the minute before one again.
+Good readings from before and after it are not in a row, so the three that end a concern are counted anew from then on.
 
 **An engine is known by its holder**, and a concern never outlives the engine it is about:
 

@@ -310,7 +310,7 @@ export function syntheticRecordedRuns(atMs: number): HostRecordedRun[] {
   return UNSEEN_RUNS.map(({ containerPrefix, fromMs, toMs, over }) => {
     const container = containerPrefix + (turn >>> 0).toString(16).padStart(8, "0");
     return {
-      id: `r:${container}`,
+      id: `r:c:${container}`,
       startedAtS: (turn * UNSEEN_EVERY_MS - fromMs) / 1000,
       endedAtS: (turn * UNSEEN_EVERY_MS - toMs) / 1000,
       container,

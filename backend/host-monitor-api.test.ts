@@ -74,7 +74,7 @@ const RUNS: HostRuns = {
   records: { readAtS: 4_590, incomplete: false },
   recorded: [
     {
-      id: "r:c3c3c3c3c3c3",
+      id: "r:c:c3c3c3c3c3c3",
       startedAtS: 2_000,
       endedAtS: null,
       container: "c3c3c3c3c3c3",
@@ -731,7 +731,7 @@ describe("with an owner", () => {
         expect([body.recorded, body.recordedTruncated]).toEqual([[], false]);
         const day = await getRuns("?rangeS=86400");
         expect([day.status, day.audit, day.body.recordedTruncated]).toEqual([200, [], false]);
-        const alone = { id: expect.stringMatching(/^r:[0-9a-f]{12}$/), startedAtS: expect.any(Number), endedAtS: expect.any(Number) };
+        const alone = { id: expect.stringMatching(/^r:c:[0-9a-f]{12}$/), startedAtS: expect.any(Number), endedAtS: expect.any(Number) };
         expect(day.body.recorded).toEqual([true, false].map((valid) => ({
           ...alone,
           container: expect.stringMatching(/^[0-9a-f]{12}$/),

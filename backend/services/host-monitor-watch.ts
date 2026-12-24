@@ -257,6 +257,8 @@ export function createWatchRules({
     const key = keyOf(kind, subject);
     const apartMs = ROW_INTERVALS * everyMs;
     const entry = held.get(key);
+    // The clock was set back: readings from before and after that are not in a row.
+    if (entry && entry.seenMs !== null && atMs < entry.seenMs) entry.ending = null;
     if (verdict === "unknown") {
       // The rule cannot decide by it, but its figure may be the worst.
       const started = pending.get(key);
@@ -312,17 +314,20 @@ export function createWatchRules({
   }
 
   /**
-   * One known reading against it is enough for "good"; a list that is too old, or from
-   * later than the answer because the clock was set back, is not known.
+   * One known reading against it is enough for "good", and a busy share that is too low is
+   * no "bad", whatever else is not known. A list that is too old, or from later than the
+   * answer because the clock was set back, is not known; a list and an answer of the same
+   * moment may be stamped in either order.
    */
   function unheldVerdict({ index, utilPercent, memoryUsedBytes }: GpuReading, atMs: number): Verdict {
     const { beginPercent, endPercent, idleBytes } = WATCH_RULES["card-unheld"];
-    const isFresh = taken !== null && Math.abs(atMs - taken.atMs) <= ROW_INTERVALS * holdersEveryMs;
+    const ageMs = taken === null ? Infinity : atMs - taken.atMs;
+    const isFresh = ageMs >= -intervalMs && ageMs <= ROW_INTERVALS * holdersEveryMs;
     const isHeld = isFresh ? taken!.cards.has(index) : null;
     if (utilPercent !== null && utilPercent < endPercent) return "good";
     if (isHeld || (memoryUsedBytes !== null && memoryUsedBytes > idleBytes)) return "good";
-    if (utilPercent === null || memoryUsedBytes === null || isHeld === null) return "unknown";
-    return utilPercent >= beginPercent ? "bad" : "between";
+    if (utilPercent !== null && utilPercent < beginPercent) return "between";
+    return utilPercent === null || memoryUsedBytes === null || isHeld === null ? "unknown" : "bad";
   }
 
   function waitingVerdict({ requestsWaiting, tokensOutPerS }: HostEngineFigures): Verdict {

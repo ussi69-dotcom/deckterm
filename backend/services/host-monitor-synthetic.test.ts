@@ -272,7 +272,7 @@ describe("example runs that are known from their records alone", () => {
     expect(notValid!.record).toMatchObject({ axis: "batch-size", kind: "measured", final: true, valid: false, why: [expect.any(String)] });
     for (const { id, container, startedAtS, endedAtS } of [valid!, notValid!]) {
       expect(container).toMatch(/^[0-9a-f]{12}$/);
-      expect(id).toBe(`r:${container}`);
+      expect(id).toBe(`r:c:${container}`);
       // No example engine's container.
       expect(container).not.toMatch(/^(0a1b|1b2c)/);
       expect(endedAtS! - startedAtS!).toBeGreaterThan(60);

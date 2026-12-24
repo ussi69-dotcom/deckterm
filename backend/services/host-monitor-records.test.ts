@@ -360,6 +360,22 @@ describe("the bounds", () => {
     expect(h.records.state().incomplete).toBe(false);
   }, 30_000);
 
+  test("times that cannot be right push no other record out, and a record with one is still joined while there is room", async () => {
+    const place = (i: number) => id((0xa0000 + i).toString(16));
+    const wrong = [
+      { started_at: "2099-01-01T00:00:00Z" },
+      { started_at: "2099-01-01T00:00:00Z", ended_at: new Date(T0).toISOString() },
+    ];
+    for (let i = 0; i < 2_000; i++) put(`run-${i}`, { ...FINAL, label: "wrong", container_id: place(i), ...wrong[i % wrong.length] });
+    // The last by the order of names too.
+    put("a-real-one", { ...FINAL, label: "real", started_at: new Date(T0 - 86_400_000).toISOString() });
+    const h = await readOnce();
+    expect(h.labelOf()).toBe("real");
+    expect(h.records.recordedIn(0, T0 / 1000).map(({ record }) => record.label)).toEqual(["real"]);
+    expect(Array.from({ length: 2_000 }, (_, i) => h.labelOf(place(i))).filter((label) => label === "wrong")).toHaveLength(1_999);
+    expect(h.records.state().incomplete).toBe(true);
+  }, 30_000);
+
   test("at most 4,000 folders are looked at in a pass, the last by name first", async () => {
     for (let i = 1; i < 4_000; i++) mkdirSync(join(root, `f${String(i).padStart(4, "0")}`));
     put("f0000", { ...FINAL, label: "too many" });
@@ -588,7 +604,7 @@ describe("the records of a range", () => {
     put("one", { ...FINAL, label: "one", started_at: iso(-600), ended_at: iso(-60), command: ["PRIVATE"] });
     const { records } = await readOnce();
     expect(records.recordedIn(S0 - HOUR_S, S0)).toEqual([
-      { id: "r:a1a1a1a1a1a1", startedAtS: S0 - 600, endedAtS: S0 - 60, container: "a1a1a1a1a1a1", record: records.recordOf(run())! },
+      { id: "r:c:a1a1a1a1a1a1", startedAtS: S0 - 600, endedAtS: S0 - 60, container: "a1a1a1a1a1a1", record: records.recordOf(run())! },
     ]);
     expect(reader().records.recordedIn(0, S0)).toEqual([]);
   });
@@ -678,7 +694,7 @@ describe("the records of a range", () => {
     const h = await readOnce();
     const idsOf = ({ records }: typeof h) => records.recordedIn(S0 - HOUR_S, S0).map((each) => each.id).sort();
     const ids = idsOf(h);
-    expect(ids).toEqual([expect.stringMatching(/^r:[0-9a-f]{12}$/), expect.stringMatching(/^r:[0-9a-f]{12}$/)]);
+    expect(ids).toEqual([expect.stringMatching(/^r:p:[0-9a-f]{12}$/), expect.stringMatching(/^r:p:[0-9a-f]{12}$/)]);
     expect(ids[0]).not.toBe(ids[1]);
     await h.records.read();
     expect(idsOf(h)).toEqual(ids);
@@ -686,6 +702,17 @@ describe("the records of a range", () => {
     const told = h.records.recordedIn(S0 - HOUR_S, S0);
     expect(told.map(({ container }) => container)).toEqual([null, null]);
     expect(JSON.stringify(told)).not.toMatch(/series|first|second|run-records/);
+  });
+
+  test("a record without a container is never dropped for another one, whatever container that names", async () => {
+    put("bare", { state: "final", label: "bare", started_at: iso(-600) });
+    const [bare] = (await readOnce()).records.recordedIn(S0 - HOUR_S, S0);
+    // Somebody names as a container what the first one's place is told as.
+    put("other", { ...FINAL, label: "other", started_at: iso(-60), container_id: bare!.id.slice(-12) });
+    const { records } = await readOnce();
+    const labels = (to: number) => records.recordedIn(S0 - HOUR_S, S0 + to).map(({ record }) => record.label);
+    expect([labels(0), labels(-300)]).toEqual([["other", "bare"], ["bare"]]);
+    expect(new Set(records.recordedIn(S0 - HOUR_S, S0).map((each) => each.id)).size).toBe(2);
   });
 
   test("of several records for one container the one that started last, also when only an earlier one is in the range", async () => {
@@ -732,12 +759,15 @@ describe("the run a record belongs to", () => {
   });
 
   test("of several records for one container the one that started last", async () => {
-    const at = (hour: string) => `2030-01-01T${hour}:00:00Z`;
+    const at = (hour: string) => `2026-01-01T${hour}:00:00Z`;
     put("a", { ...FINAL, label: "early", started_at: at("10") });
     put("b", { ...FINAL, label: "late", started_at: at("12"), container_id: ID.slice(0, 12) });
     put("c", { ...FINAL, label: "middle", started_at: at("11") });
     put("d", { ...FINAL, label: "undated" });
     put("e", { ...FINAL, label: "no date", started_at: "yesterday" });
+    // Times that cannot be right say nothing of the order.
+    put("g", { ...FINAL, label: "far ahead", started_at: "2099-01-01T00:00:00Z" });
+    put("h", { ...FINAL, label: "reversed", started_at: at("15"), ended_at: at("14") });
     const h = await readOnce();
     expect(h.labelOf()).toBe("late");
     remove("b");
