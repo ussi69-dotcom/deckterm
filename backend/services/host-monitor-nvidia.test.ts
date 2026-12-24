@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { readStart, type HolderSystem } from "./host-monitor-holders";
@@ -1221,12 +1221,16 @@ describe("who holds the cards", () => {
       h.start();
       await h.answer(MAP_ANSWER);
       await h.answer(ROW);
-      expect(ledger.of("processes")).toMatchObject({ times: 1, failures: 0, lastOutcome: "part" });
+      // The account file was asked for and is not there: it was not opened.
+      expect(h.opened).toContain("passwd");
+      const files = h.opened.length - 1;
+      expect(ledger.of("processes")).toMatchObject({ times: 1, failures: 0, lastOutcome: "part", files });
       await h.advance(EVERY);
-      // Nothing is there of this one.
+      // Nothing is there of this one, so none of its files is opened.
       await h.answer("GPU-aaaa, 43, 1, x\n");
       expect(h.seen[1]!.list).toHaveLength(1);
-      expect(ledger.of("processes")).toMatchObject({ times: 2, failures: 0, lastOutcome: "whole", files: h.opened.length });
+      expect(h.opened.length).toBeGreaterThan(files + 1);
+      expect(ledger.of("processes")).toMatchObject({ times: 2, failures: 0, lastOutcome: "whole", files });
       await h.provider.stop();
     });
 
@@ -1330,7 +1334,43 @@ describe("who holds the cards", () => {
       await h.answer(MAP_ANSWER);
       await h.answer(ROW);
       expect(h.opened).toContain("proc/77/comm");
-      expect(ledger.of("processes")).toMatchObject({ times: 1, failures: 0, lastOutcome: "whole", files: h.opened.length });
+      const files = h.opened.filter((file) => existsSync(join(folder, file))).length;
+      expect(files).toBeLessThan(h.opened.length);
+      expect(ledger.of("processes")).toMatchObject({ times: 1, failures: 0, lastOutcome: "whole", files });
+      await h.provider.stop();
+    });
+
+    test("a look whose time is over while it waits behind one that hangs has failed, though all of it comes then", async () => {
+      putProcess();
+      const ledger = createHostReadsLedger();
+      const h = holdersHarness({ ledger });
+      const looks = () => ledger.of("processes");
+      h.held.file = COMMAND;
+      h.start();
+      await h.answer(MAP_ANSWER);
+      h.runs.at(-1)!.answer(ROW);
+      await h.until(() => h.held.waiting === 1);
+      await h.advance(5_000);
+      expect(looks()).toMatchObject({ times: 1, failures: 1, open: 1 });
+      const { failingSinceMs } = looks();
+      await h.provider.stop();
+      h.start();
+      await h.advance(0);
+      await h.answer(MAP_ANSWER);
+      const before = h.opened.length;
+      h.runs.at(-1)!.answer(ROW);
+      await h.until(() => ledger.of("card-list").open === 0);
+      // The second list is given up as well, before its look has opened a file.
+      await h.advance(5_000);
+      await h.until(() => h.seen.length === 2);
+      expect(h.seen).toEqual([null, null]);
+      expect(h.opened).toHaveLength(before);
+      expect(looks()).toMatchObject({ times: 1, failures: 1, open: 1 });
+      h.held.file = "";
+      h.held.release();
+      await h.until(() => looks().times === 2 && looks().open === 0);
+      expect(h.opened.length).toBeGreaterThan(before);
+      expect(looks()).toMatchObject({ times: 2, failures: 2, lastOutcome: "failed", failingSinceMs });
       await h.provider.stop();
     });
 

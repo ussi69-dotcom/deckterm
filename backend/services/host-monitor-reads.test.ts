@@ -129,6 +129,26 @@ describe("one read", () => {
     expect(open).toEqual([1, 0]);
   });
 
+  test("all that is written of one outcome has one moment, also when a minute ends meanwhile", () => {
+    // Every look at the time of day finds it later: the second one is in the next minute.
+    let nowMs = T0 + MINUTE - 1;
+    const ledger = createHostReadsLedger({ now: () => nowMs++, clock: () => 0 });
+    ledger.begin("processes").end("failed", 3);
+    expect(ledger.unwritten().map(({ atS, key }) => [atS, key])).toEqual([
+      [S0, "reads.processes"],
+      [S0, "reads.processes.failed"],
+      [S0, "reads.processes.files"],
+    ]);
+    expect(ledger.of("processes")).toMatchObject({ lastAtMs: T0 + MINUTE - 1, failingSinceMs: T0 + MINUTE - 1 });
+    ledger.written();
+    nowMs = T0 + 2 * MINUTE - 1;
+    ledger.round("engines").begin().gaveUp();
+    expect(ledger.unwritten().map(({ atS, key }) => [atS, key])).toEqual([
+      [S0 + 60, "reads.engines"],
+      [S0 + 60, "reads.engines.failed"],
+    ]);
+  });
+
   test("after its end nothing that is said of it counts", () => {
     const { ledger } = setup();
     const read = ledger.begin("engines");
@@ -183,6 +203,18 @@ describe("a round of reads", () => {
     next.end();
     late.end("part");
     expect(ledger.of("engines")).toMatchObject({ times: 3, failures: 1, open: 0, failingSinceMs: T0 + 1_000, lastOutcome: "failed" });
+  });
+
+  test("one that asked nothing says nothing: neither that all is well nor that the failure is over", () => {
+    const { ledger, pass } = setup();
+    ledger.round("engines").end();
+    expect(ledger.of("engines")).toMatchObject({ times: 0, lastOutcome: null, failingSinceMs: null });
+    const failing = ledger.round("engines");
+    failing.begin().end("failed");
+    failing.end();
+    pass(15_000);
+    ledger.round("engines").end();
+    expect(ledger.of("engines")).toMatchObject({ times: 1, failures: 1, failingSinceMs: T0, lastOutcome: "failed" });
   });
 });
 
@@ -382,6 +414,7 @@ describe("the pauses", () => {
   test("since when the list is complete is kept with it, and a stretch from before that may have had more", () => {
     const pauses = createHostPauses(null, T0);
     pauses.begin("switch", T0 - 5_000);
+    pauses.inForce("switch", T0 - 4_000);
     const cuts = (list: typeof pauses) => [T0 - 1, T0].map((fromMs) => list.touching(fromMs, T0 + DAY, T0 + DAY).cut);
     expect(cuts(pauses)).toEqual([true, false]);
     const text = pauses.text();
@@ -394,6 +427,50 @@ describe("the pauses", () => {
       expect(cuts(begun)).toEqual([true, true]);
       expect(begun.touching(T0 + DAY, T0 + 2 * DAY, T0 + DAY).cut).toBe(false);
     }
+  });
+
+  /** A list that says it is complete since a day before T0, read at `now`; isCut: may this time have had more? */
+  const now = T0 + DAY;
+  const recalled = (...pauses: unknown[]) => createHostPauses(JSON.stringify({ sinceMs: T0 - DAY, pauses }), now);
+  const isCut = (list: ReturnType<typeof createHostPauses>, fromMs: number) => list.touching(fromMs, fromMs + 1_000, now).cut;
+
+  test("a saved list with an entry that contradicts itself is complete only from now on, without that entry", () => {
+    const good = pause(T0, T0 + 1_000);
+    const whole = recalled(good);
+    expect([isCut(whole, T0), whole.newest(10, now)]).toEqual([false, [good]]);
+    const later = pause(T0 + 5_000, T0 + 9_000);
+    for (const odd of [
+      { ...later, stoppedMs: T0 + 4_999 },
+      { ...later, stoppedMs: null, endedMs: T0 + 4_999 },
+      { ...later, stoppedMs: T0 + 9_001 },
+      { ...later, endedMs: null, endUnseen: true },
+    ]) {
+      const list = recalled(good, odd);
+      expect([odd, list.newest(10, now)]).toEqual([odd, [good]]);
+      expect([odd, isCut(list, T0), isCut(list, now)]).toEqual([odd, true, false]);
+    }
+  });
+
+  test("of several pauses of one cause that go on only the newest is kept, and the list is complete only from now on", () => {
+    const [first, second, file] = [pause(T0, null), pause(T0 + 5_000, null), pause(T0 + 6_000, null, "file")];
+    // Two causes may go on beside each other.
+    expect(isCut(recalled(second, file), T0)).toBe(false);
+    const list = recalled(first, second, file);
+    expect(list.newest(10, now)).toEqual([file, second]);
+    expect([isCut(list, T0), isCut(list, now)]).toEqual([true, false]);
+    // With its end nothing of that cause is left that could cover all that comes after it.
+    expect([list.end("switch", now), list.end("switch", now)]).toEqual([true, false]);
+    expect(list.touching(now, now + DAY, now + DAY).pauses).toEqual([file]);
+  });
+
+  test("one that goes on and was never in force leaves the time before now open; one that ended does not", () => {
+    const asked = { ...pause(T0, null), stoppedMs: null };
+    const list = recalled(asked);
+    expect(list.newest(10, now)).toEqual([asked]);
+    expect([isCut(list, T0), isCut(list, now)]).toEqual([true, false]);
+    // As it is kept from now on.
+    expect(isCut(createHostPauses(list.text(), now), T0)).toBe(true);
+    expect(isCut(recalled({ ...asked, endedMs: T0 + 500 }), T0)).toBe(false);
   });
 
   test("those that touch a stretch, the oldest first; one that only meets its edge does not", () => {

@@ -1089,6 +1089,8 @@ export function createHostMonitor({
   // Before the first start nothing is known of any pause: a list that is complete from no time
   // on. The clock is not looked at here: whoever builds a monitor may not have it yet.
   let pauses = createHostPauses(null, Number.POSITIVE_INFINITY);
+  /** Has the list changed since it was last written down? */
+  let pausesUnsaved = false;
   // Since when readings are expected: silence during a pause is the switch's
   // doing, not the cards'.
   let expectedSinceMs = 0;
@@ -1111,7 +1113,10 @@ export function createHostMonitor({
   }
 
   function record(atMs: number, values: Record<string, number | null>): void {
-    attempt("a sample was not recorded", () => store?.record(atMs, values));
+    attempt("a sample was not recorded", () => {
+      store?.record(atMs, values);
+      if (pausesUnsaved) savePauses();
+    });
   }
 
   /** The same with the reads that ended since the last time; what is not written is tried again. */
@@ -1120,6 +1125,7 @@ export function createHostMonitor({
       if (!store) return;
       store.record(atMs, values, ledger.unwritten());
       ledger.written();
+      if (pausesUnsaved) savePauses();
     });
   }
 
@@ -1530,9 +1536,16 @@ export function createHostMonitor({
     return { switchSinceMs: quietSinceMs, fileSinceMs: null, file: "none", stillOpen: stillOpen() };
   }
 
-  /** Writes the list of pauses down; what fails is tried again with the next change and the next request. */
+  /**
+   * Writes the list of pauses down; what fails is tried again with the next change, the next
+   * request, and at the latest after the next sample that can be written.
+   */
   function savePauses(): void {
-    attempt("the list of pauses was not saved", () => store?.writeState(PAUSES_STATE_KEY, pauses.text()));
+    pausesUnsaved = true;
+    attempt("the list of pauses was not saved", () => {
+      store?.writeState(PAUSES_STATE_KEY, pauses.text());
+      pausesUnsaved = false;
+    });
   }
 
   /** Called whenever the reader or a read may have ended: from now on the pause that was asked for holds. */
@@ -1543,8 +1556,9 @@ export function createHostMonitor({
 
   /**
    * The pauses so far. One that goes on while the switch is off has ended unseen. A switch
-   * that is on without one was set before the list was kept, or could not be read. A list
-   * that is begun here is written down at once, as it is complete only from now on.
+   * that is on without one was set before the list was kept, or could not be read: whether it
+   * was in force before now is not known, so the list is complete only from now on. One that
+   * is begun here is too, and is written down at once.
    */
   function recallPauses(): void {
     const atMs = now();
@@ -1555,7 +1569,8 @@ export function createHostMonitor({
         return createHostPauses(saved, atMs);
       }) ?? createHostPauses(null, atMs);
     if (quietSinceMs === null) pauses.end("switch", atMs, true);
-    else pauses.begin("switch", quietSinceMs);
+    else if (pauses.begin("switch", quietSinceMs)) pauses.completeOnlyFrom(atMs);
+    pausesUnsaved = false;
     if (pauses.text() !== saved) savePauses();
   }
 
@@ -1981,8 +1996,11 @@ export function createHostMonitor({
       const look = (): HostReadsWindow | null => {
         if (!store) return null;
         const { sums, ...counted } = store.readsBetween(fromS, toS);
-        const { pauses: touching, cut } = pauses.touching(fromS * 1000, toS * 1000, now());
-        return { ...counted, ...countsOfWindow(sums, counted.sampledS > 0), pauses: touching, pausesCut: cut };
+        const atMs = now();
+        // What lies ahead is not known: neither that nothing is paused in it, nor that a pause goes on.
+        const pausesToS = Math.min(toS, Math.floor(atMs / 1000));
+        const { pauses: touching, cut } = pauses.touching(fromS * 1000, pausesToS * 1000, atMs);
+        return { ...counted, ...countsOfWindow(sums, counted.sampledS > 0), pauses: touching, pausesToS, pausesCut: cut };
       };
       return attempt("the counts of the reads could not be read", look) ?? null;
     },

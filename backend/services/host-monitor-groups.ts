@@ -308,8 +308,8 @@ export function createGroupReader({
   processors?: () => number;
   /** How far apart the reads are meant to be. */
   everyMs: number;
-  /** The start of a file, or null when it cannot be read. */
-  readFile?: (path: string, maxBytes: number) => Promise<string | null>;
+  /** The start of a file, or null when it cannot be read, and failed says why. */
+  readFile?: typeof readStart;
   openFolder?: (path: string) => Promise<OpenFolder>;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
@@ -362,10 +362,11 @@ export function createGroupReader({
   type Turn = { late: boolean; noTree: boolean };
 
   async function readTree(atMs: number, turn: Turn): Promise<GroupReading | null> {
-    if ((await readFile(join(root, "cgroup.controllers"), MAX_STAT_BYTES)) === null) {
-      turn.noTree = true;
-      return null;
-    }
+    // One that is there and may not be read says nothing about the tree: that is a failure.
+    const controllers = await readFile(join(root, "cgroup.controllers"), MAX_STAT_BYTES, (why) => {
+      turn.noTree = why === "gone";
+    });
+    if (controllers === null) return null;
     const available = processors();
     accounts = (await accountNames(passwdPath, readFile)) ?? accounts;
     const listed = new Map<string, Listing>();

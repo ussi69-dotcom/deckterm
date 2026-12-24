@@ -4767,7 +4767,7 @@ describe("what the monitor reads", () => {
       h.clock.advance(10 * MINUTE);
 
       const half = h.monitor.readsWindow(S0, S0 + 1_800)!;
-      expect(half).toMatchObject({ fromS: S0, toS: S0 + 1_800, stepS: 60, sampledS: 1_800, readerStarts: 2, pausesCut: false });
+      expect(half).toMatchObject({ fromS: S0, toS: S0 + 1_800, stepS: 60, sampledS: 1_800, readerStarts: 0, pausesCut: false });
       // Sampled at both ends of each stretch; the last sample is in the minute that goes on.
       const counts = by(half);
       expect(counts.server).toEqual({ kind: "server", of: "files", times: 360, failures: 0, totalMs: 0, longestMs: 0, files: null });
@@ -4803,8 +4803,25 @@ describe("what the monitor reads", () => {
       }
       // The counts of now begin with the start, those of before are still in the history.
       expect(h.monitor.reads()).toMatchObject({ sinceMs: T0 + 40 * MINUTE, cardReader: null });
-      expect(h.ledger.reader().starts).toBe(1);
+      expect(h.ledger.reader().starts).toBe(0);
       expect(by(h.monitor.readsWindow(S0, S0 + 1_800)).server!.times).toBe(360);
+      await h.monitor.stop();
+    });
+
+    test("the pauses are told up to now, never ahead, and the answer says until when", async () => {
+      const h = counting(() => ({ mode: "synthetic", gpuProvider: undefined }));
+      await h.monitor.start();
+      h.clock.advance(5 * MINUTE + 500);
+      const told = (fromS: number, toS: number) => {
+        const { pauses, pausesToS, pausesCut } = h.monitor.readsWindow(S0 + fromS, S0 + toS)!;
+        return { asked: pauses.map(({ askedMs }) => askedMs - T0), toS: pausesToS - S0, pausesCut };
+      };
+      // Nothing is paused yet, which is no word about the 25 minutes that are still to come.
+      expect(told(0, 1_800)).toEqual({ asked: [], toS: 300, pausesCut: false });
+      await h.monitor.setQuiet(true);
+      h.clock.advance(MINUTE);
+      expect(told(0, 1_800)).toEqual({ asked: [5 * MINUTE + 500], toS: 360, pausesCut: false });
+      expect(told(0, 120)).toEqual({ asked: [], toS: 120, pausesCut: false });
       await h.monitor.stop();
     });
 
@@ -5023,6 +5040,68 @@ describe("what the monitor reads", () => {
       await inMemory.monitor.stop();
     });
 
+    test("one that was asked for before this start and never seen in force says nothing certain of the time before", async () => {
+      const asked: HostPauseSpan = { by: "switch", askedMs: T0, stoppedMs: null, endedMs: null, endUnseen: false };
+      const cases: Array<[pauses: HostPauseSpan[], isOn: boolean]> = [
+        [[asked], true],
+        // The switch was saved, and the list with its pause was not.
+        [[], true],
+        [[asked], false],
+      ];
+      for (const [i, [pauses, isOn]] of cases.entries()) {
+        withFile((store) => {
+          store.writeState("pauses", JSON.stringify({ sinceMs: T0 - 60 * MINUTE, pauses }));
+          store.writeState("quietSinceMs", isOn ? String(T0) : null);
+        });
+        const atS = (i + 1) * 120;
+        const atMs = T0 + atS * 1_000;
+        const h = await startAt(atS * 1_000);
+        // In force by what this start sees itself.
+        expect(h.monitor.reads().pauses).toEqual([
+          isOn ? { ...asked, stoppedMs: atMs } : { ...asked, endedMs: atMs, endUnseen: true },
+        ]);
+        expect([i, isCut(h, 0, 60), isCut(h, atS, atS + 60)]).toEqual([i, true, false]);
+        await h.monitor.stop();
+      }
+    });
+
+    test("a list that could not be saved is written after the next sample, and then not again", async () => {
+      const fake = fakeProvider();
+      let end = () => {};
+      fake.provider.stop = () => new Promise((resolve) => (end = resolve));
+      let full = false;
+      const written: string[] = [];
+      const h = await startAt(0, {
+        gpuProvider: fake.provider,
+        createStore: (opts) => {
+          const store = createHostMonitorStore(opts);
+          return {
+            ...store,
+            writeState: (key, value) => {
+              if (full) throw new Error("disk full");
+              store.writeState(key, value);
+              if (key === "pauses") written.push(value!);
+            },
+          };
+        },
+      });
+      const pausing = h.monitor.setQuiet(true);
+      // The request is in the file; that it came into force is not.
+      full = true;
+      h.clock.advance(1_500);
+      end();
+      await pausing;
+      expect(h.failures).toEqual(["host-monitor: the list of pauses was not saved"]);
+      expect(JSON.parse(written.at(-1)!).pauses).toMatchObject([{ askedMs: T0, stoppedMs: null }]);
+      h.clock.advance(INTERVAL);
+      full = false;
+      const before = written.length;
+      h.clock.advance(3 * INTERVAL);
+      expect(written).toHaveLength(before + 1);
+      expect(JSON.parse(written.at(-1)!).pauses).toMatchObject([{ askedMs: T0, stoppedMs: T0 + 1_500, endedMs: null }]);
+      await h.monitor.stop();
+    });
+
     test("the newest ten are told with the counts of now, the newest first, and all of them in a window", async () => {
       const h = await startAt(0);
       for (let i = 0; i < 12; i++) {
@@ -5174,8 +5253,10 @@ describe("what the monitor reads", () => {
             ownUid: 1000,
             enginePorts: true,
             readFile: async (path) => {
-              calls.files++;
-              return tableText(path);
+              const text = tableText(path);
+              // One that is not there is not opened.
+              if (text !== null) calls.files++;
+              return text;
             },
           },
         }),

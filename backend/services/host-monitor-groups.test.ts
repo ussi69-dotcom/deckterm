@@ -1025,6 +1025,15 @@ describe("what is counted", () => {
     expect(groups()).toMatchObject({ times: 4, failures: 1, open: 0, lastOutcome: "missing" });
   });
 
+  test("a file that is there and may not be read is a failure, not a system without this tree", async () => {
+    const ledger = createHostReadsLedger();
+    // No read of it brings anything, whoever runs the test: a folder has the file's name.
+    rmSync(join(root, "cgroup.controllers"));
+    mkdirSync(join(root, "cgroup.controllers"));
+    expect(await reader({ ledger }).read(T0)).toBeNull();
+    expect(ledger.of("groups")).toMatchObject({ times: 1, failures: 1, open: 0, lastOutcome: "failed" });
+  });
+
   test("one that hangs fails after its limit and stays open; while it does none is begun", async () => {
     const ledger = createHostReadsLedger();
     const groups = () => ledger.of("groups");

@@ -732,7 +732,9 @@ test("the turns of the example are counted as the reads they stand for", async (
   const holders = syntheticHolders(now).length;
   expect(holders).toBe(3);
   start();
-  expect(ledger.reader()).toEqual({ pid: null, startedAtMs: now, starts: 1 });
+  // No program runs for the example, so none was started.
+  const noReader = { pid: null, startedAtMs: null, starts: 0 };
+  expect(ledger.reader()).toEqual(noReader);
   expect(ledger.of("processes")).toMatchObject({ times: 1, files: 5 * holders });
   now += 15_000;
   for (const { fn } of timers.splice(0)) fn();
@@ -741,12 +743,13 @@ test("the turns of the example are counted as the reads they stand for", async (
   // The same ones: nothing would be read of them.
   expect(ledger.of("processes").times).toBe(1);
   await provider.stop();
-  expect(ledger.reader()).toEqual({ pid: null, startedAtMs: null, starts: 1 });
+  expect(ledger.reader()).toEqual(noReader);
   expect(ledger.of("cards").failures).toBe(0);
   // After a pause each is checked by one file.
   start();
   expect(ledger.of("processes")).toMatchObject({ times: 2, files: 6 * holders });
-  expect(ledger.reader().starts).toBe(2);
+  expect(ledger.reader()).toEqual(noReader);
+  expect(ledger.unwritten().map(({ key }) => key)).not.toContain("reads.cards.starts");
   await provider.stop();
 
   const records = createSyntheticRunRecords(() => now, ledger);
