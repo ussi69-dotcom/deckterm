@@ -241,12 +241,14 @@
       return { state: "stale", mark: "stale", note: `The server did not answer the last ${which}` };
     }
     // "Nothing reads the cards" is a promise somebody may measure by, so only
-    // a reader the server says has ended (quietState "on") is called paused.
+    // a reader the server says has ended (quietState "on") is called paused, and
+    // only when no read that the pause ends is still open.
     const { quietState } = summary;
-    if (quietState === "on") {
+    const isOpen = (summary.paused?.stillOpen ?? []).length > 0;
+    if (quietState === "on" && !isOpen) {
       return { state: "paused", mark: "paused", note: PAUSED_NOTES[pauseCause(summary.paused)] ?? PAUSED_NOTE };
     }
-    if (quietState === "stopping") {
+    if (quietState === "stopping" || quietState === "on") {
       return {
         state: "pausing",
         mark: "pausing",

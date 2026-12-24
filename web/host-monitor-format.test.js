@@ -330,12 +330,18 @@ describe("the state of the group", () => {
       quietAs("stopping", { paused: { switchSinceMs: 1000, fileSinceMs: null, file: "none", stillOpen } }).note;
     expect(noteOf([])).toBe("Pausing: the card reader was told to stop and has not ended yet");
     expect(noteOf(["engines"])).toBe("Pausing. Still open: the engines' own figures");
-    expect(noteOf(["engines", "card-list"])).toBe("Pausing. Still open: which processes hold memory on the cards; the engines' own figures");
+    expect(noteOf(["engines", "card-list"])).toBe("Pausing. Still open: a short question to the cards' driver; the engines' own figures");
     // One that this page has no word for.
     expect(noteOf(["something-new"])).toBe("Pausing: a read of the server has not come back yet");
     const view = quietAs("stopping", { paused: { stillOpen: ["engines"] } });
     expect([view.state, view.mark]).toEqual(["pausing", "pausing"]);
     expect(figureTooltip(view, view.figures[0])).toBe(`Pausing. Still open: the engines' own figures. ${view.figures[0].title}`);
+  });
+
+  test("a server that says it is on while a read is still open: not in force, as the place of the reads says", () => {
+    const view = quietAs("on", { paused: { switchSinceMs: 1000, fileSinceMs: null, file: "none", stillOpen: ["card-list"] } });
+    expect([view.state, view.mark, view.note]).toEqual(["pausing", "pausing", "Pausing. Still open: a short question to the cards' driver"]);
+    expect(figureTooltip(view, view.figures[0])).not.toMatch(/paused|nothing reads/i);
   });
 
   test("a reader that could not be stopped is a fault, and may still be reading", () => {

@@ -357,7 +357,8 @@
       spansIgnored: undefined,
       // What the Monitor reads, for that place: { askedAtMs, failed, answer } of the newest
       // request, answer being the newest one that came. The same with its ask for what it
-      // read during the run of the detail. null: not asked for yet.
+      // read during the run of the detail, and with answered, the ask that the answer is for.
+      // null: not asked for yet.
       readsNow: undefined,
       readsOfRun: undefined,
       // The answer for the detail's run alone, or null; whether the newest request for it
@@ -967,15 +968,15 @@
     }
 
     async function sendRunReads(ask) {
-      const { failed: failedBefore = false, answer = null } = runReadsFor(ask) ?? {};
-      const sent = { ask, askedAtMs: now(), failed: failedBefore, answer };
+      const { failed: failedBefore = false, answer = null, answered = null } = runReadsFor(ask) ?? {};
+      const sent = { ask, askedAtMs: now(), failed: failedBefore, answer, answered };
       view.readsOfRun = sent;
       const answers = await runReadsRequest.send((signal) => [fetchReadsWindow(ask.fromS, ask.toS, { signal })]);
       if (!answers || !view.ui || view.readsOfRun !== sent) return;
       if (refused(answers)) return finish(REFUSED_TEXT);
       const [{ ok, body }] = answers;
       const failed = !ok || !Array.isArray(body?.reads) || data.known(body.fromS) === null;
-      view.readsOfRun = failed ? { ...sent, failed } : { ...sent, failed, answer: body };
+      view.readsOfRun = failed ? { ...sent, failed } : { ...sent, failed, answer: body, answered: ask };
       view.drawDetail();
     }
 
@@ -1241,9 +1242,13 @@
         noteHolders();
         summaryRequest.drop();
         void askSummary();
-        // What the open place says is from before the switch, and so is an answer on its way.
-        if (showsReads()) void askReads();
       }
+      // What the open place says of now is from before this answer, whatever it is, and so is
+      // one on its way to it. The place says that it loads: a request that fails must not
+      // bring the old words back.
+      readsRequest.drop();
+      view.readsNow = null;
+      if (showsReads()) void askReads();
       drawReading();
       // The button gave the focus away while it was disabled.
       if (!doc.activeElement || doc.activeElement === doc.body) focusQuiet();

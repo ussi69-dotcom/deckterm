@@ -65,8 +65,9 @@ type HostReadsLedger = {
 ```
 
 - **What one read is.** For `cards` a sample that arrived; for `card-list` one short run of the program; for `engines`
-  one request; for all others one pass, however many files it opens. A pass of `processes` counts only when it opened a
-  file, and says how many: `readFile` of `HolderSystem` is wrapped in `host-monitor-nvidia.ts`, so `host-monitor-holders.ts` stays as it is.
+  one request; for all others one pass, however many files it opens. A pass of `processes` counts when it tried a
+  file, and says how many it read; one that was gone or could not be read is none. `readFile` of `HolderSystem` is
+  wrapped in `host-monitor-nvidia.ts`; `host-monitor-holders.ts` only says why a file did not come.
 - **The program for the cards repeats by itself**, so its samples are seen and not its queries, and no duration: null.
 - **Failed**: it could not be made, was given up after its limit, or brought nothing. "Part" is no failure, and neither
   is a read that a pause or a newer list ends. One that is given up fails at once and stays **open** until it returns.
@@ -79,7 +80,7 @@ before are written as rows of the two tables that are there, minutes and quarter
 |---|---|---|
 | `reads.<kind>` (11) | its milliseconds; 0 for `cards` | how many, the total, the longest (`max`) |
 | `reads.<kind>.failed` (at most 11) | 1 | how many failed |
-| `reads.processes.files` | files opened | their sum |
+| `reads.processes.files` | files read | their sum |
 | `reads.cards.starts` | 1 | how often the program was started |
 
 `record(atMs, values, reads?)` of the store gets the third argument: `{ atS, key, count, total, max }[]`, by the minute
@@ -173,15 +174,20 @@ tab and also while nobody may pause; the same words in the question that the pau
 reads now" in a run's detail. They are there only when the summary has `paused`: an older server is not asked in vain.
 
 It is asked for when it opens, every 15 seconds while it is open and the page is visible, and at once after the server's
-answer to the switch, from which the 15 seconds begin anew; closed, never.
+answer to the switch, from which the 15 seconds begin anew; closed, never. After that answer, also a refusal or none that
+came through, nothing is kept of what the place said before: a request on its way is given up, the place says "Loading"
+until the new counts are here, and one that fails does not bring the old words back.
 
 **Heading:** "What the Monitor reads". Below it one of these lines:
 
 - "Reading. Nothing is paused."
 - "Paused on this page since 10:00:02: nothing reads the cards.", or "Paused by the host since 10:00:02: nothing reads
   the cards.", or for both "Paused by the host since 10:00:02, and on this page: nothing reads the cards."
+- The time is that from which the pause is in force: `stoppedMs` of its open entry in `pauses`. Where it was asked for a
+  second or more before, that is said too: "Paused on this page since 10:00:37 (asked for 10:00:00): nothing reads the
+  cards." Without that entry it is the time at which it was asked for.
 - "Paused: the pause file could not be checked. Nothing reads the cards."
-- Not in force yet: "Pausing. Still open: which processes hold memory on the cards." This also where a server says "on"
+- Not in force yet: "Pausing. Still open: a short question to the cards' driver." This also where a server says "on"
   and names something that is still open.
 - "Cannot stop the reader: it may still be reading the cards."
 
@@ -195,7 +201,7 @@ that reads of the driver stand apart: "Asks the cards' driver", "Asks the engine
 | Kind | What it reads | How often |
 |---|---|---|
 | `cards` | Busy share, memory, power and temperature of the cards | every 5 s, by one program that keeps running |
-| `card-list` | Which processes hold memory on the cards | 15 s after the last answer |
+| `card-list` | Short questions to the cards' driver: who holds memory on the cards, and at the start which card is which | 15 s after the last answer |
 | `engines` | The engines' own figures, one page per engine | after every list of holders |
 | `processes` | Account, start, program, engine settings of such a process | once each; its start again after a pause |
 | `records` | The run records in the folder that is set | every 60 s |
@@ -210,12 +216,22 @@ The columns: "What", "How often" (with its limit: "at most 2 s per file", "no li
 · 12 a minute", over the whole time, pauses included), "Failed", "Time taken" ("63 s, the longest 0.24 s").
 
 **The words of a state:** "Off by the deployment"; "Not there on this server"; "Paused on this page", "Paused by the
-host", "Paused by the host and on this page"; "Failing since 10:02"; "Reading", or "Reading; the last one was
-incomplete". `pause-file` without the setting reads "No pause file is set". What is off has no pace: "not read".
-`lastAtMs` null is "none yet", any other null "not known".
+host", "Paused by the host and on this page"; "Pausing"; "Not stopped"; "Failing since 10:02"; "The last read failed
+(10:02)"; "Nothing read yet"; "Reading", or "Reading; the last one was incomplete". `pause-file` without the setting reads
+"No pause file is set". What is off has no pace: "not read". `lastAtMs` null is "none yet", any other null "not known".
 
-**Pauses:** "By the host: 24 Dec 10:00:02 to 11:00:07", "still going on", "over by 11:00:07, nobody saw the end". **Not
-counted here**, always the same: "Other parts of DeckTerm read the server too, and no pause stops them: the small CPU,
+- **Paused** is only what the pause has really ended. While a kind is in `stillOpen` it reads "Pausing", whatever
+  `quietState` says. So do the cards until their reader has ended: with "on" it has; with "stopping" only where something
+  else is still open and `cardReader` has neither a number nor a start. With "failed" the cards read "Not stopped".
+- **"Failing since"** says that it still fails. It is for a kind with a pace (`everyMs`) whose last read is not older than
+  three of them, and always for the cards: their program sends by itself, and that nothing comes is the failure. Any other
+  failure reads "The last read failed", with the later of `lastAtMs` and `failingSinceMs`: a process that could not be
+  read says nothing about the hours without a new one.
+- **"Nothing read yet"**: `reading` with `lastAtMs` null, also while the first read is open.
+
+**Pauses:** "By the host: 24 Dec 10:00:02 to 11:00:07", "still going on", "over by 11:00:07, nobody saw the end"; one
+of which it is not known either whether it came into force, "asked for 24 Dec 10:00:01, over by 11:00:07, nobody saw
+whether it was in force". **Not counted here**, always the same: "Other parts of DeckTerm read the server too, and no pause stops them: the small CPU,
 memory and disk figures in the toolbar, for every open page, the list of processes that tells which agent runs in a
 terminal, and DeckTerm's check of its own free disk space."
 
@@ -231,28 +247,46 @@ the last sight of a run, so the time does not end with that sight:
 - **Nobody reads now whether it goes on:** until now, with its last sight, "the 49 whole minutes of this run so far
   (last seen 10:41)".
 
-> Between 24 Dec 10:01 and 10:41 (UTC+1), the 40 whole minutes of this run, the Monitor read: the cards 480 times, their
-> list of processes 157 times, processes 2 times (11 files), engines 157 times, run records 40 times, and the server's
-> own files 1,240 times. None failed. It was not paused.
+> Between 24 Dec 10:01 and 10:41 (UTC+1), the 40 whole minutes of this run, the Monitor read: the cards 480 times, short
+> questions to the cards' driver 157 times, processes 2 times (11 files), engines 157 times, run records 40 times, and the
+> server's own files 1,240 times. None failed. It was not paused.
 
 - **The server's own files** are `server`, `flows`, `volumes`, `groups` and `health` added up; facts above the sentence
   tell each kind with its pace, count, failures, total and longest time. The look at the pause file is told there only.
+- **Without a read** a kind still tells what there is: its files, "processes 0 times (8 files)", as a read that was given up
+  can come back in a later minute, and in the facts its failures, "0 times, 3 failed".
 - **Paused:** "It read nothing of the cards for 12 min 3 s: paused by the host from 10:10:02 to 10:22:05." The time is
-  that in which either cause was in force, counted once. For the whole run: "It was paused by the host for all of this
-  run."
+  that in which either cause was in force, counted once, added up in milliseconds and rounded only as a sum. For the whole
+  run: "It was paused by the host for all of this run."
+- **A pause whose end nobody saw** is certain only for the moment at which it came into force: "It may have been paused for
+  up to 41 min 20 s: a pause by the host began 09:00:00 and nobody saw its end (it was over by 11:00:00)." It never makes
+  "all of this run". Beside pauses that are certain it has a sentence of its own: "It may have been paused for longer, up
+  to 19 min 58 s in all: ..."
 - **Paused, but not known:** where the list of pauses does not reach back to the beginning of the run and has none in
   it, "Whether it was paused is not known", never "It was not paused"; where it has one, that there may have been more.
-- **Not counted all the time:** "For 3 of these 40 minutes nothing is known: the Monitor did not run, or did not count."
-  What is missing is the length of the window less `sampledS` (which takes a row that lacks one sample as a whole: "The
-  route"), and the page explains no share of it away: under two intervals of the samples, at most a minute, nothing is
-  said, as so much can be missing at the ends without a gap; from there "a part of a minute"; from a whole minute on how
-  many.
-- **No count at all:** "Not known: the Monitor did not count its reads then." · "This run is too short: no whole minute
+- **Not counted all the time:** "For 1 min 30 s of these 3 minutes nothing is known: no counts are kept for that time."
+  Why is not said, as it is not known: the Monitor can have been off, or its counts were not written. What is missing is
+  the length of the window less `sampledS` (which takes a row that lacks one sample as a whole: "The route"), and the page explains no share of it away: under two intervals of the samples, at most a minute, nothing is
+  said, as so much can be missing at the ends without a gap; from there it is told in minutes and seconds.
+- **No count at all:** "Not known: no counts are kept for this time." · "This run is too short: no whole minute
   lies inside it." · "No whole quarter of an hour lies inside this run, and minutes are kept for 48 hours only." · "Its
   record gives no usable times." The pauses are told all the same, as their times are exact.
+- **Example data:** the note ends with "These are the turns of the example: nothing of this server is read.", and no start
+  of a card reader is told.
+
+**An answer holds only as far as it knows.** Its counts reach to its `toS`, its pauses to the second until which it was
+asked for, or to `pausesToS` where that is earlier. "So far" and "for all of this run" are said only when that is all of the
+run's time. An older answer, because the next requests failed or have not come, says until when it holds, in each
+sentence, as it can be quoted alone: "the 4 whole minutes of this run until 10:05" and "Up to 10:05:43 it was not paused."
+Once a whole minute is missing a note adds: "What the Monitor read after 10:05 is not known yet, nor whether it was paused
+after 10:05:43."
 
 A run that goes on, or of which nobody reads now whether it does, is asked for again at the pace of its other figures,
-at most once a minute; an ended one until its last whole minute is in the answer.
+at most once a minute. One that has ended is asked for once more **after** its end, also when its last whole minute was
+there before: a pause can lie in the part of a minute behind it. An answer is the last one when it was asked for after the
+end, for that very end, has the last whole minute, and `pausesToS`, where the server sends it, reaches the end. Until then
+a note says "Whether it was paused after 10:41:10 is not known yet." An answer that counts more than the run, from while it
+was taken to go on, is not shown.
 
 **What each choice cannot tell.** The window: the part of a minute at each end, and after 48 hours all but whole
 quarters of an hour. Counts written with a run's end: any other window, a quiet time in which no run was seen, and older
@@ -356,6 +390,10 @@ what is read on the server: whoever measures there is told before.
 - During the host's pause "Who uses the server" goes from the tab Server, as when it is switched off, and the history of
   the groups has a gap. The runs' own `unknown` stays as it is, so a pause under 45 seconds shows only here.
 - More than 200 pauses in 30 days: the oldest are forgotten, and `pausesCut` says so.
+- The files of a read that was given up and came back in a later minute are counted in that later minute.
+- A row in which the sampling interval was changed can count as less than its length in `sampledS`.
+- When the history cannot be written for longer than the ledger keeps counts, an hour, the oldest go, and a minute of
+  which a part was written before can then count as whole.
 
 ## Tests
 

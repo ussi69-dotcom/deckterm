@@ -7809,6 +7809,49 @@ describe("the details", () => {
         expect([closed.state.quiet, closed.state.askedReads]).toEqual([[true], 0]);
       });
 
+      test("after any answer of the switch the words of before are gone, also when the next request fails", async () => {
+        const BY_SWITCH = { switchSinceMs: START_MS };
+        const before = () => readsReply({ quietState: "on", paused: pausedAs(BY_SWITCH) });
+        const now = { quiet: false, quietState: "off", quietSinceMs: null };
+        const FAILED = "The counts could not be read. Trying again.";
+        for (const answered of [reply(200, now), reply(409, { error: "Reading is paused by the host.", ...now }), reply(500, {}), new Error("offline")]) {
+          const { slow, release } = later();
+          const page = withReads({
+            summaries: [resting(BY_SWITCH)],
+            quietReplies: [answered],
+            reads: (count) => [before(), slow][count - 1] ?? reply(500, {}),
+          });
+          const press = async () => {
+            await page.click(page.one("quiet-button"));
+            await page.click(page.one("confirm-pause"));
+            await settle();
+          };
+          await page.open({ place: READS });
+          expect(linesOf(page)[0]).toMatch(/: nothing reads the cards\.$/);
+          await press();
+          expect([page.state.quiet, page.state.askedReads, message(page), linesOf(page), sections(page)]).toEqual([[false], 2, "Loading", [], []]);
+          release(reply(500, {}));
+          await settle();
+          expect([message(page), linesOf(page), sections(page)]).toEqual([FAILED, [], []]);
+        }
+
+        // One that was on its way is given up after a refusal too.
+        const { slow, release } = later();
+        const early = withReads({
+          summaries: [resting(BY_SWITCH)],
+          quietReplies: [reply(409, { error: "Reading is paused by the host.", ...now })],
+          reads: (count) => (count === 1 ? slow : reply(500, {})),
+        });
+        await early.open({ place: READS });
+        await early.click(early.one("quiet-button"));
+        await early.click(early.one("confirm-pause"));
+        await settle();
+        expect([early.state.askedReads, early.state.readsSignals[0].aborted]).toEqual([2, true]);
+        release(before());
+        await settle();
+        expect([message(early), linesOf(early)]).toEqual([FAILED, []]);
+      });
+
       test("a slow answer is not asked for twice", async () => {
         const page = withReads({ reads: never });
         await page.open({ place: READS });
@@ -7962,6 +8005,50 @@ describe("the details", () => {
         expect(page.state.askedWindows.length).toBe(3);
       });
 
+      test("one that ends is asked for once more after its end, also when its last whole minute was here", async () => {
+        // The same last whole minute at both requests, and a pause between them.
+        const ended = run("c:one", { lastSeenS: NOW_S + 35, endedAtS: NOW_S + 40 });
+        const inPause = { by: "switch", askedMs: START_MS + 10_000, stoppedMs: START_MS + 10_000, endedMs: START_MS + 20_000, endUnseen: false };
+        const page = withReads({
+          runs: (rangeS, count) => (count === 1 ? runsReply(rangeS, BOTH, { toS: NOW_S + 3 }) : runsReply(rangeS, [ended], { toS: NOW_S + 45 })),
+          readsWindow: (fromS, toS, count) => reply(200, { ...windowBody(fromS, toS), pauses: count === 1 ? [] : [inPause] }),
+        });
+        await page.open({ place: ofRun(REF) });
+        expect(page.state.askedWindows).toEqual([[NOW_S - 450, NOW_S + 3]]);
+        await page.advance(30_000);
+        expect(page.state.askedWindows.length).toBe(1);
+        expect(notes(page)[0]).toMatch(/ of this run, the Monitor read: .* Up to .*\d\d:\d\d:03 it was not paused\.$/);
+        expect(notes(page).slice(1)).toEqual([expect.stringMatching(/^Whether it was paused after .*\d\d:\d\d:03 is not known yet\.$/)]);
+        await page.advance(30_000);
+        expect(page.state.askedWindows.slice(1)).toEqual([[NOW_S - 450, NOW_S + 40]]);
+        expect(notes(page)).toEqual([expect.stringMatching(/ None failed\. It read nothing of the cards for 10 s: paused on this page from .*\d\d:\d\d:10 to .*\d\d:\d\d:20\.$/)]);
+        await page.advance(300_000);
+        expect(page.state.askedWindows.length).toBe(2);
+      });
+
+      test("one that goes on while the next requests fail: until when the answer holds, and since when nothing is known", async () => {
+        const page = withReads({
+          runs: (rangeS, count) => runsReply(rangeS, BOTH, { toS: NOW_S + 15 * (count - 1) }),
+          readsWindow: (fromS, toS, count) => (count === 1 ? windowReply(fromS, toS) : reply(503, { error: "history_unreadable" })),
+        });
+        await page.open({ place: ofRun(REF) });
+        expect(notes(page)[0]).toContain(" of this run so far, the Monitor read: ");
+        await page.advance(120_000);
+        expect(page.state.askedWindows.length).toBeGreaterThan(1);
+        expect(notes(page)[0]).toMatch(/ of this run until .*\d\d:\d\d, the Monitor read: .* Up to .*\d\d:\d\d:\d\d it was not paused\.$/);
+        expect(notes(page).slice(1)).toEqual([
+          expect.stringMatching(/^What the Monitor read after .* is not known yet, nor whether it was paused after .*\.$/),
+          "The newest counts could not be read. Trying again.",
+        ]);
+      });
+
+      test("with example data its sentence says so, and no start of a card reader is told", async () => {
+        const page = withReads({ summaries: [told({ provider: "synthetic" })] });
+        await page.open({ place: ofRun(OTHER) });
+        expect(notes(page)[0]).toEndWith(" It was not paused. These are the turns of the example: nothing of this server is read.");
+        expect(inSection(page, "reads", "detail-fact").map((el) => el.dataset.fact)).toEqual(KINDS.map(([kind]) => kind));
+      });
+
       test("one of which nobody reads now whether it goes on: until now, and again every minute", async () => {
         const unknown = [{ fromS: NOW_S - 60, toS: NOW_S }];
         for (const answers of [
@@ -7981,7 +8068,7 @@ describe("the details", () => {
       test("how much may be missing goes by how often the server samples", async () => {
         for (const [intervalMs, words] of [
           [10_000, " None failed. It was not paused."],
-          [5000, " None failed. For a part of a minute nothing is known: the Monitor did not run, or did not count. It was not paused."],
+          [5000, " None failed. For 15 s of these 4 minutes nothing is known: no counts are kept for that time. It was not paused."],
         ]) {
           const page = withReads({
             summaries: [told({ intervalMs })],
