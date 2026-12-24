@@ -350,6 +350,12 @@ A new terminal that is refused after it has started leaves two rows: the refusal
 and `os_mapping_postcheck` for the terminal that was taken down, whose details name that reason
 as `recheck`.
 
+An end of a session that fails leaves two rows as well: the `terminal.end` row of the permission check, and a second
+`terminal.end` row with the reason `change_failed`, whose details name the cause (`detail`) and whose session it is. A
+successful end adds no second row. The timers that end closed, idle and detached sessions have no permission check: they
+write one `change_failed` row for the first failure of a session, naming the timer (`by`), and none for the tries that
+follow. This row is tried once; if it cannot be written, the server logs `[sessions] audit write failed for <id>`.
+
 Not recorded: a person's own display settings (`PUT /api/settings`), a task's status change
 (edit, pause, reset), a terminal resize beyond its `terminal.write` gate row, a download (its
 folder gate row only), and anything a person does inside a shell. A shell is a program the person
@@ -634,6 +640,17 @@ cannot be proven, the row stays active, the person stays blocked, and an audit r
 say so (disable and suspend still answer 200). Removing a link waits for the stop and keeps the
 link suspended until it is proven.
 
+Under isolation neither an End nor a timer ends a session of a disabled person: only the stop of all their programs
+does, because the end of one session proves less. An End of one of them asks nobody, changes nothing and answers 503
+`session_stop_failed` with the detail `revocation_unproven`, whatever kind of session it is and also after a restart; the
+timers leave it alone. The same holds for a session in the person's own tmux server whose row was kept because the stop
+was not proven. Disabling the person again (`PATCH /api/users/:id` with `{"disabled":true}`) repeats the stop.
+
+An End of anyone's session is asked as the account the session was started as, and only while the active link of the
+person whose session it is names that account. The link is read again after the stop: when it was suspended, removed or
+changed in the meantime, the answer given as the old account does not count, the row stays active and the End answers
+503 with the detail `account_unavailable`, unless taking the access away has ended the row by then.
+
 ### 9.4 What survives a restart of DeckTerm, and what does not
 
 Each person's tmux server runs in its own systemd unit and outlives a restart of the DeckTerm
@@ -659,7 +676,8 @@ database at start-up, only when they still pass the home checks.
 When the connection to a terminal dies (its attach process is killed or exits), the session is
 not ended: DeckTerm asks the person's own tmux server, ends the row only when the session is
 proven gone, and otherwise attaches again (after 1, 5 and 30 seconds, then when a browser opens
-it).
+it). While an end of that session runs, the exit waits for its result first. A session that cannot be
+opened at the moment answers 503 `session_unavailable`, after the same permission check as an open one.
 
 What does not survive:
 
@@ -802,6 +820,16 @@ another account could change (below).
 - **Stops that cannot be proven**: after a failed stop the person's tmux server may run on until
   the next revocation or a reboot; on a host with only cgroup v1 the root helper cannot prove that
   a tmux server is the one it started, so no session is given back after a restart there.
+- **What an End proves.** An End marks a session as ended only after its stop is proven, within these
+  limits (`docs/plans/2026-12-24-session-end-proof.md`):
+  - under isolation it trusts the answer of the person's own tmux server, which that person controls;
+    only taking the person's access away proves that everything they run through DeckTerm has stopped;
+  - a program that detached itself from its tmux session or terminal survives an End;
+  - without tmux, a session row that no terminal belongs to is ended without a stop, because the
+    server has no process it could find; for a session under isolation the root helper is asked;
+  - when the root helper cannot tell whether a session is still there, a failed stop stays failed, also
+    when the session was already gone;
+  - the timers' failed tries are counted in memory and forgotten at a restart.
 - **Groups of a running session**: a session keeps the groups it started with; removing a person
   from a group takes effect for new sessions only.
 - **Pasted images**: old images are removed only at the next paste, and a disable that lands

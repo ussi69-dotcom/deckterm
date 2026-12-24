@@ -17,6 +17,15 @@ release candidate.
 - A server installed from a git checkout of a pre-release can upgrade to a later published release again; `upgrade.sh` had refused it as older than the running one. This works from the first release that contains the fix, because an upgrade runs the installed release's own script.
 - Setup: on a server that verifies Cloudflare's signed token itself (`CF_ACCESS_REQUIRED=1`), Setup can no longer switch that check off or, while it runs, point it at another team or audience. In `cloudflare-tunnel` mode "Apply safe settings" used to switch it off without saying so. The Cloudflare Access fix and the settings text to copy no longer put example values in place of a team name and audience that are set.
 - Start-up refuses `CF_ACCESS_REQUIRED=1` with a `CF_ACCESS_AUD` of only commas and spaces. Such a server would have accepted a token made for any application of the Cloudflare team.
+- End says that a session has ended only when it has really stopped. Otherwise `DELETE /api/terminals/:id` answers 503, the session stays in the list with everything as it was, and it can be ended again. Before, a stop that failed was reported as an end while the programs ran on.
+- For API users, `DELETE /api/terminals/:id` now answers 503 with the reason `session_stop_failed` and a `detail` when the stop is not proven, 503 `end_not_recorded` when the end could not be written down, and 200 with `sessionKept: true` when another view keeps the session open. The answer may take up to 55 seconds.
+- End, closing a tab and Restore also work on a running session that no terminal in the server is attached to, for the same people as on an open terminal.
+- A closed tab's session, an idle one or a detached one that could not be ended is tried again after 1 minute, 5 minutes and then every 15 minutes. Until then it stays in Sessions with "Could not be ended yet. DeckTerm is trying again." (`endFailed` in `GET /api/terminals`).
+- A session that runs but cannot be opened at the moment is no longer reported as gone. The server answers 503 `session_unavailable`, and the page says so and tries again every 30 seconds for up to an hour, with Retry and Close.
+- Closing a terminal says when its end could not be scheduled and the terminal is still running, and when its session had already ended.
+- A session that the server ended because nothing happened in it for a long time now says so, instead of trying to reconnect.
+- Per-user isolation: a disabled person's sessions are ended only by the disable itself, which proves that everything they run through DeckTerm has stopped. An End of one of them answers 503 with the detail `revocation_unproven` and changes nothing; disabling the person again (`PATCH /api/users/:id` with `{"disabled":true}`) repeats the stop.
+- Per-user isolation: a failed lookup of a person's Unix account is logged at most once a minute per person and reason.
 
 ## [1.0.0-rc.19] - 2026-12-24
 

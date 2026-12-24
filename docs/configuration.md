@@ -29,7 +29,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_WINDOW_MS` | `60000` | Window of the terminal-create rate limit. |
 | `TERMINAL_RATE_LIMIT_PER_USER_MAX` | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS`, which defaults to `40` | Terminal creates per person per window. |
 | `TERMINAL_RATE_LIMIT_GLOBAL_MAX` | 4 × the per-person value | Terminal creates on the whole server per window. |
-| `TERMINAL_IDLE_TIMEOUT_MS` | unset (never) | End an attached terminal after this many milliseconds with no input and no output. `0` or empty: never. |
+| `TERMINAL_IDLE_TIMEOUT_MS` | unset (never) | End an attached terminal after this many milliseconds with no input and no output. `0` or empty: never. Once the session has ended, a page that has it open says "This session was ended because nothing happened in it for a long time." and offers New Terminal and Close. |
 | `DECKTERM_ORPHAN_TTL_HOURS` | unset (never) | End a detached terminal after this many hours with no input and no output. `0` or empty: never. |
 | `DECKTERM_TAB_CLOSE_GRACE_MS` | `900000` | How long a tab closed with its X can be restored before its session ends (at least 10000 outside development). |
 | `SCROLLBACK_MAX_LINES` | `2000` | Lines replayed on reconnect. |

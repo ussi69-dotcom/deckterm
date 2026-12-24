@@ -368,6 +368,40 @@ Failures print as one error line each, `[tag] what failed: ErrorName: message`, 
 `OPENCODE_WEB_DEBUG=1` is set; a failure that repeats prints once a minute with a count of the ones held back. The list
 is in the plan note above. `OPENCODE_WEB_DEBUG=1` adds only traffic and lifecycle detail.
 
+### When a session cannot be ended
+
+Three timers end sessions: closed tabs (`DECKTERM_TAB_CLOSE_GRACE_MS`), idle open terminals
+(`TERMINAL_IDLE_TIMEOUT_MS`) and detached terminals (`DECKTERM_ORPHAN_TTL_HOURS`); the last two are off unless they are
+set. A session is marked as ended only when its stop is proven, and only then does the journal say so:
+
+- `[close-later] Ended terminal <id> after 15min restore window` (the minutes follow the setting)
+- `[cleanup] Closed idle active terminal <id> (idle: ...)`
+- `[reaper] Reaped expired detached terminal <id> (inactive: ...)`
+
+When the stop is not proven, the session stays active and listed, and DeckTerm tries again after 1 minute, 5 minutes and
+then every 15 minutes, for as long as the timer's condition holds. After a restart the count starts anew. The journal has
+`could not end <id> (<detail>)` under the timer's tag (`[close-later]`, `[cleanup]` or `[reaper]`) for the first three
+failures of a session, then once an hour. An End that a person asked for logs the same text under `[sessions]` and is not
+tried again by itself. The details:
+
+- `no_answer`, `unknown`: tmux or the root helper did not answer, or not usefully. Check that it runs.
+- `still_running`, `process_remains`: the session or its program is there after the stop.
+- `account_unavailable`: the session runs as a Unix account that is not the person's linked account now.
+- `revocation_unproven` (an End only): the person's access was taken away; disable the person again to repeat the stop
+  (`PATCH /api/users/:id` with `{"disabled":true}`; Settings, Users has no button for it).
+- `end_not_recorded` (a timer only): the session stopped, but the database could not be written. An End logs
+  `[sessions] failed to mark session <id> ended` for this.
+
+### When a session cannot be opened
+
+After a restart, or when an attach client dies, DeckTerm attaches to a recorded session again. While tmux or, under
+per-user isolation, the root helper or the account lookup gives no usable answer, the row stays active and a connection to
+the terminal's socket (`/ws/terminals/:id`) is answered 503; the page's question about it gets the reason
+`session_unavailable`. It means "running, but not reachable right now", not "gone": nothing has to be repaired in the
+list, and an open page tries again every 30 seconds for up to an hour. 404 means that the session has ended or was never
+recorded. Look for the cause in the journal lines with `[tmux]` or `[reconciliation]`; repeated ones are held to one a
+minute.
+
 ### Checked settings
 
 Start-up checks every number and choice setting below (so do the installer and both doctors). A value that cannot be
