@@ -12,6 +12,7 @@ import {
 import {
   evaluateOsAccountEligibility,
   gatherOsAccountFacts,
+  OsAccountUncheckedError,
   resolveEligibilityPolicy,
 } from "./os-mapping-eligibility";
 
@@ -187,10 +188,14 @@ export type ExecutionContext =
         | "os_mapping_required"
         | "os_mapping_suspended"
         | "os_mapping_drift"
-        | "os_mapping_ineligible";
+        | "os_mapping_ineligible"
+        | "os_account_unchecked";
       /** When set, the caller must run the revocation kill path for this user
        *  (drift/ineligibility just suspended the mapping — Codex #6). */
       suspendedUserId?: string;
+      /** Only with "os_account_unchecked": which lookup failed and how, for
+       *  the audit row. It names no account. */
+      failedLookup?: string;
     };
 
 export function isOsIsolationEnabled(env: FoundationEnv): boolean {
@@ -223,12 +228,25 @@ function protectedPaths(env: FoundationEnv): string[] {
   ];
 }
 
+/** The deny for a lookup that failed: no `suspendedUserId`, so the caller
+ *  refuses this one request and ends nothing. Any other error is passed on. */
+function denyUncheckedAccount(err: unknown): ExecutionContext {
+  if (!(err instanceof OsAccountUncheckedError)) throw err;
+  return {
+    kind: "deny",
+    reason: "os_account_unchecked",
+    failedLookup: err.message,
+  };
+}
+
 /**
  * Resolve the execution context for an actor on a PTY/exec surface. In legacy
  * mode always `legacy`. In isolation mode: untrusted source ⇒ deny; unknown/
  * disabled user ⇒ deny; no/suspended mapping ⇒ deny; a use-time eligibility
  * re-probe that fails or shows uid/gid drift ⇒ SUSPEND the mapping (the caller
- * then runs the kill path via `suspendedUserId`) + deny; otherwise `brokered`.
+ * then runs the kill path via `suspendedUserId`) + deny; a re-probe that could
+ * not be made ⇒ deny with "os_account_unchecked" and nothing else, because it
+ * says nothing about the account; otherwise `brokered`.
  */
 export function resolveExecutionContext(
   db: Database,
@@ -260,8 +278,12 @@ export function resolveExecutionContext(
   // the full eligibility policy. Any failure suspends the mapping + denies.
   const gatherFacts = deps.gatherFacts ?? gatherOsAccountFacts;
   const resolvePolicy = deps.resolvePolicy ?? resolveEligibilityPolicy;
-  const facts = gatherFacts(mapping.osUsername, protectedPaths(env));
-  const policy = resolvePolicy(env);
+  let facts: ReturnType<typeof gatherOsAccountFacts>;
+  try {
+    facts = gatherFacts(mapping.osUsername, protectedPaths(env));
+  } catch (err) {
+    return denyUncheckedAccount(err);
+  }
 
   if (
     !facts.exists ||
@@ -279,6 +301,14 @@ export function resolveExecutionContext(
     };
   }
 
+  // The groups are looked up only now, so that a failed group lookup never
+  // hides an account that is gone or changed.
+  let policy: ReturnType<typeof resolveEligibilityPolicy>;
+  try {
+    policy = resolvePolicy(env);
+  } catch (err) {
+    return denyUncheckedAccount(err);
+  }
   const eligibility = evaluateOsAccountEligibility(facts, policy);
   if (!eligibility.ok) {
     suspendOsMapping(db, {

@@ -195,12 +195,14 @@ function openToEveryone(
 /** One person with an active link to a Unix account, and the folders given
  *  to them by name (a `root.use` grant on that folder; a new link gives the
  *  person's own home this way). `account` is null when the system's
- *  account database no longer matches the link. */
+ *  account database no longer matches the link, or, with `unchecked`, when
+ *  the lookup of the account failed and says nothing about it. */
 export type UnixWallPerson = {
   username: string;
   uid: number;
   role: "owner" | "admin" | "member";
   account: UnixAccount | null;
+  unchecked?: true;
   home: string | null;
   folders: string[];
 };
@@ -221,14 +223,15 @@ export type UnixWallInput = {
     resourceId: string;
   }>;
   roots: Array<{ id: string; path: string; status: string }>;
-  /** The system's account database: passwd entry and every group id. */
+  /** The system's account database: passwd entry and every group id. Null
+   *  when the account could not be checked. */
   lookup: (username: string) => {
     exists: boolean;
     uid: number;
     gid: number;
     home: string;
     groupGids: number[];
-  };
+  } | null;
 };
 
 /** The people to check: every enabled person whose link is active. Owners
@@ -246,13 +249,14 @@ export function unixWallPeople(input: UnixWallInput): UnixWallPerson[] {
     if (!user || user.disabled) continue;
     const found = input.lookup(mapping.osUsername);
     const matches =
-      found.exists && found.uid === mapping.osUid && found.gid === mapping.osGid;
+      found !== null && found.exists && found.uid === mapping.osUid && found.gid === mapping.osGid;
     if (!matches) {
       people.push({
         username: mapping.osUsername,
         uid: mapping.osUid,
         role: user.role,
         account: null,
+        ...(found === null ? { unchecked: true as const } : {}),
         home: null,
         folders: [],
       });
@@ -348,6 +352,12 @@ export function unixWallDoctorChecks(
   // 1. Each person against each folder given to them.
   for (const p of people) {
     const who = `the Unix account ${p.username} (uid ${p.uid})`;
+    if (p.unchecked) {
+      problems.push(
+        `${who} linked to a person could not be checked just now (the system's account lookup failed), so its folders were not checked; open Setup again in a moment`,
+      );
+      continue;
+    }
     if (!p.account) {
       mismatch(
         `${who} linked to a person no longer matches the system's account database (removed, or its user or group id changed), so its folders were not checked (docs/security-model.md, section 9.2)`,
@@ -483,7 +493,7 @@ export function unixWallDoctorChecks(
   const verdict =
     mismatches > 0
       ? `${count(mismatches, "mismatch", "mismatches")} listed in this report`
-      : unjudged.size > 0
+      : unjudged.size > 0 || people.some((p) => p.unchecked)
         ? "no mismatch in what could be checked"
         : "they agree";
   lines.push(

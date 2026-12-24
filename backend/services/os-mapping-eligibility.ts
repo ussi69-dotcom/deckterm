@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { numberSettingOrDefault } from "../settings-check";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { resolveTrustedPath } from "./trusted-path";
@@ -115,44 +115,140 @@ export function evaluateOsAccountEligibility(
 // without root or real accounts.
 // ---------------------------------------------------------------------------
 
+/**
+ * A lookup of the system's account database has three answers: the account
+ * (or group) is there, it is not there, or it could not be checked. The
+ * functions below return the entry for the first, null for the second, and
+ * throw this error for the third, so that no caller can read a lookup that
+ * failed as an account that is gone: whoever does not catch it changes
+ * nothing. The message names the program and what went wrong, never the
+ * account.
+ *
+ * What counts as which answer (getent of glibc 2.39 and id of coreutils 9.4,
+ * their manual pages and a trial with names that do not exist):
+ * - `getent passwd|group <name>` exits 0 and prints the entry when it is
+ *   there, and exits 2 without output when the key was not found. 1 (missing
+ *   arguments or unknown database) and 3 (no enumeration) say nothing about
+ *   the account.
+ * - `id -G <name>` exits 0 and prints the group ids. It exits 1 for a name
+ *   that does not exist and for every other error alike, so its failure never
+ *   means "no groups"; it is asked only after getent found the account.
+ * - Everything else could not be checked: a program that could not be
+ *   started, was ended by a signal or by the time limit, exited with another
+ *   status or printed something that is not an entry.
+ *
+ * One limit stays: a directory service that is down in a way that makes
+ * getent itself answer "not found" (or id print fewer groups with exit 0)
+ * cannot be told from an account that is gone or changed.
+ */
+export class OsAccountUncheckedError extends Error {
+  constructor(detail: string) {
+    super(detail);
+    this.name = "OsAccountUncheckedError";
+  }
+}
+
+/**
+ * How long one lookup may take. A lookup normally answers within
+ * milliseconds, and one that asks a directory server over the network within
+ * a second or so. The call blocks the whole server while it waits, so the
+ * limit is kept to a few seconds; a slow directory usually has the answer
+ * ready when the person tries again. The first lookup that fails ends the
+ * check, so one check waits for this limit at most once.
+ */
+const OS_LOOKUP_TIMEOUT_MS = 3000;
+
+function runLookup(
+  program: "getent" | "id",
+  args: [string, string],
+): { status: number; stdout: string; unchecked: (what: string) => Error } {
+  const unchecked = (what: string) =>
+    new OsAccountUncheckedError(`${program} ${args[0]}: ${what}`);
+  let res: SpawnSyncReturns<string>;
+  try {
+    res = spawnSync(program, args, {
+      encoding: "utf8",
+      timeout: OS_LOOKUP_TIMEOUT_MS,
+      // A lookup stuck in a directory client may not react to SIGTERM.
+      killSignal: "SIGKILL",
+    });
+  } catch {
+    throw unchecked("could not be started");
+  }
+  if (res.error) {
+    const code = (res.error as NodeJS.ErrnoException).code;
+    throw unchecked(
+      code === "ETIMEDOUT"
+        ? `no answer within ${OS_LOOKUP_TIMEOUT_MS} ms`
+        : `could not be run (${code ?? "unknown error"})`,
+    );
+  }
+  if (res.status === null) {
+    throw unchecked(`ended by ${res.signal ?? "a signal"}`);
+  }
+  return { status: res.status, stdout: res.stdout ?? "", unchecked };
+}
+
+const NUMERIC_ID = /^\d+$/;
+
+/** One entry of a getent database, split at its colons; null when getent says
+ *  that the key is not there. */
+function getentEntry(
+  database: "passwd" | "group",
+  key: string,
+  fields: number,
+  numeric: number[],
+): string[] | null {
+  // getent, not /etc/passwd parsing, so NSS-backed accounts (LDAP/SSSD) resolve too.
+  const { status, stdout, unchecked } = runLookup("getent", [database, key]);
+  if (status === 2 && stdout.trim() === "") return null;
+  if (status !== 0) throw unchecked(`exit status ${status}`);
+  const parts = stdout.trim().split(":");
+  if (
+    parts.length < fields ||
+    numeric.some((index) => !NUMERIC_ID.test(parts[index]!))
+  ) {
+    throw unchecked("unreadable output");
+  }
+  return parts;
+}
+
 function getentPasswd(username: string): {
   uid: number;
   gid: number;
   shell: string;
   home: string;
 } | null {
-  // getent, not /etc/passwd parsing, so NSS-backed accounts (LDAP/SSSD) resolve too.
-  const res = spawnSync("getent", ["passwd", username], { encoding: "utf8" });
-  if (res.status !== 0 || !res.stdout) return null;
   // name:passwd:uid:gid:gecos:home:shell
-  const parts = res.stdout.trim().split(":");
-  if (parts.length < 7) return null;
-  const uid = Number(parts[2]);
-  const gid = Number(parts[3]);
-  if (!Number.isInteger(uid) || !Number.isInteger(gid)) return null;
-  return { uid, gid, home: parts[5] ?? "", shell: parts[6] ?? "" };
+  const parts = getentEntry("passwd", username, 7, [2, 3]);
+  if (!parts) return null;
+  return {
+    uid: Number(parts[2]),
+    gid: Number(parts[3]),
+    home: parts[5] ?? "",
+    shell: parts[6] ?? "",
+  };
 }
 
-/** Resolve a group NAME to its numeric gid via getent; null if it doesn't exist. */
+/** Resolve a group NAME to its numeric gid via getent; null if it doesn't
+ *  exist. Throws OsAccountUncheckedError when that could not be checked. */
 export function resolveGroupGid(groupName: string): number | null {
-  const res = spawnSync("getent", ["group", groupName], { encoding: "utf8" });
-  if (res.status !== 0 || !res.stdout) return null;
   // name:passwd:gid:members
-  const gid = Number(res.stdout.trim().split(":")[2]);
-  return Number.isInteger(gid) ? gid : null;
+  const parts = getentEntry("group", groupName, 4, [2]);
+  return parts ? Number(parts[2]) : null;
 }
 
+/** Asked only for an account getent has just found, so a failure is "could
+ *  not be checked", never "no groups". */
 function memberGroupGids(username: string, primaryGid: number): number[] {
   // `id -G` prints all group ids (primary + supplementary) space-separated.
-  const res = spawnSync("id", ["-G", username], { encoding: "utf8" });
-  const gids = new Set<number>([primaryGid]);
-  if (res.status === 0 && res.stdout) {
-    for (const tok of res.stdout.trim().split(/\s+/)) {
-      const g = Number(tok);
-      if (Number.isInteger(g)) gids.add(g);
-    }
+  const { status, stdout, unchecked } = runLookup("id", ["-G", username]);
+  if (status !== 0) throw unchecked(`exit status ${status}`);
+  const tokens = stdout.trim().split(/\s+/);
+  if (tokens.some((token) => !NUMERIC_ID.test(token))) {
+    throw unchecked("unreadable output");
   }
-  return [...gids];
+  return [...new Set([primaryGid, ...tokens.map(Number)])];
 }
 
 /**
@@ -195,7 +291,8 @@ function accountCanWritePath(
  * Gather the system facts the pure matrix needs. `protectedPaths` are the DeckTerm-protected
  * locations the account must not be able to write (state dir, config/repo dir, broker binary,
  * /etc/deckterm, sudoers drop-in). Returns `exists:false` facts (which the matrix rejects) if
- * the account can't be resolved.
+ * the account is not there, and throws OsAccountUncheckedError when the account or its groups
+ * could not be checked.
  */
 export function gatherOsAccountFacts(
   username: string,
@@ -232,7 +329,9 @@ export function gatherOsAccountFacts(
 
 /**
  * Build the eligibility policy from env + the live process identity. The service account is the
- * uid the server runs as (`process.getuid()`), never a client-supplied value.
+ * uid the server runs as (`process.getuid()`), never a client-supplied value. Throws
+ * OsAccountUncheckedError when the required group or one of the privileged groups could not be
+ * checked: without the gid of a privileged group its members would pass as ordinary accounts.
  */
 export function resolveEligibilityPolicy(
   env: Record<string, string | undefined> = process.env,

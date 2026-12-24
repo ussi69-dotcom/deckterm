@@ -570,6 +570,7 @@ import {
 import {
   gatherOsAccountFacts,
   evaluateOsAccountEligibility,
+  OsAccountUncheckedError,
   osMappingProtectedPathsFor,
   resolveEligibilityPolicy,
   resolveMappedHome,
@@ -1908,10 +1909,32 @@ async function resolveClipboardHomeTarget(c: any): Promise<
   const stateDir =
     process.env.DECKTERM_STATE_DIR ||
     `${process.env.HOME || "/home/deploy"}/.deckterm`;
-  const facts = gatherOsAccountFacts(
-    ctx.osUsername,
-    osMappingProtectedPathsFor(stateDir),
-  );
+  let facts: ReturnType<typeof gatherOsAccountFacts>;
+  try {
+    facts = gatherOsAccountFacts(
+      ctx.osUsername,
+      osMappingProtectedPathsFor(stateDir),
+    );
+  } catch (err) {
+    if (!(err instanceof OsAccountUncheckedError)) throw err;
+    writeAuditEvent(state.db, {
+      actorUserId: actor.id,
+      action: "clipboard.write",
+      resourceType: "surface",
+      resourceId: "clipboard",
+      decision: "deny",
+      reason: "os_account_unchecked",
+      data: {
+        osIsolation: true,
+        actorSource: actor.source,
+        failedLookup: err.message,
+      },
+    });
+    return {
+      ok: false,
+      ...isolationRefusal("os_account_unchecked", { surface: "clipboard" }),
+    };
+  }
   if (!facts.exists || facts.uid !== ctx.uid || !facts.home.startsWith("/")) {
     return deny("clipboard_home_missing");
   }
@@ -2564,18 +2587,28 @@ function readAdoptionBinding(db: Database, terminalId: string): AdoptionBinding 
 }
 
 /** The live account probe resolveExecutionContext runs before every spawn:
- *  the same facts, the same protected paths and the same policy. */
-function probeAdoptionAccount(osUsername: string): AdoptionAccount {
+ *  the same facts, the same protected paths and the same policy. Null when
+ *  the account could not be checked: the rows of its person are then
+ *  "unknown", so nothing is suspended or ended because a lookup failed. */
+function probeAdoptionAccount(osUsername: string): AdoptionAccount | null {
   const stateDir =
     process.env.DECKTERM_STATE_DIR ||
     `${process.env.HOME || "/home/deploy"}/.deckterm`;
-  return {
-    facts: gatherOsAccountFacts(
-      osUsername,
-      osMappingProtectedPathsFor(stateDir),
-    ),
-    policy: resolveEligibilityPolicy(process.env),
-  };
+  try {
+    return {
+      facts: gatherOsAccountFacts(
+        osUsername,
+        osMappingProtectedPathsFor(stateDir),
+      ),
+      policy: resolveEligibilityPolicy(process.env),
+    };
+  } catch (err) {
+    if (!(err instanceof OsAccountUncheckedError)) throw err;
+    console.warn(
+      `[reconciliation] isolation: a person's Unix account could not be checked (${err.message})`,
+    );
+    return null;
+  }
 }
 
 /**
@@ -7635,13 +7668,38 @@ async function beginPanelChange(
   }
 }
 
+const OS_ACCOUNT_UNCHECKED_SENTENCE =
+  "The server could not check your Unix account just now, so it did not do this. Your link and your running sessions are unchanged. Try again in a moment.";
+
+/** The answer for a request the isolation resolver denied: 403, or 503 with a
+ *  sentence when the person's account could not be checked just now (nothing
+ *  is wrong with the person's access, and the same request may pass next). */
+function isolationRefusal(
+  reason: Extract<ExecutionContext, { kind: "deny" }>["reason"],
+  extra: Record<string, unknown> = {},
+): { status: 403 | 503; body: Record<string, unknown> } {
+  if (reason === "os_account_unchecked") {
+    return {
+      status: 503,
+      body: {
+        error: "OS account not checked",
+        reason,
+        message: OS_ACCOUNT_UNCHECKED_SENTENCE,
+        ...extra,
+      },
+    };
+  }
+  return { status: 403, body: { error: "OS isolation denied", reason, ...extra } };
+}
+
 /**
  * B4 (§5.1/§5.3): resolve the execution context for a non-PTY fs/git/search
  * surface. Legacy ⇒ `{kind:"legacy"}` (byte-identical service-account path).
  * Isolation ⇒ brokered exec identity, or a 403 deny (mirrors
  * `resolvePtyExecutionContext`: a drift/ineligibility deny already suspended the
  * mapping in the resolver, so we run that user's revocation kill path here — Codex
- * #6 — and audit every deny).
+ * #6 — and audit every deny). An account that could not be checked is a 503 that
+ * ends nothing.
  */
 async function resolveExecFsContext(
   c: any,
@@ -7675,13 +7733,14 @@ async function resolveExecFsContext(
     resourceId: surface,
     decision: "deny",
     reason: ec.reason,
-    data: { surface, osIsolation: true, actorSource: actor.source },
+    data: {
+      surface,
+      osIsolation: true,
+      actorSource: actor.source,
+      ...(ec.failedLookup ? { failedLookup: ec.failedLookup } : {}),
+    },
   });
-  return {
-    ok: false,
-    status: 403,
-    body: { error: "OS isolation denied", reason: ec.reason, surface },
-  };
+  return { ok: false, ...isolationRefusal(ec.reason, { surface }) };
 }
 
 /**
@@ -9206,6 +9265,29 @@ async function stopRefusedBrokeredUnit(
     error,
     unitFailures: [{ session: term.id, error }],
   });
+}
+
+/**
+ * A tmux terminal of a create that was refused because the account could not
+ * be checked: no revocation follows that would end its row. The row is ended
+ * here once the person's own server is proven not to hold the session any
+ * more; otherwise it stays active and is judged again when it is opened.
+ */
+async function endRefusedTmuxRowIfGone(
+  state: FoundationState,
+  term: Terminal,
+): Promise<void> {
+  if (!term.exec || !term.sessionName) return;
+  const liveness = await brokeredTmuxCache
+    .get(term.exec)
+    .sessionLiveness(term.sessionName);
+  if (liveness !== "missing") return;
+  try {
+    markTerminalSessionEnded(state.db, term.id);
+    rowsKeptForRevocation.delete(term.id);
+  } catch (err) {
+    logFailure("revocation", `markTerminalSessionEnded failed for ${term.id}`, err);
+  }
 }
 
 /** Kills every live terminal owned by `userId`, running the same sequence as
@@ -11429,7 +11511,8 @@ const isLoopbackHost = isLoopbackBindHost;
 
 /**
  * B2 (§4.3): resolve the execution context for a PTY surface and, on deny,
- * produce the 403 body + audit + revocation. Returns either the brokered exec
+ * produce the refusal (403, or 503 when the account could not be checked) +
+ * audit + revocation. Returns either the brokered exec
  * context to spawn with (undefined ⇒ legacy), or a `deny` with the JSON to
  * return. A drift/ineligibility deny already suspended the mapping in the
  * resolver; we run that user's revocation kill path here (Codex #6).
@@ -11443,7 +11526,7 @@ async function resolvePtyExecutionContext(
   opts: { ownCreates?: number } = {},
 ): Promise<
   | { ok: true; exec?: BrokeredExecContext }
-  | { ok: false; status: 403; body: Record<string, unknown> }
+  | { ok: false; status: 403 | 503; body: Record<string, unknown> }
 > {
   const ctx: ExecutionContext = resolveExecutionContext(state.db, {
     actor,
@@ -11468,13 +11551,14 @@ async function resolvePtyExecutionContext(
     resourceType: "terminal",
     decision: "deny",
     reason: ctx.reason,
-    data: { cwd, osIsolation: true, actorSource: actor.source },
+    data: {
+      cwd,
+      osIsolation: true,
+      actorSource: actor.source,
+      ...(ctx.failedLookup ? { failedLookup: ctx.failedLookup } : {}),
+    },
   });
-  return {
-    ok: false,
-    status: 403,
-    body: { error: "OS isolation denied", reason: ctx.reason },
-  };
+  return { ok: false, ...isolationRefusal(ctx.reason) };
 }
 
 /**
@@ -12859,17 +12943,58 @@ export function createWebApp(
     return osMappingProtectedPathsFor(stateDir);
   }
 
+  /** The facts and the policy an account link is checked against, or null when
+   *  the account could not be checked just now. */
+  function checkOsAccount(osUsername: string): {
+    facts: ReturnType<typeof gatherOsAccountFacts>;
+    eligibility: ReturnType<typeof evaluateOsAccountEligibility>;
+  } | null {
+    try {
+      const facts = gatherOsAccountFacts(osUsername, osMappingProtectedPaths());
+      return {
+        facts,
+        eligibility: evaluateOsAccountEligibility(
+          facts,
+          resolveEligibilityPolicy(process.env),
+        ),
+      };
+    } catch (err) {
+      if (!(err instanceof OsAccountUncheckedError)) throw err;
+      console.warn(`[os-mapping] a Unix account could not be checked (${err.message})`);
+      return null;
+    }
+  }
+
+  const ACCOUNT_UNCHECKED_ANSWER = {
+    error: "account_unchecked",
+    reason: "account_unchecked",
+    message:
+      "The server could not check this Unix account just now, so the link was not changed. Try again in a moment.",
+  };
+
   app.get("/api/os-mappings", async (c) => {
     const gate = await requireRole(c, ["owner"], "os_mapping.list");
     if (!gate.ok) return c.json(gate.body, gate.status as never);
     const state = await getFoundationState();
-    const policy = resolveEligibilityPolicy(process.env);
-    const protectedPaths = osMappingProtectedPaths();
     const mappings = listOsMappings(state.db).map((m) => {
       // Live eligibility re-probe per row so the owner sees drift/ineligibility
       // before it bites at use time.
-      const facts = gatherOsAccountFacts(m.osUsername, protectedPaths);
-      const eligibility = evaluateOsAccountEligibility(facts, policy);
+      const checked = checkOsAccount(m.osUsername);
+      if (!checked) {
+        // Neither changed nor ineligible: nobody knows just now.
+        return {
+          ...m,
+          probe: {
+            exists: null,
+            uid: null,
+            gid: null,
+            drift: false,
+            eligible: null,
+            reason: "account_unchecked",
+          },
+        };
+      }
+      const { facts, eligibility } = checked;
       const drift =
         !facts.exists || facts.uid !== m.osUid || facts.gid !== m.osGid;
       return {
@@ -12899,7 +13024,7 @@ export function createWebApp(
     if (!gate.ok) return c.json(gate.body, gate.status as never);
 
     const state = await getFoundationState();
-    const deny = (reason: string, status: 400 | 404 | 409 = 400) => {
+    const auditDeny = (reason: string) =>
       writeAuditEvent(state.db, {
         actorUserId: gate.ownerId,
         action: "os_mapping.create",
@@ -12909,6 +13034,8 @@ export function createWebApp(
         reason,
         data: { userId, osUsername },
       });
+    const deny = (reason: string, status: 400 | 404 | 409 = 400) => {
+      auditDeny(reason);
       return c.json({ error: reason, reason }, status);
     };
 
@@ -12955,12 +13082,13 @@ export function createWebApp(
     // Resolve uid/gid server-side + enforce the full eligibility policy (the
     // same one the broker independently re-checks). The client never supplies
     // numeric ids (invariant §7.2).
-    const facts = gatherOsAccountFacts(osUsername, osMappingProtectedPaths());
+    const checked = checkOsAccount(osUsername);
+    if (!checked) {
+      auditDeny(ACCOUNT_UNCHECKED_ANSWER.reason);
+      return c.json(ACCOUNT_UNCHECKED_ANSWER, 503);
+    }
+    const { facts, eligibility } = checked;
     if (!facts.exists) return deny("account_missing");
-    const eligibility = evaluateOsAccountEligibility(
-      facts,
-      resolveEligibilityPolicy(process.env),
-    );
     if (!eligibility.ok) return deny(`ineligible:${eligibility.reason}`);
     if (
       existingMapping &&
@@ -13190,18 +13318,23 @@ export function createWebApp(
     }
     // Reactivation re-runs the full eligibility validation (§2 — suspension is
     // never auto-reversed).
-    const facts = gatherOsAccountFacts(
-      mapping.osUsername,
-      osMappingProtectedPaths(),
-    );
+    const checked = checkOsAccount(mapping.osUsername);
+    if (!checked) {
+      writeAuditEvent(state.db, {
+        actorUserId: gate.ownerId,
+        action: "os_mapping.reactivate",
+        resourceType: "user",
+        resourceId: userId,
+        decision: "deny",
+        reason: ACCOUNT_UNCHECKED_ANSWER.reason,
+      });
+      return c.json(ACCOUNT_UNCHECKED_ANSWER, 503);
+    }
+    const { facts, eligibility } = checked;
     const drift =
       !facts.exists ||
       facts.uid !== mapping.osUid ||
       facts.gid !== mapping.osGid;
-    const eligibility = evaluateOsAccountEligibility(
-      facts,
-      resolveEligibilityPolicy(process.env),
-    );
     if (drift || !eligibility.ok) {
       const reason = drift
         ? "drift"
@@ -13471,8 +13604,8 @@ export function createWebApp(
     // after a restart too; the account's home in the live root list stays a
     // second source (a home mapped while isolation was off has no record).
     // The account lookup is the second source only and runs before the
-    // transaction: when it fails (the account is already gone), the recorded
-    // home roots are still revoked.
+    // transaction: when the account is already gone or could not be checked,
+    // the recorded home roots are still revoked.
     let facts: { home: string } = { home: "" };
     try {
       facts = gatherOsAccountFacts(
@@ -13648,7 +13781,14 @@ export function createWebApp(
                   mappings: listOsMappings(wallState.db),
                   grants: listScopedGrants(wallState.db),
                   roots: wallState.roots,
-                  lookup: (username) => gatherOsAccountFacts(username, []),
+                  lookup: (username) => {
+                    try {
+                      return gatherOsAccountFacts(username, []);
+                    } catch (err) {
+                      if (err instanceof OsAccountUncheckedError) return null;
+                      throw err;
+                    }
+                  },
                 }),
               );
             } catch (err) {
@@ -15115,7 +15255,9 @@ export function createWebApp(
     // lands between the first resolution and the PTY spawn. Re-resolving here
     // (and only for a brokered terminal) catches it — a deny already suspended
     // the mapping and ran the kill path, and any uid change is a divergent
-    // identity — so we tear the just-created terminal down and 403.
+    // identity — so we tear the just-created terminal down and 403. When the
+    // account could not be checked, only this terminal is taken down, and the
+    // answer is the re-check's own 503.
     if (exec) {
       const recheck = await resolvePtyExecutionContext(
         state,
@@ -15139,6 +15281,8 @@ export function createWebApp(
           });
         }
         await stopRefusedBrokeredUnit(state, terminal, "os_mapping_postcheck");
+        const unchecked = !recheck.ok && recheck.status === 503;
+        if (unchecked) await endRefusedTmuxRowIfGone(state, terminal);
         writeAuditEvent(state.db, {
           actorUserId: ownerId,
           action: "terminal.create",
@@ -15148,6 +15292,7 @@ export function createWebApp(
           reason: "os_mapping_postcheck",
           data: { cwd: resolvedCwd, os_uid: exec.uid },
         });
+        if (unchecked) return fail(c.json(recheck.body, recheck.status));
         return fail(c.json(
           { error: "OS isolation denied", reason: "os_mapping_postcheck" },
           403,

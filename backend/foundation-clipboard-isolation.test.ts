@@ -5,6 +5,7 @@ import {
   lstatSync,
   lutimesSync,
   mkdirSync,
+  chmodSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -116,9 +117,28 @@ const realEligibility = await import("./services/os-mapping-eligibility");
 const realGatherFacts = realEligibility.gatherOsAccountFacts;
 const realResolvePolicy = realEligibility.resolveEligibilityPolicy;
 const standInAccounts = new Map<string, { uid: number; home: string }>();
+// How many more account lookups answer before one fails (the real probe with
+// a stand-in `getent` that exits 3); null: every lookup answers.
+let lookupsBeforeFailure: number | null = null;
+function withFailingGetent<T>(lookup: () => T): T {
+  const dir = mkdtempSync(join(tmpdir(), "dk-lookup-"));
+  const before = process.env.PATH;
+  try {
+    writeFileSync(join(dir, "getent"), "#!/bin/sh\nexit 3\n");
+    chmodSync(join(dir, "getent"), 0o755);
+    process.env.PATH = `${dir}:${before}`;
+    return lookup();
+  } finally {
+    process.env.PATH = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 mock.module("./services/os-mapping-eligibility", () => ({
   ...realEligibility,
   gatherOsAccountFacts: (username: string, protectedPaths: string[]) => {
+    if (lookupsBeforeFailure !== null && lookupsBeforeFailure-- === 0) {
+      return withFailingGetent(() => realGatherFacts(username, protectedPaths));
+    }
     const account = standInAccounts.get(username);
     if (!account) return realGatherFacts(username, protectedPaths);
     const policy = realResolvePolicy(process.env);
@@ -499,6 +519,24 @@ test("a person whose home is not a root they may use is refused and audited; not
     resource_id: "clipboard",
   });
   expect(serviceClipboardEntries()).toEqual([]);
+});
+
+test("a paste whose home folder could not be looked up is refused with 503 and audited; nothing is written", async () => {
+  fsCalls.length = 0;
+  // The account check before the paste answers; the lookup of the home fails.
+  lookupsBeforeFailure = 1;
+  try {
+    const res = await paste("ada-sub", PNG, "image/png");
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as { reason: string }).reason).toBe("os_account_unchecked");
+  } finally {
+    lookupsBeforeFailure = null;
+  }
+  expect(fsCalls).toEqual([]);
+  expect(lastDeny("os_account_unchecked")).toMatchObject({
+    action: "clipboard.write",
+    resource_id: "clipboard",
+  });
 });
 
 for (const [who, sub, reason] of [

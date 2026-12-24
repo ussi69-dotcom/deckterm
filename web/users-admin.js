@@ -298,7 +298,10 @@ function buildAccountView(mapping) {
   }
   const probe = mapping.probe && typeof mapping.probe === "object" ? mapping.probe : null;
   let warning = "";
-  if (probe?.drift) {
+  if (probe?.reason === "account_unchecked") {
+    warning =
+      "The server could not check this account just now. The link is unchanged; reload the list in a moment to check again.";
+  } else if (probe?.drift) {
     warning =
       "The account has changed on the server since it was linked (it was removed, or its user or group number changed). DeckTerm suspends the link the next time it is used.";
   } else if (probe && probe.eligible === false) {

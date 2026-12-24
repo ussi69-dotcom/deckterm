@@ -436,6 +436,26 @@ test("a person whose Unix account is not linked or is suspended is told the owne
   }
 });
 
+test("a person whose Unix account could not be checked just now is told nothing was changed and to try again", () => {
+  for (const scope of ["terminal-create", "files"]) {
+    const notice = planRefusalNotice({
+      title: "Couldn't open a terminal",
+      status: 503,
+      payload: { error: "OS account not checked", reason: "os_account_unchecked" },
+      scope,
+    });
+    expect(notice.body).toBe(
+      "The server could not check your Unix account just now, so it did not do this. Your link and your running sessions are unchanged. Try again in a moment.",
+    );
+    expect(notice.action).toBe("retry");
+    expect(notice.key).toBe("refusal:os_account_unchecked");
+  }
+  // The server sends the same words.
+  const text = readFileSync(join(BACKEND, "server.ts"), "utf8");
+  const m = text.match(/OS_ACCOUNT_UNCHECKED_SENTENCE =\s*"([^"]+)"/);
+  expect(m?.[1]).toBe(refusalText({ reason: "os_account_unchecked" }, { status: 503 }));
+});
+
 test("the Unix account link refusals are plain sentences", () => {
   const cases = [
     ["account_missing", "There is no Unix account with that name on this server."],
@@ -450,6 +470,7 @@ test("the Unix account link refusals are plain sentences", () => {
     ["account_idle_unproven", "could not prove that nothing of this account still runs"],
     ["live_brokered_sessions", "still running under that account"],
     ["drift", "cannot be reactivated"],
+    ["account_unchecked", "could not check this Unix account just now"],
     ["no_mapping", "not linked to a Unix account any more"],
     ["mapping_busy", "Wait a moment"],
     ["missing_role", "Ask the DeckTerm owner"],
@@ -728,6 +749,7 @@ const PINNED_VARIABLE_REASONS = [
   "os_mapping_suspended",
   "os_mapping_drift",
   "os_mapping_ineligible",
+  "os_account_unchecked",
   // services/isolation-surfaces.ts ISOLATION_UNSUPPORTED / ISOLATION_PENDING.
   "os_isolation_unsupported",
   "os_isolation_pending",
@@ -758,6 +780,7 @@ const PINNED_VARIABLE_REASONS = [
   // The Unix account link routes: reactivate (drift, ineligible:<rule>) and
   // unlink (`reason: failure`).
   "drift",
+  "account_unchecked",
   "ineligible:uid_zero",
   "scope_stop_failed",
   "session_record_failed",

@@ -354,6 +354,18 @@ describe("unixWallDoctorChecks", () => {
     );
   });
 
+  test("an account that could not be checked is a warning of its own, not a changed account", () => {
+    const lines = unixWallDoctorChecks(
+      true,
+      [person(alice, ["/srv/projects"], { account: null, unchecked: true })],
+      fakeFs(BASE),
+    );
+    expect(lines[0]).toMatchObject({ id: "unix-wall-1", status: "warning" });
+    expect(lines[0]!.message).toBe(
+      "the Unix account alice (uid 1001) linked to a person could not be checked just now (the system's account lookup failed), so its folders were not checked; open Setup again in a moment",
+    );
+  });
+
   test("many mismatches: at most 12 lines, then one line with the rest", () => {
     const table: Record<string, FolderFacts> = { ...BASE } as Record<string, FolderFacts>;
     const folders: string[] = [];
@@ -419,6 +431,31 @@ describe("unixWallPeople: who is checked and against which folders", () => {
       },
       // bob's uid changed on the system since the link: not checked.
       { username: "bob", uid: 1002, role: "admin", account: null, home: null, folders: [] },
+    ]);
+  });
+});
+
+describe("unixWallPeople: a lookup without an answer", () => {
+  test("the person is listed as not checked, and the others are checked as usual", () => {
+    const people = unixWallPeople({
+      users: [
+        { id: "u-a", role: "member", disabled: false },
+        { id: "u-b", role: "member", disabled: false },
+      ],
+      mappings: [
+        { userId: "u-a", osUsername: "alice", osUid: 1001, osGid: 1001, status: "active" },
+        { userId: "u-b", osUsername: "bob", osUid: 1002, osGid: 1002, status: "active" },
+      ],
+      grants: [],
+      roots: [],
+      lookup: (username) =>
+        username === "alice"
+          ? null
+          : { exists: true, uid: 1002, gid: 1002, home: "/home/bob", groupGids: [1002] },
+    });
+    expect(people.map((p) => [p.username, p.account !== null, p.unchecked ?? false])).toEqual([
+      ["alice", false, true],
+      ["bob", true, false],
     ]);
   });
 });

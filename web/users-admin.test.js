@@ -868,6 +868,25 @@ test("isolation on: the owner sees each person's Unix account link, with Link, S
     }),
   );
   expect(drifted).toContain("The account has changed on the server since it was linked");
+  // A link whose account could not be checked just now is not called changed.
+  const unchecked = usersAdminHtml(
+    buildUsersView({
+      currentUser: owner,
+      users: [memberRow],
+      isolation: true,
+      mappingsByUser: {
+        "member-1": {
+          userId: "member-1",
+          osUsername: "alice",
+          status: "active",
+          probe: { exists: null, uid: null, gid: null, drift: false, eligible: null, reason: "account_unchecked" },
+        },
+      },
+    }),
+  );
+  expect(unchecked).toContain("The server could not check this account just now");
+  expect(unchecked).not.toContain("has changed on the server");
+  expect(unchecked).not.toContain("no longer meets the rules");
   const unread = usersAdminHtml(
     buildUsersView({ currentUser: owner, users: [memberRow], isolation: true, mappingsByUser: null }),
   );

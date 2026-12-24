@@ -1,6 +1,6 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -127,9 +127,28 @@ const realEligibility = await import("./services/os-mapping-eligibility");
 const realGatherFacts = realEligibility.gatherOsAccountFacts;
 const realResolvePolicy = realEligibility.resolveEligibilityPolicy;
 const standInAccounts = new Map<string, { uid: number; gid: number }>();
+// Accounts whose lookup ends with an error: the real probe runs for them with
+// a stand-in `getent` that exits 3.
+const failingLookups = new Set<string>();
+function withFailingGetent<T>(lookup: () => T): T {
+  const dir = mkdtempSync(join(tmpdir(), "dk-lookup-"));
+  const before = process.env.PATH;
+  try {
+    writeFileSync(join(dir, "getent"), "#!/bin/sh\nexit 3\n");
+    chmodSync(join(dir, "getent"), 0o755);
+    process.env.PATH = `${dir}:${before}`;
+    return lookup();
+  } finally {
+    process.env.PATH = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 mock.module("./services/os-mapping-eligibility", () => ({
   ...realEligibility,
   gatherOsAccountFacts: (username: string, protectedPaths: string[]) => {
+    if (failingLookups.has(username)) {
+      return withFailingGetent(() => realGatherFacts(username, protectedPaths));
+    }
     const account = standInAccounts.get(username);
     if (!account) return realGatherFacts(username, protectedPaths);
     const policy = realResolvePolicy(process.env);
@@ -485,6 +504,7 @@ describe("start-up under isolation", () => {
       ivy: person("ivy", 62009),
       mia: person("mia", 62010, { map: false }),
       nora: person("nora", 62011, { map: false }),
+      olga: person("olga", 62012),
     };
     // alice: one session that passes every check, one replaced, one legacy row.
     row("rs-alice-1", users.alice, 62001);
@@ -549,6 +569,10 @@ describe("start-up under isolation", () => {
     signIn("signin-bob", users.bob);
     signIn("signin-nora", users.nora);
     signIn("signin-alice", users.alice);
+    // olga: the lookup of her account ends with an error.
+    row("rs-olga-1", users.olga, 62012);
+    bind("rs-olga-1", users.olga, "olga", 62012, NOW - 100);
+    failingLookups.add("dk-rs-olga");
     // The legacy row's session in the shared tmux server ends when asked.
     sharedKillAnswers.set(sessionName("rs-alice-legacy"), "ok");
 
@@ -673,6 +697,20 @@ describe("start-up under isolation", () => {
     expect(mapping).toEqual({ status: "suspended", suspend_reason: "os_mapping_drift" });
   });
 
+  test("an account that could not be checked at start-up keeps its link and its session: nothing is suspended, ended or stopped", () => {
+    expect(
+      db
+        .query("SELECT status, suspend_reason FROM user_os_mappings WHERE user_id = ?")
+        .get(users.olga),
+    ).toEqual({ status: "active", suspend_reason: null });
+    expect(status("rs-olga-1")).toBe("active");
+    expect(auditRows("rs-olga-1")).toEqual([]);
+    expect(
+      killCalls.filter((target) => (target as { tmuxServerUid?: number }).tmuxServerUid === 62012),
+    ).toEqual([]);
+    expect(kills("rs-olga-1", 62012)).toEqual([]);
+  });
+
   test("the broker is asked only about accounts whose rows passed every local check", () => {
     // bob, dave, gina (no binding), hank, ivy and mia are decided without it.
     expect([...new Set(verifyCalls)].sort()).toEqual([62001, 62003, 62005, 62006]);
@@ -695,6 +733,23 @@ describe("start-up under isolation", () => {
     expect(sharedCalls).toEqual([
       `sessionLivenessWithin:${sessionName("rs-alice-legacy")}`,
       `stopSessionExact:${sessionName("rs-alice-legacy")}`,
+    ]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("once the account can be checked again, opening the list attaches the session that start-up left alone", async () => {
+    failingLookups.delete("dk-rs-olga");
+    verifyAnswers.set(62012, proven(62012, 5012));
+    listAnswers.set(62012, `${sessionName("rs-olga-1")}\t${NOW - 100}\t5012\n`);
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/terminals", {
+        headers: { "cf-access-jwt-assertion": await signJwt("olga-sub") },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(attachSpawnsOf("rs-olga-1").map((call) => call.uid)).toEqual([62012]);
+    expect(status("rs-olga-1")).toBe("active");
+    expect(auditRows("rs-olga-1")).toEqual([
+      ["session.reconcile_adopted", "allow", "isolation_reconcile_adopted"],
     ]);
   }, SLOW_MACHINE_TIMEOUT_MS);
 
