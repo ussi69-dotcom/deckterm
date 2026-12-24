@@ -9782,6 +9782,7 @@ class TerminalManager {
             agentChip,
             meta,
             terminationAt: Number(s.terminationScheduledAt) || 0,
+            endFailed: Boolean(s.endFailed),
           });
         })
         .join("");
@@ -21048,6 +21049,17 @@ class TerminalManager {
     }
     this.updateLinkedViewButton();
 
+    await this.scheduleTerminalClose(id, {
+      label: terminalLabel,
+      canUndo: Boolean(undoEntry),
+    });
+  }
+
+  // Asks the server to end a closed terminal's session later, and says what
+  // came of it (session-actions.js: closeRequestOutcome, planCloseNotice).
+  async scheduleTerminalClose(id, { label, canUndo }) {
+    let status = 0;
+    let result = null;
     try {
       const response = await fetch(
         `/api/terminals/${encodeURIComponent(id)}/close-later`,
@@ -21056,26 +21068,34 @@ class TerminalManager {
           headers: { "x-deckterm-client-id": this.clientInstanceId },
         },
       );
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const result = await response.json();
-      this.showSessionCloseToast(
-        terminalLabel,
-        result.terminationScheduledAt,
-        Boolean(result.preservedByOtherClient),
-        { canUndo: Boolean(undoEntry) },
-      );
+      status = response.status;
+      result = await response.json();
+    } catch (err) {
+      console.warn("Could not schedule terminal close:", err);
+    }
+    const outcome = window.SessionActions.closeRequestOutcome({
+      status,
+      result,
+    });
+    if (outcome === "scheduled") {
+      this.showSessionCloseToast(id, label, { outcome, result, canUndo });
       this.queueTelemetryRefresh(0);
       // The closed session is now restorable: list it in the launcher.
       this.syncWorkspaceLauncher({ refresh: true });
-    } catch (err) {
-      console.warn("Could not schedule terminal close:", err);
-      // No termination was scheduled, so the session (if it still exists)
-      // stays in Sessions — but a failed request can also mean it is gone,
-      // so do not promise a one-click Undo here.
-      this.showSessionCloseToast(terminalLabel, null, false, {
-        canUndo: false,
-      });
+      return;
     }
+    if (status) {
+      console.warn(`Could not schedule terminal close: HTTP ${status}`);
+    }
+    // Nothing was scheduled: the session is gone, or it runs on. Neither is
+    // a close that Undo takes back. One that runs on is not counted among the
+    // terminals closed with it either.
+    if (outcome === "failed" && this.closeUndoBatch) {
+      this.closeUndoBatch.entries = this.closeUndoBatch.entries.filter(
+        (entry) => entry.id !== id,
+      );
+    }
+    this.showSessionCloseToast(id, label, { outcome, canUndo: false });
   }
 
   // xterm 5.3 leaves two deferred callbacks un-cancelled on dispose: the
@@ -21154,23 +21174,23 @@ class TerminalManager {
   }
 
   // The close toast keeps id="session-close-toast" (e2e) and offers Undo
-  // (reattach the batch just closed) plus a shortcut into Sessions.
+  // (reattach the batch just closed) plus a shortcut into Sessions. A terminal
+  // that runs on has a toast of its own: the toast of a terminal closed in the
+  // same moment must not replace it.
   showSessionCloseToast(
+    id,
     label,
-    terminationScheduledAt,
-    preservedByOtherClient = false,
-    { canUndo = false } = {},
+    { outcome, result = null, canUndo = false } = {},
   ) {
     const batchSize = this.closeUndoBatch?.entries?.length || 0;
     const plural = batchSize > 1;
-    const subject = plural ? `${batchSize} terminals` : label;
-    const it = plural ? "them" : "it";
-    const scheduled = Boolean(terminationScheduledAt);
-    const body = preservedByOtherClient
-      ? `${plural ? "They remain" : "It remains"} active in another client. You can restore ${it} from Sessions.`
-      : scheduled
-        ? `Restore ${it} from Sessions within 15 minutes.`
-        : `Automatic termination could not be scheduled. ${plural ? "They remain" : "It remains"} in Sessions.`;
+    const notice = window.SessionActions.planCloseNotice({
+      outcome,
+      label,
+      batchSize,
+      terminationScheduledAt: result?.terminationScheduledAt,
+      preservedByOtherClient: Boolean(result?.preservedByOtherClient),
+    });
     const actions = [];
     if (canUndo && batchSize > 0) {
       actions.push({
@@ -21182,12 +21202,11 @@ class TerminalManager {
     }
     actions.push({ label: "Sessions", run: () => this.openSessionsPanel() });
     this.notify({
-      key: "session-close",
-      id: "session-close-toast",
+      ...(outcome === "failed"
+        ? { key: `session-close-failed:${id}` }
+        : { key: "session-close", id: "session-close-toast" }),
       className: "session-close-toast",
-      kind: preservedByOtherClient || scheduled ? "info" : "warning",
-      title: `${subject} closed`,
-      body,
+      ...notice,
       actions,
       timeoutMs: 15000,
     });
