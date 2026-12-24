@@ -555,7 +555,8 @@ describe("who holds the cards", () => {
     deaf = false,
     failStarts = 0,
     ledger,
-  }: { deaf?: boolean; failStarts?: number; ledger?: HostReadsLedger } = {}) {
+    enginePorts = false,
+  }: { deaf?: boolean; failStarts?: number; ledger?: HostReadsLedger; enginePorts?: boolean } = {}) {
     let now = 1_000_000;
     let nextId = 1;
     const timers = new Map<number, { at: number; fn: () => void }>();
@@ -621,7 +622,8 @@ describe("who holds the cards", () => {
         },
         cgroupRoot: join(folder, "cgroup"),
         passwdPath: join(folder, "passwd"),
-        readFile: async (path, maxBytes) => {
+        enginePorts,
+        readFile: async (path, maxBytes, failed) => {
           const file = relative(folder, path);
           opened.push(file);
           if (file === held.file) {
@@ -630,7 +632,7 @@ describe("who holds the cards", () => {
               held.release = resolve;
             });
           }
-          return readStart(path, maxBytes);
+          return readStart(path, maxBytes, failed);
         },
       },
       now: () => now,
@@ -1117,12 +1119,12 @@ describe("who holds the cards", () => {
   describe("what is counted", () => {
     const ROW = "GPU-aaaa, 42, 1, x\n";
     const COMMAND = "proc/42/cmdline";
+    function put(file: string, text: string): void {
+      mkdirSync(join(folder, file, ".."), { recursive: true });
+      writeFileSync(join(folder, file), text);
+    }
     /** All that is read of a process on its own whose command line names an engine. */
     function putProcess() {
-      const put = (file: string, text: string) => {
-        mkdirSync(join(folder, file, ".."), { recursive: true });
-        writeFileSync(join(folder, file), text);
-      };
       put("proc/stat", "btime 1700000000\n");
       put("proc/42/cgroup", "0::/\n");
       put("proc/42/stat", `42 (ollama) S ${"0 ".repeat(18)}700 0 0\n`);
@@ -1211,7 +1213,7 @@ describe("who holds the cards", () => {
       await h.provider.stop();
     });
 
-    test("a look that misses a file is incomplete, and one that brings nothing has failed", async () => {
+    test("a look that misses a file is incomplete, and one at a process that has ended is neither that nor failed", async () => {
       putProcess();
       rmSync(join(folder, "passwd"));
       const ledger = createHostReadsLedger();
@@ -1224,7 +1226,111 @@ describe("who holds the cards", () => {
       // Nothing is there of this one.
       await h.answer("GPU-aaaa, 43, 1, x\n");
       expect(h.seen[1]!.list).toHaveLength(1);
-      expect(ledger.of("processes")).toMatchObject({ times: 2, failures: 1, lastOutcome: "failed", files: h.opened.length });
+      expect(ledger.of("processes")).toMatchObject({ times: 2, failures: 0, lastOutcome: "whole", files: h.opened.length });
+      await h.provider.stop();
+    });
+
+    /** It is there, and no read of it brings anything, whoever runs the test: a folder has the file's name. */
+    function makeUnreadable(file: string): void {
+      rmSync(join(folder, file));
+      mkdirSync(join(folder, file));
+    }
+
+    test("a look at a process that may not be read has failed, and is incomplete beside one that can be", async () => {
+      const refused = ["cgroup", "stat", "status", "cmdline"].map((name) => `proc/42/${name}`);
+      putProcess();
+      for (const file of refused) makeUnreadable(file);
+      const ledger = createHostReadsLedger();
+      const h = holdersHarness({ ledger });
+      h.start();
+      await h.answer(MAP_ANSWER);
+      await h.answer(ROW);
+      expect(h.opened.sort()).toEqual(refused.sort());
+      expect(ledger.of("processes")).toMatchObject({ times: 1, failures: 1, lastOutcome: "failed" });
+      await h.provider.stop();
+
+      put("proc/43/cgroup", "0::/\n");
+      put("proc/43/stat", `43 (ollama) S ${"0 ".repeat(18)}700 0 0\n`);
+      put("proc/43/status", "Name:\tollama\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\n");
+      put("proc/43/cmdline", "ollama\0serve\0");
+      const both = holdersHarness({ ledger });
+      both.start();
+      await both.answer(MAP_ANSWER);
+      await both.answer(`${ROW}GPU-bbbb, 43, 1, x\n`);
+      expect(ledger.of("processes")).toMatchObject({ times: 2, failures: 1, lastOutcome: "part" });
+      await both.provider.stop();
+    });
+
+    test("what cannot be read of a process that is still there makes the look incomplete, whichever file it is", async () => {
+      for (const file of ["proc/42/cgroup", "proc/42/stat", "proc/42/status", COMMAND]) {
+        rmSync(join(folder, "proc/42"), { recursive: true, force: true });
+        putProcess();
+        makeUnreadable(file);
+        const ledger = createHostReadsLedger();
+        const h = holdersHarness({ ledger });
+        h.start();
+        await h.answer(MAP_ANSWER);
+        await h.answer(ROW);
+        expect(h.opened).toContain(file);
+        const { times, failures, lastOutcome } = ledger.of("processes");
+        expect([file, times, failures, lastOutcome]).toEqual([file, 1, 0, "part"]);
+        await h.provider.stop();
+      }
+    });
+
+    /** One look at the process; it ends while this file is being opened. */
+    async function lookThatLoses(file: string) {
+      const ledger = createHostReadsLedger();
+      const h = holdersHarness({ ledger });
+      h.held.file = file;
+      h.start();
+      await h.answer(MAP_ANSWER);
+      h.runs.at(-1)!.answer(ROW);
+      await h.until(() => h.held.waiting === 1);
+      rmSync(join(folder, "proc/42"), { recursive: true });
+      h.held.release();
+      await h.until(() => ledger.of("processes").open === 0);
+      await h.provider.stop();
+      return ledger.of("processes");
+    }
+
+    test("a process that ends between two of its files is no failure and leaves the look whole", async () => {
+      putProcess();
+      expect(await lookThatLoses("proc/42/status")).toMatchObject({ times: 1, failures: 0, failingSinceMs: null, lastOutcome: "whole" });
+    });
+
+    test("the list of a container goes with its last process, and is missed while one is there", async () => {
+      const id = "a1".repeat(32);
+      const LIST_OF_GROUP = `cgroup/docker/${id}/cgroup.procs`;
+      putProcess();
+      put("proc/42/cgroup", `0::/docker/${id}\n`);
+      const ledger = createHostReadsLedger();
+      const h = holdersHarness({ ledger });
+      h.start();
+      await h.answer(MAP_ANSWER);
+      await h.answer(ROW);
+      expect(h.opened).toContain(LIST_OF_GROUP);
+      expect(ledger.of("processes")).toMatchObject({ times: 1, failures: 0, lastOutcome: "part" });
+      await h.provider.stop();
+      expect(await lookThatLoses(LIST_OF_GROUP)).toMatchObject({ times: 1, failures: 0, lastOutcome: "whole" });
+    });
+
+    test("a process that ends while the forwarders are looked for is not missed", async () => {
+      putProcess();
+      const table = (address: string) => `  |-- ${address}\n     /32 host LOCAL\n`;
+      put(COMMAND, "vllm\0serve\0example-model\0");
+      put("proc/42/comm", "vllm\n");
+      put("proc/42/net/fib_trie", table("192.0.2.20"));
+      put("proc/self/net/fib_trie", table("192.0.2.10"));
+      // In the listing, and gone before its name is read.
+      mkdirSync(join(folder, "proc/77"));
+      const ledger = createHostReadsLedger();
+      const h = holdersHarness({ ledger, enginePorts: true });
+      h.start();
+      await h.answer(MAP_ANSWER);
+      await h.answer(ROW);
+      expect(h.opened).toContain("proc/77/comm");
+      expect(ledger.of("processes")).toMatchObject({ times: 1, failures: 0, lastOutcome: "whole", files: h.opened.length });
       await h.provider.stop();
     });
 

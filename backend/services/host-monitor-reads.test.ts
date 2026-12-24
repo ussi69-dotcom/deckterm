@@ -105,6 +105,30 @@ describe("one read", () => {
     expect(rowsOf("reads.groups")).toEqual([{ atS: S0, key: "reads.groups", count: 1, total: 2_000, max: 2_000 }]);
   });
 
+  test("one of which only a part hangs counts as what the rest of it brought, and stays open all the same", () => {
+    const { ledger, pass } = setup();
+    const read = ledger.begin("records");
+    pass(2_000);
+    read.gaveUp("part");
+    expect(ledger.of("records")).toMatchObject({ times: 1, failures: 0, open: 1, totalMs: 2_000, lastOutcome: "part" });
+    pass(60_000);
+    read.end("part");
+    expect(ledger.of("records")).toMatchObject({ times: 1, failures: 0, open: 0, totalMs: 2_000 });
+  });
+
+  test("whoever waits for its end is told when it has come back, not when it is given up", () => {
+    const { ledger } = setup();
+    const open: number[] = [];
+    ledger.whenOneEnds(() => open.push(ledger.of("processes").open));
+    const [read, other] = [ledger.begin("processes"), ledger.round("processes").begin()];
+    read.gaveUp();
+    expect(open).toEqual([]);
+    read.end("whole", 3);
+    read.end("whole", 3);
+    other.end("part");
+    expect(open).toEqual([1, 0]);
+  });
+
   test("after its end nothing that is said of it counts", () => {
     const { ledger } = setup();
     const read = ledger.begin("engines");
@@ -122,6 +146,77 @@ describe("one read", () => {
     late.end("part", 5);
     expect(ledger.of("processes")).toMatchObject({ times: 2, files: 11 });
     expect(rowsOf("reads.processes.files")).toMatchObject([{ count: 2, total: 11, max: 6 }]);
+  });
+});
+
+describe("a round of reads", () => {
+  test("each is counted for itself; the state is the round's, and it fails from the first one in a row that had a failure", () => {
+    const { ledger, pass } = setup();
+    const round = (...outcomes: Array<"whole" | "part" | "failed">) => {
+      const own = ledger.round("engines");
+      const reads = outcomes.map(() => own.begin());
+      own.end();
+      for (const [i, read] of reads.entries()) {
+        pass(1_000);
+        read.end(outcomes[i]!);
+      }
+      return ledger.of("engines");
+    };
+    expect(round("whole", "failed")).toMatchObject({ times: 2, failures: 1, failingSinceMs: T0 + 2_000, lastOutcome: "failed" });
+    expect(round("failed", "whole")).toMatchObject({ times: 4, failures: 2, failingSinceMs: T0 + 2_000, lastOutcome: "failed" });
+    expect(round("part", "whole")).toMatchObject({ times: 6, failures: 2, failingSinceMs: null, lastOutcome: "part" });
+    expect(round("whole", "whole")).toMatchObject({ times: 8, failures: 2, failingSinceMs: null, lastOutcome: "whole" });
+  });
+
+  test("a good answer says nothing before the others have come, and what is left of an earlier round nothing any more", () => {
+    const { ledger, pass } = setup();
+    const early = ledger.round("engines");
+    const [late, good] = [early.begin(), early.begin()];
+    good.end("whole");
+    // The round is not over: another one may begin.
+    expect(ledger.of("engines")).toMatchObject({ times: 1, lastOutcome: null });
+    early.end();
+    expect(ledger.of("engines").lastOutcome).toBeNull();
+    pass(1_000);
+    const next = ledger.round("engines");
+    next.begin().end("failed");
+    next.end();
+    late.end("part");
+    expect(ledger.of("engines")).toMatchObject({ times: 3, failures: 1, open: 0, failingSinceMs: T0 + 1_000, lastOutcome: "failed" });
+  });
+});
+
+describe("a round that is cut short", () => {
+  test("it is counted and says nothing about the state: what failed before goes on failing since then", () => {
+    const { ledger, pass } = setup();
+    const failing = ledger.round("engines");
+    failing.begin().end("failed");
+    failing.end();
+    const sinceMs = ledger.of("engines").failingSinceMs;
+    expect(sinceMs).not.toBeNull();
+    pass(15_000);
+    const cut = ledger.round("engines");
+    const read = cut.begin();
+    cut.abandon();
+    read.end("part");
+    cut.end();
+    expect(ledger.of("engines")).toMatchObject({ times: 2, failures: 1, open: 0, failingSinceMs: sinceMs, lastOutcome: "failed" });
+    // One that had failed before it was cut short has said so.
+    pass(15_000);
+    const good = ledger.round("engines");
+    good.begin().end("whole");
+    good.end();
+    expect(ledger.of("engines")).toMatchObject({ failingSinceMs: null, lastOutcome: "whole" });
+    pass(15_000);
+    const late = ledger.round("engines");
+    const [bad, open] = [late.begin(), late.begin()];
+    bad.end("failed");
+    const againMs = ledger.of("engines").failingSinceMs;
+    late.abandon();
+    open.end("part");
+    late.end();
+    expect(againMs).not.toBeNull();
+    expect(ledger.of("engines")).toMatchObject({ failingSinceMs: againMs, lastOutcome: "failed" });
   });
 });
 
@@ -282,6 +377,23 @@ describe("the pauses", () => {
     expect(createHostPauses('{"a":1}', T0).newest(10, T0)).toEqual([]);
     // Nothing else of an entry gets any further.
     expect(createHostPauses(JSON.stringify([{ ...good, path: "/example" }]), T0).text()).not.toContain("example");
+  });
+
+  test("since when the list is complete is kept with it, and a stretch from before that may have had more", () => {
+    const pauses = createHostPauses(null, T0);
+    pauses.begin("switch", T0 - 5_000);
+    const cuts = (list: typeof pauses) => [T0 - 1, T0].map((fromMs) => list.touching(fromMs, T0 + DAY, T0 + DAY).cut);
+    expect(cuts(pauses)).toEqual([true, false]);
+    const text = pauses.text();
+    expect(cuts(createHostPauses(text, T0 + DAY))).toEqual([true, false]);
+    // One that does not say it, or has an entry that does not fit, is complete only from now on.
+    const saved = JSON.parse(text);
+    for (const other of [saved.pauses, { ...saved, sinceMs: "long ago" }, { ...saved, pauses: [...saved.pauses, null] }]) {
+      const begun = createHostPauses(JSON.stringify(other), T0 + DAY);
+      expect(begun.newest(10, T0 + DAY)).toHaveLength(1);
+      expect(cuts(begun)).toEqual([true, true]);
+      expect(begun.touching(T0 + DAY, T0 + 2 * DAY, T0 + DAY).cut).toBe(false);
+    }
   });
 
   test("those that touch a stretch, the oldest first; one that only meets its edge does not", () => {

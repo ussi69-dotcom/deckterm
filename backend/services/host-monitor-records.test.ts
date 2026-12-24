@@ -550,6 +550,33 @@ describe("what is counted", () => {
     await reading;
     expect(ledger.of("records")).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "part" });
   });
+
+  test("a pass of which one file hangs is counted when it returns, and stays open until that file has come back", async () => {
+    const ledger = createHostReadsLedger();
+    const records = () => ledger.of("records");
+    put("one", { ...FINAL });
+    put("two", { ...FINAL, container_id: id("b2") });
+    let release = () => {};
+    let opened = 0;
+    const h = reader({
+      ledger,
+      readFile: async (path, maxBytes) => {
+        if (path.endsWith("one/run.json") && opened++ === 0) await new Promise<void>((resolve) => (release = resolve));
+        return readRecordFile(path, maxBytes);
+      },
+    });
+    const reading = h.records.read();
+    while (opened === 0 || h.timers.size !== 1) await Bun.sleep(1);
+    await h.giveUp(reading);
+    expect(records()).toMatchObject({ times: 1, failures: 0, open: 1, lastOutcome: "part" });
+    // The next pass does not ask for that file, and ends by itself; an end of the reading changes nothing.
+    await h.records.read();
+    h.records.end();
+    expect(records()).toMatchObject({ times: 2, failures: 0, open: 1 });
+    release();
+    for (let i = 0; i < 400 && records().open > 0; i++) await Bun.sleep(5);
+    expect(records()).toMatchObject({ times: 2, failures: 0, open: 0 });
+  });
 });
 
 describe("what is told of a record", () => {

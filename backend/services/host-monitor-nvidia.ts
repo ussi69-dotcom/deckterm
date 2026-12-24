@@ -18,7 +18,9 @@
 // processes are counted here. Of the repeating child only its samples are seen.
 
 import { existsSync } from "node:fs";
+import { relative } from "node:path";
 import {
+  containerIn,
   listHolders,
   readStart,
   type CardProcess,
@@ -210,33 +212,79 @@ async function readLines(
 }
 
 /**
+ * A file that a look opened. gone: it did not come because it is not there, and for no other
+ * reason. container: the one that a process's control group names.
+ */
+type OpenedFile = { path: string; came: boolean; gone: boolean; container: string | null };
+
+/**
+ * How many files of a look, in the order in which they were asked for, could not be read
+ * although what they tell of may still be there. Whether a process has ended is seen by its
+ * own files alone, as no other is opened for that: from one of them on, perhaps the first,
+ * all are gone. One that cannot be read for another reason always counts. A container has
+ * ended with all of its processes, and its list is gone with it.
+ */
+function missedIn(files: OpenedFile[], procRoot: string): number {
+  const byProcess = new Map<string, OpenedFile[]>();
+  const others: OpenedFile[] = [];
+  for (const file of files) {
+    const pid = /^([1-9]\d*)[\\/]/.exec(relative(procRoot, file.path))?.[1];
+    if (pid === undefined) others.push(file);
+    else byProcess.set(pid, [...(byProcess.get(pid) ?? []), file]);
+  }
+  let missed = 0;
+  const running = new Set<string>();
+  const ended = new Set<string>();
+  for (const own of byProcess.values()) {
+    const lastThere = own.findLastIndex(({ gone }) => !gone);
+    const hasEnded = lastThere < own.length - 1;
+    missed += own.filter(({ came }, place) => !came && place <= lastThere).length;
+    for (const { container } of own) if (container !== null) (hasEnded ? ended : running).add(container);
+  }
+  for (const { path, came, gone } of others) {
+    const container = path.match(/[0-9a-f]{64}/g)?.at(-1);
+    const hasEnded = container !== undefined && ended.has(container) && !running.has(container);
+    if (!came && !(gone && hasEnded)) missed++;
+  }
+  return missed;
+}
+
+/**
  * What one look at the processes opens, counted as one read from its first file on: a look
  * that opens none is no read.
  */
 function countedLook(system: HolderSystem | undefined, ledger: HostReadsLedger | undefined) {
-  const readFile = system?.readFile ?? readStart;
+  const own = ledger ? { ...system } : system;
+  const readFile = own?.readFile ?? readStart;
   let read: HostOneRead | null = null;
-  let opened = 0;
-  let came = 0;
-  const counting: typeof readStart = (path, maxBytes) => {
+  const files: OpenedFile[] = [];
+  const counting: typeof readStart = (path, maxBytes, failed) => {
     read ??= ledger!.begin("processes");
-    opened++;
-    const text = readFile(path, maxBytes);
+    const file: OpenedFile = { path, came: false, gone: false, container: null };
+    files.push(file);
+    const text = readFile(path, maxBytes, (why) => {
+      file.gone = why === "gone";
+      failed?.(why);
+    });
     text.then(
       (start) => {
-        if (start !== null) came++;
+        file.came = start !== null;
+        if (start !== null && path.endsWith("/cgroup")) file.container = containerIn(start)?.id ?? null;
       },
       () => {},
     );
     return text;
   };
   return {
-    system: ledger ? { ...system, readFile: counting } : system,
+    system: ledger ? { ...own, readFile: counting } : system,
     gaveUp(): void {
       read?.gaveUp();
     },
     end(hasFailed: boolean): void {
-      read?.end(hasFailed || came === 0 ? "failed" : came < opened ? "part" : "whole", opened);
+      if (!read) return;
+      const isPart = missedIn(files, own?.procRoot ?? "/proc") > 0;
+      const broughtNothing = isPart && files.every(({ came }) => !came);
+      read.end(hasFailed || broughtNothing ? "failed" : isPart ? "part" : "whole", files.length);
     },
   };
 }
