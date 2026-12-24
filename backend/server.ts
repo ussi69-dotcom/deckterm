@@ -9407,6 +9407,8 @@ async function stopAndRecordEnd(
     return { ok: true, outcome: "already_gone" };
   }
 
+  const personsServer =
+    sessionStopKind(state, id) === "person_server" ? personsTmuxServer(state.db, id) : null;
   // The result of the stop does not carry why it failed.
   let error: unknown;
   const refusedWhileHeld = (): TerminalEndResult | null => {
@@ -9417,17 +9419,33 @@ async function stopAndRecordEnd(
   };
   const heldBefore = refusedWhileHeld();
   if (heldBefore) return heldBefore;
-  const stop = await stopSession(
-    sessionStopTarget(state, id, sessionName, (err) => {
-      error = err;
-    }),
-    { mayStop: options.mayStop, limits: sessionEndSeams.limits },
-  );
+  const target = sessionStopTarget(state, id, sessionName, personsServer, (err) => {
+    error = err;
+  });
+  const stop = await stopSession(target, {
+    mayStop: options.mayStop,
+    limits: sessionEndSeams.limits,
+  });
   if (stop.outcome === "not_wanted") return { ok: false, reason: "not_wanted" };
-  // The person's access may have been taken away while the stop ran. Nothing
-  // is awaited from here to the row.
+  // Nothing is awaited from here to the row.
+  if (!openOrActiveTerminal(state, id)) {
+    // Whoever took the person's access away has ended it, on their own proof.
+    if (options.closedByItsPerson) dropAgentResume(state.db, id);
+    return { ok: true, outcome: "already_gone" };
+  }
+  // The person's access may have been taken away while the stop ran, or the
+  // person linked to another account. The first says what will end the row, so
+  // it comes first. The second takes the worth from whatever was answered as
+  // the old account; for a session kept for another view nobody was asked.
   const heldMeanwhile = refusedWhileHeld();
   if (heldMeanwhile) return heldMeanwhile;
+  if (
+    target.kind === "person_server" &&
+    stop.outcome !== "kept_for_view" &&
+    !personsServer?.stillTheirs()
+  ) {
+    return { ok: false, reason: "session_stop_failed", detail: "account_unavailable", error };
+  }
   if (stop.outcome === "failed") {
     return { ok: false, reason: "session_stop_failed", detail: stop.detail, error };
   }
@@ -9488,6 +9506,7 @@ function sessionStopTarget(
   state: FoundationState,
   id: string,
   sessionName: string,
+  personsServer: PersonsTmuxServer | null,
   onStopError: (err: unknown) => void,
 ): SessionStopTarget {
   const noting = <T>(stop: Promise<T>) =>
@@ -9508,20 +9527,20 @@ function sessionStopTarget(
           return failure;
         },
       };
-    case "person_server": {
-      const backend = isOsIsolationEnabled(process.env)
-        ? personsTmuxBackend(state.db, id)
-        : null;
+    case "person_server":
       return {
         kind,
         sessionName,
         usedElsewhere,
-        backend: backend && {
-          kill: (name) => noting(backend.kill(name)),
-          sessionLiveness: (name, ms) => backend.sessionLiveness(name, ms),
+        backend: personsServer && {
+          kill: (name) => noting(personsServer.backend.kill(name)),
+          // Asked after the stop: by then the link may name another account.
+          sessionLiveness: async (name, ms) =>
+            personsServer.stillTheirs()
+              ? personsServer.backend.sessionLiveness(name, ms)
+              : "unknown",
         },
       };
-    }
     case "shared_server": {
       const backend = tmuxTerminalBackend!;
       return {
@@ -9574,10 +9593,35 @@ function tmuxSessionUsedElsewhere(
 
 /** The tmux server a brokered session runs in, asked as the account its own
  *  person is linked to, never as the one who ends it: another person's server
- *  would say "missing" of a session that runs. Null when the person's active
- *  link does not name the account the session was started as (its uid, and its
- *  gid where one is known). */
-function personsTmuxBackend(db: Database, id: string): BrokeredTmuxBackend | null {
+ *  would say "missing" of a session that runs. */
+type PersonsTmuxServer = {
+  backend: BrokeredTmuxBackend;
+  /** Whether the person's active link still names that account. */
+  stillTheirs: () => boolean;
+};
+
+/** Null when there is no account to ask as (personsAccount), and with
+ *  isolation off. */
+function personsTmuxServer(db: Database, id: string): PersonsTmuxServer | null {
+  const account = isOsIsolationEnabled(process.env) ? personsAccount(db, id) : null;
+  if (!account) return null;
+  return {
+    backend: brokeredTmuxCache.get(account),
+    stillTheirs: () => {
+      const now = personsAccount(db, id);
+      return (
+        now?.uid === account.uid &&
+        now.gid === account.gid &&
+        now.osUsername === account.osUsername
+      );
+    },
+  };
+}
+
+/** The account a session's own person is linked to. Null when that active link
+ *  does not name the account the session was started as (its uid, and its gid
+ *  where one is known). */
+function personsAccount(db: Database, id: string): BrokeredExecContext | null {
   const term = terminals.get(id);
   const row = getTerminalSession(db, id);
   const ownerId = row?.actorUserId ?? term?.ownerId;
@@ -9586,11 +9630,7 @@ function personsTmuxBackend(db: Database, id: string): BrokeredTmuxBackend | nul
   const link = ownerId ? getOsMapping(db, ownerId) : null;
   if (link?.status !== "active" || link.osUid !== uid) return null;
   if (gid !== undefined && link.osGid !== gid) return null;
-  return brokeredTmuxCache.get({
-    uid: link.osUid,
-    gid: link.osGid,
-    osUsername: link.osUsername,
-  });
+  return { uid: link.osUid, gid: link.osGid, osUsername: link.osUsername };
 }
 
 /** The session has ended and its row says so: tell the sockets and take down

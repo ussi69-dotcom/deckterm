@@ -14,7 +14,9 @@ import {
   recordBrokeredSessionBinding,
   recordTerminalSession,
   scheduleTerminalSessionTermination,
+  reactivateOsMapping,
   setUserDisabled,
+  suspendOsMapping,
 } from "./services/foundation-state";
 import { buildTmuxSessionName } from "./tmux-session-names";
 
@@ -1287,6 +1289,94 @@ describe("ending a brokered session", () => {
     expect(status(lost)).toBe("active");
     expect(killsOf(lost)).toEqual([]);
     expect(sharedAsked(lost)).toEqual([]);
+  }, 15_000);
+
+  /** An End of this person's open session, held at its stop. */
+  async function endHeldAtItsStop(name: string, uid: number) {
+    const person = await openSession(name, uid);
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(person.id),
+    );
+    const end = ask(`${name}-sub`, "DELETE", `/api/terminals/${person.id}`);
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+    return {
+      person,
+      answer: async () => {
+        for (const release of held.waiting.splice(0)) release();
+        return end;
+      },
+    };
+  }
+
+  const suspendByOwner = async (userId: string) => {
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/os-mappings/${userId}/suspend`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": await signJwt(ownerSub),
+        },
+        body: JSON.stringify({ reason: "test" }),
+      }),
+    );
+    expect(res.status).toBe(200);
+  };
+
+  for (const [name, uid, refused] of [
+    ["mila", 63071, true],
+    ["noel", 63072, false],
+  ] as const) {
+    test(`a link that is suspended while the stop runs: the row stays and nobody is asked as that account any more, when the stop ${refused ? "fails" : "is answered as done"}`, async () => {
+      const { person, answer } = await endHeldAtItsStop(name, uid);
+      if (refused) {
+        // The account's own server would answer that the session is gone.
+        killRefused.add(sessionName(person.id));
+        servers.get(uid)!.sessions.delete(sessionName(person.id));
+      }
+      suspendOsMapping(db, { userId: person.userId, reason: "test" });
+      const asked = verifyCalls.filter((call) => call.uid === uid).length;
+      const since = Date.now();
+      const { status: code, body } = await answer();
+      expect([name, code, body.reason, body.detail]).toEqual([
+        name,
+        503,
+        "session_stop_failed",
+        "account_unavailable",
+      ]);
+      expect(verifyCalls.filter((call) => call.uid === uid)).toHaveLength(asked);
+      expect(livenessProbes(since).filter((call) => call.uid === uid)).toEqual([]);
+      expect(status(person.id)).toBe("active");
+      expect(person.attach.exited).toBe(false);
+      expect(auditData(person.id, "change_failed")).toEqual([
+        { detail: "account_unavailable", sessionOwnerId: person.userId },
+      ]);
+
+      killRefused.delete(sessionName(person.id));
+      reactivateOsMapping(db, { userId: person.userId });
+      expect((await ask(`${name}-sub`, "DELETE", `/api/terminals/${person.id}`)).status).toBe(200);
+      expect(status(person.id)).toBe("ended");
+    }, 15_000);
+  }
+
+  test("a suspension while the stop runs decides about the row: kept while its own stop is not proven, else ended by it", async () => {
+    const kept = await endHeldAtItsStop("oona", 63073);
+    killRefused.add(sessionName(kept.person.id));
+    killAnswers.set(scopeKey(63073), 71);
+    await suspendByOwner(kept.person.userId);
+    const refused = await kept.answer();
+    expect([refused.status, refused.body.detail]).toEqual([503, "revocation_unproven"]);
+    expect(status(kept.person.id)).toBe("active");
+
+    const ended = await endHeldAtItsStop("pia", 63074);
+    killRefused.add(sessionName(ended.person.id));
+    await suspendByOwner(ended.person.userId);
+    expect(status(ended.person.id)).toBe("ended");
+    expect(await ended.answer()).toEqual({ status: 200, body: { ok: true } });
+    expect(auditData(ended.person.id, "change_failed")).toEqual([]);
+
+    killAnswers.delete(scopeKey(63073));
+    await suspendByOwner(kept.person.userId);
+    expect(status(kept.person.id)).toBe("ended");
   }, 15_000);
 
   test("while an end runs nothing brings the session back, and an end waits for a restore that is under way", async () => {
