@@ -114,6 +114,11 @@ const AUTH_SESSIONS_MIGRATION = 14;
 // old tables (release driver rule); rows of a person who no longer exists
 // are removed at every start.
 const PERSON_SETTINGS_MIGRATION = 15;
+// Which tmux session a linked view uses: a linked view is a second terminal
+// attached to another terminal's session, so its session cannot be derived
+// from its own id. A new table, not columns, and no foreign keys (release
+// driver rule).
+const LINKED_VIEWS_MIGRATION = 16;
 
 export type ScopedGrantCapability =
   | "terminal.create"
@@ -666,6 +671,30 @@ export function migrateFoundationDb(db: Database): void {
     db.query(
       "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
     ).run(PERSON_SETTINGS_MIGRATION, new Date().toISOString());
+  }
+
+  // Migration 16: see LINKED_VIEWS_MIGRATION. The retention sweep deletes a
+  // record with its ended row; deleteLinkedViewsWithoutSession deletes one
+  // whose row is gone anyway.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS terminal_linked_views (
+      terminal_id TEXT PRIMARY KEY,
+      source_terminal_id TEXT NOT NULL,
+      tmux_session_name TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    -- "Which views use this session" is asked by session name.
+    CREATE INDEX IF NOT EXISTS idx_terminal_linked_views_session
+      ON terminal_linked_views(tmux_session_name);
+  `);
+  const linkedViewsExisting = db
+    .query("SELECT version FROM schema_migrations WHERE version = ?")
+    .get(LINKED_VIEWS_MIGRATION);
+  if (!linkedViewsExisting) {
+    db.query(
+      "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+    ).run(LINKED_VIEWS_MIGRATION, new Date().toISOString());
   }
 }
 
@@ -1502,6 +1531,92 @@ export function recordTerminalSession(
     null,
     session.lastEventId || 0,
   );
+}
+
+/** Which tmux session a linked view uses. Not a binding: it says nothing
+ *  about the person or the account, and it never lets a session be adopted. */
+export type LinkedViewRecord = {
+  terminalId: string;
+  /** The terminal the view was opened from; it may itself be a view. */
+  sourceTerminalId: string;
+  /** The session of the first source, also for a view of a view. */
+  tmuxSessionName: string;
+  createdAt: string;
+};
+
+/**
+ * Write a linked view's session row (as recordTerminalSession does) and the
+ * record of the tmux session it uses, both or neither. When the source is a
+ * view with a record of its own, that record names the session;
+ * `sourceSessionName`, the session the source's live handle is attached to,
+ * counts only when there is none. A view never changes its session: a second
+ * record for the same terminal makes the primary key throw, and the row
+ * stays as it was.
+ */
+export function recordLinkedViewSession(
+  db: Database,
+  view: Parameters<typeof recordTerminalSession>[1] & {
+    sourceTerminalId: string;
+    sourceSessionName: string;
+  },
+): void {
+  const now = view.now || new Date();
+  db.transaction(() => {
+    recordTerminalSession(db, { ...view, now });
+    db.query(
+      `INSERT INTO terminal_linked_views
+         (terminal_id, source_terminal_id, tmux_session_name, created_at)
+       VALUES (?1, ?2,
+               COALESCE((SELECT tmux_session_name FROM terminal_linked_views
+                          WHERE terminal_id = ?2), ?3),
+               ?4)`,
+    ).run(view.id, view.sourceTerminalId, view.sourceSessionName, isoDate(now));
+  })();
+}
+
+/** The record of a linked view, whatever the status of its row; null for a
+ *  terminal that is no view, or a view made before views were recorded. */
+export function getLinkedViewRecord(
+  db: Database,
+  terminalId: string,
+): LinkedViewRecord | null {
+  return db
+    .query(
+      `SELECT terminal_id AS terminalId, source_terminal_id AS sourceTerminalId,
+              tmux_session_name AS tmuxSessionName, created_at AS createdAt
+         FROM terminal_linked_views
+        WHERE terminal_id = ?`,
+    )
+    .get(terminalId) as LinkedViewRecord | null;
+}
+
+/** The ids of the linked views with an ACTIVE row that use this tmux session.
+ *  The terminal the session was made for is not among them. */
+export function listActiveLinkedViewIds(
+  db: Database,
+  tmuxSessionName: string,
+): string[] {
+  const rows = db
+    .query(
+      `SELECT v.terminal_id AS id
+         FROM terminal_linked_views v
+         JOIN terminal_sessions s ON s.id = v.terminal_id
+        WHERE v.tmux_session_name = ? AND s.status = 'active'
+        ORDER BY v.terminal_id`,
+    )
+    .all(tmuxSessionName) as Array<{ id: string }>;
+  return rows.map((row) => row.id);
+}
+
+/** Delete every linked-view record whose session row no longer exists (an
+ *  older release deletes rows without knowing the records). Returns how many. */
+export function deleteLinkedViewsWithoutSession(db: Database): number {
+  return db
+    .query(
+      `DELETE FROM terminal_linked_views
+        WHERE terminal_id NOT IN (SELECT id FROM terminal_sessions)`,
+    )
+    .run().changes;
 }
 
 export function getUserSettings(
