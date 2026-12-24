@@ -6676,6 +6676,10 @@ describe("the details", () => {
     const drawnIn = (page) => page.state.charts.filter(({ el }) => page.one("detail").contains(el));
     const notes = (page) => places(page).map((el) => el.find("host-monitor-chart-note")[0]).map((el) => (el.hidden ? "" : el.textContent));
     const saysOnly = (page) => section(page, "time").find("host-monitor-detail-empty").filter(visible).map((el) => el.textContent);
+    // What each chart says of an older answer.
+    const staleIn = (page) => places(page).map((el) => el.find("host-monitor-detail-note")[0]).map((el) => (el.hidden ? "" : el.textContent));
+    const OF_CARD = [run("c:one"), over("c:two", { cards: [1] })];
+    const never = () => new Promise(() => {});
 
     test("a run that ended: one request for each chart, and never another one", async () => {
       const page = withSpans();
@@ -6733,6 +6737,45 @@ describe("the details", () => {
       expect([page.state.askedSpans.length, notes(page), drawnIn(page).length]).toEqual([8, ["", "", "", ""], 4]);
       await page.advance(300_000);
       expect(page.state.askedSpans.length).toBe(8);
+    });
+
+    test("after a failure the older answer stays drawn and says until when it reaches, also while the next request is on its way", async () => {
+      const { slow, release } = later();
+      const spans = (keys, fromS, toS, count) => {
+        if (count > 8) return slow.then(() => spanReply(keys, fromS, toS));
+        return count > 4 ? reply(503, { error: "history_unreadable" }) : spanReply(keys, fromS, toS);
+      };
+      const page = withSpans({ spans });
+      await page.open({ place: ofRun(REF) });
+      const charts = drawnIn(page);
+      expect(staleIn(page)).toEqual(["", "", "", ""]);
+      await page.advance(60_000);
+      const FAILED = /^The newest figures could not be read\. Trying again\. These reach until \d\d:\d\d:\d\d\.$/;
+      expect([page.state.askedSpans.length, notes(page), drawnIn(page)]).toEqual([8, ["", "", "", ""], charts]);
+      const said = staleIn(page);
+      expect(said.length).toBe(4);
+      for (const text of said) expect(text).toMatch(FAILED);
+      await page.advance(60_000);
+      expect([page.state.askedSpans.length, staleIn(page)]).toEqual([12, said]);
+      release();
+      await settle();
+      expect([staleIn(page), drawnIn(page)]).toEqual([["", "", "", ""], charts]);
+    });
+
+    test("when the run ends, the answer from before says until when it reaches, until the one with its end is here", async () => {
+      const { slow, release } = later();
+      const ended = run("c:one", { lastSeenS: NOW_S + 5, endedAtS: NOW_S + 10 });
+      const page = withSpans({
+        runs: (rangeS, count) => runsReply(rangeS, [count === 1 ? BOTH[0] : ended]),
+        spans: (keys, fromS, toS, count) => (count > 4 ? slow.then(() => spanReply(keys, fromS, toS)) : spanReply(keys, fromS, toS)),
+      });
+      await page.open({ place: ofRun(REF) });
+      await page.advance(20_000);
+      expect([page.state.askedSpans.length, drawnIn(page).length]).toEqual([8, 4]);
+      for (const text of staleIn(page)) expect(text).toMatch(/^The newest figures are not here yet\. These reach until \d\d:\d\d:\d\d\.$/);
+      release();
+      await settle();
+      expect([staleIn(page), drawnIn(page).length]).toEqual([["", "", "", ""], 4]);
     });
 
     test("a slow answer is not asked for twice, and its place says that it is on its way", async () => {
@@ -6808,6 +6851,44 @@ describe("the details", () => {
       expect([page.state.askedSpans.length, saysOnly(page)]).toEqual([4, [OLD_SERVER]]);
     });
 
+    test("that a server knows no spans is found out once for every detail, until the Monitor is opened anew", async () => {
+      const page = withSpans({ runs: OF_CARD, spans: (keys) => reply(200, { t: [7], stepS: 6, series: keys.map((key) => ({ key, avg: [1] })) }) });
+      await page.open({ place: ofRun(REF) });
+      expect(page.state.askedSpans.length).toBe(4);
+      await goTo(page, ofRun(OTHER));
+      expect([page.state.askedSpans.length, saysOnly(page)]).toEqual([4, [OLD_SERVER]]);
+      await goTo(page, ofCard(1));
+      expect([page.state.askedSpans.length, saysOnly(page)]).toEqual([4, ["Its figures since then are not here yet: the server answers history only up to now."]]);
+      page.view.close();
+      await page.open({ place: ofRun(REF) });
+      expect(page.state.askedSpans.length).toBe(8);
+    });
+
+    test("an answer that is overtaken between its arrival and its use is not used, and neither is a refusal", async () => {
+      // However many steps the answer has gone by then, one of which is between the two.
+      const overtaken = async (answer, passes) => {
+        const { slow, release } = later();
+        const page = withSpans({ runs: OF_CARD, spans: (_keys, _fromS, _toS, count) => (count === 1 ? slow : never()) });
+        await page.open({ place: ofCard(1) });
+        release(answer);
+        for (let i = 0; i < passes; i += 1) await Promise.resolve();
+        const before = page.root.textContent;
+        // Out of the detail and into it again: the same request in another Map.
+        page.view.goTo(place());
+        page.view.goTo(ofCard(1));
+        await settle();
+        return { page, before };
+      };
+      const REFUSED = "The Monitor is not available for this sign-in.";
+      for (const passes of range(20, (i) => i)) {
+        const { page } = await overtaken(spanReply(keysOf(1), 60, 120), passes);
+        expect([passes, page.state.askedSpans.length, notes(page)]).toEqual([passes, 2, ["Loading", "Loading", "Loading", "Loading"]]);
+        const refusal = await overtaken(reply(403, {}), passes);
+        // One that was used before the change has ended the Monitor rightly.
+        expect([passes, refusal.page.root.textContent === REFUSED]).toEqual([passes, refusal.before === REFUSED]);
+      }
+    });
+
     test("a refusal ends the Monitor", async () => {
       const page = withSpans({ spans: () => reply(403, {}) });
       await page.open({ place: ofRun(OTHER) });
@@ -6862,6 +6943,52 @@ describe("the details", () => {
       expect(busy.highlights).toEqual(["gpu.1.util"]);
       entry.fire("mouseleave");
       expect([named()[2], busy.highlights.at(-1)]).toEqual(["", null]);
+    });
+
+    test("a limit is neither named nor drawn for a card of the run that is gone", async () => {
+      const page = withSpans({ summaries: [reply(200, full({ gpus: [card(0)] }))], runs: [over("c:two", { cards: [0, 1] })] });
+      await page.open({ place: ofRun(OTHER) });
+      const power = drawnIn(page)[2];
+      const [first, gone] = places(page)[2].find("host-monitor-legend-entry");
+      const told = () => {
+        const limit = places(page)[2].find("host-monitor-limit")[0];
+        return [limit.hidden ? "" : limit.textContent, power.inputs.at(-1).limits];
+      };
+      expect(told()).toEqual(["", []]);
+      gone.fire("mouseenter");
+      expect(told()).toEqual(["", []]);
+      gone.fire("mouseleave");
+      first.fire("mouseenter");
+      expect(told()).toEqual(["GPU 0: limit 300 W, the limit set now", [{ value: 300, label: "" }]]);
+      first.fire("mouseleave");
+      expect(told()).toEqual(["", []]);
+    });
+
+    test("what is said of the section stands beside its one line when nothing was recorded", async () => {
+      const nothing = (keys, fromS, toS) => spanReply(keys, fromS, toS, { series: keys.map((key) => ({ key, avg: [null, null], figures: null })) });
+      const page = withSpans({ runs: [over("c:two", { cards: range(17, (i) => i) })], spans: nothing });
+      await page.open({ place: ofRun(OTHER) });
+      expect([saysOnly(page), places(page)]).toEqual([["Nothing was recorded in that time."], []]);
+      expect(inSection(page, "time", "detail-note").filter(visible).map((el) => el.textContent)).toEqual(["1 of its 17 cards is not drawn: a chart has at most 16."]);
+    });
+
+    test("a holder that came and went between two answers for the runs: its card waits for the record of that release", async () => {
+      const passing = holder({ id: "c:new", cards: [{ index: 1, memoryUsedBytes: 4 * GIB, processes: 1 }] });
+      const summaries = [full(), full({ holders: held(holder(), passing) }), full()].map((body) => reply(200, body));
+      const newest = run("c:new", { ref: THIRD, cards: [1], firstSeenS: NOW_S - 5, lastSeenS: NOW_S, endedAtS: NOW_S });
+      const page = withSpans({ summaries, runs: (rangeS, count) => (count === 1 ? runsReply(rangeS, OF_CARD) : runsReply(rangeS, [...OF_CARD, newest], { toS: NOW_S + 15 })) });
+      await page.open({ place: ofCard(1) });
+      expect(page.state.askedSpans).toEqual([[keysOf(1), NOW_S - 540, NOW_S + 60]]);
+      await page.advance(5000);
+      expect(sections(page)).toEqual(CARD_SECTIONS);
+      await page.advance(5000);
+      const WAITS = "Waiting for the record of its newest release.";
+      expect([saysOnly(page), inSection(page, "release", "detail-empty")[0].textContent, places(page)]).toEqual([[WAITS], WAITS, []]);
+      expect([page.state.askedRuns.length, page.state.askedSpans.length]).toEqual([1, 1]);
+      await page.advance(5000);
+      await settle();
+      expect(page.state.askedSpans.slice(1)).toEqual([[keysOf(1), NOW_S, NOW_S + 60]]);
+      expect([saysOnly(page), notes(page)]).toEqual([[], ["", "", "", ""]]);
     });
 
     test("a card that is held now has no such section and asks for nothing", async () => {

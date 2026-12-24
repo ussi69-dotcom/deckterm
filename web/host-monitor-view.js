@@ -318,6 +318,9 @@
       // What was asked for the figures over time of the open detail and what was answered,
       // by the ask's id: the history that runDetail() and cardDetail() take.
       spans: undefined,
+      // Whether an answer showed that the server knows no spans: none is asked for again
+      // until the Monitor is opened anew.
+      spansIgnored: undefined,
       // The answer for the detail's run alone, or null; whether the newest request for it
       // failed; when and for which reference it was asked for, and when it came.
       one: undefined,
@@ -351,6 +354,9 @@
       summariesTaken: undefined,
       listedSince: undefined,
       runsAskedAfter: undefined,
+      // For each card that somebody held since the Monitor was opened: { ids, atMs }, who was
+      // on it in the last list that had anybody there, and the time of that list.
+      lastHeld: undefined,
       // Who held the cards when they were asked for.
       runsAskedOf: undefined,
       // The run under the pointer and the one with the focus, by key, or null.
@@ -505,6 +511,7 @@
       view.unrestored = null;
       dropOne();
       dropSpans();
+      view.spansIgnored = false;
       view.summary = null;
       view.missed = 0;
       view.seen = new Map();
@@ -532,6 +539,7 @@
       view.summariesTaken = 0;
       view.listedSince = new Map();
       view.runsAskedAfter = 0;
+      view.lastHeld = new Map();
       view.runsAskedOf = "";
       view.hoveredRun = null;
       view.focusedRun = null;
@@ -652,7 +660,13 @@
     // A list that is not known lists nobody.
     function noteHolders() {
       const list = view.summary.holders?.list ?? [];
+      const atMs = view.summary.holders?.atMs ?? null;
       view.listedSince = new Map(list.map(({ id }) => [id, view.listedSince.get(id) ?? view.summariesTaken]));
+      const heldNow = new Map();
+      for (const { id, cards: on } of list) {
+        for (const { index } of on ?? []) heldNow.set(index, [...(heldNow.get(index) ?? []), id]);
+      }
+      for (const [index, ids] of heldNow) view.lastHeld.set(index, { ids, atMs });
     }
 
     // The first tab and a detail tell of the present: when somebody came or went, or it is
@@ -829,15 +843,21 @@
 
     async function askSpan(ask) {
       if (!spanRequests.has(ask.id)) spanRequests.set(ask.id, createRequest());
-      const sent = { ask, askedAtMs: now(), failed: false, answer: view.spans.get(ask.id)?.answer ?? null };
+      // Until this one is answered, what is known is what the one before brought.
+      const { failed: failedBefore = false, answer = null, answered = null } = view.spans.get(ask.id) ?? {};
+      const sent = { ask, askedAtMs: now(), failed: failedBefore, answer, answered };
       view.spans.set(ask.id, sent);
       const answers = await spanRequests.get(ask.id).send((signal) => [fetchHistorySpan(ask.keys, ask.fromS, ask.toS, { signal })]);
-      // Closing the detail, or another one, gives it up (dropSpans).
-      if (!answers || !view.ui) return;
+      // Closing the detail, or another one, gives it up (dropSpans); that can also come
+      // between the end of the request and here, and the same ask can be there anew by then.
+      if (!answers || !view.ui || view.spans.get(ask.id) !== sent) return;
       if (refused(answers)) return finish(REFUSED_TEXT);
       const [{ ok, body }] = answers;
       const failed = !ok || !Array.isArray(body?.t) || !Array.isArray(body.series);
-      view.spans.set(ask.id, failed ? { ...sent, failed } : { ...sent, answer: body });
+      if (!failed && details.ignoresSpans(body)) {
+        view.spansIgnored = true;
+        dropSpans();
+      } else view.spans.set(ask.id, failed ? { ...sent, failed } : { ...sent, failed, answer: body, answered: ask });
       view.drawDetail();
     }
 

@@ -322,6 +322,7 @@
         references,
         summary: view.summary,
         history: historyTold(),
+        spansIgnored: view.spansIgnored,
       });
       if (told.state !== "shown") {
         const cannotAsk = told.state === "loading" && view.noOne && !view.runsComing();
@@ -358,7 +359,8 @@
       }
       const events = view.noEvents ? null : view.events;
       const { head, sections } = cardDetail(index, {
-        summary, missedPolls, ...runsAndRange(), told: runsKnow, events, lost: lostCard(index), history: historyTold(),
+        summary, missedPolls, ...runsAndRange(), told: runsKnow, events, lost: lostCard(index),
+        lastHeld: view.lastHeld.get(index) ?? null, history: historyTold(), spansIgnored: view.spansIgnored,
       });
       const { title, name, mark, token } = head;
       return { ...PLAIN, title, name, mark, token, lines: [head.text, head.note], sections };

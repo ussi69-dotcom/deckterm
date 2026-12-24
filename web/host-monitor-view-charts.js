@@ -310,10 +310,12 @@
       header.append(element("h5", "panel-title", told.title), time);
       const place = buildFrame();
       const legend = element("div", "legend");
-      el.append(header, place.frame, legend, element("p", "sentence", told.sentence));
+      // That the lines are of an older answer.
+      const stale = element("p", "detail-note");
+      el.append(header, place.frame, legend, stale, element("p", "sentence", told.sentence));
       // cursor: the step under the shared cursor. Every chart has steps of its own, as each
       // can be of another answer.
-      return { el, time, legend, ...place, told, lines: new Map(), top: null, cursor: null, chart: null };
+      return { el, time, legend, stale, ...place, told, lines: new Map(), top: null, cursor: null, chart: null };
     }
 
     // Brings the charts in parent in line with these. One keeps its place and its instance
@@ -330,9 +332,11 @@
     }
 
     function drawDetailChart(entry) {
-      const { told, note } = entry;
+      const { told, note, stale } = entry;
       write(note, told.text);
       note.hidden = told.text === "";
+      write(stale, told.stale);
+      stale.hidden = told.stale === "";
       if (told.state === "drawn") {
         if (!entry.chart) startChart(entry, moveDetailCursor);
         const panel = data.panelForSeries(told.series);
@@ -340,16 +344,20 @@
         const highlighted = data.isCardPanel(panel) ? view.highlighted : null;
         const input = data.chartInput(panel, { keys, history, summary, runs, mode, highlighted, top: entry.top });
         entry.top = input.top;
-        entry.chart.setData({ ...input, syncKey: told.sync });
+        // A line without its name would look like the limit of every card.
+        const limits = limitNamed(told) ? input.limits : [];
+        entry.chart.setData({ ...input, limits, syncKey: told.sync });
       } else endChart(entry);
       drawDetailLimit(entry);
       drawDetailLegend(entry);
     }
 
+    // The limit that holds now: that of all cards of the chart, or that of the highlighted one.
+    const limitNamed = ({ limits }) => limits.find(({ card }) => card === null || card === view.highlighted);
+
     // As drawLimit(): says whether it is another one now.
     function drawDetailLimit({ told, limit }) {
-      const named = told.state === "drawn" && told.limits.find(({ card }) => card === null || card === view.highlighted);
-      return writeLimit(limit, named ? named.label : "");
+      return writeLimit(limit, (told.state === "drawn" && limitNamed(told)?.label) || "");
     }
 
     // With the moment under the cursor beside the title.
