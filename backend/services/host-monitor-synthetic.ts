@@ -10,6 +10,7 @@
 import { volumeId } from "./host-monitor-disks";
 import { enginePortOf } from "./host-monitor-engines";
 import { groupFamily, type GroupReading } from "./host-monitor-groups";
+import type { HostReadsLedger } from "./host-monitor-reads";
 import { overlapping, type RunRecordsReader } from "./host-monitor-records";
 import type {
   GpuProvider,
@@ -20,6 +21,7 @@ import type {
   HostHealth,
   HostHolder,
   HostHolders,
+  HostReadKind,
   HostReading,
   HostRecordedRun,
   HostRun,
@@ -319,11 +321,25 @@ export function syntheticRecordedRuns(atMs: number): HostRecordedRun[] {
   });
 }
 
+/** A turn of the example is counted as the read it stands for, though nothing is read. */
+export function exampleTurn<T>(ledger: HostReadsLedger | undefined, kind: HostReadKind, make: () => T): T {
+  const read = ledger?.begin(kind);
+  try {
+    const made = make();
+    read?.end("whole");
+    return made;
+  } catch (err) {
+    read?.end("failed");
+    throw err;
+  }
+}
+
 /** Stands where the reader of a folder stands on a real server; no folder is read. */
-export function createSyntheticRunRecords(now: () => number): RunRecordsReader {
+export function createSyntheticRunRecords(now: () => number, ledger?: HostReadsLedger): RunRecordsReader {
   let readAtS: number | null = null;
   return {
     async read() {
+      ledger?.begin("records").end("whole");
       readAtS = Math.floor(now() / 1000);
     },
     end() {},
@@ -551,6 +567,9 @@ export function syntheticHost(atMs: number): Omit<HostReading, keyof HostFlows> 
   };
 }
 
+/** About as many files as a real server opens for a process it did not know. */
+const FILES_OF_NEW = 5;
+
 export function createSyntheticGpuProvider({
   cards = 4,
   now = Date.now,
@@ -560,20 +579,36 @@ export function createSyntheticGpuProvider({
     return timer;
   },
   clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  ledger,
 }: {
   cards?: number;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
+  /** Where the turns are counted as if they were reads; nothing is read. */
+  ledger?: HostReadsLedger;
 } = {}): GpuProvider {
   // One timer for the readings and one for the holders, of the newest start only.
   let run = 0;
   const timers = new Map<() => void, unknown>();
+  let running = false;
+  /** Those of the last list, also from before a stop. */
+  let known = new Set<string>();
 
   const cancel = () => {
     run++;
     for (const timer of timers.values()) clearTimer(timer);
     timers.clear();
+    if (running) ledger?.readerEnded(false);
+    running = false;
+  };
+
+  /** As on a real server: every list is a run of the program, and only what is new in it is read, or checked after a start. */
+  const countList = (list: HostHolder[], checks: boolean) => {
+    ledger?.begin("card-list").end("whole");
+    const files = list.reduce((sum, { id }) => sum + (known.has(id) ? Number(checks) : FILES_OF_NEW), 0);
+    if (files > 0) ledger?.begin("processes").end("whole", files);
+    known = new Set(list.map(({ id }) => id));
   };
 
   return {
@@ -581,6 +616,8 @@ export function createSyntheticGpuProvider({
     start({ intervalMs, onReading, holdersEveryMs, onHolders }) {
       cancel();
       const mine = run;
+      running = true;
+      ledger?.readerStarted(null);
       const repeat = (everyMs: number, deliver: (atMs: number) => void) => {
         const turn = () => {
           if (run !== mine) return;
@@ -590,9 +627,18 @@ export function createSyntheticGpuProvider({
         };
         turn();
       };
-      repeat(intervalMs, (atMs) => onReading(syntheticGpuReadings(atMs, cards), atMs));
+      repeat(intervalMs, (atMs) => {
+        ledger?.sample();
+        onReading(syntheticGpuReadings(atMs, cards), atMs);
+      });
       if (holdersEveryMs !== undefined && onHolders) {
-        repeat(holdersEveryMs, (atMs) => onHolders({ atMs, list: syntheticHolders(atMs, cards) }));
+        let first = true;
+        repeat(holdersEveryMs, (atMs) => {
+          const list = syntheticHolders(atMs, cards);
+          countList(list, first);
+          first = false;
+          onHolders({ atMs, list });
+        });
       }
     },
     async stop() {

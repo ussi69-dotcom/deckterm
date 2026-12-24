@@ -15,6 +15,7 @@ import { opendir } from "node:fs/promises";
 import { cpus } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { accountNames, readStart, shown } from "./host-monitor-holders";
+import type { HostReadOutcome, HostReadsLedger } from "./host-monitor-reads";
 import { MAX_SERIES } from "./host-monitor-store";
 import type { HostGroup, HostGroupLine, HostGroups } from "./host-monitor-types";
 
@@ -42,7 +43,7 @@ const MAX_ENTRIES = 4_096;
 /** So many groups at a time, three small files each. */
 const GROUPS_AT_ONCE = 16;
 /** After this a read is given up as a whole. */
-const READ_WAIT_MS = 2_000;
+export const READ_WAIT_MS = 2_000;
 /** Over a longer time a mean says nothing of any moment in it. */
 const MAX_GAP_INTERVALS = 10;
 /** The line that is needed is the first one of the file. */
@@ -297,6 +298,7 @@ export function createGroupReader({
     return timer;
   },
   clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  ledger,
 }: {
   root?: string;
   passwdPath?: string;
@@ -311,6 +313,8 @@ export function createGroupReader({
   openFolder?: (path: string) => Promise<OpenFolder>;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
+  /** Where every read is counted. */
+  ledger?: HostReadsLedger;
 }): GroupReader {
   /** The accounts' names of the last account file that could be read. */
   let accounts = new Map<string, string>();
@@ -354,8 +358,14 @@ export function createGroupReader({
     return busy !== null && busy <= atMost ? busy : null;
   }
 
-  async function readTree(atMs: number, turn: { late: boolean }): Promise<GroupReading | null> {
-    if ((await readFile(join(root, "cgroup.controllers"), MAX_STAT_BYTES)) === null) return null;
+  /** late: it was given up. noTree: the system has no control groups of version 2. */
+  type Turn = { late: boolean; noTree: boolean };
+
+  async function readTree(atMs: number, turn: Turn): Promise<GroupReading | null> {
+    if ((await readFile(join(root, "cgroup.controllers"), MAX_STAT_BYTES)) === null) {
+      turn.noTree = true;
+      return null;
+    }
     const available = processors();
     accounts = (await accountNames(passwdPath, readFile)) ?? accounts;
     const listed = new Map<string, Listing>();
@@ -431,13 +441,20 @@ export function createGroupReader({
     };
   }
 
+  function outcomeOf(read: GroupReading | null, { noTree }: Turn): HostReadOutcome {
+    if (!read) return noTree ? "missing" : "failed";
+    return read.truncated || read.unread === null || read.unread.length > 0 ? "part" : "whole";
+  }
+
   return (atMs) => {
     if (reading) return Promise.resolve(null);
     reading = true;
-    const turn = { late: false };
+    const turn: Turn = { late: false, noTree: false };
+    const counted = ledger?.begin("groups");
     return new Promise((resolve) => {
       const timer = setTimer(() => {
         turn.late = true;
+        counted?.gaveUp();
         resolve(null);
       }, READ_WAIT_MS);
       void readTree(atMs, turn)
@@ -445,6 +462,7 @@ export function createGroupReader({
         .then((read) => {
           reading = false;
           clearTimer(timer);
+          counted?.end(outcomeOf(read, turn));
           resolve(read);
         });
     });

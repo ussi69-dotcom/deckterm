@@ -13,10 +13,15 @@
 // which nobody read them. What a run is and when it is written is decided in
 // host-monitor-runs.ts; here are only the rows. The same holds for the events:
 // what needed a look and when a run began or ended (host-monitor-watch.ts).
+//
+// The counts of what the monitor reads (host-monitor-reads.ts) are rows of the two tables
+// too, but no lines of a chart: they are never in memory, and their series are a fixed
+// list beside the limit of the others.
 
 import { Database } from "bun:sqlite";
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
+import { HOST_READ_SERIES, readSeries, type HostReadRow, type HostReadSum } from "./host-monitor-reads";
 import type {
   HostConcern,
   HostConcernKind,
@@ -39,11 +44,11 @@ export const PRUNE_BATCH_ROWS = 5_000;
 const RAW_KEEP_MS = 3_600_000;
 /** One sample a second for an hour, the shortest interval there is. */
 const RAW_MAX_SAMPLES = 3_600;
-/** The most series the store has room for. */
+/** The most series the store has room for, beside those of HOST_READ_SERIES. */
 export const MAX_SERIES = 256;
 const MAX_STEPS = 720;
 
-type Tier = { table: "minutes" | "quarters"; bucketS: number; keepS: number };
+type Tier = { table: "minutes" | "quarters"; bucketS: 60 | 900; keepS: number };
 const MINUTES: Tier = { table: "minutes", bucketS: 60, keepS: 48 * 3_600 };
 const QUARTERS: Tier = { table: "quarters", bucketS: 900, keepS: 30 * 86_400 };
 const TIERS = [MINUTES, QUARTERS];
@@ -58,15 +63,36 @@ const LAST_LIST_KEY = "holdersListAtMs";
 const INTERVALS_KEY = "sampleIntervals";
 /** Recorded with every sample of the server, whatever else can be read. */
 const SERVER_KEY = "host.mem";
+/** The server is read with every sample, also in a pause: its counts say when was counted. */
+const COUNTED_KEY = readSeries("server");
 
 /** Whole minutes in a row from fromS on: of every series that was asked for the mean of each, null where it has none. */
 export type MinuteMeans = { fromS: number; means: Map<string, Array<number | null>> };
 /** One series over a stretch: its mean and highest figure, and how many seconds have one. */
 export type StretchFigures = { avg: number; max: number; coveredS: number };
 
+/** What was read between two moments, from the whole rows of one table; fromS equals toS when there is none. */
+export type ReadsBetween = {
+  fromS: number;
+  toS: number;
+  stepS: 60 | 900;
+  /** In how many of these seconds the monitor counted at all. */
+  sampledS: number;
+  /** By key; a series without a row is absent. */
+  sums: Map<string, HostReadSum>;
+};
+
 export type HostMonitorStore = {
-  /** Records one moment; a null is not stored. */
-  record(atMs: number, values: Record<string, number | null>): void;
+  /**
+   * Records one moment; a null is not stored. reads: the counts of the reads that have ended
+   * and were not written yet, each into the rows of its own minute; all of it or nothing.
+   */
+  record(atMs: number, values: Record<string, number | null>, reads?: HostReadRow[]): void;
+  /**
+   * The counts between two moments: only from rows that lie inside as a whole and are
+   * written completely, all of one table, that of span().
+   */
+  readsBetween(fromS: number, toS: number): ReadsBetween;
   query(
     keys: string[],
     rangeS: number,
@@ -102,6 +128,7 @@ export type HostMonitorStore = {
    */
   prune(): number;
   close(): void;
+  /** Without the counts of the reads, which take nobody's place. */
   seriesCount(): number;
   /** The keys that begin like this, the oldest series first. */
   seriesKeys(prefix: string): string[];
@@ -591,6 +618,9 @@ export function createHostMonitorStore({
   const raw = new Map<string, RawSeries>();
   let ignored = 0;
   let closed = false;
+  /** Until when the counts of the reads are complete; null before the first were written. */
+  let countedUntilS: number | null = null;
+  const seriesCount = () => [...ids.keys()].filter((key) => !HOST_READ_SERIES.has(key)).length;
 
   const addSeries = db.query<{ id: number }, [string]>(
     "INSERT INTO series (key) VALUES (?) RETURNING id",
@@ -607,15 +637,40 @@ export function createHostMonitorStore({
     ),
   }));
 
-  const writeSample = db.transaction((atS: number, entries: Array<[string, number]>) => {
+  // Several values at once. Their lowest is not told, so their mean stands for it.
+  const readUpserts = TIERS.map(({ table, bucketS }) => ({
+    bucketS,
+    statement: db.query<unknown, [number, number, number, number, number, number]>(
+      `INSERT INTO ${table} (series_id, bucket, min, avg, max, count) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (series_id, bucket) DO UPDATE SET
+         min = min(min, excluded.min),
+         avg = (avg * count + excluded.avg * excluded.count) / (count + excluded.count),
+         max = max(max, excluded.max),
+         count = count + excluded.count`,
+    ),
+  }));
+
+  function idOf(key: string): number {
+    let id = ids.get(key);
+    if (id === undefined) {
+      id = addSeries.get(key)!.id;
+      ids.set(key, id);
+    }
+    return id;
+  }
+
+  const writeSample = db.transaction((atS: number, entries: Array<[string, number]>, reads: HostReadRow[]) => {
     for (const [key, value] of entries) {
-      let id = ids.get(key);
-      if (id === undefined) {
-        id = addSeries.get(key)!.id;
-        ids.set(key, id);
-      }
+      const id = idOf(key);
       for (const { bucketS, statement } of upserts) {
         statement.run(id, Math.floor(atS / bucketS) * bucketS, value, value, value);
+      }
+    }
+    for (const row of reads) {
+      const id = idOf(row.key);
+      const mean = row.total / row.count;
+      for (const { bucketS, statement } of readUpserts) {
+        statement.run(id, Math.floor(row.atS / bucketS) * bucketS, mean, mean, row.max, row.count);
       }
     }
   });
@@ -879,14 +934,24 @@ export function createHostMonitorStore({
     });
   }
 
+  /** Before anything was written in this run: the minute of the newest count may lack some. */
+  function newestCountS(): number | null {
+    const id = ids.get(COUNTED_KEY);
+    if (id === undefined) return null;
+    const { table } = MINUTES;
+    return db
+      .query<{ newest: number | null }, [number]>(`SELECT max(bucket) AS newest FROM ${table} WHERE series_id = ?`)
+      .get(id)!.newest;
+  }
+
   const store: HostMonitorStore = {
-    record(atMs, values) {
+    record(atMs, values, reads) {
       const entries: Array<[string, number]> = [];
       let fresh = 0;
       for (const [key, value] of Object.entries(values)) {
         if (value === null || !Number.isFinite(value)) continue;
         if (!ids.has(key)) {
-          if (ids.size + fresh >= MAX_SERIES) {
+          if (seriesCount() + fresh >= MAX_SERIES) {
             ignored++;
             continue;
           }
@@ -896,10 +961,11 @@ export function createHostMonitorStore({
       }
       for (const [key, value] of entries) remember(atMs, key, value);
       forgetOld(atMs);
-      if (entries.length === 0) return;
+      const counts = (reads ?? []).filter(({ key, count }) => HOST_READ_SERIES.has(key) && count > 0);
       const known = new Set(ids.keys());
       try {
-        writeSample(Math.floor(atMs / 1000), entries);
+        if (entries.length > 0 || counts.length > 0) writeSample(Math.floor(atMs / 1000), entries, counts);
+        if (reads) countedUntilS = Math.floor(atMs / 1000);
       } catch (err) {
         // The transaction took the new series back, so their ids are void.
         for (const key of [...ids.keys()]) if (!known.has(key)) ids.delete(key);
@@ -961,6 +1027,26 @@ export function createHostMonitorStore({
       return found;
     },
 
+    readsBetween(fromS, toS) {
+      const { tier, ...asked } = answeredSpan(fromS, toS, now() / 1000);
+      const { table, bucketS } = tier;
+      const untilS = Math.min(asked.toS, countedUntilS ?? newestCountS() ?? -Infinity);
+      const firstS = Math.ceil(asked.fromS / bucketS) * bucketS;
+      const lastS = Math.max(firstS, Math.floor(untilS / bucketS) * bucketS);
+      const select = db.query<{ count: number | null; total: number; max: number }, [number, number, number]>(
+        `SELECT sum(count) AS count, sum(avg * count) AS total, max(max) AS max
+         FROM ${table} WHERE series_id = ? AND bucket >= ? AND bucket < ?`,
+      );
+      const sums = new Map<string, HostReadSum>();
+      for (const key of HOST_READ_SERIES) {
+        const id = ids.get(key);
+        const { count, total, max } = (id !== undefined && select.get(id, firstS, lastS)) || { count: null, total: 0, max: 0 };
+        if (count !== null) sums.set(key, { count, total, max });
+      }
+      const sampledS = store.figuresIn([COUNTED_KEY], firstS, lastS).get(COUNTED_KEY)?.coveredS ?? 0;
+      return { fromS: firstS, toS: lastS, stepS: bucketS, sampledS: Math.floor(sampledS), sums };
+    },
+
     minutesIn(keys, fromS, toS) {
       const { table, bucketS } = MINUTES;
       const firstS = Math.max(Math.ceil(fromS / bucketS) * bucketS, minutesFromS(now() / 1000));
@@ -1006,7 +1092,7 @@ export function createHostMonitorStore({
       db.close();
     },
 
-    seriesCount: () => ids.size,
+    seriesCount,
 
     seriesKeys: (prefix) =>
       [...ids]

@@ -840,6 +840,134 @@ export type HostQuietResult = {
   saved: boolean;
 };
 
+/**
+ * What the monitor reads (design: docs/plans/2026-12-24-host-monitor-reads-design.md):
+ *   cards: their figures, by one program that keeps running; card-list: who holds memory on
+ *   them; processes: the facts about such a process; engines: the engines' own pages;
+ *   records: what a harness wrote about its runs; server: processor time, memory and load;
+ *   flows: what goes to the disks and over the network; volumes: how full the filesystems
+ *   are; groups: who uses the server; health: what the system reports about the machine;
+ *   pause-file: whether the file is there that pauses the reading.
+ */
+export type HostReadKind =
+  | "cards"
+  | "card-list"
+  | "processes"
+  | "engines"
+  | "records"
+  | "server"
+  | "flows"
+  | "volumes"
+  | "groups"
+  | "health"
+  | "pause-file";
+
+/** Why reading is paused, and how far the pause has come. */
+export type HostPaused = {
+  /** Since when the quiet switch is on; null: it is off. */
+  switchSinceMs: number | null;
+  /** Since when the file was seen, or could not be looked at. */
+  fileSinceMs: number | null;
+  /** "none": no such file is set. "unknown": it cannot be looked at, which counts as there. */
+  file: "none" | "absent" | "present" | "unknown";
+  /** The reads that the pause ends and that have not come back yet. */
+  stillOpen: HostReadKind[];
+};
+
+/** One kind of read, counted since the monitor started. */
+export type HostRead = {
+  kind: HostReadKind;
+  /** Who is asked: the cards' driver, an engine, or the system by its files. */
+  of: "driver" | "engine" | "files";
+  /**
+   * The first that fits. "off": by a setting. "not-there": this server has no such thing.
+   * "failing": the newest one that ended failed, or the cards' program is silent.
+   */
+  state: "off" | "not-there" | "paused" | "failing" | "reading";
+  /** Empty unless paused. */
+  pausedBy: Array<"switch" | "file">;
+  /** The first failure since the last good read. */
+  failingSinceMs: number | null;
+  /** The newest one lacked something. */
+  partly: boolean;
+  /** How far apart they are meant to be; null for "processes", which has no pace of its own. */
+  everyMs: number | null;
+  /** After this one is given up, or for some kinds one file or one answer of it; null: never. */
+  limitMs: number | null;
+  /** Null: none has ended yet. */
+  lastAtMs: number | null;
+  /** How many have begun and have not come back, also those that were given up. */
+  open: number;
+  times: number;
+  failures: number;
+  /** Null for "cards": their program repeats by itself, and how long it takes is not seen. */
+  totalMs: number | null;
+  longestMs: number | null;
+  /** How many files were opened; null for all but "processes". */
+  files: number | null;
+};
+
+/** One pause. */
+export type HostPauseSpan = {
+  by: "switch" | "file";
+  /** When it was asked for. */
+  askedMs: number;
+  /** When it was in force: the reader had ended. Null: not yet, or it ended before that. */
+  stoppedMs: number | null;
+  /** Null while it goes on. */
+  endedMs: number | null;
+  /** Nobody saw its end: it was over by endedMs. */
+  endUnseen: boolean;
+};
+
+/** GET /api/host/reads: what the monitor reads now, and how often it did since it started. */
+export type HostReads = {
+  atMs: number;
+  /** The start of the monitor, from which it counts. */
+  sinceMs: number;
+  /** True with example cards: the counts are the turns of the example, and nothing is read. */
+  example: boolean;
+  quietState: QuietState;
+  paused: HostPaused;
+  /** All eleven, in the order of HostReadKind. */
+  reads: HostRead[];
+  /** The program that reads the cards; pid and startedAtMs are null while there is none. Null without cards. */
+  cardReader: { pid: number | null; startedAtMs: number | null; intervalMs: number; starts: number } | null;
+  /** The newest ten, the newest first. */
+  pauses: HostPauseSpan[];
+};
+
+/**
+ * GET /api/host/reads?fromS=1800000000&toS=1800003600: the same counts between two times,
+ * from the whole rows of the history that lie inside: minutes when the time begins where
+ * all of them are still kept (HostHistorySpan has the border), else quarters of an hour. A
+ * history that cannot be read is no answer: 503, history_unreadable.
+ */
+export type HostReadsWindow = {
+  /** What was counted; equal when no whole row lies inside. */
+  fromS: number;
+  toS: number;
+  stepS: 60 | 900;
+  /** The seconds of it in which the monitor ran and counted. With 0 no count is known. */
+  sampledS: number;
+  /** All eleven, in the order of HostReadKind. */
+  reads: Array<{
+    kind: HostReadKind;
+    of: HostRead["of"];
+    times: number | null;
+    failures: number | null;
+    totalMs: number | null;
+    longestMs: number | null;
+    files: number | null;
+  }>;
+  /** How often the program that reads the cards was started. */
+  readerStarts: number | null;
+  /** Those that touch what was asked for, not only what was counted; the oldest first. */
+  pauses: HostPauseSpan[];
+  /** Older ones are not kept any more: there may have been more. */
+  pausesCut: boolean;
+};
+
 /** GET /api/host/summary. With enabled false nothing but that field is present. */
 export type HostSummary =
   | { enabled: false }
@@ -851,6 +979,8 @@ export type HostSummary =
       quiet: boolean;
       quietState: QuietState;
       quietSinceMs: number | null;
+      /** What pauses the reading, the same as in HostReads. */
+      paused: HostPaused;
       intervalMs: number;
       /** When the newest card reading was taken; null before the first. */
       atMs: number | null;
