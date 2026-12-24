@@ -851,7 +851,7 @@ describe("the reader", () => {
       expect(ledger.of("engines")).toMatchObject({ times: 2, failures: 1, open: 0 });
     });
 
-    test("the state is that of the whole round, whichever engine answers last", async () => {
+    test("the state is that of the whole round, whichever engine answers last, and stays when a round asks nothing", async () => {
       let nowMs = T0;
       const ledger = createHostReadsLedger({ now: () => nowMs });
       const h = harness({}, { ledger });
@@ -871,10 +871,11 @@ describe("the reader", () => {
       expect(await round([9000, tokens(3)], [9001, null])).toMatchObject({ times: 6, failures: 3, ...failing });
       const good = { failingSinceMs: null, lastOutcome: "whole" };
       expect(await round([9001, tokens(1)], [9000, tokens(4)])).toMatchObject({ times: 8, failures: 3, ...good });
-      // The engine that failed is gone, and nothing is asked any more: nothing fails now.
-      expect(await round([9001, null], [9000, null])).toMatchObject({ times: 10, failures: 5, failingSinceMs: T0 + 75_000 });
+      const again = { times: 10, failures: 5, failingSinceMs: T0 + 75_000, lastOutcome: "failed" };
+      expect(await round([9001, null], [9000, null])).toMatchObject(again);
+      // Then no engine is left to ask: that is no word about the last answers, which failed.
       await h.reader.read([]);
-      expect(ledger.of("engines")).toMatchObject({ times: 10, failures: 5, ...good });
+      expect(ledger.of("engines")).toMatchObject(again);
     });
   });
 

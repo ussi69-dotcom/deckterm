@@ -212,10 +212,10 @@ async function readLines(
 }
 
 /**
- * A file that a look opened. gone: it did not come because it is not there, and for no other
- * reason. container: the one that a process's control group names.
+ * A file that a look asked for. came: it was opened and read. gone: it did not come because it
+ * is not there, and for no other reason. container: the one that a process's control group names.
  */
-type OpenedFile = { path: string; came: boolean; gone: boolean; container: string | null };
+type AskedFile = { path: string; came: boolean; gone: boolean; container: string | null };
 
 /**
  * How many files of a look, in the order in which they were asked for, could not be read
@@ -224,9 +224,9 @@ type OpenedFile = { path: string; came: boolean; gone: boolean; container: strin
  * all are gone. One that cannot be read for another reason always counts. A container has
  * ended with all of its processes, and its list is gone with it.
  */
-function missedIn(files: OpenedFile[], procRoot: string): number {
-  const byProcess = new Map<string, OpenedFile[]>();
-  const others: OpenedFile[] = [];
+function missedIn(files: AskedFile[], procRoot: string): number {
+  const byProcess = new Map<string, AskedFile[]>();
+  const others: AskedFile[] = [];
   for (const file of files) {
     const pid = /^([1-9]\d*)[\\/]/.exec(relative(procRoot, file.path))?.[1];
     if (pid === undefined) others.push(file);
@@ -250,17 +250,23 @@ function missedIn(files: OpenedFile[], procRoot: string): number {
 }
 
 /**
- * What one look at the processes opens, counted as one read from its first file on: a look
- * that opens none is no read.
+ * What one look at the processes reads, counted as one read from the first file on that it
+ * asks for: a look that asks for none is no read. Its files are those that came: one that is
+ * gone, or may not be read, was not opened.
  */
 function countedLook(system: HolderSystem | undefined, ledger: HostReadsLedger | undefined) {
   const own = ledger ? { ...system } : system;
   const readFile = own?.readFile ?? readStart;
   let read: HostOneRead | null = null;
-  const files: OpenedFile[] = [];
+  let isLate = false;
+  const files: AskedFile[] = [];
   const counting: typeof readStart = (path, maxBytes, failed) => {
-    read ??= ledger!.begin("processes");
-    const file: OpenedFile = { path, came: false, gone: false, container: null };
+    if (!read) {
+      read = ledger!.begin("processes");
+      // Its time was over while it waited behind another one: whatever it brings, it has failed.
+      if (isLate) read.gaveUp();
+    }
+    const file: AskedFile = { path, came: false, gone: false, container: null };
     files.push(file);
     const text = readFile(path, maxBytes, (why) => {
       file.gone = why === "gone";
@@ -277,14 +283,16 @@ function countedLook(system: HolderSystem | undefined, ledger: HostReadsLedger |
   };
   return {
     system: ledger ? { ...own, readFile: counting } : system,
+    /** Its time limit is over, perhaps before it began. */
     gaveUp(): void {
+      isLate = true;
       read?.gaveUp();
     },
     end(hasFailed: boolean): void {
       if (!read) return;
       const isPart = missedIn(files, own?.procRoot ?? "/proc") > 0;
       const broughtNothing = isPart && files.every(({ came }) => !came);
-      read.end(hasFailed || broughtNothing ? "failed" : isPart ? "part" : "whole", files.length);
+      read.end(hasFailed || broughtNothing ? "failed" : isPart ? "part" : "whole", files.filter(({ came }) => came).length);
     },
   };
 }

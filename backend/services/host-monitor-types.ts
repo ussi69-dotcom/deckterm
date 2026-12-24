@@ -966,10 +966,15 @@ export type HostReadsWindow = {
     longestMs: number | null;
     files: number | null;
   }>;
-  /** How often the program that reads the cards was started. */
+  /** How often the program that reads the cards was started; example cards have none. */
   readerStarts: number | null;
   /** Those that touch what was asked for, not only what was counted; the oldest first. */
   pauses: HostPauseSpan[];
+  /**
+   * Until when the pauses are told: the end of what was asked for, or now where that is
+   * earlier. Of the time after it nothing is known, also not that an open pause goes on.
+   */
+  pausesToS: number;
   /** There may have been more: older ones are not kept, or it begins before the list of them does. */
   pausesCut: boolean;
 };

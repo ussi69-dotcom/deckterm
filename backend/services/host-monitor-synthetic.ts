@@ -591,7 +591,6 @@ export function createSyntheticGpuProvider({
   // One timer for the readings and one for the holders, of the newest start only.
   let run = 0;
   const timers = new Map<() => void, unknown>();
-  let running = false;
   /** Those of the last list, also from before a stop. */
   let known = new Set<string>();
 
@@ -599,11 +598,12 @@ export function createSyntheticGpuProvider({
     run++;
     for (const timer of timers.values()) clearTimer(timer);
     timers.clear();
-    if (running) ledger?.readerEnded(false);
-    running = false;
   };
 
-  /** As on a real server: every list is a run of the program, and only what is new in it is read, or checked after a start. */
+  /**
+   * As on a real server: every list is a run of the program, and only what is new in it is
+   * read, or checked after a start. No start of a card reader is counted: the example has none.
+   */
   const countList = (list: HostHolder[], checks: boolean) => {
     ledger?.begin("card-list").end("whole");
     const files = list.reduce((sum, { id }) => sum + (known.has(id) ? Number(checks) : FILES_OF_NEW), 0);
@@ -616,8 +616,6 @@ export function createSyntheticGpuProvider({
     start({ intervalMs, onReading, holdersEveryMs, onHolders }) {
       cancel();
       const mine = run;
-      running = true;
-      ledger?.readerStarted(null);
       const repeat = (everyMs: number, deliver: (atMs: number) => void) => {
         const turn = () => {
           if (run !== mine) return;

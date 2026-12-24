@@ -50,7 +50,10 @@ export type HostOneRead = {
  */
 export type HostReadRound = {
   begin(): HostOneRead;
-  /** No more of them begin. The round is over when the last of them has come back or was given up. */
+  /**
+   * No more of them begin. The round is over when the last of them has come back or was given
+   * up. One in which none began asked nothing, and says nothing about the state.
+   */
   end(): void;
   /**
    * It is cut short, by a pause or by a newer round: what it still brings is counted and says
@@ -159,8 +162,10 @@ export function createHostReadsLedger({
   const newestRound = new Map<HostReadKind, number>();
   let tellEnd = () => {};
 
-  function note(key: string, value: number): void {
-    const atS = Math.floor(now() / 60_000) * 60;
+  // The moment of an outcome is taken once and handed to all that is written of it: a minute
+  // that ends meanwhile must not part a read from its failure or its files.
+  function note(key: string, value: number, atMs: number): void {
+    const atS = Math.floor(atMs / 60_000) * 60;
     let rows = unwritten.get(atS);
     if (!rows) {
       unwritten.set(atS, (rows = new Map()));
@@ -179,53 +184,54 @@ export function createHostReadsLedger({
     }
   }
 
-  function countFailure(kind: HostReadKind): void {
+  function countFailure(kind: HostReadKind, atMs: number): void {
     countOf(kind).failures++;
-    note(failedSeries(kind), 1);
+    note(failedSeries(kind), 1, atMs);
   }
 
-  function take(kind: HostReadKind, outcome: HostReadOutcome, ms: number): void {
+  function take(kind: HostReadKind, outcome: HostReadOutcome, ms: number, atMs: number): void {
     const count = countOf(kind);
     count.times++;
     count.totalMs += ms;
     count.longestMs = Math.max(count.longestMs, ms);
-    count.lastAtMs = now();
-    note(readSeries(kind), ms);
-    if (outcome === "failed") countFailure(kind);
+    count.lastAtMs = atMs;
+    note(readSeries(kind), ms, atMs);
+    if (outcome === "failed") countFailure(kind, atMs);
   }
 
   /** What the newest read of a kind, or the newest round of them, says about its state. */
-  function judge(kind: HostReadKind, outcome: HostReadOutcome): void {
+  function judge(kind: HostReadKind, outcome: HostReadOutcome, atMs: number): void {
     const count = countOf(kind);
     count.lastOutcome = outcome;
-    count.failingSinceMs = outcome === "failed" ? (count.failingSinceMs ?? now()) : null;
+    count.failingSinceMs = outcome === "failed" ? (count.failingSinceMs ?? atMs) : null;
   }
 
-  /** came: it is counted, and how. */
-  function beginOne(kind: HostReadKind, came: (outcome: HostReadOutcome) => void): HostOneRead {
+  /** came: it is counted, how and when. */
+  function beginOne(kind: HostReadKind, came: (outcome: HostReadOutcome, atMs: number) => void): HostOneRead {
     const startMs = clock();
     countOf(kind).open++;
     let counted = false;
     let ended = false;
-    const settle = (outcome: HostReadOutcome) => {
+    const settle = (outcome: HostReadOutcome, atMs: number) => {
       if (counted) return;
       counted = true;
-      take(kind, outcome, Math.max(0, clock() - startMs));
-      came(outcome);
+      take(kind, outcome, Math.max(0, clock() - startMs), atMs);
+      came(outcome, atMs);
     };
     return {
       gaveUp(as = "failed") {
-        settle(as);
+        settle(as, now());
       },
       end(outcome, files) {
         if (ended) return;
         ended = true;
         countOf(kind).open--;
-        settle(outcome);
+        const atMs = now();
+        settle(outcome, atMs);
         // Also of one that was given up: they were opened all the same.
         if (files !== undefined) {
           countOf(kind).files += files;
-          note(READ_FILES_SERIES, files);
+          note(READ_FILES_SERIES, files, atMs);
         }
         tellEnd();
       },
@@ -233,34 +239,36 @@ export function createHostReadsLedger({
   }
 
   return {
-    begin: (kind) => beginOne(kind, (outcome) => judge(kind, outcome)),
+    begin: (kind) => beginOne(kind, (outcome, atMs) => judge(kind, outcome, atMs)),
 
     round(kind) {
       const place = ++rounds;
       let left = 0;
+      let hasAsked = false;
       let isOver = false;
       let worst: HostReadOutcome = "whole";
       let isCut = false;
-      const say = () => {
+      const say = (atMs: number) => {
         // What is left of an earlier round says nothing about now, and neither does one that was cut short.
         if (isCut || place < (newestRound.get(kind) ?? 0)) return;
         newestRound.set(kind, place);
-        judge(kind, worst);
+        judge(kind, worst, atMs);
       };
-      const came = (outcome: HostReadOutcome) => {
+      const came = (outcome: HostReadOutcome, atMs: number) => {
         left--;
         if (WORST_LAST.indexOf(outcome) > WORST_LAST.indexOf(worst)) worst = outcome;
         // A failure is known at once; that there was none only when all have come.
-        if (worst === "failed" || (isOver && left === 0)) say();
+        if (worst === "failed" || (isOver && left === 0)) say(atMs);
       };
       return {
         begin() {
           left++;
+          hasAsked = true;
           return beginOne(kind, came);
         },
         end() {
           isOver = true;
-          if (left === 0) say();
+          if (hasAsked && left === 0) say(now());
         },
         abandon() {
           isCut = true;
@@ -269,20 +277,23 @@ export function createHostReadsLedger({
     },
 
     sample() {
-      take("cards", "whole", 0);
-      judge("cards", "whole");
+      const atMs = now();
+      take("cards", "whole", 0, atMs);
+      judge("cards", "whole", atMs);
     },
 
     readerStarted(pid) {
-      reader = { pid, startedAtMs: now(), starts: reader.starts + 1 };
-      note(READER_STARTS_SERIES, 1);
+      const atMs = now();
+      reader = { pid, startedAtMs: atMs, starts: reader.starts + 1 };
+      note(READER_STARTS_SERIES, 1, atMs);
     },
 
     readerEnded(hasFailed) {
       reader = { ...reader, pid: null, startedAtMs: null };
       if (!hasFailed) return;
-      countFailure("cards");
-      judge("cards", "failed");
+      const atMs = now();
+      countFailure("cards", atMs);
+      judge("cards", "failed", atMs);
     },
 
     restart() {
@@ -371,6 +382,8 @@ export type HostPauses = {
   inForce(by: PausedBy, atMs: number): boolean;
   /** It ends; unseen: it had ended before atMs, and nobody saw when. */
   end(by: PausedBy, atMs: number, unseen?: boolean): boolean;
+  /** Of the time before atMs nobody can say any more that it had no other pause. */
+  completeOnlyFrom(atMs: number): void;
   /** The newest ones, the newest first. */
   newest(most: number, nowMs: number): HostPauseSpan[];
   /**
@@ -385,7 +398,7 @@ export type HostPauses = {
 const isTime = (value: unknown): value is number => Number.isFinite(value);
 const isTimeOrNull = (value: unknown): value is number | null => value === null || isTime(value);
 
-/** One entry of a saved list, field by field; null when it does not fit. */
+/** One entry of a saved list, field by field; null when it does not fit, or contradicts itself. */
 function pauseOf(saved: any): HostPauseSpan | null {
   if (typeof saved !== "object" || saved === null) return null;
   const { by, askedMs, stoppedMs, endedMs, endUnseen } = saved;
@@ -395,22 +408,35 @@ function pauseOf(saved: any): HostPauseSpan | null {
     isTimeOrNull(stoppedMs) &&
     isTimeOrNull(endedMs) &&
     typeof endUnseen === "boolean";
-  return fits ? { by, askedMs, stoppedMs, endedMs, endUnseen } : null;
+  if (!fits) return null;
+  const lastKnownMs = stoppedMs ?? askedMs;
+  const isInOrder = askedMs <= lastKnownMs && (endedMs === null ? !endUnseen : lastKnownMs <= endedMs);
+  return isInOrder ? { by, askedMs, stoppedMs, endedMs, endUnseen } : null;
 }
 
 /**
  * The list of pauses. saved: as text() gave it, or null when there is none; throws when that
  * is no JSON. With the list goes since when it is complete: a time before that may have had
- * pauses that nobody wrote down. A list that is begun now, that does not say it, or that has
- * an entry that does not fit is complete only from now on.
+ * pauses that nobody wrote down. It is complete only from now on when it is begun now, when it
+ * does not say since when, when an entry does not fit or contradicts itself, when two pauses of
+ * one cause go on, of which the newest is kept, and when one goes on that was never in force:
+ * whether it was is then not known.
  */
 export function createHostPauses(saved: string | null, nowMs: number): HostPauses {
   const read: any = saved === null ? null : JSON.parse(saved);
   const entries: unknown[] = [read, read?.pauses].find(Array.isArray) ?? [];
+  const fitting = entries.map(pauseOf).filter((pause) => pause !== null);
+  const isOpen = ({ endedMs }: HostPauseSpan) => endedMs === null;
   /** The oldest first. */
-  let list = entries.map(pauseOf).filter((pause) => pause !== null);
-  const isWhole = isTime(read?.sinceMs) && Array.isArray(read.pauses) && list.length === entries.length;
-  const sinceMs: number = isWhole ? read.sinceMs : nowMs;
+  let list = fitting.filter(
+    (pause, place) => !isOpen(pause) || !fitting.slice(place + 1).some((later) => isOpen(later) && later.by === pause.by),
+  );
+  const isWhole =
+    isTime(read?.sinceMs) &&
+    Array.isArray(read.pauses) &&
+    list.length === entries.length &&
+    !list.some((pause) => isOpen(pause) && pause.stoppedMs === null);
+  let sinceMs: number = isWhole ? read.sinceMs : nowMs;
 
   const goingOn = (by: PausedBy) => list.findLast((pause) => pause.by === by && pause.endedMs === null);
 
@@ -444,6 +470,10 @@ export function createHostPauses(saved: string | null, nowMs: number): HostPause
       pause.endedMs = atMs;
       pause.endUnseen = unseen;
       return true;
+    },
+
+    completeOnlyFrom(atMs) {
+      sinceMs = atMs;
     },
 
     newest(most, atMs) {
