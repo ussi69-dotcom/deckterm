@@ -700,7 +700,7 @@ describe("who holds a card, in a tile's line", () => {
     expect(text(null, 0, inUse)).toBe("n/a");
   });
 
-  test("a card that needs a look because it reads busy and nothing holds it: that, and its power in full", () => {
+  test("a card that needs a look because it reads busy and no process is listed on it: that, and its power in full", () => {
     const watch = (...concerns) => summary({ watch: { atMs: 1_000_000_000, concerns } });
     const unheld = { kind: "card-unheld", subject: { card: 2 }, endedAtS: null };
     const told = (value) => {
@@ -708,11 +708,11 @@ describe("who holds a card, in a tile's line", () => {
       return holderLine(holders(), 2, own);
     };
     expect(told(watch(unheld))).toEqual({
-      text: "Busy, nothing holds it",
-      title: "This card reads busy and draws 215 W, but nothing holds it.",
-      spoken: "reads busy, but nothing holds it",
+      text: "Busy, no process listed",
+      title: "This card reads busy and draws 215 W, but no process is listed on it.",
+      spoken: "reads busy, but no process is listed on it",
     });
-    expect(holderLine(holders(), 2, { utilPercent: 100, powerW: null, unheld: true }).title).toBe("This card reads busy, but nothing holds it.");
+    expect(holderLine(holders(), 2, { utilPercent: 100, powerW: null, unheld: true }).title).toBe("This card reads busy, but no process is listed on it.");
     // Another card, another kind, no answer about it.
     for (const value of [watch({ ...unheld, subject: { card: 1 } }), watch({ ...unheld, kind: "card-hot" }), watch(), summary({ watch: null }), summary(), null]) {
       expect(told(value).text).toBe("No process listed");
@@ -2510,7 +2510,7 @@ describe("what needs a look", () => {
     const unknown = summary({ gpus: [card(2, NO_FIGURES)], host: {}, volumes: null, engines: null });
     for (const [each, text, without] of [
       [concern("card-hot", { card: 2 }, 88), "GPU 2 is hot: 87 °C, 3 °C under where it slows down", "GPU 2 is hot: up to 88 °C"],
-      [concern("card-unheld", { card: 2 }, 231), "GPU 2 reads busy, but nothing holds it: 215 W", "GPU 2 reads busy, but nothing holds it: up to 231 W"],
+      [concern("card-unheld", { card: 2 }, 231), "GPU 2 reads busy, but no process is listed on it: 215 W", "GPU 2 reads busy, but no process is listed on it: up to 231 W"],
       [concern("volume-full", { volume: "/data" }, 95), "/data is 93 % full", "/data is full: up to 95 %"],
       [concern("memory-low", {}, 2.5), "Memory is nearly used up: 3 % free", "Memory is nearly used up: down to 2 % free"],
       [concern("engine-waiting", { engine }, 20), "vLLM · example-model has 12 requests waiting and writes nothing", "vLLM · example-model has up to 20 requests waiting and writes nothing"],
@@ -2586,8 +2586,8 @@ describe("what needs a look", () => {
     for (const [kind, subject, figure, text] of [
       ["card-hot", { card: 2 }, 88, "GPU 2 was hot: up to 88 °C"],
       ["card-gone", { card: 1 }, null, "GPU 1 was gone"],
-      ["card-unheld", { card: 2 }, 231, "GPU 2 read busy, but nothing held it: up to 231 W"],
-      ["card-unheld", { card: 2 }, null, "GPU 2 read busy, but nothing held it"],
+      ["card-unheld", { card: 2 }, 231, "GPU 2 read busy, but no process was listed on it: up to 231 W"],
+      ["card-unheld", { card: 2 }, null, "GPU 2 read busy, but no process was listed on it"],
       ["reader-silent", {}, null, "The cards' reader was silent"],
       ["volume-full", { volume: "/data" }, 92.1, "/data was up to 93 % full"],
       ["memory-low", {}, 0.4, "Memory was nearly used up: down to under 1 % free"],
@@ -3017,7 +3017,8 @@ const alone = (overrides = {}, record = {}) => ({
   record: recordOf(record),
   ...overrides,
 });
-const ONLY = "from the record only: the Monitor did not watch this run";
+const ONLY = "from the record only: no run the Monitor recorded belongs to it";
+const NO_CONTAINER = "Its record names no container, so the same run may also be listed as seen.";
 
 describe("runs known from their record alone", () => {
   const FACTS = 'batch-size 16; it counts; kind "measured"; tokens per s 1,840, first token s 0.422';
@@ -3037,7 +3038,7 @@ describe("runs known from their record alone", () => {
     test("a row says where it is from, and what the record says", () => {
       const [row] = rows([], [alone()]);
       expect(row).toMatchObject({ key: "r:7b1e5a90c3d2", who: "16-02", started: "14:18:00", ended: "14:24:00", duration: "6 min" });
-      expect(row.source).toBe(`From the record only: the Monitor did not watch this run. Its own record: ${FACTS}.`);
+      expect(row.source).toBe(`From the record only: no run the Monitor recorded belongs to it. Its own record: ${FACTS}.`);
       expect(row.text).toBe(`16-02, ${ONLY}. From 14:18:00 to 14:24:00, for 6 min. Its own record: ${FACTS}.`);
       expect(row.line).toBe(`16-02, ${ONLY}. From 14:18:00 to 14:24:00, for 6 min.`);
     });
@@ -3055,9 +3056,9 @@ describe("runs known from their record alone", () => {
         const [{ started, ended, duration, line }] = rows([], [alone(overrides)]);
         return [started, ended, duration, line.replace(`16-02, ${ONLY}. `, "")];
       };
-      expect(told({ endedAtS: null })).toEqual(["14:18:00", "n/a", "n/a", "Began 14:18:00, its record gives no end."]);
-      expect(told({ startedAtS: null })).toEqual(["n/a", "14:24:00", "n/a", "Ended 14:24:00, its record gives no beginning."]);
-      expect(told({ startedAtS: null, endedAtS: null })).toEqual(["n/a", "n/a", "n/a", "Its record gives no times."]);
+      expect(told({ endedAtS: null })).toEqual(["14:18:00", "n/a", "n/a", "Began 14:18:00, its record gives no usable end."]);
+      expect(told({ startedAtS: null })).toEqual(["n/a", "14:24:00", "n/a", "Ended 14:24:00, its record gives no usable start."]);
+      expect(told({ startedAtS: null, endedAtS: null })).toEqual(["n/a", "n/a", "n/a", "Its record gives no usable times."]);
       expect(told({ startedAtS: at(14, 0) })[3]).toBe("From 14:00:00 to 14:24:00, for 24 min. Began before this range.");
     });
 
@@ -3072,6 +3073,15 @@ describe("runs known from their record alone", () => {
       expect(facts({ final: false, valid: null, marks: ["short queue"] })).toBe(
         'not counted: its record is not finished; kind "measured"; not said whether valid; marked: short queue.',
       );
+    });
+
+    test("a record that names no container may be of a run that was seen, which is said wherever the run is", () => {
+      const nameless = alone({ container: null });
+      const [row] = rows([], [nameless]);
+      expect(row.source).toBe(`From the record only: no run the Monitor recorded belongs to it. ${NO_CONTAINER} Its own record: ${FACTS}.`);
+      const line = `16-02, ${ONLY}. ${NO_CONTAINER} From 14:18:00 to 14:24:00, for 6 min.`;
+      expect([row.line, bandOf([], { recorded: [nameless] }).lanes[2].segments[0].text]).toEqual([line, line]);
+      expect(row.text).toBe(`${line} Its own record: ${FACTS}.`);
     });
 
     test("without a label it is called by its container, or has no name", () => {
@@ -3997,7 +4007,7 @@ describe("runs compared", () => {
     const numbers = (rate) => [{ name: "tokens_per_s", value: rate }];
     const seen = (i, value, rate, record = {}, more = {}) =>
       trial(i, {}, { record: recordOf({ label: `${value}-0${i}`, value, numbers: numbers(rate), ...record }), ...more });
-    // The i-th of the same series, while the monitor did not watch.
+    // The i-th of the same series, which belongs to no run that the monitor recorded.
     const missed = (i, value, rate, record = {}, more = {}) => {
       const startedAtS = BASE_S + i * 20 * MIN;
       return alone(
@@ -4010,26 +4020,62 @@ describe("runs compared", () => {
     const MODEL = "example-org/example-model-70b";
     const SEEN = [seen(0, "16", 1000), seen(2, "8", 900)];
 
-    test("they count among the runs of their value with the harness's figure", () => {
-      const compared = together(SEEN, [missed(1, "16", 1020), missed(3, "8", 920)]);
+    test("they stand along the axis with the harness's figure, in one row of their own per value", () => {
+      const compared = together(SEEN, [missed(1, "16", 1020), missed(3, "8", 920), missed(4, "16", 1040)]);
       expect(compared.figure).toBe(RATE);
-      expect(table(compared)).toEqual([[MODEL, "batch-size", [["vLLM · 2 cards · 16", "2"], ["vLLM · 2 cards · 8", "2"]]]]);
-      const [sixteen] = configurations(compared);
-      expect([sixteen.middle, sixteen.range]).toEqual(["1,010", "1,000 to 1,020"]);
-      expect(sixteen.runKeys).toEqual([`c:0@${BASE_S}`, "r:1"]);
-      expect(sixteen.list[1]).toEqual({
-        key: "r:1", label: "16-01", cards: [], started: "08:20", figure: "1,020", steady: "n/a", said: "from the record only",
+      expect(table(compared)).toEqual([
+        [MODEL, "batch-size", [["vLLM · 2 cards · 16", "1"], ["Recorded only · 16", "2"], ["vLLM · 2 cards · 8", "1"], ["Recorded only · 8", "1"]]],
+      ]);
+      const sixteen = configurations(compared)[1];
+      expect([sixteen.middle, sixteen.range]).toEqual(["1,030", "1,020 to 1,040"]);
+      expect(sixteen.runKeys).toEqual(["r:1", "r:4"]);
+      expect(sixteen.list[0]).toEqual({
+        key: "r:1", label: "16-01", cards: [], started: "08:20", figure: "1,020", steady: "n/a", said: ONLY,
         text: `16-01, ${ONLY}. From 08:20 to 08:33, for 13 min.`,
+      });
+    });
+
+    test("a configuration that was seen is told as without them", () => {
+      const more = [...SEEN, seen(4, "16", 1010), seen(5, "8", 910)];
+      const told = (recorded) =>
+        configurations(together(more, recorded))
+          .filter(({ label }) => label.startsWith("vLLM"))
+          .map(({ strip: _, ...rest }) => rest);
+      expect(told([missed(1, "16", 1), missed(3, "8", 9000)])).toEqual(told([]));
+    });
+
+    test("one whose record names no container says so among the remarks", () => {
+      const [{ list }] = configurations(together([], [missed(0, "16", 1000, {}, { container: null })]));
+      expect(list[0].said).toBe(`${ONLY}; its record names no container, so the same run may also be listed as seen`);
+      expect(list[0].text).toContain(NO_CONTAINER);
+    });
+
+    describe("the reference", () => {
+      const reference = (runs, recorded) => configurations(together(runs, recorded)).filter(({ isReference }) => isReference).map(({ label }) => label);
+      const said = { reference: true };
+
+      test("without one that the records name it is the oldest, also when no run of it was seen", () => {
+        const runs = [seen(1, "16", 1000), seen(2, "8", 900)];
+        expect(reference(runs, [missed(0, "32", 1100)])).toEqual(["Recorded only · 32"]);
+        expect(reference(runs, [missed(3, "32", 1100)])).toEqual(["vLLM · 2 cards · 16"]);
+        // The rows are in this order too.
+        expect(table(together(runs, [missed(0, "32", 1100)]))[0][2].map(([label]) => label)).toEqual(["Recorded only · 32", "vLLM · 2 cards · 16", "vLLM · 2 cards · 8"]);
+      });
+
+      test("where the records name one that was seen and one that was not, it is the seen one", () => {
+        const runs = [seen(1, "16", 1000), seen(2, "8", 900, said)];
+        expect(reference(runs, [missed(0, "8", 890, said)])).toEqual(["vLLM · 2 cards · 8"]);
+        expect(reference([seen(1, "16", 1000)], [missed(2, "8", 890, said)])).toEqual(["Recorded only · 8"]);
       });
     });
 
     test("one line says how many of the compared runs they are", () => {
       const line = (runs, recorded, options) => together(runs, recorded, options).sentences.filter((text) => /record only|records only/.test(text));
       expect(line(SEEN, [missed(1, "16", 1020)])).toEqual([
-        "1 of 3 compared runs is known from its record only: its engine, model and settings are not known, and it stands with the runs of its axis and value.",
+        "1 of 3 compared runs is known from its record only: its engine, model and settings are not known, so it stands in a row of its own, by its axis and value.",
       ]);
       expect(line(SEEN, [missed(1, "16", 1020), missed(3, "8", 920, { kind: "warm-up" })])).toEqual([
-        "2 of 4 compared runs are known from their records only: their engine, model and settings are not known, and they stand with the runs of their axis and value.",
+        "2 of 4 compared runs are known from their records only: their engine, model and settings are not known, so they stand in rows of their own, by their axis and value.",
       ]);
       expect(line(SEEN, [])).toEqual([]);
     });
@@ -4040,19 +4086,19 @@ describe("runs compared", () => {
       const before = together(SEEN, [], { figure: "power" });
       expect(own.models).toEqual(before.models);
       expect(own.line).toBe(before.line);
-      expect(own.sentences).toContain("2 runs known from their records only are not compared by this figure: the Monitor did not watch them.");
+      expect(own.sentences).toContain("2 runs known from their records only are not compared by this figure: the Monitor has none of them.");
       expect(own.choices).toEqual(before.choices);
     });
 
     test("a value that the Monitor saw no run of has a row of its own, which names no engine", () => {
       const compared = together(SEEN, [missed(1, "32", 1100)]);
-      expect(table(compared)).toEqual([[MODEL, "batch-size", [["vLLM · 2 cards · 16", "1"], ["vLLM · 2 cards · 8", "1"], ["Recorded only · 32", "1"]]]]);
-      const own = configurations(compared)[2];
+      expect(table(compared)).toEqual([[MODEL, "batch-size", [["vLLM · 2 cards · 16", "1"], ["Recorded only · 32", "1"], ["vLLM · 2 cards · 8", "1"]]]]);
+      const own = configurations(compared)[1];
       expect(own).toMatchObject({ title: "Recorded only · engine, model and settings not known · batch-size 32", settings: [] });
       expect(own.against).toBe("+10.0 %, too few runs to say more");
     });
 
-    test("where two configurations have the value, or two models the axis, nobody says which it was", () => {
+    test("two configurations with the value leave one such row, and two models with the axis a table without a model", () => {
       const other = { settings: [setting("max-num-seqs", "256")] };
       expect(table(together([seen(0, "16", 1000), seen(1, "16", 900, {}, other)], [missed(2, "16", 1020)]))[0][2]).toEqual([
         ["vLLM · 2 cards · max-num-seqs 128 · 16", "1"], ["vLLM · 2 cards · max-num-seqs 256 · 16", "1"], ["Recorded only · 16", "1"],
@@ -4077,14 +4123,14 @@ describe("runs compared", () => {
     });
 
     test("one that does not count says why, and one that is not finished is only listed", () => {
-      const [sixteen] = configurations(together([seen(0, "16", 1000)], [
+      const [, sixteen] = configurations(together([seen(0, "16", 1000)], [
         missed(1, "16", 1, { valid: false, why: ["too short"] }),
         missed(2, "16", 1, { final: false }, { endedAtS: null }),
         missed(3, "16", 1040, {}, { endedAtS: null }),
       ]));
-      expect([sixteen.runs, sixteen.middle]).toEqual(["2 of 3", "1,020"]);
+      expect([sixteen.runs, sixteen.middle]).toEqual(["1 of 2", "1,040"]);
       expect(sixteen.list.map(({ said }) => said)).toEqual([
-        "", "from the record only; not counted: its record says not valid: too short", "from the record only; not counted: its record is not finished", "from the record only",
+        `${ONLY}; not counted: its record says not valid: too short`, `${ONLY}; not counted: its record is not finished`, ONLY,
       ]);
       expect(together([], [missed(2, "16", 1, { final: false }, { endedAtS: null })])).toBeNull();
     });

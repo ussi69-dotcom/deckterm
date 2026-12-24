@@ -1026,9 +1026,9 @@
       if (unheld && known(utilPercent) > 0) {
         const draws = known(powerW) === null ? "" : ` and draws ${wattsText(powerW)}`;
         return {
-          text: "Busy, nothing holds it",
-          title: `This card reads busy${draws}, but nothing holds it.`,
-          spoken: "reads busy, but nothing holds it",
+          text: "Busy, no process listed",
+          title: `This card reads busy${draws}, but no process is listed on it.`,
+          spoken: "reads busy, but no process is listed on it",
         };
       }
       if ((known(memoryUsedBytes) ?? 0) >= UNEXPLAINED_MEMORY_BYTES || (known(utilPercent) ?? 0) > 0) {
@@ -1392,8 +1392,8 @@
   // HostRuns, the answer of /api/host/runs: a run is a holder from the first
   // list the monitor saw it in to the last. All times are the server's.
   const runsOf = (answer) => (Array.isArray(answer?.runs) ? answer.runs : []);
-  // The runs known from their harness's record alone (HostRecordedRun): the monitor saw no
-  // holder for them, so nothing of their cards, engine or model is known. Its id is the
+  // The runs known from their harness's record alone (HostRecordedRun): none that the monitor
+  // recorded belongs to it, so nothing of their cards, engine or model is known. Its id is the
   // key. A server from before them sends no such field.
   const recordedOf = (answer) => (Array.isArray(answer?.recorded) ? answer.recorded : []);
   // The holder's id alone may come back after a stretch nobody saw.
@@ -1634,8 +1634,15 @@
 
   // ------------------------------------- runs known from their record alone
 
-  const FROM_RECORD = "from the record only";
-  const NOT_WATCHED = `${FROM_RECORD}: the Monitor did not watch this run`;
+  // The server knows that no run it recorded belongs to the record, and not why: nobody
+  // may have watched, or the run may have held no card. One that names no container can be
+  // of a run that was seen.
+  const FROM_RECORD = "from the record only: no run the Monitor recorded belongs to it";
+  const NAMELESS = "its record names no container, so the same run may also be listed as seen";
+  const inCapital = (text) => `${text[0].toUpperCase()}${text.slice(1)}`;
+  // The same with every sentence that belongs to it. name: of the run, where it leads.
+  const whereFrom = ({ container }, name = "") =>
+    [`${name ? `${name}, ${FROM_RECORD}` : inCapital(FROM_RECORD)}.`, container ? "" : `${inCapital(NAMELESS)}.`].filter(Boolean).join(" ");
 
   const recordedName = ({ record, container }) => record.label || (container ? `Container ${container}` : "Unnamed run");
 
@@ -1657,10 +1664,10 @@
   function recordedText(run, range, { full = false } = {}) {
     const { startS, endS, both, began, ended, length } = recordedTimes(run, range);
     let times = `From ${began} to ${ended}${both ? `, for ${length}` : ""}.`;
-    if (startS === null && endS === null) times = "Its record gives no times.";
-    else if (endS === null) times = `Began ${began}, its record gives no end.`;
-    else if (startS === null) times = `Ended ${ended}, its record gives no beginning.`;
-    const sentences = [`${recordedName(run)}, ${NOT_WATCHED}.`, times];
+    if (startS === null && endS === null) times = "Its record gives no usable times.";
+    else if (endS === null) times = `Began ${began}, its record gives no usable end.`;
+    else if (startS === null) times = `Ended ${ended}, its record gives no usable start.`;
+    const sentences = [whereFrom(run, recordedName(run)), times];
     const notCounted = whyNotByRecord(run);
     if (full) sentences.push(recordText(run, { alone: true }));
     else if (notCounted !== null) sentences.push(`Not counted: ${notCounted}.`);
@@ -2064,29 +2071,28 @@
     return `${sign}${size}, ${order}`;
   }
 
-  // The runs known from their record alone, each with the runs of its axis and value: with
-  // a configuration of groups, or in one of their own (only) beside it. Their engine, model
-  // and settings are not known: where the axis was varied for more than one model, or more
-  // than one configuration has the value, nobody can say which it was.
+  // The configurations in the order of their first run. Of the runs known from their record
+  // alone the engine, the model and the settings are not known, so none of them is put with
+  // a configuration that was seen, whose figures it would move: they have rows of their own
+  // (only), one per value of an axis. Such a row stands in the table of the model whose
+  // axis it is, or in one without a model where that is not a single one.
   //   groups: [key, entries] of the configurations that were seen.
   function withRecorded(groups, recorded) {
-    const configurations = groups.map(([key, own]) => ({ key, only: false, model: own[0].run.model, run: own[0].run, own: [...own] }));
-    const seen = [...configurations];
+    const seen = groups.map(([key, own]) => ({ key, only: false, model: own[0].run.model, run: own[0].run, own }));
+    const alone = new Map();
     for (const entry of recorded) {
       const [axis, value] = [axisOf(entry.run), entry.run.record.value];
-      const alike = seen.filter(({ run }) => axisOf(run) === axis);
-      const models = [...new Set(alike.map(({ model }) => model))];
-      const model = models.length === 1 ? models[0] : null;
-      const same = model === null ? [] : alike.filter(({ run }) => run.record.value === value);
-      const key = same.length === 1 ? same[0].key : JSON.stringify(["recorded", axis, value]);
-      const there = configurations.find((configuration) => configuration.key === key);
-      if (there) there.own.push(entry);
-      else configurations.push({ key, only: true, model, run: entry.run, own: [entry] });
+      const key = JSON.stringify(["recorded", axis, value]);
+      const models = new Set(seen.filter(({ run }) => axisOf(run) === axis).map(({ model }) => model));
+      const row = alone.get(key) ?? { key, only: true, model: models.size === 1 ? [...models][0] : null, run: entry.run, own: [] };
+      row.own.push(entry);
+      alone.set(key, row);
     }
     const beganS = ({ run, only }) => (only ? (known(run.startedAtS) ?? run.endedAtS) : run.firstSeenS);
-    return configurations
-      .filter(({ own }) => own.some(hasEnded))
-      .map((configuration) => ({ ...configuration, own: configuration.own.sort((a, b) => beganS(a) - beganS(b)) }));
+    const inTime = (a, b) => beganS(a) - beganS(b);
+    return [...seen, ...[...alone.values()].filter(({ own }) => own.some(hasEnded))]
+      .map((configuration) => ({ ...configuration, own: [...configuration.own].sort(inTime) }))
+      .sort((a, b) => inTime(a.own[0], b.own[0]));
   }
 
   // What is to be said of the runs known from their record alone.
@@ -2097,7 +2103,7 @@
     if (!ofRecord) {
       const count = recorded.length;
       if (count === 0) return [];
-      return [`${count} ${one(count) ? "run" : "runs"} ${are(count)} ${one(count) ? "is" : "are"} not compared by this figure: the Monitor did not watch ${one(count) ? "it" : "them"}.`];
+      return [`${count} ${one(count) ? "run" : "runs"} ${are(count)} ${one(count) ? "is" : "are"} not compared by this figure: the Monitor has none of ${one(count) ? "it" : "them"}.`];
     }
     const [count, without] = [compared, recorded.filter(({ run }) => axisOf(run) === null).length];
     return [
@@ -2105,8 +2111,8 @@
         ? ""
         : `${count} of ${all} compared ${one(all) ? "run" : "runs"} ${one(count) ? "is" : "are"} ${are(count)}: ${
             one(count)
-              ? "its engine, model and settings are not known, and it stands with the runs of its axis and value"
-              : "their engine, model and settings are not known, and they stand with the runs of their axis and value"
+              ? "its engine, model and settings are not known, so it stands in a row of its own, by its axis and value"
+              : "their engine, model and settings are not known, so they stand in rows of their own, by their axis and value"
           }.`,
       without === 0
         ? ""
@@ -2196,8 +2202,10 @@
       };
     });
 
-    // Of each model the runs without an axis, then those of one axis after the other.
-    const parted = [...new Set(configurations.map(({ model }) => model))].flatMap((model) => {
+    // Of each model the runs without an axis, then those of one axis after the other. The
+    // tables without a model stand last.
+    const modelsInOrder = [...new Set(configurations.map(({ model }) => model))].sort((a, b) => Number(a === null) - Number(b === null));
+    const parted = modelsInOrder.flatMap((model) => {
       const axes = [...new Set(configurations.filter((one) => one.model === model).map(({ run }) => axisOf(run)))];
       return [...axes.filter((axis) => axis === null), ...axes.filter((axis) => axis !== null)].map((axis) => ({ model, axis }));
     });
@@ -2205,7 +2213,9 @@
       const unordered = configurations.filter((one) => one.model === model && axisOf(one.run) === axis);
       const key = groupKey(model, axis);
       // A warm-up can say it too: only one with a run that counts is it.
-      const byRecords = unordered.find(({ saidToBe, measured }) => saidToBe && measured);
+      // One that was seen goes before one whose engine and settings nobody knows.
+      const named = unordered.filter(({ saidToBe, measured }) => saidToBe && measured);
+      const byRecords = named.find(({ only }) => !only) ?? named[0];
       // It stands first in a group with an axis, whatever is chosen on the page.
       const own = axis === null || !byRecords ? unordered : [byRecords, ...unordered.filter((one) => one !== byRecords)];
       const reference =
@@ -2266,6 +2276,7 @@
               steady: entry.only ? NOT_REPORTED : steadyText(entry, range),
               said: [
                 entry.only ? FROM_RECORD : "",
+                entry.only && !entry.run.container ? NAMELESS : "",
                 entry.why === null ? "" : `not counted: ${entry.why}`,
                 isApart(entry) ? "apart" : "",
                 entry.run.beganUnseen ? "beginning not seen" : "",
@@ -2552,7 +2563,7 @@
       ...usageFigures(null),
       text: recordedText(run, range, { full: true }),
       line: recordedText(run, range),
-      source: `${NOT_WATCHED[0].toUpperCase()}${NOT_WATCHED.slice(1)}. ${recordText(run, { alone: true })}`,
+      source: `${whereFrom(run)} ${recordText(run, { alone: true })}`,
     };
   }
 
@@ -2587,10 +2598,10 @@
 
   function unheldNow({ subject, figure }, summary) {
     const power = known(cardOf(summary, subject.card)?.powerW);
-    return `GPU ${subject.card} reads busy, but nothing holds it${power === null ? upTo(figure, wattsText) : `: ${wattsText(power)}`}`;
+    return `GPU ${subject.card} reads busy, but no process is listed on it${power === null ? upTo(figure, wattsText) : `: ${wattsText(power)}`}`;
   }
 
-  // Does the server say of this card that it reads busy while nothing holds it?
+  // Does the server say of this card that it reads busy while no process is listed on it?
   const isUnheld = (summary, index) =>
     (summary?.watch?.concerns ?? []).some(({ kind, subject }) => kind === "card-unheld" && subject.card === index);
 
@@ -2701,7 +2712,7 @@
     },
     "card-unheld": {
       now: unheldNow,
-      past: ({ subject, figure }) => `GPU ${subject.card} read busy, but nothing held it${upTo(figure, wattsText)}`,
+      past: ({ subject, figure }) => `GPU ${subject.card} read busy, but no process was listed on it${upTo(figure, wattsText)}`,
       panel: CARDS_PLACE,
     },
     "reader-silent": {

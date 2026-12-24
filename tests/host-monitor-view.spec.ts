@@ -366,8 +366,8 @@ const exampleRecorded = (more: Partial<RunRecord> = {}) => {
 
 // What needs a look: the first card is hot, and a filesystem was full. A run began
 // and ended meanwhile, and at the start of the range nothing was watched.
-// The series above, of which the monitor missed three runs: one more on 16, one on 64, and
-// one whose record gives no end. more: what a test changes in their records.
+// The series above, and three records that belong to no run of the monitor's: one more on 16,
+// which names no container, one on 64, and one that gives no end. more: what a test changes in their records.
 const exampleMissed = (more: Partial<RunRecord> = {}) => {
   const answered = exampleRecorded();
   return (rangeS: number) => {
@@ -376,7 +376,7 @@ const exampleMissed = (more: Partial<RunRecord> = {}) => {
       id: `r:${label}`,
       startedAtS: answer.toS - fromS,
       endedAtS: toS === null ? null : answer.toS - toS,
-      container: null,
+      container: value === "16" ? null : "7b1e5a90c3d2",
       record: {
         label, kind: "measured", final: toS !== null, valid: true, why: [], marks: [],
         axis: "batch-size", value, reference: value === "16",
@@ -1125,13 +1125,13 @@ test.describe("the Monitor", () => {
 
       test("runs known from their record alone: a lane of their own, rows that say so, and a place along the axis", async ({ page }) => {
         runs = exampleMissed();
-        await openComparison(page, "Runs compared (3 configurations)");
+        await openComparison(page, "Runs compared (4 configurations)");
         const band = surface(page).locator(".host-monitor-runs");
         await expect(band.locator(".host-monitor-run-card")).toHaveText(["●GPU 0", "■GPU 1", "▲GPU 2", "◆GPU 3", "○Recorded only"]);
         const own = band.getByRole("group", { name: "Recorded only", exact: true });
         const stretches = own.locator(".host-monitor-run-segment");
         await expect(stretches).toHaveText(["16-03", "64-01"]);
-        await expect(stretches.first()).toHaveAttribute("title", /^16-03, from the record only: the Monitor did not watch this run\. From .*, for 30 min\.$/);
+        await expect(stretches.first()).toHaveAttribute("title", /^16-03, from the record only: no run the Monitor recorded belongs to it\. Its record names no container, so the same run may also be listed as seen\. From .*, for 30 min\.$/);
         // Told apart from a run that was seen by more than a colour.
         const look = (locator: ReturnType<typeof lane>) =>
           locator.evaluate((el) => [getComputedStyle(el).borderTopStyle, getComputedStyle(el).borderTopWidth]);
@@ -1145,7 +1145,9 @@ test.describe("the Monitor", () => {
         expect(name.x + name.width).toBeLessThanOrEqual(track.x);
         expect([track.x, track.width]).toEqual([first.x, first.width]);
 
-        // Its stretch leads to its row by the keyboard.
+        // Its stretch leads to its row by the keyboard. Nothing that scrolls by gets under
+        // the pointer, which goes before the focus.
+        await page.mouse.move(0, 0);
         await lane(page).first().focus();
         for (let i = 0; i < 4 && !(await own.evaluate((el) => el.contains(document.activeElement))); i += 1) await page.keyboard.press("ArrowDown");
         // The nearest in time to the first run that was seen.
@@ -1163,21 +1165,25 @@ test.describe("the Monitor", () => {
         const part = (name: string) => row.locator(`[data-part="${name}"]`);
         for (const unknown of ["model", "cards", "memory"]) await expect(part(unknown)).toHaveText("n/a");
         await expect(part("source")).toHaveText(
-          'From the record only: the Monitor did not watch this run. Its own record: batch-size 64; it counts; kind "measured"; tokens per s 500.',
+          'From the record only: no run the Monitor recorded belongs to it. Its own record: batch-size 64; it counts; kind "measured"; tokens per s 500.',
         );
         await expect(rows.filter({ hasText: "64-02" }).locator('[data-part="ended"]')).toHaveText("n/a");
         await expect(surface(page).locator(".host-monitor-earlier-note")).toBeHidden();
 
-        // Along the axis: one more run on 16, and a value that nobody saw.
+        // Along the axis: rows of their own, in the order of time behind the reference; the
+        // runs that were seen are told as without them.
         const told = async (place: number) => Promise.all(["who", "runs", "middle"].map((name) => cell(page, place, name).innerText()));
-        expect([await told(0), await told(1), await told(2)]).toEqual([
-          ["vLLM · 2 cards · 16", "3", "404"], ["vLLM · 2 cards · 32", "2 of 3", "442"], ["Recorded only · 64", "1", "500"],
+        expect([await told(0), await told(1), await told(2), await told(3)]).toEqual([
+          ["vLLM · 2 cards · 16", "2", "402"], ["Recorded only · 16", "1", "408"],
+          ["Recorded only · 64", "1", "500"], ["vLLM · 2 cards · 32", "2 of 3", "442"],
         ]);
         await expect(compare(page)).toContainText("2 of 7 compared runs are known from their records only");
-        await configurations(page).first().getByRole("button").click();
+        await configurations(page).nth(1).getByRole("button").click();
         const trial = compare(page).locator(".host-monitor-compared-run").filter({ hasText: "16-03" });
         await expect(trial.locator('[data-part="steady"]')).toHaveText("n/a");
-        await expect(trial.locator('[data-part="said"]')).toHaveText("from the record only");
+        await expect(trial.locator('[data-part="said"]')).toHaveText(
+          "from the record only: no run the Monitor recorded belongs to it; its record names no container, so the same run may also be listed as seen",
+        );
         // The Monitor's own figure leaves them out.
         await compare(page).getByRole("radio", { name: "Mean power" }).click();
         await expect(configurations(page)).toHaveCount(2);
@@ -1190,7 +1196,7 @@ test.describe("the Monitor", () => {
       test("more of them than are answered: a line under the list", async ({ page }) => {
         const answered = exampleMissed();
         runs = (rangeS) => ({ ...answered(rangeS), recordedTruncated: true });
-        await openComparison(page, "Runs compared (3 configurations)");
+        await openComparison(page, "Runs compared (4 configurations)");
         await surface(page).getByRole("button", { name: "Earlier runs (8+)" }).click();
         const note = surface(page).locator(".host-monitor-earlier-note");
         await expect(note).toHaveText("Not every run known from its record only is shown: choose a shorter range.");
@@ -1829,7 +1835,7 @@ test.describe("the Monitor", () => {
       }
     });
 
-    test("a card that reads busy while nothing holds it: a sentence on top, and its tile says it", async ({ page }) => {
+    test("a card that reads busy while no process is listed on it: a sentence on top, and its tile says it", async ({ page }) => {
       const gpus = summary().gpus.map((gpu) => (gpu.index === 1 ? { ...gpu, utilPercent: 100, memoryUsedBytes: 0, powerW: 215 } : gpu));
       cards = { gpus };
       holders = { atMs: Date.now(), list: [] };
@@ -1837,11 +1843,11 @@ test.describe("the Monitor", () => {
       await open(page);
       await figure(page, "gpus.util").click();
       await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("1 thing needs a look");
-      const link = surface(page).getByRole("button", { name: "GPU 1 reads busy, but nothing holds it: 215 W · for 4 min" });
+      const link = surface(page).getByRole("button", { name: "GPU 1 reads busy, but no process is listed on it: 215 W · for 4 min" });
       await expect(link).toBeVisible();
       const lines = surface(page).locator(".host-monitor-tile-holder");
-      await expect(lines).toHaveText(["No process listed", "Busy, nothing holds it", "Free", "Free"]);
-      await expect(lines.nth(1)).toHaveAttribute("title", "This card reads busy and draws 215 W, but nothing holds it.");
+      await expect(lines).toHaveText(["No process listed", "Busy, no process listed", "Free", "Free"]);
+      await expect(lines.nth(1)).toHaveAttribute("title", "This card reads busy and draws 215 W, but no process is listed on it.");
       // It fits its tile: nothing of it is cut.
       expect(await lines.nth(1).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
       await link.click();

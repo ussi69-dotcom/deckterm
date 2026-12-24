@@ -737,17 +737,17 @@ describe("who holds the cards", () => {
     expect(page.all("tile")[2].getAttribute("aria-label")).toContain(", in use, but no process is listed.");
   });
 
-  test("a card that reads busy while nothing holds it: a sentence on top, and its tile says it", async () => {
+  test("a card that reads busy while no process is listed on it: a sentence on top, and its tile says it", async () => {
     const stuck = gpus.map((gpu, index) => (index === 2 ? { ...gpu, utilPercent: 100, memoryUsedBytes: 0, powerW: 215 } : gpu));
     const beganAtS = START_MS / 1000 - 240;
     const unheld = { id: "unheld", kind: "card-unheld", subject: { card: 2 }, beganAtS, endedAtS: null, endedUnseen: false, figure: 231 };
     const own = { gpus: stuck, holders: { atMs: START_MS, list: [] }, watch: { atMs: START_MS, concerns: [unheld] } };
     const page = harness({ summaries: [reply(200, answer(own))] });
     await page.open();
-    expect(page.all("look-item").map(seenText)).toEqual(["GPU 2 reads busy, but nothing holds it: 215 W · for 4 min"]);
-    expect(lines(page)).toEqual(["Free", "Free", "Busy, nothing holds it", "Free"]);
-    expect(page.all("tile-holder")[2].title).toBe("This card reads busy and draws 215 W, but nothing holds it.");
-    expect(page.all("tile")[2].getAttribute("aria-label")).toMatch(/power 215 .*, reads busy, but nothing holds it\./);
+    expect(page.all("look-item").map(seenText)).toEqual(["GPU 2 reads busy, but no process is listed on it: 215 W · for 4 min"]);
+    expect(lines(page)).toEqual(["Free", "Free", "Busy, no process listed", "Free"]);
+    expect(page.all("tile-holder")[2].title).toBe("This card reads busy and draws 215 W, but no process is listed on it.");
+    expect(page.all("tile")[2].getAttribute("aria-label")).toMatch(/power 215 .*, reads busy, but no process is listed on it\./);
   });
 
   test("a refresh keeps the rows and changes only their text", async () => {
@@ -1913,7 +1913,7 @@ describe("runs over time", () => {
     });
     const withMissed = (runs, recorded, overrides = {}) => withRuns((rangeS) => runsReply(rangeS, runs, { recorded, recordedTruncated: false, ...overrides }));
     const cell = (row, name) => row.children.find((el) => el.dataset.part === name);
-    const ONLY = "16-02, from the record only: the Monitor did not watch this run.";
+    const ONLY = "16-02, from the record only: no run the Monitor recorded belongs to it.";
     const note = ({ one }) => (one("earlier-note").hidden ? "" : one("earlier-note").textContent);
 
     test("one more lane, whose stretch leads to the row of the run", async () => {
@@ -1929,6 +1929,25 @@ describe("runs over time", () => {
       expect([toggle(page), listOpen(page)]).toEqual(["Earlier runs (2)", true]);
       expect(lit(rowsOf(page))).toEqual([true, false]);
       expect(page.one("run-text").textContent).toBe(stretch.title);
+    });
+
+    test("its row stays lit with the next answer, and gives way to the pointer, as a seen run's does", async () => {
+      const page = withMissed([ended()], [missed()]);
+      await page.open();
+      // The newest first: the recorded run, then the one that was seen.
+      for (const [stretch, own, other] of [[segments(page, 2)[0], 0, 1], [segments(page, 1)[0], 1, 0]]) {
+        const only = (place) => [0, 1].map((row) => row === place);
+        stretch.focus();
+        await page.click(stretch);
+        expect(lit(rowsOf(page))).toEqual(only(own));
+        await page.advance(15_000);
+        expect(lit(rowsOf(page))).toEqual(only(own));
+        // As when the list scrolls another row under a pointer that rests there.
+        rowsOf(page)[other].fire("mouseenter");
+        expect(lit(rowsOf(page))).toEqual(only(other));
+        rowsOf(page)[other].fire("mouseleave");
+        expect(lit(rowsOf(page))).toEqual(only(own));
+      }
     });
 
     test("the keyboard reaches it from the cards' lanes", async () => {
@@ -1952,7 +1971,7 @@ describe("runs over time", () => {
       const [own, seen] = rowsOf(page);
       expect(["who", "model", "cards", "memory", "busy", "energy"].map((name) => cell(own, name).textContent)).toEqual(["16-02", "n/a", "n/a", "n/a", "n/a", "n/a"]);
       expect(cell(own, "source").textContent).toBe(
-        "From the record only: the Monitor did not watch this run. Its own record: batch-size 16; it counts; tokens per s 1,840.",
+        "From the record only: no run the Monitor recorded belongs to it. Its own record: batch-size 16; it counts; tokens per s 1,840.",
       );
       expect(own.title).toStartWith(ONLY);
       expect([cell(own, "source").hidden, cell(seen, "source").hidden]).toEqual([false, true]);
@@ -1985,7 +2004,7 @@ describe("runs over time", () => {
       await page.click(page.all("compare-name")[0]);
       const [only] = page.all("compared-run");
       expect(["label", "cards", "figure", "steady", "said"].map((name) => cell(only, name).textContent)).toEqual([
-        "16-02", "n/a", "1,840", "n/a", "from the record only",
+        "16-02", "n/a", "1,840", "n/a", "from the record only: no run the Monitor recorded belongs to it",
       ]);
       expect(page.all("compare-sentence").map((el) => el.textContent).join(" ")).toContain("2 of 2 compared runs are known from their records only");
       await page.click(page.all("compared-open")[0]);

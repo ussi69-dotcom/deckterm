@@ -6245,7 +6245,7 @@ body.touch-input-mode .xterm .composition-view.active {
   background: color-mix(in srgb, currentColor 46%, var(--surface-1)) padding-box;
 }
 
-/* A run that nobody saw, known from its record alone: a dashed outline without a filling.
+/* A run known from its record alone: a dashed outline without a filling.
    It leads to its row in the list. */
 .host-monitor-run-segment[data-state="recorded"] {
   background: transparent;

@@ -259,7 +259,7 @@ test.describe("GPU group in the toolbar", () => {
     await expect(sign(page, "#host-gpu-stats")).toBeHidden();
   });
 
-  test("a card that reads busy while nothing holds it is a thing that needs a look like any other", async ({ page }) => {
+  test("a card that reads busy while no process is listed on it is a thing that needs a look like any other", async ({ page }) => {
     const gpus = LIVE.gpus.map((gpu) => (gpu.index === 1 ? { ...gpu, utilPercent: 100, memoryUsedBytes: 0, powerW: 215 } : gpu));
     const concerns = [{ id: "unheld", kind: "card-unheld", subject: { card: 1 }, figure: 231 }];
     answer = { json: { ...LIVE, gpus, watch: { atMs: Date.now(), concerns } } };
