@@ -488,19 +488,6 @@ export function createHealthMonitor({
     }
   };
 
-  /** One run is one read; a check that finds a fault has read all the same. */
-  const counted = async (): Promise<HealthCheck[]> => {
-    const read = countHostRead("self-check");
-    let outcome: "whole" | "failed" = "failed";
-    try {
-      const checks = await run();
-      outcome = "whole";
-      return checks;
-    } finally {
-      read?.end(outcome);
-    }
-  };
-
   return {
     get() {
       const at = now();
@@ -508,7 +495,16 @@ export function createHealthMonitor({
       if (inFlight) return inFlight;
       inFlight = (async () => {
         try {
-          const checks = await counted();
+          // One run is one read for the host monitor; a check that finds a fault has read.
+          const read = countHostRead("self-check");
+          let outcome: "whole" | "failed" = "failed";
+          let checks: HealthCheck[];
+          try {
+            checks = await run();
+            outcome = "whole";
+          } finally {
+            read?.end(outcome);
+          }
           record(checks);
           cached = { status: summarizeHealth(checks), checks, checkedAt: now() };
           return cached;

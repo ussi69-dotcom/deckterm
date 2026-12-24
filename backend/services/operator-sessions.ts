@@ -341,94 +341,90 @@ export async function discoverOperators(
   deps: OperatorDiscoveryDeps,
 ): Promise<OperatorInfo[]> {
   // One round is one read for the host monitor, however many sockets it asks.
-  const read = countHostRead("operators");
-  let outcome: "whole" | "part" | "failed" = "failed";
+  const counted = countHostRead("operators");
+  let found = null as OperatorInfo[] | null;
   try {
-    const found = await lookForOperators(deps);
-    // A row without a folder is a socket that gave no answer.
-    const hasAnswer = found.length === 0 || found.some(({ cwd }) => cwd !== "");
-    if (hasAnswer) outcome = found.some(({ unreadable }) => unreadable) ? "part" : "whole";
-    return found;
-  } finally {
-    read?.end(outcome);
-  }
-}
-
-async function lookForOperators(
-  deps: OperatorDiscoveryDeps,
-): Promise<OperatorInfo[]> {
-  const names = await listOperatorCandidates(deps);
-  if (!names.length) return [];
-  const panes = await Promise.all(
-    names.map(async (name) => ({ name, ...(await probeOperatorPane(deps, name)) })),
-  );
-  // A socket whose server gave no answer this time: not listed, but kept as
-  // an unreadable row so a watcher does not take it for a stopped operator.
-  const unanswered: OperatorInfo[] = panes
-    .filter((entry) => entry.pane === null && entry.unanswered)
-    .map(({ name }) => ({
-      name,
-      cwd: "",
-      agentName: null,
-      agentStatus: null,
-      agentStatusRule: null,
-      agentRulesVersion: null,
-      lastActivityAt: 0,
-      unreadable: true,
-    }));
-  const live = panes.filter(
-    (entry): entry is { name: string; pane: OperatorPane; unanswered: boolean } =>
-      entry.pane !== null,
-  );
-  if (!live.length) return unanswered;
-  const snapshot = await deps.processSnapshot().catch(() => null);
-  const read = await Promise.all(
-    live.map(async ({ name, pane }) => {
-      const tree =
-        snapshot && pane.pid > 0 ? collectProcessTreeArgs(snapshot, pane.pid) : [];
-      const agent = detectOperatorAgent(tree);
-      const info: OperatorInfo = {
+    const names = await listOperatorCandidates(deps);
+    if (!names.length) return (found = []);
+    const panes = await Promise.all(
+      names.map(async (name) => ({ name, ...(await probeOperatorPane(deps, name)) })),
+    );
+    // A socket whose server gave no answer this time: not listed, but kept as
+    // an unreadable row so a watcher does not take it for a stopped operator.
+    const unanswered: OperatorInfo[] = panes
+      .filter((entry) => entry.pane === null && entry.unanswered)
+      .map(({ name }) => ({
         name,
-        cwd: pane.cwd,
-        agentName: agent,
+        cwd: "",
+        agentName: null,
         agentStatus: null,
         agentStatusRule: null,
         agentRulesVersion: null,
-        lastActivityAt: pane.activityAt,
-      };
-      // No process table, or one without the pane's own process (ps failed
-      // or printed nothing): whether an agent runs is unknown, not "none".
-      if (!snapshot || (pane.pid > 0 && !snapshot.argsByPid.has(pane.pid))) {
-        info.unreadable = true;
-      }
-      if (!agent) return info;
-      const capture = await deps.run([
-        deps.config.tmuxBin,
-        "-S",
-        operatorSocketPath(deps.config, name),
-        "capture-pane",
-        "-p",
-        "-t",
-        `=${name}:`,
-      ]);
-      if (!capture.ok) return info;
-      try {
-        const result = deps.evaluate(agent, {
-          screen: capture.stdout,
-          title: pane.title,
-        });
-        if (result.state !== "unknown") {
-          info.agentStatus = result.state;
-          info.agentStatusRule = result.ruleId;
-          info.agentRulesVersion = result.manifestVersion || null;
+        lastActivityAt: 0,
+        unreadable: true,
+      }));
+    const live = panes.filter(
+      (entry): entry is { name: string; pane: OperatorPane; unanswered: boolean } =>
+        entry.pane !== null,
+    );
+    if (!live.length) return (found = unanswered);
+    const snapshot = await deps.processSnapshot().catch(() => null);
+    const read = await Promise.all(
+      live.map(async ({ name, pane }) => {
+        const tree =
+          snapshot && pane.pid > 0 ? collectProcessTreeArgs(snapshot, pane.pid) : [];
+        const agent = detectOperatorAgent(tree);
+        const info: OperatorInfo = {
+          name,
+          cwd: pane.cwd,
+          agentName: agent,
+          agentStatus: null,
+          agentStatusRule: null,
+          agentRulesVersion: null,
+          lastActivityAt: pane.activityAt,
+        };
+        // No process table, or one without the pane's own process (ps failed
+        // or printed nothing): whether an agent runs is unknown, not "none".
+        if (!snapshot || (pane.pid > 0 && !snapshot.argsByPid.has(pane.pid))) {
+          info.unreadable = true;
         }
-      } catch {
-        // Broken rules: no status, the row still shows (as idle).
-      }
-      return info;
-    }),
-  );
-  return [...read, ...unanswered];
+        if (!agent) return info;
+        const capture = await deps.run([
+          deps.config.tmuxBin,
+          "-S",
+          operatorSocketPath(deps.config, name),
+          "capture-pane",
+          "-p",
+          "-t",
+          `=${name}:`,
+        ]);
+        if (!capture.ok) return info;
+        try {
+          const result = deps.evaluate(agent, {
+            screen: capture.stdout,
+            title: pane.title,
+          });
+          if (result.state !== "unknown") {
+            info.agentStatus = result.state;
+            info.agentStatusRule = result.ruleId;
+            info.agentRulesVersion = result.manifestVersion || null;
+          }
+        } catch {
+          // Broken rules: no status, the row still shows (as idle).
+        }
+        return info;
+      }),
+    );
+    return (found = [...read, ...unanswered]);
+  } finally {
+    counted?.end(found ? outcomeOfRound(found) : "failed");
+  }
+}
+
+/** A row without a folder is a socket that gave no answer. */
+function outcomeOfRound(found: OperatorInfo[]): "whole" | "part" | "failed" {
+  if (found.length > 0 && found.every(({ cwd }) => cwd === "")) return "failed";
+  return found.some(({ unreadable }) => unreadable) ? "part" : "whole";
 }
 
 /**

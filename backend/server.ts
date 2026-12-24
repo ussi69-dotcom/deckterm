@@ -201,7 +201,7 @@ import {
   type HostMonitorHealth,
   type HostMonitorMode,
 } from "./services/host-monitor";
-import { createHostReadsLedger } from "./services/host-monitor-reads";
+import { createHostReadsLedger, type HostReadsLedger } from "./services/host-monitor-reads";
 import { countHostRead, setHostReadsLedger } from "./services/host-read-counter";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
 import {
@@ -274,7 +274,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { assertPortAvailable } from "./port-probe";
-import { cpus, freemem, totalmem } from "node:os";
+import { cpus } from "node:os";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   applyAgentAttention,
@@ -1015,6 +1015,38 @@ let activeHostMonitor: HostMonitor | null = null;
 /** Tests of the routes put their own monitor here (null takes it away). */
 export function setHostMonitorForTests(monitor: HostMonitor | null): void {
   activeHostMonitor = monitor;
+}
+
+/**
+ * Makes `hostMonitor` the one of this process and starts it. From then on the
+ * rest of DeckTerm counts its reads in `ledger`, until the stop that this
+ * answers with, or until the start has failed. The stop tells the card reader
+ * to end before it returns; it resolves when the reader has ended, at the
+ * latest after HOST_MONITOR_STOP_WAIT_MS, and never rejects.
+ */
+export function runHostMonitor(
+  hostMonitor: HostMonitor,
+  ledger: HostReadsLedger,
+): () => Promise<void> {
+  // A newer server's monitor in this process keeps its own.
+  const isActive = () => activeHostMonitor === hostMonitor;
+  activeHostMonitor = hostMonitor;
+  void hostMonitor.start().catch((err) => {
+    if (isActive()) setHostReadsLedger(null);
+    logFailure("host-monitor", "the host monitor did not start", err);
+  });
+  setHostReadsLedger(hostMonitor.mode === "off" ? null : ledger);
+  return async () => {
+    if (isActive()) {
+      activeHostMonitor = null;
+      setHostReadsLedger(null);
+    }
+    try {
+      await hostMonitor.stop();
+    } catch (err) {
+      logFailure("host-monitor", "the host monitor did not stop cleanly", err);
+    }
+  };
 }
 
 // Stopping the card reader waits until its process is gone. A process stuck
@@ -4394,60 +4426,64 @@ async function reportStartupTmuxFault(): Promise<void> {
 
 /** Where the toolbar's figures come from. */
 export type ToolbarSources = {
-  /** Busy share since the previous read (not since boot). */
+  os(): Promise<{ totalmem(): number; freemem(): number }>;
+  fs(): Promise<{
+    readFile(path: string, encoding: "utf8"): Promise<string>;
+    statfs(path: string): Promise<{ blocks: number; bfree: number }>;
+  }>;
   cpuUsage(): Promise<number>;
-  totalmem(): number;
-  freemem(): number;
-  meminfo(): Promise<string>;
-  /** The filesystem of "/". */
-  statfs(): Promise<{ blocks: number; bfree: number }>;
 };
 const TOOLBAR_SOURCES: ToolbarSources = {
+  os: () => import("os"),
+  fs: () => import("fs/promises"),
   cpuUsage: () => hostCpuUsage.read(),
-  totalmem,
-  freemem,
-  meminfo: async () => (await import("fs/promises")).readFile("/proc/meminfo", "utf8"),
-  statfs: async () => (await import("fs/promises")).statfs("/"),
 };
 
 /**
  * GET /api/stats: one read of the toolbar's figures, counted for the host
- * monitor. The count says "part" where the memory or the disk gave nothing and
- * the answer has its stand-in. Only a test gives other sources.
+ * monitor. The count says "part" where a figure of the answer is a stand-in or
+ * no number. Only a test gives other sources.
  */
 export async function readToolbarStats(sources: ToolbarSources = TOOLBAR_SOURCES) {
+  const os = await sources.os();
+  const fs = await sources.fs();
+
   const read = countHostRead("toolbar");
   let outcome: "whole" | "part" | "failed" = "failed";
   try {
-    let hasAll = true;
+    let hasStandIn = false;
+    // Busy share since the previous /api/stats read (not since boot).
     const cpuUsage = await sources.cpuUsage();
 
-    const totalMem = sources.totalmem();
-    const freeMem = sources.freemem();
+    const totalMem = os.totalmem();
+    const freeMem = os.freemem();
     let availableMem = freeMem;
     try {
-      const meminfo = await sources.meminfo();
+      const meminfo = await fs.readFile("/proc/meminfo", "utf8");
       const match = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
       if (match) {
         availableMem = parseInt(match[1], 10) * 1024;
+      } else {
+        hasStandIn = true;
       }
     } catch {
       // /proc/meminfo not available, fall back to freeMem
-      hasAll = false;
+      hasStandIn = true;
     }
 
     const memUsage = ((totalMem - availableMem) / totalMem) * 100;
 
     let diskUsage = 0;
     try {
-      const stat = await sources.statfs();
+      const stat = await fs.statfs("/");
       diskUsage = ((stat.blocks - stat.bfree) / stat.blocks) * 100;
     } catch {
       // statfs not available
-      hasAll = false;
+      hasStandIn = true;
     }
 
-    outcome = hasAll ? "whole" : "part";
+    const areNumbers = [cpuUsage, memUsage, diskUsage].every(Number.isFinite);
+    outcome = areNumbers && !hasStandIn ? "whole" : "part";
     return {
       cpu: { usage: Math.round(cpuUsage) },
       memory: {
@@ -12112,7 +12148,7 @@ export async function takeProcessSnapshot(
   }
 }
 
-async function readProcessSnapshot(): Promise<ProcessSnapshot> {
+function readProcessSnapshot(): Promise<ProcessSnapshot> {
   return takeProcessSnapshot(() =>
     Bun.spawn(["ps", "-eo", "pid=,ppid=,args="], {
       stdout: "pipe",
@@ -24151,25 +24187,7 @@ async function startOwnedWebServer(
     runRecords: readFolderSetting(process.env, "DECKTERM_HOST_MONITOR_RUN_RECORDS"),
     stopWaitMs: HOST_MONITOR_STOP_WAIT_MS,
   });
-  activeHostMonitor = hostMonitor;
-  void hostMonitor
-    .start()
-    .catch((err) => logFailure("host-monitor", "the host monitor did not start", err));
-  setHostReadsLedger(hostMonitor.mode === "off" ? null : hostReadsLedger);
-  // Tells the card reader to end before it returns; resolves when the reader has
-  // ended, at the latest after HOST_MONITOR_STOP_WAIT_MS, and never rejects.
-  const stopHostMonitor = async (): Promise<void> => {
-    // A newer server's monitor in this process keeps its own.
-    if (activeHostMonitor === hostMonitor) {
-      activeHostMonitor = null;
-      setHostReadsLedger(null);
-    }
-    try {
-      await hostMonitor.stop();
-    } catch (err) {
-      logFailure("host-monitor", "the host monitor did not stop cleanly", err);
-    }
-  };
+  const stopHostMonitor = runHostMonitor(hostMonitor, hostReadsLedger);
 
   // Deliberate service shutdown (deploy/restart), a graceful stop (audit
   // item R2). Tmux-backed sessions survive the restart (state-dir-scoped
