@@ -1,7 +1,8 @@
 # Host monitor, slice 18, first step: what the Monitor reads (delivery record)
 
 Design: [2026-12-24-host-monitor-reads-design.md](2026-12-24-host-monitor-reads-design.md). This is the first of its two steps:
-the counts, the route, the place in the page and a run's sentence, with the page's switch as the one cause of a pause. The pause
+the counts, the route, the place in the page and a run's sentence, with the page's switch as the one cause of a pause; its last
+section is the counting of what the rest of DeckTerm reads. The pause
 from the host is the second step and is not built.
 
 ## What was built
@@ -81,7 +82,35 @@ the third round.
 - **A long time.** No window of more than a few minutes of real rows was read; the border between minutes and quarters of an hour
   has unit cases only.
 
+## The other parts of DeckTerm, counted
+
+A second part of the first step: what the rest of DeckTerm reads of the server is counted in the same ledger, route and window.
+
+- **Six kinds**: the toolbar's processor, memory and disk figures; the list of all processes; DeckTerm's check of itself; the
+  short programs that ask its own tmux server; the look for operator sessions; git for the list of terminals. Each is counted at
+  the one place where it is made, around what is done anyway.
+- **`backend/services/host-read-counter.ts`** (new): the sites ask here for a count. The server lends the Monitor's ledger to it
+  from the Monitor's start to its stop; without the Monitor nothing is counted. A fault in the counting never reaches a site.
+- **Nothing of a counted site changes.** The order of its steps, what it answers and what it throws are those of before; a review
+  found three places where they were not, and they were put back.
+- **A marker in the rows** says in which minutes the six were counted. For a time from before this, or across a return to an older
+  version, their counts are not known, never 0.
+- **No pause touches them** in this step, and they are never told as paused.
+- **The page**: a fourth table, "Other parts of DeckTerm", a line that says whether alerts for operator sessions are on, and a
+  second sentence in a run's section. With example data these six are told as the real reads they are. A server that does not
+  count them keeps the words of before.
+- **Not counted**: what a person starts by a click, but for its questions to DeckTerm's own tmux server; the server's start;
+  DeckTerm's reads of its own logs and database; the questions that go through the helper where each person has an account of
+  their own.
+
+One review by the second reviewer: 13 findings. Ten were repaired; two were not followed (a question that its caller calls off
+counts as incomplete, by design; a git program whose child keeps its output open hung before this change too, and its count
+then stays open, which is true); one is left for later (the outcome of some git answers can be milder than the truth).
+
+Tests: the counter with and without a ledger; each site with a ledger of the test's own, never with the real programs; the
+window with and without the marker; the page's rows, lines and sentences for a new and an older server; three more browser cases.
+
 ## Left for the second step
 
-The pause from the host (a file that the host sets, a state file, the refusal of the switch while the host pauses), and the reads
-that other parts of DeckTerm make of the server: the place names them in words today and does not count them.
+The pause from the host: a file that the host sets, a state file, the refusal of the switch while the host pauses. It will also
+hold back those reads of DeckTerm's other parts that can be held back without breaking a terminal.

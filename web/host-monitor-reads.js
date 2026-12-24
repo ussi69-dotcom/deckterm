@@ -201,12 +201,12 @@
     {
       kind: "process-list", name: "the list of all processes",
       what: "The list of all processes, by which DeckTerm tells which agent runs in a terminal",
-      often: () => "for the lists of an open page, when an agent says that it is done, and when a session is taken up again",
+      often: () => "for the lists of an open page, when an agent says that it is done, when a session is taken up again, and for alerts when an operator session is found",
     },
     {
       kind: "self-check", name: "its check of itself", per: " per check",
       what: "DeckTerm's check of itself: the free space of its own folder, a trial write, a question to its own terminal server",
-      often: (ms) => `${every(ms)}, and when its health is asked for`,
+      often: (ms) => `${every(ms)}, and when its health is asked for and no check of the last 5 s can answer`,
     },
     {
       // A few of these questions have no limit, and some a shorter one.
@@ -220,9 +220,9 @@
       often: () => "with the lists of an open page",
     },
     {
-      kind: "list-git", name: "git for the list of terminals",
+      kind: "list-git", name: "git for the list of terminals", per: " per program",
       what: "git for the folders in the list of terminals",
-      often: () => "for each folder at most once a minute, while a page asks for the list",
+      often: () => "each folder is looked at once a minute at most, with up to three short programs, while a page asks for the list",
     },
   ];
   const isOther = (kind) => OTHER_KINDS.some((each) => each.kind === kind);
@@ -255,23 +255,26 @@
   // What the rest of DeckTerm reads is real with example data too: where it is counted, that is said.
   const EXAMPLE_BESIDE_OTHERS =
     "These are the turns of the example: the Monitor itself reads nothing of this server. The other parts of DeckTerm, below, are counted as they are.";
-  const EXAMPLE_IN_RUN =
-    "The Monitor's own counts are the turns of the example: it reads nothing of this server. The other parts of DeckTerm are counted as they are.";
+  const EXAMPLE_IN_RUN = "The Monitor's own counts are the turns of the example: it reads nothing of this server.";
+  const OTHERS_ARE_REAL = "The other parts of DeckTerm are counted as they are.";
+  // The server tells no count of them already where a part of the time lacks them.
+  const OTHERS_NOT_KNOWN =
+    "What the other parts of DeckTerm read in this time is not known: for at least a part of it they were not counted.";
   const OTHERS_TITLE = "Other parts of DeckTerm";
   const OTHERS_INTRO = "Read by DeckTerm outside the Monitor. No pause stops these.";
   const ALERTS_ON =
-    "Alerts for operator sessions are on: every 20 seconds the list of all processes is read and operator sessions are looked for, also while no page is open.";
+    "Alerts for operator sessions are on: every 20 seconds DeckTerm looks for operator sessions, also while no page is open, and reads the list of all processes when it finds one.";
   const ALERTS_OFF = "Alerts for operator sessions are off.";
   const NOT_COUNTED_HERE = [
     "Not counted: what a person starts by a click (git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; the start of the server; and DeckTerm's reads of its own logs and database.",
-    "Where each person has an account of their own on the server, the questions to the terminal servers go through a helper and are not counted.",
+    "Where each person has an account of their own on the server, the questions that go through a helper to that person's own terminal server are not counted; those to DeckTerm's shared one are.",
   ];
   // The same for an older server, which counts nothing of the rest of DeckTerm: what that reads
   // of the server and starts by itself.
   const OTHER_READS = [
     "Other parts of DeckTerm read the server too. They are not counted here, and no pause stops them.",
     "For a page that is in view: the processor, memory and disk figures of the toolbar, every 10 seconds.",
-    "For the lists of an open page, also of one that is not in view: the list of all processes, by which DeckTerm tells which agent runs in a terminal. The same list is read when an agent says that it is done, when a session is taken up again, and every 20 seconds where alerts for operator sessions are switched on.",
+    "For the lists of an open page, also of one that is not in view: the list of all processes, by which DeckTerm tells which agent runs in a terminal. The same list is read when an agent says that it is done, when a session is taken up again, and, where alerts for operator sessions are switched on, when the look for them that is made every 20 seconds finds one.",
     "Once a minute, and whenever its health is asked for: DeckTerm's check of itself, with the free space of its own folder.",
     "DeckTerm also starts short programs by itself: questions to its own terminal server for each terminal in which an agent prints, and git for the folders in the list of terminals.",
   ];
@@ -640,14 +643,17 @@
     return failures === 0 ? "None failed." : `${countText(failures)} failed.`;
   }
 
-  // What the rest of DeckTerm read in the same time; "" where nothing of it is known, as from an
-  // older server.
+  // Whether a count of them is known: a server that counts them has none of a time before it did.
+  const knowsOthers = (answer) => OTHER_KINDS.some(({ kind }) => known(readOf(answer, kind)?.times) !== null);
+
+  // What the rest of DeckTerm read in the same time; "" from an older server.
   function othersSentence(answer) {
+    if (!countsOthers(answer)) return "";
+    if (!knowsOthers(answer)) return OTHERS_NOT_KNOWN;
     const counts = OTHER_KINDS.map(({ kind, name }) => {
       const read = readOf(answer, kind);
       return { name, times: known(read?.times), failures: known(read?.failures) };
     });
-    if (counts.every(({ times }) => times === null)) return "";
     const told = counts.map(({ name, times }) => `${name} ${timesText(times)}`);
     const failures = sumOf(answer, OTHER_KINDS, "failures");
     let failed = "None of these failed.";
@@ -843,7 +849,10 @@
     return fact(kind, what, `${timesText(times)}${rateText(times, answer.sampledS)}`, detail.filter(Boolean).join(", "));
   }
 
-  const exampleInRun = (answer) => (countsOthers(answer) ? EXAMPLE_IN_RUN : EXAMPLE_TURNS);
+  function exampleInRun(answer) {
+    if (!countsOthers(answer)) return EXAMPLE_TURNS;
+    return knowsOthers(answer) ? `${EXAMPLE_IN_RUN} ${OTHERS_ARE_REAL}` : EXAMPLE_IN_RUN;
+  }
 
   function countedPart(answer, span, { told, intervalMs, example }, notes) {
     // The example has no card reader that could be started.
@@ -853,7 +862,7 @@
       countsSentence(answer, span),
       failuresSentence(answer),
       others,
-      unknownSentence(answer, intervalMs, others === "" ? "its" : "these"),
+      unknownSentence(answer, intervalMs, knowsOthers(answer) ? "these" : "its"),
       pausesSentence(answer, span, told, answer.fromS * 1000, others === "" ? "it" : "the Monitor"),
       // In the same note, as this is what is quoted.
       example ? exampleInRun(answer) : "",

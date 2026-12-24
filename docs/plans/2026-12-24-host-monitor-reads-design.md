@@ -222,14 +222,14 @@ rows: "Read by DeckTerm outside the Monitor. No pause stops these."
 | Kind | What it reads | How often |
 |---|---|---|
 | `toolbar` | Processor, memory and disk figures for the toolbar | every 10 s for each page that is in view |
-| `process-list` | The list of all processes, by which DeckTerm tells which agent runs in a terminal | for the lists of an open page, when an agent says that it is done, and when a session is taken up again |
-| `self-check` | DeckTerm's check of itself: the free space of its own folder, a trial write, a question to its own terminal server | every 60 s, and when its health is asked for |
+| `process-list` | The list of all processes, by which DeckTerm tells which agent runs in a terminal | for the lists of an open page, when an agent says that it is done, when a session is taken up again, and for alerts when an operator session is found |
+| `self-check` | DeckTerm's check of itself: the free space of its own folder, a trial write, a question to its own terminal server | every 60 s, and when its health is asked for and no check of the last 5 s can answer |
 | `own-tmux` | Questions to DeckTerm's own terminal server, a short program each | for each terminal in which an agent prints, and when a terminal is attached, resized or ended |
 | `operators` | The look for operator sessions | with the lists of an open page |
-| `list-git` | git for the folders in the list of terminals | for each folder at most once a minute, while a page asks for the list |
+| `list-git` | git for the folders in the list of terminals | each folder is looked at once a minute at most, with up to three short programs, while a page asks for the list |
 
-The line below them comes from `operatorAlerts`: "Alerts for operator sessions are on: every 20 seconds the list of all
-processes is read and operator sessions are looked for, also while no page is open.", or "Alerts for operator sessions
+The line below them comes from `operatorAlerts`: "Alerts for operator sessions are on: every 20 seconds DeckTerm
+looks for operator sessions, also while no page is open, and reads the list of all processes when it finds one.", or "Alerts for operator sessions
 are off." A server that does not say it has no such line.
 
 The columns: "What", "How often" (with its limit: "at most 2 s per file", "no limit"), "State", "Last", "Times" ("1,204
@@ -257,11 +257,12 @@ of which it is not known either whether it came into force, "asked for 24 Dec 10
 whether it was in force". **Not counted here**, two sentences: "Not counted: what a person starts by a click (git,
 search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; the start of
 the server; and DeckTerm's reads of its own logs and database." and "Where each
-person has an account of their own on the server, the questions to the terminal servers go through a helper and are not
-counted." With an older server, which counts nothing of the rest of DeckTerm, five sentences instead: that other parts of DeckTerm read the
+person has an account of their own on the server, the questions that go through a helper to that person's own
+terminal server are not counted; those to DeckTerm's shared one are." With an older server, which counts nothing of the rest of DeckTerm, five sentences instead: that other parts of DeckTerm read the
 server too and no pause stops them; the toolbar's processor, memory and disk figures, every 10 seconds for a page that is in
 view; the list of all processes, for the lists of an open page (also one that is not in view), when an agent says that it is
-done, when a session is taken up again, and every 20 seconds where alerts for operator sessions are switched on; DeckTerm's
+done, when a session is taken up again, and, where alerts for operator sessions are switched on, when the look for them that
+is made every 20 seconds finds one; DeckTerm's
 check of itself once a minute, with the free space of its own folder; and the short programs it starts by itself: questions to
 its own terminal server for each terminal in which an agent prints, and git for the folders in the list of terminals.
 
@@ -288,8 +289,9 @@ the last sight of a run, so the time does not end with that sight:
   times, questions to its own terminal server 120 times, looks for operator sessions 0 times, and git for the list of
   terminals 3 times. None of these failed.", or "3 of these failed: the toolbar's figures 1 time, git for the list of
   terminals 2 times." The pauses come after both and are the Monitor's alone, so they name it there: "The Monitor was not
-  paused." Without any known count of the six, and with an older server, there is no second sentence and the rest stays as
-  above.
+  paused." Of a time in which nobody counted the six, also only in a part of it, their facts read "not known" and the second
+  sentence is "What the other parts of DeckTerm read in this time is not known: for at least a part of it they were not
+  counted." With an older server there is no second sentence and the rest stays as above.
 - **Without a read** a kind still tells what there is: its files, "processes 0 times (8 files)", as a read that was given up
   can come back in a later minute, and in the facts its failures, "0 times, 3 failed".
 - **Paused:** "It read nothing of the cards for 12 min 3 s: paused by the host from 10:10:02 to 10:22:05." The time is
@@ -313,7 +315,8 @@ the last sight of a run, so the time does not end with that sight:
   too short: no whole minute lies inside it." · "No whole quarter of an hour lies inside this run, and minutes are kept for 48 hours only." · "Its
   record gives no usable times." The pauses are told all the same, as their times are exact.
 - **Example data:** the note ends with "The Monitor's own counts are the turns of the example: it reads nothing of this
-  server. The other parts of DeckTerm are counted as they are.", with an older server "These are the turns of the example:
+  server. The other parts of DeckTerm are counted as they are.", the last sentence only where a count of them is known; with
+  an older server "These are the turns of the example:
   nothing of this server is read.", and no start of a card reader is told.
 
 **An answer holds only as far as it knows.** Its counts reach to its `toS`, its pauses to the second until which it was
@@ -360,7 +363,7 @@ in `stillOpen`.
 
 | Kind | What one read is | Where it is counted | Failed |
 |---|---|---|---|
-| `toolbar` | one request of `GET /api/stats`: processor, memory, disk | `readToolbarStats`, `backend/server.ts` | no processor figure; without the memory or the disk it is "part" |
+| `toolbar` | one request of `GET /api/stats`: processor, memory, disk | `readToolbarStats`, `backend/server.ts` | no processor figure; where a figure is a stand-in or no number it is "part" |
 | `process-list` | one run of the program that lists all processes | `takeProcessSnapshot`, `backend/server.ts`, for all its callers | not started, an exit code other than 0, or an empty list |
 | `self-check` | one real run of the health checks; an answer that is shared is none | `createHealthMonitor`, `health-checks.ts` | the run broke off; a check that finds a fault has read |
 | `own-tmux` | one program that asks DeckTerm's own tmux server | `tmux-terminal-backend.ts` (two places), `backend/tmux-client-size.ts`, `backend/tmux-version.ts` | not started, or killed; any exit code is an answer |
@@ -368,9 +371,13 @@ in `stillOpen`.
 | `list-git` | one git program for the list of terminals | `runGitCommand`, `backend/telemetry.ts` | not started, killed, or no list of worktrees; "no repository" is an answer |
 
 - **The way to the ledger** is `host-read-counter.ts`: the server puts the Monitor's ledger there when the Monitor starts
-  and takes it back at its stop. Without one nothing is counted. An error of the counting never reaches the place that reads.
+  and takes it back at its stop, or when its start failed. Without one nothing is counted. An error of the counting never reaches the place that reads.
 - **Not counted is not 0.** With every read of `server` a row of the series `reads.deckterm` says that the six were counted
   too. Where a row of a window lacks it, also only in part, as an older version writes none, every figure of the six is null.
+- **Called off is not failed.** A question to tmux that its caller calls off counts as incomplete, not as failed.
+- **A git program whose child keeps its output open** hangs as it did before, and its count stays open for as long.
+- **The outcome of a git answer can be milder than the truth**: a fault that git tells like "no repository", or an empty
+  list without an error, counts as an answer.
 - **Pace and limit.** Only `self-check` has a pace, 60 seconds; a page or a script that asks for the health can add runs.
   The others are made for pages, events and timers: `everyMs` is null. Limits: 2 s per check, 5 s for most questions to tmux,
   2 s per question to an operator's, 3 s for git, and none for the toolbar and the list of processes.
