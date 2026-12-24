@@ -80,9 +80,10 @@ const realResolvePolicy = realEligibility.resolveEligibilityPolicy;
 const standInAccounts = new Map<string, { uid: number; gid: number }>();
 mock.module("./services/os-mapping-eligibility", () => ({
   ...realEligibility,
-  gatherOsAccountFacts: (username: string, protectedPaths: string[]) => {
+  gatherOsAccountFacts: (...args: Parameters<typeof realGatherFacts>) => {
+    const [username] = args;
     const account = standInAccounts.get(username);
-    if (!account) return realGatherFacts(username, protectedPaths);
+    if (!account) return realGatherFacts(...args);
     const policy = realResolvePolicy(process.env);
     return {
       exists: true,
@@ -379,7 +380,8 @@ type Lookups =
   | "groups fail"
   | "required group fails"
   | "account gone"
-  | "account gone, group fails";
+  | "account gone, group fails"
+  | "account changed, groups fail";
 
 const LOOKUP_UID = 61300;
 const LOOKUP_GROUP = 61399;
@@ -401,11 +403,11 @@ function setLookups(mode: Lookups | null, home = "/nonexistent-dk-un-home"): voi
       ? "exit 3"
       : mode.startsWith("account gone")
         ? "exit 2"
-        : `echo "$2:x:${LOOKUP_UID}:${LOOKUP_UID}::${home}:/bin/bash"`;
+        : `echo "$2:x:${mode.startsWith("account changed") ? LOOKUP_UID + 1 : LOOKUP_UID}:${LOOKUP_UID}::${home}:/bin/bash"`;
   const group = mode.endsWith("group fails") ? "exit 1" : `echo "$2:x:${LOOKUP_GROUP}:"`;
   const programs = {
     getent: `case "$1:$2" in passwd:*) ${passwd};; group:deckterm-users) ${group};; *) exit 2;; esac`,
-    id: mode === "groups fail" ? "exit 1" : `echo "${LOOKUP_UID} ${LOOKUP_GROUP}"`,
+    id: mode.endsWith("groups fail") ? "exit 1" : `echo "${LOOKUP_UID} ${LOOKUP_GROUP}"`,
   };
   for (const [name, script] of Object.entries(programs)) {
     writeFileSync(join(lookupDir, name), `#!/bin/sh\n${script}\n`);
@@ -553,11 +555,15 @@ test("an account that could not be checked: a new terminal is refused, the runni
   }
 });
 
-test("an account the lookup says is not there still suspends the link and ends the sessions, also when the group lookup fails", async () => {
+test("an account the lookup says is not there or changed still suspends the link and ends the sessions, also when a group lookup fails", async () => {
   process.env.DECKTERM_OS_ISOLATION = "1";
   killOutcome = async () => 0;
   try {
-    for (const [i, mode] of (["account gone", "account gone, group fails"] as const).entries()) {
+    for (const [i, mode] of ([
+      "account gone",
+      "account gone, group fails",
+      "account changed, groups fail",
+    ] as const).entries()) {
       killCalls.length = 0;
       const vera = member(`vera${i}-sub`);
       linkToLookupAccount(vera, `dk-un-vera${i}`);

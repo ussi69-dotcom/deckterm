@@ -2589,27 +2589,36 @@ function readAdoptionBinding(db: Database, terminalId: string): AdoptionBinding 
 
 /** The live account probe resolveExecutionContext runs before every spawn:
  *  the same facts, the same protected paths and the same policy. Null when
- *  the account could not be checked: the rows of its person are then
- *  "unknown", so nothing is suspended or ended because a lookup failed. */
-function probeAdoptionAccount(osUsername: string): AdoptionAccount | null {
+ *  the account's facts could not be gathered; without a policy when only the
+ *  group lookups behind it failed. The rows of the person are then "unknown"
+ *  unless the facts alone show the account as gone or changed, so nothing is
+ *  suspended or ended because a lookup failed. */
+function probeAdoptionAccount(
+  mapping: NonNullable<AdoptionMapping>,
+): AdoptionAccount | null {
   const stateDir =
     process.env.DECKTERM_STATE_DIR ||
     `${process.env.HOME || "/home/deploy"}/.deckterm`;
-  try {
-    return {
-      facts: gatherOsAccountFacts(
-        osUsername,
-        osMappingProtectedPathsFor(stateDir),
-      ),
-      policy: resolveEligibilityPolicy(process.env),
-    };
-  } catch (err) {
-    if (!(err instanceof OsAccountUncheckedError)) throw err;
-    console.warn(
-      `[reconciliation] isolation: a person's Unix account could not be checked (${err.message})`,
-    );
-    return null;
-  }
+  const orNull = <T>(lookup: () => T): T | null => {
+    try {
+      return lookup();
+    } catch (err) {
+      if (!(err instanceof OsAccountUncheckedError)) throw err;
+      console.warn(
+        `[reconciliation] isolation: a lookup for a person's Unix account failed (${err.message})`,
+      );
+      return null;
+    }
+  };
+  const facts = orNull(() =>
+    gatherOsAccountFacts(
+      mapping.osUsername,
+      osMappingProtectedPathsFor(stateDir),
+      { uid: mapping.osUid, gid: mapping.osGid },
+    ),
+  );
+  if (!facts) return null;
+  return { facts, policy: orNull(() => resolveEligibilityPolicy(process.env)) };
 }
 
 /**
@@ -2680,7 +2689,7 @@ function judgeIsolatedRowsLocally(
         mapping,
         account:
           user && !user.disabled && mapping?.status === "active"
-            ? probeAdoptionAccount(mapping.osUsername)
+            ? probeAdoptionAccount(mapping)
             : null,
       };
       people.set(userId, found);

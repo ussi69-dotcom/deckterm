@@ -78,11 +78,12 @@ export type AdoptionBinding = {
 } | null;
 
 /** The live account probe, the same one resolveExecutionContext runs before
- *  every spawn. A probe that could not be made has no value of this type: the
- *  caller passes null, never facts that read as a missing account. */
+ *  every spawn. An account whose facts could not be gathered has no value of
+ *  this type: the caller passes null, never facts that read as a missing
+ *  account. `policy` is null when only the group lookups behind it failed. */
 export type AdoptionAccount = {
   facts: OsAccountFacts;
-  policy: EligibilityPolicy;
+  policy: EligibilityPolicy | null;
 };
 
 /** The broker's verify-server answer for the mapping's uid; null when there
@@ -210,8 +211,8 @@ function end(
 /**
  * The checks that need no broker: A1 to A5 and the binding (A2, and the
  * parts of A4 and A8 the binding records). Returns an "end", an "unknown"
- * (only when an active mapping comes without an account probe, because the
- * account could not be checked), or
+ * (only when the account of an active mapping could not be checked: no facts,
+ * or facts that match the mapping but no policy), or
  * "verify" with the account whose server facts decide the rest.
  *
  * Precedence: a row that is not brokered is ended as such whoever it names;
@@ -256,7 +257,9 @@ export function decideBeforeServer(input: {
   // A5: the same probe and policy as before every spawn. Drift or lost
   // eligibility suspends the mapping (with the resolver's own reasons) and
   // revokes. An account that could not be checked is neither: the row is left
-  // as it is and judged again later.
+  // as it is and judged again later. As in the resolver, the account is
+  // compared before the policy is needed, so a failed group lookup never hides
+  // an account that is gone or changed.
   if (!account) return { kind: "unknown", detail: "account_not_checked" };
   const facts = account.facts;
   if (
@@ -268,6 +271,7 @@ export function decideBeforeServer(input: {
       suspendReason: "os_mapping_drift",
     });
   }
+  if (!account.policy) return { kind: "unknown", detail: "account_not_checked" };
   const eligibility = evaluateOsAccountEligibility(facts, account.policy);
   if (!eligibility.ok) {
     return end("isolation_reconcile_drift", "account_ineligible", "revoke", {

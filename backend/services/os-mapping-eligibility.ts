@@ -342,10 +342,16 @@ function accountCanWritePath(
  * /etc/deckterm, sudoers drop-in). Returns `exists:false` facts (which the matrix rejects) if
  * the account is not there, and throws OsAccountUncheckedError when the account or its groups
  * could not be checked.
+ *
+ * `linked` is the uid and gid a person's link records. When the passwd entry already differs
+ * from them, the account has changed whatever its groups are, so they are not looked up and a
+ * failure there cannot hide the change. Those facts name the primary group only and count as
+ * able to write protected paths, so they never pass as eligible.
  */
 export function gatherOsAccountFacts(
   username: string,
   protectedPaths: string[],
+  linked?: { uid: number; gid: number },
 ): OsAccountFacts {
   const pw = getentPasswd(username);
   if (!pw) {
@@ -357,6 +363,18 @@ export function gatherOsAccountFacts(
       loginShell: "",
       home: "",
       groupGids: [],
+      canWriteProtectedPath: true,
+    };
+  }
+  if (linked && (pw.uid !== linked.uid || pw.gid !== linked.gid)) {
+    return {
+      exists: true,
+      username,
+      uid: pw.uid,
+      gid: pw.gid,
+      loginShell: pw.shell,
+      home: pw.home,
+      groupGids: [pw.gid],
       canWriteProtectedPath: true,
     };
   }

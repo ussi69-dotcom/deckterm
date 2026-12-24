@@ -280,7 +280,10 @@ export function resolveExecutionContext(
   const resolvePolicy = deps.resolvePolicy ?? resolveEligibilityPolicy;
   let facts: ReturnType<typeof gatherOsAccountFacts>;
   try {
-    facts = gatherFacts(mapping.osUsername, protectedPaths(env));
+    facts = gatherFacts(mapping.osUsername, protectedPaths(env), {
+      uid: mapping.osUid,
+      gid: mapping.osGid,
+    });
   } catch (err) {
     return denyUncheckedAccount(err);
   }

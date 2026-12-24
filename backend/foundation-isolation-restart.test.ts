@@ -130,12 +130,20 @@ const standInAccounts = new Map<string, { uid: number; gid: number }>();
 // Accounts whose lookup ends with an error: the real probe runs for them with
 // a stand-in `getent` that exits 3.
 const failingLookups = new Set<string>();
-function withFailingGetent<T>(lookup: () => T): T {
+// Accounts whose lookups are answered by these shell script bodies, through
+// the real probe. `policyFails`: the group lookups that follow end with an
+// error too.
+const scriptedLookups = new Map<string, { getent: string; id: string; policyFails: boolean }>();
+let nextPolicyFails = false;
+const withFailingGetent = <T>(lookup: () => T): T => withPrograms({ getent: "exit 3" }, lookup);
+function withPrograms<T>(programs: Record<string, string>, lookup: () => T): T {
   const dir = mkdtempSync(join(tmpdir(), "dk-lookup-"));
   const before = process.env.PATH;
   try {
-    writeFileSync(join(dir, "getent"), "#!/bin/sh\nexit 3\n");
-    chmodSync(join(dir, "getent"), 0o755);
+    for (const [name, script] of Object.entries(programs)) {
+      writeFileSync(join(dir, name), `#!/bin/sh\n${script}\n`);
+      chmodSync(join(dir, name), 0o755);
+    }
     process.env.PATH = `${dir}:${before}`;
     return lookup();
   } finally {
@@ -145,12 +153,27 @@ function withFailingGetent<T>(lookup: () => T): T {
 }
 mock.module("./services/os-mapping-eligibility", () => ({
   ...realEligibility,
-  gatherOsAccountFacts: (username: string, protectedPaths: string[]) => {
+  resolveEligibilityPolicy: (...args: Parameters<typeof realResolvePolicy>) => {
+    const fails = nextPolicyFails;
+    nextPolicyFails = false;
+    return fails
+      ? withFailingGetent(() => realResolvePolicy(...args))
+      : realResolvePolicy(...args);
+  },
+  gatherOsAccountFacts: (...args: Parameters<typeof realGatherFacts>) => {
+    const [username] = args;
     if (failingLookups.has(username)) {
-      return withFailingGetent(() => realGatherFacts(username, protectedPaths));
+      return withFailingGetent(() => realGatherFacts(...args));
+    }
+    const scripted = scriptedLookups.get(username);
+    if (scripted) {
+      nextPolicyFails = scripted.policyFails;
+      return withPrograms({ getent: scripted.getent, id: scripted.id }, () =>
+        realGatherFacts(...args),
+      );
     }
     const account = standInAccounts.get(username);
-    if (!account) return realGatherFacts(username, protectedPaths);
+    if (!account) return realGatherFacts(...args);
     const policy = realResolvePolicy(process.env);
     return {
       exists: true,
@@ -859,6 +882,37 @@ describe("one account that never answers does not hold back the others (review P
     expect(auditRows("rs-stuck-1")).toEqual([]);
     expect(status("rs-dis-1")).toBe("ended");
   });
+});
+
+describe("an account the lookup shows as gone or changed while a group lookup fails", () => {
+  for (const [label, name, uid, lookups] of [
+    ["gone, and the required group cannot be looked up", "pam", 62013, { getent: "exit 2", id: "exit 1", policyFails: true }],
+    ["changed, and its own groups cannot be looked up", "quin", 62014, { getent: 'echo "$2:x:62998:62014::/home/$2:/bin/bash"', id: "exit 1", policyFails: false }],
+  ] as const) {
+    test(`${label}: the row is ended and the link suspended at start-up`, async () => {
+      process.env.DECKTERM_OS_ISOLATION = "1";
+      db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
+      const userId = person(name, uid);
+      const id = `rs-${name}-1`;
+      row(id, userId, uid);
+      bind(id, userId, name, uid, NOW - 100);
+      scriptedLookups.set(`dk-rs-${name}`, lookups);
+      try {
+        await reconcileSessionsOnStartup(db);
+      } finally {
+        scriptedLookups.delete(`dk-rs-${name}`);
+        nextPolicyFails = false;
+      }
+      expect(
+        db
+          .query("SELECT status, suspend_reason FROM user_os_mappings WHERE user_id = ?")
+          .get(userId),
+      ).toEqual({ status: "suspended", suspend_reason: "os_mapping_drift" });
+      expect(status(id)).toBe("ended");
+      expect(auditRows(id)).toEqual([["terminal.revoked", "allow", "isolation_reconcile_drift"]]);
+      expect(killCalls).toContainEqual({ tmuxServerUid: uid });
+    }, SLOW_MACHINE_TIMEOUT_MS);
+  }
 });
 
 describe("two paths that prove the stop of the same row's unit end the row once (re-check of the review)", () => {
