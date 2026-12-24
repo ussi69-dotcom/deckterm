@@ -10077,7 +10077,11 @@ async function endRefusedTmuxRowIfGone(
 /** Under per-user isolation: takes down every live terminal owned by `userId`.
  * Its row is ended by endRecordedBrokeredSessionsFor, only after its stop is
  * proven. */
-async function killOwnedTerminalsFor(userId: string, reason: string): Promise<void> {
+async function killOwnedTerminalsFor(
+  state: FoundationState,
+  userId: string,
+  reason: string,
+): Promise<void> {
   const owned = [...terminals.values()].filter(
     (term) => term.ownerId === userId,
   );
@@ -10085,7 +10089,21 @@ async function killOwnedTerminalsFor(userId: string, reason: string): Promise<vo
   // that exits by itself while an earlier one is being torn down does not end
   // its row before the stop of the person's processes is proven.
   for (const term of owned) rowsKeptForRevocation.add(term.id);
+  // Each stop below may take long: no page of the person waits for it.
+  closePagesOf(state, userId, reason);
   for (const term of owned) await killSingleTerminal(term, reason);
+}
+
+/** Closes every page on a terminal the person owns, and every page they have
+ *  open on somebody else's. Stops nothing. */
+function closePagesOf(state: FoundationState, userId: string, reason: string): void {
+  for (const term of terminals.values()) {
+    if (term.ownerId !== userId) continue;
+    closeSocketsOfRevoked(term, reason);
+    // The end of the session writes the row of their own terminal.
+    terminalSockets.get(term.id)?.clear();
+  }
+  closeAllSocketsFor(state, userId, reason);
 }
 
 /** Closes every live socket authenticated as `userId`, regardless of who owns
@@ -10108,6 +10126,8 @@ function closeAllSocketsFor(
       } catch {
         // ignore
       }
+      // A second look must not find it again and write a second row.
+      sockets.delete(ws);
       try {
         writeAuditEvent(state.db, {
           actorUserId: userId,
@@ -10264,6 +10284,10 @@ async function revokeUserSessionsUnderLock(
   // mapping's recorded uid, read before anything changes here. A caller that
   // changes or removes the mapping row passes the uid it read before that.
   const isolation = isOsIsolationEnabled(process.env);
+  // Access ends first: not even the wait for the account's lock or for a create
+  // in flight keeps a page open. (Without isolation nothing is waited for
+  // before that, see endRecordedSharedSessionsFor.)
+  if (isolation) closePagesOf(state, userId, reason);
   const firstUid = isolation
     ? (opts.osUid ?? getOsMapping(state.db, userId)?.osUid ?? null)
     : null;
@@ -10330,9 +10354,9 @@ async function revokeUserSessions(
   }
   let stops: RevocationStops;
   if (isolation) {
-    await killOwnedTerminalsFor(userId, reason);
+    await killOwnedTerminalsFor(state, userId, reason);
     closeAllSocketsFor(state, userId, reason);
-    await killOwnedTerminalsFor(userId, reason);
+    await killOwnedTerminalsFor(state, userId, reason);
     closeAllSocketsFor(state, userId, reason);
     stops = await endRecordedBrokeredSessionsFor(
       state,

@@ -1966,6 +1966,54 @@ describe("with the web server started", () => {
     ws.close();
   }, 15_000);
 
+  test("a person whose access is taken away loses every open page before the first stop is answered, and the rows still end only on proof", async () => {
+    const first = await openSession("yuki", 63080);
+    const second = await openSession("yuki", 63080, { userId: first.userId, n: 2 });
+    const sockets = [
+      await openSocket(first.id, "yuki-sub"),
+      await openSocket(second.id, "yuki-sub"),
+    ];
+    const typed: string[] = [];
+    const write = spyOn(second.attach.terminal!, "write").mockImplementation(((data: unknown) => {
+      typed.push(typeof data === "string" ? data : new TextDecoder().decode(data as Uint8Array));
+      return 0;
+    }) as never);
+    const type = (text: string) =>
+      sockets[1].ws.send(JSON.stringify({ type: "input", data: text }));
+    type("before");
+    expect(await until(() => typed.includes("before"))).toBe(true);
+
+    // The stop of the first terminal's session does not come back yet.
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(first.id),
+    );
+    const revocation = setDisabledByOwner(first.userId, true);
+    try {
+      expect(await until(() => held.waiting.length === 1)).toBe(true);
+      expect(
+        await until(() => sockets.every(({ ws }) => ws.readyState === WebSocket.CLOSED), 2000),
+      ).toBe(true);
+      type("after");
+      await expect(openSocket(second.id, "yuki-sub")).rejects.toThrow("socket refused");
+      await Bun.sleep(100);
+      expect(typed.join("")).not.toContain("after");
+      // Its session has not been stopped yet, and no row has ended.
+      expect(killsOf(second.id)).toEqual([]);
+      expect(second.attach.exited).toBe(false);
+      expect([status(first.id), status(second.id)]).toEqual(["active", "active"]);
+    } finally {
+      for (const release of held.waiting.splice(0)) release();
+      await revocation;
+      write.mockRestore();
+    }
+    for (const { id } of [first, second]) {
+      expect(killsOf(id)).toHaveLength(1);
+      expect(status(id)).toBe("ended");
+      const revoked = auditRows(id).filter(([action]) => action === "terminal.revoked");
+      expect(revoked).toEqual([["terminal.revoked", "allow", "user_disabled"]]);
+    }
+  }, 15_000);
+
   test("a page that reconnects gets the screen of the person's own tmux server, at that window's size, also when the resize is refused", async () => {
     const wanda = await openSession("wanda", 63021);
     const name = sessionName(wanda.id);
