@@ -9,9 +9,11 @@ import {
   createInvitedUser,
   createOsMapping,
   getOsMappingVersion,
+  getTerminalSession,
   initializeFoundationState,
   recordBrokeredSessionBinding,
   recordTerminalSession,
+  scheduleTerminalSessionTermination,
   setUserDisabled,
 } from "./services/foundation-state";
 import { buildTmuxSessionName } from "./tmux-session-names";
@@ -1009,6 +1011,73 @@ describe("ending a brokered session", () => {
     ]);
     expect(sharedAsked(lost)).toEqual([]);
     expect(status(paul.id)).toBe("active");
+  }, 15_000);
+
+  test("another person gets on a session that has no terminal here exactly the refusals of that person's open terminal, and neither the row nor its deadline changes", async () => {
+    const sara = await openSession("sara", 63036);
+    const lost = lostSession(sara, "sara", 1);
+    createInvitedUser(db, {
+      provider: "cloudflare_access",
+      issuer: TEAM,
+      subject: "theo-sub",
+      role: "member",
+    });
+    const deadline = new Date(Date.now() + 3_600_000);
+    for (const id of [sara.id, lost]) scheduleTerminalSessionTermination(db, id, deadline);
+    for (const [who, method, path] of [
+      ["theo-sub", "DELETE", ""],
+      ["theo-sub", "POST", "/close-later"],
+      ["theo-sub", "DELETE", "/close-later"],
+      // An administrator may end the session, but not schedule or cancel.
+      [ownerSub, "POST", "/close-later"],
+      [ownerSub, "DELETE", "/close-later"],
+    ] as const) {
+      const open = await ask(who, method, `/api/terminals/${sara.id}${path}`);
+      const row = await ask(who, method, `/api/terminals/${lost}${path}`);
+      expect([who, method, path, row]).toEqual([who, method, path, open]);
+      expect([row.status, row.body.reason]).toEqual([403, "foreign_person_terminal"]);
+    }
+    expect(auditRows(lost)).toEqual(auditRows(sara.id).slice(1));
+    for (const id of [sara.id, lost]) {
+      expect(getTerminalSession(db, id)).toMatchObject({
+        status: "active",
+        terminationScheduledAt: deadline.toISOString(),
+      });
+      expect(killsOf(id)).toEqual([]);
+    }
+    expect(attachSpawnsOf(lost)).toEqual([]);
+  }, 15_000);
+
+  test("the closed-tab timer ends a session that has no terminal here on its person's own server, and leaves a row that a revocation keeps", async () => {
+    const ursa = await openSession("ursa", 63037);
+    const lost = lostSession(ursa, "ursa", 1);
+    expect((await ask("ursa-sub", "POST", `/api/terminals/${lost}/close-later`)).status).toBe(200);
+    const { reapScheduledTerminalClosures } = await import("./server");
+    const due = Date.now() + 16 * 60_000;
+    killRefused.add(sessionName(lost));
+    await reapScheduledTerminalClosures(due);
+    expect(status(lost)).toBe("active");
+    expect(killsOf(lost).map((call) => call.uid)).toEqual([63037]);
+    expect(auditData(lost, "change_failed")).toEqual([
+      { by: "close-later", detail: "still_running" },
+    ]);
+    // The person ends it at once; the timer's pause does not hold them back.
+    killRefused.delete(sessionName(lost));
+    expect((await ask("ursa-sub", "DELETE", `/api/terminals/${lost}`)).status).toBe(200);
+    expect(status(lost)).toBe("ended");
+
+    // Disabled, and the stop of the person's programs failed: the row waits
+    // for a stop that is proven, whatever that person's tmux server answers.
+    scheduleTerminalSessionTermination(db, ursa.id, new Date());
+    killAnswers.set(scopeKey(63037), 71);
+    await setDisabledByOwner(ursa.userId, true);
+    const asked = killsOf(ursa.id).length;
+    await reapScheduledTerminalClosures(due);
+    expect(status(ursa.id)).toBe("active");
+    expect(killsOf(ursa.id)).toHaveLength(asked);
+    killAnswers.delete(scopeKey(63037));
+    await setDisabledByOwner(ursa.userId, true);
+    expect(status(ursa.id)).toBe("ended");
   }, 15_000);
 
   test("a session whose account is not the person's linked one now is not ended and nobody is asked", async () => {

@@ -359,6 +359,7 @@ import {
   type SessionStopFailure,
   type SessionStopLimits,
   type SessionStopTarget,
+  StopRetryPacing,
 } from "./services/session-stop";
 import {
   ADOPTED_REASON,
@@ -481,11 +482,12 @@ import {
   listResumableEndedSessionsForActor,
   listTerminalSessionsForActor,
   listActiveLinkedViewIds,
+  listSessionIdsDueToClose,
   listWildcardGrantPrincipals,
   clearAgentSession,
   clearAgentSessionOf,
   listCodexAgentRowsInFolder,
-  markTerminalSessionEnded,
+  markTerminalSessionEnded as writeTerminalSessionEnded,
   markUserReviewed,
   recordAgentSession,
   recordTerminalSession,
@@ -9237,11 +9239,17 @@ const LONGEST_STOP_MS =
 
 /** `limits`: of one stop. `waitAheadMs`: how long an end waits for what has to
  *  finish before it (a restore of the session, another end of the same tmux
- *  session), all together: one stop at its longest. */
-type SessionEndSeams = { limits: Partial<SessionStopLimits>; waitAheadMs: number };
+ *  session), all together: one stop at its longest. `now`: the clock that
+ *  paces the automatic ends that failed. */
+type SessionEndSeams = {
+  limits: Partial<SessionStopLimits>;
+  waitAheadMs: number;
+  now: () => number;
+};
 const SESSION_END_DEFAULTS: SessionEndSeams = {
   limits: {},
   waitAheadMs: LONGEST_STOP_MS,
+  now: Date.now,
 };
 let sessionEndSeams = SESSION_END_DEFAULTS;
 /** For tests: short limits, so that no test waits for a real one. Without an
@@ -9556,6 +9564,97 @@ function recordFailedTerminalEnd(
   } catch (err) {
     logFailure("sessions", `audit write failed for ${id}`, err);
   }
+}
+
+// --- Ends nobody asks for at that moment: the timers ------------------------
+//
+// A failed one is tried again by itself: after 1 minute, 5 minutes, then every
+// 15 (StopRetryPacing), for as long as the timer's own condition holds. An End
+// that a person asks for is never held back by this and never counted in it.
+
+const stopRetries = new StopRetryPacing(() => sessionEndSeams.now());
+/** Per terminal whose automatic end failed: whether that end is still wanted
+ *  (a tab that was opened again, or a terminal in use, is not ended). */
+const failedAutomaticEnds = new Map<string, () => boolean>();
+
+/** Every row this server ends goes through here, so the failed tries of a
+ *  terminal are forgotten whoever ended it, also when its shell exits. */
+function markTerminalSessionEnded(db: Database, id: string) {
+  writeTerminalSessionEnded(db, id);
+  stopRetries.succeeded(id);
+  failedAutomaticEnds.delete(id);
+}
+
+/** The session list's `endFailed`: DeckTerm could not end this session yet and
+ *  tries again. */
+function automaticEndIsRetried(id: string): boolean {
+  return failedAutomaticEnds.get(id)?.() ?? false;
+}
+
+type AutomaticEnd = {
+  id: string;
+  /** The timer, as its log lines and the audit row name it. */
+  by: "close-later" | "cleanup" | "reaper";
+  /** The timer's own condition, asked again right before the stop. */
+  wanted: () => boolean;
+  options?: Omit<TerminalEndOptions, "mayStop">;
+  onEnded: () => void;
+  logFailed: (detail: string, error: unknown) => void;
+};
+
+/** All timers together end this many sessions at once, so one that does not
+ *  stop holds up nobody else's. */
+const AUTOMATIC_ENDS_AT_ONCE = 4;
+let automaticEndsRunning = 0;
+const automaticEndsWaiting: Array<() => void> = [];
+/** Running or waiting for a place: a later run of a timer skips them. */
+const automaticEndsTaken = new Set<string>();
+
+async function runAutomaticEnd(end: AutomaticEnd): Promise<void> {
+  const { id } = end;
+  if (automaticEndsTaken.has(id) || terminalEnds.has(id)) return;
+  if (!stopRetries.mayTry(id, "automatic")) return;
+  automaticEndsTaken.add(id);
+  if (automaticEndsRunning < AUTOMATIC_ENDS_AT_ONCE) automaticEndsRunning++;
+  // Whoever leaves hands over its place.
+  else await new Promise<void>((resolve) => automaticEndsWaiting.push(resolve));
+  try {
+    // Somebody ends it at this moment: theirs is not this timer's try.
+    if (shutdownInProgress || terminalEnds.has(id)) return;
+    // A row that a revocation keeps is ended by that revocation, once the stop
+    // of all the person's programs is proven, and not on the word of a tmux
+    // server the person controls.
+    const wanted = () => !rowsKeptForRevocation.has(id) && end.wanted();
+    const result = await endTerminalSession(id, { ...end.options, mayStop: wanted });
+    if (result.ok) {
+      end.onEnded();
+      return;
+    }
+    if (result.reason === "not_wanted") return;
+    const { db } = await getFoundationState();
+    const row = getTerminalSession(db, id);
+    // It exited by itself meanwhile.
+    if (row?.status !== "active") return;
+    const detail =
+      result.reason === "session_stop_failed" ? result.detail : result.reason;
+    const { failures, log } = stopRetries.failed(id);
+    failedAutomaticEnds.set(id, wanted);
+    if (log) end.logFailed(detail, result.error);
+    if (failures === 1) {
+      recordFailedTerminalEnd(db, id, row.actorUserId, { by: end.by, detail });
+    }
+  } catch (err) {
+    end.logFailed("unknown", err);
+  } finally {
+    automaticEndsTaken.delete(id);
+    const next = automaticEndsWaiting.shift();
+    if (next) next();
+    else automaticEndsRunning--;
+  }
+}
+
+function openSocketCount(id: string): number {
+  return terminalSockets.get(id)?.size ?? 0;
 }
 
 const SESSION_STOP_FAILED_SENTENCE =
@@ -16025,6 +16124,7 @@ export function createWebApp(
 
           return {
             ...(stale ? { stale: true } : {}),
+            ...(automaticEndIsRetried(restoredTerm.id) ? { endFailed: true } : {}),
             ...serializeTerminal(restoredTerm, requestingClientId),
             needsYou: terminalNeedsYou(state, restoredTerm, ownerId),
             ...(await getTerminalTelemetry(
@@ -16050,6 +16150,7 @@ export function createWebApp(
         });
         return {
           ...(stale ? { stale: true } : {}),
+          ...(automaticEndIsRetried(recordedSession.id) ? { endFailed: true } : {}),
           ...serialized,
           ...(await getTerminalTelemetry(
             {
@@ -16094,6 +16195,7 @@ export function createWebApp(
           }
           return {
             ...(stale ? { stale: true } : {}),
+            ...(automaticEndIsRetried(t.id) ? { endFailed: true } : {}),
             ...serializeTerminal(t, requestingClientId),
             needsYou: terminalNeedsYou(state, t, ownerId),
             ...(await getTerminalTelemetry(
@@ -16609,11 +16711,14 @@ export function createWebApp(
   });
 
   // Closing a browser tab first schedules termination instead of immediately
-  // killing the session. Reattaching within the grace window cancels it.
+  // killing the session. Reattaching within the grace window cancels it. The
+  // deadline is kept in the row, so both routes work as well on an active
+  // session that no terminal of this process is attached to.
   app.post("/api/terminals/:id/close-later", async (c) => {
     const actor = getCurrentActor(c);
     const id = c.req.param("id");
-    const term = terminals.get(id);
+    const state = await getFoundationState();
+    const term = openOrActiveTerminal(state, id);
     if (!term) return c.json({ error: "Terminal not found" }, 404);
     if (
       crossesE2ERunNamespaceForRequest({
@@ -16634,13 +16739,17 @@ export function createWebApp(
       return c.json(foundationGateJson(access), access.status);
     }
 
-    const state = await getFoundationState();
+    // It may have ended, or have got a terminal, while access was checked.
+    const open = terminals.get(id);
+    if (!openOrActiveTerminal(state, id)) {
+      return c.json({ error: "Terminal not found" }, 404);
+    }
     ensureTerminalSessionRecorded(state, term);
     const requestingClientId =
       c.req.header("x-deckterm-client-id")?.trim() || null;
-    if (getTerminalSocketStats(term, requestingClientId).hasForeignConnection) {
+    if (open && getTerminalSocketStats(open, requestingClientId).hasForeignConnection) {
       cancelTerminalSessionTermination(state.db, id);
-      term.terminationScheduledAt = undefined;
+      open.terminationScheduledAt = undefined;
       return c.json({
         ok: true,
         terminationScheduledAt: null,
@@ -16649,7 +16758,7 @@ export function createWebApp(
       });
     }
     const terminationScheduledAt = Date.now() + TERMINAL_TAB_CLOSE_GRACE_MS;
-    term.terminationScheduledAt = terminationScheduledAt;
+    if (open) open.terminationScheduledAt = terminationScheduledAt;
     scheduleTerminalSessionTermination(
       state.db,
       id,
@@ -16665,7 +16774,8 @@ export function createWebApp(
   app.delete("/api/terminals/:id/close-later", async (c) => {
     const actor = getCurrentActor(c);
     const id = c.req.param("id");
-    const term = terminals.get(id);
+    const state = await getFoundationState();
+    const term = openOrActiveTerminal(state, id);
     if (!term) return c.json({ error: "Terminal not found" }, 404);
     if (
       crossesE2ERunNamespaceForRequest({
@@ -16685,9 +16795,9 @@ export function createWebApp(
     if (!access.ok) {
       return c.json(foundationGateJson(access), access.status);
     }
-    const state = await getFoundationState();
     cancelTerminalSessionTermination(state.db, id);
-    term.terminationScheduledAt = undefined;
+    const open = terminals.get(id);
+    if (open) open.terminationScheduledAt = undefined;
     return c.json({ ok: true });
   });
 
@@ -21033,46 +21143,43 @@ export async function restoreRecordedTerminalAfterE2ERunBoundary<T>({
 // Keep the lease strongly reachable even when the entrypoint discards the Bun
 // server wrapper. Native server liveness is not a JavaScript GC ownership root.
 const activeStateOwners = new Set<{ release(): void }>();
-// Ends every terminal whose close-later restore window ran out (the user
-// closed its tab and did not come back). Run by startWebServer's sweep
-// timer; exported so the S3 test can drive one sweep at a chosen time.
+// Ends every session whose close-later restore window ran out (the user
+// closed its tab and did not come back). The deadlines are read from the rows,
+// so a session that no terminal is attached to ends as well. When a stop is not
+// proven, the row and its deadline stay and a later run tries again. Run by a
+// timer of startWebServer; exported so that a test can run it at a chosen time.
 export async function reapScheduledTerminalClosures(
   now: number = Date.now(),
 ): Promise<void> {
-  const state = await getFoundationState();
-
-  for (const [id, term] of terminals) {
-    if (!term.terminationScheduledAt || term.terminationScheduledAt > now) {
-      continue;
-    }
-    const sockets = terminalSockets.get(id);
-    const activeSocketsCount = sockets ? sockets.size : 0;
-    if (activeSocketsCount > 0) {
+  const { db } = await getFoundationState();
+  const isDue = (id: string) => {
+    const deadline = getTerminalSession(db, id)?.terminationScheduledAt;
+    return Boolean(deadline) && parseSessionTimestamp(deadline!) <= now;
+  };
+  const ends: AutomaticEnd[] = [];
+  for (const id of listSessionIdsDueToClose(db, new Date(now))) {
+    if (openSocketCount(id) > 0) {
       // Defensive race handling: a restored tab always wins over the timer.
-      cancelTerminalSessionTermination(state.db, id);
-      term.terminationScheduledAt = undefined;
+      cancelTerminalSessionTermination(db, id);
+      const term = terminals.get(id);
+      if (term) term.terminationScheduledAt = undefined;
       continue;
     }
-
-    console.log(
-      `[close-later] Ending terminal ${id} after ${Math.round(TERMINAL_TAB_CLOSE_GRACE_MS / 60_000)}min restore window`,
-    );
-    markTerminalSessionEnded(state.db, id);
-    // The user closed it: no Resume afterwards (S3).
-    forgetAgentResumeOnUserClose(state.db, id);
-    removeTerminalState(id);
-    try {
-      await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
-    } catch (err) {
-      logFailure("close-later", `tmux kill-session error for ${id}`, err);
-    }
-    try {
-      term.proc.kill();
-      term.terminal.close();
-    } catch (err) {
-      logFailure("close-later", `cleanup error for ${id}`, err);
-    }
+    ends.push({
+      id,
+      by: "close-later",
+      wanted: () => openSocketCount(id) === 0 && isDue(id),
+      // The user closed it: no Resume afterwards (S3).
+      options: { closedByItsPerson: true },
+      onEnded: () =>
+        console.log(
+          `[close-later] Ended terminal ${id} after ${Math.round(TERMINAL_TAB_CLOSE_GRACE_MS / 60_000)}min restore window`,
+        ),
+      logFailed: (detail, err) =>
+        logFailure("close-later", `could not end ${id} (${detail})`, err),
+    });
   }
+  await Promise.all(ends.map(runAutomaticEnd));
 }
 
 // What Bun.serve does with an error nobody caught, unless NODE_ENV is
@@ -22397,7 +22504,10 @@ async function startOwnedWebServer(
     setInterval(cleanupIdleTerminals, 5 * 60 * 1000),
     setInterval(reapDetachedSessions, 15 * 60 * 1000),
     setInterval(
-      () => void reapScheduledTerminalClosures(),
+      () =>
+        void reapScheduledTerminalClosures().catch((err) =>
+          logFailure("close-later", "looking for closed tabs failed", err),
+        ),
       TERMINAL_TAB_CLOSE_SWEEP_MS,
     ),
     setInterval(() => {

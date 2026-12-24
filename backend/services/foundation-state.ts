@@ -2007,6 +2007,23 @@ export function cancelTerminalSessionTermination(
   ).run(isoDate(now), id);
 }
 
+/** The active sessions whose close deadline has passed, the longest overdue
+ *  first. */
+export function listSessionIdsDueToClose(
+  db: Database,
+  now: Date = new Date(),
+): string[] {
+  const rows = db
+    .query(
+      `SELECT id FROM terminal_sessions
+       WHERE status = 'active' AND termination_scheduled_at IS NOT NULL
+         AND termination_scheduled_at <= ?
+       ORDER BY termination_scheduled_at, id`,
+    )
+    .all(isoDate(now)) as Array<{ id: string }>;
+  return rows.map((row) => row.id);
+}
+
 // A session row with its S3 agent row (alias s = terminal_sessions, a =
 // terminal_agent_sessions, LEFT JOINed: no agent row reads as NULLs).
 const SESSION_SELECT_COLUMNS = `s.id AS id, s.actor_user_id AS actor_user_id,
