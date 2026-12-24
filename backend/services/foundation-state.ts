@@ -3907,11 +3907,10 @@ export async function bootstrapFirstAdmin({
   // who has a pre-bootstrap session. Checked before the token is read, so a
   // refused attempt never uses the token up.
   const oidcPath = Boolean(oidcIdentity) || oidcSignInRequested(env);
+  // The server has its owner: the same refusal in every sign-in mode, before
+  // any token is read.
   if (state.bootstrap.bootstrapped) {
-    if (oidcPath) {
-      return { ok: false, status: 409, error: "Bootstrap already complete" };
-    }
-    return { ok: true, user: { id: actorUserId, email: actorEmail } };
+    return { ok: false, status: 409, error: "Bootstrap already complete" };
   }
   if (oidcPath) {
     const refusal = refuseOidcBootstrap(state, oidcIdentity, env, now);
