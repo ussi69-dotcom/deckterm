@@ -226,7 +226,14 @@ for each the mean and the highest value. When less than 90 % of the time was rea
   after the first full quarter of an hour whose minutes are all still there, the border `figuresIn` uses. So the steps
   and the figures of one answer never disagree about it.
 - `t` has the start of every row the span touches: the first step may begin before `fromS`, by up to a minute or a
-  quarter of an hour. Steps are never merged; the longest answer has 2,880 of them for a series.
+  quarter of an hour. Steps are never merged; an answer has at most 2,880 of them for a series.
+- A span that cannot be read is no answer: status 503 with `history_unreadable`, so that the page asks again instead of
+  saying that nothing was recorded. A span is cut where the quarters of an hour are no longer kept, as it is cut at now, and
+  the answer's `fromS` says so; the page then says that the time is older than the history is kept, or from when on it
+  is drawn.
+- After a failed request an older answer stays drawn and says how far it reaches.
+- A card's figures since its release wait until the runs know the end of the holder that the lists showed last on it;
+  with a cut answer for the runs that holds none of that holder's, they say that there is none among the runs answered.
 - A span is asked from the whole minute of a run's first sight to the end of the whole minute of its last one, so it is
   never under a minute. A run that goes on is asked again at the pace of a range of its length and never more often than
   once a minute, the shortest step of an answer. A run that has just ended is asked once more, for its end.

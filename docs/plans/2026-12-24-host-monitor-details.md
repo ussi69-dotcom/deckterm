@@ -1,7 +1,7 @@
 # Host monitor, slice 17: the detail of a run and of a card (delivery record)
 
-Design: [2026-12-24-host-monitor-details-design.md](2026-12-24-host-monitor-details-design.md). This is its first slice. The second
-one (charts over a run's own time, a card since its last release) is not built.
+Design: [2026-12-24-host-monitor-details-design.md](2026-12-24-host-monitor-details-design.md). Its first slice comes first; the second
+one (charts over a run's own time, a card since its last release) is the last section.
 
 ## What was built
 
@@ -78,3 +78,71 @@ before the records were read, and a concern without an end that only an older an
   refusal was not provoked.
 - **A small phone.** The top of a detail (the sheet's head, the line, the tabs, "Back" and the heading) takes about half of a small
   screen.
+
+## The second slice: figures over time
+
+Built after the first, on the same design (its section "The second slice", with what is said there under "As built").
+
+### What was built
+
+No read of the cards or of the server is new, and nothing new is recorded.
+
+1. **The server.** `GET /api/host/history` takes a span, `fromS` and `toS`, beside the range that ends now. All steps of one
+   answer come from one table, the rows of a minute or of a quarter of an hour, and every series also has its mean, its highest
+   value and the seconds that have a value, from the code that works out what a run used. A span that cannot be read answers 503;
+   one that reaches back beyond what is kept is cut, and the answer says where it begins.
+2. **`web/host-monitor-detail.js`.** The section "time" of both details as data: what to ask (`asks`), what to draw (`charts`),
+   when to ask (`askDue`), and every sentence a person reads there.
+3. **The view.** One request for each ask, on the clock the view already has; the charts from the pieces of the Monitor's other
+   charts, with a cursor of their own. The requests and the charts end with the detail.
+
+### Decided while building
+
+- **One table for an answer, chosen where the figures choose.** The minutes are used only for a span that begins where the figures
+  take minutes too, so the steps and the figures of one answer never disagree, and both are of one moment of the clock.
+- **Never more often than once a minute.** A run that goes on is asked again at the pace of a range of its length, but a span is
+  answered in steps of a minute at the shortest.
+- **A span that cannot be read is no answer.** Answered like an empty one, the page said that nothing was recorded and never asked
+  again for a run that had ended.
+- **An older answer says that it is one.** After a failed request, and for a run that has just ended, what is drawn stays and
+  says how far it reaches.
+- **What is said of a section stands without charts too**: cards that are not drawn, the last 30 days, a release nobody saw.
+- **A card's release is the one of the holder that was shown last.** The lists of holders are ahead of the runs: until the runs
+  know that holder's end, the section waits instead of counting from an older release. When the runs' answer was cut and holds no
+  run of that holder, it does not wait: it says that there is none among the runs that were answered.
+- **A time that is no longer kept says so**, instead of "Nothing was recorded".
+- **The first and the last step can reach beyond the run**, since a step is a whole row; the section says so, and the tokens'
+  chart says that it is what the port answered.
+- **A limit holds for all cards of a chart only when all of them are known and agree.**
+- **A server without spans is found out once**, and every detail then keeps the first slice's sentence.
+
+### Reviews
+
+One review by a second reviewer who saw the design's section and the diff of the source files: sixteen findings. Thirteen were
+repaired, two are left for later (a long span reads its rows once for the steps and once for the figures; what was answered for
+earlier releases stays while one card's detail is open) and one was not followed (the half interval of slack in the pace is the
+page's own rule for its other charts). Its second reading called three of its seven most serious findings repaired and four
+partly, and named three new ones. Of these, one part and two new ones were repaired in a second round; one was rejected by reading
+the code (the range it feared missing is always there); and left for later are: two sightings of one holder within one second, a
+chart that stays in minutes beside others in quarters after a failed request, and limits that differ by less than a unit. The
+second reviewer did not read the second round.
+
+### Tests
+
+- `backend/services/host-monitor-store.test.ts`, `host-monitor.test.ts` and `backend/host-monitor-api.test.ts`: every refusal
+  of a span, the cut at now and at what is kept, minutes against quarters at the border, a gap, figures equal to those of a run's
+  stretch, an unreadable history, the route's refusals with their audit rows.
+- `web/host-monitor-detail.test.js`: both kinds of run, a run that goes on, one under a minute, more than 16 cards, an older
+  server, quarters only, nothing recorded, a time no longer kept, an older answer after a failure, a holder between two answers
+  for the runs, a cut answer, limits.
+- `web/host-monitor-view.test.js`: what is asked once, again and never; answers that come too late; the cursor of the detail's
+  charts.
+- Browser cases with fixed answers (`tests/host-monitor-view.spec.ts`): a run's four charts with their lines and a pointer that
+  moves no chart behind, a card's figures since its release, a reload at a run's address, a detail that leaves no chart behind,
+  five charts one below the other in a sheet of 320 pixels.
+
+### Not verified
+
+- **A real server.** Everything was seen with fixed answers and with the example provider.
+- **In a browser:** a span of 30 days, a run with more than 16 cards, and the sentences of the second round of repairs. These have
+  unit cases only.
