@@ -234,9 +234,12 @@ was incomplete". `pause-file` without the setting reads "No pause file is set". 
 
 **Pauses:** "By the host: 24 Dec 10:00:02 to 11:00:07", "still going on", "over by 11:00:07, nobody saw the end"; one
 of which it is not known either whether it came into force, "asked for 24 Dec 10:00:01, over by 11:00:07, nobody saw
-whether it was in force". **Not counted here**, always the same: "Other parts of DeckTerm read the server too, and no pause stops them: the small CPU,
-memory and disk figures in the toolbar, for every open page, the list of processes that tells which agent runs in a
-terminal, and DeckTerm's check of its own free disk space."
+whether it was in force". **Not counted here**, always the same five sentences, each as the code does it today: that other parts of DeckTerm read the
+server too and no pause stops them; the toolbar's processor, memory and disk figures, every 10 seconds for a page that is in
+view; the list of all processes, for the lists of an open page (also one that is not in view), when an agent says that it is
+done, when a session is taken up again, and every 20 seconds where alerts for operator sessions are switched on; DeckTerm's
+check of itself once a minute, with the free space of its own folder; and the short programs it starts by itself: questions to
+its own terminal server for each terminal in which an agent prints, and git for the folders in the list of terminals.
 
 ## The sentence for one run
 

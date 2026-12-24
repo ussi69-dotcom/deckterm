@@ -209,8 +209,15 @@
   ];
   const NOTHING_READS = "nothing reads the cards.";
   const EXAMPLE_TURNS = "These are the turns of the example: nothing of this server is read.";
-  const OTHER_READS =
-    "Other parts of DeckTerm read the server too, and no pause stops them: the small CPU, memory and disk figures in the toolbar, for every open page, the list of processes that tells which agent runs in a terminal, and DeckTerm's check of its own free disk space.";
+  // What the rest of DeckTerm reads of the server and starts by itself, as its code does it today. Each line is one
+  // sentence of the place; whoever changes one of these reads changes its line.
+  const OTHER_READS = [
+    "Other parts of DeckTerm read the server too. They are not counted here, and no pause stops them.",
+    "For a page that is in view: the processor, memory and disk figures of the toolbar, every 10 seconds.",
+    "For the lists of an open page, also of one that is not in view: the list of all processes, by which DeckTerm tells which agent runs in a terminal. The same list is read when an agent says that it is done, when a session is taken up again, and every 20 seconds where alerts for operator sessions are switched on.",
+    "Once a minute, and whenever its health is asked for: DeckTerm's check of itself, with the free space of its own folder.",
+    "DeckTerm also starts short programs by itself: questions to its own terminal server for each terminal in which an agent prints, and git for the folders in the list of terminals.",
+  ];
   // As many as the server sends at most.
   const MOST_PAUSES = 10;
 
@@ -408,7 +415,7 @@
         ...(readerTold ? [readerSection(answer)] : []),
         ...TABLES.map((table) => tableSection(answer, table)),
         pausesSection(answer),
-        section("not-counted", "Not counted here", { parts: [part([], [OTHER_READS])] }),
+        section("not-counted", "Not counted here", { parts: [part([], OTHER_READS)] }),
       ],
     };
   }

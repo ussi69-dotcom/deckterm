@@ -361,11 +361,16 @@ describe("what the Monitor reads", () => {
     });
   });
 
-  test("what is not counted is always the same sentence", () => {
-    const SENTENCE =
-      "Other parts of DeckTerm read the server too, and no pause stops them: the small CPU, memory and disk figures in the toolbar, for every open page, the list of processes that tells which agent runs in a terminal, and DeckTerm's check of its own free disk space.";
+  test("what is not counted is always the same five sentences: what is read, for whom, and how often", () => {
+    const SENTENCES = [
+      "Other parts of DeckTerm read the server too. They are not counted here, and no pause stops them.",
+      "For a page that is in view: the processor, memory and disk figures of the toolbar, every 10 seconds.",
+      "For the lists of an open page, also of one that is not in view: the list of all processes, by which DeckTerm tells which agent runs in a terminal. The same list is read when an agent says that it is done, when a session is taken up again, and every 20 seconds where alerts for operator sessions are switched on.",
+      "Once a minute, and whenever its health is asked for: DeckTerm's check of itself, with the free space of its own folder.",
+      "DeckTerm also starts short programs by itself: questions to its own terminal server for each terminal in which an agent prints, and git for the folders in the list of terminals.",
+    ];
     for (const overrides of [{}, { quietState: "on", paused: pausedAs({ switchSinceMs: ms(10, 0) }) }, { example: true }]) {
-      expect(notesOf(sectionOf(readsDetail(answer(overrides)), "not-counted"))).toEqual([SENTENCE]);
+      expect(notesOf(sectionOf(readsDetail(answer(overrides)), "not-counted"))).toEqual(SENTENCES);
     }
   });
 });
