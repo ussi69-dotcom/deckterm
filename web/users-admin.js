@@ -154,7 +154,8 @@ function buildUserRowView(user, currentUser, grants, context = {}) {
       !isTargetOwner &&
       managed &&
       (keptSessions > 0 || Boolean(revocationWarning)),
-    // { section, text } of describeRevocation: stays until it is dismissed.
+    // { section, text } of describeRevocation, as long as the controller
+    // keeps it.
     revocationWarning,
     // The pressed button while its request waits for the stops, else "".
     stopping: context.stopping?.[user.id] || "",
@@ -1459,9 +1460,10 @@ class UsersAdminController {
     // userId -> { section, reason }: a refused action pressed in that row,
     // shown in the row; cleared by the row's next action or a refresh.
     this.rowErrors = {};
-    // userId -> { section, by, text }: what may still run after a person's
-    // access was taken away. Unlike a refusal it outlives a refresh: it goes
-    // when it is dismissed, or when a later action settles it.
+    // userId -> { section, by, text, keptSessions }: what may still run after a
+    // person's access was taken away. Unlike a refusal it outlives a refresh:
+    // it goes when it is dismissed, when a later action settles it, or when it
+    // named kept sessions and the list says that the person has none left.
     this.revocationWarnings = {};
     // userId -> the button pressed in that row (its data attribute's value)
     // while the server stops what the person runs.
@@ -1601,6 +1603,7 @@ class UsersAdminController {
         }),
       );
       this.users = users;
+      this.dropEndedWarnings();
       this.grantsByUser = grantsByUser;
       this.mappingsByUser = await this.loadMappings();
       this.rowErrors = {};
@@ -1609,6 +1612,18 @@ class UsersAdminController {
     } finally {
       this.loading = false;
       this.render();
+    }
+  }
+
+  // A warning that named kept sessions is over once the list just read counts
+  // no running session of that person. One that named none stays: no list can
+  // show that what it says is over.
+  dropEndedWarnings() {
+    for (const user of this.users) {
+      const warning = this.revocationWarnings[user.id];
+      if (warning?.keptSessions > 0 && user.activeSessionCount === 0) {
+        delete this.revocationWarnings[user.id];
+      }
     }
   }
 
@@ -1732,9 +1747,14 @@ class UsersAdminController {
       return await this.runAction(
         async () => {
           const answer = await request();
-          const text = describeRevocation({ person, by, user, revocation: answer?.revocation });
-          if (text) this.revocationWarnings[userId] = { section, by, text };
-          else delete this.revocationWarnings[userId];
+          const revocation = answer?.revocation;
+          const text = describeRevocation({ person, by, user, revocation });
+          if (text) {
+            const { keptSessions } = revocation;
+            this.revocationWarnings[userId] = { section, by, text, keptSessions };
+          } else {
+            delete this.revocationWarnings[userId];
+          }
           return answer;
         },
         () => (this.revocationWarnings[userId] ? null : notice),
@@ -1841,7 +1861,9 @@ class UsersAdminController {
     const action = btn.dataset.sessionAction;
     const id = btn.dataset.sessionId || null;
     if (action === "refresh") {
-      await this.refreshSessions();
+      // One press brings the whole view up to date: the people's rows say how
+      // many of their sessions run.
+      await Promise.all([this.refreshSessions(), this.refresh()]);
     } else if (action === "end" && id) {
       this.confirmingSessionId = id;
       this.sessionsError = null;
