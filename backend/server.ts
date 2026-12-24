@@ -26,6 +26,7 @@ import {
   UPLOAD_MAX_BYTES,
   MULTIPART_OVERHEAD_BYTES,
   streamLegacyDownload,
+  legacyDownloadHead,
   downloadHeaders,
 } from "./services/transfers";
 import {
@@ -16982,6 +16983,28 @@ export function createWebApp(
       return c.json(scoped.body, { status: scoped.status as any });
     let release: (() => void) | undefined;
     try {
+      // The framework answers HEAD by running this route and dropping the
+      // body unread, so a stream made for it would hold its slot and the open
+      // file until the idle timer. HEAD is answered from the file's size: no
+      // slot, no stream. Under per-user isolation the root helper is asked for
+      // the size only, so a file the person's account may see but not read is
+      // refused by the GET alone.
+      if (c.req.method === "HEAD") {
+        allowSlowAnswer(c, "GET /api/files/download");
+        if (execCtx.ctx.kind === "legacy")
+          return await legacyDownloadHead(scoped.root, scoped.relPath);
+        const { kind, size } = await getFsExecutor(execCtx.ctx).statPath(
+          scoped.root,
+          scoped.relPath,
+        );
+        if (kind !== "file")
+          throw new FsExecError("not_regular", "not a regular file");
+        if (size > EDITOR_MAX_FILE_BYTES)
+          throw new FsExecError("too_large", "file too large");
+        return new Response(null, {
+          headers: downloadHeaders(basename(scoped.relPath), size),
+        });
+      }
       release = transferBudget.acquire(getCurrentUser(c).ownerId);
       // Only once the transfer slot is held (a full budget answers 429):
       // under per-user isolation the file is read whole through the root

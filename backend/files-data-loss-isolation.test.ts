@@ -355,6 +355,41 @@ test("under isolation keep both and replace work through the file helper; the ol
   expect(fsCalls.some((c) => c.op === "write")).toBe(false);
 });
 
+test("under isolation a HEAD request for a download answers as the GET does, from the file's size alone", async () => {
+  const dir = join(home, "head");
+  mkdirSync(join(dir, "folder"), { recursive: true });
+  const path = join(dir, "data.bin");
+  writeFileSync(path, "twelve bytes");
+  writeFileSync(join(dir, "too-large.bin"), Buffer.alloc(2 * 1024 * 1024 + 1));
+  const ask = async (method: "GET" | "HEAD", target: string) =>
+    app.fetch(
+      new Request(
+        `http://deckterm.test/api/files/download?path=${encodeURIComponent(target)}`,
+        { method, headers: { "cf-access-jwt-assertion": await signJwt(personSub) } },
+      ),
+    );
+  const full = await ask("GET", path);
+  expect(await full.text()).toBe("twelve bytes");
+  fsCalls.length = 0;
+  const head = await ask("HEAD", path);
+  expect(fsCalls.map((c) => c.op)).toEqual(["stat"]);
+  onlyAsThePerson();
+  expect(head.status).toBe(200);
+  expect(Object.fromEntries(head.headers)).toEqual(Object.fromEntries(full.headers));
+  expect(head.headers.get("content-length")).toBe("12");
+  expect(await head.text()).toBe("");
+
+  for (const [target, status] of [
+    [join(dir, "too-large.bin"), 413],
+    [join(dir, "folder"), 400],
+    [join(dir, "missing.bin"), 404],
+    [tmpdir(), 403],
+  ] as const) {
+    expect([target, (await ask("GET", target)).status]).toEqual([target, status]);
+    expect([target, (await ask("HEAD", target)).status]).toEqual([target, status]);
+  }
+});
+
 test("under isolation keep mine moves the disk version to the person's Trash, then saves", async () => {
   const path = join(home, "story.md");
   writeFileSync(path, "on disk");
