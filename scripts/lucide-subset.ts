@@ -126,7 +126,7 @@ export const NOT_ICON_WORDS: Readonly<Record<string, string>> = {
   dock: "a palette search keyword",
   dot: "a tab badge layout",
   edit: "a CSS class",
-  engine: "a line of the Monitor's table of holders (host-monitor-view.js)",
+  engine: "a line of the Monitor's table of holders (host-monitor-view-services.js)",
   fish: "a file extension (file-type map)",
   focus: "a DOM event and a session action",
   folders: "a users-admin section",
