@@ -1083,6 +1083,79 @@ describe("ending a brokered session", () => {
     expect(status(ursa.id)).toBe("ended");
   }, 15_000);
 
+  test("a row kept because a person's programs are not proven stopped is not ended by an administrator either: nobody is asked about its session, and the disable that is repeated ends it", async () => {
+    const yara = await openSession("yara", 63041);
+    killAnswers.set(scopeKey(63041), 71);
+    await setDisabledByOwner(yara.userId, true);
+    expect(await until(() => yara.attach.exited)).toBe(true);
+    await Bun.sleep(300);
+    expect(status(yara.id)).toBe("active");
+    const requests = () => [
+      execCalls.filter((call) => call.uid === 63041).length,
+      verifyCalls.filter((call) => call.uid === 63041).length,
+      killCalls.length,
+    ];
+    const before = requests();
+
+    // Her own tmux server would answer that the session has ended.
+    expect(await ask(ownerSub, "DELETE", `/api/terminals/${yara.id}`)).toEqual({
+      status: 503,
+      body: {
+        error: "Session not ended",
+        reason: "session_stop_failed",
+        message: STOP_FAILED_SENTENCE,
+        detail: "revocation_unproven",
+      },
+    });
+    expect(requests()).toEqual(before);
+    expect(status(yara.id)).toBe("active");
+    expect(auditData(yara.id, "change_failed")).toEqual([
+      { detail: "revocation_unproven", sessionOwnerId: yara.userId },
+    ]);
+    // It is still kept: the same answer once more.
+    const again = await ask(ownerSub, "DELETE", `/api/terminals/${yara.id}`);
+    expect([again.status, again.body.detail]).toEqual([503, "revocation_unproven"]);
+    expect(requests()).toEqual(before);
+
+    killAnswers.delete(scopeKey(63041));
+    await setDisabledByOwner(yara.userId, true);
+    expect(status(yara.id)).toBe("ended");
+    expect(auditRows(yara.id).at(-1)).toEqual(["terminal.revoked", "allow", "user_disabled"]);
+  }, 15_000);
+
+  test("an End whose stop is still running when the person is disabled does not end the row, which is kept from then on", async () => {
+    const zoe = await openSession("zoe", 63042);
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(zoe.id),
+    );
+    const end = ask("zoe-sub", "DELETE", `/api/terminals/${zoe.id}`);
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+    killAnswers.set(scopeKey(63042), 71);
+    await setDisabledByOwner(zoe.userId, true);
+    expect(status(zoe.id)).toBe("active");
+
+    // The stop now answers that it is done.
+    for (const release of held.waiting.splice(0)) release();
+    const answer = await end;
+    expect([answer.status, answer.body.reason, answer.body.detail]).toEqual([
+      503,
+      "session_stop_failed",
+      "revocation_unproven",
+    ]);
+    await Bun.sleep(300);
+    expect(status(zoe.id)).toBe("active");
+    // Still kept, and nothing is asked about it any more.
+    const kills = killsOf(zoe.id).length;
+    const again = await ask(ownerSub, "DELETE", `/api/terminals/${zoe.id}`);
+    expect([again.status, again.body.detail]).toEqual([503, "revocation_unproven"]);
+    expect(killsOf(zoe.id)).toHaveLength(kills);
+
+    killAnswers.delete(scopeKey(63042));
+    await setDisabledByOwner(zoe.userId, true);
+    expect(status(zoe.id)).toBe("ended");
+    expect(auditRows(zoe.id).at(-1)).toEqual(["terminal.revoked", "allow", "user_disabled"]);
+  }, 15_000);
+
   test("a session whose account is not the person's linked one now is not ended and nobody is asked", async () => {
     const quin = await openSession("quin", 63034);
     const lost = lostSession(quin, "quin", 1);

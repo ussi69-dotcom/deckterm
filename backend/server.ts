@@ -9216,7 +9216,9 @@ type TerminalEndResult =
   | {
       ok: false;
       reason: "session_stop_failed";
-      detail: SessionStopFailure;
+      /** revocation_unproven: the row is kept until all programs of a person
+       *  whose access is taken away are proven stopped (stopAndRecordEnd). */
+      detail: SessionStopFailure | "revocation_unproven";
       error?: unknown;
     }
   /** The session has stopped, but its row could not be written. The next end
@@ -9379,22 +9381,40 @@ async function stopAndRecordEnd(
 
   // The result of the stop does not carry why it failed.
   let error: unknown;
-  const stop = await stopSession(
-    sessionStopTarget(state, id, sessionName, (err) => {
-      error = err;
-    }),
-    { mayStop: options.mayStop, limits: sessionEndSeams.limits },
-  );
+  const target = sessionStopTarget(state, id, sessionName, (err) => {
+    error = err;
+  });
+  // A row that a revocation keeps waits for the proof that all the person's
+  // programs have stopped. That person controls the tmux server that would
+  // answer here, so its word never ends such a row, whoever asks for the end.
+  const keptFromPersonsServer = (): TerminalEndResult | null => {
+    if (target.kind !== "person_server" || !rowsKeptForRevocation.has(id)) return null;
+    return options.mayStop && !options.mayStop()
+      ? { ok: false, reason: "not_wanted" }
+      : { ok: false, reason: "session_stop_failed", detail: "revocation_unproven" };
+  };
+  const keptBefore = keptFromPersonsServer();
+  if (keptBefore) return keptBefore;
+  const stop = await stopSession(target, {
+    mayStop: options.mayStop,
+    limits: sessionEndSeams.limits,
+  });
   if (stop.outcome === "not_wanted") return { ok: false, reason: "not_wanted" };
   if (stop.outcome === "failed") {
     return { ok: false, reason: "session_stop_failed", detail: stop.detail, error };
   }
+  // The person's access may have been taken away while the stop ran. Nothing
+  // is awaited from here to the row.
+  const keptMeanwhile = keptFromPersonsServer();
+  if (keptMeanwhile) return keptMeanwhile;
 
   try {
     markTerminalSessionEnded(state.db, id);
   } catch (error) {
     return { ok: false, reason: "end_not_recorded", error };
   }
+  // Only a row whose stop this server can trust gets here while it is kept: a
+  // unit that the root helper proved gone, a process or a shared session.
   rowsKeptForRevocation.delete(id);
   if (options.closedByItsPerson) dropAgentResume(state.db, id);
   takeDownEndedTerminal(id, row?.actorUserId ?? term?.ownerId ?? "", options.socketMessage);
