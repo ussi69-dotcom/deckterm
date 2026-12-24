@@ -353,6 +353,14 @@ import { supportsLinkedView as supportsTerminalLinkedView } from "./terminal-cap
 import { isPrimarySessionHandle } from "./services/session-handles";
 import { runWithDeadline } from "./services/startup-deadline";
 import {
+  SESSION_STOP_LIMITS,
+  stopSession,
+  type RawProcess,
+  type SessionStopFailure,
+  type SessionStopLimits,
+  type SessionStopTarget,
+} from "./services/session-stop";
+import {
   ADOPTED_REASON,
   decideBeforeServer,
   decideFromServer,
@@ -472,6 +480,7 @@ import {
   listTerminalEventsAfter,
   listResumableEndedSessionsForActor,
   listTerminalSessionsForActor,
+  listActiveLinkedViewIds,
   listWildcardGrantPrincipals,
   clearAgentSession,
   clearAgentSessionOf,
@@ -563,6 +572,7 @@ import {
   reactivateOsMapping,
   recordBrokeredSessionBinding,
   getBrokeredSessionBinding,
+  getLinkedViewRecord,
   recordIsolationDeny,
   recordOsMappingRoot,
   revokeRootUseGrant,
@@ -1505,10 +1515,11 @@ function shownTerminalCwd(term: Terminal): string {
 // the user started running out) drops the row's resume data.
 function forgetAgentResumeOnUserClose(
   db: FoundationState["db"],
-  term: Terminal,
+  id: string,
 ) {
-  term.agentResumeClosedByUser = true;
-  clearAgentSession(db, term.id);
+  const term = terminals.get(id);
+  if (term) term.agentResumeClosedByUser = true;
+  clearAgentSession(db, id);
 }
 
 function processShellIntegrationChunk(
@@ -2418,8 +2429,8 @@ const tmuxRestoreFlights = new Map<string, Promise<Terminal | null>>();
 
 // A row whose restore throws (it never should, but one bad row must not take
 // the whole catalog or a reconnect down with it) is logged at most once a
-// minute per id and left active: the caller serializes it as detached / 404s
-// the upgrade, and the next ask retries.
+// minute per id and left active: the caller serializes it as detached, or
+// answers the upgrade with 503, and the next ask retries.
 const TMUX_RESTORE_FAILURE_WARN_INTERVAL_MS = 60_000;
 const tmuxRestoreFailureWarnedAt = new Map<string, number>();
 
@@ -2462,6 +2473,9 @@ function restoreRecordedTmuxSession(
 
   const inFlight = tmuxRestoreFlights.get(id);
   if (inFlight) return inFlight;
+  // Its session is being ended: nothing is attached to it meanwhile. When the
+  // end fails, the next ask restores it.
+  if (terminalEnds.has(id)) return Promise.resolve(null);
 
   // Every caller awaits the returned promise, so a rejection is handled.
   const flight: Promise<Terminal | null> = restoreRecordedTmuxSessionNow(
@@ -4475,7 +4489,24 @@ async function requireRole(
   return { ok: true, user, ownerId };
 }
 
-function ensureTerminalSessionRecorded(state: FoundationState, term: Terminal) {
+/** What a permission check needs of a terminal. An active session that no
+ *  terminal of this process is attached to gives it from its row. */
+type TerminalRef = Pick<Terminal, "id" | "ownerId" | "cwd">;
+
+/** The open terminal with this id, or what its row says while the session is
+ *  recorded active; null for an ended or unknown id. */
+function openOrActiveTerminal(
+  state: FoundationState,
+  id: string,
+): TerminalRef | null {
+  const term = terminals.get(id);
+  if (term) return term;
+  const row = getTerminalSession(state.db, id);
+  if (row?.status !== "active") return null;
+  return { id, ownerId: row.actorUserId ?? "", cwd: row.cwd };
+}
+
+function ensureTerminalSessionRecorded(state: FoundationState, term: TerminalRef) {
   if (getTerminalSession(state.db, term.id)) return;
   recordTerminalSession(state.db, {
     id: term.id,
@@ -4492,7 +4523,7 @@ async function requireTerminalSessionAccess({
   capability,
 }: {
   actor: DeckTermActor;
-  term: Terminal;
+  term: TerminalRef;
   capability:
     | "terminal.attach"
     | "terminal.write"
@@ -9163,6 +9194,375 @@ async function killTmuxSessionIfLast(
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Ending a terminal session.
+//
+// A session is recorded in three places: its row, the tmux session (or the
+// process) and the terminal this process holds. endTerminalSession stops it
+// first, and only a proven stop (services/session-stop.ts) ends the row and
+// takes the terminal down. A stop that is not proven changes nothing, so the
+// session stays visible and can be ended again, with or without a terminal
+// attached to it in this process.
+// ---------------------------------------------------------------------------
+
+type TerminalEndResult =
+  /** kept_for_view: another terminal uses the tmux session, which goes on. */
+  | { ok: true; outcome: "stopped" | "already_gone" | "kept_for_view" }
+  /** mayStop said no: nothing was stopped and nothing changed. */
+  | { ok: false; reason: "not_wanted" }
+  /** Not proven: the row, the terminal and its sockets are as they were. */
+  | {
+      ok: false;
+      reason: "session_stop_failed";
+      detail: SessionStopFailure;
+      error?: unknown;
+    }
+  /** The session has stopped, but its row could not be written. The next end
+   *  finds it gone and only writes the row. */
+  | { ok: false; reason: "end_not_recorded"; error: unknown };
+
+type TerminalEndOptions = {
+  /** Asked right before the stop: false leaves the session as it is. */
+  mayStop?: () => boolean;
+  /** Sent to the terminal's sockets, once it has ended, before they close. */
+  socketMessage?: string;
+  /** The person closed it: nothing is kept to resume. */
+  closedByItsPerson?: boolean;
+};
+
+/** The longest one stop can take: the stop itself, then the question whether
+ *  the session is still there (two requests in a person's own server). */
+const LONGEST_STOP_MS =
+  SESSION_STOP_LIMITS.helperStopMs + 2 * SESSION_STOP_LIMITS.livenessMs;
+
+/** `limits`: of one stop. `waitAheadMs`: how long an end waits for what has to
+ *  finish before it (a restore of the session, another end of the same tmux
+ *  session), all together: one stop at its longest. */
+type SessionEndSeams = { limits: Partial<SessionStopLimits>; waitAheadMs: number };
+const SESSION_END_DEFAULTS: SessionEndSeams = {
+  limits: {},
+  waitAheadMs: LONGEST_STOP_MS,
+};
+let sessionEndSeams = SESSION_END_DEFAULTS;
+/** For tests: short limits, so that no test waits for a real one. Without an
+ *  argument the real ones are back. */
+export function setSessionEndSeamsForTests(seams: Partial<SessionEndSeams> = {}): void {
+  sessionEndSeams = { ...SESSION_END_DEFAULTS, ...seams };
+}
+
+/** The end that runs for a terminal id. Never rejects, and always settles:
+ *  each wait in it has a limit. */
+const terminalEnds = new Map<string, Promise<TerminalEndResult>>();
+/** Per tmux session name, the last end in line. Ends of one session run one
+ *  after another: a terminal and its linked view that are closed together
+ *  would otherwise each see the other one and leave the session running. */
+const sessionEndLines = new Map<string, Promise<void>>();
+
+/** What an exit of this terminal has to wait for; null when nothing runs. */
+function runningEndOf(id: string, sessionName?: string): Promise<unknown> | null {
+  const own = terminalEnds.get(id);
+  const line = sessionName ? sessionEndLines.get(sessionName) : undefined;
+  return own || line ? Promise.all([own, line]) : null;
+}
+
+/** Joins the line of a session. Resolves with the function that leaves it, or
+ *  with null when those ahead took longer than `ms` (the place is given up). */
+async function takeSessionTurn(
+  sessionName: string,
+  ms: number,
+): Promise<(() => void) | null> {
+  const ahead = sessionEndLines.get(sessionName);
+  let leave!: () => void;
+  const own = new Promise<void>((resolve) => {
+    leave = resolve;
+  });
+  const line = ahead ? ahead.then(() => own) : own;
+  sessionEndLines.set(sessionName, line);
+  void line.then(() => {
+    if (sessionEndLines.get(sessionName) === line) sessionEndLines.delete(sessionName);
+  });
+  if (ahead && !(await runWithDeadline(() => ahead, ms)).ok) {
+    leave();
+    return null;
+  }
+  return leave;
+}
+
+/** Ends one terminal session, whoever asks. A second end of an id joins the
+ *  one that runs, unless that one turned out not to be wanted. */
+async function endTerminalSession(
+  id: string,
+  options: TerminalEndOptions = {},
+): Promise<TerminalEndResult> {
+  for (let running = terminalEnds.get(id); running; running = terminalEnds.get(id)) {
+    const result = await running;
+    if (!result.ok && result.reason === "not_wanted") continue;
+    if (result.ok && options.closedByItsPerson) {
+      dropAgentResume((await getFoundationState()).db, id);
+    }
+    return result;
+  }
+  const end: Promise<TerminalEndResult> = runTerminalEnd(id, options)
+    .catch(
+      (error): TerminalEndResult => ({
+        ok: false,
+        reason: "session_stop_failed",
+        detail: "unknown",
+        error,
+      }),
+    )
+    .finally(() => terminalEnds.delete(id));
+  terminalEnds.set(id, end);
+  return end;
+}
+
+async function runTerminalEnd(
+  id: string,
+  options: TerminalEndOptions,
+): Promise<TerminalEndResult> {
+  const waitUntil = Date.now() + sessionEndSeams.waitAheadMs;
+  const tooLate: TerminalEndResult = {
+    ok: false,
+    reason: "session_stop_failed",
+    detail: "no_answer",
+  };
+  const state = await getFoundationState();
+  // A restore under way may still attach a terminal. No new one starts while
+  // this end runs (restoreRecordedTmuxSession).
+  const restore = tmuxRestoreFlights.get(id);
+  if (restore) {
+    const waited = await runWithDeadline(() => restore, waitUntil - Date.now());
+    if (!waited.ok && waited.timedOut) return tooLate;
+  }
+  const sessionName = tmuxSessionNameOf(state.db, id);
+  const leaveLine = await takeSessionTurn(sessionName, waitUntil - Date.now());
+  if (!leaveLine) return tooLate;
+  try {
+    return await stopAndRecordEnd(state, id, sessionName, options);
+  } finally {
+    leaveLine();
+  }
+}
+
+/** The tmux session a terminal uses. A linked view uses its source's: its
+ *  record names it, else the terminal attached to it does. A name made from a
+ *  view's own id would be a session that never existed. */
+function tmuxSessionNameOf(db: Database, id: string): string {
+  return (
+    getLinkedViewRecord(db, id)?.tmuxSessionName ??
+    terminals.get(id)?.sessionName ??
+    buildTmuxSessionName({ namespace: TMUX_SESSION_NAMESPACE, terminalId: id })
+  );
+}
+
+async function stopAndRecordEnd(
+  state: FoundationState,
+  id: string,
+  sessionName: string,
+  options: TerminalEndOptions,
+): Promise<TerminalEndResult> {
+  const term = terminals.get(id);
+  const row = getTerminalSession(state.db, id);
+  if (!term && row?.status !== "active") {
+    // Somebody else ended it while this end waited.
+    if (options.closedByItsPerson) dropAgentResume(state.db, id);
+    return { ok: true, outcome: "already_gone" };
+  }
+
+  // The result of the stop does not carry why it failed.
+  let error: unknown;
+  const stop = await stopSession(
+    sessionStopTarget(state, id, sessionName, (err) => {
+      error = err;
+    }),
+    { mayStop: options.mayStop, limits: sessionEndSeams.limits },
+  );
+  if (stop.outcome === "not_wanted") return { ok: false, reason: "not_wanted" };
+  if (stop.outcome === "failed") {
+    return { ok: false, reason: "session_stop_failed", detail: stop.detail, error };
+  }
+
+  try {
+    markTerminalSessionEnded(state.db, id);
+  } catch (error) {
+    return { ok: false, reason: "end_not_recorded", error };
+  }
+  rowsKeptForRevocation.delete(id);
+  if (options.closedByItsPerson) dropAgentResume(state.db, id);
+  takeDownEndedTerminal(id, row?.actorUserId ?? term?.ownerId ?? "", options.socketMessage);
+  return { ok: true, outcome: stop.outcome };
+}
+
+/** Which session is to be stopped, and through which server. */
+function sessionStopTarget(
+  state: FoundationState,
+  id: string,
+  sessionName: string,
+  onStopError: (err: unknown) => void,
+): SessionStopTarget {
+  const term = terminals.get(id);
+  const row = getTerminalSession(state.db, id);
+  const noting = <T>(stop: Promise<T>) =>
+    stop.catch((err) => {
+      onStopError(err);
+      throw err;
+    });
+  const usedElsewhere = () => tmuxSessionUsedElsewhere(state.db, sessionName, id);
+  const brokered = term ? Boolean(term.exec) : row?.execKind === "brokered";
+
+  if (brokered) {
+    const isolation = isOsIsolationEnabled(process.env);
+    const inTmux = term
+      ? Boolean(term.sessionName)
+      : TMUX_BACKEND || hasBrokeredSessionBinding(state, id);
+    if (!inTmux && isolation) {
+      return {
+        kind: "raw_unit",
+        terminalId: id,
+        stopUnit: async (target) => {
+          const failure = await brokerKillOutcome(target);
+          if (failure !== null) onStopError(failure);
+          return failure;
+        },
+      };
+    }
+    if (inTmux || !term) {
+      const backend = isolation ? personsTmuxBackend(state.db, id) : null;
+      return {
+        kind: "person_server",
+        sessionName,
+        usedElsewhere,
+        backend: backend && {
+          kill: (name) => noting(backend.kill(name)),
+          sessionLiveness: (name, ms) => backend.sessionLiveness(name, ms),
+        },
+      };
+    }
+  } else if (TMUX_BACKEND && tmuxTerminalBackend) {
+    const backend = tmuxTerminalBackend;
+    return {
+      kind: "shared_server",
+      sessionName,
+      usedElsewhere,
+      backend: {
+        stopSessionExact: (name, ms) => noting(backend.stopSessionExact(name, ms)),
+        sessionLiveness: (name, ms) => backend.sessionLiveness(name, ms),
+      },
+    };
+  }
+  return {
+    kind: "raw_process",
+    proc: term?.proc ?? GONE_PROCESS,
+    closeTerminal: () => term?.terminal.close(),
+  };
+}
+
+/** Without tmux a session is a child of this process: a row that no terminal
+ *  belongs to has none any more. */
+const GONE_PROCESS: RawProcess = {
+  exited: Promise.resolve(),
+  exitCode: 0,
+  signalCode: null,
+  kill() {},
+};
+
+/** Whether anything but this terminal uses the tmux session: a terminal in
+ *  this process, an active linked view, or the active session it was made for. */
+function tmuxSessionUsedElsewhere(
+  db: Database,
+  sessionName: string,
+  id: string,
+): boolean {
+  if (hasOtherTerminalForSession(sessionName, id)) return true;
+  if (listActiveLinkedViewIds(db, sessionName).some((view) => view !== id)) return true;
+  const madeFor = parseTmuxSessionName(sessionName, TMUX_SESSION_PREFIX)?.terminalId;
+  return Boolean(
+    madeFor && madeFor !== id && getTerminalSession(db, madeFor)?.status === "active",
+  );
+}
+
+/** The tmux server a brokered session runs in, asked as the account its own
+ *  person is linked to, never as the one who ends it: another person's server
+ *  would say "missing" of a session that runs. Null when the person's active
+ *  link does not name the account the session was started as (its uid, and its
+ *  gid where one is known). */
+function personsTmuxBackend(db: Database, id: string): BrokeredTmuxBackend | null {
+  const term = terminals.get(id);
+  const row = getTerminalSession(db, id);
+  const ownerId = row?.actorUserId ?? term?.ownerId;
+  const uid = row?.osUid ?? term?.exec?.uid;
+  const gid = term?.exec?.gid ?? getBrokeredSessionBinding(db, id)?.osGid;
+  const link = ownerId ? getOsMapping(db, ownerId) : null;
+  if (link?.status !== "active" || link.osUid !== uid) return null;
+  if (gid !== undefined && link.osGid !== gid) return null;
+  return brokeredTmuxCache.get({
+    uid: link.osUid,
+    gid: link.osGid,
+    osUsername: link.osUsername,
+  });
+}
+
+/** The session has ended and its row says so: tell the sockets and take down
+ *  what this process still holds of it. */
+function takeDownEndedTerminal(id: string, ownerId: string, socketMessage?: string) {
+  // A step that fails (a client that has exited) must not skip the others.
+  const attempt = (step: () => void) => {
+    try {
+      step();
+    } catch (err) {
+      logFailure("sessions", `cleanup failed for ${id}`, err);
+    }
+  };
+  const term = terminals.get(id);
+  attempt(() => closeTerminalSockets(id, socketMessage));
+  attempt(() => removeTerminalState(id));
+  attempt(() => forgetTmuxReattach(id));
+  if (term) {
+    // The exit of the client tells the exit listeners.
+    attempt(() => term.proc.kill());
+    attempt(() => term.terminal.close());
+    return;
+  }
+  agentsChangedCoalescer.notify(ownerId);
+  notifyTerminalExit(ownerId, id);
+}
+
+/** The session has ended, so a failure here must not read as a failed end. */
+function dropAgentResume(db: Database, id: string) {
+  try {
+    forgetAgentResumeOnUserClose(db, id);
+  } catch (err) {
+    logFailure("sessions", `clearing the agent row failed for ${id}`, err);
+  }
+}
+
+/** The second row of an end that failed; the first is the permission check's. */
+function recordFailedTerminalEnd(
+  db: Database,
+  id: string,
+  actorUserId: string | null,
+  data: Record<string, unknown>,
+) {
+  try {
+    writeAuditEvent(db, {
+      actorUserId,
+      action: "terminal.end",
+      resourceType: "terminal",
+      resourceId: id,
+      decision: "allow",
+      reason: "change_failed",
+      data,
+    });
+  } catch (err) {
+    logFailure("sessions", `audit write failed for ${id}`, err);
+  }
+}
+
+const SESSION_STOP_FAILED_SENTENCE =
+  "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.";
+const END_NOT_RECORDED_SENTENCE =
+  "The session was stopped, but that could not be recorded. Try again.";
+
 // -----------------------------------------------------------------------
 // B3-S3 revocation kill primitive (plan §5, invariant §9.7).
 // -----------------------------------------------------------------------
@@ -11088,7 +11488,29 @@ async function createManagedTerminal({
     terminal.close();
   };
 
+  // An end of this session that runs decides first. When it succeeds, the
+  // terminal is gone and its row written; when it fails, the terminal is
+  // still there and this exit is judged like any other.
   const closeAndRemoveTerminal = (
+    exitCode: number,
+    signalCode?: number | NodeJS.Signals | null,
+  ) => {
+    const ending = runningEndOf(id, activeSessionName);
+    if (!ending) {
+      judgeAttachExit(exitCode, signalCode);
+      return;
+    }
+    void ending
+      .then(() => judgeAttachExit(exitCode, signalCode))
+      .catch((err) => {
+        console.error(
+          `[lifecycle] attach exit handling failed for ${id}:`,
+          err,
+        );
+      });
+  };
+
+  const judgeAttachExit = (
     exitCode: number,
     signalCode?: number | NodeJS.Signals | null,
   ) => {
@@ -11140,11 +11562,13 @@ async function createManagedTerminal({
       probe = tmuxTerminalBackend.sessionLiveness(probedSessionName);
     }
     void Promise.all([probe, handleSettled])
-      .then(([liveness]) => {
+      .then(async ([liveness]) => {
+        // An end that began during the probe decides before its answer does.
+        await runningEndOf(id, probedSessionName);
         if (shutdownInProgress) return;
-        // DELETE, the reapers and revocation remove the handle BEFORE they
-        // kill: a registered handle that is gone now was torn down on
-        // purpose, which stays a terminal exit whatever tmux says.
+        // An end and a revocation take the handle down themselves: a
+        // registered handle that is gone now was torn down on purpose, which
+        // stays a terminal exit whatever tmux says.
         const tornDown = registered && !terminals.has(id);
         if (liveness === "missing" || tornDown) {
           finalizeTerminalExit(exitCode, signalCode);
@@ -16271,7 +16695,11 @@ export function createWebApp(
   app.delete("/api/terminals/:id", async (c) => {
     const actor = getCurrentActor(c);
     const id = c.req.param("id");
-    const term = terminals.get(id);
+    const state = await getFoundationState();
+    // Also an active session that no terminal of this process is attached to:
+    // whoever may end the open terminal may end it, and everyone else gets
+    // the same refusal.
+    const term = openOrActiveTerminal(state, id);
     if (!term) {
       return c.json({ error: "Terminal not found" }, 404);
     }
@@ -16293,21 +16721,18 @@ export function createWebApp(
     if (!access.ok) {
       return c.json(foundationGateJson(access), access.status);
     }
-    // Under per-user isolation the kill goes through the root helper
+    // The stop and its proof can take longer than Bun's idle limit
     // (services/slow-answers.ts).
     allowSlowAnswer(c, "DELETE /api/terminals/:id");
 
-    const state = await getFoundationState();
     // Admin see-and-end, slice 4: when someone else ends the session, the
     // person keeps their agent Resume data and is told who ended it.
-    const endedBySomeoneElse =
-      (getTerminalSession(state.db, id)?.actorUserId ?? term.ownerId) !==
-      access.ownerId;
-    markTerminalSessionEnded(state.db, id);
-    if (!endedBySomeoneElse) forgetAgentResumeOnUserClose(state.db, term);
-    closeTerminalSockets(
-      id,
-      endedBySomeoneElse
+    const sessionOwnerId =
+      getTerminalSession(state.db, id)?.actorUserId ?? term.ownerId;
+    const endedBySomeoneElse = sessionOwnerId !== access.ownerId;
+    const result = await endTerminalSession(id, {
+      closedByItsPerson: !endedBySomeoneElse,
+      socketMessage: endedBySomeoneElse
         ? terminalEndedFrame(
             ["owner", "admin"].includes(
               getFoundationUserById(state.db, access.ownerId)?.role ?? "",
@@ -16316,13 +16741,47 @@ export function createWebApp(
               : "another-person",
           )
         : undefined,
+    });
+    if (result.ok) {
+      return c.json({
+        ok: true,
+        // Another view of the same tmux session is open: only this terminal
+        // has ended.
+        ...(result.outcome === "kept_for_view" ? { sessionKept: true } : {}),
+      });
+    }
+    if (result.reason === "end_not_recorded") {
+      logFailure("sessions", `failed to mark session ${id} ended`, result.error);
+      recordFailedTerminalEnd(state.db, id, access.ownerId, {
+        detail: "end_not_recorded",
+        sessionOwnerId,
+      });
+      return c.json(
+        {
+          error: "Session end not recorded",
+          reason: "end_not_recorded",
+          message: END_NOT_RECORDED_SENTENCE,
+        },
+        503,
+      );
+    }
+    // Nobody asked this end whether it is still wanted, so what is left is a
+    // stop without proof.
+    const { detail, error } =
+      result.reason === "session_stop_failed"
+        ? result
+        : { detail: "unknown" as const, error: undefined };
+    logFailure("sessions", `could not end ${id} (${detail})`, error);
+    recordFailedTerminalEnd(state.db, id, access.ownerId, { detail, sessionOwnerId });
+    return c.json(
+      {
+        error: "Session not ended",
+        reason: "session_stop_failed",
+        message: SESSION_STOP_FAILED_SENTENCE,
+        detail,
+      },
+      503,
     );
-    removeTerminalState(id);
-    await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
-
-    term.proc.kill();
-    term.terminal.close();
-    return c.json({ ok: true });
   });
 
   // The answer to a "needs you" card (design
@@ -20600,7 +21059,7 @@ export async function reapScheduledTerminalClosures(
     );
     markTerminalSessionEnded(state.db, id);
     // The user closed it: no Resume afterwards (S3).
-    forgetAgentResumeOnUserClose(state.db, term);
+    forgetAgentResumeOnUserClose(state.db, id);
     removeTerminalState(id);
     try {
       await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);

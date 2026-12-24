@@ -1,5 +1,5 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -197,6 +197,42 @@ async function deleteTerminal(id: string): Promise<Response> {
   );
   if (res.status === 200) liveTerminalIds.delete(id);
   return res;
+}
+
+// A terminal whose program ignores every signal until the test lets it go
+// (a process the kernel cannot end at the moment), and how often it was asked.
+type StubbornProgram = { asked: number; yields: boolean };
+
+async function createStubbornTerminal(
+  create: () => Promise<string>,
+): Promise<{ id: string; program: StubbornProgram }> {
+  const { RawTerminalBackend } = await import("./services/raw-terminal-backend");
+  const program: StubbornProgram = { asked: 0, yields: false };
+  const attach = spyOn(RawTerminalBackend.prototype, "attach").mockImplementation((async (
+    _name: string,
+    options: { onExit?: (proc: unknown, code: number | null, signal: number) => void },
+  ) => {
+    let exit!: () => void;
+    const proc = {
+      pid: 2 ** 22 + 1,
+      exitCode: null as number | null,
+      signalCode: null as string | null,
+      exited: new Promise<void>((resolve) => (exit = resolve)),
+      kill(signal?: string) {
+        if (signal === "SIGTERM") program.asked++;
+        if (!program.yields || proc.signalCode) return;
+        proc.signalCode = "SIGTERM";
+        options.onExit?.(proc, null, 15);
+        exit();
+      },
+    };
+    return { proc, pipePath: null, pipeOffset: 0 };
+  }) as never);
+  try {
+    return { id: await create(), program };
+  } finally {
+    attach.mockRestore();
+  }
 }
 
 function agentRowExists(id: string): boolean {
@@ -575,6 +611,135 @@ test("a person ending their own terminal still clears Resume data", async () => 
   expect(res.status).toBe(200);
   expect(sessionRow(id)?.status).toBe("ended");
   expect(agentRowExists(id)).toBe(false);
+});
+
+// ---------------------------------------------------------------------------
+// A session is recorded as ended only after its stop is proven.
+// ---------------------------------------------------------------------------
+
+test("a session that does not stop: 503 session_stop_failed, the row stays active and one more terminal.end row says change_failed; the End that works adds one row", async () => {
+  const { id, program } = await createStubbornTerminal(createForeignTerminal);
+  const db = openDb();
+  try {
+    recordAgentSession(db, id, {
+      agentName: "claude",
+      sessionId: crypto.randomUUID(),
+      cwd: allowedRoot,
+    });
+  } finally {
+    db.close();
+  }
+  const ends = () =>
+    auditRows("action = ? AND resource_id = ?", "terminal.end", id).map((row) => [
+      row.decision,
+      row.reason,
+      row.data,
+    ]);
+  serverModule.setSessionEndSeamsForTests?.({ limits: { processExitMs: 20 } });
+  try {
+    const refused = await asRole("admin", () => deleteTerminal(id));
+    expect(refused.status).toBe(503);
+    expect(await json(refused)).toEqual({
+      error: "Session not ended",
+      reason: "session_stop_failed",
+      message:
+        "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.",
+      detail: "process_remains",
+    });
+  } finally {
+    serverModule.setSessionEndSeamsForTests?.();
+  }
+  expect(program.asked).toBe(1);
+  expect(sessionRow(id)?.status).toBe("active");
+  expect(ends()).toEqual([
+    ["allow", "role_end", { sessionOwnerId: personB }],
+    ["allow", "change_failed", { detail: "process_remains", sessionOwnerId: personB }],
+  ]);
+  // The terminal is still there for the next End.
+  const listed = await app.fetch(new Request("http://deckterm.test/api/admin/sessions"));
+  expect((await json(listed)).sessions.map((entry: any) => entry.id)).toContain(id);
+
+  program.yields = true;
+  const ended = await asRole("admin", () => deleteTerminal(id));
+  expect([ended.status, await json(ended)]).toEqual([200, { ok: true }]);
+  expect(sessionRow(id)?.status).toBe("ended");
+  expect(ends().slice(2)).toEqual([["allow", "role_end", { sessionOwnerId: personB }]]);
+  expect(agentRowExists(id)).toBe(true);
+});
+
+test("an active session with no terminal behind it can be ended by whoever may end an open one; ended and unknown ids stay 404", async () => {
+  const db = openDb();
+  try {
+    recordTerminalSession(db, {
+      id: "term_end_lost_b",
+      actorUserId: personB,
+      cwd: allowedRoot,
+      status: "active",
+    });
+  } finally {
+    db.close();
+  }
+  const open = await sharedForeignTerminal();
+  const refusedOpen = await asRole("member", () => deleteTerminal(open));
+  const refusedLost = await asRole("member", () => deleteTerminal("term_end_lost_b"));
+  expect(refusedLost.status).toBe(403);
+  expect([refusedLost.status, await json(refusedLost)]).toEqual([
+    refusedOpen.status,
+    await json(refusedOpen),
+  ]);
+  expect(sessionRow("term_end_lost_b")?.status).toBe("active");
+
+  const res = await asRole("admin", () => deleteTerminal("term_end_lost_b"));
+  expect([res.status, await json(res)]).toEqual([200, { ok: true }]);
+  expect(sessionRow("term_end_lost_b")?.status).toBe("ended");
+  expect(
+    auditRows("action = ? AND resource_id = ?", "terminal.end", "term_end_lost_b").map((row) => [
+      row.decision,
+      row.reason,
+      row.data,
+    ]),
+  ).toEqual([
+    ["deny", "foreign_person_terminal", { sessionOwnerId: personB }],
+    ["allow", "role_end", { sessionOwnerId: personB }],
+  ]);
+
+  for (const id of ["term_end_lost_b", "term_end_unknown"]) {
+    const missing = await deleteTerminal(id);
+    expect([id, missing.status, await json(missing)]).toEqual([
+      id,
+      404,
+      { error: "Terminal not found" },
+    ]);
+  }
+});
+
+test("a session whose stop is proven but whose row cannot be written: 503 end_not_recorded; the next End only writes the row", async () => {
+  const id = await createOwnTerminal();
+  const db = openDb();
+  try {
+    db.exec(
+      `CREATE TRIGGER no_end_in_this_test BEFORE UPDATE OF status ON terminal_sessions
+       WHEN NEW.id = '${id}' AND NEW.status = 'ended'
+       BEGIN SELECT RAISE(ABORT, 'not now'); END`,
+    );
+    const refused = await deleteTerminal(id);
+    expect([refused.status, await json(refused)]).toEqual([
+      503,
+      {
+        error: "Session end not recorded",
+        reason: "end_not_recorded",
+        message: "The session was stopped, but that could not be recorded. Try again.",
+      },
+    ]);
+    expect(sessionRow(id)?.status).toBe("active");
+    db.exec("DROP TRIGGER no_end_in_this_test");
+    const again = await deleteTerminal(id);
+    expect([again.status, await json(again)]).toEqual([200, { ok: true }]);
+    expect(sessionRow(id)?.status).toBe("ended");
+  } finally {
+    db.exec("DROP TRIGGER IF EXISTS no_end_in_this_test");
+    db.close();
+  }
 });
 
 // ---------------------------------------------------------------------------

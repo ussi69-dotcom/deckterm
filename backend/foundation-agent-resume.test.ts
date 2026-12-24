@@ -1,5 +1,5 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
   chmodSync,
@@ -737,6 +737,76 @@ test("closing a terminal (DELETE) with its agent alive leaves nothing to resume"
   const dry = await post(`/api/terminals/${term.id}/resume`, { dryRun: true });
   expect(dry.status).toBe(409);
   expect((await json(dry)).reason).toBe("not_resumable");
+});
+
+// A terminal whose program ignores every signal until the test lets it go
+// (a process the kernel cannot end at the moment), and how often it was asked.
+type StubbornProgram = { asked: number; yields: boolean };
+
+async function createStubbornTerminal(
+  create: () => Promise<string>,
+): Promise<{ id: string; program: StubbornProgram }> {
+  const { RawTerminalBackend } = await import("./services/raw-terminal-backend");
+  const program: StubbornProgram = { asked: 0, yields: false };
+  const attach = spyOn(RawTerminalBackend.prototype, "attach").mockImplementation((async (
+    _name: string,
+    options: { onExit?: (proc: unknown, code: number | null, signal: number) => void },
+  ) => {
+    let exit!: () => void;
+    const proc = {
+      pid: 2 ** 22 + 1,
+      exitCode: null as number | null,
+      signalCode: null as string | null,
+      exited: new Promise<void>((resolve) => (exit = resolve)),
+      kill(signal?: string) {
+        if (signal === "SIGTERM") program.asked++;
+        if (!program.yields || proc.signalCode) return;
+        proc.signalCode = "SIGTERM";
+        options.onExit?.(proc, null, 15);
+        exit();
+      },
+    };
+    return { proc, pipePath: null, pipeOffset: 0 };
+  }) as never);
+  try {
+    return { id: await create(), program };
+  } finally {
+    attach.mockRestore();
+  }
+}
+
+/** Such a terminal in its own folder, with a recorded agent. */
+async function stubbornAgentTerminal(name: string, sid: string) {
+  const folder = join(allowedRoot, name);
+  mkdirSync(folder);
+  const made = await createStubbornTerminal(async () => (await createTerminal(folder)).id);
+  withDb((db) =>
+    recordAgentSession(db, made.id, { agentName: "claude", sessionId: sid, cwd: folder }),
+  );
+  return made;
+}
+
+test("a close that failed keeps the session and its agent data; the one that works clears it", async () => {
+  const { setSessionEndSeamsForTests } = await import("./server");
+  const { id, program } = await stubbornAgentTerminal("proj-stays", U2);
+  setSessionEndSeamsForTests({ limits: { processExitMs: 20 } });
+  try {
+    await deleteTerminal(id);
+  } finally {
+    setSessionEndSeamsForTests();
+  }
+  expect(program.asked).toBe(1);
+  expect(withDb((db) => getTerminalSession(db, id))).toMatchObject({
+    status: "active",
+    agentName: "claude",
+    agentSessionId: U2,
+  });
+  program.yields = true;
+  await deleteTerminal(id);
+  expect(withDb((db) => getTerminalSession(db, id))).toMatchObject({
+    status: "ended",
+    agentName: null,
+  });
 });
 
 test("the 15-minute close-later expiry the user started leaves nothing to resume", async () => {

@@ -84,6 +84,8 @@ function holdExec(match: ExecHold["match"]): ExecHold {
 }
 // Per session: the screen its own tmux server answers a full capture with.
 const screens = new Map<string, string>();
+// Sessions whose own tmux server refuses to end them.
+const killRefused = new Set<string>();
 // Sessions whose own tmux server refuses to resize the window.
 const resizeRefused = new Set<string>();
 let nextPid = 7000;
@@ -142,6 +144,9 @@ mock.module("./services/broker-client", () => ({
     }
     if (sub === "capture-pane" && opts.profileArgs.includes("-S")) {
       return { code: 0, stdout: screens.get(opts.session) ?? "", stderr: "" };
+    }
+    if (sub === "kill-session" && killRefused.has(opts.session)) {
+      return { code: 1, stdout: "", stderr: "refused by this test" };
     }
     if (sub === "resize-window" && resizeRefused.has(opts.session)) {
       return { code: 1, stdout: "", stderr: "can't find window" };
@@ -395,6 +400,7 @@ beforeAll(async () => {
     "listSessions",
     "sessionExists",
     "kill",
+    "stopSessionExact",
   ] as const) {
     spyOn(TmuxTerminalBackend.prototype, method).mockImplementation((async (
       ...args: unknown[]
@@ -478,7 +484,7 @@ const livenessProbes = (since: number) =>
 const sharedAsked = (id: string) =>
   sharedCalls.filter(
     (call) =>
-      /^(sessionLiveness|attach|listSessions|sessionExists|kill):/.test(call) &&
+      /^(sessionLiveness|attach|listSessions|sessionExists|kill|stopSessionExact):/.test(call) &&
       call.includes(sessionName(id)),
   );
 
@@ -816,6 +822,240 @@ describe("a revocation that kills a brokered attach client", () => {
     await Bun.sleep(600);
     expect(status(mona.id)).toBe("ended");
     expect(attachSpawnsOf(mona.id)).toHaveLength(1);
+  }, 15_000);
+});
+
+const STOP_FAILED_SENTENCE =
+  "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.";
+
+/** One request as this person; the status and the JSON body. */
+async function ask(
+  sub: string,
+  method: string,
+  path: string,
+): Promise<{ status: number; body: any }> {
+  const res = await app.fetch(
+    new Request(`http://deckterm.test${path}`, {
+      method,
+      headers: { "cf-access-jwt-assertion": await signJwt(sub) },
+    }),
+  );
+  return { status: res.status, body: await res.json() };
+}
+
+const killsOf = (id: string) =>
+  execCalls.filter(
+    (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(id),
+  );
+
+function auditData(id: string, reason: string): Array<Record<string, unknown>> {
+  return (
+    db
+      .query(
+        "SELECT data_json FROM audit_events WHERE resource_id = ? AND reason = ? ORDER BY rowid",
+      )
+      .all(id, reason) as Array<{ data_json: string }>
+  ).map((r) => JSON.parse(r.data_json));
+}
+
+/** An active brokered row with its binding and its session in the person's own
+ *  server, and no terminal in this process (nothing has opened it). */
+function lostSession(owner: Opened, name: string, n: number): string {
+  const id = `ae-${name}-lost-${n}`;
+  const created = NOW - 90;
+  recordTerminalSession(db, {
+    id,
+    actorUserId: owner.userId,
+    cwd: workDir,
+    status: "active",
+    execKind: "brokered",
+    osUid: owner.uid,
+  });
+  const ok = recordBrokeredSessionBinding(db, {
+    terminalId: id,
+    userId: owner.userId,
+    osUsername: `dk-ae-${name}`,
+    osUid: owner.uid,
+    osGid: owner.uid,
+    mappingUpdatedAt: getOsMappingVersion(db, owner.userId)!,
+    tmuxSessionName: sessionName(id),
+    tmuxSessionCreated: created,
+    brokerProtocol: 3,
+  });
+  if (!ok) throw new Error(`binding not written for ${id}`);
+  servers.get(owner.uid)!.sessions.set(sessionName(id), created);
+  return id;
+}
+
+describe("ending a brokered session", () => {
+  test("a stop the person's own server refuses: 503, the row stays active and the terminal stays; the attach client dying meanwhile does not end the row either", async () => {
+    const nina = await openSession("nina", 63030);
+    killRefused.add(sessionName(nina.id));
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(nina.id),
+    );
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const end = ask("nina-sub", "DELETE", `/api/terminals/${nina.id}`);
+      expect(await until(() => held.waiting.length === 1)).toBe(true);
+      // While the stop runs the row is not touched, also when the attach
+      // client dies on its own.
+      expect(nina.attach.exited).toBe(false);
+      die(nina.attach);
+      await Bun.sleep(200);
+      expect(status(nina.id)).toBe("active");
+      for (const release of held.waiting.splice(0)) release();
+      expect(await end).toEqual({
+        status: 503,
+        body: {
+          error: "Session not ended",
+          reason: "session_stop_failed",
+          message: STOP_FAILED_SENTENCE,
+          detail: "still_running",
+        },
+      });
+      // The log line keeps the text of the refusal.
+      expect(
+        errors.mock.calls.some(
+          (call) =>
+            String(call[0]).startsWith(`[sessions] could not end ${nina.id} (still_running): `) &&
+            String(call[0]).includes("refused by this test"),
+        ),
+      ).toBe(true);
+    } finally {
+      errors.mockRestore();
+    }
+    // The session lives, so the dead client was a detach: re-attached.
+    expect(await until(() => attachSpawnsOf(nina.id).length === 2, 6000)).toBe(true);
+    expect(status(nina.id)).toBe("active");
+    expect(auditData(nina.id, "change_failed")).toEqual([
+      { detail: "still_running", sessionOwnerId: nina.userId },
+    ]);
+
+    killRefused.delete(sessionName(nina.id));
+    expect(await ask("nina-sub", "DELETE", `/api/terminals/${nina.id}`)).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    expect(status(nina.id)).toBe("ended");
+    expect(await until(() => attachSpawnsOf(nina.id)[1].exited)).toBe(true);
+    await Bun.sleep(300);
+    expect(attachSpawnsOf(nina.id)).toHaveLength(2);
+    expect(sharedAsked(nina.id)).toEqual([]);
+  }, 15_000);
+
+  test("a refused stop of a session that is already gone ends the row", async () => {
+    const omar = await openSession("omar", 63031);
+    killRefused.add(sessionName(omar.id));
+    servers.get(63031)!.sessions.delete(sessionName(omar.id));
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await ask("omar-sub", "DELETE", `/api/terminals/${omar.id}`)).toEqual({
+        status: 200,
+        body: { ok: true },
+      });
+      // Nothing failed, so nothing is logged.
+      expect(errors.mock.calls.filter((call) => String(call[0]).includes(omar.id))).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
+    expect(status(omar.id)).toBe("ended");
+    expect(auditData(omar.id, "change_failed")).toEqual([]);
+  }, 15_000);
+
+  test("an administrator ends another person's session that has no terminal here: every question goes to that person's own server, and an alive session keeps its row", async () => {
+    const paul = await openSession("paul", 63032);
+    const lost = lostSession(paul, "paul", 1);
+    // The administrator has an account and a proven server of their own, which
+    // does not have this session.
+    standInAccounts.set("dk-ae-admin", { uid: 63033, gid: 63033 });
+    createOsMapping(db, {
+      userId: ownerSub,
+      osUsername: "dk-ae-admin",
+      osUid: 63033,
+      osGid: 63033,
+      createdBy: "test",
+    });
+    servers.set(63033, { verify: proven(5933), pid: 5933, sessions: new Map([["admins-own", 1]]) });
+    killRefused.add(sessionName(lost));
+    const verifiedBefore = verifyCalls.length;
+
+    const refused = await ask(ownerSub, "DELETE", `/api/terminals/${lost}`);
+    expect([refused.status, refused.body.reason, refused.body.detail]).toEqual([
+      503,
+      "session_stop_failed",
+      "still_running",
+    ]);
+    expect(status(lost)).toBe("active");
+    const about = () => execCalls.filter((call) => call.session === sessionName(lost));
+    expect(about().map((call) => [call.uid, call.profileArgs[0]])).toEqual([
+      [63032, "kill-session"],
+      [63032, "list-sessions"],
+    ]);
+    expect(verifyCalls.slice(verifiedBefore).map((call) => call.uid)).toEqual([63032]);
+
+    killRefused.delete(sessionName(lost));
+    expect(await ask(ownerSub, "DELETE", `/api/terminals/${lost}`)).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    expect(status(lost)).toBe("ended");
+    expect(new Set(about().map((call) => call.uid))).toEqual(new Set([63032]));
+    expect(execCalls.filter((call) => call.uid === 63033)).toEqual([]);
+    expect(auditRows(lost)).toEqual([
+      ["terminal.end", "allow", "role_end"],
+      ["terminal.end", "allow", "change_failed"],
+      ["terminal.end", "allow", "role_end"],
+    ]);
+    expect(sharedAsked(lost)).toEqual([]);
+    expect(status(paul.id)).toBe("active");
+  }, 15_000);
+
+  test("a session whose account is not the person's linked one now is not ended and nobody is asked", async () => {
+    const quin = await openSession("quin", 63034);
+    const lost = lostSession(quin, "quin", 1);
+    db.query("UPDATE terminal_sessions SET os_uid = 63999 WHERE id = ?").run(lost);
+    const answer = await ask("quin-sub", "DELETE", `/api/terminals/${lost}`);
+    expect([answer.status, answer.body.detail]).toEqual([503, "account_unavailable"]);
+    expect(status(lost)).toBe("active");
+    expect(killsOf(lost)).toEqual([]);
+    expect(sharedAsked(lost)).toEqual([]);
+  }, 15_000);
+
+  test("while an end runs nothing brings the session back, and an end waits for a restore that is under way", async () => {
+    const rita = await openSession("rita", 63035);
+    const lost = lostSession(rita, "rita", 1);
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(lost),
+    );
+    const end = ask("rita-sub", "DELETE", `/api/terminals/${lost}`);
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+    const listed = await ask("rita-sub", "GET", "/api/terminals");
+    const item = listed.body.find((t: { id: string }) => t.id === lost);
+    expect([item.status, item.sessionStatus]).toEqual(["detached", "active"]);
+    expect(attachSpawnsOf(lost)).toEqual([]);
+    for (const release of held.waiting.splice(0)) release();
+    expect((await end).status).toBe(200);
+    expect(status(lost)).toBe("ended");
+
+    // The other way round: the restore is held at its pane capture.
+    const second = lostSession(rita, "rita", 2);
+    const restore = holdExec(
+      (call) => call.profileArgs[0] === "capture-pane" && call.session === sessionName(second),
+    );
+    const list = ask("rita-sub", "GET", "/api/terminals");
+    expect(await until(() => restore.waiting.length === 1)).toBe(true);
+    const late = ask("rita-sub", "DELETE", `/api/terminals/${second}`);
+    await Bun.sleep(200);
+    expect(killsOf(second)).toEqual([]);
+    for (const release of restore.waiting.splice(0)) release();
+    expect((await late).status).toBe(200);
+    await list;
+    expect(status(second)).toBe("ended");
+    expect(killsOf(second)).toHaveLength(1);
+    // What the restore attached was taken down with it.
+    expect(attachSpawnsOf(second)).toHaveLength(1);
+    expect(await until(() => attachSpawnsOf(second)[0].exited)).toBe(true);
   }, 15_000);
 });
 
