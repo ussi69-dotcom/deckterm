@@ -268,6 +268,16 @@
     return Object.hasOwn(ACTION_LABELS, action) ? ACTION_LABELS[action] : action;
   }
 
+  // A change that was allowed and then failed, or a session that a revoke could
+  // not stop. The row's decision says something else: that it was allowed, or
+  // that it was refused.
+  function didFail(action, reason) {
+    return (
+      reason === "change_failed" ||
+      (action === "terminal.revoked" && reason === "session_stop_failed")
+    );
+  }
+
   // Rows from GET /api/audit -> what the table shows. Pure. Reads only the
   // fields it names; every one is shown as text.
   function buildAuditRows(rows, { formatTime = defaultFormatTime } = {}) {
@@ -281,7 +291,8 @@
         const resourceId = text(row.resourceId);
         const actorId = text(row.actorId);
         const actorName = text(row.actorName).trim();
-        const allowed = row.decision === "allow";
+        const failed = didFail(action, reason);
+        const allowed = !failed && row.decision === "allow";
         return {
           id: text(row.id),
           when: formatTime(row.at),
@@ -300,7 +311,13 @@
           ]
             .filter(Boolean)
             .join(" "),
-          result: allowed ? "Allowed" : row.decision === "deny" ? "Refused" : text(row.decision),
+          result: failed
+            ? "Failed"
+            : allowed
+              ? "Allowed"
+              : row.decision === "deny"
+                ? "Refused"
+                : text(row.decision),
           resultKind: allowed ? "allow" : "deny",
           why:
             describeFailedEnd(row, action, reason) ??

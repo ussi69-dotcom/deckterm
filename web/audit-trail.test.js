@@ -248,6 +248,23 @@ test("an end that failed, and a session a revoke could not stop, say so in a sen
   ).toBe("Change failed");
 });
 
+test("Result: what was allowed and then failed reads Failed, like a stop that did not work; an ordinary row reads as before", () => {
+  const result = (action, decision, reason, data = {}) => {
+    const [row] = buildAuditRows([{ ...API_ROWS[0], action, decision, reason, data }]);
+    return [row.result, row.resultKind];
+  };
+  const failed = ["Failed", "deny"];
+  expect(result("terminal.end", "allow", "change_failed", { detail: "no_answer" })).toEqual(failed);
+  expect(result("file.write", "allow", "change_failed")).toEqual(failed);
+  expect(result("git.commit", "allow", "change_failed")).toEqual(failed);
+  expect(result("terminal.revoked", "deny", "session_stop_failed", { detail: "no_answer" })).toEqual(failed);
+
+  expect(result("terminal.end", "allow", "role_end")).toEqual(["Allowed", "allow"]);
+  expect(result("file.write", "allow", "change")).toEqual(["Allowed", "allow"]);
+  expect(result("terminal.revoked", "allow", "user_disabled")).toEqual(["Allowed", "allow"]);
+  expect(result("terminal.end", "deny", "foreign_person_terminal")).toEqual(["Refused", "deny"]);
+});
+
 test("sentences: a bad filter names its field, a refusal is a sentence, an export says when its limit was reached", () => {
   expect(describeAuditError({ reason: "invalid_filter", field: "from" })).toBe(
     'The filter "From" is not valid. Correct it or clear the filters.',
