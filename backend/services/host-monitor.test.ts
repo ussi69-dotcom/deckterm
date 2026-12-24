@@ -42,7 +42,7 @@ import { createGroupReader, groupFamily, type GroupReader, type GroupReading } f
 import { createHostHealthReader } from "./host-monitor-health";
 import { readStart } from "./host-monitor-holders";
 import { createNvidiaSmiProvider, type SpawnFn } from "./host-monitor-nvidia";
-import { HOST_READ_KINDS, createHostReadsLedger } from "./host-monitor-reads";
+import { HOST_READ_KINDS, OTHERS_COUNTED_SERIES, createHostReadsLedger } from "./host-monitor-reads";
 import { createRunRecordsReader } from "./host-monitor-records";
 import {
   HOST_MONITOR_FILE,
@@ -4527,6 +4527,7 @@ describe("what the monitor reads", () => {
       example: false,
       quietState: "off",
       paused: { switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [] },
+      operatorAlerts: false,
       cardReader: null,
       pauses: [],
     });
@@ -4543,6 +4544,12 @@ describe("what the monitor reads", () => {
       groups: "off",
       health: "off",
       "pause-file": "off",
+      toolbar: "reading",
+      "process-list": "reading",
+      "self-check": "reading",
+      "own-tmux": "off",
+      operators: "off",
+      "list-git": "reading",
     });
     expect(h.one("server")).toEqual({
       kind: "server",
@@ -4576,9 +4583,13 @@ describe("what the monitor reads", () => {
     ] as const) {
       const h = counting(() => ({ intervalMs, stateDir: join(stateDir, String(intervalMs)) }));
       const { reads } = h.monitor.reads();
-      expect(reads.map(({ everyMs }) => everyMs)).toEqual([...every]);
-      expect(reads.map(({ limitMs }) => limitMs)).toEqual([null, 5_000, 5_000, 2_000, 2_000, null, null, 2_000, 2_000, 2_000, 2_000]);
-      expect(reads.map(({ of }) => of)).toEqual(["driver", "driver", "files", "engine", ...Array(7).fill("files")]);
+      // The interval says nothing about the reads of the rest of DeckTerm.
+      expect(reads.map(({ everyMs }) => everyMs)).toEqual([...every, null, null, 60_000, null, null, null]);
+      expect(reads.map(({ limitMs }) => limitMs)).toEqual([
+        ...[null, 5_000, 5_000, 2_000, 2_000, null, null, 2_000, 2_000, 2_000, 2_000],
+        ...[null, null, 2_000, 5_000, 2_000, 3_000],
+      ]);
+      expect(reads.map(({ of }) => of)).toEqual(["driver", "driver", "files", "engine", ...Array(7).fill("files"), ...Array(6).fill("deckterm")]);
     }
   });
 
@@ -4597,6 +4608,7 @@ describe("what the monitor reads", () => {
         recordedIn: () => [],
         state: () => ({ readAtS: null, incomplete: false }),
       }),
+      deckTermParts: () => ({ tmux: true, operators: true, operatorAlerts: true }),
     }));
     await h.monitor.start();
     const reading = Object.fromEntries(HOST_READ_KINDS.map((kind) => [kind, "reading"]));
@@ -4676,6 +4688,47 @@ describe("what the monitor reads", () => {
     late.end("whole");
     expect(h.monitor.reads().quietState).toBe("off");
     expect(h.monitor.reads().pauses[0]).toMatchObject({ askedMs: T0 + 400, stoppedMs: null, endedMs: T0 + 500 });
+    await h.monitor.stop();
+  });
+
+  test("what the rest of DeckTerm reads is counted beside it, now and between two times, and no pause ends it", async () => {
+    let parts = { tmux: true, operators: true, operatorAlerts: true };
+    const h = counting(() => ({ gpuProvider: fakeProvider().provider, deckTermParts: () => parts }));
+    await h.monitor.start();
+    const rest = ["toolbar", "process-list", "self-check", "own-tmux", "operators", "list-git"] as const;
+    rest.forEach((kind, i) => {
+      for (let n = 0; n <= i; n++) h.ledger.begin(kind).end("whole");
+    });
+    h.ledger.begin("list-git").end("failed");
+    const open = h.ledger.begin("own-tmux");
+    h.clock.advance(MINUTE);
+    await h.monitor.setQuiet(true);
+    const answer = h.monitor.reads();
+    // One that is open does not hold the pause up, and none of them is paused.
+    expect(answer).toMatchObject({ quietState: "on", paused: { stillOpen: [] }, operatorAlerts: true });
+    expect(answer.reads.slice(-6).map(({ kind, state, pausedBy, times, failures, open: left, files }) => [kind, state, pausedBy, times, failures, left, files])).toEqual([
+      ["toolbar", "reading", [], 1, 0, 0, null],
+      ["process-list", "reading", [], 2, 0, 0, null],
+      ["self-check", "reading", [], 3, 0, 0, null],
+      ["own-tmux", "reading", [], 4, 0, 1, null],
+      ["operators", "reading", [], 5, 0, 0, null],
+      ["list-git", "failing", [], 7, 1, 0, null],
+    ]);
+    const window = h.monitor.readsWindow(S0, S0 + 60)!;
+    expect(window.sampledS).toBe(60);
+    expect(window.reads.slice(-6)).toEqual(
+      rest.map((kind, i) => ({
+        ...{ kind, of: "deckterm" as const, times: kind === "list-git" ? 7 : i + 1, failures: kind === "list-git" ? 1 : 0 },
+        ...{ totalMs: 0, longestMs: 0, files: null },
+      })),
+    );
+    // What is there is asked each time.
+    parts = { tmux: true, operators: false, operatorAlerts: false };
+    expect([h.one("own-tmux").state, h.one("operators").state, h.monitor.reads().operatorAlerts]).toEqual(["reading", "off", false]);
+    parts = { tmux: false, operators: false, operatorAlerts: false };
+    expect([h.one("own-tmux").state, h.one("operators").state]).toEqual(["off", "off"]);
+    open.end("whole");
+    expect(h.one("own-tmux")).toMatchObject({ times: 5, open: 0 });
     await h.monitor.stop();
   });
 
@@ -4862,6 +4915,37 @@ describe("what the monitor reads", () => {
       const window = h.monitor.readsWindow(S0, S0 + 180)!;
       expect(window).toMatchObject({ toS: S0 + 180, sampledS: 180 });
       expect(by(window).server!.times).toBe(36);
+      await h.monitor.stop();
+    });
+
+    test("a time in which an older version did not count the rest of DeckTerm: its six are not known, the eleven are", async () => {
+      let isOlder = true;
+      const h = counting(() => ({
+        createStore: (opts) => {
+          const store = createHostMonitorStore(opts);
+          return {
+            ...store,
+            record: (atMs, values, reads) =>
+              store.record(atMs, values, isOlder ? reads?.filter(({ key }) => key !== OTHERS_COUNTED_SERIES) : reads),
+          };
+        },
+      }));
+      await h.monitor.start();
+      h.ledger.begin("list-git").end("whole");
+      h.clock.advance(MINUTE - 1);
+      isOlder = false;
+      h.clock.advance(1);
+      h.ledger.begin("list-git").end("failed");
+      h.clock.advance(MINUTE);
+      const [older, newer, both] = [[0, 60], [60, 120], [0, 120]].map(([fromS, toS]) => h.monitor.readsWindow(S0 + fromS!, S0 + toS!)!);
+      for (const window of [older!, both!]) {
+        expect(window.reads.slice(-6).map(({ kind: _, of: __, ...figures }) => Object.values(figures))).toEqual(Array(6).fill(Array(5).fill(null)));
+        expect(by(window).engines).toMatchObject({ times: 0, failures: 0 });
+      }
+      expect([older, newer, both].map((window) => [window!.sampledS, by(window!).server!.times])).toEqual([[60, 12], [60, 12], [120, 24]]);
+      expect(by(newer!)).toMatchObject({ "list-git": { times: 1, failures: 1 }, toolbar: { times: 0, failures: 0, totalMs: 0, longestMs: 0 } });
+      // It is no part of the answer.
+      expect(newer).not.toHaveProperty("othersCounted");
       await h.monitor.stop();
     });
 
@@ -5122,6 +5206,8 @@ describe("what the monitor reads", () => {
   describe("an hour with no viewer, one and ten", () => {
     const HOUR_S = 3_600;
     const STEPS = (HOUR_S * 1_000) / INTERVAL;
+    /** The rest of DeckTerm is not here, and the monitor makes none of its reads. */
+    const NO_REST = { toolbar: 0, "process-list": 0, "self-check": 0, "own-tmux": 0, operators: 0, "list-git": 0 };
 
     /** Every viewer asks one route every 15 seconds, each at its own moment and with another one next. */
     function viewersOf(monitor: ReturnType<typeof createHostMonitor>, now: () => number, viewers: number) {
@@ -5385,6 +5471,7 @@ describe("what the monitor reads", () => {
         groups: calls.groups,
         health: calls.health,
         "pause-file": 0,
+        ...NO_REST,
       });
       expect(processes).toBe(4);
       expect(counts.now.processes!.files).toBe(calls.files);
@@ -5434,6 +5521,7 @@ describe("what the monitor reads", () => {
         groups: 241,
         health: 121,
         "pause-file": 0,
+        ...NO_REST,
       });
       expect(none.counts.now.processes!.files).toBe(45);
     }, 180_000);

@@ -107,6 +107,7 @@ import {
 } from "./tmux-version";
 import {
   HEALTH_CACHE_MS,
+  HEALTH_JOURNAL_INTERVAL_MS,
   checkDatabase,
   checkFreeSpace,
   checkHelper,
@@ -193,12 +194,15 @@ import {
   parseHostReadsQuery,
   parseHostRunRef,
   quietNotSavedText,
+  type HostDeckTermParts,
   type HostMonitor,
   type HostMonitorEngines,
   type HostMonitorGroups,
   type HostMonitorHealth,
   type HostMonitorMode,
 } from "./services/host-monitor";
+import { createHostReadsLedger } from "./services/host-monitor-reads";
+import { countHostRead, setHostReadsLedger } from "./services/host-read-counter";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
 import {
   readSettings,
@@ -270,7 +274,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { assertPortAvailable } from "./port-probe";
-import { cpus } from "node:os";
+import { cpus, freemem, totalmem } from "node:os";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   applyAgentAttention,
@@ -1051,6 +1055,21 @@ const OPERATOR_ATTACH_SETTLE_MS = 250;
 
 function operatorsAvailable(): boolean {
   return TMUX_BACKEND && operatorConfig !== null && !isOsIsolationEnabled(process.env);
+}
+
+/** Does the timer for the operators' alerts look at all? Only while push can
+ *  reach anyone: without it the looks buy nothing. */
+function operatorAlertsLook(): boolean {
+  return operatorsAvailable() && resolveWebPushConfig(process.env) !== null;
+}
+
+/** For the host monitor's counts: which parts of DeckTerm that read are there. */
+export function hostDeckTermParts(): HostDeckTermParts {
+  return {
+    tmux: TMUX_BACKEND,
+    operators: operatorsAvailable(),
+    operatorAlerts: operatorAlertsLook(),
+  };
 }
 const TMUX_SESSION_NAMESPACE = resolveTmuxSessionNamespace({
   namespace: process.env.TMUX_SESSION_NAMESPACE,
@@ -4371,6 +4390,77 @@ async function reportStartupTmuxFault(): Promise<void> {
   console.error(
     `[startup] tmux did not answer during ${Array.from(startupTmuxNoAnswer).join(", ")}; DeckTerm started without it. Health check tmux: ${check.state}: ${check.detail}. No session was ended for this; recorded sessions are restored when tmux answers again.`,
   );
+}
+
+/** Where the toolbar's figures come from. */
+export type ToolbarSources = {
+  /** Busy share since the previous read (not since boot). */
+  cpuUsage(): Promise<number>;
+  totalmem(): number;
+  freemem(): number;
+  meminfo(): Promise<string>;
+  /** The filesystem of "/". */
+  statfs(): Promise<{ blocks: number; bfree: number }>;
+};
+const TOOLBAR_SOURCES: ToolbarSources = {
+  cpuUsage: () => hostCpuUsage.read(),
+  totalmem,
+  freemem,
+  meminfo: async () => (await import("fs/promises")).readFile("/proc/meminfo", "utf8"),
+  statfs: async () => (await import("fs/promises")).statfs("/"),
+};
+
+/**
+ * GET /api/stats: one read of the toolbar's figures, counted for the host
+ * monitor. The count says "part" where the memory or the disk gave nothing and
+ * the answer has its stand-in. Only a test gives other sources.
+ */
+export async function readToolbarStats(sources: ToolbarSources = TOOLBAR_SOURCES) {
+  const read = countHostRead("toolbar");
+  let outcome: "whole" | "part" | "failed" = "failed";
+  try {
+    let hasAll = true;
+    const cpuUsage = await sources.cpuUsage();
+
+    const totalMem = sources.totalmem();
+    const freeMem = sources.freemem();
+    let availableMem = freeMem;
+    try {
+      const meminfo = await sources.meminfo();
+      const match = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+      if (match) {
+        availableMem = parseInt(match[1], 10) * 1024;
+      }
+    } catch {
+      // /proc/meminfo not available, fall back to freeMem
+      hasAll = false;
+    }
+
+    const memUsage = ((totalMem - availableMem) / totalMem) * 100;
+
+    let diskUsage = 0;
+    try {
+      const stat = await sources.statfs();
+      diskUsage = ((stat.blocks - stat.bfree) / stat.blocks) * 100;
+    } catch {
+      // statfs not available
+      hasAll = false;
+    }
+
+    outcome = hasAll ? "whole" : "part";
+    return {
+      cpu: { usage: Math.round(cpuUsage) },
+      memory: {
+        percent: Math.round(memUsage),
+        availableBytes: Math.round(availableMem),
+        freeBytes: Math.round(freeMem),
+        totalBytes: Math.round(totalMem),
+      },
+      disk: { percent: Math.round(diskUsage) },
+    };
+  } finally {
+    read?.end(outcome);
+  }
 }
 
 /** Every health check, each bounded on its own (services/health-checks.ts). */
@@ -9656,8 +9746,6 @@ let shutdownInProgress = false;
  *  and the page should reconnect at once (web/reconnect-classify.js). */
 export const SERVER_RESTART_CLOSE_CODE = 1012;
 const SERVER_RESTART_CLOSE_REASON = "server restarting";
-/** How often the health checks run for the journal (audit item R2). */
-const HEALTH_JOURNAL_INTERVAL_MS = 60_000;
 
 /** Database writes queued in promise chains (the session catalogue, audit
  *  rows, agent resume rows, task transitions). A graceful stop waits for
@@ -12000,14 +12088,37 @@ async function notifyOperatorBlockedPush(userId: string, name: string) {
   }
 }
 
+/**
+ * One list of all processes, from the program that `start` starts, counted for
+ * the host monitor. The count says "failed" for a program that could not be
+ * started, ended with an error or listed nothing; the callers get what they
+ * always got. It has no time limit, so one that hangs stays open. Only a test
+ * gives a program of its own.
+ */
+export async function takeProcessSnapshot(
+  start: () => { stdout: ReadableStream<Uint8Array>; exited: Promise<number> },
+): Promise<ProcessSnapshot> {
+  const read = countHostRead("process-list");
+  let outcome: "whole" | "failed" = "failed";
+  try {
+    const proc = start();
+    const output = await new Response(proc.stdout as ReadableStream).text();
+    const exitCode = await proc.exited;
+    const snapshot = parseProcessTable(output);
+    if (exitCode === 0 && snapshot.argsByPid.size > 0) outcome = "whole";
+    return snapshot;
+  } finally {
+    read?.end(outcome);
+  }
+}
+
 async function readProcessSnapshot(): Promise<ProcessSnapshot> {
-  const proc = Bun.spawn(["ps", "-eo", "pid=,ppid=,args="], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const output = await new Response(proc.stdout).text();
-  await proc.exited;
-  return parseProcessTable(output);
+  return takeProcessSnapshot(() =>
+    Bun.spawn(["ps", "-eo", "pid=,ppid=,args="], {
+      stdout: "pipe",
+      stderr: "pipe",
+    }),
+  );
 }
 
 // Drains tmux pipe logs between /api/terminals polls so agent notifications
@@ -15404,47 +15515,7 @@ export function createWebApp(
   }
 
   // Server stats endpoint (CPU, RAM, Disk)
-  app.get("/api/stats", async (c) => {
-    const os = await import("os");
-    const fs = await import("fs/promises");
-
-    // Busy share since the previous /api/stats read (not since boot).
-    const cpuUsage = await hostCpuUsage.read();
-
-    const totalMem = os.totalmem();
-    const freeMem = os.freemem();
-    let availableMem = freeMem;
-    try {
-      const meminfo = await fs.readFile("/proc/meminfo", "utf8");
-      const match = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
-      if (match) {
-        availableMem = parseInt(match[1], 10) * 1024;
-      }
-    } catch {
-      // /proc/meminfo not available, fall back to freeMem
-    }
-
-    const memUsage = ((totalMem - availableMem) / totalMem) * 100;
-
-    let diskUsage = 0;
-    try {
-      const stat = await fs.statfs("/");
-      diskUsage = ((stat.blocks - stat.bfree) / stat.blocks) * 100;
-    } catch {
-      // statfs not available
-    }
-
-    return c.json({
-      cpu: { usage: Math.round(cpuUsage) },
-      memory: {
-        percent: Math.round(memUsage),
-        availableBytes: Math.round(availableMem),
-        freeBytes: Math.round(freeMem),
-        totalBytes: Math.round(totalMem),
-      },
-      disk: { percent: Math.round(diskUsage) },
-    });
-  });
+  app.get("/api/stats", async (c) => c.json(await readToolbarStats()));
 
   // The host monitor (docs/plans/2026-12-22-host-monitor-design.md). No route
   // here ever causes a query of the cards: they answer from what the one
@@ -23972,9 +24043,7 @@ async function startOwnedWebServer(
       );
     }, TMUX_PIPE_PUMP_INTERVAL_MS),
     setInterval(() => {
-      // Only while push can reach anyone: without it the looks buy nothing.
-      if (!operatorsAvailable() || shutdownInProgress) return;
-      if (!resolveWebPushConfig(process.env)) return;
+      if (shutdownInProgress || !operatorAlertsLook()) return;
       void operatorBlockedAlerts.tick().catch((err) =>
         logFailure("operators", "blocked alert check failed", err),
       );
@@ -24055,7 +24124,12 @@ async function startOwnedWebServer(
 
   // The host monitor: its sampler and card reader run only when
   // DECKTERM_HOST_MONITOR switches them on ("off" starts nothing).
+  // Its ledger also counts what the rest of DeckTerm reads of the machine, from
+  // here on: what was read before, for the server's start, is not counted.
+  const hostReadsLedger = createHostReadsLedger();
   const hostMonitor = createHostMonitor({
+    ledger: hostReadsLedger,
+    deckTermParts: hostDeckTermParts,
     mode: readChoiceSetting(process.env, "DECKTERM_HOST_MONITOR") as HostMonitorMode,
     intervalMs: numberSettingOrDefault(
       process.env,
@@ -24081,10 +24155,15 @@ async function startOwnedWebServer(
   void hostMonitor
     .start()
     .catch((err) => logFailure("host-monitor", "the host monitor did not start", err));
+  setHostReadsLedger(hostMonitor.mode === "off" ? null : hostReadsLedger);
   // Tells the card reader to end before it returns; resolves when the reader has
   // ended, at the latest after HOST_MONITOR_STOP_WAIT_MS, and never rejects.
   const stopHostMonitor = async (): Promise<void> => {
-    if (activeHostMonitor === hostMonitor) activeHostMonitor = null;
+    // A newer server's monitor in this process keeps its own.
+    if (activeHostMonitor === hostMonitor) {
+      activeHostMonitor = null;
+      setHostReadsLedger(null);
+    }
     try {
       await hostMonitor.stop();
     } catch (err) {

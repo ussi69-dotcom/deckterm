@@ -31,6 +31,7 @@
 import type { Database } from "bun:sqlite";
 import { statfs, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { countHostRead } from "./host-read-counter";
 
 export type HealthCheckId =
   | "database"
@@ -57,6 +58,8 @@ export type HealthReport = {
 export const HEALTH_CHECK_TIMEOUT_MS = 2_000;
 /** Longest wait of the database write probe for another writer. */
 export const HEALTH_DB_BUSY_TIMEOUT_MS = 250;
+/** How often the health checks run for the journal (audit item R2). */
+export const HEALTH_JOURNAL_INTERVAL_MS = 60_000;
 /** How long one result is reused. */
 export const HEALTH_CACHE_MS = 5_000;
 
@@ -485,6 +488,19 @@ export function createHealthMonitor({
     }
   };
 
+  /** One run is one read; a check that finds a fault has read all the same. */
+  const counted = async (): Promise<HealthCheck[]> => {
+    const read = countHostRead("self-check");
+    let outcome: "whole" | "failed" = "failed";
+    try {
+      const checks = await run();
+      outcome = "whole";
+      return checks;
+    } finally {
+      read?.end(outcome);
+    }
+  };
+
   return {
     get() {
       const at = now();
@@ -492,7 +508,7 @@ export function createHealthMonitor({
       if (inFlight) return inFlight;
       inFlight = (async () => {
         try {
-          const checks = await run();
+          const checks = await counted();
           record(checks);
           cached = { status: summarizeHealth(checks), checks, checkedAt: now() };
           return cached;

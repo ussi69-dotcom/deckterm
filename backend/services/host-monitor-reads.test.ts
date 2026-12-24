@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   HOST_READ_KINDS,
   HOST_READ_SERIES,
+  HOST_READ_SOURCES,
   MAX_PAUSES,
   countsOfWindow,
   createHostPauses,
@@ -30,12 +31,14 @@ function setup() {
   return { at, ledger, pass, rowsOf };
 }
 
-test("eleven kinds, in one order, and a fixed list of 24 series for them", () => {
+test("seventeen kinds, in one order, the six of the rest of DeckTerm last, and a fixed list of 37 series for them", () => {
   expect(HOST_READ_KINDS).toEqual([
     "cards", "card-list", "processes", "engines", "records", "server", "flows", "volumes", "groups", "health", "pause-file",
+    "toolbar", "process-list", "self-check", "own-tmux", "operators", "list-git",
   ]);
-  expect(HOST_READ_SERIES.size).toBe(24);
-  for (const key of ["reads.cards", "reads.card-list.failed", "reads.processes.files", "reads.cards.starts", "reads.pause-file"]) {
+  expect(HOST_READ_KINDS.filter((kind) => HOST_READ_SOURCES[kind] === "deckterm")).toEqual(HOST_READ_KINDS.slice(11));
+  expect(HOST_READ_SERIES.size).toBe(37);
+  for (const key of ["reads.cards", "reads.card-list.failed", "reads.processes.files", "reads.cards.starts", "reads.pause-file", "reads.list-git", "reads.own-tmux.failed", "reads.deckterm"]) {
     expect([key, HOST_READ_SERIES.has(key)]).toEqual([key, true]);
   }
 });
@@ -287,9 +290,11 @@ describe("what waits for the history", () => {
     expect(ledger.unwritten()).toEqual([
       { atS: S0, key: "reads.flows", count: 1, total: 0, max: 0 },
       { atS: S0 + 60, key: "reads.server", count: 1, total: MINUTE, max: MINUTE },
+      // With the server's own figures: the rest of DeckTerm was counted too.
+      { atS: S0 + 60, key: "reads.deckterm", count: 1, total: 1, max: 1 },
     ]);
     // Asking does not write it.
-    expect(ledger.unwritten()).toHaveLength(2);
+    expect(ledger.unwritten()).toHaveLength(3);
     ledger.written();
     expect(ledger.unwritten()).toEqual([]);
     // The counts since the start stay.
@@ -341,8 +346,8 @@ describe("the counts of a window", () => {
     ["reads.processes", { count: 2, total: 30.004, max: 20 }],
     ["reads.processes.files", { count: 2, total: 11.000000001, max: 6 }],
   ]);
-  const of = (known: boolean) => {
-    const { reads, readerStarts } = countsOfWindow(sums, known);
+  const of = (known: boolean, othersKnown = known) => {
+    const { reads, readerStarts } = countsOfWindow(sums, known, othersKnown);
     return { readerStarts, reads, by: Object.fromEntries(reads.map(({ kind, ...rest }) => [kind, rest])) };
   };
 
@@ -354,6 +359,16 @@ describe("the counts of a window", () => {
     expect(by.cards).toEqual({ of: "driver", times: 480, failures: 1, totalMs: null, longestMs: null, files: null });
     expect(by.processes).toEqual({ of: "files", times: 2, failures: 0, totalMs: 30, longestMs: 20, files: 11 });
     expect(by.engines).toEqual({ of: "engine", times: 0, failures: 0, totalMs: 0, longestMs: 0, files: null });
+    expect(by.toolbar).toEqual({ of: "deckterm", times: 0, failures: 0, totalMs: 0, longestMs: 0, files: null });
+  });
+
+  test("where only the rest of DeckTerm was not counted, its six kinds are not known and the eleven are as before", () => {
+    const [all, eleven] = [of(true), of(true, false)];
+    expect(eleven.readerStarts).toBe(2);
+    expect(eleven.reads.slice(0, 11)).toEqual(all.reads.slice(0, 11));
+    for (const { kind, of: source, ...figures } of eleven.reads.slice(11)) {
+      expect([kind, source, Object.values(figures)]).toEqual([kind, "deckterm", [null, null, null, null, null]]);
+    }
   });
 
   test("where nothing was counted no figure is a zero", () => {

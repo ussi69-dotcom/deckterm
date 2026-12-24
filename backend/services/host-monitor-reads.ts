@@ -5,6 +5,7 @@
 // made. It has the counts since the monitor started, and those of the reads that ended
 // since the last sample was written, minute by minute: the store writes these with the
 // next sample. Nothing here reads anything, and nobody who looks changes a count.
+// The rest of DeckTerm counts its reads of the machine here too (host-read-counter.ts).
 //
 // Beside it: the names of the counts in the history, the counts of a window made from
 // its rows, and the list of pauses.
@@ -24,6 +25,12 @@ export const HOST_READ_SOURCES: Readonly<Record<HostReadKind, HostRead["of"]>> =
   groups: "files",
   health: "files",
   "pause-file": "files",
+  toolbar: "deckterm",
+  "process-list": "deckterm",
+  "self-check": "deckterm",
+  "own-tmux": "deckterm",
+  operators: "deckterm",
+  "list-git": "deckterm",
 };
 export const HOST_READ_KINDS = Object.keys(HOST_READ_SOURCES) as readonly HostReadKind[];
 
@@ -196,6 +203,7 @@ export function createHostReadsLedger({
     count.longestMs = Math.max(count.longestMs, ms);
     count.lastAtMs = atMs;
     note(readSeries(kind), ms, atMs);
+    if (kind === "server") note(OTHERS_COUNTED_SERIES, 1, atMs);
     if (outcome === "failed") countFailure(kind, atMs);
   }
 
@@ -323,12 +331,18 @@ export const failedSeries = (kind: HostReadKind) => `reads.${kind}.failed`;
 export const READ_FILES_SERIES = "reads.processes.files";
 /** One value per start of the cards' program. */
 export const READER_STARTS_SERIES = "reads.cards.starts";
+/**
+ * One value with every read of the server's own figures: the reads of the rest of DeckTerm
+ * were counted too. An older version wrote none, so its time is told from one without reads.
+ */
+export const OTHERS_COUNTED_SERIES = "reads.deckterm";
 
 /** Every series that a read can be counted in: a fixed list, so the store lets them in beside its limit. */
 export const HOST_READ_SERIES: ReadonlySet<string> = new Set([
   ...HOST_READ_KINDS.flatMap((kind) => [readSeries(kind), failedSeries(kind)]),
   READ_FILES_SERIES,
   READER_STARTS_SERIES,
+  OTHERS_COUNTED_SERIES,
 ]);
 
 /** What the rows of one series add up to. */
@@ -340,17 +354,20 @@ export const tidyMs = (value: number) => Math.round(value * 100) / 100;
 
 /**
  * The counts of a window from the sums of its rows. known: the monitor counted in it. Then a
- * series without a row is a real zero, else nobody knows.
+ * series without a row is a real zero, else nobody knows. othersKnown: the same of the reads
+ * of the rest of DeckTerm, all the time in which the monitor counted.
  */
 export function countsOfWindow(
   sums: ReadonlyMap<string, HostReadSum>,
   known: boolean,
+  othersKnown: boolean,
 ): Pick<HostReadsWindow, "reads" | "readerStarts"> {
   const sumOf = (key: string) => sums.get(key) ?? NO_READS;
-  const told = (value: number) => (known ? tidyMs(value) : null);
+  const toldIf = (isKnown: boolean) => (value: number) => (isKnown ? tidyMs(value) : null);
   return {
     reads: HOST_READ_KINDS.map((kind) => {
       const own = sumOf(readSeries(kind));
+      const told = toldIf(known && (othersKnown || HOST_READ_SOURCES[kind] !== "deckterm"));
       // How long the cards' program takes for a sample is not seen.
       const hasTime = kind !== "cards";
       return {
@@ -363,7 +380,7 @@ export function countsOfWindow(
         files: kind === "processes" ? told(sumOf(READ_FILES_SERIES).total) : null,
       };
     }),
-    readerStarts: told(sumOf(READER_STARTS_SERIES).count),
+    readerStarts: toldIf(known)(sumOf(READER_STARTS_SERIES).count),
   };
 }
 

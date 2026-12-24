@@ -1629,7 +1629,7 @@ describe("the counts of the reads", () => {
     at(T0 + 10 * MINUTE);
     const { sums, ...all } = store.readsBetween(S0 + 20, S0 + 600);
     // The first minute was not asked for as a whole, and the last one may still get some.
-    expect(all).toEqual({ fromS: S0 + 60, toS: S0 + 540, stepS: 60, sampledS: 480 });
+    expect(all).toEqual({ fromS: S0 + 60, toS: S0 + 540, stepS: 60, sampledS: 480, othersCounted: false });
     expect(sums.get("reads.server")).toMatchObject({ count: 96, max: 2 });
     expect(sums.get("reads.server")!.total).toBeCloseTo(192, 6);
     expect(sums.get("reads.engines")).toMatchObject({ count: 7, max: 100 });
@@ -1648,7 +1648,7 @@ describe("the counts of the reads", () => {
     at(T0 + 10 * MINUTE);
     for (const [fromS, toS, at] of [[70, 110, 120], [61, 179, 120], [120, 120, 120]] as const) {
       const { sums, ...none } = store.readsBetween(S0 + fromS, S0 + toS);
-      expect([fromS, none]).toEqual([fromS, { fromS: S0 + at, toS: S0 + at, stepS: 60, sampledS: 0 }]);
+      expect([fromS, none]).toEqual([fromS, { fromS: S0 + at, toS: S0 + at, stepS: 60, sampledS: 0, othersCounted: false }]);
       expect(sums.size).toBe(0);
     }
     const ahead = store.readsBetween(S0 + 3_600, S0 + 7_200);
@@ -1664,10 +1664,10 @@ describe("the counts of the reads", () => {
     store.record(T0 + now, {}, []);
     at(T0 + now);
     const { sums, ...old } = store.readsBetween(S0 + 60, S0 + 3_600);
-    expect(old).toEqual({ fromS: S0 + 900, toS: S0 + 3_600, stepS: 900, sampledS: 2_700 });
+    expect(old).toEqual({ fromS: S0 + 900, toS: S0 + 3_600, stepS: 900, sampledS: 2_700, othersCounted: false });
     expect(sums.get("reads.server")!.count).toBe(540);
     const { sums: minutes, ...recent } = store.readsBetween(S0 + 1_800, S0 + 1_860);
-    expect(recent).toEqual({ fromS: S0 + 1_800, toS: S0 + 1_860, stepS: 60, sampledS: 60 });
+    expect(recent).toEqual({ fromS: S0 + 1_800, toS: S0 + 1_860, stepS: 60, sampledS: 60, othersCounted: false });
     expect(minutes.get("reads.server")!.count).toBe(12);
     // Less than a quarter, and before that border: no whole row.
     expect(store.readsBetween(S0 + 60, S0 + 900)).toMatchObject({ fromS: S0 + 900, toS: S0 + 900, stepS: 900, sampledS: 0 });
@@ -1684,6 +1684,36 @@ describe("the counts of the reads", () => {
     at(T0 + 15 * MINUTE);
     expect(store.readsBetween(S0, S0 + 900).sampledS).toBe(600);
     expect(store.readsBetween(S0 + 300, S0 + 600)).toMatchObject({ toS: S0 + 600, sampledS: 0 });
+    store.close();
+  });
+
+  test("the rest of DeckTerm was counted only where every row of the server's own reads says so", () => {
+    const { store, at } = memoryStore();
+    /** The minutes from one to another, each with so many marks beside its 12 reads of the server. */
+    const minutes = (from: number, to: number, marks: number) => {
+      for (let minute = from; minute < to; minute++) {
+        const ms = minute * MINUTE;
+        const marker = marks > 0 ? [row(ms, "reads.deckterm", marks, marks, 1)] : [];
+        store.record(T0 + ms, {}, [row(ms, "reads.server", 12, 24, 2), ...marker]);
+      }
+    };
+    const counted = (from: number, to: number) => store.readsBetween(S0 + from * 60, S0 + to * 60).othersCounted;
+    // An older version; the minute of the change to this one; this one; nothing at all; this one; an older one again.
+    minutes(0, 20, 0);
+    minutes(20, 21, 5);
+    minutes(21, 35, 12);
+    minutes(40, 60, 12);
+    minutes(60, 75, 0);
+    store.record(T0 + 75 * MINUTE, {}, []);
+    at(T0 + 75 * MINUTE);
+    expect([counted(0, 20), counted(20, 21), counted(21, 35), counted(35, 40)]).toEqual([false, false, true, false]);
+    expect([counted(19, 35), counted(20, 35), counted(21, 60), counted(21, 61), counted(60, 75)]).toEqual([false, false, true, false, false]);
+    // By quarters of an hour: the second one was counted only in part.
+    const now = T0 + 3 * DAY;
+    store.record(now, {}, []);
+    at(now);
+    expect(store.readsBetween(S0, S0 + 900).stepS).toBe(900);
+    expect([counted(0, 15), counted(15, 30), counted(30, 60), counted(15, 60), counted(60, 75)]).toEqual([false, false, true, false, false]);
     store.close();
   });
 
@@ -1788,7 +1818,7 @@ describe("the counts of the reads", () => {
     expect(again.readsBetween(S0, S0 + 600)).toMatchObject({ fromS: S0, toS: S0 + 120, sampledS: 120 });
     again.record(now, {}, []);
     const { sums, ...all } = again.readsBetween(S0, S0 + 600);
-    expect(all).toEqual({ fromS: S0, toS: S0 + 600, stepS: 60, sampledS: 150 });
+    expect(all).toEqual({ fromS: S0, toS: S0 + 600, stepS: 60, sampledS: 150, othersCounted: false });
     expect(sums.get("reads.server")!.count).toBe(30);
     again.close();
   });

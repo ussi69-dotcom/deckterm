@@ -849,6 +849,11 @@ export type HostQuietResult = {
  *   flows: what goes to the disks and over the network; volumes: how full the filesystems
  *   are; groups: who uses the server; health: what the system reports about the machine;
  *   pause-file: whether the file is there that pauses the reading.
+ * And what the rest of DeckTerm reads, which is counted with them and which no pause ends:
+ *   toolbar: the processor, memory and disk figures of GET /api/stats; process-list: the
+ *   program that lists all processes; self-check: DeckTerm's health checks; own-tmux: a
+ *   question to its own tmux server; operators: a look for the sessions of operators;
+ *   list-git: git for the list of terminals.
  */
 export type HostReadKind =
   | "cards"
@@ -861,7 +866,13 @@ export type HostReadKind =
   | "volumes"
   | "groups"
   | "health"
-  | "pause-file";
+  | "pause-file"
+  | "toolbar"
+  | "process-list"
+  | "self-check"
+  | "own-tmux"
+  | "operators"
+  | "list-git";
 
 /** Why reading is paused, and how far the pause has come. */
 export type HostPaused = {
@@ -878,10 +889,14 @@ export type HostPaused = {
 /** One kind of read, counted since the monitor started. */
 export type HostRead = {
   kind: HostReadKind;
-  /** Who is asked: the cards' driver, an engine, or the system by its files. */
-  of: "driver" | "engine" | "files";
   /**
-   * The first that fits. "off": by a setting. "not-there": this server has no such thing.
+   * Who is asked: the cards' driver, an engine, or the system by its files. "deckterm": it is
+   * no read of the monitor but one of the rest of DeckTerm, whoever is asked.
+   */
+  of: "driver" | "engine" | "files" | "deckterm";
+  /**
+   * The first that fits. "off": by a setting, or that part of DeckTerm is not there.
+   * "not-there": this server has no such thing. "paused": never one of the rest of DeckTerm.
    * "failing": the newest one that ended failed, of the engines one of the newest round, or
    * the cards' program is silent.
    */
@@ -892,7 +907,7 @@ export type HostRead = {
   failingSinceMs: number | null;
   /** The newest one lacked something. */
   partly: boolean;
-  /** How far apart they are meant to be; null for "processes", which has no pace of its own. */
+  /** How far apart they are meant to be; null for those without a pace of their own: "processes", and of the rest of DeckTerm all but "self-check". */
   everyMs: number | null;
   /** After this one is given up, or for some kinds one file or one answer of it; null: never. */
   limitMs: number | null;
@@ -927,11 +942,16 @@ export type HostReads = {
   atMs: number;
   /** The start of the monitor, from which it counts. */
   sinceMs: number;
-  /** True with example cards: the counts are the turns of the example, and nothing is read. */
+  /** True with example cards: the counts are the turns of the example, and nothing is read. Those of the rest of DeckTerm are real all the same. */
   example: boolean;
   quietState: QuietState;
   paused: HostPaused;
-  /** All eleven, in the order of HostReadKind. */
+  /**
+   * Does the timer that looks for operators' sessions, for their alerts, do anything here?
+   * It looks with no page open too.
+   */
+  operatorAlerts: boolean;
+  /** All seventeen, in the order of HostReadKind. */
   reads: HostRead[];
   /** The program that reads the cards; pid and startedAtMs are null while there is none, pid also when its number is not known. Null without cards and with example cards. */
   cardReader: { pid: number | null; startedAtMs: number | null; intervalMs: number; starts: number } | null;
@@ -951,12 +971,12 @@ export type HostReadsWindow = {
   toS: number;
   stepS: 60 | 900;
   /**
-   * The seconds of it in which the monitor ran and counted, exact to two samples a row: a row
-   * that lacks no more counts as a whole, one that lacks more counts the time of its samples.
-   * With 0 no count is known.
+   * The seconds of it in which the monitor ran and counted, by rows: a row that lacks at most
+   * one sample, and one more for every hundred that are due in it, counts as a whole; one
+   * that lacks more counts the time of its samples. With 0 no count is known.
    */
   sampledS: number;
-  /** All eleven, in the order of HostReadKind. */
+  /** All seventeen, in the order of HostReadKind. */
   reads: Array<{
     kind: HostReadKind;
     of: HostRead["of"];

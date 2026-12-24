@@ -1,12 +1,13 @@
 import { dirname } from "node:path";
 import { hardenGitInvocation } from "./git-readonly";
+import { countHostRead } from "./services/host-read-counter";
 import { sanitizeTerminalEnv } from "./services/terminal-env";
 import { isAgentSessionId } from "./agent-resume";
 
 const BUSY_ACTIVITY_WINDOW_MS = 30_000;
 const BUSY_BOOTSTRAP_WINDOW_MS = 10_000;
 const MAX_SCROLLBACK_CHUNKS = 200;
-const GIT_COMMAND_TIMEOUT_MS = 3_000;
+export const GIT_COMMAND_TIMEOUT_MS = 3_000;
 const WORKTREE_CACHE_TTL_MS = 5_000;
 // The isWorktree flag of one folder (speed R3). Every GET /api/terminals asks
 // it for every listed row, and every page polls that list. The answer for a
@@ -877,26 +878,40 @@ async function runGitCommand(
   args: string[],
   extraEnv: Record<string, string> = {},
 ): Promise<GitCommandResult> {
-  const proc = Bun.spawn(["git", ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-    // git runs in a user's repo (config, hooks, fsmonitor): no service secrets.
-    env: { ...sanitizeTerminalEnv(process.env), ...extraEnv },
-  });
-
-  const timeoutId = setTimeout(() => proc.kill(), GIT_COMMAND_TIMEOUT_MS);
-
+  // Counted for the host monitor, which changes nothing here.
+  const read = countHostRead("list-git");
+  let outcome: "whole" | "failed" = "failed";
   try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
+    const proc = Bun.spawn(["git", ...args], {
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+      // git runs in a user's repo (config, hooks, fsmonitor): no service secrets.
+      env: { ...sanitizeTerminalEnv(process.env), ...extraEnv },
+    });
 
-    return { exitCode, stdout, stderr };
+    const timeoutId = setTimeout(() => {
+      read?.gaveUp();
+      proc.kill();
+    }, GIT_COMMAND_TIMEOUT_MS);
+
+    try {
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+
+      // rev-parse says by its exit code that a folder is in no repository: an answer. The
+      // list of worktrees is asked only in a repository, so there it is a failure.
+      const isAnswer = exitCode === 0 || args.includes("rev-parse");
+      if (isAnswer && proc.signalCode == null) outcome = "whole";
+      return { exitCode, stdout, stderr };
+    } finally {
+      clearTimeout(timeoutId);
+    }
   } finally {
-    clearTimeout(timeoutId);
+    read?.end(outcome);
   }
 }
 
