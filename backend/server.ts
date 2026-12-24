@@ -1885,9 +1885,10 @@ async function resolveClipboardHomeTarget(c: any): Promise<
   const ctx = execCtx.ctx;
   const state = await getFoundationState();
   const actor = getCurrentActor(c);
+  const personId = auditPersonId(state, actor);
   const deny = (reason: string) => {
     writeAuditEvent(state.db, {
-      actorUserId: actor.id,
+      actorUserId: personId,
       action: "clipboard.write",
       resourceType: "surface",
       resourceId: "clipboard",
@@ -1919,7 +1920,7 @@ async function resolveClipboardHomeTarget(c: any): Promise<
   } catch (err) {
     if (!(err instanceof OsAccountUncheckedError)) throw err;
     writeAuditEvent(state.db, {
-      actorUserId: actor.id,
+      actorUserId: personId,
       action: "clipboard.write",
       resourceType: "surface",
       resourceId: "clipboard",
@@ -3707,6 +3708,22 @@ function resolveCanonicalOwnerId(
     ownerId: resolved?.user.id ?? actor.id,
     user: resolved?.user ?? null,
   };
+}
+
+/**
+ * Whom an audit row names: the person (`users.id`) the request's login
+ * belongs to, since the audit trail joins and filters on that id. For an
+ * invited person it is not the login's id. A login without a person, or one
+ * whose identity rows conflict (the gates refuse it), keeps its own id. What
+ * is tied to the login itself (a replace preview's token, a transfer slot)
+ * goes on using `actor.id`.
+ */
+function auditPersonId(state: FoundationState, actor: DeckTermActor): string {
+  try {
+    return resolveCanonicalOwnerId(state, actor).ownerId;
+  } catch {
+    return actor.id;
+  }
 }
 
 async function getFoundationState(): Promise<FoundationState> {
@@ -6528,7 +6545,10 @@ type ReplaceFileResultState =
 
 async function applyReplace(
   ctx: FsExecutorContext,
+  // The login's id, which the preview's token is bound to.
   actorId: string,
+  // The person's id, which the audit rows name (auditPersonId).
+  personId: string,
   root: string,
   query: string,
   replacement: string,
@@ -6550,7 +6570,7 @@ async function applyReplace(
     body: Record<string, unknown>,
   ): { status: number; body: Record<string, unknown> } => {
     writeAuditEvent(denyState.db, {
-      actorUserId: actorId,
+      actorUserId: personId,
       action: "files.replace",
       resourceType: "root",
       resourceId: denyRootId || root,
@@ -6830,7 +6850,7 @@ async function applyReplace(
     // Per-file file.write-shaped audit row (Codex F4) — mirrors PUT
     // /api/files/content's audit shape; never the query/replacement/content.
     writeAuditEvent(state.db, {
-      actorUserId: actorId,
+      actorUserId: personId,
       action: "file.write",
       resourceType: "root",
       resourceId: rootId || root,
@@ -6847,7 +6867,7 @@ async function applyReplace(
   // ONE files.replace summary row per APPLY — counts only, NEVER the raw
   // query/replacement/content (Codex F4).
   writeAuditEvent(state.db, {
-    actorUserId: actorId,
+    actorUserId: personId,
     action: "files.replace",
     resourceType: "root",
     resourceId: rootId || root,
@@ -7439,13 +7459,13 @@ async function requireFileAccess(
   }
 
   const actor = getCurrentActor(c);
-  const ownerId = actor.id;
   const state = await getFoundationState();
+  const personId = auditPersonId(state, actor);
   const rootId = resolveFoundationRootIdForPath(state, resolvedPath);
 
   if (!rootId) {
     writeAuditEvent(state.db, {
-      actorUserId: ownerId,
+      actorUserId: personId,
       action: "file.access",
       resourceType: "root",
       decision: "deny",
@@ -7483,7 +7503,7 @@ async function requireFileAccess(
   // call is path-only (no rootId param yet), so this is a queryable migration
   // signal rather than per-request console spam.
   writeAuditEvent(state.db, {
-    actorUserId: ownerId,
+    actorUserId: personId,
     action: "file.access",
     resourceType: "root",
     resourceId: rootId,
@@ -7629,15 +7649,8 @@ async function beginPanelChange(
       state.roots.map((root) => root.id),
     );
     if (problem) throw new Error(`audit data refused: ${problem}`);
-    const actor = getCurrentActor(c);
-    let actorUserId = actor.id;
-    try {
-      actorUserId = resolveCanonicalOwnerId(state, actor).ownerId;
-    } catch {
-      // An identity conflict was refused at the gate; keep the raw id here.
-    }
     const row = {
-      actorUserId,
+      actorUserId: auditPersonId(state, getCurrentActor(c)),
       action,
       resourceType: "root",
       resourceId: rootId || null,
@@ -7737,7 +7750,7 @@ async function resolveExecFsContext(
     await killUserSessions(ec.suspendedUserId, `os_mapping:${ec.reason}`);
   }
   writeAuditEvent(state.db, {
-    actorUserId: actor.id,
+    actorUserId: auditPersonId(state, actor),
     action: "surface.access",
     resourceType: "surface",
     resourceId: surface,
@@ -11439,8 +11452,9 @@ async function denyIfOsIsolationPending(
   if (!isOsIsolationEnabled(process.env)) return null;
   const actor = getCurrentActor(c);
   const state = await getFoundationState();
+  const personId = auditPersonId(state, actor);
   const count = recordIsolationDeny(state.db, {
-    actorUserId: actor.id,
+    actorUserId: personId,
     actorSource: actor.source,
     surface,
     reason: ISOLATION_PENDING,
@@ -11449,7 +11463,7 @@ async function denyIfOsIsolationPending(
   // First occurrence + every 100th thereafter get a full audit row.
   if (count === 1 || count % 100 === 0) {
     writeAuditEvent(state.db, {
-      actorUserId: actor.id,
+      actorUserId: personId,
       action: "surface.access",
       resourceType: "surface",
       resourceId: surface,
@@ -11485,8 +11499,9 @@ async function denyIfOsIsolationUnsupported(
   if (!isOsIsolationEnabled(process.env)) return null;
   const actor = getCurrentActor(c);
   const state = await getFoundationState();
+  const personId = auditPersonId(state, actor);
   const count = recordIsolationDeny(state.db, {
-    actorUserId: actor.id,
+    actorUserId: personId,
     actorSource: actor.source,
     surface,
     reason: ISOLATION_UNSUPPORTED,
@@ -11494,7 +11509,7 @@ async function denyIfOsIsolationUnsupported(
   });
   if (count === 1 || count % 100 === 0) {
     writeAuditEvent(state.db, {
-      actorUserId: actor.id,
+      actorUserId: personId,
       action: "surface.access",
       resourceType: "surface",
       resourceId: surface,
@@ -14013,7 +14028,7 @@ export function createWebApp(
       if (!resolvedRoot) {
         const state = await getFoundationState();
         writeAuditEvent(state.db, {
-          actorUserId: ownerId,
+          actorUserId: auditPersonId(state, getCurrentActor(c)),
           action: "task.create",
           resourceType: "root",
           decision: "deny",
@@ -16604,7 +16619,8 @@ export function createWebApp(
   //  - the raw query text and cwd are NEVER audited (they can contain secrets);
   //    only queryLength/regex/matchCount/truncated are logged on allow.
   app.post("/api/files/search", async (c) => {
-    const { ownerId } = getCurrentUser(c);
+    const actor = getCurrentActor(c);
+    const personId = auditPersonId(await getFoundationState(), actor);
     const body = (await readJsonObjectBody(c.req)) as {
       cwd?: unknown;
       query?: unknown;
@@ -16680,7 +16696,7 @@ export function createWebApp(
       if (!scoped.ok) {
         const state = await getFoundationState();
         writeAuditEvent(state.db, {
-          actorUserId: ownerId,
+          actorUserId: personId,
           action: "files.search",
           resourceType: "root",
           decision: "deny",
@@ -16732,7 +16748,7 @@ export function createWebApp(
 
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.search",
         resourceType: "root",
         resourceId: scoped.rootId || scoped.root,
@@ -16756,7 +16772,7 @@ export function createWebApp(
     if (!resolvedRoot) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.search",
         resourceType: "root",
         decision: "deny",
@@ -16785,7 +16801,7 @@ export function createWebApp(
       // or cwd here — reason only, empty data.
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.search",
         resourceType: "root",
         decision: "deny",
@@ -16807,7 +16823,7 @@ export function createWebApp(
       secretCountComplete,
       invalidPattern,
     } = await runScopedSearch({
-        ownerId,
+        ownerId: actor.id,
         root: resolvedRoot,
         query,
         regex,
@@ -16823,7 +16839,7 @@ export function createWebApp(
     const state = await getFoundationState();
     const rootId = resolveFoundationRootIdForPath(state, resolvedRoot);
     writeAuditEvent(state.db, {
-      actorUserId: ownerId,
+      actorUserId: personId,
       action: "files.search",
       resourceType: "root",
       resourceId: rootId || resolvedRoot,
@@ -16865,7 +16881,7 @@ export function createWebApp(
   // is audited; the allow row logs COUNTS ONLY (no paths, no query — nothing
   // sensitive to leak into the audit log for a listing endpoint).
   app.get("/api/files/tree", async (c) => {
-    const { ownerId } = getCurrentUser(c);
+    const personId = auditPersonId(await getFoundationState(), getCurrentActor(c));
     const requestedCwd = c.req.query("cwd") || "";
 
     const TREE_MAX_CWD_LEN = 4096;
@@ -16884,7 +16900,7 @@ export function createWebApp(
     if (!resolvedRoot) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.tree",
         resourceType: "root",
         decision: "deny",
@@ -16909,7 +16925,7 @@ export function createWebApp(
     if (!fileAccess.ok) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.tree",
         resourceType: "root",
         decision: "deny",
@@ -16930,7 +16946,7 @@ export function createWebApp(
     const state = await getFoundationState();
     const rootId = resolveFoundationRootIdForPath(state, scope.root);
     writeAuditEvent(state.db, {
-      actorUserId: ownerId,
+      actorUserId: personId,
       action: "files.tree",
       resourceType: "root",
       resourceId: rootId || scope.root,
@@ -17226,7 +17242,7 @@ export function createWebApp(
           );
         const kept = await fx.statPath(scoped.root, scoped.relPath);
         writeAuditEvent(state.db, {
-          actorUserId: getCurrentUser(c).ownerId,
+          actorUserId: binding.actorId,
           action: "file.write",
           resourceType: "root",
           decision: "allow",
@@ -17280,7 +17296,7 @@ export function createWebApp(
 
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: getCurrentUser(c).ownerId,
+        actorUserId: auditPersonId(state, getCurrentActor(c)),
         action: "file.write",
         resourceType: "root",
         decision: "allow",
@@ -17302,8 +17318,8 @@ export function createWebApp(
   // never writes; apply is token+nonce gated. See buildReplacePreview /
   // applyReplace above for the full threat model + invariants.
   app.post("/api/files/replace", async (c) => {
-    const { ownerId } = getCurrentUser(c);
     const actor = getCurrentActor(c);
+    const personId = auditPersonId(await getFoundationState(), actor);
     const body = (await readJsonObjectBody(c.req)) as {
       cwd?: unknown;
       query?: unknown;
@@ -17365,7 +17381,7 @@ export function createWebApp(
     if (!scoped.ok) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.replace",
         resourceType: "root",
         decision: "deny",
@@ -17402,6 +17418,7 @@ export function createWebApp(
         const result = await applyReplace(
           execCtx.ctx,
           actor.id,
+          personId,
           scoped.root,
           query,
           replacement,
@@ -19511,7 +19528,7 @@ export function createWebApp(
 
     const VALID_RESOLUTIONS = new Set(["ours", "theirs", "both"]);
     const state = await getFoundationState();
-    const actorId = getCurrentUser(c).ownerId;
+    const personId = auditPersonId(state, getCurrentActor(c));
     const pathCount = Array.isArray(paths) ? paths.length : 0;
 
     if (
@@ -19522,7 +19539,7 @@ export function createWebApp(
       !VALID_RESOLUTIONS.has(resolution)
     ) {
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "deny",
@@ -19539,7 +19556,7 @@ export function createWebApp(
     const seen = readSeenGitTop(body.gitTop);
     if (!seen.ok) {
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "deny",
@@ -19554,7 +19571,7 @@ export function createWebApp(
       if (!result.ok) {
         const refused = "refused" in result ? result.refused : null;
         writeAuditEvent(state.db, {
-          actorUserId: actorId,
+          actorUserId: personId,
           action: "merge.resolve",
           resourceType: "root",
           decision: "deny",
@@ -19570,7 +19587,7 @@ export function createWebApp(
         );
       }
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "allow",
@@ -19580,7 +19597,7 @@ export function createWebApp(
       return c.json({ ok: true });
     } catch (err) {
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "deny",
@@ -20184,7 +20201,7 @@ export function createWebApp(
         const { surface, reason } = isolationSurface("git");
         const state = await getFoundationState();
         writeAuditEvent(state.db, {
-          actorUserId: getCurrentActor(c).id,
+          actorUserId: auditPersonId(state, getCurrentActor(c)),
           action: "surface.access",
           resourceType: "surface",
           resourceId: `git.${op}`,

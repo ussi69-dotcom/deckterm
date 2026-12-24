@@ -18,10 +18,12 @@ import {
 //
 // Foundation state is a module-level singleton in server.ts, so this file
 // runs as its own `bun test` invocation (CLAUDE.md). It runs in non-bypass
-// mode: the one HTTP actor is the development "anonymous" user, the
-// bootstrapped owner, whose role a test switches where it needs an
-// administrator or a member. Demo rows are written with times in 2020, so
-// a filter on that year sees only them.
+// mode behind Cloudflare Access: a request without a token of its own is
+// signed as "anonymous", the bootstrapped owner (whose login id is the
+// person's id), whose role a test switches where it needs an administrator
+// or a member. `asInvited` sends requests as an invited member, whose person
+// id is not the login's id. Demo rows are written with times in 2020, so a
+// filter on that year sees only them.
 
 const PRESERVED_ENV = [
   "DECKTERM_STATE_DIR",
@@ -47,7 +49,15 @@ let secondRoot: string;
 let repo: string;
 let rootId: string;
 let demoPerson: string;
+let invitedPerson: string;
+let signJwt: (sub: string) => Promise<string>;
 let app: { fetch: (req: Request) => Response | Promise<Response> };
+
+const TEAM = "test-team";
+const AUD = "our-app";
+// The subject of the invited member's sign-in; the person's id is another one.
+const INVITED_LOGIN = "invited-login-sub";
+const originalFetch = globalThis.fetch;
 
 const YEAR_2020 = "from=2020-01-01T00:00:00.000Z&to=2021-01-01T00:00:00.000Z";
 
@@ -123,6 +133,64 @@ function post(path: string, body: unknown) {
   );
 }
 
+// Sends a request as the invited member. Without a body it is a GET.
+async function asInvited(path: string, body?: unknown, method = "POST") {
+  return app.fetch(
+    new Request(`http://deckterm.test${path}`, {
+      method: body === undefined ? "GET" : method,
+      headers: {
+        "cf-access-jwt-assertion": await signJwt(INVITED_LOGIN),
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    }),
+  );
+}
+
+// Signs tokens with a key made here; the team's key address answers that key.
+async function fakeCloudflareAccess() {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  );
+  const jwk = {
+    ...(await crypto.subtle.exportKey("jwk", pair.publicKey)),
+    kid: "key-1",
+    use: "sig",
+  };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === `https://${TEAM}.cloudflareaccess.com/cdn-cgi/access/certs`) {
+      return Response.json({ keys: [jwk] });
+    }
+    return originalFetch(input as RequestInfo, init);
+  }) as typeof fetch;
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  signJwt = async (sub: string) => {
+    const now = Math.floor(Date.now() / 1000);
+    const content = `${encode({ alg: "RS256", kid: "key-1" })}.${encode({
+      sub,
+      email: `${sub}@example.test`,
+      iss: `https://${TEAM}.cloudflareaccess.com`,
+      aud: [AUD],
+      iat: now,
+      exp: now + 3600,
+    })}`;
+    const signature = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      pair.privateKey,
+      Buffer.from(content),
+    );
+    return `${content}.${Buffer.from(signature).toString("base64url")}`;
+  };
+}
+
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const proc = Bun.spawn(["git", ...args], {
     cwd,
@@ -165,9 +233,9 @@ beforeAll(async () => {
 
   process.env.DECKTERM_STATE_DIR = stateDir;
   process.env.ALLOWED_FILE_ROOTS = `${allowedRoot},${secondRoot}`;
-  process.env.CF_ACCESS_TEAM_NAME = "test-team";
-  process.env.CF_ACCESS_REQUIRED = "0";
-  delete process.env.CF_ACCESS_AUD;
+  process.env.CF_ACCESS_TEAM_NAME = TEAM;
+  process.env.CF_ACCESS_REQUIRED = "1";
+  process.env.CF_ACCESS_AUD = AUD;
   delete process.env.DECKTERM_BOOTSTRAP_ADMIN_EMAIL;
   delete process.env.DECKTERM_PUBLISH_MODE;
   delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP; // non-bypass: real authz
@@ -187,8 +255,17 @@ beforeAll(async () => {
   await git(repo, "remote", "add", "origin", join(allowedRoot, "origin.git"));
   await git(repo, "push", "-u", "origin", "main");
 
+  await fakeCloudflareAccess();
   const serverModule = await import("./server");
-  app = serverModule.createWebApp();
+  const server = serverModule.createWebApp();
+  app = {
+    fetch: async (req: Request) => {
+      if (!req.headers.has("cf-access-jwt-assertion")) {
+        req.headers.set("cf-access-jwt-assertion", await signJwt("anonymous"));
+      }
+      return server.fetch(req);
+    },
+  };
   await get("/api/foundation/status");
   const token = (await readFile(join(stateDir, "bootstrap-token"), "utf8")).trim();
   const res = await post("/api/bootstrap", { token });
@@ -202,11 +279,25 @@ beforeAll(async () => {
     ).id;
     demoPerson = createInvitedUser(db, {
       provider: "cloudflare_access",
-      issuer: "test-team",
+      issuer: TEAM,
       subject: "audit-demo-person",
       displayName: "Demo Person",
       role: "member",
     }).user.id;
+    invitedPerson = createInvitedUser(db, {
+      provider: "cloudflare_access",
+      issuer: TEAM,
+      subject: INVITED_LOGIN,
+      displayName: "Invited Person",
+      role: "member",
+    }).user.id;
+    // The first allowed folder, not the second one.
+    grantScopedCapability(db, {
+      userId: invitedPerson,
+      capability: "root.use",
+      resourceType: "root",
+      resourceId: rootId,
+    });
     DEMO.forEach((row, index) => {
       writeAuditEvent(db, {
         actorUserId: index % 2 === 0 ? demoPerson : "anonymous",
@@ -223,6 +314,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  globalThis.fetch = originalFetch;
   await Promise.all(
     [baseDir, allowedRoot, secondRoot].map((dir) =>
       rm(dir, { recursive: true, force: true }),
@@ -740,6 +832,222 @@ test("access allowed by a scoped grant leaves an allow row naming the grant", as
     decision: "allow",
     reason: "scoped_grant",
   });
+});
+
+// ---------------------------------------------------------------------------
+// Whom a row names: the person, also where their login has another id
+// ---------------------------------------------------------------------------
+
+// The trail filtered by one person, as an administrator reads it, from the
+// moment `since` on: "action/decision/reason" of each row, in alphabetical
+// order (rows of one millisecond come in no fixed order).
+async function trailOf(person: string, since: string) {
+  const res = await get(
+    `/api/audit?person=${encodeURIComponent(person)}&from=${encodeURIComponent(since)}&limit=200`,
+  );
+  expect(res.status).toBe(200);
+  const rows = ((await res.json()) as any).rows as Array<{
+    actorId: string;
+    actorName: string | null;
+    action: string;
+    decision: string;
+    reason: string | null;
+  }>;
+  return {
+    names: new Set(rows.map((r) => r.actorName)),
+    rows: rows.map((r) => `${r.action}/${r.decision}/${r.reason}`).sort(),
+  };
+}
+
+// A moment after every row written so far.
+async function momentAfterEarlierRows(): Promise<string> {
+  await Bun.sleep(2);
+  return new Date().toISOString();
+}
+
+type Send = (path: string, body: unknown) => Response | Promise<Response>;
+
+async function previewReplace(send: Send, dir: string, query: string) {
+  const res = await send("/api/files/replace", {
+    cwd: dir,
+    query,
+    replacement: "CHANGED",
+    preview: true,
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as { previewToken: string; files: Array<{ path: string }> };
+}
+
+async function applyReplace(send: Send, dir: string, query: string) {
+  const seen = await previewReplace(send, dir, query);
+  const res = await send("/api/files/replace", {
+    cwd: dir,
+    query,
+    replacement: "CHANGED",
+    preview: false,
+    previewToken: seen.previewToken,
+    files: seen.files.map((f) => f.path),
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as { counts: { replaced: number }; undo: { id: string } };
+}
+
+test("an invited person's replace, its Undo and a search name the person, and the trail filtered by that person returns them", async () => {
+  expect(invitedPerson).not.toBe(INVITED_LOGIN);
+  const since = await momentAfterEarlierRows();
+  const dir = await mkdtemp(join(allowedRoot, "invited-replace-"));
+  await writeFile(join(dir, "words.txt"), "one PERSON_WORD here\n");
+
+  const applied = await applyReplace(asInvited, dir, "PERSON_WORD");
+  expect(applied.counts.replaced).toBe(1);
+  const undone = await asInvited("/api/files/replace/undo", { id: applied.undo.id });
+  expect(undone.status).toBe(200);
+  expect(await readFile(join(dir, "words.txt"), "utf8")).toBe("one PERSON_WORD here\n");
+  const found = await asInvited("/api/files/search", { cwd: dir, query: "PERSON_WORD" });
+  expect(found.status).toBe(200);
+  expect(((await found.json()) as any).matches.length).toBe(1);
+
+  const trail = await trailOf(invitedPerson, since);
+  expect(trail.rows.filter((r) => /^(files\.|file\.write)/.test(r))).toEqual([
+    "file.write/allow/replace_in_files",
+    "file.write/allow/replace_undo",
+    "files.replace.undo/allow/undo",
+    "files.replace/allow/apply",
+    "files.search/allow/null",
+  ]);
+  expect(trail.names).toEqual(new Set(["Invited Person"]));
+  expect((await trailOf(INVITED_LOGIN, since)).rows).toEqual([]);
+});
+
+test("a refused replace and a refused search of an invited person name the person", async () => {
+  const since = await momentAfterEarlierRows();
+  const outside = join(baseDir, "not-an-allowed-folder");
+  // Outside every allowed folder, in an allowed folder without a grant, and
+  // with a token that was never given.
+  for (const cwd of [outside, secondRoot]) {
+    const search = await asInvited("/api/files/search", { cwd, query: "word" });
+    expect(search.status).toBe(403);
+    const replace = await asInvited("/api/files/replace", {
+      cwd,
+      query: "word",
+      replacement: "x",
+      preview: true,
+    });
+    expect(replace.status).toBe(403);
+  }
+  const badToken = await asInvited("/api/files/replace", {
+    cwd: allowedRoot,
+    query: "word",
+    replacement: "x",
+    preview: false,
+    previewToken: "never.given",
+    files: [join(allowedRoot, "a.txt")],
+  });
+  expect(badToken.status).toBe(400);
+
+  const trail = await trailOf(invitedPerson, since);
+  expect(trail.rows.filter((r) => r.startsWith("files."))).toEqual([
+    "files.replace/deny/invalid_token",
+    "files.replace/deny/missing_capability",
+    "files.replace/deny/no_matching_root",
+    "files.search/deny/file_access_denied",
+    "files.search/deny/forbidden_root",
+  ]);
+  expect((await trailOf(INVITED_LOGIN, since)).rows).toEqual([]);
+});
+
+test("a replace preview stays bound to the login that made it", async () => {
+  const dir = await mkdtemp(join(allowedRoot, "bound-preview-"));
+  await writeFile(join(dir, "words.txt"), "BOUND_WORD\n");
+  const seen = await previewReplace(asInvited, dir, "BOUND_WORD");
+  const payload = JSON.parse(
+    Buffer.from(seen.previewToken.split(".")[0]!, "base64url").toString("utf8"),
+  );
+  expect(payload.actorId).toBe(INVITED_LOGIN);
+  const other = await post("/api/files/replace", {
+    cwd: dir,
+    query: "BOUND_WORD",
+    replacement: "CHANGED",
+    preview: false,
+    previewToken: seen.previewToken,
+    files: seen.files.map((f) => f.path),
+  });
+  expect(other.status).toBe(400);
+  expect(await readFile(join(dir, "words.txt"), "utf8")).toBe("BOUND_WORD\n");
+});
+
+test("the replace and search rows of an owner whose login id is the person's id are unchanged", async () => {
+  const since = await momentAfterEarlierRows();
+  const dir = await mkdtemp(join(allowedRoot, "owner-replace-"));
+  await writeFile(join(dir, "words.txt"), "OWNER_WORD\n");
+  expect((await applyReplace(post, dir, "OWNER_WORD")).counts.replaced).toBe(1);
+  expect((await post("/api/files/search", { cwd: dir, query: "CHANGED" })).status).toBe(200);
+  const trail = await trailOf("anonymous", since);
+  expect(trail.rows.filter((r) => /^(files\.|file\.write)/.test(r))).toEqual([
+    "file.write/allow/replace_in_files",
+    "files.replace/allow/apply",
+    "files.search/allow/null",
+  ]);
+});
+
+test("the rows of the file list, the editor's save, a resolved conflict and folder access name an invited person", async () => {
+  const since = await momentAfterEarlierRows();
+  const outside = join(baseDir, "not-an-allowed-folder");
+  const dir = await mkdtemp(join(allowedRoot, "invited-files-"));
+  const file = join(dir, "note.txt");
+  const tree = (cwd: string) => asInvited(`/api/files/tree?cwd=${encodeURIComponent(cwd)}`);
+  expect((await tree(dir)).status).toBe(200);
+  expect((await tree(outside)).status).toBe(403);
+  expect((await tree(secondRoot)).status).toBe(403);
+
+  const saved = await asInvited("/api/files/content", { path: file, content: "first" }, "PUT");
+  expect(saved.status).toBe(200);
+  const kept = await asInvited(
+    "/api/files/content",
+    {
+      path: file,
+      content: "mine",
+      diskVersionToTrash: true,
+      expectedMtimeMs: ((await saved.json()) as any).mtimeMs,
+    },
+    "PUT",
+  );
+  expect(kept.status).toBe(200);
+
+  const resolve = (paths: string[], resolution: string, extra = {}) =>
+    asInvited("/api/git/resolve-stage", { cwd: repo, paths, resolution, ...extra });
+  expect((await resolve(["a.txt"], "ours")).status).toBe(200);
+  expect((await resolve([], "ours")).status).toBe(400);
+  expect((await resolve(["a.txt"], "ours", { gitTop: 7 })).status).toBe(400);
+  expect((await resolve(["no-such-file.txt"], "ours")).status).toBe(400);
+
+  const trail = await trailOf(invitedPerson, since);
+  expect(trail.rows.filter((r) => /^(files\.|file\.write|merge\.)/.test(r))).toEqual([
+    "file.write/allow/editor_save",
+    "file.write/allow/editor_save_keep_mine",
+    "files.tree/allow/null",
+    "files.tree/deny/file_access_denied",
+    "files.tree/deny/forbidden_root",
+    "merge.resolve/allow/resolve_stage",
+    "merge.resolve/deny/invalid_request",
+    "merge.resolve/deny/invalid_request",
+    "merge.resolve/deny/stage_failed",
+  ]);
+  expect(trail.rows).toContain("file.access/allow/legacy_path_resolution");
+  expect((await trailOf(INVITED_LOGIN, since)).rows).toEqual([]);
+});
+
+test("a task refused for its folder names an invited person", async () => {
+  const since = await momentAfterEarlierRows();
+  const task = await asInvited("/api/tasks", {
+    title: "t",
+    projectRoot: join(baseDir, "not-an-allowed-folder"),
+  });
+  expect(task.status).toBe(403);
+  expect((await trailOf(invitedPerson, since)).rows).toEqual([
+    "task.create/deny/forbidden_root",
+  ]);
+  expect((await trailOf(INVITED_LOGIN, since)).rows).toEqual([]);
 });
 
 // ---------------------------------------------------------------------------

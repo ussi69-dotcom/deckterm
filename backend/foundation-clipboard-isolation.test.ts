@@ -604,6 +604,86 @@ test("under isolation an oversized image and a wrong type are refused as today, 
   expect(serviceClipboardEntries()).toEqual([]);
 });
 
+// Whom these refusals name: the person, whose id is not the login's id. A
+// login without a person keeps its own id, the only one there is.
+function personOf(sub: string): string {
+  const row = db
+    .query(
+      "SELECT user_id FROM auth_identities WHERE provider = 'cloudflare_access' AND issuer = ? AND provider_subject = ?",
+    )
+    .get(TEAM, sub) as { user_id: string };
+  expect(row.user_id).not.toBe(sub);
+  return row.user_id;
+}
+
+function newestAuditRowId(): number {
+  return (db.query("SELECT MAX(rowid) AS id FROM audit_events").get() as { id: number }).id;
+}
+
+/** "who action resource reason" of each refusal after the row `after`. */
+function refusalsAfter(after: number): string[] {
+  return (
+    db
+      .query(
+        `SELECT actor_user_id AS who, action, resource_id AS resource, reason
+           FROM audit_events WHERE rowid > ? AND decision = 'deny' ORDER BY rowid`,
+      )
+      .all(after) as Array<{ who: string; action: string; resource: string; reason: string }>
+  ).map((r) => `${r.who} ${r.action} ${r.resource} ${r.reason}`);
+}
+
+test("a refused paste under isolation names the person; a login without a person keeps its own id", async () => {
+  const start = newestAuditRowId();
+  expect((await paste("cy-sub", PNG, "image/png")).status).toBe(403);
+  expect((await paste("eve-sub", PNG, "image/png")).status).toBe(403);
+  expect((await paste("mallory-sub", PNG, "image/png")).status).toBe(403);
+  lookupsBeforeFailure = 1;
+  try {
+    expect((await paste("ada-sub", PNG, "image/png")).status).toBe(503);
+  } finally {
+    lookupsBeforeFailure = null;
+  }
+  expect(refusalsAfter(start)).toEqual([
+    `${personOf("cy-sub")} clipboard.write clipboard clipboard_home_not_root`,
+    `${personOf("eve-sub")} surface.access clipboard user_disabled`,
+    "mallory-sub surface.access clipboard os_mapping_required",
+    `${personOf("ada-sub")} clipboard.write clipboard os_account_unchecked`,
+  ]);
+});
+
+test("a surface that isolation leaves out is refused and counted under the person", async () => {
+  const start = newestAuditRowId();
+  const asAda = async (path: string, body?: unknown) =>
+    app.fetch(
+      new Request(`http://deckterm.test${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          "cf-access-jwt-assertion": await signJwt("ada-sub"),
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+    );
+  expect((await asAda(`/api/files/tree?cwd=${encodeURIComponent(homes.ada)}`)).status).toBe(403);
+  expect((await asAda("/api/tasks", { projectRoot: homes.ada })).status).toBe(403);
+  expect((await asAda("/api/git/fetch", { cwd: homes.ada })).status).toBe(403);
+  const ada = personOf("ada-sub");
+  expect(refusalsAfter(start)).toEqual([
+    `${ada} surface.access files_tree os_isolation_pending`,
+    `${ada} surface.access tasks os_isolation_unsupported`,
+    `${ada} surface.access git.fetch os_isolation_unsupported`,
+  ]);
+  const counted = db
+    .query(
+      "SELECT actor_user_id AS who, surface, count FROM os_isolation_deny_counters WHERE surface IN ('files_tree', 'tasks') ORDER BY surface",
+    )
+    .all();
+  expect(counted).toEqual([
+    { who: ada, surface: "files_tree", count: 1 },
+    { who: ada, surface: "tasks", count: 1 },
+  ]);
+});
+
 // Last: it creates the service's clipboard folder.
 test("with isolation off the route writes where it always has, and the helper is not used", async () => {
   delete process.env.DECKTERM_OS_ISOLATION;
