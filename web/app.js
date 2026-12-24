@@ -11016,6 +11016,11 @@ class TerminalManager {
           `/api/host/history?keys=${keys.map(encodeURIComponent).join(",")}&rangeS=${rangeS}`,
           { signal: hostMonitorSignal(signal) },
         ),
+      fetchHistorySpan: (keys, fromS, toS, { signal } = {}) =>
+        fetch(
+          `/api/host/history?keys=${keys.map(encodeURIComponent).join(",")}&fromS=${fromS}&toS=${toS}`,
+          { signal: hostMonitorSignal(signal) },
+        ),
       fetchRuns: (rangeS, { signal } = {}) =>
         fetch(`/api/host/runs?rangeS=${rangeS}`, {
           signal: hostMonitorSignal(signal),

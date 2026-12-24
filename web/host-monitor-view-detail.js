@@ -130,6 +130,8 @@
         // The buttons to a run's cards, which stand in place of the fact's text.
         cards: element("span", "detail-cards"), shownCards: new Map(),
         sections, shownSections: new Map(),
+        // The charts of the section "time", by their request and their name.
+        shownCharts: new Map(),
       };
       return el;
     }
@@ -225,7 +227,7 @@
         empty: element("p", "detail-empty"),
         parts: element("div", "detail-parts"), shownParts: new Map(),
         link: button("detail-link", "", () => view.showTab(section.tab)),
-        table: null,
+        table: null, charts: null,
       };
       el.append(heading, section.empty);
       if (TABLES.has(id)) {
@@ -234,7 +236,12 @@
         Object.assign(section, { table, list, rows: new Map() });
         el.append(table);
       }
-      el.append(section.parts, section.link);
+      el.append(section.parts);
+      if (id === "time") {
+        section.charts = element("div", "detail-charts");
+        el.append(section.charts);
+      }
+      el.append(section.link);
       return section;
     }
 
@@ -277,6 +284,12 @@
         drawTexts(part.notes, part.shownNotes, notes, "detail-note");
       });
       section.parts.hidden = told.parts.length === 0;
+      if (section.charts) {
+        const charts = told.charts ?? [];
+        view.drawDetailCharts(section.charts, charts);
+        // They take the whole width; a sentence alone does not.
+        section.el.dataset.charts = String(charts.length > 0);
+      }
       section.tab = told.link?.tab ?? null;
       section.link.hidden = section.tab === null || !view.offered().includes(section.tab);
       write(section.link, told.link?.text ?? "");
@@ -292,6 +305,9 @@
       return { runs, range: runs && view.runRange(runs) };
     }
 
+    // What was answered for the figures over time; null: this page cannot ask for them.
+    const historyTold = () => (view.noSpans ? null : view.spans);
+
     // Before the first summary: that it is on its way, or that the server does not answer.
     const waitingText = () => data.stateLine(null, { missedPolls: view.missed }).text;
 
@@ -304,6 +320,8 @@
         failed: view.oneFailed || (view.noOne && view.runsFailedRangeS === view.rangeS),
         figure: view.compareFigure,
         references,
+        summary: view.summary,
+        history: historyTold(),
       });
       if (told.state !== "shown") {
         const cannotAsk = told.state === "loading" && view.noOne && !view.runsComing();
@@ -340,7 +358,7 @@
       }
       const events = view.noEvents ? null : view.events;
       const { head, sections } = cardDetail(index, {
-        summary, missedPolls, ...runsAndRange(), told: runsKnow, events, lost: lostCard(index),
+        summary, missedPolls, ...runsAndRange(), told: runsKnow, events, lost: lostCard(index), history: historyTold(),
       });
       const { title, name, mark, token } = head;
       return { ...PLAIN, title, name, mark, token, lines: [head.text, head.note], sections };
@@ -357,6 +375,9 @@
       drawHead(told);
       write(message, told.message);
       message.hidden = told.message === "";
+      const time = told.sections.find(({ id }) => id === "time");
+      // Before their section goes, or they would go on without a place.
+      if (!time?.charts) view.endDetailCharts();
       const shown = arrange(sections, shownSections, told.sections.map(({ id }) => id), buildSectionOf);
       told.sections.forEach((section, place) => drawSection(shown[place], section));
       if (focused) {
@@ -370,6 +391,8 @@
         view.ui.view.scrollTop = 0;
       }
       restoreDetail();
+      // Drawn with every summary, this is also the clock of what is asked for again.
+      view.askSpans(time?.asks ?? []);
     }
 
     return { refOf, refOfHolder, runsKnow, writeWho, rowOf, focusRow, buildDetail, resetDetail, focusDetail, detailIsWhole, drawDetail };

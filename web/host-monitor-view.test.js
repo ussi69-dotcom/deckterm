@@ -207,10 +207,11 @@ function energyOf({ watts = () => 200, read = (fromS, toS) => toS - fromS, card:
 // is given no way to ask for them.
 // events(rangeS, count): the same for what happened.
 // run(ref, count): the same for one run by its reference.
+// spans(keys, fromS, toS, count): the same for the history between two moments.
 // energy(edges, cards, count): the answer about the energy, by default 100 W on each of
 // two cards, all of it read; null: no way to ask for it.
 // tab: the one open() opens on when it is not told another place; without it the view's own.
-function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, run = null, events = null, energy = energyOf(), tab } = {}) {
+function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, run = null, spans = null, events = null, energy = energyOf(), tab } = {}) {
   const state = {
     nowMs: START_MS + 3000,
     hidden: false,
@@ -221,6 +222,8 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     runSignals: [],
     askedOne: [],
     oneSignals: [],
+    askedSpans: [],
+    spanSignals: [],
     // What the page was told: each place with whether a detail was added, and how often
     // somebody wanted to go back.
     places: [],
@@ -272,6 +275,13 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
         state.oneSignals.push(signal);
         state.askedOne.push(ref);
         return run(ref, state.askedOne.length);
+      }),
+    fetchHistorySpan:
+      spans &&
+      (async (keys, fromS, toS, { signal } = {}) => {
+        state.spanSignals.push(signal);
+        state.askedSpans.push([keys, fromS, toS]);
+        return spans(keys, fromS, toS, state.askedSpans.length);
       }),
     fetchEvents:
       events &&
@@ -6638,6 +6648,238 @@ describe("the details", () => {
       expect(sections(page)).toEqual(RUN_SECTIONS);
       await page.advance(30_000);
       expect([page.state.places.length, page.state.askedOne]).toEqual([1, [THIRD]]);
+    });
+  });
+
+  describe("figures over time", () => {
+    const OLD_SERVER = "Charts over a run's own time are not here yet: the server answers history only up to now.";
+    // The span of OTHER, in whole minutes, and the beginning of REF.
+    const [FROM_S, TO_S, GOING_FROM_S] = [NOW_S - 840, NOW_S - 540, NOW_S - 480];
+    const FIGURES = ["util", "mem", "power", "temp"];
+    const keysOf = (index) => FIGURES.map((figure) => `gpu.${index}.${figure}`);
+    const spanBody = (keys, fromS, toS, overrides = {}) => ({
+      t: [fromS, fromS + 60], stepS: 60, fromS, toS,
+      series: keys.map((key) => ({ key, avg: [10, 20], min: [5, 15], max: [15, 25], figures: { avg: 15, max: 25, coveredS: toS - fromS } })),
+      ...overrides,
+    });
+    const spanReply = (...args) => reply(200, spanBody(...args));
+    const withSpans = (options = {}) => {
+      const page = telling({ spans: (keys, fromS, toS) => spanReply(keys, fromS, toS), ...options });
+      // The figures are asked for behind the runs.
+      const open = async (...args) => {
+        await page.open(...args);
+        await settle();
+      };
+      return { ...page, open };
+    };
+    const places = (page) => page.all("detail-chart");
+    const drawnIn = (page) => page.state.charts.filter(({ el }) => page.one("detail").contains(el));
+    const notes = (page) => places(page).map((el) => el.find("host-monitor-chart-note")[0]).map((el) => (el.hidden ? "" : el.textContent));
+    const saysOnly = (page) => section(page, "time").find("host-monitor-detail-empty").filter(visible).map((el) => el.textContent);
+
+    test("a run that ended: one request for each chart, and never another one", async () => {
+      const page = withSpans();
+      await page.open({ place: ofRun(OTHER) });
+      expect(page.state.askedSpans).toEqual(keysOf(0).map((key) => [[key], FROM_S, TO_S]));
+      expect(sections(page)).toEqual(RUN_SECTIONS);
+      expect(places(page).map((el) => [el.dataset.chart, el.find("host-monitor-panel-title")[0].textContent])).toEqual([
+        ["busy", "GPU busy"], ["mem", "GPU memory"], ["power", "Power"], ["temp", "Temperature"],
+      ]);
+      expect([notes(page), saysOnly(page)]).toEqual([["", "", "", ""], []]);
+      expect(drawnIn(page).map(({ inputs }) => inputs.at(-1).t)).toEqual(range(4, () => [FROM_S, FROM_S + 60]));
+      expect(drawnIn(page).map(({ inputs }) => inputs.at(-1).series.map(({ key }) => key))).toEqual(keysOf(0).map((key) => [key]));
+      await page.advance(600_000);
+      expect([page.state.askedSpans.length, drawnIn(page).length]).toEqual([4, 4]);
+    });
+
+    test("a run that goes on: again when its pace says so and not before, in the same charts", async () => {
+      const page = withSpans();
+      await page.open({ place: ofRun(REF) });
+      expect(page.state.askedSpans.map(([, fromS]) => fromS)).toEqual(range(4, () => GOING_FROM_S));
+      const [before, charts] = [places(page), drawnIn(page)];
+      await page.advance(55_000);
+      expect(page.state.askedSpans.length).toBe(4);
+      const drawn = charts[0].inputs.length;
+      await page.advance(5000);
+      expect(page.state.askedSpans.length).toBe(8);
+      expect(charts[0].inputs.length).toBeGreaterThan(drawn);
+      await page.advance(55_000);
+      expect(page.state.askedSpans.length).toBe(8);
+      await page.advance(5000);
+      expect(page.state.askedSpans.length).toBe(12);
+      expect([places(page), drawnIn(page)]).toEqual([before, charts]);
+      expect(charts.some(({ destroyed }) => destroyed)).toBe(false);
+    });
+
+    test("a run that ends while it is shown is asked for once more", async () => {
+      const ended = run("c:one", { lastSeenS: NOW_S + 5, endedAtS: NOW_S + 10 });
+      const page = withSpans({ runs: (rangeS, count) => runsReply(rangeS, [count === 1 ? BOTH[0] : ended]) });
+      await page.open({ place: ofRun(REF) });
+      expect(page.state.askedSpans.length).toBe(4);
+      await page.advance(15_000);
+      expect(page.state.askedSpans.slice(4)).toEqual(keysOf(0).map((key) => [[key], GOING_FROM_S, NOW_S + 60]));
+      await page.advance(300_000);
+      expect(page.state.askedSpans.length).toBe(8);
+    });
+
+    test("a request that failed says so and is tried again at the same pace", async () => {
+      const page = withSpans({ spans: (keys, fromS, toS, count) => (count <= 4 ? reply(500, {}) : spanReply(keys, fromS, toS)) });
+      await page.open({ place: ofRun(OTHER) });
+      expect(notes(page)).toEqual(range(4, () => "The history of that time could not be read. Trying again."));
+      expect(drawnIn(page)).toEqual([]);
+      await page.advance(55_000);
+      expect(page.state.askedSpans.length).toBe(4);
+      await page.advance(5000);
+      expect([page.state.askedSpans.length, notes(page), drawnIn(page).length]).toEqual([8, ["", "", "", ""], 4]);
+      await page.advance(300_000);
+      expect(page.state.askedSpans.length).toBe(8);
+    });
+
+    test("a slow answer is not asked for twice, and its place says that it is on its way", async () => {
+      const page = withSpans({ spans: () => new Promise(() => {}) });
+      await page.open({ place: ofRun(REF) });
+      await page.advance(180_000);
+      expect([page.state.askedSpans.length, notes(page)]).toEqual([4, ["Loading", "Loading", "Loading", "Loading"]]);
+    });
+
+    test("without a way to ask, the details read as before", async () => {
+      const page = withSpans({ spans: null, runs: [run("c:one"), over("c:two", { cards: [1] })] });
+      await page.open({ place: ofRun(OTHER) });
+      expect([saysOnly(page), places(page)]).toEqual([[OLD_SERVER], []]);
+      await goTo(page, ofCard(1));
+      expect(sections(page)).toEqual(CARD_SECTIONS);
+    });
+
+    test("nothing is asked for on a hidden page, after the detail closed or behind a closed Monitor", async () => {
+      const page = withSpans();
+      page.state.hidden = true;
+      await page.open();
+      page.state.hidden = false;
+      page.view.wake();
+      await settle();
+      page.state.hidden = true;
+      await goTo(page, ofRun(REF));
+      await page.advance(120_000);
+      expect(page.state.askedSpans).toEqual([]);
+      page.state.hidden = false;
+      page.view.wake();
+      await settle();
+      await settle();
+      expect(page.state.askedSpans.length).toBe(4);
+      const charts = drawnIn(page);
+      expect(charts.length).toBe(4);
+      await goTo(page, place());
+      expect([charts.every(({ destroyed }) => destroyed), places(page)]).toEqual([true, []]);
+      await page.advance(120_000);
+      expect(page.state.askedSpans.length).toBe(4);
+
+      await goTo(page, ofRun(REF));
+      expect(page.state.askedSpans.length).toBe(8);
+      page.view.close();
+      expect(page.state.charts.every(({ destroyed }) => destroyed)).toBe(true);
+      await page.advance(120_000);
+      expect(page.state.askedSpans.length).toBe(8);
+    });
+
+    test("an answer for a detail that was left is dropped, whether it closed or another one opened", async () => {
+      const { slow, release } = later();
+      const page = withSpans({ spans: (keys, fromS, toS, count) => (count <= 8 ? slow : spanReply(keys, fromS, toS)) });
+      await page.open({ place: ofRun(REF) });
+      await goTo(page, place());
+      expect(page.state.spanSignals.map(({ aborted }) => aborted)).toEqual(range(4, () => true));
+      await goTo(page, ofRun(REF));
+      await goTo(page, ofRun(OTHER));
+      expect(page.state.spanSignals.map(({ aborted }) => aborted)).toEqual(range(12, (i) => i < 8));
+      release(spanReply(keysOf(0), 60, 120));
+      await settle();
+      const times = () => page.state.charts.flatMap(({ inputs }) => inputs.map(({ t: [first] }) => first));
+      expect(new Set(times())).toEqual(new Set([FROM_S]));
+      // What was given up counts as never sent: it is asked for anew.
+      await goTo(page, ofRun(REF));
+      expect(page.state.askedSpans.length).toBe(16);
+      expect(drawnIn(page).map(({ inputs }) => inputs.at(-1).t[0])).toEqual(range(4, () => GOING_FROM_S));
+    });
+
+    test("an older server that knows no spans: the sentence from before stands, and it is not asked again", async () => {
+      const page = withSpans({ spans: (keys) => reply(200, { t: [7], stepS: 6, series: keys.map((key) => ({ key, avg: [1] })) }) });
+      await page.open({ place: ofRun(REF) });
+      expect([saysOnly(page), places(page), drawnIn(page)]).toEqual([[OLD_SERVER], [], []]);
+      await page.advance(300_000);
+      expect([page.state.askedSpans.length, saysOnly(page)]).toEqual([4, [OLD_SERVER]]);
+    });
+
+    test("a refusal ends the Monitor", async () => {
+      const page = withSpans({ spans: () => reply(403, {}) });
+      await page.open({ place: ofRun(OTHER) });
+      expect(page.root.textContent).toBe("The Monitor is not available for this sign-in.");
+      expect(page.state.charts.every(({ destroyed }) => destroyed)).toBe(true);
+    });
+
+    test("a cursor of their own: the charts of the tab behind keep theirs", async () => {
+      const page = withSpans();
+      await page.open({ tab: "cards" });
+      const behind = page.chartOf("gpus.util");
+      const legendOf = (el) => el.find("host-monitor-legend")[0].textContent;
+      const [drawn, legend] = [behind.inputs.length, legendOf(page.panel("gpus.util"))];
+      await goTo(page, ofRun(OTHER, { tab: "cards" }));
+      const [busy, memory] = drawnIn(page);
+      expect(drawnIn(page).map(({ inputs }) => inputs.at(-1).syncKey)).toEqual(range(4, () => "host-monitor-detail"));
+
+      const timeOf = (el) => el.find("host-monitor-detail-chart-time")[0].textContent;
+      expect([legendOf(places(page)[0]), timeOf(places(page)[0])]).toEqual(["●GPU 020%15% to 25%", ""]);
+      busy.onCursor(FROM_S, 0);
+      expect(legendOf(places(page)[0])).toBe("●GPU 010%5% to 15%");
+      expect(timeOf(places(page)[0])).toMatch(/^\d\d:\d\d to \d\d:\d\d$/);
+      // Each chart is told by the library itself where the shared cursor is.
+      expect(timeOf(places(page)[1])).toBe("");
+      memory.onCursor(FROM_S, 0);
+      expect(timeOf(places(page)[1])).not.toBe("");
+      expect([behind.inputs.length, behind.highlights.filter(Boolean), legendOf(page.panel("gpus.util")), page.one("time").textContent]).toEqual([
+        drawn, [], legend, "Values now",
+      ]);
+      busy.onCursor(null, null);
+      expect(timeOf(places(page)[0])).toBe("");
+
+      await goTo(page, place({ tab: "cards" }));
+      await page.advance(5000);
+      expect(behind.inputs.length).toBeGreaterThan(drawn);
+      expect(new Set(behind.inputs.map(({ syncKey }) => syncKey))).toEqual(new Set(["host-monitor"]));
+    });
+
+    test("a limit has its name; one card's own only while that card is pointed at", async () => {
+      const gpus = [card(0), card(1, { powerLimitW: 250 })];
+      const page = withSpans({ summaries: [reply(200, full({ gpus }))], runs: [over("c:two", { cards: [0, 1] })] });
+      await page.open({ place: ofRun(OTHER) });
+      const named = () => places(page).map((el) => el.find("host-monitor-limit")[0]).map((el) => (el.hidden ? "" : el.textContent));
+      const SHARED = ["Capacity 48 GiB, the limit set now", "Slows down at 90 °C, the limit set now"];
+      expect(named()).toEqual(["", SHARED[0], "", SHARED[1]]);
+      const [busy, , power] = drawnIn(page);
+      expect(power.inputs.at(-1)).toMatchObject({ limits: [], highlight: null });
+      const entry = places(page)[2].find("host-monitor-legend-entry")[1];
+      entry.fire("mouseenter");
+      expect(named()).toEqual(["", SHARED[0], "GPU 1: limit 250 W, the limit set now", SHARED[1]]);
+      expect(power.inputs.at(-1)).toMatchObject({ limits: [{ value: 250, label: "" }], highlight: "gpu.1.power" });
+      expect(busy.highlights).toEqual(["gpu.1.util"]);
+      entry.fire("mouseleave");
+      expect([named()[2], busy.highlights.at(-1)]).toEqual(["", null]);
+    });
+
+    test("a card that is held now has no such section and asks for nothing", async () => {
+      const page = withSpans();
+      await page.open({ place: ofCard(0) });
+      await page.advance(60_000);
+      expect([sections(page), page.state.askedSpans]).toEqual([CARD_SECTIONS, []]);
+    });
+
+    test("a card since its last release: one request for its four lines, with the figures of the whole time", async () => {
+      const page = withSpans({ runs: [run("c:one"), over("c:two", { cards: [1] })] });
+      await page.open({ place: ofCard(1) });
+      expect(sections(page)).toEqual(["holders", "release", "time", "margins", "runs"]);
+      expect(page.state.askedSpans).toEqual([[keysOf(1), NOW_S - 540, NOW_S + 60]]);
+      const facts = inSection(page, "time", "detail-fact").map((el) => [el.dataset.fact, el.find("host-monitor-detail-text")[0].textContent]);
+      expect(facts.map(([id]) => id)).toEqual(["busy", "mem", "power", "temp"]);
+      expect(facts[0][1]).toBe("mean 15%, highest 25%");
+      expect(drawnIn(page).map(({ inputs }) => inputs.at(-1).series.map(({ key }) => key))).toEqual(keysOf(1).map((key) => [key]));
     });
   });
 

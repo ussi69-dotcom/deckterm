@@ -197,6 +197,8 @@
   //   root: an empty element that gives the view its size;
   //   fetchSummary({ signal }), fetchHistory(keys, rangeS, { signal }),
   //   postQuiet(quiet): answers as fetch() gives them;
+  //   fetchHistorySpan(keys, fromS, toS, { signal }): the same for the history between two
+  //   moments; without it the details have no figures over time;
   //   fetchRuns(rangeS, { signal }): the same for the runs; without it, or when
   //   the server has no such route, the view shows nothing of them;
   //   fetchRun(ref, { signal }): the same for one run, by its reference; without it a
@@ -217,6 +219,7 @@
     root,
     fetchSummary,
     fetchHistory,
+    fetchHistorySpan = null,
     fetchRuns = null,
     fetchRun = null,
     fetchEvents = null,
@@ -243,6 +246,8 @@
     const eventsRequest = createRequest();
     const energyRequest = createRequest();
     const quietRequest = createRequest();
+    // The requests for the figures over time of the open detail: one for each ask's id.
+    const spanRequests = new Map();
 
     const view = {
       // The elements in the page; null while closed.
@@ -255,6 +260,8 @@
       noRuns: fetchRuns === null,
       // Nor one run by its reference.
       noOne: fetchRun === null,
+      // This page cannot ask for the history between two moments.
+      noSpans: fetchHistorySpan === null,
       // The same for what happened.
       noEvents: fetchEvents === null,
       // And for the energy.
@@ -308,6 +315,9 @@
       // runs' answer under it (drawDetail). Until the run is here there is nothing to scroll
       // to and no row. null: nothing.
       unrestored: undefined,
+      // What was asked for the figures over time of the open detail and what was answered,
+      // by the ask's id: the history that runDetail() and cardDetail() take.
+      spans: undefined,
       // The answer for the detail's run alone, or null; whether the newest request for it
       // failed; when and for which reference it was asked for, and when it came.
       one: undefined,
@@ -472,6 +482,13 @@
       view.oneOvertaken = false;
     }
 
+    // Nothing is known of the detail's figures over time, and nothing on its way is wanted.
+    function dropSpans() {
+      for (const request of spanRequests.values()) request.drop();
+      spanRequests.clear();
+      view.spans = new Map();
+    }
+
     // Once the newest answer for the runs has the detail's run, an older one for it alone
     // must not come back when a later answer lacks it: it is asked for anew then. One that is
     // still on its way is waited for: of two runs with one reference it says which is meant,
@@ -487,6 +504,7 @@
       view.trail = [];
       view.unrestored = null;
       dropOne();
+      dropSpans();
       view.summary = null;
       view.missed = 0;
       view.seen = new Map();
@@ -797,6 +815,30 @@
       else settleOne();
       view.drawDetail();
       if (outdated && oneDue()) void askOne();
+    }
+
+    // Of what the open detail wants to be asked for its figures over time, sends what is due:
+    // one request for each, and never a second one while the first is on its way.
+    function askSpans(wanted) {
+      if (view.noSpans || isHidden()) return;
+      for (const ask of wanted) {
+        if (spanRequests.get(ask.id)?.busy()) continue;
+        if (details.askDue(ask, view.spans.get(ask.id), { nowMs: now(), intervalMs: intervalMs() })) void askSpan(ask);
+      }
+    }
+
+    async function askSpan(ask) {
+      if (!spanRequests.has(ask.id)) spanRequests.set(ask.id, createRequest());
+      const sent = { ask, askedAtMs: now(), failed: false, answer: view.spans.get(ask.id)?.answer ?? null };
+      view.spans.set(ask.id, sent);
+      const answers = await spanRequests.get(ask.id).send((signal) => [fetchHistorySpan(ask.keys, ask.fromS, ask.toS, { signal })]);
+      // Closing the detail, or another one, gives it up (dropSpans).
+      if (!answers || !view.ui) return;
+      if (refused(answers)) return finish(REFUSED_TEXT);
+      const [{ ok, body }] = answers;
+      const failed = !ok || !Array.isArray(body?.t) || !Array.isArray(body.series);
+      view.spans.set(ask.id, failed ? { ...sent, failed } : { ...sent, answer: body });
+      view.drawDetail();
     }
 
     // The time of that answer. As in the band, a run that goes on in it is taken to do so
@@ -1567,6 +1609,8 @@
       view.tab = tab;
       view.detail = detail;
       dropOne();
+      dropSpans();
+      view.endDetailCharts();
       if (ofCard && !asks().events) dropEvents();
       takeHistory();
       view.calledSeries = null;
@@ -1864,7 +1908,9 @@
       if (view.eventsTimer !== null) clearTimer(view.eventsTimer);
       view.eventsTimer = null;
       for (const request of [summaryRequest, historyRequest, runsRequest, runRequest, eventsRequest, energyRequest, quietRequest]) request.drop();
+      dropSpans();
       if (!view.ui) return;
+      view.endDetailCharts();
       const { panels, topObserver } = view.ui;
       topObserver?.disconnect();
       view.ui = null;
@@ -1922,6 +1968,7 @@
       if (view.ui) revealTab();
       measureTop();
       for (const { chart } of view.ui?.panels.values() || []) chart.resize();
+      if (view.ui) view.resizeDetailCharts();
     }
 
     // Those of this file that the parts call.
@@ -1929,7 +1976,7 @@
       cards, groupsPanel, offered, asks, isHere, panelsHere, keysNow, askHistory, energyDue, askEnergy,
       eventsHoldForMs, runsHoldForMs, runsTold, runsComing, oneRange, keepKeyboard, focusTab, drawEmpty,
       drawEmpties, openPlace, drawPlaces, focusRange, drawValues, drawControls, setMode, showTab,
-      byPerson, openDetail, renameDetail, goBack, placeOf, resize,
+      byPerson, askSpans, openDetail, renameDetail, goBack, placeOf, resize,
     });
 
     return { open, close, resize, focusSeries, goTo: (place) => goTo(place), showTab, wake };

@@ -463,6 +463,32 @@ const history = (keys: string[], rangeS: number) => {
   };
 };
 
+// The history between two moments, a step for each minute that has begun: a line that goes up
+// and down in the upper half of its chart, and its figures over the whole time.
+const spanHistory = (keys: string[], fromS: number, toS: number) => {
+  const endS = Math.min(toS, Math.floor(Date.now() / 1000));
+  const t: number[] = [];
+  for (let at = Math.floor(fromS / 60) * 60; at < endS; at += 60) t.push(at);
+  const unitOf = (key: string) => (key.endsWith(".mem") ? GIB : key.endsWith(".power") ? 15 : key.endsWith(".out") ? 40 : 2);
+  return {
+    t,
+    stepS: 60,
+    fromS,
+    toS: endS,
+    series: keys.map((key) => {
+      const unit = unitOf(key);
+      return {
+        key,
+        kind: "percent",
+        top: 100,
+        limit: null,
+        avg: t.map((_, i) => (30 + (i % 10)) * unit),
+        figures: { avg: 34 * unit, max: 39 * unit, coveredS: endS - fromS },
+      };
+    }),
+  };
+};
+
 // The energy between the edges: watts of all cards together, a quarter of it on each,
 // and how many seconds of the stretch were read.
 type Drawn = { watts: number; coveredS: number };
@@ -522,6 +548,28 @@ const detail = (page: Page) => surface(page).locator(".host-monitor-detail");
 const detailTitle = (page: Page) => detail(page).getByRole("heading", { level: 3 });
 const detailBack = (page: Page) => detail(page).getByRole("button", { name: "Back", exact: true });
 const detailCards = (page: Page) => detail(page).locator(".host-monitor-detail-card");
+// The charts of a detail, each with its title, its lines and its legend.
+const detailCharts = (page: Page) => detail(page).locator(".host-monitor-detail-chart");
+// How many of these charts have a line in the colour that the legend gives it.
+const lined = (charts: Locator) =>
+  charts.evaluateAll((els) =>
+    els.filter((el) => {
+      const canvas = el.querySelector("canvas");
+      const sign = el.querySelector(".host-monitor-legend .host-monitor-mark, .host-monitor-legend .host-monitor-legend-sample");
+      if (!canvas || !sign || canvas.width === 0 || canvas.height === 0) return false;
+      // Whatever way the colour is written: as the browser paints it.
+      const own = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+      own.fillStyle = getComputedStyle(sign).color;
+      own.fillRect(0, 0, 1, 1);
+      const wanted = own.getImageData(0, 0, 1, 1).data;
+      const { data } = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height);
+      let found = 0;
+      for (let at = 0; at < data.length; at += 4) {
+        if (data[at + 3] >= 100 && [0, 1, 2].every((part) => Math.abs(data[at + part] - wanted[part]) <= 16)) found += 1;
+      }
+      return found > 20;
+    }).length,
+  );
 const addressOf = (page: Page) => Object.fromEntries(new URL(page.url()).searchParams);
 // Open and with the keyboard on its heading; the line on top and the tabs stay, the controls
 // go. under: the tab it was opened from. address: all parameters of the page.
@@ -579,6 +627,9 @@ test.describe("the Monitor", () => {
   let askedEvents: number[] = [];
   let summaries = 0;
   let asked: { keys: string[]; rangeS: number }[] = [];
+  // Whether the server answers the history between two moments. One from before ignores them.
+  let tellsSpans = false;
+  let askedSpans: { keys: string[]; fromS: number; toS: number }[] = [];
   let quiet: { body: unknown; header: string | undefined }[] = [];
 
   test.beforeEach(async ({ page }) => {
@@ -602,6 +653,8 @@ test.describe("the Monitor", () => {
     askedEvents = [];
     summaries = 0;
     asked = [];
+    tellsSpans = false;
+    askedSpans = [];
     quiet = [];
     await page.route(
       (url) => url.pathname === "/api/host/summary",
@@ -618,6 +671,11 @@ test.describe("the Monitor", () => {
       (route) => {
         const query = new URL(route.request().url()).searchParams;
         const keys = (query.get("keys") || "").split(",");
+        if (tellsSpans && query.has("fromS")) {
+          const [fromS, toS] = [Number(query.get("fromS")), Number(query.get("toS"))];
+          askedSpans.push({ keys, fromS, toS });
+          return route.fulfill({ json: spanHistory(keys, fromS, toS) });
+        }
         const rangeS = Number(query.get("rangeS"));
         asked.push({ keys, rangeS });
         const answer = history(keys, rangeS);
@@ -3181,13 +3239,13 @@ test.describe("the Monitor", () => {
 
         const inOrder = ["Result", "Valid or not, and why", "What was varied", "Against the reference", "Its cards", "Over its time"];
         const model = detail(page).locator('[data-fact="model"] .host-monitor-detail-text');
-        const openRun = async (name: string, id: string, title: string, line: string) => {
+        const openRun = async (name: string, id: string, title: string, line: string, time = LAST_SENTENCE) => {
           const row = earlierRuns(page).getByRole("button", { name, exact: true });
           await row.click();
           await expectDetail(page, "Measuring", title, { monitor: "run", run: refFor(id), from: "measuring", range: "21600" });
           await expect(detail(page).locator(".host-monitor-detail-line")).toHaveText([line]);
           await expect(sections(page)).toHaveText(inOrder);
-          await expect(section(page, "Over its time")).toContainText(LAST_SENTENCE);
+          await expect(section(page, "Over its time")).toContainText(time);
           return async () => {
             await detailBack(page).click();
             await expectTab(page, "Measuring");
@@ -3207,7 +3265,11 @@ test.describe("the Monitor", () => {
         await expect(section(page, "Its cards")).toContainText("40 GiB");
         await leaveBoth();
 
-        const leaveRecorded = await openRun("64-01", "r:64-01", "64-01", "From the record only: no run the Monitor recorded belongs to it");
+        // A run known from its record alone has no chart on any server, and says so.
+        const leaveRecorded = await openRun(
+          "64-01", "r:64-01", "64-01", "From the record only: no run the Monitor recorded belongs to it",
+          "There are no charts: all there is of this run is its record.",
+        );
         await expect(model).toHaveText("not known");
         await expect(detailCards(page)).toHaveCount(0);
         await expect(section(page, "Result")).toContainText("500");
@@ -3516,6 +3578,114 @@ test.describe("the Monitor", () => {
           expect(asked.length).toBe(before.history);
         });
       }
+
+      // From the tab Cards over the detail of GPU 2, which its newest run still holds.
+      const openRunOfCard = async (page: Page) => {
+        await showTab(page, "Cards");
+        await expect(tabPanel(page, "Cards").locator(".host-monitor-panel canvas")).toHaveCount(4);
+        await tileGroup(page).getByRole("button", { name: "Details of GPU 2", exact: true }).click();
+        await expect(detailTitle(page)).toHaveText("GPU 2");
+        await detail(page).getByRole("table", { name: "Recent runs", exact: true }).getByRole("button").first().click();
+        await expectDetail(page, "Cards", RUN_TITLE, { monitor: "run", run: refFor("c:second"), from: "cards" });
+      };
+
+      test("a run's charts over its own time have their lines, and a pointer on one of them moves no chart behind", async ({ page }) => {
+        lasting();
+        tellsSpans = true;
+        await open(page);
+        await openMonitor(page);
+        await openRunOfCard(page);
+        // Nothing under the pointer, where a chart can stand by now.
+        await page.mouse.move(0, 0);
+        const charts = detailCharts(page);
+        await expect(charts.getByRole("heading", { level: 5 })).toHaveText(["GPU busy", "GPU memory", "Power", "Temperature"]);
+        await expect.poll(() => lined(charts)).toBe(4);
+        await expect(section(page, "Over its time")).not.toContainText(LAST_SENTENCE);
+        expect(askedSpans.map(({ keys }) => keys.join()).sort()).toEqual(["gpu.2.mem", "gpu.2.power", "gpu.2.temp", "gpu.2.util"]);
+        // As wide as their place.
+        const narrow = () =>
+          charts.locator(".host-monitor-chart").evaluateAll((els) =>
+            els.filter((el) => Math.abs((el.querySelector("canvas")?.getBoundingClientRect().width ?? 0) - el.getBoundingClientRect().width) > 2).length,
+          );
+        await expect.poll(narrow).toBe(0);
+
+        const behind = () =>
+          tabPanel(page, "Cards").locator(".host-monitor-panel .u-cursor-x").evaluateAll((els) => els.map((el) => el.getAttribute("style")));
+        const before = await behind();
+        expect(before.length).toBe(4);
+        const times = charts.locator(".host-monitor-detail-chart-time");
+        await expect(times).toHaveText(["", "", "", ""]);
+        await charts.first().locator(".u-over").hover();
+        // One cursor for the four of them.
+        const MOMENT = /\d\d:\d\d to \d\d:\d\d$/;
+        await expect(times).toHaveText([MOMENT, MOMENT, MOMENT, MOMENT]);
+        expect(await behind()).toEqual(before);
+        await expect(surface(page).locator(".host-monitor-view")).toHaveAttribute("data-cursor", "false");
+      });
+
+      test("a card's detail has its figures since its last release", async ({ page }) => {
+        lasting();
+        tellsSpans = true;
+        // Nobody holds GPU 3 now: its run has ended.
+        holders!.list.pop();
+        await open(page, "?monitor=card&card=3&from=cards");
+        await expectDetail(page, "Cards", "GPU 3", { monitor: "card", card: "3", from: "cards" });
+        await expect(sections(page)).toHaveText([
+          "Who holds it now", "After the last release", "Since its last release", "Margins", "Recent runs",
+        ]);
+        const since = section(page, "Since its last release");
+        const fact = (id: string) => since.locator(`[data-fact="${id}"] .host-monitor-detail-text`);
+        await expect(fact("busy")).toHaveText("mean 68%, highest 78%");
+        await expect(fact("mem")).toHaveText("mean 34 GiB, highest 39 GiB");
+        await expect(fact("power")).toHaveText("mean 510 W, highest 585 W");
+        await expect(fact("temp")).toHaveText("mean 68 °C, highest 78 °C");
+        await expect(detailCharts(page)).toHaveCount(4);
+        await expect.poll(() => lined(detailCharts(page))).toBe(4);
+        // One request for all of them, and not another one with every summary.
+        await summariesLater(3);
+        expect(askedSpans.map(({ keys }) => [...keys].sort())).toEqual([["gpu.3.mem", "gpu.3.power", "gpu.3.temp", "gpu.3.util"]]);
+      });
+
+      test("a reload at the address of an ended run draws its charts again", async ({ page }) => {
+        lasting();
+        tellsSpans = true;
+        const ref = refFor("c:first");
+        const address = { monitor: "run", run: ref, from: "measuring" };
+        await open(page, `?monitor=run&run=${ref}&from=measuring`);
+        await expectDetail(page, "Measuring", RUN_TITLE, address);
+        await expect.poll(() => lined(detailCharts(page))).toBe(4);
+        // It ended: each chart was asked for once.
+        await summariesLater(3);
+        expect(askedSpans.length).toBe(4);
+
+        await reload(page);
+        await expectDetail(page, "Measuring", RUN_TITLE, address);
+        await expect.poll(() => lined(detailCharts(page))).toBe(4);
+        expect(askedSpans.length).toBe(8);
+      });
+
+      test("leaving a detail leaves none of its charts in the page", async ({ page }) => {
+        lasting();
+        tellsSpans = true;
+        await open(page);
+        await openMonitor(page);
+        await openRunOfCard(page);
+        const left = surface(page).locator(".host-monitor-detail :is(.host-monitor-detail-chart, .uplot, canvas)");
+        await expect(detailCharts(page).locator("canvas")).toHaveCount(4);
+        // To the detail before, of a card that is held: it has no charts.
+        await detailBack(page).click();
+        await expect(detailTitle(page)).toHaveText("GPU 2");
+        await expect(left).toHaveCount(0);
+        await page.goForward();
+        await expect(detailTitle(page)).toHaveText(RUN_TITLE);
+        await expect(detailCharts(page).locator("canvas")).toHaveCount(4);
+        // And out of the details: the tab has its own charts and no others.
+        await tab(page, "Server").click();
+        await expectTab(page, "Server");
+        await expect(left).toHaveCount(0);
+        await showTab(page, "Cards");
+        await expect(tabPanel(page, "Cards").locator(".host-monitor-panel canvas")).toHaveCount(4);
+      });
 
       test("a server that sends no reference: a run leads where it led before, and only a card has a detail", async ({ page }) => {
         tellsRefs = false;
@@ -4036,6 +4206,41 @@ test.describe("the Monitor", () => {
         await expectTab(page, "Overview");
         await expect(row).toBeFocused();
       }
+    });
+
+    test("a run's charts stand one below the other inside a sheet of 320 pixels, and go with the detail", async ({ page }) => {
+      lasting();
+      tellsSpans = true;
+      const answered = runs!;
+      // With its engine's port it has a fifth chart, whose line has a long name.
+      runs = (rangeS) => {
+        const answer = answered(rangeS);
+        return { ...answer, runs: answer.runs.map((run) => (run.id === "c:second" ? { ...run, enginePort: 8001 } : run)) };
+      };
+      await resizeWindow(page, 320, 844);
+      await open(page);
+      await openMonitor(page);
+      await expectTab(page, "Overview");
+      await surface(page).locator(".host-monitor-overview-run").first().tap();
+      await expectDetail(page, "Overview", "vLLM · example-org/example-model-70b", { monitor: "run", run: refFor("c:second"), from: "overview" });
+      const charts = detailCharts(page);
+      await expect(charts.getByRole("heading", { level: 5 })).toHaveText(["GPU busy", "GPU memory", "Power", "Temperature", "Tokens per second"]);
+      await expect.poll(() => lined(charts)).toBe(5);
+      const boxesOf = (els: Locator) =>
+        els.evaluateAll((all) => all.map((el) => el.getBoundingClientRect()).map(({ left, right, top, bottom }) => ({ left, right, top, bottom })));
+      const boxes = await boxesOf(charts);
+      for (const [place, { top }] of boxes.entries()) {
+        if (place > 0) expect(top).toBeGreaterThanOrEqual(boxes[place - 1].bottom);
+      }
+      const inside = [...boxes, ...(await boxesOf(charts.locator("canvas, .host-monitor-legend-entry, .host-monitor-sentence")))];
+      expect(Math.min(...inside.map(({ left }) => left))).toBeGreaterThanOrEqual(0);
+      expect(Math.max(...inside.map(({ right }) => right))).toBeLessThanOrEqual(320);
+      for (const part of [".setup-panel-shell", ".host-monitor-view"]) {
+        expect(await surface(page).locator(part).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+      }
+      await detailBack(page).tap();
+      await expectTab(page, "Overview");
+      await expect(surface(page).locator(".host-monitor-detail canvas")).toHaveCount(0);
     });
   });
 });

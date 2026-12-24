@@ -7310,6 +7310,54 @@ body.touch-input-mode .xterm .composition-view.active {
   text-align: center;
 }
 
+/* The charts over a run's own time or since a card's release, one below the other over
+   the whole width. They are made of the pieces of the tabs' charts. */
+.host-monitor-detail-charts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+.host-monitor-detail-parts + .host-monitor-detail-charts {
+  margin-top: var(--space-3);
+}
+
+.host-monitor-detail-chart {
+  min-width: 0;
+}
+
+.host-monitor-detail-chart-header {
+  display: flex;
+  gap: var(--space-2);
+  align-items: baseline;
+  justify-content: space-between;
+  min-height: 22px;
+}
+
+/* The moment under the cursor. */
+.host-monitor-detail-chart-time {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The tab under the detail can still wait for its lines: these do not. */
+.host-monitor-view .host-monitor-detail .host-monitor-detail-chart .host-monitor-chart {
+  opacity: 1;
+}
+
+/* An engine's line has a long name. */
+.host-monitor-detail-chart[data-chart="tokens"] .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
+}
+
+.host-monitor-detail-chart[data-chart="tokens"] .host-monitor-legend-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Names above their values, as many beside each other as there is room for. */
 .host-monitor-detail-facts {
   display: grid;
@@ -7497,6 +7545,10 @@ body.touch-input-mode .xterm .composition-view.active {
 @container host-monitor (min-width: 1280px) {
   .host-monitor-detail[data-kind="run"] .host-monitor-detail-sections {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .host-monitor-detail-section[data-charts="true"] {
+    grid-column: 1 / -1;
   }
 }
 
