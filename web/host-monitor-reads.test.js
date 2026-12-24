@@ -70,10 +70,10 @@ describe("what the Monitor reads", () => {
     });
 
     test("each cause of a pause, and both", () => {
-      expect(first("on", { switchSinceMs: TWO_PAST })).toBe("Paused on this page since 10:00:02: nothing reads the cards.");
-      expect(first("on", { file: "present", fileSinceMs: TWO_PAST })).toBe("Paused by the host since 10:00:02: nothing reads the cards.");
+      expect(first("on", { switchSinceMs: TWO_PAST })).toBe("Paused on this page (asked for 10:00:02): nothing reads the cards.");
+      expect(first("on", { file: "present", fileSinceMs: TWO_PAST })).toBe("Paused by the host (asked for 10:00:02): nothing reads the cards.");
       expect(first("on", { file: "present", fileSinceMs: TWO_PAST, switchSinceMs: ms(9, 0) })).toBe(
-        "Paused by the host since 10:00:02, and on this page: nothing reads the cards.",
+        "Paused by the host (asked for 10:00:02), and on this page: nothing reads the cards.",
       );
     });
 
@@ -92,14 +92,14 @@ describe("what the Monitor reads", () => {
       // Less than a second apart it is one moment.
       expect(line(bySwitch, [open({ stoppedMs: ms(10, 0) + 999 })])).toBe("Paused on this page since 10:00:00: nothing reads the cards.");
       expect(line(bySwitch, [open({ stoppedMs: ms(10, 0) + 1000 })])).toBe("Paused on this page since 10:00:01 (asked for 10:00:00): nothing reads the cards.");
-      // Without its entry only the moment is known at which it was asked for.
+      // Without its entry only the moment is known at which it was asked for, and it is told as that.
       for (const pauses of [[], undefined, [open({ stoppedMs: null })], [open({ endedMs: ms(10, 1) })]]) {
-        expect(line(bySwitch, pauses)).toBe("Paused on this page since 10:00:00: nothing reads the cards.");
+        expect(line(bySwitch, pauses)).toBe("Paused on this page (asked for 10:00:00): nothing reads the cards.");
       }
     });
 
     test("one from another day has its day, and a time that is not known is said", () => {
-      expect(first("on", { switchSinceMs: ms(10, 0, 2, 2) })).toBe("Paused on this page since 2 Feb 10:00:02: nothing reads the cards.");
+      expect(first("on", { switchSinceMs: ms(10, 0, 2, 2) })).toBe("Paused on this page (asked for 2 Feb 10:00:02): nothing reads the cards.");
       expect(first("on", { file: "present" })).toBe("Paused by the host, since when is not known: nothing reads the cards.");
       expect(first("on")).toBe("Paused: nothing reads the cards.");
     });
@@ -239,8 +239,8 @@ describe("what the Monitor reads", () => {
       // The answer is of 10:30:00, and three paces of 5 seconds are 15.
       expect(failing({ lastAtMs: ms(10, 29, 45) })).toBe("Failing since 10:02");
       expect(failing({ lastAtMs: ms(10, 29, 44) })).toBe("The last read failed (10:29)");
-      expect(failing({ lastAtMs: ms(10, 2, 40) }, "engines")).toBe("The last read failed (10:02)");
-      expect(failing({ lastAtMs: ms(10, 2, 40, 2), failingSinceMs: ms(10, 1, 0, 2) }, "engines")).toBe("The last read failed (2 Feb 10:02)");
+      expect(failing({ lastAtMs: ms(10, 2, 40) }, "health")).toBe("The last read failed (10:02)");
+      expect(failing({ lastAtMs: ms(10, 2, 40, 2), failingSinceMs: ms(10, 1, 0, 2) }, "health")).toBe("The last read failed (2 Feb 10:02)");
       // A kind without a pace is read when a process is new, which can be hours from now.
       expect(failing({ lastAtMs: ms(10, 29, 59), failingSinceMs: ms(10, 29, 59) }, "processes")).toBe("The last read failed (10:29)");
       // A failure that is later than the last read that came is the one that is meant.
@@ -250,6 +250,15 @@ describe("what the Monitor reads", () => {
       // The cards' program sends by itself: that nothing has come for long is its failure.
       expect(failing({ lastAtMs: ms(10, 2, 20) }, "cards")).toBe("Failing since 10:02");
       expect(failing({ lastAtMs: null }, "cards")).toBe("Failing since 10:02");
+    });
+
+    test("of the engines a read of the last round failed: the last one of all can be a good one", () => {
+      const failing = (overrides) => row("engines", { state: "failing", failingSinceMs: ms(10, 0, 59), ...overrides }).state;
+      expect(failing({ lastAtMs: ms(10, 1, 1) })).toBe("A read of the last round failed (10:01)");
+      expect(failing({ lastAtMs: null, failingSinceMs: null })).toBe("A read of the last round failed");
+      // Three paces of 15 seconds.
+      expect(failing({ lastAtMs: ms(10, 29, 15) })).toBe("Failing since 10:00");
+      expect(failing({ lastAtMs: ms(10, 29, 14) })).toBe("A read of the last round failed (10:29)");
     });
 
     test("a kind that has never read is not said to be reading", () => {
@@ -275,7 +284,7 @@ describe("what the Monitor reads", () => {
       expect(states("stopping", ["engines"], { cardReader: NO_READER })).toEqual([PAUSED, PAUSED, PAUSED, "Pausing", PAUSED]);
       expect(states("stopping", ["engines"], { cardReader: { ...NO_READER, startedAtMs: ms(8, 50) } })[0]).toBe("Pausing");
       expect(states("stopping", ["cards"], { cardReader: NO_READER })[0]).toBe("Pausing");
-      expect(states("failed", ["engines"])).toEqual(["Not stopped", PAUSED, PAUSED, "Pausing", PAUSED]);
+      expect(states("failed", ["engines"])).toEqual(["Stop not confirmed", PAUSED, PAUSED, "Pausing", PAUSED]);
       // A server that says "on" too early, and one that does not say that the pause is in force.
       expect(states("on", ["processes"])).toEqual([PAUSED, PAUSED, "Pausing", PAUSED, PAUSED]);
       expect(states("off", [])[0]).toBe("Pausing");
@@ -404,7 +413,7 @@ describe("what the Monitor read during one run", () => {
     }
   }
 
-  const NOTHING_KNOWN = "nothing is known: no counts are kept for that time.";
+  const NO_SAMPLES = "the Monitor has no samples, so its counts can be incomplete.";
 
   describe("the time to ask for", () => {
     const askOf = (own, options, moment) => told(own, options, moment).ask;
@@ -583,9 +592,71 @@ describe("what the Monitor read during one run", () => {
       expect(notesOf(short.section)).toEqual(["Up to 3 Feb 10:01:20 it was not paused.", "Whether it was paused after 3 Feb 10:01:20 is not known yet."]);
     });
 
+    test("one without any whole minute, while the next ones fail: the whole minutes that are missing are told", () => {
+      const NOTHING = { fromS: at(10, 1), toS: at(10, 1), sampledS: 0 };
+      const first = early(NOTHING, { toS: at(10, 0, 40) });
+      const { section } = told(going, { ...first, failed: true }, { toS: at(10, 12) });
+      expect(section.empty).toBe("No whole minute of this run is counted yet.");
+      expect(notesOf(section)).toEqual([
+        "Up to 3 Feb 10:00:40 it was not paused.",
+        "What the Monitor read in the whole minutes of this run is not known yet, nor whether it was paused after 3 Feb 10:00:40.",
+        "The newest counts could not be read. Trying again.",
+      ]);
+      // While none of them is over there is none to miss.
+      expect(notesOf(told(going, first, { toS: at(10, 0, 50) }).section)).toEqual(["Up to 3 Feb 10:00:40 it was not paused."]);
+    });
+
+    test("one that has all of a run that has ended says nothing of what is missing while it is confirmed", () => {
+      // It was asked for until later, while the run was taken to go on.
+      const { ask, section } = told(run(), early({ toS: at(10, 41), sampledS: 2400 }, { toS: at(10, 41, 50) }));
+      expect(ask).toMatchObject({ toS: at(10, 41, 40), over: true });
+      expect(notesOf(section)).toHaveLength(1);
+      expect(notesOf(section)[0]).toEndWith(" None failed. It was not paused.");
+    });
+
+    test("both sentences of a pause whose end nobody saw have its limit", () => {
+      const pauses = [
+        pause({ by: "switch", stoppedMs: ms(10, 2), endedMs: ms(10, 3) }),
+        pause({ stoppedMs: ms(10, 4), endedMs: ms(10, 4, 30), endUnseen: true }),
+      ];
+      const said = (overrides) => notes(going, early({ pauses, ...overrides }))[0].split("None failed. ")[1];
+      const SURE = "Up to 10:05:43 it read nothing of the cards for 1 min: paused on this page from 10:02:00 to 10:03:00.";
+      const UNSEEN = "a pause by the host began 10:04:00 and nobody saw its end (it was over by 10:04:30).";
+      expect(said()).toBe(`${SURE} Up to 10:05:43 it may have been paused for longer, up to 1 min 30 s in all: ${UNSEEN}`);
+      expect(said({ pausesCut: true })).toStartWith(`${SURE} Up to 10:05:43 it may have been paused for longer, of the pauses that are kept, up to 1 min 30 s in all: ${UNSEEN} There may `);
+    });
+
     test("one that counts more than the run is none of it", () => {
       const { ask, section } = told(run({ endedAtS: at(10, 4, 50) }), early());
       expect([ask.toS, section.empty, section.parts]).toEqual([at(10, 4, 50), "Loading", []]);
+    });
+  });
+
+  describe("a run that is longer than what can be asked for", () => {
+    const own = run({ firstSeenS: at(10, 50) - 40 * DAY_S, lastSeenS: at(10, 49, 55), endedAtS: null });
+    const fromS = at(10, 50) - 30 * DAY_S;
+    const [first, last] = [Math.ceil(fromS / 900) * 900, at(10, 45)];
+    const answer = (overrides = {}) => window({ fromS: first, toS: last, stepS: 900, sampledS: last - first, ...overrides });
+    // Days before the part that is asked for, and inside the run.
+    const before = pause({ askedMs: (fromS - 5 * DAY_S) * 1000, stoppedMs: (fromS - 5 * DAY_S) * 1000, endedMs: (fromS - 4 * DAY_S) * 1000 });
+    const said = (overrides, options = {}) => notesOf(told(own, { answer: answer(overrides), ...options }).section)[0].split("None failed. ")[1];
+
+    test("its pauses are told of the part that was asked for, and of no more", () => {
+      expect(said({ pauses: [before] })).toBe("In this part of the run it was not paused.");
+      expect(said()).toBe("In this part of the run it was not paused.");
+      // Neither does one from before that was never in force say anything of it.
+      expect(said({ pauses: [{ ...before, stoppedMs: null }] })).toBe("In this part of the run it was not paused.");
+      expect(said({ pauses: [{ ...before, endedMs: null }] })).toBe("In this part of the run it was paused by the host all the time.");
+      expect(said({ pauses: [before, pause()] })).toBe("In this part of the run it read nothing of the cards for 12 min 3 s: paused by the host from 3 Feb 10:10:02 to 10:22:05.");
+      const unseen = said({ pauses: [pause({ endUnseen: true })] });
+      expect(unseen).toStartWith("In this part of the run it may have been paused for up to 12 min 3 s: ");
+    });
+
+    test("with an answer that is older as well, and without any count", () => {
+      const asked = { id: "c:one", fromS, toS: at(10, 47), over: false };
+      expect(said({}, { asked })).toMatch(/^In this part of the run, up to 3 Feb 10:47:00, it was not paused\.$/);
+      const { section } = told(own, { answer: answer({ sampledS: 0 }) });
+      expect(notesOf(section)[0]).toMatch(/^In the part of this run from \d+ Jan \d\d:\d\d:00 on it was not paused\.$/);
     });
   });
 
@@ -659,22 +730,22 @@ describe("what the Monitor read during one run", () => {
     expect(unknown.text).toBe("not known");
   });
 
-  describe("minutes of which nothing is known", () => {
+  describe("time without a sample", () => {
     test("how many of them", () => {
-      expect(sentence(window({ sampledS: 2220 }))).toContain(` None failed. For 3 min of these 40 minutes ${NOTHING_KNOWN} It was not paused.`);
-      expect(sentence(window({ toS: at(10, 2), sampledS: 20 }), run({ endedAtS: at(10, 2, 30) }))).toContain(` For 40 s of this minute ${NOTHING_KNOWN} `);
-      expect(sentence(window({ toS: at(10, 3), sampledS: 20 }), run({ endedAtS: at(10, 3, 30) }))).toContain(` For 1 min 40 s of these 2 minutes ${NOTHING_KNOWN} `);
-      expect(sentence(window({ toS: at(10, 4), sampledS: 90 }), run({ endedAtS: at(10, 4, 30) }))).toContain(` For 1 min 30 s of these 3 minutes ${NOTHING_KNOWN} `);
+      expect(sentence(window({ sampledS: 2220 }))).toContain(` None failed. For 3 min of these 40 minutes ${NO_SAMPLES} It was not paused.`);
+      expect(sentence(window({ toS: at(10, 2), sampledS: 20 }), run({ endedAtS: at(10, 2, 30) }))).toContain(` For 40 s of this minute ${NO_SAMPLES} `);
+      expect(sentence(window({ toS: at(10, 3), sampledS: 20 }), run({ endedAtS: at(10, 3, 30) }))).toContain(` For 1 min 40 s of these 2 minutes ${NO_SAMPLES} `);
+      expect(sentence(window({ toS: at(10, 4), sampledS: 90 }), run({ endedAtS: at(10, 4, 30) }))).toContain(` For 1 min 30 s of these 3 minutes ${NO_SAMPLES} `);
     });
 
     // What is said behind the failures of so many seconds without a sample.
     const missing = (seconds, options = {}) =>
       notesOf(told(run(), { answer: window({ sampledS: 2400 - seconds }), ...options }).section)[0].split(" None failed. ")[1];
-    const said = (what) => `For ${what} ${NOTHING_KNOWN} It was not paused.`;
+    const said = (what) => `For ${what} ${NO_SAMPLES} It was not paused.`;
 
     test("a small share of a long run is told as well", () => {
       const hour = sentence(window({ toS: at(11, 1), sampledS: 3420 }), run({ endedAtS: at(11, 1, 10) }), { toS: at(11, 10) });
-      expect(hour).toContain(` For 3 min of these 60 minutes ${NOTHING_KNOWN} `);
+      expect(hour).toContain(` For 3 min of these 60 minutes ${NO_SAMPLES} `);
       expect(missing(60)).toBe(said("1 min of these 40 minutes"));
       expect(missing(59)).toBe(said("59 s of these 40 minutes"));
     });
@@ -751,6 +822,16 @@ describe("what the Monitor read during one run", () => {
       expect(paused([from(ms(10, 5), 59_700)])).toStartWith("It read nothing of the cards for 1 min: ");
     });
 
+    test("what it was at most is rounded up", () => {
+      const most = (length) => paused([pause({ stoppedMs: ms(10, 5), endedMs: ms(10, 5) + length, endUnseen: true })]).split(": ")[0];
+      expect(most(1400)).toBe("It may have been paused for up to 2 s");
+      expect(most(1000)).toBe("It may have been paused for up to 1 s");
+      expect(most(300)).toBe("It may have been paused for up to 1 s");
+      expect(most(59_001)).toBe("It may have been paused for up to 1 min");
+      const sure = pause({ by: "switch", stoppedMs: ms(10, 4), endedMs: ms(10, 4, 10) });
+      expect(paused([sure, pause({ stoppedMs: ms(10, 5), endedMs: ms(10, 5) + 1400, endUnseen: true })])).toContain(" for longer, up to 12 s in all: ");
+    });
+
     test("one that was asked for and not in force is no pause", () => {
       expect(paused([pause({ stoppedMs: null, endedMs: null })])).toBe("It was not paused: a pause that was asked for was not in force.");
     });
@@ -761,6 +842,8 @@ describe("what the Monitor read during one run", () => {
       // Neither one that was not in force nor one outside the run says anything of the rest.
       expect(paused([pause({ stoppedMs: null, endedMs: null })], run(), { pausesCut: true })).toBe(NOT_KNOWN);
       expect(paused([pause({ stoppedMs: ms(9, 0), endedMs: ms(10, 0, 20) })], run(), { pausesCut: true })).toBe(NOT_KNOWN);
+      // What is the most of those that are kept is not the most of all.
+      expect(paused([pause({ endUnseen: true })], run(), { pausesCut: true })).toStartWith("It may have been paused, of the pauses that are kept, for up to 12 min 3 s: ");
       expect(paused([pause()], run(), { pausesCut: true })).toEndWith(
         " to 10:22:05. There may have been more pauses: the list of them does not reach back to the beginning of this run.",
       );
@@ -781,9 +864,9 @@ describe("what the Monitor read during one run", () => {
     };
     const nothing = { fromS: at(10, 1), toS: at(10, 1), sampledS: 0, readerStarts: null, reads: ORDER.map((kind) => ({ kind, of: "files", times: null, failures: null, totalMs: null, longestMs: null, files: null })) };
 
-    test("no counts are kept, whatever the cause", () => {
+    test("without a sample no count is told, and it is not said that there is none", () => {
       expect(why(run(), { ...nothing, toS: at(10, 41), pausesCut: true })).toEqual([
-        "Not known: no counts are kept for this time.", [],
+        "Not known: the Monitor has no samples for this time, so its counts are not told.", [],
         ["Whether it was paused is not known: the list of pauses does not reach back to the beginning of this run."],
       ]);
       // The list can have all of a time in which nothing was counted.

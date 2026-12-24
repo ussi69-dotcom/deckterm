@@ -185,7 +185,8 @@ until the new counts are here, and one that fails does not bring the old words b
   the cards.", or for both "Paused by the host since 10:00:02, and on this page: nothing reads the cards."
 - The time is that from which the pause is in force: `stoppedMs` of its open entry in `pauses`. Where it was asked for a
   second or more before, that is said too: "Paused on this page since 10:00:37 (asked for 10:00:00): nothing reads the
-  cards." Without that entry it is the time at which it was asked for.
+  cards." Without that entry only the request is known, and it is told as that: "Paused on this page (asked for 10:00:00):
+  nothing reads the cards."
 - "Paused: the pause file could not be checked. Nothing reads the cards."
 - Not in force yet: "Pausing. Still open: a short question to the cards' driver." This also where a server says "on"
   and names something that is still open.
@@ -216,17 +217,19 @@ The columns: "What", "How often" (with its limit: "at most 2 s per file", "no li
 · 12 a minute", over the whole time, pauses included), "Failed", "Time taken" ("63 s, the longest 0.24 s").
 
 **The words of a state:** "Off by the deployment"; "Not there on this server"; "Paused on this page", "Paused by the
-host", "Paused by the host and on this page"; "Pausing"; "Not stopped"; "Failing since 10:02"; "The last read failed
-(10:02)"; "Nothing read yet"; "Reading", or "Reading; the last one was incomplete". `pause-file` without the setting reads
-"No pause file is set". What is off has no pace: "not read". `lastAtMs` null is "none yet", any other null "not known".
+host", "Paused by the host and on this page"; "Pausing"; "Stop not confirmed"; "Failing since 10:02"; "The last
+read failed (10:02)"; "A read of the last round failed (10:02)"; "Nothing read yet"; "Reading", or "Reading; the last one
+was incomplete". `pause-file` without the setting reads "No pause file is set". What is off has no pace: "not read". `lastAtMs` null is "none yet", any other null "not known".
 
 - **Paused** is only what the pause has really ended. While a kind is in `stillOpen` it reads "Pausing", whatever
   `quietState` says. So do the cards until their reader has ended: with "on" it has; with "stopping" only where something
-  else is still open and `cardReader` has neither a number nor a start. With "failed" the cards read "Not stopped".
+  else is still open and `cardReader` has neither a number nor a start. With "failed" the cards read "Stop
+  not confirmed": the reader can have ended without anybody seeing it.
 - **"Failing since"** says that it still fails. It is for a kind with a pace (`everyMs`) whose last read is not older than
   three of them, and always for the cards: their program sends by itself, and that nothing comes is the failure. Any other
   failure reads "The last read failed", with the later of `lastAtMs` and `failingSinceMs`: a process that could not be
-  read says nothing about the hours without a new one.
+  read says nothing about the hours without a new one. The `engines` are judged by their rounds, and the last read of a
+  round that failed can be a good one, so theirs reads "A read of the last round failed".
 - **"Nothing read yet"**: `reading` with `lastAtMs` null, also while the first read is open.
 
 **Pauses:** "By the host: 24 Dec 10:00:02 to 11:00:07", "still going on", "over by 11:00:07, nobody saw the end"; one
@@ -261,15 +264,18 @@ the last sight of a run, so the time does not end with that sight:
 - **A pause whose end nobody saw** is certain only for the moment at which it came into force: "It may have been paused for
   up to 41 min 20 s: a pause by the host began 09:00:00 and nobody saw its end (it was over by 11:00:00)." It never makes
   "all of this run". Beside pauses that are certain it has a sentence of its own: "It may have been paused for longer, up
-  to 19 min 58 s in all: ..."
+  to 19 min 58 s in all: ..." What it was at most is rounded up. Where the list of pauses is cut, that is the most only of
+  those that are kept: "It may have been paused for longer, of the pauses that are kept, up to 19 min 58 s in all: ..."
 - **Paused, but not known:** where the list of pauses does not reach back to the beginning of the run and has none in
   it, "Whether it was paused is not known", never "It was not paused"; where it has one, that there may have been more.
-- **Not counted all the time:** "For 1 min 30 s of these 3 minutes nothing is known: no counts are kept for that time."
-  Why is not said, as it is not known: the Monitor can have been off, or its counts were not written. What is missing is
-  the length of the window less `sampledS` (which takes a row that lacks one sample as a whole: "The route"), and the page explains no share of it away: under two intervals of the samples, at most a minute, nothing is
-  said, as so much can be missing at the ends without a gap; from there it is told in minutes and seconds.
-- **No count at all:** "Not known: no counts are kept for this time." · "This run is too short: no whole minute
-  lies inside it." · "No whole quarter of an hour lies inside this run, and minutes are kept for 48 hours only." · "Its
+- **Not counted all the time:** "For 1 min 30 s of these 3 minutes the Monitor has no samples, so its counts can be
+  incomplete." Why is not said, as it is not known: the Monitor can have been off, or its samples could not be written; the
+  counts of such a time can be written later, with the next sample, and are then among those that are told. What is missing
+  is the length of the window less `sampledS` (which takes a row that lacks one sample as a whole: "The route"), and the
+  page explains no share of it away: under two intervals of the samples, at most a minute, nothing is said, as so much can
+  be missing at the ends without a gap; from there it is told in minutes and seconds.
+- **No count at all:** "Not known: the Monitor has no samples for this time, so its counts are not told." · "This run is
+  too short: no whole minute lies inside it." · "No whole quarter of an hour lies inside this run, and minutes are kept for 48 hours only." · "Its
   record gives no usable times." The pauses are told all the same, as their times are exact.
 - **Example data:** the note ends with "These are the turns of the example: nothing of this server is read.", and no start
   of a card reader is told.
@@ -279,13 +285,19 @@ asked for, or to `pausesToS` where that is earlier. "So far" and "for all of thi
 run's time. An older answer, because the next requests failed or have not come, says until when it holds, in each
 sentence, as it can be quoted alone: "the 4 whole minutes of this run until 10:05" and "Up to 10:05:43 it was not paused."
 Once a whole minute is missing a note adds: "What the Monitor read after 10:05 is not known yet, nor whether it was paused
-after 10:05:43."
+after 10:05:43.", and where the answer has no whole minute at all: "What the Monitor read in the whole minutes of this run
+is not known yet, nor whether it was paused after 10:00:40."
+
+**A run longer than 30 days** is asked for only in its last 30 days, and its pauses are told of that part alone: "In this
+part of the run it was not paused." Without counts, which name the part, the sentence does: "In the part of this run from
+4 Jan 10:50:00 on it was not paused."
 
 A run that goes on, or of which nobody reads now whether it does, is asked for again at the pace of its other figures,
 at most once a minute. One that has ended is asked for once more **after** its end, also when its last whole minute was
 there before: a pause can lie in the part of a minute behind it. An answer is the last one when it was asked for after the
 end, for that very end, has the last whole minute, and `pausesToS`, where the server sends it, reaches the end. Until then
-a note says "Whether it was paused after 10:41:10 is not known yet." An answer that counts more than the run, from while it
+a note says "Whether it was paused after 10:41:10 is not known yet.", and nothing where all is here and only the last
+request is on its way. An answer that counts more than the run, from while it
 was taken to go on, is not shown.
 
 **What each choice cannot tell.** The window: the part of a minute at each end, and after 48 hours all but whole
