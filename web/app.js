@@ -11029,6 +11029,12 @@ class TerminalManager {
         fetch(`/api/host/run?ref=${encodeURIComponent(ref)}`, {
           signal: hostMonitorSignal(signal),
         }),
+      fetchReads: ({ signal } = {}) =>
+        fetch("/api/host/reads", { signal: hostMonitorSignal(signal) }),
+      fetchReadsWindow: (fromS, toS, { signal } = {}) =>
+        fetch(`/api/host/reads?fromS=${fromS}&toS=${toS}`, {
+          signal: hostMonitorSignal(signal),
+        }),
       fetchEvents: (rangeS, { signal } = {}) =>
         fetch(`/api/host/events?rangeS=${rangeS}`, {
           signal: hostMonitorSignal(signal),

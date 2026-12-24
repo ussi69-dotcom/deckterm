@@ -1441,7 +1441,7 @@ describe("the Monitor's window and sheet", () => {
     expect(panel.classList.contains("hidden")).toBe(true);
   });
 
-  test("the view's eight requests", async () => {
+  test("the view's ten requests", async () => {
     const { log, page, manager } = pageHarness();
     await manager.openMonitorPanel();
     log.length = 0;
@@ -1453,6 +1453,8 @@ describe("the Monitor's window and sheet", () => {
     await page.options.fetchRun("3f9a0c51d2e7", { signal });
     await page.options.fetchEvents(900, { signal });
     await page.options.fetchEnergy([1000, 4600], [0, 2], { signal });
+    await page.options.fetchReads({ signal });
+    await page.options.fetchReadsWindow(1020, 4560, { signal });
     await page.options.postQuiet(true);
     expect(log).toEqual([
       ["/api/host/summary", { signal }],
@@ -1462,6 +1464,8 @@ describe("the Monitor's window and sheet", () => {
       ["/api/host/run?ref=3f9a0c51d2e7", { signal }],
       ["/api/host/events?rangeS=900", { signal }],
       ["/api/host/energy?edges=1000,4600&cards=0,2", { signal }],
+      ["/api/host/reads", { signal }],
+      ["/api/host/reads?fromS=1020&toS=4560", { signal }],
       [
         "/api/host/quiet",
         {
