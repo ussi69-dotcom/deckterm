@@ -17,19 +17,23 @@
 //   facts: always empty. The card reader's four stand in a section, below its name.
 //   sections: { id, heading, empty, parts, rows, link } as in web/host-monitor-detail.js,
 //     always in this order:
-//     "reader": the facts "process", "started", "interval" and "starts".
+//     "reader": the facts "process", "started", "interval" and "starts". An example without a
+//       card reader has no such section.
 //     "driver", "engines", "files": the three tables, a row per kind, with
 //       rows [{ key, what, often, state, last, times, failed, took }], all of them texts.
 //       key: the kind. The parts and their headers are READ_COLUMNS.
 //     "pauses": a note for each of the newest, the newest first.
 //     "not-counted": the one sentence that is always the same.
 //
-// runReads(run, times, { answer, failed }) -> { ask, section }
+// runReads(run, times, { answer, failed, nowS, intervalMs }) -> { ask, section }
 //   run, times: a run of either sort with its times, as runDetail() of
 //     web/host-monitor-detail.js hands them to its option "reads": those of data.runTimes(),
 //     or of data.recordedTimes() for a run that is known from its record alone.
 //   answer: the newest HostReadsWindow for this run, or null. One of another run must not be
 //     handed over: ask.id tells them apart.
+//   nowS: the server's time of now, as far as it is known: until then a run is told of which
+//     nobody reads now whether it goes on. times does not have it for such a one.
+//   intervalMs: how often the server samples, as the summary has it; 5 seconds without it.
 //   ask: { id, fromS, toS, refreshMs }, the request that is still worth sending, at once and
 //     then every refreshMs; null when there is none, or none any more: a run that is over is
 //     asked for until its last whole minute is in the answer. id: stays the same while the
@@ -39,6 +43,10 @@
 //     and the note tells the pauses all the same, as their times are exact.
 //     link: { text, tab: null, detail: { kind: "reads" } }, the way to the place above. It
 //     leads to a detail and to no tab.
+//
+// openText(stillOpen) -> the reads that a pause still waits for, by their kinds, as they are
+//   named inside a sentence; "" when none of them is known here. The toolbar's tooltip
+//   (web/host-monitor-format.js) takes the words from here too.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported object below.
@@ -173,6 +181,8 @@
   const NAMED = KINDS.filter(({ name }) => name);
   const OWN_FILES = KINDS.filter(({ kind, name }) => !name && kind !== PAUSE_FILE);
 
+  const openText = (stillOpen) => KINDS.filter(({ kind }) => stillOpen.includes(kind)).map(({ open }) => open).join("; ");
+
   const readOf = (answer, kind) => (answer.reads ?? []).find((read) => read.kind === kind) ?? null;
 
   // --------------------------------------------------- the place in the page
@@ -222,12 +232,15 @@
   function stateText(answer) {
     const { quietState, paused } = answer;
     if (quietState === "failed") return "Cannot stop the reader: it may still be reading the cards.";
-    if (quietState === "on") return pausedLine(answer);
-    // Something pauses and the server does not say that it is in force.
-    if (quietState === "stopping" || data.pauseCause(paused) !== null) {
-      const open = KINDS.filter(({ kind }) => (paused?.stillOpen ?? []).includes(kind));
-      if (open.length === 0) return "Pausing. The card reader has not ended yet.";
-      return `Pausing. Still open: ${open.map((each) => each.open).join("; ")}.`;
+    const stillOpen = paused?.stillOpen ?? [];
+    // In force is a pause only when no read that it ends is open any more, also where a
+    // server says "on" before that.
+    if (quietState === "on" && stillOpen.length === 0) return pausedLine(answer);
+    // Something pauses and it is not in force.
+    if (quietState === "on" || quietState === "stopping" || data.pauseCause(paused) !== null) {
+      if (stillOpen.length === 0) return "Pausing. The card reader has not ended yet.";
+      const open = openText(stillOpen);
+      return open === "" ? "Pausing. A read of the server has not come back yet." : `Pausing. Still open: ${open}.`;
     }
     return "Reading. Nothing is paused.";
   }
@@ -246,13 +259,13 @@
     const build = (content) => section("reader", "The card reader", content);
     if (!cardReader) return build({ empty: "There is no card reader." });
     const { pid, startedAtMs, intervalMs, starts } = cardReader;
-    const running = known(pid) !== null;
-    const started = known(startedAtMs) === null && !running ? "none now" : orNotKnown(startedAtMs, (ms) => datedClock(ms));
+    // One that was started can have a number that nobody knows.
+    const none = known(pid) === null && known(startedAtMs) === null;
     return build({
       parts: [
         part([
-          fact("process", "Process", running ? String(pid) : "none now"),
-          fact("started", "Started", started),
+          fact("process", "Process", none ? "none now" : orNotKnown(pid, String)),
+          fact("started", "Started", none ? "none now" : orNotKnown(startedAtMs, (ms) => datedClock(ms))),
           fact("interval", "Interval", orNotKnown(intervalMs, lengthText)),
           fact("starts", "Started so often", orNotKnown(starts, (count) => howMany(count, "time"))),
         ]),
@@ -289,7 +302,8 @@
     return {
       key: kind,
       what,
-      often: `${often(read.everyMs)} · ${limit}`,
+      // The pace and the limit are sent also for what is off, and nothing keeps them.
+      often: read.state === "off" ? "not read" : `${often(read.everyMs)} · ${limit}`,
       state: readState(answer, read),
       last: known(read.lastAtMs) === null ? "none yet" : besideAnswer(answer)(read.lastAtMs),
       times: orNotKnown(read.times, (times) => `${countText(times)}${rateText(times, countedS)}`),
@@ -331,6 +345,8 @@
     const without = (state, text) => ({ state, text, title: TITLE, lines: [], facts: [], sections: [] });
     if (!told) return without("not-told", "This server does not tell what the Monitor reads.");
     if (!answer) return failed ? without("failed", "The counts could not be read. Trying again.") : without("loading", "Loading");
+    // One of the lines says already that these are the turns of the example.
+    const readerTold = Boolean(answer.cardReader) || !answer.example;
     return {
       state: "shown",
       text: "",
@@ -338,7 +354,7 @@
       lines: linesOf(answer, failed),
       facts: [],
       sections: [
-        readerSection(answer),
+        ...(readerTold ? [readerSection(answer)] : []),
         ...TABLES.map((table) => tableSection(answer, table)),
         pausesSection(answer),
         section("not-counted", "Not counted here", { parts: [part([], [OTHER_READS])] }),
@@ -358,16 +374,32 @@
 
   const tooShort = ({ going }) => `This run is too short${going ? " so far" : ""}: no whole minute lies inside it.`;
 
-  // The run's own time in whole seconds, or null when its record does not give it.
-  // going: whether it goes on.
-  function spanOf(run, times) {
+  // The run's own time in whole seconds, or null when its record does not give it. A pause
+  // begins after the last sight of a run, so one whose end nobody saw is told until it was
+  // found gone, and one of which nobody reads now whether it goes on until now (nowS).
+  // going: whether it goes on, for all that is known. foundGone: whether nobody saw its end.
+  // lastSeenS: its last sight when nobody reads now, else null.
+  function spanOf(run, times, nowS) {
     if (known(run.firstSeenS) === null) {
-      return times.both ? { id: run.id, fromS: Math.ceil(times.startS), toS: Math.floor(times.endS), going: false } : null;
+      const recorded = { id: run.id, fromS: Math.ceil(times.startS), toS: Math.floor(times.endS) };
+      return times.both ? { ...recorded, going: false, foundGone: false, lastSeenS: null } : null;
     }
-    const going = times.state === "running";
-    // Nobody saw the end, or nobody reads now whether it goes on: until its last sight.
-    const toS = going || times.state === "ended" ? times.toS : run.lastSeenS;
-    return { id: data.runKey(run), fromS: Math.ceil(run.firstSeenS), toS: Math.floor(toS), going };
+    const foundGone = times.state === "unseen";
+    const unread = times.state === "unread";
+    let { toS } = times;
+    if (foundGone) toS = run.endedAtS;
+    if (unread) toS = Math.max(toS, known(nowS) ?? toS);
+    return {
+      id: data.runKey(run), fromS: Math.ceil(run.firstSeenS), toS: Math.floor(toS),
+      going: unread || times.state === "running", foundGone, lastSeenS: unread ? run.lastSeenS : null,
+    };
+  }
+
+  // What kind of end the told time has, behind "this run". besideMs: a moment whose day is
+  // said already, or null.
+  function endText({ toS, going, foundGone }, besideMs) {
+    if (foundGone) return ` until ${datedClock(toS * 1000, { besideMs, seconds: false })}, when the run was found gone`;
+    return going ? " so far" : "";
   }
 
   // The whole rows of the answer's length that lie inside a time; none when toS is not later.
@@ -426,7 +458,9 @@
     const all = answer.fromS <= whole.fromS && (span.going || answer.toS >= whole.toS);
     const count = Math.round((answer.toS - answer.fromS) / answer.stepS);
     const unit = answer.stepS === QUARTER_S ? ["whole quarter of an hour", "whole quarters of an hour"] : ["whole minute", "whole minutes"];
-    return `${all ? "the " : ""}${count === 1 ? "one" : countText(count)} ${unit[count === 1 ? 0 : 1]} of this run${span.going ? " so far" : ""}`;
+    const besideMs = answer.fromS * 1000;
+    const seen = span.lastSeenS === null ? "" : ` (last seen ${datedClock(span.lastSeenS * 1000, { besideMs, seconds: false })})`;
+    return `${all ? "the " : ""}${count === 1 ? "one" : countText(count)} ${unit[count === 1 ? 0 : 1]} of this run${endText(span, besideMs)}${seen}`;
   }
 
   // The sum of a figure over several kinds; null when one of them is not known.
@@ -456,20 +490,19 @@
   }
 
   // The time is worked out from the samples of the server, each of which stands for one
-  // interval. They come a little further apart than that, which looks like a small part of
-  // the time without any: up to this share nobody can tell the two apart.
-  const LATE_SHARE = 0.05;
-  function unknownSentence({ fromS, toS, sampledS }) {
+  // interval. At the ends of the window one or two can be missing without any gap: only so
+  // much is not told.
+  const USUAL_INTERVAL_MS = 5000;
+  function unknownSentence({ fromS, toS, sampledS }, intervalMs) {
     const lengthS = toS - fromS;
     const missedS = Math.max(0, lengthS - sampledS);
+    const allowedS = Math.min((2 * (known(intervalMs) ?? USUAL_INTERVAL_MS)) / 1000, MINUTE_S);
+    if (missedS < allowedS) return "";
     const total = lengthS / MINUTE_S;
-    const these = `of these ${howMany(total, "minute")}`;
-    if (missedS <= LATE_SHARE * lengthS) {
-      const minutes = Math.floor(missedS / MINUTE_S);
-      return minutes === 0 ? "" : `Up to ${countText(minutes)} ${these} may not be known: samples that come a little late look the same.`;
-    }
     const minutes = Math.round(missedS / MINUTE_S);
-    const what = minutes === 0 || minutes >= total ? "a part of this time" : `${countText(minutes)} ${these}`;
+    let what = "a part of a minute";
+    // Something was counted, so it is never all of them.
+    if (missedS >= MINUTE_S) what = minutes < total ? `${countText(minutes)} of these ${howMany(total, "minute")}` : "a part of this time";
     return `For ${what} nothing is known: the Monitor did not run, or did not count.`;
   }
 
@@ -534,14 +567,15 @@
   function pausesSentence(answer, span, besideMs) {
     if (!Array.isArray(answer.pauses)) return "Whether it was paused is not known.";
     const pauses = pausesInForce(answer, span);
-    const more = answer.pausesCut ? " There may have been more pauses: older ones are no longer kept." : "";
+    // Older ones were dropped, or the list was begun only later.
+    const more = answer.pausesCut ? " There may have been more pauses: the list of them does not reach back to the beginning of this run." : "";
     if (pauses.length === 0) {
-      if (answer.pausesCut) return "Whether it was paused is not known: older pauses are no longer kept.";
+      if (answer.pausesCut) return "Whether it was paused is not known: the list of pauses does not reach back to the beginning of this run.";
       const asked = answer.pauses.some(({ stoppedMs }) => known(stoppedMs) === null);
       return asked ? "It was not paused: a pause that was asked for was not in force." : "It was not paused.";
     }
     const throughout = pausedThroughout(pauses, span);
-    if (throughout !== null) return `It was paused ${throughout} for all of this run${span.going ? " so far" : ""}.`;
+    if (throughout !== null) return `It was paused ${throughout} for all of this run${endText(span, besideMs)}.`;
     const seconds = joined(pauses).reduce((sum, { fromMs, toMs }) => sum + wholeSeconds(toMs) - wholeSeconds(fromMs), 0);
     const upTo = pauses.some(({ unseen }) => unseen) ? "up to " : "";
     const told = pauses.slice(0, MANY_PAUSES).map((pause) => onePause(pause, besideMs));
@@ -567,21 +601,21 @@
     return fact(kind, what, `${timesText(times)}${rateText(times, answer.sampledS)}`, detail.join(", "));
   }
 
-  function countedPart(answer, span, notes) {
+  function countedPart(answer, span, intervalMs, notes) {
     const starts = fact("starts", "The card reader was started", orNotKnown(answer.readerStarts, timesText));
     const sentence = [
       countsSentence(answer, span),
       failuresSentence(answer),
-      unknownSentence(answer),
+      unknownSentence(answer, intervalMs),
       pausesSentence(answer, span, answer.fromS * 1000),
     ];
     return part([...KINDS.map((each) => kindFact(answer, each)), starts], [sentence.filter(Boolean).join(" "), ...notes]);
   }
 
-  function runReads(run, times, { answer = null, failed = false } = {}) {
+  function runReads(run, times, { answer = null, failed = false, nowS = null, intervalMs = null } = {}) {
     const link = { text: "What the Monitor reads now", tab: null, detail: { kind: "reads" } };
     const build = (content) => section("reads", "What the Monitor read meanwhile", { ...content, link });
-    const span = spanOf(run, times);
+    const span = spanOf(run, times, nowS);
     if (span === null) return { ask: null, section: build({ empty: NO_TIMES }) };
     if (isEmpty(span)) return { ask: null, section: build({ empty: tooShort(span) }) };
     const ask = askOf(span, answer);
@@ -591,10 +625,10 @@
     const why = whyNoCount(answer, span);
     if (why !== "") return { ask, section: build({ empty: why, parts: [part([], [pausesSentence(answer, span, null), ...stale])] }) };
     const late = ask !== null && !span.going ? [END_NOT_YET] : [];
-    return { ask, section: build({ parts: [countedPart(answer, span, [...late, ...stale])] }) };
+    return { ask, section: build({ parts: [countedPart(answer, span, intervalMs, [...late, ...stale])] }) };
   }
 
-  const HostMonitorReads = { READ_COLUMNS, readsDetail, runReads };
+  const HostMonitorReads = { READ_COLUMNS, openText, readsDetail, runReads };
 
   if (typeof window !== "undefined") {
     window.HostMonitorReads = HostMonitorReads;

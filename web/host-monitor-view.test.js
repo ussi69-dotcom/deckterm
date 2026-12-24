@@ -5881,7 +5881,7 @@ describe("the tabs", () => {
       await page.open();
       const line = page.one("line");
       expect([line.getAttribute("role"), line.getAttribute("aria-label")]).toEqual(["group", "Now"]);
-      expect(line.children.map((el) => el.className.replace("host-monitor-", ""))).toEqual(["status", "quiet", "line-cards", "line-look", "line-more"]);
+      expect(line.children.map((el) => el.className.replace("host-monitor-", ""))).toEqual(["status", "quiet", "line-reads", "line-cards", "line-look", "line-more"]);
       for (const id of IDS) {
         await page.show(id);
         expect([id, visible(line)]).toEqual([id, true]);
@@ -7766,6 +7766,49 @@ describe("the details", () => {
         expect(page.state.askedWindows).toEqual([]);
       });
 
+      test("a confirmed answer of the switch asks at once, and the 15 seconds begin anew", async () => {
+        const BY_SWITCH = { switchSinceMs: START_MS };
+        const pausing = {
+          summaries: [told(), resting(BY_SWITCH)],
+          quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })],
+        };
+        const after = () => readsReply({ quietState: "on", paused: pausedAs(BY_SWITCH) });
+        const press = async (page) => {
+          await page.click(page.one("quiet-button"));
+          await page.click(page.one("confirm-pause"));
+          await settle();
+        };
+        const PAUSED = /^Paused on this page since .*: nothing reads the cards\.$/;
+
+        const page = withReads({ ...pausing, reads: (count) => (count === 1 ? readsReply() : after()) });
+        await page.open({ place: READS });
+        await page.advance(3000);
+        expect([page.state.askedReads, linesOf(page)[0]]).toEqual([1, "Reading. Nothing is paused."]);
+        await press(page);
+        expect([page.state.quiet, page.state.askedReads]).toEqual([[true], 2]);
+        expect(linesOf(page)[0]).toMatch(PAUSED);
+        await page.advance(14_000);
+        expect(page.state.askedReads).toBe(2);
+        await page.advance(1000);
+        expect(page.state.askedReads).toBe(3);
+
+        // One that was on its way tells of the time before the switch.
+        const { slow, release } = later();
+        const early = withReads({ ...pausing, reads: (count) => (count === 1 ? slow : after()) });
+        await early.open({ place: READS });
+        await press(early);
+        expect([early.state.askedReads, early.state.readsSignals[0].aborted]).toEqual([2, true]);
+        release(readsReply());
+        await settle();
+        expect(linesOf(early)[0]).toMatch(PAUSED);
+
+        // While the place is closed nothing is asked for.
+        const closed = withReads(pausing);
+        await closed.open();
+        await press(closed);
+        expect([closed.state.quiet, closed.state.askedReads]).toEqual([[true], 0]);
+      });
+
       test("a slow answer is not asked for twice", async () => {
         const page = withReads({ reads: never });
         await page.open({ place: READS });
@@ -7919,6 +7962,36 @@ describe("the details", () => {
         expect(page.state.askedWindows.length).toBe(3);
       });
 
+      test("one of which nobody reads now whether it goes on: until now, and again every minute", async () => {
+        const unknown = [{ fromS: NOW_S - 60, toS: NOW_S }];
+        for (const answers of [
+          { runs: (rangeS) => runsReply(rangeS, BOTH, { unknown }) },
+          // The chosen range does not have it: it is asked for by itself.
+          { runs: [], run: () => oneReply([run("c:one")], { unknown }) },
+        ]) {
+          const page = withReads(answers);
+          await page.open({ place: ofRun(REF) });
+          expect(page.state.askedWindows).toEqual([[NOW_S - 450, NOW_S]]);
+          expect(notes(page)[0]).toMatch(/ of this run so far \(last seen \d\d:\d\d\), the Monitor read: /);
+          await page.advance(60_000);
+          expect(page.state.askedWindows.length).toBe(2);
+        }
+      });
+
+      test("how much may be missing goes by how often the server samples", async () => {
+        for (const [intervalMs, words] of [
+          [10_000, " None failed. It was not paused."],
+          [5000, " None failed. For a part of a minute nothing is known: the Monitor did not run, or did not count. It was not paused."],
+        ]) {
+          const page = withReads({
+            summaries: [told({ intervalMs })],
+            readsWindow: (fromS, toS) => reply(200, { ...windowBody(fromS, toS), sampledS: 225 }),
+          });
+          await page.open({ place: ofRun(OTHER) });
+          expect(notes(page)[0]).toEndWith(words);
+        }
+      });
+
       test("on its way, and after a failure, which is tried again", async () => {
         const slow = withReads({ readsWindow: never });
         await slow.open({ place: ofRun(REF) });
@@ -8040,6 +8113,22 @@ describe("the details", () => {
         await settle();
         expect([state(page), visible(page.one("quiet")), error()]).toEqual(["Paused by the host and on this page", false, SENTENCE]);
         await page.advance(5000);
+        expect([state(page), visible(page.one("quiet")), error()]).toEqual(["GPU sampling paused", true, ""]);
+      });
+
+      test("the sentence of a 409 goes with the next summary also when that pause was over before any had it", async () => {
+        const { slow, release } = later();
+        const page = withReads({
+          summaries: [resting(BY_SWITCH), slow, resting(BY_SWITCH)],
+          quietReplies: [reply(409, { error: SENTENCE, quiet: false, quietState: "off", quietSinceMs: null })],
+        });
+        await page.open();
+        await page.click(page.one("quiet-button"));
+        await page.click(page.one("confirm-pause"));
+        const error = () => page.one("state-error").textContent;
+        expect(error()).toBe(SENTENCE);
+        release(resting(BY_SWITCH));
+        await settle();
         expect([state(page), visible(page.one("quiet")), error()]).toEqual(["GPU sampling paused", true, ""]);
       });
     });

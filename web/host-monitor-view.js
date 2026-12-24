@@ -676,10 +676,10 @@
     function takeSummary(next) {
       // Who scrolled on meanwhile stays there.
       if (view.calledTop !== null && view.ui.view.scrollTop !== view.calledTop) view.calledSeries = null;
-      const heldBefore = heldByHost();
       view.summary = next;
-      // The server's word that the host pauses holds no longer than that pause.
-      if (view.ui.refusedByHost && heldBefore && !heldByHost()) {
+      // The server's word that the host pauses holds until the first summary behind it that
+      // has no such pause, which can be over before any summary had it.
+      if (view.ui.refusedByHost && !heldByHost()) {
         view.ui.refusedByHost = false;
         view.ui.error = "";
       }
@@ -924,8 +924,9 @@
     const tellsRunReads = () => tellsReads() && fetchReadsWindow !== null;
 
     // Only while that place is open and the page is seen: at once, then every 15 seconds.
+    const showsReads = () => view.detail?.kind === "reads" && tellsReads() && !isHidden();
     function readsDue() {
-      if (view.detail?.kind !== "reads" || !tellsReads() || isHidden() || readsRequest.busy()) return false;
+      if (!showsReads() || readsRequest.busy()) return false;
       return view.readsNow === null || now() - view.readsNow.askedAtMs >= READS_EVERY_MS - TIMER_SLACK_MS;
     }
 
@@ -1240,6 +1241,8 @@
         noteHolders();
         summaryRequest.drop();
         void askSummary();
+        // What the open place says is from before the switch, and so is an answer on its way.
+        if (showsReads()) void askReads();
       }
       drawReading();
       // The button gave the focus away while it was disabled.
