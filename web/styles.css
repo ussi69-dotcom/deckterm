@@ -4399,6 +4399,7 @@ body.touch-input-mode .xterm .composition-view.active {
   min-width: 0;
 }
 
+.host-monitor-line-reads,
 .host-monitor-line-cards,
 .host-monitor-line-look,
 .host-monitor-line-more {
@@ -4436,11 +4437,12 @@ body.touch-input-mode .xterm .composition-view.active {
   text-overflow: ellipsis;
 }
 
+.host-monitor-line-reads,
 .host-monitor-line-more {
   flex: 0 0 auto;
 }
 
-:is(.host-monitor-line-cards, .host-monitor-line-look, .host-monitor-line-more):hover {
+:is(.host-monitor-line-reads, .host-monitor-line-cards, .host-monitor-line-look, .host-monitor-line-more):hover {
   background: var(--surface-3);
 }
 
@@ -4610,6 +4612,26 @@ body.touch-input-mode .xterm .composition-view.active {
   margin: 0;
   font-size: var(--type-small-size);
   line-height: 1.45;
+}
+
+/* The way to what is read, as a link below the words. */
+.host-monitor-confirm-reads {
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  font-size: var(--type-small-size);
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--muted);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.host-monitor-confirm-reads:hover {
+  text-decoration-color: currentColor;
 }
 
 .host-monitor-confirm-actions {
@@ -5425,7 +5447,7 @@ body.touch-input-mode .xterm .composition-view.active {
     column-gap: 14px;
   }
 
-  /* The line in two rows: the state with its switch, then the two ways in. */
+  /* The line in two rows: the state with its switch and what is read, then the two ways in. */
   .host-monitor-line {
     flex-wrap: wrap;
   }
@@ -5453,8 +5475,14 @@ body.touch-input-mode .xterm .composition-view.active {
     height: 44px;
   }
 
-  .host-monitor-tab {
+  .host-monitor-tab,
+  .host-monitor-line-reads {
     height: 44px;
+  }
+
+  .host-monitor-confirm-reads {
+    min-width: 44px;
+    min-height: 44px;
   }
 
   /* The switch opens under the button that names it. */
@@ -7229,7 +7257,8 @@ body.touch-input-mode .xterm .composition-view.active {
    the card is, then its sections below each other, those of a run in two columns from
    1280 px. A section is a box as those of the tabs; its figures are a grid of names with
    their values, its runs and holders a table with the same tracks in every row, and below
-   720 px a card for each. Also the ways in: a name that is a button reads as text. */
+   720 px a card for each. What the Monitor reads is such a panel too, with three tables.
+   Also the ways in: a name that is a button reads as text. */
 .host-monitor-detail {
   display: flex;
   flex: 1 0 auto;
@@ -7456,6 +7485,20 @@ body.touch-input-mode .xterm .composition-view.active {
   grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 136px 88px;
 }
 
+/* What the Monitor reads: words, which wrap, and two short columns of figures. */
+[data-rows="reads"] :is(.host-monitor-detail-rows-names, .host-monitor-detail-row) {
+  grid-template-columns: minmax(0, 3fr) minmax(0, 3fr) minmax(0, 2fr) 72px minmax(0, 2fr) 48px minmax(0, 2fr);
+}
+
+/* Read out, never seen: the heading above the table says the same. */
+.host-monitor-detail-rows-caption {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
 .host-monitor-detail-row {
   border-top: 1px solid var(--border);
 }
@@ -7572,7 +7615,8 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 
   .host-monitor-detail-row,
-  [data-rows="holders"] .host-monitor-detail-row {
+  [data-rows="holders"] .host-monitor-detail-row,
+  [data-rows="reads"] .host-monitor-detail-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px var(--space-4);
     padding: 8px 10px;
@@ -7580,7 +7624,7 @@ body.touch-input-mode .xterm .composition-view.active {
     border-radius: var(--radius-md);
   }
 
-  .host-monitor-detail-rows-table td:is([data-part="who"], [data-part="model"]) {
+  .host-monitor-detail-rows-table td:is([data-part="who"], [data-part="model"], [data-part="what"], [data-part="often"]) {
     grid-column: 1 / -1;
   }
 
