@@ -1,6 +1,6 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -127,11 +127,53 @@ const realEligibility = await import("./services/os-mapping-eligibility");
 const realGatherFacts = realEligibility.gatherOsAccountFacts;
 const realResolvePolicy = realEligibility.resolveEligibilityPolicy;
 const standInAccounts = new Map<string, { uid: number; gid: number }>();
+// Accounts whose lookup ends with an error: the real probe runs for them with
+// a stand-in `getent` that exits 3.
+const failingLookups = new Set<string>();
+// Accounts whose lookups are answered by these shell script bodies, through
+// the real probe. `policyFails`: the group lookups that follow end with an
+// error too.
+const scriptedLookups = new Map<string, { getent: string; id: string; policyFails: boolean }>();
+let nextPolicyFails = false;
+const withFailingGetent = <T>(lookup: () => T): T => withPrograms({ getent: "exit 3" }, lookup);
+function withPrograms<T>(programs: Record<string, string>, lookup: () => T): T {
+  const dir = mkdtempSync(join(tmpdir(), "dk-lookup-"));
+  const before = process.env.PATH;
+  try {
+    for (const [name, script] of Object.entries(programs)) {
+      writeFileSync(join(dir, name), `#!/bin/sh\n${script}\n`);
+      chmodSync(join(dir, name), 0o755);
+    }
+    process.env.PATH = `${dir}:${before}`;
+    return lookup();
+  } finally {
+    process.env.PATH = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 mock.module("./services/os-mapping-eligibility", () => ({
   ...realEligibility,
-  gatherOsAccountFacts: (username: string, protectedPaths: string[]) => {
+  resolveEligibilityPolicy: (...args: Parameters<typeof realResolvePolicy>) => {
+    const fails = nextPolicyFails;
+    nextPolicyFails = false;
+    return fails
+      ? withFailingGetent(() => realResolvePolicy(...args))
+      : realResolvePolicy(...args);
+  },
+  gatherOsAccountFacts: (...args: Parameters<typeof realGatherFacts>) => {
+    const [username] = args;
+    if (failingLookups.has(username)) {
+      return withFailingGetent(() => realGatherFacts(...args));
+    }
+    const scripted = scriptedLookups.get(username);
+    if (scripted) {
+      nextPolicyFails = scripted.policyFails;
+      return withPrograms({ getent: scripted.getent, id: scripted.id }, () =>
+        realGatherFacts(...args),
+      );
+    }
     const account = standInAccounts.get(username);
-    if (!account) return realGatherFacts(username, protectedPaths);
+    if (!account) return realGatherFacts(...args);
     const policy = realResolvePolicy(process.env);
     return {
       exists: true,
@@ -149,6 +191,7 @@ mock.module("./services/os-mapping-eligibility", () => ({
 const TEAM = "test-team";
 const AUD = "our-app";
 const NAMESPACE = "dkrestart";
+const WEB_ORIGIN = "https://deckterm.example.test";
 const ENV_KEYS = [
   "DECKTERM_STATE_DIR",
   "ALLOWED_FILE_ROOTS",
@@ -161,6 +204,10 @@ const ENV_KEYS = [
   "CF_ACCESS_AUD",
   "TMUX_BACKEND",
   "TMUX_SESSION_NAMESPACE",
+  "TRUSTED_ORIGINS",
+  "DECKTERM_PREFLIGHT",
+  "DECKTERM_TRUSTED_TEAM",
+  "DECKTERM_OIDC_REQUIRED",
 ] as const;
 const previousEnv: Record<string, string | undefined> = {};
 for (const key of ENV_KEYS) previousEnv[key] = process.env[key];
@@ -171,6 +218,7 @@ let app: { fetch: (req: Request) => Response | Promise<Response> };
 let db: import("bun:sqlite").Database;
 let signJwt: (sub: string) => Promise<string>;
 let reconcileSessionsOnStartup: (db: import("bun:sqlite").Database) => Promise<number>;
+let serverModule: typeof import("./server");
 let workDir = "";
 const sharedCalls: string[] = [];
 // 14 December 2026: the shared tmux session of a row opened before isolation
@@ -254,6 +302,12 @@ beforeAll(async () => {
   delete process.env.DECKTERM_PUBLISH_MODE;
   delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
   delete process.env.DECKTERM_OS_ISOLATION;
+  delete process.env.DECKTERM_PREFLIGHT;
+  delete process.env.DECKTERM_TRUSTED_TEAM;
+  delete process.env.DECKTERM_OIDC_REQUIRED;
+  // Read when the server loads; the web server that the socket tests start
+  // requires it with Access on.
+  process.env.TRUSTED_ORIGINS = WEB_ORIGIN;
 
   const seed = await initializeFoundationState({
     stateDir,
@@ -274,6 +328,7 @@ beforeAll(async () => {
   seed.db.close();
 
   const server = await import("./server");
+  serverModule = server;
   reconcileSessionsOnStartup = server.reconcileSessionsOnStartup;
   app = server.createWebApp();
   const state = await initializeFoundationState({
@@ -485,6 +540,7 @@ describe("start-up under isolation", () => {
       ivy: person("ivy", 62009),
       mia: person("mia", 62010, { map: false }),
       nora: person("nora", 62011, { map: false }),
+      olga: person("olga", 62012),
     };
     // alice: one session that passes every check, one replaced, one legacy row.
     row("rs-alice-1", users.alice, 62001);
@@ -549,6 +605,10 @@ describe("start-up under isolation", () => {
     signIn("signin-bob", users.bob);
     signIn("signin-nora", users.nora);
     signIn("signin-alice", users.alice);
+    // olga: the lookup of her account ends with an error.
+    row("rs-olga-1", users.olga, 62012);
+    bind("rs-olga-1", users.olga, "olga", 62012, NOW - 100);
+    failingLookups.add("dk-rs-olga");
     // The legacy row's session in the shared tmux server ends when asked.
     sharedKillAnswers.set(sessionName("rs-alice-legacy"), "ok");
 
@@ -673,6 +733,20 @@ describe("start-up under isolation", () => {
     expect(mapping).toEqual({ status: "suspended", suspend_reason: "os_mapping_drift" });
   });
 
+  test("an account that could not be checked at start-up keeps its link and its session: nothing is suspended, ended or stopped", () => {
+    expect(
+      db
+        .query("SELECT status, suspend_reason FROM user_os_mappings WHERE user_id = ?")
+        .get(users.olga),
+    ).toEqual({ status: "active", suspend_reason: null });
+    expect(status("rs-olga-1")).toBe("active");
+    expect(auditRows("rs-olga-1")).toEqual([]);
+    expect(
+      killCalls.filter((target) => (target as { tmuxServerUid?: number }).tmuxServerUid === 62012),
+    ).toEqual([]);
+    expect(kills("rs-olga-1", 62012)).toEqual([]);
+  });
+
   test("the broker is asked only about accounts whose rows passed every local check", () => {
     // bob, dave, gina (no binding), hank, ivy and mia are decided without it.
     expect([...new Set(verifyCalls)].sort()).toEqual([62001, 62003, 62005, 62006]);
@@ -695,6 +769,23 @@ describe("start-up under isolation", () => {
     expect(sharedCalls).toEqual([
       `sessionLivenessWithin:${sessionName("rs-alice-legacy")}`,
       `stopSessionExact:${sessionName("rs-alice-legacy")}`,
+    ]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("once the account can be checked again, opening the list attaches the session that start-up left alone", async () => {
+    failingLookups.delete("dk-rs-olga");
+    verifyAnswers.set(62012, proven(62012, 5012));
+    listAnswers.set(62012, `${sessionName("rs-olga-1")}\t${NOW - 100}\t5012\n`);
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/terminals", {
+        headers: { "cf-access-jwt-assertion": await signJwt("olga-sub") },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(attachSpawnsOf("rs-olga-1").map((call) => call.uid)).toEqual([62012]);
+    expect(status("rs-olga-1")).toBe("active");
+    expect(auditRows("rs-olga-1")).toEqual([
+      ["session.reconcile_adopted", "allow", "isolation_reconcile_adopted"],
     ]);
   }, SLOW_MACHINE_TIMEOUT_MS);
 
@@ -726,6 +817,230 @@ describe("start-up under isolation", () => {
       ),
     ).toEqual([]);
   });
+});
+
+// The socket of a terminal whose recorded session cannot be opened at this
+// moment, over a real web server (the upgrade is answered outside the app),
+// and the POST with which the page asks why its socket was refused.
+describe("opening a session that cannot be restored right now", () => {
+  const SENTENCE =
+    "This session is still running, but DeckTerm cannot open it right now.";
+  const UNAVAILABLE_UPGRADE = { status: 503, text: SENTENCE };
+  const UNAVAILABLE_CHECK = {
+    status: 503,
+    body: {
+      error: "Session not available",
+      reason: "session_unavailable",
+      message: SENTENCE,
+    },
+  };
+  let web: Awaited<ReturnType<typeof serverModule.startWebServer>>;
+
+  beforeAll(async () => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    // Nothing is left for this start-up to judge.
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
+    web = await serverModule.startWebServer("127.0.0.1", 0);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  afterAll(async () => {
+    // Stopped before the next block, so none of its timers run beside it.
+    await Promise.race([web?.stop(true), Bun.sleep(5_000)]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  const socketUrl = (id: string) => `http://127.0.0.1:${web.port}/ws/terminals/${id}`;
+  const headersOf = async (sub: string) => ({
+    Origin: WEB_ORIGIN,
+    "cf-access-jwt-assertion": await signJwt(sub),
+  });
+
+  /** What an upgrade that is refused answers. */
+  async function upgrade(id: string, sub: string) {
+    const res = await fetch(socketUrl(id), {
+      headers: { ...(await headersOf(sub)), connection: "Upgrade", upgrade: "websocket" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    return { status: res.status, text: await res.text() };
+  }
+
+  /** What the page reads when it asks why its socket was refused. */
+  async function check(id: string, sub: string) {
+    const res = await fetch(socketUrl(id), {
+      method: "POST",
+      headers: await headersOf(sub),
+      signal: AbortSignal.timeout(5_000),
+    });
+    const text = await res.text();
+    let body: unknown = text;
+    try {
+      body = JSON.parse(text);
+    } catch {}
+    return { status: res.status, body };
+  }
+
+  async function opensSocket(id: string, sub: string): Promise<boolean> {
+    const ws = new WebSocket(socketUrl(id).replace("http", "ws"), {
+      headers: await headersOf(sub),
+    } as never);
+    const opened = await new Promise<boolean>((resolve) => {
+      ws.addEventListener("open", () => resolve(true));
+      ws.addEventListener("error", () => resolve(false));
+    });
+    ws.close();
+    return opened;
+  }
+
+  /** The person's own tmux server is proven and lists this session. */
+  function serverAnswers(id: string, uid: number, pid: number) {
+    listAnswers.set(uid, `${sessionName(id)}\t${NOW - 100}\t${pid}\n`);
+    return proven(uid, pid);
+  }
+
+  test("the account cannot be looked up: 503 session_unavailable on both, the row stays active, and the same terminal attaches once it can", async () => {
+    const petra = person("petra", 62401);
+    row("rs-petra-1", petra, 62401);
+    bind("rs-petra-1", petra, "petra", 62401, NOW - 100);
+    verifyAnswers.set(62401, serverAnswers("rs-petra-1", 62401, 5401));
+    failingLookups.add("dk-rs-petra");
+    const warnings: string[] = [];
+    const warnSpy = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    });
+    try {
+      expect(await upgrade("rs-petra-1", "petra-sub")).toEqual(UNAVAILABLE_UPGRADE);
+      expect(await check("rs-petra-1", "petra-sub")).toEqual(UNAVAILABLE_CHECK);
+    } finally {
+      warnSpy.mockRestore();
+    }
+    expect(status("rs-petra-1")).toBe("active");
+    expect(auditRows("rs-petra-1")).toEqual([]);
+    // Both asks together: one line about this session.
+    expect(warnings.filter((line) => line.includes("not restoring it now"))).toHaveLength(1);
+
+    failingLookups.delete("dk-rs-petra");
+    expect(await opensSocket("rs-petra-1", "petra-sub")).toBe(true);
+    expect(await check("rs-petra-1", "petra-sub")).toEqual({ status: 200, body: { ok: true } });
+    expect(attachSpawnsOf("rs-petra-1").map((call) => call.uid)).toEqual([62401]);
+    expect(status("rs-petra-1")).toBe("active");
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a lookup of a person's Unix account that keeps failing is logged once a minute, and one person's does not hold back another's", async () => {
+    for (const [name, uid] of [["vera", 62411], ["walt", 62412]] as const) {
+      const userId = person(name, uid);
+      row(`rs-${name}-1`, userId, uid);
+      bind(`rs-${name}-1`, userId, name, uid, NOW - 100);
+      failingLookups.add(`dk-rs-${name}`);
+    }
+    const realNow = Date.now.bind(Date);
+    let ahead = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => realNow() + ahead);
+    const lines: string[] = [];
+    const warnSpy = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      const line = args.map(String).join(" ");
+      if (line.includes("a lookup for a person's Unix account failed")) lines.push(line);
+    });
+    const failsFor = async (name: string) => {
+      expect(await check(`rs-${name}-1`, `${name}-sub`)).toEqual(UNAVAILABLE_CHECK);
+      return lines.length;
+    };
+    try {
+      expect(await failsFor("vera")).toBe(1);
+      expect(await failsFor("vera")).toBe(1);
+      expect(await failsFor("walt")).toBe(2);
+      ahead = 61_000;
+      expect(await failsFor("vera")).toBe(3);
+      expect(await failsFor("vera")).toBe(3);
+    } finally {
+      warnSpy.mockRestore();
+      clock.mockRestore();
+      failingLookups.delete("dk-rs-vera");
+      failingLookups.delete("dk-rs-walt");
+      db.query("UPDATE terminal_sessions SET status = 'ended' WHERE id IN ('rs-vera-1', 'rs-walt-1')").run();
+    }
+    expect(lines[0]).toStartWith(
+      "[reconciliation] isolation: a lookup for a person's Unix account failed (",
+    );
+    expect(new Set(lines).size).toBe(1);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("another person, administrator or not, gets the refusal of an open terminal, word for word, and never learns that the session is unavailable", async () => {
+    const rosa = person("rosa", 62402);
+    person("sven", 62403);
+    row("rs-rosa-1", rosa, 62402);
+    bind("rs-rosa-1", rosa, "rosa", 62402, NOW - 100);
+    // Her own tmux server gives no answer (a timeout reads as null).
+    verifyAnswers.set(62402, null);
+    const answers = async (sub: string) => [
+      await upgrade("rs-rosa-1", sub),
+      await check("rs-rosa-1", sub),
+    ];
+
+    const whileUnavailable = [await answers("sven-sub"), await answers(ownerSub)];
+    expect(auditRows("rs-rosa-1")).toEqual(
+      Array.from({ length: 4 }, () => ["terminal.attach", "deny", "foreign_person_terminal"]),
+    );
+    expect(await upgrade("rs-rosa-1", "rosa-sub")).toEqual(UNAVAILABLE_UPGRADE);
+
+    verifyAnswers.set(62402, serverAnswers("rs-rosa-1", 62402, 5402));
+    expect(await opensSocket("rs-rosa-1", "rosa-sub")).toBe(true);
+    const whileOpen = [await answers("sven-sub"), await answers(ownerSub)];
+    expect(whileUnavailable).toEqual(whileOpen);
+    for (const [refused, asked] of whileOpen) {
+      expect(refused).toEqual({ status: 403, text: "Forbidden" });
+      expect(asked).toMatchObject({ status: 403, body: { reason: "foreign_person_terminal" } });
+    }
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("the page's question does not wait for a server that stays silent: 503 session_unavailable at its limit, and the restore it left running still opens the terminal", async () => {
+    // The page gives up on the question after its own limit.
+    const { REFUSAL_CHECK_TIMEOUT_MS } = require("../web/reconnect-classify.js") as {
+      REFUSAL_CHECK_TIMEOUT_MS: number;
+    };
+    expect(serverModule.REFUSAL_CHECK_RESTORE_WAIT_MS).toBe(2_500);
+    expect(serverModule.REFUSAL_CHECK_RESTORE_WAIT_MS).toBeLessThan(REFUSAL_CHECK_TIMEOUT_MS);
+
+    const tara = person("tara", 62404);
+    row("rs-tara-1", tara, 62404);
+    bind("rs-tara-1", tara, "tara", 62404, NOW - 100);
+    let answer: (facts: unknown) => void = () => {};
+    verifyAnswers.set(62404, new Promise((resolve) => (answer = resolve)));
+    serverModule.setRefusalCheckRestoreWaitMsForTests(100);
+    try {
+      expect(await check("rs-tara-1", "tara-sub")).toEqual(UNAVAILABLE_CHECK);
+    } finally {
+      serverModule.setRefusalCheckRestoreWaitMsForTests(
+        serverModule.REFUSAL_CHECK_RESTORE_WAIT_MS,
+      );
+    }
+    expect(status("rs-tara-1")).toBe("active");
+    expect(attachSpawnsOf("rs-tara-1")).toEqual([]);
+
+    answer(serverAnswers("rs-tara-1", 62404, 5404));
+    expect(await opensSocket("rs-tara-1", "tara-sub")).toBe(true);
+    // The question's restore and the socket's were one.
+    expect(attachSpawnsOf("rs-tara-1")).toHaveLength(1);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a session that the attempt itself proves gone ends its row and answers 404 on both, as a terminal nobody recorded does", async () => {
+    const uwe = person("uwe", 62405);
+    row("rs-uwe-1", uwe, 62405);
+    bind("rs-uwe-1", uwe, "uwe", 62405, NOW - 100);
+    // The unit is gone, as after a reboot.
+    verifyAnswers.set(62405, {
+      ...proven(62405, 5405),
+      scopeActive: false,
+      serverProven: null,
+      listenerPid: null,
+    });
+    for (const id of ["rs-uwe-1", "rs-uwe-1", "rs-nobody-recorded"]) {
+      expect(await upgrade(id, "uwe-sub")).toEqual({ status: 404, text: "Terminal not found" });
+      expect(await check(id, "uwe-sub")).toEqual({
+        status: 404,
+        body: { error: "Terminal not found" },
+      });
+    }
+    expect(status("rs-uwe-1")).toBe("ended");
+  }, SLOW_MACHINE_TIMEOUT_MS);
 });
 
 describe("one account that never answers does not hold back the others (review P1-2)", () => {
@@ -804,6 +1119,37 @@ describe("one account that never answers does not hold back the others (review P
     expect(auditRows("rs-stuck-1")).toEqual([]);
     expect(status("rs-dis-1")).toBe("ended");
   });
+});
+
+describe("an account the lookup shows as gone or changed while a group lookup fails", () => {
+  for (const [label, name, uid, lookups] of [
+    ["gone, and the required group cannot be looked up", "pam", 62013, { getent: "exit 2", id: "exit 1", policyFails: true }],
+    ["changed, and its own groups cannot be looked up", "quin", 62014, { getent: 'echo "$2:x:62998:62014::/home/$2:/bin/bash"', id: "exit 1", policyFails: false }],
+  ] as const) {
+    test(`${label}: the row is ended and the link suspended at start-up`, async () => {
+      process.env.DECKTERM_OS_ISOLATION = "1";
+      db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
+      const userId = person(name, uid);
+      const id = `rs-${name}-1`;
+      row(id, userId, uid);
+      bind(id, userId, name, uid, NOW - 100);
+      scriptedLookups.set(`dk-rs-${name}`, lookups);
+      try {
+        await reconcileSessionsOnStartup(db);
+      } finally {
+        scriptedLookups.delete(`dk-rs-${name}`);
+        nextPolicyFails = false;
+      }
+      expect(
+        db
+          .query("SELECT status, suspend_reason FROM user_os_mappings WHERE user_id = ?")
+          .get(userId),
+      ).toEqual({ status: "suspended", suspend_reason: "os_mapping_drift" });
+      expect(status(id)).toBe("ended");
+      expect(auditRows(id)).toEqual([["terminal.revoked", "allow", "isolation_reconcile_drift"]]);
+      expect(killCalls).toContainEqual({ tmuxServerUid: uid });
+    }, SLOW_MACHINE_TIMEOUT_MS);
+  }
 });
 
 describe("two paths that prove the stop of the same row's unit end the row once (re-check of the review)", () => {

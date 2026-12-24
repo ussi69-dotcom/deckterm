@@ -114,16 +114,16 @@
     },
     {
       "name": "diff2html",
-      "version": "3.8.16",
-      "where": "web/assets/diff2html-3.8.16.min.js and .min.css",
-      "source": "npm package diff2html@3.8.16 (devDependency), copied by scripts/build-assets.ts",
+      "version": "3.8.17",
+      "where": "web/assets/diff2html-3.8.17.min.js and .min.css",
+      "source": "npm package diff2html@3.8.17 (devDependency), copied by scripts/build-assets.ts",
       "license": "MIT (web/assets/licenses/diff2html-MIT.txt)",
       "integrity": "web/assets/manifest.json and bun run assets:check, as for Lucide; bun.lock records the package's SHA-512.",
       "update": "As for Lucide.",
       "pins": [
         {
           "file": "package.json",
-          "text": "\"diff2html\": \"3.8.16\""
+          "text": "\"diff2html\": \"3.8.17\""
         }
       ]
     },

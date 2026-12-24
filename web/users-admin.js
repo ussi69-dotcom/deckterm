@@ -298,7 +298,10 @@ function buildAccountView(mapping) {
   }
   const probe = mapping.probe && typeof mapping.probe === "object" ? mapping.probe : null;
   let warning = "";
-  if (probe?.drift) {
+  if (probe?.reason === "account_unchecked") {
+    warning =
+      "The server could not check this account just now. The link is unchanged; reload the list in a moment to check again.";
+  } else if (probe?.drift) {
     warning =
       "The account has changed on the server since it was linked (it was removed, or its user or group number changed). DeckTerm suspends the link the next time it is used.";
   } else if (probe && probe.eligible === false) {
@@ -999,14 +1002,18 @@ function buildSessionRows(sessions, { currentUserId = null, now = Date.now() } =
   return rows;
 }
 
-// What the sessions section says when loading or ending fails.
-function sessionErrorText(error) {
-  if (!error) return "";
+// What the sessions section says when loading or ending fails: `failure` is
+// a code, a sentence, or the refusal of an End as { reason, detail, message },
+// whose sentence can depend on all three.
+function sessionErrorText(failure) {
+  if (!failure) return "";
+  const refusal = typeof failure === "object" ? failure : { reason: failure };
+  const error = refusal.reason;
   if (error === "session_gone") return "This session has already ended.";
   const denial = resolveSharedModule(
     "AccessDenied",
     "./access-denied",
-  )?.describeAccessDenied?.({ reason: error });
+  )?.describeAccessDenied?.(refusal);
   if (denial?.text) return denial.text;
   if (Object.hasOwn(ERROR_SENTENCES, error)) return ERROR_SENTENCES[error];
   // A code (or "request_failed_403") is never shown as it is.
@@ -1199,6 +1206,7 @@ async function apiRequest(fetchImpl, path, options = {}) {
     const err = new Error(reason || `request_failed_${res.status}`);
     err.reason = reason;
     err.status = res.status;
+    err.body = body;
     throw err;
   }
   return body;
@@ -1519,24 +1527,37 @@ class UsersAdminController {
     this.sessionsError = null;
     this.renderSessions();
     try {
-      await endSession(this.fetchImpl, sessionId);
+      const result = await endSession(this.fetchImpl, sessionId);
       this.confirmingSessionId = null;
-      if (typeof window !== "undefined") {
-        window.ToastService?.show?.({
-          key: "admin-session-ended",
-          kind: "success",
-          title: "Session ended",
-          body: row?.isOwn
-            ? "Your session has ended."
-            : `The session of ${row?.person || "this person"} has ended.`,
-        });
-      }
+      this.showToast(
+        result?.sessionKept === true
+          ? {
+              key: "admin-session-ended",
+              kind: "info",
+              title: "Terminal closed",
+              body: "Its session is still open in another view.",
+            }
+          : {
+              key: "admin-session-ended",
+              kind: "success",
+              title: "Session ended",
+              body: row?.isOwn
+                ? "Your session has ended."
+                : `The session of ${row?.person || "this person"} has ended.`,
+            },
+      );
     } catch (err) {
       this.confirmingSessionId = null;
       this.sessionsError =
         err?.status === 404
           ? "session_gone"
-          : err?.reason || err?.message || "end_failed";
+          : err?.reason
+            ? {
+                reason: err.reason,
+                detail: err.body?.detail,
+                message: err.body?.message,
+              }
+            : err?.message || "end_failed";
     } finally {
       this.endingSessionId = null;
     }

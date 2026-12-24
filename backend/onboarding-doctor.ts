@@ -13,6 +13,7 @@ import {
 import { buildPathRedactor } from "./services/path-visibility";
 import type { BrokerHandshakeResult } from "./services/broker-client";
 import { resolveTrustedPath } from "./services/trusted-path";
+import { normalizeAudienceList } from "./cloudflare-access-guards";
 import { parseEnvFile, writeEnvFileUpdates } from "./env-file";
 import {
   PUBLISH_MODES,
@@ -103,6 +104,38 @@ function isStrictAccessMode(mode: DoctorPublishMode): boolean {
   // `cloudflare-access` opts into them; `cloudflare-tunnel` does not.
   return mode === "cloudflare" || mode === "cloudflare-access";
 }
+
+/**
+ * A server in tunnel mode that also verifies Cloudflare's signed token itself
+ * keeps that check when the tunnel profile is applied to it: Apply then does
+ * not write CF_ACCESS_REQUIRED. Only for a server that is in tunnel mode
+ * already. Every other profile without a token check, and
+ * the tunnel profile on a server in another mode, still asks for 0, so the
+ * check in front of the write (settingsWriteRefusal) sees it and refuses.
+ */
+function tunnelKeepsTokenCheck(
+  mode: DoctorPublishMode,
+  config: DoctorConfig,
+): boolean {
+  return (
+    mode === "cloudflare-tunnel" &&
+    config.publishMode === "cloudflare-tunnel" &&
+    tokenCheckConfigured(config)
+  );
+}
+
+/** The settings ask for the token check and hold both values it needs. */
+function tokenCheckConfigured(config: DoctorConfig): boolean {
+  return (
+    config.cfAccessRequired &&
+    config.cfAccessTeamConfigured &&
+    config.cfAccessAudienceConfigured
+  );
+}
+
+/** Example values, shown and written only where a server has none of its own. */
+const EXAMPLE_ACCESS_TEAM_NAME = "your-team-name";
+const EXAMPLE_ACCESS_AUD = "your-cloudflare-access-application-aud";
 
 export type DoctorCheck = {
   id: string;
@@ -1174,7 +1207,7 @@ function buildApplyEnvUpdates({
     if (options.cfAccessAud) {
       updates.CF_ACCESS_AUD = String(options.cfAccessAud).trim();
     }
-  } else {
+  } else if (!tunnelKeepsTokenCheck(mode, config)) {
     updates.CF_ACCESS_REQUIRED = "0";
   }
 
@@ -1246,11 +1279,23 @@ function buildWizardEnv({
     `TRUSTED_ORIGINS=${origin}`,
   ];
 
-  if (isStrictAccessMode(mode)) {
+  // A token check that is on stays on in the text for every profile but
+  // company sign-in, which replaces it (start-up refuses the two together).
+  // The report never holds the team name or the audience, only whether they
+  // are set, so a value the server has is named in a comment, not shown.
+  if (
+    isStrictAccessMode(mode) ||
+    (tokenCheckConfigured(config) && profile !== "nginx-oidc")
+  ) {
+    const keep = (key: string) => `# ${key}: already set on this server; keep its value`;
     lines.push(
       "CF_ACCESS_REQUIRED=1",
-      "CF_ACCESS_TEAM_NAME=your-team-name",
-      "CF_ACCESS_AUD=your-cloudflare-access-application-aud",
+      config.cfAccessTeamConfigured
+        ? keep("CF_ACCESS_TEAM_NAME")
+        : `CF_ACCESS_TEAM_NAME=${EXAMPLE_ACCESS_TEAM_NAME}`,
+      config.cfAccessAudienceConfigured
+        ? keep("CF_ACCESS_AUD")
+        : `CF_ACCESS_AUD=${EXAMPLE_ACCESS_AUD}`,
     );
   } else {
     lines.push("CF_ACCESS_REQUIRED=0");
@@ -1450,10 +1495,15 @@ function buildWizardRemediations({
       title: "Configure Cloudflare Access",
       detail:
         "Cloudflare Tunnel should require Access JWT validation before DeckTerm accepts requests.",
+      // A value that is set is left out, so the fix keeps it.
       env: {
         CF_ACCESS_REQUIRED: "1",
-        CF_ACCESS_TEAM_NAME: "your-team-name",
-        CF_ACCESS_AUD: "your-cloudflare-access-application-aud",
+        ...(config.cfAccessTeamConfigured
+          ? {}
+          : { CF_ACCESS_TEAM_NAME: EXAMPLE_ACCESS_TEAM_NAME }),
+        ...(config.cfAccessAudienceConfigured
+          ? {}
+          : { CF_ACCESS_AUD: EXAMPLE_ACCESS_AUD }),
       },
     });
   }
@@ -1943,6 +1993,14 @@ export function redactDoctorPaths(
 // at the next deploy, and a person who really wants that has a shell on the
 // server.
 //
+// The rank says nothing about one thing: in tunnel mode it is 1 with the token
+// check (Access's signed token, verified by DeckTerm) on and with it off, so a
+// write that switches the check off there leaves the rank as it was. That
+// check therefore has a rule of its own beside the rank (tokenCheckOn and
+// settingsWriteRefusal below), in every publish mode. A running check is also
+// not pointed at another team or application from the page: tokens of those
+// would then be let in, which is the same loss.
+//
 // Ruling 4 (amendment): Apply also refuses settings that DeckTerm's own
 // start-up check (validateStartupConfig) would refuse, naming what is
 // missing, so a click can never leave a server that does not start.
@@ -1969,6 +2027,31 @@ export function signInCheckRank(values: SettingsValues): SignInCheckRank {
   if (values.DECKTERM_PUBLISH_MODE === "cloudflare-tunnel") return 1;
   if (deckTermChecksSignIn(values)) return 2;
   return 0;
+}
+
+/**
+ * True when these settings make DeckTerm verify Cloudflare Access's signed
+ * token on every request: CF_ACCESS_REQUIRED=1 with a team name and at least
+ * one audience. The server installs the check on the first two (createWebApp
+ * in server.ts), start-up refuses without all three (startup-config.ts), and
+ * the audience is split at commas as the server splits it: with none left a
+ * token made for any application of the team would pass.
+ */
+function tokenCheckOn(values: SettingsValues): boolean {
+  return (
+    values.CF_ACCESS_REQUIRED === "1" &&
+    Boolean((values.CF_ACCESS_TEAM_NAME || "").trim()) &&
+    normalizeAudienceList(values.CF_ACCESS_AUD).length > 0
+  );
+}
+
+/** Whose tokens the check accepts: the team name and the set of audiences, in
+ *  a form where spaces, order and repeats make no difference. */
+function tokenCheckTarget(values: SettingsValues): string {
+  return JSON.stringify([
+    (values.CF_ACCESS_TEAM_NAME || "").trim(),
+    [...new Set(normalizeAudienceList(values.CF_ACCESS_AUD))].sort(),
+  ]);
 }
 
 /** The profile a set of settings names, as the doctor shows it. */
@@ -2037,6 +2120,21 @@ export function signInCheckLoweredMessage(
   return `Not applied: you asked for ${subject.name}, which ${subject.effect} less strictly ${than} (profile "${getProfileLabel(baselineProfile)}"); DeckTerm does not lower its own sign-in check from the page, so if you want that, change the publish mode in the settings file on the server and restart DeckTerm.`;
 }
 
+/** The write would leave the server without its own check of Access's signed token. */
+export function tokenCheckLostMessage(
+  subject: SettingsWriteSubject,
+  baseline: SettingsWriteBaseline = "running",
+): string {
+  const side =
+    baseline === "settings_file" ? "this server's settings file asks for it" : "this server makes it now";
+  return `Not applied: after ${subject.name} DeckTerm's own check of Cloudflare's signed token (CF_ACCESS_REQUIRED=1 with CF_ACCESS_TEAM_NAME and CF_ACCESS_AUD) would be switched off, while ${side}; DeckTerm does not lower its own sign-in check from the page, so if you want that, change CF_ACCESS_REQUIRED in the settings file on the server and restart DeckTerm.`;
+}
+
+/** The write would make the running check accept another team's or application's tokens. */
+export function tokenCheckMovedMessage(subject: SettingsWriteSubject): string {
+  return `Not applied: ${subject.name} would change the team name or the audience (CF_ACCESS_TEAM_NAME, CF_ACCESS_AUD) of the check of Cloudflare's signed token that this server makes now; DeckTerm does not change them from the page while that check runs, so if you want that, change them in the settings file on the server and restart DeckTerm.`;
+}
+
 /** Ruling 6: the write keeps DeckTerm's own sign-in check but drops per-person rights. */
 export function rightsCheckLoweredMessage(
   subject: SettingsWriteSubject,
@@ -2069,6 +2167,14 @@ export function startupCheckFailedMessage(
  *   not be lower than the higher of what the running process enforces (its
  *   own environment) and what the file enforces now (the file over that
  *   environment, the next start);
+ * - the token check: when the running process or the file verifies Access's
+ *   signed token, the settings after the write must verify it too, whatever
+ *   the rank says. The one exception is a change to company sign-in, which is
+ *   DeckTerm's own check as well (the same rank). While the running process
+ *   verifies the token, the write must also leave the team name and the
+ *   audiences as the settings have them. Limit: when only the settings file
+ *   asks for the check, before the restart that starts it, both can still be
+ *   entered and corrected from the page;
  * - ruling 4: DeckTerm's own start-up check must accept the settings after
  *   the write.
  * planCheckAndWrite runs it and writes; nothing else in this file writes
@@ -2112,6 +2218,27 @@ export function settingsWriteRefusal({
           SIGN_IN_CHECK_LOWERED,
           signInCheckLoweredMessage(subject, profileOfValues(baseline), side),
         );
+  }
+  // Not in tunnel mode: there company sign-in is no replacement, the e-mail
+  // header would name the person.
+  const companySignInTakesOver =
+    oidcSignInRequested(after) && after.DECKTERM_PUBLISH_MODE !== "cloudflare-tunnel";
+  if (
+    (tokenCheckOn(running) || tokenCheckOn(settings)) &&
+    !tokenCheckOn(after) &&
+    !companySignInTakesOver
+  ) {
+    return new OnboardingApplyRefusedError(
+      SIGN_IN_CHECK_LOWERED,
+      tokenCheckLostMessage(subject, tokenCheckOn(running) ? "running" : "settings_file"),
+    );
+  }
+  if (
+    tokenCheckOn(running) &&
+    tokenCheckOn(after) &&
+    tokenCheckTarget(after) !== tokenCheckTarget(settings)
+  ) {
+    return new OnboardingApplyRefusedError(SIGN_IN_CHECK_LOWERED, tokenCheckMovedMessage(subject));
   }
   const port = Number.parseInt(after.PORT || "", 10);
   const errors = validateStartupConfig(after, {
@@ -2288,14 +2415,12 @@ async function planOnboardingRemediation(
 
   const updates: Record<string, string> = { ...found.env };
 
-  // Handle placeholders
+  // Handle placeholders. Only spaces count as no value given.
   if (remediationId === "cloudflare-access") {
-    if (options.cfAccessTeamName) {
-      updates.CF_ACCESS_TEAM_NAME = String(options.cfAccessTeamName).trim();
-    }
-    if (options.cfAccessAud) {
-      updates.CF_ACCESS_AUD = String(options.cfAccessAud).trim();
-    }
+    const teamName = String(options.cfAccessTeamName || "").trim();
+    const audience = String(options.cfAccessAud || "").trim();
+    if (teamName) updates.CF_ACCESS_TEAM_NAME = teamName;
+    if (audience) updates.CF_ACCESS_AUD = audience;
   } else if (remediationId === "trusted-origins" && options.publicOrigin) {
     updates.TRUSTED_ORIGINS = String(options.publicOrigin).trim();
   }

@@ -172,7 +172,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as ReconnectClassifyModule from "./reconnect-classify";
 
-function loadReconnectingWebSocket(fetchStub, windowExtras = {}) {
+function loadReconnectingWebSocket(fetchStub, windowExtras = {}, globals = {}) {
   const source = readFileSync(join(import.meta.dir, "app.js"), "utf8");
   const start = source.indexOf("class ReconnectingWebSocket {");
   const end = source.indexOf("\nclass ", start + 1);
@@ -204,8 +204,14 @@ function loadReconnectingWebSocket(fetchStub, windowExtras = {}) {
     "window",
     "WebSocket",
     "fetch",
+    ...Object.keys(globals),
     `${source.slice(start, end)}\nreturn ReconnectingWebSocket;`,
-  )({ ReconnectClassify: ReconnectClassifyModule, ...windowExtras }, Socket, fetchStub);
+  )(
+    { ReconnectClassify: ReconnectClassifyModule, ...windowExtras },
+    Socket,
+    fetchStub,
+    ...Object.values(globals),
+  );
   return { Rws, Socket };
 }
 
@@ -1019,4 +1025,394 @@ test("app.js: a terminal that is still connected is not touched by the page's no
   expect(run.Socket.made).toHaveLength(1);
   expect(run.Socket.made[0].readyState).toBe(run.Socket.OPEN);
   run.rws.close();
+});
+
+// --- A session that runs, but cannot be opened right now --------------------
+// The server answers the page's question with 503 and the reason
+// "session_unavailable". The page then waits for the session: it asks again
+// every 30 seconds for up to an hour, and never calls it gone.
+import * as SessionActionsForSockets from "./session-actions";
+
+const UNAVAILABLE = { error: "not now", reason: "session_unavailable" };
+const HOUR_MS = 60 * 60_000;
+
+test("a 503 that says session_unavailable is waited for; another 503 is retried and a 404 is gone", () => {
+  expect(classifyRefusalCheck({ status: 503, payload: UNAVAILABLE })).toBe("waiting");
+  expect(classifyRefusalCheck({ status: 503, payload: UNAVAILABLE, companySignIn: true })).toBe("waiting");
+  for (const payload of [null, {}, { reason: "audit_unavailable" }, { reason: 1 }, "session_unavailable"]) {
+    expect(classifyRefusalCheck({ status: 503, payload })).toBe("retry");
+  }
+  // The reason counts only with its own status.
+  expect(classifyRefusalCheck({ status: 500, payload: UNAVAILABLE })).toBe("retry");
+  expect(classifyRefusalCheck({ status: 404, payload: UNAVAILABLE })).toBe("gone");
+});
+
+const DETACHED_ROW = {
+  catalogOk: true,
+  catalogStatus: 200,
+  terminalInCatalog: true,
+  terminalEnded: false,
+  terminalDetached: true,
+  bootstrapped: true,
+};
+
+test("without an answer to the question, a session listed as running but detached is waited for", () => {
+  expect(classifyReconnectFailure({ ...DETACHED_ROW, checkUnanswered: true })).toBe("waiting");
+  expect(classifyReconnectFailure({ ...DETACHED_ROW, bootstrapped: null, checkUnanswered: true })).toBe("waiting");
+});
+
+test("the list alone never starts the wait: an answered question, an attached, ended or missing session, a locked server", () => {
+  expect(classifyReconnectFailure({ ...DETACHED_ROW })).toBe("retry");
+  expect(classifyReconnectFailure({ ...DETACHED_ROW, checkUnanswered: false })).toBe("retry");
+  const unanswered = { ...DETACHED_ROW, checkUnanswered: true };
+  expect(classifyReconnectFailure({ ...unanswered, terminalDetached: false })).toBe("retry");
+  expect(classifyReconnectFailure({ ...unanswered, terminalEnded: true })).toBe("gone");
+  expect(classifyReconnectFailure({ ...unanswered, terminalInCatalog: false })).toBe("gone");
+  expect(classifyReconnectFailure({ ...unanswered, bootstrapped: false })).toBe("blocked");
+  expect(classifyReconnectFailure({ ...unanswered, catalogOk: false, catalogStatus: 503 })).toBe("retry");
+});
+
+test("the question counts as unanswered without an answer, or with a 503 whose body is not DeckTerm's", () => {
+  const gate = createRefusalCheckGate();
+  expect(gate.unanswered()).toBe(false);
+  gate.take();
+  gate.note({ status: 0, payload: null });
+  expect(gate.unanswered()).toBe(true);
+  // It holds for the rest of the series, in which nothing is asked again.
+  expect(gate.take()).toBe(false);
+  expect(gate.unanswered()).toBe(true);
+  gate.reset();
+  expect(gate.unanswered()).toBe(false);
+  gate.note({ status: 503, payload: null });
+  expect(gate.unanswered()).toBe(true);
+  for (const answer of [
+    { status: 503, payload: { reason: "audit_unavailable" } },
+    { status: 200, payload: { ok: true } },
+    { status: 500, payload: null },
+  ]) {
+    gate.note(answer);
+    expect(gate.unanswered()).toBe(false);
+  }
+});
+
+test("waiting: one try every 30 seconds for 60 minutes, and none of the ten tries is used", () => {
+  const plan = ReconnectClassifyModule.planWaitingTry;
+  const first = plan({ waitingSince: null, now: 5000, retryCount: 3, maxRetries: 10 });
+  expect(first).toEqual({ giveUp: false, delay: 30_000, waitingSince: 5000, retryCount: 2 });
+  const late = plan({ waitingSince: 5000, now: 5000 + HOUR_MS - 1, retryCount: 3, maxRetries: 10 });
+  expect(late).toEqual({ giveUp: false, delay: 30_000, waitingSince: 5000, retryCount: 2 });
+  const over = plan({ waitingSince: 5000, now: 5000 + HOUR_MS, retryCount: 3, maxRetries: 10 });
+  // Given up like after ten failed tries, so Retry, "online" and a visible
+  // page start a new series.
+  expect(over).toEqual({ giveUp: true, delay: null, waitingSince: null, retryCount: 10 });
+});
+
+test("a Retry while waiting asks the server after its first failed try; any other Retry starts from zero", () => {
+  expect(ReconnectClassifyModule.retryStartCount({ waiting: true })).toBe(2);
+  expect(ReconnectClassifyModule.retryStartCount({ waiting: false })).toBe(0);
+  expect(ReconnectClassifyModule.retryStartCount({})).toBe(0);
+});
+
+test("the waiting sentence names the seconds left, and says so when the try is under way", () => {
+  const format = ReconnectClassifyModule.formatWaitingForSession;
+  expect(format({ secondsLeft: 30 })).toBe(
+    "This session is still running, but DeckTerm cannot open it right now. Trying again in 30 s.",
+  );
+  expect(format({ secondsLeft: 0 })).toBe(
+    "This session is still running, but DeckTerm cannot open it right now. Trying again now.",
+  );
+});
+
+test("a waiting socket tries at once when the browser is online again or the page is visible again", () => {
+  const waiting = {
+    closedOnPurpose: false,
+    behavior: "auto",
+    socketClosed: true,
+    waitingForTry: true,
+    retryCount: 2,
+    maxRetries: 10,
+  };
+  expect(reconnectNowDecision(waiting)).toBe("now");
+  expect(reconnectNowDecision({ ...waiting, behavior: "manual" })).toBe("none");
+});
+
+// A clock the socket's own timers and Date.now() run on.
+function virtualClock() {
+  let now = 1_000_000;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    now: () => now,
+    globals: {
+      Date: { now: () => now },
+      setTimeout: (fn, ms) => {
+        timers.set(nextId, { fn, at: now + ms });
+        return nextId++;
+      },
+      clearTimeout: (id) => timers.delete(id),
+    },
+    advance(ms) {
+      now += ms;
+      for (const [id, timer] of [...timers]) {
+        if (timer.at > now) continue;
+        timers.delete(id);
+        timer.fn();
+      }
+    },
+  };
+}
+
+// One terminal whose connects fail. `answer` is what the question gets
+// ("offline": nothing), `catalog` what the session list says; both can be
+// changed on the way.
+function waitingRun({ answer, catalog = "offline" }) {
+  const clock = virtualClock();
+  const server = { answer, catalog };
+  const asked = [];
+  const reply = (value) => {
+    if (value === "offline") throw new TypeError("network down");
+    return new Response(JSON.stringify(value.body), { status: value.status });
+  };
+  const fetchStub = async (url, init = {}) => {
+    asked.push(`${init.method || "GET"} ${url}`);
+    if (String(url).startsWith("/ws/terminals/")) return reply(server.answer);
+    if (String(url) === "/api/terminals") return reply(server.catalog);
+    return new Response(JSON.stringify({ bootstrap: { bootstrapped: true } }), { status: 200 });
+  };
+  const { Rws, Socket } = loadReconnectingWebSocket(
+    fetchStub,
+    { SessionActions: SessionActionsForSockets },
+    clock.globals,
+  );
+  const statuses = [];
+  const extras = [];
+  const rws = new Rws("ws://h/ws/terminals/t1?clientId=c", "t1", {
+    onMessage: () => {},
+    onStatusChange: (status, extra) => {
+      statuses.push(status);
+      extras.push(extra);
+    },
+  });
+  rws.startHeartbeat = () => {};
+  const fail = async () => {
+    Socket.made.at(-1).closeWith(1006);
+    await Bun.sleep(3);
+  };
+  const questions = () => asked.filter((line) => line.startsWith("POST ")).length;
+  // The first three failed tries of a series; the third one asks.
+  const failThree = async () => {
+    await fail();
+    clock.advance(1000);
+    await fail();
+    clock.advance(2000);
+    await fail();
+  };
+  return { rws, Socket, clock, server, asked, statuses, extras, fail, failThree, questions };
+}
+
+const unavailable = { status: 503, body: UNAVAILABLE };
+const listed = (row) => ({ status: 200, body: [{ id: "t1", ...row }] });
+const detachedRow = listed({ status: "detached", sessionStatus: "active" });
+
+test("app.js: a session that cannot be opened right now is asked for every 30 seconds and uses no try", async () => {
+  const run = waitingRun({ answer: unavailable });
+  await run.failThree();
+  expect(run.statuses.at(-1)).toBe("waiting");
+  expect(run.extras.at(-1)).toEqual({ delay: 30_000 });
+  for (let i = 1; i <= 20; i++) {
+    const sockets = run.Socket.made.length;
+    run.clock.advance(29_999);
+    expect(run.Socket.made.length).toBe(sockets);
+    run.clock.advance(1);
+    expect(run.Socket.made.length).toBe(sockets + 1);
+    expect(run.extras.at(-1)).toEqual({ delay: 0 });
+    await run.fail();
+    expect(run.statuses.at(-1)).toBe("waiting");
+    expect(run.extras.at(-1)).toEqual({ delay: 30_000 });
+    expect(run.questions()).toBe(1 + i);
+    expect(run.rws.retryCount).toBe(2);
+  }
+  for (const status of ["dead", "failed", "refused"]) expect(run.statuses).not.toContain(status);
+  // It opens as soon as the server can open it.
+  run.clock.advance(30_000);
+  run.Socket.made.at(-1).open();
+  expect(run.rws.waiting).toBe(false);
+  expect(run.rws.waitingSince).toBe(null);
+  run.rws.close();
+});
+
+test("app.js: after 60 minutes of waiting the terminal says Connection lost, and Retry starts again", async () => {
+  const run = waitingRun({ answer: unavailable });
+  await run.failThree();
+  run.clock.advance(HOUR_MS - 30_000);
+  await run.fail();
+  expect(run.statuses.at(-1)).toBe("waiting");
+  run.clock.advance(30_000);
+  await run.fail();
+  expect(run.statuses.at(-1)).toBe("failed");
+  expect(run.statuses).not.toContain("dead");
+  expect(run.rws.reconnectTimer).toBe(null);
+  expect(run.rws.hasGivenUp()).toBe(true);
+  run.rws.retry();
+  expect(run.rws.retryCount).toBe(0);
+  await run.failThree();
+  expect(run.statuses.at(-1)).toBe("waiting");
+  run.rws.close();
+});
+
+test("app.js: a waiting terminal tries at once on reconnectNow, and waits again when that fails", async () => {
+  const run = waitingRun({ answer: unavailable });
+  await run.failThree();
+  const sockets = run.Socket.made.length;
+  expect(run.rws.reconnectNow()).toBe("now");
+  expect(run.Socket.made.length).toBe(sockets + 1);
+  await run.fail();
+  expect(run.statuses.at(-1)).toBe("waiting");
+  expect(run.questions()).toBe(2);
+  run.rws.close();
+});
+
+test("app.js: Retry while waiting tries at once and goes back to waiting after one failed try", async () => {
+  const run = waitingRun({ answer: unavailable });
+  await run.failThree();
+  const sockets = run.Socket.made.length;
+  for (let i = 1; i <= 12; i++) {
+    run.rws.retry();
+    expect(run.Socket.made.length).toBe(sockets + i);
+    await run.fail();
+    expect(run.statuses.at(-1)).toBe("waiting");
+    expect(run.questions()).toBe(1 + i);
+  }
+  run.rws.close();
+});
+
+test("app.js: only a 404 turns a waiting terminal into one that no longer exists", async () => {
+  const run = waitingRun({ answer: unavailable });
+  await run.failThree();
+  run.server.answer = { status: 404, body: { error: "Terminal not found" } };
+  run.clock.advance(30_000);
+  await run.fail();
+  expect(run.statuses.at(-1)).toBe("dead");
+  expect(run.rws.reconnectTimer).toBe(null);
+  run.rws.close();
+});
+
+test("app.js: no answer to the question and a detached session in the list: the terminal waits", async () => {
+  const run = waitingRun({ answer: "offline", catalog: detachedRow });
+  await run.failThree();
+  expect(run.statuses.at(-1)).toBe("waiting");
+  run.clock.advance(30_000);
+  await run.fail();
+  expect(run.statuses.at(-1)).toBe("waiting");
+  expect(run.questions()).toBe(2);
+  expect(run.rws.retryCount).toBe(2);
+  run.rws.close();
+});
+
+test("app.js: a server that goes away during the wait is reconnected to as usual, and asked again when it is back", async () => {
+  const run = waitingRun({ answer: unavailable });
+  await run.failThree();
+  // A proxy in front of the stopped server answers for it.
+  run.server.answer = { status: 502, body: {} };
+  run.server.catalog = { status: 502, body: {} };
+  run.clock.advance(30_000);
+  await run.fail();
+  expect(run.statuses.at(-1)).toBe("reconnecting");
+  expect(run.extras.at(-1)).toMatchObject({ attempt: 3, maxRetries: 10 });
+  run.clock.advance(30_000);
+  expect(run.statuses.at(-1)).toBe("reconnecting");
+  run.server.answer = unavailable;
+  await run.fail();
+  expect(run.statuses.at(-1)).toBe("waiting");
+  // Without an end to the outage the ten tries run out as they always did.
+  run.server.answer = { status: 502, body: {} };
+  for (let i = 0; i < 10 && run.statuses.at(-1) !== "failed"; i++) {
+    run.clock.advance(30_000);
+    await run.fail();
+  }
+  expect(run.statuses.at(-1)).toBe("failed");
+  run.rws.close();
+});
+
+test("app.js: a page that never sees session_unavailable tries ten times and asks once, as before", async () => {
+  for (const answer of [
+    { status: 503, body: { reason: "audit_unavailable" } },
+    { status: 500, body: {} },
+    { status: 200, body: { ok: true } },
+  ]) {
+    const run = waitingRun({ answer, catalog: detachedRow });
+    for (let i = 0; i < 11; i++) {
+      await run.fail();
+      run.clock.advance(30_000);
+    }
+    expect(run.statuses).toEqual([...Array(10).fill("reconnecting"), "failed"]);
+    expect(run.extras.slice(0, 10).map((extra) => [extra.attempt, extra.delay])).toEqual(
+      [1000, 2000, 4000, 8000, 16_000, 30_000, 30_000, 30_000, 30_000, 30_000].map((delay, i) => [i + 1, delay]),
+    );
+    expect(run.questions()).toBe(1);
+    run.rws.close();
+  }
+});
+
+test("app.js: while waiting the overlay says the session still runs, counts down, and offers Retry and Close", () => {
+  const { page, parts, classes, timers, tick } = loadOverlayPage();
+  const sentence = "This session is still running, but DeckTerm cannot open it right now. Trying again ";
+  page.updateOverlay("t", "waiting", { delay: 30_000 });
+  expect(classes.has("hidden")).toBe(false);
+  expect(parts[".overlay-icon"].dataset.mark).toBe("offline");
+  expect(parts[".overlay-message"].textContent).toBe(sentence + "in 30 s.");
+  expect([...parts[".overlay-actions"].innerHTML.matchAll(/data-overlay-action="([^"]+)"[^>]*>([^<]+)</g)].map((m) => [m[1], m[2]])).toEqual([
+    ["retry", "Retry"],
+    ["close", "Close"],
+  ]);
+  tick();
+  expect(parts[".overlay-message"].textContent).toBe(sentence + "in 29 s.");
+  for (let i = 0; i < 29; i++) tick();
+  expect(parts[".overlay-message"].textContent).toBe(sentence + "now.");
+  expect(timers.size).toBe(0);
+  // A try that is under way.
+  page.updateOverlay("t", "waiting", { delay: 0 });
+  expect(parts[".overlay-message"].textContent).toBe(sentence + "now.");
+  expect(timers.size).toBe(0);
+});
+
+test("app.js: a waiting terminal counts as reconnecting on its tile, its tab and the toolbar", () => {
+  const page = new Function("return ({\n" + appMethodSource("normalizeConnectionStatus") + "\n});")();
+  expect(page.normalizeConnectionStatus("waiting")).toBe("reconnecting");
+  expect(page.normalizeConnectionStatus("failed")).toBe("disconnected");
+  // The chip names no attempt: the tries are not counted.
+  const shown = nextReconnectChip(null, { status: "reconnecting", attempt: 3, maxRetries: 10 });
+  expect(nextReconnectChip(shown, { status: "waiting" })).toBe(null);
+});
+
+// The server ends a terminal nothing happened in for a long time (off unless
+// a server sets it), tells the page with {type:"idle_timeout"} and closes.
+test("app.js: a session ended for being idle stops the terminal and is never drawn as output", () => {
+  const { Rws, Socket } = loadReconnectingWebSocket(async () => new Response("{}"));
+  const seen = [];
+  const drawn = [];
+  const rws = new Rws("ws://h/ws/terminals/t1?clientId=c", "t1", {
+    onMessage: (data) => drawn.push(data),
+    onStatusChange: (status, extra) => seen.push([status, extra]),
+  });
+  rws.startHeartbeat = () => {};
+  Socket.made[0].open();
+  Socket.made[0].onmessage({ data: JSON.stringify({ type: "idle_timeout" }) });
+  Socket.made[0].closeWith(1000);
+  expect(seen.at(-1)).toEqual(["dead", { reason: "idle_timeout" }]);
+  expect(drawn).toEqual([]);
+  expect(rws.reconnectTimer).toBe(null);
+  expect(rws.reconnectNow()).toBe("none");
+  expect(Socket.made).toHaveLength(1);
+});
+
+test("the overlay of an ended session says when it was ended for being idle", () => {
+  const { page, parts } = loadOverlayPage();
+  page.updateOverlay("t", "dead", { reason: "idle_timeout" });
+  expect(parts[".overlay-message"].textContent).toBe(
+    "This session was ended because nothing happened in it for a long time.",
+  );
+  expect(parts[".overlay-actions"].innerHTML).toContain('data-overlay-action="new-terminal"');
+  page.updateOverlay("t", "dead");
+  expect(parts[".overlay-message"].textContent).toBe("Terminal no longer exists");
 });

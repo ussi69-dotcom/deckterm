@@ -237,6 +237,85 @@ test.skipIf(!TMUX_AVAILABLE)(
   },
 );
 
+/** One resize of an attached session, as the server makes it for a page. */
+function resizeAttached(fx: Fixture, pty: unknown, cols: number, rows: number) {
+  return fx.backend.resizeAttached(fx.session, cols, rows, () =>
+    (pty as Bun.Terminal).resize(cols, rows),
+  );
+}
+
+/** Asserts that two panes side by side (`-h`) or one above the other (`-v`)
+ *  share the window in halves; one cell is the line between them. */
+function expectHalves(fx: Fixture, split: "-h" | "-v", cols: number, rows: number) {
+  const panes = tmux(fx, ["list-panes", "-t", fx.session, "-F", "#{pane_width} #{pane_height}"])
+    .out.trim()
+    .split("\n")
+    .map((line) => line.split(" ").map(Number) as [number, number]);
+  expect(panes).toHaveLength(2);
+  const [along, across] = split === "-h" ? [0, 1] : [1, 0];
+  const size = [cols, rows];
+  expect(panes[0]![along]! + panes[1]![along]! + 1).toBe(size[along]!);
+  expect(Math.abs(panes[0]![along]! - panes[1]![along]!)).toBeLessThanOrEqual(1);
+  expect(panes.map((pane) => pane[across])).toEqual([size[across], size[across]]);
+}
+
+for (const split of ["-h", "-v"] as const) {
+  test.skipIf(!CAN_ATTACH)(
+    `a window split into two halves (split-window ${split}) keeps them across an attach and resizes`,
+    async () => {
+      const fx = await startPane("exec sleep 60", 30, 100);
+      tmux(fx, ["split-window", split, "-t", fx.session, "exec sleep 60"]);
+      expectHalves(fx, split, 100, 30);
+      const pty = await attachClient(fx, 36, 120);
+      expectHalves(fx, split, 120, 36);
+      await resizeAttached(fx, pty, 150, 44);
+      expectHalves(fx, split, 150, 44);
+      await resizeAttached(fx, pty, 80, 24);
+      expectHalves(fx, split, 80, 24);
+      // The plain resize before a replay.
+      await fx.backend.resize(fx.session, 90, 28);
+      expectHalves(fx, split, 90, 28);
+    },
+    15_000,
+  );
+}
+
+test.skipIf(!CAN_ATTACH)(
+  "a zoomed pane stays zoomed across resizes and has the whole window",
+  async () => {
+    const fx = await startPane("exec sleep 60", 30, 100);
+    tmux(fx, ["split-window", "-h", "-t", fx.session, "exec sleep 60"]);
+    const pty = await attachClient(fx, 30, 100);
+    tmux(fx, ["resize-pane", "-Z", "-t", fx.session]);
+    const zoomed = () =>
+      tmux(fx, ["display-message", "-p", "-t", fx.session, "#{window_zoomed_flag} #{pane_width}x#{pane_height}"]).out.trim();
+    expect(zoomed()).toBe("1 100x30");
+    await resizeAttached(fx, pty, 150, 44);
+    expect(zoomed()).toBe("1 150x44");
+    await resizeAttached(fx, pty, 80, 24);
+    expect(zoomed()).toBe("1 80x24");
+  },
+  15_000,
+);
+
+test.skipIf(!CAN_ATTACH)(
+  "the only pane of a window has the asked size after a create, an attach and each resize",
+  async () => {
+    const fx = await startPane("exec sleep 60", 30, 100);
+    const pane = (session: string) =>
+      tmux(fx, ["list-panes", "-t", session, "-F", "#{window_width}x#{window_height} #{pane_width}x#{pane_height}"]).out.trim();
+    const created = await fx.backend.createSession("size-1", "/", 97, 41, "owner", "owner@example.test");
+    expect(pane(created.sessionName)).toBe("97x41 97x41");
+    const pty = await attachClient(fx, 36, 120);
+    expect(pane(fx.session)).toBe("120x36 120x36");
+    for (const [cols, rows] of [[150, 44], [80, 24]] as const) {
+      await resizeAttached(fx, pty, cols, rows);
+      expect(pane(fx.session)).toBe(`${cols}x${rows} ${cols}x${rows}`);
+    }
+  },
+  15_000,
+);
+
 test.skipIf(!CAN_ATTACH)(
   "AlternateScroll: a touch drag over `less` sends arrow keys and less scrolls",
   async () => {

@@ -5,7 +5,7 @@
  * Structural separation (invariants I1/I2): this module DELETES from exactly
  * two tables — `terminal_events` and `terminal_sessions` — plus the
  * `brokered_session_bindings` of the ended sessions it removes (isolation
- * plan slice I6) and its own
+ * plan slice I6), their `terminal_linked_views` records and its own
  * `retention_runs` bookkeeping, and exposes no way to point the destructive
  * path at anything else. It never prunes/deletes `audit_events` (it only
  * APPENDS an allow row there via `writeAuditEvent`, I10); audit pruning does
@@ -32,6 +32,7 @@ import { writeAuditEvent } from "./foundation-state";
 const EVENTS_TABLE = "terminal_events";
 const SESSIONS_TABLE = "terminal_sessions";
 const BINDINGS_TABLE = "brokered_session_bindings";
+const LINKED_VIEWS_TABLE = "terminal_linked_views";
 const RUNS_TABLE = "retention_runs";
 
 export const RETENTION_JOB_PRUNE = "prune";
@@ -70,6 +71,7 @@ export type RetentionPruneResult = {
   authSessionsPruned: number;
   loginTransactionsPruned: number;
   endedSessionBindingsPruned: number;
+  endedSessionLinkedViewsPruned: number;
   runId: number;
 };
 
@@ -121,11 +123,11 @@ export function getLastSuccessfulRunAt(db: Database, job: string): Date | null {
 /**
  * Deletes rows matching `where` in bounded chunks, yielding the event loop
  * between chunks. `where` and its params must select on the events or
- * sessions table only (module-private call sites).
+ * bindings table only (module-private call sites).
  */
 async function deleteChunked(
   db: Database,
-  table: typeof EVENTS_TABLE | typeof SESSIONS_TABLE | typeof BINDINGS_TABLE,
+  table: typeof EVENTS_TABLE | typeof BINDINGS_TABLE,
   where: string,
   params: (string | number)[],
   chunkSize: number,
@@ -139,6 +141,44 @@ async function deleteChunked(
     const changes = db.query("SELECT changes() AS n").get() as { n: number };
     total += Number(changes.n);
     if (Number(changes.n) < chunkSize) break;
+    await yieldEventLoop();
+  }
+  return total;
+}
+
+/**
+ * Deletes the session rows matching `where` in bounded chunks, each chunk in
+ * one transaction with the linked-view records of exactly its rows: a record
+ * never outlives its row, and a row that stays keeps its record.
+ */
+async function deleteSessionsChunked(
+  db: Database,
+  where: string,
+  params: (string | number)[],
+  chunkSize: number,
+): Promise<{ sessions: number; linkedViews: number }> {
+  const total = { sessions: 0, linkedViews: 0 };
+  const deleteChunk = db.transaction((): number => {
+    const rows = db
+      .query(`SELECT id FROM ${SESSIONS_TABLE} WHERE ${where} LIMIT ?`)
+      .all(...params, chunkSize) as Array<{ id: string }>;
+    const ids = JSON.stringify(rows.map((row) => row.id));
+    total.linkedViews += db
+      .query(
+        `DELETE FROM ${LINKED_VIEWS_TABLE}
+         WHERE terminal_id IN (SELECT value FROM json_each(?))`,
+      )
+      .run(ids).changes;
+    db.query(
+      `DELETE FROM ${SESSIONS_TABLE}
+       WHERE id IN (SELECT value FROM json_each(?))`,
+    ).run(ids);
+    return rows.length;
+  });
+  for (;;) {
+    const deleted = deleteChunk.immediate();
+    total.sessions += deleted;
+    if (deleted < chunkSize) break;
     await yieldEventLoop();
   }
   return total;
@@ -224,9 +264,11 @@ export async function runRetentionPrune(
       [sessionCutoff, ...liveSessions.params],
       chunkSize,
     );
-    const endedSessionsPruned = await deleteChunked(
+    const {
+      sessions: endedSessionsPruned,
+      linkedViews: endedSessionLinkedViewsPruned,
+    } = await deleteSessionsChunked(
       db,
-      SESSIONS_TABLE,
       endedSessionWhere,
       [sessionCutoff, ...liveSessions.params],
       chunkSize,
@@ -244,6 +286,7 @@ export async function runRetentionPrune(
       authSessionsPruned,
       loginTransactionsPruned,
       endedSessionBindingsPruned,
+      endedSessionLinkedViewsPruned,
       eventCutoff,
       sessionCutoff,
       stateEventCutoff,
@@ -277,6 +320,7 @@ export async function runRetentionPrune(
       authSessionsPruned,
       loginTransactionsPruned,
       endedSessionBindingsPruned,
+      endedSessionLinkedViewsPruned,
       runId,
     };
   } catch (err) {

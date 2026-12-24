@@ -13,9 +13,11 @@ import {
 } from "./terminal-env";
 import {
   parseTmuxWindowSize,
-  planTmuxResize,
+  resizeTmuxInOrder,
   syncTmuxSessionClients,
+  TMUX_CLIENT_SIZES_FORMAT,
   tmuxClientsHaveSize,
+  TmuxResizeRefusedError,
 } from "../tmux-client-size";
 import {
   buildTmuxSessionName,
@@ -594,7 +596,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
     try {
       await this.hideStatusBar(sessionName);
       await this.ensureServerOptions();
-      await this.resize(sessionName, cols, rows);
+      await this.resizeSession(sessionName, cols, rows);
       pipe = await this.ensurePipeCapture(sessionName);
     } catch (err) {
       // The caller records nothing for a create that failed, so a session
@@ -629,7 +631,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
     options: TerminalBackendAttachOptions,
   ): Promise<TerminalBackendAttachResult> {
     await this.hideStatusBar(sessionName);
-    await this.resize(sessionName, options.cols, options.rows);
+    await this.resizeSession(sessionName, options.cols, options.rows);
     const { pipePath, pipeOffset } = await this.ensurePipeCapture(sessionName);
 
     const spawnCwd = await resolveAttachSpawnCwd([
@@ -651,7 +653,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
       onExit: options.onExit,
     } as any);
 
-    await this.resize(sessionName, options.cols, options.rows, {
+    await this.resizeSession(sessionName, options.cols, options.rows, {
       waitForClient: options.waitForClient,
     });
 
@@ -679,13 +681,27 @@ export class TmuxTerminalBackend implements TerminalBackend {
     return res.code === 0 ? res.stdout : null;
   }
 
+  /** Throws TmuxResizeRefusedError when tmux did not take the size. */
   async resize(
     sessionName: string,
     cols: number,
     rows: number,
     options: { waitForClient?: boolean } = {},
   ): Promise<void> {
-    await this.resizeWindowAndPane(sessionName, cols, rows);
+    const code = await this.resizeSession(sessionName, cols, rows, options);
+    if (code !== 0) throw new TmuxResizeRefusedError(code);
+  }
+
+  // Sizes the window and every client attached to it; answers the
+  // exit code of the window's resize. A create or an attach goes on whatever
+  // it is: when the session is not there, the attach client itself ends.
+  private async resizeSession(
+    sessionName: string,
+    cols: number,
+    rows: number,
+    options: { waitForClient?: boolean } = {},
+  ): Promise<number | null> {
+    const code = await this.resizeWindow(sessionName, cols, rows);
 
     await syncTmuxSessionClients(sessionName, cols, rows, {
       waitForClient: options.waitForClient,
@@ -693,6 +709,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
       timeoutMs: this.queryTimeoutMs,
       env: this.shellEnv,
     });
+    return code;
   }
 
   // Resize for a live attach client without tmux ever seeing a window
@@ -700,33 +717,28 @@ export class TmuxTerminalBackend implements TerminalBackend {
   // size, which wraps into the browser's scrollback when the xterm has
   // already shrunk — bug R1). Order: grow the window where it grows, resize
   // the client PTY and wait until tmux has taken the new client size, then
-  // set the window to the final size. Callers serialize per terminal.
+  // set the window to the final size (resizeTmuxInOrder). Callers serialize per
+  // terminal. Throws TmuxResizeRefusedError when tmux did not take the size.
   async resizeAttached(
     sessionName: string,
     cols: number,
     rows: number,
     resizeClient: () => void,
   ): Promise<void> {
-    const plan = planTmuxResize(await this.readWindowSize(sessionName), {
-      cols,
-      rows,
-    });
-    if (plan.growFirst) {
-      await this.resizeWindowAndPane(
-        sessionName,
-        plan.growFirst.cols,
-        plan.growFirst.rows,
-      );
-    }
-    resizeClient();
-    await syncTmuxSessionClients(sessionName, cols, rows, {
-      socketPath: this.socketPath,
-    });
-    await this.waitForClientSize(sessionName, cols, rows);
-    await this.resizeWindowAndPane(
-      sessionName,
-      plan.final.cols,
-      plan.final.rows,
+    await resizeTmuxInOrder(
+      {
+        readWindowSize: () => this.readWindowSize(sessionName),
+        resizeWindow: (size) =>
+          this.resizeWindow(sessionName, size.cols, size.rows),
+        resizeClient,
+        waitForClient: async () => {
+          await syncTmuxSessionClients(sessionName, cols, rows, {
+            socketPath: this.socketPath,
+          });
+          await this.waitForClientSize(sessionName, cols, rows);
+        },
+      },
+      { cols, rows },
     );
   }
 
@@ -760,7 +772,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
         [
           "list-clients",
           "-F",
-          "#{client_tty}\t#{client_width}\t#{client_height}\t#{session_name}",
+          TMUX_CLIENT_SIZES_FORMAT,
         ],
         { stdout: "pipe", stderr: "pipe" },
       );
@@ -771,19 +783,22 @@ export class TmuxTerminalBackend implements TerminalBackend {
     }
   }
 
-  private async resizeWindowAndPane(
+  /**
+   * Sizes the window and answers the exit code. The panes are left to tmux: a
+   * single pane always fills its window, and a split keeps its layout. Sizing
+   * the active pane as well (resize-pane) would squeeze the other panes of a
+   * split window and end a pane's zoom.
+   */
+  private async resizeWindow(
     sessionName: string,
     cols: number,
     rows: number,
-  ): Promise<void> {
-    await this.queryTmux(
+  ): Promise<number | null> {
+    const { code } = await this.queryTmux(
       ["resize-window", "-t", sessionName, "-x", String(cols), "-y", String(rows)],
       "resize-window",
     );
-    await this.queryTmux(
-      ["resize-pane", "-t", sessionName, "-x", String(cols), "-y", String(rows)],
-      "resize-pane",
-    );
+    return code;
   }
 
   /**

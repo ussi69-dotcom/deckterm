@@ -116,6 +116,8 @@ interface Harness {
   child: Bun.Subprocess;
   /** stdout+stderr of every server process this harness started. */
   output: string[];
+  /** The program the server is started from. */
+  entry: string;
 }
 
 function drain(
@@ -160,7 +162,7 @@ function spawnServer(h: Omit<Harness, "child">): Bun.Subprocess {
     CF_ACCESS_AUD: "",
   };
   const child = Bun.spawn(
-    [process.execPath, "--no-env-file", "run", "backend/index.ts"],
+    [process.execPath, "--no-env-file", "run", h.entry],
     { cwd: REPO_ROOT, env, stdout: "pipe", stderr: "pipe" },
   );
   childProcesses.add(child);
@@ -186,7 +188,16 @@ async function waitForHealth(h: Omit<Harness, "child">): Promise<void> {
   );
 }
 
-async function startHarness(): Promise<Harness> {
+// Starts the server with short limits for the stop of a session, so that a
+// tmux server that does not answer costs a test less than a second.
+const QUICK_STOP_ENTRY = [
+  `import * as server from ${JSON.stringify(join(REPO_ROOT, "backend", "server.ts"))};`,
+  "server.setSessionEndSeamsForTests?.({ limits: { sharedStopMs: 400, livenessMs: 400 } });",
+  "await server.startWebServer(process.env.HOST, Number(process.env.PORT));",
+  "",
+].join("\n");
+
+async function startHarness({ quickStop = false } = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "dtlc-"));
   runRoots.push(root);
   const port = await getFreePort();
@@ -201,7 +212,9 @@ async function startHarness(): Promise<Harness> {
     namespace,
     socket: join(stateDir, "tmux", `deckterm_${namespace}.sock`),
     output: [] as string[],
+    entry: quickStop ? join(root, "server-entry.ts") : "backend/index.ts",
   };
+  if (quickStop) await Bun.write(base.entry, QUICK_STOP_ENTRY);
   expect(base.socket.length).toBeLessThan(100);
   await mkdir(base.workRoot, { recursive: true });
   await mkdir(base.home, { recursive: true });
@@ -554,6 +567,53 @@ test.skipIf(!TMUX_AVAILABLE)(
 );
 
 test.skipIf(!TMUX_AVAILABLE)(
+  "a resize moves the window and the attach client of the shared tmux server; one it refuses is answered and logged as a failure",
+  async () => {
+    const h = await startHarness();
+    const id = await createTerminal(h);
+    const name = sessionName(h, id);
+    const resize = (cols: number, rows: number) =>
+      fetch(`http://127.0.0.1:${h.port}/api/terminals/${id}/resize`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cols, rows }),
+      });
+    const sizes = async () =>
+      (
+        await tmux(h, [
+          "list-clients",
+          "-F",
+          "#{window_width}x#{window_height} #{client_width}x#{client_height}",
+        ])
+      ).out;
+    for (const [cols, rows] of [[140, 45], [70, 20]] as const) {
+      const res = await resize(cols, rows);
+      expect(res.status).toBe(200);
+      expect((await res.json()) as unknown).toEqual({ ok: true, cols, rows });
+      expect(await sizes()).toBe(`${cols}x${rows} ${cols}x${rows}`);
+    }
+    const { ws } = await attachWs(h, id);
+    ws.send(JSON.stringify({ type: "resize", cols: 91, rows: 31 }));
+    await waitFor(async () => (await sizes()) === "91x31 91x31", "the socket's resize");
+    ws.close();
+
+    // The session under another name: tmux has none by the terminal's own.
+    expect((await tmux(h, ["rename-session", "-t", `=${name}`, "elsewhere"])).code).toBe(0);
+    const refused = await resize(100, 30);
+    expect(refused.status).toBe(502);
+    expect(((await refused.json()) as { ok?: boolean }).ok).toBeUndefined();
+    await waitFor(
+      () => h.output.join("").includes(`[terminal] resize failed for ${id}: `),
+      "the failure's log line",
+    );
+    expect((await tmux(h, ["rename-session", "-t", "=elsewhere", name])).code).toBe(0);
+    expect((await resize(100, 30)).status).toBe(200);
+    expect(await sizes()).toBe("100x30 100x30");
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
   "a linked view cannot be re-attached by id, so its attach exit still ends only the view",
   async () => {
     const h = await startHarness();
@@ -621,6 +681,57 @@ test.skipIf(!TMUX_AVAILABLE || RUNNING_AS_ROOT)(
       (await listTerminals(h)).find((terminal) => terminal.id === id)?.status,
     ).toBe("active");
     expect(await panePidOf(h, id)).toBe(panePid);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE || RUNNING_AS_ROOT)(
+  "opening a terminal while the tmux server cannot be reached answers 503 session_unavailable, and the same pane attaches once it can",
+  async () => {
+    let h = await startHarness();
+    const id = await createTerminal(h);
+    const panePid = await panePidOf(h, id);
+    await stopServer(h);
+    const sentence =
+      "This session is still running, but DeckTerm cannot open it right now.";
+    const socketUrl = () => `http://127.0.0.1:${h.port}/ws/terminals/${id}`;
+
+    // The tmux server keeps running; connect() now fails with EACCES.
+    await chmod(h.socket, 0o000);
+    try {
+      h = await restartServer(h);
+      const refused = await fetch(socketUrl(), {
+        headers: { connection: "Upgrade", upgrade: "websocket" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      expect([refused.status, await refused.text()]).toEqual([503, sentence]);
+      // The page asks why its socket was refused.
+      const asked = await fetch(socketUrl(), {
+        method: "POST",
+        signal: AbortSignal.timeout(10_000),
+      });
+      expect([asked.status, (await asked.json()) as unknown]).toEqual([
+        503,
+        {
+          error: "Session not available",
+          reason: "session_unavailable",
+          message: sentence,
+        },
+      ]);
+      expect(dbStatus(h, id)).toBe("active");
+      // Both asks together: one line about this session.
+      expect(
+        h.output.join("").split("not restoring it now, row stays active"),
+      ).toHaveLength(2);
+    } finally {
+      await chmod(h.socket, 0o700);
+    }
+
+    const again = await attachWs(h, id);
+    await pingPong(again);
+    expect(await panePidOf(h, id)).toBe(panePid);
+    expect(dbStatus(h, id)).toBe("active");
+    again.ws.close();
   },
   60_000,
 );
@@ -929,6 +1040,194 @@ test.skipIf(!TMUX_AVAILABLE)(
       agentName: "claude",
       agentTitle: "Fix the login bug",
     });
+  },
+  60_000,
+);
+
+// Ending a session: it is recorded as ended only once tmux proved it gone.
+
+const STOP_FAILED_SENTENCE =
+  "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.";
+
+async function endTerminal(
+  h: Harness,
+  id: string,
+): Promise<{ status: number; body: unknown }> {
+  const res = await fetch(`http://127.0.0.1:${h.port}/api/terminals/${id}`, {
+    method: "DELETE",
+    signal: AbortSignal.timeout(8_000),
+  });
+  return { status: res.status, body: (await res.json()) as unknown };
+}
+
+const stopFailed = (detail: string) => ({
+  status: 503,
+  body: {
+    error: "Session not ended",
+    reason: "session_stop_failed",
+    message: STOP_FAILED_SENTENCE,
+    detail,
+  },
+});
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "DELETE while the tmux server does not answer: 503 session_stop_failed, the row stays active and the terminal stays open",
+  async () => {
+    const h = await startHarness({ quickStop: true });
+    const id = await createTerminal(h);
+    const ws = await attachWs(h, id);
+    await attachClientPid(h, id);
+    const tmuxPid = Number((await tmux(h, ["display-message", "-p", "#{pid}"])).out);
+    expect(tmuxPid).toBeGreaterThan(0);
+
+    process.kill(tmuxPid, "SIGSTOP");
+    try {
+      expect(await endTerminal(h, id)).toEqual(stopFailed("no_answer"));
+      expect(dbStatus(h, id)).toBe("active");
+      expect(ws.isClosed()).toBe(false);
+      expect(receivedExitFrame(ws)).toBe(false);
+      await pingPong(ws);
+      expect(h.output.join("")).toContain(`[sessions] could not end ${id} (no_answer)`);
+    } finally {
+      process.kill(tmuxPid, "SIGCONT");
+    }
+
+    // tmux may still read the stop it was sent while it was frozen; if it
+    // does, the session is over before the second DELETE.
+    const again = await endTerminal(h, id);
+    expect([200, 404]).toContain(again.status);
+    await waitFor(() => dbStatus(h, id) === "ended", "the row to end");
+    expect(await tmuxHasSession(h, id)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE || RUNNING_AS_ROOT)(
+  "DELETE while the tmux server cannot be reached changes nothing, and a second DELETE ends the session once it can",
+  async () => {
+    const h = await startHarness();
+    const id = await createTerminal(h);
+    const panePid = await panePidOf(h, id);
+    const ws = await attachWs(h, id);
+    await attachClientPid(h, id);
+
+    await chmod(h.socket, 0o000);
+    try {
+      expect(await endTerminal(h, id)).toEqual(stopFailed("unknown"));
+    } finally {
+      await chmod(h.socket, 0o700);
+    }
+    expect(dbStatus(h, id)).toBe("active");
+    expect(await panePidOf(h, id)).toBe(panePid);
+    expect(ws.isClosed()).toBe(false);
+    await expectShellRoundTrip(ws);
+    expect(await attachClientPids(h, id)).toHaveLength(1);
+
+    expect(await endTerminal(h, id)).toEqual({ status: 200, body: { ok: true } });
+    expect(dbStatus(h, id)).toBe("ended");
+    expect(await tmuxHasSession(h, id)).toBe(false);
+    await waitFor(ws.isClosed, "the server to close the socket");
+    // It has ended: a further DELETE finds nothing.
+    expect((await endTerminal(h, id)).status).toBe(404);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE || RUNNING_AS_ROOT)(
+  "DELETE ends an active session that has no terminal in the server, on the same proof",
+  async () => {
+    let h = await startHarness();
+    const id = await createTerminal(h);
+    await stopServer(h);
+    // Started while the tmux server cannot be reached: the row stays active
+    // and nothing is attached to its session.
+    await chmod(h.socket, 0o000);
+    try {
+      h = await restartServer(h);
+      expect(await endTerminal(h, id)).toEqual(stopFailed("unknown"));
+      expect(dbStatus(h, id)).toBe("active");
+    } finally {
+      await chmod(h.socket, 0o700);
+    }
+    expect(await tmuxHasSession(h, id)).toBe(true);
+
+    expect(await endTerminal(h, id)).toEqual({ status: 200, body: { ok: true } });
+    expect(dbStatus(h, id)).toBe("ended");
+    expect(await tmuxHasSession(h, id)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a terminal and its linked view closed at the same moment leave no session behind",
+  async () => {
+    const h = await startHarness();
+    // Another terminal keeps the tmux server running.
+    await createTerminal(h);
+    const source = await createTerminal(h);
+    const res = await fetch(
+      `http://127.0.0.1:${h.port}/api/terminals/${source}/linked-view`,
+      { method: "POST" },
+    );
+    expect(res.status).toBe(200);
+    const view = ((await res.json()) as { id: string }).id;
+
+    const answers = await Promise.all([endTerminal(h, source), endTerminal(h, view)]);
+    // Whichever goes first leaves the session to the other one and says so.
+    expect(answers.map((a) => a.status)).toEqual([200, 200]);
+    expect(answers.map((a) => a.body)).toContainEqual({ ok: true, sessionKept: true });
+    expect(answers.map((a) => a.body)).toContainEqual({ ok: true });
+    expect(dbStatus(h, source)).toBe("ended");
+    expect(dbStatus(h, view)).toBe("ended");
+    expect(await tmuxHasSession(h, source)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a terminal whose session stays open in another view and whose row cannot be written: 503 end_not_recorded says that nothing was stopped, and both terminals stay",
+  async () => {
+    const h = await startHarness();
+    const source = await createTerminal(h);
+    const res = await fetch(
+      `http://127.0.0.1:${h.port}/api/terminals/${source}/linked-view`,
+      { method: "POST" },
+    );
+    expect(res.status).toBe(200);
+    const view = ((await res.json()) as { id: string }).id;
+    const db = new Database(join(h.stateDir, "deckterm.db"));
+    try {
+      db.exec(
+        `CREATE TRIGGER no_end_in_this_test BEFORE UPDATE OF status ON terminal_sessions
+         WHEN NEW.id = '${source}' AND NEW.status = 'ended'
+         BEGIN SELECT RAISE(ABORT, 'not now'); END`,
+      );
+      expect(await endTerminal(h, source)).toEqual({
+        status: 503,
+        body: {
+          error: "Session end not recorded",
+          reason: "end_not_recorded",
+          message:
+            "This terminal's end could not be recorded. Its session is still open in another view. Try again.",
+        },
+      });
+      expect(await tmuxHasSession(h, source)).toBe(true);
+      expect(await attachClientPids(h, source)).toHaveLength(2);
+      const listed = await listTerminals(h);
+      for (const id of [source, view]) {
+        expect([id, dbStatus(h, id)]).toEqual([id, "active"]);
+        expect(listed.find((terminal) => terminal.id === id)?.status).toBe("active");
+      }
+      db.exec("DROP TRIGGER no_end_in_this_test");
+    } finally {
+      db.close();
+    }
+    expect(await endTerminal(h, source)).toEqual({
+      status: 200,
+      body: { ok: true, sessionKept: true },
+    });
+    expect(dbStatus(h, source)).toBe("ended");
+    expect(await tmuxHasSession(h, source)).toBe(true);
   },
   60_000,
 );

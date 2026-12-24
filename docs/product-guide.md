@@ -64,6 +64,7 @@ The current product is shaped by four influences:
 - Restore without overwriting a replacement file; conflicts keep both versions available
 - Upload onto a name that is taken: keep both (a free name such as "notes (1).txt") or replace with the old file moved to Trash; nothing is overwritten without asking
 - Save onto a file that changed on disk: compare both versions side by side, then keep yours (the disk version goes to Trash), use the disk version, or save yours as a new file
+- Unsaved editor text is not dropped without a question: closing the editor, opening another file in the editor window, and leaving or reloading the page ask first; text typed while a save runs stays marked as unsaved until it is saved too
 - Undo a replace across files: earlier versions are kept in Trash for 7 days; a file changed again since is left alone with a reason
 - Trash belongs to the original user and granted root. Items become eligible for cleanup after 30 days; a later delete processes a bounded batch. Permanent deletion remains explicit in Trash
 - New File refuses to overwrite an existing filename
@@ -206,10 +207,15 @@ Core endpoints currently present:
 - `GET /api/stats`
 - `POST /api/terminals`
 - `POST /api/terminals/:id/linked-view`
-- `GET /api/terminals`
-- `DELETE /api/terminals/:id`
-- `POST /api/terminals/:id/resize`
-- `WS /ws/terminals/:id`
+- `GET /api/terminals` (a session whose automatic end failed and is tried again has `endFailed: true`)
+- `DELETE /api/terminals/:id` (ends a session, also one that no terminal in the server is attached to; may take up to 55 seconds)
+  - 200 `{"ok":true}`: the session has ended; with `"sessionKept":true` only this terminal has, because another view uses the session
+  - 503 `session_stop_failed`: the stop is not proven and nothing changed; `detail` is `no_answer`, `still_running`, `unknown`, `account_unavailable`, `process_remains` or `revocation_unproven`
+  - 503 `end_not_recorded`: the end could not be written down; ask again
+  - 404: the session has ended or was never recorded
+- `POST /api/terminals/:id/close-later` (schedules the end of a closed tab's session and answers `terminationScheduledAt`, which is null with `preservedByOtherClient` when another page has the terminal open) and `DELETE /api/terminals/:id/close-later` (cancels it); 404 when the session has ended or was never recorded
+- `POST /api/terminals/:id/resize` (answers 502 `Resize failed` when the server could not confirm that the terminal took the new size; the log then has a line `[terminal] resize failed for <id>`)
+- `WS /ws/terminals/:id` (503 when the session is running but cannot be opened right now, 404 when it has ended or was never recorded)
 
 ### File APIs
 

@@ -61,6 +61,8 @@ let brokerSpeaksProtocol3 = true;
 // Pane-info requests the test holds until it releases them.
 const heldInfo: Array<() => void> = [];
 let holdInfoFor: string | null = null;
+// Sessions whose own tmux server refuses to resize the window.
+const resizeRefused = new Set<string>();
 // Per session: the PTY the server handed to the attach client (round 2: a
 // write to it echoes back as live output, as a browser-attached pane prints).
 const ptys = new Map<string, { write(data: string): unknown }>();
@@ -150,6 +152,8 @@ mock.module("./services/broker-client", () => ({
       answer = pane.command;
     } else if (pane && args[0] === "capture-pane" && args.includes("-S")) {
       answer = pane.capture;
+    } else if (args[0] === "resize-window" && resizeRefused.has(opts.session)) {
+      answer = { code: 1, stdout: "" };
     }
     if (answer === "throw") throw new Error("broker timed out");
     if (
@@ -342,6 +346,8 @@ beforeAll(async () => {
     "getSessionInfo",
     "capture",
     "captureVisible",
+    "resize",
+    "resizeAttached",
     "attach",
     "listSessions",
     "sessionExists",
@@ -648,6 +654,114 @@ describe("runtime sync of a brokered terminal", () => {
 // Round 2 of the slice: the operator's read. Every answer of a brokered pane
 // is the person's claim; the server neither trusts it nor buffers it whole,
 // and asks far less often.
+describe("the size of a brokered terminal", () => {
+  async function post(who: Opened, action: string, body: unknown = {}) {
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/terminals/${who.id}/${action}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": await signJwt(who.sub),
+        },
+        body: JSON.stringify(body),
+      }),
+    );
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  }
+
+  /** The session's resizes from now on, of the window and of the attach
+   *  client's PTY, in the order they happen. */
+  function resizeSteps(id: string): () => string[] {
+    const name = sessionName(id);
+    const from = execCalls.length;
+    const pty = ptys.get(name) as unknown as Bun.Terminal;
+    spyOn(pty, "resize").mockImplementation((cols: number, rows: number) => {
+      execCalls.push({
+        uid: 0,
+        session: name,
+        profileArgs: ["client", "", "", "", String(cols), "", String(rows)],
+        at: Date.now(),
+        limits: undefined,
+      });
+    });
+    return () =>
+      execCalls
+        .slice(from)
+        .filter((call) => call.session === name && /^(client|resize-window)$/.test(call.profileArgs[0]))
+        .map((call) => `${call.profileArgs[0]} ${call.profileArgs[4]}x${call.profileArgs[6]}`);
+  }
+
+  test("a resize goes to the person's own tmux server: the window first when it grows, the attach client first when it shrinks", async () => {
+    // The person's own window is 120 x 30.
+    const rita = await openSession("rita", 64018, paneAnswer(workDir, "bash", "$ \n"));
+    let steps = resizeSteps(rita.id);
+    expect(await post(rita, "resize", { cols: 150, rows: 40 })).toEqual({
+      status: 200,
+      body: { ok: true, cols: 150, rows: 40 },
+    });
+    expect(steps()).toEqual(["resize-window 150x40", "client 150x40", "resize-window 150x40"]);
+
+    steps = resizeSteps(rita.id);
+    expect((await post(rita, "resize", { cols: 80, rows: 24 })).status).toBe(200);
+    expect(steps()).toEqual(["client 80x24", "resize-window 80x24"]);
+    expect(sharedAsked(rita.id)).toEqual([]);
+  }, 15_000);
+
+  test("a resize the person's own tmux server refuses is answered and logged as a failure", async () => {
+    const saul = await openSession("saul", 64019, paneAnswer(workDir, "bash", "$ \n"));
+    resizeRefused.add(sessionName(saul.id));
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const refused = await post(saul, "resize", { cols: 90, rows: 25 });
+      expect(refused.status).toBe(502);
+      expect(refused.body).toEqual({
+        error: "Resize failed",
+        message: "The server could not confirm that the terminal took the new size.",
+      });
+      expect(errors.mock.calls.map((call) => String(call[0]))).toEqual([
+        expect.stringContaining(`[terminal] resize failed for ${saul.id}: `),
+      ]);
+    } finally {
+      errors.mockRestore();
+    }
+    // The next one that tmux takes is answered as usual.
+    resizeRefused.delete(sessionName(saul.id));
+    expect((await post(saul, "resize", { cols: 91, rows: 26 })).status).toBe(200);
+  }, 15_000);
+
+  test("a linked view starts at the size of the source's window in the person's own tmux server, in the folder the server checked", async () => {
+    const elsewhere = join(workDir, "tess-elsewhere");
+    const tess = await openSession("tess", 64020, paneAnswer(workDir, "bash", "$ \n"));
+    // The window has another size than the source was opened with.
+    const pane = {
+      ...paneAnswer(workDir, "bash", "$ \n"),
+      info: { code: 0, stdout: `97\t41\t${PANE_PID}\t${elsewhere}\n` },
+    };
+    panes.set(sessionName(tess.id), pane);
+    const attached = () =>
+      execCalls
+        .filter((call) => call.session === sessionName(tess.id) && call.profileArgs[0] === "resize-window")
+        .map((call) => `${call.profileArgs[4]}x${call.profileArgs[6]}`);
+    const view = await post(tess, "linked-view");
+    expect(view.status).toBe(200);
+    expect(view.body).toMatchObject({ cols: 97, rows: 41, cwd: workDir });
+    expect(attached().at(-1)).toBe("97x41");
+
+    // A size no screen has is a claim like any other: held to the limits.
+    panes.set(sessionName(tess.id), {
+      ...pane,
+      info: { code: 0, stdout: `9999999\t41\t${PANE_PID}\t${elsewhere}\n` },
+    });
+    expect((await post(tess, "linked-view")).body).toMatchObject({ cols: 1000, rows: 41 });
+
+    // No usable answer: the size the source was last given.
+    expect((await post(tess, "resize", { cols: 88, rows: 22 })).status).toBe(200);
+    panes.set(sessionName(tess.id), { ...pane, info: { code: 1, stdout: "" } });
+    expect((await post(tess, "linked-view")).body).toMatchObject({ cols: 88, rows: 22 });
+    expect(sharedAsked(tess.id)).toEqual([]);
+  }, 15_000);
+});
+
 describe("round 2: a brokered pane's answers are claims", () => {
   test("the terminal list runs no git as the service account for a brokered terminal, live or only recorded", async () => {
     const repo = join(workDir, "hank-repo");

@@ -6,6 +6,7 @@ import {
   cancelTerminalSessionTermination,
   getFoundationUserById,
   getTerminalSession,
+  listSessionIdsDueToClose,
   grantScopedCapability,
   hasScopedGrant,
   initializeFoundationState,
@@ -438,4 +439,28 @@ test("foundation C1 ignores the legacy anonymous user when deciding bootstrap co
     ),
   ).toBe(true);
   state.db.close();
+});
+
+test("the sessions due to close are the active ones whose deadline has passed, the longest overdue first", async () => {
+  const stateDir = await createTempDir(".deckterm-c1-due-state-");
+  const projectRoot = await createTempDir(".deckterm-c1-due-root-");
+  const { db } = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [projectRoot],
+    env: {},
+  });
+  const at = (time: string) => new Date(`2026-05-13T${time}Z`);
+  for (const id of ["none", "later", "due", "overdue", "exact", "ended"]) {
+    recordTerminalSession(db, { id, cwd: projectRoot, status: "active" });
+  }
+  scheduleTerminalSessionTermination(db, "later", at("10:15:01"));
+  scheduleTerminalSessionTermination(db, "due", at("10:14:00"));
+  scheduleTerminalSessionTermination(db, "overdue", at("09:00:00"));
+  scheduleTerminalSessionTermination(db, "exact", at("10:15:00"));
+  scheduleTerminalSessionTermination(db, "ended", at("09:00:00"));
+  markTerminalSessionEnded(db, "ended");
+  expect(listSessionIdsDueToClose(db, at("10:15:00"))).toEqual(["overdue", "due", "exact"]);
+  cancelTerminalSessionTermination(db, "due");
+  expect(listSessionIdsDueToClose(db, at("10:15:00"))).toEqual(["overdue", "exact"]);
+  db.close();
 });

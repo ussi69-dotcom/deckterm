@@ -273,6 +273,15 @@ test("the version must match the tag, the commit must exist and carry a licence"
   ).rejects.toThrow("the commit has no LICENSE");
 }, 30_000);
 
+test("a version that has the form of a checkout's release id refuses the build and writes nothing", async () => {
+  const { repo, commit } = makeRepo((dir) => put(dir, "package.json", PACKAGE_JSON.replace("2.1.0-rc.1", "2.0.0-20261224") + "\n"));
+  const out = join(scratch(), "dist");
+  await expect(buildRelease({ repo, commit, outDir: out, expectVersion: "2.0.0-20261224", install: fakeInstall })).rejects.toThrow(
+    "Release build refused: package.json version \"2.0.0-20261224\" has the form of a git checkout's release id: a version that ends in a dash and 7 to 40 hex digits is kept for installs made from a checkout, which an upgrade never orders as older or newer",
+  );
+  expect(existsSync(out) ? readdirSync(out) : []).toEqual([]);
+}, 30_000);
+
 test("an output folder that already holds a release is refused", async () => {
   const { repo, commit } = makeRepo();
   const out = join(scratch(), "dist");

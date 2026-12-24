@@ -51,6 +51,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { MANIFEST_NAME, buildManifestText, listTree, manifestPathProblem, sha256Of, verifyTree } from "./release-manifest";
+import { CHECKOUT_FORM_REFUSAL, isCheckoutReleaseId } from "./release-version";
 
 // Semantic Versioning, as scripts/check-release-metadata.ts reads it.
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -345,6 +346,7 @@ export async function buildRelease(options: BuildOptions): Promise<BuildResult> 
   if (typeof version !== "string" || !VERSION_PATTERN.test(version)) {
     refuse("package.json of " + commit + " has no version like 1.2.3 or 1.0.0-rc.1");
   }
+  if (isCheckoutReleaseId(version)) refuse("package.json version " + JSON.stringify(version) + " " + CHECKOUT_FORM_REFUSAL);
   if (options.expectVersion !== undefined && options.expectVersion !== version) {
     refuse("package.json says version " + version + ", but the release is for " + JSON.stringify(options.expectVersion));
   }

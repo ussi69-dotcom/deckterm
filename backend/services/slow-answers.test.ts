@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { BROKER_KILL_TIMEOUT_MS } from "./broker-client";
 import { OIDC_REQUEST_TIMEOUT_MS } from "./oidc-client";
 import { GIT_STATE_FOLDER_CALL_MS } from "../git-readonly";
+import { SESSION_STOP_LIMITS } from "./session-stop";
 import {
   BUN_IDLE_TIMEOUT_SECONDS,
   COPIED_TIMEOUTS_MS,
@@ -28,13 +29,14 @@ test("each listed route gets its own bound plus the margin", () => {
   // (three calls of 2 s).
   expect(slowAnswerSeconds("GET /api/git/status")).toBe(41);
   expect(slowAnswerSeconds("GET /api/git/diff")).toBe(61);
-  expect(slowAnswerSeconds("GET /api/git/log")).toBe(41);
+  expect(slowAnswerSeconds("GET /api/git/log")).toBe(51);
   for (const route of ["branches", "show", "commit-files", "stash"])
     expect(slowAnswerSeconds(`GET /api/git/${route}`)).toBe(21);
   expect(slowAnswerSeconds("GET /api/files/content")).toBe(65);
   expect(slowAnswerSeconds("GET /api/files/download")).toBe(35);
   expect(slowAnswerSeconds("GET /api/browse")).toBe(35);
-  expect(slowAnswerSeconds("DELETE /api/terminals/:id")).toBe(20);
+  // One end of the same session ahead of it, then its own.
+  expect(slowAnswerSeconds("DELETE /api/terminals/:id")).toBe(55);
   expect(slowAnswerSeconds("DELETE /api/os-mappings/:userId")).toBe(150);
 });
 
@@ -83,6 +85,8 @@ test("the copied timeouts still equal their sources", () => {
   expect(COPIED_TIMEOUTS_MS.BROKER_KILL_TIMEOUT_MS).toBe(BROKER_KILL_TIMEOUT_MS);
   expect(COPIED_TIMEOUTS_MS.OIDC_REQUEST_TIMEOUT_MS).toBe(OIDC_REQUEST_TIMEOUT_MS);
   expect(COPIED_TIMEOUTS_MS.GIT_STATE_FOLDER_CALL_MS).toBe(GIT_STATE_FOLDER_CALL_MS);
+  expect(COPIED_TIMEOUTS_MS.SESSION_STOP_HELPER_MS).toBe(SESSION_STOP_LIMITS.helperStopMs);
+  expect(COPIED_TIMEOUTS_MS.SESSION_LIVENESS_MS).toBe(SESSION_STOP_LIMITS.livenessMs);
   // brokerExec's default is a parameter default, not a named constant.
   const source = readFileSync(join(import.meta.dir, "broker-client.ts"), "utf8");
   expect(source).toContain(`  timeoutMs = ${COPIED_TIMEOUTS_MS.BROKER_EXEC_DEFAULT_MS.toLocaleString("en-US").replace(",", "_")},`);

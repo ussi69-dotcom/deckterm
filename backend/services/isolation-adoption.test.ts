@@ -189,6 +189,27 @@ describe("the table of design 5.4, one case per line", () => {
     }
   });
 
+  test("account gone or changed while the group lookups failed (no policy): suspend and revoke all the same", () => {
+    for (const drifted of [
+      facts({ uid: 61009 }),
+      facts({ gid: 61009 }),
+      facts({ exists: false, uid: -1, gid: -1 }),
+    ]) {
+      const d = decide({ account: { facts: drifted, policy: null } });
+      expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_drift", "revoke"]);
+      expect(d.kind === "end" && d.suspendReason).toBe("os_mapping_drift");
+    }
+  });
+
+  test("account as linked while the group lookups failed (no policy), or no facts at all: unknown, the row is left alone", () => {
+    for (const unchecked of [{ facts: facts(), policy: null }, null]) {
+      expect(decide({ account: unchecked })).toEqual({
+        kind: "unknown",
+        detail: "account_not_checked",
+      });
+    }
+  });
+
   test("account no longer eligible (gained a privileged group): suspend with the resolver's reason and revoke", () => {
     const d = decide({ account: account({ groupGids: [61001, 900, 27] }) });
     expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_drift", "revoke"]);

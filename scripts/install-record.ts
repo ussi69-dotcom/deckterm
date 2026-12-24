@@ -16,8 +16,9 @@
 //   only "version" changed: a new 0600 file beside it, then a rename, so a
 //   reader sees the old or the new record, never half of one.
 // older: exit 0 when both are Semantic Versions and the first is older than
-//   the second, exit 1 otherwise (a release id that is not a version, such as
-//   a commit-named one, is never "older").
+//   the second, exit 1 otherwise (a release id that is not a version, or a
+//   checkout's, which is a version and a commit, is never "older", and nothing
+//   is older than it).
 
 import { constants } from "node:fs";
 import { lstat, open, readFile, rename, rm } from "node:fs/promises";

@@ -7,7 +7,7 @@
       "license": "SIL OFL 1.1"
     },
     "diff2html": {
-      "version": "3.8.16",
+      "version": "3.8.17",
       "license": "MIT"
     },
     "lucide": {
@@ -27,7 +27,7 @@
   },
   "files": [
     {
-      "path": "diff2html-3.8.16.min.css",
+      "path": "diff2html-3.8.17.min.css",
       "bytes": 22410,
       "sha256": "1ef9da449d2372613223d55e863e79f90f8775be46b3772acee4eed6fb5b0d9e",
       "source": {
@@ -36,12 +36,12 @@
       }
     },
     {
-      "path": "diff2html-3.8.16.min.js",
-      "bytes": 99667,
-      "sha256": "fb102589659ba3a84d82bff0fd098a84d303f38102b203f3443f3c8f1e5757ce",
+      "path": "diff2html-3.8.17.min.js",
+      "bytes": 100785,
+      "sha256": "5ed3ecb7ed4940d2dc2f8d06484cada375a0b089f5802b3b304d030a15d7245a",
       "source": {
         "path": "node_modules/diff2html/bundles/js/diff2html.min.js",
-        "sha256": "fb102589659ba3a84d82bff0fd098a84d303f38102b203f3443f3c8f1e5757ce"
+        "sha256": "5ed3ecb7ed4940d2dc2f8d06484cada375a0b089f5802b3b304d030a15d7245a"
       }
     },
     {

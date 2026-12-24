@@ -61,7 +61,7 @@ In scope (defended):
 | A disabled or revoked user continuing to act | Disabled wins over grants; disabling a person ends their sign-ins, terminals and connections, and under isolation stops their tmux server (§9.3). |
 | Forged identity headers | `cloudflare-access` mode verifies the Access token server-side (issuer, audience, signature); company sign-in uses the authorization code flow with PKCE and a nonce and keeps sessions server-side. Header-trusting `cloudflare-tunnel` mode is for one person behind the tunnel only and **refuses to start on an address that is not loopback** outside development unless `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` is set. A loopback address does not keep out the server's own accounts and programs: each of them can reach the port and write the header itself. A request with no header is refused before any route or file (401; only reading `/api/health` stays open), which stops a browser or a scanner at a tunnel that has no Access application in front of it. It checks that a person is named, not that the name is true: a caller who writes the header is let in, also from outside where no Access application stands in front (DeckTerm cannot tell a header the edge added from one the visitor wrote). The mode therefore fits only a machine where nobody else has an account, behind a Cloudflare Access application (§5, §8). |
 | A signed-in person making the server call an address inside its own network | A push subscription carries the address the server later sends its notification requests to. It is accepted only over https on the default port, with no user name or password, on a browser's push service or a host the administrator listed in `DECKTERM_PUSH_EXTRA_HOSTS` (`backend/services/push-endpoint-hosts.ts`). The check runs when the subscription is stored and again before every send, and what is sent is the address as the check read it. A refused subscription is an audit deny row with its host. |
-| The Files and search panels handing out DeckTerm's own state folder (the database, the setup token file, backups, transcripts) with one request | Without isolation the file routes (read, download, write, rename, delete, tree, search, replace) refuse every path in the state folder, also when it lies inside an allowed root, which is the usual layout, and no git call starts in it. They also refuse to rename, move or delete a folder that holds the state folder (reason `holds_state_folder`; an allowed root itself is refused by the rule for roots), which would take the live folder along. The git routes refuse a repository whose work tree holds the state folder, unless the repository ignores the folder and tracks nothing in it (reason `git_state_folder`). Task worktrees in it stay reachable, and an allowed root that is the state folder or a folder in it opens what it names (`backend/services/state-folder-guard.ts`). Under isolation the routes run as the person's own Unix account, which cannot enter the service account's folder. Without isolation this is a hurdle, not a boundary: a shell reads the folder, and a repository's own configuration decides what git reads and runs (§5, §8). |
+| The Files and search panels handing out DeckTerm's own state folder (the database, the setup token file, backups, transcripts) with one request | Without isolation the file routes (read, download, write, rename, delete, tree, search, replace) refuse every path in the state folder, also when it lies inside an allowed root, which is the usual layout, and no git call starts in it. They also refuse to rename, move or delete a folder that holds the state folder (reason `holds_state_folder`; an allowed root itself is refused by the rule for roots), which would take the live folder along. The git routes refuse a repository whose work tree holds the state folder, unless the repository ignores the folder and tracks nothing in it (reason `git_state_folder`). Task worktrees in it stay reachable, and an allowed root that is the state folder or a folder in it opens what it names (`backend/services/state-folder-guard.ts`). A search from a folder above the state folder does not read it, except for those open parts; when going around it would take more than 4000 folder entries or paths, or more than 512 KB of paths, or when a folder on the way cannot be listed or has a secret-looking name and holds plain files, the search reads the state folder too and drops its matches afterwards. Under isolation the routes run as the person's own Unix account, which cannot enter the service account's folder. Without isolation this is a hurdle, not a boundary: a shell reads the folder, and a repository's own configuration decides what git reads and runs (§5, §8). |
 | A user tampering with their own session recording | Recordings captured server-side into a store the recorded user cannot write (planned). |
 | Tampering with the audit trail through database write access | Hash-chained audit rows anchored outside the database (planned). |
 | One user exhausting shared file-transfer resources | Terminal caps and rates apply separately. Uploads and downloads share a bounded two-per-actor, eight-global transfer budget; oversized or slow uploads are rejected before multipart parsing (§5.1). |
@@ -250,6 +250,11 @@ Security-relevant configuration fails **closed**:
   nothing is started; the error is audited and the operation is not retried as anyone else.
 - A linked account that changed or stopped meeting the rules at use time (uid reused, account
   renamed or removed, group change) ⇒ the link is suspended, the request refused and audited.
+- A linked account that could not be checked (the system's account lookup failed, or gave no
+  answer within 3 seconds) ⇒ only that request is refused, with 503 `os_account_unchecked`, and
+  audited; the link and the running sessions stay as they are. A lookup that gave no answer in
+  time is not started again for 10 seconds; an answer is never remembered, so every request
+  checks the live account.
 - `cloudflare-tunnel` mode outside development on an address that is not loopback without
   `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` ⇒ refuses to start.
 - Isolation on with no owner, unreviewed admins, unreviewed wildcard grants, the legacy bypass,
@@ -298,7 +303,7 @@ refusal, `missing_role`, and the refusal is itself audited as `audit.read` or `a
   space or control characters, or that starts with a tab, carriage return or line feed, gets a
   leading apostrophe, so a spreadsheet shows it as text and never runs it) or JSON Lines for
   tools (one row per line). One export at a time per person and two for the whole server; a
-  further request gets 429 `export_busy` and writes no row. At most 50,000 rows per export; the answer's headers say
+  further request gets 429 `export_busy` and writes no row. A HEAD request for the export takes no slot and writes no row; it answers the export's headers without the row count. At most 50,000 rows per export; the answer's headers say
   how many rows it holds (`X-DeckTerm-Audit-Rows`), the limit (`X-DeckTerm-Audit-Limit`) and
   whether the limit left older rows out (`X-DeckTerm-Audit-Limit-Reached: 1`). Each export
   writes one `audit.export` row: who, the range and filter, the format and how many rows. The
@@ -335,6 +340,21 @@ tell).
 | Setup and the server | `onboarding.apply`, `onboarding.remediate`, `team.trusted_declared`, `policy.admin_see_and_end`, `multiuser.gate`, `broker.version`, `retention.prune` | As each happens. |
 | Tasks and push | `task.create`, `task.start`, `task.judge`, `task.run-checks`, `task.message`, `task.delete`, `push.subscribe`, `push.unsubscribe` | A task's refusals; a task that starts an agent records its terminal as `terminal.create`. `task.run-checks`, `task.message` and `push.subscribe` both (a subscription on a host that is no push service is a deny row with the host); `push.unsubscribe` allow. |
 | The trail itself | `audit.read` (refusals only), `audit.export` | Refusals, and one allow row per export. |
+
+`actor_user_id` is the person's id also where the sign-in has an id of its own; only a login that
+belongs to no person, or whose identity is in conflict, is named by the login's id. Rows of
+search, replace, the file list, the editor's save, folder access, resolved conflicts and isolation
+refusals written by earlier releases can hold the login's id of an invited person.
+
+A new terminal that is refused after it has started leaves two rows: the refusal with its reason,
+and `os_mapping_postcheck` for the terminal that was taken down, whose details name that reason
+as `recheck`.
+
+An end of a session that fails leaves two rows as well: the `terminal.end` row of the permission check, and a second
+`terminal.end` row with the reason `change_failed`, whose details name the cause (`detail`) and whose session it is. A
+successful end adds no second row. The timers that end closed, idle and detached sessions have no permission check: they
+write one `change_failed` row for the first failure of a session, naming the timer (`by`), and none for the tries that
+follow. This row is tried once; if it cannot be written, the server logs `[sessions] audit write failed for <id>`.
 
 Not recorded: a person's own display settings (`PUT /api/settings`), a task's status change
 (edit, pause, reset), a terminal resize beyond its `terminal.write` gate row, a download (its
@@ -586,6 +606,8 @@ Setup doctor lines that show where grants and permissions disagree, are in
     by the owner (Suspend), when the account changed on the server since it was linked (removed,
     or its user or group number changed), when the account no longer meets the rules (the
     refusal names the rule), or while a removal could not finish (Remove link again retries).
+    A lookup that fails never suspends a link, and a link is neither made nor reactivated for an
+    account that could not be checked (503 `account_unchecked`).
 - **The rules an account must meet to be linked**: user id at least `DECKTERM_MIN_UID` (default
   1000) and not 0; primary group not 0; not the service account and not a member of its primary
   group; a member of `DECKTERM_OS_USERS_GROUP` (default `deckterm-users`); not a member of root's
@@ -604,7 +626,10 @@ Setup doctor lines that show where grants and permissions disagree, are in
   and it cannot see jobs scheduled for later (cron, at, timers of the person's own service
   manager) or files the person left behind (shell start-up files, keys). So an account one person
   has used is never given to another person: make a new account for the new person, and lock or
-  remove the old one with the system's own tools.
+  remove the old one with the system's own tools. The removal does not wait for the account
+  lookup: the home folders recorded for the link are revoked, and the server's log says when the
+  account's home could not be looked up, because a folder given outside that record may then be
+  left to the person.
 
 ### 9.3 Taking access away
 
@@ -614,6 +639,17 @@ that person's tmux server unit. A session row ends only after the stop is proven
 cannot be proven, the row stays active, the person stays blocked, and an audit row and a log line
 say so (disable and suspend still answer 200). Removing a link waits for the stop and keeps the
 link suspended until it is proven.
+
+Under isolation neither an End nor a timer ends a session of a disabled person: only the stop of all their programs
+does, because the end of one session proves less. An End of one of them asks nobody, changes nothing and answers 503
+`session_stop_failed` with the detail `revocation_unproven`, whatever kind of session it is and also after a restart; the
+timers leave it alone. The same holds for a session in the person's own tmux server whose row was kept because the stop
+was not proven. Disabling the person again (`PATCH /api/users/:id` with `{"disabled":true}`) repeats the stop.
+
+An End of anyone's session is asked as the account the session was started as, and only while the active link of the
+person whose session it is names that account. The link is read again after the stop: when it was suspended, removed or
+changed in the meantime, the answer given as the old account does not count, the row stays active and the End answers
+503 with the detail `account_unavailable`, unless taking the access away has ended the row by then.
 
 ### 9.4 What survives a restart of DeckTerm, and what does not
 
@@ -629,7 +665,10 @@ its name with the recorded creation time. Every other session row is ended with 
 reason (a disabled person, a suspended link, a changed account, which also suspends the link),
 through the same path as on a running server. When the root helper gives no usable answer (a
 timeout, a host with only cgroup v1) the row is left active and unattached and judged again when
-it is next opened; it is never handed to anyone. A session started with isolation off is never
+it is next opened; it is never handed to anyone. A session whose account could not be checked at
+start-up (the lookup failed) is left the same way. An account that the lookup shows as gone, or
+with another user or group number than the link records, is acted on even when its groups could
+not be looked up: the link is suspended and the sessions are ended. A session started with isolation off is never
 brought back under isolation, and a session started under isolation is never looked up on
 DeckTerm's own shared tmux server. Folders given as a person's home are loaded again from the
 database at start-up, only when they still pass the home checks.
@@ -637,7 +676,8 @@ database at start-up, only when they still pass the home checks.
 When the connection to a terminal dies (its attach process is killed or exits), the session is
 not ended: DeckTerm asks the person's own tmux server, ends the row only when the session is
 proven gone, and otherwise attaches again (after 1, 5 and 30 seconds, then when a browser opens
-it).
+it). While an end of that session runs, the exit waits for its result first. A session that cannot be
+opened at the moment answers 503 `session_unavailable`, after the same permission check as an open one.
 
 What does not survive:
 
@@ -780,11 +820,26 @@ another account could change (below).
 - **Stops that cannot be proven**: after a failed stop the person's tmux server may run on until
   the next revocation or a reboot; on a host with only cgroup v1 the root helper cannot prove that
   a tmux server is the one it started, so no session is given back after a restart there.
+- **What an End proves.** An End marks a session as ended only after its stop is proven, within these
+  limits (`docs/plans/2026-12-24-session-end-proof.md`):
+  - under isolation it trusts the answer of the person's own tmux server, which that person controls;
+    only taking the person's access away proves that everything they run through DeckTerm has stopped;
+  - a program that detached itself from its tmux session or terminal survives an End;
+  - without tmux, a session row that no terminal belongs to is ended without a stop, because the
+    server has no process it could find; for a session under isolation the root helper is asked;
+  - when the root helper cannot tell whether a session is still there, a failed stop stays failed, also
+    when the session was already gone;
+  - the timers' failed tries are counted in memory and forgotten at a restart.
 - **Groups of a running session**: a session keeps the groups it started with; removing a person
   from a group takes effect for new sessions only.
 - **Pasted images**: old images are removed only at the next paste, and a disable that lands
   while a paste is in flight does not stop that paste.
 - **Answer limits**: the answers of the file helper and of the git helper have no byte limit yet.
+- **Account lookups**: a directory service that is down in a way that makes the system's lookup
+  answer "not found" (or list fewer groups without an error) cannot be told from an account that
+  is gone or changed: the link is then suspended and the sessions are ended, as for a real
+  change. Only a lookup that fails or gives no answer is recognised as "could not be checked".
+  The lookups run one after another and the server waits for each, for 3 seconds at most.
 
 ### 9.8 Per-person limits
 

@@ -741,6 +741,50 @@ describe("upgrade.sh", () => {
     expect(readLog(p, "driver.log")).toBe("");
   });
 
+  /** A sandbox whose running release is `id` instead of 1.0.0. */
+  const boxRunning = (id: string) => {
+    const p = sandbox();
+    installRelease(join(p.deploy, "releases"), id);
+    rmSync(join(p.deploy, "current"));
+    symlinkSync(join(p.deploy, "releases", id), join(p.deploy, "current"));
+    writeFileSync(join(p.deploy, "shared", "install.json"), JSON.stringify({ ...RECORD, version: id }, null, 2) + "\n", { mode: 0o600 });
+    return p;
+  };
+
+  test("a server installed from a checkout of a pre-release upgrades to a later published pre-release", () => {
+    const p = boxRunning("1.0.0-rc.3-0123456789ab");
+    const r = run(p, UPGRADE, copyIn(p, makeArchive(p, "1.0.0-rc.17")));
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("Running now: release 1.0.0-rc.3-0123456789ab (current -> releases/1.0.0-rc.3-0123456789ab).");
+    expect(r.out).toContain("Done: DeckTerm 1.0.0-rc.17 is running (current -> releases/1.0.0-rc.17). Release 1.0.0-rc.3-0123456789ab stays installed");
+    expect(readlinkSync(join(p.deploy, "current"))).toBe(join(p.deploy, "releases", "1.0.0-rc.17"));
+  });
+
+  test("a checkout of a later pre-release is not ordered either: an earlier published one goes on to the driver", () => {
+    const p = boxRunning("1.0.0-rc.17-0123456789ab");
+    const r = run(p, UPGRADE, copyIn(p, makeArchive(p, "1.0.0-rc.3")));
+    expect(r.err).toBe("");
+    expect(r.code).toBe(0);
+    expect(readLog(p, "driver.log")).toContain("ARGS 1.0.0-rc.3\n");
+  });
+
+  test("between two published pre-releases the older one is still refused, and the later one goes through", () => {
+    const p = boxRunning("1.0.0-rc.17");
+    const before = snapshot(p);
+    const older = run(p, UPGRADE, copyIn(p, makeArchive(p, "1.0.0-rc.3")));
+    expect(older.code).toBe(1);
+    expect(older.err).toContain("upgrade: refused: release 1.0.0-rc.3 is older than the running release 1.0.0-rc.17; upgrade.sh only moves forward, downgrades go through rollback.sh");
+    expect(older.err).toContain(
+      "Next: to go back to a release this server still has, run: bash " + join(p.deploy, "current") + "/scripts/rollback.sh <release> (without a release it goes back to the previous one).",
+    );
+    expect(snapshot(p)).toEqual(before);
+    expect(readLog(p, "driver.log")).toBe("");
+    const later = run(p, UPGRADE, copyIn(p, makeArchive(p, "1.0.0-rc.18")));
+    expect(later.err).toBe("");
+    expect(later.code).toBe(0);
+  });
+
   test("when the driver refuses, the unpacked copy is removed, install.json and current stay, and the exit is the driver's", () => {
     const p = sandbox();
     writeFileSync(join(p.root, "driver-exit"), "3");
@@ -1046,6 +1090,61 @@ describe("install-record.ts", () => {
     expect(isOlderVersion("1.0.1", "1.0.0")).toBe(false);
     expect(isOlderVersion("1.0.0", "1.0.0-0123456789ab")).toBe(false);
     expect(isOlderVersion("abc", "1.0.0")).toBe(false);
+  });
+
+  // Every pair is answered before the comparison, so a failure shows all of them.
+  const answers = (pairs: [string, string][]) => pairs.map(([a, b]) => a + " older than " + b + ": " + isOlderVersion(a, b));
+
+  test("a checkout's id (a version and a commit) is never older, and nothing is older than it", () => {
+    const pairs: [string, string][] = [
+      ["1.0.0-rc.17", "1.0.0-rc.3-0123456789ab"],
+      ["1.0.0-rc.3", "1.0.0-rc.17-0123456789ab"],
+      ["1.0.0-rc.17", "1.0.0-rc.17-0123456789ab"],
+      ["1.0.0-rc.3-0123456789ab", "1.0.0-rc.17"],
+      ["1.0.0-rc.3-0123456789ab", "1.0.0"],
+      ["1.0.0-rc.3-0123456789ab", "1.0.0-rc.3-fedcba987654"],
+      ["0.9.0", "1.0.0-0123456789ab"],
+    ];
+    expect(answers(pairs)).toEqual(pairs.map(([a, b]) => a + " older than " + b + ": false"));
+  });
+
+  test("published pre-releases and their final release keep their order, and ids that are not versions have none", () => {
+    expect(
+      answers([
+        ["1.0.0-rc.3", "1.0.0-rc.17"],
+        ["1.0.0-rc.17", "1.0.0-rc.3"],
+        ["1.0.0-rc.17", "1.0.0-rc.17"],
+        ["1.0.0-rc.17", "1.0.0"],
+        ["1.0.0", "1.0.0-rc.17"],
+        ["0123456789ab", "1.0.0"],
+        ["1.0.0", "0123456789ab"],
+        ["abc", "abd"],
+      ]),
+    ).toEqual([
+      "1.0.0-rc.3 older than 1.0.0-rc.17: true",
+      "1.0.0-rc.17 older than 1.0.0-rc.3: false",
+      "1.0.0-rc.17 older than 1.0.0-rc.17: false",
+      "1.0.0-rc.17 older than 1.0.0: true",
+      "1.0.0 older than 1.0.0-rc.17: false",
+      "0123456789ab older than 1.0.0: false",
+      "1.0.0 older than 0123456789ab: false",
+      "abc older than abd: false",
+    ]);
+  });
+
+  // upgrade.sh reads every exit code but 0 as "not older", so a command that
+  // could not run would look the same there: the exact code is checked here.
+  test("the older command exits 0 for an older version and 1 for a checkout's id", () => {
+    const older = (a: string, b: string) => {
+      const proc = Bun.spawnSync([process.execPath, "--no-env-file", "--no-install", join(repoRoot, "scripts", "install-record.ts"), "older", a, b], {
+        cwd: repoRoot,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      return { code: proc.exitCode, all: proc.stdout.toString() + proc.stderr.toString() };
+    };
+    expect(older("1.0.0-rc.3", "1.0.0-rc.17")).toEqual({ code: 0, all: "" });
+    expect(older("1.0.0-rc.17", "1.0.0-rc.3-0123456789ab")).toEqual({ code: 1, all: "" });
   });
 });
 

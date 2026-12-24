@@ -5,7 +5,10 @@ import {
   parseTmuxSessionClients,
   parseTmuxWindowSize,
   planTmuxResize,
+  resizeTmuxInOrder,
   tmuxClientsHaveSize,
+  TmuxResizeRefusedError,
+  type TmuxSize,
 } from "./tmux-client-size";
 
 test("parseTmuxSessionClients returns tty and pid for each client in the session", () => {
@@ -78,6 +81,70 @@ test("planTmuxResize skips the grow step for an unknown or equal window", () => 
   expect(
     planTmuxResize({ cols: 80, rows: 24 }, { cols: 80, rows: 24 }),
   ).toEqual({ growFirst: null, final: { cols: 80, rows: 24 } });
+});
+
+/** Runs one resize from 80 x 24 whose window steps end with `outcomes`: an
+ *  exit code each, or an error the step throws. Answers the steps taken. */
+async function resizeFrom80x24(next: TmuxSize, outcomes: Array<number | null | Error>) {
+  const steps: string[] = [];
+  const left = [...outcomes];
+  let error: unknown = null;
+  try {
+    await resizeTmuxInOrder(
+      {
+        readWindowSize: async () => ({ cols: 80, rows: 24 }),
+        resizeWindow: async ({ cols, rows }) => {
+          steps.push(`window ${cols}x${rows}`);
+          const outcome = left.shift()!;
+          if (outcome instanceof Error) throw outcome;
+          return outcome;
+        },
+        resizeClient: () => {
+          steps.push("client");
+        },
+        waitForClient: async () => {},
+      },
+      next,
+    );
+  } catch (err) {
+    error = err;
+  }
+  expect(left).toEqual([]);
+  return { steps, error };
+}
+const GROW = { cols: 120, rows: 40 };
+const GROW_STEPS = ["window 120x40", "client", "window 120x40"];
+
+test("resizeTmuxInOrder: a window the grow step put at the final size is taken, also when the last step fails", async () => {
+  expect(await resizeFrom80x24(GROW, [0, 143])).toEqual({ steps: GROW_STEPS, error: null });
+  // A step that got no answer throws instead of ending with a code.
+  expect(await resizeFrom80x24(GROW, [0, new Error("no answer")])).toEqual({
+    steps: GROW_STEPS,
+    error: null,
+  });
+});
+
+test("resizeTmuxInOrder: a grow step to another size than the final one does not make a failed last step good", async () => {
+  const mixed = { cols: 120, rows: 20 };
+  const steps = ["window 120x24", "client", "window 120x20"];
+  const refused = await resizeFrom80x24(mixed, [0, 1]);
+  expect(refused.steps).toEqual(steps);
+  expect(refused.error).toBeInstanceOf(TmuxResizeRefusedError);
+  const noAnswer = new Error("no answer");
+  expect(await resizeFrom80x24(mixed, [0, noAnswer])).toEqual({ steps, error: noAnswer });
+});
+
+test("resizeTmuxInOrder: after a refused grow step the last step decides", async () => {
+  expect(await resizeFrom80x24(GROW, [1, 0])).toEqual({ steps: GROW_STEPS, error: null });
+  const refused = await resizeFrom80x24(GROW, [1, 1]);
+  expect(refused.steps).toEqual(GROW_STEPS);
+  expect(refused.error).toBeInstanceOf(TmuxResizeRefusedError);
+});
+
+test("resizeTmuxInOrder: without a grow step a failed last step is a refusal", async () => {
+  const refused = await resizeFrom80x24({ cols: 70, rows: 20 }, [1]);
+  expect(refused.steps).toEqual(["client", "window 70x20"]);
+  expect(refused.error).toBeInstanceOf(TmuxResizeRefusedError);
 });
 
 test("parseTmuxWindowSize reads 'cols rows' and rejects junk", () => {

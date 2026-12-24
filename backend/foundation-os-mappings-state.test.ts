@@ -1,13 +1,16 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type EligibilityPolicy,
   type EligibilityReason,
   type OsAccountFacts,
   evaluateOsAccountEligibility,
+  gatherOsAccountFacts,
+  resolveEligibilityPolicy,
 } from "./services/os-mapping-eligibility";
+import * as eligibilityModule from "./services/os-mapping-eligibility";
 import {
   createOsMapping,
   deleteOsMapping,
@@ -26,7 +29,14 @@ async function createTempDir(prefix: string) {
   return dir;
 }
 
+// Sets the clock of the memory of timed-out lookups and empties that memory.
+const setLookupClock = (now?: () => number) =>
+  (
+    eligibilityModule as { setOsLookupClockForTests?: (now?: () => number) => void }
+  ).setOsLookupClockForTests?.(now);
+
 afterEach(async () => {
+  setLookupClock();
   await Promise.all(
     tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
   );
@@ -101,6 +111,207 @@ test("eligibility: service-account check precedes shell/group checks (defense or
   };
   const result = evaluateOsAccountEligibility(facts, BASE_POLICY);
   expect(result).toEqual({ ok: false, reason: "is_service_account" });
+});
+
+// --- The account lookup: there, not there, or could not be checked ----------
+
+const PASSWD_LINE = 'echo "$2:x:61001:61002::/home/$2:/bin/bash"';
+// Shell script bodies that stand for a lookup without a clean answer.
+const FAILED_LOOKUPS: Array<[string, string]> = [
+  ["exit 1", "exit 1"],
+  ["exit 3", "exit 3"],
+  ["ended by a signal", "kill -9 $$"],
+  ["exit 2 with output", "echo surprise; exit 2"],
+  ["exit 0 without output", "exit 0"],
+  ["output that cannot be parsed", "echo 'x:x::'"],
+];
+
+/** Runs `body` with stand-in programs (shell script bodies) as the first
+ *  folder on PATH; a null `rest` leaves nothing else on it, so a program
+ *  without a stand-in cannot be started. */
+async function withPrograms<T>(
+  programs: { getent?: string; id?: string },
+  body: () => T,
+  rest: string | null = process.env.PATH ?? "/usr/bin:/bin",
+): Promise<T> {
+  const dir = await createTempDir(".deckterm-lookup-");
+  for (const [name, script] of Object.entries(programs)) {
+    await writeFile(join(dir, name), `#!/bin/sh\n${script}\n`);
+    await chmod(join(dir, name), 0o755);
+  }
+  const before = process.env.PATH;
+  process.env.PATH = rest === null ? dir : `${dir}:${rest}`;
+  try {
+    return body();
+  } finally {
+    if (before === undefined) delete process.env.PATH;
+    else process.env.PATH = before;
+  }
+}
+
+/** "unchecked" when the lookup said so, otherwise what it answered. */
+function answerOf<T>(lookup: () => T): T | "unchecked" {
+  try {
+    return lookup();
+  } catch (err) {
+    if ((err as Error).name === "OsAccountUncheckedError") return "unchecked";
+    throw err;
+  }
+}
+
+test("account lookup: a failed getent passwd is 'could not be checked', never a missing account", async () => {
+  for (const [label, script] of FAILED_LOOKUPS) {
+    const answer = await withPrograms({ getent: script, id: "echo 61002" }, () =>
+      answerOf(() => gatherOsAccountFacts("dkacct", [])),
+    );
+    expect([label, answer]).toEqual([label, "unchecked"]);
+  }
+  const notStarted = await withPrograms(
+    {},
+    () => answerOf(() => gatherOsAccountFacts("dkacct", [])),
+    null,
+  );
+  expect(notStarted).toBe("unchecked");
+});
+
+test("account lookup: a lookup that does not answer is given up after a few seconds as 'could not be checked'", async () => {
+  const started = Date.now();
+  const answer = await withPrograms({ getent: "exec sleep 8" }, () =>
+    answerOf(() => gatherOsAccountFacts("dkacct", [])),
+  );
+  expect(answer).toBe("unchecked");
+  expect(Date.now() - started).toBeLessThan(7000);
+}, 20_000);
+
+test("account lookup: a lookup that ran into the time limit is not started again for ten seconds, others are asked as usual", async () => {
+  let clock = 1_000_000;
+  setLookupClock(() => clock);
+  const starts = join(await createTempDir(".deckterm-lookup-starts-"), "starts");
+  await writeFile(starts, "");
+  const started = async () => (await readFile(starts, "utf8")).split("\n").filter(Boolean);
+  // The stand-in writes down each start; only dkslow does not answer.
+  const getent = `echo "$2" >> '${starts}'
+if [ "$2" = dkslow ]; then exec sleep 8; fi
+${PASSWD_LINE}`;
+  const lookup = (name: string) =>
+    withPrograms({ getent, id: "echo 61002" }, () => {
+      const from = performance.now();
+      const answer = answerOf(() => gatherOsAccountFacts(name, []));
+      return {
+        answer: answer === "unchecked" ? answer : answer.exists,
+        ms: performance.now() - from,
+      };
+    });
+
+  expect((await lookup("dkslow")).answer).toBe("unchecked");
+  expect(await started()).toEqual(["dkslow"]);
+
+  clock += 9_999;
+  const second = await lookup("dkslow");
+  expect(second.answer).toBe("unchecked");
+  expect(second.ms).toBeLessThan(1000);
+  expect(await started()).toEqual(["dkslow"]);
+
+  // Another account is asked meanwhile, and its answer is not remembered.
+  expect((await lookup("dkother")).answer).toBe(true);
+  expect((await lookup("dkother")).answer).toBe(true);
+  expect(await started()).toEqual(["dkslow", "dkother", "dkother"]);
+
+  clock += 2;
+  expect((await lookup("dkslow")).answer).toBe("unchecked");
+  expect(await started()).toEqual(["dkslow", "dkother", "dkother", "dkslow"]);
+}, 30_000);
+
+test("account lookup: a lookup that failed at once is asked again the next time", async () => {
+  const starts = join(await createTempDir(".deckterm-lookup-starts-"), "starts");
+  const failing = `echo x >> '${starts}'; exit 1`;
+  for (let i = 0; i < 2; i++) {
+    const answer = await withPrograms({ getent: failing }, () =>
+      answerOf(() => gatherOsAccountFacts("dkacct", [])),
+    );
+    expect(answer).toBe("unchecked");
+  }
+  expect(await readFile(starts, "utf8")).toBe("x\nx\n");
+  const recovered = await withPrograms({ getent: PASSWD_LINE, id: "echo 61002" }, () =>
+    gatherOsAccountFacts("dkacct", []),
+  );
+  expect(recovered.exists).toBe(true);
+});
+
+test("account lookup: a failed id -G for an account that is there is 'could not be checked', not an account without groups", async () => {
+  for (const [label, script] of [...FAILED_LOOKUPS, ["exit 2", "exit 2"]]) {
+    const answer = await withPrograms({ getent: PASSWD_LINE, id: script }, () =>
+      answerOf(() => gatherOsAccountFacts("dkacct", [])),
+    );
+    expect([label, answer]).toEqual([label, "unchecked"]);
+  }
+});
+
+test("account lookup: a failed getent group is 'could not be checked', for the required group and for the privileged ones", async () => {
+  for (const failing of ["dkgroup", "sudo"]) {
+    for (const [label, script] of FAILED_LOOKUPS) {
+      const getent = `if [ "$2" = ${failing} ]; then ${script}; else exit 2; fi`;
+      const answer = await withPrograms({ getent }, () =>
+        answerOf(() => resolveEligibilityPolicy({ DECKTERM_OS_USERS_GROUP: "dkgroup" })),
+      );
+      expect([failing, label, answer]).toEqual([failing, label, "unchecked"]);
+    }
+  }
+});
+
+test("account lookup: an answer of more than one line is unreadable, so 'could not be checked'", async () => {
+  const twoAccounts = await withPrograms(
+    { getent: `${PASSWD_LINE}; ${PASSWD_LINE}`, id: "echo 61002" },
+    () => answerOf(() => gatherOsAccountFacts("dkacct", [])),
+  );
+  expect(["passwd", twoAccounts]).toEqual(["passwd", "unchecked"]);
+  const twoGroups = await withPrograms(
+    { getent: 'echo "$2:x:61009:"; echo "$2:x:61010:"' },
+    () => answerOf(() => resolveEligibilityPolicy({ DECKTERM_OS_USERS_GROUP: "dkgroup" })),
+  );
+  expect(["group", twoGroups]).toEqual(["group", "unchecked"]);
+  const twoIdLines = await withPrograms(
+    { getent: PASSWD_LINE, id: "echo 61002; echo 61009" },
+    () => answerOf(() => gatherOsAccountFacts("dkacct", [])),
+  );
+  expect(["id", twoIdLines]).toEqual(["id", "unchecked"]);
+});
+
+test("account lookup: exit 2 with nothing but spaces and line ends is still 'not there'", async () => {
+  const gone = await withPrograms({ getent: "echo ' '; echo; exit 2" }, () =>
+    gatherOsAccountFacts("dkacct", []),
+  );
+  expect(gone.exists).toBe(false);
+});
+
+test("account lookup: exit 2 without output is 'not there', and a clean answer is 'there'", async () => {
+  const gone = await withPrograms({ getent: "exit 2", id: "exit 1" }, () => [
+    gatherOsAccountFacts("dkacct", []).exists,
+    resolveEligibilityPolicy({ DECKTERM_OS_USERS_GROUP: "dkgroup" }).requiredGroupGid,
+  ]);
+  expect(gone).toEqual([false, -1]);
+  const there = await withPrograms(
+    {
+      getent: `case "$1:$2" in passwd:*) ${PASSWD_LINE};; group:dkgroup) echo "$2:x:61009:";; *) exit 2;; esac`,
+      id: 'echo "61002 61009"',
+    },
+    () => ({
+      facts: gatherOsAccountFacts("dkacct", []),
+      policy: resolveEligibilityPolicy({ DECKTERM_OS_USERS_GROUP: "dkgroup" }),
+    }),
+  );
+  expect(there.facts).toEqual({
+    exists: true,
+    username: "dkacct",
+    uid: 61001,
+    gid: 61002,
+    loginShell: "/bin/bash",
+    home: "/home/dkacct",
+    groupGids: [61002, 61009],
+    canWriteProtectedPath: false,
+  });
+  expect(there.policy.requiredGroupGid).toBe(61009);
+  expect(there.policy.privilegedGids).toEqual([0]);
 });
 
 // --- DB primitives ----------------------------------------------------------

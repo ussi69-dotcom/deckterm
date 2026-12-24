@@ -383,3 +383,106 @@ test("retention prune: removes sign-in sessions 30 days after they ended and exp
   });
   db.close();
 });
+
+const SOURCE_SESSION = "deckterm_test_term-source";
+
+async function addLinkedView(db: Database, id: string, cwd: string, now: Date) {
+  const { recordLinkedViewSession } = await import("./foundation-state");
+  recordLinkedViewSession(db, {
+    id,
+    actorUserId: "user_owner",
+    cwd,
+    now,
+    sourceTerminalId: "term-source",
+    sourceSessionName: SOURCE_SESSION,
+  });
+}
+
+function linkedViewIds(db: Database) {
+  return (
+    db
+      .query("SELECT terminal_id AS id FROM terminal_linked_views ORDER BY id")
+      .all() as Array<{ id: string }>
+  ).map((row) => row.id);
+}
+
+test("retention prune: a linked view's record goes with its ended row and stays with every other row", async () => {
+  const { state, projectRoot } = await setupState();
+  const db = state.db;
+  const now = new Date("2026-07-04T12:00:00Z");
+  const old = new Date("2026-05-01T12:00:00Z"); // 64 days before `now`
+  const fresh = new Date("2026-07-03T12:00:00Z"); // 1 day before `now`
+
+  // More than one chunk of views whose rows are old enough to go.
+  const oldEnded = Array.from({ length: 103 }, (_, i) => `view-old-${i}`);
+  for (const id of oldEnded) {
+    await addLinkedView(db, id, projectRoot, old);
+    endSession(db, id, old.toISOString());
+  }
+  await addLinkedView(db, "view-active", projectRoot, old);
+  await addLinkedView(db, "view-fresh-ended", projectRoot, old);
+  endSession(db, "view-fresh-ended", fresh.toISOString());
+  await addLinkedView(db, "view-live", projectRoot, old);
+  endSession(db, "view-live", old.toISOString());
+  // An old ended terminal that is no view goes as before.
+  addSession(db, "term-plain", undefined, projectRoot, old);
+  endSession(db, "term-plain", old.toISOString());
+
+  const options = {
+    now,
+    liveTerminalIds: new Set(["view-live"]),
+    chunkSize: 100,
+  };
+  const result = await runRetentionPrune(db, options);
+
+  const kept = ["view-active", "view-fresh-ended", "view-live"];
+  expect(linkedViewIds(db)).toEqual(kept);
+  expect(
+    db.query("SELECT id FROM terminal_sessions ORDER BY id").all(),
+  ).toEqual(kept.map((id) => ({ id })));
+  expect(result.endedSessionsPruned).toBe(104);
+  expect(result.endedSessionLinkedViewsPruned).toBe(103);
+
+  const second = await runRetentionPrune(db, options);
+  expect(second.endedSessionsPruned).toBe(0);
+  expect(second.endedSessionLinkedViewsPruned).toBe(0);
+  db.close();
+}, 30_000);
+
+test("retention prune: a linked view's record stays when its row could not be deleted", async () => {
+  const { state, projectRoot } = await setupState();
+  const db = state.db;
+  const old = new Date("2026-05-01T12:00:00Z");
+  await addLinkedView(db, "view-stuck", projectRoot, old);
+  endSession(db, "view-stuck", old.toISOString());
+  db.exec(`
+    CREATE TRIGGER refuse_delete BEFORE DELETE ON terminal_sessions
+    BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;
+  `);
+
+  await expect(
+    runRetentionPrune(db, { now: new Date("2026-07-04T12:00:00Z") }),
+  ).rejects.toThrow("refused for the test");
+  expect(linkedViewIds(db)).toEqual(["view-stuck"]);
+  expect(countRows(db, "terminal_sessions")).toBe(1);
+  db.close();
+});
+
+test("a linked view's record without a session row is deleted, one with a row stays", async () => {
+  const { deleteLinkedViewsWithoutSession } = await import(
+    "./foundation-state"
+  );
+  const { state, projectRoot } = await setupState();
+  const db = state.db;
+  const now = new Date("2026-07-04T12:00:00Z");
+  for (const id of ["view-active", "view-ended", "view-orphan"]) {
+    await addLinkedView(db, id, projectRoot, now);
+  }
+  endSession(db, "view-ended", now.toISOString());
+  db.query("DELETE FROM terminal_sessions WHERE id = 'view-orphan'").run();
+
+  expect(deleteLinkedViewsWithoutSession(db)).toBe(1);
+  expect(linkedViewIds(db)).toEqual(["view-active", "view-ended"]);
+  expect(deleteLinkedViewsWithoutSession(db)).toBe(0);
+  db.close();
+});

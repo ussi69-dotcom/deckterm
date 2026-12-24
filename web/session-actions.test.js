@@ -406,3 +406,173 @@ test("the Sessions sheet gives the Error tier its icon, in the red chip colours"
   expect(app).toContain("tier === overview.TIER_ERROR");
   expect(app).toContain('kind: tier === overview.TIER_ERROR ? "error" : ""');
 });
+
+// A session whose end did not work yet: the server tries again by itself, so
+// the row says that instead of a countdown that has run out.
+const END_FAILED_LINE = "Could not be ended yet. DeckTerm is trying again.";
+
+test("a row whose end failed says DeckTerm is trying again, in place of the countdown", async () => {
+  const past = Date.now() - 60_000;
+  const elements = await parseElements(
+    SA.renderSessionRowHtml(sessionRowView("plain", { terminationAt: past, endFailed: true })),
+  );
+  const line = byClass(elements, "session-termination-countdown");
+  expect(line.text).toBe(END_FAILED_LINE);
+  // The countdown's timer fills every element with this attribute.
+  expect(elements.some((n) => "data-termination-at" in n.attrs)).toBe(false);
+  // The same line when the server names no deadline any more.
+  expect(SA.renderSessionRowHtml(sessionRowView("plain", { endFailed: true }))).toContain(END_FAILED_LINE);
+});
+
+test("a row without a failed end keeps its countdown, and an ended row never says its end failed", () => {
+  const at = Date.now() + 60_000;
+  const html = SA.renderSessionRowHtml(sessionRowView("plain", { terminationAt: at }));
+  expect(html).toContain(`data-termination-at="${at}"`);
+  expect(html).not.toContain(END_FAILED_LINE);
+  expect(SA.renderSessionRowHtml(sessionRowView("plain", { statusClass: "ended", endFailed: true }))).not.toContain(
+    END_FAILED_LINE,
+  );
+});
+
+test("a session whose end failed can still be attached", () => {
+  const row = { id: "a", status: "active", sessionStatus: "active", endFailed: true };
+  expect(planSessionRowAction(row, { isLocallyOpen: false })).toMatchObject({ kind: "attach", statusClass: "active" });
+  expect(planSessionRowAction({ ...row, status: "detached", terminationScheduledAt: 1 }, {})).toMatchObject({
+    kind: "attach",
+    statusClass: "active",
+  });
+});
+
+test("app.js hands the failed end of a listed session to its row", () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  expect(app.includes("endFailed: Boolean(s.endFailed),")).toBe(true);
+});
+
+// Closing a terminal asks the server to end the session later.
+test("closing: scheduled, already ended, or failed", () => {
+  const outcome = SA.closeRequestOutcome;
+  expect(outcome({ status: 200, result: { ok: true, terminationScheduledAt: 5 } })).toBe("scheduled");
+  expect(outcome({ status: 404, result: { error: "Terminal not found" } })).toBe("ended");
+  for (const status of [0, 401, 403, 409, 429, 500, 502, 503]) {
+    expect({ status, outcome: outcome({ status, result: { error: "x" } }) }).toEqual({ status, outcome: "failed" });
+  }
+  // An answer that cannot be read schedules nothing the page knows of.
+  expect(outcome({ status: 200, result: null })).toBe("failed");
+  expect(outcome({})).toBe("failed");
+});
+
+test("a close that could not be scheduled says the terminal is still running", () => {
+  // Also when it was closed together with others: it speaks for itself.
+  for (const batchSize of [0, 1, 3]) {
+    expect(SA.planCloseNotice({ outcome: "failed", label: "proj", batchSize })).toEqual({
+      kind: "warning",
+      title: "proj is still running",
+      body: "DeckTerm could not schedule its end. Open it from Sessions and close it again.",
+    });
+  }
+});
+
+test("the notices of a scheduled close keep their words", () => {
+  const notice = SA.planCloseNotice;
+  expect(notice({ outcome: "scheduled", label: "proj", batchSize: 1, terminationScheduledAt: 5 })).toEqual({
+    kind: "info",
+    title: "proj closed",
+    body: "Restore it from Sessions within 15 minutes.",
+  });
+  expect(notice({ outcome: "scheduled", label: "proj", batchSize: 2, terminationScheduledAt: 5 })).toEqual({
+    kind: "info",
+    title: "2 terminals closed",
+    body: "Restore them from Sessions within 15 minutes.",
+  });
+  expect(notice({ outcome: "scheduled", label: "proj", batchSize: 1, preservedByOtherClient: true })).toEqual({
+    kind: "info",
+    title: "proj closed",
+    body: "It remains active in another client. You can restore it from Sessions.",
+  });
+  // Taken, but without a time for the end.
+  expect(notice({ outcome: "scheduled", label: "proj", batchSize: 1 })).toEqual({
+    kind: "warning",
+    title: "proj closed",
+    body: "Automatic termination could not be scheduled. It remains in Sessions.",
+  });
+});
+
+test("the notice of a session that had already ended says so, and speaks for that one only", () => {
+  for (const batchSize of [0, 1, 3]) {
+    expect(SA.planCloseNotice({ outcome: "ended", label: "proj", batchSize })).toEqual({
+      kind: "info",
+      title: "proj closed",
+      body: "It had already ended.",
+    });
+  }
+});
+
+// The part of closing that talks to the server (app.js, scheduleTerminalClose)
+// and its toast, run against stand-ins for fetch and the page.
+function loadClosePage(answer) {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const methodSource = (name) => {
+    const start = app.search(new RegExp("\\n  (async )?" + name + "\\("));
+    if (start < 0) throw new Error("no method " + name);
+    return app.slice(start + 1, app.indexOf("\n  }\n", start) + 4);
+  };
+  const names = ["scheduleTerminalClose", "showSessionCloseToast"];
+  const asked = [];
+  const fetchStub = async (url, init) => {
+    asked.push(`${init.method} ${url}`);
+    return answer();
+  };
+  const page = new Function("window", "fetch", "console", `return ({\n${names.map(methodSource).join(",\n")}\n});`)(
+    { SessionActions: SA },
+    fetchStub,
+    { warn() {} },
+  );
+  const toasts = [];
+  Object.assign(page, {
+    closeUndoBatch: { startedAt: 0, entries: [{ id: "other" }, { id: "t1" }] },
+    notify: (toast) => toasts.push(toast),
+    queueTelemetryRefresh() {},
+    syncWorkspaceLauncher() {},
+  });
+  return { page, toasts, asked };
+}
+
+test("app.js: a close the server refuses, or never answers, leaves a notice that the terminal runs on", async () => {
+  for (const answer of [
+    () => new Response(JSON.stringify({ error: "busy" }), { status: 503 }),
+    () => {
+      throw new TypeError("network down");
+    },
+  ]) {
+    const { page, toasts, asked } = loadClosePage(answer);
+    await page.scheduleTerminalClose("t1", { label: "proj", canUndo: true });
+    // It asks for the later end only, never for the end itself.
+    expect(asked).toEqual(["POST /api/terminals/t1/close-later"]);
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].title).toBe("proj is still running");
+    expect(toasts[0].kind).toBe("warning");
+    expect(toasts[0].actions.map((action) => action.label)).toEqual(["Sessions"]);
+    // Its own toast, so the notice of a terminal closed with it cannot
+    // replace it, and that one no longer counts this terminal.
+    expect(toasts[0].key).not.toBe("session-close");
+    expect(page.closeUndoBatch.entries).toEqual([{ id: "other" }]);
+  }
+});
+
+test("app.js: a scheduled close offers Undo, and a session that had ended is closed without it", async () => {
+  const done = loadClosePage(() => new Response(JSON.stringify({ ok: true, terminationScheduledAt: 5 }), { status: 200 }));
+  await done.page.scheduleTerminalClose("t1", { label: "proj", canUndo: true });
+  expect(done.toasts[0]).toMatchObject({ key: "session-close", id: "session-close-toast", kind: "info", title: "2 terminals closed" });
+  expect(done.toasts[0].actions.map((action) => action.label)).toEqual(["Undo", "Sessions"]);
+
+  const gone = loadClosePage(() => new Response(JSON.stringify({ error: "Terminal not found" }), { status: 404 }));
+  gone.page.closeUndoBatch = null;
+  await gone.page.scheduleTerminalClose("t1", { label: "proj", canUndo: false });
+  expect(gone.toasts[0]).toMatchObject({
+    key: "session-close",
+    kind: "info",
+    title: "proj closed",
+    body: "It had already ended.",
+  });
+  expect(gone.toasts[0].actions.map((action) => action.label)).toEqual(["Sessions"]);
+});

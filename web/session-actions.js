@@ -105,7 +105,9 @@ function resolveEscapeHtml() {
 //   cwd (kind "error": the icon wears the red "Error" chip colours),
 //   agentChip (null, { kind: "agent", name, state },
 //              { kind: "resume", agent } or { kind: "running" }),
-//   meta (array of words joined with " · "), terminationAt (ms or 0).
+//   meta (array of words joined with " · "), terminationAt (ms or 0),
+//   endFailed (true: the session's end did not work yet and the server tries
+//   again; the row says so in place of the countdown to terminationAt).
 function renderSessionRowHtml(view) {
   const esc = resolveEscapeHtml();
   const v = view || {};
@@ -135,9 +137,12 @@ function renderSessionRowHtml(view) {
           : "";
   const meta = (v.meta || []).filter(Boolean).map(esc).join(" · ");
   const terminationAt = Number(v.terminationAt) || 0;
-  const terminationLine = terminationAt
-    ? `<small class="session-termination-countdown" data-termination-at="${terminationAt}"></small>`
-    : "";
+  const terminationLine =
+    v.endFailed && statusClass === "active"
+      ? `<small class="session-termination-countdown">Could not be ended yet. DeckTerm is trying again.</small>`
+      : terminationAt
+        ? `<small class="session-termination-countdown" data-termination-at="${terminationAt}"></small>`
+        : "";
   return `<div class="session-row" role="button" tabindex="0" data-session-id="${esc(v.id)}" data-row-action="${esc(v.actionKind)}" data-attention="${esc(v.attentionKind)}" data-tier="${esc(v.tier ?? "")}" title="${esc(v.rowTitle)}">
           <div class="session-row-main">
             <strong class="session-row-title"><span class="session-badge ${statusClass}">${dot}</span> ${icon}<span class="session-row-name">${esc(v.title)}</span>${attentionChip}${agentChip}</strong>
@@ -168,7 +173,65 @@ function renderOperatorSessionRowHtml(view) {
         </div>`;
 }
 
+// --- Closing a terminal -------------------------------------------------------
+// The × on a tile or tab, and Close in an overlay, ask the server to end the
+// session later (POST /api/terminals/:id/close-later).
+
+// What the answer means:
+//   "scheduled" - the server took the request;
+//   "ended"     - 404: there is no such terminal to end any more;
+//   "failed"    - anything else, also no answer (status 0) or one that cannot
+//                 be read (`result` null): nothing ends the session, so it
+//                 runs on.
+function closeRequestOutcome({ status, result } = {}) {
+  const code = Number(status) || 0;
+  if (code >= 200 && code < 300 && result) return "scheduled";
+  return code === 404 ? "ended" : "failed";
+}
+
+// The words of the notice after a close. `batchSize` counts the terminals
+// closed together, which share one notice; a terminal that runs on, or whose
+// session had already ended, is always named by itself.
+function planCloseNotice({
+  outcome,
+  label,
+  batchSize = 0,
+  terminationScheduledAt = null,
+  preservedByOtherClient = false,
+}) {
+  if (outcome === "failed") {
+    return {
+      kind: "warning",
+      title: `${label} is still running`,
+      body: "DeckTerm could not schedule its end. Open it from Sessions and close it again.",
+    };
+  }
+  // Nothing was left to end or to restore. Like a terminal that runs on, it is
+  // named by itself: the terminals closed with it may not have ended.
+  if (outcome === "ended") {
+    return {
+      kind: "info",
+      title: `${label} closed`,
+      body: "It had already ended.",
+    };
+  }
+  const plural = batchSize > 1;
+  const it = plural ? "them" : "it";
+  const scheduled = Boolean(terminationScheduledAt);
+  return {
+    kind: preservedByOtherClient || scheduled ? "info" : "warning",
+    title: `${plural ? `${batchSize} terminals` : label} closed`,
+    body: preservedByOtherClient
+      ? `${plural ? "They remain" : "It remains"} active in another client. You can restore ${it} from Sessions.`
+      : scheduled
+        ? `Restore ${it} from Sessions within 15 minutes.`
+        : `Automatic termination could not be scheduled. ${plural ? "They remain" : "It remains"} in Sessions.`,
+  };
+}
+
 const SessionActions = {
+  closeRequestOutcome,
+  planCloseNotice,
   planSessionRowAction,
   isSessionLive,
   resumeInfo,
@@ -185,6 +248,8 @@ if (typeof module !== "undefined" && module.exports) {
 }
 
 if (typeof exports !== "undefined") {
+  exports.closeRequestOutcome = closeRequestOutcome;
+  exports.planCloseNotice = planCloseNotice;
   exports.planSessionRowAction = planSessionRowAction;
   exports.isSessionLive = isSessionLive;
   exports.resumeInfo = resumeInfo;

@@ -33,6 +33,55 @@ release candidate.
 - Host monitor: a page that was open while the server's setup was being finished (the first sign-in of the owner) never showed the GPU group until a reload. The page's first question came before the owner existed and was answered as on a server without the monitor, which ends the asking. That question is now answered with HTTP 503 until the setup is finished, and the page asks again.
 - Monitor: three details. While something needs a look, the line that says so stays in sight below the Monitor's header when the content is scrolled, at most a third of the height; a click on a toolbar figure still ends at that figure's title. In "Who uses the server" the line of a unit has the unit's real name, such as `http2-proxy.service` or `k3s.service`, while it is the only one of its kind there; several that differ only in numbers or ids share one line, with `*` in their place. The power of all cards together, and so the total of "Energy", now has every card that reports its power, also one without a power limit; a limit of all together is shown only when each of these cards has one. The memory of all cards follows the same rule.
 
+### Fixed
+
+- Per-user isolation: a failed lookup of a person's Unix account no longer suspends their link or ends their sessions. A lookup that fails, or gives no answer within 3 seconds, refuses that one request with a sentence asking the person to try again; the link and the running sessions stay as they are, and a lookup that gave no answer is not started again for ten seconds. An account that is really gone or changed still suspends the link, as before.
+- Per-user isolation: a terminal now follows the size of its tile or phone screen, a reconnect shows the terminal's real screen again, and a linked view starts at the size of the terminal it shows. The resize request (`POST /api/terminals/:id/resize`) answers 502 when the server could not confirm that the terminal took the new size, instead of ok.
+- Resizing a terminal no longer squeezes the other panes of a split tmux window or ends a pane's zoom.
+- The audit trail now shows an invited person's searches, replaces, editor saves and refused actions under that person's name and finds them when you filter by the person. Rows written by earlier releases keep the login's id.
+- A HEAD request for the audit export no longer blocks later exports, and a HEAD request for a file download no longer blocks the person's next downloads for half a minute. Downloading a named pipe is refused at once instead of hanging.
+- A server installed from a git checkout of a pre-release can upgrade to a later published release again; `upgrade.sh` had refused it as older than the running one. This works from the first release that contains the fix, because an upgrade runs the installed release's own script.
+- Setup: on a server that verifies Cloudflare's signed token itself (`CF_ACCESS_REQUIRED=1`), Setup can no longer switch that check off or, while it runs, point it at another team or audience. In `cloudflare-tunnel` mode "Apply safe settings" used to switch it off without saying so. The Cloudflare Access fix and the settings text to copy no longer put example values in place of a team name and audience that are set.
+- Start-up refuses `CF_ACCESS_REQUIRED=1` with a `CF_ACCESS_AUD` of only commas and spaces. Such a server would have accepted a token made for any application of the Cloudflare team.
+- End says that a session has ended only when it has really stopped. Otherwise `DELETE /api/terminals/:id` answers 503, the session stays in the list with everything as it was, and it can be ended again. Before, a stop that failed was reported as an end while the programs ran on.
+- For API users, `DELETE /api/terminals/:id` now answers 503 with the reason `session_stop_failed` and a `detail` when the stop is not proven, 503 `end_not_recorded` when the end could not be written down, and 200 with `sessionKept: true` when another view keeps the session open. The answer may take up to 55 seconds.
+- End, closing a tab and Restore also work on a running session that no terminal in the server is attached to, for the same people as on an open terminal.
+- A closed tab's session, an idle one or a detached one that could not be ended is tried again after 1 minute, 5 minutes and then every 15 minutes. Until then it stays in Sessions with "Could not be ended yet. DeckTerm is trying again." (`endFailed` in `GET /api/terminals`).
+- A session that runs but cannot be opened at the moment is no longer reported as gone. The server answers 503 `session_unavailable`, and the page says so and tries again every 30 seconds for up to an hour, with Retry and Close.
+- Closing a terminal says when its end could not be scheduled and the terminal is still running, and when its session had already ended.
+- A session that the server ended because nothing happened in it for a long time now says so, instead of trying to reconnect.
+- Per-user isolation: a disabled person's sessions are ended only by the disable itself, which proves that everything they run through DeckTerm has stopped. An End of one of them answers 503 with the detail `revocation_unproven` and changes nothing; disabling the person again (`PATCH /api/users/:id` with `{"disabled":true}`) repeats the stop.
+- Per-user isolation: a failed lookup of a person's Unix account is logged at most once a minute per person and reason.
+
+## [1.0.0-rc.19] - 2026-12-24
+
+### Changed
+
+- One library the page ships is updated: the fallback diff view (diff2html 3.8.16 to 3.8.17), which now keeps quotation marks in the names of binary files of a diff. Its style sheet is unchanged. The tools DeckTerm is built and tested with are updated as well (TypeScript 7.0 to 7.1, Playwright 1.66.0 to 1.66.1); they are not part of a release.
+
+### Fixed
+
+- Git panel: Discard could remove a file or folder you had put in the place of what it restores: discarding the deletion of `docs/guide.md` removed your own file named `docs`, and a folder in the place of a deleted file was removed with everything in it. Discard now looks first, changes nothing and names what is in the way. Deleting such an untracked file from the panel removes only that file and no longer brings back the tracked files of the folder it replaced. Discard also says so when an untracked folder is a Git repository of its own, instead of reporting it as removed.
+- Search: a search, or a replace preview, from a folder that holds DeckTerm's own state folder (such as the home folder) no longer answers "No results" or stops early because of matches in that folder, which were never shown.
+- Search: a search, or a replace preview, started in a folder named `build`, `dist`, `out`, `target`, `node_modules` or another name that search leaves out now reads that folder instead of answering "No results"; folders of such names below it are still left out.
+- Git history: files with accented letters, quotes or backslashes in their names are listed under their real names, the history of a file such as `[...slug].tsx` opens, and the page says why when history cannot be read instead of showing an empty or outdated list.
+
+## [1.0.0-rc.18] - 2026-12-23
+
+### Added
+
+- The browser warns before a reload or a closed browser tab drops unsaved text of the file editor. It asks only while the editor window or an editor tab holds unsaved text; otherwise the page is left as before.
+
+### Fixed
+
+- Git panel: Discard, Stage and Unstage on a file whose name holds brackets, `*` or `?` (for example `[id].tsx`) also acted on other files, because git read the name as a pattern. Discarding `[ab].txt` alone also discarded the uncommitted text of `a.txt` and `b.txt`, and the diff and the history of such a file showed its neighbours too. A name now means exactly that file or folder; a folder still covers what is below it.
+- File editor: text typed while a save was running was marked as saved. The unsaved state was cleared, autosave stopped, and closing the file asked nothing, so the newer text could be lost. Now only the text that was sent counts as saved: newer text stays unsaved, autosave takes it up again, and the editor window says "Saved. Newer text is not saved yet."
+- File editor: a second save started while one was running (Ctrl+S twice, or autosave during a manual save) was refused by the server and opened the "The file changed on disk" question about your own save. One save runs at a time now, and newer text is sent once the running save has ended.
+- File editor: the "The file changed on disk" question works on the text the editor holds when the question appears, so text typed in the moment before it is part of what "Keep mine" and "Save mine as a new file" write. Text typed while such a save is on its way stays in the editor, marked as unsaved.
+- Editor window: opening another file while the open one had unsaved text replaced that text without a question. It now asks "Discard unsaved changes?", as closing the window does, and leaves the open file as it was when the answer is no. A file that loads slowly no longer replaces a file opened after it, and no longer brings back an editor window that was closed meanwhile.
+- File editor: when the answer to a save could not be read, the next save went out without the check for changes on disk and could overwrite another change. The editor now keeps the file's last known time, so that save asks first.
+- Git panel, merge conflicts: the Accept buttons took every line that starts with seven `=` for Git's separator line and every line that starts with seven `|` for its base marker. A side that held such a line, for example a heading underline like `==========`, was cut at the wrong place, and the wrong result was saved and staged. Only the exact lines Git writes are markers now. A conflict that can be read in more than one way, for example a side with a line of exactly seven `=`, gets no Accept buttons and is resolved by hand. Accepting a side in a file of several hundred thousand lines no longer fails.
+
 ## [1.0.0-rc.17] - 2026-12-22
 
 ### Added

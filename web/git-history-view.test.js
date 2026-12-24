@@ -338,6 +338,408 @@ test("HTTP error response renders an error message", async () => {
   ctl.unmount();
 });
 
+// A click on the row of `hash`, as the browser would report it.
+function clickRow(ctl, hash) {
+  const row = makeFakeEl();
+  row.dataset.fullHash = hash;
+  ctl._onClick({
+    target: { closest: (sel) => (sel === ".ide-history-row" ? row : null) },
+  });
+}
+
+const settle = () => new Promise((r) => setTimeout(r, 10));
+
+function commitNamed(message, digit) {
+  return {
+    hash: digit.repeat(7),
+    fullHash: digit.repeat(40),
+    message,
+    author: "A",
+    date: "",
+    graph: "*",
+  };
+}
+
+test("a commit's file list that could not be read is shown as a failure, not as 'No files', and is asked again", async () => {
+  const commit = commitNamed("one", "a");
+  const answers = [
+    async () => ({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: "Git diff-tree failed",
+        message: "fatal: bad object <aaaa>",
+      }),
+    }),
+    async () => {
+      throw new Error("network failure");
+    },
+    // An answer that is no file list (a sign-in page, say) is no empty commit.
+    async () => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new SyntaxError("not JSON");
+      },
+    }),
+    async () => ({ ok: true, status: 200, json: async () => ({ files: [] }) }),
+  ];
+  const { ctl, container } = makeController({
+    fetchImpl: async (url) =>
+      String(url).includes("/api/git/commit-files")
+        ? answers.shift()()
+        : { ok: true, json: async () => ({ commits: [commit] }) },
+  });
+  ctl.mount(container);
+  await settle();
+  const root = container._children[0];
+
+  clickRow(ctl, commit.fullHash);
+  await settle();
+  expect(root.innerHTML).toContain(
+    "Git diff-tree failed: fatal: bad object &lt;aaaa&gt;",
+  );
+  expect(root.innerHTML).not.toContain("No files");
+
+  // Collapsed and expanded again: the list is asked for again.
+  clickRow(ctl, commit.fullHash);
+  clickRow(ctl, commit.fullHash);
+  await settle();
+  expect(root.innerHTML).toContain("network failure");
+  expect(root.innerHTML).not.toContain("bad object");
+  expect(root.innerHTML).not.toContain("No files");
+
+  clickRow(ctl, commit.fullHash);
+  clickRow(ctl, commit.fullHash);
+  await settle();
+  expect(root.innerHTML).toContain("ide-history-error");
+  expect(root.innerHTML).not.toContain("No files");
+
+  // A commit that really changed no file still says so.
+  clickRow(ctl, commit.fullHash);
+  clickRow(ctl, commit.fullHash);
+  await settle();
+  expect(root.innerHTML).toContain("No files");
+  expect(root.innerHTML).not.toContain("ide-history-error");
+  ctl.unmount();
+});
+
+test("a history answer that holds no list is shown as a failure, not as 'No history'", async () => {
+  for (const body of [{}, { commits: null }, { commits: "none" }, null]) {
+    const { ctl, container } = makeController({
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => body }),
+    });
+    ctl.mount(container);
+    await settle();
+    const html = container._children[0].innerHTML;
+    expect(html).toContain("The server&#39;s answer could not be read.");
+    expect(html).toContain("ide-history-error");
+    expect(html).not.toContain("No history");
+    ctl.unmount();
+  }
+});
+
+// ── The list belongs to the folder shown ──────────────────────────────────────
+
+// A controller whose folder can change, and whose answers the test gives.
+function folderHarness() {
+  const state = { cwd: "/old" };
+  const waiting = [];
+  const ctl = new GitHistoryViewController({
+    document: makeFakeDoc(),
+    fetchImpl: (url) =>
+      new Promise((resolve) => {
+        waiting.push({
+          url: String(url),
+          answer: (body, status = 200) =>
+            resolve({
+              ok: status < 300,
+              status,
+              json: async () => body,
+            }),
+        });
+      }),
+    getTerminalManager: () => null,
+    getCwd: () => state.cwd,
+  });
+  const container = makeFakeEl();
+  ctl.mount(container);
+  return { state, waiting, ctl, html: () => container._children[0].innerHTML };
+}
+
+test("a late history answer of the folder before is not shown for the new folder", async () => {
+  const { state, waiting, ctl, html } = folderHarness();
+  // The folder changes while the first folder's history is still loading.
+  state.cwd = "/new";
+  void ctl.refresh();
+  expect(waiting.map((w) => w.url)).toEqual([
+    "/api/git/log?cwd=%2Fold&limit=50",
+    "/api/git/log?cwd=%2Fnew&limit=50",
+  ]);
+  waiting[0].answer({ commits: [commitNamed("old commit", "a")] });
+  await settle();
+  expect(html()).toContain("Loading history");
+  expect(html()).not.toContain("old commit");
+  waiting[1].answer({ commits: [commitNamed("new commit", "b")] });
+  await settle();
+  expect(html()).toContain("new commit");
+  expect(html()).not.toContain("old commit");
+  // The same folder asked twice at once is still one request.
+  void ctl.refresh();
+  void ctl.refresh();
+  expect(waiting).toHaveLength(3);
+  ctl.unmount();
+});
+
+test("a failed file list of the folder before is not carried over to the new folder", async () => {
+  // Two copies of one repository hold the same commit.
+  const commit = commitNamed("shared", "c");
+  const { state, waiting, ctl, html } = folderHarness();
+  waiting[0].answer({ commits: [commit] });
+  await settle();
+  clickRow(ctl, commit.fullHash);
+  expect(waiting[1].url).toContain("commit-files?cwd=%2Fold");
+  state.cwd = "/new";
+  void ctl.refresh();
+  waiting[1].answer({ error: "Git diff-tree failed" }, 400);
+  waiting[2].answer({ commits: [commit] });
+  await settle();
+  expect(html()).toContain("shared");
+  expect(html()).not.toContain("Git diff-tree failed");
+  // The commit opens again with the new folder's own answer.
+  clickRow(ctl, commit.fullHash);
+  expect(waiting[3].url).toContain("commit-files?cwd=%2Fnew");
+  waiting[3].answer({ files: [{ status: "M", path: "a.txt" }] });
+  await settle();
+  expect(html()).toContain("a.txt");
+  ctl.unmount();
+});
+
+// ── The Git panel's own history list and file timeline (app.js) ───────────────
+//
+// GitManager is no module export, so its methods are read out of app.js and
+// run against a stand-in panel and answers the test gives.
+
+function gitManagerHost() {
+  const { readFileSync } = require("node:fs");
+  const scm = require("./git-scm.js");
+  const { formatGitError } = require("./git-error.js");
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const src = app.slice(app.indexOf("class GitManager {"));
+  const bodies = [
+    "  async refresh() {",
+    "  async loadHistory(cwd, stale) {",
+    "  renderStatusFailure(statusData, cwd) {",
+    "  renderHistory() {",
+    "  clearTimeline() {",
+    "  async showTimeline(path) {",
+    "  renderTimeline(path) {",
+  ]
+    .map((signature) => {
+      const start = src.indexOf("\n" + signature + "\n");
+      return start < 0
+        ? ""
+        : src.slice(start, src.indexOf("\n  }\n", start)) + "\n  }";
+    })
+    .filter(Boolean);
+  const waiting = [];
+  const fetchStub = (url) =>
+    new Promise((resolve, reject) => {
+      waiting.push({
+        url: String(url),
+        answer: (body, status = 200) =>
+          resolve({ ok: status < 300, status, json: async () => body }),
+        fail: () => reject(new Error("network failure")),
+      });
+    });
+  const globals = {
+    ...scm,
+    formatGitError,
+    fetch: fetchStub,
+    window: { GitTimeline: require("./git-timeline.js") },
+    console: { error() {} },
+  };
+  const host = new Function(
+    ...Object.keys(globals),
+    "return ({\n" + bodies.join(",\n") + "\n});",
+  )(...Object.values(globals));
+  const elements = new Map();
+  const quiet = [
+    "renderSyncState",
+    "renderFiles",
+    "highlightSelectedFile",
+    "updateDiffModeUI",
+    "renderStashes",
+    "closeOverflowMenu",
+  ];
+  Object.assign(host, Object.fromEntries(quiet.map((name) => [name, () => {}])), {
+    state: {
+      cwd: "/old",
+      branches: {},
+      commits: [],
+      stashes: [],
+      rightView: "diff",
+      selectedPath: null,
+    },
+    _refreshGeneration: 0,
+    _timelineRequest: 0,
+    panel: {
+      classList: { add() {}, remove() {}, toggle() {} },
+      querySelector(sel) {
+        if (!elements.has(sel)) elements.set(sel, makeFakeEl());
+        return elements.get(sel);
+      },
+    },
+    getAllFiles: () => [{ path: "a.txt" }],
+    escapeHtml: (text) => String(text ?? ""),
+    truncateMessage: (text) => text,
+    formatDate: () => "",
+  });
+  // Answers the oldest request not answered yet, whose address must match.
+  const next = async (part, action) => {
+    const request = waiting.shift();
+    expect(request?.url).toContain(part);
+    action(request);
+    await settle();
+  };
+  return {
+    host,
+    waiting,
+    next,
+    history: () => host.panel.querySelector("#git-history").innerHTML,
+    timeline: () => host.panel.querySelector("#git-timeline").innerHTML,
+  };
+}
+
+const statusOf = (root) => ({ branch: "main", files: [], root, rootInGrant: true });
+
+test("app.js: a failed history call shows its reason in the Git panel, not 'No commits' or the rows from before", async () => {
+  const { host, next, history } = gitManagerHost();
+  void host.refresh();
+  await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+  await next("/api/git/log", (r) =>
+    r.answer({ commits: [commitNamed("old commit", "a")] }),
+  );
+  await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+  expect(history()).toContain("old commit");
+
+  void host.refresh();
+  await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+  await next("/api/git/log", (r) =>
+    r.answer({ error: "Git log failed", message: "fatal: bad object HEAD" }, 400),
+  );
+  expect(history()).toContain("Git log failed: fatal: bad object HEAD");
+  expect(history()).toContain('class="error"');
+  expect(history()).not.toContain("old commit");
+  expect(host.state.commits).toEqual([]);
+  await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+
+  // No answer at all is a failure too, and the stashes are still asked for.
+  void host.refresh();
+  await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+  await next("/api/git/log", (r) => r.fail());
+  expect(history()).toContain("Failed to load history");
+  await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+
+  // A repository without a commit still says so.
+  void host.refresh();
+  await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+  await next("/api/git/log", (r) => r.answer({ commits: [] }));
+  expect(history()).toContain("No commits");
+});
+
+test("app.js: a history answer that holds no list is shown as a failure in the Git panel, not as 'No commits'", async () => {
+  for (const body of [{}, { commits: null }, { commits: "none" }]) {
+    const { host, next, history } = gitManagerHost();
+    void host.refresh();
+    await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+    await next("/api/git/log", (r) => r.answer(body));
+    expect(history()).toContain("The server's answer could not be read.");
+    expect(history()).toContain('class="error"');
+    expect(history()).not.toContain("No commits");
+    expect(host.state.commits).toEqual([]);
+    // The stashes are still asked for.
+    await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+  }
+});
+
+test("app.js: a file timeline answer that holds no list is shown as a failure, not as an empty history", async () => {
+  for (const body of [{}, { commits: null }, { commits: "none" }]) {
+    const { host, next, timeline } = gitManagerHost();
+    void host.showTimeline("a.txt");
+    await next("/api/git/log", (r) => r.answer(body));
+    expect(timeline()).toContain("The server's answer could not be read.");
+    expect(timeline()).toContain('class="error"');
+    expect(timeline()).not.toContain("No commit history");
+  }
+  // A file without a commit still says so.
+  const { host, next, timeline } = gitManagerHost();
+  void host.showTimeline("a.txt");
+  await next("/api/git/log", (r) => r.answer({ commits: [] }));
+  expect(timeline()).toContain("No commit history for this file");
+});
+
+test("app.js: the Git panel's history never shows the commits of the folder before", async () => {
+  const { host, next, history } = gitManagerHost();
+  void host.refresh();
+  await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+  await next("/api/git/log", (r) =>
+    r.answer({ commits: [commitNamed("old commit", "a")] }),
+  );
+  await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+
+  host.state.cwd = "/new";
+  void host.refresh();
+  expect(history()).toContain("Loading history");
+  expect(host.state.commits).toEqual([]);
+  // The status of the new folder does not arrive: no endless "Loading".
+  await next("/api/git/status?cwd=%2Fnew", (r) => r.fail());
+  expect(history()).toContain("Failed to load history");
+  expect(history()).not.toContain("old commit");
+
+  // A status that failed says why; it does not claim there are no commits.
+  void host.refresh();
+  await next("/api/git/status?cwd=%2Fnew", (r) =>
+    r.answer({ error: "Git status failed", message: "fatal: bad object HEAD" }, 502),
+  );
+  expect(history()).toContain("Git status failed: fatal: bad object HEAD");
+  expect(history()).not.toContain("No commits");
+});
+
+test("app.js: the file timeline belongs to the file and the folder shown", async () => {
+  const { host, waiting, next, timeline } = gitManagerHost();
+  host.state.rightView = "timeline";
+  host.state.root = "/old";
+  // Two files clicked one after the other: the first one's late answer is
+  // dropped.
+  void host.showTimeline("a.txt");
+  void host.showTimeline("b.txt");
+  const [first, second] = waiting.splice(0);
+  second.answer({ commits: [commitNamed("commit of b", "b")] });
+  await settle();
+  first.answer({ commits: [commitNamed("commit of a", "a")] });
+  await settle();
+  expect(timeline()).toContain("commit of b");
+  expect(timeline()).not.toContain("commit of a");
+
+  // The folder changes while a history is loading: neither the rows nor the
+  // late answer stay, and a file still selected is asked for in the new one.
+  host.state.selectedPath = "a.txt";
+  void host.showTimeline("a.txt");
+  const [late] = waiting.splice(0);
+  host.state.cwd = "/new";
+  void host.refresh();
+  expect(timeline()).not.toContain("commit of");
+  late.answer({ commits: [commitNamed("commit of old a", "c")] });
+  await settle();
+  expect(timeline()).not.toContain("commit of old a");
+  await next("/api/git/status?cwd=%2Fnew", (r) => r.answer(statusOf("/new")));
+  await next("/api/git/log?cwd=%2Fnew&path=a.txt", (r) =>
+    r.answer({ commits: [commitNamed("commit of new a", "d")] }),
+  );
+  expect(timeline()).toContain("commit of new a");
+});
+
 // ── row click → openDiffTab ───────────────────────────────────────────────────
 
 test("file-scope commit click calls openDiffTab with mode:'commit' and the fullHash", async () => {

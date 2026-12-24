@@ -29,7 +29,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_WINDOW_MS` | `60000` | Window of the terminal-create rate limit. |
 | `TERMINAL_RATE_LIMIT_PER_USER_MAX` | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS`, which defaults to `40` | Terminal creates per person per window. |
 | `TERMINAL_RATE_LIMIT_GLOBAL_MAX` | 4 × the per-person value | Terminal creates on the whole server per window. |
-| `TERMINAL_IDLE_TIMEOUT_MS` | unset (never) | End an attached terminal after this many milliseconds with no input and no output. `0` or empty: never. |
+| `TERMINAL_IDLE_TIMEOUT_MS` | unset (never) | End an attached terminal after this many milliseconds with no input and no output. `0` or empty: never. Once the session has ended, a page that has it open says "This session was ended because nothing happened in it for a long time." and offers New Terminal and Close. |
 | `DECKTERM_ORPHAN_TTL_HOURS` | unset (never) | End a detached terminal after this many hours with no input and no output. `0` or empty: never. |
 | `DECKTERM_TAB_CLOSE_GRACE_MS` | `900000` | How long a tab closed with its X can be restored before its session ends (at least 10000 outside development). |
 | `SCROLLBACK_MAX_LINES` | `2000` | Lines replayed on reconnect. |
@@ -53,8 +53,8 @@ form; switches take only `1` or `0`. The bounds are in
 | Variable | Default | Meaning |
 |---|---|---|
 | `DECKTERM_PUBLISH_MODE` | empty, the same as `local` | How DeckTerm is reached: `local`, `cloudflare-access` (DeckTerm checks the Cloudflare Access token; `cloudflare` is its older name), `cloudflare-tunnel` (trusts the tunnel's e-mail header without verifying it and answers 401 to a request without one; for one person only, on a server where nobody else has an account, behind a Cloudflare Access application, loopback bind), `nginx` or `direct`. Any other value refuses to start. Outside development a server also needs a sign-in source, or it refuses to start: `CF_ACCESS_REQUIRED=1` with team and audience (any mode), `cloudflare-tunnel`, or `DECKTERM_OIDC_REQUIRED=1`; `local`, `nginx` and `direct` alone sign nobody in. The installer writes `cloudflare-access` (or, for one person, `cloudflare-tunnel`). Start-up lists every configuration problem at once. |
-| `CF_ACCESS_REQUIRED` | unset (off) | `1`: every request needs a valid Cloudflare Access token. |
-| `CF_ACCESS_TEAM_NAME`, `CF_ACCESS_AUD` | empty | The Zero Trust team name and the Access application's audience tag; required with `CF_ACCESS_REQUIRED=1`. |
+| `CF_ACCESS_REQUIRED` | unset (off) | `1`: every request needs a valid Cloudflare Access token. This also works in `cloudflare-tunnel` mode. Setup does not switch it off, except when company sign-in replaces it; to switch it off, change it in the settings file on the server and restart DeckTerm. |
+| `CF_ACCESS_TEAM_NAME`, `CF_ACCESS_AUD` | empty | The Zero Trust team name and the Access application's audience tag; required with `CF_ACCESS_REQUIRED=1`. Several audiences are separated by commas; a value that names none refuses to start. While the running server verifies the token, Setup does not change either one: change them in the settings file on the server and restart DeckTerm. |
 | `TRUSTED_ORIGINS` | empty | Exact browser origins, separated by commas, without a path. Required unless the server is local on a loopback address. |
 | `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS` | unset | `1` lets `cloudflare-tunnel` bind an address that is not loopback. |
 | `DECKTERM_BOOTSTRAP_ADMIN_EMAIL` | unset | The account that finishes setup with one click instead of the setup token (Cloudflare Access only; the installer's `--owner-email`). |

@@ -26,6 +26,7 @@ import {
   UPLOAD_MAX_BYTES,
   MULTIPART_OVERHEAD_BYTES,
   streamLegacyDownload,
+  legacyDownloadHead,
   downloadHeaders,
 } from "./services/transfers";
 import {
@@ -367,6 +368,15 @@ import { supportsLinkedView as supportsTerminalLinkedView } from "./terminal-cap
 import { isPrimarySessionHandle } from "./services/session-handles";
 import { runWithDeadline } from "./services/startup-deadline";
 import {
+  SESSION_STOP_LIMITS,
+  stopSession,
+  type RawProcess,
+  type SessionStopFailure,
+  type SessionStopLimits,
+  type SessionStopTarget,
+  StopRetryPacing,
+} from "./services/session-stop";
+import {
   ADOPTED_REASON,
   decideBeforeServer,
   decideFromServer,
@@ -425,6 +435,7 @@ import {
 import {
   createLatestWinsRunner,
   syncTmuxSessionClients,
+  TmuxResizeRefusedError,
 } from "./tmux-client-size";
 import {
   buildTmuxSessionName,
@@ -485,11 +496,13 @@ import {
   listTerminalEventsAfter,
   listResumableEndedSessionsForActor,
   listTerminalSessionsForActor,
+  listActiveLinkedViewIds,
+  listSessionIdsDueToClose,
   listWildcardGrantPrincipals,
   clearAgentSession,
   clearAgentSessionOf,
   listCodexAgentRowsInFolder,
-  markTerminalSessionEnded,
+  markTerminalSessionEnded as writeTerminalSessionEnded,
   markUserReviewed,
   recordAgentSession,
   recordTerminalSession,
@@ -521,6 +534,7 @@ import { readPushExtraHosts } from "./services/push-endpoint-hosts";
 import {
   holdsStateFolder,
   isReservedStatePath,
+  STATE_FOLDER_OPEN_SUBFOLDER,
   stateFoldersOfGitWorkTree,
 } from "./services/state-folder-guard";
 import {
@@ -575,6 +589,7 @@ import {
   reactivateOsMapping,
   recordBrokeredSessionBinding,
   getBrokeredSessionBinding,
+  getLinkedViewRecord,
   recordIsolationDeny,
   recordOsMappingRoot,
   revokeRootUseGrant,
@@ -583,6 +598,8 @@ import {
 import {
   gatherOsAccountFacts,
   evaluateOsAccountEligibility,
+  lookupOsAccountHome,
+  OsAccountUncheckedError,
   osMappingProtectedPathsFor,
   resolveEligibilityPolicy,
   resolveMappedHome,
@@ -665,6 +682,11 @@ import {
   GIT_TOP_UNKNOWN_REASON,
   hardenGitInvocation,
 } from "./git-readonly";
+import {
+  checkDiscard,
+  entriesToDiscard,
+  type DiscardRefusal,
+} from "./git-discard-check";
 import {
   TMUX_REATTACH_BACKOFF_MS,
   planTmuxReattach,
@@ -1527,10 +1549,11 @@ function shownTerminalCwd(term: Terminal): string {
 // the user started running out) drops the row's resume data.
 function forgetAgentResumeOnUserClose(
   db: FoundationState["db"],
-  term: Terminal,
+  id: string,
 ) {
-  term.agentResumeClosedByUser = true;
-  clearAgentSession(db, term.id);
+  const term = terminals.get(id);
+  if (term) term.agentResumeClosedByUser = true;
+  clearAgentSession(db, id);
 }
 
 function processShellIntegrationChunk(
@@ -1726,7 +1749,7 @@ async function finalizeReconnectReady(
     if (term.sessionName) {
       try {
         await requestTerminalResize(term, term.cols, term.rows);
-        await sendTmuxPaneCapture(ws, term.sessionName, terminalId, {
+        await sendTmuxPaneCapture(ws, term, terminalId, {
           waitMs: 120,
           reason: "refresh",
         });
@@ -1908,9 +1931,10 @@ async function resolveClipboardHomeTarget(c: any): Promise<
   const ctx = execCtx.ctx;
   const state = await getFoundationState();
   const actor = getCurrentActor(c);
+  const personId = auditPersonId(state, actor);
   const deny = (reason: string) => {
     writeAuditEvent(state.db, {
-      actorUserId: actor.id,
+      actorUserId: personId,
       action: "clipboard.write",
       resourceType: "surface",
       resourceId: "clipboard",
@@ -1933,10 +1957,32 @@ async function resolveClipboardHomeTarget(c: any): Promise<
   const stateDir =
     process.env.DECKTERM_STATE_DIR ||
     `${process.env.HOME || "/home/deploy"}/.deckterm`;
-  const facts = gatherOsAccountFacts(
-    ctx.osUsername,
-    osMappingProtectedPathsFor(stateDir),
-  );
+  let facts: ReturnType<typeof gatherOsAccountFacts>;
+  try {
+    facts = gatherOsAccountFacts(
+      ctx.osUsername,
+      osMappingProtectedPathsFor(stateDir),
+    );
+  } catch (err) {
+    if (!(err instanceof OsAccountUncheckedError)) throw err;
+    writeAuditEvent(state.db, {
+      actorUserId: personId,
+      action: "clipboard.write",
+      resourceType: "surface",
+      resourceId: "clipboard",
+      decision: "deny",
+      reason: "os_account_unchecked",
+      data: {
+        osIsolation: true,
+        actorSource: actor.source,
+        failedLookup: err.message,
+      },
+    });
+    return {
+      ok: false,
+      ...isolationRefusal("os_account_unchecked", { surface: "clipboard" }),
+    };
+  }
   if (!facts.exists || facts.uid !== ctx.uid || !facts.home.startsWith("/")) {
     return deny("clipboard_home_missing");
   }
@@ -2417,8 +2463,8 @@ const tmuxRestoreFlights = new Map<string, Promise<Terminal | null>>();
 
 // A row whose restore throws (it never should, but one bad row must not take
 // the whole catalog or a reconnect down with it) is logged at most once a
-// minute per id and left active: the caller serializes it as detached / 404s
-// the upgrade, and the next ask retries.
+// minute per id and left active: the caller serializes it as detached, or
+// answers the upgrade with 503, and the next ask retries.
 const TMUX_RESTORE_FAILURE_WARN_INTERVAL_MS = 60_000;
 const tmuxRestoreFailureWarnedAt = new Map<string, number>();
 
@@ -2461,6 +2507,9 @@ function restoreRecordedTmuxSession(
 
   const inFlight = tmuxRestoreFlights.get(id);
   if (inFlight) return inFlight;
+  // Its session is being ended: nothing is attached to it meanwhile. When the
+  // end fails, the next ask restores it.
+  if (terminalEnds.has(id)) return Promise.resolve(null);
 
   // Every caller awaits the returned promise, so a rejection is handled.
   const flight: Promise<Terminal | null> = restoreRecordedTmuxSessionNow(
@@ -2588,19 +2637,56 @@ function readAdoptionBinding(db: Database, terminalId: string): AdoptionBinding 
   };
 }
 
+// A page that waits for a session asks again and again, and each ask looks the
+// person's account up. A lookup that keeps failing is logged at most once a
+// minute per person and reason.
+const ACCOUNT_LOOKUP_WARN_INTERVAL_MS = 60_000;
+const accountLookupWarnedAt = new Map<string, number>();
+
+function warnAccountLookupFailed(userId: string, reason: string) {
+  const now = Date.now();
+  for (const [key, at] of accountLookupWarnedAt) {
+    if (now - at >= ACCOUNT_LOOKUP_WARN_INTERVAL_MS) accountLookupWarnedAt.delete(key);
+  }
+  const key = `${userId}\u0000${reason}`;
+  if (accountLookupWarnedAt.has(key)) return;
+  accountLookupWarnedAt.set(key, now);
+  console.warn(
+    `[reconciliation] isolation: a lookup for a person's Unix account failed (${reason})`,
+  );
+}
+
 /** The live account probe resolveExecutionContext runs before every spawn:
- *  the same facts, the same protected paths and the same policy. */
-function probeAdoptionAccount(osUsername: string): AdoptionAccount {
+ *  the same facts, the same protected paths and the same policy. Null when
+ *  the account's facts could not be gathered; without a policy when only the
+ *  group lookups behind it failed. The rows of the person are then "unknown"
+ *  unless the facts alone show the account as gone or changed, so nothing is
+ *  suspended or ended because a lookup failed. */
+function probeAdoptionAccount(
+  userId: string,
+  mapping: NonNullable<AdoptionMapping>,
+): AdoptionAccount | null {
   const stateDir =
     process.env.DECKTERM_STATE_DIR ||
     `${process.env.HOME || "/home/deploy"}/.deckterm`;
-  return {
-    facts: gatherOsAccountFacts(
-      osUsername,
-      osMappingProtectedPathsFor(stateDir),
-    ),
-    policy: resolveEligibilityPolicy(process.env),
+  const orNull = <T>(lookup: () => T): T | null => {
+    try {
+      return lookup();
+    } catch (err) {
+      if (!(err instanceof OsAccountUncheckedError)) throw err;
+      warnAccountLookupFailed(userId, err.message);
+      return null;
+    }
   };
+  const facts = orNull(() =>
+    gatherOsAccountFacts(
+      mapping.osUsername,
+      osMappingProtectedPathsFor(stateDir),
+      { uid: mapping.osUid, gid: mapping.osGid },
+    ),
+  );
+  if (!facts) return null;
+  return { facts, policy: orNull(() => resolveEligibilityPolicy(process.env)) };
 }
 
 /**
@@ -2671,7 +2757,7 @@ function judgeIsolatedRowsLocally(
         mapping,
         account:
           user && !user.disabled && mapping?.status === "active"
-            ? probeAdoptionAccount(mapping.osUsername)
+            ? probeAdoptionAccount(userId, mapping)
             : null,
       };
       people.set(userId, found);
@@ -3691,6 +3777,22 @@ function resolveCanonicalOwnerId(
   };
 }
 
+/**
+ * Whom an audit row names: the person (`users.id`) the request's login
+ * belongs to, since the audit trail joins and filters on that id. For an
+ * invited person it is not the login's id. A login without a person, or one
+ * whose identity rows conflict (the gates refuse it), keeps its own id. What
+ * is tied to the login itself (a replace preview's token, a transfer slot)
+ * goes on using `actor.id`.
+ */
+function auditPersonId(state: FoundationState, actor: DeckTermActor): string {
+  try {
+    return resolveCanonicalOwnerId(state, actor).ownerId;
+  } catch {
+    return actor.id;
+  }
+}
+
 async function getFoundationState(): Promise<FoundationState> {
   if (!foundationStatePromise) {
     foundationStatePromise = initializeFoundationState({
@@ -4507,7 +4609,25 @@ async function requireRole(
   return { ok: true, user, ownerId };
 }
 
-function ensureTerminalSessionRecorded(state: FoundationState, term: Terminal) {
+/** What a permission check needs of a terminal. An active session that no
+ *  terminal of this process is attached to gives it from its row (without
+ *  `exec`: the row already says how it runs). */
+type TerminalRef = Pick<Terminal, "id" | "ownerId" | "cwd" | "exec">;
+
+/** The open terminal with this id, or what its row says while the session is
+ *  recorded active; null for an ended or unknown id. */
+function openOrActiveTerminal(
+  state: FoundationState,
+  id: string,
+): TerminalRef | null {
+  const term = terminals.get(id);
+  if (term) return term;
+  const row = getTerminalSession(state.db, id);
+  if (row?.status !== "active") return null;
+  return { id, ownerId: row.actorUserId ?? "", cwd: row.cwd };
+}
+
+function ensureTerminalSessionRecorded(state: FoundationState, term: TerminalRef) {
   if (getTerminalSession(state.db, term.id)) return;
   recordTerminalSession(state.db, {
     id: term.id,
@@ -4515,6 +4635,9 @@ function ensureTerminalSessionRecorded(state: FoundationState, term: Terminal) {
     rootId: resolveFoundationRootIdForPath(state, term.cwd),
     cwd: term.cwd,
     status: "active",
+    // As when it was created: once its terminal is gone, only the row says
+    // that the session runs as a person's account, not in the shared server.
+    ...(term.exec ? { execKind: "brokered" as const, osUid: term.exec.uid } : {}),
   });
 }
 
@@ -4524,7 +4647,7 @@ async function requireTerminalSessionAccess({
   capability,
 }: {
   actor: DeckTermActor;
-  term: Terminal;
+  term: TerminalRef;
   capability:
     | "terminal.attach"
     | "terminal.write"
@@ -4809,7 +4932,9 @@ const SEARCH_MAX_STDOUT_BYTES = 2 * 1024 * 1024; // stop reading stdout past 2 M
 // isSecretSearchMatch() check below (which lower-cases and broadens). There is
 // no client flag to disable this; a privileged bypass (if ever introduced)
 // would stay a server-side boolean that is OFF with no client input.
-const SEARCH_SECRET_EXCLUDES = [
+// Exported for the test that keeps every glob in a shape that
+// secretGlobMatchesAFolderOf() understands.
+export const SEARCH_SECRET_EXCLUDES = [
   ".env",
   ".env.*",
   "*.pem",
@@ -5122,6 +5247,182 @@ function createSearchAccumulator(maxResults: number) {
   };
 }
 
+// What grep is given to read when the search root holds DeckTerm's own state
+// folder. Every match in that folder is thrown away afterwards
+// (resolveAllowedPath), but until then it counts against the result, output
+// and time limits, and the terminal logs in it match common words, so they
+// could use up a limit before grep reached a file of the person. grep's
+// --exclude-dir cannot leave out this one folder: below the root it compares
+// only the last name of a path, so it would skip every folder of that name.
+//
+// The bound of the operand list; maxEntries holds for the entries read and
+// for the operands they give. Linux gives arguments and environment
+// together 2 MB with the usual 8 MB stack limit; a quarter of that leaves
+// room for the environment and for the pointer each argument costs. 4000
+// entries is far more than a home folder holds at its top and is listed in a
+// fraction of a second.
+const SEARCH_OPERAND_LIMITS = { maxEntries: 4000, maxBytes: 512 * 1024 };
+
+// The search root as grep's one operand. grep compares the names of
+// --exclude-dir also with the last name of an operand and would skip a root
+// named "build" as a whole, but those names are meant for folders below the
+// place a person searches in. A slash at the end keeps the root from matching;
+// what grep does below it and the paths it prints stay the same.
+function searchRootOperand(root: string): string {
+  return SEARCH_EXCLUDE_DIRS.includes(basename(root)) ? `${root}/` : root;
+}
+
+// Would one of the secret-name globs hide every plain file of this folder
+// when grep is given the file by name? For an operand grep compares a name
+// glob with the whole path and with what follows each slash, and "*" also
+// matches a slash, so a glob that ends in "*" matches as soon as one folder
+// of the path matches it. The shapes handled are "name", "*name", "name*" and
+// "*name*": a star at the start, at the end or at both, and no other
+// wildcard. A glob with a star in the middle ("foo*bar"), a "?" or a bracket
+// would be judged wrongly, so it needs a change here before it is added.
+function secretGlobMatchesAFolderOf(folder: string): boolean {
+  const names = folder.split("/").filter(Boolean);
+  return SEARCH_SECRET_EXCLUDES.some((glob) => {
+    if (!glob.endsWith("*")) return false;
+    const text = glob.replaceAll("*", "");
+    return names.some((name) =>
+      glob.startsWith("*") ? name.includes(text) : name.startsWith(text),
+    );
+  });
+}
+
+// The parts of the state folder that isReservedStatePath does not refuse: the
+// task worktrees, and the allowed roots that lie in it. A search from above
+// returns their matches, so they stay operands. A part inside another one is
+// left out (its files would be read twice), as is one grep would not reach by
+// itself: a link, or a folder below an excluded one.
+async function openPartsOfStateFolder(
+  state: string,
+  allowedRoots: readonly string[],
+): Promise<string[]> {
+  const parts = [
+    join(state, STATE_FOLDER_OPEN_SUBFOLDER),
+    ...allowedRoots.filter((root) => holdsStateFolder(state, [root])),
+  ];
+  const open: string[] = [];
+  for (const part of new Set(parts)) {
+    if (parts.some((other) => holdsStateFolder(other, [part]))) continue;
+    const names = relative(state, part).split("/");
+    if (names.some((name) => SEARCH_EXCLUDE_DIRS.includes(name))) continue;
+    const st = await lstat(part).catch(() => null);
+    if (st?.isDirectory()) open.push(part);
+  }
+  return open;
+}
+
+// The operands of a search from `root` (links resolved): the root alone
+// (searchRootOperand), as long as grep would not read a state folder below
+// it. Otherwise the folders from the root down to the state folder are
+// listed, and every entry becomes an operand but the one that leads on to the
+// state folder; the list is empty when there is no other. grep treats an operand differently from a file it
+// meets below one, so an entry it would have passed over is left out here:
+// - a symbolic link (an operand is followed),
+// - a pipe, socket or device (an operand is read, and a pipe has no end),
+// - an excluded folder (an operand is opened before its name is compared, and
+//   one that cannot be read would end grep with exit code 2).
+// Files with secret-looking names stay in the list: the globs of the main
+// pass hide them and the count pass looks for them.
+//
+// Falls back to the root alone, so that grep reads the state folder and the
+// limits apply to its matches too, when the list is over its bound, when a
+// folder on the way cannot be listed, and when a name glob would hide the
+// plain files of a folder on the way (secretGlobMatchesAFolderOf).
+//
+// One gap stays: an entry that is a plain file when it is looked at here and
+// a link by the time grep reads it is followed by grep; the check of every
+// match afterwards (resolveAllowedPath, and the secret-name rule on the
+// resolved path) still decides what the answer may hold.
+//
+// `stateFolders` and `allowedRoots` have their links resolved. Exported for
+// tests.
+export async function searchOperands(
+  root: string,
+  stateFolders: readonly string[],
+  allowedRoots: readonly string[],
+  limits: { maxEntries: number; maxBytes: number } = SEARCH_OPERAND_LIMITS,
+): Promise<string[]> {
+  const held = stateFolders.filter((state) => {
+    if (!holdsStateFolder(root, [state])) return false;
+    // An administrator who names the folder as a root asked for its files.
+    if (allowedRoots.includes(state)) return false;
+    // Below an excluded folder grep never gets to the state folder.
+    const names = relative(root, state).split("/");
+    return !names.some((name) => SEARCH_EXCLUDE_DIRS.includes(name));
+  });
+  const rootAlone = [searchRootOperand(root)];
+  if (held.length === 0) return rootAlone;
+
+  const operands: string[] = [];
+  let entries = 0;
+  let bytes = 0;
+  const folders = [root]; // grows by the next folder on the way
+  try {
+    for (const folder of folders) {
+      const filesHidden = secretGlobMatchesAFolderOf(folder);
+      for await (const entry of await opendir(folder)) {
+        entries += 1;
+        if (entries > limits.maxEntries) return rootAlone;
+        const path = join(folder, entry.name);
+        let st;
+        try {
+          st = await lstat(path);
+        } catch (err) {
+          // Gone since the listing, or a name that is not UTF-8 text (its
+          // matches have no usable path in the answer either).
+          if ((err as { code?: string }).code === "ENOENT") continue;
+          throw err;
+        }
+        let add: string[] = [];
+        if (st.isFile()) {
+          if (filesHidden) return rootAlone;
+          add = [path];
+        } else if (
+          st.isDirectory() &&
+          !SEARCH_EXCLUDE_DIRS.includes(entry.name)
+        ) {
+          if (held.includes(path)) {
+            add = await openPartsOfStateFolder(path, allowedRoots);
+          } else if (holdsStateFolder(path, held)) {
+            folders.push(path);
+          } else {
+            add = [path];
+          }
+        }
+        for (const operand of add) {
+          operands.push(operand);
+          bytes += Buffer.byteLength(operand) + 1;
+        }
+        // Counted again: the state folder is one entry and can give more than
+        // one operand.
+        if (operands.length > limits.maxEntries || bytes > limits.maxBytes) {
+          return rootAlone;
+        }
+      }
+    }
+  } catch {
+    return rootAlone;
+  }
+  return operands;
+}
+
+// searchOperands() with the state folder and the allowed roots of this server.
+async function currentSearchOperands(root: string): Promise<string[]> {
+  const stateFolders = new Set<string>();
+  for (const folder of await getStateFolderPaths()) {
+    try {
+      stateFolders.add(await realpath(folder));
+    } catch {
+      // Not there: nothing in it to leave out.
+    }
+  }
+  return searchOperands(root, [...stateFolders], await getAllowedRealRoots());
+}
+
 async function runScopedSearch(opts: {
   ownerId: string;
   root: string;
@@ -5160,6 +5461,43 @@ async function runScopedSearch(opts: {
     // before it registers (it compares the map entry with its own).
     inFlightSearches.delete(ownerId);
   }
+  // Registered before the folders are listed, so that a newer search that
+  // arrives meanwhile stops this one and not the other way round.
+  const procs: ReturnType<typeof Bun.spawn>[] = [];
+  inFlightSearches.set(ownerId, procs);
+  const unregister = () => {
+    if (inFlightSearches.get(ownerId) === procs) {
+      inFlightSearches.delete(ownerId);
+    }
+  };
+
+  let operands: string[];
+  try {
+    operands = await currentSearchOperands(root);
+  } catch {
+    operands = [searchRootOperand(root)];
+  }
+  const stoppedBeforeStart = inFlightSearches.get(ownerId) !== procs;
+  if (stoppedBeforeStart || operands.length === 0) {
+    // A newer search came meanwhile, or there is nothing to read: grep
+    // without an operand would read its working folder, which is the root. A
+    // pattern grep refuses is still told.
+    unregister();
+    return {
+      matches: [],
+      truncated: stoppedBeforeStart,
+      superseded: stoppedBeforeStart,
+      secretFilesLeftOut: 0,
+      secretCountComplete: !stoppedBeforeStart,
+      cutShort: stoppedBeforeStart,
+      invalidPattern: stoppedBeforeStart
+        ? null
+        : await grepPatternRefusal(query, regex),
+    };
+  }
+  // With one plain file as its only operand grep prints no file name, which
+  // the parser needs; -H always prints it. (-l prints names anyway.)
+  const nameArgs = operands.length === 1 && operands[0] === root ? [] : ["-H"];
 
   const excludeArgs: string[] = [];
   for (const glob of SEARCH_SECRET_EXCLUDES)
@@ -5176,12 +5514,13 @@ async function runScopedSearch(opts: {
   const args = [
     GREP_BINARY,
     "-rnIZ",
+    ...nameArgs,
     regex ? "-E" : "-F",
     ...excludeArgs,
     ...excludeDirArgs,
     "-e",
     query,
-    root,
+    ...operands,
   ];
   // Names-only count pass: the same match-deciding options (recursion without
   // following symlinks, binary skip, -F/-E, the excluded directories, the
@@ -5196,7 +5535,7 @@ async function runScopedSearch(opts: {
     ...excludeDirArgs,
     "-e",
     query,
-    root,
+    ...operands,
   ];
 
   const spawnOptions = {
@@ -5215,10 +5554,15 @@ async function runScopedSearch(opts: {
   // a full pipe, and is not parsed: it names files (also with line breaks)
   // and the searched folder. A refused pattern is told by grepPatternRefusal()
   // instead. The count pass keeps ignoring its own.
-  const proc = Bun.spawn(args, { ...spawnOptions, stderr: "pipe" as const });
+  let proc;
+  try {
+    proc = Bun.spawn(args, { ...spawnOptions, stderr: "pipe" as const });
+  } catch (err) {
+    unregister();
+    throw err;
+  }
   const mainStderr = readBoundedStderr(proc);
-  const procs: ReturnType<typeof Bun.spawn>[] = [proc];
-  inFlightSearches.set(ownerId, procs);
+  procs.push(proc);
 
   let truncated = false;
   let mainDone = false;
@@ -5409,9 +5753,7 @@ async function runScopedSearch(opts: {
       }
     }
     await Promise.all(procs.map((p) => p.exited.catch(() => undefined)));
-    if (inFlightSearches.get(ownerId) === procs) {
-      inFlightSearches.delete(ownerId);
-    }
+    unregister();
   }
 }
 
@@ -5979,6 +6321,73 @@ export function parseGitStatusPorcelainZ(output: string): {
   return { header, entries };
 }
 
+const GIT_NAME_ESCAPES: Readonly<Record<string, number>> = Object.freeze({
+  a: 0x07,
+  b: 0x08,
+  t: 0x09,
+  n: 0x0a,
+  v: 0x0b,
+  f: 0x0c,
+  r: 0x0d,
+  '"': 0x22,
+  "\\": 0x5c,
+});
+
+// Reads one file name as git prints it in a listing without -z. A name with a
+// control character, a double quote, a backslash or (core.quotePath, on by
+// default) a non-ASCII byte is printed in double quotes, with C escapes and
+// three-digit octal bytes; any other name is printed as it is. Returns the
+// real name, or null for a quoted name that cannot be read back exactly:
+// bytes that are not valid UTF-8, a broken escape, quotes that do not close.
+export function readGitPrintedName(field: string): string | null {
+  if (!field.startsWith('"')) return field;
+  if (field.length < 2 || !field.endsWith('"')) return null;
+  const inner = field.slice(1, -1);
+  // Every part of the quoted text is an escape or a run of plain characters.
+  const part = /\\([abtnvfr"\\]|[0-3][0-7]{2})|[^"\\]+/y;
+  const bytes: Uint8Array[] = [];
+  while (part.lastIndex < inner.length) {
+    const match = part.exec(inner);
+    if (!match) return null;
+    const escape = match[1];
+    bytes.push(
+      escape === undefined
+        ? new TextEncoder().encode(match[0])
+        : Uint8Array.of(GIT_NAME_ESCAPES[escape] ?? Number.parseInt(escape, 8)),
+    );
+  }
+  try {
+    // ignoreBOM keeps a byte order mark, which belongs to the name.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      Buffer.concat(bytes),
+    );
+  } catch {
+    return null;
+  }
+}
+
+// Parses the --name-status lines of git diff-tree: "<STATUS>\t<path>", for a
+// rename or copy "R100\t<old>\t<new>", of which the new name is taken. A tab
+// inside a name is always escaped, so the tabs in a line only separate its
+// fields. A name that cannot be told exactly is left out rather than returned
+// as a wrong path, as parseGitStatusPorcelainZ does; U+FFFD in the line itself
+// is such a name too (git printed its bytes unquoted and they were decoded
+// lossily).
+export function parseGitNameStatus(
+  output: string,
+): Array<{ status: string; path: string }> {
+  const files: Array<{ status: string; path: string }> = [];
+  for (const line of output.split("\n")) {
+    const fields = line.split("\t");
+    const status = fields[0].charAt(0);
+    const field = status === "R" || status === "C" ? fields[2] : fields[1];
+    if (!status || !field || field.includes("\uFFFD")) continue;
+    const path = readGitPrintedName(field);
+    if (path) files.push({ status, path });
+  }
+  return files;
+}
+
 export function classifyGitStatusFailure(exitCode: number, stderr: string) {
   const message = stderr.trim() || "git status failed";
   // The root helper refused the granted folder before git started: a link on
@@ -6292,7 +6701,10 @@ type ReplaceFileResultState =
 
 async function applyReplace(
   ctx: FsExecutorContext,
+  // The login's id, which the preview's token is bound to.
   actorId: string,
+  // The person's id, which the audit rows name (auditPersonId).
+  personId: string,
   root: string,
   query: string,
   replacement: string,
@@ -6314,7 +6726,7 @@ async function applyReplace(
     body: Record<string, unknown>,
   ): { status: number; body: Record<string, unknown> } => {
     writeAuditEvent(denyState.db, {
-      actorUserId: actorId,
+      actorUserId: personId,
       action: "files.replace",
       resourceType: "root",
       resourceId: denyRootId || root,
@@ -6594,7 +7006,7 @@ async function applyReplace(
     // Per-file file.write-shaped audit row (Codex F4) — mirrors PUT
     // /api/files/content's audit shape; never the query/replacement/content.
     writeAuditEvent(state.db, {
-      actorUserId: actorId,
+      actorUserId: personId,
       action: "file.write",
       resourceType: "root",
       resourceId: rootId || root,
@@ -6611,7 +7023,7 @@ async function applyReplace(
   // ONE files.replace summary row per APPLY — counts only, NEVER the raw
   // query/replacement/content (Codex F4).
   writeAuditEvent(state.db, {
-    actorUserId: actorId,
+    actorUserId: personId,
     action: "files.replace",
     resourceType: "root",
     resourceId: rootId || root,
@@ -7203,13 +7615,13 @@ async function requireFileAccess(
   }
 
   const actor = getCurrentActor(c);
-  const ownerId = actor.id;
   const state = await getFoundationState();
+  const personId = auditPersonId(state, actor);
   const rootId = resolveFoundationRootIdForPath(state, resolvedPath);
 
   if (!rootId) {
     writeAuditEvent(state.db, {
-      actorUserId: ownerId,
+      actorUserId: personId,
       action: "file.access",
       resourceType: "root",
       decision: "deny",
@@ -7247,7 +7659,7 @@ async function requireFileAccess(
   // call is path-only (no rootId param yet), so this is a queryable migration
   // signal rather than per-request console spam.
   writeAuditEvent(state.db, {
-    actorUserId: ownerId,
+    actorUserId: personId,
     action: "file.access",
     resourceType: "root",
     resourceId: rootId,
@@ -7325,6 +7737,29 @@ export function gitCallResult(
   return { ok: result.code === 0, stderr: gitStderr };
 }
 
+/**
+ * The paths of a request as runGit's arguments after "--". Git reads such an
+ * argument as a pattern: "[ab].txt" also matches a.txt, "*" every file. A path
+ * of a request names exactly one file or folder, so a direct call marks each
+ * one with git's own ":(literal)"; a folder still covers everything below it.
+ * GIT_LITERAL_PATHSPECS in git's environment would do the same, but a write
+ * runs the person's hooks, which inherit it: a hook's own '*.ts' would then
+ * match nothing. The root helper runs git without hooks and with that variable
+ * set, and git then takes the mark for a part of the name, so the paths of a
+ * brokered call stay as they are. An empty path stays unmarked: git refuses
+ * it, but reads a mark with nothing after it as the whole folder. A value that
+ * is not a string stays as it is too, and runGit fails on it.
+ */
+export function gitPathspecs(
+  kind: FsExecutorContext["kind"],
+  paths: string[],
+): string[] {
+  if (kind === "brokered") return paths;
+  return paths.map((path) =>
+    typeof path === "string" && path !== "" ? `:(literal)${path}` : path,
+  );
+}
+
 export function setGitCallSeamsForTests(seams: {
   networkTimeoutMs?: number;
   onGitGroup?: (pgid: number) => void;
@@ -7370,15 +7805,8 @@ async function beginPanelChange(
       state.roots.map((root) => root.id),
     );
     if (problem) throw new Error(`audit data refused: ${problem}`);
-    const actor = getCurrentActor(c);
-    let actorUserId = actor.id;
-    try {
-      actorUserId = resolveCanonicalOwnerId(state, actor).ownerId;
-    } catch {
-      // An identity conflict was refused at the gate; keep the raw id here.
-    }
     const row = {
-      actorUserId,
+      actorUserId: auditPersonId(state, getCurrentActor(c)),
       action,
       resourceType: "root",
       resourceId: rootId || null,
@@ -7419,13 +7847,38 @@ async function beginPanelChange(
   }
 }
 
+const OS_ACCOUNT_UNCHECKED_SENTENCE =
+  "The server could not check your Unix account just now, so it did not do this. Your link and your running sessions are unchanged. Try again in a moment.";
+
+/** The answer for a request the isolation resolver denied: 403, or 503 with a
+ *  sentence when the person's account could not be checked just now (nothing
+ *  is wrong with the person's access, and the same request may pass next). */
+function isolationRefusal(
+  reason: Extract<ExecutionContext, { kind: "deny" }>["reason"],
+  extra: Record<string, unknown> = {},
+): { status: 403 | 503; body: Record<string, unknown> } {
+  if (reason === "os_account_unchecked") {
+    return {
+      status: 503,
+      body: {
+        error: "OS account not checked",
+        reason,
+        message: OS_ACCOUNT_UNCHECKED_SENTENCE,
+        ...extra,
+      },
+    };
+  }
+  return { status: 403, body: { error: "OS isolation denied", reason, ...extra } };
+}
+
 /**
  * B4 (§5.1/§5.3): resolve the execution context for a non-PTY fs/git/search
  * surface. Legacy ⇒ `{kind:"legacy"}` (byte-identical service-account path).
  * Isolation ⇒ brokered exec identity, or a 403 deny (mirrors
  * `resolvePtyExecutionContext`: a drift/ineligibility deny already suspended the
  * mapping in the resolver, so we run that user's revocation kill path here — Codex
- * #6 — and audit every deny).
+ * #6 — and audit every deny). An account that could not be checked is a 503 that
+ * ends nothing.
  */
 async function resolveExecFsContext(
   c: any,
@@ -7453,19 +7906,20 @@ async function resolveExecFsContext(
     await killUserSessions(ec.suspendedUserId, `os_mapping:${ec.reason}`);
   }
   writeAuditEvent(state.db, {
-    actorUserId: actor.id,
+    actorUserId: auditPersonId(state, actor),
     action: "surface.access",
     resourceType: "surface",
     resourceId: surface,
     decision: "deny",
     reason: ec.reason,
-    data: { surface, osIsolation: true, actorSource: actor.source },
+    data: {
+      surface,
+      osIsolation: true,
+      actorSource: actor.source,
+      ...(ec.failedLookup ? { failedLookup: ec.failedLookup } : {}),
+    },
   });
-  return {
-    ok: false,
-    status: 403,
-    body: { error: "OS isolation denied", reason: ec.reason, surface },
-  };
+  return { ok: false, ...isolationRefusal(ec.reason, { surface }) };
 }
 
 /**
@@ -8864,6 +9318,606 @@ async function killTmuxSessionIfLast(
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Ending a terminal session.
+//
+// A session is recorded in three places: its row, the tmux session (or the
+// process) and the terminal this process holds. endTerminalSession stops it
+// first, and only a proven stop (services/session-stop.ts) ends the row and
+// takes the terminal down. A stop that is not proven changes nothing, so the
+// session stays visible and can be ended again, with or without a terminal
+// attached to it in this process.
+// ---------------------------------------------------------------------------
+
+type TerminalEndResult =
+  /** kept_for_view: another terminal uses the tmux session, which goes on. */
+  | { ok: true; outcome: "stopped" | "already_gone" | "kept_for_view" }
+  /** mayStop said no: nothing was stopped and nothing changed. */
+  | { ok: false; reason: "not_wanted" }
+  /** Not proven: the row, the terminal and its sockets are as they were. */
+  | {
+      ok: false;
+      reason: "session_stop_failed";
+      /** revocation_unproven: the row is kept until all programs of a person
+       *  whose access is taken away are proven stopped (stopAndRecordEnd). */
+      detail: SessionStopFailure | "revocation_unproven";
+      error?: unknown;
+    }
+  /** The row could not be written; the terminal is as it was. `outcome`: what
+   *  had become of the session. A stopped one is found gone by the next end,
+   *  which then only writes the row. */
+  | {
+      ok: false;
+      reason: "end_not_recorded";
+      outcome: "stopped" | "already_gone" | "kept_for_view";
+      error: unknown;
+    };
+
+type TerminalEndOptions = {
+  /** Asked right before the stop: false leaves the session as it is. */
+  mayStop?: () => boolean;
+  /** Sent to the terminal's sockets, once it has ended, before they close. */
+  socketMessage?: string;
+  /** The person closed it: nothing is kept to resume. */
+  closedByItsPerson?: boolean;
+};
+
+/** The longest one stop can take: the stop itself, then the question whether
+ *  the session is still there (two requests in a person's own server). */
+const LONGEST_STOP_MS =
+  SESSION_STOP_LIMITS.helperStopMs + 2 * SESSION_STOP_LIMITS.livenessMs;
+
+/** `limits`: of one stop. `waitAheadMs`: how long an end waits for what has to
+ *  finish before it (a restore of the session, another end of the same tmux
+ *  session), all together: one stop at its longest. `now`: the clock that
+ *  paces the automatic ends that failed. */
+type SessionEndSeams = {
+  limits: Partial<SessionStopLimits>;
+  waitAheadMs: number;
+  now: () => number;
+};
+const SESSION_END_DEFAULTS: SessionEndSeams = {
+  limits: {},
+  waitAheadMs: LONGEST_STOP_MS,
+  now: Date.now,
+};
+let sessionEndSeams = SESSION_END_DEFAULTS;
+/** For tests: short limits, so that no test waits for a real one. Without an
+ *  argument the real ones are back. */
+export function setSessionEndSeamsForTests(seams: Partial<SessionEndSeams> = {}): void {
+  sessionEndSeams = { ...SESSION_END_DEFAULTS, ...seams };
+}
+
+/** The end that runs for a terminal id. Never rejects, and always settles:
+ *  each wait in it has a limit. */
+const terminalEnds = new Map<string, Promise<TerminalEndResult>>();
+/** Per tmux session name, the last end in line. Ends of one session run one
+ *  after another: a terminal and its linked view that are closed together
+ *  would otherwise each see the other one and leave the session running. */
+const sessionEndLines = new Map<string, Promise<void>>();
+
+/** What an exit of this terminal has to wait for; null when nothing runs. */
+function runningEndOf(id: string, sessionName?: string): Promise<unknown> | null {
+  const own = terminalEnds.get(id);
+  const line = sessionName ? sessionEndLines.get(sessionName) : undefined;
+  return own || line ? Promise.all([own, line]) : null;
+}
+
+/** Joins the line of a session. Resolves with the function that leaves it, or
+ *  with null when those ahead took longer than `ms` (the place is given up). */
+async function takeSessionTurn(
+  sessionName: string,
+  ms: number,
+): Promise<(() => void) | null> {
+  const ahead = sessionEndLines.get(sessionName);
+  let leave!: () => void;
+  const own = new Promise<void>((resolve) => {
+    leave = resolve;
+  });
+  const line = ahead ? ahead.then(() => own) : own;
+  sessionEndLines.set(sessionName, line);
+  void line.then(() => {
+    if (sessionEndLines.get(sessionName) === line) sessionEndLines.delete(sessionName);
+  });
+  if (ahead && !(await runWithDeadline(() => ahead, ms)).ok) {
+    leave();
+    return null;
+  }
+  return leave;
+}
+
+/** Ends one terminal session, whoever asks. A second end of an id joins the
+ *  one that runs, unless that one turned out not to be wanted. */
+async function endTerminalSession(
+  id: string,
+  options: TerminalEndOptions = {},
+): Promise<TerminalEndResult> {
+  for (let running = terminalEnds.get(id); running; running = terminalEnds.get(id)) {
+    const result = await running;
+    if (!result.ok && result.reason === "not_wanted") continue;
+    if (result.ok && options.closedByItsPerson) {
+      dropAgentResume((await getFoundationState()).db, id);
+    }
+    return result;
+  }
+  const end: Promise<TerminalEndResult> = runTerminalEnd(id, options)
+    .catch(
+      (error): TerminalEndResult => ({
+        ok: false,
+        reason: "session_stop_failed",
+        detail: "unknown",
+        error,
+      }),
+    )
+    .finally(() => terminalEnds.delete(id));
+  terminalEnds.set(id, end);
+  return end;
+}
+
+async function runTerminalEnd(
+  id: string,
+  options: TerminalEndOptions,
+): Promise<TerminalEndResult> {
+  const waitUntil = Date.now() + sessionEndSeams.waitAheadMs;
+  const state = await getFoundationState();
+  // No wait changes this answer, and running out of one must not hide it.
+  const held = refusedWhileHeld(state, id, options);
+  if (held) return held;
+  const tooLate = (): TerminalEndResult =>
+    refusedWhileHeld(state, id, options) ?? {
+      ok: false,
+      reason: "session_stop_failed",
+      detail: "no_answer",
+    };
+  // A restore under way may still attach a terminal. No new one starts while
+  // this end runs (restoreRecordedTmuxSession).
+  const restore = tmuxRestoreFlights.get(id);
+  if (restore) {
+    const waited = await runWithDeadline(() => restore, waitUntil - Date.now());
+    if (!waited.ok && waited.timedOut) return tooLate();
+  }
+  const sessionName = tmuxSessionNameOf(state.db, id);
+  const leaveLine = await takeSessionTurn(sessionName, waitUntil - Date.now());
+  if (!leaveLine) return tooLate();
+  try {
+    return await stopAndRecordEnd(state, id, sessionName, options);
+  } finally {
+    leaveLine();
+  }
+}
+
+/** The tmux session a terminal uses. A linked view uses its source's: its
+ *  record names it, else the terminal attached to it does. A name made from a
+ *  view's own id would be a session that never existed. */
+function tmuxSessionNameOf(db: Database, id: string): string {
+  return (
+    getLinkedViewRecord(db, id)?.tmuxSessionName ??
+    terminals.get(id)?.sessionName ??
+    buildTmuxSessionName({ namespace: TMUX_SESSION_NAMESPACE, terminalId: id })
+  );
+}
+
+async function stopAndRecordEnd(
+  state: FoundationState,
+  id: string,
+  sessionName: string,
+  options: TerminalEndOptions,
+): Promise<TerminalEndResult> {
+  const term = terminals.get(id);
+  const row = getTerminalSession(state.db, id);
+  if (!term && row?.status !== "active") {
+    // It ended while this end waited. An end that is no longer wanted then
+    // changes nothing: a tab that was opened again keeps its resume data.
+    if (options.mayStop && !options.mayStop()) return { ok: false, reason: "not_wanted" };
+    if (options.closedByItsPerson) dropAgentResume(state.db, id);
+    return { ok: true, outcome: "already_gone" };
+  }
+
+  const personsServer =
+    sessionStopKind(state, id) === "person_server" ? personsTmuxServer(state.db, id) : null;
+  // The result of the stop does not carry why it failed.
+  let error: unknown;
+  const heldBefore = refusedWhileHeld(state, id, options);
+  if (heldBefore) return heldBefore;
+  const target = sessionStopTarget(state, id, sessionName, personsServer, (err) => {
+    error = err;
+  });
+  const stop = await stopSession(target, {
+    mayStop: options.mayStop,
+    limits: sessionEndSeams.limits,
+  });
+  if (stop.outcome === "not_wanted") return { ok: false, reason: "not_wanted" };
+  // Nothing is awaited from here to the row.
+  if (!openOrActiveTerminal(state, id)) {
+    // Whoever took the person's access away has ended it, on their own proof.
+    if (options.closedByItsPerson) dropAgentResume(state.db, id);
+    return { ok: true, outcome: "already_gone" };
+  }
+  // The person's access may have been taken away while the stop ran, or the
+  // person linked to another account. The first says what will end the row, so
+  // it comes first. The second takes the worth from whatever was answered as
+  // the old account; for a session kept for another view nobody was asked.
+  const heldMeanwhile = refusedWhileHeld(state, id, options);
+  if (heldMeanwhile) return heldMeanwhile;
+  if (
+    target.kind === "person_server" &&
+    stop.outcome !== "kept_for_view" &&
+    !personsServer?.stillTheirs()
+  ) {
+    return { ok: false, reason: "session_stop_failed", detail: "account_unavailable", error };
+  }
+  if (stop.outcome === "failed") {
+    return { ok: false, reason: "session_stop_failed", detail: stop.detail, error };
+  }
+
+  try {
+    markTerminalSessionEnded(state.db, id);
+  } catch (error) {
+    return { ok: false, reason: "end_not_recorded", outcome: stop.outcome, error };
+  }
+  // An id that is still noted gets here only when the root helper proved its
+  // unit gone, or the session was this server's own.
+  rowsKeptForRevocation.delete(id);
+  if (options.closedByItsPerson) dropAgentResume(state.db, id);
+  takeDownEndedTerminal(id, row?.actorUserId ?? term?.ownerId ?? "", options.socketMessage);
+  return { ok: true, outcome: stop.outcome };
+}
+
+/** What an end answers while only a revocation may end the row; null when any
+ *  end may. A row that has ended is held by nothing. */
+function refusedWhileHeld(
+  state: FoundationState,
+  id: string,
+  options: TerminalEndOptions,
+): TerminalEndResult | null {
+  if (!openOrActiveTerminal(state, id) || !isHeldForRevocation(state, id)) return null;
+  return options.mayStop && !options.mayStop()
+    ? { ok: false, reason: "not_wanted" }
+    : { ok: false, reason: "session_stop_failed", detail: "revocation_unproven" };
+}
+
+/** Whether only a revocation may end this row: a person's access was taken
+ *  away, and their sessions end once all their programs are proven stopped
+ *  (repeating the disable tries that again). An end of one session proves less,
+ *  and a tmux server that the person controls would be asked for it. The
+ *  person's own row is read as well as the noted ids: it also holds after a
+ *  restart and for a session that never had a terminal in this process. */
+function isHeldForRevocation(state: FoundationState, id: string): boolean {
+  if (rowsKeptForRevocation.has(id) && sessionStopKind(state, id) === "person_server") {
+    return true;
+  }
+  if (!isOsIsolationEnabled(process.env)) return false;
+  const personId =
+    getTerminalSession(state.db, id)?.actorUserId ?? terminals.get(id)?.ownerId;
+  return Boolean(personId && getFoundationUserById(state.db, personId)?.disabled);
+}
+
+/** What kind of session a terminal, or an active row without one, stands for. */
+function sessionStopKind(
+  state: FoundationState,
+  id: string,
+): SessionStopTarget["kind"] {
+  const term = terminals.get(id);
+  const brokered = term
+    ? Boolean(term.exec)
+    : getTerminalSession(state.db, id)?.execKind === "brokered";
+  if (!brokered) {
+    return TMUX_BACKEND && tmuxTerminalBackend ? "shared_server" : "raw_process";
+  }
+  const inTmux = term
+    ? Boolean(term.sessionName)
+    : TMUX_BACKEND || hasBrokeredSessionBinding(state, id);
+  if (inTmux) return "person_server";
+  if (isOsIsolationEnabled(process.env)) return "raw_unit";
+  // Isolation is off, so the root helper is not asked. Without a terminal
+  // there is nobody else to ask either (account_unavailable).
+  return term ? "raw_process" : "person_server";
+}
+
+/** Which session is to be stopped, and through which server. */
+function sessionStopTarget(
+  state: FoundationState,
+  id: string,
+  sessionName: string,
+  personsServer: PersonsTmuxServer | null,
+  onStopError: (err: unknown) => void,
+): SessionStopTarget {
+  const noting = <T>(stop: Promise<T>) =>
+    stop.catch((err) => {
+      onStopError(err);
+      throw err;
+    });
+  const usedElsewhere = () => tmuxSessionUsedElsewhere(state.db, sessionName, id);
+  const kind = sessionStopKind(state, id);
+  switch (kind) {
+    case "raw_unit":
+      return {
+        kind,
+        terminalId: id,
+        stopUnit: async (target) => {
+          const failure = await brokerKillOutcome(target);
+          if (failure !== null) onStopError(failure);
+          return failure;
+        },
+      };
+    case "person_server":
+      return {
+        kind,
+        sessionName,
+        usedElsewhere,
+        backend: personsServer && {
+          kill: (name) => noting(personsServer.backend.kill(name)),
+          // Asked after the stop: by then the link may name another account.
+          sessionLiveness: async (name, ms) =>
+            personsServer.stillTheirs()
+              ? personsServer.backend.sessionLiveness(name, ms)
+              : "unknown",
+        },
+      };
+    case "shared_server": {
+      const backend = tmuxTerminalBackend!;
+      return {
+        kind,
+        sessionName,
+        usedElsewhere,
+        backend: {
+          stopSessionExact: (name, ms) => noting(backend.stopSessionExact(name, ms)),
+          sessionLiveness: (name, ms) => backend.sessionLiveness(name, ms),
+        },
+      };
+    }
+    case "raw_process": {
+      const term = terminals.get(id);
+      return {
+        kind,
+        proc: term?.proc ?? GONE_PROCESS,
+        closeTerminal: () => term?.terminal.close(),
+      };
+    }
+  }
+}
+
+/** For a row that no terminal belongs to while tmux is off. This is an
+ *  assumption, not a proof: without tmux a session is a child of the server's
+ *  own process and is reachable only through its terminal in memory. A row left
+ *  active without one has no process this server could find or stop (at a start
+ *  every such row is ended), so its row is ended without a stop. */
+const GONE_PROCESS: RawProcess = {
+  exited: Promise.resolve(),
+  exitCode: 0,
+  signalCode: null,
+  kill() {},
+};
+
+/** Whether anything but this terminal uses the tmux session: a terminal in
+ *  this process, an active linked view, or the active session it was made for. */
+function tmuxSessionUsedElsewhere(
+  db: Database,
+  sessionName: string,
+  id: string,
+): boolean {
+  if (hasOtherTerminalForSession(sessionName, id)) return true;
+  if (listActiveLinkedViewIds(db, sessionName).some((view) => view !== id)) return true;
+  const madeFor = parseTmuxSessionName(sessionName, TMUX_SESSION_PREFIX)?.terminalId;
+  return Boolean(
+    madeFor && madeFor !== id && getTerminalSession(db, madeFor)?.status === "active",
+  );
+}
+
+/** The tmux server a brokered session runs in, asked as the account its own
+ *  person is linked to, never as the one who ends it: another person's server
+ *  would say "missing" of a session that runs. */
+type PersonsTmuxServer = {
+  backend: BrokeredTmuxBackend;
+  /** Whether the person's active link still names that account. */
+  stillTheirs: () => boolean;
+};
+
+/** Null when there is no account to ask as (personsAccount), and with
+ *  isolation off. */
+function personsTmuxServer(db: Database, id: string): PersonsTmuxServer | null {
+  const account = isOsIsolationEnabled(process.env) ? personsAccount(db, id) : null;
+  if (!account) return null;
+  return {
+    backend: brokeredTmuxCache.get(account),
+    stillTheirs: () => {
+      const now = personsAccount(db, id);
+      return (
+        now?.uid === account.uid &&
+        now.gid === account.gid &&
+        now.osUsername === account.osUsername
+      );
+    },
+  };
+}
+
+/** The account a session's own person is linked to. Null when that active link
+ *  does not name the account the session was started as (its uid, and its gid
+ *  where one is known). */
+function personsAccount(db: Database, id: string): BrokeredExecContext | null {
+  const term = terminals.get(id);
+  const row = getTerminalSession(db, id);
+  const ownerId = row?.actorUserId ?? term?.ownerId;
+  const uid = row?.osUid ?? term?.exec?.uid;
+  const gid = term?.exec?.gid ?? getBrokeredSessionBinding(db, id)?.osGid;
+  const link = ownerId ? getOsMapping(db, ownerId) : null;
+  if (link?.status !== "active" || link.osUid !== uid) return null;
+  if (gid !== undefined && link.osGid !== gid) return null;
+  return { uid: link.osUid, gid: link.osGid, osUsername: link.osUsername };
+}
+
+/** The session has ended and its row says so: tell the sockets and take down
+ *  what this process still holds of it. */
+function takeDownEndedTerminal(id: string, ownerId: string, socketMessage?: string) {
+  // A step that fails (a client that has exited) must not skip the others.
+  const attempt = (step: () => void) => {
+    try {
+      step();
+    } catch (err) {
+      logFailure("sessions", `cleanup failed for ${id}`, err);
+    }
+  };
+  const term = terminals.get(id);
+  attempt(() => closeTerminalSockets(id, socketMessage));
+  attempt(() => removeTerminalState(id));
+  attempt(() => forgetTmuxReattach(id));
+  if (term) {
+    // The exit of the client tells the exit listeners.
+    attempt(() => term.proc.kill());
+    attempt(() => term.terminal.close());
+    return;
+  }
+  attempt(() => agentsChangedCoalescer.notify(ownerId));
+  attempt(() => notifyTerminalExit(ownerId, id));
+}
+
+/** The session has ended, so a failure here must not read as a failed end. */
+function dropAgentResume(db: Database, id: string) {
+  try {
+    forgetAgentResumeOnUserClose(db, id);
+  } catch (err) {
+    logFailure("sessions", `clearing the agent row failed for ${id}`, err);
+  }
+}
+
+/** The second row of an end that failed; the first is the permission check's. */
+function recordFailedTerminalEnd(
+  db: Database,
+  id: string,
+  actorUserId: string | null,
+  data: Record<string, unknown>,
+) {
+  try {
+    writeAuditEvent(db, {
+      actorUserId,
+      action: "terminal.end",
+      resourceType: "terminal",
+      resourceId: id,
+      decision: "allow",
+      reason: "change_failed",
+      data,
+    });
+  } catch (err) {
+    logFailure("sessions", `audit write failed for ${id}`, err);
+  }
+}
+
+// --- Ends nobody asks for at that moment: the timers ------------------------
+//
+// A failed one is tried again by itself: after 1 minute, 5 minutes, then every
+// 15 (StopRetryPacing), for as long as the timer's own condition holds. The
+// look for closed tabs, which runs every few seconds, hands over the failed
+// ends of all timers, so a try does not wait for its timer's next run. An End
+// that a person asks for is never held back by this and never counted in it.
+
+const stopRetries = new StopRetryPacing(() => sessionEndSeams.now());
+/** Per terminal the automatic end that failed last, to be tried again. */
+const failedAutomaticEnds = new Map<string, AutomaticEnd>();
+
+/** Every row this server ends goes through here, so the failed tries of a
+ *  terminal are forgotten whoever ended it, also when its shell exits. */
+function markTerminalSessionEnded(db: Database, id: string) {
+  writeTerminalSessionEnded(db, id);
+  stopRetries.succeeded(id);
+  failedAutomaticEnds.delete(id);
+}
+
+/** The session list's `endFailed`: DeckTerm could not end this session yet and
+ *  tries again. */
+function automaticEndIsRetried(state: FoundationState, id: string): boolean {
+  const end = failedAutomaticEnds.get(id);
+  return end !== undefined && automaticEndIsWanted(state, end);
+}
+
+/** A tab that was opened again or a terminal in use is not ended, and neither
+ *  is a session that only a revocation may end. */
+function automaticEndIsWanted(state: FoundationState, end: AutomaticEnd): boolean {
+  return !isHeldForRevocation(state, end.id) && end.wanted();
+}
+
+/** The failed ends that are still wanted; runAutomaticEnd paces them. One that
+ *  is not is forgotten once its session has ended or has no terminal here. */
+function failedEndsToRetry(state: FoundationState): AutomaticEnd[] {
+  const ends: AutomaticEnd[] = [];
+  for (const [id, end] of failedAutomaticEnds) {
+    if (automaticEndIsWanted(state, end)) ends.push(end);
+    else if (!terminals.has(id) || getTerminalSession(state.db, id)?.status !== "active") {
+      failedAutomaticEnds.delete(id);
+    }
+  }
+  return ends;
+}
+
+type AutomaticEnd = {
+  id: string;
+  /** The timer, as the log lines and the row of a failed end name it. */
+  by: "close-later" | "cleanup" | "reaper";
+  /** The timer's own condition, asked again right before the stop. */
+  wanted: () => boolean;
+  options?: Omit<TerminalEndOptions, "mayStop">;
+  onEnded: () => void;
+  logFailed: (detail: string, error: unknown) => void;
+};
+
+/** All timers together end this many sessions at once, so one that does not
+ *  stop holds up nobody else's. */
+const AUTOMATIC_ENDS_AT_ONCE = 4;
+let automaticEndsRunning = 0;
+const automaticEndsWaiting: Array<() => void> = [];
+/** Running or waiting for a place: a later run of a timer skips them. */
+const automaticEndsTaken = new Set<string>();
+
+async function runAutomaticEnd(end: AutomaticEnd): Promise<void> {
+  const { id } = end;
+  if (automaticEndsTaken.has(id) || terminalEnds.has(id)) return;
+  if (!stopRetries.mayTry(id, "automatic")) return;
+  automaticEndsTaken.add(id);
+  if (automaticEndsRunning < AUTOMATIC_ENDS_AT_ONCE) automaticEndsRunning++;
+  // Whoever leaves hands over its place.
+  else await new Promise<void>((resolve) => automaticEndsWaiting.push(resolve));
+  try {
+    const state = await getFoundationState();
+    // Somebody ends it at this moment: theirs is not this timer's try.
+    if (shutdownInProgress || terminalEnds.has(id)) return;
+    const wanted = () => automaticEndIsWanted(state, end);
+    const result = await endTerminalSession(id, { ...end.options, mayStop: wanted });
+    if (result.ok) {
+      end.onEnded();
+      return;
+    }
+    if (result.reason === "not_wanted") return;
+    const row = getTerminalSession(state.db, id);
+    // It exited by itself meanwhile.
+    if (row?.status !== "active") return;
+    const detail =
+      result.reason === "session_stop_failed" ? result.detail : result.reason;
+    const { failures, log } = stopRetries.failed(id);
+    failedAutomaticEnds.set(id, end);
+    if (log) end.logFailed(detail, result.error);
+    if (failures === 1) {
+      recordFailedTerminalEnd(state.db, id, row.actorUserId, { by: end.by, detail });
+    }
+  } catch (err) {
+    end.logFailed("unknown", err);
+  } finally {
+    automaticEndsTaken.delete(id);
+    const next = automaticEndsWaiting.shift();
+    if (next) next();
+    else automaticEndsRunning--;
+  }
+}
+
+function openSocketCount(id: string): number {
+  return terminalSockets.get(id)?.size ?? 0;
+}
+
+const SESSION_STOP_FAILED_SENTENCE =
+  "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.";
+const END_NOT_RECORDED_SENTENCE =
+  "The session was stopped, but that could not be recorded. Try again.";
+const VIEW_END_NOT_RECORDED_SENTENCE =
+  "This terminal's end could not be recorded. Its session is still open in another view. Try again.";
+
 // -----------------------------------------------------------------------
 // B3-S3 revocation kill primitive (plan §5, invariant §9.7).
 // -----------------------------------------------------------------------
@@ -8990,6 +10044,29 @@ async function stopRefusedBrokeredUnit(
     error,
     unitFailures: [{ session: term.id, error }],
   });
+}
+
+/**
+ * A tmux terminal of a create that was refused because the account could not
+ * be checked: no revocation follows that would end its row. The row is ended
+ * here once the person's own server is proven not to hold the session any
+ * more; otherwise it stays active and is judged again when it is opened.
+ */
+async function endRefusedTmuxRowIfGone(
+  state: FoundationState,
+  term: Terminal,
+): Promise<void> {
+  if (!term.exec || !term.sessionName) return;
+  const liveness = await brokeredTmuxCache
+    .get(term.exec)
+    .sessionLiveness(term.sessionName);
+  if (liveness !== "missing") return;
+  try {
+    markTerminalSessionEnded(state.db, term.id);
+    rowsKeptForRevocation.delete(term.id);
+  } catch (err) {
+    logFailure("revocation", `markTerminalSessionEnded failed for ${term.id}`, err);
+  }
 }
 
 /** Kills every live terminal owned by `userId`, running the same sequence as
@@ -9695,52 +10772,90 @@ function advanceTmuxPipe(term: Terminal, delta: TmuxPipeDelta): void {
   }
 }
 
+// The tmux backend that holds this terminal's session: the one that created it
+// (a person's own tmux server), else the shared server. Asked anywhere else, tmux
+// does not know the session.
+function tmuxBackendOf(
+  term: Terminal,
+): BrokeredTmuxBackend | TmuxTerminalBackend | null {
+  return (
+    (term.backend as BrokeredTmuxBackend | undefined) ?? tmuxTerminalBackend
+  );
+}
+
+// Before a replay: sets the window to the size the terminal has in one plain
+// step, so that the capture that follows has that size. The order that grows the
+// window before the attach client and shrinks it after belongs to the live
+// resize of a visible terminal (requestTerminalResize); here the window is
+// normally at that size already. A size tmux refuses is logged and the replay
+// goes on, at the size the window kept.
 async function syncTmuxSessionSize(
-  sessionName: string,
-  cols: number,
-  rows: number,
+  term: Terminal,
   options: { waitForClient?: boolean } = {},
 ): Promise<void> {
-  if (!tmuxTerminalBackend) return;
-  await tmuxTerminalBackend.resize(sessionName, cols, rows, options);
+  const backend = tmuxBackendOf(term);
+  if (!backend || !term.sessionName) return;
+  try {
+    await backend.resize(term.sessionName, term.cols, term.rows, options);
+  } catch (err) {
+    if (!(err instanceof TmuxResizeRefusedError)) throw err;
+    logFailure("terminal", `resize failed for ${term.id}`, err);
+  }
 }
 
 // One resize at a time per terminal, the last requested size wins (bug R1).
-// Unserialized resizes interleaved their tmux steps (resize-window of one,
-// resize-pane of another), and resizing the PTY before the tmux window let
+// Unserialized resizes interleaved their steps (the window of one, the attach
+// client of another), and resizing the PTY before the tmux window let
 // tmux paint '│···' fill frames that wrapped into the browser's scrollback.
-const terminalResizeRunners = new WeakMap<
-  Terminal,
-  (size: { cols: number; rows: number }) => Promise<void>
->();
+type TerminalResizeRunner = {
+  run: (size: { cols: number; rows: number }) => Promise<void>;
+  /** Whether the last size applied is known to have been taken. */
+  taken: boolean;
+};
+const terminalResizeRunners = new WeakMap<Terminal, TerminalResizeRunner>();
 
-function requestTerminalResize(
+/** Resolves false when it is not confirmed that the terminal took the size (a
+ *  failure is logged here). */
+async function requestTerminalResize(
   term: Terminal,
   cols: number,
   rows: number,
-): Promise<void> {
-  let run = terminalResizeRunners.get(term);
-  if (!run) {
-    run = createLatestWinsRunner(
-      async (size: { cols: number; rows: number }) => {
-        // A detached handle must not resize the session for its successor.
-        if (terminals.get(term.id) !== term) return;
-        if (TMUX_BACKEND && term.sessionName && tmuxTerminalBackend) {
-          await tmuxTerminalBackend.resizeAttached(
-            term.sessionName,
-            size.cols,
-            size.rows,
-            () => term.terminal.resize(size.cols, size.rows),
-          );
-          return;
-        }
-        term.terminal.resize(size.cols, size.rows);
-      },
-      (err) => logFailure("terminal", `resize failed for ${term.id}`, err),
-    );
-    terminalResizeRunners.set(term, run);
+): Promise<boolean> {
+  let runner = terminalResizeRunners.get(term);
+  if (!runner) {
+    const created: TerminalResizeRunner = {
+      taken: true,
+      run: createLatestWinsRunner(
+        async (size: { cols: number; rows: number }) => {
+          // A detached handle must not resize the session for its successor.
+          if (terminals.get(term.id) !== term) {
+            created.taken = false;
+            return;
+          }
+          const backend = tmuxBackendOf(term);
+          if (TMUX_BACKEND && term.sessionName && backend) {
+            await backend.resizeAttached(
+              term.sessionName,
+              size.cols,
+              size.rows,
+              () => term.terminal.resize(size.cols, size.rows),
+            );
+          } else {
+            term.terminal.resize(size.cols, size.rows);
+          }
+          created.taken = true;
+        },
+        (err) => {
+          created.taken = false;
+          logFailure("terminal", `resize failed for ${term.id}`, err);
+        },
+      ),
+    };
+    runner = created;
+    terminalResizeRunners.set(term, runner);
   }
-  return run({ cols, rows });
+  await runner.run({ cols, rows });
+  return runner.taken;
 }
 
 // Scroll control (slice M0): one ordered scroll queue per tmux-backed
@@ -9828,7 +10943,7 @@ async function scrollTmuxSessionHistory(
 
 async function sendTmuxPaneCapture(
   ws: ServerWebSocket<WsData>,
-  sessionName: string,
+  term: Terminal,
   terminalId: string,
   {
     clearFirst = true,
@@ -9843,9 +10958,12 @@ async function sendTmuxPaneCapture(
   if (waitMs > 0) {
     await sleep(waitMs);
   }
-  if (ws.readyState !== 1) return false;
+  if (ws.readyState !== 1 || !term.sessionName) return false;
 
-  const output = await captureTmuxPane(sessionName);
+  const output = await captureTmuxPane(
+    term.sessionName,
+    term.backend as BrokeredTmuxBackend | undefined,
+  );
   if (!output || ws.readyState !== 1) return false;
 
   ws.send(
@@ -9929,12 +11047,12 @@ async function completeTmuxReconnectReplay(
     }
 
     if (term.sessionName) {
-      await syncTmuxSessionSize(term.sessionName, term.cols, term.rows, {
+      await syncTmuxSessionSize(term, {
         waitForClient: reason === "client-ready",
       });
       const replayed = await sendTmuxPaneCapture(
         ws,
-        term.sessionName,
+        term,
         terminalId,
         {
           waitMs: reason === "client-ready" ? 80 : 120,
@@ -10680,6 +11798,10 @@ async function createManagedTerminal({
     // The output ends here: what the decoder held goes out before the exit.
     flushTerminalOutput(id, terminal);
     closeTerminalSockets(id, JSON.stringify({ type: "exit", code: exitCode }));
+    // A terminal this process has taken down on purpose: the row is written by
+    // what did that (an end writes it before, a revocation once its stop is
+    // proven). This exit only cleans up and tells the listeners.
+    const takenDown = registered && !terminals.has(id);
     // Isolation plan slice I8 (round 2): a row a revocation keeps until its
     // stop is proven is ended by that revocation, not by this exit.
     // Read here and again at the write itself (round 3): a revocation may
@@ -10687,12 +11809,14 @@ async function createManagedTerminal({
     // this exit stays kept for this handle even if a later handle clears the
     // mark before the write runs (the reviewer's re-check).
     const keptAtExit = rowsKeptForRevocation.has(id);
-    void trackShutdownWrite(getFoundationState()
-      .then((state) => {
-        if (keptAtExit || rowsKeptForRevocation.has(id)) return;
-        markTerminalSessionEnded(state.db, id);
-      })
-      .catch((err) => logFailure("sessions", `failed to mark session ${id} ended`, err)));
+    if (!takenDown) {
+      void trackShutdownWrite(getFoundationState()
+        .then((state) => {
+          if (keptAtExit || rowsKeptForRevocation.has(id)) return;
+          markTerminalSessionEnded(state.db, id);
+        })
+        .catch((err) => logFailure("sessions", `failed to mark session ${id} ended`, err)));
+    }
     latestHandleGeneration.delete(id);
     notifyTerminalExit(ownerId, id);
     removeTerminalState(id);
@@ -10725,7 +11849,29 @@ async function createManagedTerminal({
     terminal.close();
   };
 
+  // An end of this session that runs decides first. When it succeeds, the
+  // terminal is gone and its row written; when it fails, the terminal is
+  // still there and this exit is judged like any other.
   const closeAndRemoveTerminal = (
+    exitCode: number,
+    signalCode?: number | NodeJS.Signals | null,
+  ) => {
+    const ending = runningEndOf(id, activeSessionName);
+    if (!ending) {
+      judgeAttachExit(exitCode, signalCode);
+      return;
+    }
+    void ending
+      .then(() => judgeAttachExit(exitCode, signalCode))
+      .catch((err) => {
+        console.error(
+          `[lifecycle] attach exit handling failed for ${id}:`,
+          err,
+        );
+      });
+  };
+
+  const judgeAttachExit = (
     exitCode: number,
     signalCode?: number | NodeJS.Signals | null,
   ) => {
@@ -10777,11 +11923,13 @@ async function createManagedTerminal({
       probe = tmuxTerminalBackend.sessionLiveness(probedSessionName);
     }
     void Promise.all([probe, handleSettled])
-      .then(([liveness]) => {
+      .then(async ([liveness]) => {
+        // An end that began during the probe decides before its answer does.
+        await runningEndOf(id, probedSessionName);
         if (shutdownInProgress) return;
-        // DELETE, the reapers and revocation remove the handle BEFORE they
-        // kill: a registered handle that is gone now was torn down on
-        // purpose, which stays a terminal exit whatever tmux says.
+        // An end and a revocation take the handle down themselves: a
+        // registered handle that is gone now was torn down on purpose, which
+        // stays a terminal exit whatever tmux says.
         const tornDown = registered && !terminals.has(id);
         if (liveness === "missing" || tornDown) {
           finalizeTerminalExit(exitCode, signalCode);
@@ -11090,8 +12238,9 @@ async function denyIfOsIsolationPending(
   if (!isOsIsolationEnabled(process.env)) return null;
   const actor = getCurrentActor(c);
   const state = await getFoundationState();
+  const personId = auditPersonId(state, actor);
   const count = recordIsolationDeny(state.db, {
-    actorUserId: actor.id,
+    actorUserId: personId,
     actorSource: actor.source,
     surface,
     reason: ISOLATION_PENDING,
@@ -11100,7 +12249,7 @@ async function denyIfOsIsolationPending(
   // First occurrence + every 100th thereafter get a full audit row.
   if (count === 1 || count % 100 === 0) {
     writeAuditEvent(state.db, {
-      actorUserId: actor.id,
+      actorUserId: personId,
       action: "surface.access",
       resourceType: "surface",
       resourceId: surface,
@@ -11136,8 +12285,9 @@ async function denyIfOsIsolationUnsupported(
   if (!isOsIsolationEnabled(process.env)) return null;
   const actor = getCurrentActor(c);
   const state = await getFoundationState();
+  const personId = auditPersonId(state, actor);
   const count = recordIsolationDeny(state.db, {
-    actorUserId: actor.id,
+    actorUserId: personId,
     actorSource: actor.source,
     surface,
     reason: ISOLATION_UNSUPPORTED,
@@ -11145,7 +12295,7 @@ async function denyIfOsIsolationUnsupported(
   });
   if (count === 1 || count % 100 === 0) {
     writeAuditEvent(state.db, {
-      actorUserId: actor.id,
+      actorUserId: personId,
       action: "surface.access",
       resourceType: "surface",
       resourceId: surface,
@@ -11172,7 +12322,8 @@ const isLoopbackHost = isLoopbackBindHost;
 
 /**
  * B2 (§4.3): resolve the execution context for a PTY surface and, on deny,
- * produce the 403 body + audit + revocation. Returns either the brokered exec
+ * produce the refusal (403, or 503 when the account could not be checked) +
+ * audit + revocation. Returns either the brokered exec
  * context to spawn with (undefined ⇒ legacy), or a `deny` with the JSON to
  * return. A drift/ineligibility deny already suspended the mapping in the
  * resolver; we run that user's revocation kill path here (Codex #6).
@@ -11186,7 +12337,7 @@ async function resolvePtyExecutionContext(
   opts: { ownCreates?: number } = {},
 ): Promise<
   | { ok: true; exec?: BrokeredExecContext }
-  | { ok: false; status: 403; body: Record<string, unknown> }
+  | { ok: false; status: 403 | 503; body: Record<string, unknown> }
 > {
   const ctx: ExecutionContext = resolveExecutionContext(state.db, {
     actor,
@@ -11211,13 +12362,14 @@ async function resolvePtyExecutionContext(
     resourceType: "terminal",
     decision: "deny",
     reason: ctx.reason,
-    data: { cwd, osIsolation: true, actorSource: actor.source },
+    data: {
+      cwd,
+      osIsolation: true,
+      actorSource: actor.source,
+      ...(ctx.failedLookup ? { failedLookup: ctx.failedLookup } : {}),
+    },
   });
-  return {
-    ok: false,
-    status: 403,
-    body: { error: "OS isolation denied", reason: ctx.reason },
-  };
+  return { ok: false, ...isolationRefusal(ctx.reason) };
 }
 
 /**
@@ -11890,6 +13042,25 @@ export function createWebApp(
         400,
       );
     }
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+    const headers = {
+      "Content-Type":
+        auditFormat === "csv"
+          ? "text/csv; charset=utf-8"
+          : "application/x-ndjson; charset=utf-8",
+      "Content-Disposition": `attachment; filename="deckterm-audit-${stamp}Z.${auditFormat}"`,
+      "Cache-Control": "no-store",
+      // The most rows one export answers.
+      "X-DeckTerm-Audit-Limit": String(parsed.limit),
+    };
+    // The framework answers HEAD by running this route and dropping the body
+    // unread. A stream made for it would never end nor be cancelled, and its
+    // slot would stay taken until a restart. So HEAD stops here, with the
+    // headers known without reading rows: no slot, no stream, and no
+    // audit.export row, since nothing is exported.
+    if (c.req.method === "HEAD") {
+      return new Response(null, { status: 200, headers });
+    }
     // One export at a time per person and two for the server (review P2-2):
     // a further request is refused before any query and writes no row. The
     // slot is freed when the stream ends, is cancelled or fails.
@@ -11933,20 +13104,13 @@ export function createWebApp(
       release();
       throw err;
     }
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
     return new Response(stream, {
       status: 200,
       headers: {
-        "Content-Type":
-          auditFormat === "csv"
-            ? "text/csv; charset=utf-8"
-            : "application/x-ndjson; charset=utf-8",
-        "Content-Disposition": `attachment; filename="deckterm-audit-${stamp}Z.${auditFormat}"`,
-        "Cache-Control": "no-store",
-        // How many rows the file holds, the most one export answers, and
-        // whether that limit left older matching rows out.
+        ...headers,
+        // How many rows the file holds, and whether the limit left older
+        // matching rows out.
         "X-DeckTerm-Audit-Rows": String(plan.rows),
-        "X-DeckTerm-Audit-Limit": String(parsed.limit),
         "X-DeckTerm-Audit-Limit-Reached": plan.limitReached ? "1" : "0",
       },
     });
@@ -12602,17 +13766,58 @@ export function createWebApp(
     return osMappingProtectedPathsFor(stateDir);
   }
 
+  /** The facts and the policy an account link is checked against, or null when
+   *  the account could not be checked just now. */
+  function checkOsAccount(osUsername: string): {
+    facts: ReturnType<typeof gatherOsAccountFacts>;
+    eligibility: ReturnType<typeof evaluateOsAccountEligibility>;
+  } | null {
+    try {
+      const facts = gatherOsAccountFacts(osUsername, osMappingProtectedPaths());
+      return {
+        facts,
+        eligibility: evaluateOsAccountEligibility(
+          facts,
+          resolveEligibilityPolicy(process.env),
+        ),
+      };
+    } catch (err) {
+      if (!(err instanceof OsAccountUncheckedError)) throw err;
+      console.warn(`[os-mapping] a Unix account could not be checked (${err.message})`);
+      return null;
+    }
+  }
+
+  const ACCOUNT_UNCHECKED_ANSWER = {
+    error: "account_unchecked",
+    reason: "account_unchecked",
+    message:
+      "The server could not check this Unix account just now, so the link was not changed. Try again in a moment.",
+  };
+
   app.get("/api/os-mappings", async (c) => {
     const gate = await requireRole(c, ["owner"], "os_mapping.list");
     if (!gate.ok) return c.json(gate.body, gate.status as never);
     const state = await getFoundationState();
-    const policy = resolveEligibilityPolicy(process.env);
-    const protectedPaths = osMappingProtectedPaths();
     const mappings = listOsMappings(state.db).map((m) => {
       // Live eligibility re-probe per row so the owner sees drift/ineligibility
       // before it bites at use time.
-      const facts = gatherOsAccountFacts(m.osUsername, protectedPaths);
-      const eligibility = evaluateOsAccountEligibility(facts, policy);
+      const checked = checkOsAccount(m.osUsername);
+      if (!checked) {
+        // Neither changed nor ineligible: nobody knows just now.
+        return {
+          ...m,
+          probe: {
+            exists: null,
+            uid: null,
+            gid: null,
+            drift: false,
+            eligible: null,
+            reason: "account_unchecked",
+          },
+        };
+      }
+      const { facts, eligibility } = checked;
       const drift =
         !facts.exists || facts.uid !== m.osUid || facts.gid !== m.osGid;
       return {
@@ -12642,7 +13847,7 @@ export function createWebApp(
     if (!gate.ok) return c.json(gate.body, gate.status as never);
 
     const state = await getFoundationState();
-    const deny = (reason: string, status: 400 | 404 | 409 = 400) => {
+    const auditDeny = (reason: string) =>
       writeAuditEvent(state.db, {
         actorUserId: gate.ownerId,
         action: "os_mapping.create",
@@ -12652,6 +13857,8 @@ export function createWebApp(
         reason,
         data: { userId, osUsername },
       });
+    const deny = (reason: string, status: 400 | 404 | 409 = 400) => {
+      auditDeny(reason);
       return c.json({ error: reason, reason }, status);
     };
 
@@ -12698,12 +13905,13 @@ export function createWebApp(
     // Resolve uid/gid server-side + enforce the full eligibility policy (the
     // same one the broker independently re-checks). The client never supplies
     // numeric ids (invariant §7.2).
-    const facts = gatherOsAccountFacts(osUsername, osMappingProtectedPaths());
+    const checked = checkOsAccount(osUsername);
+    if (!checked) {
+      auditDeny(ACCOUNT_UNCHECKED_ANSWER.reason);
+      return c.json(ACCOUNT_UNCHECKED_ANSWER, 503);
+    }
+    const { facts, eligibility } = checked;
     if (!facts.exists) return deny("account_missing");
-    const eligibility = evaluateOsAccountEligibility(
-      facts,
-      resolveEligibilityPolicy(process.env),
-    );
     if (!eligibility.ok) return deny(`ineligible:${eligibility.reason}`);
     if (
       existingMapping &&
@@ -12933,18 +14141,23 @@ export function createWebApp(
     }
     // Reactivation re-runs the full eligibility validation (§2 — suspension is
     // never auto-reversed).
-    const facts = gatherOsAccountFacts(
-      mapping.osUsername,
-      osMappingProtectedPaths(),
-    );
+    const checked = checkOsAccount(mapping.osUsername);
+    if (!checked) {
+      writeAuditEvent(state.db, {
+        actorUserId: gate.ownerId,
+        action: "os_mapping.reactivate",
+        resourceType: "user",
+        resourceId: userId,
+        decision: "deny",
+        reason: ACCOUNT_UNCHECKED_ANSWER.reason,
+      });
+      return c.json(ACCOUNT_UNCHECKED_ANSWER, 503);
+    }
+    const { facts, eligibility } = checked;
     const drift =
       !facts.exists ||
       facts.uid !== mapping.osUid ||
       facts.gid !== mapping.osGid;
-    const eligibility = evaluateOsAccountEligibility(
-      facts,
-      resolveEligibilityPolicy(process.env),
-    );
     if (drift || !eligibility.ok) {
       const reason = drift
         ? "drift"
@@ -13214,18 +14427,17 @@ export function createWebApp(
     // after a restart too; the account's home in the live root list stays a
     // second source (a home mapped while isolation was off has no record).
     // The account lookup is the second source only and runs before the
-    // transaction: when it fails (the account is already gone), the recorded
-    // home roots are still revoked.
-    let facts: { home: string } = { home: "" };
+    // transaction. It needs the passwd entry alone, not the account's groups.
+    // When the account is already gone or could not be looked up, the removal
+    // goes on (it cuts the person off and must not wait for a directory) and
+    // the recorded home roots are still revoked.
+    let accountHome = "";
     try {
-      facts = gatherOsAccountFacts(
-        mapping.osUsername,
-        osMappingProtectedPaths(),
-      );
+      accountHome = lookupOsAccountHome(mapping.osUsername) ?? "";
     } catch (err) {
-      logFailure("os-mapping", `account lookup failed for ${userId}`, err);
+      logFailure("os-mapping", `removing the link of ${userId}: the home folder of the Unix account could not be looked up, so a folder given outside the record may be left to this person (see Settings, Users)`, err);
     }
-    const homeCanon = facts.home ? canonicalizeLexical(facts.home) : null;
+    const homeCanon = accountHome ? canonicalizeLexical(accountHome) : null;
     const accountHomeRootId = homeCanon
       ? (state.roots.find((r) => canonicalizeLexical(r.path) === homeCanon)
           ?.id ?? null)
@@ -13249,7 +14461,7 @@ export function createWebApp(
               resourceId: rootId,
               decision: "allow",
               reason: "os_mapping_deleted",
-              data: { userId, home: facts.home },
+              data: { userId, home: accountHome },
             });
           }
         }
@@ -13579,7 +14791,14 @@ export function createWebApp(
                   mappings: listOsMappings(wallState.db),
                   grants: listScopedGrants(wallState.db),
                   roots: wallState.roots,
-                  lookup: (username) => gatherOsAccountFacts(username, []),
+                  lookup: (username) => {
+                    try {
+                      return gatherOsAccountFacts(username, []);
+                    } catch (err) {
+                      if (err instanceof OsAccountUncheckedError) return null;
+                      throw err;
+                    }
+                  },
                 }),
               );
             } catch (err) {
@@ -13795,7 +15014,7 @@ export function createWebApp(
       if (!resolvedRoot) {
         const state = await getFoundationState();
         writeAuditEvent(state.db, {
-          actorUserId: ownerId,
+          actorUserId: auditPersonId(state, getCurrentActor(c)),
           action: "task.create",
           resourceType: "root",
           decision: "deny",
@@ -15046,7 +16265,9 @@ export function createWebApp(
     // lands between the first resolution and the PTY spawn. Re-resolving here
     // (and only for a brokered terminal) catches it — a deny already suspended
     // the mapping and ran the kill path, and any uid change is a divergent
-    // identity — so we tear the just-created terminal down and 403.
+    // identity — so we tear the just-created terminal down and 403. When the
+    // account could not be checked, only this terminal is taken down, and the
+    // answer is the re-check's own 503.
     if (exec) {
       const recheck = await resolvePtyExecutionContext(
         state,
@@ -15070,6 +16291,8 @@ export function createWebApp(
           });
         }
         await stopRefusedBrokeredUnit(state, terminal, "os_mapping_postcheck");
+        const unchecked = !recheck.ok && recheck.status === 503;
+        if (unchecked) await endRefusedTmuxRowIfGone(state, terminal);
         writeAuditEvent(state.db, {
           actorUserId: ownerId,
           action: "terminal.create",
@@ -15077,8 +16300,14 @@ export function createWebApp(
           resourceId: terminal.id,
           decision: "deny",
           reason: "os_mapping_postcheck",
-          data: { cwd: resolvedCwd, os_uid: exec.uid },
+          // The re-check wrote its own deny row; its reason ties the two.
+          data: {
+            cwd: resolvedCwd,
+            os_uid: exec.uid,
+            ...(recheck.ok ? {} : { recheck: recheck.body.reason }),
+          },
         });
+        if (unchecked) return fail(c.json(recheck.body, recheck.status));
         return fail(c.json(
           { error: "OS isolation denied", reason: "os_mapping_postcheck" },
           403,
@@ -15238,13 +16467,24 @@ export function createWebApp(
 
     rateLimitState.record(ownerId);
 
-    const tmuxInfo = await getTmuxSessionInfo(sourceTerm.sessionName).catch(
-      () => null,
-    );
+    // Asked of the tmux server that holds the source's session. What a
+    // person's own server answers is that person's claim: its size counts only
+    // when it named a pane, held to the limits of any size, and the view keeps
+    // the folder the server checked for the source.
+    const ownBackend = sourceTerm.backend as BrokeredTmuxBackend | undefined;
+    const tmuxInfo = await getTmuxSessionInfo(
+      sourceTerm.sessionName,
+      ownBackend,
+    ).catch(() => null);
+    const viewSize = ownBackend
+      ? tmuxInfo && tmuxInfo.panePid > 0
+        ? normalizeTerminalSize(tmuxInfo.cols, tmuxInfo.rows)
+        : null
+      : tmuxInfo;
     const terminal = await createManagedTerminal({
-      cwd: tmuxInfo?.cwd || sourceTerm.cwd,
-      cols: tmuxInfo?.cols || sourceTerm.cols,
-      rows: tmuxInfo?.rows || sourceTerm.rows,
+      cwd: (!ownBackend && tmuxInfo?.cwd) || sourceTerm.cwd,
+      cols: viewSize?.cols || sourceTerm.cols,
+      rows: viewSize?.rows || sourceTerm.rows,
       ownerId,
       ownerEmail,
       sessionName: sourceTerm.sessionName,
@@ -15334,6 +16574,7 @@ export function createWebApp(
 
           return {
             ...(stale ? { stale: true } : {}),
+            ...(automaticEndIsRetried(state, restoredTerm.id) ? { endFailed: true } : {}),
             ...serializeTerminal(restoredTerm, requestingClientId),
             needsYou: terminalNeedsYou(state, restoredTerm, ownerId),
             ...(await getTerminalTelemetry(
@@ -15359,6 +16600,7 @@ export function createWebApp(
         });
         return {
           ...(stale ? { stale: true } : {}),
+          ...(automaticEndIsRetried(state, recordedSession.id) ? { endFailed: true } : {}),
           ...serialized,
           ...(await getTerminalTelemetry(
             {
@@ -15403,6 +16645,7 @@ export function createWebApp(
           }
           return {
             ...(stale ? { stale: true } : {}),
+            ...(automaticEndIsRetried(state, t.id) ? { endFailed: true } : {}),
             ...serializeTerminal(t, requestingClientId),
             needsYou: terminalNeedsYou(state, t, ownerId),
             ...(await getTerminalTelemetry(
@@ -15918,11 +17161,14 @@ export function createWebApp(
   });
 
   // Closing a browser tab first schedules termination instead of immediately
-  // killing the session. Reattaching within the grace window cancels it.
+  // killing the session. Reattaching within the grace window cancels it. The
+  // deadline is kept in the row, so both routes work as well on an active
+  // session that no terminal of this process is attached to.
   app.post("/api/terminals/:id/close-later", async (c) => {
     const actor = getCurrentActor(c);
     const id = c.req.param("id");
-    const term = terminals.get(id);
+    const state = await getFoundationState();
+    const term = openOrActiveTerminal(state, id);
     if (!term) return c.json({ error: "Terminal not found" }, 404);
     if (
       crossesE2ERunNamespaceForRequest({
@@ -15943,13 +17189,17 @@ export function createWebApp(
       return c.json(foundationGateJson(access), access.status);
     }
 
-    const state = await getFoundationState();
+    // It may have ended, or have got a terminal, while access was checked.
+    const open = terminals.get(id);
+    if (!openOrActiveTerminal(state, id)) {
+      return c.json({ error: "Terminal not found" }, 404);
+    }
     ensureTerminalSessionRecorded(state, term);
     const requestingClientId =
       c.req.header("x-deckterm-client-id")?.trim() || null;
-    if (getTerminalSocketStats(term, requestingClientId).hasForeignConnection) {
+    if (open && getTerminalSocketStats(open, requestingClientId).hasForeignConnection) {
       cancelTerminalSessionTermination(state.db, id);
-      term.terminationScheduledAt = undefined;
+      open.terminationScheduledAt = undefined;
       return c.json({
         ok: true,
         terminationScheduledAt: null,
@@ -15958,7 +17208,7 @@ export function createWebApp(
       });
     }
     const terminationScheduledAt = Date.now() + TERMINAL_TAB_CLOSE_GRACE_MS;
-    term.terminationScheduledAt = terminationScheduledAt;
+    if (open) open.terminationScheduledAt = terminationScheduledAt;
     scheduleTerminalSessionTermination(
       state.db,
       id,
@@ -15974,7 +17224,8 @@ export function createWebApp(
   app.delete("/api/terminals/:id/close-later", async (c) => {
     const actor = getCurrentActor(c);
     const id = c.req.param("id");
-    const term = terminals.get(id);
+    const state = await getFoundationState();
+    const term = openOrActiveTerminal(state, id);
     if (!term) return c.json({ error: "Terminal not found" }, 404);
     if (
       crossesE2ERunNamespaceForRequest({
@@ -15994,9 +17245,9 @@ export function createWebApp(
     if (!access.ok) {
       return c.json(foundationGateJson(access), access.status);
     }
-    const state = await getFoundationState();
     cancelTerminalSessionTermination(state.db, id);
-    term.terminationScheduledAt = undefined;
+    const open = terminals.get(id);
+    if (open) open.terminationScheduledAt = undefined;
     return c.json({ ok: true });
   });
 
@@ -16004,7 +17255,11 @@ export function createWebApp(
   app.delete("/api/terminals/:id", async (c) => {
     const actor = getCurrentActor(c);
     const id = c.req.param("id");
-    const term = terminals.get(id);
+    const state = await getFoundationState();
+    // Also an active session that no terminal of this process is attached to:
+    // whoever may end the open terminal may end it, and everyone else gets
+    // the same refusal.
+    const term = openOrActiveTerminal(state, id);
     if (!term) {
       return c.json({ error: "Terminal not found" }, 404);
     }
@@ -16026,21 +17281,18 @@ export function createWebApp(
     if (!access.ok) {
       return c.json(foundationGateJson(access), access.status);
     }
-    // Under per-user isolation the kill goes through the root helper
+    // The stop and its proof can take longer than Bun's idle limit
     // (services/slow-answers.ts).
     allowSlowAnswer(c, "DELETE /api/terminals/:id");
 
-    const state = await getFoundationState();
     // Admin see-and-end, slice 4: when someone else ends the session, the
     // person keeps their agent Resume data and is told who ended it.
-    const endedBySomeoneElse =
-      (getTerminalSession(state.db, id)?.actorUserId ?? term.ownerId) !==
-      access.ownerId;
-    markTerminalSessionEnded(state.db, id);
-    if (!endedBySomeoneElse) forgetAgentResumeOnUserClose(state.db, term);
-    closeTerminalSockets(
-      id,
-      endedBySomeoneElse
+    const sessionOwnerId =
+      getTerminalSession(state.db, id)?.actorUserId ?? term.ownerId;
+    const endedBySomeoneElse = sessionOwnerId !== access.ownerId;
+    const result = await endTerminalSession(id, {
+      closedByItsPerson: !endedBySomeoneElse,
+      socketMessage: endedBySomeoneElse
         ? terminalEndedFrame(
             ["owner", "admin"].includes(
               getFoundationUserById(state.db, access.ownerId)?.role ?? "",
@@ -16049,13 +17301,50 @@ export function createWebApp(
               : "another-person",
           )
         : undefined,
+    });
+    if (result.ok) {
+      return c.json({
+        ok: true,
+        // Another view of the same tmux session is open: only this terminal
+        // has ended.
+        ...(result.outcome === "kept_for_view" ? { sessionKept: true } : {}),
+      });
+    }
+    if (result.reason === "end_not_recorded") {
+      logFailure("sessions", `failed to mark session ${id} ended`, result.error);
+      recordFailedTerminalEnd(state.db, id, access.ownerId, {
+        detail: "end_not_recorded",
+        sessionOwnerId,
+      });
+      return c.json(
+        {
+          error: "Session end not recorded",
+          reason: "end_not_recorded",
+          message:
+            result.outcome === "kept_for_view"
+              ? VIEW_END_NOT_RECORDED_SENTENCE
+              : END_NOT_RECORDED_SENTENCE,
+        },
+        503,
+      );
+    }
+    // Nobody asked this end whether it is still wanted, so what is left is a
+    // stop without proof.
+    const { detail, error } =
+      result.reason === "session_stop_failed"
+        ? result
+        : { detail: "unknown" as const, error: undefined };
+    logFailure("sessions", `could not end ${id} (${detail})`, error);
+    recordFailedTerminalEnd(state.db, id, access.ownerId, { detail, sessionOwnerId });
+    return c.json(
+      {
+        error: "Session not ended",
+        reason: "session_stop_failed",
+        message: SESSION_STOP_FAILED_SENTENCE,
+        detail,
+      },
+      503,
     );
-    removeTerminalState(id);
-    await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
-
-    term.proc.kill();
-    term.terminal.close();
-    return c.json({ ok: true });
   });
 
   // The answer to a "needs you" card (design
@@ -16229,7 +17518,16 @@ export function createWebApp(
     term.rows = rows;
 
     // Resize the PTY (SIGWINCH) and the tmux window, serialized per terminal.
-    await requestTerminalResize(term, cols, rows);
+    if (!(await requestTerminalResize(term, cols, rows))) {
+      return c.json(
+        {
+          error: "Resize failed",
+          message:
+            "The server could not confirm that the terminal took the new size.",
+        },
+        502,
+      );
+    }
     debug(`Terminal ${id} resized to ${cols}x${rows}`);
 
     return c.json({ ok: true, cols, rows });
@@ -16356,7 +17654,8 @@ export function createWebApp(
   //  - the raw query text and cwd are NEVER audited (they can contain secrets);
   //    only queryLength/regex/matchCount/truncated are logged on allow.
   app.post("/api/files/search", async (c) => {
-    const { ownerId } = getCurrentUser(c);
+    const actor = getCurrentActor(c);
+    const personId = auditPersonId(await getFoundationState(), actor);
     const body = (await readJsonObjectBody(c.req)) as {
       cwd?: unknown;
       query?: unknown;
@@ -16432,7 +17731,7 @@ export function createWebApp(
       if (!scoped.ok) {
         const state = await getFoundationState();
         writeAuditEvent(state.db, {
-          actorUserId: ownerId,
+          actorUserId: personId,
           action: "files.search",
           resourceType: "root",
           decision: "deny",
@@ -16484,7 +17783,7 @@ export function createWebApp(
 
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.search",
         resourceType: "root",
         resourceId: scoped.rootId || scoped.root,
@@ -16508,7 +17807,7 @@ export function createWebApp(
     if (!resolvedRoot) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.search",
         resourceType: "root",
         decision: "deny",
@@ -16537,7 +17836,7 @@ export function createWebApp(
       // or cwd here — reason only, empty data.
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.search",
         resourceType: "root",
         decision: "deny",
@@ -16559,7 +17858,7 @@ export function createWebApp(
       secretCountComplete,
       invalidPattern,
     } = await runScopedSearch({
-        ownerId,
+        ownerId: actor.id,
         root: resolvedRoot,
         query,
         regex,
@@ -16575,7 +17874,7 @@ export function createWebApp(
     const state = await getFoundationState();
     const rootId = resolveFoundationRootIdForPath(state, resolvedRoot);
     writeAuditEvent(state.db, {
-      actorUserId: ownerId,
+      actorUserId: personId,
       action: "files.search",
       resourceType: "root",
       resourceId: rootId || resolvedRoot,
@@ -16617,7 +17916,7 @@ export function createWebApp(
   // is audited; the allow row logs COUNTS ONLY (no paths, no query — nothing
   // sensitive to leak into the audit log for a listing endpoint).
   app.get("/api/files/tree", async (c) => {
-    const { ownerId } = getCurrentUser(c);
+    const personId = auditPersonId(await getFoundationState(), getCurrentActor(c));
     const requestedCwd = c.req.query("cwd") || "";
 
     const TREE_MAX_CWD_LEN = 4096;
@@ -16636,7 +17935,7 @@ export function createWebApp(
     if (!resolvedRoot) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.tree",
         resourceType: "root",
         decision: "deny",
@@ -16661,7 +17960,7 @@ export function createWebApp(
     if (!fileAccess.ok) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.tree",
         resourceType: "root",
         decision: "deny",
@@ -16682,7 +17981,7 @@ export function createWebApp(
     const state = await getFoundationState();
     const rootId = resolveFoundationRootIdForPath(state, scope.root);
     writeAuditEvent(state.db, {
-      actorUserId: ownerId,
+      actorUserId: personId,
       action: "files.tree",
       resourceType: "root",
       resourceId: rootId || scope.root,
@@ -16706,6 +18005,28 @@ export function createWebApp(
       return c.json(scoped.body, { status: scoped.status as any });
     let release: (() => void) | undefined;
     try {
+      // The framework answers HEAD by running this route and dropping the
+      // body unread, so a stream made for it would hold its slot and the open
+      // file until the idle timer. HEAD is answered from the file's size: no
+      // slot, no stream. Under per-user isolation the root helper is asked for
+      // the size only, so a file the person's account may see but not read is
+      // refused by the GET alone.
+      if (c.req.method === "HEAD") {
+        allowSlowAnswer(c, "GET /api/files/download");
+        if (execCtx.ctx.kind === "legacy")
+          return await legacyDownloadHead(scoped.root, scoped.relPath);
+        const { kind, size } = await getFsExecutor(execCtx.ctx).statPath(
+          scoped.root,
+          scoped.relPath,
+        );
+        if (kind !== "file")
+          throw new FsExecError("not_regular", "not a regular file");
+        if (size > EDITOR_MAX_FILE_BYTES)
+          throw new FsExecError("too_large", "file too large");
+        return new Response(null, {
+          headers: downloadHeaders(basename(scoped.relPath), size),
+        });
+      }
       release = transferBudget.acquire(getCurrentUser(c).ownerId);
       // Only once the transfer slot is held (a full budget answers 429):
       // under per-user isolation the file is read whole through the root
@@ -16978,7 +18299,7 @@ export function createWebApp(
           );
         const kept = await fx.statPath(scoped.root, scoped.relPath);
         writeAuditEvent(state.db, {
-          actorUserId: getCurrentUser(c).ownerId,
+          actorUserId: binding.actorId,
           action: "file.write",
           resourceType: "root",
           decision: "allow",
@@ -17032,7 +18353,7 @@ export function createWebApp(
 
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: getCurrentUser(c).ownerId,
+        actorUserId: auditPersonId(state, getCurrentActor(c)),
         action: "file.write",
         resourceType: "root",
         decision: "allow",
@@ -17054,8 +18375,8 @@ export function createWebApp(
   // never writes; apply is token+nonce gated. See buildReplacePreview /
   // applyReplace above for the full threat model + invariants.
   app.post("/api/files/replace", async (c) => {
-    const { ownerId } = getCurrentUser(c);
     const actor = getCurrentActor(c);
+    const personId = auditPersonId(await getFoundationState(), actor);
     const body = (await readJsonObjectBody(c.req)) as {
       cwd?: unknown;
       query?: unknown;
@@ -17117,7 +18438,7 @@ export function createWebApp(
     if (!scoped.ok) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.replace",
         resourceType: "root",
         decision: "deny",
@@ -17154,6 +18475,7 @@ export function createWebApp(
         const result = await applyReplace(
           execCtx.ctx,
           actor.id,
+          personId,
           scoped.root,
           query,
           replacement,
@@ -18263,6 +19585,20 @@ export function createWebApp(
     return runGit(at, args, undefined, GIT_PROBE_ENV);
   }
 
+  // Whether git says that the current branch has no commit yet. Asked through
+  // the header of the porcelain status, which git never translates and which
+  // the root helper allows. A branch that is there but damaged gets another
+  // header or a failed status, and so reads as false.
+  async function gitHasNoCommitYet(git: GitCwd): Promise<boolean> {
+    const status = await runGit(
+      git,
+      ["status", "--porcelain", "-b"],
+      undefined,
+      GIT_PROBE_ENV,
+    );
+    return status.ok && status.output.startsWith("## No commits yet on ");
+  }
+
   // The optional top folder a path call names (`gitTop`, see gitCwdAtTop):
   // absent or null is "not given"; any other value but a string is refused.
   function readSeenGitTop(
@@ -19065,7 +20401,7 @@ export function createWebApp(
       }
 
       if (path) {
-        args.push("--", path);
+        args.push("--", ...gitPathspecs(g.git.ctx.kind, [path]));
       }
 
       const { output, stderr, code: exitCode } = await runGit(g.git, args);
@@ -19104,7 +20440,7 @@ export function createWebApp(
           "status",
           "--porcelain",
           "--",
-          path,
+          ...gitPathspecs(g.git.ctx.kind, [path]),
         ]);
         const statusOut = statusRes.output;
         const statusExit = statusRes.code;
@@ -19176,7 +20512,11 @@ export function createWebApp(
   > {
     const top = await gitCwdAtTop(git, seenTop);
     if (!top.at) return { ok: false, refused: top.reason };
-    const result = await runGit(top.at, ["add", "--", ...paths]);
+    const result = await runGit(top.at, [
+      "add",
+      "--",
+      ...gitPathspecs(top.at.ctx.kind, paths),
+    ]);
     if (!result.ok) {
       return { ok: false, message: result.stderr.trim() };
     }
@@ -19245,7 +20585,7 @@ export function createWebApp(
 
     const VALID_RESOLUTIONS = new Set(["ours", "theirs", "both"]);
     const state = await getFoundationState();
-    const actorId = getCurrentUser(c).ownerId;
+    const personId = auditPersonId(state, getCurrentActor(c));
     const pathCount = Array.isArray(paths) ? paths.length : 0;
 
     if (
@@ -19256,7 +20596,7 @@ export function createWebApp(
       !VALID_RESOLUTIONS.has(resolution)
     ) {
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "deny",
@@ -19273,7 +20613,7 @@ export function createWebApp(
     const seen = readSeenGitTop(body.gitTop);
     if (!seen.ok) {
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "deny",
@@ -19288,7 +20628,7 @@ export function createWebApp(
       if (!result.ok) {
         const refused = "refused" in result ? result.refused : null;
         writeAuditEvent(state.db, {
-          actorUserId: actorId,
+          actorUserId: personId,
           action: "merge.resolve",
           resourceType: "root",
           decision: "deny",
@@ -19304,7 +20644,7 @@ export function createWebApp(
         );
       }
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "allow",
@@ -19314,7 +20654,7 @@ export function createWebApp(
       return c.json({ ok: true });
     } catch (err) {
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "deny",
@@ -19354,7 +20694,7 @@ export function createWebApp(
         "restore",
         "--staged",
         "--",
-        ...paths,
+        ...gitPathspecs(top.at.ctx.kind, paths),
       ]);
       if (!result.ok) {
         await unstageChange.failed();
@@ -19486,7 +20826,9 @@ export function createWebApp(
       return c.json(g.body, { status: g.status as any });
     }
 
-    if (path && (path.startsWith("/") || path.includes(".."))) {
+    // Only ".." as a whole part leads out of a folder; "a..b.txt" and
+    // "[...slug].tsx" are ordinary names.
+    if (path && (path.startsWith("/") || path.split("/").includes(".."))) {
       return c.json({ error: "Invalid path" }, 400);
     }
     // After the input check, before the first git call: its git calls may
@@ -19513,8 +20855,17 @@ export function createWebApp(
         "--graph",
         "--",
       ];
-      if (path) args.push(path);
-      const { output } = await runGit(g.git, args);
+      if (path) args.push(...gitPathspecs(g.git.ctx.kind, [path]));
+      const { ok, output, stderr } = await runGit(g.git, args);
+      if (!ok) {
+        // git log fails in a repository that has no commit yet; that is an
+        // empty history. Any other failure is answered as one.
+        if (await gitHasNoCommitYet(g.git)) return c.json({ commits: [], cwd });
+        return c.json(
+          { error: "Git log failed", message: stderr.trim() || "git failed" },
+          400,
+        );
+      }
 
       const commits = output
         .trim()
@@ -19588,20 +20939,9 @@ export function createWebApp(
         400,
       );
     }
-    // Lines are "<STATUS>\t<path>" (renames/copies: "R100\t<old>\t<new>").
-    const files = res.output
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => {
-        const parts = line.split("\t");
-        const status = (parts[0] || "").charAt(0);
-        // For renames/copies the destination path is the LAST tab field.
-        const path = parts[parts.length - 1] || "";
-        return path ? { status, path } : null;
-      })
-      .filter(Boolean);
-    return c.json({ files, cwd, commit });
+    // Without -z git prints some names in quotes: the root helper allows only
+    // this form of the call, so the names are read back here.
+    return c.json({ files: parseGitNameStatus(res.output), cwd, commit });
   });
 
   // POST /api/git/checkout { cwd, branch }
@@ -19807,7 +21147,7 @@ export function createWebApp(
       "--porcelain",
       "-z",
       "--",
-      ...paths,
+      ...gitPathspecs(g.git.ctx.kind, paths),
     ]);
     if (!status.ok) {
       return c.json(
@@ -19819,10 +21159,35 @@ export function createWebApp(
     const tracked: string[] = [];
     // A rename record contributes only its new path: the old one is gone
     // from the index, so `restore --worktree` would reject it.
-    for (const { rawStatus, path } of parseGitStatusPorcelainZ(status.output)
-      .entries) {
+    // An untracked file asked for by its own path is only removed: the
+    // tracked files that status lists below its name are not touched.
+    const entries = entriesToDiscard(
+      paths,
+      parseGitStatusPorcelainZ(status.output).entries,
+    );
+    for (const { rawStatus, path } of entries) {
       (rawStatus === "??" ? untracked : tracked).push(path);
     }
+    // git restore removes what sits in the way of a file it writes back, so
+    // the route looks first, as the person, and refuses the whole request; an
+    // untracked repository, which git clean would silently keep, is refused too.
+    // Something that appears in the way between this look and git's own work
+    // is still lost.
+    let refusal: DiscardRefusal | null;
+    try {
+      refusal = await checkDiscard(
+        getFsExecutor(g.git.ctx),
+        g.git.root,
+        g.git.reldir,
+        {
+          tracked: entries.filter(({ rawStatus }) => rawStatus !== "??"),
+          untracked,
+        },
+      );
+    } catch (err) {
+      return fsErrorResponse(c, err, "Discard refused");
+    }
+    if (refusal) return c.json({ error: "Discard refused", ...refusal }, 409);
     // The counts come from the status read above, before anything changes.
     const discardChange = await beginPanelChange(c, "git.discard", g.rootId, {
       tracked: tracked.length,
@@ -19836,7 +21201,7 @@ export function createWebApp(
           "restore",
           "--worktree",
           "--",
-          ...tracked,
+          ...gitPathspecs(g.git.ctx.kind, tracked),
         ]);
         if (!res.ok) {
           await discardChange.failed();
@@ -19847,7 +21212,12 @@ export function createWebApp(
         }
       }
       if (untracked.length > 0) {
-        const res = await runGit(g.git, ["clean", "-f", "--", ...untracked]);
+        const res = await runGit(g.git, [
+          "clean",
+          "-f",
+          "--",
+          ...gitPathspecs(g.git.ctx.kind, untracked),
+        ]);
         if (!res.ok) {
           await discardChange.failed();
           return c.json(
@@ -19888,7 +21258,7 @@ export function createWebApp(
         const { surface, reason } = isolationSurface("git");
         const state = await getFoundationState();
         writeAuditEvent(state.db, {
-          actorUserId: getCurrentActor(c).id,
+          actorUserId: auditPersonId(state, getCurrentActor(c)),
           action: "surface.access",
           resourceType: "surface",
           resourceId: `git.${op}`,
@@ -20226,46 +21596,127 @@ export async function restoreRecordedTerminalAfterE2ERunBoundary<T>({
 // Keep the lease strongly reachable even when the entrypoint discards the Bun
 // server wrapper. Native server liveness is not a JavaScript GC ownership root.
 const activeStateOwners = new Set<{ release(): void }>();
-// Ends every terminal whose close-later restore window ran out (the user
-// closed its tab and did not come back). Run by startWebServer's sweep
-// timer; exported so the S3 test can drive one sweep at a chosen time.
+// Ends every session whose close-later restore window ran out (the user
+// closed its tab and did not come back). The deadlines are read from the rows,
+// so a session that no terminal is attached to ends as well. When a stop is not
+// proven, the row and its deadline stay and a later run tries again; it also
+// tries the failed ends of the other timers again. Run by a timer of
+// startWebServer; exported so that a test can run it at a chosen time.
 export async function reapScheduledTerminalClosures(
   now: number = Date.now(),
 ): Promise<void> {
   const state = await getFoundationState();
-
-  for (const [id, term] of terminals) {
-    if (!term.terminationScheduledAt || term.terminationScheduledAt > now) {
-      continue;
-    }
-    const sockets = terminalSockets.get(id);
-    const activeSocketsCount = sockets ? sockets.size : 0;
-    if (activeSocketsCount > 0) {
+  const { db } = state;
+  const isDue = (id: string) => {
+    const deadline = getTerminalSession(db, id)?.terminationScheduledAt;
+    return Boolean(deadline) && parseSessionTimestamp(deadline!) <= now;
+  };
+  const ends: AutomaticEnd[] = [];
+  for (const id of listSessionIdsDueToClose(db, new Date(now))) {
+    if (openSocketCount(id) > 0) {
       // Defensive race handling: a restored tab always wins over the timer.
-      cancelTerminalSessionTermination(state.db, id);
-      term.terminationScheduledAt = undefined;
+      cancelTerminalSessionTermination(db, id);
+      const term = terminals.get(id);
+      if (term) term.terminationScheduledAt = undefined;
       continue;
     }
-
-    console.log(
-      `[close-later] Ending terminal ${id} after ${Math.round(TERMINAL_TAB_CLOSE_GRACE_MS / 60_000)}min restore window`,
-    );
-    markTerminalSessionEnded(state.db, id);
-    // The user closed it: no Resume afterwards (S3).
-    forgetAgentResumeOnUserClose(state.db, term);
-    removeTerminalState(id);
-    try {
-      await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
-    } catch (err) {
-      logFailure("close-later", `tmux kill-session error for ${id}`, err);
-    }
-    try {
-      term.proc.kill();
-      term.terminal.close();
-    } catch (err) {
-      logFailure("close-later", `cleanup error for ${id}`, err);
-    }
+    ends.push({
+      id,
+      by: "close-later",
+      wanted: () => openSocketCount(id) === 0 && isDue(id),
+      // The user closed it: no Resume afterwards (S3).
+      options: { closedByItsPerson: true },
+      onEnded: () =>
+        console.log(
+          `[close-later] Ended terminal ${id} after ${Math.round(TERMINAL_TAB_CLOSE_GRACE_MS / 60_000)}min restore window`,
+        ),
+      logFailed: (detail, err) =>
+        logFailure("close-later", `could not end ${id} (${detail})`, err),
+    });
   }
+  const due = new Set(ends.map((end) => end.id));
+  ends.push(...failedEndsToRetry(state).filter((end) => !due.has(end.id)));
+  await Promise.all(ends.map(runAutomaticEnd));
+}
+
+/** How long nothing has happened in an attached terminal, when that is longer
+ *  than its person's policy allows; else null. Detached terminals belong to
+ *  reapDetachedSessions. */
+function idleTooLongMs(id: string): number | null {
+  const term = terminals.get(id);
+  if (!term || openSocketCount(id) === 0) return null;
+  // Disabled unless the deployment configures a window. An attached terminal
+  // quiet at a prompt — an agent waiting for the operator to answer — is
+  // indistinguishable from an abandoned one, and ending it is the worse
+  // mistake. Resolved per owner because C3 makes the policy per user on this
+  // seam, so the check cannot move to the constant.
+  const { idleTimeoutMs } = resolveSessionPolicy(term.ownerId);
+  if (!isReaperEnabled(idleTimeoutMs)) return null;
+  // Idle measured from the later of input/output: a terminal actively
+  // streaming output (a running job on a tab left open) is not idle.
+  const idleMs = idleMsSince(term, Date.now());
+  return idleMs > idleTimeoutMs ? idleMs : null;
+}
+
+/** The same for a terminal nobody is attached to. */
+function detachedTooLongMs(id: string): number | null {
+  const term = terminals.get(id);
+  if (!term?.lastDetachedAt || openSocketCount(id) > 0) return null;
+  // Disabled unless the deployment configures a window. A closed laptop is not
+  // a closed session: the ✕ is how a user says they are done, and
+  // reapScheduledTerminalClosures handles that intention. See
+  // session-reaper-policy.ts.
+  const { detachedTtlMs } = resolveSessionPolicy(term.ownerId);
+  if (!isReaperEnabled(detachedTtlMs)) return null;
+  // Reap a detached session only once it has produced neither input NOR live
+  // output for the detached TTL. Basing this on inactivity (not on how long
+  // the browser has been gone) is what lets an unattended job run overnight
+  // with the browser closed without being reaped — live PTY output keeps
+  // `lastOutputAt` fresh via the persistent attach.
+  const inactiveMs = idleMsSince(term, Date.now());
+  return inactiveMs > detachedTtlMs ? inactiveMs : null;
+}
+
+async function cleanupIdleTerminals(): Promise<void> {
+  const ends: AutomaticEnd[] = [];
+  for (const [id, term] of terminals) {
+    const idleMs = idleTooLongMs(id);
+    if (idleMs === null) continue;
+    ends.push({
+      id,
+      by: "cleanup",
+      wanted: () => idleTooLongMs(id) !== null,
+      // Says why the page's terminal is gone, so it is sent only once it is.
+      options: { socketMessage: JSON.stringify({ type: "idle_timeout" }) },
+      onEnded: () =>
+        console.log(
+          `[cleanup] Closed idle active terminal ${id} (idle: ${Math.round(idleMs / 1000 / 60)}min, owner: ${term.ownerEmail})`,
+        ),
+      logFailed: (detail, err) =>
+        logFailure("cleanup", `could not end ${id} (${detail})`, err),
+    });
+  }
+  await Promise.all(ends.map(runAutomaticEnd));
+}
+
+async function reapDetachedSessions(): Promise<void> {
+  const ends: AutomaticEnd[] = [];
+  for (const [id, term] of terminals) {
+    const inactiveMs = detachedTooLongMs(id);
+    if (inactiveMs === null) continue;
+    ends.push({
+      id,
+      by: "reaper",
+      wanted: () => detachedTooLongMs(id) !== null,
+      onEnded: () =>
+        console.log(
+          `[reaper] Reaped expired detached terminal ${id} (inactive: ${Math.round(inactiveMs / 1000 / 60)}min, owner: ${term.ownerEmail})`,
+        ),
+      logFailed: (detail, err) =>
+        logFailure("reaper", `could not end ${id} (${detail})`, err),
+    });
+  }
+  await Promise.all(ends.map(runAutomaticEnd));
 }
 
 // What Bun.serve does with an error nobody caught, unless NODE_ENV is
@@ -20339,6 +21790,35 @@ export function badRequestWithoutHost(): Response {
       "Cache-Control": NO_STORE_CACHE_CONTROL,
     },
   });
+}
+
+// A terminal whose recorded session is still active but could not be brought
+// back at this moment (the tmux server or the person's account gave no usable
+// answer): "not now", which a page may ask again, never "not there".
+const SESSION_UNAVAILABLE_SENTENCE =
+  "This session is still running, but DeckTerm cannot open it right now.";
+
+/** How long a page's question why its socket was refused waits for the
+ *  session to be brought back. The page gives up on the question after 5 s
+ *  (REFUSAL_CHECK_TIMEOUT_MS in web/reconnect-classify.js), and an account
+ *  that stays silent takes longer than that. */
+export const REFUSAL_CHECK_RESTORE_WAIT_MS = 2_500;
+let refusalCheckRestoreWaitMs = REFUSAL_CHECK_RESTORE_WAIT_MS;
+/** Test-only: the wait above, so no test waits for all of it. */
+export function setRefusalCheckRestoreWaitMsForTests(ms: number): void {
+  refusalCheckRestoreWaitMs = ms;
+}
+
+/** The restore as that question sees it: null when it takes longer than the
+ *  wait. The restore itself goes on, and the next attempt to open the
+ *  terminal joins it or finds the terminal. */
+async function restoreWithinRefusalCheck(
+  restore: () => Promise<Terminal | null>,
+): Promise<Terminal | null> {
+  const outcome = await runWithDeadline(restore, refusalCheckRestoreWaitMs);
+  if (outcome.ok) return outcome.value;
+  if (!outcome.timedOut) throw outcome.error;
+  return null;
 }
 
 export async function startWebServer(host: string, port: number) {
@@ -20782,9 +22262,10 @@ async function startOwnedWebServer(
         // It runs the same checks in the same order and answers the reason
         // as JSON with the same status. Like an upgrade attempt, it follows
         // the path up to the attach decision, so it may bring a recorded
-        // session back into memory (restoreRecordedTmuxSessionSafely) and
-        // record a missing session row, and it writes deny rows (marked
-        // check). After the decision it stops: it never upgrades, writes no
+        // session back into memory (restoreRecordedTmuxSessionSafely, for
+        // which it waits at most REFUSAL_CHECK_RESTORE_WAIT_MS) and record a
+        // missing session row, and it writes deny rows (marked check). After
+        // the decision it stops: it never upgrades, writes no
         // allow row and does not cancel a scheduled close. The trusted-origin
         // rule above applies to it as to an upgrade (a page's POST carries an
         // Origin). The upgrade's own answers stay plain text.
@@ -20911,8 +22392,13 @@ async function startOwnedWebServer(
               actorId: ownerId,
               recordedOwnerId: recordedSession.actorUserId,
               requestUrl: req.url,
-              restore: () =>
-                restoreRecordedTmuxSessionSafely(state, recordedSession),
+              restore: () => {
+                const restore = () =>
+                  restoreRecordedTmuxSessionSafely(state, recordedSession);
+                return checkOnly
+                  ? restoreWithinRefusalCheck(restore)
+                  : restore();
+              },
             });
             if (!restored.ok) {
               return refuse(404, "Terminal not found", {
@@ -20923,21 +22409,21 @@ async function startOwnedWebServer(
           }
         }
 
-        if (!term) {
+        // Nothing to attach to. The row is read again, because the attempt
+        // above may have ended it. A row that is still active goes on to the
+        // attach decision first: whoever may not attach gets the refusal of
+        // an open terminal, everyone else 503 after it. Without tmux no
+        // session outlives its terminal, so there is nothing to wait for.
+        if (
+          !term &&
+          !(TMUX_BACKEND && getTerminalSession(state.db, id)?.status === "active")
+        ) {
           return refuse(404, "Terminal not found", {
             error: "Terminal not found",
           });
         }
 
-        if (!getTerminalSession(state.db, id)) {
-          recordTerminalSession(state.db, {
-            id,
-            actorUserId: term.ownerId,
-            rootId: resolveFoundationRootIdForPath(state, term.cwd),
-            cwd: term.cwd,
-            status: "active",
-          });
-        }
+        if (term) ensureTerminalSessionRecorded(state, term);
 
         const attachDecision = authorizeTerminalAttach(state.db, {
           actorUserId: ownerId,
@@ -20964,6 +22450,15 @@ async function startOwnedWebServer(
               resourceId: id,
             }),
           );
+        }
+        // Allowed, but there is no terminal: try again later. Nothing is
+        // written, and a scheduled close stays scheduled.
+        if (!term) {
+          return refuse(503, SESSION_UNAVAILABLE_SENTENCE, {
+            error: "Session not available",
+            reason: "session_unavailable",
+            message: SESSION_UNAVAILABLE_SENTENCE,
+          });
         }
         // The check stops here: this caller's upgrade would pass the attach
         // decision (the disabled re-check below only closes a race window).
@@ -21414,131 +22909,15 @@ async function startOwnedWebServer(
     })
     .catch(() => {});
 
-  const cleanupIdleTerminals = async () => {
-    const now = Date.now();
-
-    for (const [id, term] of terminals) {
-      const sockets = terminalSockets.get(id);
-      const activeSocketsCount = sockets ? sockets.size : 0;
-
-      // Only attached terminals; detached ones belong to reapDetachedSessions.
-      if (activeSocketsCount > 0) {
-        // Disabled unless the deployment configures a window. An attached
-        // terminal quiet at a prompt — an agent waiting for the operator to
-        // answer — is indistinguishable from an abandoned one, and ending it
-        // is the worse mistake. Resolved per owner because C3 makes the policy
-        // per user on this seam, so the check cannot move to the constant.
-        const { idleTimeoutMs } = resolveSessionPolicy(term.ownerId);
-        if (!isReaperEnabled(idleTimeoutMs)) continue;
-
-        // Idle measured from the later of input/output: a terminal actively
-        // streaming output (a running job on a tab left open) is not idle.
-        const idleTime = idleMsSince(term, now);
-
-        if (idleTime > idleTimeoutMs) {
-          console.log(
-            `[cleanup] Closing idle active terminal ${id} (idle: ${Math.round(idleTime / 1000 / 60)}min, owner: ${term.ownerEmail})`,
-          );
-          if (sockets) {
-            for (const ws of sockets) {
-              try {
-                ws.send(JSON.stringify({ type: "idle_timeout" }));
-                ws.close();
-              } catch {}
-            }
-          }
-
-          closeTerminalSockets(id);
-          removeTerminalState(id);
-          try {
-            await killTmuxSessionIfLast(
-              term.sessionName,
-              undefined,
-              term.backend,
-            );
-          } catch (err) {
-            if (term.sessionName) {
-              logFailure("cleanup", `tmux kill-session error for ${id}`, err);
-            }
-          }
-
-          try {
-            term.proc.kill();
-            term.terminal.close();
-          } catch (err) {
-            logFailure("cleanup", `cleanup failed for ${id}`, err);
-          }
-        }
-      }
-    }
-  };
-
-  const reapDetachedSessions = async () => {
-    const now = Date.now();
-    const state = await getFoundationState();
-
-    for (const [id, term] of terminals) {
-      const sockets = terminalSockets.get(id);
-      const activeSocketsCount = sockets ? sockets.size : 0;
-
-      // Only reap detached sessions (0 active connections)
-      if (activeSocketsCount === 0 && term.lastDetachedAt) {
-        // Disabled unless the deployment configures a window. A closed laptop
-        // is not a closed session: the ✕ is how a user says they are done, and
-        // reapScheduledTerminalClosures handles that intention. See
-        // session-reaper-policy.ts.
-        const { detachedTtlMs } = resolveSessionPolicy(term.ownerId);
-        if (!isReaperEnabled(detachedTtlMs)) continue;
-
-        // Reap a detached session only once it has produced neither input NOR
-        // live output for the detached TTL. Basing this on inactivity (not on
-        // how long the browser has been gone) is what lets an unattended job
-        // run overnight with the browser closed without being reaped — live
-        // PTY output keeps `lastOutputAt` fresh via the persistent attach.
-        const inactiveMs = idleMsSince(term, now);
-
-        if (inactiveMs > detachedTtlMs) {
-          console.log(
-            `[reaper] Reaping expired detached terminal ${id} (inactive: ${Math.round(inactiveMs / 1000 / 60)}min, owner: ${term.ownerEmail})`,
-          );
-
-          try {
-            await markTerminalSessionEnded(state.db, id);
-          } catch (err) {
-            logFailure("reaper", `failed to mark session ${id} ended in DB`, err);
-          }
-
-          removeTerminalState(id);
-
-          try {
-            await killTmuxSessionIfLast(
-              term.sessionName,
-              undefined,
-              term.backend,
-            );
-          } catch (err) {
-            if (term.sessionName) {
-              logFailure("reaper", `tmux kill-session error for ${id}`, err);
-            }
-          }
-
-          try {
-            term.proc.kill();
-            term.terminal.close();
-          } catch (err) {
-            logFailure("reaper", `cleanup error for ${id}`, err);
-          }
-        }
-      }
-    }
-  };
-
   const lifecycleTimers = [
     setInterval(cleanupClipboardImages, 15 * 60 * 1000),
     setInterval(cleanupIdleTerminals, 5 * 60 * 1000),
     setInterval(reapDetachedSessions, 15 * 60 * 1000),
     setInterval(
-      () => void reapScheduledTerminalClosures(),
+      () =>
+        void reapScheduledTerminalClosures().catch((err) =>
+          logFailure("close-later", "looking for closed tabs failed", err),
+        ),
       TERMINAL_TAB_CLOSE_SWEEP_MS,
     ),
     setInterval(() => {

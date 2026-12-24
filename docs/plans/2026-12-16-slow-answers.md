@@ -94,7 +94,7 @@ pausing body)? "Limit" = the per-request limit this change sets.
 | GET /api/browse (S:15540) | under isolation one list | 30 s | yes | 35 s |
 | POST /api/files/search (S:15659) | grep or the root helper | 5 s (SEARCH_TIMEOUT_MS) | no (body; and under 10 s) | none |
 | GET /api/files/tree (S:15916) | git ls-files or a walk, then a realpath of each result | 3 s + 3 s; the realpath pass none | yes if the realpaths are slow | none; open |
-| DELETE /api/terminals/:id (S:15305) | under isolation one kill-session through the root helper | 15 s | yes | 20 s |
+| DELETE /api/terminals/:id (S:15305) | under isolation one kill-session through the root helper | 15 s | yes | 55 s (20 s until 24 December 2026, see below) |
 | POST /api/terminals (S:14449), task start and judge | under isolation new-session, list, hide status, 2 resizes, pipe capture through the root helper | about 15 s each, about 95 s in all | no (body) | none |
 | DELETE /api/os-mappings/:userId (S:12505) | wait for creates (10 s), sweep, server stop, second pass (10 s each), uid check (5 s), one kill per terminal (10 s each); the account's lock | 45 s + 10 s per terminal; the lock none | yes (no body) | 150 s (10 terminals) |
 | POST /api/os-mappings/:userId/suspend, reactivate (S:12396), PATCH /api/users/:id | session sweep (10 s + 10 s per terminal), getent/id | as above; spawnSync none | no (the page sends `{}`) | none |
@@ -111,6 +111,13 @@ Changed on 17 December 2026: each of the seven git reads now starts with the sta
 (at most three git calls of 2 s each, `docs/plans/2026-12-17-security-scan-findings.md`), so
 their limits are 6 s longer than the table says: 41 s for status and log, 61 s for diff, 21 s for
 branches, show, commit-files and stash.
+
+Changed on 23 December 2026: when `git log` fails, the log route asks one more git call (a status, to
+tell a repository with no commit yet from a failure), so its limit is 51 s.
+
+Changed on 24 December 2026: the end of a terminal answers only when the stop is proven, so its limit is 55 s: 25 s for
+the stop and the question whether the session is still there (15 + 2 x 5), as long again for another end or a restore of
+the same session that has to finish first, and the 5 s margin ([2026-12-24-session-end-proof.md](2026-12-24-session-end-proof.md)).
 
 The upload middleware runs **before** the route's own permission checks: `S:11101` reads the body
 (and now sets the 35 s) after the sign-in gates (Cloudflare Access, the company sign-in gate, the

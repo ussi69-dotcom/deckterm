@@ -213,15 +213,15 @@ function plannedFiles(): PlannedFile[] {
     lucideSubsetFile(),
     copiedPackageFile(
       "diff2html",
-      "3.8.16",
+      "3.8.17",
       "bundles/js/diff2html.min.js",
-      "diff2html-3.8.16.min.js",
+      "diff2html-3.8.17.min.js",
     ),
     copiedPackageFile(
       "diff2html",
-      "3.8.16",
+      "3.8.17",
       "bundles/css/diff2html.min.css",
-      "diff2html-3.8.16.min.css",
+      "diff2html-3.8.17.min.css",
     ),
     copiedPackageFile(
       "uplot",
@@ -239,7 +239,7 @@ function plannedFiles(): PlannedFile[] {
     copiedPackageFile("lucide", "1.94.0", "LICENSE", "licenses/lucide-ISC.txt"),
     copiedPackageFile(
       "diff2html",
-      "3.8.16",
+      "3.8.17",
       "LICENSE.md",
       "licenses/diff2html-MIT.txt",
     ),
@@ -273,7 +273,7 @@ function manifestFor(files: PlannedFile[]): Buffer {
             version: "5.3.1",
             license: "SIL OFL 1.1",
           },
-          diff2html: { version: "3.8.16", license: "MIT" },
+          diff2html: { version: "3.8.17", license: "MIT" },
           lucide: {
             version: "1.94.0",
             license: "ISC and MIT for listed Feather-derived icons",

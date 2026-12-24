@@ -628,6 +628,11 @@ class ReconnectingWebSocket {
     this.refusalCheck =
       window.ReconnectClassify?.createRefusalCheckGate?.() || null;
     this.refusal = null;
+    // The session runs, but the server cannot open it right now: the page
+    // waits for it (reconnect-classify.js, planWaitingTry). `waiting` is what
+    // the last failed try found, `waitingSince` when the wait began.
+    this.waiting = false;
+    this.waitingSince = null;
     this.connect();
   }
 
@@ -641,6 +646,8 @@ class ReconnectingWebSocket {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.stopHeartbeat();
+    // The wait's next try is under way: its countdown is over.
+    if (this.waiting) this.callbacks.onStatusChange("waiting", { delay: 0 });
 
     const previousSocket = this.ws;
     this.ws = null;
@@ -664,6 +671,8 @@ class ReconnectingWebSocket {
       if (!this.isCurrentSocket(socket)) return;
       socketOpened = true;
       this.refusalCheck?.reset();
+      this.waiting = false;
+      this.waitingSince = null;
       this.restartSince = null;
       this.restartTries = 0;
       this.startHeartbeat(socket);
@@ -760,6 +769,16 @@ class ReconnectingWebSocket {
           this.discardQueuedInput({ notify: true });
           this.stopHeartbeat(socket);
           this.callbacks.onStatusChange("dead");
+          return;
+        }
+        if (data.type === "idle_timeout") {
+          // The server ends a session nothing happened in for a long time;
+          // it closes the socket right after this.
+          this.intentionallyClosed = true;
+          this.awaitingReconnectReady = false;
+          this.discardQueuedInput({ notify: true });
+          this.stopHeartbeat(socket);
+          this.callbacks.onStatusChange("dead", { reason: "idle_timeout" });
           return;
         }
         if (data.type === "session_handoff") {
@@ -920,13 +939,16 @@ class ReconnectingWebSocket {
     // and the server may come back only to report the terminal as ended —
     // without re-checking, the client would churn to 10/10 "Connection lost"
     // instead of switching to the accurate dead/blocked overlay.
-    if (this.retryCount >= 3) {
+    if (this.retryCount >= (window.ReconnectClassify?.ASK_FROM_TRY ?? 3)) {
+      // Once the page has waited for this session, every try asks again.
+      if (this.waitingSince !== null) this.refusalCheck?.reset();
       this.classifyReconnect().then((outcome) => {
         if (
           !this.isCurrentSocket(socket) ||
           generation !== this.reconnectGeneration
         )
           return;
+        this.waiting = outcome === "waiting";
         const currentBehavior =
           this.callbacks.getReconnectBehavior?.() || "auto";
         if (currentBehavior !== "auto") {
@@ -966,12 +988,33 @@ class ReconnectingWebSocket {
           this.callbacks.onStatusChange("refused", this.refusal);
           return;
         }
-        // Genuinely transient — continue reconnecting.
-        this.callbacks.onStatusChange("reconnecting", {
-          attempt: this.retryCount,
-          maxRetries: this.maxRetries,
-          delay,
-        });
+        let nextDelay = delay;
+        if (this.waiting) {
+          const plan = window.ReconnectClassify.planWaitingTry({
+            waitingSince: this.waitingSince,
+            now: Date.now(),
+            retryCount: this.retryCount,
+            maxRetries: this.maxRetries,
+          });
+          this.waitingSince = plan.waitingSince;
+          this.retryCount = plan.retryCount;
+          if (plan.giveUp) {
+            this.waiting = false;
+            this.awaitingReconnectReady = false;
+            this.discardQueuedInput({ notify: true });
+            this.callbacks.onStatusChange("failed");
+            return;
+          }
+          nextDelay = plan.delay;
+          this.callbacks.onStatusChange("waiting", { delay: nextDelay });
+        } else {
+          // Genuinely transient — continue reconnecting.
+          this.callbacks.onStatusChange("reconnecting", {
+            attempt: this.retryCount,
+            maxRetries: this.maxRetries,
+            delay,
+          });
+        }
         if (!this.isCurrentSocket(socket)) return;
         this.reconnectTimer = setTimeout(() => {
           if (
@@ -980,7 +1023,7 @@ class ReconnectingWebSocket {
             (this.callbacks.getReconnectBehavior?.() || "auto") === "auto"
           )
             this.connect();
-        }, delay);
+        }, nextDelay);
       });
       return;
     }
@@ -1009,6 +1052,7 @@ class ReconnectingWebSocket {
     const classify = window.ReconnectClassify;
     if (classify?.askWhyRefused && this.refusalCheck?.take()) {
       const answer = await classify.askWhyRefused(fetch, this.url);
+      this.refusalCheck.note?.(answer);
       const outcome = classify.classifyRefusalCheck({
         ...answer,
         companySignIn: Boolean(this.callbacks.isCompanySignIn?.()),
@@ -1022,6 +1066,7 @@ class ReconnectingWebSocket {
     let catalogStatus = 0;
     let terminalInCatalog = false;
     let terminalEnded = false;
+    let terminalDetached = false;
     let bootstrapped = null;
     let signInEnded = false;
     try {
@@ -1047,6 +1092,7 @@ class ReconnectingWebSocket {
         terminalEnded = Boolean(
           entry && !window.SessionActions.isSessionLive(entry),
         );
+        terminalDetached = entry?.status === "detached";
       }
     } catch {
       // Network error — treat as transient, keep retrying.
@@ -1070,6 +1116,8 @@ class ReconnectingWebSocket {
       catalogStatus,
       terminalInCatalog,
       terminalEnded,
+      terminalDetached,
+      checkUnanswered: Boolean(this.refusalCheck?.unanswered?.()),
       bootstrapped,
       signInEnded,
     });
@@ -1219,7 +1267,10 @@ class ReconnectingWebSocket {
   }
 
   retry() {
-    this.retryCount = 0;
+    this.retryCount =
+      window.ReconnectClassify?.retryStartCount?.({ waiting: this.waiting }) ??
+      0;
+    this.waitingSince = null;
     this.refusalCheck?.reset();
     this.intentionallyClosed = false;
     this.awaitingReconnectReady = false;
@@ -3870,6 +3921,10 @@ class GitManager {
       rightView: "diff", // 'diff' | 'timeline'
       timelineEntries: [],
       timelinePath: null,
+      timelineCwd: null, // the folder the timeline was asked in
+      historyCwd: null, // the folder `commits` belongs to
+      historyLoading: false,
+      historyError: null,
       selectedCommit: null,
       collapsedFolders: new Set(),
       loading: false,
@@ -3880,6 +3935,8 @@ class GitManager {
     // refresh() (stale cwd) must not clobber the state/DOM a newer refresh()
     // already wrote. See refresh() below.
     this._refreshGeneration = 0;
+    // Counts the timeline requests: only the newest one's answer is shown.
+    this._timelineRequest = 0;
     this.init();
   }
 
@@ -4545,6 +4602,17 @@ class GitManager {
     const generation = ++this._refreshGeneration;
     const stale = () => generation !== this._refreshGeneration;
 
+    // The commit list and the file timeline belong to one folder: another
+    // folder starts with empty ones, not with the rows of the one before.
+    if (this.state.historyCwd !== cwd) {
+      this.state.historyCwd = cwd;
+      this.state.commits = [];
+      this.state.historyError = null;
+      this.state.historyLoading = true;
+      this.renderHistory();
+      this.clearTimeline();
+    }
+
     try {
       // Fetch status through the shared, deduping GitStatusStore instead of a
       // raw fetch. refreshStatus() force-refetches + repopulates the cache +
@@ -4607,6 +4675,12 @@ class GitManager {
           this.updateDiffModeUI();
         }
       }
+      if (
+        this.state.rightView === "timeline" &&
+        this.state.timelineCwd !== cwd
+      ) {
+        void this.showTimeline(this.state.selectedPath);
+      }
 
       // Keep explorer git decorations in sync with the panel. The store's
       // refreshStatus() above already repopulated the cache + emitted
@@ -4616,17 +4690,8 @@ class GitManager {
 
       if (stale()) return;
 
-      // Fetch commit history
-      const logRes = await fetch(
-        `/api/git/log?cwd=${encodeURIComponent(cwd)}&limit=30`,
-      );
-      const logData = await logRes.json();
+      await this.loadHistory(cwd, stale);
       if (stale()) return;
-
-      if (!logData.error) {
-        this.state.commits = logData.commits || [];
-        this.renderHistory();
-      }
 
       // Fetch stash list (pop/apply/drop UI lives in #git-stashes)
       const stashRes = await fetch(
@@ -4641,9 +4706,44 @@ class GitManager {
       }
     } catch (err) {
       console.error("Git refresh error:", err);
+      // The history was never asked for: say so instead of loading for ever.
+      if (!stale() && this.state.historyLoading) {
+        this.state.historyLoading = false;
+        this.state.historyError = "Failed to load history";
+        this.renderHistory();
+      }
     } finally {
       if (!stale()) this.state.loading = false;
     }
+  }
+
+  // Asks for the commit list of `cwd` and shows it, or why it could not be
+  // read. An answer that a newer refresh() has overtaken is dropped.
+  async loadHistory(cwd, stale) {
+    let commits = [];
+    let error = null;
+    try {
+      const res = await fetch(
+        `/api/git/log?cwd=${encodeURIComponent(cwd)}&limit=30`,
+      );
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        error = formatGitError(data, "Git log failed");
+      } else if (Array.isArray(data.commits)) {
+        commits = data.commits;
+      } else {
+        // An answer without a list says nothing about the history.
+        error = "The server's answer could not be read.";
+      }
+    } catch (err) {
+      console.error("Git history error:", err);
+      error = "Failed to load history";
+    }
+    if (stale()) return;
+    this.state.commits = commits;
+    this.state.historyError = error;
+    this.state.historyLoading = false;
+    this.renderHistory();
   }
 
   // The status probe failed. A folder outside any repository is a normal
@@ -4660,6 +4760,9 @@ class GitManager {
     this.state.notRepository = notRepository;
     this.state.files = { merge: [], staged: [], changes: [], untracked: [] };
     this.state.commits = [];
+    // The history was not asked for, so it does not claim "No commits".
+    this.state.historyError = notRepository ? null : this.state.error;
+    this.state.historyLoading = false;
     this.state.stashes = [];
     this.state.sync = { upstream: null, ahead: 0, behind: 0 };
     this.state.branches.current = "";
@@ -5228,8 +5331,8 @@ class GitManager {
       const resolved = resolver ? resolver(getData.content, mode) : null;
       if (!resolved || !resolved.ok) {
         const message =
-          resolved?.error ||
-          "Could not parse conflict markers — resolve in the terminal";
+          resolved?.message ||
+          "This conflict cannot be resolved with a button. Open the file and resolve it by hand.";
         this.showCommitStatus(message, "error");
         return { ok: false, error: message };
       }
@@ -5576,6 +5679,19 @@ class GitManager {
     });
   }
 
+  // Empties the timeline; an answer still on its way is dropped when it comes.
+  clearTimeline() {
+    this._timelineRequest += 1;
+    this.state.timelineEntries = [];
+    this.state.timelinePath = null;
+    this.state.timelineCwd = null;
+    const container = this.panel.querySelector("#git-timeline");
+    if (container) {
+      container.innerHTML =
+        '<p class="muted centered">Select a file to see its history</p>';
+    }
+  }
+
   // Per-file timeline: lists the commit history of the selected file and lets
   // the user diff any revision against its previous revision (root commit ->
   // empty tree). Reuses renderMergeDiff for the diff itself.
@@ -5588,12 +5704,12 @@ class GitManager {
     const resolvedPath = path || this.state.selectedPath;
 
     if (!resolvedPath) {
-      this.state.timelineEntries = [];
-      this.state.timelinePath = null;
-      container.innerHTML =
-        '<p class="muted centered">Select a file to see its history</p>';
+      this.clearTimeline();
       return;
     }
+    const cwd = this.state.cwd || this.currentCwd;
+    const request = ++this._timelineRequest;
+    this.state.timelineCwd = cwd;
 
     // The status could not tell the top folder: say so in place, ask nothing.
     if (this.state.rootUnknown) {
@@ -5605,14 +5721,21 @@ class GitManager {
 
     container.innerHTML = '<p class="muted centered">Loading history…</p>';
     try {
-      const cwd = this.state.cwd || this.currentCwd;
       const params = new URLSearchParams({ cwd, path: resolvedPath });
       withGitTopParam(params, seenTop);
       const res = await fetch(`/api/git/log?${params.toString()}`);
       const data = await res.json();
+      // Another file or another folder is shown by now.
+      if (request !== this._timelineRequest) return;
       if (data.error) {
         container.innerHTML = `<p class="error">${this.escapeHtml(formatGitError(data, "Git log failed"))}</p>`;
         if (isGitTopChanged(data)) void this.refresh();
+        return;
+      }
+      // An answer without a list says nothing about the file's history.
+      if (!Array.isArray(data.commits)) {
+        container.innerHTML =
+          '<p class="error">The server\'s answer could not be read.</p>';
         return;
       }
       const entries = window.GitTimeline.buildTimelineEntries(data.commits);
@@ -5620,6 +5743,7 @@ class GitManager {
       this.state.timelinePath = resolvedPath;
       this.renderTimeline(resolvedPath);
     } catch (err) {
+      if (request !== this._timelineRequest) return;
       console.error("Timeline error:", err);
       container.innerHTML = '<p class="error">Failed to load history</p>';
     }
@@ -5857,6 +5981,14 @@ class GitManager {
   renderHistory() {
     const container = this.panel.querySelector("#git-history");
 
+    if (this.state.historyLoading) {
+      container.innerHTML = '<p class="muted centered">Loading history…</p>';
+      return;
+    }
+    if (this.state.historyError) {
+      container.innerHTML = `<p class="error">${this.escapeHtml(this.state.historyError)}</p>`;
+      return;
+    }
     if (this.state.commits.length === 0) {
       container.innerHTML = '<p class="muted centered">No commits</p>';
       return;
@@ -6943,6 +7075,17 @@ class TerminalManager {
         this.recordPaletteFileOpen(path);
         this.handleExplorerOpenFile(path, intent);
       };
+      // A reload or a closed browser tab would drop unsaved editor text, so the
+      // browser asks first. With nothing unsaved the page is left as usual.
+      window.addEventListener("beforeunload", (event) => {
+        const unsaved = window.FileEditorModule.hasUnsavedEditorText(
+          this.fileEditor.dirty,
+          this.editorTabHandles?.values(),
+        );
+        if (!unsaved) return;
+        event.preventDefault();
+        event.returnValue = "";
+      });
     }
     platformDetector.onChange(() => {
       this.renderActionSurfaces();
@@ -9938,6 +10081,7 @@ class TerminalManager {
             agentChip,
             meta,
             terminationAt: Number(s.terminationScheduledAt) || 0,
+            endFailed: Boolean(s.endFailed),
           });
         })
         .join("");
@@ -14343,6 +14487,8 @@ class TerminalManager {
     if (normalized === "connecting" || normalized === "reconnecting") {
       return normalized;
     }
+    // Waiting for a session the server cannot open yet: still trying.
+    if (normalized === "waiting") return "reconnecting";
     if (
       [
         "disconnected",
@@ -17868,9 +18014,10 @@ class TerminalManager {
 
   async openFileInEditor(path) {
     if (!this.fileEditor) return;
-    await this.fileEditor.open(path);
-    // open() bails on binary files and fetch errors — only window a visible
-    // editor.
+    // open() returns false when the file is not shown (a binary file, a fetch
+    // error, or the person kept the unsaved text of the open file). The editor
+    // then keeps the file, title and window it had.
+    if (!(await this.fileEditor.open(path))) return;
     const modal = document.getElementById("file-editor-modal");
     if (!modal || modal.classList.contains("hidden")) return;
     if (this.isWindowedSurfaces()) {
@@ -19901,6 +20048,20 @@ class TerminalManager {
     // below; none for a wait of a second or less, reconnect-classify.js).
     const secondsLeft =
       window.ReconnectClassify.reconnectSecondsLeft ?? (() => 0);
+    // The sentence of the two overlays that count down to the next try.
+    const countdownMessage = (left) =>
+      status === "waiting"
+        ? window.ReconnectClassify.formatWaitingForSession({
+            secondsLeft: left,
+          })
+        : formatAttempt({
+            attempt: extra.attempt,
+            maxRetries: extra.maxRetries,
+            secondsLeft: left,
+          });
+    const firstCountdown = ["reconnecting", "waiting"].includes(status)
+      ? countdownMessage(secondsLeft({ delayMs: extra.delay }))
+      : "";
     const overlayConfigs = {
       connected: { hidden: true },
       // While the connection is down the overlay shows the look's Offline
@@ -19908,12 +20069,18 @@ class TerminalManager {
       // not an emoji.
       reconnecting: {
         mark: "offline",
-        message: formatAttempt({
-          attempt: extra.attempt,
-          maxRetries: extra.maxRetries,
-          secondsLeft: secondsLeft({ delayMs: extra.delay }),
-        }),
+        message: firstCountdown,
         actions: "",
+      },
+      // The session runs, but the server cannot open it right now; the page
+      // tries again by itself (ReconnectingWebSocket).
+      waiting: {
+        mark: "offline",
+        message: firstCountdown,
+        actions: `
+        <button class="btn" data-overlay-action="retry">Retry</button>
+        <button class="btn" data-overlay-action="close">Close</button>
+      `,
       },
       reconnect_prompt: {
         mark: "offline",
@@ -19937,7 +20104,9 @@ class TerminalManager {
       },
       dead: {
         icon: "💀",
-        message: "Terminal no longer exists",
+        message:
+          window.ReconnectClassify.endedOverlayMessage?.(extra) ??
+          "Terminal no longer exists",
         actions: `
         <button class="btn btn-primary" data-overlay-action="new-terminal">New Terminal</button>
         <button class="btn" data-overlay-action="close">Close</button>
@@ -20027,18 +20196,14 @@ class TerminalManager {
         }
       };
 
-      if (status === "reconnecting" && extra.delay > 1000) {
+      if (firstCountdown && extra.delay > 1000) {
         const startedAt = Date.now();
         t.reconnectCountdownTimer = setInterval(() => {
           const left = secondsLeft({
             delayMs: extra.delay,
             elapsedMs: Date.now() - startedAt,
           });
-          message.textContent = formatAttempt({
-            attempt: extra.attempt,
-            maxRetries: extra.maxRetries,
-            secondsLeft: left,
-          });
+          message.textContent = countdownMessage(left);
           if (left <= 0) {
             clearInterval(t.reconnectCountdownTimer);
             t.reconnectCountdownTimer = null;
@@ -21457,6 +21622,17 @@ class TerminalManager {
     }
     this.updateLinkedViewButton();
 
+    await this.scheduleTerminalClose(id, {
+      label: terminalLabel,
+      canUndo: Boolean(undoEntry),
+    });
+  }
+
+  // Asks the server to end a closed terminal's session later, and says what
+  // came of it (session-actions.js: closeRequestOutcome, planCloseNotice).
+  async scheduleTerminalClose(id, { label, canUndo }) {
+    let status = 0;
+    let result = null;
     try {
       const response = await fetch(
         `/api/terminals/${encodeURIComponent(id)}/close-later`,
@@ -21465,26 +21641,34 @@ class TerminalManager {
           headers: { "x-deckterm-client-id": this.clientInstanceId },
         },
       );
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const result = await response.json();
-      this.showSessionCloseToast(
-        terminalLabel,
-        result.terminationScheduledAt,
-        Boolean(result.preservedByOtherClient),
-        { canUndo: Boolean(undoEntry) },
-      );
+      status = response.status;
+      result = await response.json();
+    } catch (err) {
+      console.warn("Could not schedule terminal close:", err);
+    }
+    const outcome = window.SessionActions.closeRequestOutcome({
+      status,
+      result,
+    });
+    if (outcome === "scheduled") {
+      this.showSessionCloseToast(id, label, { outcome, result, canUndo });
       this.queueTelemetryRefresh(0);
       // The closed session is now restorable: list it in the launcher.
       this.syncWorkspaceLauncher({ refresh: true });
-    } catch (err) {
-      console.warn("Could not schedule terminal close:", err);
-      // No termination was scheduled, so the session (if it still exists)
-      // stays in Sessions — but a failed request can also mean it is gone,
-      // so do not promise a one-click Undo here.
-      this.showSessionCloseToast(terminalLabel, null, false, {
-        canUndo: false,
-      });
+      return;
     }
+    if (status) {
+      console.warn(`Could not schedule terminal close: HTTP ${status}`);
+    }
+    // Nothing was scheduled: the session is gone, or it runs on. Neither is
+    // a close that Undo takes back. One that runs on is not counted among the
+    // terminals closed with it either.
+    if (outcome === "failed" && this.closeUndoBatch) {
+      this.closeUndoBatch.entries = this.closeUndoBatch.entries.filter(
+        (entry) => entry.id !== id,
+      );
+    }
+    this.showSessionCloseToast(id, label, { outcome, canUndo: false });
   }
 
   // xterm 5.3 leaves two deferred callbacks un-cancelled on dispose: the
@@ -21563,23 +21747,23 @@ class TerminalManager {
   }
 
   // The close toast keeps id="session-close-toast" (e2e) and offers Undo
-  // (reattach the batch just closed) plus a shortcut into Sessions.
+  // (reattach the batch just closed) plus a shortcut into Sessions. A terminal
+  // that runs on has a toast of its own: the toast of a terminal closed in the
+  // same moment must not replace it.
   showSessionCloseToast(
+    id,
     label,
-    terminationScheduledAt,
-    preservedByOtherClient = false,
-    { canUndo = false } = {},
+    { outcome, result = null, canUndo = false } = {},
   ) {
     const batchSize = this.closeUndoBatch?.entries?.length || 0;
     const plural = batchSize > 1;
-    const subject = plural ? `${batchSize} terminals` : label;
-    const it = plural ? "them" : "it";
-    const scheduled = Boolean(terminationScheduledAt);
-    const body = preservedByOtherClient
-      ? `${plural ? "They remain" : "It remains"} active in another client. You can restore ${it} from Sessions.`
-      : scheduled
-        ? `Restore ${it} from Sessions within 15 minutes.`
-        : `Automatic termination could not be scheduled. ${plural ? "They remain" : "It remains"} in Sessions.`;
+    const notice = window.SessionActions.planCloseNotice({
+      outcome,
+      label,
+      batchSize,
+      terminationScheduledAt: result?.terminationScheduledAt,
+      preservedByOtherClient: Boolean(result?.preservedByOtherClient),
+    });
     const actions = [];
     if (canUndo && batchSize > 0) {
       actions.push({
@@ -21591,12 +21775,11 @@ class TerminalManager {
     }
     actions.push({ label: "Sessions", run: () => this.openSessionsPanel() });
     this.notify({
-      key: "session-close",
-      id: "session-close-toast",
+      ...(outcome === "failed"
+        ? { key: `session-close-failed:${id}` }
+        : { key: "session-close", id: "session-close-toast" }),
       className: "session-close-toast",
-      kind: preservedByOtherClient || scheduled ? "info" : "warning",
-      title: `${subject} closed`,
-      body,
+      ...notice,
       actions,
       timeoutMs: 15000,
     });

@@ -46,6 +46,7 @@ service startup — there is no separate migrate command. Current ledger:
 | 8   | B6        | `retention_runs` (auditable retention/prune run bookkeeping)                                                                                                 |
 | 9   | lifecycle | `terminal_sessions.termination_scheduled_at` for restart-safe close grace                                                                                    |
 | 10  | push      | `push_subscriptions` for actor-owned Web Push devices                                                                                                        |
+| 16  | views     | `terminal_linked_views`: which tmux session a linked view uses (a new table only)                                                                            |
 
 The code in `backend/services/foundation-state.ts` and its state services is authoritative
 when a later release adds another schema object or numbered migration.
@@ -349,7 +350,8 @@ and runs weekly WAL checkpoints. `state`-kind events additionally get a short TT
 own (`DECKTERM_STATE_EVENT_RETENTION_DAYS`, default 2) that applies to live sessions too —
 they are best-effort reconnect-replay metadata, and a weeks-running agent terminal would
 otherwise accumulate them unboundedly (the live-id belt exempts every other kind and all
-session rows, unchanged). It never runs `VACUUM` on its own — space reclaim is a
+session rows, unchanged). With an ended session row it deletes that row's
+`terminal_linked_views` record, in the same transaction. It never runs `VACUUM` on its own — space reclaim is a
 manual maintenance action (`bun scripts/db-maintenance.ts --vacuum`, run during a
 maintenance window; every backup is a compacted copy anyway). It never touches
 `audit_events` (audit pruning arrives with
@@ -443,7 +445,9 @@ also on a server that has a root helper. After such an upgrade, run the installe
 (`docs/install-dedicated-server.md`, section 1.4): it compares the helper with the release that now runs.
 
 `upgrade.sh` refuses a version that is already installed (running or not) and a version older than the running
-one: going back is what `rollback.sh` is for.
+one: going back is what `rollback.sh` is for. A release installed from a git checkout (its name is a version and a
+commit, for example `1.0.0-rc.3-0123456789ab`) is not ordered against published releases, so on such a server
+`upgrade.sh` does not refuse an older version: check yourself that the version you name is the newer one.
 
 **What the checksum proves, and what it does not.** A `SHA256SUMS` file fetched from the same release page as the
 archive shows that the download is complete and undamaged. It does not protect against a tampered release page,

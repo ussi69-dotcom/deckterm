@@ -10,7 +10,7 @@ SHA-256 hash, source path or URL, version, license, and any documented transform
 | Asset                        | Version | Source                                                                                                     | License                                        |
 | ---------------------------- | ------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | Lucide UMD, icon subset      | 1.94.0  | `node_modules/lucide/dist/umd/lucide.js`, cut down to the icons the page uses (below)                      | ISC, plus MIT for listed Feather-derived icons |
-| diff2html JavaScript and CSS | 3.8.16  | `node_modules/diff2html/bundles/`                                                                          | MIT                                            |
+| diff2html JavaScript and CSS | 3.8.17  | `node_modules/diff2html/bundles/`                                                                          | MIT                                            |
 | uPlot JavaScript and CSS     | 1.6.32  | `node_modules/uplot/dist/uPlot.iife.min.js` and `uPlot.min.css`                                            | MIT                                            |
 | JetBrains Mono 400           | 5.3.1   | `node_modules/@fontsource/jetbrains-mono/400.css` and its referenced font files                            | SIL OFL 1.1                                    |
 | Symbols Nerd Font Mono       | v3.4.0  | Nerd Fonts commit `fa7b859994228a9c8759f99c55a8d31ee92a1b5e`                                               | MIT                                            |
