@@ -264,6 +264,31 @@ describe("synthetic, end to end", () => {
     expect(h.clock.timers.size).toBe(0);
   });
 
+  test("a span of the example cards comes from the minutes, cut at now, with its figures", async () => {
+    const h = setup({ mode: "synthetic", gpuProvider: undefined });
+    await h.monitor.start();
+    h.clock.advance(10 * 60_000);
+    const S0 = T0 / 1000;
+    const { series, ...rest } = h.monitor.historySpan(["gpu.0.util", "gpus.power"], S0 + 60, S0 + 86_400);
+    expect(rest).toEqual({
+      fromS: S0 + 60,
+      toS: S0 + 600,
+      stepS: 60,
+      t: Array.from({ length: 9 }, (_, i) => S0 + 60 + i * 60),
+    });
+    expect(series.map(({ key, kind, top, limit }) => [key, kind, top, limit])).toEqual([
+      ["gpu.0.util", "percent", 100, null],
+      ["gpus.power", "watts", null, 1200],
+    ]);
+    for (const { avg, max, figures } of series) {
+      expect([avg.length, avg.includes(null)]).toEqual([9, false]);
+      expect(figures!.coveredS).toBe(540);
+      expect(figures!.max).toBeCloseTo(Math.max(...(max as number[])), 1);
+      expect(figures!.avg).toBeCloseTo((avg as number[]).reduce((sum, value) => sum + value, 0) / 9, 1);
+    }
+    await h.monitor.stop();
+  });
+
   test("the caller's right to flip the switch is passed through", async () => {
     const h = setup();
     await h.monitor.start();
@@ -4550,6 +4575,24 @@ describe("when something fails", () => {
   });
 });
 
+test("a span that cannot be read has no step and no figures, and says what was asked", async () => {
+  const S0 = T0 / 1000;
+  const h = setup({
+    createStore: (opts) => ({
+      ...createHostMonitorStore({ ...opts, dir: null }),
+      span: () => {
+        throw new Error("disk full");
+      },
+    }),
+  });
+  await h.monitor.start();
+  const unread = { t: [], series: [{ key: "host.cpu", kind: "percent" as const, top: 100, limit: null, avg: [], figures: null }] };
+  expect(h.monitor.historySpan(["host.cpu"], S0 - 600, S0 + 600)).toEqual({ fromS: S0 - 600, toS: S0, stepS: 60, ...unread });
+  expect(h.monitor.historySpan(["host.cpu"], S0 - 864_000, S0)).toMatchObject({ stepS: 900, ...unread });
+  expect(h.failures).toContain("host-monitor: history could not be read");
+  await h.monitor.stop();
+});
+
 test("old history is cleared at the start and once an hour, batch by batch", async () => {
   const prunes: number[] = [];
   let left = 12_000;
@@ -4687,6 +4730,62 @@ describe("what a history request may ask", () => {
       });
     }
     expect(parseHostHistoryQuery("host.cpu", "2592000").ok).toBe(true);
+  });
+
+  describe("a span", () => {
+    const FROM_S = T0 / 1000;
+    const parse = (fromS?: string | number, toS?: string | number, rangeS?: string, keys = "host.cpu") =>
+      parseHostHistoryQuery(keys, rangeS, fromS?.toString(), toS?.toString());
+
+    test("from a minute to 30 days, wherever it lies", () => {
+      for (const [fromS, toS] of [
+        [FROM_S, FROM_S + 60],
+        [FROM_S, FROM_S + 2_592_000],
+        [0, 60],
+        [9_999_999_000, 9_999_999_999],
+      ] as const) {
+        expect(parse(fromS, toS)).toEqual({ ok: true, keys: ["host.cpu"], fromS, toS });
+      }
+      expect(parse(FROM_S, FROM_S + 60, undefined, "host.cpu,gpus.util,host.cpu")).toMatchObject({
+        keys: ["host.cpu", "gpus.util"],
+      });
+    });
+
+    test.each([
+      ["no end", FROM_S, undefined],
+      ["no beginning", undefined, FROM_S],
+      ["an empty end", FROM_S, ""],
+      ["an empty beginning", "", 60],
+      ["an end at the beginning", FROM_S, FROM_S],
+      ["an end before the beginning", FROM_S + 3_600, FROM_S],
+      ["a second less than a minute", FROM_S, FROM_S + 59],
+      ["a second more than 30 days", FROM_S, FROM_S + 2_592_001],
+      ["eleven digits", "10000000000", "10000003600"],
+      ["eleven digits with a zero in front", "01800000000", "1800003600"],
+      ["a fraction", "0.5", 3_600],
+      ["a sign", "-60", 60],
+      ["a plus", "+60", 3_600],
+      ["an exponent", 0, "1e3"],
+      ["another base", 0, "0x100"],
+      ["a space", " 0", 3_600],
+      ["a line break", 0, "3600\n"],
+      ["a word", "now", "later"],
+    ])("%s is refused", (_, fromS, toS) => {
+      expect(parse(fromS, toS)).toEqual({ ok: false, error: "invalid_span" });
+    });
+
+    test("not together with a range, whatever the range is", () => {
+      for (const rangeS of ["3600", "", "1h"]) {
+        for (const [fromS, toS] of [[FROM_S, FROM_S + 60], [FROM_S, undefined], [undefined, FROM_S]] as const) {
+          expect(parse(fromS, toS, rangeS)).toEqual({ ok: false, error: "invalid_span" });
+        }
+      }
+    });
+
+    test("the keys are looked at first, by their own rule", () => {
+      expect(parse(FROM_S, FROM_S + 60, undefined, "A")).toEqual({ ok: false, error: "invalid_keys" });
+      expect(parse(FROM_S, undefined, undefined, "")).toEqual({ ok: false, error: "invalid_keys" });
+    });
   });
 
   describe("an energy request", () => {

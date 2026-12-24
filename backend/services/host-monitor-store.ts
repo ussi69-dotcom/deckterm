@@ -22,6 +22,7 @@ import type {
   HostConcernKind,
   HostHappening,
   HostHistory,
+  HostHistorySpan,
   HostRun,
   HostRuns,
   HostRunSteady,
@@ -71,6 +72,16 @@ export type HostMonitorStore = {
     rangeS: number,
     info: (key: string) => HostSeriesInfo,
   ): HostHistory;
+  /**
+   * The steps between two moments, all from one table and never from memory, and of
+   * every series what figuresIn says of the same stretch. An end ahead of now is cut.
+   */
+  span(
+    keys: string[],
+    fromS: number,
+    toS: number,
+    info: (key: string) => HostSeriesInfo,
+  ): HostHistorySpan;
   /**
    * The figures of a stretch, exact to a minute, or to a quarter of an hour where
    * the minutes no longer reach. A series with nothing in it is absent. untilS: how
@@ -140,6 +151,23 @@ export type HostMonitorStore = {
    */
   unsampledIn(fromS: number, toS: number): HostRuns["unknown"];
 };
+
+/**
+ * The first full quarter whose minutes are all still there; before it some may already
+ * be deleted. The one border between the two tables, for figures and steps alike.
+ */
+const minutesFromS = (nowS: number) => Math.ceil((nowS - MINUTES.keepS) / QUARTERS.bucketS) * QUARTERS.bucketS;
+
+/**
+ * A span as it is answered: cut at the second of now, and with the one table its steps
+ * come from: the minutes when it begins where figuresIn takes them too, else the
+ * quarters for all of it. One that lies ahead is empty.
+ */
+export function answeredSpan(fromS: number, toS: number, nowS: number): { fromS: number; toS: number; tier: Tier } {
+  const endS = Math.min(toS, Math.floor(nowS));
+  const startS = Math.min(fromS, endS);
+  return { fromS: startS, toS: endS, tier: startS >= minutesFromS(nowS) ? MINUTES : QUARTERS };
+}
 
 export type HostEventRows = { concerns: HostConcern[]; happenings: HostHappening[] };
 
@@ -758,10 +786,15 @@ export function createHostMonitorStore({
     return { t, stepS, columns };
   }
 
-  function tierHistory({ table, bucketS }: Tier, keys: string[], rangeS: number) {
-    const stepS = bucketS * Math.ceil(rangeS / bucketS / MAX_STEPS);
+  function tierHistory(tier: Tier, keys: string[], rangeS: number) {
+    const stepS = tier.bucketS * Math.ceil(rangeS / tier.bucketS / MAX_STEPS);
     const t = stepsUntil(now(), rangeS, stepS);
-    const first = t[0]!;
+    return { t, stepS, columns: tierColumns(tier, keys, t, stepS) };
+  }
+
+  /** The rows of one table on the steps t, which are stepS apart; every step is one row or several. */
+  function tierColumns({ table, bucketS }: Tier, keys: string[], t: number[], stepS: number): Columns[] {
+    const first = t[0];
     const select = db.query<
       { step: number; newest: number; min: number; avg: number; max: number },
       [number, number, number, number]
@@ -770,7 +803,7 @@ export function createHostMonitorStore({
               min(min) AS min, sum(avg * count) / sum(count) AS avg, max(max) AS max
        FROM ${table} WHERE series_id = ?3 AND bucket >= ?1 AND bucket < ?4 GROUP BY 1`,
     );
-    const columns = keys.map((key): Columns => {
+    return keys.map((key): Columns => {
       const avg: Array<number | null> = t.map(() => null);
       const min = [...avg];
       const max = [...avg];
@@ -778,7 +811,7 @@ export function createHostMonitorStore({
       // them. How rarely it came is that of the row's own time.
       const carried = t.map(() => 0);
       const id = ids.get(key);
-      if (id !== undefined) {
+      if (id !== undefined && first !== undefined) {
         for (const row of select.all(first, stepS, id, first + t.length * stepS)) {
           avg[row.step] = tidy(row.avg);
           min[row.step] = tidy(row.min);
@@ -794,7 +827,6 @@ export function createHostMonitorStore({
       for (const column of [avg, min, max]) carryOn(column, carried);
       return { avg, min, max };
     });
-    return { t, stepS, columns };
   }
 
   /**
@@ -839,10 +871,7 @@ export function createHostMonitorStore({
     });
   }
 
-  /** The first full quarter whose minutes are all still there. */
-  const minutesFromS = () => Math.ceil((now() / 1000 - MINUTES.keepS) / QUARTERS.bucketS) * QUARTERS.bucketS;
-
-  return {
+  const store: HostMonitorStore = {
     record(atMs, values) {
       const entries: Array<[string, number]> = [];
       let fresh = 0;
@@ -881,10 +910,28 @@ export function createHostMonitorStore({
       };
     },
 
+    span(keys, fromS, toS, info) {
+      const { tier, ...answered } = answeredSpan(fromS, toS, now() / 1000);
+      const stepS = tier.bucketS;
+      const t: number[] = [];
+      // Every row that figuresIn takes: also the one the span begins inside of, and the
+      // one that is still being written.
+      const firstS = Math.floor(answered.fromS / stepS) * stepS;
+      for (let atS = firstS; answered.fromS < answered.toS && atS < answered.toS; atS += stepS) t.push(atS);
+      const columns = tierColumns(tier, keys, t, stepS);
+      const figures = store.figuresIn(keys, answered.fromS, answered.toS);
+      return {
+        ...answered,
+        t,
+        stepS,
+        series: keys.map((key, i) => ({ ...info(key), ...columns[i]!, figures: figures.get(key) ?? null })),
+      };
+    },
+
     figuresIn(keys, fromS, toS, untilS = Math.floor(now() / 1000)) {
       const found = new Map<string, StretchFigures>();
       if (!(fromS < toS)) return found;
-      const borderS = Math.min(toS, Math.max(fromS, minutesFromS()));
+      const borderS = Math.min(toS, Math.max(fromS, minutesFromS(now() / 1000)));
       for (const key of keys) {
         const id = ids.get(key);
         if (id === undefined) continue;
@@ -906,7 +953,7 @@ export function createHostMonitorStore({
 
     minutesIn(keys, fromS, toS) {
       const { table, bucketS } = MINUTES;
-      const firstS = Math.max(Math.ceil(fromS / bucketS) * bucketS, minutesFromS());
+      const firstS = Math.max(Math.ceil(fromS / bucketS) * bucketS, minutesFromS(now() / 1000));
       const count = Math.max(0, Math.floor(toS / bucketS) - firstS / bucketS);
       const select = db.query<{ bucket: number; avg: number }, [number, number, number]>(
         `SELECT bucket, avg FROM ${table} WHERE series_id = ? AND bucket >= ? AND bucket < ?`,
@@ -1113,4 +1160,5 @@ export function createHostMonitorStore({
       return stretches;
     },
   };
+  return store;
 }

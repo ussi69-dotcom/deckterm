@@ -681,6 +681,161 @@ describe("the figures of a stretch", () => {
   });
 });
 
+describe("a span of history", () => {
+  const S0 = T0 / 1000;
+  const MINUTE = 60_000;
+  const QUARTER = 15 * MINUTE;
+  type Store = ReturnType<typeof createHostMonitorStore>;
+  /** A sample of a every 5 seconds from one moment until before another. */
+  const fill = (store: Store, fromMs: number, toMs: number, value: number) => {
+    for (let ms = fromMs; ms < toMs; ms += 5_000) store.record(T0 + ms, { a: value });
+  };
+  const spanOf = (store: Store, fromS: number, toS: number, keys = ["a"]) =>
+    store.span(keys, S0 + fromS, S0 + toS, info);
+
+  test("has every minute it touches, a gap as null, and the figures of the stretch itself", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, MINUTE, 10);
+    store.record(T0 + MINUTE, { a: 20 });
+    store.record(T0 + MINUTE + 5_000, { a: 60 });
+    fill(store, 4 * MINUTE, 6 * MINUTE, 30);
+    fill(store, 6 * MINUTE, 7 * MINUTE, 1_000);
+    at(T0 + 20 * MINUTE);
+    const answer = spanOf(store, 30, 330);
+    // Within the last hour too: from the minutes, with their lowest and highest, not from the samples.
+    expect(answer).toEqual({
+      fromS: S0 + 30,
+      toS: S0 + 330,
+      stepS: 60,
+      t: [0, 60, 120, 180, 240, 300].map((s) => S0 + s),
+      series: [
+        {
+          ...info("a"),
+          min: [10, 20, null, null, 30, 30],
+          avg: [10, 40, null, null, 30, 30],
+          max: [10, 60, null, null, 30, 30],
+          // 30 s of 10, 10 s of 40 and 90 s of 30.
+          figures: { avg: (30 * 10 + 10 * 40 + 90 * 30) / 130, max: 60, coveredS: 130 },
+        },
+      ],
+    });
+    expect(answer.series[0]!.figures).toEqual(store.figuresIn(["a"], S0 + 30, S0 + 330).get("a")!);
+    // The end itself is not in it.
+    expect(spanOf(store, 240, 360).t).toEqual([S0 + 240, S0 + 300]);
+  });
+
+  test("a series with nothing in it is null in every step and has no figures; an unknown one is not created", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, 2 * MINUTE, 0);
+    store.record(T0 + 10 * MINUTE, { late: 1 });
+    at(T0 + 10 * MINUTE);
+    const { series } = spanOf(store, 0, 120, ["late", "a", "unknown"]);
+    const nothing = { min: [null, null], avg: [null, null], max: [null, null], figures: null };
+    expect(series).toEqual([
+      { ...info("late"), ...nothing },
+      { ...info("a"), min: [0, 0], avg: [0, 0], max: [0, 0], figures: { avg: 0, max: 0, coveredS: 120 } },
+      { ...info("unknown"), ...nothing },
+    ]);
+    expect(store.seriesCount()).toBe(2);
+  });
+
+  test("an end in the future is cut at now, with the minute that is still running", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, MINUTE, 10);
+    fill(store, MINUTE, 80_000, 40);
+    at(T0 + 80_000);
+    const answer = spanOf(store, 0, 86_400);
+    expect(answer).toMatchObject({ fromS: S0, toS: S0 + 80, stepS: 60, t: [S0, S0 + 60] });
+    expect(answer.series[0]).toMatchObject({ avg: [10, 40], figures: { avg: 17.5, max: 40, coveredS: 80 } });
+    expect(answer.series[0]!.figures).toEqual(store.figuresIn(["a"], S0, S0 + 80).get("a")!);
+    // Less than a minute is left of this one.
+    const short = spanOf(store, 70, 200);
+    expect(short).toMatchObject({ fromS: S0 + 70, toS: S0 + 80, t: [S0 + 60] });
+    expect(short.series[0]).toMatchObject({ avg: [40], figures: { avg: 40, max: 40, coveredS: 10 } });
+  });
+
+  test("one that begins now or later has no step, and none of its ends lies ahead", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, 80_000, 10);
+    at(T0 + 80_000);
+    for (const fromS of [80, 81, 500]) {
+      expect(spanOf(store, fromS, fromS + 600)).toEqual({
+        fromS: S0 + 80,
+        toS: S0 + 80,
+        t: [],
+        stepS: 60,
+        series: [{ ...info("a"), avg: [], min: [], max: [], figures: null }],
+      });
+    }
+  });
+
+  test("comes from the minutes from the first full quarter on that has them all, else from the quarters alone", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, 10 * MINUTE, 10);
+    fill(store, 10 * MINUTE, QUARTER, 40);
+    fill(store, QUARTER, 2 * QUARTER, 60);
+    const stepsAt = (ms: number, fromS: number) => {
+      at(T0 + ms);
+      return spanOf(store, fromS, 1_800).stepS;
+    };
+    expect(stepsAt(2 * DAY, -1)).toBe(900);
+    expect(stepsAt(2 * DAY, 0)).toBe(60);
+    // As soon as the first of its minutes is too old, the whole quarter is.
+    for (const ms of [2 * DAY + 1, 2 * DAY + 1_000, 2 * DAY + QUARTER]) {
+      expect([ms, stepsAt(ms, 0), stepsAt(ms, 899), stepsAt(ms, 900)]).toEqual([ms, 900, 900, 60]);
+    }
+
+    // Its later minutes are still there: none of them is among the steps, before and after the older ones went.
+    at(T0 + 2 * DAY + 10 * MINUTE);
+    for (const prune of [false, true]) {
+      if (prune) expect(store.prune()).toBe(10);
+      const answer = spanOf(store, 300, 1_500);
+      expect(answer).toMatchObject({ fromS: S0 + 300, toS: S0 + 1_500, stepS: 900, t: [S0, S0 + 900] });
+      expect(answer.series[0]).toMatchObject({ min: [10, 60], avg: [20, 60], max: [40, 60] });
+      expect(answer.series[0]!.figures).toEqual(store.figuresIn(["a"], S0 + 300, S0 + 1_500).get("a")!);
+      expect(answer.series[0]!.figures).toMatchObject({ max: 60, coveredS: 1_200 });
+    }
+    // What the minutes still have whole is answered from them.
+    expect(spanOf(store, 900, 1_020)).toMatchObject({ stepS: 60, t: [S0 + 900, S0 + 960] });
+  });
+
+  test("one that begins in the last quarter before the minutes has quarters, and figures that fit them", () => {
+    const { store, at } = memoryStore();
+    fill(store, 0, 5 * MINUTE, 90);
+    fill(store, 5 * MINUTE, QUARTER, 30);
+    fill(store, QUARTER, 2 * QUARTER, 60);
+    // Every minute of the span itself is still kept, but not every one of its first quarter.
+    at(T0 + 2 * DAY + 10 * MINUTE);
+    const answer = spanOf(store, 720, 1_500);
+    expect(answer).toMatchObject({ fromS: S0 + 720, toS: S0 + 1_500, stepS: 900, t: [S0, S0 + 900] });
+    const { min, avg, max, figures } = answer.series[0]!;
+    expect({ min, avg, max }).toEqual({ min: [30, 60], avg: [50, 60], max: [90, 60] });
+    expect(figures).toEqual(store.figuresIn(["a"], S0 + 720, S0 + 1_500).get("a")!);
+    expect(figures).toMatchObject({ max: 90, coveredS: 780 });
+    expect(figures!.avg).toBeCloseTo((180 * 50 + 600 * 60) / 780, 6);
+  });
+
+  test("the longest one has every quarter of its 30 days and is not merged", () => {
+    const { store, at } = memoryStore();
+    store.record(T0, { a: 1 });
+    store.record(T0 + 30 * DAY - QUARTER, { a: 3 });
+    at(T0 + 30 * DAY);
+    const { t, stepS, series } = spanOf(store, 0, 30 * 86_400);
+    expect([t.length, stepS, t[0], t.at(-1)]).toEqual([2_880, 900, S0, S0 + 30 * 86_400 - 900]);
+    expect([series[0]!.avg[0], series[0]!.avg.at(-1)]).toEqual([1, 3]);
+    expect(series[0]!.avg.filter((value) => value !== null)).toHaveLength(2);
+  });
+
+  test("a series that comes more rarely than the minutes is a line, as in a range", () => {
+    let now = T0;
+    const store = createHostMonitorStore({ dir: null, intervalMs: MINUTE, everyMsOf: () => 3 * MINUTE, now: () => now });
+    for (const [ms, a] of [[0, 1], [3 * MINUTE, 2], [9 * MINUTE, 4]] as const) store.record(T0 + ms, { a });
+    now = T0 + 12 * MINUTE;
+    // The figure of the sixth minute did not come.
+    expect(spanOf(store, 0, 720).series[0]!.avg).toEqual([1, 1, 1, 2, 2, 2, null, null, null, 4, 4, 4]);
+  });
+});
+
 describe("the means of whole minutes", () => {
   const S0 = T0 / 1000;
   const MINUTE = 60_000;

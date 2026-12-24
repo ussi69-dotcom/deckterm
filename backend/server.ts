@@ -14576,9 +14576,15 @@ export function createWebApp(
     const query = parseHostHistoryQuery(
       c.req.query("keys"),
       c.req.query("rangeS"),
+      c.req.query("fromS"),
+      c.req.query("toS"),
     );
     if (!query.ok) return c.json({ error: query.error }, 400);
-    return c.json(monitor.history(query.keys, query.rangeS));
+    return c.json(
+      "fromS" in query
+        ? monitor.historySpan(query.keys, query.fromS, query.toS)
+        : monitor.history(query.keys, query.rangeS),
+    );
   });
 
   app.get("/api/host/runs", async (c) => {

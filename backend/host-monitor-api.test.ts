@@ -21,6 +21,7 @@ import type {
   HostEnergy,
   HostEvents,
   HostHistory,
+  HostHistorySpan,
   HostOneRun,
   HostQuietResult,
   HostRun,
@@ -64,6 +65,20 @@ const HISTORY: HostHistory = {
   t: [1_000, 1_005],
   stepS: 5,
   series: [{ key: "gpus.util", kind: "percent", top: 100, limit: null, avg: [40, null] }],
+};
+
+const SPAN: HostHistorySpan = {
+  fromS: 1_000,
+  toS: 1_110,
+  t: [960, 1_020, 1_080],
+  stepS: 60,
+  series: [
+    {
+      ...{ key: "gpus.util", kind: "percent", top: 100, limit: null },
+      ...{ min: [30, null, 10], avg: [40, null, 20], max: [50, null, 30] },
+      figures: { avg: 32, max: 50, coveredS: 50 },
+    },
+  ],
 };
 
 const RUNS: HostRuns = {
@@ -215,6 +230,7 @@ function fakeMonitor(
   const calls = {
     summary: [] as Array<{ mayQuiet: boolean }>,
     history: [] as Array<{ keys: string[]; rangeS: number }>,
+    historySpan: [] as Array<{ keys: string[]; fromS: number; toS: number }>,
     runs: [] as number[],
     run: [] as string[],
     events: [] as number[],
@@ -232,6 +248,10 @@ function fakeMonitor(
     history: (keys, rangeS) => {
       calls.history.push({ keys, rangeS });
       return HISTORY;
+    },
+    historySpan: (keys, fromS, toS) => {
+      calls.historySpan.push({ keys, fromS, toS });
+      return SPAN;
     },
     runs: (rangeS) => {
       calls.runs.push(rangeS);
@@ -314,6 +334,7 @@ async function call(request: Request): Promise<{ status: number; body: any; audi
 const getSummary = () => call(new ApiRequest("http://deckterm.test/api/host/summary"));
 const getHistory = (query = "?keys=gpus.util&rangeS=3600") =>
   call(new ApiRequest(`http://deckterm.test/api/host/history${query}`));
+const getSpan = (query = "?keys=gpus.util&fromS=1000&toS=1110") => getHistory(query);
 const getRuns = (query = "?rangeS=3600") =>
   call(new ApiRequest(`http://deckterm.test/api/host/runs${query}`));
 const getRun = (query = "?ref=3f9a0c51d2e7") =>
@@ -430,6 +451,12 @@ describe("before the first owner exists", () => {
     expect(fake.calls.history).toEqual([]);
   });
 
+  test("and so is a span of it", async () => {
+    const { status, body } = await getSpan();
+    expect([status, body.reason]).toEqual([403, "bootstrap_required"]);
+    expect(fake.calls.historySpan).toEqual([]);
+  });
+
   test("and so are the runs", async () => {
     const { status, body } = await getRuns();
     expect(status).toBe(403);
@@ -490,6 +517,11 @@ describe("with an owner", () => {
       expect((await getEvents()).status).toBe(404);
       const energy = await getEnergy();
       expect([energy.status, energy.body]).toEqual([404, { error: "The host monitor is off on this server." }]);
+    });
+
+    test("a span of the history answers 404, also one that would be refused", async () => {
+      for (const query of [undefined, "?keys=gpus.util&fromS=1000"]) expect((await getSpan(query)).status).toBe(404);
+      expect(fake.calls.historySpan).toEqual([]);
     });
 
     test("one run answers 404, which is not the word for a run that is not kept", async () => {
@@ -1054,6 +1086,31 @@ describe("with an owner", () => {
       });
     });
 
+    test("a span of the history is told to the owner and to an administrator, with no audit row", async () => {
+      const owner = await getSpan();
+      expect([owner.status, owner.body, owner.audit]).toEqual([200, SPAN, []]);
+      await actingAs({ role: "admin" }, async () => {
+        const { status, body, audit } = await getSpan();
+        expect([status, body, audit]).toEqual([200, SPAN, []]);
+      });
+    });
+
+    test("a member and a turned-off administrator are refused a span, with one audit row", async () => {
+      for (const [change, reason] of [
+        [{ role: "member" }, "missing_role"],
+        [{ role: "admin", disabled: true }, "user_disabled"],
+      ] as const) {
+        await actingAs(change, async () => {
+          const { status, body, audit } = await getSpan();
+          expect([status, body.reason]).toEqual([403, reason]);
+          expect(audit).toEqual([
+            { actor: "anonymous", action: "host.read", decision: "deny", reason, resourceType: "host", data: {} },
+          ]);
+        });
+      }
+      expect(fake.calls.historySpan).toEqual([]);
+    });
+
     test("a member is refused the quiet switch, with one audit row", async () => {
       await actingAs({ role: "member" }, async () => {
         const { status, body, audit } = await postQuiet();
@@ -1386,6 +1443,32 @@ describe("with an owner", () => {
       const { status } = await getHistory(`?keys=gpus.util,host.cpu&rangeS=${rangeS}`);
       expect(status).toBe(200);
       expect(fake.calls.history).toEqual([{ keys: ["gpus.util", "host.cpu"], rangeS }]);
+    });
+
+    test.each([
+      ["?fromS=1000&toS=4600", "invalid_keys"],
+      ["?keys=gpus.util&fromS=1000", "invalid_span"],
+      ["?keys=gpus.util&toS=4600", "invalid_span"],
+      ["?keys=gpus.util&fromS=&toS=4600", "invalid_span"],
+      ["?keys=gpus.util&fromS=1000&toS=1000", "invalid_span"],
+      ["?keys=gpus.util&fromS=1000&toS=1059", "invalid_span"],
+      ["?keys=gpus.util&fromS=1000&toS=2593001", "invalid_span"],
+      ["?keys=gpus.util&fromS=1000&toS=4600&rangeS=3600", "invalid_span"],
+      ["?keys=gpus.util&fromS=1000&rangeS=3600", "invalid_span"],
+    ])("%p answers 400 %s: no span and no range is asked for", async (query, error) => {
+      const { status, body } = await getHistory(query);
+      expect([status, body]).toEqual([400, { error }]);
+      expect([fake.calls.history, fake.calls.historySpan]).toEqual([[], []]);
+    });
+
+    test("the keys and both ends of a span reach the monitor as they were sent; a range asks for no span", async () => {
+      // An end far ahead too: the monitor cuts it, by its own clock.
+      const { status, body } = await getHistory("?keys=gpus.util,host.cpu&fromS=9999990000&toS=9999999999");
+      expect([status, body]).toEqual([200, SPAN]);
+      expect(fake.calls.historySpan).toEqual([{ keys: ["gpus.util", "host.cpu"], fromS: 9_999_990_000, toS: 9_999_999_999 }]);
+      expect(fake.calls.history).toEqual([]);
+      expect((await getHistory()).body).toEqual(HISTORY);
+      expect(fake.calls.historySpan).toHaveLength(1);
     });
   });
 });

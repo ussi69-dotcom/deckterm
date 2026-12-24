@@ -70,6 +70,7 @@ import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
   PRUNE_BATCH_ROWS,
+  answeredSpan,
   createHostMonitorStore,
   type HostMonitorStore,
   type StretchFigures,
@@ -98,6 +99,7 @@ import type {
   HostGroups,
   HostHealth,
   HostHistory,
+  HostHistorySpan,
   HostHolders,
   HostOneRun,
   HostQuietResult,
@@ -134,6 +136,8 @@ export type HostMonitor = {
   stop(): Promise<void>;
   summary(opts: { mayQuiet: boolean }): HostSummary;
   history(keys: string[], rangeS: number): HostHistory;
+  /** The history between two moments (seconds), cut at now, with every series' figures over it. */
+  historySpan(keys: string[], fromS: number, toS: number): HostHistorySpan;
   /** Who held the cards when, as far as the record knows. */
   runs(rangeS: number): HostRuns;
   /**
@@ -697,14 +701,29 @@ export function parseHostRunRef(ref: string | undefined): string | null {
   return ref !== undefined && /^[0-9a-f]{12}$/i.test(ref) ? ref.toLowerCase() : null;
 }
 
-/** Checks the query of GET /api/host/history. */
+const MIN_SPAN_S = 60;
+const MAX_SPAN_S = 30 * 86_400;
+
+/** Checks the query of GET /api/host/history: a range that ends now, or a span from fromS to toS. */
 export function parseHostHistoryQuery(
   keys: string | undefined,
   rangeS: string | undefined,
-): { ok: true; keys: string[]; rangeS: number } | { ok: false; error: string } {
+  fromS?: string,
+  toS?: string,
+):
+  | { ok: true; keys: string[]; rangeS: number }
+  | { ok: true; keys: string[]; fromS: number; toS: number }
+  | { ok: false; error: string } {
   const list = (keys ?? "").split(",");
   if (list.length > 16 || !list.every((key) => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(key))) {
     return { ok: false, error: "invalid_keys" };
+  }
+  if (fromS !== undefined || toS !== undefined) {
+    // One that is missing is no number, and then no length fits.
+    const [from, to] = [fromS, toS].map((text) => (/^\d{1,10}$/.test(text ?? "") ? Number(text) : NaN)) as [number, number];
+    const fits = to - from >= MIN_SPAN_S && to - from <= MAX_SPAN_S;
+    if (!fits || rangeS !== undefined) return { ok: false, error: "invalid_span" };
+    return { ok: true, keys: [...new Set(list)], fromS: from, toS: to };
   }
   const range = parseHostRangeS(rangeS);
   if (range === null) return { ok: false, error: "invalid_range" };
@@ -1617,6 +1636,16 @@ export function createHostMonitor({
           series: keys.map((key) => ({ ...info(key), avg: [] })),
         }
       );
+    },
+
+    historySpan(keys, fromS, toS) {
+      const info = (key: string) => hostSeriesInfo(key, latest);
+      const unread = (): HostHistorySpan => {
+        const { tier, ...answered } = answeredSpan(fromS, toS, now() / 1000);
+        const series = keys.map((key) => ({ ...info(key), avg: [], figures: null }));
+        return { ...answered, t: [], stepS: tier.bucketS, series };
+      };
+      return attempt("history could not be read", () => store?.span(keys, fromS, toS, info)) ?? unread();
     },
 
     runs(rangeS) {

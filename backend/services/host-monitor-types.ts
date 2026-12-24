@@ -942,3 +942,26 @@ export type HostHistory = {
     }
   >;
 };
+
+/**
+ * GET /api/host/history?keys=a,b&fromS=1800000000&toS=1800003600: a span instead of a
+ * range that ends now. All its steps come from one table: from the rows of a minute
+ * (stepS 60) when the span begins at or after the first full quarter of an hour whose
+ * minutes are all still kept, else, for the whole span, from the rows of a quarter of an
+ * hour (stepS 900). The figures change from quarters to minutes at that same border. t has the start of every row the span touches, so the
+ * first may lie before fromS, and none when nothing of the span lies before now.
+ */
+export type HostHistorySpan = Omit<HostHistory, "series"> & {
+  /** What was answered: no later than now. A span that lies ahead begins and ends now. */
+  fromS: number;
+  toS: number;
+  series: Array<
+    HostHistory["series"][number] & {
+      /**
+       * Over the whole answered span: the mean, the highest value and the seconds that
+       * have a value. Null where the series has nothing in it.
+       */
+      figures: { avg: number; max: number; coveredS: number } | null;
+    }
+  >;
+};
