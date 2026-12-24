@@ -100,3 +100,35 @@ Design: [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-
 ## Next
 
 Settings for the thresholds, and the same events as notifications through the push service.
+
+## Added later: a card that reads busy while no process is listed on it
+
+Design: the paragraph of that name in the design above, and the row `card-unheld` of its table.
+
+What was built:
+
+- **`host-monitor-watch.ts`.** The rule `card-unheld` in `WATCH_RULES` with its ending rule. The watch is given every list of the holders
+  (`takeHolders`); a list counts as known from one interval of the cards' reader before its own time until three of its intervals after it.
+  The worst while the concern held is the highest power.
+- **That something was read is kept apart from whether the rule could decide**, for every concern whose end needs several readings in a row.
+- **`host-monitor.ts`, `host-monitor-store.ts`, `host-monitor-types.ts`.** The kind, its subject (a card), and that it counts as not read
+  without a card reader.
+- **The page** (`web/host-monitor-data.js`, `web/host-monitor-view.js`): the sentence ("GPU 2 reads busy, but no process is listed on it: 215 W"),
+  the tile's line "Busy, no process listed", and, while later readings no longer agree with the open concern, the tile's ordinary line with a
+  warning sign and "read busy with no process listed on it; being checked again".
+
+Decided while building:
+
+- **No condition on a holder before.** A monitor that starts into this state must still raise it.
+- **The words say what was read**, not that nothing holds the card: the list names compute processes only.
+- **A busy share that is known to be under 90 % starts the minute again**, whatever else is missing in that reading.
+- **A list from the future is not known**, as after a clock that was set back. Good readings from before and after such a step are not in a row.
+- **No example scenario.** The browser cases answer the summary themselves.
+
+Tests: new cases in `host-monitor-watch.test.ts` and `host-monitor.test.ts`, in `web/host-monitor-data.test.js` and
+`web/host-monitor-view.test.js`, and two browser cases with fixed answers (the Monitor's sentence and tile, the toolbar's sign).
+
+Beyond the tests: the thresholds were replayed over the minute rows of a real server's history in which cards had read busy with no process
+listed. The stretches known to be of this kind were flagged, and no other minute of more than a day.
+
+Not verified: no such concern was seen raised by a running monitor on a real card.

@@ -113,3 +113,40 @@ page (a table per axis, a reference per group, the column that comes and goes, t
 markup shown as its characters); the narrow layout in the style sheet; and four browser cases with fixed answers (a group with an axis and
 a warm-up left out, the labels in the list of runs, a server that reads no records, a phone with the longest words there can be). The
 browser cases were written and not run by their author.
+
+## Added later: runs known from their record alone
+
+Design: the part "Runs known from their record alone" of the design above.
+
+What was built, the server:
+
+1. **`host-monitor-records.ts`.** `recordedIn`: the records that overlap a range by the times that are believed, of several records for one
+   container the latest only, each with an id that stays the same from read to read.
+2. **`host-monitor-store.ts`, `host-monitor-runs.ts`.** `containersWithRuns` and `containersSeen`: which of the named containers have a run in
+   the whole record of runs, by one read that uses the key, and those that are not written to the file yet.
+3. **`host-monitor.ts`, `host-monitor-types.ts`.** `runs` answers `recorded` (`HostRecordedRun`: at most 200, the newest, oldest first) and
+   `recordedTruncated`. None is told while the history file cannot be used or cannot be asked.
+4. **`host-monitor-synthetic.ts`.** Two example records of containers that no example run has, one valid and one not.
+
+The page:
+
+- **The band** has a lane "Recorded only" for these runs. **"Earlier runs"** lists them with a line "Run record" under the row and "n/a" for the
+  cards.
+- **The comparison** keeps them in tables of their own, "Model not known · " and the axis. None is compared with a run that the Monitor saw.
+- **An answer that was cut** is told under the list, at the lane and at those tables.
+
+Decided while building:
+
+- **A run is not called unseen on a guess.** With a history that is kept in memory only, every record would read as unseen.
+- **The page does not say that the Monitor did not watch**, only that no run it recorded belongs to the record.
+- **The model is never taken from a seen run with the same axis.** A record of another experiment could otherwise become the reference of a
+  model's table.
+- **A time is believed or it is null.** The order under the bounds goes by the believed times, so a record with a wrong date pushes no other out.
+- **The two kinds of id cannot meet**, whatever a record names as its container.
+
+Tests: new cases in `host-monitor-records.test.ts`, `host-monitor-store.test.ts`, `host-monitor-runs.test.ts`, `host-monitor.test.ts`,
+`host-monitor-synthetic.test.ts`, `host-monitor-api.test.ts`, `web/host-monitor-data.test.js` and `web/host-monitor-view.test.js`; three browser
+cases with fixed answers (the lane, the rows and the place along the axis; more of them than are answered; a phone).
+
+Beyond the tests: the reader of this version was run once over a folder of a harness's real records. Every record to which no recorded run
+belonged was answered once, with both of its times, and no id carried a path.
