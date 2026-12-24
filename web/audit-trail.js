@@ -124,6 +124,8 @@
     legacy_path_resolution: "Path checked",
     editor_save: "Saved in the editor",
     session_stop_failed: "The session may still run",
+    session_left_behind:
+      "DeckTerm stopped its session, which was still running after the terminal had ended",
   });
 
   // Why a session could not be ended (the `detail` of such a row), as the

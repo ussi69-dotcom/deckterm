@@ -597,6 +597,7 @@ import {
   reactivateOsMapping,
   recordBrokeredSessionBinding,
   getBrokeredSessionBinding,
+  getEndedSessionCreationTime,
   deleteLinkedViewsWithoutSession,
   getLinkedViewRecord,
   recordLinkedViewSession,
@@ -3588,6 +3589,182 @@ function attachAdoptedSessionsInBackground(ids: string[]): void {
     });
   })().catch((err) =>
     console.error("[reconciliation] isolation: background attach failed:", err),
+  );
+}
+
+/** How many sessions of one person a look asks to stop. */
+const LEFT_BEHIND_STOPS_PER_PERSON = 20;
+
+/**
+ * Per-user isolation: stops the sessions that ran on in people's own tmux
+ * servers after their rows had ended. No active row names such a session, so
+ * nothing else finds it. One look per start, after the port is open; nothing
+ * waits for it, and no row changes.
+ */
+export async function stopSessionsLeftBehind(): Promise<void> {
+  if (!TMUX_BACKEND || !isOsIsolationEnabled(process.env)) return;
+  const { db } = await getFoundationState();
+  await mapWithLimit(listOsMappings(db), ADOPTION_CONCURRENCY, async ({ userId }) => {
+    try {
+      await stopSessionsLeftBehindBy(db, userId);
+    } catch (err) {
+      logFailure("sessions", `looking for sessions left behind by ${userId} failed`, err);
+    }
+  });
+}
+
+/**
+ * The look at one person's own server. A session is stopped only when all of
+ * this holds, and it is asked again right before the stop:
+ * 1. the server is proven as for giving a session back (decideFromServer);
+ * 2. the session has the name made from the id of an ended row, which is this
+ *    person's and ran as the account their active link names;
+ * 3. no terminal, active row or active linked view uses it;
+ * 4. it was created when the row's binding says, if the row has one.
+ * A session of this DeckTerm without any row is only counted.
+ */
+async function stopSessionsLeftBehindBy(db: Database, userId: string): Promise<void> {
+  const mayAsk = () =>
+    !shutdownInProgress && !isAccessBeingTakenFrom(userId) && !hasNoAccess(db, userId);
+  if (!mayAsk()) return;
+  const mapping = readAdoptionMapping(db, userId)!;
+  const account = probeAdoptionAccount(userId, mapping);
+  if (
+    !account?.policy ||
+    !account.facts.exists ||
+    account.facts.uid !== mapping.osUid ||
+    account.facts.gid !== mapping.osGid ||
+    !evaluateOsAccountEligibility(account.facts, account.policy).ok
+  ) {
+    return;
+  }
+  const exec: AdoptionExec = {
+    uid: mapping.osUid,
+    gid: mapping.osGid,
+    osUsername: mapping.osUsername,
+  };
+  type ServerFacts = Awaited<ReturnType<typeof readAdoptionServerFacts>>;
+  /** Conditions 1 and 4. Without a recorded time any one will do. */
+  const isListed = (facts: ServerFacts, name: string, recorded: number | null) => {
+    const created = recorded ?? facts.sessions?.byName.get(name)?.[0]?.created ?? null;
+    return (
+      created !== null &&
+      decideFromServer({
+        exec,
+        expectedSessionName: name,
+        bindingCreated: created,
+        server: facts.server,
+        sessions: facts.sessions,
+      }).kind === "adopt"
+    );
+  };
+  const isLeftBehind = (facts: ServerFacts, name: string, id: string) => {
+    const row = getTerminalSession(db, id);
+    return (
+      row?.status === "ended" &&
+      row.actorUserId === userId &&
+      row.osUid === exec.uid &&
+      !terminals.has(id) &&
+      !tmuxSessionUsedElsewhere(db, name, id) &&
+      isListed(facts, name, getEndedSessionCreationTime(db, id))
+    );
+  };
+
+  const facts = await readAdoptionServerFacts(exec);
+  const left: Array<{ id: string; name: string }> = [];
+  let withoutRow = 0;
+  for (const name of facts.sessions?.byName.keys() ?? []) {
+    const id = parseTmuxSessionName(name, TMUX_SESSION_PREFIX)?.terminalId;
+    // The person names their sessions: only the exact name counts.
+    if (
+      !id ||
+      name !== buildTmuxSessionName({ namespace: TMUX_SESSION_NAMESPACE, terminalId: id })
+    ) {
+      continue;
+    }
+    if (isLeftBehind(facts, name, id)) left.push({ id, name });
+    else if (!getTerminalSession(db, id) && !terminals.has(id) && isListed(facts, name, null)) {
+      withoutRow++;
+    }
+  }
+
+  const stopOne = ({
+    id,
+    name,
+  }: (typeof left)[number]): Promise<"stopped" | "not_stopped" | "no_answer"> =>
+    withOsUidLock(exec.uid, async () => {
+      const failed = (detail: string, error?: unknown) => {
+        logFailure("sessions", `could not end ${name}, whose terminal had ended (${detail})`, error);
+        return detail === "no_answer" ? "no_answer" : "not_stopped";
+      };
+      const isTheirs = () => mayAsk() && linkNamesAccount(db, userId, exec);
+      if (!isTheirs()) return "not_stopped";
+      const leaveLine = await takeSessionTurn(name, sessionEndSeams.waitAheadMs);
+      if (!leaveLine) return failed("no_answer");
+      try {
+        if (!isTheirs()) return "not_stopped";
+        const now = await readAdoptionServerFacts(exec);
+        const backend = brokeredTmuxCache.get(exec);
+        let error: unknown;
+        const stop = await stopSession(
+          {
+            kind: "person_server",
+            sessionName: name,
+            usedElsewhere: () => tmuxSessionUsedElsewhere(db, name, id),
+            backend: {
+              kill: (session) =>
+                backend.kill(session).catch((err) => {
+                  error = err;
+                  throw err;
+                }),
+              sessionLiveness: async (session, ms) =>
+                linkNamesAccount(db, userId, exec)
+                  ? backend.sessionLiveness(session, ms)
+                  : "unknown",
+            },
+          },
+          {
+            mayStop: () => isTheirs() && isLeftBehind(now, name, id),
+            limits: sessionEndSeams.limits,
+          },
+        );
+        if (stop.outcome === "failed") return failed(stop.detail, error);
+        if (stop.outcome !== "stopped") return "not_stopped";
+        writeAuditEvent(db, {
+          actorUserId: userId,
+          action: "terminal.end",
+          resourceType: "terminal",
+          resourceId: id,
+          decision: "allow",
+          reason: "session_left_behind",
+          data: { sessionName: name },
+        });
+        return "stopped";
+      } finally {
+        leaveLine();
+      }
+    });
+
+  let asked = 0;
+  let stopped = 0;
+  for (const session of left.slice(0, LEFT_BEHIND_STOPS_PER_PERSON)) {
+    if (!mayAsk()) break;
+    asked++;
+    // A shutdown waits, within its bound, for a stop and its audit row.
+    const result = await trackShutdownWrite(stopOne(session));
+    if (result === "stopped") stopped++;
+    // A server that does not answer is not asked twenty times.
+    if (result === "no_answer") break;
+  }
+  const waiting = left.length - asked;
+  const told = [
+    ...(stopped > 0 ? [`stopped ${stopped} session(s) whose terminal had ended`] : []),
+    ...(waiting > 0 ? [`${waiting} more wait for the next start`] : []),
+    ...(withoutRow > 0 ? [`${withoutRow} session(s) of no recorded terminal left alone`] : []),
+  ];
+  if (told.length === 0) return;
+  console.log(
+    `[reconciliation] isolation: tmux server of uid ${exec.uid}: ${told.join("; ")}`,
   );
 }
 
@@ -23745,6 +23922,10 @@ async function startOwnedWebServer(
       }
     })
     .catch(() => {});
+  // Not awaited: neither the start nor a request waits for people's servers.
+  void stopSessionsLeftBehind().catch((err) =>
+    console.error("[reconciliation] isolation: looking for sessions left behind failed:", err),
+  );
 
   const lifecycleTimers = [
     setInterval(cleanupClipboardImages, 15 * 60 * 1000),

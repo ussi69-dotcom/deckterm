@@ -3162,6 +3162,24 @@ export function getBrokeredSessionBinding(
   };
 }
 
+/** The tmux creation time that the binding of an ENDED session row recorded;
+ *  null when the row is not ended or has no binding. It only tells whether a
+ *  tmux session of that name is still the one the row stood for. */
+export function getEndedSessionCreationTime(
+  db: Database,
+  terminalId: string,
+): number | null {
+  const row = db
+    .query(
+      `SELECT b.tmux_session_created AS created
+         FROM brokered_session_bindings b
+         JOIN terminal_sessions s ON s.id = b.terminal_id
+        WHERE b.terminal_id = ? AND s.status = 'ended'`,
+    )
+    .get(terminalId) as { created: number } | null;
+  return row?.created ?? null;
+}
+
 /**
  * Record an isolation-mode denial in the persisted aggregation counter (§4.3,
  * Codex #11 / inv 14) and return the new cumulative count. Callers use the

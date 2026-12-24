@@ -12,6 +12,7 @@ import {
   recordBrokeredSessionBinding,
   recordLinkedViewSession,
   recordTerminalSession,
+  reactivateOsMapping,
   setUserDisabled,
   suspendOsMapping,
 } from "./services/foundation-state";
@@ -53,6 +54,9 @@ const LIVENESS_FORMAT = "#{pid}\t#{session_name}";
 // what every row looked like when each stop was asked.
 const sessionKillRefused = new Set<string>();
 const statusAtSessionKill = new Map<string, string | null>();
+// Sessions whose stop waits until the test lets it go on.
+const heldSessionKills = new Set<string>();
+const heldKillsWaiting: Array<() => void> = [];
 type ExecCall = { uid: number; session: string; profileArgs: string[] };
 const execCalls: ExecCall[] = [];
 const spawnCalls: Array<{ uid: number; profileArgs: string[] }> = [];
@@ -103,6 +107,9 @@ mock.module("./services/broker-client", () => ({
     }
     if (sub === "kill-session") {
       statusAtSessionKill.set(opts.session, statusOf(opts.session.slice(`deckterm_${NAMESPACE}_`.length)));
+      if (heldSessionKills.has(opts.session)) {
+        await new Promise<void>((resolve) => heldKillsWaiting.push(resolve));
+      }
       if (sessionKillRefused.has(opts.session)) {
         return { code: 1, stdout: "", stderr: "refused by this test" };
       }
@@ -871,6 +878,11 @@ describe("opening a session that cannot be restored right now", () => {
 
   beforeAll(async () => {
     process.env.DECKTERM_OS_ISOLATION = "1";
+    // A session that ran on after its row had ended; its stop waits.
+    const lutz = person("lutz", 62513);
+    row("rs-lutz-1", lutz, 62513);
+    verifyAnswers.set(62513, serverAnswers("rs-lutz-1", 62513, 5513));
+    heldSessionKills.add(sessionName("rs-lutz-1"));
     // Nothing is left for this start-up to judge.
     db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
     web = await serverModule.startWebServer("127.0.0.1", 0);
@@ -928,6 +940,23 @@ describe("opening a session that cannot be restored right now", () => {
     listAnswers.set(uid, `${sessionName(id)}\t${NOW - 100}\t${pid}\n`);
     return proven(uid, pid);
   }
+
+  test("a start looks for sessions left behind by itself, and the port answers while a stop of that look still hangs", async () => {
+    try {
+      expect(await until(() => heldKillsWaiting.length === 1, 2_000)).toBe(true);
+      const health = await fetch(`http://127.0.0.1:${web.port}/api/health`, {
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(health.status).toBe(200);
+      expect(auditRows("rs-lutz-1")).toEqual([]);
+    } finally {
+      heldSessionKills.clear();
+      for (const release of heldKillsWaiting.splice(0)) release();
+    }
+    expect(await until(() => auditRows("rs-lutz-1").length === 1, 2_000)).toBe(true);
+    expect(auditRows("rs-lutz-1")).toEqual([["terminal.end", "allow", "session_left_behind"]]);
+    expect(kills("rs-lutz-1", 62513)).toHaveLength(1);
+  }, SLOW_MACHINE_TIMEOUT_MS);
 
   test("the account cannot be looked up: 503 session_unavailable on both, the row stays active, and the same terminal attaches once it can", async () => {
     const petra = person("petra", 62401);
@@ -1556,5 +1585,314 @@ describe("a start under isolation ends a row only once its session is proven sto
       `stopSessionExact:${sessionName("rs-vlad-1")}`,
     ]);
     expect(status("rs-vlad-view")).toBe("ended");
+  }, SLOW_MACHINE_TIMEOUT_MS);
+});
+
+describe("sessions left behind in a person's own tmux server", () => {
+  const LEFT: [string, string, string] = ["terminal.end", "allow", "session_left_behind"];
+
+  beforeAll(() => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    // Only the people of this block have a server that answers.
+    verifyAnswers.clear();
+    listAnswers.clear();
+  });
+  afterAll(() => serverModule.setSessionEndSeamsForTests());
+
+  const pidOf = (uid: number) => uid - 50_000;
+
+  /** A row that has ended while its session went on; with a creation time, a
+   *  binding that recorded it. */
+  function ended(id: string, userId: string, uid: number, name?: string, created?: number) {
+    row(id, userId, uid);
+    if (name && created) bind(id, userId, name, uid, created);
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE id = ?").run(id);
+  }
+
+  /** The person's own server is proven and lists these session names. */
+  function lists(uid: number, names: string[], created = NOW - 100) {
+    verifyAnswers.set(uid, proven(uid, pidOf(uid)));
+    listAnswers.set(uid, names.map((name) => `${name}\t${created}\t${pidOf(uid)}\n`).join(""));
+  }
+
+  /** One look; answers the lines it logged about this account's server. */
+  async function look(uid: number): Promise<{ said: string[]; failed: string[] }> {
+    const said: string[] = [];
+    const failed: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      const line = args.map(String).join(" ");
+      if (line.includes(`uid ${uid}:`)) said.push(line);
+    });
+    const error = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      failed.push(args.map(String).join(" "));
+    });
+    try {
+      await serverModule.stopSessionsLeftBehind();
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    return { said, failed };
+  }
+
+  const said = (uid: number, what: string) => [
+    `[reconciliation] isolation: tmux server of uid ${uid}: ${what}`,
+  ];
+
+  /** The sessions this account's server was asked to stop. */
+  const stopped = (uid: number) =>
+    execCalls
+      .filter((call) => call.uid === uid && call.profileArgs[0] === "kill-session")
+      .map((call) => call.session);
+
+  test("a session whose row has ended is stopped in the person's own server, with one audit row and one log line; its row stays as it was", async () => {
+    const lena = person("lena", 62501);
+    ended("rs-lena-1", lena, 62501, "lena", NOW - 100);
+    // Opened by a release that recorded no creation time.
+    ended("rs-lena-2", lena, 62501);
+    lists(62501, [sessionName("rs-lena-1"), sessionName("rs-lena-2"), "their own"]);
+    const before = db.query("SELECT * FROM terminal_sessions WHERE actor_user_id = ?").all(lena);
+    const { said: lines, failed } = await look(62501);
+    expect(stopped(62501)).toEqual([sessionName("rs-lena-1"), sessionName("rs-lena-2")]);
+    for (const id of ["rs-lena-1", "rs-lena-2"]) {
+      expect(auditRows(id)).toEqual([LEFT]);
+      expect(auditData(id)).toEqual({ sessionName: sessionName(id) });
+      expect(
+        db.query("SELECT actor_user_id AS who FROM audit_events WHERE resource_id = ?").get(id),
+      ).toEqual({ who: lena });
+    }
+    expect(lines).toEqual(said(62501, "stopped 2 session(s) whose terminal had ended"));
+    expect(failed).toEqual([]);
+    expect(db.query("SELECT * FROM terminal_sessions WHERE actor_user_id = ?").all(lena)).toEqual(before);
+    expect(sharedCalls.filter((call) => call.includes("rs-lena"))).toEqual([]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a server that is not proven, gives no answer, or whose list cannot be read or comes from another server is asked to stop nothing", async () => {
+    const liam = person("liam", 62502);
+    ended("rs-liam-1", liam, 62502);
+    const names = [sessionName("rs-liam-1"), sessionName("rs-liam-unknown")];
+    const good = proven(62502, pidOf(62502));
+    for (const [answer, listed] of [
+      [null, true],
+      [{ ...good, scopeActive: false }, true],
+      [{ ...good, serverProven: false }, true],
+      [{ ...good, serverProven: null }, true],
+      [{ ...good, listenerPid: 4711 }, true],
+      [good, false],
+    ] as const) {
+      lists(62502, names);
+      verifyAnswers.set(62502, answer);
+      if (!listed) listAnswers.delete(62502);
+      expect(await look(62502)).toEqual({ said: [], failed: [] });
+      expect(stopped(62502)).toEqual([]);
+    }
+    lists(62502, [...names, "x".repeat(1024 * 1024)]);
+    expect(await look(62502)).toEqual({ said: [], failed: [] });
+    expect(stopped(62502)).toEqual([]);
+    // An account that cannot be checked is not asked at all.
+    lists(62502, names);
+    failingLookups.add("dk-rs-liam");
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const asked = verifyCalls.filter((uid) => uid === 62502).length;
+    try {
+      await look(62502);
+    } finally {
+      warn.mockRestore();
+      failingLookups.delete("dk-rs-liam");
+    }
+    expect(verifyCalls.filter((uid) => uid === 62502)).toHaveLength(asked);
+    standInAccounts.set("dk-rs-liam", { uid: 62997, gid: 62502 });
+    await look(62502);
+    expect(verifyCalls.filter((uid) => uid === 62502)).toHaveLength(asked);
+    expect(auditRows("rs-liam-1")).toEqual([]);
+
+    standInAccounts.set("dk-rs-liam", { uid: 62502, gid: 62502 });
+    await look(62502);
+    expect(stopped(62502)).toEqual([sessionName("rs-liam-1")]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a session named after another person's row, or after a row that ran as another account, is left alone", async () => {
+    const lola = person("lola", 62503);
+    const luca = person("luca", 62504);
+    ended("rs-lola-1", lola, 62503);
+    ended("rs-luca-1", luca, 62503);
+    ended("rs-lola-other", lola, 62994);
+    lists(62503, ["rs-luca-1", "rs-lola-other", "rs-lola-1"].map(sessionName));
+    const { said: lines } = await look(62503);
+    expect(stopped(62503)).toEqual([sessionName("rs-lola-1")]);
+    expect(lines).toEqual(said(62503, "stopped 1 session(s) whose terminal had ended"));
+    expect([auditRows("rs-luca-1"), auditRows("rs-lola-other")]).toEqual([[], []]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a session that an active row, an active linked view or a terminal in memory uses is left alone", async () => {
+    const lars = person("lars", 62505);
+    // Shown by a terminal in this process, whatever its row says.
+    row("rs-lars-open", lars, 62505);
+    bind("rs-lars-open", lars, "lars", 62505, NOW - 100);
+    lists(62505, [sessionName("rs-lars-open")]);
+    await listAs("lars");
+    expect(attachSpawnsOf("rs-lars-open")).toHaveLength(1);
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE id = 'rs-lars-open'").run();
+    // Active, not given back.
+    row("rs-lars-active", lars, 62505);
+    // Ended, but a linked view goes on with its session.
+    ended("rs-lars-source", lars, 62505);
+    recordLinkedViewSession(db, {
+      id: "rs-lars-view",
+      actorUserId: lars,
+      cwd: workDir,
+      status: "active",
+      execKind: "brokered",
+      osUid: 62505,
+      sourceTerminalId: "rs-lars-source",
+      sourceSessionName: sessionName("rs-lars-source"),
+    });
+    ended("rs-lars-1", lars, 62505);
+    lists(62505, ["rs-lars-open", "rs-lars-active", "rs-lars-source", "rs-lars-1"].map(sessionName));
+    await look(62505);
+    expect(stopped(62505)).toEqual([sessionName("rs-lars-1")]);
+
+    // The view has ended too: nothing uses the session any more.
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE id = 'rs-lars-view'").run();
+    lists(62505, [sessionName("rs-lars-source")]);
+    await look(62505);
+    expect(stopped(62505)).toEqual(["rs-lars-1", "rs-lars-source"].map(sessionName));
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE status = 'active'").run();
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a session created at another time than its binding says is left alone, also when it took the name after the first look at the list", async () => {
+    const lisa = person("lisa", 62506);
+    ended("rs-lisa-1", lisa, 62506, "lisa", NOW - 90);
+    ended("rs-lisa-2", lisa, 62506, "lisa", NOW - 100);
+    ended("rs-lisa-3", lisa, 62506, "lisa", NOW - 100);
+    lists(62506, ["rs-lisa-1", "rs-lisa-2", "rs-lisa-3"].map(sessionName));
+    // While the stop of the second one runs, the third is replaced.
+    heldSessionKills.add(sessionName("rs-lisa-2"));
+    const looking = look(62506);
+    const asked = await until(() => heldKillsWaiting.length === 1, 2_000);
+    lists(62506, [sessionName("rs-lisa-3")], NOW - 5);
+    heldSessionKills.clear();
+    for (const release of heldKillsWaiting.splice(0)) release();
+    await looking;
+    expect(asked).toBe(true);
+    expect(stopped(62506)).toEqual([sessionName("rs-lisa-2")]);
+    expect([auditRows("rs-lisa-1"), auditRows("rs-lisa-3")]).toEqual([[], []]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a session without a row is counted in the log line and never stopped; a name that is not exactly one of this server's is not counted", async () => {
+    const lynn = person("lynn", 62507);
+    ended("rs-lynn-1", lynn, 62507);
+    lists(62507, [
+      sessionName("rs-lynn-gone-1"),
+      sessionName("rs-lynn-gone-2"),
+      `${sessionName("rs-lynn-1")} `,
+      "deckterm_another_rs-lynn-1",
+      "their own",
+    ]);
+    const { said: lines } = await look(62507);
+    expect(lines).toEqual(said(62507, "2 session(s) of no recorded terminal left alone"));
+    expect(stopped(62507)).toEqual([]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a refused stop is one failure line and no audit row, and the next look stops the session", async () => {
+    const levi = person("levi", 62508);
+    ended("rs-levi-1", levi, 62508);
+    const name = sessionName("rs-levi-1");
+    lists(62508, [name]);
+    sessionKillRefused.add(name);
+    const { said: lines, failed } = await look(62508);
+    sessionKillRefused.delete(name);
+    expect(lines).toEqual([]);
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toStartWith(
+      `[sessions] could not end ${name}, whose terminal had ended (still_running)`,
+    );
+    expect(auditRows("rs-levi-1")).toEqual([]);
+    await look(62508);
+    expect(stopped(62508)).toEqual([name, name]);
+    expect(auditRows("rs-levi-1")).toEqual([LEFT]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("at most 20 sessions of one person are stopped at one start, and a stop without an answer is the last one; the log line says how many wait", async () => {
+    const lord = person("lord", 62509);
+    const ids = Array.from({ length: 22 }, (_, n) => `rs-lord-${n}`);
+    for (const id of ids) ended(id, lord, 62509);
+    lists(62509, ids.map(sessionName));
+    const { said: lines } = await look(62509);
+    expect(stopped(62509)).toEqual(ids.slice(0, 20).map(sessionName));
+    expect(lines).toEqual(
+      said(62509, "stopped 20 session(s) whose terminal had ended; 2 more wait for the next start"),
+    );
+
+    const lucy = person("lucy", 62510);
+    for (const n of [1, 2]) ended(`rs-lucy-${n}`, lucy, 62510);
+    lists(62510, ["rs-lucy-1", "rs-lucy-2"].map(sessionName));
+    heldSessionKills.add(sessionName("rs-lucy-1"));
+    serverModule.setSessionEndSeamsForTests({ limits: { helperStopMs: 200 } });
+    const looking = look(62510);
+    await until(() => heldKillsWaiting.length === 1, 2_000);
+    verifyAnswers.delete(62510);
+    const silent = await looking;
+    serverModule.setSessionEndSeamsForTests();
+    heldSessionKills.clear();
+    for (const release of heldKillsWaiting.splice(0)) release();
+    expect(stopped(62510)).toEqual([sessionName("rs-lucy-1")]);
+    expect(silent.failed).toHaveLength(1);
+    expect(silent.said).toEqual(said(62510, "1 more wait for the next start"));
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("nobody is asked for a disabled person or one whose link is suspended", async () => {
+    const lili = person("lili", 62511);
+    ended("rs-lili-1", lili, 62511);
+    lists(62511, [sessionName("rs-lili-1")]);
+    setUserDisabled(db, { userId: lili, disabled: true });
+    await look(62511);
+    setUserDisabled(db, { userId: lili, disabled: false });
+    suspendOsMapping(db, { userId: lili, reason: "test" });
+    await look(62511);
+    expect(verifyCalls).not.toContain(62511);
+    expect(stopped(62511)).toEqual([]);
+    reactivateOsMapping(db, { userId: lili });
+    await look(62511);
+    expect(stopped(62511)).toEqual([sessionName("rs-lili-1")]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("while a revocation of the person runs, a look asks nobody and one under way stops nothing more", async () => {
+    const lara = person("lara", 62512);
+    for (const n of [1, 2]) ended(`rs-lara-${n}`, lara, 62512);
+    lists(62512, ["rs-lara-1", "rs-lara-2"].map(sessionName));
+    heldSessionKills.add(sessionName("rs-lara-1"));
+    const looking = look(62512);
+    const asked = await until(() => heldKillsWaiting.length === 1, 2_000);
+    const suspended = Promise.resolve(
+      app.fetch(
+        new Request(`http://deckterm.test/api/os-mappings/${lara}/suspend`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-access-jwt-assertion": await signJwt(ownerSub),
+          },
+          body: JSON.stringify({ reason: "test" }),
+        }),
+      ),
+    );
+    await until(
+      () =>
+        (db.query("SELECT status FROM user_os_mappings WHERE user_id = ?").get(lara) as { status: string })
+          .status === "suspended",
+      2_000,
+    );
+    await Bun.sleep(100);
+    // The link is active again while the revocation still waits its turn.
+    reactivateOsMapping(db, { userId: lara });
+    const before = verifyCalls.length;
+    await serverModule.stopSessionsLeftBehind();
+    expect(verifyCalls.slice(before)).not.toContain(62512);
+    heldSessionKills.clear();
+    for (const release of heldKillsWaiting.splice(0)) release();
+    await looking;
+    expect((await suspended).status).toBe(200);
+    expect(asked).toBe(true);
+    expect(stopped(62512)).toEqual([sessionName("rs-lara-1")]);
   }, SLOW_MACHINE_TIMEOUT_MS);
 });

@@ -7,6 +7,7 @@ import {
   bootstrapFirstAdmin,
   createOsMapping,
   getBrokeredSessionBinding,
+  getEndedSessionCreationTime,
   initializeFoundationState,
   migrateFoundationDb,
   recordBrokeredSessionBinding,
@@ -776,6 +777,12 @@ test("retention removes a binding together with its ended row, and nothing else"
   expect(getBrokeredSessionBinding(db, "term_ret_old")).toBeNull();
   expect(getBrokeredSessionBinding(db, "term_ret_fresh")).toBeNull();
   expect(getBrokeredSessionBinding(db, "term_ret_active")?.terminalId).toBe("term_ret_active");
+  // Its recorded creation time can be read on purpose, for an ended row only.
+  expect(getEndedSessionCreationTime(db, "term_ret_old")).toBe(
+    (bindingRows("term_ret_old")[0] as { tmux_session_created: number }).tmux_session_created,
+  );
+  expect(getEndedSessionCreationTime(db, "term_ret_active")).toBeNull();
+  expect(getEndedSessionCreationTime(db, "term_ret_nobody")).toBeNull();
 
   await runRetentionPrune(db, { now, endedSessionTtlDays: 30 });
 

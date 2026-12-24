@@ -44,6 +44,8 @@ const FAILURE_MESSAGES: ReadonlyArray<[tag: string, text: string]> = [
   ["agent-status", "evaluation failed for ${term.id}"],
   ["sessions", "failed to mark session ${id} ended"],
   ["sessions", "could not end ${id} (${detail})"],
+  ["sessions", "could not end ${name}, whose terminal had ended (${detail})"],
+  ["sessions", "looking for sessions left behind by ${userId} failed"],
   ["sessions", "clearing the agent row failed for ${id}"],
   ["sessions", "cleanup failed for ${id}"],
   ["sessions", "audit write failed for ${id}"],

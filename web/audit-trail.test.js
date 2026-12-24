@@ -237,6 +237,21 @@ test("an end that failed, and a session a revoke could not stop, say so in a sen
     "Terminal ended by a revoke",
   );
 
+  // DeckTerm stopped a session by itself.
+  expect(
+    read({
+      action: "terminal.end",
+      decision: "allow",
+      reason: "session_left_behind",
+      data: { sessionName: "deckterm_x_term_1" },
+    }),
+  ).toEqual([
+    "End a terminal",
+    "Terminal term_1",
+    "DeckTerm stopped its session, which was still running after the terminal had ended",
+    "session_left_behind",
+  ]);
+
   // Without a cause the short words stay, and a changed file keeps its own.
   for (const data of [undefined, null, {}, { detail: 7 }]) {
     expect(end(data)[2]).toBe("Change failed");
