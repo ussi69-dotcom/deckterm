@@ -501,6 +501,7 @@ import {
   countActiveTerminalSessions,
   listActiveSharedSessionIds,
   listSessionIdsDueToClose,
+  listSharedSessionsOfDisabledPeople,
   listWildcardGrantPrincipals,
   clearAgentSession,
   clearAgentSessionOf,
@@ -2539,6 +2540,9 @@ async function restoreRecordedTmuxSessionNow(
   if (isOsIsolationEnabled(process.env)) {
     return restoreIsolatedSessionNow(state, recordedSession, sessionName);
   }
+  // A disabled person's session is not opened again: it is to be ended
+  // (endsOfDisabledPeople).
+  if (isPersonDisabled(state, recordedSession.actorUserId)) return null;
   const liveness = await tmuxSessionLiveness(sessionName);
   if (liveness === "unknown") {
     // Not proof the session ended: keep the row, try again on the next ask.
@@ -2553,10 +2557,11 @@ async function restoreRecordedTmuxSessionNow(
   }
 
   // Re-check after the probe: another path may have attached the id or
-  // ended the row meanwhile.
+  // ended the row meanwhile, or the person was disabled.
   const raced = terminals.get(id);
   if (raced) return raced;
   if (getTerminalSession(state.db, id)?.status !== "active") return null;
+  if (isPersonDisabled(state, recordedSession.actorUserId)) return null;
 
   return attachRecordedTmuxSession(state, recordedSession, sessionName);
 }
@@ -9861,8 +9866,9 @@ function failedEndsToRetry(state: FoundationState): AutomaticEnd[] {
 
 type AutomaticEnd = {
   id: string;
-  /** The timer, as the log lines and the row of a failed end name it. */
-  by: "close-later" | "cleanup" | "reaper";
+  /** The timer, as the log lines and the row of a failed end name it;
+   *  "revocation": what a disabled person still has. */
+  by: "close-later" | "cleanup" | "reaper" | "revocation";
   /** The timer's own condition, asked again right before the stop. */
   wanted: () => boolean;
   options?: Omit<TerminalEndOptions, "mayStop">;
@@ -9905,7 +9911,9 @@ async function runAutomaticEnd(end: AutomaticEnd): Promise<void> {
     const { failures, log } = stopRetries.failed(id);
     failedAutomaticEnds.set(id, end);
     if (log) end.logFailed(detail, result.error);
-    if (failures === 1) {
+    // The request that took the access away has written the row of a session it
+    // could not end; the tries after it add none.
+    if (failures === 1 && end.by !== "revocation") {
       recordFailedTerminalEnd(state.db, id, row.actorUserId, { by: end.by, detail });
     }
   } catch (err) {
@@ -10404,7 +10412,7 @@ function revocationAnswer(
 ): { stopped: boolean; keptSessions: number; retry: "automatic" | "manual" } {
   const retried =
     !isOsIsolationEnabled(process.env) &&
-    Boolean(getFoundationUserById(state.db, userId)?.disabled);
+    isPersonDisabled(state, userId);
   return { stopped, keptSessions, retry: retried ? "automatic" : "manual" };
 }
 
@@ -10459,6 +10467,21 @@ function takeAwayTerminal(state: FoundationState, term: Terminal, reason: string
  *  brokered, also one that no terminal belongs to. A brokered one left from a
  *  time with isolation stays as it is: the root helper is not asked. */
 async function endRecordedSharedSessionsFor(
+  state: FoundationState,
+  userId: string,
+  reason: string,
+): Promise<RevocationStops> {
+  // The timer leaves this person's sessions to this request meanwhile.
+  const running = { userId };
+  sharedRevocationsRunning.add(running);
+  try {
+    return await endSharedSessionsNow(state, userId, reason);
+  } finally {
+    sharedRevocationsRunning.delete(running);
+  }
+}
+
+async function endSharedSessionsNow(
   state: FoundationState,
   userId: string,
   reason: string,
@@ -10574,6 +10597,39 @@ function endGoneSession(state: FoundationState, { id, userId }: RevokedSession):
   }
   takeDownEndedTerminal(id, userId);
   return { ok: true, outcome: "already_gone" };
+}
+
+/** People whose sessions a request is ending at this moment. */
+const sharedRevocationsRunning = new Set<{ userId: string }>();
+
+/** The sessions that disabled people still have while per-user isolation is
+ *  off: those whose stop was not proven, and those of a server that stopped in
+ *  the middle of a disable. The timer for closed tabs ends them, until the
+ *  person is enabled again. With isolation on only the revocation itself, with
+ *  its proof for the whole account, ends such a session. */
+function endsOfDisabledPeople(state: FoundationState): AutomaticEnd[] {
+  if (isOsIsolationEnabled(process.env)) return [];
+  return listSharedSessionsOfDisabledPeople(state.db).map(({ id, userId }) => {
+    const session = { id, userId, reason: "user_disabled", attached: terminals.has(id) };
+    return {
+      id,
+      by: "revocation",
+      wanted: () =>
+        isPersonDisabled(state, userId) &&
+        getTerminalSession(state.db, id)?.status === "active" &&
+        ![...sharedRevocationsRunning].some((running) => running.userId === userId),
+      onEnded: () => {
+        recordRevokedSession(state, session);
+        console.log(`[revocation] Ended terminal ${id} of a disabled person`);
+      },
+      logFailed: (detail, err) =>
+        logFailure("revocation", `could not end ${id} (${detail})`, err),
+    };
+  });
+}
+
+function isPersonDisabled(state: FoundationState, userId: string | null | undefined): boolean {
+  return Boolean(userId && getFoundationUserById(state.db, userId)?.disabled);
 }
 
 /** False when the row could not be written. */
@@ -21870,8 +21926,9 @@ const activeStateOwners = new Set<{ release(): void }>();
 // closed its tab and did not come back). The deadlines are read from the rows,
 // so a session that no terminal is attached to ends as well. When a stop is not
 // proven, the row and its deadline stay and a later run tries again; it also
-// tries the failed ends of the other timers again. Run by a timer of
-// startWebServer; exported so that a test can run it at a chosen time.
+// tries the failed ends of the other timers again, and ends what disabled
+// people still have. Run by a timer of startWebServer; exported so that a test
+// can run it at a chosen time.
 export async function reapScheduledTerminalClosures(
   now: number = Date.now(),
 ): Promise<void> {
@@ -21881,8 +21938,12 @@ export async function reapScheduledTerminalClosures(
     const deadline = getTerminalSession(db, id)?.terminationScheduledAt;
     return Boolean(deadline) && parseSessionTimestamp(deadline!) <= now;
   };
-  const ends: AutomaticEnd[] = [];
+  // A disabled person's session ends as part of taking their access away, also
+  // when its tab was closed before.
+  const ends: AutomaticEnd[] = endsOfDisabledPeople(state);
+  const revoked = new Set(ends.map((end) => end.id));
   for (const id of listSessionIdsDueToClose(db, new Date(now))) {
+    if (revoked.has(id)) continue;
     if (openSocketCount(id) > 0) {
       // Defensive race handling: a restored tab always wins over the timer.
       cancelTerminalSessionTermination(db, id);

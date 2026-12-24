@@ -1613,3 +1613,134 @@ test.skipIf(!TMUX_AVAILABLE)(
   },
   60_000,
 );
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "the session a disable left behind is ended by the timer once tmux answers, with one refused row for all failed tries",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    const id = await openTerminal(h, "ada-sub");
+    await h.set("refuse-stop", true);
+    expect((await setDisabled(h, ada, true)).revocation).toEqual({
+      stopped: false,
+      keptSessions: 1,
+      retry: "automatic",
+    });
+    expect(await h.stopsAsked()).toHaveLength(1);
+    // Not before a minute has passed.
+    await Bun.sleep(1_000);
+    expect(await h.stopsAsked()).toHaveLength(1);
+
+    await h.clockAt(1);
+    await waitFor(async () => (await h.stopsAsked()).length === 2, "the second try");
+    await Bun.sleep(1_000);
+    expect(await h.stopsAsked()).toHaveLength(2);
+    expect(dbStatus(h, id)).toBe("active");
+    expect(revokedRows(h, id)).toEqual([keptAfterDisable("still_running")]);
+
+    await h.set("refuse-stop", false);
+    await h.clockAt(6);
+    await waitFor(() => dbStatus(h, id) === "ended", "the row to end");
+    expect(await tmuxHasSession(h, id)).toBe(false);
+    await waitFor(() => revokedRows(h, id).length === 2, "the row of the end");
+    expect(revokedRows(h, id)).toEqual([
+      keptAfterDisable("still_running"),
+      {
+        ...ENDED_AFTER_DISABLE,
+        data: { attached: false, revocationReason: "user_disabled" },
+      },
+    ]);
+    expect(
+      h.db
+        .query("SELECT count(*) AS n FROM audit_events WHERE action = 'terminal.end' AND resource_id = ?")
+        .get(id),
+    ).toEqual({ n: 0 });
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a disabled person's linked view is ended with the session it shows, by its name, also by a later try",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    const source = await openTerminal(h, "ada-sub");
+    const linked = await h.as("ada-sub", `/api/terminals/${source}/linked-view`, {
+      method: "POST",
+    });
+    expect(linked.status).toBe(200);
+    const view = ((await linked.json()) as { id: string }).id;
+    const closed = await h.as("ada-sub", `/api/terminals/${source}`, { method: "DELETE" });
+    expect(await closed.json()).toEqual({ ok: true, sessionKept: true });
+
+    await h.set("refuse-stop", true);
+    expect((await setDisabled(h, ada, true)).revocation).toEqual({
+      stopped: false,
+      keptSessions: 1,
+      retry: "automatic",
+    });
+    expect(await h.stopsAsked()).toEqual([sessionName(h, source)]);
+    expect(dbStatus(h, view)).toBe("active");
+    expect(await tmuxHasSession(h, source)).toBe(true);
+
+    await h.set("refuse-stop", false);
+    await h.clockAt(1);
+    await waitFor(() => dbStatus(h, view) === "ended", "the view's row to end");
+    expect(await h.stopsAsked()).toEqual([sessionName(h, source), sessionName(h, source)]);
+    expect(await tmuxHasSession(h, source)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "enabling a person again stops the tries, and the kept session opens again",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    const id = await openTerminal(h, "ada-sub");
+    const panePid = await panePidOf(h, id);
+    await h.set("refuse-stop", true);
+    expect((await setDisabled(h, ada, true)).revocation).toMatchObject({ keptSessions: 1 });
+    await h.clockAt(1);
+    await waitFor(async () => (await h.stopsAsked()).length === 2, "the second try");
+
+    // The answer to this request took no access away, so it says nothing.
+    expect(await setDisabled(h, ada, false)).toEqual({ status: 200, revocation: undefined });
+    await h.set("refuse-stop", false);
+    await h.clockAt(60);
+    await Bun.sleep(1_000);
+    expect(await h.stopsAsked()).toHaveLength(2);
+    expect(dbStatus(h, id)).toBe("active");
+    const ws = await attachWs(h, id, await h.signedIn("ada-sub"));
+    await expectShellRoundTrip(ws);
+    expect(await panePidOf(h, id)).toBe(panePid);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a disabled person's session is not attached again when it is asked for, and is ended by the timer",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    await openTerminal(h, OWNER);
+    const id = await sessionWithoutTerminal(h, "ada-lost", ada);
+    await h.set("refuse-stop", true);
+    // As after a server that stopped in the middle of the disable.
+    setUserDisabled(h.db, { userId: ada, disabled: true });
+    const asked = await h.as("ada-sub", `/ws/terminals/${id}`, { method: "POST" });
+    expect(asked.status).toBe(403);
+    expect((await h.as(OWNER, `/ws/terminals/${id}`, { method: "POST" })).status).toBe(403);
+    expect(await attachClientPids(h, id)).toEqual([]);
+    expect(h.output.join("")).not.toContain("Failed to restore");
+    expect(dbStatus(h, id)).toBe("active");
+
+    await waitFor(async () => (await h.stopsAsked()).length === 1, "the timer's first try");
+    expect(await h.stopsAsked()).toEqual([sessionName(h, id)]);
+    await h.set("refuse-stop", false);
+    await h.clockAt(1);
+    await waitFor(() => dbStatus(h, id) === "ended", "the row to end");
+    expect(await tmuxHasSession(h, id)).toBe(false);
+  },
+  60_000,
+);

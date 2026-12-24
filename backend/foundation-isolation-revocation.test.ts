@@ -1867,3 +1867,37 @@ test("isolation off: a session whose end cannot be recorded stays active, and it
     expect(status("term_unwritten")).toBe("ended");
   });
 });
+
+test("isolation off: the timer ends what a disabled person still has, and nothing of a brokered session; isolation on: it ends none of it", async () => {
+  const person = member("timer-sub");
+  const enabled = member("timer-enabled-sub");
+  const plainRow = (id: string, userId: string | null) =>
+    recordTerminalSession(db, {
+      id,
+      actorUserId: userId,
+      cwd: process.env.HOME || "/tmp",
+      status: "active",
+    });
+  plainRow("term_timer_1", person);
+  plainRow("term_timer_enabled", enabled);
+  plainRow("term_timer_nobody", null);
+  recordedRow("term_timer_brokered", person, 61195);
+  // As after a server that stopped in the middle of the disable.
+  setUserDisabled(db, { userId: person, disabled: true });
+  killCalls.length = 0;
+  await withQuickStops(async ({ timerAt }) => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    await timerAt(0);
+    expect(status("term_timer_1")).toBe("active");
+    delete process.env.DECKTERM_OS_ISOLATION;
+    await timerAt(0);
+  });
+  expect(status("term_timer_1")).toBe("ended");
+  expect(revokedRows("term_timer_1")).toEqual([
+    ["allow", "user_disabled", { attached: false, revocationReason: "user_disabled" }],
+  ]);
+  for (const id of ["term_timer_enabled", "term_timer_nobody", "term_timer_brokered"]) {
+    expect([id, status(id), revokedRows(id)]).toEqual([id, "active", []]);
+  }
+  expect(killCalls).toEqual([]);
+});
