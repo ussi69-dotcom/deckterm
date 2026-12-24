@@ -60,7 +60,8 @@ attach client any more and, without per-user isolation, taking a person's access
 6. The session is stopped as section 2 says.
 7. After a proven stop the row is ended, then the open pages are told, and the terminal and its attach client are taken
    down. After anything else the row, the terminal and its pages stay as they were. (When a person's access is taken
-   away, the pages and usually the terminal are gone before step 1; only the row is left to end.)
+   away, the pages and usually the terminal are gone before step 1; only the row is left to end.) The log of a session
+   on the shared server is deleted once the session is proven gone.
 
 While an end runs, the server attaches no terminal to that session again. When the session stopped but its row cannot
 be written, the end fails as "not recorded"; the next one finds the session gone and only writes the row. The agent

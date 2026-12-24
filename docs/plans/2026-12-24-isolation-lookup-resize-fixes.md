@@ -74,8 +74,8 @@ resize was answered as done.
 client on its own terminal, and each request against the helper's check, but not through an installed root helper.
 With two views of one session open under isolation, the other view's attach client keeps its own size. Each resize
 of an isolated terminal is several runs of the root helper, bounded at 5 seconds each. The size set before a
-reconnect's replay is applied to the window first, as before this change; when the window is larger than the
-terminal's recorded size, another open view of the same session can show tmux's fill frame for a moment.
+reconnect's replay follows the order of a live resize. Under isolation another open view keeps its own client size,
+so it can still show tmux's fill frame for a moment.
 
 ## 3. A resize rearranged the panes of a split window
 

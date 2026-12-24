@@ -71,6 +71,10 @@ release candidate.
 - Per-user isolation: a page that waits for a session kept after its person's access was taken away no longer repeats that stop. A stop that DeckTerm started by itself ends nothing when the person has their access back by its turn.
 - In `cloudflare-tunnel` mode a disabled person can no longer use Setup, and the status answer, the settings overview and the doctor show them no folder paths. Everyone else in this mode uses Setup as before.
 - A program that prints a line looking like one of DeckTerm's own messages, for example `{"type":"exit"}`, no longer changes the state of the terminal view: the line is shown as text.
+- The log of a tmux session is deleted as soon as the session has ended, also when its shell exited by itself or when the stop got no answer in time. Before, such a log stayed in the state folder until the next start.
+- A page that reconnects no longer fills another, larger view of the same session with dots for a moment. Under per-user isolation the other view keeps its own size, so it can still happen there.
+- For API users: `POST /api/bootstrap` answers 409 "Bootstrap already complete" in every sign-in mode once the server has its owner. Before, without company sign-in, it answered 200 and changed nothing.
+- Agent badges and one-tap Resume recognise a Codex session started with Codex's `--env` option, and `codex migrate-nfs-db` is no longer taken for the start of an agent.
 
 ## [1.0.0-rc.19] - 2026-12-24
 
