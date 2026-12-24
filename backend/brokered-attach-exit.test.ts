@@ -43,6 +43,7 @@ type SpawnCall = {
   uid: number;
   profileArgs: string[];
   proc: { pid: number; kill: () => void };
+  terminal?: Bun.Terminal;
   onExit?: (proc: unknown, exitCode: number | null, signalCode?: number | null) => void;
   exited: boolean;
   at: number;
@@ -81,6 +82,10 @@ function holdExec(match: ExecHold["match"]): ExecHold {
   execHolds.push(hold);
   return hold;
 }
+// Per session: the screen its own tmux server answers a full capture with.
+const screens = new Map<string, string>();
+// Sessions whose own tmux server refuses to resize the window.
+const resizeRefused = new Set<string>();
 let nextPid = 7000;
 
 mock.module("./services/broker-client", () => ({
@@ -135,16 +140,24 @@ mock.module("./services/broker-client", () => ({
         };
       }
     }
+    if (sub === "capture-pane" && opts.profileArgs.includes("-S")) {
+      return { code: 0, stdout: screens.get(opts.session) ?? "", stderr: "" };
+    }
+    if (sub === "resize-window" && resizeRefused.has(opts.session)) {
+      return { code: 1, stdout: "", stderr: "can't find window" };
+    }
     return { code: 0, stdout: "", stderr: "" };
   },
   brokerSpawn: (opts: {
     uid: number;
     profileArgs: string[];
+    terminal?: Bun.Terminal;
     onExit?: SpawnCall["onExit"];
   }) => {
     const call = {
       uid: opts.uid,
       profileArgs: [...opts.profileArgs],
+      terminal: opts.terminal,
       onExit: opts.onExit,
       exited: false,
       at: Date.now(),
@@ -376,6 +389,8 @@ beforeAll(async () => {
     "sessionLiveness",
     "getSessionInfo",
     "capture",
+    "resize",
+    "resizeAttached",
     "attach",
     "listSessions",
     "sessionExists",
@@ -1008,6 +1023,99 @@ describe("with the web server started", () => {
     } catch {
       // already closed by the reaper
     }
+  }, 15_000);
+
+  async function openSocket(id: string, sub: string) {
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/terminals/${id}`, {
+      headers: {
+        origin: "https://deckterm.example.test",
+        "cf-access-jwt-assertion": await signJwt(sub),
+      },
+    } as never);
+    ws.binaryType = "arraybuffer";
+    const received = { text: "" };
+    ws.addEventListener("message", (event) => {
+      const data = (event as MessageEvent).data as string | ArrayBuffer;
+      received.text += typeof data === "string" ? data : new TextDecoder().decode(data);
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", () => reject(new Error("socket refused")));
+    });
+    return { ws, received };
+  }
+
+  /** Requests to resize or capture one session, in order. */
+  const sizeAndScreen = (id: string, from: number) =>
+    execCalls
+      .slice(from)
+      .filter(
+        (call) =>
+          call.session === sessionName(id) &&
+          (call.profileArgs[0] === "resize-window" ||
+            (call.profileArgs[0] === "capture-pane" && call.profileArgs.includes("-S"))),
+      )
+      .map(({ profileArgs: args }) =>
+        args[0] === "resize-window" ? `window ${args[4]}x${args[6]}` : "capture",
+      );
+
+  test("a socket's resize goes to the person's own tmux server, and one it refuses is logged", async () => {
+    const vera = await openSession("vera", 63020);
+    const { ws } = await openSocket(vera.id, "vera-sub");
+    const client = spyOn(vera.attach.terminal!, "resize");
+    let from = execCalls.length;
+    ws.send(JSON.stringify({ type: "resize", cols: 77, rows: 21 }));
+    expect(await until(() => sizeAndScreen(vera.id, from).includes("window 77x21"))).toBe(true);
+    expect(client.mock.calls).toEqual([[77, 21]]);
+
+    resizeRefused.add(sessionName(vera.id));
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      from = execCalls.length;
+      ws.send(JSON.stringify({ type: "resize", cols: 78, rows: 22 }));
+      const logged = () =>
+        errors.mock.calls.some((call) =>
+          String(call[0]).startsWith(`[terminal] resize failed for ${vera.id}: `),
+        );
+      expect(await until(logged)).toBe(true);
+    } finally {
+      errors.mockRestore();
+      resizeRefused.delete(sessionName(vera.id));
+    }
+    expect(sharedCalls.filter((call) => call.includes(sessionName(vera.id)))).toEqual([]);
+    ws.close();
+  }, 15_000);
+
+  test("a page that reconnects gets the screen of the person's own tmux server, at that window's size, also when the resize is refused", async () => {
+    const wanda = await openSession("wanda", 63021);
+    const name = sessionName(wanda.id);
+    screens.set(name, "from wanda's own server\n");
+    const first = await openSocket(wanda.id, "wanda-sub");
+    first.ws.close();
+    await Bun.sleep(100);
+
+    for (const refused of [false, true]) {
+      const errors = spyOn(console, "error").mockImplementation(() => {});
+      if (refused) resizeRefused.add(name);
+      try {
+        const from = execCalls.length;
+        const again = await openSocket(wanda.id, "wanda-sub");
+        again.ws.send(JSON.stringify({ type: "resume-ready" }));
+        expect(await until(() => again.received.text.includes("replay-complete"))).toBe(true);
+        expect(again.received.text).toContain("from wanda's own server");
+        expect(sizeAndScreen(wanda.id, from)).toEqual(["window 120x30", "capture"]);
+        const logged = errors.mock.calls.filter((call) =>
+          String(call[0]).startsWith(`[terminal] resize failed for ${wanda.id}: `),
+        );
+        expect(logged).toHaveLength(refused ? 1 : 0);
+        again.ws.close();
+        await Bun.sleep(100);
+      } finally {
+        errors.mockRestore();
+        resizeRefused.delete(name);
+      }
+    }
+    expect(sharedCalls.filter((call) => call.includes(name))).toEqual([]);
   }, 15_000);
 
   test("during shutdown an attach client that dies, also one whose probe is still running when shutdown begins, and a retry whose decision is still running, ends nothing and re-attaches nothing", async () => {

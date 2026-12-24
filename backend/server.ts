@@ -410,6 +410,7 @@ import {
 import {
   createLatestWinsRunner,
   syncTmuxSessionClients,
+  TmuxResizeRefusedError,
 } from "./tmux-client-size";
 import {
   buildTmuxSessionName,
@@ -1700,7 +1701,7 @@ async function finalizeReconnectReady(
     if (term.sessionName) {
       try {
         await requestTerminalResize(term, term.cols, term.rows);
-        await sendTmuxPaneCapture(ws, term.sessionName, terminalId, {
+        await sendTmuxPaneCapture(ws, term, terminalId, {
           waitMs: 120,
           reason: "refresh",
         });
@@ -9910,52 +9911,85 @@ function advanceTmuxPipe(term: Terminal, delta: TmuxPipeDelta): void {
   }
 }
 
+// The tmux backend that holds this terminal's session: the one that created it
+// (a person's own tmux server), else the shared server. Asked anywhere else, tmux
+// does not know the session.
+function tmuxBackendOf(
+  term: Terminal,
+): BrokeredTmuxBackend | TmuxTerminalBackend | null {
+  return (
+    (term.backend as BrokeredTmuxBackend | undefined) ?? tmuxTerminalBackend
+  );
+}
+
+// Before a replay: the window at the size the terminal has. A size tmux
+// refuses is logged and the replay goes on, at the size the window kept.
 async function syncTmuxSessionSize(
-  sessionName: string,
-  cols: number,
-  rows: number,
+  term: Terminal,
   options: { waitForClient?: boolean } = {},
 ): Promise<void> {
-  if (!tmuxTerminalBackend) return;
-  await tmuxTerminalBackend.resize(sessionName, cols, rows, options);
+  const backend = tmuxBackendOf(term);
+  if (!backend || !term.sessionName) return;
+  try {
+    await backend.resize(term.sessionName, term.cols, term.rows, options);
+  } catch (err) {
+    if (!(err instanceof TmuxResizeRefusedError)) throw err;
+    logFailure("terminal", `resize failed for ${term.id}`, err);
+  }
 }
 
 // One resize at a time per terminal, the last requested size wins (bug R1).
 // Unserialized resizes interleaved their tmux steps (resize-window of one,
 // resize-pane of another), and resizing the PTY before the tmux window let
 // tmux paint '│···' fill frames that wrapped into the browser's scrollback.
-const terminalResizeRunners = new WeakMap<
-  Terminal,
-  (size: { cols: number; rows: number }) => Promise<void>
->();
+type TerminalResizeRunner = {
+  run: (size: { cols: number; rows: number }) => Promise<void>;
+  /** Whether the last size applied was taken. */
+  taken: boolean;
+};
+const terminalResizeRunners = new WeakMap<Terminal, TerminalResizeRunner>();
 
-function requestTerminalResize(
+/** Resolves false when the terminal did not take the size (logged here). */
+async function requestTerminalResize(
   term: Terminal,
   cols: number,
   rows: number,
-): Promise<void> {
-  let run = terminalResizeRunners.get(term);
-  if (!run) {
-    run = createLatestWinsRunner(
-      async (size: { cols: number; rows: number }) => {
-        // A detached handle must not resize the session for its successor.
-        if (terminals.get(term.id) !== term) return;
-        if (TMUX_BACKEND && term.sessionName && tmuxTerminalBackend) {
-          await tmuxTerminalBackend.resizeAttached(
-            term.sessionName,
-            size.cols,
-            size.rows,
-            () => term.terminal.resize(size.cols, size.rows),
-          );
-          return;
-        }
-        term.terminal.resize(size.cols, size.rows);
-      },
-      (err) => logFailure("terminal", `resize failed for ${term.id}`, err),
-    );
-    terminalResizeRunners.set(term, run);
+): Promise<boolean> {
+  let runner = terminalResizeRunners.get(term);
+  if (!runner) {
+    const created: TerminalResizeRunner = {
+      taken: true,
+      run: createLatestWinsRunner(
+        async (size: { cols: number; rows: number }) => {
+          // A detached handle must not resize the session for its successor.
+          if (terminals.get(term.id) !== term) {
+            created.taken = false;
+            return;
+          }
+          const backend = tmuxBackendOf(term);
+          if (TMUX_BACKEND && term.sessionName && backend) {
+            await backend.resizeAttached(
+              term.sessionName,
+              size.cols,
+              size.rows,
+              () => term.terminal.resize(size.cols, size.rows),
+            );
+          } else {
+            term.terminal.resize(size.cols, size.rows);
+          }
+          created.taken = true;
+        },
+        (err) => {
+          created.taken = false;
+          logFailure("terminal", `resize failed for ${term.id}`, err);
+        },
+      ),
+    };
+    runner = created;
+    terminalResizeRunners.set(term, runner);
   }
-  return run({ cols, rows });
+  await runner.run({ cols, rows });
+  return runner.taken;
 }
 
 // Scroll control (slice M0): one ordered scroll queue per tmux-backed
@@ -10043,7 +10077,7 @@ async function scrollTmuxSessionHistory(
 
 async function sendTmuxPaneCapture(
   ws: ServerWebSocket<WsData>,
-  sessionName: string,
+  term: Terminal,
   terminalId: string,
   {
     clearFirst = true,
@@ -10058,9 +10092,12 @@ async function sendTmuxPaneCapture(
   if (waitMs > 0) {
     await sleep(waitMs);
   }
-  if (ws.readyState !== 1) return false;
+  if (ws.readyState !== 1 || !term.sessionName) return false;
 
-  const output = await captureTmuxPane(sessionName);
+  const output = await captureTmuxPane(
+    term.sessionName,
+    term.backend as BrokeredTmuxBackend | undefined,
+  );
   if (!output || ws.readyState !== 1) return false;
 
   ws.send(
@@ -10144,12 +10181,12 @@ async function completeTmuxReconnectReplay(
     }
 
     if (term.sessionName) {
-      await syncTmuxSessionSize(term.sessionName, term.cols, term.rows, {
+      await syncTmuxSessionSize(term, {
         waitForClient: reason === "client-ready",
       });
       const replayed = await sendTmuxPaneCapture(
         ws,
-        term.sessionName,
+        term,
         terminalId,
         {
           waitMs: reason === "client-ready" ? 80 : 120,
@@ -15265,13 +15302,24 @@ export function createWebApp(
 
     rateLimitState.record(ownerId);
 
-    const tmuxInfo = await getTmuxSessionInfo(sourceTerm.sessionName).catch(
-      () => null,
-    );
+    // Asked of the tmux server that holds the source's session. What a
+    // person's own server answers is that person's claim: its size counts only
+    // when it named a pane, held to the limits of any size, and the view keeps
+    // the folder the server checked for the source.
+    const ownBackend = sourceTerm.backend as BrokeredTmuxBackend | undefined;
+    const tmuxInfo = await getTmuxSessionInfo(
+      sourceTerm.sessionName,
+      ownBackend,
+    ).catch(() => null);
+    const viewSize = ownBackend
+      ? tmuxInfo && tmuxInfo.panePid > 0
+        ? normalizeTerminalSize(tmuxInfo.cols, tmuxInfo.rows)
+        : null
+      : tmuxInfo;
     const terminal = await createManagedTerminal({
-      cwd: tmuxInfo?.cwd || sourceTerm.cwd,
-      cols: tmuxInfo?.cols || sourceTerm.cols,
-      rows: tmuxInfo?.rows || sourceTerm.rows,
+      cwd: (!ownBackend && tmuxInfo?.cwd) || sourceTerm.cwd,
+      cols: viewSize?.cols || sourceTerm.cols,
+      rows: viewSize?.rows || sourceTerm.rows,
       ownerId,
       ownerEmail,
       sessionName: sourceTerm.sessionName,
@@ -16256,7 +16304,15 @@ export function createWebApp(
     term.rows = rows;
 
     // Resize the PTY (SIGWINCH) and the tmux window, serialized per terminal.
-    await requestTerminalResize(term, cols, rows);
+    if (!(await requestTerminalResize(term, cols, rows))) {
+      return c.json(
+        {
+          error: "Resize failed",
+          message: "The terminal did not take the new size.",
+        },
+        502,
+      );
+    }
     debug(`Terminal ${id} resized to ${cols}x${rows}`);
 
     return c.json({ ok: true, cols, rows });

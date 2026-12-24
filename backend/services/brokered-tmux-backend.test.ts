@@ -925,6 +925,162 @@ test("getSessionInfo never invents a folder", async () => {
   expect(calls).toHaveLength(0);
 });
 
+const CLIENTS_FORMAT = "#{client_tty}\t#{client_width}\t#{client_height}\t#{session_name}";
+
+/** A backend whose own tmux server has S1 at `from`; every request and the
+ *  attach client's resize are recorded in the order they happen. */
+function resizable(
+  from: { cols: number; rows: number },
+  {
+    protocol = 3,
+    clients = () => "",
+    windowCode = 0,
+  }: { protocol?: number; clients?: () => string; windowCode?: number } = {},
+) {
+  const { b } = backendWith(protocol);
+  const steps: string[][] = scriptedControl(b, (args) => {
+    if (args[4] === INFO_FORMAT) {
+      return { code: 0, stdout: `${from.cols}\t${from.rows}\t777\t/home/alice\n`, stderr: "" };
+    }
+    if (args[0] === "list-clients") return { code: 0, stdout: clients(), stderr: "" };
+    if (args[0] === "resize-window") return { code: windowCode, stdout: "", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  });
+  return {
+    steps,
+    resize: (cols: number, rows: number) =>
+      b.resizeAttached(S1, cols, rows, () => {
+        steps.push(["client", String(cols), String(rows)]);
+      }),
+  };
+}
+const askSize = ["display-message", "-t", S1, "-p", INFO_FORMAT];
+const askClients = ["list-clients", "-F", CLIENTS_FORMAT, "-t", S1];
+const windowTo = (cols: number, rows: number) => [
+  ["resize-window", "-t", S1, "-x", String(cols), "-y", String(rows)],
+  ["resize-pane", "-t", S1, "-x", String(cols), "-y", String(rows)],
+];
+
+test("resizeAttached grows the window before the attach client, and only where it grows", async () => {
+  const grown = resizable({ cols: 80, rows: 24 });
+  await grown.resize(120, 40);
+  expect(grown.steps).toEqual([
+    askSize,
+    ...windowTo(120, 40),
+    ["client", "120", "40"],
+    askClients,
+    ...windowTo(120, 40),
+  ]);
+  const mixed = resizable({ cols: 80, rows: 40 });
+  await mixed.resize(120, 24);
+  expect(mixed.steps).toEqual([
+    askSize,
+    ...windowTo(120, 40),
+    ["client", "120", "24"],
+    askClients,
+    ...windowTo(120, 24),
+  ]);
+});
+
+test("resizeAttached shrinks the attach client before the window and waits until tmux has taken its size", async () => {
+  let asked = 0;
+  const shrunk = resizable(
+    { cols: 120, rows: 40 },
+    { clients: () => `/dev/pts/7\t${++asked === 1 ? "120\t40" : "80\t24"}\t${S1}\n` },
+  );
+  await shrunk.resize(80, 24);
+  expect(shrunk.steps).toEqual([
+    askSize,
+    ["client", "80", "24"],
+    askClients,
+    askClients,
+    ...windowTo(80, 24),
+  ]);
+});
+
+test("resizeAttached does not wait for long for a client that never takes the size", async () => {
+  const stuck = resizable(
+    { cols: 120, rows: 40 },
+    { clients: () => `/dev/pts/7\t120\t40\t${S1}\n` },
+  );
+  const started = Date.now();
+  await stuck.resize(80, 24);
+  expect(Date.now() - started).toBeLessThan(2000);
+  expect(stuck.steps.slice(-2)).toEqual(windowTo(80, 24));
+});
+
+test("resizeAttached with a broker before protocol 3 resizes without asking for the window's size", async () => {
+  const old = resizable({ cols: 80, rows: 24 }, { protocol: 2 });
+  await old.resize(120, 40);
+  expect(old.steps).toEqual([["client", "120", "40"], askClients, ...windowTo(120, 40)]);
+});
+
+test("a resize the broker or tmux refuses is an error, for a create or an attach it is not", async () => {
+  const refused = resizable({ cols: 80, rows: 24 }, { windowCode: 71 });
+  await expect(refused.resize(120, 40)).rejects.toThrow("exit code 71");
+  // The attach client still got its size, and the pane was not asked for.
+  expect(refused.steps).toContainEqual(["client", "120", "40"]);
+  expect(refused.steps.filter((args) => args[0] === "resize-pane")).toEqual([]);
+
+  execResult = { code: 1, stdout: "", stderr: "can't find window" };
+  const { b } = backendWith(3);
+  await expect(b.resize(S1, 80, 24)).rejects.toThrow("exit code 1");
+  await b.attach(S1, { cwd: "/home/alice", cols: 80, rows: 24, terminal: {} as Bun.Terminal });
+  expect(calls.filter((c) => c.fn === "brokerSpawn")).toHaveLength(1);
+});
+
+test.skipIf(!Bun.which("tmux"))("resizeAttached moves a real tmux window that was resized by command before", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dk-brs-"));
+  const env = { PATH: process.env.PATH!, HOME: dir, TERM: "xterm-256color", LANG: "C.UTF-8" };
+  const argv = (args: string[]) => ["tmux", "-f", "/dev/null", "-S", join(dir, "t.sock"), ...args];
+  const run = async (args: string[]) => {
+    const proc = Bun.spawn(argv(args), { env, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { code, stdout, stderr };
+  };
+  const { b } = backendWith(3);
+  (b as any).control = async (_session: string, args: string[]) => run(args);
+  const terminal = new Bun.Terminal({ cols: 120, rows: 30, data() {} });
+  try {
+    expect((await run(["new-session", "-d", "-s", S1, "-x", "120", "-y", "30", "/bin/sh"])).code).toBe(0);
+    await run(["set-option", "-t", S1, "status", "off"]);
+    await b.resize(S1, 120, 30);
+    // As the root helper starts it: with the PTY as its controlling terminal,
+    // so the kernel tells the client about each new size.
+    const client = Bun.spawn(["setsid", "--ctty", "--wait", ...argv(["attach-session", "-t", S1])], {
+      env,
+      terminal,
+    });
+    const sizes = async () =>
+      (
+        await run(["list-clients", "-F", "#{window_width}x#{window_height} #{client_width}x#{client_height}"])
+      ).stdout.trim();
+    for (let i = 0; i < 100 && (await sizes()) === ""; i++) await Bun.sleep(50);
+    expect(await sizes()).toBe("120x30 120x30");
+
+    // The client alone does not move the window.
+    terminal.resize(150, 40);
+    for (let i = 0; i < 100 && !(await sizes()).endsWith("150x40"); i++) await Bun.sleep(50);
+    expect(await sizes()).toBe("120x30 150x40");
+
+    for (const [cols, rows] of [[150, 40], [70, 20], [90, 15]] as const) {
+      await b.resizeAttached(S1, cols, rows, () => terminal.resize(cols, rows));
+      expect(await sizes()).toBe(`${cols}x${rows} ${cols}x${rows}`);
+    }
+    await run(["send-keys", "-t", S1, "exit", "Enter"]);
+    await client.exited;
+  } finally {
+    // Ends the session, and with it this test's tmux server, also on a failure.
+    await run(["send-keys", "-t", S1, "exit", "Enter"]);
+    terminal.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test("the cache hands every backend the protocol the start-up handshake read", async () => {
   let protocol: number | null = 2;
   const cache = new BrokeredTmuxBackendCache({

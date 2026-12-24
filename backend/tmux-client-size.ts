@@ -160,6 +160,45 @@ export function planTmuxResize(
   return { growFirst: grows ? { cols, rows } : null, final };
 }
 
+/** tmux did not take a window's new size: the session is not there, or the
+ *  request was refused or ran out of time before tmux saw it. */
+export class TmuxResizeRefusedError extends Error {
+  constructor(exitCode: number | null) {
+    super(`tmux did not resize the window (exit code ${exitCode})`);
+    this.name = "TmuxResizeRefusedError";
+  }
+}
+
+/** What resizeTmuxInOrder needs of the tmux server that holds the session. */
+export type TmuxResizeSteps = {
+  /** The window's size now; null when it cannot be read. */
+  readWindowSize(): Promise<TmuxSize | null>;
+  /** Sizes the window and answers the exit code (0: tmux took the size). */
+  resizeWindow(size: TmuxSize): Promise<number | null>;
+  /** Sizes the attach client's PTY. */
+  resizeClient(): void;
+  /** Settles once tmux knows the client's new size, or after a short wait. */
+  waitForClient(): Promise<void>;
+};
+
+/**
+ * Resizes a session's window together with its live attach client in the order
+ * of planTmuxResize. A refused grow step is not the end: the client still gets
+ * its size and the last step decides. When that one is refused the window kept
+ * its old size, and this throws TmuxResizeRefusedError.
+ */
+export async function resizeTmuxInOrder(
+  steps: TmuxResizeSteps,
+  next: TmuxSize,
+): Promise<void> {
+  const plan = planTmuxResize(await steps.readWindowSize(), next);
+  if (plan.growFirst) await steps.resizeWindow(plan.growFirst);
+  steps.resizeClient();
+  await steps.waitForClient();
+  const code = await steps.resizeWindow(plan.final);
+  if (code !== 0) throw new TmuxResizeRefusedError(code);
+}
+
 export function parseTmuxWindowSize(output: string): TmuxSize | null {
   const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(output || "");
   if (!match) return null;
@@ -169,9 +208,13 @@ export function parseTmuxWindowSize(output: string): TmuxSize | null {
   return { cols, rows };
 }
 
-// `list-clients -F "#{client_tty}\t#{client_width}\t#{client_height}\t#{session_name}"`
-// output: true when every client of the session reports cols x rows (and when
-// the session has no client, since there is nothing to wait for).
+/** The list-clients format tmuxClientsHaveSize reads. */
+export const TMUX_CLIENT_SIZES_FORMAT =
+  "#{client_tty}\t#{client_width}\t#{client_height}\t#{session_name}";
+
+// `list-clients -F TMUX_CLIENT_SIZES_FORMAT` output: true when every client of
+// the session reports cols x rows (and when the session has no client, since
+// there is nothing to wait for).
 export function tmuxClientsHaveSize(
   output: string,
   sessionName: string,

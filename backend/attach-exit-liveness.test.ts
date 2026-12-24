@@ -554,6 +554,53 @@ test.skipIf(!TMUX_AVAILABLE)(
 );
 
 test.skipIf(!TMUX_AVAILABLE)(
+  "a resize moves the window and the attach client of the shared tmux server; one it refuses is answered and logged as a failure",
+  async () => {
+    const h = await startHarness();
+    const id = await createTerminal(h);
+    const name = sessionName(h, id);
+    const resize = (cols: number, rows: number) =>
+      fetch(`http://127.0.0.1:${h.port}/api/terminals/${id}/resize`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cols, rows }),
+      });
+    const sizes = async () =>
+      (
+        await tmux(h, [
+          "list-clients",
+          "-F",
+          "#{window_width}x#{window_height} #{client_width}x#{client_height}",
+        ])
+      ).out;
+    for (const [cols, rows] of [[140, 45], [70, 20]] as const) {
+      const res = await resize(cols, rows);
+      expect(res.status).toBe(200);
+      expect((await res.json()) as unknown).toEqual({ ok: true, cols, rows });
+      expect(await sizes()).toBe(`${cols}x${rows} ${cols}x${rows}`);
+    }
+    const { ws } = await attachWs(h, id);
+    ws.send(JSON.stringify({ type: "resize", cols: 91, rows: 31 }));
+    await waitFor(async () => (await sizes()) === "91x31 91x31", "the socket's resize");
+    ws.close();
+
+    // The session under another name: tmux has none by the terminal's own.
+    expect((await tmux(h, ["rename-session", "-t", `=${name}`, "elsewhere"])).code).toBe(0);
+    const refused = await resize(100, 30);
+    expect(refused.status).toBe(502);
+    expect(((await refused.json()) as { ok?: boolean }).ok).toBeUndefined();
+    await waitFor(
+      () => h.output.join("").includes(`[terminal] resize failed for ${id}: `),
+      "the failure's log line",
+    );
+    expect((await tmux(h, ["rename-session", "-t", "=elsewhere", name])).code).toBe(0);
+    expect((await resize(100, 30)).status).toBe(200);
+    expect(await sizes()).toBe("100x30 100x30");
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
   "a linked view cannot be re-attached by id, so its attach exit still ends only the view",
   async () => {
     const h = await startHarness();
