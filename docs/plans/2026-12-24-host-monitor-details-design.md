@@ -49,7 +49,7 @@ the Monitor, in whatever way, removes the Monitor's parameters. All other parame
 
 **When it is read.** Once the page has started, and when the browser goes back or forward. A value that is not in the
 table counts as left out: an unknown tab is Overview, and a card that the first summary does not have gives way to all
-cards. On a phone a `session` parameter wins, as the Monitor's sheet would cover the terminal: the Monitor stays closed,
+cards; the page then replaces the entry, so that the address says what is shown. On a phone a `session` parameter wins, as the Monitor's sheet would cover the terminal: the Monitor stays closed,
 its parameters go. On a desktop both are followed. Going back never opens a closed Monitor; older entries lose its
 parameters.
 
@@ -144,7 +144,8 @@ this order; one with nothing to say gives its reason in one line:
 4. **Against the reference.** The run's value, the reference by name, the middle and the range of its runs, how far this
    run is from that middle, and whether it lies above, below or within. The figure is the one chosen under Measuring.
    The sentence names the range ("among the runs of the last 24 h"): another one can have another reference. A run that
-   is not compared says why, for instance that it does not count or lies outside the range.
+   is not compared says why, for instance that it does not count or lies outside the range. When the server left runs
+   out of its answer, every sentence here speaks of "the runs that were answered" and never of the whole range.
 5. **What its cards did.** Busy share, power, energy, the hottest, how much of the run was read, the most memory, the
    tokens. The heading is "Its cards", because the figures are the whole cards', whoever else held them. Where the
    steady part was shared with another run, that stands beside it: "shared a card". A recorded-only run has none.
@@ -234,9 +235,14 @@ for each the mean and the highest value. When less than 90 % of the time was rea
 - A reference chosen on the page is lost with a reload, and so are open lists, the scroll place and the pressed row.
 - A run known from its record alone is not found any more once the record is removed. A seen run that is no longer kept,
   but whose record is, is listed from the record with another reference.
-- After a detail was left by another tab, the browser's Back shows the tab it was opened from. With no detail open, Back
+- After a detail was left by another tab, the browser's Back shows the tab it was opened from. After it was left by the
+  line on top or by a link to the tab it was opened from, the next Back changes nothing that is seen: the entry of the
+  detail was replaced by a copy of the one before. With no detail open, Back
   leaves the page, as before. A window that becomes too narrow closes the Monitor, as before (`web/app.js`:15823).
 - An older server sends no `ref`: its rows lead where they lead today.
+- A server that starts while it is paused has not read the run records yet, and a pause stops that reading too. Until
+  someone resumes it, the request for one run is answered 503 and a run outside the chosen range cannot be opened; the
+  runs of the range are shown from their list as always.
 
 ## Tests
 
