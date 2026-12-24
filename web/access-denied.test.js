@@ -1017,6 +1017,64 @@ test("the server's own sentence is kept; the copy is used when the answer has on
   expect(perm.text).toContain("not allowed");
 });
 
+// The end of a session (DELETE /api/terminals/:id) that the server could not
+// prove, or could not record.
+const SESSION_STOP_FAILED =
+  "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.";
+
+test("session_stop_failed: the session may still be running, and a later try can end it", () => {
+  // The copy equals the server's constant.
+  expect(readFileSync(join(BACKEND, "server.ts"), "utf8")).toContain(JSON.stringify(SESSION_STOP_FAILED));
+  // Without a detail, with each detail that has no sentence of its own, and
+  // with one this page does not know.
+  for (const detail of [undefined, "no_answer", "still_running", "unknown", "process_remains", "toString", 7]) {
+    const out = describeAccessDenied({ error: "Session not ended", reason: "session_stop_failed", detail }, { status: 503 });
+    expect({ detail, ...out }).toEqual({
+      detail,
+      text: SESSION_STOP_FAILED,
+      showSetupCta: false,
+      action: "retry",
+      code: "session_stop_failed",
+    });
+  }
+});
+
+test("session_stop_failed, revocation_unproven: disabling the person again repeats the stop, a retry does not", () => {
+  const out = describeAccessDenied(
+    { error: "Session not ended", reason: "session_stop_failed", message: SESSION_STOP_FAILED, detail: "revocation_unproven" },
+    { status: 503 },
+  );
+  expect(out).toEqual({
+    text: "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Disable the person again to repeat that stop; ending this one session cannot prove it.",
+    showSetupCta: false,
+    action: null,
+    code: "session_stop_failed",
+  });
+});
+
+test("session_stop_failed, account_unavailable: the link to the account has to come back first", () => {
+  const out = describeAccessDenied(
+    { error: "Session not ended", reason: "session_stop_failed", message: SESSION_STOP_FAILED, detail: "account_unavailable" },
+    { status: 503 },
+  );
+  expect(out).toEqual({
+    text: "This session could not be ended: it runs as a Unix account that is not this person's linked account now, so DeckTerm has nobody to act as. Give the person back the link to that account and end it again, or stop its programs on the server.",
+    showSetupCta: false,
+    action: null,
+    code: "session_stop_failed",
+  });
+});
+
+test("end_not_recorded: the server's own sentence wins, the module's is used without one", () => {
+  const own = "The session was stopped, but that could not be recorded. Try again.";
+  const bare = describeAccessDenied({ reason: "end_not_recorded" }, { status: 503 });
+  expect(bare).toEqual({ text: own, showSetupCta: false, action: "retry", code: "end_not_recorded" });
+  const other = "The session was closed, but its end could not be written down. End it once more.";
+  expect(
+    describeAccessDenied({ error: "Session end not recorded", reason: "end_not_recorded", message: other }, { status: 503 }).text,
+  ).toBe(other);
+});
+
 test("a folder the person was not given, answered as no matching root under isolation, is the folder sentence", () => {
   const out = describeAccessDenied({
     error: "Forbidden path",

@@ -394,6 +394,25 @@ const OTHER_REFUSALS = Object.freeze({
     text: "The saved agent data for this session is not valid",
     serverFirst: true,
   },
+  // The end of a session. `byDetail`: the answer's `detail` names a cause
+  // that another try alone cannot clear, so it has a sentence of its own.
+  session_stop_failed: {
+    text: "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.",
+    action: "retry",
+    byDetail: {
+      revocation_unproven: {
+        text: "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Disable the person again to repeat that stop; ending this one session cannot prove it.",
+      },
+      account_unavailable: {
+        text: "This session could not be ended: it runs as a Unix account that is not this person's linked account now, so DeckTerm has nobody to act as. Give the person back the link to that account and end it again, or stop its programs on the server.",
+      },
+    },
+  },
+  end_not_recorded: {
+    text: "The session was stopped, but that could not be recorded. Try again.",
+    serverFirst: true,
+    action: "retry",
+  },
   resume_in_progress: {
     text: "This session is already being resumed",
     serverFirst: true,
@@ -472,6 +491,13 @@ function describeOtherRefusal(payload) {
   let entry = OTHER_REFUSALS[reason];
   if (entry.same) {
     return describeAccessDenied({ ...payload, reason: entry.same });
+  }
+  if (
+    entry.byDetail &&
+    typeof payload.detail === "string" &&
+    Object.hasOwn(entry.byDetail, payload.detail)
+  ) {
+    entry = entry.byDetail[payload.detail];
   }
   let text = entry.text;
   if (entry.serverFirst) {
