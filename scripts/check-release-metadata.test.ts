@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { checkReleaseMetadata } from "./check-release-metadata";
@@ -54,6 +54,31 @@ test("a missing or malformed version is reported, one line each", () => {
   expect(checkReleaseMetadata("{ not json", changelog("## [Unreleased]"))).toEqual([
     "package.json is not valid JSON",
   ]);
+});
+
+// A checkout's release id is a version, a dash and the commit's hex digits, and
+// the upgrade never orders such an id. A published version of that form would
+// not be ordered either, so no release may carry one.
+
+const checkoutForm = (version: string) =>
+  'package.json version "' + version + '" has the form of a git checkout\'s release id: ' +
+  "a version that ends in a dash and 7 to 40 hex digits is kept for installs made from a checkout, which an upgrade never orders as older or newer";
+
+test("a version that has the form of a checkout's release id is refused with the reason, with and without a tag", () => {
+  for (const version of ["2.0.0-20261224", "1.0.0-rc.1-deadbeef", "1.0.0-0123456789ab"]) {
+    const text = changelog("## [Unreleased]", "## [" + version + "] - 2026-12-24");
+    expect(checkReleaseMetadata(pkg(version), text)).toEqual([checkoutForm(version)]);
+    expect(checkReleaseMetadata(pkg(version), text, { tag: "v" + version })).toEqual([checkoutForm(version)]);
+  }
+});
+
+test("versions in use, and the version of this repository, do not have that form and pass", () => {
+  const own = JSON.parse(readFileSync(resolve(import.meta.dir, "..", "package.json"), "utf8")).version as string;
+  for (const version of ["1.0.0", "1.0.0-rc.19", "1.0.0-rc.20", "1.0.0-beta.2", own]) {
+    const text = changelog("## [Unreleased]", "## [" + version + "] - 2026-12-24");
+    expect(checkReleaseMetadata(pkg(version), text)).toEqual([]);
+    expect(checkReleaseMetadata(pkg(version), text, { tag: "v" + version })).toEqual([]);
+  }
 });
 
 test("the command exits 1 with one line per problem, and 0 when all is well", async () => {
