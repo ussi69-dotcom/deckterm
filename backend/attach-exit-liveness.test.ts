@@ -1263,8 +1263,12 @@ const OWNER = "owner-sub";
 
 type PeopleHarness = Harness & {
   /** What each stand-in switch does: "silent" (no answer to a stop or a
-   *  question), "hang-stop" (a stop waits), "refuse-stop" (a stop fails). */
-  set: (name: "silent" | "hang-stop" | "refuse-stop", on: boolean) => Promise<void>;
+   *  question), "hang-stop" (a stop waits), "refuse-stop" (a stop fails),
+   *  "hang-start" (a new session waits). */
+  set: (
+    name: "silent" | "hang-stop" | "refuse-stop" | "hang-start",
+    on: boolean,
+  ) => Promise<void>;
   /** Moves the clock that paces the tries to this minute. */
   clockAt: (minute: number) => Promise<void>;
   /** The session names the server asked tmux to end, in order. */
@@ -1298,6 +1302,7 @@ async function startPeopleHarness({ stopMs = 400 } = {}): Promise<PeopleHarness>
       '    while [ -e "$control/silent" ]; do sleep 0.05; done;;',
       "esac",
       'case " $* " in',
+      '  *" new-session "*) while [ -e "$control/hang-start" ]; do sleep 0.05; done;;',
       '  *" kill-session "*)',
       '    while [ -e "$control/hang-stop" ]; do sleep 0.05; done',
       '    if [ -e "$control/refuse-stop" ]; then echo "not now" >&2; exit 1; fi;;',
@@ -1737,6 +1742,55 @@ test.skipIf(!TMUX_AVAILABLE)(
 
     await waitFor(async () => (await h.stopsAsked()).length === 1, "the timer's first try");
     expect(await h.stopsAsked()).toEqual([sessionName(h, id)]);
+    await h.set("refuse-stop", false);
+    await h.clockAt(1);
+    await waitFor(() => dbStatus(h, id) === "ended", "the row to end");
+    expect(await tmuxHasSession(h, id)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a terminal of a person who was disabled while it started is recorded as ended only once its session is proven stopped",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    await h.set("refuse-stop", true);
+    await h.set("hang-start", true);
+    const created = h.as("ada-sub", "/api/terminals", {
+      method: "POST",
+      body: JSON.stringify({ cols: 80, rows: 24, cwd: h.workRoot }),
+    });
+    await waitFor(
+      async () =>
+        (await readFile(join(h.root, "c", "calls"), "utf8").catch(() => "")).includes("new-session"),
+      "the new session to be asked for",
+    );
+    // Nothing of theirs is recorded yet.
+    expect((await setDisabled(h, ada, true)).revocation).toEqual({
+      stopped: true,
+      keptSessions: 0,
+      retry: "automatic",
+    });
+    await h.set("hang-start", false);
+    const refused = await created;
+    expect([refused.status, ((await refused.json()) as { reason: string }).reason]).toEqual([
+      403,
+      "user_disabled_postcheck",
+    ]);
+    const { id } = h.db
+      .query("SELECT id FROM terminal_sessions WHERE actor_user_id = ?")
+      .get(ada) as { id: string };
+    expect([dbStatus(h, id), await tmuxHasSession(h, id)]).toEqual(["active", true]);
+    expect(await attachClientPids(h, id)).toEqual([]);
+    expect(revokedRows(h, id)).toEqual([
+      {
+        decision: "deny",
+        reason: "session_stop_failed",
+        data: { detail: "still_running", revocationReason: "user_disabled_postcheck" },
+      },
+    ]);
+
     await h.set("refuse-stop", false);
     await h.clockAt(1);
     await waitFor(() => dbStatus(h, id) === "ended", "the row to end");

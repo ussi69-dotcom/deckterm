@@ -26,7 +26,6 @@ const FAILURE_MESSAGES: ReadonlyArray<[tag: string, text: string]> = [
   ["revocation", "killTmuxSessionIfLast failed for ${term.id}"],
   ["revocation", "proc.kill failed for ${term.id}"],
   ["revocation", "terminal.close failed for ${term.id}"],
-  ["revocation", "audit write failed for ${term.id}"],
   ["revocation", "audit write failed for ${terminalId}"],
   ["revocation", "binding lookup failed for ${terminalId}"],
   ["revocation", "recorded session lookup failed for ${userId}"],

@@ -9942,18 +9942,8 @@ const VIEW_END_NOT_RECORDED_SENTENCE =
 // -----------------------------------------------------------------------
 
 /**
- * Fix 4 (invariant §9.7): runs the canonical single-terminal kill sequence
- * (the same steps as `DELETE /api/terminals/:id` above) with EACH step in
- * its own try/catch. A failing step (e.g. a process that already exited, or
- * an already-closed socket) must never skip the steps after it — every
- * subsequent cleanup step still runs regardless of an earlier failure, and
- * the audit write failing must not abort the kill steps that already ran.
- * Shared by `killOwnedTerminalsFor`'s sweep loop and the post-registration
- * single-terminal kill on a disable race (Fix 2, POST /api/terminals).
- */
-/**
  * Isolation plan slice I8 (round 2): ids of terminals whose row a revocation
- * keeps until its broker stop is proven (killSingleTerminal with keepRow).
+ * keeps until its broker stop is proven (killSingleTerminal).
  * The attach client that revocation kills then exits; that exit must not end
  * the row (finalizeTerminalExit skips only the row write for these ids). An
  * id leaves the set when its row's owner ends the row
@@ -9971,22 +9961,15 @@ const rowsKeptForRevocation = new Set<string>();
 let terminalHandleGenerations = 0;
 const latestHandleGeneration = new Map<string, number>();
 
-async function killSingleTerminal(
-  state: FoundationState,
-  term: Terminal,
-  reason: string,
-  // Hardening H1-3: leave the session row (and its revoked audit row) to the
-  // caller, which ends it only after the broker stop is proven.
-  opts: { keepRow?: boolean } = {},
-): Promise<void> {
-  if (opts.keepRow) rowsKeptForRevocation.add(term.id);
-  if (!opts.keepRow) {
-    try {
-      markTerminalSessionEnded(state.db, term.id);
-    } catch (err) {
-      logFailure("revocation", `markTerminalSessionEnded failed for ${term.id}`, err);
-    }
-  }
+/**
+ * Under per-user isolation: takes one terminal of a person whose access ends
+ * down, and asks the person's tmux server once to stop its session. That
+ * answer proves nothing (the person controls that server), so the row stays
+ * active: whoever proves the stop of the person's unit or server ends it, with
+ * its `terminal.revoked` row. Without isolation see takeAwayTerminal.
+ */
+async function killSingleTerminal(term: Terminal, reason: string): Promise<void> {
+  rowsKeptForRevocation.add(term.id);
   closeSocketsOfRevoked(term, reason);
   removeRevoked(term);
   try {
@@ -9995,19 +9978,6 @@ async function killSingleTerminal(
     logFailure("revocation", `killTmuxSessionIfLast failed for ${term.id}`, err);
   }
   closeClientOfRevoked(term);
-  if (opts.keepRow) return;
-  try {
-    writeAuditEvent(state.db, {
-      actorUserId: term.ownerId,
-      action: "terminal.revoked",
-      resourceType: "terminal",
-      resourceId: term.id,
-      decision: "allow",
-      reason,
-    });
-  } catch (err) {
-    logFailure("revocation", `audit write failed for ${term.id}`, err);
-  }
 }
 
 // The steps that take a terminal down. One that fails (a process that has
@@ -10103,34 +10073,19 @@ async function endRefusedTmuxRowIfGone(
   }
 }
 
-/** Kills every live terminal owned by `userId`, running the same sequence as
- * the canonical `DELETE /api/terminals/:id` handler above (server.ts
- * `app.delete("/api/terminals/:id", ...)`. */
-async function killOwnedTerminalsFor(
-  state: FoundationState,
-  userId: string,
-  reason: string,
-  // Hardening H1-3: under isolation a brokered terminal's row is ended by
-  // endRecordedBrokeredSessionsFor, only after its stop is proven.
-  keepBrokeredRows = false,
-): Promise<void> {
+/** Under per-user isolation: takes down every live terminal owned by `userId`.
+ * Its row is ended by endRecordedBrokeredSessionsFor, only after its stop is
+ * proven (hardening H1-3). */
+async function killOwnedTerminalsFor(userId: string, reason: string): Promise<void> {
   const owned = [...terminals.values()].filter(
     (term) => term.ownerId === userId,
   );
-  // Isolation plan slice I8 (round 3): every brokered row of the snapshot is
+  // Isolation plan slice I8 (round 3): every row of the snapshot is
   // kept before the first await, so a terminal that exits by itself while an
   // earlier one is being torn down does not end its row before the stop of
   // the person's processes is proven.
-  if (keepBrokeredRows) {
-    for (const term of owned) {
-      if (term.exec) rowsKeptForRevocation.add(term.id);
-    }
-  }
-  for (const term of owned) {
-    await killSingleTerminal(state, term, reason, {
-      keepRow: keepBrokeredRows && Boolean(term.exec),
-    });
-  }
+  for (const term of owned) rowsKeptForRevocation.add(term.id);
+  for (const term of owned) await killSingleTerminal(term, reason);
 }
 
 /** Closes every live socket authenticated as `userId`, regardless of who owns
@@ -10375,9 +10330,9 @@ async function revokeUserSessions(
   }
   let stops: RevocationStops;
   if (isolation) {
-    await killOwnedTerminalsFor(state, userId, reason, isolation);
+    await killOwnedTerminalsFor(userId, reason);
     closeAllSocketsFor(state, userId, reason);
-    await killOwnedTerminalsFor(state, userId, reason, isolation);
+    await killOwnedTerminalsFor(userId, reason);
     closeAllSocketsFor(state, userId, reason);
     stops = await endRecordedBrokeredSessionsFor(
       state,
@@ -10597,6 +10552,21 @@ function endGoneSession(state: FoundationState, { id, userId }: RevokedSession):
   }
   takeDownEndedTerminal(id, userId);
   return { ok: true, outcome: "already_gone" };
+}
+
+/** Takes down the terminal of a create that is refused after it was registered.
+ *  Without per-user isolation its session is then stopped and the row ended on
+ *  that proof; a session that is kept is tried again like every other one of a
+ *  disabled person. Under isolation the row waits for the proof of its unit or
+ *  of the person's server. */
+async function endRefusedTerminal(
+  state: FoundationState,
+  term: Terminal,
+  reason: string,
+): Promise<void> {
+  if (isOsIsolationEnabled(process.env)) return killSingleTerminal(term, reason);
+  takeAwayTerminal(state, term, reason);
+  await endRevokedSession(state, { id: term.id, userId: term.ownerId, reason, attached: true });
 }
 
 /** People whose sessions a request is ending at this moment. */
@@ -16560,9 +16530,9 @@ export function createWebApp(
         // after its proven stop; a tmux one's by the revocation that refused
         // this create (it waits for it) once the scope stop is proven, or by
         // the next one.
-        await killSingleTerminal(state, terminal, "user_disabled_postcheck", {
-          keepRow: Boolean(terminal.exec),
-        });
+        // Without isolation its session is stopped first, like every other
+        // one of a disabled person.
+        await endRefusedTerminal(state, terminal, "user_disabled_postcheck");
         await stopRefusedBrokeredUnit(state, terminal, "user_disabled_postcheck");
         writeAuditEvent(state.db, {
           actorUserId: ownerId,
@@ -16610,11 +16580,9 @@ export function createWebApp(
       ) {
         // The resolver's own deny path may already have killed this terminal via
         // killUserSessions; guard so we don't double-kill (integrated-review
-        // residual #1). killSingleTerminal is idempotent, but skipping is cleaner.
+        // residual #1). Taking it down twice is harmless, but skipping is cleaner.
         if (terminals.has(terminal.id)) {
-          await killSingleTerminal(state, terminal, "os_mapping_postcheck", {
-            keepRow: Boolean(terminal.exec),
-          });
+          await endRefusedTerminal(state, terminal, "os_mapping_postcheck");
         }
         await stopRefusedBrokeredUnit(state, terminal, "os_mapping_postcheck");
         const unchecked = !recheck.ok && recheck.status === 503;

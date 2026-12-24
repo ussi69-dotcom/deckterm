@@ -1901,3 +1901,30 @@ test("isolation off: the timer ends what a disabled person still has, and nothin
   }
   expect(killCalls).toEqual([]);
 });
+
+test("isolation off: a terminal of a person who was disabled while it started is recorded as ended only once its program has exited", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  const person = admin("late-off-sub");
+  await withQuickStops(async ({ errors, timerAt }) => {
+    const { status: refused, body, program } = await openStubbornTerminal("late-off-sub", () =>
+      setUserDisabled(db, { userId: person, disabled: true }),
+    );
+    expect([refused, body.reason]).toEqual([403, "user_disabled_postcheck"]);
+    const { id } = db
+      .query("SELECT id FROM terminal_sessions WHERE actor_user_id = ?")
+      .get(person) as { id: string };
+    expect(status(id)).toBe("active");
+    expect(revokedRows(id)).toEqual([
+      [
+        "deny",
+        "session_stop_failed",
+        { detail: "process_remains", revocationReason: "user_disabled_postcheck" },
+      ],
+    ]);
+    expect(errors()).toContain(`[revocation] could not end ${id} (process_remains)`);
+
+    program.yields = true;
+    await timerAt(1);
+    expect(status(id)).toBe("ended");
+  });
+});
