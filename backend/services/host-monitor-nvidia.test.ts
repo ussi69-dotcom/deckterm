@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { HolderSystem } from "./host-monitor-holders";
+import { join, relative } from "node:path";
+import { readStart, type HolderSystem } from "./host-monitor-holders";
 import type { GpuReading, HostHolders } from "./host-monitor-types";
 import {
   NVIDIA_QUERY_FIELDS,
@@ -520,6 +520,10 @@ describe("who holds the cards", () => {
     const reader = { signals: [] as string[], exit: () => {} };
     /** How often the reading of facts about processes began. */
     const facts = { begun: 0 };
+    /** The files opened, below the folder. */
+    const opened: string[] = [];
+    /** While file is set, a read of it waits for release. */
+    const held = { file: "", waiting: 0, release: () => {} };
     const spawn: SpawnFn = (argv, options) => {
       const repeating = argv.includes("-lms");
       if (!repeating && failStarts-- > 0) throw new Error("no such file");
@@ -567,6 +571,17 @@ describe("who holds the cards", () => {
         },
         cgroupRoot: join(folder, "cgroup"),
         passwdPath: join(folder, "passwd"),
+        readFile: async (path, maxBytes) => {
+          const file = relative(folder, path);
+          opened.push(file);
+          if (file === held.file) {
+            held.waiting++;
+            await new Promise<void>((resolve) => {
+              held.release = resolve;
+            });
+          }
+          return readStart(path, maxBytes);
+        },
       },
       now: () => now,
       setTimer: (fn, ms) => {
@@ -611,7 +626,7 @@ describe("who holds the cards", () => {
       await until(() => runs.length + seen.length > before);
       await settle();
     };
-    return { provider, runs, reader, facts, timers, seen, errors, start, advance, until, answer };
+    return { provider, runs, reader, facts, opened, held, timers, seen, errors, start, advance, until, answer };
   }
 
   test("nobody asked: no second query of the cards", async () => {
@@ -689,6 +704,8 @@ describe("who holds the cards", () => {
       mkdirSync(join(folder, "proc/42"), { recursive: true });
       writeFileSync(join(folder, "proc/42/cmdline"), "ollama\0serve\0");
       writeFileSync(join(folder, "proc/42/cgroup"), `0::/docker/${id}\n`);
+      // With a start that a check could find again, were the process still there.
+      writeFileSync(join(folder, "proc/42/stat"), `42 (ollama) S ${"0 ".repeat(18)}700 0 0\n`);
       const h = holdersHarness();
       h.start();
       await h.answer(MAP_ANSWER);
@@ -698,14 +715,20 @@ describe("who holds the cards", () => {
       return h;
     }
 
-    test("stays with its holder in the next list and in no later one", async () => {
+    test("stays with its holder for as long as it is listed, and is forgotten when it has left", async () => {
       const h = await seenOnce();
+      h.opened.length = 0;
+      for (let i = 1; i <= 3; i++) {
+        await h.advance(EVERY);
+        await h.answer(ROW);
+        expect(h.seen[i]!.list).toEqual(h.seen[0]!.list);
+      }
+      expect(h.opened).toEqual([]);
+      await h.advance(EVERY);
+      await h.answer("");
       await h.advance(EVERY);
       await h.answer(ROW);
-      expect(h.seen[1]!.list).toMatchObject([inContainer]);
-      await h.advance(EVERY);
-      await h.answer(ROW);
-      expect(h.seen[2]!.list).toMatchObject([onItsOwn]);
+      expect(h.seen[5]!.list).toMatchObject([onItsOwn]);
       await h.provider.stop();
     });
 
@@ -728,6 +751,195 @@ describe("who holds the cards", () => {
       await h.answer(ROW);
       expect(h.seen[1]).toBeNull();
       expect(h.seen[2]!.list).toMatchObject([onItsOwn]);
+      await h.provider.stop();
+    });
+  });
+
+  describe("a process is read once", () => {
+    const ROW = "GPU-aaaa, 42, 1, x\n";
+    const STAT = "proc/42/stat";
+    const COMMAND = "proc/42/cmdline";
+    const known = { id: "p:42:700", engine: "Ollama", program: "ollama" };
+    beforeEach(() => {
+      mkdirSync(join(folder, "proc/42"), { recursive: true });
+      writeFileSync(join(folder, COMMAND), "ollama\0serve\0");
+      writeFileSync(join(folder, STAT), `42 (ollama) S ${"0 ".repeat(18)}700 0 0\n`);
+    });
+
+    /** The provider after its first list, which read the process whole. */
+    async function readOnce() {
+      const h = holdersHarness();
+      h.start();
+      await h.answer(MAP_ANSWER);
+      await h.answer(ROW);
+      expect(h.seen).toMatchObject([{ list: [known] }]);
+      expect(h.opened).toContain(COMMAND);
+      h.opened.length = 0;
+      // What it was is not in the table any more: only who remembers it can tell.
+      rmSync(join(folder, COMMAND));
+      return h;
+    }
+    /** One more list with it. */
+    async function listAgain(h: ReturnType<typeof holdersHarness>) {
+      await h.advance(EVERY);
+      await h.answer(ROW);
+      return h.seen.at(-1)!.list;
+    }
+
+    test("the lists after the first open nothing", async () => {
+      const h = await readOnce();
+      for (let i = 0; i < 3; i++) expect(await listAgain(h)).toMatchObject([known]);
+      expect(h.opened).toEqual([]);
+      await h.provider.stop();
+    });
+
+    test("after a pause its start alone is read, and what was known stays", async () => {
+      const h = await readOnce();
+      await h.provider.stop();
+      h.start();
+      await h.advance(0);
+      await h.answer(MAP_ANSWER);
+      await h.answer(ROW);
+      expect(h.seen[1]!.list).toMatchObject([known]);
+      expect(h.opened).toEqual([STAT]);
+      expect(await listAgain(h)).toMatchObject([known]);
+      expect(h.opened).toEqual([STAT]);
+      await h.provider.stop();
+    });
+
+    test("after a failed list too", async () => {
+      const h = await readOnce();
+      await h.advance(EVERY);
+      await h.answer("", 9);
+      expect(h.seen[1]).toBeNull();
+      expect(h.opened).toEqual([]);
+      expect(await listAgain(h)).toMatchObject([known]);
+      expect(h.opened).toEqual([STAT]);
+      expect(await listAgain(h)).toMatchObject([known]);
+      expect(h.opened).toEqual([STAT]);
+      await h.provider.stop();
+    });
+
+    test("after the repeating reader was started again too", async () => {
+      const h = await readOnce();
+      h.reader.exit();
+      await h.advance(1_000);
+      expect(h.errors).toEqual(["exited", "reader restarted without the slow-down temperature"]);
+      expect(await listAgain(h)).toMatchObject([known]);
+      expect(h.opened).toEqual([STAT]);
+      expect(await listAgain(h)).toMatchObject([known]);
+      expect(h.opened).toEqual([STAT]);
+      await h.provider.stop();
+    });
+
+    test("a reader that was started again while the driver was asked counts for that list", async () => {
+      const h = await readOnce();
+      writeFileSync(join(folder, COMMAND), "tritonserver\0");
+      writeFileSync(join(folder, STAT), `42 (x) S ${"0 ".repeat(18)}900 0 0\n`);
+      await h.advance(EVERY);
+      expect(h.runs).toHaveLength(3);
+      h.reader.exit();
+      await h.advance(1_000);
+      expect(h.errors).toEqual(["exited", "reader restarted without the slow-down temperature"]);
+      await h.answer(ROW);
+      const another = { id: "p:42:900", engine: "Triton" };
+      expect(h.seen[1]!.list).toMatchObject([another]);
+      // Checked once: the list after it opens nothing.
+      h.opened.length = 0;
+      expect(await listAgain(h)).toMatchObject([another]);
+      expect(h.opened).toEqual([]);
+      await h.provider.stop();
+    });
+
+    test("a list that was given up before its read began leaves the check to the next one as well", async () => {
+      const h = holdersHarness();
+      h.held.file = COMMAND;
+      h.start();
+      await h.answer(MAP_ANSWER);
+      h.runs.at(-1)!.answer(ROW);
+      await h.until(() => h.held.waiting === 1);
+      await h.provider.stop();
+      h.start();
+      await h.advance(0);
+      await h.answer(MAP_ANSWER);
+      h.runs.at(-1)!.answer(ROW);
+      // It waits behind the read from before the pause, for longer than the limit.
+      await h.advance(5_000);
+      expect(h.seen).toEqual([null]);
+      expect(h.errors).toEqual(["process list: timeout"]);
+      expect(h.facts.begun).toBe(1);
+      h.held.file = "";
+      h.opened.length = 0;
+      h.held.release();
+      await h.until(() => h.timers.size === 1);
+      // The late step has run, and has looked at the start alone.
+      expect(h.facts.begun).toBe(2);
+      expect(h.opened).toEqual([STAT]);
+      // Another process gets the number before the next list.
+      writeFileSync(join(folder, COMMAND), "tritonserver\0");
+      writeFileSync(join(folder, STAT), `42 (x) S ${"0 ".repeat(18)}900 0 0\n`);
+      const another = { id: "p:42:900", engine: "Triton" };
+      expect(await listAgain(h)).toMatchObject([another]);
+      // That list was not given up, so the one after it opens nothing.
+      h.opened.length = 0;
+      expect(await listAgain(h)).toMatchObject([another]);
+      expect(h.opened).toEqual([]);
+      await h.provider.stop();
+    });
+
+    test("another start after a pause is a new process", async () => {
+      const h = await readOnce();
+      await h.provider.stop();
+      writeFileSync(join(folder, COMMAND), "tritonserver\0");
+      writeFileSync(join(folder, STAT), `42 (x) S ${"0 ".repeat(18)}900 0 0\n`);
+      h.start();
+      await h.advance(0);
+      await h.answer(MAP_ANSWER);
+      await h.answer(ROW);
+      expect(h.seen[1]!.list).toMatchObject([{ id: "p:42:900", engine: "Triton" }]);
+      await h.provider.stop();
+    });
+
+    test("an answer after the time limit counts as the first read", async () => {
+      const h = holdersHarness();
+      h.held.file = COMMAND;
+      h.start();
+      await h.answer(MAP_ANSWER);
+      h.runs.at(-1)!.answer(ROW);
+      await h.until(() => h.held.waiting === 1);
+      await h.advance(5_000);
+      expect(h.seen).toEqual([null]);
+      expect(h.errors).toEqual(["process list: timeout"]);
+      // No list is asked for while the read goes on.
+      await h.advance(10 * EVERY);
+      expect(h.runs).toHaveLength(2);
+      h.held.release();
+      await h.until(() => h.timers.size === 1);
+      h.opened.length = 0;
+      expect(await listAgain(h)).toMatchObject([known]);
+      expect(h.opened).toEqual([STAT]);
+      await h.provider.stop();
+    });
+
+    test("a read that a pause overtakes is waited for and not begun a second time", async () => {
+      const h = holdersHarness();
+      h.held.file = COMMAND;
+      h.start();
+      await h.answer(MAP_ANSWER);
+      h.runs.at(-1)!.answer(ROW);
+      await h.until(() => h.held.waiting === 1);
+      await h.provider.stop();
+      h.start();
+      await h.advance(0);
+      await h.answer(MAP_ANSWER);
+      h.runs.at(-1)!.answer(ROW);
+      await settle();
+      expect(h.seen).toEqual([]);
+      h.held.release();
+      await h.until(() => h.seen.length === 1);
+      expect(h.seen).toMatchObject([{ list: [known] }]);
+      expect(h.held.waiting).toBe(1);
+      expect(h.opened.filter((file) => file === COMMAND)).toHaveLength(1);
       await h.provider.stop();
     });
   });

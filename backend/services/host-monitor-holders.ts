@@ -5,6 +5,9 @@
 // account read: /proc and the control groups. A process may end between two
 // reads, or be hidden: then that field is null, and nothing here throws.
 //
+// A process is read once, when the driver first lists it. The lists after that
+// open no file for it: what was read is handed from one list to the next.
+//
 // A command line can carry a key. So only the values of the flags listed below
 // leave this file, with the model and the program's own name.
 //
@@ -34,6 +37,8 @@ export type HolderSystem = {
   ownUid?: number | null;
   /** Tell each engine's port on this server? Otherwise nothing is read for it. */
   enginePorts?: boolean;
+  /** Every file here is opened through this one: the start of a file, or null when it cannot be read. */
+  readFile?: typeof readStart;
 };
 
 export type EngineStart = {
@@ -412,11 +417,19 @@ function numberOf(field: string, text: string | null): number | null {
 }
 
 /** Reads one moment of the process table; every file at most once. */
-function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgroupRoot: string }) {
+function createProcessReader({
+  procRoot,
+  cgroupRoot,
+  readFile,
+  known,
+}: Required<Pick<HolderSystem, "procRoot" | "cgroupRoot" | "readFile">> & {
+  /** Processes that hold a card and were read before: none of them is a forwarder. */
+  known: ReadonlySet<number>;
+}) {
   const once = new Map<string, Promise<string | null>>();
   const read = (path: string, maxBytes = MAX_FILE_BYTES) => {
     let text = once.get(path);
-    if (!text) once.set(path, (text = readStart(path, maxBytes)));
+    if (!text) once.set(path, (text = readFile(path, maxBytes)));
     return text;
   };
   const ofProcess = (pid: number | "self", name: string, maxBytes?: number) =>
@@ -436,7 +449,7 @@ function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgrou
 
   /** A forwarder is a process of the system account: anyone can take its name. */
   async function forwarderAt(pid: number): Promise<Forwarder | null> {
-    const name = await readStart(join(procRoot, String(pid), "comm"), MAX_NAME_BYTES);
+    const name = await readFile(join(procRoot, String(pid), "comm"), MAX_NAME_BYTES);
     if (name !== "docker-proxy\n" || (await uid(pid)) !== 0) return null;
     const { argv, cut } = await commandLine(pid);
     // Behind the cut a flag may stand again, and the last one counts.
@@ -445,7 +458,11 @@ function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgrou
 
   async function findForwarders(): Promise<Forwarder[]> {
     const names = await readdir(procRoot).catch(() => []);
-    const pids = names.filter((name) => /^[1-9]\d*$/.test(name)).slice(0, MAX_PROCESSES).map(Number);
+    const pids = names
+      .filter((name) => /^[1-9]\d*$/.test(name))
+      .map(Number)
+      .filter((pid) => !known.has(pid))
+      .slice(0, MAX_PROCESSES);
     const found: Forwarder[] = [];
     for (let at = 0; at < pids.length && found.length < MAX_FORWARDERS; at += PROCESSES_AT_ONCE) {
       const some = await Promise.all(pids.slice(at, at + PROCESSES_AT_ONCE).map(forwarderAt));
@@ -464,12 +481,6 @@ function createProcessReader({ procRoot, cgroupRoot }: { procRoot: string; cgrou
     async addresses(pid: number | "self"): Promise<Set<string> | null> {
       const table = await ofProcess(pid, "net/fib_trie");
       return table === null || Buffer.byteLength(table) >= MAX_FILE_BYTES ? null : addressesIn(table);
-    },
-    /** Can anything of it be read? */
-    async knows(pid: number): Promise<boolean> {
-      if ((await ofProcess(pid, "cgroup")) !== null) return true;
-      const others = [ofProcess(pid, "status"), ofProcess(pid, "stat"), ofProcess(pid, "cmdline", MAX_COMMAND_LINE_BYTES)];
-      return (await Promise.all(others)).some((text) => text !== null);
     },
     async container(pid: number) {
       return containerIn((await ofProcess(pid, "cgroup")) ?? "");
@@ -508,19 +519,6 @@ async function engineAt(processes: ProcessReader, pid: number): Promise<FoundEng
   const { argv, cut } = await processes.commandLine(pid);
   const engine = engineOf(argv, { cut });
   return engine && { ...engine, pid };
-}
-
-/** The engine of a process outside a container: its own command line, then its parents'. */
-async function engineAbove(processes: ProcessReader, pid: number): Promise<FoundEngine | null> {
-  const uid = await processes.uid(pid);
-  let at = pid;
-  for (let up = 0; ; up++) {
-    const engine = await engineAt(processes, at);
-    if (engine || up === MAX_ANCESTORS) return engine;
-    const parent = await processes.parent(at);
-    if (!parent || uid === null || (await processes.uid(parent)) !== uid) return null;
-    at = parent;
-  }
 }
 
 /**
@@ -585,11 +583,41 @@ export async function accountNames(
   return accounts;
 }
 
-/**
- * The holder of every process that the process table could read in one list, by the
- * process's number: for the next list, and for no later one.
- */
-export type ListedProcesses = Map<number, { holder: HostHolder; container: Container | null }>;
+/** What was read of one process, once. What could not be read then is null and stays null. */
+type ProcessFacts = {
+  pid: number;
+  /** Clock ticks from the boot to its start: with its number, this is who it is. */
+  ticks: number | null;
+  startedAtS: number | null;
+  /** The number of its account. Read only of a process that the driver lists, like the next two. */
+  uid: number | null;
+  account: string | null;
+  own: boolean;
+  program: string | null;
+};
+
+/** What is known of a holder, without what the driver's rows say. */
+type HolderFacts = {
+  container: Container | null;
+  /** The control groups its listed processes were found in, with the container's own folder. */
+  folders: Set<string>;
+  /** Those of its processes that were read, by their numbers; also ones the driver does not list. */
+  processes: Map<number, ProcessFacts>;
+  /** The process whose start is the holder's; it may have left the list since. */
+  oldest: ProcessFacts;
+  engine: EngineStart | null;
+  enginePort: number | null;
+};
+
+/** What is known of every process in one list, by the process's number: for the list after it. */
+export type ListedProcesses = Map<number, HolderFacts>;
+
+/** Oldest first; those whose start is not known come last. */
+function byAge(processes: ProcessFacts[]): ProcessFacts[] {
+  return [...processes].sort(
+    (a, b) => (a.ticks ?? Infinity) - (b.ticks ?? Infinity) || a.pid - b.pid,
+  );
+}
 
 /** The driver's rows as holders, sorted by their lowest card. Never throws. */
 export async function holdersOf(rows: CardProcess[], system?: HolderSystem): Promise<HostHolder[]> {
@@ -597,19 +625,16 @@ export async function holdersOf(rows: CardProcess[], system?: HolderSystem): Pro
 }
 
 /**
- * The same as one of several lists. A process that ends can be in the driver's list once
- * more while the process table has nothing of it any more. When it could be read in the
- * list before, it is kept under the holder it had there, or it would look like a new one.
+ * The same as one of several lists. before: what the list before handed on.
  *
- * For one list only: a kept process is not remembered from it. When the driver lists it
- * once more it is a holder of its own, for something dead then still holds memory on a card.
- * Where others of the holder can be read, the holder is what those say, and a kept process
- * only adds its cards and its memory. Only when those name no engine and the holder had one,
- * its engine, model and settings stay: the engine's main process has ended before its
- * workers, and a run must not lose its engine at its very end. A container that was started
- * again names an engine, and so shows its settings of now. A holder of kept processes alone
- * stays as it was, but names no port and no page of figures: no engine is there to ask, and
- * the next one may have that port already.
+ * A process is read when the driver first lists its number. While it stays in the list, no
+ * file is opened for it, and what could not be read of it is not asked again. What leaves the
+ * list is forgotten. A new process of a known container is read together with those of the
+ * container that were not read yet; when they name an engine, it takes the place of the one
+ * before, so a container that was started again shows its settings of now.
+ *
+ * check: lists may have been missed since the one before. Then one file is read for each
+ * process, for its start: another start, or none, is a new process.
  */
 export async function listHolders(
   rows: CardProcess[],
@@ -619,102 +644,205 @@ export async function listHolders(
     passwdPath = "/etc/passwd",
     ownUid = process.getuid?.() ?? null,
     enginePorts = false,
+    readFile = readStart,
   }: HolderSystem = {},
   before: ListedProcesses = new Map(),
+  check = false,
 ): Promise<{ list: HostHolder[]; listed: ListedProcesses }> {
   const listed: ListedProcesses = new Map();
   if (rows.length === 0) return { list: [], listed };
-  const processes = createProcessReader({ procRoot, cgroupRoot });
-  const bootS = await processes.bootS();
-  const accounts = (await accountNames(passwdPath)) ?? new Map<string, string>();
+  /** The numbers that are still the processes they were: no file of theirs is opened but the one for their start. */
+  const same = new Set<number>();
+  const processes = createProcessReader({ procRoot, cgroupRoot, readFile, known: same });
+  let accounts: Promise<Map<string, string> | null> | undefined;
 
-  /** kept: the rows of processes that can no longer be read. before: the holder those were under. */
+  /** What is known of a process, when it is still the one it was in the list before. */
+  async function knownOf(pid: number): Promise<HolderFacts | null> {
+    const facts = before.get(pid) ?? null;
+    if (!facts || !check) return facts;
+    const ticks = await processes.startTicks(pid);
+    return ticks !== null && ticks === facts.processes.get(pid)?.ticks ? facts : null;
+  }
+
   type Group = {
     container: Container | null;
     rows: CardProcess[];
+    /** From the list before; null when nothing of this holder was in it. */
+    known: HolderFacts | null;
+    /** Its processes that are new in this list, and the control groups those sit in. */
+    fresh: number[];
     folders: Set<string>;
-    kept: CardProcess[];
-    before: HostHolder | null;
   };
   const groups = new Map<string, Group>();
+  const groupOf = new Map<number, Group>();
   for (const row of rows) {
-    const then = before.get(row.pid);
-    const gone = then !== undefined && !(await processes.knows(row.pid)) ? then : null;
-    const container = gone ? gone.container : await processes.container(row.pid);
-    // By the container's own folder: its processes may sit in groups nested
-    // below it, and two folders may carry the same id.
-    const key = container ? container.folder : String(row.pid);
-    const group = groups.get(key) ?? { container, rows: [], folders: new Set(), kept: [], before: null };
-    if (gone) {
-      group.kept.push(row);
-      group.before = gone.holder;
-    } else {
-      group.rows.push(row);
-      if (container) group.folders.add(container.folder).add(container.group);
+    const { pid } = row;
+    let group = groupOf.get(pid);
+    if (!group) {
+      const known = await knownOf(pid);
+      const container = known ? known.container : await processes.container(pid);
+      // By the container's own folder: its processes may sit in groups nested
+      // below it, and two folders may carry the same id.
+      const key = container ? container.folder : String(pid);
+      group = groups.get(key) ?? { container, rows: [], known: null, fresh: [], folders: new Set() };
+      groups.set(key, group);
+      groupOf.set(pid, group);
+      if (known) {
+        group.known = known;
+        same.add(pid);
+      } else {
+        group.fresh.push(pid);
+        if (container) group.folders.add(container.folder).add(container.group);
+      }
     }
-    groups.set(key, group);
+    group.rows.push(row);
+  }
+
+  async function readProcess(pid: number, isListed: boolean): Promise<ProcessFacts> {
+    const ticks = await processes.startTicks(pid);
+    const bootS = ticks === null ? null : await processes.bootS();
+    const uid = isListed ? await processes.uid(pid) : null;
+    const names = uid === null ? null : await (accounts ??= accountNames(passwdPath, readFile));
+    return {
+      pid,
+      ticks,
+      startedAtS: ticks === null || bootS === null ? null : bootS + Math.floor(ticks / TICKS_PER_S),
+      uid,
+      account: uid === null ? null : (shown(names?.get(String(uid))) ?? String(uid)),
+      own: uid !== null && uid === ownUid,
+      program: programName((await processes.commandLine(pid)).argv[0]),
+    };
+  }
+
+  type EngineWithPort = Pick<HolderFacts, "engine" | "enginePort">;
+
+  async function withPort(engine: FoundEngine | null): Promise<EngineWithPort | null> {
+    return engine && { engine, enginePort: enginePorts ? await portOnServer(processes, engine) : null };
+  }
+
+  /**
+   * The engine of a new process outside a container: its own command line, then its parents'.
+   * A parent that is known answers from what was read of it, and only when it is outside a
+   * container too: a container's engine may have been found at a process of another account.
+   */
+  async function engineAbove(pid: number): Promise<EngineWithPort | null> {
+    const uid = await processes.uid(pid);
+    let at = pid;
+    for (let up = 0; ; up++) {
+      const engine = await engineAt(processes, at);
+      if (engine || up === MAX_ANCESTORS) return withPort(engine);
+      const parent = await processes.parent(at);
+      if (!parent || uid === null) return null;
+      const known = same.has(parent) ? before.get(parent) : undefined;
+      if (known) {
+        const sameAccount = known.processes.get(parent)?.uid === uid;
+        return known.engine && !known.container && sameAccount ? known : null;
+      }
+      if ((await processes.uid(parent)) !== uid) return null;
+      at = parent;
+    }
+  }
+
+  /** What is known of a holder now. Opens files only when one of its processes is new. */
+  async function factsOf({ container, known, fresh, folders: newFolders }: Group): Promise<HolderFacts> {
+    const read = new Map<number, ProcessFacts>(known ? known.processes : []);
+    // What has left the list, or is another process now, is forgotten.
+    for (const pid of before.keys()) if (!same.has(pid)) read.delete(pid);
+    if (known && fresh.length === 0) return { ...known, processes: read };
+
+    const folders = new Set<string>([...(known ? known.folders : []), ...newFolders]);
+    const members = new Set<number>();
+    for (const folder of folders) for (const pid of await processes.groupPids(folder)) members.add(pid);
+    // The lowest numbers first: a container's first process is usually among them.
+    const others = [...members].filter((pid) => !read.has(pid) && !same.has(pid)).sort((a, b) => a - b);
+    const added: ProcessFacts[] = [];
+    for (const pid of [...new Set([...fresh, ...others])].slice(0, MAX_CONTAINER_PROCESSES)) {
+      added.push(await readProcess(pid, fresh.includes(pid)));
+    }
+    const started = container
+      ? await withPort(await firstOf(byAge(added), ({ pid }) => engineAt(processes, pid)))
+      : await engineAbove(fresh[0]!);
+
+    /** Was its number read anew just now, with another start? Then it is another process's. */
+    const isReplaced = ({ pid, ticks }: ProcessFacts): boolean => {
+      const now = added.find((each) => each.pid === pid)?.ticks ?? null;
+      return now !== null && ticks !== null && now !== ticks;
+    };
+    const earlier = [...read.values()].filter((each) => !isReplaced(each));
+    // Started again, a container is as old as its processes of now. Only where neither an
+    // engine nor the control group tells of a new start does the old one stand.
+    let older = earlier.filter(({ pid }) => members.has(pid));
+    if (known && !started && members.size === 0) {
+      const first = known.oldest;
+      const since = first.ticks ?? 0;
+      // Without the oldest one the next counts. What is older than it was had ended before.
+      older = isReplaced(first)
+        ? earlier.filter(({ ticks }) => (ticks ?? Infinity) >= since)
+        : [first];
+    }
+    const oldest = byAge([...older, ...added])[0]!;
+    // What is not in the container any more: its number may come again. While the driver still
+    // lists it, it has ended, and the program and the account are those of the others.
+    if (members.size > 0) {
+      for (const [pid, each] of read) {
+        if (members.has(pid)) continue;
+        if (same.has(pid)) read.set(pid, { ...each, account: null, own: false, program: null });
+        else read.delete(pid);
+      }
+    }
+    for (const each of added) read.set(each.pid, each);
+    return {
+      container,
+      folders,
+      processes: read,
+      oldest,
+      // Both from the same one: a new engine whose port is not known does not get the old one's.
+      engine: (started ?? known)?.engine ?? null,
+      enginePort: (started ?? known)?.enginePort ?? null,
+    };
   }
 
   /** The container's id; when several folders carry it, "#2" and so on, by their folders. */
   function containerKey({ id, folder }: Container): string {
-    const same = [...groups.values()].flatMap(({ container }) =>
+    const folders = [...groups.values()].flatMap(({ container }) =>
       container?.id === id ? [container.folder] : [],
     );
-    const place = same.sort().indexOf(folder);
+    const place = folders.sort().indexOf(folder);
     return place > 0 ? `c:${id}#${place + 1}` : `c:${id}`;
   }
 
-  /** Oldest first; those whose start is not known come last. */
-  async function byAge(pids: number[]) {
-    const aged: Array<{ pid: number; ticks: number | null }> = [];
-    for (const pid of pids) aged.push({ pid, ticks: await processes.startTicks(pid) });
-    return aged.sort((a, b) => (a.ticks ?? Infinity) - (b.ticks ?? Infinity) || a.pid - b.pid);
-  }
-
-  async function holderOf({ container, rows, folders, kept, before }: Group): Promise<HostHolder> {
-    const listed = [...new Set(rows.map((row) => row.pid))];
-    const others: number[] = [];
-    for (const folder of folders) others.push(...(await processes.groupPids(folder)));
-    // The lowest numbers first: a container's first process is usually among them.
-    others.sort((a, b) => a - b);
-    const all = await byAge([...new Set([...listed, ...others])].slice(0, MAX_CONTAINER_PROCESSES));
-    const holding = all.filter(({ pid }) => listed.includes(pid));
-    const ticks = all[0]!.ticks;
-    const uid = await firstOf(holding, ({ pid }) => processes.uid(pid));
-    const started = container
-      ? await firstOf(all, ({ pid }) => engineAt(processes, pid))
-      : await engineAbove(processes, listed[0]!);
+  /** The holder as this list tells it: from what is known and the driver's rows, without a file. */
+  function holderOf(rows: CardProcess[], facts: HolderFacts): HostHolder {
+    const { container, oldest, engine } = facts;
+    const numbers = new Set(rows.map((row) => row.pid));
+    const all = byAge([...facts.processes.values()]);
+    const holding = all.filter(({ pid }) => numbers.has(pid));
+    const owner = holding.find(({ account }) => account !== null);
     const program =
-      (await firstOf([...holding, ...all], async ({ pid }) =>
-        programName((await processes.commandLine(pid)).argv[0]),
-      )) ?? rows.map((row) => driverProgramName(row.name)).find((name) => name !== null);
-    const { engine, model, settings } = started ?? before ?? { engine: null, model: null, settings: [] };
+      [...holding, ...all].map((each) => each.program).find((name) => name !== null) ??
+      rows.map((row) => driverProgramName(row.name)).find((name) => name !== null);
     return {
-      id: container ? containerKey(container) : `p:${listed[0]}:${ticks ?? "?"}`,
+      id: container ? containerKey(container) : `p:${rows[0]!.pid}:${oldest.ticks ?? "?"}`,
       kind: container ? "container" : "process",
       container: container ? container.id.slice(0, 12) : null,
-      account: uid === null ? null : (shown(accounts.get(String(uid))) ?? String(uid)),
-      own: uid !== null && uid === ownUid,
-      startedAtS: ticks === null || bootS === null ? null : bootS + Math.floor(ticks / TICKS_PER_S),
-      engine,
-      model,
+      account: owner?.account ?? null,
+      own: owner?.own ?? false,
+      startedAtS: oldest.startedAtS,
+      engine: engine?.engine ?? null,
+      model: engine?.model ?? null,
       program: program ?? null,
-      settings,
-      enginePort: enginePorts && started ? await portOnServer(processes, started) : null,
-      enginePage: started?.page ?? false,
-      cards: cardsOf([...rows, ...kept]),
+      settings: engine?.settings ?? [],
+      enginePort: facts.enginePort,
+      enginePage: engine?.page ?? false,
+      cards: cardsOf(rows),
     };
   }
 
   const list: HostHolder[] = [];
   for (const group of groups.values()) {
-    const { container, rows, kept } = group;
-    const holder =
-      group.before && rows.length === 0
-        ? { ...group.before, enginePort: null, enginePage: false, cards: cardsOf(kept) }
-        : await holderOf(group);
-    list.push(holder);
-    for (const { pid } of rows) if (await processes.knows(pid)) listed.set(pid, { holder, container });
+    const facts = await factsOf(group);
+    list.push(holderOf(group.rows, facts));
+    for (const { pid } of group.rows) listed.set(pid, facts);
   }
   list.sort(
     (a, b) => a.cards[0]!.index - b.cards[0]!.index || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),

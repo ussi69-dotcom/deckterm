@@ -75,7 +75,9 @@ Good readings from before and after it are not in a row, so the three that end a
 - When three lists in a row have the holder without any engine, the concern is over since the first of them: the engine was ended and
   another program of its container keeps the card. One or two are no end, because the engine's command line may only not have been
   read, and an engine that hangs completely would never raise the concern again. A list that names the engine begins the count
-  anew; lists that were not read count neither way.
+  anew; lists that were not read count neither way. Since a process is read once, a holder keeps its engine while one of its known
+  processes stays listed, so such lists come only when its processes were read anew ("Added later: a process is read once" in the
+  [design of the holders](2026-12-22-host-monitor-holders-design.md)).
 - A list that names the same engine but whose command line says that it has no page of figures (SGLang without its switch) counts like
   one without an engine, and together with those: the engine was started again, and no figure could ever end the concern.
 - While the same engine and model are listed, may have a page, and the figures are not known, the concern stays: an engine
@@ -201,10 +203,12 @@ down. So every cycle of 20 minutes has one concern of about two minutes, and the
   too, for as long as it is listed with a page: the monitor cannot tell whether it works. "No longer answers" is also said of a page
   that answers with an error. When the same engine is started again with the same model, the concern goes on until the new
   one's figures end it.
-- The engine is known by its command line. One that was ended while its container keeps a card is told as waiting until the
-  third list without it, 45 seconds at the usual interval, and so is one that was started again without a page of figures.
-  When its command line cannot be read in three lists in a row, the concern of an engine that is still there ends too; a new
-  one needs figures that show requests waiting again for two minutes.
+- The engine is known by its command line, which is read once ([design of the holders](2026-12-22-host-monitor-holders-design.md)).
+  One that was ended while a known process of its container keeps a card is told as waiting until the holder has left the list, or
+  until the third list without the engine after its processes were read anew. One that was started again without a page of figures
+  is told so until the third such list, 45 seconds at the usual interval.
+  When its processes are read anew and its command line cannot be read, the concern of an engine that is still there ends with the
+  third list too; a new one needs figures that show requests waiting again for two minutes.
 - Holders that share one engine's page are told as one engine. When the one it is told of ends, a concern that goes on begins anew.
 - A restart shorter than a minute, or a stretch without samples shorter than a quarter of an hour on ranges over 48 hours, may not be told.
 - A clock that is set while the reader is silent starts the count of silent samples anew, so that concern comes that many samples later.
