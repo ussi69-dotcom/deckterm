@@ -127,6 +127,8 @@ const pausedBySwitch = (switchSinceMs: number | null, cardsStopped = switchSince
   file: "none",
   stillOpen: [],
   cardsStopped,
+  fileEndedMs: null,
+  switchEndedMs: null,
 });
 
 /** The reference of a run as the design has it, worked out without the monitor's own function. */
@@ -480,7 +482,7 @@ describe("the quiet switch", () => {
       quietSinceMs: null,
       saved: true,
       refused: null,
-      paused: pausedBySwitch(null),
+      paused: { ...pausedBySwitch(null), switchEndedMs: quietAt + 10 * INTERVAL },
     });
     expect(fake.calls).toEqual(["start", "stop", "start"]);
     await h.monitor.stop();
@@ -839,7 +841,7 @@ describe("the quiet switch", () => {
     broken = true;
     const resuming = h.monitor.setQuiet(false);
     fake.end().ok();
-    const now = { quiet: false, quietState: "off" as const, quietSinceMs: null, refused: null, paused: pausedBySwitch(null) };
+    const now = { quiet: false, quietState: "off" as const, quietSinceMs: null, refused: null, paused: { ...pausedBySwitch(null), switchEndedMs: T0 } };
     expect(await pausing).toEqual({ requested: true, saved: true, ...now });
     expect(await resuming).toEqual({ requested: false, saved: false, ...now });
     const stopping = h.monitor.stop();
@@ -4659,14 +4661,14 @@ describe("what the monitor reads", () => {
     for (const { kind, state, pausedBy } of h.monitor.reads().reads) {
       expect([kind, pausedBy]).toEqual([kind, state === "paused" ? ["switch"] : []]);
     }
-    const told = { switchSinceMs: T0 + INTERVAL, fileSinceMs: null, file: "none", stillOpen: [], cardsStopped: true };
+    const told = pausedBySwitch(T0 + INTERVAL);
     expect(h.monitor.reads()).toMatchObject({ quietState: "on", paused: told });
     // The summary has the same, and all that it had before.
     expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: T0 + INTERVAL });
-    expect(h.summary().paused).toEqual({ ...told, file: "none" });
+    expect(h.summary().paused).toEqual(told);
     await h.monitor.setQuiet(false);
     expect(statesOf(h)).toEqual({ ...reading, "pause-file": "off" });
-    expect(h.summary().paused).toEqual({ switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [], cardsStopped: false });
+    expect(h.summary().paused).toEqual({ ...pausedBySwitch(null), switchEndedMs: T0 + INTERVAL });
     await h.monitor.stop();
   });
 
@@ -5869,7 +5871,7 @@ describe("the pause from the host", () => {
     for (const [first, code] of [["hangs", "ETIMEDOUT"], ["denied", "EACCES"], ["no-folder", "ENOENT"]] as const) {
       const h = watched({ first, dir: ownDir() });
       const starting = h.monitor.start();
-      const unlooked: HostPaused = { switchSinceMs: null, fileSinceMs: null, file: "unknown", stillOpen: [], cardsStopped: true };
+      const unlooked: HostPaused = { ...pausedBySwitch(null, true), file: "unknown" };
       expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: T0, paused: unlooked });
       expect(h.monitor.reads().paused).toEqual(unlooked);
       expect(h.state()).toMatchObject({ pausedByFile: false, reader: "starting", quiet: "file", file: "unknown", sinceMs: null });
@@ -5912,7 +5914,7 @@ describe("the pause from the host", () => {
     expect(h.calls).toEqual({ server: 1, flows: 1, volumes: 1, groups: 1, health: 1, records: 1 });
     expect(h.hold.why()).toBeNull();
     expect(h.summary()).toMatchObject({ quiet: false, quietState: "off", quietSinceMs: null });
-    expect(h.summary().paused).toEqual({ switchSinceMs: null, fileSinceMs: null, file: "absent", stillOpen: [], cardsStopped: false });
+    expect(h.summary().paused).toEqual({ ...pausedBySwitch(null), file: "absent" });
     expect(h.one("pause-file")).toMatchObject({ state: "reading", times: 1, everyMs: 5_000, limitMs: 2_000 });
     expect(h.state()).toEqual({
       ...{ pausedByFile: false, reader: "running", quiet: null, file: "absent", sinceMs: null, readerPid: 4_711 },
@@ -5948,7 +5950,7 @@ describe("the pause from the host", () => {
     await h.pass(MINUTE);
     expect([looks, h.file.asked, existsSync(join(stateDir, HOST_READER_STATE_FILE))]).toEqual([0, 0, false]);
     expect(h.one("pause-file")).toMatchObject({ state: "off", times: 0 });
-    expect([h.summary().paused, h.hold.why()]).toEqual([pausedBySwitch(null), null]);
+    expect([h.summary().paused, h.hold.why()]).toEqual([{ ...pausedBySwitch(null), fileEndedMs: T0 }, null]);
     // One that an earlier setting left open is over, and nobody saw when.
     expect(h.monitor.reads().pauses).toEqual([{ ...open, endedMs: T0, endUnseen: true }]);
     expect(h.clock.timers.size).toBe(2);
@@ -5977,7 +5979,7 @@ describe("the pause from the host", () => {
       const cardsStopped = !["card-list", "processes", "engines"].includes(kind);
       expect([kind, h.monitor.reads().paused]).toEqual([
         kind,
-        { switchSinceMs: null, fileSinceMs: askedMs, file: "present", stillOpen: [kind], cardsStopped },
+        { ...pausedBySwitch(null, cardsStopped), fileSinceMs: askedMs, file: "present", stillOpen: [kind] },
       ]);
       expect([h.summary().quietState, h.cards.calls]).toEqual(["stopping", ["start", "stop"]]);
       expect(h.monitor.reads().pauses).toMatchObject([{ askedMs, stoppedMs: null, endedMs: null }]);
@@ -6024,6 +6026,38 @@ describe("the pause from the host", () => {
     await turn();
     expect(told()).toEqual(["on", true, []]);
     await h.monitor.stop();
+  });
+
+  test("when the newest pause of each cause ended is told by itself, also while another one goes on and after a restart", async () => {
+    const h = await started();
+    const ends = ({ paused }: { paused: HostPaused }) => [paused.fileEndedMs, paused.switchEndedMs];
+    expect(ends(h.summary())).toEqual([null, null]);
+    h.file.now = "there";
+    await h.pass(INTERVAL);
+    // One that goes on has no end.
+    expect(ends(h.summary())).toEqual([null, null]);
+    h.file.now = "gone";
+    await h.pass(INTERVAL);
+    const fileEndedMs = T0 + 2 * INTERVAL;
+    expect(ends(h.summary())).toEqual([fileEndedMs, null]);
+    expect(ends(await h.monitor.setQuiet(true))).toEqual([fileEndedMs, null]);
+    h.clock.advance(1_000);
+    const both = [fileEndedMs, fileEndedMs + 1_000];
+    expect(ends(await h.monitor.setQuiet(false))).toEqual(both);
+
+    // While newer ones go on it is still the end of those before.
+    h.file.now = "there";
+    await h.pass(INTERVAL);
+    await h.monitor.setQuiet(true);
+    expect(h.summary().paused).toMatchObject({ file: "present", switchSinceMs: expect.any(Number) });
+    expect([ends(h.summary()), ends(h.monitor.reads())]).toEqual([both, both]);
+    await h.monitor.stop();
+
+    // The file went while nobody looked: its end is the time that the list has for it.
+    const again = await started({ atMs: MINUTE });
+    expect(again.monitor.reads().pauses.find(({ by }) => by === "file")).toMatchObject({ endedMs: T0 + MINUTE, endUnseen: true });
+    expect(ends(again.summary())).toEqual([T0 + MINUTE, both[1]!]);
+    await again.monitor.stop();
   });
 
   test("the reader's end is waited for, and the state file says how far it came", async () => {
@@ -6302,7 +6336,7 @@ describe("the pause from the host", () => {
       h.file.now = answer;
       await h.pass(INTERVAL);
       const sinceMs = T0 + INTERVAL;
-      const paused: HostPaused = { switchSinceMs: null, fileSinceMs: sinceMs, file, stillOpen: [], cardsStopped: true };
+      const paused: HostPaused = { ...pausedBySwitch(null, true), fileSinceMs: sinceMs, file };
       const refusal = { requested: false, saved: false, quiet: true, quietState: "on" as const, quietSinceMs: sinceMs, refused: "paused_by_host" as const };
       expect(await h.monitor.setQuiet(false)).toEqual({ ...refusal, paused });
 
@@ -6321,7 +6355,7 @@ describe("the pause from the host", () => {
       h.clock.advance(4_000);
       await turn();
       expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: sinceMs });
-      expect(h.summary().paused).toEqual({ switchSinceMs: sinceMs + 1_000, fileSinceMs: null, file: "absent", stillOpen: [], cardsStopped: true });
+      expect(h.summary().paused).toEqual({ ...pausedBySwitch(sinceMs + 1_000), file: "absent", fileEndedMs: sinceMs + 5_000 });
       expect(h.state()).toMatchObject({ pausedByFile: false, reader: "stopped", quiet: "switch", file: "absent", sinceMs: null });
       expect(h.notes.at(-1)).toBe("[host-monitor] the pause file is gone: the switch still pauses the cards");
       const before = h.calls.server;
@@ -7216,7 +7250,7 @@ describe("what is said when a request was not saved", () => {
 
   test("a refused end of a pause says why, and by the host only where the file was seen", () => {
     const refused = (file: HostPaused["file"], fileSinceMs: number | null) =>
-      quietRefusedText({ switchSinceMs: null, fileSinceMs, file, stillOpen: [], cardsStopped: true });
+      quietRefusedText({ ...pausedBySwitch(null, true), fileSinceMs, file });
     expect(refused("present", T0)).toBe("Reading is paused by the host. It goes on when the pause file is gone.");
     expect(refused("unknown", T0)).toBe(
       "Reading is paused, as the pause file could not be checked. It goes on when a check says that the file is not there.",
@@ -7226,7 +7260,7 @@ describe("what is said when a request was not saved", () => {
     );
   });
 
-  test("a refused end says that reading is paused only when the pause is in force, and that it goes on only when the switch is off", () => {
+  test("a refused end says that reading or the cards are paused only when they are, and that reading goes on only when the switch is off", () => {
     const SEEN = "The host has asked for a pause of reading, which is not in force yet.";
     const UNCHECKED = "A pause of reading is asked for, as the pause file could not be checked, and is not in force yet.";
     const open: Array<Pick<HostPaused, "stillOpen" | "cardsStopped">> = [
@@ -7237,16 +7271,16 @@ describe("what is said when a request was not saved", () => {
     ];
     for (const far of open) {
       const text = (file: HostPaused["file"], switchSinceMs: number | null) =>
-        quietRefusedText({ switchSinceMs, fileSinceMs: T0, file, ...far });
+        quietRefusedText({ ...pausedBySwitch(switchSinceMs), fileSinceMs: T0, file, ...far });
+      // While the cards may still be read the switch pauses nothing yet: it is on, and no more.
+      const byIt = far.cardsStopped ? "The switch pauses the cards too, and still does" : "The switch is on too, and stays on";
       expect(text("present", null)).toBe(`${SEEN} The pause ends when the pause file is gone.`);
-      expect(text("present", T0)).toBe(`${SEEN} The switch pauses the cards too, and still does when the pause file is gone.`);
+      expect(text("present", T0)).toBe(`${SEEN} ${byIt} when the pause file is gone.`);
       expect(text("unknown", null)).toBe(`${UNCHECKED} The pause ends when a check says that the file is not there.`);
-      expect(text("unknown", T0)).toBe(
-        `${UNCHECKED} The switch pauses the cards too, and still does when a check says that the file is not there.`,
-      );
+      expect(text("unknown", T0)).toBe(`${UNCHECKED} ${byIt} when a check says that the file is not there.`);
     }
     const inForce = (file: HostPaused["file"]) =>
-      quietRefusedText({ switchSinceMs: T0, fileSinceMs: T0, file, stillOpen: [], cardsStopped: true });
+      quietRefusedText({ ...pausedBySwitch(T0), fileSinceMs: T0, file });
     expect(inForce("present")).toBe(
       "Reading is paused by the host. The switch pauses the cards too, and still does when the pause file is gone.",
     );

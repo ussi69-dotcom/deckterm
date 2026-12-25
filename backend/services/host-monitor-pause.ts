@@ -48,10 +48,10 @@ const NO_ANSWER = "ETIMEDOUT";
  * Every look is counted as one read. There is never a second one beside one that has not come
  * back: after the limit the answer is "unknown" until then, without another question to the
  * system, and what the late one says is dropped, as it is about an earlier time. The limit goes
- * by the clock and not by its timer alone: a process that was busy may hear of the answer
- * first. Within the limit the answer is null, "one is under way": whoever began that one gets
- * what it sees. So one of these functions serves a monitor for its whole life, also over a stop
- * and a start.
+ * by the clock and not by its timer alone: a process that was busy may hear of the answer, or
+ * be asked again, first. Within the limit the answer is null, "one is under way": whoever began
+ * that one gets what it sees. So one of these functions serves a monitor for its whole life,
+ * also over a stop and a start.
  */
 export function createPauseFileLook({
   path,
@@ -77,8 +77,8 @@ export function createPauseFileLook({
   /** For the limit: a clock that nobody sets. */
   clock?: () => number;
 }): () => Promise<HostPauseLook | null> {
-  /** hangs: it was given up. endsAtMs: its limit, by the clock. */
-  type Look = { hangs: boolean; endsAtMs: number };
+  /** hangs: it was given up. endsAtMs: its limit, by the clock. giveUp: does it, once. */
+  type Look = { hangs: boolean; endsAtMs: number; giveUp: () => void };
   /** The look that has not come back. */
   let open: Look | null = null;
   const isOver = (own: Look) => own.hangs || clock() >= own.endsAtMs;
@@ -102,17 +102,25 @@ export function createPauseFileLook({
   }
 
   return () => {
-    if (open) return Promise.resolve(open.hangs ? unknownBy(NO_ANSWER) : null);
-    const own: Look = { hangs: false, endsAtMs: clock() + PAUSE_FILE_WAIT_MS };
-    open = own;
-    const read = ledger?.begin("pause-file");
+    if (open) {
+      if (isOver(open)) open.giveUp();
+      return Promise.resolve(open.hangs ? unknownBy(NO_ANSWER) : null);
+    }
+    const endsAtMs = clock() + PAUSE_FILE_WAIT_MS;
     return new Promise((resolve) => {
-      const timer = setTimer(() => {
-        if (open !== own) return;
-        own.hangs = true;
-        resolve(unknownBy(NO_ANSWER));
-        read?.gaveUp();
-      }, PAUSE_FILE_WAIT_MS);
+      const own: Look = {
+        hangs: false,
+        endsAtMs,
+        giveUp() {
+          if (open !== own || own.hangs) return;
+          own.hangs = true;
+          resolve(unknownBy(NO_ANSWER));
+          read?.gaveUp();
+        },
+      };
+      open = own;
+      const read = ledger?.begin("pause-file");
+      const timer = setTimer(own.giveUp, PAUSE_FILE_WAIT_MS);
       void ask(own).then((answer) => {
         clearTimer(timer);
         open = null;

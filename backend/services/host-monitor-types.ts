@@ -907,6 +907,15 @@ export type HostPaused = {
    * all that the pause ends, so it can go back to "stopping" while the cards have long stopped.
    */
   cardsStopped: boolean;
+  /**
+   * When the newest pause by the file that is over came to its end, and the same of the quiet
+   * switch: what the history has from before that moment is from before a pause. Null: none is
+   * known, in the 30 days for which pauses are kept. Told also while nothing pauses; while a newer
+   * pause of that cause goes on it is the end of the one before. An end that nobody saw counts
+   * with the moment at which it was found.
+   */
+  fileEndedMs: number | null;
+  switchEndedMs: number | null;
 };
 
 /** One kind of read, counted since the monitor started. */

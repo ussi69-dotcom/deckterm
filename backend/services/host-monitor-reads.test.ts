@@ -656,6 +656,32 @@ describe("the pauses", () => {
     expect(again.byFile(now + 31 * DAY)).toEqual(all.slice(3));
   });
 
+  test("the end of the newest one of a cause that is over: not that of one that goes on, and also when the list had no more room for it", () => {
+    const pauses = createHostPauses(null, T0);
+    const ends = (list: typeof pauses, atMs: number) => [list.lastEndMs("file", atMs), list.lastEndMs("switch", atMs)];
+    expect(ends(pauses, T0)).toEqual([null, null]);
+    pauses.begin("file", T0);
+    expect(ends(pauses, T0)).toEqual([null, null]);
+    pauses.end("file", T0 + 1_000);
+    pauses.begin("file", T0 + 2_000);
+    // Nobody saw this end; it counts with the time that is written down.
+    pauses.end("file", T0 + 3_000, true);
+    pauses.begin("file", T0 + 4_000);
+    expect(ends(pauses, T0 + MINUTE)).toEqual([T0 + 3_000, null]);
+    for (let i = 0; i < MAX_PAUSES; i++) {
+      pauses.begin("switch", T0 + MINUTE + i * 1_000);
+      pauses.end("switch", T0 + MINUTE + i * 1_000 + 500);
+    }
+    const switchEndedMs = T0 + MINUTE + (MAX_PAUSES - 1) * 1_000 + 500;
+    // Of those by the file only the one that goes on is still in the list.
+    const now = T0 + DAY;
+    expect(pauses.newest(1_000, now).filter(({ by }) => by === "file")).toMatchObject([{ askedMs: T0 + 4_000, endedMs: null }]);
+    expect(ends(pauses, now)).toEqual([T0 + 3_000, switchEndedMs]);
+    expect(ends(createHostPauses(pauses.text(), now), now)).toEqual([T0 + 3_000, switchEndedMs]);
+    // After 30 days none is known any more.
+    expect(ends(pauses, now + 30 * DAY)).toEqual([null, null]);
+  });
+
   test("a saved list without the older pauses by the file is read as it is, and of odd ones only those that fit", () => {
     const listed = pause(T0 + 5_000, T0 + 6_000, "file");
     const saved = (olderByFile?: unknown) =>

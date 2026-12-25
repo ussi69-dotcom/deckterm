@@ -425,6 +425,8 @@ export type HostPauses = {
   saw(): boolean;
   /** Since when the one of this cause that goes on was asked for; null: none does. */
   openSince(by: PausedBy): number | null;
+  /** When the newest one of this cause that is over came to its end, seen or not; null: none is known. */
+  lastEndMs(by: PausedBy, nowMs: number): number | null;
   /** The one of this cause that goes on is in force. */
   inForce(by: PausedBy, atMs: number): boolean;
   /** It ends; unseen: it had ended before atMs, and nobody saw when. */
@@ -548,6 +550,14 @@ export function createHostPauses(saved: string | null, nowMs: number): HostPause
     },
 
     openSince: (by) => goingOn(by)?.askedMs ?? null,
+
+    lastEndMs(by, atMs) {
+      forgetOld(atMs);
+      const inList = list.findLast((pause) => pause.by === by && pause.endedMs !== null);
+      // Those that had to leave the list are older than any that is in it.
+      const newest = inList ?? (by === "file" ? olderByFile.at(-1) : undefined);
+      return newest?.endedMs ?? null;
+    },
 
     inForce(by, atMs) {
       const pause = goingOn(by);

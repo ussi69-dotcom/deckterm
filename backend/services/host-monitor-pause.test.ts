@@ -207,6 +207,32 @@ describe("one look", () => {
     expect(await late.look()).toEqual({ file: "absent", code: null });
   });
 
+  test("whoever asks beside one that is over its limit is told unknown, also before the limit's timer is heard, and it is counted once", async () => {
+    const answer = Promise.withResolvers<unknown>();
+    const { look, asked, limits, clock, count } = setup({ lstat: () => answer.promise });
+    const first = look();
+    clock.ms = 1_999;
+    expect(await look()).toBeNull();
+    clock.ms = 2_000;
+    expect(await look()).toEqual({ file: "unknown", code: "ETIMEDOUT" });
+    // It is given up at that moment for whoever began it too.
+    expect(await first).toEqual({ file: "unknown", code: "ETIMEDOUT" });
+    const givenUp = { times: 1, failures: 1, totalMs: 2_000, lastOutcome: "failed" } as const;
+    expect(count()).toMatchObject({ ...givenUp, open: 1 });
+    clock.ms = 2_300;
+    limits[0]!.giveUp();
+    expect(await look()).toEqual({ file: "unknown", code: "ETIMEDOUT" });
+    expect(count()).toMatchObject({ ...givenUp, open: 1 });
+    expect(asked.lstat).toHaveLength(1);
+
+    answer.reject(Object.assign(new Error("gone"), { code: "ENOENT" }));
+    await settled();
+    expect(asked.stat).toEqual([]);
+    expect(count()).toMatchObject({ ...givenUp, open: 0 });
+    void look();
+    expect(asked.lstat).toHaveLength(2);
+  });
+
   test("beside one that is under way there is no second one, and whoever asks for it learns nothing", async () => {
     const answer = Promise.withResolvers<unknown>();
     const { look, asked, count } = setup({ lstat: () => answer.promise });
