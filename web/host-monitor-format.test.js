@@ -525,7 +525,7 @@ describe("a figure and its limit", () => {
 });
 
 describe("while the pause file holds", () => {
-  const paused = (overrides) => ({ paused: { switchSinceMs: null, fileSinceMs: 1000, file: "present", stillOpen: [], cardsStopped: true, ...overrides } });
+  const paused = (overrides) => ({ paused: { switchSinceMs: null, fileSinceMs: 1000, fileEndedMs: null, switchEndedMs: null, file: "present", stillOpen: [], cardsStopped: true, ...overrides } });
   const PRESENT = paused();
   const UNCHECKED = paused({ file: "unknown" });
   const FIRST_LOOK = paused({ file: "unknown", fileSinceMs: null });
@@ -579,11 +579,16 @@ describe("while the pause file holds", () => {
     const NOTHING = { cpuPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, load1: null };
     const gone = { ...paused({ file: "absent", fileSinceMs: null, cardsStopped: false }), host: NOTHING };
     expect(awaitsSample(gone)).toBe(true);
-    expect([0, 1, 2].map((count) => lookText(count, gone))).toEqual(["", "1 thing needed a look when last read", "2 things needed a look when last read"]);
+    const open = (count) => ({ ...gone, watch: { concerns: Array(count).fill({ kind: "memory-low" }) } });
+    expect([0, 1, 2].map((count) => lookText(count, open(count)))).toEqual(["", "1 thing needed a look when last read", "2 things needed a look when last read"]);
     expect([lookCount({ ...gone, watch: { concerns: [] } }), lookCount({ ...gone, watch: { concerns: [{}] } })]).toEqual([null, 1]);
     // The first sample has the memory; the processor's share comes with the second one.
     const sampled = { ...gone, host: { ...NOTHING, memoryUsedBytes: 1, memoryTotalBytes: 2 } };
-    expect([awaitsSample(sampled), lookText(1, sampled), lookCount({ ...sampled, watch: { concerns: [] } })]).toEqual([false, "1 thing needs a look", 0]);
+    expect([awaitsSample(sampled), lookText(1, { ...open(1), ...sampled }), lookCount({ ...sampled, watch: { concerns: [] } })]).toEqual([false, "1 thing needs a look", 0]);
+    // A filesystem has a read of its own, which comes later or earlier than that sample.
+    const full = { watch: { concerns: [{ kind: "volume-full" }] } };
+    expect(lookText(1, { ...sampled, ...full, volumes: null })).toBe("1 thing needed a look when last read");
+    expect(lookText(1, { ...gone, ...full, volumes: { atMs: 1, list: [] } })).toBe("1 thing needs a look");
     // Without the setting nothing is different, whatever the server knows of itself.
     for (const summary of [{ host: NOTHING }, { ...paused({ file: "none", fileSinceMs: null }), host: NOTHING }]) {
       expect([awaitsSample(summary), lookText(1, summary), lookCount({ ...summary, watch: { concerns: [] } })]).toEqual([false, "1 thing needs a look", 0]);

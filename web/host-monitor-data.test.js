@@ -124,7 +124,10 @@ const line = (key, avg, more = {}) => ({ key, kind: "percent", top: 100, limit: 
 
 // What the summary has of a pause by the host's file, in each of its three states: the file is
 // there, it could not be checked, and nobody has looked for it yet.
-const pausedAs = (overrides = {}) => ({ switchSinceMs: null, fileSinceMs: 990_000, file: "present", stillOpen: [], ...overrides });
+// fileEndedMs, switchEndedMs: when the last pause of that cause ended; null: none is known.
+const pausedAs = (overrides = {}) => ({
+  switchSinceMs: null, fileSinceMs: 990_000, fileEndedMs: null, switchEndedMs: null, file: "present", stillOpen: [], ...overrides,
+});
 const PRESENT = pausedAs();
 const UNCHECKED = pausedAs({ file: "unknown" });
 const FIRST_LOOK = pausedAs({ file: "unknown", fileSinceMs: null });
@@ -680,6 +683,34 @@ describe("legend", () => {
       // Without the setting nothing is noted.
       for (const paused of [undefined, pausedAs({ file: "none", fileSinceMs: null, switchSinceMs: 900_000 })]) {
         expect(readUntil(heldSummary(paused, { quietSinceMs: 900_000 }))).toEqual(NEVER_PAUSED);
+      }
+    });
+
+    test("until when they reach by the ends that the server tells, for a page that saw nothing of the pause", () => {
+      const ended = (ends, overrides = {}) => over({ paused: pausedAs({ file: "absent", fileSinceMs: null, cardsStopped: false, ...ends }), ...overrides });
+      expect(readUntil(ended({ fileEndedMs: 995_000 }))).toEqual({ cards: 995_000, server: 995_000 });
+      expect(readUntil(ended({ switchEndedMs: 995_000 }))).toEqual({ cards: 995_000, server: -Infinity });
+      expect(readUntil(ended({ fileEndedMs: 995_000, switchEndedMs: 997_000 }))).toEqual({ cards: 997_000, server: 995_000 });
+      expect(readUntil(ended({ fileEndedMs: 997_000, switchEndedMs: 995_000 }))).toEqual({ cards: 997_000, server: 997_000 });
+      // The latest of all that is known, also while another pause goes on.
+      expect(readUntil(ended({ fileEndedMs: 995_000 }), { cards: 996_000, server: 996_000 })).toEqual({ cards: 996_000, server: 996_000 });
+      const again = heldSummary(pausedAs({ fileEndedMs: 500_000, switchEndedMs: 600_000 }), { quietSinceMs: 990_000, atMs: 985_000 });
+      expect(readUntil(again)).toEqual({ cards: 990_000, server: 990_000 });
+      // A server that does not send them, one that knows of none, and one without the setting.
+      expect(readUntil(ended({ fileEndedMs: undefined, switchEndedMs: undefined }))).toEqual(NEVER_PAUSED);
+      expect(readUntil(ended({}))).toEqual(NEVER_PAUSED);
+      expect(readUntil(ended({ file: "none", switchEndedMs: 995_000 }))).toEqual(NEVER_PAUSED);
+    });
+
+    test("an engine's line that ends before a pause nobody saw here has no newest value, though the cards were read again", () => {
+      const engineText = (ends) => {
+        const now = over({ atMs: 1_310_000, paused: pausedAs({ file: "absent", fileSinceMs: null, cardsStopped: false, ...ends }) });
+        const own = { t: [600, 1200, 1800], stepS: 600, series: [line("engine.8000.out", [50, 60, null])] };
+        return legendFor(ENGINE_PANEL, { keys: ["engine.8000.out"], history: own, summary: now, readUntil: readUntil(now) })[0].text;
+      };
+      for (const cause of ["fileEndedMs", "switchEndedMs"]) {
+        expect([cause, engineText({ [cause]: 1_300_000 })]).toEqual([cause, "n/a"]);
+        expect([cause, engineText({ [cause]: 1_100_000 })]).toEqual([cause, "60 tokens/s"]);
       }
     });
 
@@ -3032,13 +3063,62 @@ describe("what needs a look", () => {
 
       test("each is told as of now once what it is about was read again", () => {
         const sampled = after({ host: summary().host });
-        expect(watchLine(sampled).text).toBe("13 things need a look");
         for (const kind of ["card-hot", "volume-full", "engine-waiting", "sensor-hot"]) expect(textOf(sampled, kind)).toEndWith(" · not read again yet");
         // Told by the samples themselves.
         for (const kind of ["memory-low", "reader-silent"]) expect(textOf(sampled, kind)).toEndWith(" · for 4 min");
         const volumes = { atMs: AT_S * 1000, list: [{ id: "data", mount: "/data", totalBytes: 100, usedBytes: 92, fillPercent: 92 }] };
         expect(textOf(after({ host: summary().host, volumes }), "volume-full")).toBe("/data is 92 % full · for 4 min");
         expect(textOf(after({ host: summary().host, atMs: AT_S * 1000 }), "card-gone")).toBe("GPU 1 is gone · for 4 min");
+      });
+
+      test("the count is of the past for as long as one that it counts is", () => {
+        const [full, low] = [concerns[4], concerns[5]];
+        const count = (open, overrides) => watchLine(after({ host: summary().host, watch: { atMs: AT_S * 1000, concerns: open }, ...overrides })).text;
+        const volumes = { atMs: AT_S * 1000, list: [] };
+        expect(count([full])).toBe("1 thing needed a look when last read");
+        expect(count([full, low])).toBe("2 things needed a look when last read");
+        expect(count([low])).toBe("1 thing needs a look");
+        expect(count([full, low], { volumes })).toBe("2 things need a look");
+        expect(count(concerns)).toBe("13 things needed a look when last read");
+      });
+
+      test("its own read decides, also before the first sample of the server", () => {
+        // Every figure of the server is still null.
+        const holds = (kind, overrides) => {
+          const now = after(overrides);
+          const events = { fromS: AT_S - 3600, toS: AT_S, happenings: [], truncated: false, unknown: [], concerns: concerns.filter(({ id }) => id === kind) };
+          const [{ held: last }] = eventRows(events, { rangeS: 3600, summary: now });
+          return [textOf(now, kind).endsWith(" · not read again yet"), last];
+        };
+        const health = {
+          atMs: AT_S * 1000, incomplete: false, temperatures: [], arrays: [], memoryErrors: null,
+          pressure: { cpu: { some: 0 }, memory: { some: 20, full: 12 }, io: { some: 0, full: 0 } },
+        };
+        for (const [kinds, own] of [
+          [["card-hot", "card-gone", "card-unheld"], { atMs: AT_S * 1000 }],
+          [["volume-full"], { volumes: { atMs: AT_S * 1000, list: [] } }],
+          [["engine-waiting"], { holders: { atMs: AT_S * 1000, list: [] } }],
+          [["array-degraded", "memory-uncorrected", "memory-corrected", "sensor-hot", "memory-pressure"], { health }],
+        ]) {
+          for (const kind of kinds) {
+            expect([kind, ...holds(kind, own)]).toEqual([kind, false, "still"]);
+            expect([kind, ...holds(kind, {})]).toEqual([kind, true, "not read yet"]);
+          }
+          // The others wait for the sample all the same.
+          for (const kind of ["memory-low", "reader-silent", "a-newer-kind"]) expect([kind, ...holds(kind, own)]).toEqual([kind, true, "not read yet"]);
+        }
+        // The first read of the health has no share of the time yet.
+        const first = { ...health, pressure: { cpu: { some: null }, memory: { some: null, full: null }, io: { some: null, full: null } } };
+        expect(holds("memory-pressure", { health: first })).toEqual([true, "not read yet"]);
+        expect(holds("array-degraded", { health: first })).toEqual([false, "still"]);
+      });
+
+      test("cards that the switch kept paused as the file went were not read since; a later pause by the switch is as ever", () => {
+        const hot = (switchSinceMs) => {
+          const paused = pausedAs({ file: "absent", fileSinceMs: null, fileEndedMs: 990_000, switchSinceMs });
+          return textOf(after({ quiet: true, quietState: "on", host: summary().host }, paused), "card-hot").endsWith(" · not read again yet");
+        };
+        expect([hot(900_000), hot(995_000)]).toEqual([true, false]);
       });
 
       test("without the setting, and with an older server, nothing of this is said", () => {

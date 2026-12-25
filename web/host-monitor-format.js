@@ -242,6 +242,38 @@
     return figures.length > 0 && figures.every((value) => known(value) === null);
   }
 
+  // Whether what a concern is about was read since the pause file went, by the field of the
+  // summary that has it; undefined where a server never says it. What the switch pauses is not
+  // waited for, but where it was on already as the file went nothing was read since either.
+  const isTold = (part) => (part === undefined ? undefined : part !== null);
+  const switchHeldOn = ({ switchSinceMs, fileEndedMs }) =>
+    known(switchSinceMs) !== null && known(fileEndedMs) !== null && switchSinceMs <= fileEndedMs;
+  const underSwitch = (isRead) => (summary) => (summary.quiet ? !switchHeldOn(summary.paused) : isRead(summary));
+  const ofCards = underSwitch(({ atMs }) => known(atMs) !== null);
+  const ofHealth = ({ health }) => isTold(health);
+  const OWN_READS = {
+    "card-hot": ofCards,
+    "card-gone": ofCards,
+    "card-unheld": ofCards,
+    "volume-full": ({ volumes }) => isTold(volumes),
+    "engine-waiting": underSwitch(({ holders }) => isTold(holders)),
+    "array-degraded": ofHealth,
+    "memory-uncorrected": ofHealth,
+    "memory-corrected": ofHealth,
+    "sensor-hot": ofHealth,
+    // A share of the time between two reads: the first one after a pause has none.
+    "memory-pressure": ({ health }) => isTold(health) && known(health.pressure?.memory?.full) !== null,
+  };
+
+  // Whether what an open concern is about was not read again yet since the pause file went. Its
+  // own read decides. The first sample of the server does for the others: its memory, a kind
+  // that only a newer server knows, and that the cards' reader is silent, which the samples tell.
+  function awaitsReading({ kind }, summary) {
+    if (summary?.paused?.file !== "absent") return false;
+    const isRead = OWN_READS[kind]?.(summary);
+    return isRead === undefined ? awaitsSample(summary) : !isRead;
+  }
+
   const PAUSED_NOTE = "Paused: nothing reads the cards";
   const PAUSED_NOTES = {
     host: "Paused by the host: nothing reads the cards",
@@ -344,9 +376,17 @@
     };
   }
 
-  // When it was that things needed a look, where nobody can say that they still do: the pause
-  // file holds, or nothing was read since. null: they do now.
-  const neededWhen = (summary) => heldWords(summary)?.began ?? (awaitsSample(summary) ? "when last read" : null);
+  // When it was that these concerns needed a look, where nobody can say of all of them that they
+  // still do: the pause file holds, or one of them was not read again yet since. null: they do
+  // now. concerns: those that a sentence counts, else all that are open.
+  function neededWhen(summary, concerns = summary?.watch?.concerns ?? []) {
+    const held = heldWords(summary);
+    if (held !== null) return held.began;
+    return concerns.some((concern) => awaitsReading(concern, summary)) ? "when last read" : null;
+  }
+
+  // Whether nobody can say that nothing needs a look.
+  const isUnwatched = (summary) => hostPauses(summary) || awaitsSample(summary);
 
   // How many things the server says need a look; null when that is not known: an
   // older server, one without a sample yet, or a page that got no answer for long. While the
@@ -355,15 +395,16 @@
   function lookCount(summary, { missedPolls = 0 } = {}) {
     if (missedPolls !== 0 || !Array.isArray(summary?.watch?.concerns)) return null;
     const count = summary.watch.concerns.length;
-    return count === 0 && (hostPauses(summary) || awaitsSample(summary)) ? null : count;
+    return count === 0 && isUnwatched(summary) ? null : count;
   }
 
   // summary: for whether that is of now (neededWhen); else the words are those of the past, and
   // none for a count of 0.
   function lookText(count, summary = null) {
+    if (count === 0) return isUnwatched(summary) ? "" : "Nothing needs a look";
     const when = neededWhen(summary);
-    if (when !== null) return count === 0 ? "" : `${count} ${count === 1 ? "thing" : "things"} needed a look ${when}`;
-    return count === 0 ? "Nothing needs a look" : `${count} ${count === 1 ? "thing needs" : "things need"} a look`;
+    if (when !== null) return `${count} ${count === 1 ? "thing" : "things"} needed a look ${when}`;
+    return `${count} ${count === 1 ? "thing needs" : "things need"} a look`;
   }
 
   const EXAMPLE_NOTE = "These figures are example data, not real cards.";
@@ -381,7 +422,7 @@
   }
 
   const HostMonitorFormat = {
-    awaitsSample, describeHostSummary, figureTooltip, heldFigure, heldWords, hostPauses, lookCount, lookText, neededWhen, pauseCause, EXAMPLE_NOTE,
+    awaitsReading, awaitsSample, describeHostSummary, figureTooltip, heldFigure, heldWords, hostPauses, lookCount, lookText, neededWhen, pauseCause, EXAMPLE_NOTE,
   };
 
   if (typeof window !== "undefined") {

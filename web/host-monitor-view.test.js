@@ -7615,7 +7615,7 @@ describe("the details", () => {
       ["cards", "driver"], ["card-list", "driver"], ["processes", "files"], ["engines", "engine"], ["records", "files"], ["server", "files"],
       ["flows", "files"], ["volumes", "files"], ["groups", "files"], ["health", "files"], ["pause-file", "files"],
     ];
-    const pausedAs = (overrides = {}) => ({ switchSinceMs: null, fileSinceMs: null, file: "absent", stillOpen: [], ...overrides });
+    const pausedAs = (overrides = {}) => ({ switchSinceMs: null, fileSinceMs: null, fileEndedMs: null, switchEndedMs: null, file: "absent", stillOpen: [], ...overrides });
     const counts = (kind, times) => ({
       times, failures: 0, totalMs: kind === "cards" ? null : 7200, longestMs: kind === "cards" ? null : 40, files: kind === "processes" ? 11 : null,
     });
@@ -8507,6 +8507,29 @@ describe("the details", () => {
             newestS += 20;
             await nextSummary(page);
             expect([series, legend()]).toEqual([series, "3%"]);
+          }
+        });
+
+        test("nor on a page that saw nothing of the pause, by the end that the server tells", async () => {
+          const [N_A, SHOWN] = ["n/a", "3%"];
+          for (const [ended, tab, series, first] of [
+            [{ fileEndedMs: START_MS }, "cards", "gpus.util", N_A],
+            [{ switchEndedMs: START_MS }, "cards", "gpus.util", N_A],
+            [{ fileEndedMs: START_MS }, "server", "host.cpu", N_A],
+            [{ switchEndedMs: START_MS }, "server", "host.cpu", SHOWN],
+          ]) {
+            let newestS = START_MS / 1000;
+            const history = (keys) =>
+              reply(200, { t: [newestS - 12, newestS - 6, newestS], stepS: 6, series: keys.map((key) => ({ key, avg: [1, 2, 3] })) });
+            // The cards and the server were read again, and the history does not have it yet.
+            const after = told({ ...OF_SERVER, atMs: START_MS + 1000, paused: pausedAs({ ...RUNS, ...ended }) });
+            const page = withReads({ summaries: [after], history });
+            const legend = () => page.panel(series).find("host-monitor-legend-value")[0].textContent;
+            await page.open({ tab });
+            expect([series, legend()]).toEqual([series, first]);
+            newestS += 20;
+            await nextSummary(page);
+            expect([series, legend()]).toEqual([series, SHOWN]);
           }
         });
 
