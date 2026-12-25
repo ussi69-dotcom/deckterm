@@ -1,7 +1,7 @@
 // Checked settings (audit of 11 December, item R2; plan note
 // docs/plans/2026-12-12-operator-visibility.md).
 //
-// Every number, choice and optional folder DeckTerm reads from its environment is listed
+// Every number, choice and optional path DeckTerm reads from its environment is listed
 // here once, with the values it accepts. Start-up runs checkSettings through
 // validateStartupConfig (backend/startup-config.ts), so a value that cannot be
 // read refuses the start with one plain line that names the setting, what is
@@ -74,7 +74,14 @@ export type FolderSetting = {
   meaning: string;
 };
 
-export type Setting = NumberSetting | SwitchSetting | ListSetting | ChoiceSetting | FolderSetting;
+/** One file by its absolute path; unset or empty: none. Whether it is there is not checked. */
+export type FileSetting = {
+  kind: "file";
+  name: string;
+  meaning: string;
+};
+
+export type Setting = NumberSetting | SwitchSetting | ListSetting | ChoiceSetting | FolderSetting | FileSetting;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -356,6 +363,11 @@ export const SETTINGS: readonly Setting[] = [
     name: "DECKTERM_HOST_MONITOR_RUN_RECORDS",
     meaning: "the folder in which a harness keeps its records of the engine runs it started",
   },
+  {
+    kind: "file",
+    name: "DECKTERM_HOST_MONITOR_QUIET_FILE",
+    meaning: "the file by which the host pauses the host monitor while it is there",
+  },
 ];
 
 /**
@@ -376,6 +388,15 @@ export function shownValue(value: string): string {
   return /^[A-Za-z0-9 .,+_-]{1,32}$/.test(value)
     ? `"${value}"`
     : "(value not shown)";
+}
+
+/**
+ * Is it the absolute path of one file, written in its own normal form? Without an empty part it
+ * has no "/" at its end and is not "/" alone.
+ */
+function isFilePath(path: string): boolean {
+  if (!path.startsWith("/")) return false;
+  return path.slice(1).split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
 function bound(value: NumberSetting["min"] | NumberSetting["default"], env: Env) {
@@ -421,6 +442,8 @@ function fixText(setting: Setting, env: Env): string {
       return `Write one of ${setting.allowed.join(", ")}, or remove the line to use the default (${setting.default}).`;
     case "folder":
       return `Write the absolute path of one folder, which begins with "/", or remove the line to name none.`;
+    case "file":
+      return `Write the absolute path of one file, which begins with "/" and has no "." or ".." in it, or remove the line to have no pause file.`;
     default:
       return `Write ${formText(setting, env)}, or remove the line to use the default (${setting.defaultText}).`;
   }
@@ -456,6 +479,9 @@ export function checkSetting(setting: Setting, env: Env): string | null {
     }
     case "folder":
       return isAbsolute(raw.trim()) ? null : `${setting.name} is ${shownValue(raw)}, which is not an absolute path.`;
+    case "file":
+      // Whatever stands there, also a word that shownValue would print.
+      return isFilePath(raw.trim()) ? null : `${setting.name} is (value not shown), which is not the absolute path of one file.`;
     default: {
       const parsed = parseNumber(setting, raw, env);
       return parsed.ok ? null : parsed.problem;
@@ -519,6 +545,13 @@ export function readFolderSetting(env: Env, name: string): string | null {
   if (BY_NAME.get(name)?.kind !== "folder") throw new Error(`not a checked folder setting: ${name}`);
   const path = (env[name] ?? "").trim();
   return isAbsolute(path) ? path : null;
+}
+
+/** The value of a file setting, or null when it is unset, empty or refused. */
+export function readFileSetting(env: Env, name: string): string | null {
+  if (BY_NAME.get(name)?.kind !== "file") throw new Error(`not a checked file setting: ${name}`);
+  const path = (env[name] ?? "").trim();
+  return isFilePath(path) ? path : null;
 }
 
 /** readNumberSetting for a setting that always has a default. */

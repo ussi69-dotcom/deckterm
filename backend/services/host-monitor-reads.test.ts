@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  HOST_PAUSE_GOES_ON,
   HOST_READ_KINDS,
   HOST_READ_SERIES,
   HOST_READ_SOURCES,
@@ -301,6 +302,26 @@ describe("what waits for the history", () => {
     expect(ledger.of("server").times).toBe(1);
   });
 
+  test("a sample in which nothing is read leaves one value of the mark, and no read of any kind", () => {
+    const { ledger, pass } = setup();
+    ledger.idleTick();
+    expect(ledger.unwritten()).toEqual([{ atS: S0, key: "reads.deckterm", count: 1, total: 1, max: 1 }]);
+    expect(HOST_READ_KINDS.map((kind) => ledger.of(kind)).filter(({ times, open, lastAtMs }) => times > 0 || open > 0 || lastAtMs !== null)).toEqual([]);
+    ledger.written();
+    expect(ledger.unwritten()).toEqual([]);
+    // A minute in which the pause begins: two reads of the server, and three samples without.
+    ledger.begin("server").end("whole");
+    ledger.begin("server").end("whole");
+    for (let i = 0; i < 3; i++) ledger.idleTick();
+    pass(MINUTE);
+    ledger.idleTick();
+    expect(ledger.unwritten()).toEqual([
+      { atS: S0, key: "reads.server", count: 2, total: 0, max: 0 },
+      { atS: S0, key: "reads.deckterm", count: 5, total: 5, max: 1 },
+      { atS: S0 + 60, key: "reads.deckterm", count: 1, total: 1, max: 1 },
+    ]);
+  });
+
   test("of a history that cannot be written the last hour waits, and older minutes go as a whole", () => {
     const { ledger, pass } = setup();
     for (let minute = 0; minute < 70; minute++) {
@@ -414,6 +435,58 @@ describe("the pauses", () => {
     expect(pauses.begin("file", T0 + 1_000)).toBe(true);
     pauses.end("switch", T0 + 2_000);
     expect(pauses.newest(10, T0).map(({ by, endedMs }) => [by, endedMs])).toEqual([["file", null], ["switch", T0 + 2_000]]);
+  });
+
+  test("what goes on in the host's pause are four kinds, in the order in which all are told", () => {
+    expect(HOST_PAUSE_GOES_ON).toEqual(["pause-file", "process-list", "self-check", "own-tmux"]);
+    expect(HOST_READ_KINDS.filter((kind) => HOST_PAUSE_GOES_ON.includes(kind))).toEqual([...HOST_PAUSE_GOES_ON]);
+  });
+
+  test("of a pause by the file is kept whether the file was seen; once it was, that stays", () => {
+    const pauses = createHostPauses(null, T0);
+    const seen = () => pauses.newest(10, T0).map((pause) => ("seen" in pause ? pause.seen : "not said"));
+    // Without a pause by the file there is nothing in which it was seen.
+    pauses.begin("switch", T0);
+    expect(pauses.saw()).toBe(false);
+    pauses.begin("file", T0 + 1_000, false);
+    expect(seen()).toEqual([false, "not said"]);
+    expect(createHostPauses(pauses.text(), T0).newest(1, T0)).toMatchObject([{ by: "file", seen: false }]);
+    expect([pauses.saw(), pauses.saw()]).toEqual([true, false]);
+    expect(seen()).toEqual([true, "not said"]);
+    // Asked for again, it is the same pause: nothing of it changes.
+    expect(pauses.begin("file", T0 + 2_000, false)).toBe(false);
+    expect(seen()).toEqual([true, "not said"]);
+    pauses.end("file", T0 + 3_000);
+    expect(pauses.saw()).toBe(false);
+    pauses.begin("file", T0 + 4_000, true);
+    expect(pauses.saw()).toBe(false);
+    expect(seen()).toEqual([true, true, "not said"]);
+    expect(createHostPauses(pauses.text(), T0).newest(10, T0)).toEqual(pauses.newest(10, T0));
+  });
+
+  test("a saved list that does not say whether the file was seen is a whole one, and one that says it wrongly is not", () => {
+    const old = pause(T0, null, "file");
+    const saved = (entry: unknown) => createHostPauses(JSON.stringify({ sinceMs: T0 - DAY, pauses: [entry] }), T0 + DAY);
+    const list = saved(old);
+    expect(list.newest(10, T0 + DAY)).toEqual([old]);
+    expect(list.touching(T0, T0 + 1_000, T0 + DAY).cut).toBe(false);
+    expect(list.text()).not.toContain("seen");
+    // The pause goes on, and the file is seen now.
+    expect(list.saw()).toBe(true);
+    expect(list.newest(10, T0 + DAY)).toEqual([{ ...old, seen: true }]);
+    for (const seen of [null, 1, "yes"]) expect(saved({ ...old, seen }).newest(10, T0 + DAY)).toEqual([]);
+  });
+
+  test("since when a pause goes on is known by its cause, also after a restart", () => {
+    const pauses = createHostPauses(null, T0);
+    expect([pauses.openSince("switch"), pauses.openSince("file")]).toEqual([null, null]);
+    pauses.begin("file", T0 + 1_000, true);
+    pauses.inForce("file", T0 + 1_500);
+    expect([pauses.openSince("switch"), pauses.openSince("file")]).toEqual([null, T0 + 1_000]);
+    const later = createHostPauses(pauses.text(), T0 + DAY);
+    expect(later.openSince("file")).toBe(T0 + 1_000);
+    later.end("file", T0 + DAY, true);
+    expect(later.openSince("file")).toBeNull();
   });
 
   test("a saved list that is broken throws, and an entry that does not fit is left out", () => {

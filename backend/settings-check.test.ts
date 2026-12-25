@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   SETTINGS,
+  readFileSetting,
   readFolderSetting,
   checkSetting,
   checkSettings,
@@ -195,6 +196,44 @@ describe("the host monitor's settings", () => {
       expect(readFolderSetting({ [name]: value }, name)).toBeNull();
     }
     expect(() => readFolderSetting({}, "DECKTERM_HOST_MONITOR")).toThrow("not a checked folder setting");
+  });
+
+  test("DECKTERM_HOST_MONITOR_QUIET_FILE is the absolute path of one file or nothing, and no refusal shows the value", () => {
+    const name = "DECKTERM_HOST_MONITOR_QUIET_FILE";
+    for (const [value, path] of [
+      [undefined, null],
+      ["", null],
+      ["  ", null],
+      ["/quiet", "/quiet"],
+      ["/run/example/quiet", "/run/example/quiet"],
+      [" /run/example/quiet ", "/run/example/quiet"],
+      // A dot in a name is no part of its own.
+      ["/run/.example/quiet..now", "/run/.example/quiet..now"],
+    ] as const) {
+      expect([value, checkSettings({ [name]: value })]).toEqual([value, []]);
+      expect([value, readFileSetting({ [name]: value }, name)]).toEqual([value, path]);
+    }
+    const refused = [
+      "quiet", "./quiet", "~/quiet", "off", "/", "//", "//run/quiet", "/run//quiet", "/run/quiet/",
+      "/run/./quiet", "/run/../quiet", "/run/quiet/.", "/run/quiet/..", "/..",
+    ];
+    for (const value of refused) {
+      // Word for word, so the value stands in neither text.
+      expect([value, checkSettings({ [name]: value })]).toEqual([
+        value,
+        [
+          {
+            level: "error",
+            key: name,
+            problem: "DECKTERM_HOST_MONITOR_QUIET_FILE is (value not shown), which is not the absolute path of one file.",
+            fix: 'Write the absolute path of one file, which begins with "/" and has no "." or ".." in it, or remove the line to have no pause file.',
+          },
+        ],
+      ]);
+      expect([value, readFileSetting({ [name]: value }, name)]).toEqual([value, null]);
+    }
+    expect(() => readFileSetting({}, "DECKTERM_HOST_MONITOR_RUN_RECORDS")).toThrow("not a checked file setting");
+    expect(() => readFolderSetting({}, name)).toThrow("not a checked folder setting");
   });
 
   test("DECKTERM_HOST_MONITOR_INTERVAL_MS is 1000 to 60000, by default 5000", () => {

@@ -818,10 +818,10 @@ export type HostSeriesInfo = {
 };
 
 /**
- * Where the quiet switch stands. Only "on" promises that nothing queries the
- * cards: "stopping" means the reader was told to end and has not ended yet, or a
- * read that the switch ends has not come back, "failed" that the reader could not
- * be stopped (it may still run).
+ * How far a pause has come, whoever asked for it: the quiet switch, the pause file
+ * or both. Only "on" promises that nothing queries the cards: "stopping" means the
+ * reader was told to end and has not ended yet, or a read that the pause ends has
+ * not come back, "failed" that the reader could not be stopped (it may still run).
  */
 export type QuietState = "off" | "stopping" | "on" | "failed";
 
@@ -833,12 +833,19 @@ export type QuietState = "off" | "stopping" | "on" | "failed";
 export type HostQuietResult = {
   /** What this request asked for. */
   requested: boolean;
-  /** The switch as it was last asked for. Whether the reader has stopped: quietState. */
+  /** Is a pause asked for, as in the summary? Whether the reader has stopped: quietState. */
   quiet: boolean;
   quietState: QuietState;
   quietSinceMs: number | null;
   /** False when this request's own wish could not be written down: it would not survive a restart. */
   saved: boolean;
+  /**
+   * "paused_by_host": the request asked for the end of a pause that the file holds, and
+   * changed nothing. Null: it was carried out.
+   */
+  refused?: "paused_by_host" | null;
+  /** What pauses the reading, the same as in the summary. */
+  paused?: HostPaused;
 };
 
 /**
@@ -849,7 +856,9 @@ export type HostQuietResult = {
  *   flows: what goes to the disks and over the network; volumes: how full the filesystems
  *   are; groups: who uses the server; health: what the system reports about the machine;
  *   pause-file: whether the file is there that pauses the reading.
- * And what the rest of DeckTerm reads, which is counted with them and which no pause ends:
+ * And what the rest of DeckTerm reads, which is counted with them. The switch ends none of it;
+ * a pause by the file holds back toolbar, operators, list-git and, for the lists of a page,
+ * process-list:
  *   toolbar: the processor, memory and disk figures of GET /api/stats; process-list: the
  *   program that lists all processes; self-check: DeckTerm's health checks; own-tmux: a
  *   question to its own tmux server; operators: a look for the sessions of operators;
@@ -878,9 +887,12 @@ export type HostReadKind =
 export type HostPaused = {
   /** Since when the quiet switch is on; null: it is off. */
   switchSinceMs: number | null;
-  /** Since when the file was seen, or could not be looked at. */
+  /**
+   * Since when the file was seen, or could not be looked at. Null: it does not pause, or it was
+   * not looked at yet: then file is "unknown", and nothing is read before the first look.
+   */
   fileSinceMs: number | null;
-  /** "none": no such file is set. "unknown": it cannot be looked at, which counts as there. */
+  /** "none": no such file is set. "unknown": it cannot be looked at, or was not yet, which counts as there. */
   file: "none" | "absent" | "present" | "unknown";
   /** The reads that the pause ends and that have not come back yet. */
   stillOpen: HostReadKind[];
@@ -896,7 +908,8 @@ export type HostRead = {
   of: "driver" | "engine" | "files" | "deckterm";
   /**
    * The first that fits. "off": by a setting, or that part of DeckTerm is not there.
-   * "not-there": this server has no such thing. "paused": never one of the rest of DeckTerm.
+   * "not-there": this server has no such thing. "paused": of the rest of DeckTerm only those
+   * that a pause by the file holds back; process-list goes on in it for its two events.
    * "failing": the newest one that ended failed, of the engines one of the newest round, or
    * the cards' program is silent.
    */
@@ -935,6 +948,8 @@ export type HostPauseSpan = {
   endedMs: number | null;
   /** Nobody saw its end: it was over by endedMs. */
   endUnseen: boolean;
+  /** Of a pause by the file: whether the file was seen at least once in it. False: it could only not be checked. */
+  seen?: boolean;
 };
 
 /** GET /api/host/reads: what the monitor reads now, and how often it did since it started. */
@@ -1006,16 +1021,17 @@ export type HostSummary =
       enabled: true;
       /** "none": the monitor runs but found no card source on this host. */
       provider: GpuProviderId | "none";
-      /** The quiet switch as it was asked for. Whether the reader has really stopped: quietState. */
+      /** Is a pause asked for, by the quiet switch or by the pause file? Whether the reader has really stopped: quietState. */
       quiet: boolean;
       quietState: QuietState;
+      /** Since when one of the two has held without a break. */
       quietSinceMs: number | null;
       /** What pauses the reading, the same as in HostReads. */
       paused: HostPaused;
       intervalMs: number;
       /** When the newest card reading was taken; null before the first. */
       atMs: number | null;
-      /** True when the newest reading is older than three intervals (and the switch is not the reason). */
+      /** True when the newest reading is older than three intervals (and no pause is the reason). */
       stale: boolean;
       /** Why the last read failed, in a few plain words, or null. */
       error: string | null;
@@ -1042,6 +1058,7 @@ export type HostSummary =
         hottestC: number | null;
         hottestIndex: number | null;
       };
+      /** Every field is null while a pause by the file is asked for, and volumes, groups and health are null then too. */
       host: HostReading;
       /**
        * How full the server's filesystems are, read once a minute. Null before
