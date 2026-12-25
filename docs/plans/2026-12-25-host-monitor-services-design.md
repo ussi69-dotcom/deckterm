@@ -509,7 +509,7 @@ export type HostServicesAnswer = {
 /** GET /api/host/service?name=chat-large */
 export type HostOneService = Omit<HostServicesAnswer, "list"> & {
   service: HostService | null;                       // null with state "ok": the host defines no such service
-  trail: HostServiceAct[]; trailCut: boolean;        // the newest 20, the newest first
+  trail: HostServiceAct[]; trailCut: boolean;        // the newest 20 acts, the newest first; cut: there may be older ones
 };
 /** What the helper told of it, with what DeckTerm adds. */
 export type HostService = HelperService & {
@@ -563,7 +563,7 @@ export type HostServiceResult =
 | 404 | `unknown_service` | not in the newest list; while no list is known it is 503 with the state as the reason |
 | 403 | `not_switched_on` | an action with the setting `preview` |
 | 409 | `preview_unknown` | an id that this person did not get here |
-| 409 | `action_under_way` | an action for this service has no outcome yet, but for a stop |
+| 409 | `action_under_way` | an action: another one for this service has no outcome yet, but for a stop; a look: another person's look at this service is under way |
 | 409 | `paused_by_host`, `paused_on_page` | a pause |
 | 503 | `audit_unavailable` | the row before the action could not be written |
 
@@ -607,7 +607,7 @@ Resource type `host-service`, resource id the service's name. The rule is that o
 | Action | When | Decision, reason | Data |
 |---|---|---|---|
 | `host.service.read` | a refused read | deny, as the access says | none |
-| `host.service.preview` | a refused preview | deny, the reason | none |
+| `host.service.preview` | a refused preview; also an action without a valid verb by a person who may not act | deny, the reason | none |
 | `host.service.start`, `.stop`, `.restart` | refused by DeckTerm | deny, the reason | the verb |
 | the same | before it is sent | allow, `change` | preview id, revision, cards, each ground's id with met or not, `example` |
 | the same | it ended well | allow, `change_done` | preview id |
@@ -619,16 +619,26 @@ the action. The second row is needed here, other than for files, because the out
 words of fixed lists, ids and card positions, checked before writing; never the host's `text`. The helper writes its own
 record of each preview and action, with the calling process and not the person; the preview's id is in both.
 
+A refusal of the right always leaves a row: where the request names no valid verb, it is written as a refused preview,
+because the right is the same for a look and for an action and every action begins with a look. When a look is sent
+again after its operation is over, and this press begins nothing, no second row is written: the end of the first press
+stays.
+
 **The trail on the page** is read from these rows with `listAuditPage` (`services/audit-trail.ts`) by type and name,
 joined with the helper's two operations by the preview's id. An operation without a row was not begun through this
 DeckTerm, and is told as that. The table of audit rows has no index for this, so it is read once for a name and kept
-until this process writes its next row.
+until this process writes its next row of this part, whether the service or a route writes it. At most 200 rows are
+read for the newest 20 acts: an act that ended has two rows, and a refused look has one that is no act. A look that was
+sent twice is one act, with the time of its last press. "Cut" is said when 200 rows came or more than 20 acts were
+found.
 
 ### Limits on how often
 
 `createTerminalRateLimiter` (`services/terminal-rate-limiter.ts`), as for the answers to an agent's question: 10
 previews a minute per person and 30 in all; 4 actions a minute per person and 8 in all. One preview per service at a
-time: a second press gets the answer of the first when it is the same person's.
+time: a second press gets the answer of the first when it is the same person's. Another person's look is answered 409
+`action_under_way` meanwhile, not 429, which is only for too many presses. An action is never held back by somebody
+else's look: it is sent, and the helper decides.
 
 **A request from another site** is refused by what stands in front of every route: `browserRequestAllowed` wants a
 trusted origin and, for a POST, the header `X-DeckTerm-Request`, which `web/api-client.js` sets and another site cannot.
@@ -705,7 +715,7 @@ A stop takes 10 s to finish the requests and 5 s to end. After a restart of Deck
 runs hold the cards 0 to 3 (`LOAD_FROM_MS`, `COOL_FROM_MS` in `host-monitor-synthetic.ts`). In these 13 minutes the
 stand-in has the signs of a measurement, and **every start, stop and restart is refused**, as on a real host. In the 7
 minutes between, all of it works. So that nobody takes that for a fault, the stand-in's ground `cards-note` has a text:
-"the example's measurement is over at 14:16". The example host has marks per card; that a host has none is shown by a
+"the example's measurement is over at 14:16 UTC". The example host has marks per card; that a host has none is shown by a
 test and by a fixed answer in the browser, as with it nothing could be started in the example.
 
 **The example cards.** Today the example has four, and `syntheticHolders` repeats its holders on any further card (by

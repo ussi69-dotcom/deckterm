@@ -112,7 +112,7 @@ export type HostServicesAnswer = {
 /** GET /api/host/service?name=chat-large */
 export type HostOneService = Omit<HostServicesAnswer, "list"> & {
   service: HostService | null;                       // null with state "ok": the host defines no such service
-  trail: HostServiceAct[]; trailCut: boolean;        // the newest 20, the newest first
+  trail: HostServiceAct[]; trailCut: boolean;        // the newest 20 acts, the newest first; cut: there may be older ones
 };
 /** What the helper told of it, with what DeckTerm adds. */
 export type HostService = HelperService & {

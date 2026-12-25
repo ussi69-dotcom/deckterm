@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import {
   createHostServices,
   type HostServiceAuditRow,
+  type HostServiceAuditSeen,
   type HostServicesPause,
   type HostServicesPerson,
 } from "./host-services";
@@ -96,12 +97,15 @@ async function bench({
   };
   const asked: HelperRequest[] = [];
   const rows: HostServiceAuditRow[] = [];
+  /** The same rows as the service reads them, the newest first. */
+  const seen: HostServiceAuditSeen[] = [];
   /** Rows and questions in the order in which they came. */
   const steps: string[] = [];
   const audit = {
     write(row: HostServiceAuditRow) {
       if (world.isBroken) throw new Error("the table is locked");
       rows.push(row);
+      seen.unshift({ ...row, atMs: clock.atMs, who: row.actorUserId });
       steps.push("row " + row.reason);
     },
   };
@@ -119,7 +123,11 @@ async function bench({
     intervalMs: 5_000,
     counts: { begin: () => ({ end() {}, gaveUp() {} }) },
     pauseCause: () => world.pause,
-    audit: { ...audit, of: () => [], changesSince: () => [] },
+    audit: {
+      ...audit,
+      of: (name, limit) => seen.filter((row) => row.name === name).slice(0, limit),
+      changesSince: () => [],
+    },
     now: () => clock.atMs,
     logFailure() {},
   });
@@ -295,9 +303,8 @@ describe("the refusals, each before the ones behind it", () => {
     expect(b.asked).toEqual([]);
   });
 
-  test("400 for another form, before the right to act", async () => {
+  test("400 for another form, to whoever may act", async () => {
     const b = await bench();
-    b.world.caller = personOf({ mayAct: false, whyNot: "role" });
     expect(await b.get("/api/host/service")).toMatchObject({ status: 400, body: { reason: "invalid_name" } });
     for (const body of ["no json", "null", [NAME], {}, { name: 4 }, { name: "Not-A-Name" }, { name: NAME, more: 1 }]) {
       expect(await b.refused(PREVIEW, body)).toEqual([400, "invalid_name"]);
@@ -344,6 +351,48 @@ describe("the refusals, each before the ones behind it", () => {
       ]);
       expect(b.asked).toEqual([]);
     }
+  });
+
+  test("403 for who may not act, whatever the form is, and nothing of it is written down or answered", async () => {
+    const SENT = "../x";
+    const b = await bench();
+    b.world.caller = personOf({ mayAct: false, whyNot: "role" });
+    const refusals = async (path: string, bodies: unknown[]) => {
+      b.rows.length = 0;
+      for (const body of bodies) {
+        const reply = await b.post(path, body);
+        expect([reply.status, reply.body.reason]).toEqual([403, "may_not_act"]);
+        expect(reply.text).not.toContain(SENT);
+      }
+      expect(JSON.stringify(b.rows)).not.toContain(SENT);
+      return b.rows.map(({ action, name, reason, data }) => [action, name, reason, data]);
+    };
+    expect(await refusals(PREVIEW, ["no json", { name: SENT }, { name: NAME, more: SENT }])).toEqual([
+      ["host.service.preview", null, "may_not_act", {}],
+      ["host.service.preview", null, "may_not_act", {}],
+      ["host.service.preview", NAME, "may_not_act", {}],
+    ]);
+    expect(await refusals(ACT, [{ ...START, name: SENT }, { ...START, preview: SENT }])).toEqual([
+      ["host.service.start", null, "may_not_act", { verb: "start" }],
+      ["host.service.start", NAME, "may_not_act", { verb: "start" }],
+    ]);
+    // Without a verb it is the right to look that was refused: each has one row all the same.
+    expect(await refusals(ACT, ["no json", { ...START, verb: SENT }, { name: SENT, preview: SENT }])).toEqual([
+      ["host.service.preview", null, "may_not_act", {}],
+      ["host.service.preview", NAME, "may_not_act", {}],
+      ["host.service.preview", null, "may_not_act", {}],
+    ]);
+    expect(b.asked).toEqual([]);
+  });
+
+  test("a refusal by a route is in the trail of the next answer about that service", async () => {
+    const b = await bench();
+    // From this answer on the service keeps the rows that it read.
+    expect((await b.get(ONE)).body.trail).toEqual([]);
+    b.world.caller = personOf({ mayAct: false, whyNot: "role" });
+    expect(await b.refused(ACT, START)).toEqual([403, "may_not_act"]);
+    const refusal = { atMs: T0, verb: "start", who: "person-1", outcome: "refused", reason: "may_not_act" };
+    expect((await b.get(ONE)).body).toMatchObject({ trail: [refusal], trailCut: false });
   });
 
   test("an example may be used by whoever may read", async () => {

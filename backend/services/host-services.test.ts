@@ -582,12 +582,62 @@ describe("a preview", () => {
     const first = b.services.preview(NAME, ONE);
     const second = b.services.preview(NAME, ONE);
     const other = b.services.preview(NAME, TWO);
-    expect(refusalOf(await other)).toEqual([429, "rate_limited"]);
+    // It was not one too many of that person's, so it is not told as that.
+    expect(await other).toEqual({
+      status: 409,
+      body: {
+        error: "Something is being decided for this service right now. Try again in a few seconds.",
+        reason: "action_under_way",
+      },
+    });
     expect(await second).toEqual(await first);
     expect(b.reads.begun["service-actions"]).toBe(1);
     // Another service is free meanwhile, and this one after the answer.
     await b.look(OTHER, TWO);
     await b.look(NAME, TWO);
+  });
+
+  test("an action is sent while another person's look is under way", async () => {
+    const b = bench();
+    await b.step();
+    const forStart = await b.look(NAME, TWO);
+    const forStop = await b.look(NAME, TWO);
+    const late = deferred<Reply>();
+    b.helper.on.preview = () => late.promise;
+    const looking = b.services.preview(NAME, ONE);
+    b.asked.length = 0;
+    expect(await b.services.act(NAME, "start", forStart, TWO)).toMatchObject({ status: 200, body: { result: "begun" } });
+    // A stop above all is never held back because somebody else looks.
+    expect(await b.services.act(NAME, "stop", forStop, TWO)).toMatchObject({ status: 200, body: { result: "begun" } });
+    expect(b.verbs()).toEqual(["start", "stop"]);
+    expect(b.reasons()).toEqual(["change", "change"]);
+    late.resolve(NO_ANSWER);
+    await looking;
+  });
+
+  test("another person's look under way is told before a pause is", async () => {
+    const b = bench();
+    await b.step();
+    const late = deferred<Reply>();
+    b.helper.on.preview = () => late.promise;
+    const looking = b.services.preview(NAME, ONE);
+    b.pause.cause = "switch";
+    expect(refusalOf(await b.services.preview(NAME, TWO))).toEqual([409, "action_under_way"]);
+    late.resolve(NO_ANSWER);
+    await looking;
+    expect(refusalOf(await b.services.preview(NAME, TWO))).toEqual([409, "paused_on_page"]);
+  });
+
+  test("whoever asks too often is told so, also while another person's look is under way", async () => {
+    const b = bench();
+    await b.step();
+    for (let i = 0; i < 10; i++) await b.look(NAME, TWO);
+    const late = deferred<Reply>();
+    b.helper.on.preview = () => late.promise;
+    const looking = b.services.preview(NAME, ONE);
+    expect(refusalOf(await b.services.preview(NAME, TWO))).toEqual([429, "rate_limited"]);
+    late.resolve(NO_ANSWER);
+    await looking;
   });
 
   test("ten in a minute for a person and thirty for all", async () => {
@@ -835,6 +885,55 @@ describe("an action", () => {
     b.end(NAME, id, "done");
     await b.step();
     expect(b.reasons()).toEqual(["change", "change", "change_done"]);
+  });
+
+  test("the same preview sent again without reaching the helper is not told as nothing started", async () => {
+    // The start of the first press goes on, or is over by now.
+    for (const isOver of [false, true]) {
+      const b = bench();
+      await b.step();
+      const { id } = await b.press();
+      if (isOver) b.end(NAME, id, "done");
+      await b.step();
+      expect(b.reasons()).toEqual(isOver ? ["change", "change_done"] : ["change"]);
+      b.helper.on.start = () => ({ fault: "no-helper", sent: false });
+      const reply = await b.services.act(NAME, "start", id, ONE);
+      expect(refusalOf(reply)).toEqual([503, "no-helper"]);
+      const { error } = reply.body as { error: string };
+      expect(error).toContain("The host's helper is not there");
+      expect(error).not.toContain("Nothing was started");
+    }
+  });
+
+  test("the same preview sent again without reaching the helper leaves the end of the first press as it is", async () => {
+    for (const [state, reason] of [["done", null], ["failed", "exited"]] as const) {
+      const b = bench();
+      await b.step();
+      const { id } = await b.press();
+      b.end(NAME, id, state, reason);
+      await b.step();
+      const endedAtMs = b.clock.atMs;
+      const rows = ["change", "change_" + state, "change"];
+      expect(b.trail()).toMatchObject([{ outcome: state, reason, endedAtMs }]);
+      b.helper.on.start = () => ({ fault: "no-helper", sent: false });
+      expect(refusalOf(await b.services.act(NAME, "start", id, ONE))).toEqual([503, "no-helper"]);
+      expect(b.reasons()).toEqual(rows);
+      expect(b.trail()).toMatchObject([{ outcome: state, reason, endedAtMs }]);
+      // Nothing is open after it, so nothing is written later either.
+      expect(b.service()?.asked).toBeNull();
+      await b.steady(20);
+      expect(b.reasons()).toEqual(rows);
+    }
+  });
+
+  test("a preview that never reached the helper is told as nothing started, with every press", async () => {
+    const b = bench();
+    await b.step();
+    b.helper.on.start = () => ({ fault: "no-helper", sent: false });
+    const { id, reply } = await b.press();
+    expect((reply.body as { error: string }).error).toContain("Nothing was started.");
+    const again = await b.services.act(NAME, "start", id, ONE);
+    expect((again.body as { error: string }).error).toContain("Nothing was started.");
   });
 });
 
@@ -1123,6 +1222,67 @@ describe("the trail", () => {
     const { trail, trailCut } = b.services.one(NAME, T0, ONE);
     expect(trail).toHaveLength(20);
     expect(trailCut).toBe(true);
+  });
+
+  /** So many acts that ended, each with its two rows, the newest first. */
+  const endedActs = (count: number, fromMs = T0) =>
+    Array.from({ length: count }, (_, i) => [
+      secondRow(idOf(i + 1), fromMs - i * MINUTE, "change_done"),
+      changeRow(idOf(i + 1), fromMs - i * MINUTE - 10 * SECOND),
+    ]).flat();
+  /** So many refused looks, each with a row that is no act. */
+  const refusedLooks = (count: number) =>
+    Array.from({ length: count }, (_, i) =>
+      changeRow(idOf(0), T0 - i, { action: "host.service.preview", decision: "deny", reason: "rate_limited", data: {} }),
+    );
+
+  test("counts acts and not rows: twenty that ended are all told, of more the newest twenty", () => {
+    for (const [count, told, isCut] of [[11, 11, false], [20, 20, false], [21, 20, true]] as const) {
+      const { trail, trailCut } = bench({ rows: endedActs(count) }).services.one(NAME, T0, ONE);
+      expect([count, trail.length, trailCut]).toEqual([count, told, isCut]);
+      expect(trail.every(({ outcome }) => outcome === "done")).toBe(true);
+      expect(trail[0]?.atMs).toBe(T0 - 10 * SECOND);
+    }
+  });
+
+  test("refused looks do not push an act out of it, until there is no room for more rows", () => {
+    const rowsAfter = (looks: number) => [...refusedLooks(looks), ...endedActs(1, T0 - MINUTE)];
+    const few = bench({ rows: rowsAfter(30) }).services.one(NAME, T0, ONE);
+    expect(few).toMatchObject({ trail: [{ verb: "start", outcome: "done" }], trailCut: false });
+    const many = bench({ rows: rowsAfter(200) }).services.one(NAME, T0, ONE);
+    expect(many).toMatchObject({ trail: [], trailCut: true });
+  });
+
+  test("the same look sent twice is one entry, with the time of its last press", async () => {
+    const b = bench();
+    await b.step();
+    const { id } = await b.press();
+    await b.step();
+    const lastAtMs = b.clock.atMs;
+    b.helper.on.start = () =>
+      line({
+        verb: "start",
+        atMs: lastAtMs,
+        result: "begun",
+        repeated: true,
+        refusal: null,
+        decision: decisionOf("begin"),
+        service: b.helper.services[0],
+      });
+    expect((await b.services.act(NAME, "start", id, ONE)).status).toBe(200);
+    b.end(NAME, id, "done");
+    await b.step();
+    expect(b.reasons()).toEqual(["change", "change", "change_done"]);
+    expect(b.trail()).toEqual([
+      {
+        atMs: lastAtMs,
+        verb: "start",
+        who: "Name of person-1",
+        outcome: "done",
+        reason: null,
+        endedAtMs: lastAtMs + SAMPLE_MS,
+      },
+    ]);
   });
 });
 

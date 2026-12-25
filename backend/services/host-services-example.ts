@@ -596,7 +596,7 @@ function helperOver(
         "note",
         atMs,
         [...(taken ?? [])],
-        untilMs === null ? null : `the example's measurement is over at ${timeOfDay(untilMs)}`,
+        untilMs === null ? null : `the example's measurement is over at ${timeOfDay(untilMs)} UTC`,
       ),
       ground("measuring-note", nothingRuns, "note", atMs),
       ground("measuring-over", absent(measurementOpen), "record", atMs),

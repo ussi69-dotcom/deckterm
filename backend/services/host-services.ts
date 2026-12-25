@@ -60,7 +60,10 @@ const TAKEN_UP_FOR_MS = 24 * 60 * 60_000;
 /** The most rows of one service that are read to find whether an action has its second row. */
 const TAKEN_UP_ROWS = 1_000;
 const STOP_WAIT_MS = 5_000;
+/** The most acts that a trail tells. */
 const TRAIL_MAX = 20;
+/** The most rows that are read for them: an act that ended has two, and a refused look has one that is no act. */
+const TRAIL_ROWS = 200;
 /** The most names whose rows are kept: whoever may look can ask for any name. */
 const TRAILS_KEPT = 64;
 const LIMIT_WINDOW_MS = 60_000;
@@ -140,6 +143,8 @@ export type HostServices = {
     preview: string,
     person: HostServicesPerson & { auditActorId: string },
   ): Promise<HostServicesReply<HostServiceResult>>;
+  /** A row of this part was written past this object, by a route: the rows that are kept are old. */
+  forgetTrails(): void;
   /** The server stops: waits up to 5 seconds for requests under way. */
   stop(): Promise<void>;
 };
@@ -323,7 +328,10 @@ const previewUnknown = (): Refused => ({
   },
 });
 
-/** The state is the reason. verb: of an action, of which it is certain that it did not begin. */
+/**
+ * The state is the reason. verb: of an action, of which it is certain that it did not begin; null
+ * for a look, and for an action that had begun with an earlier press.
+ */
 function notAnswered(state: HostServicesState, code: string | null, verb: HostServiceVerb | null): Refused {
   const sentence =
     code === "busy"
@@ -386,6 +394,8 @@ function tooOften(limiter: TerminalRateLimiter, personId: string, error: string)
   limiter.record(personId);
   return null;
 }
+
+const underWayAlready = (): Refused => ({ status: 409, body: { error: BUSY, reason: "action_under_way" } });
 
 const TOO_MANY_LOOKS = "Too many looks in a minute. Wait a moment.";
 const TOO_MANY_ACTIONS = "Too many actions in a minute. Wait a moment.";
@@ -514,7 +524,7 @@ export function createHostServices({
   let hasTakenUp = false;
   /** Second rows that could not be written: tried again with every sample. */
   let unwritten: HostServiceAuditRow[] = [];
-  /** The rows of a service, as they were read last. Forgotten with every row that is written here. */
+  /** The rows of a service, as they were read last. Forgotten with every row of this part that is written. */
   const trails = new Map<string, HostServiceAuditSeen[]>();
 
   /** The previews that were given out, by their id. */
@@ -873,7 +883,7 @@ export function createHostServices({
     const kept = trails.get(name);
     if (kept) return kept;
     try {
-      const rows = audit.of(name, TRAIL_MAX);
+      const rows = audit.of(name, TRAIL_ROWS);
       if (trails.size >= TRAILS_KEPT) trails.clear();
       trails.set(name, rows);
       return rows;
@@ -920,7 +930,9 @@ export function createHostServices({
         continue;
       }
       const preview = previewOfChange(row);
-      if (preview === null) continue;
+      // One look is one act, also when it was sent again. The newest row comes first, so the time
+      // is that of the last press.
+      if (preview === null || own.has(preview)) continue;
       own.add(preview);
       const operation = operations.find(({ id }) => id === preview);
       const second = seconds.get(preview);
@@ -933,7 +945,7 @@ export function createHostServices({
         ...(row.data.idle === true ? { idle: true } : {}),
       });
     }
-    const isCut = rows.length >= TRAIL_MAX;
+    const isCut = rows.length >= TRAIL_ROWS;
     const oldestAtMs = rows.at(-1)?.atMs ?? 0;
     for (const { id, verb, state, beganAtMs, endedAtMs, reason } of operations) {
       if (own.has(id)) continue;
@@ -974,7 +986,17 @@ export function createHostServices({
   function whyUnderWay(name: string, verb: HostServiceVerb, preview: string): Refused | null {
     const open = [...outcomes.values()].filter((outcome) => outcome.name === name && outcome.phase !== "begun");
     const isFree = verb === "stop" ? open.every((outcome) => outcome.preview !== preview) : open.length === 0;
-    return isFree ? null : { status: 409, body: { error: BUSY, reason: "action_under_way" } };
+    return isFree ? null : underWayAlready();
+  }
+
+  /**
+   * One look at a time, and its answer belongs to the person who asked: somebody else has to press
+   * anew in a moment. That is no limit on how often, so it is not told as one. This is about looks
+   * alone: an action with a look of its own is sent whoever else looks, and the helper decides.
+   */
+  function whyLookedAt(name: string, personId: string): Refused | null {
+    const open = looking.get(name);
+    return open === undefined || open.personId === personId ? null : underWayAlready();
   }
 
   /** The preview, when this very person got it here for this service less than a minute ago. */
@@ -1028,19 +1050,16 @@ export function createHostServices({
     // From here to the question nothing is awaited: a look at the pause file that comes between
     // two turns finds either nothing or a read that is open.
     const atMs = now();
-    const open = looking.get(name);
     const refused =
       tooOften(lookLimit, person.id, TOO_MANY_LOOKS) ??
       whyNoService(name, atMs) ??
-      pausedBy(pauseCause()) ??
-      // Its answer belongs to the person who asked: somebody else has to ask anew in a moment.
-      (open !== undefined && open.personId !== person.id
-        ? { status: 429, body: { error: TOO_MANY_LOOKS, reason: "rate_limited" } }
-        : null);
+      whyLookedAt(name, person.id) ??
+      pausedBy(pauseCause());
     if (refused !== null) {
       recordRefusal("host.service.preview", name, person.auditActorId ?? person.id, refused.body.reason, {});
       return refused;
     }
+    const open = looking.get(name);
     if (open !== undefined) return open.reply;
     const asked = askedNow(atMs);
     const reply = put("service-actions", { v: HELPER_VERSION, verb: "preview", name }, HELPER_LIMIT_MS, (exchange) => {
@@ -1055,15 +1074,18 @@ export function createHostServices({
 
   /**
    * It is certain that this request began nothing. earlier: the same preview had begun an
-   * operation before, which is followed as if this press had not been.
+   * operation before, which is followed as if this press had not been. hadBegun without it: that
+   * operation is over and has its second row, which stays the last word about this preview.
    */
   function closeNotBegun(
     outcome: Outcome,
     earlier: Outcome | null,
+    hadBegun: boolean,
     word: FailedWord,
     ground: string | null = null,
   ): void {
     if (earlier !== null) outcomes.set(earlier.preview, earlier);
+    else if (hadBegun) outcomes.delete(outcome.preview);
     else close(outcome, CHANGE_FAILED, failedBy(word, ground));
   }
 
@@ -1071,14 +1093,16 @@ export function createHostServices({
     exchange: HelperExchange,
     outcome: Outcome,
     earlier: Outcome | null,
+    hadBegun: boolean,
     asked: Asked,
   ): HostServicesReply<HostServiceResult> {
     const { name, verb } = outcome;
     const answer = exchange.ok && "result" in exchange.answer ? exchange.answer : null;
     if (answer === null) {
       if (!exchange.ok && exchange.begun === "no") {
-        closeNotBegun(outcome, earlier, exchange.code === "busy" ? "busy" : exchange.state);
-        return notAnswered(exchange.state, exchange.code, verb);
+        closeNotBegun(outcome, earlier, hadBegun, exchange.code === "busy" ? "busy" : exchange.state);
+        // This press began nothing, but one before it did: that nothing was started would be false then.
+        return notAnswered(exchange.state, exchange.code, hadBegun ? null : verb);
       }
       // An answer of its own: neither refused nor begun, and never asked for a second time.
       outcome.phase = "not-known";
@@ -1089,7 +1113,7 @@ export function createHostServices({
     if (result === "refused" || refusal !== null) {
       const word: HelperRefusal = refusal ?? "grounds";
       const unmet = word === "grounds" ? decision.grounds.find(({ met }) => met !== true) : undefined;
-      closeNotBegun(outcome, earlier, word, unmet?.id ?? null);
+      closeNotBegun(outcome, earlier, hadBegun, word, unmet?.id ?? null);
       const error = REFUSED_BY_HELPER[word](verb);
       return { status: 409, body: { result: "refused", reason: word, error, decision } };
     }
@@ -1128,6 +1152,9 @@ export function createHostServices({
       return reply;
     }
     const earlier = outcomes.get(preview) ?? null;
+    // Had this same look begun something already? When that is over by now, only the helper's operations tell it.
+    const isOnRecord = told?.services.get(name)?.service.operations.some(({ id }) => id === preview) ?? false;
+    const hadBegun = earlier !== null || isOnRecord;
     const outcome: Outcome = {
       name,
       verb,
@@ -1157,7 +1184,7 @@ export function createHostServices({
     outcomes.set(preview, outcome);
     const asked = askedNow(atMs);
     return put("service-actions", { v: HELPER_VERSION, verb, name, preview }, HELPER_ACTION_LIMIT_MS, (exchange) =>
-      takeResult(exchange, outcome, earlier, asked),
+      takeResult(exchange, outcome, earlier, hadBegun, asked),
     );
   }
 
@@ -1214,6 +1241,10 @@ export function createHostServices({
 
     preview,
     act,
+
+    forgetTrails() {
+      trails.clear();
+    },
 
     async stop() {
       isStopped = true;
