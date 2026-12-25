@@ -376,6 +376,9 @@
       // null: not asked for yet.
       readsNow: undefined,
       readsOfRun: undefined,
+      // Until when the figures from before the newest pause reach, as data.readUntil() tells it:
+      // no legend shows one of them as if it were of now.
+      readUntil: undefined,
       // The newest answer about what the Monitor reads since it was opened, or null. It outlasts
       // that place: the Server tab takes from it what this server reads at all.
       readsKnown: undefined,
@@ -584,6 +587,7 @@
       view.readsKnown = null;
       view.spansIgnored = false;
       view.summary = null;
+      view.readUntil = data.NEVER_PAUSED;
       view.missed = 0;
       view.seen = new Map();
       noHistory();
@@ -698,6 +702,8 @@
       // Who scrolled on meanwhile stays there.
       if (view.calledTop !== null && view.ui.view.scrollTop !== view.calledTop) view.calledSeries = null;
       view.summary = next;
+      // From the summary as it was given, which has the time of the last reading.
+      view.readUntil = data.readUntil(given, view.readUntil);
       // The server's word that the host pauses holds until the first summary behind it that
       // has no such pause, which can be over before any summary had it.
       if (view.ui.refusedByHost && !heldByHost()) {
@@ -1267,6 +1273,7 @@
       if (tells) {
         const { quietState, quietSinceMs } = body;
         view.summary = { ...view.summary, quiet: body.quiet, quietState, quietSinceMs, paused: body.paused ?? view.summary.paused };
+        view.readUntil = data.readUntil(view.summary, view.readUntil);
         // Only a confirmed stop: any other reader may still be reading.
         if (data.cardsRest(view.summary)) view.summary = withoutReadings(view.summary);
         // The server's own figures go from the moment the host's pause is asked for.

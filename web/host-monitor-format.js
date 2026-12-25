@@ -233,6 +233,15 @@
     return { text, title: `${name}, not read ${held.during}` };
   }
 
+  // Whether nothing of the server was read yet since the pause file went, or since a start: all
+  // its figures are null until the first sample, which can be a minute away. What needs a look
+  // is then still told as it was read last. Only where a pause file is set.
+  function awaitsSample(summary) {
+    if (summary?.paused?.file !== "absent") return false;
+    const figures = Object.values(summary.host ?? {});
+    return figures.length > 0 && figures.every((value) => known(value) === null);
+  }
+
   const PAUSED_NOTE = "Paused: nothing reads the cards";
   const PAUSED_NOTES = {
     host: "Paused by the host: nothing reads the cards",
@@ -335,20 +344,25 @@
     };
   }
 
+  // When it was that things needed a look, where nobody can say that they still do: the pause
+  // file holds, or nothing was read since. null: they do now.
+  const neededWhen = (summary) => heldWords(summary)?.began ?? (awaitsSample(summary) ? "when last read" : null);
+
   // How many things the server says need a look; null when that is not known: an
   // older server, one without a sample yet, or a page that got no answer for long. While the
-  // pause file holds nobody looks, so that there is none is not known either.
+  // pause file holds nobody looks, so that there is none is not known either, nor is it after
+  // that before the first sample.
   function lookCount(summary, { missedPolls = 0 } = {}) {
     if (missedPolls !== 0 || !Array.isArray(summary?.watch?.concerns)) return null;
     const count = summary.watch.concerns.length;
-    return count === 0 && hostPauses(summary) ? null : count;
+    return count === 0 && (hostPauses(summary) || awaitsSample(summary)) ? null : count;
   }
 
-  // summary: for whether the pause file holds; then the words are those of the past, and none
-  // for a count of 0.
+  // summary: for whether that is of now (neededWhen); else the words are those of the past, and
+  // none for a count of 0.
   function lookText(count, summary = null) {
-    const held = heldWords(summary);
-    if (held !== null) return count === 0 ? "" : `${count} ${count === 1 ? "thing" : "things"} needed a look ${held.began}`;
+    const when = neededWhen(summary);
+    if (when !== null) return count === 0 ? "" : `${count} ${count === 1 ? "thing" : "things"} needed a look ${when}`;
     return count === 0 ? "Nothing needs a look" : `${count} ${count === 1 ? "thing needs" : "things need"} a look`;
   }
 
@@ -367,7 +381,7 @@
   }
 
   const HostMonitorFormat = {
-    describeHostSummary, figureTooltip, heldFigure, heldWords, hostPauses, lookCount, lookText, pauseCause, EXAMPLE_NOTE,
+    awaitsSample, describeHostSummary, figureTooltip, heldFigure, heldWords, hostPauses, lookCount, lookText, neededWhen, pauseCause, EXAMPLE_NOTE,
   };
 
   if (typeof window !== "undefined") {

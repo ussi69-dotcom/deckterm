@@ -107,13 +107,15 @@
 
   // One sentence. What needs a look on the Server tab comes first: a full disk is told
   // also where the server's health is not read. Healthy is said only when both are known.
-  // While the pause file holds nothing of the server is read, and what was open is told as past.
+  // While the pause file holds nothing of the server is read, and what was open is told as past,
+  // also after it until the first sample.
   // Without the field the server does not tell its health at all; null is one that is
   // switched off or could not be read, and the page cannot tell which.
   function serverNow(summary, line, held, { missedPolls }) {
     const count = (line?.items ?? []).filter(({ panel }) => tabOf(panel) === "server").length;
-    if (count > 0 && held !== null) {
-      return { state: "look", text: `${count === 1 ? "1 thing" : `${count} things`} on the server needed a look ${held.began}` };
+    const when = data.neededWhen(summary);
+    if (count > 0 && when !== null) {
+      return { state: "look", text: `${count === 1 ? "1 thing" : `${count} things`} on the server needed a look ${when}` };
     }
     if (count > 0) {
       return { state: "look", text: count === 1 ? "1 thing on the server needs a look" : `${count} things on the server need a look` };
