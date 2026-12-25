@@ -236,6 +236,32 @@ describe("the host monitor's settings", () => {
     expect(() => readFolderSetting({}, name)).toThrow("not a checked folder setting");
   });
 
+  test("DECKTERM_HOST_MONITOR_QUIET_FILE is not the file in which DeckTerm itself says whether reading is paused", () => {
+    const name = "DECKTERM_HOST_MONITOR_QUIET_FILE";
+    for (const env of [
+      { DECKTERM_STATE_DIR: "/srv/example/state", [name]: "/srv/example/state/host-monitor-reader.json" },
+      // The folder may be written in another form, and has a default.
+      { DECKTERM_STATE_DIR: "/srv/example/./state/", [name]: " /srv/example/state/host-monitor-reader.json " },
+      { HOME: "/home/example", [name]: "/home/example/.deckterm/host-monitor-reader.json" },
+    ]) {
+      expect(checkSettings(env)).toEqual([
+        {
+          level: "error",
+          key: name,
+          problem:
+            "DECKTERM_HOST_MONITOR_QUIET_FILE is (value not shown), which is the file in which DeckTerm itself says whether reading is paused.",
+          fix: "Write the path of another file, which nothing else uses, or remove the line to have no pause file.",
+        },
+      ]);
+      expect(readFileSetting(env, name)).toBeNull();
+    }
+    // Another file there, and one of that name in another folder.
+    for (const path of ["/srv/example/state/quiet", "/run/example/host-monitor-reader.json"]) {
+      const env = { DECKTERM_STATE_DIR: "/srv/example/state", [name]: path };
+      expect([path, checkSettings(env), readFileSetting(env, name)]).toEqual([path, [], path]);
+    }
+  });
+
   test("DECKTERM_HOST_MONITOR_INTERVAL_MS is 1000 to 60000, by default 5000", () => {
     const name = "DECKTERM_HOST_MONITOR_INTERVAL_MS";
     for (const value of ["1000", "60000"]) expect(checkSettings({ [name]: value })).toEqual([]);

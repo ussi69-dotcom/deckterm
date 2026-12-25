@@ -64,6 +64,7 @@ describe("one look", () => {
       },
       setTimer: (giveUp, ms) => limits.push({ ms, giveUp }),
       clearTimer: (timer) => cleared.push(timer),
+      clock: () => clock.ms,
     });
     return { look, ledger, asked, limits, cleared, clock, count: () => ledger.of("pause-file") };
   }
@@ -172,6 +173,40 @@ describe("one look", () => {
     expect(count()).toMatchObject({ times: 1, failures: 1, open: 0, lastOutcome: "failed" });
   });
 
+  test("an answer that is heard only after the limit is none, also when the limit's timer has not been heard yet", async () => {
+    const gone = Object.assign(new Error("gone"), { code: "ENOENT" });
+    const file = () => {
+      const answer = Promise.withResolvers<unknown>();
+      return { ...setup({ lstat: () => answer.promise }), answer };
+    };
+    // "Not there" in time is the last that counts; at the limit the folder is not asked any more.
+    for (const [ms, seen, folders] of [
+      [1_999, { file: "absent", code: null }, 1],
+      [2_000, { file: "unknown", code: "ETIMEDOUT" }, 0],
+    ] as const) {
+      const { look, asked, cleared, clock, count, answer } = file();
+      const looking = look();
+      clock.ms = ms;
+      answer.reject(gone);
+      expect([ms, await looking]).toEqual([ms, seen]);
+      expect(asked.stat).toHaveLength(folders);
+      expect(cleared).toEqual([1]);
+      expect(count()).toMatchObject({ times: 1, failures: 1 - folders, open: 0 });
+    }
+    // The limit passes while the folder is asked for.
+    const folderAnswer = Promise.withResolvers<{ isDirectory(): boolean }>();
+    const late = setup({ stat: () => folderAnswer.promise });
+    const looking = late.look();
+    await settled();
+    expect(late.asked.stat).toHaveLength(1);
+    late.clock.ms = 5_000;
+    folderAnswer.resolve({ isDirectory: () => true });
+    expect(await looking).toEqual({ file: "unknown", code: "ETIMEDOUT" });
+    expect(late.count()).toMatchObject({ times: 1, failures: 1, open: 0, lastOutcome: "failed" });
+    // The next one has a limit of its own.
+    expect(await late.look()).toEqual({ file: "absent", code: null });
+  });
+
   test("beside one that is under way there is no second one, and whoever asks for it learns nothing", async () => {
     const answer = Promise.withResolvers<unknown>();
     const { look, asked, count } = setup({ lstat: () => answer.promise });
@@ -193,7 +228,7 @@ describe("one look", () => {
 
   test("a real folder: a file, a folder and a link that leads nowhere are present, and the content is not looked at", async () => {
     // The limit is never reached here, however slow the machine is.
-    const look = (path: string) => createPauseFileLook({ path, setTimer: () => null, clearTimer: () => {} })();
+    const look = (path: string) => createPauseFileLook({ path, setTimer: () => null, clearTimer: () => {}, clock: () => 0 })();
     const quiet = join(root, "quiet");
     expect(await look(quiet)).toEqual({ file: "absent", code: null });
     writeFileSync(quiet, "");
@@ -349,7 +384,24 @@ describe("before the server listens", () => {
     }
   });
 
-  test("a state file that cannot be removed is told, and the hold is set all the same", () => {
+  test("a state file that cannot be removed is replaced by one that says that no pause is in force", () => {
+    for (const [monitorOn, pauseFile, reader] of [
+      [true, PATH, "starting"],
+      [true, null, "starting"],
+      [false, PATH, "none"],
+    ] as const) {
+      writeFileSync(target(), JSON.stringify(IN_FORCE));
+      expect(prepareHostPause(root, monitorOn, pauseFile, createHostHold(), () => false)).toBe(true);
+      expect(JSON.parse(readFileSync(target(), "utf8"))).toMatchObject({
+        ...{ pausedByFile: false, reader, quiet: null, file: "unknown", sinceMs: null },
+        pid: process.pid,
+      });
+      expect(readFileSync(target(), "utf8")).not.toContain(PATH);
+      expect(readdirSync(root)).toEqual([HOST_READER_STATE_FILE]);
+    }
+  });
+
+  test("a state file that can be neither removed nor replaced is told, and the hold is set all the same", () => {
     mkdirSync(target());
     const hold = createHostHold();
     expect(prepareHostPause(root, true, PATH, hold)).toBe(false);

@@ -692,13 +692,22 @@ export function parseShellIntegrationChunk(
 // While `hold` holds reads back, both detectors below answer what they know of a
 // folder, however old, and null for one they know nothing of. No answer is
 // thrown away then and that null is not kept, so the first request after the
-// pause looks. A look that began before is let finish, with its second program.
+// pause looks. A look that began before is let finish, with its second program,
+// but no request of the pause waits for it: a git that hangs would keep it for ever.
+type FolderAnswer<T> = {
+  expiresAt: number;
+  /** The newest look, which may still be under way. */
+  value: Promise<T>;
+  /** What the last look that has come back said, this one or the one before it. */
+  finished?: T;
+};
+
 export function createGitWorktreeDetector(options: {
   resolveAllowedPath: (inputPath: string) => Promise<string | null>;
   now?: () => number;
   cacheTtlMs?: number;
   runGit?: (cwd: string, args: string[]) => Promise<GitCommandResult>;
-  hold?: Pick<HostHold, "run">;
+  hold?: Pick<HostHold, "run" | "why">;
 }): WorktreeDetector {
   const now = options.now ?? Date.now;
   const cacheTtlMs = options.cacheTtlMs ?? WORKTREE_CACHE_TTL_MS;
@@ -706,13 +715,13 @@ export function createGitWorktreeDetector(options: {
   const hold = options.hold ?? createHostHold();
   // One answer per folder for WORKTREE_FLAG_CACHE_TTL_MS, misses included;
   // concurrent polls share one git run.
-  const flags = new Map<string, { expiresAt: number; value: Promise<boolean> }>();
+  const flags = new Map<string, FolderAnswer<boolean>>();
 
   return (cwd: string) => {
     const key = String(cwd || "");
     const at = now();
     const cached = flags.get(key);
-    if (cached && cached.expiresAt > at) return cached.value;
+    if (cached && cached.expiresAt > at && hold.why() === null) return cached.value;
     return hold.run<boolean | null>(
       "list-git",
       () => {
@@ -720,10 +729,16 @@ export function createGitWorktreeDetector(options: {
           if (entry.expiresAt <= at) flags.delete(entryKey);
         }
         const value = detect(key).catch(() => false);
-        flags.set(key, { expiresAt: at + WORKTREE_FLAG_CACHE_TTL_MS, value });
+        const entry: FolderAnswer<boolean> = {
+          expiresAt: at + WORKTREE_FLAG_CACHE_TTL_MS,
+          value,
+          finished: cached?.finished,
+        };
+        void value.then((answer) => (entry.finished = answer));
+        flags.set(key, entry);
         return value;
       },
-      () => cached?.value ?? null,
+      () => cached?.finished ?? null,
     );
   };
 
@@ -770,16 +785,13 @@ export function createGitProjectRootDetector(options: {
   now?: () => number;
   cacheTtlMs?: number;
   runGit?: GitRunner;
-  hold?: Pick<HostHold, "run">;
+  hold?: Pick<HostHold, "run" | "why">;
 }): ProjectRootDetector {
   const now = options.now ?? Date.now;
   const cacheTtlMs = options.cacheTtlMs ?? PROJECT_ROOT_CACHE_TTL_MS;
   const runGit = options.runGit ?? runGitCommand;
   const hold = options.hold ?? createHostHold();
-  const cache = new Map<
-    string,
-    { expiresAt: number; value: Promise<string | null> }
-  >();
+  const cache = new Map<string, FolderAnswer<string | null>>();
 
   async function detect(cwd: string): Promise<string | null> {
     const resolvedCwd = await options.resolveAllowedPath(cwd);
@@ -797,7 +809,7 @@ export function createGitProjectRootDetector(options: {
     if (!key) return Promise.resolve(null);
     const at = now();
     const cached = cache.get(key);
-    if (cached && cached.expiresAt > at) return cached.value;
+    if (cached && cached.expiresAt > at && hold.why() === null) return cached.value;
     return hold.run<string | null>(
       "list-git",
       () => {
@@ -805,10 +817,16 @@ export function createGitProjectRootDetector(options: {
           if (entry.expiresAt <= at) cache.delete(entryKey);
         }
         const value = detect(key).catch(() => null);
-        cache.set(key, { expiresAt: at + cacheTtlMs, value });
+        const entry: FolderAnswer<string | null> = {
+          expiresAt: at + cacheTtlMs,
+          value,
+          finished: cached?.finished,
+        };
+        void value.then((answer) => (entry.finished = answer));
+        cache.set(key, entry);
         return value;
       },
-      () => cached?.value ?? null,
+      () => cached?.finished ?? null,
     );
   };
 }

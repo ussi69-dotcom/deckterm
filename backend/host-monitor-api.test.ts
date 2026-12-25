@@ -158,7 +158,7 @@ const ENERGY: HostEnergy = {
   cards: [{ index: 0, energyWh: 12.5, coveredS: 1_800, lengthS: 3_600, whole: false }],
 };
 
-const NOT_PAUSED: HostReads["paused"] = { switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [] };
+const NOT_PAUSED: HostReads["paused"] = { switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [], cardsStopped: false };
 
 const READS: HostReads = {
   atMs: 1_000_000,
@@ -507,7 +507,7 @@ describe("what the server reads for its pages, counted", () => {
 
   /** Stand-ins that write down what was asked of them, in its order. */
   function toolbar(
-    over: { meminfo?: () => Promise<string>; statfs?: () => Promise<{ blocks: number; bfree: number }>; cpuUsage?: () => Promise<number> } = {},
+    over: { meminfo?: () => Promise<string>; statfs?: () => Promise<{ blocks: number; bfree: number }>; cpuUsage?: () => Promise<number | null> } = {},
   ) {
     const asked: string[] = [];
     const sources = {
@@ -572,6 +572,8 @@ describe("what the server reads for its pages, counted", () => {
       [{ meminfo: async () => "MemTotal: 1000 kB\nMemFree: 100 kB\n" }, { ...WHOLE, memory: FREE_ONLY }],
       [{ statfs: nothing }, { ...WHOLE, disk: { percent: 0 } }],
       [{ statfs: async () => ({ blocks: 0, bfree: 0 }) }, { ...WHOLE, disk: { percent: NaN } }],
+      // The processor's share is left out where the meter does not know it, and is never 0 then.
+      [{ cpuUsage: async () => null }, { ...WHOLE, cpu: {} }],
     ] as const;
     for (const [i, [over, answer]] of cases.entries()) {
       expect(await served.readToolbarStats(toolbar(over).sources)).toEqual(answer);
@@ -631,7 +633,7 @@ describe("what the server reads for its pages, counted", () => {
 
   test("a read of the toolbar that began before the pause goes on to its end and is waited for", async () => {
     const hold = createHostHold();
-    const read = served.createToolbarStats({ hold });
+    const read = served.createToolbarStats({ hold, now: () => 1_000 });
     let answer = (_usage: number) => {};
     const slow = toolbar({ cpuUsage: () => new Promise<number>((resolve) => (answer = resolve)) });
     const begun = read(slow.sources);
@@ -640,10 +642,42 @@ describe("what the server reads for its pages, counted", () => {
     expect(hold.open()).toEqual(["toolbar"]);
     expect(await read(slow.sources)).toStrictEqual({ pausedBy: "host", ageMs: null });
     answer(12.4);
-    expect(await begun).toEqual(WHOLE);
+    expect(await begun).toStrictEqual({ ...WHOLE, pausedBy: "host", ageMs: 0 });
     expect(slow.asked).toEqual(["os", "fs", "cpu", "/proc/meminfo", "/"]);
     expect(hold.open()).toEqual([]);
     expect(await read(slow.sources)).toMatchObject({ ...WHOLE, pausedBy: "host" });
+  });
+
+  test("a slow read never replaces newer figures, and one that comes back in the pause says so, with the age from when it was taken", async () => {
+    let clock = 1_000;
+    const hold = createHostHold();
+    const read = served.createToolbarStats({ hold, now: () => clock });
+    /** A read that has all but the disk, which answers when the test says so. */
+    const readWithSlowDisk = async () => {
+      const disk = Promise.withResolvers<{ blocks: number; bfree: number }>();
+      const { asked, sources } = toolbar({ statfs: () => disk.promise });
+      const answer = read(sources);
+      while (!asked.includes("/")) await Bun.sleep(1);
+      return { answer, goOn: () => disk.resolve({ blocks: 100, bfree: 40 }) };
+    };
+    const older = await readWithSlowDisk();
+    clock = 5_000;
+    const newer = { ...WHOLE, cpu: { usage: 50 } };
+    expect(await read(toolbar({ cpuUsage: async () => 50 }).sources)).toStrictEqual(newer);
+    hold.set("host");
+    clock = 9_000;
+    older.goOn();
+    expect(await older.answer).toStrictEqual({ ...newer, pausedBy: "host", ageMs: 4_000 });
+    expect(await read(toolbar().sources)).toStrictEqual({ ...newer, pausedBy: "host", ageMs: 4_000 });
+
+    // Without a newer one its own figures are told, as old as they are.
+    hold.set(null);
+    clock = 20_000;
+    const alone = await readWithSlowDisk();
+    hold.set("host");
+    clock = 23_000;
+    alone.goOn();
+    expect(await alone.answer).toStrictEqual({ ...WHOLE, pausedBy: "host", ageMs: 3_000 });
   });
 
   test("the list of all processes: failed with an error, without a line and when it cannot be started", async () => {
@@ -1716,7 +1750,7 @@ describe("with an owner", () => {
         "Reading has not begun: DeckTerm is looking whether the pause file is there. Try again in a few seconds.",
       ],
     ] as const)("a pause by the host is not ended by a request: %s, since %p", async (file, fileSinceMs, error) => {
-      const paused = { switchSinceMs: null, fileSinceMs, file, stillOpen: [] };
+      const paused = { switchSinceMs: null, fileSinceMs, file, stillOpen: [], cardsStopped: true };
       useFake("synthetic", async () => ({
         ...{ requested: false, quiet: true, quietState: "on", quietSinceMs: fileSinceMs, saved: true },
         ...{ refused: "paused_by_host", paused },
@@ -1740,7 +1774,7 @@ describe("with an owner", () => {
     });
 
     test("a pause that is asked for while the host pauses is carried out, and its audit row says that the file is there", async () => {
-      const paused = { switchSinceMs: 1_234_567, fileSinceMs: 1_200_000, file: "present" as const, stillOpen: [] };
+      const paused = { switchSinceMs: 1_234_567, fileSinceMs: 1_200_000, file: "present" as const, stillOpen: [], cardsStopped: true };
       const result: HostQuietResult = { ...QUIET_RESULT, quietSinceMs: 1_200_000, paused };
       useFake("synthetic", async () => result);
       const { status, body, audit } = await postQuiet();

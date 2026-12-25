@@ -54,7 +54,13 @@ import {
   createPauseFileLook,
   type HostReaderState,
 } from "./host-monitor-pause";
-import { HOST_PAUSE_GOES_ON, HOST_READ_KINDS, OTHERS_COUNTED_SERIES, createHostReadsLedger } from "./host-monitor-reads";
+import {
+  HOST_PAUSE_GOES_ON,
+  HOST_READ_KINDS,
+  MAX_PAUSES,
+  OTHERS_COUNTED_SERIES,
+  createHostReadsLedger,
+} from "./host-monitor-reads";
 import { createRunRecordsReader } from "./host-monitor-records";
 import {
   HOST_MONITOR_FILE,
@@ -114,12 +120,13 @@ const card = (index: number, over: Partial<GpuReading> = {}): GpuReading => ({
   ...over,
 });
 
-/** What an answer says of the pauses where no pause file is set. */
-const pausedBySwitch = (switchSinceMs: number | null): HostPaused => ({
+/** What an answer says of the pauses where no pause file is set. cardsStopped: by default as when the reader has ended with the pause. */
+const pausedBySwitch = (switchSinceMs: number | null, cardsStopped = switchSinceMs !== null): HostPaused => ({
   switchSinceMs,
   fileSinceMs: null,
   file: "none",
   stillOpen: [],
+  cardsStopped,
 });
 
 /** The reference of a run as the design has it, worked out without the monitor's own function. */
@@ -239,7 +246,8 @@ describe("off", () => {
       quietSinceMs: null,
       saved: false,
       refused: null,
-      paused: pausedBySwitch(null),
+      // There is no reader.
+      paused: pausedBySwitch(null, true),
     });
     expect(h.monitor.history(["host.cpu"], 3600).t).toEqual([]);
     await h.monitor.stop();
@@ -689,7 +697,7 @@ describe("the quiet switch", () => {
       quietSinceMs: T0,
       saved: true,
       refused: null,
-      paused: pausedBySwitch(T0),
+      paused: pausedBySwitch(T0, false),
     });
     expect(h.clock.timers.size).toBe(timers);
     // It ends after all: now, and only now, the pause is confirmed.
@@ -4651,14 +4659,14 @@ describe("what the monitor reads", () => {
     for (const { kind, state, pausedBy } of h.monitor.reads().reads) {
       expect([kind, pausedBy]).toEqual([kind, state === "paused" ? ["switch"] : []]);
     }
-    const told = { switchSinceMs: T0 + INTERVAL, fileSinceMs: null, file: "none", stillOpen: [] };
+    const told = { switchSinceMs: T0 + INTERVAL, fileSinceMs: null, file: "none", stillOpen: [], cardsStopped: true };
     expect(h.monitor.reads()).toMatchObject({ quietState: "on", paused: told });
     // The summary has the same, and all that it had before.
     expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: T0 + INTERVAL });
     expect(h.summary().paused).toEqual({ ...told, file: "none" });
     await h.monitor.setQuiet(false);
     expect(statesOf(h)).toEqual({ ...reading, "pause-file": "off" });
-    expect(h.summary().paused).toEqual({ switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [] });
+    expect(h.summary().paused).toEqual({ switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [], cardsStopped: false });
     await h.monitor.stop();
   });
 
@@ -5784,7 +5792,7 @@ describe("the pause from the host", () => {
     step(store);
     store.close();
   }
-  const THERE = "[host-monitor] paused: the pause file is there";
+  const THERE = "[host-monitor] pause asked for: the pause file is there";
   const GOES_ON = "[host-monitor] the pause file is gone: reading goes on";
 
   test("every kind of read is ended by the file, held back or goes on; only the list of all processes is two of these", () => {
@@ -5861,7 +5869,7 @@ describe("the pause from the host", () => {
     for (const [first, code] of [["hangs", "ETIMEDOUT"], ["denied", "EACCES"], ["no-folder", "ENOENT"]] as const) {
       const h = watched({ first, dir: ownDir() });
       const starting = h.monitor.start();
-      const unlooked: HostPaused = { switchSinceMs: null, fileSinceMs: null, file: "unknown", stillOpen: [] };
+      const unlooked: HostPaused = { switchSinceMs: null, fileSinceMs: null, file: "unknown", stillOpen: [], cardsStopped: true };
       expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: T0, paused: unlooked });
       expect(h.monitor.reads().paused).toEqual(unlooked);
       expect(h.state()).toMatchObject({ pausedByFile: false, reader: "starting", quiet: "file", file: "unknown", sinceMs: null });
@@ -5877,7 +5885,7 @@ describe("the pause from the host", () => {
       ]);
       expect(h.state()).toMatchObject({ pausedByFile: true, file: "unknown", sinceMs });
       expect(h.hold.why()).toBe("unchecked");
-      expect(h.notes).toEqual([`[host-monitor] paused: the pause file could not be checked (${code})`]);
+      expect(h.notes).toEqual([`[host-monitor] pause asked for: the pause file could not be checked (${code})`]);
       // One that hangs is not asked again.
       expect(h.file.asked).toBe(first === "hangs" ? 1 : 13);
 
@@ -5904,7 +5912,7 @@ describe("the pause from the host", () => {
     expect(h.calls).toEqual({ server: 1, flows: 1, volumes: 1, groups: 1, health: 1, records: 1 });
     expect(h.hold.why()).toBeNull();
     expect(h.summary()).toMatchObject({ quiet: false, quietState: "off", quietSinceMs: null });
-    expect(h.summary().paused).toEqual({ switchSinceMs: null, fileSinceMs: null, file: "absent", stillOpen: [] });
+    expect(h.summary().paused).toEqual({ switchSinceMs: null, fileSinceMs: null, file: "absent", stillOpen: [], cardsStopped: false });
     expect(h.one("pause-file")).toMatchObject({ state: "reading", times: 1, everyMs: 5_000, limitMs: 2_000 });
     expect(h.state()).toEqual({
       ...{ pausedByFile: false, reader: "running", quiet: null, file: "absent", sinceMs: null, readerPid: 4_711 },
@@ -5966,9 +5974,10 @@ describe("the pause from the host", () => {
       h.file.now = "there";
       await h.pass(INTERVAL);
       const askedMs = T0 + INTERVAL;
+      const cardsStopped = !["card-list", "processes", "engines"].includes(kind);
       expect([kind, h.monitor.reads().paused]).toEqual([
         kind,
-        { switchSinceMs: null, fileSinceMs: askedMs, file: "present", stillOpen: [kind] },
+        { switchSinceMs: null, fileSinceMs: askedMs, file: "present", stillOpen: [kind], cardsStopped },
       ]);
       expect([h.summary().quietState, h.cards.calls]).toEqual(["stopping", ["start", "stop"]]);
       expect(h.monitor.reads().pauses).toMatchObject([{ askedMs, stoppedMs: null, endedMs: null }]);
@@ -5989,13 +5998,41 @@ describe("the pause from the host", () => {
     }
   });
 
+  test("whether the cards have stopped is told by itself: a file that comes while another read hangs does not take it back", async () => {
+    const h = watched();
+    const filesystem = Promise.withResolvers<void>();
+    h.gates.set("volumes", filesystem.promise);
+    await h.monitor.start();
+    await turn();
+    const told = () => {
+      const { quietState, paused } = h.summary();
+      return [quietState, paused.cardsStopped, paused.stillOpen];
+    };
+    expect(told()).toEqual(["off", false, []]);
+    const list = h.ledger.begin("card-list");
+    await h.monitor.setQuiet(true);
+    expect(told()).toEqual(["stopping", false, ["card-list"]]);
+    list.end("whole");
+    // The switch does not wait for the filesystem.
+    expect(told()).toEqual(["on", true, []]);
+    h.file.now = "there";
+    await h.pass(INTERVAL);
+    expect(told()).toEqual(["stopping", true, ["volumes"]]);
+    expect(h.monitor.reads().paused).toEqual(h.summary().paused);
+    expect(h.cards.calls).toEqual(["start", "stop"]);
+    filesystem.resolve();
+    await turn();
+    expect(told()).toEqual(["on", true, []]);
+    await h.monitor.stop();
+  });
+
   test("the reader's end is waited for, and the state file says how far it came", async () => {
     const h = await started();
     const ending = Promise.withResolvers<void>();
     h.reader.stop = () => ending.promise;
     h.file.now = "there";
     await h.pass(INTERVAL);
-    expect(h.summary()).toMatchObject({ quietState: "stopping", error: "still stopping" });
+    expect(h.summary()).toMatchObject({ quietState: "stopping", error: "still stopping", paused: { cardsStopped: false } });
     expect(h.state()).toMatchObject({ pausedByFile: false, reader: "stopping", readerPid: 4_711, sinceMs: null });
     // The file goes while the reader still ends: it is started again only after that.
     h.file.now = "gone";
@@ -6216,7 +6253,7 @@ describe("the pause from the host", () => {
     expect([h.calls, h.cards.calls, h.hold.why()]).toEqual([NO_CALLS, [], "unchecked"]);
     expect(h.summary().paused).toMatchObject({ file: "unknown", fileSinceMs: T0 });
     expect(h.failures).toEqual([NOT_WRITTEN]);
-    expect(h.notes).toEqual(["[host-monitor] paused: the state file for the host's script can be neither written nor removed"]);
+    expect(h.notes).toEqual(["[host-monitor] pause asked for: the state file for the host's script can be neither written nor removed"]);
     stuck.isFull = false;
     await h.pass(INTERVAL);
     expect([said, h.cards.calls]).toEqual([[false, false], ["start"]]);
@@ -6242,8 +6279,12 @@ describe("the pause from the host", () => {
     };
     h.file.now = "there";
     await h.pass(INTERVAL);
-    expect(h.summary()).toMatchObject({ quietState: "failed", error: "cannot stop" });
+    expect(h.summary()).toMatchObject({ quietState: "failed", error: "cannot stop", paused: { cardsStopped: false } });
     expect(h.state()).toMatchObject({ pausedByFile: false, reader: "cannot-stop", sinceMs: null });
+    // Nobody is told that reading is paused.
+    const refused = await h.monitor.setQuiet(false);
+    expect(refused).toMatchObject({ refused: "paused_by_host", quietState: "failed" });
+    expect(quietRefusedText(refused.paused)).toStartWith("The host has asked for a pause of reading, which is not in force yet.");
     await h.pass(INTERVAL);
     expect(h.summary().quietState).toBe("failed");
     await h.pass(INTERVAL);
@@ -6261,7 +6302,7 @@ describe("the pause from the host", () => {
       h.file.now = answer;
       await h.pass(INTERVAL);
       const sinceMs = T0 + INTERVAL;
-      const paused: HostPaused = { switchSinceMs: null, fileSinceMs: sinceMs, file, stillOpen: [] };
+      const paused: HostPaused = { switchSinceMs: null, fileSinceMs: sinceMs, file, stillOpen: [], cardsStopped: true };
       const refusal = { requested: false, saved: false, quiet: true, quietState: "on" as const, quietSinceMs: sinceMs, refused: "paused_by_host" as const };
       expect(await h.monitor.setQuiet(false)).toEqual({ ...refusal, paused });
 
@@ -6280,7 +6321,7 @@ describe("the pause from the host", () => {
       h.clock.advance(4_000);
       await turn();
       expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: sinceMs });
-      expect(h.summary().paused).toEqual({ switchSinceMs: sinceMs + 1_000, fileSinceMs: null, file: "absent", stillOpen: [] });
+      expect(h.summary().paused).toEqual({ switchSinceMs: sinceMs + 1_000, fileSinceMs: null, file: "absent", stillOpen: [], cardsStopped: true });
       expect(h.state()).toMatchObject({ pausedByFile: false, reader: "stopped", quiet: "switch", file: "absent", sinceMs: null });
       expect(h.notes.at(-1)).toBe("[host-monitor] the pause file is gone: the switch still pauses the cards");
       const before = h.calls.server;
@@ -6810,11 +6851,74 @@ describe("the pause from the host", () => {
       const inPause = hostEnergy({ figuresIn: lent }, [S0, S0 + HOUR_S], [0], S0 + HOUR_S, S0 + HOUR_S, () => HOUR_S);
       expect(inPause.all).toEqual({ energyWh: null, coveredS: 0, lengthS: HOUR_S, whole: false });
       expect(inPause.stretches[0]!.all).toEqual({ energyWh: null, coveredS: 0, whole: false });
-      // Nor has a run, and no power either: the two are kept together or not at all. The rest stays.
-      expect(hostRunUsage({ figuresIn: lent }, [0], S0, S0 + HOUR_S, null, () => HOUR_S)).toEqual({
-        ...{ utilPercent: 100, powerW: null, energyWh: null, hottestC: 120, coveredS: 5, lengthS: HOUR_S, tokensOutPerS: null },
-      });
     });
+
+    test("of a run nothing is known for a time that lies in the pause, and no more is covered than could be read", () => {
+      // What a row of a minute lends each series, the engine's too.
+      const lent = (keys: string[]) => new Map(keys.map((key) => [key, { avg: 100, max: 120, coveredS: 5 }]));
+      const usage = (heldS: number) => hostRunUsage({ figuresIn: lent }, [0], S0, S0 + 10, 8000, () => heldS);
+      const nothing = { utilPercent: null, powerW: null, energyWh: null, hottestC: null, coveredS: 0, lengthS: 10, tokensOutPerS: null };
+      expect(usage(10)).toEqual(nothing);
+      // Less than a second is left.
+      expect(usage(9.5)).toEqual(nothing);
+      const known = { utilPercent: 100, powerW: 100, hottestC: 120, lengthS: 10, tokensOutPerS: 100 };
+      expect(usage(8)).toEqual({ ...known, energyWh: 0.06, coveredS: 2 });
+      expect(usage(4)).toEqual({ ...known, energyWh: 0.14, coveredS: 5 });
+      expect(usage(0)).toEqual({ ...known, energyWh: 0.14, coveredS: 5 });
+    });
+
+    test("the sum of a range has nothing that a row of a minute lends a stretch in the pause", () => {
+      /** Two stretches of ten seconds: what is lent to the first, of which so much lies in the pause, and what was read of the second. */
+      const over = (firstHeldS: number, second: { avg: number; max: number; coveredS: number } | null): unknown[] => {
+        const figuresIn = (keys: string[], fromS: number) => {
+          const line = fromS === S0 ? { avg: 360, max: 360, coveredS: 5 } : second;
+          return new Map(line === null ? [] : keys.map((key) => [key, line]));
+        };
+        const heldS = (fromS: number) => (fromS === S0 ? firstHeldS : 0);
+        const { stretches, all, cards } = hostEnergy({ figuresIn }, [S0, S0 + 10, S0 + 20], [0], S0 + 20, S0 + 20, heldS);
+        expect(cards).toEqual([{ index: 0, ...all }]);
+        return [...stretches.map((stretch) => stretch.all), all];
+      };
+      const nothing = { energyWh: null, coveredS: 0, whole: false };
+      expect(over(10, null)).toEqual([nothing, nothing, { ...nothing, lengthS: 20 }]);
+      const read = { energyWh: 0.28, coveredS: 10, whole: true };
+      const second = { avg: 100, max: 100, coveredS: 10 };
+      expect(over(10, second)).toEqual([nothing, read, { ...read, whole: false, lengthS: 20 }]);
+      // Of the first two seconds could be read, and no more of what is lent counts.
+      expect(over(8, second)).toEqual([
+        { energyWh: 0.2, coveredS: 2, whole: false },
+        read,
+        { energyWh: 0.48, coveredS: 12, lengthS: 20, whole: false },
+      ]);
+    });
+
+    test("a pause by the file is left out also when 200 pauses came after it and the page is not told of it any more", async () => {
+      const h = await started();
+      const deliver = (atMs: number) => {
+        if (h.cardsRun()) h.cards.deliver([card(0)], atMs);
+      };
+      deliver(T0);
+      await h.pass(30 * MINUTE - INTERVAL, deliver);
+      h.file.now = "there";
+      await h.pass(PAUSE_S * 1_000, deliver);
+      h.file.now = "gone";
+      await h.pass(HOUR_S * 1_000 - 30 * MINUTE - PAUSE_S * 1_000 + INTERVAL, deliver);
+      const energyOf = (monitor: typeof h.monitor) => monitor.energy([S0, S0 + HOUR_S], []).all;
+      const expected = { energyWh: 95, coveredS: 3_420, lengthS: HOUR_S, whole: false };
+      expect(energyOf(h.monitor)).toEqual(expected);
+      const isListed = (monitor: typeof h.monitor) => monitor.readsWindow(S0, S0 + HOUR_S)!.pauses.some(({ by }) => by === "file");
+      expect(isListed(h.monitor)).toBe(true);
+      for (let i = 0; i < MAX_PAUSES; i++) {
+        await h.monitor.setQuiet(true);
+        await h.monitor.setQuiet(false);
+      }
+      expect(isListed(h.monitor)).toBe(false);
+      expect(energyOf(h.monitor)).toEqual(expected);
+      await h.monitor.stop();
+      const again = await started({ atMs: HOUR_S * 1_000 });
+      expect([isListed(again.monitor), energyOf(again.monitor)]).toEqual([false, expected]);
+      await again.monitor.stop();
+    }, 60_000);
 
     test("of a run and of a range with a pause of a twentieth; the switch and a reader that was silent come out as before", async () => {
       const holder: HostHolder = {
@@ -7092,7 +7196,7 @@ describe("what is said when a request was not saved", () => {
       quietState,
       quietSinceMs: null,
       refused: null,
-      paused: { switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [] },
+      paused: pausedBySwitch(null),
     });
 
   test("the text follows the state as it is", () => {
@@ -7112,13 +7216,42 @@ describe("what is said when a request was not saved", () => {
 
   test("a refused end of a pause says why, and by the host only where the file was seen", () => {
     const refused = (file: HostPaused["file"], fileSinceMs: number | null) =>
-      quietRefusedText({ switchSinceMs: null, fileSinceMs, file, stillOpen: [] });
+      quietRefusedText({ switchSinceMs: null, fileSinceMs, file, stillOpen: [], cardsStopped: true });
     expect(refused("present", T0)).toBe("Reading is paused by the host. It goes on when the pause file is gone.");
     expect(refused("unknown", T0)).toBe(
       "Reading is paused, as the pause file could not be checked. It goes on when a check says that the file is not there.",
     );
     expect(refused("unknown", null)).toBe(
       "Reading has not begun: DeckTerm is looking whether the pause file is there. Try again in a few seconds.",
+    );
+  });
+
+  test("a refused end says that reading is paused only when the pause is in force, and that it goes on only when the switch is off", () => {
+    const SEEN = "The host has asked for a pause of reading, which is not in force yet.";
+    const UNCHECKED = "A pause of reading is asked for, as the pause file could not be checked, and is not in force yet.";
+    const open: Array<Pick<HostPaused, "stillOpen" | "cardsStopped">> = [
+      // The reader has not ended or could not be stopped; one of its reads is open; another read is.
+      { stillOpen: [], cardsStopped: false },
+      { stillOpen: ["card-list"], cardsStopped: false },
+      { stillOpen: ["volumes"], cardsStopped: true },
+    ];
+    for (const far of open) {
+      const text = (file: HostPaused["file"], switchSinceMs: number | null) =>
+        quietRefusedText({ switchSinceMs, fileSinceMs: T0, file, ...far });
+      expect(text("present", null)).toBe(`${SEEN} The pause ends when the pause file is gone.`);
+      expect(text("present", T0)).toBe(`${SEEN} The switch pauses the cards too, and still does when the pause file is gone.`);
+      expect(text("unknown", null)).toBe(`${UNCHECKED} The pause ends when a check says that the file is not there.`);
+      expect(text("unknown", T0)).toBe(
+        `${UNCHECKED} The switch pauses the cards too, and still does when a check says that the file is not there.`,
+      );
+    }
+    const inForce = (file: HostPaused["file"]) =>
+      quietRefusedText({ switchSinceMs: T0, fileSinceMs: T0, file, stillOpen: [], cardsStopped: true });
+    expect(inForce("present")).toBe(
+      "Reading is paused by the host. The switch pauses the cards too, and still does when the pause file is gone.",
+    );
+    expect(inForce("unknown")).toBe(
+      "Reading is paused, as the pause file could not be checked. The switch pauses the cards too, and still does when a check says that the file is not there.",
     );
   });
 

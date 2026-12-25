@@ -47,9 +47,11 @@ const NO_ANSWER = "ETIMEDOUT";
  *
  * Every look is counted as one read. There is never a second one beside one that has not come
  * back: after the limit the answer is "unknown" until then, without another question to the
- * system, and what the late one says is dropped, as it is about an earlier time. Within the
- * limit the answer is null, "one is under way": whoever began that one gets what it sees. So
- * one of these functions serves a monitor for its whole life, also over a stop and a start.
+ * system, and what the late one says is dropped, as it is about an earlier time. The limit goes
+ * by the clock and not by its timer alone: a process that was busy may hear of the answer
+ * first. Within the limit the answer is null, "one is under way": whoever began that one gets
+ * what it sees. So one of these functions serves a monitor for its whole life, also over a stop
+ * and a start.
  */
 export function createPauseFileLook({
   path,
@@ -62,6 +64,7 @@ export function createPauseFileLook({
     return timer;
   },
   clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  clock = () => performance.now(),
 }: {
   /** The absolute path of the pause file. */
   path: string;
@@ -71,11 +74,16 @@ export function createPauseFileLook({
   stat?: (path: string) => Promise<{ isDirectory(): boolean }>;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
+  /** For the limit: a clock that nobody sets. */
+  clock?: () => number;
 }): () => Promise<HostPauseLook | null> {
-  /** The look that has not come back; hangs: it was given up. */
-  let open: { hangs: boolean } | null = null;
+  /** hangs: it was given up. endsAtMs: its limit, by the clock. */
+  type Look = { hangs: boolean; endsAtMs: number };
+  /** The look that has not come back. */
+  let open: Look | null = null;
+  const isOver = (own: Look) => own.hangs || clock() >= own.endsAtMs;
 
-  async function ask(own: { hangs: boolean }): Promise<HostPauseLook> {
+  async function ask(own: Look): Promise<HostPauseLook> {
     try {
       await lstat(path);
       return { file: "present", code: null };
@@ -84,7 +92,7 @@ export function createPauseFileLook({
       if (code !== "ENOENT") return unknownBy(code);
     }
     // Nobody waits for it any more: then the folder is not asked either.
-    if (own.hangs) return unknownBy(NO_ANSWER);
+    if (isOver(own)) return unknownBy(NO_ANSWER);
     try {
       const folder = await stat(dirname(path));
       return folder.isDirectory() ? { file: "absent", code: null } : unknownBy("ENOTDIR");
@@ -95,7 +103,7 @@ export function createPauseFileLook({
 
   return () => {
     if (open) return Promise.resolve(open.hangs ? unknownBy(NO_ANSWER) : null);
-    const own = { hangs: false };
+    const own: Look = { hangs: false, endsAtMs: clock() + PAUSE_FILE_WAIT_MS };
     open = own;
     const read = ledger?.begin("pause-file");
     return new Promise((resolve) => {
@@ -105,10 +113,11 @@ export function createPauseFileLook({
         resolve(unknownBy(NO_ANSWER));
         read?.gaveUp();
       }, PAUSE_FILE_WAIT_MS);
-      void ask(own).then((seen) => {
+      void ask(own).then((answer) => {
         clearTimer(timer);
         open = null;
-        // After the limit this changes nothing: the answer was given.
+        const seen = isOver(own) ? unknownBy(NO_ANSWER) : answer;
+        // Where it was given up this changes nothing: the answer was given.
         resolve(seen);
         read?.end(seen.file === "unknown" ? "failed" : "whole");
       });
@@ -237,8 +246,10 @@ export function createHostReaderStateFile(dir: string): HostReaderStateFile {
  * Called once, before the server listens and after it owns its state folder: a request of a
  * page can come before the monitor is made, and must not read under a pause file. The hold is
  * set where somebody will look, and only there: with the monitor off nobody would ever end it.
- * What an earlier process left in the state file goes in any case. False: it could not be
- * removed, and may still say that reading is paused.
+ * What an earlier process left in the state file goes in any case. Where it cannot be removed it
+ * is replaced by one that says that no pause is in force: without a pause file, or with the
+ * monitor off, nobody would write it anew. False: that failed too, and it may still say that
+ * reading is paused.
  */
 export function prepareHostPause(
   stateDir: string,
@@ -247,7 +258,21 @@ export function prepareHostPause(
   /** The path of the pause file, or null when none is set. */
   pauseFile: string | null,
   hold: Pick<HostHold, "set">,
+  /** Only a test gives another one. */
+  remove: (dir: string) => boolean = removeHostReaderState,
 ): boolean {
   if (monitorOn && pauseFile !== null) hold.set("first-look");
-  return removeHostReaderState(stateDir);
+  if (remove(stateDir)) return true;
+  return createHostReaderStateFile(stateDir).write({
+    pausedByFile: false,
+    reader: monitorOn ? "starting" : "none",
+    quiet: null,
+    file: "unknown",
+    sinceMs: null,
+    readerPid: null,
+    stillOpen: [],
+    goesOn: [],
+    pid: process.pid,
+    writtenAtMs: Date.now(),
+  }).ok;
 }

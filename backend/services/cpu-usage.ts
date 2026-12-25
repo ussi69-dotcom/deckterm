@@ -46,10 +46,14 @@ export function createCpuUsageMeter({
   minWindowMs?: number;
 }) {
   let previous: { times: CpuTimes; at: number } | null = null;
-  let lastPercent = 0;
-  let inflight: Promise<number> | null = null;
+  /** Null: nothing is known since a restart. */
+  let lastPercent: number | null = 0;
+  let inflight: Promise<number | null> | null = null;
+  /** A measurement that began before the newest of them is told to its callers and not kept. */
+  let restarts = 0;
 
-  async function measure(): Promise<number> {
+  async function measure(): Promise<number | null> {
+    const begunIn = restarts;
     let since = previous;
     if (!since) {
       since = { times: sampleCpuTimes(readCpus()), at: now() };
@@ -61,26 +65,35 @@ export function createCpuUsageMeter({
     }
     const next = { times: sampleCpuTimes(readCpus()), at: now() };
     const percent = cpuUsagePercentBetween(since.times, next.times);
-    previous = next;
-    if (percent !== null) lastPercent = Math.round(percent);
-    return lastPercent;
+    const told = percent === null ? lastPercent : Math.round(percent);
+    if (begunIn === restarts) {
+      previous = next;
+      lastPercent = told;
+    }
+    return told;
   }
 
-  /** Rounded busy percentage since the previous read. */
-  function read(): Promise<number> {
-    inflight ??= measure().finally(() => {
-      inflight = null;
+  /** Rounded busy percentage since the previous read; null only after a restart, until two samples say one. */
+  function read(): Promise<number | null> {
+    if (inflight) return inflight;
+    const own: Promise<number | null> = measure().finally(() => {
+      if (inflight === own) inflight = null;
     });
-    return inflight;
+    inflight = own;
+    return own;
   }
 
   /**
-   * Forgets the last sample: the next read measures over a short window of its own, as the very
-   * first one does. For whoever knows that nobody read for a long while, as the share since the
-   * last sample would be the mean of all that time.
+   * Forgets the last sample and the last share: the next read measures over a short window of its
+   * own, as the very first one does, also beside a measurement that is still under way. For whoever
+   * knows that nobody read for a long while, as the share since the last sample would be the mean
+   * of all that time.
    */
   function restart(): void {
+    restarts++;
     previous = null;
+    lastPercent = null;
+    inflight = null;
   }
 
   return { read, restart };

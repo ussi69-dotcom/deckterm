@@ -497,6 +497,24 @@ describe("the list while the host pauses reading", () => {
     expect(hold.open()).toEqual([]);
   });
 
+  test("whoever waits in a pause for a look that hangs is told that nothing is known once it has taken too long", async () => {
+    const { cache, hold, looks, pass } = heldCache();
+    const begun = cache.get();
+    hold.set("host");
+    // 10 ms are left of its time, and those pass by the real clock.
+    pass(9_990);
+    const asked = cache.get().catch((err: unknown) => err);
+    const waits = Bun.sleep(1_000).then(() => "still waits");
+    expect(await Promise.race([asked, waits])).toBeInstanceOf(OperatorsHeld);
+    // The look itself is still waited for before the pause is in force, and its list counts.
+    expect(hold.open()).toEqual(["operators"]);
+    looks[0]!.answer([row("a")]);
+    expect(await begun).toEqual([row("a")]);
+    expect(hold.open()).toEqual([]);
+    expect(await cache.get()).toEqual([row("a")]);
+    expect(looks).toHaveLength(1);
+  });
+
   test("with nothing known it says so, and never that there are none", async () => {
     const { cache, hold, looks, pass } = heldCache();
     hold.set("first-look");

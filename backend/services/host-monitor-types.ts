@@ -329,7 +329,10 @@ export type HostRunUsage = {
   energyWh: number | null;
   /** The highest temperature one of its cards reported. */
   hottestC: number | null;
-  /** The seconds of the run the history has power figures for on its least-covered card, at most lengthS. */
+  /**
+   * The seconds of the run the history has power figures for on its least-covered card, at most
+   * lengthS without the time that pauses by the file took of it.
+   */
   coveredS: number;
   /** From its first sight to its end, to its last sight when it ended unseen, or to now. */
   lengthS: number;
@@ -739,7 +742,8 @@ export type HostEnergyFigure = {
   energyWh: number | null;
   /**
    * The seconds of the stretch the history has power figures for, by its rows: each can
-   * count up to one sampling interval more than was read.
+   * count up to one sampling interval more than was read. Never more than the stretch has
+   * outside the pauses by the file.
    */
   coveredS: number;
   /** At least 90 % of the stretch was read, so the figure stands for all of it. */
@@ -896,6 +900,13 @@ export type HostPaused = {
   file: "none" | "absent" | "present" | "unknown";
   /** The reads that the pause ends and that have not come back yet. */
   stillOpen: HostReadKind[];
+  /**
+   * The cards alone, whatever else is still being read: the process of their reader has ended,
+   * or there is none, and no read of the cards or of what holds them is open. False while the
+   * reader runs, while it is being stopped and when it could not be stopped. quietState is about
+   * all that the pause ends, so it can go back to "stopping" while the cards have long stopped.
+   */
+  cardsStopped: boolean;
 };
 
 /** One kind of read, counted since the monitor started. */
