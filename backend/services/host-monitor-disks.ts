@@ -156,12 +156,18 @@ export function createVolumeReader({
     }
   }
 
-  function askInTime(mounted: Mounted): Promise<HostVolume | null> {
+  /** late: where an answer goes that was given up and may still come. */
+  function askInTime(mounted: Mounted, late: Array<Promise<unknown>>): Promise<HostVolume | null> {
+    // The read that asked it waits for its answer; this one has nothing to wait for.
     if (unanswered.has(mounted.device)) return Promise.resolve(null);
     unanswered.add(mounted.device);
     return new Promise((resolve) => {
-      const timer = setTimer(() => resolve(null), STATFS_WAIT_MS);
-      void ask(mounted).then((volume) => {
+      const asked = ask(mounted);
+      const timer = setTimer(() => {
+        late.push(asked);
+        resolve(null);
+      }, STATFS_WAIT_MS);
+      void asked.then((volume) => {
         clearTimer(timer);
         resolve(volume);
       });
@@ -181,9 +187,16 @@ export function createVolumeReader({
       const id = volumeId(mount);
       return !ids.has(id) && ids.add(id);
     });
-    const volumes = await Promise.all(named.map(askInTime));
+    const late: Array<Promise<unknown>> = [];
+    const volumes = await Promise.all(named.map((mounted) => askInTime(mounted, late)));
     const list = volumes.filter((volume) => volume !== null);
-    read?.end(list.length === named.length ? "whole" : list.length > 0 ? "part" : "failed");
+    const outcome = list.length === named.length ? "whole" : list.length > 0 ? "part" : "failed";
+    if (late.length === 0) read?.end(outcome);
+    else {
+      // Counted now, but open for as long as a filesystem hangs: the system still works on it.
+      read?.gaveUp(outcome);
+      void Promise.all(late).then(() => read?.end(outcome));
+    }
     return { atMs, list };
   };
 }
