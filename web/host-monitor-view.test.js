@@ -8709,9 +8709,15 @@ describe("the services that the host defines", () => {
     await press(page, lead(page));
     return page;
   };
-  const onPreview = async (options) => {
+  const onNewPreview = async (options) => {
     const page = await onDetail(options);
     await press(page, verb(page, "start"));
+    return page;
+  };
+  // Its acting button takes a press now.
+  const onPreview = async (options) => {
+    const page = await onNewPreview(options);
+    await page.advance(500);
     return page;
   };
 
@@ -8847,17 +8853,59 @@ describe("the services that the host defines", () => {
       expect(page.one("production-line").textContent).toMatch(/^Told by the host at /);
     });
 
+    const holder = {
+      id: "c:one", kind: "container", container: CONTAINER, account: "root", own: false, startedAtS: null, engine: "vLLM", model: "example-org/example-embed",
+      program: "python3", settings: [], enginePort: null, enginePage: false, cards: [{ index: 1, memoryUsedBytes: 4 * GIB, processes: 1 }],
+    };
+
     test("a holder of a service has its name behind its own", async () => {
-      const holder = {
-        id: "c:one", kind: "container", container: CONTAINER, account: "root", own: false, startedAtS: null, engine: "vLLM", model: "example-org/example-embed",
-        program: "python3", settings: [], enginePort: null, enginePage: false, cards: [{ index: 1, memoryUsedBytes: 4 * GIB, processes: 1 }],
-      };
       const page = telling({
         summaries: [summaryOf({ holders: { atMs: START_MS, list: [holder] } })],
         services: () => listReply([service({ states: ON, container: CONTAINER })]),
       });
       await open(page);
       expect(page.one("holder").children[0].textContent).toBe(`vLLM · service ${NAME}`);
+    });
+
+    test("\"Its run\" leads to the run of its holder, and is not there while none is seen", async () => {
+      const [NOW_S, REF] = [START_MS / 1000, "3f9a0c51d2e7"];
+      const run = {
+        id: "c:one", ref: REF, kind: "container", container: CONTAINER, account: "root", own: false, engine: "vLLM", model: "example-org/example-embed",
+        program: "python3", settings: [], enginePort: null, cards: [1], startedAtS: null, firstSeenS: NOW_S - 450, lastSeenS: NOW_S - 5, endedAtS: null,
+        endedUnseen: false, peakMemoryBytes: null,
+      };
+      const link = (page) => page.all("detail-section").find((el) => el.dataset.section === "service-about").find("host-monitor-detail-link")[0];
+      const page = await onDetail({
+        summaries: [summaryOf({ holders: { atMs: START_MS, list: [holder] } })],
+        runs: (rangeS) => reply(200, { fromS: NOW_S - rangeS, toS: NOW_S, runs: [run], truncated: false, unknown: [] }),
+        service: () => oneReply(service({ states: ON, container: CONTAINER })),
+      });
+      expect([link(page).hidden, link(page).textContent]).toEqual([false, "Its run"]);
+      await press(page, link(page));
+      expect(page.state.places.at(-1)[0]).toMatchObject({ tab: "services", detail: { kind: "run", ref: REF } });
+
+      expect(link(await onDetail()).hidden).toBe(true);
+    });
+
+    test("one that the host has taken out has no button but a stop of what still runs, and says why", async () => {
+      const definition = thing("taken-out");
+      const off = await onDetail({ service: () => oneReply(service({ states: { ...OFF, definition } })) });
+      expect([verbs(off), why(off)]).toEqual([[], "The host has taken this service out."]);
+      const on = await onDetail({ service: () => oneReply(service({ states: { ...ON, definition } })) });
+      expect([verbs(on), actions(on).find("host-monitor-detail-note").map((el) => el.textContent)]).toEqual([["Stop…"], ["The host has taken this service out."]]);
+      expect(on.all("detail-section").find((el) => el.dataset.section === "service-state").textContent).toContain(
+        "The host's operator has taken this service out: it cannot be started, and only the operator puts it back.",
+      );
+    });
+
+    test("one that the host does not define: its name, one sentence, and nothing to press", async () => {
+      const page = await onDetail({ service: () => oneReply(null) });
+      expect([page.one("detail-title").textContent, page.one("detail-message").textContent]).toEqual([NAME, "The host defines no service with this name."]);
+      expect([page.one("detail-message").hidden, page.all("detail-section"), verbs(page)]).toEqual([false, [], []]);
+      // It is an answer all the same: the detail stays, and it is asked for again.
+      await page.advance(15_000);
+      await settled();
+      expect([page.one("detail").hidden, page.state.askedService.length]).toEqual([false, 2]);
     });
   });
 
@@ -8989,6 +9037,61 @@ describe("the services that the host defines", () => {
       expect([page.state.looks.length, isThere(page, "act")]).toEqual([2, true]);
     });
 
+    test("its age counts from the question, not from the answer", async () => {
+      const { slow, release } = later();
+      const page = await onDetail({ look: () => slow });
+      await press(page, verb(page, "start"));
+      await page.advance(6000);
+      release(lookReply());
+      await settled();
+      await page.advance(48_900);
+      expect([isThere(page, "act"), isThere(page, "again")]).toEqual([true, false]);
+      await page.advance(200);
+      expect([isThere(page, "act"), isThere(page, "again")]).toEqual([false, true]);
+    });
+
+    test("its acting button is off for the first half second: a press then sends nothing and leaves the preview as it is", async () => {
+      const page = await onNewPreview();
+      const act = page.one("press-act");
+      await page.advance(100);
+      expect([isThere(page, "act"), act.disabled]).toEqual([true, true]);
+      await press(page, act);
+      expect([page.state.acts, page.state.looks.length, isThere(page, "act"), isThere(page, "cancel"), line(page)]).toEqual([[], 1, true, true, ""]);
+      await page.advance(500);
+      // It was only enabled.
+      expect([page.state.acts, act.disabled]).toEqual([[], false]);
+      await press(page, act);
+      await press(page, act);
+      expect(page.state.acts).toEqual([ACT]);
+    });
+
+    test("a new look begins that half second again", async () => {
+      const page = await onPreview();
+      const act = page.one("press-act");
+      expect(act.disabled).toBe(false);
+      await page.advance(55_000);
+      await press(page, page.one("press-again"));
+      await page.advance(499);
+      expect([isThere(page, "act"), act.disabled]).toEqual([true, true]);
+      await press(page, act);
+      expect(page.state.acts).toEqual([]);
+      await page.advance(1);
+      await press(page, act);
+      expect(page.state.acts).toEqual([ACT]);
+    });
+
+    test("its timers go with it", async () => {
+      const page = await onDetail();
+      const before = page.state.timers.size;
+      await press(page, verb(page, "start"));
+      expect(page.state.timers.size).toBe(before + 2);
+      await press(page, page.one("press-cancel"));
+      expect(page.state.timers.size).toBe(before);
+      await press(page, verb(page, "start"));
+      page.view.close();
+      expect(page.state.timers.size).toBe(0);
+    });
+
     test("also when the computer's clock was set back, and a press before the page was drawn again sends nothing", async () => {
       const page = await onPreview();
       page.state.steadyAheadMs = 55_000;
@@ -9047,6 +9150,20 @@ describe("the services that the host defines", () => {
       expect([line(page), page.state.notices, page.state.acts]).toEqual(["The host has begun it.", [], [ACT]]);
     });
 
+    test("an answer that meets a detail which is not drawn yet is told with the first summary", async () => {
+      const [answered, summary] = [later(), later()];
+      const page = await onPreview({ act: () => answered.slow, summaries: [summaryOf(), () => summary.slow] });
+      await press(page, page.one("press-act"));
+      page.view.close();
+      await open(page, { place: { ...PLACE, rangeS: 900, mode: "cards" } });
+      expect(page.all("press")).toEqual([]);
+      answered.release(begunReply());
+      await settled();
+      summary.release(summaryOf());
+      await settled();
+      expect([line(page), page.state.notices, page.state.acts]).toEqual(["The host has begun it.", [], [ACT]]);
+    });
+
     test("what became of it is told with the answers about the service, until it is final", async () => {
       const going = service({ states: { ...ON, instance: thing("starting"), model: thing("loading") }, operations: [operation("going")] });
       const ready = service({ states: ON, operations: [operation("done", { endedAtMs: START_MS + 45_000 })] });
@@ -9067,6 +9184,42 @@ describe("the services that the host defines", () => {
         expect(line(page)).toStartWith("The host gave no answer. Whether it began is not known yet.");
         expect([isThere(page, "again"), verbs(page), page.state.acts]).toEqual([false, ["Stop…"], [ACT]]);
       }
+    });
+
+    test("a press without an answer and without a trace did not begin, once 70 seconds have passed", async () => {
+      const act = () => Promise.reject(new Error("no answer"));
+      const page = await onPreview({ act });
+      await press(page, page.one("press-act"));
+      await page.advance(60_000);
+      await settled();
+      expect(line(page)).toStartWith("The host gave no answer. Whether it began is not known yet.");
+      await page.advance(15_000);
+      await settled();
+      expect([line(page), page.state.acts]).toEqual(["It did not begin. Nothing was started or ended.", [ACT]]);
+
+      const cut = await onPreview({ act, service: () => oneReply(service(), { trailCut: true }) });
+      await press(cut, cut.one("press-act"));
+      await cut.advance(75_000);
+      await settled();
+      expect(line(cut)).toStartWith("The host gave no answer. Whether it began is not known yet.");
+    });
+
+    test("its row is found also where the preview was long on its way", async () => {
+      const { slow, release } = later();
+      const row = { atMs: START_MS + 600, verb: "start", who: "User A", outcome: "going", reason: null, endedAtMs: null };
+      const page = await onDetail({
+        look: () => slow, act: () => Promise.reject(new Error("no answer")),
+        service: (_name, count) => oneReply(service(), { trail: count === 1 ? [] : [row] }),
+      });
+      await press(page, verb(page, "start"));
+      await page.advance(4000);
+      release(lookReply());
+      await settled();
+      await page.advance(500);
+      await press(page, page.one("press-act"));
+      await page.advance(75_000);
+      await settled();
+      expect([line(page), page.state.acts]).toEqual([expect.stringMatching(/^The host gave no answer\./), [ACT]]);
     });
 
     test("while nothing newer is known of the service than before the answer, no button goes by it", async () => {

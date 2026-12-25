@@ -241,8 +241,11 @@ test.describe("the services that the host defines", () => {
       });
 
       const press = async (target: Locator) => {
-        if (byKeys) await target.press("Enter");
-        else if (isPhone) await target.tap();
+        if (byKeys) {
+          // A click waits for a button that is still off, a key does not.
+          await expect(target).toBeEnabled();
+          await target.press("Enter");
+        } else if (isPhone) await target.tap();
         else await target.click();
       };
       const openDetail = async (page: Page) => {
@@ -352,6 +355,7 @@ test.describe("the services that the host defines", () => {
         actHeld = deciding.held;
         await openPreview(page);
         if (byKeys) {
+          await expect(acting(page)).toBeEnabled();
           await acting(page).focus();
           await page.keyboard.press("Enter");
           await page.keyboard.press("Enter");
@@ -370,6 +374,7 @@ test.describe("the services that the host defines", () => {
           await expect(acting(page)).toBeVisible();
           // Down again without an end between is the same key, still held.
           for (let i = 0; i < 5; i += 1) await page.keyboard.down("Enter");
+          await expect(acting(page)).toBeEnabled();
           await acting(page).focus();
           for (let i = 0; i < 5; i += 1) await page.keyboard.down("Enter");
           await page.keyboard.up("Enter");
