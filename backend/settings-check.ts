@@ -22,8 +22,9 @@
 // open value: anything but development, ci or test is a real server) and
 // DECKTERM_BACKUP_KEEP, which only scripts/backup-state.sh reads.
 
-import { isAbsolute } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { StartupProblem } from "./startup-config";
+import { HOST_READER_STATE_FILE } from "./services/host-monitor-pause";
 import { readPushExtraHosts } from "./services/push-endpoint-hosts";
 
 type Env = Record<string, string | undefined>;
@@ -399,6 +400,17 @@ function isFilePath(path: string): boolean {
   return path.slice(1).split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
+/**
+ * Is it the file in the state folder in which DeckTerm says whether reading is paused? A start
+ * removes that one and the monitor writes it again, so as a pause file it would never go. Only
+ * the paths are compared, and nothing is looked up: a link that leads there is not noticed. The
+ * folder is the one that the server takes (resolveStateDir in server.ts).
+ */
+function isHostStateFile(path: string, env: Env): boolean {
+  const stateDir = env.DECKTERM_STATE_DIR || join(env.HOME || "/home/deploy", ".deckterm");
+  return resolve(path) === resolve(stateDir, HOST_READER_STATE_FILE);
+}
+
 function bound(value: NumberSetting["min"] | NumberSetting["default"], env: Env) {
   return typeof value === "function" ? value(env) : value;
 }
@@ -443,6 +455,9 @@ function fixText(setting: Setting, env: Env): string {
     case "folder":
       return `Write the absolute path of one folder, which begins with "/", or remove the line to name none.`;
     case "file":
+      if (isHostStateFile((env[setting.name] ?? "").trim(), env)) {
+        return "Write the path of another file, which nothing else uses, or remove the line to have no pause file.";
+      }
       return `Write the absolute path of one file, which begins with "/" and has no "." or ".." in it, or remove the line to have no pause file.`;
     default:
       return `Write ${formText(setting, env)}, or remove the line to use the default (${setting.defaultText}).`;
@@ -481,7 +496,10 @@ export function checkSetting(setting: Setting, env: Env): string | null {
       return isAbsolute(raw.trim()) ? null : `${setting.name} is ${shownValue(raw)}, which is not an absolute path.`;
     case "file":
       // Whatever stands there, also a word that shownValue would print.
-      return isFilePath(raw.trim()) ? null : `${setting.name} is (value not shown), which is not the absolute path of one file.`;
+      if (!isFilePath(raw.trim())) return `${setting.name} is (value not shown), which is not the absolute path of one file.`;
+      return isHostStateFile(raw.trim(), env)
+        ? `${setting.name} is (value not shown), which is the file in which DeckTerm itself says whether reading is paused.`
+        : null;
     default: {
       const parsed = parseNumber(setting, raw, env);
       return parsed.ok ? null : parsed.problem;
@@ -549,9 +567,10 @@ export function readFolderSetting(env: Env, name: string): string | null {
 
 /** The value of a file setting, or null when it is unset, empty or refused. */
 export function readFileSetting(env: Env, name: string): string | null {
-  if (BY_NAME.get(name)?.kind !== "file") throw new Error(`not a checked file setting: ${name}`);
+  const setting = BY_NAME.get(name);
+  if (setting?.kind !== "file") throw new Error(`not a checked file setting: ${name}`);
   const path = (env[name] ?? "").trim();
-  return isFilePath(path) ? path : null;
+  return path !== "" && checkSetting(setting, env) === null ? path : null;
 }
 
 /** readNumberSetting for a setting that always has a default. */

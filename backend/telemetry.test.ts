@@ -1501,6 +1501,61 @@ test("isWorktree: a look that began before the pause goes on with its second pro
   expect(hold.open()).toEqual([]);
 });
 
+test("a git that hangs keeps no request of a pause waiting: what finished before is answered, else null", async () => {
+  const repo = "/w/wt-hangs";
+  const folder = `${repo}-wt`;
+  let clock = 1_000;
+  let gate = Promise.withResolvers<void>();
+  const hold = createHostHold();
+  const options = {
+    resolveAllowedPath: async (p: string) => p,
+    now: () => clock,
+    runGit: async (_cwd: string, args: string[]) => {
+      await gate.promise;
+      const stdout = args.includes("--show-toplevel")
+        ? `${folder}\n`
+        : args.includes("--git-common-dir")
+          ? `${repo}/.git\n`
+          : `worktree ${repo}\n\nworktree ${folder}\n`;
+      return { exitCode: 0, stdout, stderr: "" };
+    },
+    hold,
+  };
+  const atOnce = (asked: Promise<unknown>) =>
+    Promise.race([asked, Bun.sleep(1_000).then(() => "still waits")]);
+  for (const [detect, answer] of [
+    [createGitWorktreeDetector(options), true],
+    [createGitProjectRootDetector(options), folder],
+  ] as const) {
+    // The first look at the folder hangs: nothing is known, also when its time is over.
+    gate = Promise.withResolvers<void>();
+    const first = detect(folder);
+    hold.set("host");
+    expect(await atOnce(detect(folder))).toBeNull();
+    clock += 61_000;
+    expect(await atOnce(detect(folder))).toBeNull();
+    expect(hold.open()).toEqual(["list-git"]);
+    // It comes back in the pause, and from then on its answer is known.
+    gate.resolve();
+    expect(await first).toBe(answer);
+    expect(await atOnce(detect(folder))).toBe(answer);
+    expect(hold.open()).toEqual([]);
+
+    // A later look hangs: the answer before it still counts.
+    hold.set(null);
+    clock += 61_000;
+    gate = Promise.withResolvers<void>();
+    const second = detect(folder);
+    hold.set("host");
+    expect(await atOnce(detect(folder))).toBe(answer);
+    clock += 61_000;
+    expect(await atOnce(detect(folder))).toBe(answer);
+    gate.resolve();
+    expect(await second).toBe(answer);
+    hold.set(null);
+  }
+});
+
 // The session title after a restart (review of the session-title slice): a
 // new attach reads the pipe log from its end, so the title the running
 // program set earlier is recovered from the log's tail. Only a title printed

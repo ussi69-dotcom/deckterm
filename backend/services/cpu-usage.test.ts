@@ -122,4 +122,61 @@ describe("createCpuUsageMeter", () => {
     goOn();
     expect(await reading).toBe(40);
   });
+
+  test("after a restart the share of before is not told: without two samples that say one it is not known", async () => {
+    let clock = 0;
+    const samples = [
+      [cpu(100, 900)], // first read
+      [cpu(183, 917)], // after its priming wait: 83 busy of 100
+      [cpu(5_000, 5_000)], // the first read after the restart
+      [cpu(5_000, 5_000)], // after its priming wait: no time was counted
+      // (+100 ms: too short a window, no sample taken)
+      [cpu(5_030, 5_070)], // +10 s: 30 busy of 100
+    ];
+    let index = 0;
+    const meter = createCpuUsageMeter({
+      readCpus: () => samples[index++]!,
+      now: () => clock,
+      wait: async (ms) => void (clock += ms),
+    });
+    expect(await meter.read()).toBe(83);
+    clock += 36_000_000;
+    meter.restart();
+    expect(await meter.read()).toBeNull();
+    clock += 100;
+    expect(await meter.read()).toBeNull();
+    clock += 10_000;
+    expect(await meter.read()).toBe(30);
+    expect(index).toBe(5);
+  });
+
+  test("a measurement that was under way at a restart is neither shared with the next read nor kept", async () => {
+    let clock = 0;
+    const samples = [
+      [cpu(100, 900)], // the old one begins
+      [cpu(1_000, 1_000)], // the new one begins
+      [cpu(1_030, 1_070)], // the new one ends: 30 busy of 100
+      [cpu(1_130, 1_070)], // the old one ends
+      [cpu(1_130, 1_170)], // +10 s: 100 busy of 200 since the end of the new one
+    ];
+    let index = 0;
+    const goOn: Array<() => void> = [];
+    const meter = createCpuUsageMeter({
+      readCpus: () => samples[index++]!,
+      now: () => clock,
+      wait: () => new Promise<void>((resolve) => void goOn.push(resolve)),
+    });
+    const old = meter.read();
+    meter.restart();
+    const fresh = meter.read();
+    expect(goOn).toHaveLength(2);
+    goOn[1]!();
+    expect(await fresh).toBe(30);
+    goOn[0]!();
+    expect(await old).toBe(86);
+    clock = 100;
+    expect(await meter.read()).toBe(30);
+    clock = 10_000;
+    expect(await meter.read()).toBe(50);
+  });
 });

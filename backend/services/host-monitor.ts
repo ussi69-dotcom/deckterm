@@ -630,6 +630,8 @@ type HeldSeconds = (fromS: number, toS: number) => number;
 const NEVER_HELD: HeldSeconds = () => 0;
 /** The part of a stretch that could be read: the energy is told for no more than that. */
 const readableS = (lengthS: number, heldS: number) => Math.max(0, lengthS - heldS);
+/** All of a stretch lies in such pauses, but for less than a second: then nothing is known of it. */
+const isUnreadable = (readable: number, heldS: number) => heldS > 0 && readable < 1;
 /** Two decimals are finer than any figure of the cards. */
 const tidy = (value: number | null) => (value === null ? null : Math.round(value * 100) / 100);
 
@@ -637,7 +639,8 @@ const tidy = (value: number | null) => (value === null ? null : Math.round(value
  * What the cards of a run did between two moments, and how fast the engine on
  * enginePort wrote meanwhile, from the history. The cards' figures are their
  * own, whoever else held them. heldS: the time that a pause by the file took of it, which
- * adds nothing to the energy.
+ * adds nothing to the energy and is never told as covered. Where it took all of it nothing
+ * is known, whatever a row of a minute lends that time.
  */
 export function hostRunUsage(
   store: Pick<HostMonitorStore, "figuresIn">,
@@ -663,34 +666,34 @@ function cardsAndEngineIn(
   const own = [...new Set(cards)];
   const keysOf = (figure: string) => own.map((index) => `gpu.${index}.${figure}`);
   const tokensKey = `engine.${enginePort}.out`;
-  const found = store.figuresIn(
-    [...["util", "power", "temp"].flatMap(keysOf), ...(enginePort === null ? [] : [tokensKey])],
-    fromS,
-    toS,
-  );
+  const lengthS = Math.max(0, toS - fromS);
+  const held = heldS(fromS, toS);
+  const ofS = readableS(lengthS, held);
+  // What a row of a minute lends such a time was read before or after the pause: it is no
+  // figure of it, neither of the cards nor of the engine.
+  const found = isUnreadable(ofS, held)
+    ? new Map<string, StretchFigures>()
+    : store.figuresIn(
+        [...["util", "power", "temp"].flatMap(keysOf), ...(enginePort === null ? [] : [tokensKey])],
+        fromS,
+        toS,
+      );
   const known = (figure: string) => keysOf(figure).flatMap((key) => found.get(key) ?? []);
 
   const util = known("util");
   const power = known("power");
   const temp = known("temp");
   const tokens = enginePort === null ? undefined : found.get(tokensKey);
-  const lengthS = Math.max(0, toS - fromS);
-  const held = heldS(fromS, toS);
-  const ofS = readableS(lengthS, held);
-  // All of it lies in pauses by the file, but for less than a second: what a row of a minute
-  // lends it was read before or after them. The two go together, as energy is power over time
-  // and is kept only with it.
-  const isUnread = held > 0 && ofS < 1;
   // The least-covered card, by the power, which the energy is made of: under nine
   // tenths of the length it says that the energy of some card is not all there.
   const powerCoverS = keysOf("power").map((key) => found.get(key)?.coveredS ?? 0);
   const busyS = sumOf(util.map(({ avg, coveredS }) => avg * coveredS));
   return {
     utilPercent: tidy(busyS === null ? null : busyS / sumOf(util.map((card) => card.coveredS))!),
-    powerW: isUnread ? null : tidy(sumOf(power.map(({ avg }) => avg))),
-    energyWh: isUnread ? null : tidy(sumOf(power.map((line) => wattHours(line, ofS)))),
+    powerW: tidy(sumOf(power.map(({ avg }) => avg))),
+    energyWh: tidy(sumOf(power.map((line) => wattHours(line, ofS)))),
     hottestC: temp.length === 0 ? null : Math.max(...temp.map(({ max }) => max)),
-    coveredS: own.length === 0 ? 0 : Math.floor(Math.min(...powerCoverS)),
+    coveredS: own.length === 0 ? 0 : Math.floor(Math.min(ofS, ...powerCoverS)),
     lengthS,
     tokensOutPerS: tidy(tokens?.avg ?? null),
     tokensCoveredS: tokens ? Math.floor(tokens.coveredS) : null,
@@ -803,21 +806,29 @@ export function hostEnergy(
   });
   const lengthS = spans.reduce((sum, { fromS, toS }) => sum + toS - fromS, 0);
   const heldOfAll = spans.reduce((sum, { held }) => sum + held, 0);
+  /**
+   * What was read of a line in one stretch, for no more of it than could be read. Undefined for
+   * one that lies in such a pause: what a row of a minute lends it from before the pause is no
+   * figure of it, neither alone nor in the sum of the range.
+   */
+  const readIn = ({ fromS, toS, held, found }: (typeof spans)[number], key: string): Read | undefined => {
+    const line = found.get(key);
+    const readable = readableS(toS - fromS, held);
+    if (!line || isUnreadable(readable, held)) return undefined;
+    return { avg: line.avg, coveredS: Math.min(line.coveredS, readable) };
+  };
   const figureOf = (line: Read | undefined, ofS: number, held: number): HostEnergyFigure => {
-    const readable = readableS(ofS, held);
-    // A stretch that lies in such a pause, but for less than a second, has no energy that could
-    // be told: what a row of a minute lends it from before the pause is no figure of it, and 0
-    // would be one.
-    if (!line || (held > 0 && readable < 1)) return { energyWh: null, coveredS: 0, whole: false };
+    // Not 0, which would be a figure.
+    if (!line) return { energyWh: null, coveredS: 0, whole: false };
     return {
-      energyWh: tidy(wattHours(line, readable)),
+      energyWh: tidy(wattHours(line, readableS(ofS, held))),
       coveredS: Math.floor(line.coveredS),
       whole: held === 0 && isWhole(line.coveredS, ofS),
     };
   };
   // The range by the same rule as one stretch: its mean is over what was read of it.
   const totalOf = (key: string): HostEnergyTotal => {
-    const parts = spans.flatMap(({ found }) => found.get(key) ?? []);
+    const parts = spans.flatMap((span) => readIn(span, key) ?? []);
     const coveredS = parts.reduce((sum, part) => sum + part.coveredS, 0);
     const wattSeconds = parts.reduce((sum, part) => sum + part.avg * part.coveredS, 0);
     const line = coveredS > 0 ? { avg: wattSeconds / coveredS, coveredS } : undefined;
@@ -826,15 +837,11 @@ export function hostEnergy(
   const [allKey, ...cardKeys] = lines as [string, ...string[]];
   return {
     atS,
-    stretches: spans.map(({ fromS, toS, held, found }) => ({
-      fromS,
-      toS,
-      all: figureOf(found.get(allKey), toS - fromS, held),
-      cards: cards.map((index, place) => ({
-        index,
-        ...figureOf(found.get(cardKeys[place]!), toS - fromS, held),
-      })),
-    })),
+    stretches: spans.map((span) => {
+      const { fromS, toS, held } = span;
+      const told = (key: string) => figureOf(readIn(span, key), toS - fromS, held);
+      return { fromS, toS, all: told(allKey), cards: cards.map((index, place) => ({ index, ...told(cardKeys[place]!) })) };
+    }),
     all: totalOf(allKey),
     cards: cards.map((index, place) => ({ index, ...totalOf(cardKeys[place]!) })),
   };
@@ -956,13 +963,25 @@ export function quietNotSavedText({ requested, quietState }: HostQuietResult): s
 
 /**
  * What to say when a request asked for the end of a pause that the pause file holds. It says
- * "by the host" only where the file was seen.
+ * "by the host" only where the file was seen, "is paused" only when the pause is in force, and
+ * that reading goes on after it only when the switch does not pause the cards as well.
  */
-export function quietRefusedText({ file, fileSinceMs }: HostPaused): string {
-  if (file !== "unknown") return "Reading is paused by the host. It goes on when the pause file is gone.";
-  return fileSinceMs === null
-    ? "Reading has not begun: DeckTerm is looking whether the pause file is there. Try again in a few seconds."
-    : "Reading is paused, as the pause file could not be checked. It goes on when a check says that the file is not there.";
+export function quietRefusedText({ switchSinceMs, file, fileSinceMs, stillOpen, cardsStopped }: HostPaused): string {
+  const isSeen = file !== "unknown";
+  if (!isSeen && fileSinceMs === null) {
+    return "Reading has not begun: DeckTerm is looking whether the pause file is there. Try again in a few seconds.";
+  }
+  // The same as a quietState "on": a reader that could not be stopped has not stopped either.
+  const isInForce = cardsStopped && stillOpen.length === 0;
+  const over = isSeen ? "the pause file is gone" : "a check says that the file is not there";
+  const why = "as the pause file could not be checked";
+  const state = isInForce
+    ? `Reading is paused${isSeen ? " by the host" : `, ${why}`}.`
+    : isSeen
+      ? "The host has asked for a pause of reading, which is not in force yet."
+      : `A pause of reading is asked for, ${why}, and is not in force yet.`;
+  if (switchSinceMs !== null) return `${state} The switch pauses the cards too, and still does when ${over}.`;
+  return `${state} ${isInForce ? "It goes on" : "The pause ends"} when ${over}.`;
 }
 
 /** Reads the server's own figures; the CPU share is the one since the previous read. */
@@ -1731,7 +1750,8 @@ export function createHostMonitor({
 
   function currentPaused(): HostPaused {
     const file = look === null ? "none" : fileSeen;
-    return { switchSinceMs: quietSinceMs, fileSinceMs, file, stillOpen: stillOpen() };
+    const cardsStopped = phase === "idle" && NEED_CARDS.every((kind) => ledger.of(kind).open === 0);
+    return { switchSinceMs: quietSinceMs, fileSinceMs, file, stillOpen: stillOpen(), cardsStopped };
   }
 
   /**
@@ -1756,8 +1776,8 @@ export function createHostMonitor({
   ledger.whenOneEnds(pauseInForce);
   if (look) hold.whenOneEnds(pauseInForce);
 
-  /** The pauses by the file that are kept, the oldest first. */
-  const filePauses = () => pauses.newest(MAX_PAUSES, now()).filter(({ by }) => by === "file").reverse();
+  /** Every pause by the file within what the history keeps, the oldest first, however many pauses came after it. */
+  const filePauses = () => pauses.byFile(now());
   /** Asked for with every history, as the list is read only after the store was opened. */
   const stopsMs = () => filePauses().map(({ askedMs }) => askedMs);
   /** One that goes on counts until now. */
@@ -1808,8 +1828,8 @@ export function createHostMonitor({
   /** What the host's script reads. Between the two looks that end a pause it is told already that the file is gone. */
   function stateForScript(): HostReaderState {
     const causes = pausing();
-    const inForce = isEnding || !isInForce("file") ? undefined : filePauses().findLast(({ endedMs }) => endedMs === null);
-    const sinceMs = inForce?.stoppedMs ?? null;
+    const goingOn = pauses.newest(MAX_PAUSES, now()).find(({ by, endedMs }) => by === "file" && endedMs === null);
+    const sinceMs = isEnding || !isInForce("file") ? null : (goingOn?.stoppedMs ?? null);
     const parts = deckTermParts();
     return {
       pausedByFile: sinceMs !== null,
@@ -1923,7 +1943,8 @@ export function createHostMonitor({
     if ((begins && quietSinceMs === null) || phase === "failed") settleProvider();
     if (hasChanged) savePauses();
     pauseInForce();
-    if (isNews) note(`paused: ${why}`);
+    // Not "paused": the reader may still be there, and only the state file says when it is not.
+    if (isNews) note(`pause asked for: ${why}`);
   }
 
   /** The file holds nothing back any more. unseen: it had gone before, and nobody saw when. */

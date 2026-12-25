@@ -443,9 +443,10 @@ export class OperatorsHeld extends Error {
  * later poll.
  *
  * While `hold` holds reads back no discovery starts. get() then answers the last
- * list, however old, else the discovery that began before, and else it rejects
- * with OperatorsHeld: an empty list would say that there are no operators, and
- * would end every blocked episode of the alerts.
+ * list, however old, else the discovery that began before, for as long as that is
+ * not older than `maxInFlightMs`, and else it rejects with OperatorsHeld: an empty
+ * list would say that there are no operators, and would end every blocked episode
+ * of the alerts.
  */
 export function createOperatorDiscoveryCache(
   discover: () => Promise<OperatorInfo[]>,
@@ -487,11 +488,15 @@ export function createOperatorDiscoveryCache(
 
   function whileHeld(): OperatorInfo[] | Promise<OperatorInfo[]> {
     if (last) return last.value;
-    const begun = underWay();
-    if (!begun) throw new OperatorsHeld();
-    // Whoever began it is told how it failed; here it only leaves no list.
-    return begun.catch(() => {
-      throw new OperatorsHeld();
+    const begun = inFlight;
+    // Also with a clock that was set back it is not waited for longer than that.
+    const leftMs = begun ? Math.min(maxInFlightMs, begun.at + maxInFlightMs - now()) : 0;
+    if (!begun || leftMs <= 0) throw new OperatorsHeld();
+    return new Promise<OperatorInfo[]>((resolve, reject) => {
+      // Whoever began it is told how it failed; here it only leaves no list, as one that hangs does.
+      const giveUp = () => reject(new OperatorsHeld());
+      const timer = setTimeout(giveUp, leftMs);
+      begun.promise.then(resolve, giveUp).finally(() => clearTimeout(timer));
     });
   }
 

@@ -1070,7 +1070,7 @@ export function startHostPause(
   const isMonitorOn = mode !== "off";
   if (!prepareHostPause(stateDir, isMonitorOn, pauseFile, hold)) {
     console.error(
-      "[host-monitor] what the last run wrote about a pause could not be removed from the state folder: it may still say that reading is paused",
+      "[host-monitor] what the last run wrote about a pause could be neither removed from the state folder nor replaced: it may still say that reading is paused",
     );
   }
   if (pauseFile !== null && !isMonitorOn) {
@@ -4462,7 +4462,8 @@ export type ToolbarSources = {
     readFile(path: string, encoding: "utf8"): Promise<string>;
     statfs(path: string): Promise<{ blocks: number; bfree: number }>;
   }>;
-  cpuUsage(): Promise<number>;
+  /** Null: not known, which only the first ones after restartCpuUsage() can be. */
+  cpuUsage(): Promise<number | null>;
   /** The next cpuUsage() is measured anew, and not since the one before it. */
   restartCpuUsage?(): void;
 };
@@ -4475,16 +4476,17 @@ const TOOLBAR_SOURCES: ToolbarSources = {
 
 /** What one read of the toolbar's figures brought. */
 export type ToolbarStats = {
-  cpu: { usage: number };
+  /** Without a share where it is not known: an older page shows a null as 0 %. */
+  cpu: { usage?: number };
   memory: { percent: number; availableBytes: number; freeBytes: number; totalBytes: number };
   disk: { percent: number };
 };
 
 /**
  * The answer of GET /api/stats. While the host pauses reading it says so (pausedBy) and has the
- * figures of the last read with their age, which is null when the clock was set back. Where
- * nothing was read since the start of the service the figures are left out: a page shows a null
- * as 0 %.
+ * newest figures with their age, which is null when the clock was set back; so does the answer
+ * of a read that began before the pause and came back in it. Where nothing was read since the
+ * start of the service the figures are left out: an older page shows a null as 0 %.
  */
 export type ToolbarAnswer =
   | ToolbarStats
@@ -4498,30 +4500,39 @@ export function createToolbarStats({
   hold?: Pick<HostHold, "run" | "why" | "ends">;
   now?: () => number;
 } = {}): (sources?: ToolbarSources) => Promise<ToolbarAnswer> {
-  let last: { stats: ToolbarStats; atMs: number } | null = null;
+  /** The newest figures: turn and atMs tell when they were taken, not when their read came back. */
+  let last: { stats: ToolbarStats; turn: number; atMs: number } | null = null;
+  let turns = 0;
   let endsSeen = hold.ends();
+
+  /** Asked only while held, so there is a reason. */
+  function whileHeld(): ToolbarAnswer {
+    const pausedBy = hold.why()!;
+    if (!last) return { pausedBy, ageMs: null };
+    const ageMs = now() - last.atMs;
+    return { ...last.stats, pausedBy, ageMs: ageMs < 0 ? null : ageMs };
+  }
 
   return (sources = TOOLBAR_SOURCES) =>
     hold.run<ToolbarAnswer>(
       "toolbar",
       async () => {
+        let turn = 0;
+        let atMs = 0;
         const stats = await takeToolbarStats(sources, () => {
+          turn = ++turns;
+          atMs = now();
           // The meter tells the share since its last sample: after a pause that would be the
           // mean of all of it, and not what the processor does now.
           if (hold.ends() === endsSeen) return;
           endsSeen = hold.ends();
           sources.restartCpuUsage?.();
         });
-        last = { stats, atMs: now() };
-        return stats;
+        // One that waited long for the disk has older figures than those that began after it.
+        if (!last || turn > last.turn) last = { stats, turn, atMs };
+        return hold.why() === null ? stats : whileHeld();
       },
-      () => {
-        // This is asked only while held, so there is a reason.
-        const pausedBy = hold.why()!;
-        if (!last) return { pausedBy, ageMs: null };
-        const ageMs = now() - last.atMs;
-        return { ...last.stats, pausedBy, ageMs: ageMs < 0 ? null : ageMs };
-      },
+      whileHeld,
     );
 }
 
@@ -4578,7 +4589,7 @@ async function takeToolbarStats(
     const areNumbers = [cpuUsage, memUsage, diskUsage].every(Number.isFinite);
     outcome = areNumbers && !hasStandIn ? "whole" : "part";
     return {
-      cpu: { usage: Math.round(cpuUsage) },
+      cpu: cpuUsage === null ? {} : { usage: Math.round(cpuUsage) },
       memory: {
         percent: Math.round(memUsage),
         availableBytes: Math.round(availableMem),

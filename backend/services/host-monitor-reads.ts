@@ -400,7 +400,7 @@ export function countsOfWindow(
 
 // ------------------------------------------------------------------- the pauses
 
-/** The pauses that are kept: the newest of the last 30 days. */
+/** The pauses that are kept as a whole: the newest of the last 30 days. */
 export const MAX_PAUSES = 200;
 const PAUSES_KEEP_MS = 30 * 86_400_000;
 
@@ -412,6 +412,8 @@ const PAUSES_KEEP_MS = 30 * 86_400_000;
 export const HOST_PAUSE_GOES_ON: readonly HostReadKind[] = ["pause-file", "process-list", "self-check", "own-tmux"];
 
 type PausedBy = HostPauseSpan["by"];
+/** From when to when a pause held reading back; endedMs null: it goes on. */
+export type HostPauseBounds = Pick<HostPauseSpan, "askedMs" | "endedMs">;
 
 export type HostPauses = {
   /**
@@ -431,6 +433,11 @@ export type HostPauses = {
   completeOnlyFrom(atMs: number): void;
   /** The newest ones, the newest first. */
   newest(most: number, nowMs: number): HostPauseSpan[];
+  /**
+   * Every pause by the file of the last 30 days, the oldest first, also those for which the list
+   * had no more room: the history has a gap for each, and nothing may be filled in there.
+   */
+  byFile(nowMs: number): HostPauseBounds[];
   /**
    * Those that touch a stretch, the oldest first; cut: there may have been more, which are
    * not kept, or the stretch begins before this list does.
@@ -464,6 +471,13 @@ function pauseOf(saved: any): HostPauseSpan | null {
   return isInOrder ? { by, askedMs, stoppedMs, endedMs, endUnseen, ...seenOf(seen) } : null;
 }
 
+/** One of the pauses by the file that are kept by their bounds alone: a pair of times. Null when it does not fit. */
+function boundsOf(saved: any): HostPauseBounds | null {
+  if (!Array.isArray(saved)) return null;
+  const [askedMs, endedMs] = saved;
+  return isTime(askedMs) && isTime(endedMs) && askedMs <= endedMs ? { askedMs, endedMs } : null;
+}
+
 /**
  * The list of pauses. saved: as text() gave it, or null when there is none; throws when that
  * is no JSON. With the list goes since when it is complete: a time before that may have had
@@ -493,14 +507,27 @@ export function createHostPauses(saved: string | null, nowMs: number): HostPause
     list.length === entries.length &&
     !list.some(({ stoppedMs, endedMs }) => endedMs === null && stoppedMs === null);
   let sinceMs: number = isWhole ? read.sinceMs : nowMs;
+  const savedBounds: unknown[] = Array.isArray(read?.olderByFile) ? read.olderByFile : [];
+  /**
+   * The pauses by the file that had to leave the list because it was full, the oldest first. A
+   * list that never was full, or that an older version wrote, has none.
+   */
+  let olderByFile = savedBounds.map(boundsOf).filter((bounds) => bounds !== null);
 
   const goingOn = (by: PausedBy) => list.findLast((pause) => pause.by === by && pause.endedMs === null);
 
   /** One that goes on is never forgotten, however old it is. */
   function forgetOld(nowMs: number): void {
-    list = list.filter(({ endedMs }) => endedMs === null || endedMs >= nowMs - PAUSES_KEEP_MS);
+    const isKept = ({ endedMs }: HostPauseBounds) => endedMs === null || endedMs >= nowMs - PAUSES_KEEP_MS;
+    list = list.filter(isKept);
+    olderByFile = olderByFile.filter(isKept);
     let tooMany = list.length - MAX_PAUSES;
-    if (tooMany > 0) list = list.filter(({ endedMs }) => endedMs === null || tooMany-- <= 0);
+    if (tooMany <= 0) return;
+    list = list.filter(({ by, askedMs, endedMs }) => {
+      if (endedMs === null || tooMany-- <= 0) return true;
+      if (by === "file") olderByFile.push({ askedMs, endedMs });
+      return false;
+    });
   }
 
   forgetOld(nowMs);
@@ -549,6 +576,12 @@ export function createHostPauses(saved: string | null, nowMs: number): HostPause
         .map((pause) => ({ ...pause }));
     },
 
+    byFile(atMs) {
+      forgetOld(atMs);
+      const inList = list.filter(({ by }) => by === "file");
+      return [...olderByFile, ...inList].map(({ askedMs, endedMs }) => ({ askedMs, endedMs }));
+    },
+
     touching(fromMs, toMs, atMs) {
       forgetOld(atMs);
       const pauses = list.filter(({ askedMs, endedMs }) => askedMs < toMs && (endedMs ?? Infinity) > fromMs);
@@ -559,6 +592,11 @@ export function createHostPauses(saved: string | null, nowMs: number): HostPause
       return { pauses: pauses.map((pause) => ({ ...pause })), cut: full || fromMs < keptFromMs };
     },
 
-    text: () => JSON.stringify({ sinceMs, pauses: list }),
+    text: () =>
+      JSON.stringify({
+        sinceMs,
+        pauses: list,
+        ...(olderByFile.length > 0 && { olderByFile: olderByFile.map(({ askedMs, endedMs }) => [askedMs, endedMs]) }),
+      }),
   };
 }

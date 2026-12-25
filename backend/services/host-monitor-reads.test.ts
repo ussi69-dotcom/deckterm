@@ -624,4 +624,50 @@ describe("the pauses", () => {
     expect(pauses.touching(later - 30 * DAY, later, later).cut).toBe(false);
     expect(pauses.touching(later - 30 * DAY - 1, later, later).cut).toBe(true);
   });
+
+  test("when each pause by the file began and ended is known for 30 days, also after a restart and when the list had no more room for it", () => {
+    const pauses = createHostPauses(null, T0);
+    const bounds = Array.from({ length: 3 }, (_, i) => ({ askedMs: T0 + i * 10_000, endedMs: T0 + i * 10_000 + 5_000 }));
+    for (const { askedMs, endedMs } of bounds) {
+      pauses.begin("file", askedMs, true);
+      pauses.end("file", endedMs);
+    }
+    expect(pauses.byFile(T0 + MINUTE)).toEqual(bounds);
+    // While all of them are in the list it is written as before.
+    expect(Object.keys(JSON.parse(pauses.text()))).toEqual(["sinceMs", "pauses"]);
+    // The first two have to go, and one more when the next one begins.
+    for (let i = 0; i < MAX_PAUSES - 1; i++) {
+      pauses.begin("switch", T0 + MINUTE + i * 1_000);
+      pauses.end("switch", T0 + MINUTE + i * 1_000 + 500);
+    }
+    const now = T0 + DAY;
+    const listed = (list: typeof pauses) => list.newest(1_000, now).filter(({ by }) => by === "file");
+    expect([listed(pauses).length, pauses.byFile(now)]).toEqual([1, bounds]);
+    pauses.begin("file", now);
+    pauses.inForce("file", now);
+    const all = [...bounds, { askedMs: now, endedMs: null }];
+    expect([listed(pauses).length, pauses.byFile(now)]).toEqual([1, all]);
+
+    const again = createHostPauses(pauses.text(), now);
+    expect([again.newest(1_000, now), again.byFile(now)]).toEqual([pauses.newest(1_000, now), all]);
+    expect(again.text()).toBe(pauses.text());
+    // As old as the history is kept, and no older.
+    expect(again.byFile(bounds[1]!.endedMs + 30 * DAY)).toEqual(all.slice(1));
+    expect(again.byFile(now + 31 * DAY)).toEqual(all.slice(3));
+  });
+
+  test("a saved list without the older pauses by the file is read as it is, and of odd ones only those that fit", () => {
+    const listed = pause(T0 + 5_000, T0 + 6_000, "file");
+    const saved = (olderByFile?: unknown) =>
+      createHostPauses(JSON.stringify({ sinceMs: T0 - DAY, pauses: [listed], olderByFile }), T0 + DAY);
+    const own = { askedMs: T0 + 5_000, endedMs: T0 + 6_000 };
+    for (const none of [undefined, null, 7, "x", {}, []]) {
+      expect([none, saved(none).byFile(T0 + DAY)]).toEqual([none, [own]]);
+    }
+    const odd = [[T0, T0 + 1_000], null, 7, [], [T0], [T0 + 1_000, T0], [T0, null], ["a", "b"], { askedMs: T0, endedMs: T0 }];
+    const list = saved(odd);
+    expect(list.byFile(T0 + DAY)).toEqual([{ askedMs: T0, endedMs: T0 + 1_000 }, own]);
+    // It says nothing about the list itself, which is as complete as before.
+    expect([list.newest(10, T0 + DAY), list.touching(T0, T0 + DAY, T0 + DAY).cut]).toEqual([[listed], false]);
+  });
 });
