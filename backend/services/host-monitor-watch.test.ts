@@ -104,13 +104,12 @@ const healthy = (): HostHealth => ({
 });
 
 /** One of the four things of a service, as the helper tells it. */
-const told = <S extends string>(state: S | "unknown", reason: Reason | null = null): Told<S> => ({
-  state,
-  sinceMs: state === "unknown" ? null : T0,
-  reason,
-  source: state === "unknown" ? null : "launcher",
-  confirmedAtMs: state === "unknown" ? null : T0,
-});
+function told(state: "unknown"): Told<never>;
+function told<S extends string>(state: S, reason?: Reason | null): Told<S>;
+function told(state: string, reason: Reason | null = null): Told<string> {
+  const known = state !== "unknown";
+  return { state, sinceMs: known ? T0 : null, reason, source: known ? "launcher" : null, confirmedAtMs: known ? T0 : null };
+}
 /** A service that should run and does; over: what of its states is another. */
 const service = (over: Partial<HelperService["states"]> = {}, rest: Partial<HelperService> = {}): HelperService => ({
   name: "chat-large",
@@ -1663,18 +1662,18 @@ describe("a service that should run and does not", () => {
     expect(h.query().concerns).toEqual([]);
   });
 
-  test("an instance that has failed and a model that has failed are such too, each told by its own part", () => {
-    for (const [states, subject] of [
-      [{ instance: told("failed", "start-timeout"), model: told("not-loaded") }, down("start-timeout")],
-      [{ instance: told("failed", "out-of-memory"), model: told("failed", "model-failed") }, down("out-of-memory")],
-      [{ model: told("failed", "model-failed") }, down("model-failed", "model")],
-      [{ instance: told("ended"), model: told("not-loaded") }, down(null)],
-    ] as [Partial<HelperService["states"]>, HostConcern["subject"]][]) {
+  for (const [what, states, subject] of [
+    ["an instance that has failed", { instance: told("failed", "start-timeout"), model: told("not-loaded") }, down("start-timeout")],
+    ["an instance and a model that have failed", { instance: told("failed", "out-of-memory"), model: told("failed", "model-failed") }, down("out-of-memory")],
+    ["a model that has failed", { model: told("failed", "model-failed") }, down("model-failed", "model")],
+    ["an instance that has ended without a reason", { instance: told("ended"), model: told("not-loaded") }, down(null)],
+  ] as [string, Partial<HelperService["states"]>, HostConcern["subject"]][]) {
+    test(what + " is such too, told by its own part", () => {
       const h = setup();
       for (let i = 0; i < 2; i++) h.services(i * LISTS, service(states));
       expect(h.now().map((concern) => concern.subject)).toEqual([subject]);
-    }
-  });
+    });
+  }
 
   test("another reason is the same concern, and the newest is told and written at once", () => {
     const h = setup();
@@ -1691,9 +1690,10 @@ describe("a service that should run and does not", () => {
     expect(h.query().concerns).toHaveLength(1);
   });
 
-  test("a stop ends it, and one that should be off or is taken out never begins", () => {
-    const off = { instance: told("ended" as const, "stopped"), model: told("not-loaded" as const) };
-    for (const state of ["should-be-off", "taken-out"] as const) {
+  // Each on a file of its own: what one of them ended stays in the history.
+  for (const state of ["should-be-off", "taken-out"] as const) {
+    test("a stop ends it, and one that is " + state + " never begins", () => {
+      const off = { instance: told("ended" as const, "stopped"), model: told("not-loaded" as const) };
       const h = setup();
       for (let i = 0; i < 4; i++) h.services(i * LISTS, service({ ...off, definition: told(state) }));
       expect([state, h.now()]).toEqual([state, []]);
@@ -1704,8 +1704,8 @@ describe("a service that should run and does not", () => {
       stopped.services(2 * LISTS, service({ ...off, definition: told(state) }));
       expect([state, stopped.now()]).toEqual([state, []]);
       expect(stopped.query().concerns).toMatchObject([{ endedAtS: S0 + 30, endedUnseen: false }]);
-    }
-  });
+    });
+  }
 
   test("an operation that goes on neither begins nor ends it", () => {
     const h = setup();
@@ -1726,13 +1726,13 @@ describe("a service that should run and does not", () => {
     expect(h.now()).toEqual([]);
   });
 
-  test("nor does a state that is not known", () => {
-    const unknown = [
-      service({ definition: told("unknown"), instance: told("ended", "exited"), model: told("not-loaded") }),
-      service({ instance: told("unknown"), model: told("unknown") }),
-      service({ model: told("unknown") }),
-    ];
-    for (const which of unknown) {
+  const unknown = {
+    definition: service({ definition: told("unknown"), instance: told("ended", "exited"), model: told("not-loaded") }),
+    instance: service({ instance: told("unknown"), model: told("unknown") }),
+    model: service({ model: told("unknown") }),
+  };
+  for (const [part, which] of Object.entries(unknown)) {
+    test("nor does a state that is not known: the " + part, () => {
       const h = setup();
       for (let i = 0; i < 4; i++) h.services(i * LISTS, which);
       expect(h.now()).toEqual([]);
@@ -1741,8 +1741,8 @@ describe("a service that should run and does not", () => {
       expect(open).toHaveLength(1);
       for (let i = 6; i < 10; i++) h.services(i * LISTS, which);
       expect(h.now()).toEqual(open);
-    }
-  });
+    });
+  }
 
   test("one that is not in three lists in a row is no longer followed", () => {
     const h = setup();
@@ -1794,8 +1794,8 @@ describe("a service that should run and does not", () => {
     expect(h.query().concerns).toEqual([{ ...open!, endedAtS: S0 + 45, endedUnseen: true }]);
   });
 
-  test("through a restart of the monitor it goes on as the same one, and ends unseen when the service runs again", () => {
-    for (const how of ["clean", "crash"] as const) {
+  for (const how of ["clean", "crash"] as const) {
+    test("through a restart of the monitor (" + how + ") it goes on as the same one, and ends unseen when the service runs again", () => {
       const h = setup();
       for (let i = 0; i < 2; i++) h.services(i * LISTS, ended("exited"));
       const open = h.now();
@@ -1806,8 +1806,8 @@ describe("a service that should run and does not", () => {
       h.services(20 * LISTS, service());
       expect(h.now()).toEqual([]);
       expect(h.query().concerns).toEqual([{ ...open[0]!, endedAtS: S0 + 300, endedUnseen: true }]);
-    }
-  });
+    });
+  }
 
   test("after a restart of the host it is told until somebody starts the service or says that it stays off", () => {
     const restarted = () => {

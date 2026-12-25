@@ -1131,6 +1131,8 @@ const MAX_WAITS = 20;
 class Arena {
   readonly clock = { ms: FREE };
   readonly host = createExampleHost({ now: () => this.clock.ms });
+  /** The operations that were there before the first step of a play. */
+  before: ReadonlySet<string> = new Set();
   private helper: (line: string) => Generator<ExampleTurn, string, void>;
 
   constructor(private readonly brokenMarksLast: boolean) {
@@ -1214,7 +1216,10 @@ function* byHelper(arena: Arena, { verb, name, follows }: HelperSide): Side {
   return (yield* follow(arena, name)) ? "begun" : "never ended";
 }
 
-/** After a kill: whoever pressed asks how it stands, and presses once more when it had not begun. */
+/**
+ * After a kill: whoever pressed asks how it stands, and presses once more when it had not begun.
+ * What the example had done before the play is no trace of the press.
+ */
 function* byHelperAgain(arena: Arena, side: HelperSide): Side {
   const { verb, name, follows } = side;
   let service: HelperService | null;
@@ -1227,7 +1232,7 @@ function* byHelperAgain(arena: Arena, side: HelperSide): Side {
     service = answer.service;
   }
   const newest = service.operations[0];
-  if (newest?.verb === verb && newest.state !== "failed") return "begun";
+  if (newest?.verb === verb && newest.state !== "failed" && !arena.before.has(newest.id)) return "begun";
   yield "knows that it did not begin";
   return yield* byHelper(arena, side);
 }
@@ -1273,6 +1278,7 @@ class Play {
   constructor(private readonly scenario: Scenario, brokenMarksLast: boolean) {
     this.arena = new Arena(brokenMarksLast);
     scenario.prepare(this.arena);
+    this.arena.before = new Set([...this.arena.host.world.services.values()].flatMap(({ operations }) => operations.map(({ id }) => id)));
     this.sides = scenario.helpers.map((side) => byHelper(this.arena, side));
     if (scenario.measures) this.sides.push(byMeasuring(this.arena, scenario.measures));
     this.stands = this.sides.map(() => "at its beginning");
