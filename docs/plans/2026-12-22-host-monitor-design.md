@@ -22,6 +22,115 @@ The **host monitor** adds that in slices:
 A host without cards, and every server where the monitor is not switched on, looks and behaves as
 before.
 
+## Parts
+
+The map of the whole monitor as it is today: every part with its files, its switch and its design.
+Read a part's design before you change the part. What stands here under a part is a rule or a fact
+that its design does not say. A server file without a folder is in `backend/services/`, a page file
+in `web/`; designs are in this folder.
+
+**Rules for every part.** What is not known is null, never 0. All routes `/api/host/*` stand behind
+the Setup decision. A command line can carry a key: neither ever leaves the server, and each design
+says what else stays. The switch of the monitor never turns on the reading of the engines' figures,
+which has one of its own. In the example mode no reader of the machine is called, those of the
+server's CPU, memory and load included. Tests never run the real `nvidia-smi` and never read the
+real machine, a real engine or real records: they use the synthetic provider, stand-in processes and
+fixture folders.
+
+**On the server**
+
+- **Sampler, history and quiet switch**: `host-monitor.ts` (the service), `host-monitor-nvidia.ts`
+  (the card reader), `host-monitor-synthetic.ts` (the example provider), `host-monitor-store.ts`
+  (the history file), `host-monitor-types.ts` (the contract). One sampler for every viewer. Switch:
+  `DECKTERM_HOST_MONITOR`, off by default. Design: this file.
+- **Who holds the cards**: `host-monitor-holders.ts`. A second, rarer query of the cards that names
+  the process or container behind the memory in use. No switch of its own. Design:
+  [2026-12-22-host-monitor-holders-design.md](2026-12-22-host-monitor-holders-design.md).
+  - Of a command line only the model, the program's name and the flags in that file's engine table
+    ever leave the file.
+  - Its tests use fixture folders, never the real process table.
+- **The record of runs**: `host-monitor-runs.ts`. Who held which card from when to when
+  (`GET /api/host/runs`). No switch of its own. Design:
+  [2026-12-22-host-monitor-runs-design.md](2026-12-22-host-monitor-runs-design.md); the short
+  reference of a run and `GET /api/host/run?ref=`:
+  [2026-12-24-host-monitor-details-design.md](2026-12-24-host-monitor-details-design.md).
+  - It is built only from the lists of holders: it has no timer and no query of its own.
+- **What a run used**: in `host-monitor.ts` and `host-monitor-store.ts`. Mean busy share, power and
+  energy of a run. No switch of its own. Design:
+  [2026-12-22-host-monitor-run-usage-design.md](2026-12-22-host-monitor-run-usage-design.md).
+  - The type is `HostRunUsage`; the arithmetic is `figuresIn` in the store and `hostRunUsage` in the
+    service.
+- **A run's steady part**: in `host-monitor.ts` and `host-monitor-store.ts`. The time of a run that
+  is compared with other runs. No switch of its own. Design:
+  [2026-12-23-host-monitor-compare-design.md](2026-12-23-host-monitor-compare-design.md).
+  - In the row of an ended run an absent steady part means "not asked yet", null means "has none".
+- **Energy between edges**: `hostEnergy` in `host-monitor.ts`. The cards' energy per hour, per day
+  and over a range (`GET /api/host/energy`). No switch of its own. Design:
+  [2026-12-23-host-monitor-energy-design.md](2026-12-23-host-monitor-energy-design.md).
+- **The engines' own figures**: `host-monitor-engines.ts`. Requests running and waiting, tokens per
+  second and time to first token, from the page of each vLLM or SGLang engine. Switch:
+  `DECKTERM_HOST_MONITOR_ENGINES`, off by default. Design:
+  [2026-12-22-host-monitor-engines-design.md](2026-12-22-host-monitor-engines-design.md).
+  - A page is never asked through a proxy.
+  - The count of tokens a run wrote is kept by the record of runs.
+  - An engine's port on the server is the field `enginePort` of a holder.
+  - Its tests use a stand-in page server and fixture folders, never a real engine.
+- **Disks and network**: `host-monitor-disks.ts`. How full the filesystems are, and the rates of all
+  disks and of all adapters together. No switch of its own, and the quiet switch does not touch it.
+  Design: [2026-12-23-host-monitor-disks-design.md](2026-12-23-host-monitor-disks-design.md).
+  - The type of the rates is `HostFlows`.
+  - A service test in mode `auto` must bring its own `readFlows` and `readVolumes`: the defaults
+    read the real machine.
+- **Who uses the server**: `host-monitor-groups.ts`. Accounts, services and containers, from the
+  control groups. Switch: `DECKTERM_HOST_MONITOR_GROUPS`, `auto` by default. Design:
+  [2026-12-23-host-monitor-groups-design.md](2026-12-23-host-monitor-groups-design.md).
+- **The server's health**: `host-monitor-health.ts`. Temperatures, software arrays, memory errors
+  and pressure. Switch: `DECKTERM_HOST_MONITOR_HEALTH`, `auto` by default. Design:
+  [2026-12-23-host-monitor-health-design.md](2026-12-23-host-monitor-health-design.md).
+  - In `createHostMonitor` it is off unless it is given.
+  - A chip's power, fan and voltage files are never read.
+- **A run's own record**: `host-monitor-records.ts`. The `run.json` files in which a harness
+  describes the runs it started. Switch: `DECKTERM_HOST_MONITOR_RUN_RECORDS`, the path of one
+  folder, nothing by default. Design:
+  [2026-12-23-host-monitor-records-design.md](2026-12-23-host-monitor-records-design.md).
+- **What needs a look**: `host-monitor-watch.ts`. Concerns and happenings, worked out from the
+  readings above (`GET /api/host/events`). No switch of its own. Design:
+  [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-design.md); the kinds
+  about the server's health are in the design of that part.
+
+**On the page**
+
+- **The GPU group in the toolbar**: `host-monitor.js`, `host-monitor-format.js`. Stands beside the
+  load chips. Design: this file, "The strip".
+  - It is what says whether the Monitor is offered.
+- **The Monitor**: `host-monitor-view.js` (the core), nine part files `host-monitor-view-<part>.js`
+  (`dom`, `charts`, one per tab and `detail`) and `host-monitor-data.js`. A window on desktop, a
+  sheet on phones. Design:
+  [2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-design.md).
+  - The core and the part files are joined through two objects: `view` for the state and for every
+    function another file calls, `kit` for what never changes. So a call across files reads
+    `view.fn()`, and a new shared function is put on `view` by its part.
+  - The view exists only while its surface is open.
+  - The panels of the engines, the disks and the network, and the part "Who uses the server" with
+    its switch and table, are there only while the summary has their fields. So are the sentences of
+    what needs a look (the first in the line on top, all of them on Events). The list of events is
+    there only where the server has the route.
+- **The charts**: `host-chart.js`. The only code that talks to uPlot, which comes through the asset
+  build. Design: [2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-design.md),
+  "Reuse".
+- **The tabs, the line on top and the Overview**: `host-monitor-tabs.js`,
+  `host-monitor-overview.js`, both pure. Six tabs, each of which asks the server only for what it
+  shows. Design: [2026-12-24-host-monitor-tabs-design.md](2026-12-24-host-monitor-tabs-design.md).
+  (The view was split into one file per tab after that design.)
+- **The panel "Energy"**: `energyEdges` and `energyPanel` in `host-monitor-data.js`. Plain bars per
+  hour or day between edges made by the browser's clock. Design:
+  [2026-12-23-host-monitor-energy-design.md](2026-12-23-host-monitor-energy-design.md).
+- **The detail of a run and of a card**: `host-monitor-detail.js` (pure),
+  `host-monitor-view-detail.js`. A panel in place of the tab's content, at an address of its own;
+  only `app.js` touches the browser's history. Design:
+  [2026-12-24-host-monitor-details-design.md](2026-12-24-host-monitor-details-design.md).
+  - The pure file has every word of both details.
+
 ## What it reuses
 
 Nothing is installed on the server and no second product runs beside DeckTerm.
