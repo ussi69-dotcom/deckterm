@@ -110,7 +110,7 @@ What the server and its GPUs are doing, in the toolbar strip and over time
 | `DECKTERM_HOST_MONITOR_GROUPS` | `auto` | `auto`: wherever the monitor is on, it also reads which accounts, services and containers use the server's processors and memory, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
 | `DECKTERM_HOST_MONITOR_HEALTH` | `auto` | `auto`: wherever the monitor is on, it also reads what the system reports about the machine: temperatures, software arrays, memory errors and how much of the time work waits, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
 | `DECKTERM_HOST_MONITOR_RUN_RECORDS` | none | The absolute path of one folder in which a harness (a tuning script, a benchmark) keeps a record of every engine run it started, see below. Unset or empty: nothing is read. A value that is not an absolute path is a configuration problem: the server says so and does not start. A folder that is not there is no such problem; the runs' answer then says that not everything could be read. |
-| `DECKTERM_HOST_MONITOR_QUIET_FILE` | none | The absolute path of one file by which the host pauses the monitor: while something is there under that path, or when that cannot be checked, the Monitor reads nothing of the machine, and some reads of the rest of DeckTerm are held back, see below. Unset or empty: there is no such file and nobody looks. A value that is not the absolute path of a file is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_MONITOR_QUIET_FILE` | none | The absolute path of one file by which the host pauses the monitor: while something is there under that path, or when that cannot be checked, the Monitor reads nothing of the machine, and some reads of the rest of DeckTerm are held back, see below. Unset or empty: there is no such file and nobody looks. A value that is not the absolute path of a file, or that is DeckTerm's own state file (`host-monitor-reader.json` in the state folder), is a configuration problem: the server says so and does not start. |
 
 **A person** can pause the card reader, if an owner or administrator (`POST /api/host/quiet`): while paused, nothing
 queries the cards, the server's own counters keep being sampled, and the pause survives a restart. The answer and the
@@ -119,15 +119,17 @@ is confirmed) or `failed` (the reader could not be stopped and may still run). A
 down is answered with an error, because it would not survive a restart.
 
 **The host can pause it too**, for a measurement on the same machine
-(`docs/plans/2026-12-25-host-monitor-host-pause-design.md`). With `DECKTERM_HOST_MONITOR_QUIET_FILE` set, the
-server looks every 5 seconds whether that file is there; its content is never read. While it is
-there the Monitor reads nothing else of the machine: not the cards, the driver, the processes
-that hold the cards, the engines, the run records and the control groups, and not the server's own counters, its disks
-and network, its filesystems and its health. The charts have a gap for that time, and the counts of reads are zero.
-The toolbar's figures, the process list for the pages' lists, the look for operator sessions and git for the list of
-terminals answer what was known before. Still running are DeckTerm's check of itself, its questions to its own tmux
-server, and its list of the processes when an agent ends or a session is taken up again; the Monitor shows and counts
-all of that. No button ends this pause. It is a pause of reading, not a stop of the service.
+(`docs/plans/2026-12-25-host-monitor-host-pause-design.md`). With `DECKTERM_HOST_MONITOR_QUIET_FILE` set, the server
+looks every 5 seconds whether that file is there; its content is never read. While it is there the Monitor reads nothing
+else of the machine: not the cards, the driver, the processes that hold the cards, the engines, the run records and the
+control groups, and not the server's own counters, its disks and network, its filesystems and its health. The charts
+have a gap for that time, and the counts of reads are zero. The toolbar's figures, the process list for the pages'
+lists, the look for operator sessions and git for the list of terminals are not read either: each answers what was known
+before, or that nothing is known. The toolbar's answer says so (`pausedBy`) and how old its figures are (`ageMs`). Still
+running are DeckTerm's check of itself, its questions to its own tmux server, and its list of the processes when an
+agent ends or a session is taken up again; the Monitor shows and counts all of that. No button ends this pause: a
+request to resume is answered with 409, and its text says whether the pause is in force or only asked for, and whether
+the switch pauses the cards too. It is a pause of reading, not a stop of the service.
 
 **Whoever can create that file decides when the monitor reads.** Take a path for this alone. A path that other
 programs use too, such as a lock file, blinds the monitor whenever one of them holds it, and starts and stops its
@@ -137,12 +139,15 @@ must be there again after a restart, before DeckTerm starts, and DeckTerm's acco
 missing folder or a missing right counts as a pause, and the Monitor says so. Setting this on a running service
 changes what is read on that host: tell whoever measures there before.
 
-**A script** creates the file, waits until `host-monitor-reader.json` in the state folder has `"pausedByFile": true`
-and the `"pid"` of the running service, and gives up after a time of its own, for example 30 seconds: `stillOpen` in
-the file names what is waited for. After the measurement it removes the file. It needs the rights of DeckTerm's
-account to read that state file. `"reader": "stopped"` is not enough, as the switch in the page stops the reader too.
-The state file is a help for waiting and no proof: check from outside that no reader runs. What was read in the time
-of the measurement tells `GET /api/host/reads?fromS=…&toS=…`.
+**A script** creates the file, waits until `host-monitor-reader.json` in the state folder has `"pausedByFile": true` and
+was written by the process that runs now: its `"pid"` is that of the running service, and its `"writtenAtMs"` is not
+earlier than the start of that process (allow two seconds). It does not compare that time with the time of its own file,
+as a pause that already held is not written again. It gives up after a time of its own, for example 30 seconds:
+`stillOpen` in the file names what is waited for. After the measurement it removes the file. It needs the rights of
+DeckTerm's account to read that state file. `"reader": "stopped"` is not enough, as the switch in the page stops the
+reader too. The state file is a help for waiting and no proof: check from outside that no reader runs. The log line
+"pause asked for" says only that the file was seen or could not be checked, not that the pause is in force. What was
+read in the time of the measurement tells `GET /api/host/reads?fromS=…&toS=…`.
 
 Those who may read the monitor also get the **Monitor** (More menu, command palette, or a click on a GPU figure or on
 the CPU, RAM or Disk chip): one tile per card and charts of the recorded history from 5 minutes to 30 days
