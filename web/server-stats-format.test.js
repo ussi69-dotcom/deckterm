@@ -146,6 +146,16 @@ test("describeServerStats: without pausedBy the figures are of now, as from an o
   ]);
 });
 
+test("describeServerStats: a figure that the answer leaves out is not known, and no level speaks for it", () => {
+  // A read that began before a pause and came back after it leaves out what it took before.
+  const chips = describeServerStats({ cpu: {}, memory: {}, disk: {} });
+  expect(chips.map((c) => [c.value, c.level, c.old])).toEqual(Array(3).fill(["--%", "", false]));
+  expect(chips.map((c) => c.title)).toEqual(["CPU: no data yet", "Memory: no data yet", "Disk: no data yet"]);
+  // One of them alone, beside figures of now.
+  const mixed = describeServerStats({ cpu: {}, memory: { percent: 12 }, disk: { percent: 96 } });
+  expect(mixed.map((c) => [c.value, c.level])).toEqual([["--%", ""], ["12%", ""], ["96%", "danger"]]);
+});
+
 test("notShownLine: one short line with the values that have no room", () => {
   expect(
     notShownLine([
