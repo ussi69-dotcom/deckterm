@@ -113,6 +113,12 @@ export type HostReadRow = {
 export type HostReadsCounts = HostReadsLedger & {
   /** The monitor starts: from now on it counts anew. What is still open stays open. */
   restart(): void;
+  /**
+   * The turn of a sample in which nothing is read, as the host pauses: it notes only that reads
+   * were counted now (OTHERS_COUNTED_SERIES). Once for such a sample, and never beside a read of
+   * the server's own figures, which notes the same.
+   */
+  idleTick(): void;
   sinceMs(): number;
   of(kind: HostReadKind): HostReadCount;
   /** The cards' program that runs now, and how often one was started. */
@@ -128,8 +134,10 @@ export type HostReadsCounts = HostReadsLedger & {
 const WORST_LAST: readonly HostReadOutcome[] = ["whole", "missing", "part", "failed"];
 
 /**
- * So many minutes wait for a history that cannot be written. The oldest go as a whole, the
- * reads of the server with them, by which the history knows when was counted.
+ * So many minutes wait for a history that cannot be written. The oldest go as a whole, with
+ * all by which the history knows when was counted: the reads of the server, which go on while
+ * a person's switch pauses the cards, and the mark of each sample, which goes on in the
+ * host's pause too, when the server is not read.
  */
 const MAX_UNWRITTEN_MINUTES = 60;
 
@@ -304,6 +312,10 @@ export function createHostReadsLedger({
       judge("cards", "failed", atMs);
     },
 
+    idleTick() {
+      note(OTHERS_COUNTED_SERIES, 1, now());
+    },
+
     restart() {
       sinceMs = now();
       for (const count of counts.values()) Object.assign(count, NO_COUNT);
@@ -332,8 +344,10 @@ export const READ_FILES_SERIES = "reads.processes.files";
 /** One value per start of the cards' program. */
 export const READER_STARTS_SERIES = "reads.cards.starts";
 /**
- * One value with every read of the server's own figures: the reads of the rest of DeckTerm
- * were counted too. An older version wrote none, so its time is told from one without reads.
+ * One value with every sample: reads were counted then, those of the rest of DeckTerm too. It
+ * comes with the read of the server's own figures, which a person's switch leaves on, and in
+ * the host's pause, in which the server is not read, alone. An older version wrote none, so
+ * its time is told from one without reads.
  */
 export const OTHERS_COUNTED_SERIES = "reads.deckterm";
 
@@ -390,11 +404,25 @@ export function countsOfWindow(
 export const MAX_PAUSES = 200;
 const PAUSES_KEEP_MS = 30 * 86_400_000;
 
+/**
+ * What goes on in the host's pause: the look whether it is over, the list of all processes for
+ * its two events (an agent says that it is done, a session is taken up again), DeckTerm's
+ * check of itself and the questions to its own tmux server.
+ */
+export const HOST_PAUSE_GOES_ON: readonly HostReadKind[] = ["pause-file", "process-list", "self-check", "own-tmux"];
+
 type PausedBy = HostPauseSpan["by"];
 
 export type HostPauses = {
-  /** A pause is asked for; nothing changes while one of this cause goes on. */
-  begin(by: PausedBy, atMs: number): boolean;
+  /**
+   * A pause is asked for; nothing changes while one of this cause goes on. seen: of one by the
+   * file, whether the file was seen, or could only not be checked.
+   */
+  begin(by: PausedBy, atMs: number, seen?: boolean): boolean;
+  /** The file was seen in its pause that goes on. False: there is none, or that was known. */
+  saw(): boolean;
+  /** Since when the one of this cause that goes on was asked for; null: none does. */
+  openSince(by: PausedBy): number | null;
   /** The one of this cause that goes on is in force. */
   inForce(by: PausedBy, atMs: number): boolean;
   /** It ends; unseen: it had ended before atMs, and nobody saw when. */
@@ -415,20 +443,25 @@ export type HostPauses = {
 const isTime = (value: unknown): value is number => Number.isFinite(value);
 const isTimeOrNull = (value: unknown): value is number | null => value === null || isTime(value);
 
+/** The field of an entry, which is left out where nothing is known of it. */
+const seenOf = (seen: boolean | undefined) => (seen === undefined ? {} : { seen });
+
 /** One entry of a saved list, field by field; null when it does not fit, or contradicts itself. */
 function pauseOf(saved: any): HostPauseSpan | null {
   if (typeof saved !== "object" || saved === null) return null;
-  const { by, askedMs, stoppedMs, endedMs, endUnseen } = saved;
+  const { by, askedMs, stoppedMs, endedMs, endUnseen, seen } = saved;
   const fits =
     (by === "switch" || by === "file") &&
     isTime(askedMs) &&
     isTimeOrNull(stoppedMs) &&
     isTimeOrNull(endedMs) &&
-    typeof endUnseen === "boolean";
+    typeof endUnseen === "boolean" &&
+    // An older version did not write it, and a pause by the switch has none.
+    (seen === undefined || typeof seen === "boolean");
   if (!fits) return null;
   const lastKnownMs = stoppedMs ?? askedMs;
   const isInOrder = askedMs <= lastKnownMs && (endedMs === null ? !endUnseen : lastKnownMs <= endedMs);
-  return isInOrder ? { by, askedMs, stoppedMs, endedMs, endUnseen } : null;
+  return isInOrder ? { by, askedMs, stoppedMs, endedMs, endUnseen, ...seenOf(seen) } : null;
 }
 
 /**
@@ -473,12 +506,21 @@ export function createHostPauses(saved: string | null, nowMs: number): HostPause
   forgetOld(nowMs);
 
   return {
-    begin(by, atMs) {
+    begin(by, atMs, seen) {
       if (goingOn(by)) return false;
-      list.push({ by, askedMs: atMs, stoppedMs: null, endedMs: null, endUnseen: false });
+      list.push({ by, askedMs: atMs, stoppedMs: null, endedMs: null, endUnseen: false, ...seenOf(seen) });
       forgetOld(atMs);
       return true;
     },
+
+    saw() {
+      const pause = goingOn("file");
+      if (!pause || pause.seen === true) return false;
+      pause.seen = true;
+      return true;
+    },
+
+    openSince: (by) => goingOn(by)?.askedMs ?? null,
 
     inForce(by, atMs) {
       const pause = goingOn(by);
