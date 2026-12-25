@@ -823,6 +823,11 @@ const NOT_EXPLAINED_HERE = {
   // enter as the person: the New terminal toast shows the answer's own
   // sentence (planRefusalNotice, refusalServerWords). Checked below.
   terminal_folder_unavailable: "server sentence",
+  // The host monitor while the host pauses reading. A refused resume: the
+  // Monitor takes the pause from the answer itself and shows it where the
+  // switch is. The list of operator sessions: the page keeps its last rows
+  // and marks them as of unknown age (web/app.js, fetchOperatorCatalog).
+  paused_by_host: "the Monitor and the Agents panel",
 };
 
 test("every refusal reason the server sends has a sentence (or a stated exception)", () => {
