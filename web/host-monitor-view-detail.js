@@ -1,7 +1,9 @@
-// The Monitor's detail of a run and of a card, and the place of what the Monitor itself reads:
-// a panel in place of the shown tab's content, with the button "Back", a head and the
-// sections in their order. What it says comes from web/host-monitor-detail.js, and of what is
-// read from web/host-monitor-reads.js; which detail is open, and what is asked for it, is in the core.
+// The Monitor's detail of a run, of a card and of a service that the host defines, and the place
+// of what the Monitor itself reads: a panel in place of the shown tab's content, with the button
+// "Back", a head and the sections in their order. What it says comes from
+// web/host-monitor-detail.js, of what is read from web/host-monitor-reads.js, and of a service
+// from web/host-services.js, whose buttons and what they lead to are drawn by
+// host-monitor-view-production.js; which detail is open, and what is asked for it, is in the core.
 // Here is also what the lists of the tabs need to lead to a detail and to get the keyboard
 // back from it: every such row or button has its key in data-opens.
 // A part of web/host-monitor-view.js, which joins it with the others.
@@ -36,7 +38,7 @@
 
   function detailPart(view, kit) {
     const {
-      now, doc, data, details, reads, references, NO_FIGURES, element, button, icon, cardName, arrange, write,
+      now, doc, data, details, reads, serviceWords, references, NO_FIGURES, element, button, icon, cardName, arrange, write,
       buildTable, buildRow,
     } = kit;
     const { findRun, runDetail, cardDetail } = details;
@@ -209,6 +211,12 @@
       ui.sign.style.color = token ? `var(${token})` : "";
       drawTexts(ui.lines, ui.shownLines, lines.filter(Boolean), "detail-line");
       const rows = drawFacts(ui.facts, ui.shownFacts, facts);
+      drawFactCards(rows, facts, cards);
+    }
+
+    // The cards of the fact "cards" as buttons in place of its text; a detail has one such fact.
+    function drawFactCards(rows, facts, cards) {
+      const ui = view.ui.detail;
       const place = facts.findIndex(({ id }) => id === "cards");
       if (place === -1) return;
       rows[place].text.hidden = cards.length > 0;
@@ -232,9 +240,14 @@
           if (section.detail === null) view.showTab(section.tab);
           else view.openDetail(section.detail, section.link);
         }),
-        intro: null, table: null, caption: null, charts: null,
+        intro: null, table: null, caption: null, charts: null, press: null,
       };
       el.append(heading, section.empty);
+      // What can be done with a service stands above the word on why there is no more.
+      if (id === "service-actions") {
+        section.press = view.buildPress(heading);
+        el.insertBefore(section.press, section.empty);
+      }
       if (TABLES.has(id)) {
         const columns = TABLES.get(id);
         const { table, list } = buildTable("detail-rows", "detail-column", "", columns);
@@ -307,6 +320,7 @@
       drawIntro(section, told.intro ?? "");
       write(section.empty, told.empty);
       section.empty.hidden = told.empty === "";
+      if (section.press) view.drawPress(told);
       if (section.table === null && told.rows.length > 0) addReadTable(section, told.id);
       if (section.table) drawRows(section, told);
       const parts = inOrder(section.parts, section.shownParts, told.parts, buildPartOf);
@@ -314,7 +328,8 @@
         const part = parts[place];
         write(part.heading, heading);
         part.heading.hidden = heading === "";
-        drawFacts(part.facts, part.shownFacts, facts);
+        const rows = drawFacts(part.facts, part.shownFacts, facts);
+        if (told.cards) drawFactCards(rows, facts, told.cards);
         drawTexts(part.notes, part.shownNotes, notes, "detail-note");
       });
       section.parts.hidden = told.parts.length === 0;
@@ -335,7 +350,7 @@
     // ---------------------------------------------------------- what it shows
 
     // readsAsk: what is still to be asked for of what was read during a run, or null.
-    const PLAIN = { name: "", mark: "", token: "", lines: [], facts: [], cards: [], message: "", sections: [], readsAsk: null };
+    const PLAIN = { name: "", mark: "", token: "", lines: [], facts: [], cards: [], message: "", sections: [], readsAsk: null, muted: false };
 
     // The newest answer for the runs, as both details take it.
     function runsAndRange() {
@@ -433,7 +448,35 @@
       return { ...PLAIN, title, name, mark, token, lines: [head.text, head.note], sections };
     }
 
-    const TELLERS = { run: tellRun, card: tellCard, reads: tellReads };
+    // The run of the holder that belongs to this service, while the Monitor sees one. Which
+    // holder that is says the table of the holders: the one that gets the service's name.
+    function runRefOf(service) {
+      const holders = view.summary.holders;
+      const unnamed = data.holderRows(holders);
+      const own = data.holderRows(holders, [service]).find(({ who }, place) => who !== unnamed[place].who);
+      return own ? refOfHolder(own.id) : null;
+    }
+
+    function tellService() {
+      const { name } = view.detail;
+      if (view.summary === null) return { ...PLAIN, title: name, message: waitingText() };
+      const { answer = null, failed = false } = view.serviceNow ?? {};
+      const runRef = answer?.service ? runRefOf(answer.service) : null;
+      const nowMs = view.serverNow(view.serviceNow);
+      const told = serviceWords.detailView(answer, { name, summary: view.summary, nowMs, failed, runRef });
+      const { title, line, sentence, muted, cards, sections } = told;
+      return {
+        ...PLAIN,
+        title,
+        lines: [line],
+        // Where the first section says it already it is not said twice.
+        message: sections[0]?.empty === sentence ? "" : sentence,
+        muted,
+        sections: view.pressedSections(sections).map((section) => (section.id === "service-about" ? { ...section, cards } : section)),
+      };
+    }
+
+    const TELLERS = { run: tellRun, card: tellCard, reads: tellReads, service: tellService };
 
     function drawDetail() {
       if (view.detail === null) return;
@@ -443,6 +486,7 @@
       const before = detailIsWhole() ? { scrollTop: view.ui.view.scrollTop, row: focused ? rowOf(held) : null } : null;
       const told = TELLERS[view.detail.kind]();
       el.dataset.kind = view.detail.kind;
+      el.dataset.muted = String(told.muted);
       drawHead(told);
       write(message, told.message);
       message.hidden = told.message === "";
@@ -453,8 +497,9 @@
       told.sections.forEach((section, place) => drawSection(shown[place], section));
       if (focused) {
         // What only changed its place gets the keyboard back; when it is gone, the heading.
-        if (findShown(el, (each) => each === held) === null) focusDetail();
-        else if (doc.activeElement !== held) held.focus({ preventScroll: true });
+        if (findShown(el, (each) => each === held) === null) {
+          if (!view.passFocus(held)) focusDetail();
+        } else if (doc.activeElement !== held) held.focus({ preventScroll: true });
       }
       if (before !== null && !detailIsWhole()) {
         // Its run left the runs' answer and is asked for by itself now.
@@ -468,7 +513,7 @@
       view.askReadsWhenDue();
     }
 
-    return { refOf, refOfHolder, runsKnow, writeWho, rowOf, focusRow, buildDetail, resetDetail, focusDetail, detailIsWhole, drawDetail };
+    return { refOf, refOfHolder, runsKnow, writeWho, rowOf, focusRow, buildDetail, resetDetail, focusDetail, detailIsWhole, drawDetail, drawTexts };
   }
 
   if (typeof window !== "undefined") {

@@ -214,10 +214,12 @@ function energyOf({ watts = () => 200, read = (fromS, toS) => toS - fromS, card:
 // spans(keys, fromS, toS, count): the same for the history between two moments.
 // reads(count), readsWindow(fromS, toS, count): the same for what the Monitor reads, now and
 // between two moments.
+// services(count), service(name, count): the same for the services that the host defines and for
+// one of them; look(name, count), act(asked, count): for what an action would do, and for it.
 // energy(edges, cards, count): the answer about the energy, by default 100 W on each of
 // two cards, all of it read; null: no way to ask for it.
 // tab: the one open() opens on when it is not told another place; without it the view's own.
-function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, run = null, spans = null, reads = null, readsWindow = null, events = null, energy = energyOf(), tab } = {}) {
+function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, run = null, spans = null, reads = null, readsWindow = null, events = null, energy = energyOf(), services = null, service = null, look = null, act = null, tab } = {}) {
   const state = {
     nowMs: START_MS + 3000,
     hidden: false,
@@ -242,6 +244,13 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     eventSignals: [],
     askedEnergy: [],
     energySignals: [],
+    // How far the clock that nobody can set is ahead of the other one.
+    steadyAheadMs: 0,
+    askedServices: 0,
+    askedService: [],
+    looks: [],
+    acts: [],
+    notices: [],
     quiet: [],
     charts: [],
     states: [],
@@ -321,6 +330,30 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
         state.askedEnergy.push({ edges, cards });
         return energy(edges, cards, state.askedEnergy.length);
       }),
+    fetchServices:
+      services &&
+      (async () => {
+        state.askedServices += 1;
+        return services(state.askedServices);
+      }),
+    fetchService:
+      service &&
+      (async (name) => {
+        state.askedService.push(name);
+        return service(name, state.askedService.length);
+      }),
+    postServicePreview:
+      look &&
+      (async (name) => {
+        state.looks.push(name);
+        return look(name, state.looks.length);
+      }),
+    postServiceAct:
+      act &&
+      (async (asked) => {
+        state.acts.push(asked);
+        return act(asked, state.acts.length);
+      }),
     postQuiet: async (quiet) => {
       state.quiet.push(quiet);
       return take(quietReplies, state.quiet.length - 1);
@@ -352,12 +385,14 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     },
     clearTimer: (id) => state.timers.delete(id),
     now: () => state.nowMs,
+    steadyNow: () => state.nowMs + state.steadyAheadMs,
     isHidden: () => state.hidden,
     onState: (line) => state.states.push(line),
     onPlace: (place, { added }) => state.places.push([place, added]),
     onBack: () => {
       state.backs += 1;
     },
+    onNotice: (notice) => state.notices.push(notice),
   });
   const advance = async (ms) => {
     const end = state.nowMs + ms;
@@ -8589,6 +8624,524 @@ describe("the details", () => {
           }
         });
       });
+    });
+  });
+});
+
+describe("the services that the host defines", () => {
+  const NAME = "embed-small";
+  const LOOK_ID = "0d4e8a7b1c2f4356a9b8c7d6e5f40312";
+  const CONTAINER = "5f0c2a91be37";
+  const ACT = { name: NAME, verb: "start", preview: LOOK_ID };
+  const PLACE = { tab: "services", detail: { kind: "service", name: NAME } };
+
+  const thing = (state, overrides = {}) => ({ state, sinceMs: START_MS - 60_000, reason: null, source: "unit", confirmedAtMs: START_MS, ...overrides });
+  const NOT_TOLD = thing("unknown", { sinceMs: null, source: null, confirmedAtMs: null });
+  const OFF = {
+    definition: thing("should-be-off"), instance: thing("ended", { sinceMs: null, reason: "never-started" }), model: thing("not-loaded"), intake: NOT_TOLD,
+  };
+  const ON = { definition: thing("should-run"), instance: thing("running"), model: thing("ready"), intake: NOT_TOLD };
+  const service = (overrides = {}) => ({
+    name: NAME, revision: "9f2c41d07ab3", engine: "vLLM", model: "example-org/example-embed", cards: [1], container: null, states: OFF,
+    operations: [], deciding: false, look: [], asked: null, ...overrides,
+  });
+  const operation = (state, overrides = {}) => ({ id: LOOK_ID, verb: "start", state, beganAtMs: START_MS + 1000, endedAtMs: null, reason: null, ...overrides });
+  // The server's time stands still in every answer; only the page's moves.
+  const base = { atMs: START_MS, mode: "act", state: "ok", code: null, failingSinceMs: null, toldAtMs: START_MS, may: { act: true, whyNot: null } };
+  const listReply = (list = [service()], overrides = {}) => reply(200, { ...base, list, ...overrides });
+  const oneReply = (one = service(), overrides = {}) => reply(200, { ...base, service: one, trail: [], trailCut: false, ...overrides });
+  const ground = (id, overrides = {}) => ({ id, met: true, source: "unit", seenAtMs: START_MS, cards: [], text: null, ...overrides });
+  const decision = (would, grounds = []) => ({ would, grounds, effect: { cards: [1], endsRequests: null, usualMs: 45_000 } });
+  const lookReply = (start = decision("begin", [ground("definition"), ground("not-running")])) =>
+    reply(200, {
+      name: NAME, atMs: START_MS, id: LOOK_ID, validForMs: 60_000, service: service(),
+      decisions: { start, stop: decision("nothing"), restart: decision("nothing") },
+    });
+  const begunReply = () => reply(200, { result: "begun", repeated: false, service: service({ operations: [operation("going")] }) });
+
+  const summaryOf = (overrides = {}) =>
+    reply(200, answer({ holders: { atMs: START_MS, list: [] }, services: { state: "ok", atMs: START_MS, defined: 1, ready: 0, needLook: 0 }, ...overrides }));
+  const pausedAs = (overrides) => ({
+    switchSinceMs: null, fileSinceMs: null, fileEndedMs: null, switchEndedMs: null, file: "absent", stillOpen: [], cardsStopped: true, ...overrides,
+  });
+  const byFile = () => summaryOf({ quiet: true, quietState: "on", holders: null, paused: pausedAs({ file: "present", fileSinceMs: START_MS }) });
+  const bySwitch = () => summaryOf({ quiet: true, quietState: "on", holders: null, paused: pausedAs({ switchSinceMs: START_MS }) });
+
+  const telling = (options = {}) =>
+    harness({
+      tab: "services", summaries: [summaryOf()], services: () => listReply(), service: () => oneReply(), look: () => lookReply(), act: begunReply, ...options,
+    });
+  const later = () => {
+    let release;
+    const slow = new Promise((resolve) => (release = resolve));
+    return { slow, release };
+  };
+  // What asks after an answer needs a second round.
+  const settled = async () => {
+    await settle();
+    await settle();
+  };
+  const open = async (page, ...args) => {
+    await page.open(...args);
+    await settled();
+  };
+  const press = async (page, el) => {
+    await page.click(el);
+    await settled();
+  };
+  const goTo = async (page, place) => {
+    page.view.goTo(place);
+    await settled();
+  };
+  const inSight = (el) => el !== undefined && !el.hidden && (el.parent === null || inSight(el.parent));
+  const lead = (page) => page.all("lead").find((el) => el.dataset.opens === `service ${NAME}`);
+  const verbs = (page) => page.all("press-verb").filter(inSight).map((el) => el.textContent);
+  const verb = (page, name) => page.all("press-verb").find((el) => el.dataset.verb === name);
+  const actions = (page) => page.all("detail-section").find((el) => el.dataset.section === "service-actions");
+  const heading = (page) => actions(page).find("host-monitor-detail-heading")[0];
+  const line = (page) => (inSight(page.one("press-line")) ? page.one("press-line").textContent : "");
+  const why = (page) => actions(page).find("host-monitor-detail-empty")[0].textContent;
+  const isThere = (page, name) => inSight(page.one(`press-${name}`));
+
+  const onDetail = async (options) => {
+    const page = telling(options);
+    await open(page);
+    await press(page, lead(page));
+    return page;
+  };
+  const onPreview = async (options) => {
+    const page = await onDetail(options);
+    await press(page, verb(page, "start"));
+    return page;
+  };
+
+  describe("what is asked for", () => {
+    test("the list when its tab is shown and every 15 seconds while it is, never on a hidden page or a closed Monitor", async () => {
+      const page = telling();
+      const { state, view, advance, show } = page;
+      await open(page);
+      expect([state.askedServices, state.askedService]).toEqual([1, []]);
+      await advance(14_000);
+      expect(state.askedServices).toBe(1);
+      await advance(1000);
+      await settled();
+      expect(state.askedServices).toBe(2);
+      await show("cards");
+      await advance(60_000);
+      expect(state.askedServices).toBe(2);
+      await show("services");
+      expect(state.askedServices).toBe(3);
+      state.hidden = true;
+      await advance(60_000);
+      expect(state.askedServices).toBe(3);
+      state.hidden = false;
+      view.wake();
+      await settled();
+      expect(state.askedServices).toBe(4);
+      view.close();
+      expect(state.timers.size).toBe(0);
+      await advance(60_000);
+      expect([state.askedServices, state.looks, state.acts]).toEqual([4, [], []]);
+    });
+
+    test("one request at a time, and an answer that comes after the tab was left is dropped", async () => {
+      const { slow, release } = later();
+      const page = telling({ services: (count) => (count === 1 ? slow : listReply([])) });
+      await open(page);
+      expect(page.one("production-sentence").textContent).toBe("Loading");
+      await page.advance(40_000);
+      expect(page.state.askedServices).toBe(1);
+      await page.show("cards");
+      release(listReply());
+      await settled();
+      expect(page.all("defined")).toEqual([]);
+      await page.show("services");
+      expect(page.state.askedServices).toBe(2);
+      expect(page.one("production-sentence").textContent).toStartWith("Nothing is defined to run here yet");
+    });
+
+    test("one service while its detail is open, at the same pace, and the list not meanwhile", async () => {
+      const page = await onDetail();
+      expect([page.state.askedServices, page.state.askedService]).toEqual([1, [NAME]]);
+      await page.advance(15_000);
+      await settled();
+      expect([page.state.askedServices, page.state.askedService]).toEqual([1, [NAME, NAME]]);
+      await goTo(page, { tab: "services" });
+      await page.advance(10_000);
+      expect([page.state.askedServices, page.state.askedService.length]).toEqual([2, 2]);
+    });
+
+    test("an older server is asked nothing: the tab is as before, and the address of a service leads to it", async () => {
+      const page = telling({ summaries: [reply(200, answer({ holders: { atMs: START_MS, list: [] } }))] });
+      await open(page, { place: { ...PLACE, rangeS: 900, mode: "cards" } });
+      await page.advance(60_000);
+      expect([page.state.askedServices, page.state.askedService]).toEqual([0, []]);
+      expect([page.one("production").hidden, page.one("detail").hidden]).toEqual([true, true]);
+      expect(page.state.places).toEqual([[{ tab: "services", detail: null, rangeS: 900, mode: "cards" }, false]]);
+      expect(page.all("empty").find(inSight).textContent).toBe("No process is listed on the cards");
+    });
+
+    test("nor is a server asked by a page that has no way to ask, whatever the summary says", async () => {
+      const page = telling({ act: null, summaries: [summaryOf({ holders: undefined })] });
+      await open(page);
+      expect(page.state.askedServices).toBe(0);
+      expect(page.all("tab").filter((el) => !el.hidden).map((el) => el.dataset.tab)).not.toContain("services");
+    });
+
+    test("a 404 of either route makes the part go, and nothing is asked again", async () => {
+      const gone = () => reply(404, { error: "off", reason: "off" });
+      const list = telling({ services: gone });
+      await open(list);
+      await list.advance(60_000);
+      expect([list.state.askedServices, list.one("production").hidden]).toEqual([1, true]);
+
+      const one = await onDetail({ service: gone });
+      expect([one.one("detail").hidden, one.one("production").hidden]).toEqual([true, true]);
+      expect(one.state.places.at(-1)).toEqual([{ tab: "services", detail: null, rangeS: 900, mode: "cards" }, false]);
+      await one.advance(60_000);
+      expect([one.state.askedServices, one.state.askedService.length]).toEqual([1, 1]);
+    });
+
+    test("a request that fails leaves the older rows, muted, and is sent again", async () => {
+      const page = telling({ services: (count) => (count === 2 ? reply(500, {}) : listReply()) });
+      await open(page);
+      expect([page.one("production").dataset.muted, page.one("production-line").textContent]).toEqual(["false", expect.stringMatching(/^Told by the host at /)]);
+      await page.advance(15_000);
+      await settled();
+      expect([page.all("defined").length, page.one("production").dataset.muted, page.one("production-line").textContent]).toEqual([1, "true", ""]);
+      await page.advance(15_000);
+      await settled();
+      expect([page.state.askedServices, page.one("production").dataset.muted]).toEqual([3, "false"]);
+    });
+  });
+
+  describe("the list and the detail", () => {
+    test("a row per service without a button that acts; its name and its cards lead to their details", async () => {
+      const page = telling({ services: () => listReply([service({ states: ON, look: ["should-be-off"] })]) });
+      await open(page);
+      const [row] = page.all("defined");
+      const cell = (part) => row.children.find((el) => el.dataset.part === part);
+      expect(cell("state").textContent).toBe("Should run · Running · Model ready · Intake not known");
+      expect(cell("model").textContent).toBe("vLLM · example-org/example-embed");
+      expect([row.find("host-monitor-defined-sign")[0].hidden, row.find("host-monitor-defined-look-text")[0].textContent]).toEqual([false, "Runs, but should be off"]);
+      expect(page.all("press-verb")).toEqual([]);
+      await press(page, cell("cards").children[0]);
+      expect(page.state.places.at(-1)[0].detail).toEqual({ kind: "card", index: 1 });
+    });
+
+    test("four sections in their order, and the buttons with their lines of the guide", async () => {
+      const page = await onDetail();
+      expect(page.state.places.at(-1)).toEqual([{ ...PLACE, rangeS: 900, mode: "cards" }, true]);
+      expect(page.one("detail-title").textContent).toBe(NAME);
+      expect(page.all("detail-section").map((el) => el.dataset.section)).toEqual(["service-state", "service-actions", "service-about", "service-trail"]);
+      expect([verbs(page), verb(page, "start").title]).toEqual([["Start…"], describeAction("service-start")]);
+      expect(page.all("detail-card").map((el) => el.dataset.opens)).toEqual(["head card 1"]);
+    });
+
+    test("the way back has the row and its keyboard, also after a long stay", async () => {
+      const page = await onDetail();
+      await page.advance(120_000);
+      page.view.goTo({ tab: "services" });
+      // Before the list is answered anew.
+      expect(page.doc.activeElement).toBe(lead(page));
+      expect(page.one("production-line").textContent).toMatch(/^Told by the host at /);
+    });
+
+    test("a holder of a service has its name behind its own", async () => {
+      const holder = {
+        id: "c:one", kind: "container", container: CONTAINER, account: "root", own: false, startedAtS: null, engine: "vLLM", model: "example-org/example-embed",
+        program: "python3", settings: [], enginePort: null, enginePage: false, cards: [{ index: 1, memoryUsedBytes: 4 * GIB, processes: 1 }],
+      };
+      const page = telling({
+        summaries: [summaryOf({ holders: { atMs: START_MS, list: [holder] } })],
+        services: () => listReply([service({ states: ON, container: CONTAINER })]),
+      });
+      await open(page);
+      expect(page.one("holder").children[0].textContent).toBe(`vLLM · service ${NAME}`);
+    });
+  });
+
+  describe("from the button to the result", () => {
+    test("one press asks for one preview, however often it is pressed until the answer", async () => {
+      const { slow, release } = later();
+      const page = await onDetail({ look: () => slow });
+      const start = verb(page, "start");
+      start.fire("click");
+      start.fire("click");
+      await settled();
+      expect([page.state.looks, line(page), verbs(page)]).toEqual([[NAME], "Asking the host what this would do.", []]);
+      release(lookReply());
+      await settled();
+      expect([page.state.looks, page.state.acts]).toEqual([[NAME], []]);
+      expect(heading(page).textContent).toBe(`What a start of ${NAME} would do`);
+      expect(page.one("press-act").textContent).toBe(`Start ${NAME} now`);
+      expect(page.all("ground").map((el) => el.dataset.mark)).toEqual(["met", "met"]);
+    });
+
+    test("the keyboard goes to the heading of the preview, never to the button that acts", async () => {
+      const page = await onPreview();
+      expect(page.doc.activeElement).toBe(heading(page));
+    });
+
+    test("nor is it taken from somebody who went on meanwhile", async () => {
+      const { slow, release } = later();
+      const page = await onDetail({ look: () => slow });
+      await press(page, verb(page, "start"));
+      page.one("detail-back").focus();
+      release(lookReply());
+      await settled();
+      expect([isThere(page, "act"), page.doc.activeElement]).toEqual([true, page.one("detail-back")]);
+    });
+
+    test("one press sends one action: the button is off in the same turn", async () => {
+      const { slow, release } = later();
+      const page = await onPreview({ act: () => slow });
+      const act = page.one("press-act");
+      act.fire("click");
+      // Nothing was awaited since the press.
+      expect([page.state.acts, act.disabled, line(page), isThere(page, "cancel")]).toEqual([[ACT], true, "Asked for. The host is deciding.", false]);
+      act.fire("click");
+      await press(page, act);
+      const asked = page.state.askedService.length;
+      release(begunReply());
+      await settled();
+      act.fire("click");
+      await settled();
+      expect(page.state.acts).toEqual([ACT]);
+      expect([line(page), page.doc.activeElement]).toEqual(["The host has begun it.", page.one("press-line")]);
+      expect(page.state.askedService.length).toBe(asked + 1);
+    });
+
+    test("nothing but a press on that button sends an action", async () => {
+      const others = [
+        "detail-back", "press-cancel", "press-again", "press-line", "press-verb", "detail-heading", "detail-title", "detail-card", "ground", "tab",
+        "line-cards", "more", "quiet-button", "press",
+      ];
+      for (const name of others) {
+        const page = await onPreview();
+        expect(isThere(page, "act")).toBe(true);
+        for (const el of page.all(name)) {
+          el.fire("click");
+          for (const key of ["Enter", " ", "Escape"]) el.fire("keydown", { key });
+        }
+        await settled();
+        expect([name, page.state.acts]).toEqual([name, []]);
+      }
+      const page = await onPreview();
+      await page.advance(300_000);
+      page.state.hidden = true;
+      page.view.wake();
+      page.state.hidden = false;
+      page.view.wake();
+      await settled();
+      expect(page.state.acts).toEqual([]);
+    });
+
+    test("nor does a key that is held, the second click of a double click, or Enter right after the preview", async () => {
+      const page = await onPreview();
+      const act = page.one("press-act");
+      const prevented = (event) => {
+        let count = 0;
+        act.fire("keydown", { ...event, preventDefault: () => (count += 1) });
+        return count;
+      };
+      // Without its default a key makes no click.
+      expect([prevented({ key: "Enter", repeat: true }), prevented({ key: " ", repeat: true }), prevented({ key: "Enter" })]).toEqual([1, 1, 0]);
+      act.fire("click", { detail: 2 });
+      page.doc.activeElement.fire("keydown", { key: "Enter" });
+      await settled();
+      expect(page.state.acts).toEqual([]);
+      act.fire("click", { detail: 1 });
+      act.fire("click", { detail: 2 });
+      await settled();
+      expect(page.state.acts).toEqual([ACT]);
+    });
+
+    test("a refusal has no button that acts, and says what stands against it", async () => {
+      const refusal = decision("refuse", [
+        ground("cards-note", { met: false, source: "note", cards: [0] }), ground("cards-idle", { met: null, source: "driver", seenAtMs: null, cards: [1] }),
+      ]);
+      const page = await onPreview({ look: () => lookReply(refusal) });
+      expect(page.all("ground").map((el) => [el.dataset.mark, el.find("host-monitor-ground-word")[0].textContent])).toEqual([
+        ["not-met", "Not met:"], ["not-looked-at", "Not looked at:"],
+      ]);
+      expect([isThere(page, "act"), isThere(page, "cancel"), isThere(page, "above")]).toEqual([false, true, true]);
+      page.one("press-act").fire("click");
+      await settled();
+      expect(page.state.acts).toEqual([]);
+    });
+
+    test("a preview gets old by the page's clock: the button goes, and what takes its place has the keyboard", async () => {
+      const page = await onDetail();
+      await page.advance(1000);
+      await press(page, verb(page, "start"));
+      const act = page.one("press-act");
+      act.focus();
+      await page.advance(54_900);
+      expect([isThere(page, "act"), isThere(page, "again")]).toEqual([true, false]);
+      await page.advance(200);
+      expect([isThere(page, "act"), isThere(page, "again"), page.one("press-again").textContent]).toEqual([false, true, "Look again"]);
+      expect(page.doc.activeElement).toBe(page.one("press-again"));
+      act.fire("click");
+      await settled();
+      expect([page.state.acts, page.state.looks.length]).toEqual([[], 1]);
+      await press(page, page.one("press-again"));
+      expect([page.state.looks.length, isThere(page, "act")]).toEqual([2, true]);
+    });
+
+    test("also when the computer's clock was set back, and a press before the page was drawn again sends nothing", async () => {
+      const page = await onPreview();
+      page.state.steadyAheadMs = 55_000;
+      expect(isThere(page, "act")).toBe(true);
+      page.one("press-act").fire("click");
+      await settled();
+      expect([page.state.acts, isThere(page, "act"), isThere(page, "again")]).toEqual([[], false, true]);
+    });
+
+    test("Escape is Cancel first, then the Monitor's own; both give the keyboard back to the button", async () => {
+      for (const cancel of [(page) => heading(page).fire("keydown", { key: "Escape" }), (page) => page.one("press-cancel").fire("click")]) {
+        const page = await onPreview();
+        cancel(page);
+        expect([page.state.backs, isThere(page, "act"), verbs(page), heading(page).textContent]).toEqual([0, false, ["Start…"], "What can be done"]);
+        expect(page.doc.activeElement).toBe(verb(page, "start"));
+        page.doc.activeElement.fire("keydown", { key: "Escape" });
+        expect([page.state.backs, page.state.acts]).toEqual([1, []]);
+      }
+    });
+
+    test("a preview whose answer comes after Back or Escape is dropped", async () => {
+      for (const leave of [(page) => page.view.goTo({ tab: "services" }), (page) => heading(page).fire("keydown", { key: "Escape" })]) {
+        const { slow, release } = later();
+        const page = await onDetail({ look: () => slow });
+        await press(page, verb(page, "start"));
+        leave(page);
+        release(lookReply());
+        await settled();
+        await goTo(page, PLACE);
+        expect([isThere(page, "act"), line(page), page.state.notices]).toEqual([false, "", []]);
+      }
+    });
+
+    test("an action whose detail, or the whole Monitor, was left is told once by the notice, with the way back", async () => {
+      for (const leave of [(page) => page.view.goTo({ tab: "services" }), (page) => page.view.close()]) {
+        const { slow, release } = later();
+        const page = await onPreview({ act: () => slow });
+        await press(page, page.one("press-act"));
+        leave(page);
+        release(begunReply());
+        await settled();
+        expect(page.state.notices).toEqual([{ text: `${NAME}: start asked for, the host has begun it`, action: "Show", place: PLACE }]);
+        expect(page.state.acts).toEqual([ACT]);
+      }
+    });
+
+    test("who comes back before the answer finds the action there, and no notice", async () => {
+      const { slow, release } = later();
+      const page = await onPreview({ act: () => slow });
+      await press(page, page.one("press-act"));
+      await goTo(page, { tab: "services" });
+      await goTo(page, PLACE);
+      expect([line(page), verbs(page), page.one("press-act").disabled]).toEqual(["Asked for. The host is deciding.", [], true]);
+      release(begunReply());
+      await settled();
+      expect([line(page), page.state.notices, page.state.acts]).toEqual(["The host has begun it.", [], [ACT]]);
+    });
+
+    test("what became of it is told with the answers about the service, until it is final", async () => {
+      const going = service({ states: { ...ON, instance: thing("starting"), model: thing("loading") }, operations: [operation("going")] });
+      const ready = service({ states: ON, operations: [operation("done", { endedAtMs: START_MS + 45_000 })] });
+      const page = await onPreview({ service: (_name, count) => oneReply([service(), going, ready][count - 1] ?? ready) });
+      await press(page, page.one("press-act"));
+      expect([line(page), verbs(page)]).toEqual(["The host has begun it.", ["Stop…"]]);
+      await page.advance(15_000);
+      await settled();
+      expect([line(page), verbs(page)]).toEqual([expect.stringMatching(/^Ready since \d\d:\d\d:\d\d\.$/), ["Stop…", "Restart…"]]);
+      expect(page.state.acts).toEqual([ACT]);
+    });
+
+    test("an answer that got lost is told as not known, without a button to press again", async () => {
+      for (const lost of [() => reply(202, { result: "not-known", service: service({ asked: { verb: "start", sinceMs: START_MS } }) }), () => Promise.reject(new Error("no answer"))]) {
+        const asked = service({ asked: { verb: "start", sinceMs: START_MS } });
+        const page = await onPreview({ act: lost, service: (_name, count) => oneReply(count === 1 ? service() : asked) });
+        await press(page, page.one("press-act"));
+        expect(line(page)).toStartWith("The host gave no answer. Whether it began is not known yet.");
+        expect([isThere(page, "again"), verbs(page), page.state.acts]).toEqual([false, ["Stop…"], [ACT]]);
+      }
+    });
+
+    test("while nothing newer is known of the service than before the answer, no button goes by it", async () => {
+      const { slow, release } = later();
+      const page = await onPreview({ act: () => reply(500, {}), service: (_name, count) => (count === 1 ? oneReply() : slow) });
+      await press(page, page.one("press-act"));
+      expect(verbs(page)).toEqual([]);
+      release(oneReply());
+      await settled();
+      expect(verbs(page)).toEqual(["Start…"]);
+    });
+
+    test("a refusal by the grounds of now shows them and offers another look", async () => {
+      const refused = reply(409, { result: "refused", reason: "grounds", error: "Refused", decision: decision("refuse", [ground("not-running", { met: false })]) });
+      const page = await onPreview({ act: () => refused });
+      await press(page, page.one("press-act"));
+      expect(line(page)).toBe("Refused: something changed since you looked. Nothing was started.");
+      expect([page.all("ground").map((el) => el.dataset.mark), isThere(page, "act")]).toEqual([["not-met"], false]);
+      await press(page, page.one("press-again"));
+      expect([page.state.looks.length, page.state.acts, isThere(page, "act")]).toEqual([2, [ACT], true]);
+    });
+
+    test("a refused action or look does not end the Monitor", async () => {
+      const refused = () => reply(403, { error: "No", reason: "may_not_act" });
+      const looked = await onPreview({ look: refused });
+      expect([line(looked), looked.state.acts]).toEqual([expect.stringMatching(/^You can see the services here\./), []]);
+      const acted = await onPreview({ act: refused });
+      await press(acted, acted.one("press-act"));
+      expect(line(acted)).toMatch(/^You can see the services here\./);
+    });
+  });
+
+  describe("who may, and pauses", () => {
+    test("who may only look has one sentence and no button", async () => {
+      const page = await onDetail({ service: () => oneReply(service(), { may: { act: false, whyNot: "role" } }) });
+      expect([verbs(page), why(page)]).toEqual([[], expect.stringMatching(/^You can see the services here\./)]);
+    });
+
+    test("a pause by the file closes an open preview and leaves one sentence, but an answer under way is told", async () => {
+      const page = await onPreview({ summaries: [summaryOf(), byFile()] });
+      await page.advance(5000);
+      expect([isThere(page, "act"), verbs(page), heading(page).textContent]).toEqual([false, [], "What can be done"]);
+      expect(why(page)).toStartWith("The host pauses DeckTerm.");
+      page.one("press-act").fire("click");
+      await settled();
+      expect(page.state.acts).toEqual([]);
+
+      const { slow, release } = later();
+      const sent = await onPreview({ summaries: [summaryOf(), byFile()], act: () => slow });
+      await press(sent, sent.one("press-act"));
+      await sent.advance(5000);
+      expect(line(sent)).toBe("Asked for. The host is deciding.");
+      release(begunReply());
+      await settled();
+      expect([line(sent), sent.state.acts]).toEqual(["The host has begun it.", [ACT]]);
+    });
+
+    test("in it the list has its one sentence; by the switch it goes on, without buttons in the detail", async () => {
+      const file = telling({ summaries: [byFile()] });
+      await open(file);
+      expect([file.all("defined"), file.one("production-sentence").textContent]).toEqual([[], "The services are not read while the host pauses."]);
+
+      const page = await onDetail({ summaries: [bySwitch()] });
+      expect([page.all("defined").length, verbs(page)]).toEqual([1, []]);
+      expect(why(page)).toStartWith("GPU sampling is paused on this page.");
+    });
+
+    test("a preview that comes in a pause is not shown", async () => {
+      const { slow, release } = later();
+      const page = await onDetail({ summaries: [summaryOf(), byFile()], look: () => slow });
+      await press(page, verb(page, "start"));
+      await page.advance(5000);
+      release(lookReply());
+      await settled();
+      expect([isThere(page, "act"), line(page)]).toEqual([false, ""]);
     });
   });
 });

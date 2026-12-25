@@ -7660,6 +7660,327 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 /* ===== end HOST MONITOR details ===== */
 
+/* ===== HOST MONITOR: the services that the host defines (web/host-monitor-view-production.js) =====
+   The list in front of the holders: a table as theirs, the same tracks in every row, and a
+   card for each service below 720 px, with what needs a look beside the name and the four
+   states below each other. In the detail of a service what was pressed stands in the section
+   "What can be done": the preview from its effect over every ground to the button that acts,
+   which is the last thing of it at every width. A ground says how it stands by a word and a
+   sign; colour says neither. */
+.host-monitor-production {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 6px 0 0;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-production.is-called {
+  outline: 2px solid var(--focus);
+  outline-offset: -1px;
+}
+
+/* It takes the focus, and is still a part that a jump leads to. */
+.host-monitor-content .host-monitor-production[tabindex] {
+  scroll-margin-top: calc(var(--host-monitor-top, 96px) + var(--space-3));
+}
+
+.host-monitor-production-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-3);
+  align-items: baseline;
+  padding: 0 var(--space-3);
+}
+
+.host-monitor-production-title {
+  margin: 0;
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-production-line {
+  color: var(--muted);
+}
+
+.host-monitor-production-sentence {
+  margin: 0;
+  padding: var(--space-1) var(--space-3) var(--space-2);
+  color: var(--secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+:is(.host-monitor-production-table, .host-monitor-production-head, .host-monitor-production-list) {
+  display: block;
+}
+
+.host-monitor-production-names,
+.host-monitor-defined {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 5fr) 72px minmax(0, 4fr) 92px minmax(0, 3fr);
+  gap: 4px var(--space-3);
+  align-items: baseline;
+  padding: 5px var(--space-3);
+}
+
+.host-monitor-defined {
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-production-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.host-monitor-production-table th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-defined-name {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-defined-look[data-look="true"] {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-defined-sign {
+  margin-right: 5px;
+}
+
+/* An older answer, which the sentence above it says. */
+.host-monitor-production[data-muted="true"] .host-monitor-production-table,
+.host-monitor-detail[data-muted="true"] .host-monitor-detail-sections {
+  color: var(--muted);
+}
+
+.host-monitor-press {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.host-monitor-press:not([hidden]) + .host-monitor-detail-empty,
+.host-monitor-press:not([hidden]) + .host-monitor-detail-empty[hidden] + .host-monitor-detail-parts {
+  margin-top: var(--space-2);
+}
+
+.host-monitor-press-text,
+.host-monitor-press-line {
+  margin: 0;
+  font-size: var(--type-small-size);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-press-line {
+  font-weight: var(--weight-medium);
+}
+
+.host-monitor-press-lead {
+  font-weight: var(--weight-strong);
+}
+
+/* They take the keyboard when something new stands there. */
+:is(.host-monitor-press-line, .host-monitor-detail-heading):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.host-monitor-press-above {
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.host-monitor-press-above .host-monitor-press-text + .host-monitor-press-text {
+  margin-top: var(--space-2);
+}
+
+.host-monitor-press-below {
+  color: var(--secondary);
+}
+
+.host-monitor-grounds {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.host-monitor-ground {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 0 var(--space-2);
+  align-items: baseline;
+  padding: 5px 0;
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-ground-sign {
+  text-align: center;
+}
+
+.host-monitor-ground-text {
+  margin: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-ground:not([data-mark="met"]) :is(.host-monitor-ground-sign, .host-monitor-ground-word) {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-ground-behind {
+  grid-column: 2;
+}
+
+.host-monitor-ground-from {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-press-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  align-items: flex-start;
+}
+
+.host-monitor-press-verbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.host-monitor-press-cancel,
+.host-monitor-press-again,
+.host-monitor-press-act,
+.host-monitor-press-verb {
+  max-width: 100%;
+  min-height: 28px;
+  margin: 0;
+  padding: 0 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--type-caption-size);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+:is(.host-monitor-press-cancel, .host-monitor-press-again, .host-monitor-press-verb):hover {
+  background: var(--surface-3);
+}
+
+.host-monitor-press-act {
+  background: var(--primary-fill);
+  border-color: var(--primary-fill);
+  color: var(--primary-ink);
+}
+
+.host-monitor-press-act:hover:not(:disabled) {
+  background: var(--primary-fill-hover);
+}
+
+.host-monitor-press-act:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+@container host-monitor (max-width: 719px) {
+  /* Read out, never seen: every figure of a card carries its own label. */
+  .host-monitor-production-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .host-monitor-production {
+    padding: 0;
+    background: transparent;
+    border: 0;
+  }
+
+  .host-monitor-production-header {
+    padding: 0 0 var(--space-1);
+  }
+
+  .host-monitor-production-sentence {
+    padding: 0 0 var(--space-1);
+  }
+
+  .host-monitor-production-list {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .host-monitor-defined {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px var(--space-4);
+    padding: 8px 10px;
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+
+  /* The name and what needs a look in the first line, then the states. */
+  .host-monitor-defined-name {
+    font-size: var(--type-small-size);
+  }
+
+  .host-monitor-defined-look {
+    grid-row: 1;
+    grid-column: 2;
+  }
+
+  .host-monitor-production-table :is(.host-monitor-defined-state, .host-monitor-defined-model) {
+    grid-column: 1 / -1;
+  }
+
+  .host-monitor-defined-state-text {
+    display: block;
+  }
+
+  .host-monitor-defined-between {
+    display: none;
+  }
+
+  .host-monitor-production-table td:not([data-part="name"], [data-part="look"])::before {
+    display: block;
+    color: var(--muted);
+    content: attr(data-label);
+  }
+
+  /* As high as a finger needs, and the one that acts over the whole width. */
+  .host-monitor-press-actions {
+    align-items: stretch;
+    margin-top: var(--space-2);
+  }
+
+  .host-monitor-press-cancel,
+  .host-monitor-press-again,
+  .host-monitor-press-act,
+  .host-monitor-press-verb {
+    min-width: 44px;
+    min-height: 44px;
+    font-size: var(--type-body-size);
+  }
+}
+/* ===== end HOST MONITOR services ===== */
+
 .status-dot {
   font-size: var(--type-caption-size);
   margin-left: 8px;
