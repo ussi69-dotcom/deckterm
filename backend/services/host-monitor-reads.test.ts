@@ -470,7 +470,8 @@ describe("the pauses", () => {
     const list = saved(old);
     expect(list.newest(10, T0 + DAY)).toEqual([old]);
     expect(list.touching(T0, T0 + 1_000, T0 + DAY).cut).toBe(false);
-    expect(list.text()).not.toContain("seen");
+    // The key itself: "endUnseen" is in every entry and has the word in it.
+    expect(list.text()).not.toContain('"seen"');
     // The pause goes on, and the file is seen now.
     expect(list.saw()).toBe(true);
     expect(list.newest(10, T0 + DAY)).toEqual([{ ...old, seen: true }]);
