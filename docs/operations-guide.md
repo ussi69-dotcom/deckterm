@@ -34,7 +34,7 @@ Production's layout:
 
 ```text
 <DEPLOY_ROOT>/
-├── incoming/<commit>/        an uploaded release before the driver copies it
+├── incoming/<commit>/        an uploaded release, until the driver has installed it
 ├── prod/
 │   ├── current -> releases/<commit>
 │   ├── previous -> releases/<commit>
@@ -121,6 +121,8 @@ Runs on every push to `main`, and by hand with a ref that must already be on
    - downloads the artifact and copies it over SSH, with the host key pinned
    - unpacks it into `<DEPLOY_ROOT>/incoming/<commit>`
    - runs the active release's `scripts/deploy_release.sh` on the server
+   - removes the unpacked upload once the release is installed; after a failed
+     deploy it stays for a look, and the next run of the same commit replaces it
 
 ### Promote Dev To Main
 

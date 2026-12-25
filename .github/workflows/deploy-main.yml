@@ -168,6 +168,7 @@ jobs:
         run: |
           test -n "$DEPLOY_HOST"
           test -n "$DEPLOY_USER"
+          test -n "$RELEASE_ID"
           archive="deckterm-${RELEASE_ID}.tgz"
           remote_archive="/tmp/${archive}"
           remote_source="${DEPLOY_ROOT}/incoming/${RELEASE_ID}"
@@ -203,7 +204,14 @@ jobs:
           SYSTEMD_SERVICE="${PROD_SERVICE}" \
           SHARED_ENV="${DEPLOY_ROOT}/shared/prod.env" \
           bash "${DEPLOY_ROOT}/prod/current/scripts/deploy_release.sh" "${RELEASE_ID}"
-          rm -f "${remote_archive}"
+          # The driver installed the release as a copy of its own under
+          # prod/releases, so the unpacked upload has done its work. A deploy
+          # that failed never gets here: its upload stays for a look, and the
+          # next run of the same release replaces it. A tidy-up that fails is
+          # told and does not turn a finished deploy red; that holds for the
+          # archive as well.
+          rm -rf "${remote_source}" || echo "The release is installed. Its unpacked upload could not be removed: ${remote_source}" >&2
+          rm -f "${remote_archive}" || echo "The release is installed. Its archive could not be removed: ${remote_archive}" >&2
           EOF
 
   deploy-disabled:
