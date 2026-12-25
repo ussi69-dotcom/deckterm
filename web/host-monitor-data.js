@@ -71,7 +71,8 @@
   const heldWords = (summary) => resolveFormat().heldWords(summary);
   const heldFigure = (summary, name) => resolveFormat().heldFigure(summary, name);
   const awaitsSample = (summary) => resolveFormat().awaitsSample(summary);
-  const neededWhen = (summary) => resolveFormat().neededWhen(summary);
+  const awaitsReading = (concern, summary) => resolveFormat().awaitsReading(concern, summary);
+  const neededWhen = (summary, concerns) => resolveFormat().neededWhen(summary, concerns);
 
   // Whether a pause of the cards is in force, by whatever cause: nothing reads them now, and
   // what the summary has of them is what was read last. One that is only asked for is none yet.
@@ -91,16 +92,19 @@
 
   // Until when the figures from before the newest pause reach, in milliseconds by the server's
   // clock: of the cards and their engines, which either cause pauses, and of the server itself,
-  // which only the file does. In a pause nothing is recorded, so whatever is newer is from after
-  // it. summary: as the server gave it; before: what was known until now.
+  // which only the file does. The server says when the last pause of each cause ended, also to a
+  // page that saw nothing of it. While one goes on its beginning does, as nothing is recorded in
+  // it, and with an older server that is all there is. summary: as the server gave it; before:
+  // what was known until now.
   const NEVER_PAUSED = { cards: -Infinity, server: -Infinity };
   function readUntil(summary, before = NEVER_PAUSED) {
     if (!hasPauseFile(summary)) return before;
+    const { fileSinceMs, fileEndedMs, switchEndedMs } = summary.paused;
     const newest = (...times) => Math.max(...times.map((time) => known(time) ?? -Infinity));
     return {
       // The reader can still have delivered after the pause was asked for.
-      cards: cardsRest(summary) ? newest(before.cards, summary.quietSinceMs, summary.atMs) : before.cards,
-      server: hostPauses(summary) ? newest(before.server, summary.paused.fileSinceMs) : before.server,
+      cards: newest(before.cards, fileEndedMs, switchEndedMs, ...(cardsRest(summary) ? [summary.quietSinceMs, summary.atMs] : [])),
+      server: newest(before.server, fileEndedMs, ...(hostPauses(summary) ? [fileSinceMs] : [])),
     };
   }
 
@@ -872,7 +876,7 @@
   const isCount = (key) => key.startsWith("reads.");
 
   // Whether the newest step of a line, which begins at atMs, is from before the last pause: by
-  // what the page saw of that pause, and as long as the summary has no reading since.
+  // what is known of that pause (readUntil), and as long as the summary has no reading since.
   function isFromBefore(key, atMs, { summary, until }) {
     if (isCount(key)) return false;
     if (isOfCards(key)) return atMs <= until.cards || (hasPauseFile(summary) && known(summary.atMs) === null);
@@ -2965,33 +2969,14 @@
     },
   };
 
-  // Whether the summary has something read of what a concern is about, by the concern's place.
-  // null: not now; undefined: a server that never says it. With the switch on the cards are not
-  // waited for.
-  const READ_OF_PLACE = {
-    [CARDS_PLACE]: ({ quiet, atMs }) => Boolean(quiet) || known(atMs) !== null,
-    [HOLDERS_PLACE]: ({ quiet, holders }) => Boolean(quiet) || holders !== null,
-    "host.volumes": ({ volumes }) => volumes !== null,
-    [HEALTH_SERIES]: ({ health }) => health !== null,
-  };
-
-  // Whether what an open concern is about was not read again yet since the pause file went. That
-  // the reader is silent is told by the samples of the server, not by an answer of it.
-  function awaitsReading(kind, summary) {
-    if (summary?.paused?.file !== "absent") return false;
-    if (awaitsSample(summary)) return true;
-    const isRead = kind === "reader-silent" ? undefined : READ_OF_PLACE[CONCERN_TEXTS[kind]?.panel];
-    return isRead !== undefined && !isRead(summary);
-  }
-
   // Why a concern without an end is told in the words of the past, or null. They claim nothing
   // of now: those of the present take the last figures as if they were. So it is while the pause
   // file holds, and after that until what the concern is about was read again.
-  function whyPast({ kind, endedAtS }, summary) {
-    if (known(endedAtS) !== null) return null;
+  function whyPast(concern, summary) {
+    if (known(concern.endedAtS) !== null) return null;
     const held = heldWords(summary);
     if (held !== null) return `not read ${held.during}`;
-    return awaitsReading(kind, summary) ? "not read again yet" : null;
+    return awaitsReading(concern, summary) ? "not read again yet" : null;
   }
 
   function concernText(concern, summary = null, { missedPolls = 0 } = {}) {

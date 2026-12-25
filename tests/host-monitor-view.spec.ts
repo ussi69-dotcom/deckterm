@@ -522,8 +522,19 @@ const exampleEnergy = (edges: number[], cards: number[], drawn: (fromS: number, 
 const steadily = (fromS: number, toS: number): Drawn => ({ watts: 400, coveredS: toS - fromS });
 
 // What pauses the reads, in the summary and in what the Monitor reads.
-type Paused = { switchSinceMs: number | null; fileSinceMs: number | null; file: "none" | "absent" | "present" | "unknown"; stillOpen: string[]; cardsStopped: boolean };
-const notPaused = (): Paused => ({ switchSinceMs: null, fileSinceMs: null, file: "absent", stillOpen: [], cardsStopped: false });
+type Paused = {
+  switchSinceMs: number | null;
+  fileSinceMs: number | null;
+  // When the last pause of that cause ended; null: none is known.
+  fileEndedMs: number | null;
+  switchEndedMs: number | null;
+  file: "none" | "absent" | "present" | "unknown";
+  stillOpen: string[];
+  cardsStopped: boolean;
+};
+const notPaused = (): Paused => ({
+  switchSinceMs: null, fileSinceMs: null, fileEndedMs: null, switchEndedMs: null, file: "absent", stillOpen: [], cardsStopped: false,
+});
 // Each kind with whom it asks, its pace and its limit, and which pause ends it: any, that of the
 // host alone, or none.
 type ReadKind = [string, "driver" | "engine" | "files" | "deckterm", number | null, number | null, "any" | "host" | "none"];
@@ -3162,7 +3173,7 @@ test.describe("the Monitor", () => {
       await expect(notes).toHaveText(LAST);
 
       cards = {};
-      paused = notPaused();
+      paused = { ...notPaused(), fileEndedMs: Date.now() };
       everything();
       await expect(busy).toHaveText(["100%", "0%", "0%", "0%"]);
     });
@@ -3263,7 +3274,7 @@ test.describe("the Monitor", () => {
       expect(askedReads).toBe(1);
 
       cards = {};
-      paused = notPaused();
+      paused = { ...notPaused(), fileEndedMs: Date.now() };
       everything();
       await expectAll();
     });

@@ -324,7 +324,7 @@ describe("this server", () => {
 });
 
 describe("while the pause file holds", () => {
-  const pausedAs = (overrides = {}) => ({ switchSinceMs: null, fileSinceMs: AT_S * 1000, file: "present", stillOpen: [], cardsStopped: true, ...overrides });
+  const pausedAs = (overrides = {}) => ({ switchSinceMs: null, fileSinceMs: AT_S * 1000, fileEndedMs: null, switchEndedMs: null, file: "present", stillOpen: [], cardsStopped: true, ...overrides });
   // The three states of the file, with the clauses that each brings.
   const [DURING, BEGAN] = ["until the pause file can be checked", "when reading paused"];
   const STATES = [
@@ -383,6 +383,19 @@ describe("while the pause file holds", () => {
     const read = told({ watch: watch(full), host: summary().host, volumes, health: HEALTH });
     expect(read.look.items[0].text).toBe("/data is 93 % full · for 4 min");
     expect(read.server.text).toBe("1 thing on the server needs a look");
+  });
+
+  test("after it the line of the server is of now only when all that it counts was read again", () => {
+    const gone = pausedAs({ file: "absent", fileSinceMs: null, fileEndedMs: AT_S * 1000, cardsStopped: false });
+    const low = concern("memory-low", {}, { figure: 3 });
+    // The first sample is there, and neither the filesystems nor the cards were read again.
+    const told = (open, overrides = {}) =>
+      of(held(gone, { quiet: false, quietState: "off", atMs: null, host: summary().host, watch: watch(...open), ...overrides })).server.text;
+    expect(told([full])).toBe("1 thing on the server needed a look when last read");
+    expect(told([low, full])).toBe("2 things on the server needed a look when last read");
+    expect(told([low, full], { volumes: { atMs: AT_S * 1000, list: [] } })).toBe("2 things on the server need a look");
+    // A card is none of what it counts.
+    expect(told([hot, low])).toBe("1 thing on the server needs a look");
   });
 
   test("without an answer for a while nobody knows whether it still holds", () => {
