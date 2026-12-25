@@ -521,6 +521,8 @@ export type HostServiceAct = {
   atMs: number; verb: HostServiceVerb;
   who: string | null;                                // null: not through this DeckTerm
   outcome: "going" | "done" | "failed" | "refused" | "not-begun" | "not-known"; reason: string | null;
+  endedAtMs?: number | null;                         // when its outcome was written down; null or absent: not ended, or not known
+  idle?: boolean;                                    // a stop that found no instance to end: it only took the wish back
 };
 ```
 
