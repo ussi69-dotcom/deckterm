@@ -592,7 +592,7 @@ test.describe("Shell action hierarchy on desktop", () => {
     expect(calm.sign).toBe("none");
 
     // The disk reaches its chip's warning level; the page asks again.
-    statsAnswer = { ...CALM_STATS, disk: { percent: 90 } };
+    statsAnswer = { ...CALM_STATS, disk: { percent: 91 } };
     await page.evaluate(() => (window as any).statsManager.fetchStats());
     await expect(page.locator("#stat-disk")).toHaveClass(/warning/);
     await page.waitForTimeout(300);

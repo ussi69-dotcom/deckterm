@@ -48,12 +48,14 @@ test("describeServerStats: disk warns later than CPU/RAM; missing data shows --"
   expect(empty[0].title).toBe("CPU: no data yet");
 });
 
-test("describeServerStats: the disk warns from 90 %, as the host monitor does, and is in danger from 95 %", () => {
+test("describeServerStats: the disk warns past 90 %, where the host monitor calls a volume full, and is in danger from 95 %", () => {
   for (const [percent, level] of [
     [80, ""],
     [85, ""],
     [89, ""],
-    [90, "warning"],
+    // The share comes rounded up: a shown 90 can still be under the monitor's 90 %.
+    [90, ""],
+    [91, "warning"],
     [94, "warning"],
     [95, "danger"],
     [100, "danger"],
