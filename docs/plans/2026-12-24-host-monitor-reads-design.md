@@ -223,13 +223,14 @@ rows: "Read by DeckTerm outside the Monitor. No pause stops these."
 |---|---|---|
 | `toolbar` | Processor, memory and disk figures for the toolbar | every 10 s for each page that is in view |
 | `process-list` | The list of all processes, by which DeckTerm tells which agent runs in a terminal | for the lists of an open page, when an agent says that it is done, when a session is taken up again, and for alerts when an operator session is found |
-| `self-check` | DeckTerm's check of itself: the free space of its own folder, a trial write, a question to its own terminal server | every 60 s, and when its health is asked for and no check of the last 5 s can answer |
+| `self-check` | DeckTerm's check of itself: the free space of its own folder, a trial write, a question to its own terminal server | every 60 s; a request for its health starts one more only when none is under way and none of the last 5 s can answer |
 | `own-tmux` | Questions to DeckTerm's own terminal server, a short program each | for each terminal in which an agent prints, and when a terminal is attached, resized or ended |
 | `operators` | The look for operator sessions | with the lists of an open page |
-| `list-git` | git for the folders in the list of terminals | each folder is looked at once a minute at most, with up to three short programs, while a page asks for the list |
+| `list-git` | git for the folders in the list of terminals | each folder is looked at once a minute at most, which can take several short programs, while a page asks for the list |
 
-The line below them comes from `operatorAlerts`: "Alerts for operator sessions are on: every 20 seconds DeckTerm
-looks for operator sessions, also while no page is open, and reads the list of all processes when it finds one.", or "Alerts for operator sessions
+The line below them comes from `operatorAlerts`: "Alerts for operator sessions are on: a timer of 20 seconds
+makes DeckTerm look for operator sessions, also while no page is open, unless a look is under way or a fresh one can answer; a
+look that finds one reads the list of all processes.", or "Alerts for operator sessions
 are off." A server that does not say it has no such line.
 
 The columns: "What", "How often" (with its limit: "at most 2 s per file", "no limit"), "State", "Last", "Times" ("1,204
@@ -261,9 +262,9 @@ person has an account of their own on the server, the questions that go through 
 terminal server are not counted; those to DeckTerm's shared one are." With an older server, which counts nothing of the rest of DeckTerm, five sentences instead: that other parts of DeckTerm read the
 server too and no pause stops them; the toolbar's processor, memory and disk figures, every 10 seconds for a page that is in
 view; the list of all processes, for the lists of an open page (also one that is not in view), when an agent says that it is
-done, when a session is taken up again, and, where alerts for operator sessions are switched on, when the look for them that
-is made every 20 seconds finds one; DeckTerm's
-check of itself once a minute, with the free space of its own folder; and the short programs it starts by itself: questions to
+done, when a session is taken up again, and, where alerts for operator sessions are switched on, when a look for them, which
+a timer asks for every 20 seconds, finds one; DeckTerm's check of itself once a minute, and when its health is asked for and no
+fresh check can answer, with the free space of its own folder; and the short programs it starts by itself: questions to
 its own terminal server for each terminal in which an agent prints, and git for the folders in the list of terminals.
 
 ## The sentence for one run

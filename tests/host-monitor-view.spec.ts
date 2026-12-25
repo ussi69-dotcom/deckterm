@@ -3855,7 +3855,7 @@ test.describe("the Monitor", () => {
           await expectDetail(page, "Server", READS_TITLE, { monitor: "reads", from: "server" });
           await expect(section(page, OTHERS).locator(".host-monitor-detail-note")).toHaveText([
             "Read by DeckTerm outside the Monitor. No pause stops these.",
-            "Alerts for operator sessions are on: every 20 seconds DeckTerm looks for operator sessions, also while no page is open, and reads the list of all processes when it finds one.",
+            "Alerts for operator sessions are on: a timer of 20 seconds makes DeckTerm look for operator sessions, also while no page is open, unless a look is under way or a fresh one can answer; a look that finds one reads the list of all processes.",
           ]);
           await expect(tableOf(page, OTHERS).locator('.host-monitor-detail-row [data-part="what"]')).toHaveText([
             "Processor, memory and disk figures for the toolbar",
@@ -3866,7 +3866,7 @@ test.describe("the Monitor", () => {
             "git for the folders in the list of terminals",
           ]);
           await expect(cell(page, OTHERS, 0, "often")).toHaveText("every 10 s for each page that is in view · no limit");
-          await expect(cell(page, OTHERS, 2, "often")).toHaveText("every 60 s, and when its health is asked for and no check of the last 5 s can answer · at most 2 s per check");
+          await expect(cell(page, OTHERS, 2, "often")).toHaveText("every 60 s; a request for its health starts one more only when none is under way and none of the last 5 s can answer · at most 2 s per check");
           await expect(cell(page, "Asks the cards' driver", 0, "state")).toHaveText("Paused on this page");
           await expect(tableOf(page, OTHERS).locator('.host-monitor-detail-row [data-part="state"]')).toHaveText(Array(6).fill("Reading"));
           // The line above the rows and the one below them.
