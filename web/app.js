@@ -3190,6 +3190,9 @@ class StatsManager {
       el.setAttribute("aria-label", chip.title);
       el.classList.toggle("warning", chip.level === "warning");
       el.classList.toggle("danger", chip.level === "danger");
+      // Read before a pause by the host: the muted colour (styles.css).
+      if (chip.old) el.setAttribute("data-old", "");
+      else el.removeAttribute("data-old");
     }
   }
 
@@ -14735,7 +14738,11 @@ class TerminalManager {
               { render: false },
             );
             terminal.ports = normalizeWorkspacePorts(next.ports);
-            terminal.isWorktree = Boolean(next.isWorktree);
+            // null: not looked at while the host pauses reading, so the tab
+            // keeps the mark it has.
+            if (next.isWorktree !== null) {
+              terminal.isWorktree = Boolean(next.isWorktree);
+            }
             terminal.backendMode = next.backendMode || null;
             terminal.supportsLinkedView = Boolean(next.supportsLinkedView);
             terminal.recentTools = Array.isArray(next.recentTools)
@@ -16559,15 +16566,25 @@ class TerminalManager {
   }
 
   // GET /api/operators. A refused or unknown answer (older server, feature
-  // off) is no operators; a network failure keeps the last list.
+  // off) is no operators; a network failure keeps the last list. So does the
+  // refusal of a server that may not look while the host pauses reading and
+  // has no list itself: nobody says then how old the kept rows are.
   async fetchOperatorCatalog() {
+    const lastList = () =>
+      Array.isArray(this._operatorCatalog) ? this._operatorCatalog : [];
     try {
       const res = await fetch("/api/operators");
+      if (res.status === 503) {
+        const refusal = await res.json().catch(() => null);
+        if (refusal?.reason === "paused_by_host") {
+          return lastList().map((row) => ({ ...row, heldAgeMs: null }));
+        }
+      }
       if (!res.ok) return [];
       const list = await res.json();
       return Array.isArray(list) ? list : [];
     } catch {
-      return Array.isArray(this._operatorCatalog) ? this._operatorCatalog : [];
+      return lastList();
     }
   }
 

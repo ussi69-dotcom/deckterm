@@ -4280,6 +4280,12 @@ body.touch-input-mode .xterm .composition-view.active {
   opacity: 0.6;
 }
 
+/* A load chip whose read the host holds back: an old figure steps back like
+   the figures of paused cards. */
+.server-stats .stat[data-old] {
+  color: var(--muted);
+}
+
 /* The reader could not be stopped: somebody asked for quiet and may not have
    it, so the whole group says so, at every tier. */
 .host-gpu-stats[data-state="failed"] {

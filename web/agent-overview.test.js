@@ -200,6 +200,18 @@ describe("groupSessions", () => {
     expect(groups[0].bestTier).toBe(TIER_NEEDS_YOU);
   });
 
+  test("a repository that is not known (null) groups the session by its folder", () => {
+    // The answer while the host pauses reading, for a folder nobody looked at.
+    const groups = groupSessions([
+      agent("new", { cwd: "/w/new/", projectRoot: null, isWorktree: null }),
+      agent("app", { cwd: "/w/app/src", projectRoot: "/w/app" }),
+    ]);
+    expect(groups.map((g) => [g.label, g.path]).sort()).toEqual([
+      ["app", "/w/app"],
+      ["new", "/w/new"],
+    ]);
+  });
+
   test("resumable ended rows form a Resume group at the bottom", () => {
     const groups = groupSessions([
       {
@@ -684,6 +696,38 @@ describe("operator rows", () => {
     expect(html).toContain("rule live_blocked_form");
     // The title is the operator's name, not its folder.
     expect(html).toContain('<span class="agents-row-title">myclaude-operator</span>');
+  });
+
+  test("in the host's pause the tooltip says how old the row is, behind its first words", () => {
+    const { OPERATOR_TOOLTIP } = require("./agent-overview");
+    const tooltipAt = (heldAgeMs) =>
+      tooltipFor(mergeOperatorRows([], [{ ...ops[0], heldAgeMs }])[0]);
+    const status = "Idle · rule live_prompt_box (claude@x)";
+    for (const [heldAgeMs, age] of [
+      [252_000, "4 min ago"],
+      // A look that ended just now, and an age that is not known.
+      [0, "0 s ago"],
+      [null, "earlier"],
+    ]) {
+      expect(tooltipAt(heldAgeMs)).toBe(
+        `${OPERATOR_TOOLTIP} · as of ${age}, as the host pauses reading · ${status}`,
+      );
+    }
+    // Without a pause, and from an older server, there is no such field.
+    const [row] = mergeOperatorRows([], ops);
+    expect("heldAgeMs" in row).toBe(false);
+    expect(tooltipFor(row)).toBe(`${OPERATOR_TOOLTIP} · ${status}`);
+  });
+
+  test("a held row keeps its state and its place, and the list shows its age", () => {
+    const held = ops.map((op) => ({ ...op, heldAgeMs: 252_000 }));
+    const merged = mergeOperatorRows(own, held);
+    const plain = mergeOperatorRows(own, ops);
+    expect(orderSessions(merged).map((s) => s.id)).toEqual(orderSessions(plain).map((s) => s.id));
+    expect(summaryCounts(merged)).toEqual(summaryCounts(plain));
+    const html = renderAgentListHtml(merged, {});
+    expect(html.split("as of 4 min ago, as the host pauses reading")).toHaveLength(ops.length + 1);
+    expect(renderAgentListHtml(plain, {})).not.toContain("as the host pauses reading");
   });
 
   test("row ids round-trip and refuse anything else", () => {
