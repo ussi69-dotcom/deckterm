@@ -67,8 +67,16 @@ Problem: "DECKTERM_HOST_MONITOR_QUIET_FILE is (value not shown), which is not th
 pause file." `shownValue` (:375-379) never prints a value with a slash, so the path does not reach the log. Whether the
 file or its folder is there is **not** checked at this point: that is what the look is for.
 
+It is also refused, with the Monitor off too, when it is the path of DeckTerm's own state file,
+`host-monitor-reader.json` in the state folder (part 2): DeckTerm writes that file itself, so as a pause file it would
+never go. Only the paths are compared, so a link that leads there is not noticed. Problem:
+"DECKTERM_HOST_MONITOR_QUIET_FILE is (value not shown), which is the file in which DeckTerm itself says whether reading
+is paused." Fix: "Write the path of another file, which nothing else uses, or remove the line to have no pause file."
+
 **What one look does** (new file `host-monitor-pause.ts`): `lstat` of the path; only when that says "does not exist",
-`stat` of its folder. Both together have 2 seconds. Nothing is opened, and the content is never read.
+`stat` of its folder. Both together have 2 seconds. The limit goes by a clock that nobody sets and not by its timer
+alone: an answer that is heard after it is no answer, and whoever asks beside a look that is over its limit is told
+`unknown`, also when its timer has not been heard yet. Nothing is opened, and the content is never read.
 
 | What the system says | Seen as | Outcome in the ledger |
 |---|---|---|
@@ -93,8 +101,9 @@ start, and the second at the end of a pause (part 3).
 **At the start of the service** nothing may be read before the first look has answered:
 
 1. **Before the server listens** (backend/server.ts, just before :22384, long after it owns the state folder, :21967):
-   the state file of an earlier process is removed, whatever the settings say; and where the Monitor is on and a pause
-   file is set, the hold is set with the reason `first-look`. This is one small exported function, `prepareHostPause`.
+   the state file of an earlier process is removed, or replaced where it cannot be removed (part 2), whatever the
+   settings say; and where the Monitor is on and a pause file is set, the hold is set with the reason `first-look`. This
+   is one small exported function, `prepareHostPause`.
 2. `start()` sets the cause `file: "unknown"`, `fileSinceMs: null` **before** anything else could begin, and writes the
    state file.
 3. It goes on as today with what is DeckTerm's own: history, list of pauses, runs, remembered cards, the watch. Every
@@ -168,12 +177,18 @@ In force, and the same pause a second earlier, when it was only asked for:
   reading. For `process-list` in `goesOn` see part 4.
 - **When it is written**: at every start, before the first look; then after every look and every change of a cause, of
   the reader or of what is open, but only when it says something else than before (`writtenAtMs` left out of the
-  comparison). So it is not written every 5 seconds, and an old `writtenAtMs` is no sign of anything.
+  comparison). So it is not written every 5 seconds, and an old `writtenAtMs` is no sign of anything, unless it is
+  earlier than the start of the process that runs now.
 - **When it is removed**: before the server listens, and at a clean stop of the Monitor. Without the file nothing is
   promised.
 - **One left by a crash** has the `pid` of a process that is gone. The next start removes it before it reads anything,
-  so it can never say "stopped" for a reader that runs. A script that also compares `pid` with the service's main
-  process is safe in the time between.
+  so it can never say "stopped" for a reader that runs. Where it cannot be removed before the server listens, it is
+  replaced by one with `pausedByFile` false; the log says it only when both failed.
+- **How the script knows an old one**: it takes a "true" only from a state that was written by the process which runs
+  now. That is so when `pid` is the number of the service's main process, which is alive, and `writtenAtMs` is not
+  earlier than the start of that process, with two seconds of margin, as start times are often known only to the second.
+  The number alone is not enough, as it can be used again. The script must not compare `writtenAtMs` with the time of
+  its own pause file: a pause that already held is not written again, so a good "true" can be older than that file.
 - **A write that fails** is logged without a path and tried again after the next look. At the start and at the end of a
   pause a failed write is followed by removing the file; when that fails too, **reading does not begin**, as an old
   "true" could still stand there. The next look tries again.
@@ -279,7 +294,19 @@ there.
 | Over, switch on | switch only | on | the file's entry ended, the switch's goes on | stopped, quiet switch, false |
 
 "on" before the first look is true: nothing was started. `GET /api/host/reads` and the summary take `paused` from the
-same function. In the answer of the reads `server`, `flows`, `volumes`, `groups` and `health` are then `paused` with
+same function.
+
+`paused.cardsStopped` in it is true while the process of the card reader has ended, or there is none, and no read of the
+cards, the card list, the processes or the engines is open, whatever other reads do. `quietState` is about all that the
+pause ends, so it can go back from "on" to "stopping" when the file comes while the switch has long stopped the cards
+and another read is still open. The page takes the cards as at rest by `cardsStopped` (3b).
+
+`paused.fileEndedMs` and `paused.switchEndedMs` are the moments at which the newest pause of that cause that is over
+came to its end; null when none is known in the 30 days of the list. They are told also while nothing pauses, and while
+a newer pause of that cause goes on they name the end of the one before it. An end that nobody saw counts with the
+moment at which it was found. By them a page that missed a pause knows which steps of the history are from before it.
+
+In the answer of the reads `server`, `flows`, `volumes`, `groups` and `health` are then `paused` with
 `pausedBy: ["file"]`; the five kinds of the cards have the causes that hold, in the order switch, file. `paused` comes
 before `failing`, as today (hm.ts:1645-1646), so a pause never reads as "failing since".
 
@@ -296,6 +323,10 @@ an entry goes on, so that after a restart `fileSinceMs` and `pausedSinceMs` say 
 `recallPauses` (hm.ts:1590) ends an open entry of the file at once where no pause file is set, and leaves it to the
 first look where one is.
 
+The list for the page has the newest 200 pauses of both causes. Of a pause by the file that has to leave it for that
+reason the two times are kept for 30 days (`olderByFile` in the saved list), as the energy and the carrying of figures
+(3b) need every one.
+
 ### POST /api/host/quiet while the file holds
 
 | Request | Answer | The switch | Audit row `host.quiet` |
@@ -307,18 +338,23 @@ first look where one is.
 ```json
 { "error": "Reading is paused by the host. It goes on when the pause file is gone.", "reason": "paused_by_host",
   "quiet": true, "quietState": "on", "quietSinceMs": 1800000000000,
-  "paused": { "switchSinceMs": null, "fileSinceMs": 1800000000000, "file": "present", "stillOpen": [] } }
+  "paused": { "switchSinceMs": null, "fileSinceMs": 1800000000000, "file": "present", "stillOpen": [],
+    "cardsStopped": true, "fileEndedMs": null, "switchEndedMs": null } }
 ```
 
 The decision is made in `setQuiet`, in the same turn in which it would change the switch, never in the route:
 `HostQuietResult` gets `refused: "paused_by_host" | null` and `paused: HostPaused`; its `quiet` and `quietSinceMs` mean
 the same as the summary's. The route answers a refusal with 409 and the text of a small pure function
-`quietRefusedText(paused)` beside `quietNotSavedText` (hm.ts:878).
+`quietRefusedText(paused)` beside `quietNotSavedText` (hm.ts:878). The text is made from the whole state: it says that
+reading is paused only when the pause is in force, and before that it says that the pause is asked for and not in force
+yet. With the switch on it says that the switch still pauses the cards when the file is gone or, while the cards have
+not stopped, only that the switch is on too and stays on. Part 5 has the texts.
 
 **The file's own begin and end write no audit row**: no person acted, and the audit is about people. They stand in the
-list of pauses, and in the log (a new option `logNote` of the monitor, `console.log` without it): "[host-monitor]
-paused: the pause file is there", "[host-monitor] paused: the pause file could not be checked (EACCES)", "[host-monitor]
-the pause file is gone: reading goes on" (or "…: the switch still pauses the cards").
+list of pauses, and in the log (a new option `logNote` of the monitor, `console.log` without it): "[host-monitor] pause
+asked for: the pause file is there", "[host-monitor] pause asked for: the pause file could not be checked (EACCES)",
+"[host-monitor] the pause file is gone: reading goes on" (or "…: the switch still pauses the cards"). The first two say
+that the pause was asked for; that it is in force is said by the state file.
 
 **A stop of the Monitor** ends the look's timer, drops the answer of a look that is under way, removes the state file
 and leaves the entry of the file open: the next start decides. The hold stays as it is: the process is about to end, and
@@ -328,7 +364,8 @@ the safe side.
 ## 3b. The Monitor's own figures while the host pauses
 
 All of this holds while `fileHolds()` is true, in each of its three states: the file is there, it could not be checked,
-it was not looked at yet. **With the switch alone nothing here applies**: the server's figures go on as today.
+it was not looked at yet. **With the switch alone nothing here applies**: the server's figures go on as today. The one
+exception is the legends of the cards and the engines where a pause file is set ("The charts" below).
 
 ### The tick that reads nothing
 
@@ -423,10 +460,11 @@ minute and the groups for some 15 seconds into a time in which nothing was read;
 stopsMs?: () => number[];
 ```
 
-which the monitor answers from its list of pauses. In both functions a figure of time `f` (the sample's own; of a row
-its beginning) is not written into a step that begins at `s` when a stop lies between: `f <= stop && stop <= s`. It
-holds for all columns, mean, lowest and highest. The list is kept for the same 30 days as the history and survives a
-restart. Without the option, and for a pause by the switch, everything is as today.
+which the monitor answers from the times it keeps of these pauses. In both functions a figure of time `f` (the sample's
+own; of a row its beginning) is not written into a step that begins at `s` when a stop lies between: `f <= stop && stop
+<= s`. It holds for all columns, mean, lowest and highest. The times are kept for the same 30 days as the history, also
+of a pause that the list for the page has no more room for, and survive a restart. Without the option, and for a pause
+by the switch, everything is as today.
 
 **The other thinning needs no change.** A row of a minute or of a quarter is the mean over the samples it has
 (hm-store.ts:645-650), and steps of several rows weigh them by their samples (:884-886). No row means null (:889). On
@@ -450,6 +488,12 @@ line of a figure of the machine**: the server's, the groups', and the cards' and
 shows a last figure of a card unmarked in the host's pause). The lines of the reads' counts stay:
 they are of now. Under the cursor a legend shows what was read then, as today.
 
+Where a pause file is set, the legends of the cards and the engines have no newest value in a pause by the switch alone
+either. After a pause a step that begins before the end of the pause is not the newest value, so a long range can show
+"n/a" until its next step; the header has the value of now. The page takes the end of the last pause from the summary
+(`paused.fileEndedMs`, and for the cards and the engines `paused.switchEndedMs` too), so this also holds for a page that
+was opened after the pause or saw nothing of it. The charts in the detail of a run or of a card do not go by it.
+
 ### What is told as "now"
 
 From the pause's first moment the summary answers `host` with `NO_HOST_READING` (hm.ts:1895: every field null), and
@@ -461,7 +505,9 @@ holders and engines are null. The toolbar shows those figures muted and without 
 figures read." in the tooltip. **The Monitor's view shows no figure of a card as of now in a pause that is in force**,
 by the switch, by the file or by both: every summary of such a pause is taken without the cards' figures, so a tile
 reads "n/a" with "Last reading 10:00:02", and "On the cards now" says that it is not known. While a pause is only
-asked for the figures stay, as the reader may still deliver. In a pause by the file that is in force the headers of
+asked for the figures stay, as the reader may still deliver. Where a pause file is set, "in force" is for the cards
+`paused.cardsStopped`: cards that the switch has stopped stay without figures while another read of the server is still
+open. In a pause by the file that is in force the headers of
 the cards' charts and of the engines' chart say the same words as the server's ("Paused by the host", "Paused", "Not
 read yet"); in a pause by the switch alone they say what they say for cards without figures.
 
@@ -525,6 +571,17 @@ card's last figure as that of now (web/host-monitor-data.js:2694-2703), and one 
 in the tile :1055-1059). The length "for 12 min" is left out, as it would stand still (:2911). In the table of events
 the last column says "not read now" in place of "still" (:2936).
 
+**After the pause** a concern stays in the words of the past, with "not read again yet" and without a length, until what
+it is about was read again. Each goes by its own read first: a card by the cards' reading, a filesystem by the read of
+the filesystems, an engine by the list of holders, the health by its read, and the memory pressure by its first share of
+time, which comes with the second read. The first sample of the server counts only for its memory and for a silent
+reader. Cards for which the switch was on already as the file went stay in the words of the past until the switch goes
+off. The last column of the events says "not read yet" for as long.
+
+A count says "1 thing needed a look when last read" for as long as one of the things it counts was not read again. The
+Overview's line of the server counts only those of the Server tab. Without an open one nothing is said until the first
+sample.
+
 ### Health and filesystems, before and after
 
 - **In the pause** their rows among the reads say "Paused by the host", never "Failing since", and nothing says that
@@ -540,7 +597,7 @@ the last column says "not read now" in place of "still" (:2936).
 | What | How it comes out |
 |---|---|
 | mean busy share, mean power, hottest | over the time that was read (hm.ts:597-645); `coveredS` says how much that is |
-| energy | mean power over the time that was read. Today, where at least 90 % of a stretch was read, the mean is taken for all of it (hm.ts:580-588; the same in the energy of a range, :735-780). **The time of a pause by the file is never filled.** `hostRunUsage` and `hostEnergy` get one optional argument, `heldS?: (fromS: number, toS: number) => number`, the seconds of pauses by the file that lie in a stretch, answered by the monitor from its list of pauses (asked for to ended; an open one until now). With `readableS = max(0, lengthS - heldS)`: the rule of 90 % is asked against `readableS`, the energy is the mean times `readableS` where that is whole and times `coveredS` else, and a stretch with `heldS > 0` is never told as whole (`whole: false` in the energy of a range). `lengthS` and `coveredS` are told as today. A stretch of a range that lies wholly in such pauses has no energy at all (null, and nothing covered), whatever a row of a minute lends it from before; a run of which nothing was readable has neither a mean power nor an energy. Without the argument, for every other gap and for a pause by the switch, nothing changes |
+| energy | mean power over the time that was read. Today, where at least 90 % of a stretch was read, the mean is taken for all of it (hm.ts:580-588; the same in the energy of a range, :735-780). **The time of a pause by the file is never filled.** `hostRunUsage` and `hostEnergy` get one optional argument, `heldS?: (fromS: number, toS: number) => number`, the seconds of pauses by the file that lie in a stretch, answered by the monitor from the times it keeps of them (asked for to ended; an open one until now). With `readableS = max(0, lengthS - heldS)`: the rule of 90 % is asked against `readableS`, the energy is the mean times `readableS` where that is whole and times `coveredS` else, and a stretch with `heldS > 0` is never told as whole (`whole: false` in the energy of a range). `lengthS` is told as today, and `coveredS` is never more than `readableS`. A stretch of a range that lies in such pauses but for less than a second has no figure (null, and nothing covered), whatever a row of a minute lends it from before, and adds nothing to the sum of the range. A run of which nothing was readable has no figure at all, and `coveredS` 0. Without the argument, for every other gap and for a pause by the switch, nothing changes |
 | the steady part | minutes without a figure are not work; up to two in a row are taken as a short stall, more end the part (hm.ts:674-698) |
 | tokens | the engine's own count, told again after the pause; as with the switch |
 | the record of runs | a stretch in which the holders were not read, from 45 seconds on; a run that began or ended in it is "unseen" |
@@ -603,7 +660,8 @@ export const hostHold: HostHold;
 | `operators` | `createOperatorDiscoveryCache`, operator-sessions.ts:436-467; the timer, server.ts:23070-23075; the route, :17098-17135 | the last list with its age; the timer does nothing |
 | `list-git` | both detectors, backend/telemetry.ts:703-714 and 779-791 | what was known of the folder, however old |
 
-**The toolbar.** `readToolbarStats` keeps its last answer and when it was read. Held, `GET /api/stats` answers 200 with
+**The toolbar.** `readToolbarStats` keeps the newest figures and when they were taken; a slow read never replaces those
+of one that began after it. Held, `GET /api/stats` answers 200 with
 
 ```json
 { "cpu": { "usage": 12 }, "memory": { "percent": 75, "availableBytes": 256000, "freeBytes": 102400, "totalBytes": 1024000 },
@@ -611,7 +669,12 @@ export const hostHold: HostHold;
 ```
 
 - `pausedBy` is the hold's reason; an answer without the field is a fresh one, as today. `ageMs` is worked out by the
-  server, as the browser's clock can differ; null when the clock was set back.
+  server, as the browser's clock can differ; null when the clock was set back. The age counts from when the figures were
+  taken.
+- A read that began before the pause and comes back in it answers with `pausedBy` too, with the newest figures there
+  are.
+- A read that began before a pause and comes back after its end leaves out each figure that it asked for before that end
+  (`"cpu": {}`, `"memory": {}`, `"disk": {}`). It is counted as a part, and it is not kept as the newest figures.
 - **Nothing was read since the service started**: the three figures are **left out**, never null: `{ "pausedBy": "host",
   "ageMs": null }`. A null would be shown as "0%" (`Number(null)`, web/server-stats-format.js:31-34); a field that is
   missing gives "--%".
@@ -620,7 +683,9 @@ export const hostHold: HostHold;
 - **The first processor figure after the pause.** The meter tells the share since its last sample (cpu-usage.ts:51-66):
   the mean of the whole pause. So the meter gets `restart()`, which forgets that sample, and `readToolbarStats` calls it
   when `hostHold.ends()` is another number than at its last read. The figure is then measured over 200 ms, as the first
-  one of a fresh service is (:52-54). It is one read and is counted as one.
+  one of a fresh service is (:52-54). It is one read and is counted as one. `restart()` forgets the last share as well,
+  and a measurement that is still under way: until two samples say a new share it is left out of the answer (`"cpu":
+  {}`).
 
 **The list of all processes, for the lists.** The line becomes `createLazyOnce(() => hostHold.run("process-list",
 readProcessSnapshot, () => NO_PROCESSES))`, an empty table and no error. That is a case the code has: an empty tree
@@ -635,7 +700,7 @@ that word is **lost** and not late (agent-done-gate.ts:86-100); and the lists wh
 **The look for operator sessions.** The cache takes the hold as an option. While held `get()` answers
 
 1. the last list, however old (`invalidate()` makes it old and no longer forgets it);
-2. else the look that began before the hold and is still under way;
+2. else the look that began before the hold and is still under way, for at most 10 seconds from its beginning;
 3. else it rejects with `OperatorsHeld`: **no empty list**, as that would say that there are no operators, and it would
    end every "blocked" episode of the alerts (operator-alerts.ts:76-78), each of which would be pushed again later.
 
@@ -647,7 +712,8 @@ that word is **lost** and not late (agent-done-gate.ts:86-100); and the lists wh
 - Opening a view of an operator is a person's click and is not held.
 
 **git for the list of terminals.** While held, a detector answers the value it has for the folder although it is old,
-and throws no old one away. For a folder it knows nothing of it answers **null, and keeps nothing**, so the first
+and throws no old one away. A look that is under way is not waited for in a pause: the last answer that came back is
+given, or null. For a folder it knows nothing of it answers **null, and keeps nothing**, so the first
 request after the pause looks. `WorktreeDetector` and `isWorktree` become `boolean | null`; `projectRoot` is `string |
 null` already. `run` stands around `detect` as a whole, which can be two programs.
 
@@ -744,7 +810,8 @@ pause file is there".
 | not looked at yet | "Not read yet" | "Server CPU, not read yet: DeckTerm is looking whether the pause file is there" |
 
 **On the Server tab**, one new line where health and "who" are missing, for those of them that this server reads (by the
-states in the answer of the reads; without that answer both are named): "Temperatures, software arrays, memory errors
+states in the answer of the reads; without that answer the line is "The server is not read while the host pauses."):
+"Temperatures, software arrays, memory errors
 and pressure, and who uses the server, are not read while the host pauses. They and their charts come back after it."
 
 **What needs a look**
@@ -757,6 +824,15 @@ and pressure, and who uses the server, are not read while the host pauses. They 
 | Overview, the server's line | "The server is not read while the host pauses"; with open ones: "1 thing on the server needed a look when the host paused" |
 | Table of events, last column of an open one | "not read now" |
 | A card's tile, for "read busy with no process listed on it" | without "being checked again" |
+
+After the pause, until what it is about was read again:
+
+| Place | Text |
+|---|---|
+| The count, until all that it counts was read again | "2 things needed a look when last read"; without any nothing is said until the first sample |
+| Overview, the server's line, until all that it counts was read again | "1 thing on the server needed a look when last read" |
+| A concern | the words of the past, and " · not read again yet" |
+| Table of events, last column of an open one | "not read yet" |
 
 With `file: "unknown"` "while the host pauses" reads "until the pause file can be checked", and "when the host paused"
 reads "when reading paused".
@@ -809,8 +885,11 @@ nobody saw it is left out.
 
 | Where | Text |
 |---|---|
-| 409, present | "Reading is paused by the host. It goes on when the pause file is gone." |
-| 409, unknown | "Reading is paused, as the pause file could not be checked. It goes on when a check says that the file is not there." |
+| 409, present, in force | "Reading is paused by the host. It goes on when the pause file is gone." |
+| 409, present, not in force yet | "The host has asked for a pause of reading, which is not in force yet. The pause ends when the pause file is gone." |
+| 409, unknown, in force | "Reading is paused, as the pause file could not be checked. It goes on when a check says that the file is not there." |
+| 409, unknown, not in force yet | "A pause of reading is asked for, as the pause file could not be checked, and is not in force yet. The pause ends when a check says that the file is not there." |
+| 409, one of these four with the switch on | the first sentence as above, then, when the cards have stopped, "The switch pauses the cards too, and still does when the pause file is gone.", else "The switch is on too, and stays on when the pause file is gone." (unknown: both end "… when a check says that the file is not there.") |
 | 409, not looked at yet | "Reading has not begun: DeckTerm is looking whether the pause file is there. Try again in a few seconds." |
 | 503 of `/api/operators` | "Nobody looks for operator sessions while reading is paused, and no list is known from before the pause." (the same for all three states of the file, and for a look that began before the pause and failed or took too long) |
 
@@ -849,6 +928,22 @@ itself when the server's build changed.
 - After a crash of DeckTerm its old card reader can outlive it for a moment, and nothing here knows of it.
 - The state file says what DeckTerm knows of itself. When it can be neither written nor removed, reading does not begin,
   and the page's words are those of a file that could not be checked; the log has the real reason.
+- A state file left by a crash stays wrong only where it can be neither removed nor replaced. The log says so, and the
+  script knows such a file by its `pid` and `writtenAtMs` (part 2). Both times of that comparison are those of the wall
+  clock: after the clock was set, it can refuse a good "true" or, where the number is used again too, take an old one.
+- A pause path that reaches the state file through a linked folder is not noticed by the settings check.
+- The times of pauses by the file are kept for 30 days and are not limited in number, so a script that pauses very often
+  makes the saved list long.
+- The legends in the detail of a run or of a card do not go by the end of the last pause: they can show a value from the
+  step before it as the newest one.
+- When the clock of the server is set back after a pause, the legends have no newest value until it has passed the end
+  of that pause again.
+- With the page's switch alone, on a server without a pause file, the legends are as they were before.
+- The toolbar's GPU group goes by the joint state (`quietState` and `stillOpen`) and not by `cardsStopped`: when the
+  file comes while the switch has stopped the cards and another read is open, it says "pausing" until that read is back.
+- The self-check behind the health answer goes on in the pause: a write probe of DeckTerm's own database and state
+  folder, the free space, and one question to DeckTerm's own tmux server. It runs once a minute, and also with requests
+  of the health answer, at most every 5 seconds, so with a page open it can run more often than once a minute.
 - What was read before the first look: the server's start takes up its sessions, and with that lists all processes once
   per session. This was agreed as not held back, and it is before the counting begins.
 - In a pause an agent behind a wrapper gets no badge, one that ended without a marker keeps its badge, an operator's
@@ -858,6 +953,7 @@ itself when the server's build changed.
 - The toolbar's first processor figure after a pause is measured over 200 ms.
 - git that a page starts by itself is neither counted nor held back: the view of changes when the folder changes while
   it is open, and fetching by a timer (off by default).
+- Outside a pause a git call that hangs keeps the requests for the list of terminals waiting, as before.
 - Where people have separate accounts, the questions through the helper go on and are not counted, with the one who owns
   a pane's process.
 - A pause that was first an uncheckable file and then a real one is told as by the host from its beginning.
@@ -874,10 +970,10 @@ itself when the server's build changed.
 - A pause of what a person starts by a click.
 
 **Changed against the first design:** the server's own figures, disks, network, filesystems and health stop too in the
-host's pause; one look at a start in place of two, as only the withdrawal before a look counts; a second look at the
-end of every pause; three more fields in the state file (`file`, `goesOn`, `pid`), and `sinceMs` is
-the file's pause alone; `seen` in the list; what was under way at the four held places is waited for; the state file
-goes at a clean stop.
+host's pause; one look at a start in place of two, as only the withdrawal before a look counts; a second look at the end
+of every pause; `cardsStopped`, `fileEndedMs` and `switchEndedMs` in `paused`; three more fields in the state file
+(`file`, `goesOn`, `pid`), and `sinceMs` is the file's pause alone; `seen` in the list; what was under way at the four
+held places is waited for; the state file goes at a clean stop.
 
 ## 7. The documentation
 
@@ -886,7 +982,8 @@ A row of the table in `docs/configuration.md`, behind the run records (:112):
 > `DECKTERM_HOST_MONITOR_QUIET_FILE` | none | The absolute path of one file by which the host pauses the monitor: while
 > something is there under that path, or when that cannot be checked, the Monitor reads nothing of the machine, and some
 > reads of the rest of DeckTerm are held back, see below. Unset or empty: there is no such file and nobody looks. A
-> value that is not the absolute path of a file is a configuration problem: the server says so and does not start.
+> value that is not the absolute path of a file, or that is DeckTerm's own state file (`host-monitor-reader.json` in the
+> state folder), is a configuration problem: the server says so and does not start.
 
 And below, behind the paragraph on the pause of the card reader (:114-119), whose first line then says "**A person** can
 pause …":
@@ -897,9 +994,12 @@ pause …":
 > that hold the cards, the engines, the run records and the control groups, and not the server's own counters, its disks
 > and network, its filesystems and its health. The charts have a gap for that time, and the counts of reads are zero.
 > The toolbar's figures, the process list for the pages' lists, the look for operator sessions and git for the list of
-> terminals answer what was known before. Still running are DeckTerm's check of itself, its questions to its own tmux
-> server, and its list of the processes when an agent ends or a session is taken up again; the Monitor shows and counts
-> all of that. No button ends this pause. It is a pause of reading, not a stop of the service.
+> terminals are not read either: each answers what was known before, or that nothing is known. The toolbar's answer says
+> so (`pausedBy`) and how old its figures are (`ageMs`). Still running are DeckTerm's check of itself, its questions to
+> its own tmux server, and its list of the processes when an agent ends or a session is taken up again; the Monitor
+> shows and counts all of that. No button ends this pause: a request to resume is answered with 409, and its text says
+> whether the pause is in force or only asked for, and whether the switch pauses the cards too. It is a pause of
+> reading, not a stop of the service.
 >
 > **Whoever can create that file decides when the monitor reads.** Take a path for this alone. A path that other
 > programs use too, such as a lock file, blinds the monitor whenever one of them holds it, and starts and stops its
@@ -910,11 +1010,14 @@ pause …":
 > changes what is read on that host: tell whoever measures there before.
 >
 > **A script** creates the file, waits until `host-monitor-reader.json` in the state folder has `"pausedByFile": true`
-> and the `"pid"` of the running service, and gives up after a time of its own, for example 30 seconds: `stillOpen` in
-> the file names what is waited for. After the measurement it removes the file. It needs the rights of DeckTerm's
-> account to read that state file. `"reader": "stopped"` is not enough, as the switch in the page stops the reader too.
-> The state file is a help for waiting and no proof: check from outside that no reader runs. What was read in the time
-> of the measurement tells `GET /api/host/reads?fromS=…&toS=…`.
+> and was written by the process that runs now: its `"pid"` is that of the running service, and its `"writtenAtMs"` is
+> not earlier than the start of that process (allow two seconds). It does not compare that time with the time of its own
+> file, as a pause that already held is not written again. It gives up after a time of its own, for example 30 seconds:
+> `stillOpen` in the file names what is waited for. After the measurement it removes the file. It needs the rights of
+> DeckTerm's account to read that state file. `"reader": "stopped"` is not enough, as the switch in the page stops the
+> reader too. The state file is a help for waiting and no proof: check from outside that no reader runs. The log line
+> "pause asked for" says only that the file was seen or could not be checked, not that the pause is in force. What was
+> read in the time of the measurement tells `GET /api/host/reads?fromS=…&toS=…`.
 
 In the same document the sentences "The pause of the card reader does not touch it" for the groups (:134) and for the
 health (:143) both get "; the host's pause stops this too". In :114-115 "the server's own counters keep being sampled"
@@ -935,15 +1038,17 @@ folder for the pause file and the state file.
 
 **`backend/services/host-monitor-pause.test.ts` (new).** The look with stand-ins for `lstat` and `stat`: a file, a
 folder, a link that leads nowhere; gone with its folder there; gone with the folder; the folder is a file; `EACCES`,
-`ENOTDIR`, `EIO`; one that hangs: `unknown` at 2 s, no second one while it is open, its late answer dropped. Each with
-its count and outcome. A real temporary folder once for present and absent. The state file: its exact text, mode 0600,
-replaced and never written in place, no path and no command line in it, removed, and a folder that cannot be written.
+`ENOTDIR`, `EIO`; one that hangs: `unknown` at 2 s, no second one while it is open, its late answer dropped; an answer
+that is heard after the limit before its timer is. Each with its count and outcome. A real temporary folder once for
+present and absent. The state file: its exact text, mode 0600, replaced and never written in place, no path and no
+command line in it, removed, and a folder that cannot be written. One left by an earlier process that cannot be removed
+is replaced.
 
 **`backend/services/host-hold.test.ts` (new).** Held and not; one that began before; one that fails; the order of
 `open()`; `ends()`; `read()` is called in the same turn.
 
 **`backend/services/host-monitor-reads.test.ts`.** Entries by the file, `seen` absent, false and made true, an old saved
-list without it, `openSince`.
+list without it, `openSince`; the times of every pause by the file, also when the list had no more room for it.
 
 **`backend/services/host-monitor.test.ts`**, a group of its own:
 
@@ -997,13 +1102,13 @@ option as today. A stretch without rows is null in every step, also in steps of 
 `host-monitor-health.test.ts`**: with one that hangs the answer, its time and its count come at 2 seconds as today, and
 the read stays open until it is back; the next read is not held up by it.
 
-**`backend/settings-check.test.ts`**: every form of the path, and that no message has it.
+**`backend/settings-check.test.ts`**: every form of the path, DeckTerm's own state file, and that no message has it.
 
-**`backend/host-monitor-api.test.ts`**: the 409 in its three texts with its audit row; a `true` in the host's pause; no
-path in any answer. `prepareHostPause`: held before the server listens, the old state file is gone, with the Monitor off
-nothing is held. The toolbar with the stand-ins that are there: held, not one of its sources is asked and nothing is
-counted; the last figures with their age; without figures; the meter's `restart` once after a pause. `/api/terminals` in
-raw mode answers while held.
+**`backend/host-monitor-api.test.ts`**: the 409 in the three states of the file with its audit row; a `true` in the
+host's pause; no path in any answer. `prepareHostPause`: held before the server listens, the old state file is gone,
+with the Monitor off nothing is held. The toolbar with the stand-ins that are there: held, not one of its sources is
+asked and nothing is counted; the last figures with their age; without figures; the meter's `restart` once after a
+pause. `/api/terminals` in raw mode answers while held.
 
 **`backend/services/cpu-usage.test.ts`**: `restart()`. **`backend/operator-sessions.test.ts`**: the cache while held: an
 old list, a look under way, none known, `invalidate`, after the end. **`backend/operator-alerts.test.ts`**: a blocked
@@ -1014,11 +1119,11 @@ clears no agent.
 **The page's rules** (`web/host-monitor-reads.test.js`, `-format.test.js`, `-data.test.js`,
 `server-stats-format.test.js`, `agent-overview.test.js`): every text of part 5, each state of the file, with and without
 what is off, a null never as 0, an older server word for word as today. Every place of the table "What is told as now"
-in 3b, with the file present, unknown and not looked at, and with the switch alone as today; the legend without a cursor
-in a long range; every kind of concern in the pause, in the line, the list, the table and a card's detail; the input of
-a chart with the gap, which has a null for each step of it and no 0. The tests of `-overview`, `-tabs` and
-`web/host-monitor.js` get their part. **`web/host-monitor-view.test.js`**: no button in the four causes of the host; the
-first look; a 409; health and "who" go and the line comes, and they come back.
+in 3b, with the file present, unknown and not looked at, and with the switch alone as today but for the legends; the
+legend without a cursor in a long range; every kind of concern in the pause, in the line, the list, the table and a
+card's detail; the input of a chart with the gap, which has a null for each step of it and no 0. The tests of
+`-overview`, `-tabs` and `web/host-monitor.js` get their part. **`web/host-monitor-view.test.js`**: no button in the
+four causes of the host; the first look; a 409; health and "who" go and the line comes, and they come back.
 
 **Browser, with fixed answers** (`tests/host-monitor-view.spec.ts`, `tests/host-monitor-strip.spec.ts`): the place in
 the host's pause with both new lines, at desktop width and at 320 pixels; the Server tab with the words in place of its
@@ -1036,10 +1141,11 @@ writers, no file in two hands.
 
 **Fixed between them**, and changed by nobody alone: `HostHold` with its two names (part 4); that the summary's `host`
 has nulls only and `volumes`, `groups` and `health` are null while `paused.file` is "present" or "unknown" (3b); the
-options `pauseFile: string | null` and `hold` of `createHostMonitor`; `HostPaused` as it is, with `fileSinceMs` null
-before the first look; `HostPauseSpan.seen`; `HostQuietResult.refused` and `.paused`, `quietRefusedText`;
-`HOST_PAUSE_GOES_ON`; `readFileSetting`; `removeHostReaderState(dir)`; the JSON of `/api/stats`, of the 409 and of
-`/api/operators`; `isWorktree: boolean | null`.
+options `pauseFile: string | null` and `hold` of `createHostMonitor`; `HostPaused` with the new fields `cardsStopped`,
+`fileEndedMs` and `switchEndedMs`, and with `fileSinceMs` null before the first look; `HostPauseSpan.seen`;
+`HostQuietResult.refused` and `.paused`, `quietRefusedText`; `HOST_PAUSE_GOES_ON`; `readFileSetting`;
+`removeHostReaderState(dir)`; the JSON of `/api/stats`, of the 409 and of `/api/operators`; `isWorktree: boolean |
+null`.
 
 | | 1. The Monitor | 2. The server | 3. The page |
 |---|---|---|---|
@@ -1066,8 +1172,8 @@ host pauses.
 **Whoever joins them:** the new tests in `package.json` (`host-hold.test.ts`, `host-monitor-pause.test.ts`),
 `CLAUDE.md`, the first design's section and limits, the delivery record, and the icon words (`NOT_ICON_WORDS` in
 `scripts/lucide-subset.ts`:117) for new quoted words of the page. **When the machine is free**, in this order: both type
-checks, the unit gate, the asset test, the browser specs named above, the run by hand of part 8. Until then the delivery
-record says "not run".
+checks, the unit gate, the asset test, the browser specs named above, the run by hand of part 8. The delivery record
+says what was run and what was not.
 
 ## 10. Decided
 
