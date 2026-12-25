@@ -696,7 +696,7 @@ function cardsAndEngineIn(
     coveredS: own.length === 0 ? 0 : Math.floor(Math.min(ofS, ...powerCoverS)),
     lengthS,
     tokensOutPerS: tidy(tokens?.avg ?? null),
-    tokensCoveredS: tokens ? Math.floor(tokens.coveredS) : null,
+    tokensCoveredS: tokens ? Math.floor(Math.min(ofS, tokens.coveredS)) : null,
   };
 }
 
@@ -963,8 +963,9 @@ export function quietNotSavedText({ requested, quietState }: HostQuietResult): s
 
 /**
  * What to say when a request asked for the end of a pause that the pause file holds. It says
- * "by the host" only where the file was seen, "is paused" only when the pause is in force, and
- * that reading goes on after it only when the switch does not pause the cards as well.
+ * "by the host" only where the file was seen, "is paused" only when the pause is in force, that
+ * the switch pauses the cards only when they have stopped, and that reading goes on after it
+ * only when the switch is off.
  */
 export function quietRefusedText({ switchSinceMs, file, fileSinceMs, stillOpen, cardsStopped }: HostPaused): string {
   const isSeen = file !== "unknown";
@@ -980,7 +981,10 @@ export function quietRefusedText({ switchSinceMs, file, fileSinceMs, stillOpen, 
     : isSeen
       ? "The host has asked for a pause of reading, which is not in force yet."
       : `A pause of reading is asked for, ${why}, and is not in force yet.`;
-  if (switchSinceMs !== null) return `${state} The switch pauses the cards too, and still does when ${over}.`;
+  if (switchSinceMs !== null) {
+    const bySwitch = cardsStopped ? "The switch pauses the cards too, and still does" : "The switch is on too, and stays on";
+    return `${state} ${bySwitch} when ${over}.`;
+  }
   return `${state} ${isInForce ? "It goes on" : "The pause ends"} when ${over}.`;
 }
 
@@ -1751,7 +1755,9 @@ export function createHostMonitor({
   function currentPaused(): HostPaused {
     const file = look === null ? "none" : fileSeen;
     const cardsStopped = phase === "idle" && NEED_CARDS.every((kind) => ledger.of(kind).open === 0);
-    return { switchSinceMs: quietSinceMs, fileSinceMs, file, stillOpen: stillOpen(), cardsStopped };
+    const atMs = now();
+    const [fileEndedMs, switchEndedMs] = [pauses.lastEndMs("file", atMs), pauses.lastEndMs("switch", atMs)];
+    return { switchSinceMs: quietSinceMs, fileSinceMs, file, stillOpen: stillOpen(), cardsStopped, fileEndedMs, switchEndedMs };
   }
 
   /**

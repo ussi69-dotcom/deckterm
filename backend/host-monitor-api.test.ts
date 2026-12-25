@@ -158,7 +158,7 @@ const ENERGY: HostEnergy = {
   cards: [{ index: 0, energyWh: 12.5, coveredS: 1_800, lengthS: 3_600, whole: false }],
 };
 
-const NOT_PAUSED: HostReads["paused"] = { switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [], cardsStopped: false };
+const NOT_PAUSED: HostReads["paused"] = { switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [], cardsStopped: false, fileEndedMs: null, switchEndedMs: null };
 
 const READS: HostReads = {
   atMs: 1_000_000,
@@ -678,6 +678,56 @@ describe("what the server reads for its pages, counted", () => {
     clock = 23_000;
     alone.goOn();
     expect(await alone.answer).toStrictEqual({ ...WHOLE, pausedBy: "host", ageMs: 3_000 });
+  });
+
+  test("a read that began before a pause and comes back after it leaves out what it took before, and is not kept", async () => {
+    let clock = 1_000;
+    const hold = createHostHold();
+    const read = served.createToolbarStats({ hold, now: () => clock });
+    const ledger = counted();
+    const pause = () => {
+      hold.set("host");
+      hold.set(null);
+    };
+    const nothingOfNow = { cpu: {}, memory: {}, disk: {} };
+    /** A read that waits for its disk, over a pause that begins and ends. */
+    const acrossPause = async () => {
+      const disk = Promise.withResolvers<{ blocks: number; bfree: number }>();
+      const { asked, sources } = toolbar({ statfs: () => disk.promise });
+      const answer = read(sources);
+      while (!asked.includes("/")) await Bun.sleep(1);
+      pause();
+      return { answer, goOn: () => disk.resolve({ blocks: 100, bfree: 40 }) };
+    };
+    const alone = await acrossPause();
+    alone.goOn();
+    expect(await alone.answer).toStrictEqual(nothingOfNow);
+    expect(ledger.of("toolbar")).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "part" });
+    hold.set("host");
+    expect(await read(toolbar().sources)).toStrictEqual({ pausedBy: "host", ageMs: null });
+    hold.set(null);
+
+    // Another request after the pause has read meanwhile: its figures are the newest.
+    const older = await acrossPause();
+    clock = 5_000;
+    const newer = { ...WHOLE, cpu: { usage: 50 } };
+    expect(await read(toolbar({ cpuUsage: async () => 50 }).sources)).toStrictEqual(newer);
+    older.goOn();
+    expect(await older.answer).toStrictEqual(nothingOfNow);
+    clock = 9_000;
+    hold.set("host");
+    expect(await read(toolbar().sources)).toStrictEqual({ ...newer, pausedBy: "host", ageMs: 4_000 });
+    hold.set(null);
+
+    // What it asked for only after the end of the pause is of now.
+    const usage = Promise.withResolvers<number>();
+    const slow = toolbar({ cpuUsage: () => usage.promise });
+    const begun = read(slow.sources);
+    while (!slow.asked.includes("cpu")) await Bun.sleep(1);
+    pause();
+    usage.resolve(12.4);
+    expect(await begun).toStrictEqual({ ...WHOLE, cpu: {} });
+    expect(ledger.of("toolbar")).toMatchObject({ times: 4, failures: 0, open: 0, lastOutcome: "part" });
   });
 
   test("the list of all processes: failed with an error, without a line and when it cannot be started", async () => {
@@ -1817,7 +1867,7 @@ describe("with an owner", () => {
         "Reading has not begun: DeckTerm is looking whether the pause file is there. Try again in a few seconds.",
       ],
     ] as const)("a pause by the host is not ended by a request: %s, since %p", async (file, fileSinceMs, error) => {
-      const paused = { switchSinceMs: null, fileSinceMs, file, stillOpen: [], cardsStopped: true };
+      const paused = { switchSinceMs: null, fileSinceMs, file, stillOpen: [], cardsStopped: true, fileEndedMs: null, switchEndedMs: null };
       useFake("synthetic", async () => ({
         ...{ requested: false, quiet: true, quietState: "on", quietSinceMs: fileSinceMs, saved: true },
         ...{ refused: "paused_by_host", paused },
@@ -1841,7 +1891,7 @@ describe("with an owner", () => {
     });
 
     test("a pause that is asked for while the host pauses is carried out, and its audit row says that the file is there", async () => {
-      const paused = { switchSinceMs: 1_234_567, fileSinceMs: 1_200_000, file: "present" as const, stillOpen: [], cardsStopped: true };
+      const paused = { switchSinceMs: 1_234_567, fileSinceMs: 1_200_000, file: "present" as const, stillOpen: [], cardsStopped: true, fileEndedMs: null, switchEndedMs: null };
       const result: HostQuietResult = { ...QUIET_RESULT, quietSinceMs: 1_200_000, paused };
       useFake("synthetic", async () => result);
       const { status, body, audit } = await postQuiet();

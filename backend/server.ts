@@ -4476,17 +4476,18 @@ const TOOLBAR_SOURCES: ToolbarSources = {
 
 /** What one read of the toolbar's figures brought. */
 export type ToolbarStats = {
-  /** Without a share where it is not known: an older page shows a null as 0 %. */
+  /** A figure that is not known is left out, here and below: an older page shows a null as 0 %. */
   cpu: { usage?: number };
-  memory: { percent: number; availableBytes: number; freeBytes: number; totalBytes: number };
-  disk: { percent: number };
+  memory: { percent?: number; availableBytes?: number; freeBytes?: number; totalBytes?: number };
+  disk: { percent?: number };
 };
 
 /**
  * The answer of GET /api/stats. While the host pauses reading it says so (pausedBy) and has the
  * newest figures with their age, which is null when the clock was set back; so does the answer
- * of a read that began before the pause and came back in it. Where nothing was read since the
- * start of the service the figures are left out: an older page shows a null as 0 %.
+ * of a read that began before the pause and came back in it. One that came back after the pause
+ * leaves out what it took before the end of it. Where nothing was read since the start of the
+ * service the figures are left out: an older page shows a null as 0 %.
  */
 export type ToolbarAnswer =
   | ToolbarStats
@@ -4516,21 +4517,25 @@ export function createToolbarStats({
   return (sources = TOOLBAR_SOURCES) =>
     hold.run<ToolbarAnswer>(
       "toolbar",
-      async () => {
+      () => {
         let turn = 0;
         let atMs = 0;
-        const stats = await takeToolbarStats(sources, () => {
-          turn = ++turns;
-          atMs = now();
-          // The meter tells the share since its last sample: after a pause that would be the
-          // mean of all of it, and not what the processor does now.
-          if (hold.ends() === endsSeen) return;
-          endsSeen = hold.ends();
-          sources.restartCpuUsage?.();
+        return takeToolbarStats(sources, hold, {
+          beforeCpu() {
+            turn = ++turns;
+            atMs = now();
+            // The meter tells the share since its last sample: after a pause that would be the
+            // mean of all of it, and not what the processor does now.
+            if (hold.ends() === endsSeen) return;
+            endsSeen = hold.ends();
+            sources.restartCpuUsage?.();
+          },
+          answer(stats, isComplete) {
+            // One that waited long for the disk has older figures than those that began after it.
+            if (isComplete && (!last || turn > last.turn)) last = { stats, turn, atMs };
+            return hold.why() === null ? stats : whileHeld();
+          },
         });
-        // One that waited long for the disk has older figures than those that began after it.
-        if (!last || turn > last.turn) last = { stats, turn, atMs };
-        return hold.why() === null ? stats : whileHeld();
       },
       whileHeld,
     );
@@ -4541,13 +4546,22 @@ export const readToolbarStats = createToolbarStats();
 
 /**
  * One read of the toolbar's figures, counted for the host monitor. The count
- * says "part" where a figure of the answer is a stand-in or no number.
+ * says "part" where a figure of the answer is a stand-in, no number or left out.
  */
 async function takeToolbarStats(
   sources: ToolbarSources,
-  /** Called in the same turn before the processor is read. */
-  beforeCpu: () => void,
-): Promise<ToolbarStats> {
+  /** A figure that was asked for before a pause ended is not one of now, and is left out. */
+  hold: Pick<HostHold, "ends">,
+  {
+    beforeCpu,
+    answer,
+  }: {
+    /** Called in the same turn before the processor is read. */
+    beforeCpu(): void;
+    /** Called in the turn in which that is decided. isComplete: no pause ended since the first figure. */
+    answer(stats: ToolbarStats, isComplete: boolean): ToolbarAnswer;
+  },
+): Promise<ToolbarAnswer> {
   const os = await sources.os();
   const fs = await sources.fs();
 
@@ -4557,8 +4571,10 @@ async function takeToolbarStats(
     let hasStandIn = false;
     // Busy share since the previous /api/stats read (not since boot).
     beforeCpu();
+    const endsAtCpu = hold.ends();
     const cpuUsage = await sources.cpuUsage();
 
+    const endsAtMemory = hold.ends();
     const totalMem = os.totalmem();
     const freeMem = os.freemem();
     let availableMem = freeMem;
@@ -4578,6 +4594,7 @@ async function takeToolbarStats(
     const memUsage = ((totalMem - availableMem) / totalMem) * 100;
 
     let diskUsage = 0;
+    const endsAtDisk = hold.ends();
     try {
       const stat = await fs.statfs("/");
       diskUsage = ((stat.blocks - stat.bfree) / stat.blocks) * 100;
@@ -4587,17 +4604,26 @@ async function takeToolbarStats(
     }
 
     const areNumbers = [cpuUsage, memUsage, diskUsage].every(Number.isFinite);
-    outcome = areNumbers && !hasStandIn ? "whole" : "part";
-    return {
-      cpu: cpuUsage === null ? {} : { usage: Math.round(cpuUsage) },
-      memory: {
-        percent: Math.round(memUsage),
-        availableBytes: Math.round(availableMem),
-        freeBytes: Math.round(freeMem),
-        totalBytes: Math.round(totalMem),
+    const ends = hold.ends();
+    // The processor is asked first, so a pause that ended after any of them ended after it.
+    const isComplete = endsAtCpu === ends;
+    outcome = areNumbers && !hasStandIn && isComplete ? "whole" : "part";
+    return answer(
+      {
+        cpu: cpuUsage === null || endsAtCpu !== ends ? {} : { usage: Math.round(cpuUsage) },
+        memory:
+          endsAtMemory !== ends
+            ? {}
+            : {
+                percent: Math.round(memUsage),
+                availableBytes: Math.round(availableMem),
+                freeBytes: Math.round(freeMem),
+                totalBytes: Math.round(totalMem),
+              },
+        disk: endsAtDisk !== ends ? {} : { percent: Math.round(diskUsage) },
       },
-      disk: { percent: Math.round(diskUsage) },
-    };
+      isComplete,
+    );
   } finally {
     read?.end(outcome);
   }
