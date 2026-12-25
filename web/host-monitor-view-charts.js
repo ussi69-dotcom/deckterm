@@ -405,7 +405,7 @@
     }
 
     return {
-      startChart, placePanel, leavePlace, dropPanel, buildPanel, isAnswered, drawWaiting, drawHistory,
+      startChart, placePanel, leavePlace, dropPanel, buildPanel, isAnswered, drawWaiting, drawHistory, drawLegends,
       startAxes, setHighlight, setEnlarged, drawDetailCharts, endDetailCharts, resizeDetailCharts,
     };
   }

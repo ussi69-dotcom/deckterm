@@ -745,17 +745,20 @@ test.describe("The rest of the page while the host pauses reading", () => {
     await refreshLists(page);
     await expect(alpha).toHaveAttribute(
       "title",
-      /only detaches\. · as of 4 min ago, as the host pauses reading · Idle/,
+      /only detaches\. · as of 4 min ago, as reading is paused · Idle/,
     );
 
     // The service was started anew in the pause and knows of none.
-    const held = { error: "Nobody looks for operator sessions.", reason: "paused_by_host" };
+    const held = {
+      error: "Nobody looks for operator sessions while reading is paused, and no list is known from before the pause.",
+      reason: "paused_by_host",
+    };
     operators = { status: 503, json: held };
     await refreshLists(page);
     await expect(alpha).toBeVisible();
     await expect(alpha).toHaveAttribute(
       "title",
-      /only detaches\. · as of earlier, as the host pauses reading · Idle/,
+      /only detaches\. · as of earlier, as reading is paused · Idle/,
     );
 
     operators = { status: 503, json: { error: "Not available" } };

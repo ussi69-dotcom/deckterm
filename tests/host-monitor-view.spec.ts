@@ -931,14 +931,27 @@ test.describe("the Monitor", () => {
       ...exampleConcern(), id: `full ${i}`, kind: "volume-full", subject: { volume: `/data/${i}` }, figure: 92,
     }));
 
-  // The switch is on and the reader has ended: no card reports a figure.
+  // The switch is on and the reader has ended: the server keeps the cards' figures as they were
+  // read last, with the time of that reading, and says nothing of who holds them.
   const pause = () => {
-    const none = null as unknown as number;
-    const gpus = summary().gpus.map((gpu) => ({ ...gpu, utilPercent: none, memoryUsedBytes: none, powerW: none, tempC: none }));
-    cards = { quiet: true, quietState: "on", quietSinceMs: Date.now(), gpus };
+    cards = { quiet: true, quietState: "on", quietSinceMs: Date.now(), atMs: Date.now() };
+    if (holders !== undefined) holders = null;
+    if (engines !== undefined) engines = null;
   };
-  // The pause file is there, or (causes) could not be looked at: the server knows nothing of the
-  // cards, of who holds them and of itself. open: what needed a look when that began.
+  // The same pause (pause() or hold() first) from a server that was started in it: no card was
+  // ever read.
+  const startedInPause = () => {
+    const none = null as never;
+    const own = summary();
+    cards = {
+      ...cards,
+      atMs: none,
+      gpus: own.gpus.map((gpu) => ({ ...gpu, utilPercent: none, memoryUsedBytes: none, powerW: none, tempC: none, tempLimitC: none })),
+      totals: { ...own.totals, utilPercent: none, busyCount: none, memoryUsedBytes: none, memoryTotalBytes: none, powerW: none, powerLimitW: none, hottestC: none, hottestIndex: none },
+    };
+  };
+  // The pause file is there, or (causes) could not be looked at: the server knows nothing of
+  // itself either. open: what needed a look when that began.
   const hold = (causes: Partial<Paused> = {}, open: ReturnType<typeof exampleConcern>[] = []) => {
     pause();
     const none = null as never;
@@ -3113,6 +3126,47 @@ test.describe("the Monitor", () => {
       await expect(said).toHaveText("No process is listed on the cards");
     });
 
+    test("Cards while reading is paused: no figure stands as if it were of now, by the switch and by the host", async ({ page }) => {
+      everything();
+      tellsReads = true;
+      await open(page);
+      await openMonitor(page);
+      await showTab(page, "Cards");
+      const busy = tabPanel(page, "Cards").locator(".host-monitor-tile-busy");
+      const notes = tabPanel(page, "Cards").locator(".host-monitor-tile-note");
+      const headers = tabPanel(page, "Cards").locator(".host-monitor-panel-value");
+      const onOverview = overview(page, "cards").locator(".host-monitor-overview-busy .host-monitor-overview-value");
+      const NONE = Array(4).fill("n/a");
+      const LAST = Array(4).fill(/^Last reading \d\d:\d\d:\d\d$/);
+      await expect(busy).toHaveText(["100%", "0%", "0%", "0%"]);
+
+      pause();
+      paused = { ...notPaused(), switchSinceMs: Date.now() };
+      await expect(busy).toHaveText(NONE);
+      await expect(notes).toHaveText(LAST);
+      await expect(headers).toHaveText(NONE);
+      await expect(onOverview).toHaveText(NONE);
+
+      hold();
+      await expect(headers).toHaveText(Array(4).fill("Paused by the host"));
+      await expect(panel(page, "gpus.util")).toHaveAccessibleName("GPU busy, not read while the host pauses");
+      await expect(busy).toHaveText(NONE);
+      await expect(notes).toHaveText(LAST);
+      await expect(onOverview).toHaveText(NONE);
+
+      // The service is started anew in the pause: the page still knows when it saw the last one.
+      hold({ file: "unknown", fileSinceMs: null });
+      startedInPause();
+      await expect(headers).toHaveText(Array(4).fill("Not read yet"));
+      await expect(busy).toHaveText(NONE);
+      await expect(notes).toHaveText(LAST);
+
+      cards = {};
+      paused = notPaused();
+      everything();
+      await expect(busy).toHaveText(["100%", "0%", "0%", "0%"]);
+    });
+
     test("Overview while the host pauses: what was open is told as past, and with nothing open nothing is called good", async ({ page }) => {
       const full = { ...exampleConcern(), id: "volume", kind: "volume-full", subject: { volume: "/data" }, figure: 92 };
       everything();
@@ -4785,6 +4839,7 @@ test.describe("the Monitor", () => {
       everything();
       tellsReads = true;
       hold();
+      startedInPause();
       await resizeWindow(page, 320, 844);
       await open(page);
       await openMonitor(page);

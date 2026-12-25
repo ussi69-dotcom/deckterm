@@ -436,6 +436,31 @@ describe("the strip", () => {
     expect(changes()).toBe(6);
   });
 
+  test("the last figures of a pause raise no warning; it comes back with the first reading", async () => {
+    const hot = (hottestC, overrides = {}) => ok(answer({ totals: { ...answer().totals, hottestC }, ...overrides }));
+    const on = { quiet: true, quietState: "on" };
+    const bySwitch = { ...on, paused: { switchSinceMs: 1_000_000, fileSinceMs: null, file: "absent", stillOpen: [] } };
+    for (const [degrees, level] of [[85, "warning"], [89, "danger"]]) {
+      for (const pause of [on, bySwitch, ...HELD_BY.map((paused) => ({ ...on, paused }))]) {
+        const { root, strip, buttons, tick } = stripHarness([
+          hot(degrees), hot(degrees, { ...pause, quietState: "stopping" }), hot(degrees, pause), hot(degrees),
+        ]);
+        const levels = () => ["warning", "danger"].filter((name) => buttons()[2].classList.contains(name));
+        const value = () => buttons()[2].find("host-gpu-value")[0].textContent;
+        strip.start();
+        await settle();
+        expect(levels()).toEqual([level]);
+        // Until it is in force the reader may still deliver.
+        await tick();
+        expect([root.dataset.state, levels()]).toEqual(["pausing", [level]]);
+        await tick();
+        expect([root.dataset.state, levels(), value()]).toEqual(["paused", [], `${degrees}°C`]);
+        await tick();
+        expect([root.dataset.state, levels()]).toEqual(["live", [level]]);
+      }
+    }
+  });
+
   // The toolbar never leaves out the busy figure, so neither the word in it.
   test("while the switch is not off its word stands where the busy share was, and the bars may go", async () => {
     const { root, strip, buttons, tick } = stripHarness([

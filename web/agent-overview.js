@@ -123,6 +123,8 @@
 
   // While the host pauses reading nobody looks for operators: the server then
   // answers what its last look saw, with its age (heldAgeMs; null: not known).
+  // It does not say whether the pause file was seen or could only not be
+  // checked, so the words name no cause.
   // The words for the age are the load chips'. The browser loads
   // server-stats-format.js first; Bun tests require it.
   function heldWords(ageMs) {
@@ -130,7 +132,7 @@
       (typeof window !== "undefined" && window.ServerStatsFormat) ||
       (typeof require === "function" ? require("./server-stats-format") : null);
     const age = format?.heldAgeText?.(ageMs) || "earlier";
-    return `as of ${age}, as the host pauses reading`;
+    return `as of ${age}, as reading is paused`;
   }
 
   function isOperatorRow(session) {

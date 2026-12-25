@@ -16,6 +16,7 @@ import {
   axisFor,
   cardStyle,
   cardsNow,
+  cardsRest,
   chartInput,
   chunk,
   keysFor,
@@ -33,6 +34,7 @@ import {
   groupRows,
   groupsSentence,
   healthFacts,
+  heldValue,
   holderLine,
   holderRows,
   holderUsage,
@@ -360,8 +362,9 @@ describe("the seven panels", () => {
     expect(now("cards", one).slice(0, 4)).toEqual(["50%", "48 / 192 GiB", "53 °C", "1.23 kW"]);
   });
 
-  test("while the pause file holds the server's say so, and the cards' keep what was read last", () => {
-    const now = (s) => PANELS.map((panel) => valueNow(panel, s, "cards"));
+  test("while the pause file holds the server's say so, and the cards' and the engines' once that pause is in force", () => {
+    // The summary keeps the cards' last figures all through a pause.
+    const now = (s) => [...PANELS, ENGINE_PANEL].map((panel) => valueNow(panel, s, "cards"));
     const cards = ["Mean 50%", "48 / 192 GiB", "Hottest 53 °C · GPU 3", "Total 1.23 kW"];
     for (const [paused, text] of [
       [PRESENT, "Paused by the host"],
@@ -369,14 +372,25 @@ describe("the seven panels", () => {
       [UNCHECKED, "Paused"],
       [FIRST_LOOK, "Not read yet"],
     ]) {
-      expect(now(heldSummary(paused))).toEqual([...cards, text, text, text]);
-      // From the moment it is asked for.
-      expect(now(heldSummary(paused, { quietState: "stopping" }))).toEqual([...cards, text, text, text]);
+      expect(now(heldSummary(paused))).toEqual(Array(8).fill(text));
+      // The server's from the moment it is asked for; the cards' reader may still deliver then.
+      expect(now(heldSummary(paused, { quietState: "stopping" }))).toEqual([...cards, text, text, text, "n/a"]);
+      expect(valueNow(PANELS[0], heldSummary(paused), 1)).toBe(text);
     }
-    // The switch alone leaves the server's figures on, and one that is not known is n/a.
+    expect(heldValue(PANELS[0], heldSummary(PRESENT))).toEqual({ text: "Paused by the host", title: "GPU busy, not read while the host pauses" });
+    expect(heldValue(PANELS[0], heldSummary(PRESENT, { quietState: "stopping" }))).toBeNull();
+    // The switch alone leaves the server's figures on, and one that is not known is n/a. No
+    // header has its words: the view shows the cards without figures then.
     const bySwitch = pausedAs({ file: "absent", fileSinceMs: null, switchSinceMs: 990_000 });
-    expect(now(summary({ quiet: true, quietState: "on", paused: bySwitch }))).toEqual(now(summary()));
-    expect(now(heldSummary(bySwitch)).slice(4)).toEqual(["n/a", "n/a", "n/a"]);
+    expect(now(summary({ quiet: true, quietState: "on", paused: bySwitch })).slice(4, 7)).toEqual(now(summary()).slice(4, 7));
+    expect(now(heldSummary(bySwitch)).slice(4)).toEqual(["n/a", "n/a", "n/a", "n/a"]);
+    expect([...PANELS, ENGINE_PANEL].map((panel) => heldValue(panel, heldSummary(bySwitch)))).toEqual(Array(8).fill(null));
+  });
+
+  test("a pause is in force only when the server says both", () => {
+    const rests = (quiet, quietState) => cardsRest(summary({ quiet, quietState }));
+    expect([rests(true, "on"), rests(true, "stopping"), rests(true, "failed"), rests(true, undefined), rests(false, "off")]).toEqual([true, false, false, false, false]);
+    expect(cardsRest(null)).toBe(false);
   });
 
   test("used memory without a known total says so", () => {
