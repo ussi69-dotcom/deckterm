@@ -6339,6 +6339,58 @@ describe("the pause from the host", () => {
       await fresh.monitor.stop();
     }, 60_000);
 
+    test("every interval leaves exactly one mark, with a read of the server or without one, also where a pause begins and ends and at a start", async () => {
+      /** How many reads of the server and how many marks each of the first minutes has, from the file itself. */
+      const minutesIn = (dir: string, minutes: number) => {
+        const db = new Database(join(dir, HOST_MONITOR_FILE));
+        const rows = db
+          .query<{ key: string; atS: number; count: number }, []>(
+            "SELECT series.key AS key, minutes.bucket AS atS, minutes.count AS count FROM minutes JOIN series ON series.id = minutes.series_id",
+          )
+          .all();
+        db.close();
+        const countsOf = (key: string) =>
+          Array.from({ length: minutes }, (_, minute) => rows.find((row) => row.key === key && row.atS === S0 + minute * 60)?.count ?? 0);
+        return { reads: countsOf("reads.server"), marks: countsOf(OTHERS_COUNTED_SERIES) };
+      };
+
+      const dir = ownDir();
+      const h = await started({ dir });
+      await h.pass(5 * MINUTE + 25_000);
+      h.file.now = "there";
+      // Seen half a minute into the sixth minute, right after the sample of that moment.
+      await h.pass(INTERVAL);
+      expect(h.summary().quiet).toBe(true);
+      await h.pass(2 * MINUTE + 30_000);
+      // Two looks that do not end it, in the ninth.
+      h.file.next = ["gone", "there"];
+      await h.pass(2 * MINUTE + 25_000);
+      expect([h.file.next, h.summary().quiet]).toEqual([[], true]);
+      h.file.now = "gone";
+      // And the two that do, half a minute into the eleventh.
+      await h.pass(INTERVAL);
+      expect(h.summary().quiet).toBe(false);
+      await h.pass(MINUTE + 30_000);
+      await h.monitor.stop();
+      expect(minutesIn(dir, 12)).toEqual({
+        reads: [12, 12, 12, 12, 12, 7, 0, 0, 0, 0, 5, 12],
+        marks: Array(12).fill(12),
+      });
+
+      for (const first of ["there", "gone"] as const) {
+        for (const atMs of [0, 20_000]) {
+          const own = ownDir();
+          const start = await started({ first, atMs, dir: own });
+          await start.pass(3 * MINUTE - atMs);
+          await start.monitor.stop();
+          // The start takes the first sample itself. On the minute that one is the first of twelve;
+          // 20 seconds later the minute that goes on has the eight that are left of it.
+          const marks = [atMs === 0 ? 12 : 8, 12, 12];
+          expect([first, atMs, minutesIn(own, 3)]).toEqual([first, atMs, { reads: first === "gone" ? marks : [0, 0, 0], marks }]);
+        }
+      }
+    }, 60_000);
+
     test("an hour with a pause in it has the same counts with no viewer, one and ten", async () => {
       const hour = async (viewers: number) => {
         const h = await started({ dir: ownDir(), over: () => ({ mode: "synthetic", gpuProvider: undefined }) });
@@ -6756,6 +6808,10 @@ describe("the pause from the host", () => {
       const inPause = hostEnergy({ figuresIn: lent }, [S0, S0 + HOUR_S], [0], S0 + HOUR_S, S0 + HOUR_S, () => HOUR_S);
       expect(inPause.all).toEqual({ energyWh: null, coveredS: 0, lengthS: HOUR_S, whole: false });
       expect(inPause.stretches[0]!.all).toEqual({ energyWh: null, coveredS: 0, whole: false });
+      // Nor has a run, and no power either: the two are kept together or not at all. The rest stays.
+      expect(hostRunUsage({ figuresIn: lent }, [0], S0, S0 + HOUR_S, null, () => HOUR_S)).toEqual({
+        ...{ utilPercent: 100, powerW: null, energyWh: null, hottestC: 120, coveredS: 5, lengthS: HOUR_S, tokensOutPerS: null },
+      });
     });
 
     test("of a run and of a range with a pause of a twentieth; the switch and a reader that was silent come out as before", async () => {
