@@ -80,6 +80,8 @@ export type FileSetting = {
   kind: "file";
   name: string;
   meaning: string;
+  /** What it means to leave the line out, behind "or remove the line to". */
+  without: string;
 };
 
 export type Setting = NumberSetting | SwitchSetting | ListSetting | ChoiceSetting | FolderSetting | FileSetting;
@@ -368,6 +370,21 @@ export const SETTINGS: readonly Setting[] = [
     kind: "file",
     name: "DECKTERM_HOST_MONITOR_QUIET_FILE",
     meaning: "the file by which the host pauses the host monitor while it is there",
+    without: "have no pause file",
+  },
+  {
+    kind: "choice",
+    name: "DECKTERM_HOST_SERVICES",
+    allowed: ["off", "example", "preview", "act"],
+    default: "off",
+    meaning:
+      "the services that the host defines, in the host monitor: off, example services (example), the host's helper asked for its list and for previews (preview), or also to start, stop and restart (act)",
+  },
+  {
+    kind: "file",
+    name: "DECKTERM_HOST_SERVICES_SOCKET",
+    meaning: "the socket on which the host's helper for services listens",
+    without: "have no helper for services",
   },
 ];
 
@@ -456,9 +473,9 @@ function fixText(setting: Setting, env: Env): string {
       return `Write the absolute path of one folder, which begins with "/", or remove the line to name none.`;
     case "file":
       if (isHostStateFile((env[setting.name] ?? "").trim(), env)) {
-        return "Write the path of another file, which nothing else uses, or remove the line to have no pause file.";
+        return `Write the path of another file, which nothing else uses, or remove the line to ${setting.without}.`;
       }
-      return `Write the absolute path of one file, which begins with "/" and has no "." or ".." in it, or remove the line to have no pause file.`;
+      return `Write the absolute path of one file, which begins with "/" and has no "." or ".." in it, or remove the line to ${setting.without}.`;
     default:
       return `Write ${formText(setting, env)}, or remove the line to use the default (${setting.defaultText}).`;
   }

@@ -256,6 +256,92 @@ describe("company sign-in (OIDC) in the sign-in source table", () => {
   });
 });
 
+describe("the services of the host monitor", () => {
+  const SOCKET = "/run/example/control.sock";
+  const MONITOR = "DECKTERM_HOST_MONITOR";
+  const SERVICES = "DECKTERM_HOST_SERVICES";
+  const PLACE = "DECKTERM_HOST_SERVICES_SOCKET";
+  const DEVELOPMENT = { DECKTERM_RUNTIME_ENV: "development" };
+  /** What is refused of the host monitor's settings, the socket's place among them. */
+  const refused = (env: Record<string, string>) =>
+    errors({ ...DEVELOPMENT, ...env }).filter(({ key }) => key.startsWith("DECKTERM_HOST_"));
+  const noAuto = (word: string) => ({
+    level: "error" as const,
+    key: SERVICES,
+    problem: `DECKTERM_HOST_SERVICES is ${word}, but DECKTERM_HOST_MONITOR is not auto: real services need the monitor that counts what is read and that the host can pause.`,
+    fix: "Set DECKTERM_HOST_MONITOR to auto, or DECKTERM_HOST_SERVICES to off.",
+  });
+  const noPlace = (word: string) => ({
+    level: "error" as const,
+    key: PLACE,
+    problem: `DECKTERM_HOST_SERVICES is ${word}, but DECKTERM_HOST_SERVICES_SOCKET names no socket: there is nobody to ask.`,
+    fix: "Write the path that the host's operator gave, or set DECKTERM_HOST_SERVICES to off.",
+  });
+
+  test("settings that fit together are no problem", () => {
+    const fine: Record<string, string>[] = [
+      {},
+      { [SERVICES]: "off" },
+      { [PLACE]: SOCKET },
+      { [MONITOR]: "auto", [SERVICES]: "off", [PLACE]: SOCKET },
+      { [MONITOR]: "synthetic", [SERVICES]: "example" },
+      { [MONITOR]: "synthetic", [SERVICES]: "example", [PLACE]: SOCKET },
+      { [MONITOR]: "auto", [SERVICES]: "preview", [PLACE]: SOCKET },
+      { [MONITOR]: " auto ", [SERVICES]: " act ", [PLACE]: ` ${SOCKET} ` },
+    ];
+    for (const env of fine) expect([env, refused(env)]).toEqual([env, []]);
+  });
+
+  test.each(["preview", "act"])("%s without a socket, or without the monitor that reads the host, refuses the start", (word) => {
+    expect(refused({ [MONITOR]: "auto", [SERVICES]: word })).toEqual([noPlace(word)]);
+    expect(refused({ [MONITOR]: "auto", [SERVICES]: word, [PLACE]: "  " })).toEqual([noPlace(word)]);
+    for (const monitor of ["", "off", "synthetic"]) {
+      expect([monitor, refused({ [MONITOR]: monitor, [SERVICES]: word, [PLACE]: SOCKET })]).toEqual([monitor, [noAuto(word)]]);
+    }
+    // Both at once: whoever mends one is not sent back for the other.
+    expect(refused({ [SERVICES]: word })).toEqual([noPlace(word), noAuto(word)]);
+  });
+
+  test("example services beside anything but the example cards refuse the start", () => {
+    for (const monitor of ["", "off", "auto"]) {
+      expect([monitor, refused({ [MONITOR]: monitor, [SERVICES]: "example" })]).toEqual([
+        monitor,
+        [
+          {
+            level: "error",
+            key: SERVICES,
+            problem:
+              "DECKTERM_HOST_SERVICES is example, but DECKTERM_HOST_MONITOR is not synthetic: example services would stand beside real cards.",
+            fix: "Set DECKTERM_HOST_MONITOR to synthetic, or remove the line.",
+          },
+        ],
+      ]);
+    }
+  });
+
+  test("a place that is longer than a socket's path can be refuses the start, counted in bytes and never shown", () => {
+    const long = {
+      level: "error" as const,
+      key: PLACE,
+      problem: "DECKTERM_HOST_SERVICES_SOCKET is longer than a socket's path can be (107 bytes).",
+      fix: "Ask the host's operator for a shorter path, or remove the line to have no helper for services.",
+    };
+    const real = { [MONITOR]: "auto", [SERVICES]: "act" };
+    expect(refused({ ...real, [PLACE]: `/${"a".repeat(106)}` })).toEqual([]);
+    expect(refused({ ...real, [PLACE]: `/${"a".repeat(107)}` })).toEqual([long]);
+    // By characters both would be short enough.
+    expect(refused({ ...real, [PLACE]: `/${"\u00e9".repeat(53)}` })).toEqual([]);
+    expect(refused({ ...real, [PLACE]: `/a${"\u00e9".repeat(53)}` })).toEqual([long]);
+  });
+
+  test("a word or a place that is refused by itself is told once", () => {
+    expect(refused({ [MONITOR]: "auto", [SERVICES]: "on" }).map(({ key }) => key)).toEqual([SERVICES]);
+    expect(refused({ [MONITOR]: "auto", [SERVICES]: "act", [PLACE]: "control.sock" })).toEqual([
+      expect.objectContaining({ key: PLACE, problem: expect.stringContaining("(value not shown)") }),
+    ]);
+  });
+});
+
 describe("tables and output", () => {
   test("the sign-in source table names Cloudflare Access and the tunnel", () => {
     const ids = SIGN_IN_SOURCES.map((s) => s.id);

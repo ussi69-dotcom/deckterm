@@ -28,6 +28,7 @@ import type {
   HostVolume,
   HostWatchNow,
 } from "./host-monitor-types";
+import type { HelperService } from "./host-services-types";
 
 /**
  * When a concern begins, and the weaker rule by which it ends: between the two
@@ -83,6 +84,11 @@ export const WATCH_RULES = {
   "sensor-hot": { beginMarginC: 5, endMarginC: 5, coolMarginC: 7, beginSamples: 1, endSamples: 3, goneAfterReads: 10 },
   /** The share of the time in which all work waited for memory. */
   "memory-pressure": { beginPercent: 10, endPercent: 10, beginSamples: 3, endSamples: 3, goneAfterReads: 10 },
+  /**
+   * A service that should run and has ended or failed, or whose model has, for whatever reason.
+   * Samples are lists of the services here. One that is in none of so many lists is no longer followed.
+   */
+  "service-down": { beginSamples: 2, endSamples: 1, goneAfterLists: 3 },
 } as const;
 
 /** What the server's health is looked at for: nothing of it is known where that is not read. */
@@ -102,6 +108,8 @@ const LEVELS_THAT_MISS_NONE = ["raid0", "linear"];
 const ROW_INTERVALS = 3;
 /** How full the filesystems are is read this often, or with every sample when those are rarer. */
 const VOLUMES_EVERY_MS = 60_000;
+/** The lists of the services come this far apart in rest, where nothing else is said. */
+const SERVICES_EVERY_MS = 15_000;
 /** A figure that only got worse is written this often. */
 const FIGURE_EVERY_MS = 60_000;
 /** The most rows of one answer. */
@@ -114,7 +122,7 @@ const MAX_WAITING = 1_000;
  * So many samples of the server there are before it is said that nothing needs a look: the
  * most that a rule needs to begin. The rarer reads are not waited for: neither the three of
  * the server's health for "memory-pressure" nor the two minutes for "engine-waiting"; nor
- * is the minute for "card-unheld".
+ * is the minute for "card-unheld", nor the second list for "service-down".
  */
 const LONGEST_BEGIN = Math.max(...Object.values(WATCH_RULES).map((rule) => ("beginSamples" in rule ? rule.beginSamples : 1)));
 /** So many answers the cards' reader must give before the rules for a card can have begun. */
@@ -190,9 +198,12 @@ const countedSince = (corrected: Corrected | null) =>
 const isRecentGrowth = (grewAtMs: number | null, atMs: number): grewAtMs is number =>
   grewAtMs !== null && atMs - grewAtMs < WATCH_RULES["memory-corrected"].endAfterMs;
 
-/** An engine is known by its holder: its port, name and model may not be known for a while. */
-const keyOf = (kind: HostConcernKind, { card, volume, engine, array, sensor }: Subject) =>
-  JSON.stringify([kind, card, volume, engine?.holderId, array, sensor?.id]);
+/**
+ * An engine is known by its holder: its port, name and model may not be known for a while. A
+ * service is known by its name: another reason is the same concern.
+ */
+const keyOf = (kind: HostConcernKind, { card, volume, engine, array, sensor, service }: Subject) =>
+  JSON.stringify([kind, card, volume, engine?.holderId, array, sensor?.id, service?.name]);
 
 function worse(kind: HostConcernKind, a: number | null, b: number | null): number | null {
   if (a === null || b === null) return a ?? b;
@@ -206,6 +217,7 @@ export function createWatchRules({
   intervalMs,
   holdersEveryMs,
   healthEveryMs = HEALTH_EVERY_MS,
+  servicesEveryMs = SERVICES_EVERY_MS,
   corrected = null,
   newId = () => crypto.randomUUID(),
 }: {
@@ -216,6 +228,7 @@ export function createWatchRules({
   intervalMs: number;
   holdersEveryMs: number;
   healthEveryMs?: number;
+  servicesEveryMs?: number;
   /** What was known of the corrected memory errors when the monitor stopped. */
   corrected?: Corrected | null;
   newId?: () => string;
@@ -390,6 +403,22 @@ export function createWatchRules({
     const { beginPercent, endPercent } = WATCH_RULES["memory-pressure"];
     if (full >= beginPercent) return "bad";
     return full < endPercent ? "good" : "between";
+  }
+
+  /**
+   * Its second half: what of the service has ended or failed. While an operation goes on its
+   * states are on their way, so nothing is decided by them.
+   */
+  function serviceVerdict({ states, operations }: HelperService): [Verdict, part: "instance" | "model"] {
+    const { definition, instance, model } = states;
+    const hasEnded = instance.state === "ended" || instance.state === "failed";
+    const part = hasEnded ? "instance" : "model";
+    if (operations.some(({ state }) => state === "going")) return ["between", part];
+    if (definition.state === "unknown") return ["unknown", part];
+    if (definition.state !== "should-run") return ["good", part];
+    if (hasEnded || model.state === "failed") return ["bad", part];
+    if (model.state === "ready") return ["good", part];
+    return [instance.state === "unknown" || model.state === "unknown" ? "unknown" : "between", part];
   }
 
   /** Not when one of the two is not known. */
@@ -702,6 +731,53 @@ export function createWatchRules({
       return changed;
     },
 
+    /** A list of the services that the host defines. The reason that is told is the newest. */
+    services(atMs: number, list: HelperService[]): HostConcern[] {
+      const { beginSamples, endSamples, goneAfterLists } = WATCH_RULES["service-down"];
+      const rule = { kind: "service-down", atMs, everyMs: servicesEveryMs, beginSamples, endSamples } as const;
+      const changed: HostConcern[] = [];
+      const listed = new Set<string>();
+      for (const service of list) {
+        const [verdict, part] = serviceVerdict(service);
+        const subject: Subject = { service: { name: service.name, part, reason: service.states[part].reason } };
+        const key = keyOf(rule.kind, subject);
+        listed.add(key);
+        const entry = held.get(key);
+        // It is there: as long as nothing can be decided its concern holds.
+        if (entry) entry.absent = 0;
+        if (verdict === "bad") {
+          const row = pending.get(key);
+          if (row) row.subject = subject;
+          if (entry && JSON.stringify(entry.concern.subject) !== JSON.stringify(subject)) {
+            entry.concern = { ...entry.concern, subject };
+            // Written at once: its sentence is made of it.
+            changed.push(entry.concern);
+          }
+        }
+        changed.push(...observe({ ...rule, subject, verdict }));
+      }
+      // Two lists with one between them that did not have it are not in a row.
+      for (const [key, row] of pending) if (row.kind === rule.kind && !listed.has(key)) pending.delete(key);
+      for (const [key, entry] of ofKind(rule.kind)) {
+        if (listed.has(key)) continue;
+        entry.absent++;
+        if (entry.absent >= goneAfterLists) changed.push(end(key, atMs, true));
+      }
+      return changed;
+    },
+
+    /**
+     * The list of the services is not known any more, which is no end: what is open stays. Lists
+     * from before and after that are not in a row, and of what ended meanwhile nobody saw the moment.
+     */
+    servicesUnknown(): void {
+      for (const [key, row] of pending) if (row.kind === "service-down") pending.delete(key);
+      for (const [, entry] of ofKind("service-down")) {
+        entry.seenMs = null;
+        entry.absent = 0;
+      }
+    },
+
     /** These are not read any more: whatever of them holds has an end nobody saw. */
     drop(atMs: number, kinds: HostConcernKind[]): HostConcern[] {
       if (kinds.includes("reader-silent")) unanswered = null;
@@ -749,6 +825,8 @@ export type HostWatch = {
   takeRun(kind: HostHappening["kind"], run: HostRun, unseen: boolean): void;
   /** health: one read of what the system reports about the machine. */
   takeHealth(health: HostHealth): void;
+  /** A list of the services that the host defines, as it came; null: it is not known any more. */
+  takeServices(told: { atMs: number; list: HelperService[] } | null): void;
   drop(atMs: number, kinds: HostConcernKind[]): void;
   /**
    * The host pauses all reading, or the monitor starts in such a pause: told once each time,
@@ -793,6 +871,8 @@ export function createHostWatch({
   holdersEveryMs: number;
   /** How far apart the reads of the server's health are. */
   healthEveryMs?: number;
+  /** The same of the lists of the services, in rest. */
+  servicesEveryMs?: number;
   /** The cards the monitor remembers, those that are missing among them. */
   cards?: number[];
   now?: () => number;
@@ -961,6 +1041,10 @@ export function createHostWatch({
     takeEngines: (atMs, figures, holders, unanswered = []) =>
       take(atMs, rules.engines(atMs, figures, holders, unanswered)),
     takeHealth: (health) => take(health.atMs, rules.health(health)),
+    takeServices(told) {
+      if (told === null) rules.servicesUnknown();
+      else take(told.atMs, rules.services(told.atMs, told.list));
+    },
     drop(atMs, kinds) {
       for (const concern of rules.drop(atMs, kinds)) unsaved.set(concern.id, concern);
       save();

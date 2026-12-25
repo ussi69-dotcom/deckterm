@@ -186,6 +186,25 @@ import { readProcessOwnerUid } from "./services/proc-owner";
 import { createCpuUsageMeter } from "./services/cpu-usage";
 import { hostHold, type HostHold, type HostHoldReason } from "./services/host-hold";
 import {
+  createHostServices,
+  type HostServiceAction,
+  type HostServiceAuditSeen,
+  type HostServicesAudit,
+} from "./services/host-services";
+import { decideServiceAct } from "./services/host-services-access";
+import {
+  createExampleHelper,
+  createExampleHost,
+  createExampleProvider,
+  exampleServiceCards,
+} from "./services/host-services-example";
+import {
+  registerHostServicesRoutes,
+  type HostServicesRouteDeps,
+} from "./services/host-services-routes";
+import { createSocketProvider } from "./services/host-services-socket";
+import type { HostServicesMode, HostServicesProvider } from "./services/host-services-types";
+import {
   createHostMonitor,
   parseHostEnergyQuery,
   parseHostHistoryQuery,
@@ -200,6 +219,7 @@ import {
   type HostMonitorGroups,
   type HostMonitorHealth,
   type HostMonitorMode,
+  type HostServicesPart,
 } from "./services/host-monitor";
 import { prepareHostPause } from "./services/host-monitor-pause";
 import { createHostReadsLedger, type HostReadsLedger } from "./services/host-monitor-reads";
@@ -230,12 +250,15 @@ import {
   AUDIT_PAGE_DEFAULT,
   AUDIT_PAGE_MAX,
   createAuditExportSlots,
+  decodeAuditCursor,
   describeAuditFilter,
   listAuditPage,
   panelChangeDataProblem,
   parseAuditQuery,
   planAuditExport,
   streamAuditExport,
+  type AuditCursor,
+  type AuditRow,
 } from "./services/audit-trail";
 import {
   planAgentResume,
@@ -1004,10 +1027,111 @@ const hostCpuUsage = createCpuUsageMeter({ readCpus: () => cpus() });
 // on. It is null until the server starts, and in tests that build only the
 // routes; the routes answer that like "off".
 let activeHostMonitor: HostMonitor | null = null;
+/** The clock of the host's services: of their routes and their audit rows. */
+let hostServicesClock: () => number = Date.now;
 
-/** Tests of the routes put their own monitor here (null takes it away). */
-export function setHostMonitorForTests(monitor: HostMonitor | null): void {
+/** Tests of the routes put their own monitor here (null takes it away), with the clock that it goes by. */
+export function setHostMonitorForTests(
+  monitor: HostMonitor | null,
+  now: () => number = Date.now,
+): void {
   activeHostMonitor = monitor;
+  hostServicesClock = now;
+}
+
+const HOST_SERVICE_RESOURCE = "host-service";
+/** The cards behind the four of the example's runs, on which only example services stand. */
+const EXAMPLE_SERVICE_CARDS = 2;
+
+/**
+ * The foundation state's database for a caller that cannot wait for it. It is open by then:
+ * start-up opens it before the monitor is made, and a route before it knows who asks.
+ */
+function openFoundationDb(): Database {
+  if (!openedFoundationState) throw new Error("the foundation state is not open");
+  return openedFoundationState.db;
+}
+
+const hostServiceRowSeen = (row: AuditRow): HostServiceAuditSeen => ({
+  atMs: Date.parse(row.at),
+  who: row.actorName ?? row.actorId,
+  actorUserId: row.actorId,
+  // Rows of this resource are written by hostServicesAudit alone.
+  action: row.action as HostServiceAction,
+  name: row.resourceId,
+  decision: row.decision === "deny" ? "deny" : "allow",
+  reason: row.reason ?? "",
+  data: row.data,
+});
+
+/** The audit rows of the host's services (docs/plans/2026-12-25-host-monitor-services-design.md). */
+const hostServicesAudit: HostServicesAudit = {
+  write({ name, ...row }) {
+    writeAuditEvent(openFoundationDb(), {
+      ...row,
+      resourceType: HOST_SERVICE_RESOURCE,
+      resourceId: name,
+      now: new Date(hostServicesClock()),
+    });
+  },
+  of: (name, limit) =>
+    listAuditPage(
+      openFoundationDb(),
+      { resourceType: HOST_SERVICE_RESOURCE, resourceId: name },
+      { limit },
+    ).rows.map(hostServiceRowSeen),
+  changesSince(sinceMs) {
+    const db = openFoundationDb();
+    const from = new Date(sinceMs).toISOString();
+    const rows: HostServiceAuditSeen[] = [];
+    // The trail has no filter by reason, so all of them are gone through, page by page.
+    let cursor: AuditCursor | null = null;
+    do {
+      const page: ReturnType<typeof listAuditPage> = listAuditPage(
+        db,
+        { resourceType: HOST_SERVICE_RESOURCE, decision: "allow", from },
+        { limit: AUDIT_PAGE_MAX, cursor },
+      );
+      rows.push(...page.rows.filter(({ reason }) => reason === "change").map(hostServiceRowSeen));
+      cursor = page.nextCursor === null ? null : decodeAuditCursor(page.nextCursor);
+    } while (cursor !== null);
+    return rows;
+  },
+};
+
+/**
+ * The part "services" of the host monitor, as DECKTERM_HOST_SERVICES asks for it; null: it is
+ * off. With "example" one example host stands behind the services and behind their two cards.
+ * socketPath: where the host's helper listens. It is handed on and told nowhere. A test gives a
+ * clock and a provider of its own; the example cards are then left out.
+ */
+export function hostServicesPart(
+  mode: HostServicesMode,
+  socketPath: string | null,
+  { now = Date.now, provider }: { now?: () => number; provider?: HostServicesProvider } = {},
+): HostServicesPart | null {
+  if (mode === "off") return null;
+  const partOf = (asked: HostServicesProvider): HostServicesPart => ({
+    create: (ports) =>
+      createHostServices({
+        ...ports,
+        mode,
+        provider: asked,
+        audit: hostServicesAudit,
+        logFailure: (what) => logFailure("host-services", what),
+      }),
+  });
+  if (provider) return partOf(provider);
+  if (mode === "example") {
+    const host = createExampleHost({ now });
+    const helper = createExampleHelper({ host, now });
+    return {
+      ...partOf(createExampleProvider(helper)),
+      cards: { cards: EXAMPLE_SERVICE_CARDS, at: exampleServiceCards(host) },
+    };
+  }
+  // Start-up refuses these two words without a place, so nobody is left without a word about it.
+  return socketPath === null ? null : partOf(createSocketProvider({ path: socketPath }));
 }
 
 /**
@@ -1015,7 +1139,8 @@ export function setHostMonitorForTests(monitor: HostMonitor | null): void {
  * rest of DeckTerm counts its reads in `ledger`, until the stop that this
  * answers with, or until the start has failed. The stop tells the card reader
  * to end before it returns; it resolves when the reader has ended, at the
- * latest after HOST_MONITOR_STOP_WAIT_MS, and never rejects.
+ * latest after HOST_MONITOR_STOP_WAIT_MS, and when what was asked of the host's
+ * helper has come back, at the latest after 5 seconds. It never rejects.
  */
 export function runHostMonitor(
   hostMonitor: HostMonitor,
@@ -4618,7 +4743,14 @@ function setupAccessFacts(
 // The caller writes the audit rows: a refusal of a deliberate call and every
 // flip of the switch are audited, an allowed read is not (the page polls).
 async function hostMonitorAccess(c: any): Promise<
-  | { ok: true; state: FoundationState; auditActorId: string }
+  | {
+      ok: true;
+      state: FoundationState;
+      auditActorId: string;
+      /** What the decision was made from, and the resolved person: for a route that asks for more. */
+      facts: SetupAccessFacts;
+      personId: string;
+    }
   | {
       ok: false;
       status: 401 | 403;
@@ -4656,7 +4788,7 @@ async function hostMonitorAccess(c: any): Promise<
     decision.reason === "user_disabled"
       ? personId
       : actor.id;
-  if (decision.allow) return { ok: true, state, auditActorId };
+  if (decision.allow) return { ok: true, state, auditActorId, facts, personId };
   return {
     ok: false,
     status: 403,
@@ -4678,6 +4810,35 @@ async function hostMonitorAccess(c: any): Promise<
     auditActorId,
   };
 }
+
+// Who asks for the services that the host defines: whoever may read the host monitor reads them
+// too. For a real service a preview and an action need an enabled owner or administrator, whatever
+// mode let this person in to read (services/host-services-access.ts).
+const hostServicesCaller: HostServicesRouteDeps["caller"] = async (c) => {
+  const access = await hostMonitorAccess(c);
+  if (!access.ok) {
+    const { status, body, reason, auditActorId } = access;
+    return { ok: false, status, body, reason, auditActorId };
+  }
+  const { facts, personId } = access;
+  const isExample = activeHostMonitor?.services()?.mode === "example";
+  const decision = decideServiceAct(facts, isExample);
+  // As above: a decision made on the person names that person, not the login.
+  const isOnPerson =
+    decision.reason === "role_admin" ||
+    decision.reason === "missing_role" ||
+    decision.reason === "user_disabled";
+  const isLetInByMode = facts.legacyBypass || facts.edgeTunnel;
+  return {
+    ok: true,
+    person: {
+      id: personId,
+      auditActorId: isOnPerson ? personId : access.auditActorId,
+      mayAct: decision.allow,
+      whyNot: decision.allow ? null : isLetInByMode ? "mode" : "role",
+    },
+  };
+};
 
 // B3-S3 admin surfaces (/api/users*, /api/grants*): new privileged routes,
 // strict from birth (invariant §9.5) — unlike requireFoundationCapability /
@@ -14948,6 +15109,16 @@ export function createWebApp(
     return c.json(monitor.energy(query.edges, query.cards));
   });
 
+  // The services that the host defines (docs/plans/2026-12-25-host-monitor-services-design.md).
+  // The two GET routes answer from memory; a preview and an action ask the host's helper once.
+  registerHostServicesRoutes(app, {
+    services: () => activeHostMonitor?.services() ?? null,
+    caller: hostServicesCaller,
+    audit: hostServicesAudit,
+    now: () => hostServicesClock(),
+    logFailure: (what) => logFailure("host-services", what),
+  });
+
   // What the monitor reads, how often it did and what is paused: since its start, or
   // between two times. The counts are the ones it keeps anyway; asking changes none.
   app.get("/api/host/reads", async (c) => {
@@ -23387,6 +23558,11 @@ async function startOwnedWebServer(
     runRecords: readFolderSetting(process.env, "DECKTERM_HOST_MONITOR_RUN_RECORDS"),
     pauseFile: hostPauseFile,
     hold: hostHold,
+    // Its rows are in the foundation state, which is open since the sessions were reconciled.
+    services: hostServicesPart(
+      readChoiceSetting(process.env, "DECKTERM_HOST_SERVICES") as HostServicesMode,
+      readFileSetting(process.env, "DECKTERM_HOST_SERVICES_SOCKET"),
+    ),
     stopWaitMs: HOST_MONITOR_STOP_WAIT_MS,
   });
   const stopHostMonitor = runHostMonitor(hostMonitor, hostReadsLedger);
@@ -23412,8 +23588,10 @@ async function startOwnedWebServer(
   //      rows, the session catalogue, agent resume rows, task transitions),
   //      at most DECKTERM_SHUTDOWN_GRACE_MS (default 5000, below the unit's
   //      TimeoutStopSec=10), and beside that for the host monitor's card reader
-  //      to end, at most HOST_MONITOR_STOP_WAIT_MS; then remove runtime.json,
-  //      release the state folder and exit 0.
+  //      to end, at most HOST_MONITOR_STOP_WAIT_MS, and for what was asked of the
+  //      host's helper for services, at most 5 seconds, as its audit row is
+  //      written with the answer; then remove runtime.json, release the state
+  //      folder and exit 0.
   // A second SIGTERM or SIGINT while waiting exits at once (exit code 1).
   const shutdownState = await getFoundationState();
   const stopListening = server.stop.bind(server);

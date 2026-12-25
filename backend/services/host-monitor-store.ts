@@ -28,6 +28,7 @@ import {
   type HostReadRow,
   type HostReadSum,
 } from "./host-monitor-reads";
+import type { Reason } from "./host-services-types";
 import type {
   HostConcern,
   HostConcernKind,
@@ -366,6 +367,11 @@ const SUBJECTS: Record<HostConcernKind, (subject: any) => HostConcern["subject"]
     return isText(id) && isText(name) ? { sensor: { id, name } } : null;
   },
   "memory-pressure": () => ({}),
+  "service-down": (subject) => {
+    const { name, part, reason } = subject?.service ?? {};
+    if (!isText(name) || (part !== "instance" && part !== "model") || !isTextOrNull(reason)) return null;
+    return { service: { name, part, reason: reason as Reason | null } };
+  },
 };
 
 function cardSubject(subject: any): HostConcern["subject"] | null {

@@ -350,6 +350,8 @@ function fakeMonitor(
       calls.setQuiet.push(quiet);
       return setQuietAnswer();
     },
+    pauseCause: () => null,
+    services: () => null,
   };
   return { monitor, calls };
 }
