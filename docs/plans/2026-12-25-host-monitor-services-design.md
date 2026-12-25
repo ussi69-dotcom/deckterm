@@ -594,7 +594,10 @@ are given per resource (`FoundationCapability` in `foundation-authorization.ts`)
 have this one. A grant for one service can come when a second kind of person needs it.
 
 The page gets `may` with the answer and shows no button where it is false. The button is a courtesy; the route is the
-gate.
+gate. `may.act` is that decision for the person who asks, and `may.whyNot` says why it is false: `"role"` for a
+person who signed in and is neither owner nor administrator, `"mode"` for whoever one of the two modes alone let in.
+That only previews are switched on is told by `mode`, never by `may`: an owner under the setting `preview` gets
+`may.act` true and buttons that only look.
 
 ### The audit
 

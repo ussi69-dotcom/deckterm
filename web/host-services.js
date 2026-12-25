@@ -18,7 +18,9 @@
 //     state: "ok", "not-asked-yet", "paused" (by the pause file only), or a fault: "no-helper",
 //       "not-allowed", "no-answer", "not-understood", "other-version", "helper-error" with code.
 //     toldAtMs: the time of the list. list: services, or null while it is not known.
-//     may: { act, whyNot }, whyNot being null, "mode" or "role".
+//     may: { act, whyNot }: act says whether this person may start and stop, and look at what
+//       that would do. whyNot is null, "role" (signed in, but neither owner nor administrator) or
+//       "mode" (let in without a sign-in). That only looks are switched on is mode, not may.
 //   HostOneService, GET /api/host/service?name=: the same without list, and with service (null
 //     with the state "ok": the host defines none with this name), trail and trailCut.
 //     service: { name, revision, engine, model, cards, container, states, operations, deciding,
@@ -448,8 +450,9 @@
   }
 
   const buttonOf = (verb) => ({ verb, label: `${VERBS[verb].verb}…`, tooltip: VERBS[verb].tooltip });
-  // "mode" says that no action is switched on, which leaves the looks.
-  const mayLook = (may) => may?.act === true || may?.whyNot === "mode";
+  // Whoever may not act gets no button, also none that only looks: the server refuses both.
+  // That only looks are switched on is the answer's mode, not a word of may.
+  const mayLook = (may) => may?.act === true;
 
   function buttonsFor(service, { mode, may, pause = null, nowMs = null }) {
     if (!service) return { buttons: [], why: "" };
