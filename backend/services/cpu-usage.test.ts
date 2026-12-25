@@ -78,4 +78,48 @@ describe("createCpuUsageMeter", () => {
     expect(await meter.read()).toBe(10);
     expect(index).toBe(4);
   });
+
+  test("after a restart the next read measures over a short window of its own", async () => {
+    let clock = 0;
+    const samples = [
+      [cpu(100, 900)], // first read
+      [cpu(100, 900)], // after its priming wait
+      [cpu(9_100, 1_900)], // ten hours later, 90 % busy all that time
+      [cpu(9_130, 1_970)], // after the priming wait: 30 busy of 100
+      [cpu(9_180, 2_020)], // +10 s: 50 busy of 100
+    ];
+    let index = 0;
+    const waits: number[] = [];
+    const meter = createCpuUsageMeter({
+      readCpus: () => samples[index++]!,
+      now: () => clock,
+      wait: async (ms) => {
+        waits.push(ms);
+        clock += ms;
+      },
+    });
+    await meter.read();
+    clock += 36_000_000;
+    meter.restart();
+    expect(await meter.read()).toBe(30);
+    expect(waits).toEqual([200, 200]);
+    clock += 10_000;
+    expect(await meter.read()).toBe(50);
+    expect(waits).toHaveLength(2);
+  });
+
+  test("a restart while a read is under way leaves that read whole", async () => {
+    const samples = [[cpu(100, 900)], [cpu(140, 960)]];
+    let index = 0;
+    let goOn = () => {};
+    const meter = createCpuUsageMeter({
+      readCpus: () => samples[index++]!,
+      now: () => 0,
+      wait: () => new Promise<void>((resolve) => (goOn = resolve)),
+    });
+    const reading = meter.read();
+    meter.restart();
+    goOn();
+    expect(await reading).toBe(40);
+  });
 });

@@ -1,12 +1,15 @@
 import { ApiRequest } from "./test-support/api-request";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInvitedUser, setUserDisabled, setUserRole } from "./services/foundation-state";
+import { createInvitedUser, recordTerminalSession, setUserDisabled, setUserRole } from "./services/foundation-state";
+import { createHostHold, hostHold } from "./services/host-hold";
 import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
 import { toldGroups } from "./services/host-monitor-groups";
+import { HOST_READER_STATE_FILE } from "./services/host-monitor-pause";
 import { HOST_READ_KINDS, HOST_READ_SOURCES, createHostReadsLedger } from "./services/host-monitor-reads";
 import { countHostRead, setHostReadsLedger } from "./services/host-read-counter";
 import { createHostMonitorStore } from "./services/host-monitor-store";
@@ -268,6 +271,8 @@ const QUIET_RESULT: HostQuietResult = {
   quietState: "on",
   quietSinceMs: 1_234_567,
   saved: true,
+  refused: null,
+  paused: { ...NOT_PAUSED, switchSinceMs: 1_234_567 },
 };
 const RESUMED: HostQuietResult = {
   requested: false,
@@ -275,6 +280,8 @@ const RESUMED: HostQuietResult = {
   quietState: "off",
   quietSinceMs: null,
   saved: true,
+  refused: null,
+  paused: NOT_PAUSED,
 };
 
 /** A monitor with fixed answers that records what the routes ask of it. */
@@ -472,6 +479,8 @@ beforeEach(() => useFake());
 afterEach(() => {
   setHostMonitorForTests(null);
   setHostReadsLedger(null);
+  // One for the process: no other test may be held.
+  hostHold.set(null);
   delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
 });
 
@@ -568,6 +577,73 @@ describe("what the server reads for its pages, counted", () => {
     }
   });
 
+  test("held, the toolbar has its last figures with their age, and none of its sources is asked", async () => {
+    let clock = 1_000;
+    const hold = createHostHold();
+    const read = served.createToolbarStats({ hold, now: () => clock });
+    const { asked, sources } = toolbar();
+    const ledger = counted();
+    const ask = () => read({ ...sources, restartCpuUsage: () => asked.push("restart") });
+
+    // Nothing was read yet: no figures, and none that is null.
+    hold.set("first-look");
+    expect(await ask()).toStrictEqual({ pausedBy: "first-look", ageMs: null });
+    expect(asked).toEqual([]);
+    expect(ledger.of("toolbar")).toMatchObject({ times: 0, open: 0 });
+
+    hold.set(null);
+    expect(await ask()).toEqual(WHOLE);
+    const count = asked.length;
+    hold.set("host");
+    clock += 252_000;
+    expect(await ask()).toStrictEqual({ ...WHOLE, pausedBy: "host", ageMs: 252_000 });
+    hold.set("unchecked");
+    expect(await ask()).toMatchObject({ pausedBy: "unchecked", ageMs: 252_000 });
+    clock = 0;
+    expect(await ask()).toStrictEqual({ ...WHOLE, pausedBy: "unchecked", ageMs: null });
+    expect(asked).toHaveLength(count);
+    expect(ledger.of("toolbar")).toMatchObject({ times: 1, open: 0 });
+  });
+
+  test("the processor's meter begins anew with the first read after a pause, and only with that one", async () => {
+    const hold = createHostHold();
+    const read = served.createToolbarStats({ hold });
+    const { asked, sources } = toolbar();
+    const ledger = counted();
+    const ask = () => read({ ...sources, restartCpuUsage: () => asked.push("restart") });
+    const once = ["os", "fs", "cpu", "/proc/meminfo", "/"];
+    await ask();
+    expect(asked).toEqual(once);
+    hold.set("host");
+    await ask();
+    hold.set(null);
+    asked.length = 0;
+    await ask();
+    expect(asked).toEqual(["os", "fs", "restart", "cpu", "/proc/meminfo", "/"]);
+    asked.length = 0;
+    await ask();
+    expect(asked).toEqual(once);
+    // Measuring over a short window is no second read.
+    expect(ledger.of("toolbar")).toMatchObject({ times: 3, failures: 0, open: 0 });
+  });
+
+  test("a read of the toolbar that began before the pause goes on to its end and is waited for", async () => {
+    const hold = createHostHold();
+    const read = served.createToolbarStats({ hold });
+    let answer = (_usage: number) => {};
+    const slow = toolbar({ cpuUsage: () => new Promise<number>((resolve) => (answer = resolve)) });
+    const begun = read(slow.sources);
+    while (!slow.asked.includes("cpu")) await Bun.sleep(1);
+    hold.set("host");
+    expect(hold.open()).toEqual(["toolbar"]);
+    expect(await read(slow.sources)).toStrictEqual({ pausedBy: "host", ageMs: null });
+    answer(12.4);
+    expect(await begun).toEqual(WHOLE);
+    expect(slow.asked).toEqual(["os", "fs", "cpu", "/proc/meminfo", "/"]);
+    expect(hold.open()).toEqual([]);
+    expect(await read(slow.sources)).toMatchObject({ ...WHOLE, pausedBy: "host" });
+  });
+
   test("the list of all processes: failed with an error, without a line and when it cannot be started", async () => {
     const program = (text: string, exitCode: number | Promise<number>) => () => ({
       stdout: new Response(text).body!,
@@ -624,6 +700,51 @@ describe("what the server reads for its pages, counted", () => {
 
   test("without the tmux back end there is no own tmux server, no list of operators and no look for their alerts", () => {
     expect(served.hostDeckTermParts()).toEqual({ tmux: false, operators: false, operatorAlerts: false });
+  });
+});
+
+describe("the pause from the host, before the server listens", () => {
+  /** A state folder with what an earlier process left, and the lines that the start wrote. */
+  async function start(mode: HostMonitorMode, isFileSet: boolean, prepare?: (stateFile: string) => Promise<unknown>) {
+    const dir = await mkdtemp(join(workDir, "pause-"));
+    const stateFile = join(dir, HOST_READER_STATE_FILE);
+    await (prepare ?? ((path: string) => writeFile(path, '{ "pausedByFile": true }\n')))(stateFile);
+    const hold = createHostHold();
+    const lines: string[] = [];
+    const take = (line: unknown) => void lines.push(String(line));
+    const spies = [spyOn(console, "log").mockImplementation(take), spyOn(console, "error").mockImplementation(take)];
+    try {
+      served.startHostPause(dir, mode, isFileSet ? join(dir, "quiet") : null, hold);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    return { dir, held: hold.why(), isStateLeft: existsSync(stateFile), lines };
+  }
+
+  test.each(["auto", "synthetic"] as const)("with a pause file reads are held until the first look: %s", async (mode) => {
+    expect(await start(mode, true)).toMatchObject({ held: "first-look", isStateLeft: false, lines: [] });
+  });
+
+  test("without one nothing is held, and what an earlier process left goes too", async () => {
+    expect(await start("auto", false)).toMatchObject({ held: null, isStateLeft: false, lines: [] });
+    expect(await start("off", false)).toMatchObject({ held: null, isStateLeft: false, lines: [] });
+  });
+
+  test("with the monitor off nothing is held, and the log says so once", async () => {
+    expect(await start("off", true)).toMatchObject({
+      held: null,
+      isStateLeft: false,
+      lines: [
+        "[host-monitor] a pause file is set, but the host monitor is off: nobody looks at it, and it pauses nothing.",
+      ],
+    });
+  });
+
+  test("an old state file that cannot be removed is one line in the log, without a path", async () => {
+    // A folder in its place cannot be removed as a file.
+    const { dir, held, isStateLeft, lines } = await start("auto", true, (stateFile) => mkdir(stateFile));
+    expect([held, isStateLeft, lines.length]).toEqual(["first-look", true, 1]);
+    expect(lines[0]).not.toContain(dir);
   });
 });
 
@@ -1624,6 +1745,88 @@ describe("with an owner", () => {
       },
     );
 
+    test.each([
+      ["present", 1_800_000_000_000, "Reading is paused by the host. It goes on when the pause file is gone."],
+      [
+        "unknown",
+        1_800_000_000_000,
+        "Reading is paused, as the pause file could not be checked. It goes on when a check says that the file is not there.",
+      ],
+      [
+        "unknown",
+        null,
+        "Reading has not begun: DeckTerm is looking whether the pause file is there. Try again in a few seconds.",
+      ],
+    ] as const)("a pause by the host is not ended by a request: %s, since %p", async (file, fileSinceMs, error) => {
+      const paused = { switchSinceMs: null, fileSinceMs, file, stillOpen: [] };
+      useFake("synthetic", async () => ({
+        ...{ requested: false, quiet: true, quietState: "on", quietSinceMs: fileSinceMs, saved: true },
+        ...{ refused: "paused_by_host", paused },
+      }));
+      const { status, body, audit } = await postQuiet(JSON.stringify({ quiet: false }));
+      expect(status).toBe(409);
+      expect(body).toEqual({
+        ...{ error, reason: "paused_by_host", quiet: true, quietState: "on", quietSinceMs: fileSinceMs },
+        paused,
+      });
+      expect(audit).toEqual([
+        {
+          actor: "anonymous",
+          action: "host.quiet",
+          decision: "deny",
+          reason: "paused_by_host",
+          resourceType: "host",
+          data: { quiet: false, file },
+        },
+      ]);
+    });
+
+    test("a pause that is asked for while the host pauses is carried out, and its audit row says that the file is there", async () => {
+      const paused = { switchSinceMs: 1_234_567, fileSinceMs: 1_200_000, file: "present" as const, stillOpen: [] };
+      const result: HostQuietResult = { ...QUIET_RESULT, quietSinceMs: 1_200_000, paused };
+      useFake("synthetic", async () => result);
+      const { status, body, audit } = await postQuiet();
+      expect([status, body]).toEqual([200, result]);
+      expect(audit.map((row) => [row.action, row.decision, row.reason, row.data])).toEqual([
+        [
+          ...["host.quiet", "allow", null],
+          { requested: true, saved: true, quiet: true, quietState: "on", file: "present" },
+        ],
+      ]);
+    });
+
+    test("no answer, no audit row and no line of the log says where the pause file is", async () => {
+      // The real monitor with its example; the file and the state folder are this test's own.
+      const dir = await mkdtemp(join(workDir, "paused-"));
+      await writeFile(join(dir, "example-quiet"), "");
+      const lines: string[] = [];
+      const monitor = createHostMonitor({
+        mode: "synthetic",
+        intervalMs: 5_000,
+        stateDir: dir,
+        now: () => SYNTHETIC_CYCLE_MS * 1_000,
+        setTimer: () => 0,
+        clearTimer: () => {},
+        setRepeat: () => 0,
+        clearRepeat: () => {},
+        pauseFile: join(dir, "example-quiet"),
+        hold: createHostHold(),
+        logNote: (line) => lines.push(line),
+      });
+      await monitor.start();
+      setHostMonitorForTests(monitor);
+      try {
+        const refused = await postQuiet(JSON.stringify({ quiet: false }));
+        expect([refused.status, refused.body.reason]).toEqual([409, "paused_by_host"]);
+        const summary = await getSummary();
+        expect(summary.body.paused.file).toBe("present");
+        const told = JSON.stringify([refused, summary, await getReads(), await getEvents(), lines]);
+        for (const part of [dir, "example-quiet"]) expect([part, told.includes(part)]).toEqual([part, false]);
+      } finally {
+        await monitor.stop();
+      }
+    });
+
     test("a request without the page's X-DeckTerm-Request header is refused", async () => {
       // The native Request adds no marker, unlike ApiRequest.
       const { status, body } = await call(
@@ -1717,6 +1920,36 @@ describe("with an owner", () => {
         { requested: true, saved: true, quiet: false, quietState: "off" },
         { requested: false, saved: false, quiet: false, quietState: "off" },
       ]);
+    });
+  });
+
+  describe("the rest of DeckTerm while the host pauses reading", () => {
+    test("the toolbar's route says so", async () => {
+      hostHold.set("host");
+      const { status, body } = await call(new ApiRequest("http://deckterm.test/api/stats"));
+      expect([status, body.pausedBy]).toEqual([200, "host"]);
+      expect(body).toHaveProperty("ageMs");
+    });
+
+    test("the list of terminals is answered, and what git would say of a new folder is not known", async () => {
+      const id = "held-list-session";
+      withDb((db) =>
+        recordTerminalSession(db, { id, actorUserId: "anonymous", cwd: join(workDir, "root"), status: "ended" }),
+      );
+      const ledger = createHostReadsLedger();
+      setHostReadsLedger(ledger);
+      hostHold.set("host");
+      try {
+        const { status, body } = await call(new ApiRequest("http://deckterm.test/api/terminals"));
+        expect(status).toBe(200);
+        const row = body.find((each: { id: string }) => each.id === id);
+        expect(row).toMatchObject({ isWorktree: null, projectRoot: null });
+        for (const kind of ["process-list", "list-git"] as const) {
+          expect(ledger.of(kind)).toMatchObject({ times: 0, open: 0 });
+        }
+      } finally {
+        withDb((db) => db.query("DELETE FROM terminal_sessions WHERE id = ?").run(id));
+      }
     });
   });
 
