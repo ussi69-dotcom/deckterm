@@ -7,6 +7,8 @@
 // - Nothing here identifies hardware beyond a model name: serial numbers and
 //   device ids stay out of the shapes that reach the page.
 
+import type { HostServicesSummary, Reason } from "./host-services-types";
+
 /** One card as a provider read it. */
 export type GpuReading = {
   /** The card's position on the host, from 0. */
@@ -621,7 +623,9 @@ export type HostConcernKind =
   /** A sensor is close to the limit its device names. */
   | "sensor-hot"
   /** All work waited for memory for a good part of the time. */
-  | "memory-pressure";
+  | "memory-pressure"
+  /** A service that the host wants to run has ended or failed, or its model has. */
+  | "service-down";
 
 export type HostConcern = {
   /** Opaque, and the same for as long as the concern is kept. */
@@ -639,6 +643,8 @@ export type HostConcern = {
     array?: string;
     /** The sensor's id and name (HostTemperature). */
     sensor?: { id: string; name: string };
+    /** The service's name, what of it has ended or failed, and the newest reason for that. */
+    service?: { name: string; part: "instance" | "model"; reason: Reason | null };
   };
   /** The first and the last reading by which it held, in seconds since the epoch; null while it holds. */
   beganAtS: number;
@@ -859,7 +865,9 @@ export type HostQuietResult = {
  *   records: what a harness wrote about its runs; server: processor time, memory and load;
  *   flows: what goes to the disks and over the network; volumes: how full the filesystems
  *   are; groups: who uses the server; health: what the system reports about the machine;
- *   pause-file: whether the file is there that pauses the reading.
+ *   pause-file: whether the file is there that pauses the reading; services: what the host's
+ *   helper tells of the services that the host defines; service-actions: a preview or an action
+ *   for one of them, after a press.
  * And what the rest of DeckTerm reads, which is counted with them. The switch ends none of it;
  * a pause by the file holds back toolbar, operators, list-git and, for the lists of a page,
  * process-list:
@@ -880,6 +888,8 @@ export type HostReadKind =
   | "groups"
   | "health"
   | "pause-file"
+  | "services"
+  | "service-actions"
   | "toolbar"
   | "process-list"
   | "self-check"
@@ -902,7 +912,8 @@ export type HostPaused = {
   stillOpen: HostReadKind[];
   /**
    * The cards alone, whatever else is still being read: the process of their reader has ended,
-   * or there is none, and no read of the cards or of what holds them is open. False while the
+   * or there is none, and no read of the cards or of what holds them is open, nor a preview or an
+   * action for a service, for which the host's helper may look at the cards. False while the
    * reader runs, while it is being stopped and when it could not be stopped. quietState is about
    * all that the pause ends, so it can go back to "stopping" while the cards have long stopped.
    */
@@ -922,10 +933,11 @@ export type HostPaused = {
 export type HostRead = {
   kind: HostReadKind;
   /**
-   * Who is asked: the cards' driver, an engine, or the system by its files. "deckterm": it is
-   * no read of the monitor but one of the rest of DeckTerm, whoever is asked.
+   * Who is asked: the cards' driver, an engine, the system by its files, or the host's helper for
+   * services. "deckterm": it is no read of the monitor but one of the rest of DeckTerm, whoever
+   * is asked.
    */
-  of: "driver" | "engine" | "files" | "deckterm";
+  of: "driver" | "engine" | "files" | "helper" | "deckterm";
   /**
    * The first that fits. "off": by a setting, or that part of DeckTerm is not there.
    * "not-there": this server has no such thing. "paused": of the rest of DeckTerm only those
@@ -940,7 +952,7 @@ export type HostRead = {
   failingSinceMs: number | null;
   /** The newest one lacked something. */
   partly: boolean;
-  /** How far apart they are meant to be; null for those without a pace of their own: "processes", and of the rest of DeckTerm all but "self-check". */
+  /** How far apart they are meant to be; null for those without a pace of their own: "processes", "service-actions", and of the rest of DeckTerm all but "self-check". */
   everyMs: number | null;
   /** After this one is given up, or for some kinds one file or one answer of it; null: never. */
   limitMs: number | null;
@@ -986,7 +998,7 @@ export type HostReads = {
    * It looks with no page open too.
    */
   operatorAlerts: boolean;
-  /** All seventeen, in the order of HostReadKind. */
+  /** In the order of HostReadKind: all nineteen, or seventeen where the part "services" is off. */
   reads: HostRead[];
   /** The program that reads the cards; pid and startedAtMs are null while there is none, pid also when its number is not known. Null without cards and with example cards. */
   cardReader: { pid: number | null; startedAtMs: number | null; intervalMs: number; starts: number } | null;
@@ -1011,7 +1023,10 @@ export type HostReadsWindow = {
    * that lacks more counts the time of its samples. With 0 no count is known.
    */
   sampledS: number;
-  /** All seventeen, in the order of HostReadKind. */
+  /**
+   * In the order of HostReadKind: all nineteen. Where the part "services" is off its two are told
+   * only when some of them were counted then.
+   */
   reads: Array<{
     kind: HostReadKind;
     of: HostRead["of"];
@@ -1120,6 +1135,8 @@ export type HostSummary =
        * the moment a pause by the file is asked for, in which nothing new begins or ends.
        */
       watch: HostWatchNow | null;
+      /** How the services that the host defines are doing; absent where that part is off, and on an older server. */
+      services?: HostServicesSummary;
       /** May this caller flip the quiet switch (owner or administrator)? */
       mayQuiet: boolean;
     };

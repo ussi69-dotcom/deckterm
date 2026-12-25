@@ -262,6 +262,56 @@ describe("the host monitor's settings", () => {
     }
   });
 
+  test("DECKTERM_HOST_SERVICES takes off, example, preview or act, is off by default and never follows the monitor", () => {
+    const name = "DECKTERM_HOST_SERVICES";
+    const setting = SETTINGS.find((s) => s.name === name)!;
+    for (const value of ["off", "example", "preview", "act", " act ", ""]) {
+      expect([value, checkSetting(setting, { [name]: value })]).toEqual([value, null]);
+    }
+    for (const value of ["1", "on", "true", "auto", "synthetic", "ACT", "preview,act"]) {
+      expect([value, checkSetting(setting, { [name]: value })]).toEqual([
+        value,
+        expect.stringContaining("which is none of off, example, preview, act."),
+      ]);
+      expect([value, readChoiceSetting({ [name]: value }, name)]).toEqual([value, "off"]);
+    }
+    expect(readChoiceSetting({}, name)).toBe("off");
+    expect(readChoiceSetting({ DECKTERM_HOST_MONITOR: "auto" }, name)).toBe("off");
+    expect(readChoiceSetting({ [name]: " act " }, name)).toBe("act");
+  });
+
+  test("DECKTERM_HOST_SERVICES_SOCKET is the absolute path of one file or nothing, and no refusal shows the value", () => {
+    const name = "DECKTERM_HOST_SERVICES_SOCKET";
+    for (const [value, path] of [
+      [undefined, null],
+      ["", null],
+      ["  ", null],
+      ["/run/example/control.sock", "/run/example/control.sock"],
+      [" /run/example/control.sock ", "/run/example/control.sock"],
+    ] as const) {
+      expect([value, checkSettings({ [name]: value })]).toEqual([value, []]);
+      expect([value, readFileSetting({ [name]: value }, name)]).toEqual([value, path]);
+    }
+    for (const value of [
+      "control.sock", "./control.sock", "~/control.sock", "off", "/", "//run/control.sock", "/run//control.sock",
+      "/run/control.sock/", "/run/./control.sock", "/run/../control.sock",
+    ]) {
+      // Word for word, so the value stands in neither text.
+      expect([value, checkSettings({ [name]: value })]).toEqual([
+        value,
+        [
+          {
+            level: "error",
+            key: name,
+            problem: "DECKTERM_HOST_SERVICES_SOCKET is (value not shown), which is not the absolute path of one file.",
+            fix: 'Write the absolute path of one file, which begins with "/" and has no "." or ".." in it, or remove the line to have no helper for services.',
+          },
+        ],
+      ]);
+      expect([value, readFileSetting({ [name]: value }, name)]).toEqual([value, null]);
+    }
+  });
+
   test("DECKTERM_HOST_MONITOR_INTERVAL_MS is 1000 to 60000, by default 5000", () => {
     const name = "DECKTERM_HOST_MONITOR_INTERVAL_MS";
     for (const value of ["1000", "60000"]) expect(checkSettings({ [name]: value })).toEqual([]);

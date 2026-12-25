@@ -41,6 +41,11 @@
 // without a figure, so that the counts of that time are zeros and not unknown. The switch
 // and the file are two causes with one rule: reading goes on only when both are gone.
 //
+// Where the part "services" is given (design: docs/plans/2026-12-25-host-monitor-services-design.md,
+// host-services.ts), the services that the host defines are asked for with the samples too. The
+// part asks the host's helper itself; here it gets its turn, the count, the cause of a pause and
+// its place in the lists of what a pause ends, and what it was told goes to the watch.
+//
 // Nothing a provider, the store or a host read throws reaches the caller; it
 // is logged, and the figure is missing.
 
@@ -52,6 +57,9 @@ import { GIT_COMMAND_TIMEOUT_MS } from "../telemetry";
 import { cpuUsagePercentBetween, sampleCpuTimes, type CpuTimes } from "./cpu-usage";
 import { HEALTH_CHECK_TIMEOUT_MS, HEALTH_JOURNAL_INTERVAL_MS } from "./health-checks";
 import { HOST_HELD_KINDS, createHostHold, type HostHold } from "./host-hold";
+import type { HostServices, HostServicesCounts, HostServicesPause } from "./host-services";
+import { HELPER_ACTION_LIMIT_MS, HELPER_LIMIT_MS } from "./host-services-contract";
+import type { HostService } from "./host-services-types";
 import { STATFS_WAIT_MS, createFlowReader, createVolumeReader } from "./host-monitor-disks";
 import {
   GROUP_SERIES_PREFIX,
@@ -129,6 +137,7 @@ import {
   syntheticHealth,
   syntheticHost,
   syntheticVolumes,
+  type SyntheticServiceCards,
 } from "./host-monitor-synthetic";
 import { HEALTH_CONCERNS, createHostWatch, type HostWatch } from "./host-monitor-watch";
 import { OPERATOR_TMUX_TIMEOUT_MS } from "./operator-sessions";
@@ -177,17 +186,36 @@ export type HostMonitorGroups = "off" | "auto";
 /** "auto": what the system reports about the machine is read where the monitor is on. */
 export type HostMonitorHealth = "off" | "auto";
 
+/** The part "services": the services that the host defines, and what is asked of its helper. */
+export type HostServicesPart = {
+  /**
+   * Makes the service. The monitor calls it once, so that the service counts in this monitor's
+   * ledger, asks this monitor's pause and goes by its clock.
+   */
+  create(ports: {
+    intervalMs: number;
+    counts: HostServicesCounts;
+    pauseCause: () => HostServicesPause;
+    now: () => number;
+    onList: (told: { atMs: number; list: HostService[] } | null) => void;
+  }): HostServices;
+  /** With example services: the cards that only they hold, for the example cards' provider. */
+  cards?: SyntheticServiceCards;
+};
+
 export type HostMonitor = {
   readonly mode: HostMonitorMode;
   /**
    * With mode "off" this does nothing at all. Where a pause file is set nothing of the machine
-   * is read before the first look at it has answered, and this resolves only then.
+   * is read before the first look at it has answered, and this resolves only then. The part
+   * "services" ends with the stop: a monitor that has it is started once.
    */
   start(): Promise<void>;
   /**
    * Asks the provider to end before anything else, stops the timers and closes
    * the store. Resolves when the provider's end is confirmed, at the latest after
-   * stopWaitMs; until then a stop that fails is tried again.
+   * stopWaitMs; until then a stop that fails is tried again. With the part "services" also
+   * not before what it asks has come back, for which it waits at most 5 seconds of its own.
    */
   stop(): Promise<void>;
   summary(opts: { mayQuiet: boolean }): HostSummary;
@@ -227,6 +255,13 @@ export type HostMonitor = {
    * end is refused, and nothing changes.
    */
   setQuiet(quiet: boolean): Promise<HostQuietResult>;
+  /**
+   * Why nothing may be asked of the host's helper now; null: it may. The file's pause comes before
+   * the switch's, as it ends more, and is told from the turn in which a look saw the file.
+   */
+  pauseCause(): HostServicesPause;
+  /** The part "services", for its routes; null: it is off, or the monitor is. */
+  services(): HostServices | null;
 };
 
 /** Between two tries to stop a provider that refused. */
@@ -256,12 +291,12 @@ const PAUSES_STATE_KEY = "pauses";
 /** The newest pauses that are told with the counts of now. */
 const PAUSES_TOLD = 10;
 type PausedBy = HostPauseSpan["by"];
-/** The reads that the quiet switch ends. */
-const ENDED_BY_SWITCH: readonly HostReadKind[] = ["cards", "card-list", "processes", "engines", "records"];
+/** The reads that the quiet switch ends. For a preview the host's helper may look at the cards. */
+const ENDED_BY_SWITCH: readonly HostReadKind[] = ["cards", "card-list", "processes", "engines", "records", "service-actions"];
 /** Those that a pause by the file ends: all of the monitor but the look at the file itself. */
 export const ENDED_BY_FILE: readonly HostReadKind[] = [
   ...ENDED_BY_SWITCH,
-  ...(["server", "flows", "volumes", "groups", "health"] as const),
+  ...(["server", "flows", "volumes", "groups", "health", "services"] as const),
 ];
 /** What is told as paused: with the file also what the rest of DeckTerm holds back (host-hold.ts). */
 const PAUSED_BY: Readonly<Record<PausedBy, readonly HostReadKind[]>> = {
@@ -270,6 +305,10 @@ const PAUSED_BY: Readonly<Record<PausedBy, readonly HostReadKind[]>> = {
 };
 /** Those that ask the cards, or follow from who holds them: without cards there are none. */
 const NEED_CARDS: readonly HostReadKind[] = ["cards", "card-list", "processes", "engines"];
+/** While one of these is open something may still ask the cards. */
+const MAY_ASK_CARDS: readonly HostReadKind[] = [...NEED_CARDS, "service-actions"];
+/** The two of the part "services". */
+const OF_SERVICES: readonly HostReadKind[] = ["services", "service-actions"];
 /** The pace of the look at the pause file: its own, as the samples can be a minute apart. */
 const PAUSE_FILE_EVERY_MS = 5_000;
 /** Stands for a look of which nothing was learned. */
@@ -288,6 +327,9 @@ const READ_LIMITS_MS: Readonly<Record<HostReadKind, number | null>> = {
   groups: GROUPS_WAIT_MS,
   health: HEALTH_WAIT_MS,
   "pause-file": PAUSE_FILE_WAIT_MS,
+  services: HELPER_LIMIT_MS,
+  // An action; a preview is given up as early as a list.
+  "service-actions": HELPER_ACTION_LIMIT_MS,
   toolbar: null,
   "process-list": null,
   // Each check for itself.
@@ -1082,6 +1124,7 @@ export function createHostMonitor({
   deckTermParts = () => NO_PARTS,
   pauseFile = null,
   hold = createHostHold(),
+  services: servicesPart = null,
   createLook = createPauseFileLook,
   createStateFile = createHostReaderStateFile,
   refOfRun = runRefOf,
@@ -1147,6 +1190,11 @@ export function createHostMonitor({
   pauseFile?: string | null;
   /** Where the rest of DeckTerm asks whether the host holds its reads back. Without one nobody is told. */
   hold?: HostHold;
+  /**
+   * The services that the host defines; left out or null: the part is off, and nothing of it is
+   * there. With it the clock is looked at as soon as the monitor is made.
+   */
+  services?: HostServicesPart | null;
   /** The look at the pause file: one for the whole life of the monitor. */
   createLook?: typeof createPauseFileLook;
   /** The file for the host's script; only with a pause file. */
@@ -1159,7 +1207,9 @@ export function createHostMonitor({
   createStore?: typeof createHostMonitorStore;
 }): HostMonitor {
   function defaultProvider(): GpuProvider | null {
-    if (mode === "synthetic") return createSyntheticGpuProvider({ now, setTimer, clearTimer, ledger });
+    if (mode === "synthetic") {
+      return createSyntheticGpuProvider({ now, setTimer, clearTimer, ledger, services: servicesPart?.cards });
+    }
     // Where engines are not read, nothing is read to find their pages either.
     return mode === "auto" ? createCardReader({ enginePorts: engines === "auto" }) : null;
   }
@@ -1200,6 +1250,8 @@ export function createHostMonitor({
   let hostOfRun: () => HostOwnReading = () => NO_OWN_READING;
   let flowsOfRun: () => HostFlows = () => NO_FLOWS;
   const groupsEveryMs = groupsEverySamples(intervalMs) * intervalMs;
+  /** The lists of the services have the pace of the groups. The part keeps it by itself. */
+  const servicesEveryMs = groupsEveryMs;
   /** The newest read of the groups, as it is told; whether it still counts: currentGroups. */
   let groupsTold: HostGroups | null = null;
   /** Lives as long as one run of the monitor, and so do what it wrote before and the names of its lines. */
@@ -1267,6 +1319,28 @@ export function createHostMonitor({
   const fileHolds = () => look !== null && fileSeen !== "absent";
   /** The one question of every place that reads the cards or what follows from them. */
   const isPaused = () => quietSinceMs !== null || fileHolds();
+
+  function pauseCause(): HostServicesPause {
+    if (!fileHolds()) return quietSinceMs === null ? null : "switch";
+    // The hold is set before anything else of a pause by the file (holdReading, awaitFirstLook).
+    const why = hold.why();
+    if (why === "host") return "file";
+    return why === "unchecked" ? "unchecked" : "first-look";
+  }
+
+  /** The part "services", one for the whole life of the monitor. */
+  const services =
+    mode === "off" || servicesPart === null
+      ? null
+      : servicesPart.create({
+          intervalMs,
+          counts: ledger,
+          pauseCause,
+          now,
+          onList: (told) => tellWatch((each) => each.takeServices(told)),
+        });
+  /** Is this kind told? Without the part "services" the answers are as they were before there was one. */
+  const isTold = (kind: HostReadKind) => services !== null || !OF_SERVICES.includes(kind);
 
   /** Runs one step whose failure is logged and otherwise has no effect. */
   function attempt<T>(what: string, step: () => T): T | undefined {
@@ -1367,6 +1441,8 @@ export function createHostMonitor({
     if (health === "auto" && sample % healthEverySamples(intervalMs) === 0) sampleHealth(atMs);
     // Unlike the figures above, these belong to the runs on the cards: the switch stops them too.
     if (recordsReader && !isPaused() && sample % recordsEverySamples(intervalMs) === 0) void askRecords(recordsReader);
+    // It asks no card for this, so it goes on under the switch, and it keeps its own pace.
+    services?.sample(atMs);
   }
 
   async function askRecords(reader: RunRecordsReader): Promise<void> {
@@ -1519,6 +1595,7 @@ export function createHostMonitor({
     dropVolumes();
     dropGroups();
     dropHealth();
+    services?.drop();
   }
 
   function prune(): void {
@@ -1754,7 +1831,7 @@ export function createHostMonitor({
 
   function currentPaused(): HostPaused {
     const file = look === null ? "none" : fileSeen;
-    const cardsStopped = phase === "idle" && NEED_CARDS.every((kind) => ledger.of(kind).open === 0);
+    const cardsStopped = phase === "idle" && MAY_ASK_CARDS.every((kind) => ledger.of(kind).open === 0);
     const atMs = now();
     const [fileEndedMs, switchEndedMs] = [pauses.lastEndMs("file", atMs), pauses.lastEndMs("switch", atMs)];
     return { switchSinceMs: quietSinceMs, fileSinceMs, file, stillOpen: stillOpen(), cardsStopped, fileEndedMs, switchEndedMs };
@@ -2012,6 +2089,7 @@ export function createHostMonitor({
     if (kind === "records") return !readsRecords;
     if (kind === "groups") return groups === "off";
     if (kind === "health") return health === "off";
+    if (OF_SERVICES.includes(kind)) return services === null;
     return kind === "pause-file" && look === null;
   }
 
@@ -2028,6 +2106,10 @@ export function createHostMonitor({
     groups: groupsEveryMs,
     health: healthEveryMs,
     "pause-file": PAUSE_FILE_EVERY_MS,
+    // In rest; with every sample while something is being done with a service.
+    services: servicesEveryMs,
+    // Only when somebody presses.
+    "service-actions": null,
     // Made for pages, events and timers of other parts, so without a pace that could be told.
     toolbar: null,
     "process-list": null,
@@ -2171,13 +2253,14 @@ export function createHostMonitor({
     const remembered = cards.map(({ index }) => index);
     watch =
       attempt("the record of events could not be read", () =>
-        createHostWatch({ store: opened, intervalMs, holdersEveryMs, healthEveryMs, cards: remembered, now }),
+        createHostWatch({ store: opened, intervalMs, holdersEveryMs, healthEveryMs, servicesEveryMs, cards: remembered, now }),
       ) ?? null;
     // What is not read in this run would hold for ever.
     const unread: HostConcernKind[] = [];
     if (!provider) unread.push("card-hot", "card-gone", "card-unheld", "reader-silent");
     if (!readsEngines && provider?.id !== "synthetic") unread.push("engine-waiting");
     if (health === "off") unread.push(...HEALTH_CONCERNS);
+    if (services === null) unread.push("service-down");
     tellWatch((each) => each.drop(now(), unread));
   }
 
@@ -2287,12 +2370,16 @@ export function createHostMonitor({
       runsRecord = null;
       attempt("the last of the events was not saved", () => watch?.flush());
       watch = null;
+      // It begins to wait now, beside the services: together they take no longer than the longer one.
+      const ended = untilEnded();
+      // What the host's helper is still asked counts here too, so its end comes before the last counts.
+      if (services) await services.stop();
       // The reads that ended since the last sample.
       recordWithCounts(now(), {});
       const closing = store;
       store = null;
       attempt("the history file was not closed", () => closing?.close());
-      await untilEnded();
+      await ended;
     },
 
     summary({ mayQuiet }) {
@@ -2320,6 +2407,7 @@ export function createHostMonitor({
         holders: currentHolders(),
         engines: currentEngines(),
         watch: watch?.now() ?? null,
+        ...(services && { services: services.summary(now()) }),
         mayQuiet,
       };
     },
@@ -2444,7 +2532,7 @@ export function createHostMonitor({
         quietState: quietState(),
         paused: currentPaused(),
         operatorAlerts: parts.operatorAlerts,
-        reads: HOST_READ_KINDS.map((kind) => currentRead(kind, parts)),
+        reads: HOST_READ_KINDS.filter(isTold).map((kind) => currentRead(kind, parts)),
         // The example has no such program: nothing would ever have a number.
         cardReader: provider && provider.id !== "synthetic" ? { pid, startedAtMs, intervalMs, starts } : null,
         pauses: pauses.newest(PAUSES_TOLD, atMs),
@@ -2460,7 +2548,9 @@ export function createHostMonitor({
         const pausesToS = Math.min(toS, Math.floor(atMs / 1000));
         const { pauses: touching, cut } = pauses.touching(fromS * 1000, pausesToS * 1000, atMs);
         const counts = countsOfWindow(sums, counted.sampledS > 0, othersCounted);
-        return { ...counted, ...counts, pauses: touching, pausesToS, pausesCut: cut };
+        // What was counted while the part was on is told also after it was switched off.
+        const reads = counts.reads.filter(({ kind, times }) => isTold(kind) || (times ?? 0) > 0);
+        return { ...counted, ...counts, reads, pauses: touching, pausesToS, pausesCut: cut };
       };
       return attempt("the counts of the reads could not be read", look) ?? null;
     },
@@ -2508,5 +2598,8 @@ export function createHostMonitor({
         paused: currentPaused(),
       };
     },
+
+    pauseCause,
+    services: () => services,
   };
 }

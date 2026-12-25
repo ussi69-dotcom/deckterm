@@ -32,14 +32,17 @@ function setup() {
   return { at, ledger, pass, rowsOf };
 }
 
-test("seventeen kinds, in one order, the six of the rest of DeckTerm last, and a fixed list of 37 series for them", () => {
+test("nineteen kinds, in one order, the six of the rest of DeckTerm last, and a fixed list of 41 series for them", () => {
   expect(HOST_READ_KINDS).toEqual([
     "cards", "card-list", "processes", "engines", "records", "server", "flows", "volumes", "groups", "health", "pause-file",
+    "services", "service-actions",
     "toolbar", "process-list", "self-check", "own-tmux", "operators", "list-git",
   ]);
-  expect(HOST_READ_KINDS.filter((kind) => HOST_READ_SOURCES[kind] === "deckterm")).toEqual(HOST_READ_KINDS.slice(11));
-  expect(HOST_READ_SERIES.size).toBe(37);
-  for (const key of ["reads.cards", "reads.card-list.failed", "reads.processes.files", "reads.cards.starts", "reads.pause-file", "reads.list-git", "reads.own-tmux.failed", "reads.deckterm"]) {
+  expect(HOST_READ_KINDS.filter((kind) => HOST_READ_SOURCES[kind] === "deckterm")).toEqual(HOST_READ_KINDS.slice(13));
+  // Only these two are asked of the host's helper.
+  expect(HOST_READ_KINDS.filter((kind) => HOST_READ_SOURCES[kind] === "helper")).toEqual(["services", "service-actions"]);
+  expect(HOST_READ_SERIES.size).toBe(41);
+  for (const key of ["reads.cards", "reads.card-list.failed", "reads.processes.files", "reads.cards.starts", "reads.pause-file", "reads.services", "reads.services.failed", "reads.service-actions", "reads.service-actions.failed", "reads.list-git", "reads.own-tmux.failed", "reads.deckterm"]) {
     expect([key, HOST_READ_SERIES.has(key)]).toEqual([key, true]);
   }
 });
@@ -383,11 +386,11 @@ describe("the counts of a window", () => {
     expect(by.toolbar).toEqual({ of: "deckterm", times: 0, failures: 0, totalMs: 0, longestMs: 0, files: null });
   });
 
-  test("where only the rest of DeckTerm was not counted, its six kinds are not known and the eleven are as before", () => {
-    const [all, eleven] = [of(true), of(true, false)];
-    expect(eleven.readerStarts).toBe(2);
-    expect(eleven.reads.slice(0, 11)).toEqual(all.reads.slice(0, 11));
-    for (const { kind, of: source, ...figures } of eleven.reads.slice(11)) {
+  test("where only the rest of DeckTerm was not counted, its six kinds are not known and the thirteen are as before", () => {
+    const [all, thirteen] = [of(true), of(true, false)];
+    expect(thirteen.readerStarts).toBe(2);
+    expect(thirteen.reads.slice(0, 13)).toEqual(all.reads.slice(0, 13));
+    for (const { kind, of: source, ...figures } of thirteen.reads.slice(13)) {
       expect([kind, source, Object.values(figures)]).toEqual([kind, "deckterm", [null, null, null, null, null]]);
     }
   });

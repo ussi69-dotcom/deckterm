@@ -25,6 +25,8 @@ export const HOST_READ_SOURCES: Readonly<Record<HostReadKind, HostRead["of"]>> =
   groups: "files",
   health: "files",
   "pause-file": "files",
+  services: "helper",
+  "service-actions": "helper",
   toolbar: "deckterm",
   "process-list": "deckterm",
   "self-check": "deckterm",
