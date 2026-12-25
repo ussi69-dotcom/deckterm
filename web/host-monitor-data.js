@@ -64,6 +64,13 @@
     return typeof require !== "undefined" ? require("./host-monitor-format") : null;
   }
 
+  // The rules of a pause by the host's file, which the toolbar shares: whether it holds, its
+  // clauses inside a sentence, and what stands in the place of a figure of the server.
+  // summary: the newest one, or null.
+  const hostPauses = (summary) => resolveFormat().hostPauses(summary);
+  const heldWords = (summary) => resolveFormat().heldWords(summary);
+  const heldFigure = (summary, name) => resolveFormat().heldFigure(summary, name);
+
   // Number(null) is 0, so a missing figure must not go through Number().
   function known(value) {
     return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -673,8 +680,12 @@
   const isCardPanel = (panel) => panel.series.startsWith("gpus.");
   const panelForSeries = (series) => [...PANELS, ENGINE_PANEL, ...EXTRA_AND_HEALTH, ...Object.values(GROUP_PANELS)].find((panel) => panel.series === series) ?? null;
 
+  // While the pause file holds nobody reads the server, and its panels say that. The cards'
+  // keep what was read last, as in a pause by the switch.
   function valueNow(panel, summary, mode) {
     if (!summary) return NOT_REPORTED;
+    const held = isServerPanel(panel) ? heldFigure(summary, panel.title) : null;
+    if (held !== null) return held.text;
     if (panel.now) return panel.now(summary);
     if (typeof mode === "number") return `GPU ${mode} · ${panel.one(cardOf(summary, mode))}`;
     const several = cardsOf(summary).length > 1;
@@ -824,11 +835,16 @@
   // lowest and highest value of that step where it covers several samples.
   // summary, runs: for the names of the engines. volumes: the filesystems the
   // keys are of; detail: what more there is to say of one now.
+  // While the summary's pause file holds there is no newest value of a figure of the
+  // machine: in a long range the last steps are hours, and the last figure in them would
+  // read as if it were of now. Only the counts of reads go on.
   function legendFor(panel, { keys, history, index = null, summary = null, runs = null, volumes = [] }) {
     const format = panel.pastFormat ?? panel.format;
+    const held = index === null && hostPauses(summary);
     return linesOf(panel, { keys, history, summary, runs, volumes }).map(({ key, card, label, style, title = "", sample = "" }) => {
-      const now = index === null ? panel.lineNow?.(summary, key) : null;
-      const row = index ?? newestIndex(history, key);
+      const unread = held && !key.startsWith("reads.");
+      const now = index === null && !unread ? panel.lineNow?.(summary, key) : null;
+      const row = index ?? (unread ? null : newestIndex(history, key));
       const line = lineOf(history, key);
       const low = format(row === null ? null : line?.min?.[row]);
       const high = format(row === null ? null : line?.max?.[row]);
@@ -908,6 +924,7 @@
   // Of a pause that holds. A server from before a pause by the host sends no cause.
   function pausedText({ paused }, nowMs) {
     const cause = pauseCause(paused);
+    if (cause === "first-look") return "Looking for the pause file";
     if (cause === "unchecked") return "Paused: the pause file could not be checked";
     if (cause === "both") return "Paused by the host and on this page";
     if (cause !== "host") return "GPU sampling paused";
@@ -925,7 +942,8 @@
       const text = unanswered ? "The server does not answer. Trying again." : "Loading";
       return { kind: "loading", text, demo: false };
     }
-    if (summary.provider === "none" && !unanswered) {
+    // Without cards too the host's pause is what counts: the server is not read either.
+    if (summary.provider === "none" && !unanswered && !hostPauses(summary)) {
       return { kind: "none", text: "No cards found on this server", demo: false };
     }
     // The toolbar shows nothing without cards; here the state still counts.
@@ -941,7 +959,7 @@
     );
     const line = (kind, text) => ({ kind, text, demo: synthetic });
     if (state === "paused") return line("paused", pausedText(summary, nowMs));
-    if (state === "pausing") return line("pausing", "Pausing GPU sampling");
+    if (state === "pausing") return line("pausing", summary.paused?.file === "present" ? "Pausing for the host" : "Pausing GPU sampling");
     if (state === "failed") {
       return line("cannot-stop", "Cannot stop the reader: it may still be reading the cards");
     }
@@ -1038,7 +1056,7 @@
   // so a list without it does not make it free. memoryUsedBytes, utilPercent:
   // what the card itself reports, or null. The list is read less often than
   // these figures, so a card they show in use is not called free either. unheld:
-  // whether the server says that this contradiction has lasted (unheldState); powerW: for
+  // what the server says of this contradiction, once it has lasted (unheldState); powerW: for
   // its title.
   function holderLine(holders, index, { unheld = null, powerW = null, ...own } = {}) {
     if (holders === undefined) return null;
@@ -1052,14 +1070,15 @@
     }
     const line = ordinaryLine(holders, index, own);
     if (unheld === null) return line;
+    const again = unheld === "past" ? "" : "being checked again";
     return {
       text: `${WARNING_SIGN} ${line.text}`,
-      title: [line.title.replace(/\.$/, ""), `This card ${UNHELD_BEFORE}; being checked again.`].filter(Boolean).join(". "),
-      spoken: `${line.spoken}, ${UNHELD_BEFORE}, being checked again`,
+      title: [line.title.replace(/\.$/, ""), `This card ${[UNHELD_BEFORE, again].filter(Boolean).join("; ")}.`].filter(Boolean).join(". "),
+      spoken: [line.spoken, UNHELD_BEFORE, again].filter(Boolean).join(", "),
     };
   }
 
-  // What was found last of a card that is being checked again.
+  // What was found last of a card that is being checked again, or that nobody reads now.
   const UNHELD_BEFORE = "read busy with no process listed on it";
   // As a character of the text, not as a picture.
   const WARNING_SIGN = "\u26A0\uFE0E";
@@ -2715,11 +2734,13 @@
 
   // Whether the server says of this card that it reads busy while no process is listed on
   // it: "now" while what is read bears that out, "checked" while it does not, which is
-  // before the concern ends and while the lists fail; null when it does not say so.
+  // before the concern ends and while the lists fail, "past" while the pause file holds and
+  // nothing is checked; null when it does not say so.
   function unheldState(summary, index, { missedPolls = 0 } = {}) {
     if (missedPolls >= STALE_AFTER_MISSES) return null;
     const holds = (summary?.watch?.concerns ?? []).some(({ kind, subject }) => kind === "card-unheld" && subject.card === index);
     if (!holds) return null;
+    if (hostPauses(summary)) return "past";
     return readsUnheld(summary, index, { missedPolls }) ? "now" : "checked";
   }
 
@@ -2889,8 +2910,12 @@
     },
   };
 
+  // While the pause file holds one without an end is told in the words of the past, which
+  // claim nothing of now: those of the present take the last figures as if they were.
   function concernText(concern, summary = null, { missedPolls = 0 } = {}) {
     const texts = CONCERN_TEXTS[concern.kind];
+    const held = known(concern.endedAtS) === null ? heldWords(summary) : null;
+    if (held !== null) return `${texts ? texts.past(concern) : "Something else needed a look"} · not read ${held.during}`;
     // A kind that only a newer server knows.
     if (!texts) return "Something else needs a look";
     return known(concern.endedAtS) === null ? texts.now(concern, summary, { missedPolls }) : texts.past(concern);
@@ -2898,17 +2923,20 @@
 
   // The line on top and one sentence per concern, with the part it leads to where
   // there is one; null when the server does not
-  // say, or has not answered for a while. The times are the server's own.
+  // say, or has not answered for a while, and when the pause file holds and nothing was open
+  // before. The times are the server's own; in such a pause a length would stand still.
   function watchLine(summary, { missedPolls = 0 } = {}) {
     const format = resolveFormat();
     const count = format.lookCount(summary, { missedPolls: missedPolls >= STALE_AFTER_MISSES ? missedPolls : 0 });
     if (count === null) return null;
     const { atMs, concerns } = summary.watch;
+    const held = hostPauses(summary);
     return {
-      text: format.lookText(count),
+      text: format.lookText(count, summary),
       items: concerns.map((concern) => {
         const panel = CONCERN_TEXTS[concern.kind]?.panel;
-        const text = `${concernText(concern, summary, { missedPolls })} · for ${heldText(atMs / 1000 - concern.beganAtS)}`;
+        const what = concernText(concern, summary, { missedPolls });
+        const text = held ? what : `${what} · for ${heldText(atMs / 1000 - concern.beganAtS)}`;
         return { id: concern.id, text, ...(panel && { panel }) };
       }),
     };
@@ -2925,15 +2953,17 @@
   }
 
   // The range's concerns and happenings, the newest first; of one second in the
-  // order of the answer. held: how long it held. detail: what a run used.
+  // order of the answer. held: how long it held, or that it still does, or that nobody reads
+  // now whether it does. detail: what a run used.
   function eventRows(answer, { rangeS, summary = null, missedPolls = 0 }) {
     if (!answer) return [];
     const range = { toS: answer.toS, rangeS };
+    const still = hostPauses(summary) ? "not read now" : "still";
     const concerns = answer.concerns.map((concern) => {
       const { id, beganAtS, endedAtS, endedUnseen } = concern;
       const length = endedUnseen ? "ended unseen" : heldText(endedAtS - beganAtS);
       const holds = known(endedAtS) === null;
-      return { key: id, atS: beganAtS, what: concernText(concern, summary, { missedPolls }), held: holds ? "still" : length, detail: "" };
+      return { key: id, atS: beganAtS, what: concernText(concern, summary, { missedPolls }), held: holds ? still : length, detail: "" };
     });
     const happenings = answer.happenings.map((happening) => {
       const { id, atS, kind, run } = happening;
@@ -3045,11 +3075,14 @@
     groupRows,
     groupsSentence,
     healthFacts,
+    heldFigure,
+    heldWords,
     holderLine,
     holderName,
     holderRows,
     holderText,
     holderUsage,
+    hostPauses,
     inCapital,
     isCardPanel,
     isServerPanel,

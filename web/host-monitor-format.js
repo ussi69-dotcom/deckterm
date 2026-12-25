@@ -196,13 +196,41 @@
 
   // Why the reads are paused, from the summary's field "paused": "switch" (on this page),
   // "host" (by the pause file), "both", or "unchecked": the pause file could not be looked
-  // at, which counts as a pause whatever the switch says. null: no cause is told, as by a
-  // server from before that field.
+  // at, which counts as a pause whatever the switch says. "first-look": the server has only
+  // started and nobody has looked for the file yet, before which nothing is read. null: no
+  // cause is told, as by a server from before that field.
   function pauseCause(paused) {
     const bySwitch = known(paused?.switchSinceMs) !== null;
-    if (paused?.file === "unknown") return "unchecked";
+    if (paused?.file === "unknown") return known(paused.fileSinceMs) === null ? "first-look" : "unchecked";
     if (paused?.file === "present") return bySwitch ? "both" : "host";
     return bySwitch ? "switch" : null;
+  }
+
+  // Whether the pause file holds the reading: it is there, or could not be looked at, or was
+  // not yet. Then the server's own figures are not read either, which the switch leaves on.
+  // They are gone from the moment the pause is asked for, so this does not wait for
+  // quietState. summary: HostSummary, or HostReads, which has the same field.
+  const hostPauses = (summary) => summary?.paused?.file === "present" || summary?.paused?.file === "unknown";
+
+  // The clauses of such a pause for sentences about what is not read in it, or null without
+  // one: { during, began }. That the host pauses is said only where the file was seen.
+  function heldWords(summary) {
+    if (!hostPauses(summary)) return null;
+    if (summary.paused.file === "present") return { during: "while the host pauses", began: "when the host paused" };
+    return { during: "until the pause file can be checked", began: "when reading paused" };
+  }
+
+  // What stands in the place of a figure of the server in such a pause, or null without one:
+  // { text, title }, text for a narrow place and title for the tooltip and the spoken name.
+  // name: of the figure, as "Server CPU". "n/a" would say that the server does not report it.
+  function heldFigure(summary, name) {
+    const held = heldWords(summary);
+    if (held === null) return null;
+    if (pauseCause(summary.paused) === "first-look") {
+      return { text: "Not read yet", title: `${name}, not read yet: DeckTerm is looking whether the pause file is there` };
+    }
+    const text = summary.paused.file === "present" ? "Paused by the host" : "Paused";
+    return { text, title: `${name}, not read ${held.during}` };
   }
 
   const PAUSED_NOTE = "Paused: nothing reads the cards";
@@ -210,6 +238,7 @@
     host: "Paused by the host: nothing reads the cards",
     both: "Paused by the host and on this page: nothing reads the cards",
     unchecked: "Paused: the pause file could not be checked. Nothing reads the cards",
+    "first-look": "Reading has not begun: DeckTerm is looking whether the pause file is there",
   };
 
   // Asked for only when it is needed: that file needs this one through the data's.
@@ -307,13 +336,21 @@
   }
 
   // How many things the server says need a look; null when that is not known: an
-  // older server, one without a sample yet, or a page that got no answer for long.
+  // older server, one without a sample yet, or a page that got no answer for long. While the
+  // pause file holds nobody looks, so that there is none is not known either.
   function lookCount(summary, { missedPolls = 0 } = {}) {
-    return missedPolls === 0 && Array.isArray(summary?.watch?.concerns) ? summary.watch.concerns.length : null;
+    if (missedPolls !== 0 || !Array.isArray(summary?.watch?.concerns)) return null;
+    const count = summary.watch.concerns.length;
+    return count === 0 && hostPauses(summary) ? null : count;
   }
 
-  const lookText = (count) =>
-    count === 0 ? "Nothing needs a look" : `${count} ${count === 1 ? "thing needs" : "things need"} a look`;
+  // summary: for whether the pause file holds; then the words are those of the past, and none
+  // for a count of 0.
+  function lookText(count, summary = null) {
+    const held = heldWords(summary);
+    if (held !== null) return count === 0 ? "" : `${count} ${count === 1 ? "thing" : "things"} needed a look ${held.began}`;
+    return count === 0 ? "Nothing needs a look" : `${count} ${count === 1 ? "thing needs" : "things need"} a look`;
+  }
 
   const EXAMPLE_NOTE = "These figures are example data, not real cards.";
 
@@ -329,7 +366,9 @@
     return parts.join(" ");
   }
 
-  const HostMonitorFormat = { describeHostSummary, figureTooltip, lookCount, lookText, pauseCause, EXAMPLE_NOTE };
+  const HostMonitorFormat = {
+    describeHostSummary, figureTooltip, heldFigure, heldWords, hostPauses, lookCount, lookText, pauseCause, EXAMPLE_NOTE,
+  };
 
   if (typeof window !== "undefined") {
     window.HostMonitorFormat = HostMonitorFormat;
