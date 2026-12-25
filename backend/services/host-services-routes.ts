@@ -3,7 +3,7 @@
 // in who asks, the service and the audit trail.
 //
 // They are the gate: the page's buttons are a courtesy. In this order: is there such a part, who
-// asks, is the request of the right form, may this person act. Everything after that is decided by
+// asks, may this person act, is the request of the right form. Everything after that is decided by
 // the service (host-services.ts), whose status and body are handed on. The two GET routes answer
 // from memory and cause nothing on the host.
 
@@ -90,6 +90,8 @@ export function registerHostServicesRoutes(app: Hono, deps: HostServicesRouteDep
         reason,
         data,
       });
+      // It went past the service, which keeps the rows that it read.
+      deps.services()?.forgetTrails();
     } catch {
       logFailure("a refusal could not be recorded");
     }
@@ -136,8 +138,8 @@ export function registerHostServicesRoutes(app: Hono, deps: HostServicesRouteDep
       recordRefusal("host.service.preview", name, person.auditActorId, body.reason, {});
       return answer(status, body);
     };
-    if (fields === null || !hasOnly(fields, ["name"]) || !isServiceName(name)) return refuse(400, INVALID_NAME);
     if (!person.mayAct) return refuse(403, MAY_NOT_ACT);
+    if (fields === null || !hasOnly(fields, ["name"]) || !isServiceName(name)) return refuse(400, INVALID_NAME);
     const reply = await services.preview(name, person);
     return answer(reply.status, reply.body);
   });
@@ -166,12 +168,17 @@ export function registerHostServicesRoutes(app: Hono, deps: HostServicesRouteDep
       }
       return answer(status, body);
     };
+    if (!person.mayAct) {
+      // A refusal of the right always has a row. Without a verb it is that of a look: the right is
+      // the same one for both, and every action begins with a look.
+      if (asked === null) recordRefusal("host.service.preview", name, person.auditActorId, MAY_NOT_ACT.reason, {});
+      return refuse(403, MAY_NOT_ACT);
+    }
     if (fields === null || !hasOnly(fields, ["name", "verb", "preview"]) || !isServiceName(name)) {
       return refuse(400, INVALID_NAME);
     }
     if (asked === null) return refuse(400, INVALID_VERB);
     if (!isPreviewId(preview)) return refuse(400, INVALID_PREVIEW);
-    if (!person.mayAct) return refuse(403, MAY_NOT_ACT);
     const reply = await services.act(name, asked, preview, person);
     return answer(reply.status, reply.body);
   });

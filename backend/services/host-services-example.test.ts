@@ -373,7 +373,7 @@ describe("the example services by the clock", () => {
       for (const { grounds } of [off.start, on.stop, on.restart]) {
         expect(groundOf(grounds, "cards-note")).toMatchObject(
           isOn
-            ? { met: false, cards: [0, 1, 2, 3], text: "the example's measurement is over at " + (minute === 23 ? "08:36" : "08:16") }
+            ? { met: false, cards: [0, 1, 2, 3], text: "the example's measurement is over at " + (minute === 23 ? "08:36 UTC" : "08:16 UTC") }
             : { met: true, cards: [], text: null },
         );
       }
@@ -483,7 +483,7 @@ describe("the grounds", () => {
         h.pass(MINUTE);
       }
     }
-    expect([...texts].sort()).toEqual(["no exclusive mark exists yet", "the example's measurement is over at 08:16"]);
+    expect([...texts].sort()).toEqual(["no exclusive mark exists yet", "the example's measurement is over at 08:16 UTC"]);
   });
 });
 
