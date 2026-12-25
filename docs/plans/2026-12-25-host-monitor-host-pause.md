@@ -177,10 +177,16 @@ What was run, and all of it passed:
 - Through `tests/unit-gate.sh`, every unit test file of the monitor, the operator sessions, the telemetry, the settings
   check, the processor meter and the page's monitor files.
 - The cases added with the repairs of the second review, both times also against a copy of the code from before
-  those repairs: they failed there, as they should, and they pass on the repaired code.
+  those repairs: they failed there, as they should, and they pass on the repaired code. Of the first repairs two test
+  files of the page did not load on the older code at all, as they ask it for functions that the repairs added, so their
+  new cases were not seen to fail one by one; those of the second repairs were.
 - The browser sets: the Monitor's view (`tests/host-monitor-view.spec.ts`, 131 cases), the toolbar strip
   (`host-monitor-strip`), `operators-panel`, `agents-panel`, `frontend-assets`, and `terminal-basics` with the tmux back
   end.
+- The whole browser suite once, on a private instance with the tmux back end. Three of its cases do not pass on such an
+  instance, and did not before this change either: one wants a folder that only the development host has
+  (`e2e-guard`), one refuses the instance's port by its own rule (`file-data-loss`), and one expects the search results
+  in another order than this machine gives them (`ide-search`). One case of `agents-panel` passed at its second try.
 
 **By hand**, on a private instance with the example cards and a pause file in a folder of its own (the file made and
 removed, with the state file, the refused resume and the toolbar's answer, once more on the code after the last repairs):
