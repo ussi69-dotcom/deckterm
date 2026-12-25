@@ -1125,7 +1125,9 @@
           hold();
           return;
         }
-        if (view[field] === null || now() - view[field].askedAtMs >= SERVICES_EVERY_MS - TIMER_SLACK_MS) void send();
+        const sinceMs = view[field] === null ? Infinity : now() - view[field].askedAtMs;
+        // Less than nothing: the computer's clock was set back.
+        if (sinceMs < 0 || sinceMs >= SERVICES_EVERY_MS - TIMER_SLACK_MS) void send();
       }
 
       // In place of one that is on its way: that one is from before what happened.

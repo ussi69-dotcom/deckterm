@@ -8777,6 +8777,17 @@ describe("the services that the host defines", () => {
       expect([page.state.askedServices, page.state.askedService.length]).toEqual([2, 2]);
     });
 
+    test("the computer's clock is set back an hour: it goes on being asked", async () => {
+      const page = await onDetail();
+      const hourMs = 3_600_000;
+      page.state.nowMs -= hourMs;
+      // What was set by a length of time ends after that length all the same.
+      for (const timer of page.state.timers.values()) timer.atMs -= hourMs;
+      await page.advance(15_000);
+      await settled();
+      expect(page.state.askedService).toEqual([NAME, NAME]);
+    });
+
     test("an older server is asked nothing: the tab is as before, and the address of a service leads to it", async () => {
       const page = telling({ summaries: [reply(200, answer({ holders: { atMs: START_MS, list: [] } }))] });
       await open(page, { place: { ...PLACE, rangeS: 900, mode: "cards" } });
