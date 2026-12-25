@@ -86,24 +86,39 @@
     };
   }
 
-  // known: false when nobody says what needs a look, which is not nothing.
-  function lookNow(line) {
-    const items = (line?.items ?? []).map(({ id, text, panel = null }) => ({ id, text, panel }));
-    return { known: line !== null, items: items.slice(0, MOST_CONCERNS), more: Math.max(0, items.length - MOST_CONCERNS) };
-  }
-
   // Did the page get no answer for a while? Only that is asked of a summary without cards.
   const unanswered = (missedPolls) => data.stateLine({ enabled: true, provider: "none" }, { missedPolls }).kind !== "none";
 
+  // The clauses of a pause by the pause file, or null without one. Without an answer for a
+  // while nobody knows whether it still holds.
+  const heldNow = (summary, { missedPolls }) => (unanswered(missedPolls) ? null : data.heldWords(summary));
+
+  // known: false when nobody says what needs a look, which is not nothing; why: the reason,
+  // where the pause file is one.
+  function lookNow(line, held) {
+    const items = (line?.items ?? []).map(({ id, text, panel = null }) => ({ id, text, panel }));
+    return {
+      known: line !== null,
+      items: items.slice(0, MOST_CONCERNS),
+      more: Math.max(0, items.length - MOST_CONCERNS),
+      ...(line === null && held !== null && { why: `Not read ${held.during}` }),
+    };
+  }
+
   // One sentence. What needs a look on the Server tab comes first: a full disk is told
   // also where the server's health is not read. Healthy is said only when both are known.
+  // While the pause file holds nothing of the server is read, and what was open is told as past.
   // Without the field the server does not tell its health at all; null is one that is
   // switched off or could not be read, and the page cannot tell which.
-  function serverNow(summary, line, { missedPolls }) {
+  function serverNow(summary, line, held, { missedPolls }) {
     const count = (line?.items ?? []).filter(({ panel }) => tabOf(panel) === "server").length;
+    if (count > 0 && held !== null) {
+      return { state: "look", text: `${count === 1 ? "1 thing" : `${count} things`} on the server needed a look ${held.began}` };
+    }
     if (count > 0) {
       return { state: "look", text: count === 1 ? "1 thing on the server needs a look" : `${count} things on the server need a look` };
     }
+    if (held !== null) return { state: "unread", text: `The server is not read ${held.during}` };
     if (summary && summary.health === undefined) return { state: "unread", text: "The server's health is not read here" };
     if (summary && summary.health === null && !unanswered(missedPolls)) return { state: "unread", text: "The server's health is not known" };
     if (!line) return { state: "unread", text: "The server's health is not known now" };
@@ -115,11 +130,12 @@
   // part needs the page's own clock: all times are the server's. lost: see cardRows.
   function overview(summary, runs, { missedPolls = 0, rangeS, lost = [] } = {}) {
     const line = data.watchLine(summary, { missedPolls });
+    const held = heldNow(summary, { missedPolls });
     return {
       cards: cardRows(summary, { missedPolls, lost }),
       running: runningNow(summary, runs, { missedPolls, rangeS }),
-      look: lookNow(line),
-      server: serverNow(summary, line, { missedPolls }),
+      look: lookNow(line, held),
+      server: serverNow(summary, line, held, { missedPolls }),
     };
   }
 
