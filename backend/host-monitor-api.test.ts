@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setUserDisabled, setUserRole } from "./services/foundation-state";
+import { createInvitedUser, setUserDisabled, setUserRole } from "./services/foundation-state";
 import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
 import { toldGroups } from "./services/host-monitor-groups";
 import { createHostMonitorStore } from "./services/host-monitor-store";
@@ -1172,6 +1172,73 @@ describe("with an owner", () => {
       ]);
     }
     expect(fake.calls.setQuiet).toEqual([]);
+  });
+
+  test("in the one-person tunnel mode a turned-off person is refused on every host route, and a login that is nobody's reads them as before", async () => {
+    // The Setup decision refuses a turned-off person before the tunnel mode
+    // lets the login in, and the host routes ask that same decision.
+    const OFF = "former@example.com";
+    const NOBODY = "guest@example.com";
+    const offId = withDb(
+      (db) =>
+        createInvitedUser(db, {
+          provider: "cloudflare_tunnel",
+          issuer: "",
+          subject: OFF,
+          email: OFF,
+          role: "admin",
+        }).user.id,
+    );
+    withDb((db) => setUserDisabled(db, { userId: offId, disabled: true }));
+    const as = (email: string, path: string, init: { method?: string; headers?: Record<string, string>; body?: string } = {}) =>
+      call(
+        new ApiRequest(`http://deckterm.test${path}`, {
+          ...init,
+          headers: { ...init.headers, "Cf-Access-Authenticated-User-Email": email },
+        }),
+      );
+    const READS = [
+      "/api/host/history?keys=gpus.util&rangeS=3600",
+      "/api/host/history?keys=gpus.util&fromS=1000&toS=1110",
+      "/api/host/runs?rangeS=3600",
+      "/api/host/run?ref=3f9a0c51d2e7",
+      "/api/host/events?rangeS=3600",
+      `/api/host/energy?edges=${hourEdges()}&cards=0`,
+    ];
+    process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
+    try {
+      const summary = await as(OFF, "/api/host/summary");
+      expect([summary.status, summary.body]).toEqual([200, { enabled: false }]);
+      for (const path of READS) {
+        const refused = await as(OFF, path);
+        expect([path, refused.status, refused.body.reason]).toEqual([path, 403, "user_disabled"]);
+        expect(refused.audit.map((row) => [row.action, row.decision, row.reason])).toEqual([
+          ["host.read", "deny", "user_disabled"],
+        ]);
+      }
+      const quiet = await as(OFF, "/api/host/quiet", quietInit('{"quiet":true}'));
+      expect([quiet.status, quiet.body.reason]).toEqual([403, "user_disabled"]);
+      expect(quiet.audit.map((row) => [row.action, row.decision, row.reason])).toEqual([
+        ["host.quiet", "deny", "user_disabled"],
+      ]);
+      expect(fake.calls).toMatchObject({
+        summary: [],
+        history: [],
+        historySpan: [],
+        runs: [],
+        run: [],
+        events: [],
+        energy: [],
+        setQuiet: [],
+      });
+
+      const nobody = await as(NOBODY, "/api/host/summary");
+      expect([nobody.status, nobody.body.enabled]).toEqual([200, true]);
+      expect((await as(NOBODY, READS[0]!)).status).toBe(200);
+    } finally {
+      delete process.env.DECKTERM_PUBLISH_MODE;
+      withDb((db) => setUserDisabled(db, { userId: offId, disabled: false }));
+    }
   });
 
   describe("the quiet switch", () => {
