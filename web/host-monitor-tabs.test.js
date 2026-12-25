@@ -280,6 +280,25 @@ describe("what needs a look, on top", () => {
     // A kind that only a newer server knows leads nowhere.
     expect(lookPart(summary({ watch: watch(concern("something-new")) }))).toMatchObject({ clear: false, panel: null, more: 0 });
   });
+
+  test("while the pause file holds what was open is told as past, and nothing is called clear", () => {
+    const pausedAs = (overrides = {}) => ({ switchSinceMs: null, fileSinceMs: AT_S * 1000, file: "present", stillOpen: [], ...overrides });
+    for (const [paused, during] of [
+      [pausedAs(), "while the host pauses"],
+      [pausedAs({ file: "unknown" }), "until the pause file can be checked"],
+      [pausedAs({ file: "unknown", fileSinceMs: null }), "until the pause file can be checked"],
+    ]) {
+      const held = (own) => summary({ quiet: true, quietState: "on", paused, holders: null, watch: own });
+      expect([lookPart(held(null)), lookPart(held(watch()))]).toEqual([null, null]);
+      expect(lookPart(held(watch(full, hot)))).toEqual({
+        clear: false, text: `/data was up to 93 % full · not read ${during}`, panel: "host.volumes", more: 1,
+      });
+      expect(cardsPart(held(null))).toEqual({ text: "Who has the cards is not known", title: "", tab: "services" });
+    }
+    // The switch alone leaves the server's figures on, and with them the words of the present.
+    const bySwitch = summary({ quiet: true, quietState: "on", paused: pausedAs({ file: "none", fileSinceMs: null, switchSinceMs: AT_S * 1000 }), watch: watch() });
+    expect(lookPart(bySwitch)).toMatchObject({ clear: true, text: "Nothing needs a look" });
+  });
 });
 
 test("the page loads both files after the data and before the view", () => {

@@ -45,6 +45,14 @@ const answer = (overrides = {}) => ({
   ...overrides,
 });
 
+// The three states of the pause file in which nothing is read: it is there, it could not be
+// looked at, and it was not yet.
+const HELD_BY = [
+  { switchSinceMs: null, fileSinceMs: 1_000_000, file: "present", stillOpen: [] },
+  { switchSinceMs: null, fileSinceMs: 1_000_000, file: "unknown", stillOpen: [] },
+  { switchSinceMs: null, fileSinceMs: null, file: "unknown", stillOpen: [] },
+];
+
 const ok = (body) => ({ ok: true, status: 200, json: async () => body });
 const refused = (status) => ({ ok: false, status, json: async () => ({}) });
 const settle = async () => {
@@ -627,6 +635,27 @@ describe("whether the server says how full its disks are", () => {
     expect(volumes).toEqual([true, false, true]);
   });
 
+  test("while the host pauses none is listed, and that changes nothing; what is said after it does", async () => {
+    for (const paused of HELD_BY) {
+      const held = ok(answer({ quiet: true, quietState: "on", paused, volumes: null }));
+      const { volumes, tick } = await start([full(), held, held, full(), ok(answer({ volumes: null }))]);
+      for (let i = 0; i < 3; i += 1) await tick();
+      expect(volumes).toEqual([true]);
+      await tick();
+      expect(volumes).toEqual([true, false]);
+      // A page that is opened meanwhile learns of them after the pause.
+      const early = await start([held, full()]);
+      expect(early.volumes).toEqual([]);
+      await early.tick();
+      expect(early.volumes).toEqual([true]);
+      // Who may not read the summary any more has no such chart either.
+      const ended = await start([full(), held, refused(403)]);
+      await ended.tick();
+      await ended.tick();
+      expect(ended.volumes).toEqual([true, false]);
+    }
+  });
+
   test("an older server, or one without a filesystem to show, never says so", async () => {
     for (const first of [ok(answer()), ok(answer({ volumes: null })), full([]), ok({ enabled: false }), refused(403)]) {
       const { volumes, tick } = await start([first]);
@@ -684,6 +713,26 @@ describe("the sign that something needs a look", () => {
     const refusedLater = await start([watching(1), refused(403)]);
     await refusedLater.tick();
     expect(refusedLater.onGroup()).toEqual([]);
+  });
+
+  test("while the host pauses its name is of the past; without anything open there is no sign", async () => {
+    for (const [place, words] of ["when the host paused", "when reading paused", "when reading paused"].entries()) {
+      const held = { quiet: true, quietState: "on", paused: HELD_BY[place] };
+      const { onGroup, tick, root } = await start([watching(1, held), watching(2, held), watching(0, held), watching(0, { ...held, watch: null }), watching(1)]);
+      expect(onGroup()).toEqual([`1 thing needed a look ${words}`]);
+      expect(root.find("host-look-sign")[0].title).toBe(`1 thing needed a look ${words}`);
+      await tick();
+      expect(onGroup()).toEqual([`2 things needed a look ${words}`]);
+      await tick();
+      expect(onGroup()).toEqual([]);
+      await tick();
+      expect(onGroup()).toEqual([]);
+      await tick();
+      expect(onGroup()).toEqual(["1 thing needs a look"]);
+      // On the chip too, where there is no group.
+      const chip = await start([watching(1, { ...alone, ...held })]);
+      expect(chip.onChip()).toEqual([`1 thing needed a look ${words}`]);
+    }
   });
 
   test("on a host without cards it is on the chip, and the server is asked on for it", async () => {

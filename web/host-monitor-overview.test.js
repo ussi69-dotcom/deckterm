@@ -323,6 +323,69 @@ describe("this server", () => {
   });
 });
 
+describe("while the pause file holds", () => {
+  const pausedAs = (overrides = {}) => ({ switchSinceMs: null, fileSinceMs: AT_S * 1000, file: "present", stillOpen: [], ...overrides });
+  // The three states of the file, with the clauses that each brings.
+  const [DURING, BEGAN] = ["until the pause file can be checked", "when reading paused"];
+  const STATES = [
+    [pausedAs(), "while the host pauses", "when the host paused"],
+    [pausedAs({ file: "unknown" }), DURING, BEGAN],
+    [pausedAs({ file: "unknown", fileSinceMs: null }), DURING, BEGAN],
+  ];
+  // As the server answers then: it knows nothing of itself, nor who holds a card.
+  const held = (paused, overrides = {}) =>
+    summary({
+      quiet: true, quietState: "on", paused, holders: null, engines: null, volumes: null, groups: null, health: null, watch: null,
+      host: { cpuPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, load1: null },
+      ...overrides,
+    });
+  const full = concern("volume-full", { volume: "/data" }, { figure: 93 });
+  const short = concern("memory-pressure");
+  const hot = concern("card-hot", { card: 1 }, { figure: 88 });
+
+  test("nothing was open: neither the server nor what needs a look is told as good, and the reason is said", () => {
+    for (const [paused, during] of STATES) {
+      for (const none of [null, undefined, watch()]) {
+        const told = of(held(paused, { watch: none }), answer([run()]));
+        expect(told.look).toEqual({ known: false, items: [], more: 0, why: `Not read ${during}` });
+        expect(told.server).toEqual({ state: "unread", text: `The server is not read ${during}` });
+        expect(told.running).toEqual({ known: false });
+      }
+    }
+  });
+
+  test("what was open is told as past, on the server and elsewhere", () => {
+    for (const [paused, during, began] of STATES) {
+      const one = of(held(paused, { watch: watch(hot, full) }));
+      expect(one.look).toEqual({
+        known: true,
+        items: [
+          { id: "card-hot", text: `GPU 1 was hot: up to 88 °C · not read ${during}`, panel: "cards" },
+          { id: "volume-full", text: `/data was up to 93 % full · not read ${during}`, panel: "host.volumes" },
+        ],
+        more: 0,
+      });
+      expect(one.server).toEqual({ state: "look", text: `1 thing on the server needed a look ${began}` });
+      expect(of(held(paused, { watch: watch(full, short) })).server.text).toBe(`2 things on the server needed a look ${began}`);
+      // A hot card is no thing on the server.
+      expect(of(held(paused, { watch: watch(hot) })).server.text).toBe(`The server is not read ${during}`);
+    }
+  });
+
+  test("without an answer for a while nobody knows whether it still holds", () => {
+    const told = of(held(pausedAs(), { watch: watch(full) }), null, { missedPolls: 3 });
+    expect(told.look).toEqual({ known: false, items: [], more: 0 });
+    expect(told.server).toEqual({ state: "unread", text: "The server's health is not known now" });
+  });
+
+  test("a pause by the switch alone, and a file that is not there, change no word", () => {
+    for (const paused of [undefined, pausedAs({ file: "none", fileSinceMs: null, switchSinceMs: AT_S * 1000 }), pausedAs({ file: "absent", fileSinceMs: null })]) {
+      const told = of(summary({ paused, quiet: true, quietState: "on", health: HEALTH, watch: watch() }));
+      expect([told.look, told.server]).toEqual([{ known: true, items: [], more: 0 }, { state: "fine", text: "The server reads healthy" }]);
+    }
+  });
+});
+
 describe("the style sheet", () => {
   const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
   const bodyOf = (selector) => {

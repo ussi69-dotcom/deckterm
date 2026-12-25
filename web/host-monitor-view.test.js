@@ -8199,6 +8199,8 @@ describe("the details", () => {
           [{ ...BY_HOST, ...BY_SWITCH }, /^Paused by the host and on this page$/],
           [{ file: "unknown", fileSinceMs: START_MS }, /^Paused: the pause file could not be checked$/],
           [{ file: "unknown", fileSinceMs: START_MS, ...BY_SWITCH }, /^Paused: the pause file could not be checked$/],
+          [{ file: "unknown" }, /^Looking for the pause file$/],
+          [{ file: "unknown", ...BY_SWITCH }, /^Looking for the pause file$/],
         ]) {
           const page = withReads({ summaries: [resting(causes), told()] });
           await page.open();
@@ -8260,6 +8262,190 @@ describe("the details", () => {
         release(resting(BY_SWITCH));
         await settle();
         expect([state(page), visible(page.one("quiet")), error()]).toEqual(["GPU sampling paused", true, ""]);
+      });
+
+      describe("the server's own figures", () => {
+        const UNCHECKED = { file: "unknown", fileSinceMs: START_MS };
+        const FIRST_LOOK = { file: "unknown" };
+        const FLOWS = { diskReadBytesPerS: 2048, diskWrittenBytesPerS: 0, netReceivedBytesPerS: 1024, netSentBytesPerS: 0 };
+        const OF_SERVER = {
+          host: { ...answer().host, ...FLOWS },
+          volumes: { atMs: START_MS, list: [{ id: "root", mount: "/", totalBytes: 100 * GIB, usedBytes: 40 * GIB, fillPercent: 40 }] },
+          groups: { atMs: START_MS, processors: 64, list: [], more: null, restProcessorsBusy: 0, truncated: false, recorded: [] },
+          health: {
+            atMs: START_MS, incomplete: false, temperatures: [], arrays: [], memoryErrors: { corrected: 0, uncorrected: 0 },
+            pressure: { cpu: { some: 12 }, memory: { some: 0, full: 0 }, io: { some: 3, full: 1 } },
+          },
+        };
+        const reading = () => told(OF_SERVER);
+        // What the server knows of itself is gone with the first summary of the pause.
+        const holding = (causes, overrides = {}) =>
+          reply(200, paused({
+            host: Object.fromEntries(Object.keys(OF_SERVER.host).map((field) => [field, null])),
+            volumes: null, groups: null, health: null, holders: null, watch: null, paused: pausedAs(causes), ...overrides,
+          }));
+        const PANELS = [
+          ["host.cpu", "Server CPU"], ["host.mem", "Server memory"], ["host.load", "Load"],
+          ["host.volumes", "Disk space"], ["host.disk", "Disk activity"], ["host.net", "Network"],
+        ];
+        const headerOf = (page, series) => page.panel(series).find("host-monitor-panel-value")[0];
+        const rowOf = (page) => page.all("server-value").map((el) => el.textContent);
+        const partsThere = (page) => ["host.health", "host.groups"].map((series) => page.panel(series) !== undefined);
+        // The line in place of the parts that are gone; undefined: it is not in the page.
+        const unread = (page) => page.one("unread")?.textContent;
+        const linesFor = (during) => ({
+          both: `Temperatures, software arrays, memory errors and pressure, and who uses the server, are not read ${during}. They and their charts come back after it.`,
+          health: `Temperatures, software arrays, memory errors and pressure are not read ${during}. They and their charts come back after it.`,
+          groups: `Who uses the server is not read ${during}. It and its chart come back after it.`,
+        });
+        const BY_FILE = linesFor("while the host pauses");
+        // The answer of the reads comes behind the summary that makes the page ask for it.
+        const nextSummary = async (page) => {
+          await page.advance(5000);
+          await settle();
+        };
+        // What this server reads, but for these kinds.
+        const lacking = (state, ...kinds) => {
+          const body = readsBody();
+          return reply(200, { ...body, reads: body.reads.map((read) => (kinds.includes(read.kind) ? { ...read, state } : read)) });
+        };
+
+        test("words in their place in each state of the file; health and who uses the server go, a line says why, and all come back", async () => {
+          const NOT_CHECKED = "until the pause file can be checked";
+          for (const [causes, text, why, during] of [
+            [BY_HOST, "Paused by the host", "not read while the host pauses", "while the host pauses"],
+            [{ ...BY_HOST, ...BY_SWITCH }, "Paused by the host", "not read while the host pauses", "while the host pauses"],
+            [UNCHECKED, "Paused", `not read ${NOT_CHECKED}`, NOT_CHECKED],
+            [FIRST_LOOK, "Not read yet", "not read yet: DeckTerm is looking whether the pause file is there", NOT_CHECKED],
+          ]) {
+            const page = withReads({ summaries: [reading(), holding(causes), reading()] });
+            await page.open({ tab: "server" });
+            const before = () => {
+              expect([rowOf(page), partsThere(page), unread(page)]).toEqual([["32%", "42 / 128 GiB", "3.24"], [true, true], undefined]);
+              expect(page.panel("host.cpu").getAttribute("aria-label")).toBe("Server CPU, now 32%");
+              expect([headerOf(page, "host.cpu").title, page.all("server-value")[0].title]).toEqual(["", ""]);
+            };
+            before();
+            await nextSummary(page);
+            expect(rowOf(page)).toEqual([text, text, text]);
+            expect(page.all("server-value").map((el) => el.title)).toEqual(PANELS.slice(0, 3).map(([, title]) => `${title}, ${why}`));
+            for (const [series, title] of PANELS) {
+              const header = headerOf(page, series);
+              expect([series, header.textContent, header.title, page.panel(series).getAttribute("aria-label")]).toEqual([
+                series, text, `${title}, ${why}`, `${title}, ${why}`,
+              ]);
+            }
+            expect([partsThere(page), unread(page)]).toEqual([[false, false], linesFor(during).both]);
+            expect(visible(page.one("unread"))).toBe(true);
+            await nextSummary(page);
+            before();
+          }
+        });
+
+        test("the switch alone changes none of it, and nothing more is asked for", async () => {
+          const page = withReads({ summaries: [reply(200, paused({ ...OF_SERVER, holders: null, watch: { atMs: START_MS, concerns: [] }, paused: pausedAs(BY_SWITCH) }))] });
+          await page.open({ tab: "server" });
+          await nextSummary(page);
+          expect([rowOf(page), partsThere(page), unread(page), page.state.askedReads]).toEqual([["32%", "42 / 128 GiB", "3.24"], [true, true], undefined, 0]);
+          expect(page.panel("host.cpu").getAttribute("aria-label")).toBe("Server CPU, now 32%");
+        });
+
+        test("the line names only what this server reads, by one answer that is asked for on this tab alone", async () => {
+          for (const [reads, line] of [
+            [() => readsReply(), BY_FILE.both],
+            [() => lacking("off", "groups"), BY_FILE.health],
+            [() => lacking("not-there", "health"), BY_FILE.groups],
+            [() => lacking("off", "health", "groups"), undefined],
+          ]) {
+            const page = withReads({ summaries: [reading(), holding(BY_HOST)], reads });
+            await page.open();
+            await nextSummary(page);
+            expect(page.state.askedReads).toBe(0);
+            await goTo(page, place({ tab: "server" }));
+            await settle();
+            expect([page.state.askedReads, unread(page)]).toEqual([1, line]);
+            await page.advance(60_000);
+            await goTo(page, place());
+            await goTo(page, place({ tab: "server" }));
+            expect([page.state.askedReads, unread(page)]).toEqual([1, line]);
+          }
+        });
+
+        test("without that answer both are named, and it is asked for again", async () => {
+          const page = withReads({ summaries: [holding(BY_HOST)], reads: (count) => (count === 1 ? reply(500, {}) : lacking("off", "groups")) });
+          await page.open({ tab: "server" });
+          await settle();
+          expect([page.state.askedReads, unread(page)]).toEqual([1, BY_FILE.both]);
+          await page.advance(15_000);
+          await settle();
+          expect([page.state.askedReads, unread(page)]).toEqual([2, BY_FILE.health]);
+          // A page that cannot ask.
+          const mute = withReads({ summaries: [holding(BY_HOST)], reads: null, readsWindow: null });
+          await mute.open({ tab: "server" });
+          expect([mute.state.askedReads, unread(mute)]).toEqual([0, BY_FILE.both]);
+        });
+
+        test("an enlarged chart hides the line for as long as it is large", async () => {
+          const page = withReads({ summaries: [holding(BY_HOST)] });
+          await page.open({ tab: "server" });
+          const enlarge = page.panel("host.cpu").find("host-monitor-enlarge")[0];
+          await page.click(enlarge);
+          expect(unread(page)).toBeUndefined();
+          await page.click(enlarge);
+          expect(unread(page)).toBe(BY_FILE.both);
+        });
+
+        test("Overview and Events: what was open is told as past, and without anything nothing is called good", async () => {
+          const full = { id: "full", kind: "volume-full", subject: { volume: "/data" }, beganAtS: NOW_S - 240, endedAtS: null, endedUnseen: false, figure: 92 };
+          for (const [causes, during, began] of [
+            [BY_HOST, "while the host pauses", "when the host paused"],
+            [UNCHECKED, "until the pause file can be checked", "when reading paused"],
+            [FIRST_LOOK, "until the pause file can be checked", "when reading paused"],
+          ]) {
+            const page = withReads({ summaries: [holding(causes, { watch: { atMs: START_MS, concerns: [full] } }), holding(causes)] });
+            const none = (name) => page.one(`overview-${name}`).find("host-monitor-overview-none").filter(visible).map((el) => el.textContent);
+            const server = () => page.one("overview-server-line").find("host-monitor-overview-text")[0].textContent;
+            const sentence = `/data was up to 92 % full · not read ${during}`;
+            await page.open();
+            const [concern] = page.all("overview-concern");
+            expect([concern.find("host-monitor-overview-text")[0].textContent, concern.getAttribute("aria-label")]).toEqual([sentence, `${sentence}. Opens Server.`]);
+            expect([server(), none("look"), none("running")]).toEqual([`1 thing on the server needed a look ${began}`, [], ["Runs are not known now"]]);
+            expect([visible(page.one("line-look")), page.one("line-text").textContent]).toEqual([true, sentence]);
+            await goTo(page, place({ tab: "events" }));
+            expect([page.one("look-text").textContent, page.all("look-item").map((el) => el.textContent)]).toEqual([`1 thing needed a look ${began}`, [sentence]]);
+            await goTo(page, place());
+
+            await nextSummary(page);
+            expect([page.all("overview-concern"), none("look"), server()]).toEqual([[], [`Not read ${during}`], `The server is not read ${during}`]);
+            expect([visible(page.one("line-look")), page.one("look").hidden, page.one("overview-server").dataset.state]).toEqual([false, true, "unread"]);
+          }
+        });
+
+        test("a 409 that says what pauses: the page takes that from it at once, and nothing of the server stays as if it were of now", async () => {
+          for (const [quietState, stillOpen, words] of [
+            ["on", [], "Paused by the host and on this page"],
+            ["stopping", ["volumes"], "Pausing for the host"],
+          ]) {
+            const refusal = {
+              error: SENTENCE, reason: "paused_by_host", quiet: true, quietState, quietSinceMs: START_MS,
+              paused: pausedAs({ ...BY_HOST, ...BY_SWITCH, stillOpen }),
+            };
+            const before = paused({ ...OF_SERVER, holders: null, watch: { atMs: START_MS, concerns: [] }, paused: pausedAs(BY_SWITCH) });
+            const page = withReads({ summaries: [reply(200, before), never(), reply(200, before)], quietReplies: [reply(409, refusal)] });
+            await page.open({ tab: "server" });
+            expect(partsThere(page)).toEqual([true, true]);
+            await page.click(page.one("quiet-button"));
+            await page.click(page.one("confirm-pause"));
+            await settle();
+            // The summary behind it is asked for and does not come.
+            expect([page.state.quiet, page.state.summaries]).toEqual([[false], 2]);
+            expect([state(page), page.one("state-error").textContent]).toEqual([words, SENTENCE]);
+            expect([visible(page.one("quiet")), page.one("confirm").hidden, page.doc.activeElement === page.one("line-reads")]).toEqual([false, true, true]);
+            expect([rowOf(page), partsThere(page), unread(page)]).toEqual([Array(3).fill("Paused by the host"), [false, false], BY_FILE.both]);
+            expect(headerOf(page, "host.volumes").textContent).toBe("Paused by the host");
+            expect(visible(page.one("line-look"))).toBe(false);
+          }
+        });
       });
     });
   });
