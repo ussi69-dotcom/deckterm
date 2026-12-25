@@ -1,5 +1,6 @@
 import { dirname } from "node:path";
 import { hardenGitInvocation } from "./git-readonly";
+import { createHostHold, type HostHold } from "./services/host-hold";
 import { countHostRead } from "./services/host-read-counter";
 import { sanitizeTerminalEnv } from "./services/terminal-env";
 import { isAgentSessionId } from "./agent-resume";
@@ -85,7 +86,8 @@ export type TerminalTelemetry = {
   agentName: AgentName | null;
   agentState: AgentState | null;
   ports: number[];
-  isWorktree: boolean;
+  /** Null: not known, as the host pauses reading and this folder was not looked at before. */
+  isWorktree: boolean | null;
   projectRoot: string | null;
   backendMode: BackendMode;
 };
@@ -122,7 +124,7 @@ export type ShellIntegrationEvent =
   | { type: "agent-turn-complete"; agentName: "codex" }
   | { type: "tool-used"; name: string; summary: string };
 
-type WorktreeDetector = (cwd: string) => Promise<boolean>;
+type WorktreeDetector = (cwd: string) => Promise<boolean | null>;
 type ProjectRootDetector = (cwd: string) => Promise<string | null>;
 
 type GetTerminalTelemetryOptions = {
@@ -497,7 +499,7 @@ export async function getTerminalTelemetry(
     !hasDistinctActivity &&
     ageMs <= BUSY_BOOTSTRAP_WINDOW_MS &&
     terminal.scrollback.length > 0;
-  let isWorktree = false;
+  let isWorktree: boolean | null = false;
   let projectRoot: string | null = null;
 
   if (options.detectWorktree) {
@@ -687,15 +689,21 @@ export function parseShellIntegrationChunk(
   };
 }
 
+// While `hold` holds reads back, both detectors below answer what they know of a
+// folder, however old, and null for one they know nothing of. No answer is
+// thrown away then and that null is not kept, so the first request after the
+// pause looks. A look that began before is let finish, with its second program.
 export function createGitWorktreeDetector(options: {
   resolveAllowedPath: (inputPath: string) => Promise<string | null>;
   now?: () => number;
   cacheTtlMs?: number;
   runGit?: (cwd: string, args: string[]) => Promise<GitCommandResult>;
+  hold?: Pick<HostHold, "run">;
 }): WorktreeDetector {
   const now = options.now ?? Date.now;
   const cacheTtlMs = options.cacheTtlMs ?? WORKTREE_CACHE_TTL_MS;
   const runGit = options.runGit ?? runGitCommand;
+  const hold = options.hold ?? createHostHold();
   // One answer per folder for WORKTREE_FLAG_CACHE_TTL_MS, misses included;
   // concurrent polls share one git run.
   const flags = new Map<string, { expiresAt: number; value: Promise<boolean> }>();
@@ -705,12 +713,18 @@ export function createGitWorktreeDetector(options: {
     const at = now();
     const cached = flags.get(key);
     if (cached && cached.expiresAt > at) return cached.value;
-    for (const [entryKey, entry] of flags) {
-      if (entry.expiresAt <= at) flags.delete(entryKey);
-    }
-    const value = detect(key).catch(() => false);
-    flags.set(key, { expiresAt: at + WORKTREE_FLAG_CACHE_TTL_MS, value });
-    return value;
+    return hold.run<boolean | null>(
+      "list-git",
+      () => {
+        for (const [entryKey, entry] of flags) {
+          if (entry.expiresAt <= at) flags.delete(entryKey);
+        }
+        const value = detect(key).catch(() => false);
+        flags.set(key, { expiresAt: at + WORKTREE_FLAG_CACHE_TTL_MS, value });
+        return value;
+      },
+      () => cached?.value ?? null,
+    );
   };
 
   async function detect(cwd: string): Promise<boolean> {
@@ -756,10 +770,12 @@ export function createGitProjectRootDetector(options: {
   now?: () => number;
   cacheTtlMs?: number;
   runGit?: GitRunner;
+  hold?: Pick<HostHold, "run">;
 }): ProjectRootDetector {
   const now = options.now ?? Date.now;
   const cacheTtlMs = options.cacheTtlMs ?? PROJECT_ROOT_CACHE_TTL_MS;
   const runGit = options.runGit ?? runGitCommand;
+  const hold = options.hold ?? createHostHold();
   const cache = new Map<
     string,
     { expiresAt: number; value: Promise<string | null> }
@@ -782,12 +798,18 @@ export function createGitProjectRootDetector(options: {
     const at = now();
     const cached = cache.get(key);
     if (cached && cached.expiresAt > at) return cached.value;
-    for (const [entryKey, entry] of cache) {
-      if (entry.expiresAt <= at) cache.delete(entryKey);
-    }
-    const value = detect(key).catch(() => null);
-    cache.set(key, { expiresAt: at + cacheTtlMs, value });
-    return value;
+    return hold.run<string | null>(
+      "list-git",
+      () => {
+        for (const [entryKey, entry] of cache) {
+          if (entry.expiresAt <= at) cache.delete(entryKey);
+        }
+        const value = detect(key).catch(() => null);
+        cache.set(key, { expiresAt: at + cacheTtlMs, value });
+        return value;
+      },
+      () => cached?.value ?? null,
+    );
   };
 }
 

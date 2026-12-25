@@ -843,9 +843,9 @@ export type HostQuietResult = {
    * "paused_by_host": the request asked for the end of a pause that the file holds, and
    * changed nothing. Null: it was carried out.
    */
-  refused?: "paused_by_host" | null;
+  refused: "paused_by_host" | null;
   /** What pauses the reading, the same as in the summary. */
-  paused?: HostPaused;
+  paused: HostPaused;
 };
 
 /**
@@ -1096,7 +1096,8 @@ export type HostSummary =
       /**
        * What needs a look now; null after a stop, and after a start until there are three
        * samples of the server and, with cards, after a start or a pause until three
-       * answers of their reader, unless something is known to need a look.
+       * answers of their reader, unless something is known to need a look. The same holds from
+       * the moment a pause by the file is asked for, in which nothing new begins or ends.
        */
       watch: HostWatchNow | null;
       /** May this caller flip the quiet switch (owner or administrator)? */

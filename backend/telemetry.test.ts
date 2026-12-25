@@ -2,8 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHostHold, type HostHold } from "./services/host-hold";
 import { createHostReadsLedger } from "./services/host-monitor-reads";
 import { setHostReadsLedger } from "./services/host-read-counter";
+import { collectProcessTreeArgs, parseProcessTable } from "./services/runtime-sync-cache";
 import {
   classifyAgentOutputPhase,
   createGitProjectRootDetector,
@@ -30,6 +32,7 @@ import {
   type AgentName,
   type ShellIntegrationParseState,
   type TerminalNotificationEvent,
+  type TmuxRuntimeState,
 } from "./telemetry";
 import { evaluate } from "./agent-screen-rules";
 import {
@@ -633,6 +636,25 @@ test("inferTmuxRuntimeState does not count a sample whose process tree read fail
   expect(state.agentMissedSamples).toBe(1);
 });
 
+test("inferTmuxRuntimeState: an empty table of processes, as while the host pauses reading, clears no agent", () => {
+  const tree = collectProcessTreeArgs(parseProcessTable(""), 4_321);
+  // Not even the pane's own process is in it: the server hands on "not known".
+  expect(tree).toEqual([]);
+  let state: TmuxRuntimeState = {
+    running: false,
+    lastExitCode: null,
+    agentName: "claude",
+    agentState: "thinking",
+    agentMissedSamples: 1,
+  };
+  for (let sample = 0; sample < 3; sample++) {
+    state = inferTmuxRuntimeState({ ...CLAUDE_GONE_SAMPLE, processTree: null, previousState: state });
+    expect(state).toMatchObject({ agentName: "claude", agentMissedSamples: 1 });
+  }
+  // The first real table after it counts on from there.
+  expect(inferTmuxRuntimeState({ ...CLAUDE_GONE_SAMPLE, previousState: state }).agentName).toBeNull();
+});
+
 test("inferTmuxRuntimeState clears the agent at once on an explicit agent;done marker", () => {
   const state = inferTmuxRuntimeState({
     ...CLAUDE_GONE_SAMPLE,
@@ -1193,6 +1215,7 @@ test("applyAgentAttention: a screen-proven end of a prompt replaces needs-input 
 function projectRootHarness(
   topLevelByCwd: Record<string, string | null>,
   allowed = ["/w"],
+  hold?: HostHold,
 ) {
   const calls: Array<{ cwd: string; args: string[]; env?: Record<string, string> }> = [];
   let clock = 1_000;
@@ -1207,6 +1230,7 @@ function projectRootHarness(
         ? { exitCode: 0, stdout: `${top}\n`, stderr: "" }
         : { exitCode: 128, stdout: "", stderr: "not a git repository" };
     },
+    hold,
   });
   return { detect, calls, advance: (ms: number) => (clock += ms) };
 }
@@ -1252,6 +1276,34 @@ test("projectRoot is cached per cwd for 60 s, misses included", async () => {
   h.advance(2_000);
   await h.detect("/w/app");
   expect(h.calls).toHaveLength(3);
+});
+
+test("projectRoot while the host pauses reading: what is known however old, and nothing kept of a new folder", async () => {
+  const hold = createHostHold();
+  const h = projectRootHarness({ "/w/app": "/w/app", "/w/lib": "/w/lib", "/w/new": "/w/new" }, ["/w"], hold);
+  await h.detect("/w/app");
+  await h.detect("/w/lib");
+  hold.set("host");
+  h.advance(3_600_000);
+  expect(await h.detect("/w/app")).toBe("/w/app");
+  expect(await h.detect("/w/new")).toBe(null);
+  // Asking for the others threw no old answer away.
+  expect(await h.detect("/w/lib")).toBe("/w/lib");
+  expect(h.calls).toHaveLength(2);
+  expect(hold.open()).toEqual([]);
+  hold.set(null);
+  expect(await h.detect("/w/new")).toBe("/w/new");
+  expect(await h.detect("/w/app")).toBe("/w/app");
+  expect(h.calls.map((c) => c.cwd)).toEqual(["/w/app", "/w/lib", "/w/new", "/w/app"]);
+});
+
+test("getTerminalTelemetry tells a worktree that is not known apart from none", async () => {
+  const terminal = { cwd: "/w/app", createdAt: 0, lastActivityAt: 0, scrollback: [] };
+  const flagWith = async (detectWorktree?: () => Promise<boolean | null>) =>
+    (await getTerminalTelemetry(terminal, "tmux", { now: 1, detectWorktree })).isWorktree;
+  expect(await flagWith(async () => null)).toBe(null);
+  expect(await flagWith(async () => true)).toBe(true);
+  expect(await flagWith()).toBe(false);
 });
 
 test("getTerminalTelemetry reports projectRoot (null without a detector)", async () => {
@@ -1347,7 +1399,7 @@ test("parseShellIntegrationChunk caps the carry at 8192 and lets the text throug
 // so it is kept per folder for 60 s (the project-root lifetime), misses
 // included, and concurrent polls share one git run.
 
-function worktreeHarness(repo: string) {
+function worktreeHarness(repo: string, hold?: HostHold) {
   const calls: Array<{ cwd: string; args: string[] }> = [];
   let clock = 1_000;
   const detect = createGitWorktreeDetector({
@@ -1367,6 +1419,7 @@ function worktreeHarness(repo: string) {
         stderr: "",
       };
     },
+    hold,
   });
   const revParses = () =>
     calls.filter((c) => c.args.includes("--git-common-dir")).map((c) => c.cwd);
@@ -1404,6 +1457,50 @@ test("isWorktree never runs git outside the allowed roots", async () => {
   const h = worktreeHarness("/w/wt-roots");
   expect(await h.detect("/etc")).toBe(false);
   expect(h.calls).toHaveLength(0);
+});
+
+test("isWorktree while the host pauses reading: what is known however old, and null for a new folder", async () => {
+  const hold = createHostHold();
+  const h = worktreeHarness("/w/wt-held", hold);
+  expect(await h.detect("/w/wt-held-wt")).toBe(true);
+  expect(await h.detect("/w/wt-held")).toBe(false);
+  const asked = h.calls.length;
+  hold.set("host");
+  h.advance(3_600_000);
+  expect(await h.detect("/w/wt-held-wt")).toBe(true);
+  expect(await h.detect("/w/new")).toBe(null);
+  expect(await h.detect("/w/wt-held")).toBe(false);
+  expect(h.calls).toHaveLength(asked);
+  hold.set(null);
+  // That null was not kept.
+  expect(await h.detect("/w/new")).toBe(false);
+  expect(await h.detect("/w/wt-held-wt")).toBe(true);
+  expect(h.revParses()).toEqual(["/w/wt-held-wt", "/w/wt-held", "/w/new", "/w/wt-held-wt"]);
+});
+
+test("isWorktree: a look that began before the pause goes on with its second program", async () => {
+  const hold = createHostHold();
+  const repo = "/w/wt-goes-on";
+  const asked: string[] = [];
+  const detect = createGitWorktreeDetector({
+    resolveAllowedPath: async (p) => p,
+    now: () => 1_000,
+    runGit: async (_cwd, args) => {
+      asked.push(args[0]!);
+      hold.set("host");
+      const stdout = args.includes("--git-common-dir")
+        ? `${repo}/.git\n`
+        : `worktree ${repo}\n\nworktree ${repo}-wt\n`;
+      return { exitCode: 0, stdout, stderr: "" };
+    },
+    hold,
+  });
+  const asking = detect(`${repo}-wt`);
+  expect(hold.open()).toEqual(["list-git"]);
+  // Another request for the folder shares it.
+  expect(await Promise.all([asking, detect(`${repo}-wt`)])).toEqual([true, true]);
+  expect(asked).toEqual(["rev-parse", "worktree"]);
+  expect(hold.open()).toEqual([]);
 });
 
 // The session title after a restart (review of the session-title slice): a

@@ -3,8 +3,8 @@
 // os.cpus() reports cumulative times since boot, so (busy / total) of a
 // single sample is the average since boot — on a long-running host it barely
 // moves. The meter instead measures the busy share between two samples: the
-// previous request's sample and this one (or, on the very first read, a
-// short priming window).
+// previous request's sample and this one (or, on the very first read and on
+// the first one after restart(), a short priming window).
 
 export type CpuTimes = { idle: number; total: number };
 
@@ -50,15 +50,17 @@ export function createCpuUsageMeter({
   let inflight: Promise<number> | null = null;
 
   async function measure(): Promise<number> {
-    if (!previous) {
-      previous = { times: sampleCpuTimes(readCpus()), at: now() };
+    let since = previous;
+    if (!since) {
+      since = { times: sampleCpuTimes(readCpus()), at: now() };
+      previous = since;
       await wait(primeWindowMs);
-    } else if (now() - previous.at < minWindowMs) {
+    } else if (now() - since.at < minWindowMs) {
       // Another tab asked a moment ago; a tiny window is mostly noise.
       return lastPercent;
     }
     const next = { times: sampleCpuTimes(readCpus()), at: now() };
-    const percent = cpuUsagePercentBetween(previous.times, next.times);
+    const percent = cpuUsagePercentBetween(since.times, next.times);
     previous = next;
     if (percent !== null) lastPercent = Math.round(percent);
     return lastPercent;
@@ -72,5 +74,14 @@ export function createCpuUsageMeter({
     return inflight;
   }
 
-  return { read };
+  /**
+   * Forgets the last sample: the next read measures over a short window of its own, as the very
+   * first one does. For whoever knows that nobody read for a long while, as the share since the
+   * last sample would be the mean of all that time.
+   */
+  function restart(): void {
+    previous = null;
+  }
+
+  return { read, restart };
 }

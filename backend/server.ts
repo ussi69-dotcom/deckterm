@@ -79,6 +79,7 @@ import {
   effectivePerPersonTerminalCap,
   numberSettingOrDefault,
   readChoiceSetting,
+  readFileSetting,
   readFolderSetting,
 } from "./settings-check";
 import { createPipeLogTrimmer, pipeLogKeepBytes } from "./services/pipe-log-trim";
@@ -183,6 +184,7 @@ import {
 } from "./services/brokered-sync-pace";
 import { readProcessOwnerUid } from "./services/proc-owner";
 import { createCpuUsageMeter } from "./services/cpu-usage";
+import { hostHold, type HostHold, type HostHoldReason } from "./services/host-hold";
 import {
   createHostMonitor,
   parseHostEnergyQuery,
@@ -191,6 +193,7 @@ import {
   parseHostReadsQuery,
   parseHostRunRef,
   quietNotSavedText,
+  quietRefusedText,
   type HostDeckTermParts,
   type HostMonitor,
   type HostMonitorEngines,
@@ -198,6 +201,7 @@ import {
   type HostMonitorHealth,
   type HostMonitorMode,
 } from "./services/host-monitor";
+import { prepareHostPause } from "./services/host-monitor-pause";
 import { createHostReadsLedger, type HostReadsLedger } from "./services/host-monitor-reads";
 import { countHostRead, setHostReadsLedger } from "./services/host-read-counter";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
@@ -704,6 +708,7 @@ import {
   buildOperatorAttachArgv,
   createOperatorDiscoveryCache,
   discoverOperators,
+  OperatorsHeld,
   isValidOperatorName,
   parseOperatorAttachClient,
   probeOperator,
@@ -1035,6 +1040,32 @@ export function runHostMonitor(
       logFailure("host-monitor", "the host monitor did not stop cleanly", err);
     }
   };
+}
+
+/**
+ * The pause from the host (docs/plans/2026-12-25-host-monitor-host-pause-design.md), before the
+ * server listens: a page's request can come before the monitor is made, and must not read under
+ * a pause file. With the monitor off nobody would look at that file, so nothing is held and the
+ * log says it.
+ */
+export function startHostPause(
+  stateDir: string,
+  mode: HostMonitorMode,
+  /** The path of the pause file, or null when none is set. */
+  pauseFile: string | null,
+  hold: Pick<HostHold, "set"> = hostHold,
+): void {
+  const isMonitorOn = mode !== "off";
+  if (!prepareHostPause(stateDir, isMonitorOn, pauseFile, hold)) {
+    console.error(
+      "[host-monitor] what the last run wrote about a pause could not be removed from the state folder: it may still say that reading is paused",
+    );
+  }
+  if (pauseFile !== null && !isMonitorOn) {
+    console.log(
+      "[host-monitor] a pause file is set, but the host monitor is off: nobody looks at it, and it pauses nothing.",
+    );
+  }
 }
 
 // Stopping the card reader waits until its process is gone. A process stuck
@@ -3952,19 +3983,80 @@ export type ToolbarSources = {
     statfs(path: string): Promise<{ blocks: number; bfree: number }>;
   }>;
   cpuUsage(): Promise<number>;
+  /** The next cpuUsage() is measured anew, and not since the one before it. */
+  restartCpuUsage?(): void;
 };
 const TOOLBAR_SOURCES: ToolbarSources = {
   os: () => import("os"),
   fs: () => import("fs/promises"),
   cpuUsage: () => hostCpuUsage.read(),
+  restartCpuUsage: () => hostCpuUsage.restart(),
+};
+
+/** What one read of the toolbar's figures brought. */
+export type ToolbarStats = {
+  cpu: { usage: number };
+  memory: { percent: number; availableBytes: number; freeBytes: number; totalBytes: number };
+  disk: { percent: number };
 };
 
 /**
- * GET /api/stats: one read of the toolbar's figures, counted for the host
- * monitor. The count says "part" where a figure of the answer is a stand-in or
- * no number. Only a test gives other sources.
+ * The answer of GET /api/stats. While the host pauses reading it says so (pausedBy) and has the
+ * figures of the last read with their age, which is null when the clock was set back. Where
+ * nothing was read since the start of the service the figures are left out: a page shows a null
+ * as 0 %.
  */
-export async function readToolbarStats(sources: ToolbarSources = TOOLBAR_SOURCES) {
+export type ToolbarAnswer =
+  | ToolbarStats
+  | (Partial<ToolbarStats> & { pausedBy: HostHoldReason; ageMs: number | null });
+
+/** Makes the function that answers GET /api/stats. Only a test gives a hold or a clock. */
+export function createToolbarStats({
+  hold = hostHold,
+  now = Date.now,
+}: {
+  hold?: Pick<HostHold, "run" | "why" | "ends">;
+  now?: () => number;
+} = {}): (sources?: ToolbarSources) => Promise<ToolbarAnswer> {
+  let last: { stats: ToolbarStats; atMs: number } | null = null;
+  let endsSeen = hold.ends();
+
+  return (sources = TOOLBAR_SOURCES) =>
+    hold.run<ToolbarAnswer>(
+      "toolbar",
+      async () => {
+        const stats = await takeToolbarStats(sources, () => {
+          // The meter tells the share since its last sample: after a pause that would be the
+          // mean of all of it, and not what the processor does now.
+          if (hold.ends() === endsSeen) return;
+          endsSeen = hold.ends();
+          sources.restartCpuUsage?.();
+        });
+        last = { stats, atMs: now() };
+        return stats;
+      },
+      () => {
+        // This is asked only while held, so there is a reason.
+        const pausedBy = hold.why()!;
+        if (!last) return { pausedBy, ageMs: null };
+        const ageMs = now() - last.atMs;
+        return { ...last.stats, pausedBy, ageMs: ageMs < 0 ? null : ageMs };
+      },
+    );
+}
+
+/** GET /api/stats. Only a test gives other sources. */
+export const readToolbarStats = createToolbarStats();
+
+/**
+ * One read of the toolbar's figures, counted for the host monitor. The count
+ * says "part" where a figure of the answer is a stand-in or no number.
+ */
+async function takeToolbarStats(
+  sources: ToolbarSources,
+  /** Called in the same turn before the processor is read. */
+  beforeCpu: () => void,
+): Promise<ToolbarStats> {
   const os = await sources.os();
   const fs = await sources.fs();
 
@@ -3973,6 +4065,7 @@ export async function readToolbarStats(sources: ToolbarSources = TOOLBAR_SOURCES
   try {
     let hasStandIn = false;
     // Busy share since the previous /api/stats read (not since boot).
+    beforeCpu();
     const cpuUsage = await sources.cpuUsage();
 
     const totalMem = os.totalmem();
@@ -8341,9 +8434,11 @@ async function getDefaultBrowseRoot(): Promise<string> {
 
 const detectGitWorktree = createGitWorktreeDetector({
   resolveAllowedPath,
+  hold: hostHold,
 });
 const detectGitProjectRoot = createGitProjectRootDetector({
   resolveAllowedPath,
+  hold: hostHold,
 });
 
 // Isolation plan slice I10 (round 2): the terminal list runs git as the
@@ -11220,18 +11315,22 @@ async function completeTmuxReconnectReplay(
 }
 
 // One operator discovery at a time, shared by every list poll for 3 s. The
-// operator screens it reads stay in memory for one rule evaluation each.
-const operatorDiscovery = createOperatorDiscoveryCache(() =>
-  operatorConfig
-    ? discoverOperators({
-        config: operatorConfig,
-        run: (argv) => runOperatorArgv(argv),
-        readDir: readOperatorDir,
-        statEntry: statOperatorEntry,
-        processSnapshot: () => readProcessSnapshot(),
-        evaluate: (agent, input) => evaluateAgentScreen(agent, input),
-      })
-    : Promise.resolve([]),
+// operator screens it reads stay in memory for one rule evaluation each. While
+// the host pauses reading, none begins; one that began takes its list of
+// processes too.
+const operatorDiscovery = createOperatorDiscoveryCache(
+  () =>
+    operatorConfig
+      ? discoverOperators({
+          config: operatorConfig,
+          run: (argv) => runOperatorArgv(argv),
+          readDir: readOperatorDir,
+          statEntry: statOperatorEntry,
+          processSnapshot: () => readProcessSnapshot(),
+          evaluate: (agent, input) => evaluateAgentScreen(agent, input),
+        })
+      : Promise.resolve([]),
+  { hold: hostHold },
 );
 
 // A blocked operator pushes like a blocked terminal (operator-alerts.ts).
@@ -11347,6 +11446,13 @@ function readProcessSnapshot(): Promise<ProcessSnapshot> {
     }),
   );
 }
+
+/**
+ * What GET /api/terminals has while the host pauses reading. In an empty table
+ * no process is found, not even the pane's own, which the sync takes as "not
+ * known": it neither counts nor clears an agent.
+ */
+const NO_PROCESSES: ProcessSnapshot = { argsByPid: new Map(), childrenByParent: new Map() };
 
 // Drains tmux pipe logs between /api/terminals polls so agent notifications
 // (and the web push they trigger) arrive while no browser tab is polling —
@@ -14844,6 +14950,30 @@ export function createWebApp(
       return c.json({ error: "Send {\"quiet\": true} or {\"quiet\": false}." }, 400);
     }
     const result = await monitor.setQuiet(quiet);
+    // Whether the pause file is there, for the audit row; never where it is.
+    const file = result.paused.file;
+    if (result.refused === "paused_by_host") {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.quiet",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: result.refused,
+        data: { quiet, file },
+      });
+      return c.json(
+        {
+          error: quietRefusedText(result.paused),
+          reason: result.refused,
+          quiet: result.quiet,
+          quietState: result.quietState,
+          quietSinceMs: result.quietSinceMs,
+          paused: result.paused,
+        },
+        409,
+      );
+    }
     // The state as it really is now: "stopping" and "failed" are no pause yet.
     writeAuditEvent(access.state.db, {
       actorUserId: access.auditActorId,
@@ -14856,6 +14986,7 @@ export function createWebApp(
         saved: result.saved,
         quiet: result.quiet,
         quietState: result.quietState,
+        ...(file === "none" ? {} : { file }),
       },
     });
     if (!result.saved) return c.json({ error: quietNotSavedText(result), ...result }, 500);
@@ -16677,8 +16808,12 @@ export function createWebApp(
     const recordedSessions = listCatalogSessions(state.db, ownerId);
     const seenIds = new Set<string>();
     // One `ps` snapshot per request, taken only if some session needs a
-    // fresh runtime sync (cached syncs reuse their earlier result).
-    const getProcessSnapshot = createLazyOnce(readProcessSnapshot);
+    // fresh runtime sync (cached syncs reuse their earlier result). A pause by
+    // the host holds back only this one: an agent's "done" and a session that is
+    // taken up again list the processes themselves.
+    const getProcessSnapshot = createLazyOnce(() =>
+      hostHold.run("process-list", readProcessSnapshot, () => NO_PROCESSES),
+    );
 
     const list = await Promise.all(
       recordedSessions.map(async (recordedSession) => {
@@ -17094,7 +17229,9 @@ export function createWebApp(
   // [{ name, cwd, agentName, agentStatus, agentStatusRule, agentRulesVersion,
   //    lastActivityAt, attachedTerminalId }]. Empty when the feature is off,
   // for an e2e run actor (a test never sees the host's real operators), and
-  // for operators whose folder this actor may not open a terminal in.
+  // for operators whose folder this actor may not open a terminal in. While the
+  // host pauses reading, each row is the last one known and has `heldAgeMs`
+  // (null: the clock was set back); where none is known the answer is 503.
   app.get("/api/operators", async (c) => {
     const actor = getCurrentActor(c);
     if (!operatorsAvailable() || getE2ERunIdFromActorId(actor.id)) {
@@ -17116,8 +17253,21 @@ export function createWebApp(
     try {
       operators = await operatorDiscovery.get();
     } catch (err) {
-      logFailure("operators", "discovery failed", err);
+      const isHeld = err instanceof OperatorsHeld;
+      if (!isHeld) logFailure("operators", "discovery failed", err);
+      // An empty list would say that there are no operators.
+      if (isHeld || hostHold.why() !== null) {
+        return c.json(
+          {
+            error:
+              "Nobody looks for operator sessions while the host pauses reading, and none was looked for since the start of DeckTerm.",
+            reason: "paused_by_host",
+          },
+          503,
+        );
+      }
     }
+    const held = hostHold.why() === null ? {} : { heldAgeMs: operatorDiscovery.listAgeMs() };
     const visible = [];
     for (const operator of operators) {
       // A server that gave no answer this time has no pane to list.
@@ -17128,6 +17278,7 @@ export function createWebApp(
       if (!access.ok) continue;
       visible.push({
         ...operator,
+        ...held,
         attachedTerminalId: findOperatorView(ownerId, operator.name)?.id ?? null,
       });
     }
@@ -22381,6 +22532,13 @@ async function startOwnedWebServer(
     oidcClient: oidcSignInConfig ? createOidcClient(oidcSignInConfig) : undefined,
   });
 
+  const hostMonitorMode = readChoiceSetting(
+    process.env,
+    "DECKTERM_HOST_MONITOR",
+  ) as HostMonitorMode;
+  const hostPauseFile = readFileSetting(process.env, "DECKTERM_HOST_MONITOR_QUIET_FILE");
+  startHostPause(DECKTERM_STATE_DIR, hostMonitorMode, hostPauseFile);
+
   const server = Bun.serve<WsData>({
     port,
     hostname: host,
@@ -23069,6 +23227,8 @@ async function startOwnedWebServer(
     }, TMUX_PIPE_PUMP_INTERVAL_MS),
     setInterval(() => {
       if (shutdownInProgress || !operatorAlertsLook()) return;
+      // The blocked episodes stay as they are until somebody may look again.
+      if (hostHold.why() !== null) return;
       void operatorBlockedAlerts.tick().catch((err) =>
         logFailure("operators", "blocked alert check failed", err),
       );
@@ -23155,7 +23315,7 @@ async function startOwnedWebServer(
   const hostMonitor = createHostMonitor({
     ledger: hostReadsLedger,
     deckTermParts: hostDeckTermParts,
-    mode: readChoiceSetting(process.env, "DECKTERM_HOST_MONITOR") as HostMonitorMode,
+    mode: hostMonitorMode,
     intervalMs: numberSettingOrDefault(
       process.env,
       "DECKTERM_HOST_MONITOR_INTERVAL_MS",
@@ -23174,6 +23334,8 @@ async function startOwnedWebServer(
       "DECKTERM_HOST_MONITOR_HEALTH",
     ) as HostMonitorHealth,
     runRecords: readFolderSetting(process.env, "DECKTERM_HOST_MONITOR_RUN_RECORDS"),
+    pauseFile: hostPauseFile,
+    hold: hostHold,
     stopWaitMs: HOST_MONITOR_STOP_WAIT_MS,
   });
   const stopHostMonitor = runHostMonitor(hostMonitor, hostReadsLedger);

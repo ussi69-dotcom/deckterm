@@ -16,6 +16,7 @@
 import { lstat, readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { RuleAgent, ScreenRuleInput, ScreenRuleResult } from "../agent-screen-rules";
+import { createHostHold, type HostHold } from "./host-hold";
 import { countHostRead } from "./host-read-counter";
 import {
   collectProcessTreeArgs,
@@ -427,11 +428,24 @@ function outcomeOfRound(found: OperatorInfo[]): "whole" | "part" | "failed" {
   return found.some(({ unreadable }) => unreadable) ? "part" : "whole";
 }
 
+/** The host pauses reading, so nobody looks, and no list is known from before the pause. */
+export class OperatorsHeld extends Error {
+  constructor() {
+    super("nobody looks for operator sessions while the host pauses reading");
+    this.name = "OperatorsHeld";
+  }
+}
+
 /**
  * One discovery at a time, its result shared for `ttlMs`. Failures are not
  * cached. A discovery older than `maxInFlightMs` is left to finish on its own
  * and a later call starts a new one, so one stuck discovery cannot hang every
  * later poll.
+ *
+ * While `hold` holds reads back no discovery starts. get() then answers the last
+ * list, however old, else the discovery that began before, and else it rejects
+ * with OperatorsHeld: an empty list would say that there are no operators, and
+ * would end every blocked episode of the alerts.
  */
 export function createOperatorDiscoveryCache(
   discover: () => Promise<OperatorInfo[]>,
@@ -439,29 +453,66 @@ export function createOperatorDiscoveryCache(
     ttlMs = OPERATOR_DISCOVERY_TTL_MS,
     maxInFlightMs = OPERATOR_DISCOVERY_MAX_IN_FLIGHT_MS,
     now = Date.now,
+    hold = createHostHold(),
+  }: {
+    ttlMs?: number;
+    maxInFlightMs?: number;
+    now?: () => number;
+    /** Without it nothing is ever held back. */
+    hold?: Pick<HostHold, "run" | "why">;
   } = {},
 ) {
   let inFlight: { at: number; promise: Promise<OperatorInfo[]> } | null = null;
-  let last: { at: number; value: OperatorInfo[] } | null = null;
+  let last: { at: number; value: OperatorInfo[]; isOutdated: boolean } | null = null;
+
+  /** The discovery that is running, unless it has been for too long. */
+  function underWay(): Promise<OperatorInfo[]> | null {
+    return inFlight && now() - inFlight.at < maxInFlightMs ? inFlight.promise : null;
+  }
+
+  function look(): Promise<OperatorInfo[]> {
+    const at = now();
+    const promise: Promise<OperatorInfo[]> = discover()
+      .then((value) => {
+        // A discovery that was given up on does not overwrite a newer one.
+        if (inFlight?.promise === promise) last = { at: now(), value, isOutdated: false };
+        return value;
+      })
+      .finally(() => {
+        if (inFlight?.promise === promise) inFlight = null;
+      });
+    inFlight = { at, promise };
+    return promise;
+  }
+
+  function whileHeld(): OperatorInfo[] | Promise<OperatorInfo[]> {
+    if (last) return last.value;
+    const begun = underWay();
+    if (!begun) throw new OperatorsHeld();
+    // Whoever began it is told how it failed; here it only leaves no list.
+    return begun.catch(() => {
+      throw new OperatorsHeld();
+    });
+  }
+
   return {
     get(): Promise<OperatorInfo[]> {
-      if (last && now() - last.at < ttlMs) return Promise.resolve(last.value);
-      if (inFlight && now() - inFlight.at < maxInFlightMs) return inFlight.promise;
-      const at = now();
-      const promise: Promise<OperatorInfo[]> = discover()
-        .then((value) => {
-          // A discovery that was given up on does not overwrite a newer one.
-          if (inFlight?.promise === promise) last = { at: now(), value };
-          return value;
-        })
-        .finally(() => {
-          if (inFlight?.promise === promise) inFlight = null;
-        });
-      inFlight = { at, promise };
-      return promise;
+      if (hold.why() === null) {
+        if (last && !last.isOutdated && now() - last.at < ttlMs) return Promise.resolve(last.value);
+        const begun = underWay();
+        if (begun) return begun;
+      }
+      return hold.run("operators", look, whileHeld);
     },
+    /** How old the last list is; null: there is none, or the clock was set back. */
+    listAgeMs(): number | null {
+      if (!last) return null;
+      const ageMs = now() - last.at;
+      return ageMs < 0 ? null : ageMs;
+    },
+    /** The next get() looks anew. While held the last list is still the best there is. */
     invalidate() {
-      last = null;
+      if (last) last.isOutdated = true;
     },
   };
 }
