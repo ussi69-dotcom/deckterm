@@ -92,6 +92,13 @@ describe("which tabs are offered", () => {
     for (const told of [{ holders: null }, { holders: holders() }, { engines: null }, { engines: [] }]) expect(services(told)).toBe(true);
   });
 
+  test("Services when the server tells of the services that the host defines, also without a card", () => {
+    const told = { state: "ok", atMs: AT_S * 1000, defined: 0, ready: 0, needLook: 0 };
+    expect(tabsFor(summary({ services: told }))).toEqual(ALL.filter((id) => id !== "measuring"));
+    expect(tabsFor(summary({ provider: "none", gpus: [], services: told }))).toEqual(["overview", "services", "server", "events"]);
+    expect(tabsFor(summary({ provider: "none", gpus: [], services: undefined }))).toEqual(["overview", "server", "events"]);
+  });
+
   test("Cards with a card, or with a provider that may still find one", () => {
     const cards = (overrides) => tabsFor(summary(overrides)).includes("cards");
     expect(cards({})).toBe(true);
@@ -109,6 +116,7 @@ describe("the tab of a place", () => {
   test("the parts without a chart", () => {
     expect(tabOf(data.CARDS_PLACE)).toBe("cards");
     expect(tabOf(data.HOLDERS_PLACE)).toBe("services");
+    expect(tabOf(data.SERVICES_PLACE)).toBe("services");
     expect(tabOf(data.HEALTH_SERIES)).toBe("server");
   });
 
@@ -141,14 +149,14 @@ test("what each tab asks for beside the summary", () => {
   expect(Object.fromEntries(ALL.map((tab) => [tab, asked(tab)]))).toEqual({
     overview: ["runs"],
     measuring: ["runs"],
-    services: ["history", "runs"],
+    services: ["history", "runs", "services"],
     cards: ["history", "runs"],
     server: ["history", "runs", "energy"],
     events: ["events"],
   });
-  expect(asksOf("events")).toEqual({ history: false, runs: false, events: true, energy: false });
+  expect(asksOf("events")).toEqual({ history: false, runs: false, events: true, energy: false, services: false });
   for (const tab of ["nothing", "constructor", null]) {
-    expect(asksOf(tab)).toEqual({ history: false, runs: false, events: false, energy: false });
+    expect(asksOf(tab)).toEqual({ history: false, runs: false, events: false, energy: false, services: false });
   }
 });
 
@@ -279,6 +287,14 @@ describe("what needs a look, on top", () => {
     });
     // A kind that only a newer server knows leads nowhere.
     expect(lookPart(summary({ watch: watch(concern("something-new")) }))).toMatchObject({ clear: false, panel: null, more: 0 });
+  });
+
+  test("a service that should run and does not leads to the part with the services", () => {
+    const down = concern("service-down", { service: { name: "chat-large", part: "instance", reason: "exited" } });
+    const part = lookPart(summary({ watch: watch(down) }));
+    expect(part).toMatchObject({ clear: false, panel: data.SERVICES_PLACE, more: 0 });
+    expect(part.text).toStartWith("chat-large should run and does not: its program ended by itself. ");
+    expect(tabOf(part.panel)).toBe("services");
   });
 
   test("while the pause file holds what was open is told as past, and nothing is called clear", () => {

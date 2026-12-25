@@ -13,6 +13,7 @@ import {
   NEVER_PAUSED,
   PANELS,
   RANGES,
+  SERVICES_PLACE,
   SUMMARY_STYLE,
   axisFor,
   cardStyle,
@@ -1168,6 +1169,23 @@ describe("the rows of the holders' table", () => {
       "1 d",
       "2 d 4 h",
     ]);
+  });
+
+  test("a holder of a service has its name behind its own, joined by the container and never by the cards", () => {
+    const service = (name, container, cards) => ({ name, container, cards });
+    const services = [service("embed-small", "5f0c2a91be37", [0, 1]), service("chat-large", "3f2a9c1d7b4e", [5]), service("chat-old", null, [3])];
+    const list = holders(holder(), plain());
+    const [named, other] = holderRows(list, services);
+    expect([named.who, other.who]).toEqual(["vLLM · service chat-large", "python"]);
+    // Nothing else of a row changes, and without the services every row is as it was.
+    const [before] = holderRows(list);
+    expect(named).toEqual({ ...before, who: "vLLM · service chat-large" });
+    for (const none of [undefined, null, [], services.slice(0, 1), [service("chat-large", "3f2a9c1d7b4", [0, 1])]]) {
+      expect(holderRows(list, none)).toEqual(holderRows(list));
+    }
+    // The server may send more of the id than those characters.
+    expect(holderRows(holders(holder({ container: "3f2a9c1d7b4e55aa" })), services)[0].who).toBe("vLLM · service chat-large");
+    expect(holderRows(holders(holder({ container: "3f2a" })), [service("chat-large", "3f2a", [])])[0].who).toBe("vLLM");
   });
 
   test("in the order of their first card, whatever the order of the answer", () => {
@@ -2903,6 +2921,53 @@ describe("what needs a look", () => {
       const what = (value, options) => eventRows(answer, { rangeS: 3600, summary: value, ...options })[0].what;
       expect(what(reads())).toBe("GPU 2 reads busy, but no process is listed on it: 215 W");
       expect([what(reads({}, { holders: on(2) })), what(reads(), { missedPolls: 3 })]).toEqual([AGAIN, AGAIN]);
+    });
+  });
+
+  describe("a service that should run and does not", () => {
+    const down = (part, reason, overrides) => concern("service-down", { service: { name: "chat-large", part, reason } }, null, overrides);
+    const TO_DO = "Start it under Services, or stop it there to leave it off";
+    const ANEW = `chat-large should run and does not: the host was started anew, and nothing starts it by itself. ${TO_DO}`;
+    const PAST = "chat-large should have run and did not";
+
+    test("each of its sentences while it holds, by its part and its reason", () => {
+      for (const [part, reason, text] of [
+        ["instance", "host-restarted", ANEW],
+        ["instance", "exited", `chat-large should run and does not: its program ended by itself. Nothing starts it by itself. ${TO_DO}`],
+        ["instance", null, `chat-large should run and does not: the reason is not known. Nothing starts it by itself. ${TO_DO}`],
+        ["instance", "a-newer-word", `chat-large should run and does not: the reason is not known. Nothing starts it by itself. ${TO_DO}`],
+        ["instance", "start-timeout", "chat-large should run and has failed: it did not get ready in time. Nothing starts it again by itself"],
+        ["model", "out-of-memory", "chat-large should run, but its model could not be loaded: there was not enough memory"],
+      ]) {
+        expect([reason, concernText(down(part, reason), summary())]).toEqual([reason, text]);
+        expect(concernText(down(part, reason))).toBe(text);
+      }
+    });
+
+    test("on top it leads to the part with the services, and says for how long", () => {
+      expect(watchLine(watching([down("instance", "host-restarted")]))).toEqual({
+        text: "1 thing needs a look",
+        items: [{ id: "service-down", text: `${ANEW} · for 4 min`, panel: SERVICES_PLACE }],
+      });
+    });
+
+    test("once it is over, and while the host pauses, in the words of the past", () => {
+      for (const [part, reason] of [["instance", "host-restarted"], ["instance", "start-timeout"], ["model", null]]) {
+        expect(concernText(down(part, reason, { endedAtS: AT_S }), summary())).toBe(PAST);
+        for (const [paused, clause] of [[PRESENT, "while the host pauses"], [UNCHECKED, "until the pause file can be checked"]]) {
+          expect(concernText(down(part, reason), heldSummary(paused))).toBe(`${PAST} · not read ${clause}`);
+        }
+      }
+    });
+
+    test("in the events with its length, or that it still holds", () => {
+      const events = {
+        fromS: AT_S - 3600, toS: AT_S, happenings: [], truncated: false, unknown: [],
+        concerns: [down("instance", "host-restarted"), down("model", null, { id: "over", beganAtS: AT_S - 600, endedAtS: AT_S - 480 })],
+      };
+      const rows = (value) => eventRows(events, { rangeS: 3600, summary: value }).map(({ what, held }) => [what, held]);
+      expect(rows(summary())).toEqual([[ANEW, "still"], [PAST, "2 min"]]);
+      expect(rows(heldSummary(PRESENT))).toEqual([[`${PAST} · not read while the host pauses`, "not read now"], [PAST, "2 min"]]);
     });
   });
 

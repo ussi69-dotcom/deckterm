@@ -16,6 +16,8 @@ const factsOf = ({ parts }) => parts.flatMap(({ facts }) => facts);
 const ORDER = ["cards", "card-list", "processes", "engines", "records", "server", "flows", "volumes", "groups", "health", "pause-file"];
 // What the rest of DeckTerm reads, which an older server does not count.
 const OTHERS = ["toolbar", "process-list", "self-check", "own-tmux", "operators", "list-git"];
+// What is asked of the host's helper, which only a host with defined services has.
+const HELPER = ["services", "service-actions"];
 
 describe("what the Monitor reads", () => {
   // By its kind; the figures are those of an hour and forty minutes.
@@ -487,6 +489,73 @@ describe("what the Monitor reads", () => {
 
     test("an older server has no such table", () => {
       expect(sectionOf(readsDetail(answer()), "deckterm")).toBeUndefined();
+    });
+
+    describe("and asks the host's helper for its services", () => {
+      const USUAL_HELPER = {
+        services: { everyMs: 15_000, limitMs: 5000, times: 400 },
+        "service-actions": { everyMs: null, limitMs: 15_000, times: 3, totalMs: 4200, longestMs: 3100 },
+      };
+      const asking = (overrides = {}, changed = {}) => {
+        const own = counting(overrides, changed);
+        return { ...own, reads: [...own.reads, ...HELPER.map((kind) => read(kind, { of: "helper", ...USUAL_HELPER[kind], ...changed[kind] }))] };
+      };
+      const table = (...args) => sectionOf(readsDetail(asking(...args)), "helper");
+      const statesOf = (...args) => table(...args).rows.map(({ state }) => state);
+
+      test("a table behind the Monitor's other three, with a text for every column", () => {
+        expect(readsDetail(asking()).sections.map(({ id }) => id)).toEqual(["reader", "driver", "engines", "files", "helper", "deckterm", "pauses", "not-counted"]);
+        expect(table()).toEqual({
+          id: "helper", heading: "Asks the host's helper", intro: "", empty: "", parts: [], link: null,
+          rows: [
+            {
+              key: "services", what: "The state of the services that the host defines",
+              often: "every 15 s; more often while one is being started or stopped · at most 5 s",
+              state: "Reading", last: "10:29:57", times: "400 · 4 a minute", failed: "0", took: "63 s, the longest 0.24 s",
+            },
+            {
+              key: "service-actions", what: "Looks and actions for a service", often: "only when somebody presses · at most 15 s",
+              state: "Reading", last: "10:29:57", times: "3 · under 0.1 a minute", failed: "0", took: "4.20 s, the longest 3.10 s",
+            },
+          ],
+        });
+        expect(statesOf({}, { "service-actions": { times: 0, lastAtMs: null } })).toEqual(["Reading", "Nothing read yet"]);
+      });
+
+      test("what a person starts by a click is counted where it is a question to the helper", () => {
+        const [first, second] = notesOf(sectionOf(readsDetail(asking()), "not-counted"));
+        expect(first).toContain(
+          "(git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server and to the host's helper, which are counted above; git that a page starts by itself",
+        );
+        expect(second).toBe(notesOf(sectionOf(readsDetail(counting()), "not-counted"))[1]);
+      });
+
+      test("where the part is off, and with a server that has neither kind, all reads as before", () => {
+        const off = { state: "off", times: 0, lastAtMs: null };
+        expect(readsDetail(asking({}, { services: off, "service-actions": off }))).toEqual(readsDetail(counting()));
+        const paused = { quietState: "on", paused: pausedAs({ file: "present", fileSinceMs: ms(10, 0) }) };
+        expect(readsDetail(asking(paused, { services: off, "service-actions": off })).lines).toEqual(readsDetail(counting(paused)).lines);
+      });
+
+      test("in a pause by the host the list is named among what is not read; the switch ends the looks and actions alone", () => {
+        const byFile = { state: "paused", pausedBy: ["file"] };
+        const held = [
+          { quietState: "on", paused: pausedAs({ file: "present", fileSinceMs: ms(10, 0) }) },
+          { services: byFile, "service-actions": byFile },
+        ];
+        expect(readsDetail(asking(...held)).lines[1]).toContain(
+          "; temperatures, software arrays, memory errors and pressure; the state of the services that the host defines. And, of the other parts of DeckTerm: ",
+        );
+        expect(statesOf(...held)).toEqual(["Paused by the host", "Paused by the host"]);
+        const bySwitch = { quietState: "on", paused: pausedAs({ switchSinceMs: ms(10, 0) }) };
+        expect(statesOf(bySwitch, { "service-actions": { state: "paused", pausedBy: ["switch"] } })).toEqual(["Reading", "Paused on this page"]);
+      });
+
+      test("one that a pause still waits for has its words", () => {
+        const waiting = { quietState: "stopping", paused: pausedAs({ switchSinceMs: ms(10, 0), stillOpen: ["service-actions"] }) };
+        expect(readsDetail(asking(waiting)).lines[0]).toBe("Pausing. Still open: a look or an action for a service.");
+        expect(openText(HELPER)).toBe("the state of the services that the host defines; a look or an action for a service");
+      });
     });
 
     describe("with a pause file", () => {
@@ -995,6 +1064,40 @@ describe("what the Monitor read during one run", () => {
     expect(of.starts).toMatchObject({ label: "The card reader was started", text: "1 time" });
     const unknown = factsOf(told(run(), { answer: window({ readerStarts: null }) }).section).at(-1);
     expect(unknown.text).toBe("not known");
+  });
+
+  describe("where the host's helper was asked for its services", () => {
+    const asking = (services, actions) => {
+      const own = window();
+      const helper = [["services", services], ["service-actions", actions]].map(([kind, counts]) => ({
+        kind, of: "helper", times: 0, failures: 0, totalMs: 3000, longestMs: 240, files: null, ...counts,
+      }));
+      return { ...own, reads: [...own.reads, ...helper] };
+    };
+    const NOT_COUNTED = { times: null, failures: null, totalMs: null, longestMs: null };
+    const idsOf = (answer) => factsOf(told(run(), { answer }).section).map(({ id }) => id);
+
+    test("both kinds stand among the Monitor's own, in the sentence and in the facts", () => {
+      const answer = asking({ times: 160 }, { times: 2 });
+      expect(sentence(answer)).toContain(
+        ", run records 40 times, the state of the services 160 times, looks and actions for a service 2 times, and the server's own files 1,240 times. None failed. It was not paused.",
+      );
+      expect(idsOf(answer)).toEqual([...ORDER, ...HELPER, "starts"]);
+      expect(sentence(asking({ times: 160, failures: 2 }, { times: 2, failures: 1 }))).toContain(" times. 3 failed. ");
+    });
+
+    test("where none of them was counted nothing is said of them, as with an older server", () => {
+      for (const counts of [{}, NOT_COUNTED]) {
+        expect(sentence(asking(counts, counts))).toBe(sentence(window()));
+        expect(idsOf(asking(counts, counts))).toEqual([...ORDER, "starts"]);
+      }
+    });
+
+    test("one without a count is not known, and does not hide what is known of the others", () => {
+      const answer = asking({ times: 160 }, NOT_COUNTED);
+      expect(sentence(answer)).toContain(", the state of the services 160 times, and the server's own files 1,240 times. None failed. ");
+      expect(factsOf(told(run(), { answer }).section).find(({ id }) => id === "service-actions").text).toBe("not known");
+    });
   });
 
   describe("what the other parts of DeckTerm read meanwhile", () => {

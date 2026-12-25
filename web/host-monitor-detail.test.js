@@ -131,6 +131,35 @@ describe("addresses", () => {
     expect(parseAddress("?monitor=card&card=1&from=reads").tab).toBe("overview");
   });
 
+  test("a service has its name in the address, over the tab it was opened from", () => {
+    const longest = `a${"-".repeat(39)}`;
+    const pairs = [
+      ["?monitor=service&service=chat-large&from=services", place({ tab: "services", detail: { kind: "service", name: "chat-large" } })],
+      ["?monitor=service&service=4&from=events&range=3600", place({ tab: "events", detail: { kind: "service", name: "4" }, rangeS: 3600 })],
+      [`?monitor=service&service=${longest}&from=overview`, place({ detail: { kind: "service", name: longest } })],
+    ];
+    for (const [search, read] of pairs) {
+      expect(parseAddress(search)).toEqual(read);
+      expect(writeAddress("", read)).toBe(search);
+    }
+    // What belongs to another detail is not taken along, nor is the name left behind.
+    expect(parseAddress(`?monitor=service&service=chat-large&run=${REF}&card=1&from=services`)).toEqual(pairs[0][1]);
+    expect(writeAddress("?session=abc&monitor=service&service=chat-large&from=services", place({ tab: "cards" }))).toBe("?session=abc&monitor=cards");
+    expect(writeAddress("?session=abc&monitor=service&service=chat-large&from=services", null)).toBe("?session=abc");
+    // It is no tab.
+    expect(parseAddress("?monitor=card&card=1&from=service").tab).toBe("overview");
+  });
+
+  test("a name that no service can have counts as left out, and is never written", () => {
+    const tab = place({ tab: "services" });
+    for (const name of ["", "-chat", "Chat-Large", "chat_large", "chat large", "chat/large", "chat.large", "a".repeat(41), "chat-large\n"]) {
+      expect([name, parseAddress(`?monitor=service&service=${encodeURIComponent(name)}&from=services`)]).toEqual([name, tab]);
+      expect([name, writeAddress("", place({ tab: "services", detail: { kind: "service", name } }))]).toEqual([name, "?monitor=services"]);
+    }
+    expect(parseAddress("?monitor=service&from=services")).toEqual(tab);
+    for (const name of [null, undefined, 4, ["chat-large"]]) expect(writeAddress("", place({ detail: { kind: "service", name } }))).toBe("?monitor=overview");
+  });
+
   test("a reference in capital digits is the same one, and is written in small ones", () => {
     for (const ref of ["3F9A0C51D2E7", "3f9A0c51D2e7"]) {
       const read = parseAddress(`?monitor=run&run=${ref}&from=measuring`);
