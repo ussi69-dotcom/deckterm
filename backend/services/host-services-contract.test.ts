@@ -405,12 +405,12 @@ describe("the forms of the fields", () => {
     for (const id of ["", "2-cards", "Cards", "a b", "a".repeat(41)]) expect(preview(at("id"), id)).toEqual(notUnderstood("form"));
 
     // The last one has 160 characters, each of which is two halves here.
-    for (const text of [null, "a", "a".repeat(160), "\u{1f7e2}".repeat(160)]) {
+    for (const text of [null, "a", "a".repeat(160), "\u{1f469}\u200d\u{1f4bb} looks after it", "\u{1f7e2}".repeat(160)]) {
       const answer = answerOf(preview(at("text"), text)) as HelperPreviewAnswer;
       expect(answer.decisions.start.grounds[0]!.text).toBe(text);
     }
     // Never shown cut or cleaned: the whole answer is not understood.
-    for (const text of ["", "a".repeat(161), "a\nb", "a\u001b[31m", "a\u0000", "a\u009b", " ", "\u200b", "a\u202eb", "a\u2028b"]) {
+    for (const text of ["", "a".repeat(161), "a\nb", "a\u001b[31m", "a\u0000", "a\u009b", " ", "\u200b", "\u034f", "a\u202eb", "a\u2028b"]) {
       expect(preview(at("text"), text)).toEqual(notUnderstood("form"));
     }
 
