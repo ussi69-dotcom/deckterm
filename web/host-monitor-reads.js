@@ -206,7 +206,7 @@
     {
       kind: "self-check", name: "its check of itself", per: " per check",
       what: "DeckTerm's check of itself: the free space of its own folder, a trial write, a question to its own terminal server",
-      often: (ms) => `${every(ms)}, and when its health is asked for and no check of the last 5 s can answer`,
+      often: (ms) => `${every(ms)}; a request for its health starts one more only when none is under way and none of the last 5 s can answer`,
     },
     {
       // A few of these questions have no limit, and some a shorter one.
@@ -222,7 +222,7 @@
     {
       kind: "list-git", name: "git for the list of terminals", per: " per program",
       what: "git for the folders in the list of terminals",
-      often: () => "each folder is looked at once a minute at most, with up to three short programs, while a page asks for the list",
+      often: () => "each folder is looked at once a minute at most, which can take several short programs, while a page asks for the list",
     },
   ];
   const isOther = (kind) => OTHER_KINDS.some((each) => each.kind === kind);
@@ -263,7 +263,7 @@
   const OTHERS_TITLE = "Other parts of DeckTerm";
   const OTHERS_INTRO = "Read by DeckTerm outside the Monitor. No pause stops these.";
   const ALERTS_ON =
-    "Alerts for operator sessions are on: every 20 seconds DeckTerm looks for operator sessions, also while no page is open, and reads the list of all processes when it finds one.";
+    "Alerts for operator sessions are on: a timer of 20 seconds makes DeckTerm look for operator sessions, also while no page is open, unless a look is under way or a fresh one can answer; a look that finds one reads the list of all processes.";
   const ALERTS_OFF = "Alerts for operator sessions are off.";
   const NOT_COUNTED_HERE = [
     "Not counted: what a person starts by a click (git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; the start of the server; and DeckTerm's reads of its own logs and database.",
@@ -274,8 +274,8 @@
   const OTHER_READS = [
     "Other parts of DeckTerm read the server too. They are not counted here, and no pause stops them.",
     "For a page that is in view: the processor, memory and disk figures of the toolbar, every 10 seconds.",
-    "For the lists of an open page, also of one that is not in view: the list of all processes, by which DeckTerm tells which agent runs in a terminal. The same list is read when an agent says that it is done, when a session is taken up again, and, where alerts for operator sessions are switched on, when the look for them that is made every 20 seconds finds one.",
-    "Once a minute, and whenever its health is asked for: DeckTerm's check of itself, with the free space of its own folder.",
+    "For the lists of an open page, also of one that is not in view: the list of all processes, by which DeckTerm tells which agent runs in a terminal. The same list is read when an agent says that it is done, when a session is taken up again, and, where alerts for operator sessions are switched on, when a look for them, which a timer asks for every 20 seconds, finds one.",
+    "Once a minute, and when its health is asked for and no fresh check can answer: DeckTerm's check of itself, with the free space of its own folder.",
     "DeckTerm also starts short programs by itself: questions to its own terminal server for each terminal in which an agent prints, and git for the folders in the list of terminals.",
   ];
   // As many as the server sends at most.

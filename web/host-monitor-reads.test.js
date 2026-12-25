@@ -390,7 +390,7 @@ describe("what the Monitor reads", () => {
         ],
         [
           "self-check", "DeckTerm's check of itself: the free space of its own folder, a trial write, a question to its own terminal server",
-          "every 60 s, and when its health is asked for and no check of the last 5 s can answer · at most 2 s per check",
+          "every 60 s; a request for its health starts one more only when none is under way and none of the last 5 s can answer · at most 2 s per check",
         ],
         [
           "own-tmux", "Questions to DeckTerm's own terminal server, a short program each",
@@ -399,7 +399,7 @@ describe("what the Monitor reads", () => {
         ["operators", "The look for operator sessions", "with the lists of an open page · at most 2 s per question"],
         [
           "list-git", "git for the folders in the list of terminals",
-          "each folder is looked at once a minute at most, with up to three short programs, while a page asks for the list · at most 3 s per program",
+          "each folder is looked at once a minute at most, which can take several short programs, while a page asks for the list · at most 3 s per program",
         ],
       ]);
       for (const each of table().rows) for (const [name] of READ_COLUMNS) expect([each.key, name, typeof each[name]]).toEqual([each.key, name, "string"]);
@@ -426,7 +426,7 @@ describe("what the Monitor reads", () => {
     test("the line below it: whether operator sessions are looked for by a timer, and none where the server does not say", () => {
       const alerts = (operatorAlerts) => notesOf(table({ operatorAlerts }));
       expect(alerts(true)).toEqual([
-        "Alerts for operator sessions are on: every 20 seconds DeckTerm looks for operator sessions, also while no page is open, and reads the list of all processes when it finds one.",
+        "Alerts for operator sessions are on: a timer of 20 seconds makes DeckTerm look for operator sessions, also while no page is open, unless a look is under way or a fresh one can answer; a look that finds one reads the list of all processes.",
       ]);
       expect(alerts(false)).toEqual(["Alerts for operator sessions are off."]);
       expect(table({ operatorAlerts: undefined }).parts).toEqual([]);
@@ -460,8 +460,8 @@ describe("what the Monitor reads", () => {
     const SENTENCES = [
       "Other parts of DeckTerm read the server too. They are not counted here, and no pause stops them.",
       "For a page that is in view: the processor, memory and disk figures of the toolbar, every 10 seconds.",
-      "For the lists of an open page, also of one that is not in view: the list of all processes, by which DeckTerm tells which agent runs in a terminal. The same list is read when an agent says that it is done, when a session is taken up again, and, where alerts for operator sessions are switched on, when the look for them that is made every 20 seconds finds one.",
-      "Once a minute, and whenever its health is asked for: DeckTerm's check of itself, with the free space of its own folder.",
+      "For the lists of an open page, also of one that is not in view: the list of all processes, by which DeckTerm tells which agent runs in a terminal. The same list is read when an agent says that it is done, when a session is taken up again, and, where alerts for operator sessions are switched on, when a look for them, which a timer asks for every 20 seconds, finds one.",
+      "Once a minute, and when its health is asked for and no fresh check can answer: DeckTerm's check of itself, with the free space of its own folder.",
       "DeckTerm also starts short programs by itself: questions to its own terminal server for each terminal in which an agent prints, and git for the folders in the list of terminals.",
     ];
     for (const overrides of [{}, { quietState: "on", paused: pausedAs({ switchSinceMs: ms(10, 0) }) }, { example: true }]) {
@@ -1172,7 +1172,7 @@ describe("both sides together", () => {
       expect(OTHERS.map((kind) => rowOf(place, kind).state)).toEqual([
         "Nothing read yet", "Nothing read yet", "Nothing read yet", "Not in this DeckTerm", "Not in this DeckTerm", "Nothing read yet",
       ]);
-      expect(rowOf(place, "self-check").often).toStartWith("every 60 s, and when its health is asked for and no check of the last 5 s can answer · at most ");
+      expect(rowOf(place, "self-check").often).toStartWith("every 60 s; a request for its health starts one more only when none is under way and none of the last 5 s can answer · at most ");
       expect(notesOf(sectionOf(place, "deckterm"))).toEqual(["Alerts for operator sessions are off."]);
 
       const before = readsDuring(at(10, 0, 20), at(10, 4, 40));
