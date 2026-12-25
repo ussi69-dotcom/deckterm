@@ -203,7 +203,7 @@ test.describe("the services that the host defines", () => {
         headers.push(route.request().headers()["x-deckterm-request"]);
         return route.fulfill({
           json: {
-            name: body.name, atMs: Date.now(), id: LOOK_ID, validForMs: 60_000, service: serviceNamed(body.name),
+            mode: "act", name: body.name, atMs: Date.now(), id: LOOK_ID, validForMs: 60_000, service: serviceNamed(body.name),
             decisions: { start, stop: decision("nothing"), restart: decision("nothing") },
           },
         });
@@ -344,7 +344,7 @@ test.describe("the services that the host defines", () => {
         await expect(line(page)).toBeFocused();
         services = [ready()];
         reading.release();
-        await expect(line(page)).toHaveText(/^Ready since \d\d:\d\d:\d\d\.$/);
+        await expect(line(page)).toHaveText(/^It got ready at \d\d:\d\d:\d\d\.$/);
         await expect(verbs(page)).toHaveText(["Stop…", "Restart…"]);
         expect(looks).toEqual([{ name: NAME }]);
       });

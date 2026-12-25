@@ -8,7 +8,20 @@
 
 import { decideSetupAccess, type SetupAccessDecision, type SetupAccessFacts } from "./setup-access";
 
-/** Real services: an enabled owner or administrator, whatever the mode. Example services: whoever may read. */
-export function decideServiceAct(facts: SetupAccessFacts, isExample: boolean): SetupAccessDecision {
-  return decideSetupAccess(isExample ? facts : { ...facts, legacyBypass: false, edgeTunnel: false });
+/**
+ * Real services: an enabled owner or administrator who signed in, whatever the mode. Whoever comes
+ * without a login can have a person of that role too, and that person is everybody. Example
+ * services: whoever may read.
+ */
+export function decideServiceAct(
+  facts: SetupAccessFacts,
+  { isExample, isSignedIn }: { isExample: boolean; isSignedIn: boolean },
+): SetupAccessDecision {
+  if (isExample) return decideSetupAccess(facts);
+  return decideSetupAccess({
+    ...facts,
+    legacyBypass: false,
+    edgeTunnel: false,
+    user: isSignedIn ? facts.user : null,
+  });
 }

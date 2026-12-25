@@ -121,6 +121,7 @@ export type HostService = HelperService & {
 };
 export type HostServiceVerb = "start" | "stop" | "restart";
 export type HostServiceAct = {
+  id: string | null;                                 // the id of the look it was decided on; null: refused before it was sent
   atMs: number; verb: HostServiceVerb;
   who: string | null;                                // null: not through this DeckTerm
   outcome: "going" | "done" | "failed" | "refused" | "not-begun" | "not-known"; reason: string | null;
@@ -131,6 +132,7 @@ export type HostServiceAct = {
 // ------------------------------------------------- what the routes answer beside
 
 export type HostServicePreview = {
+  mode: "example" | "preview" | "act";               // of the server that gave it, which may have been started anew since the detail was read
   name: string; atMs: number; id: string; validForMs: number;
   service: HostService; decisions: Record<HostServiceVerb, HelperDecision>;
 };

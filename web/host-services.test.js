@@ -490,6 +490,11 @@ describe("the grounds", () => {
     }
   });
 
+  test("a stop in the middle of another operation says that it ends that too", () => {
+    expect(view(ground("no-operation"), { verb: "stop" }).text).toBe("A start of it is going on since 14:01:00. The stop would end that too.");
+    expect(view(ground("no-operation"), { verb: "stop", going: null }).text).toBe("Nothing else is being done with it.");
+  });
+
   test("not looked at is not the same as not known: it has no time, and says that it was meant", () => {
     for (const [id] of GROUND_ROWS) {
       const own = view(ground(id, null, LEFT_OUT));
@@ -820,6 +825,8 @@ describe("the result of a press", () => {
     expect(result(503, { error: "x", reason: "no-answer" })).toMatchObject({ id: "refused", text: `${FAULT} Nothing was started.`, isOpen: false });
     expect(result(503, { error: "x", reason: "helper-error", code: "internal" }, { route: "preview" }).text).toBe("The host's helper reports a fault (internal).");
     expect(result(503, { error: "x", reason: "helper-error", code: "busy" }).text).toStartWith("Something is being decided for this service right now.");
+    // A word of the helper's that is one of DeckTerm's own refusals too means the helper's.
+    expect(result(503, { error: "x", reason: "helper-error", code: "off" }).text).toBe("The host's helper reports a fault (off). Nothing was started.");
   });
 
   test("an answer that never came, or that says nothing, is not known for an action, and is never a refusal", () => {
@@ -864,8 +871,8 @@ describe("the result of a press", () => {
 
     test("done", () => {
       const text = (own, options) => later(own, options).text;
-      expect(later(ended("start", "done"))).toEqual({ id: "done", text: "Ready since 14:01:47.", isFinal: true });
-      expect(text(ended("restart", "done"), { verb: "restart" })).toBe("Restarted. Ready since 14:01:47.");
+      expect(later(ended("start", "done"))).toEqual({ id: "done", text: "It got ready at 14:01:47.", isFinal: true });
+      expect(text(ended("restart", "done"), { verb: "restart" })).toBe("Restarted. It got ready at 14:01:47.");
       const stop = ended("stop", "done");
       expect(text(stop, { verb: "stop" })).toBe("Ended at 14:01:47. GPU 4 given back. It stays off until somebody starts it.");
       expect(text(stop, { verb: "stop", cards: [4, 5] })).toBe("Ended at 14:01:47. GPU 4 and GPU 5 given back. It stays off until somebody starts it.");
@@ -882,7 +889,7 @@ describe("the result of a press", () => {
     });
 
     test("an outcome that is open, one that did not begin, and one that cannot be told", () => {
-      const act = (outcome, atMs = at(14, 1)) => ({ atMs, verb: "start", who: "User A", outcome, reason: null });
+      const act = (outcome, atMs = at(14, 1), id = ID) => ({ id, atMs, verb: "start", who: "User A", outcome, reason: null });
       const sent = { wasLost: true, sinceMs: at(14, 1) };
       expect(later(service({ asked: { verb: "start", sinceMs: at(14, 1) } }), sent)).toEqual({ id: "not-known", text: NOT_KNOWN_YET, isFinal: false });
       expect(later(service(), { ...sent, trail: [act("not-begun")] })).toEqual({ id: "not-begun", text: "It did not begin. Nothing was started or ended.", isFinal: true });
@@ -892,20 +899,20 @@ describe("the result of a press", () => {
       expect(later(service(), { ...sent, trail: [act("not-known")] })).toEqual({
         id: "cannot-be-told", text: "Whether it began can no longer be told. Look at its state above.", isFinal: true,
       });
-      // An older one of the same verb is another press, and without the time nobody can tell.
-      expect(later(service(), { ...sent, trail: [act("not-begun", at(13, 0))] })).toBeNull();
+      // One with another look, or that was refused before it was sent, is another press, however near it is.
+      for (const outcome of ["not-begun", "refused", "done", "failed", "not-known"]) {
+        for (const id of ["0".repeat(32), null]) expect([outcome, later(service(), { ...sent, trail: [act(outcome, at(14, 1), id)] })]).toEqual([outcome, null]);
+      }
+      // Without the time nobody can tell.
       expect(later(service(), { trail: [act("not-begun")] })).toBeNull();
       expect(later(null)).toBeNull();
       expect(later(ended("start", "done", { id: "0".repeat(32) }))).toBeNull();
-      // Nor is one from before the look it was decided on, however short a time ago that was.
-      for (const outcome of ["refused", "done"]) {
-        expect(later(service(), { ...sent, lookedAtMs: at(14, 0, 56), trail: [act(outcome, at(14, 0, 55))] })).toBeNull();
-      }
     });
 
     describe("a press without an answer", () => {
+      const OTHER = "0".repeat(32);
       const NOT_BEGUN = { id: "not-begun", text: "It did not begin. Nothing was started or ended.", isFinal: true };
-      const act = (outcome, atMs, verb = "start") => ({ atMs, verb, who: "User A", outcome, reason: null });
+      const act = (outcome, atMs, id = ID) => ({ id, atMs, verb: "start", who: "User A", outcome, reason: null });
       const lost = (options = {}, own = service()) =>
         later(own, { wasLost: true, lookedAtMs: at(14, 0, 30), sinceMs: at(14, 1), passedMs: 70_000, trailCut: false, trail: [], ...options });
 
@@ -913,15 +920,15 @@ describe("the result of a press", () => {
         expect(lost({ passedMs: 69_999 })).toBeNull();
         expect(lost({ passedMs: null })).toBeNull();
         expect(lost()).toEqual(NOT_BEGUN);
-        // Another verb, and what was done before the look, are other presses.
-        expect(lost({ trail: [act("done", at(14, 1, 5), "stop"), act("done", at(14, 0, 29))] })).toEqual(NOT_BEGUN);
+        // What somebody else did in the same moment is another press.
+        expect(lost({ trail: [act("done", at(14, 1, 5), OTHER), act("going", at(14, 1), null)] })).toEqual(NOT_BEGUN);
       });
 
       test("with a trace that is what counts", () => {
         expect(lost({ trail: [act("done", at(14, 1))] })).toMatchObject({ id: "done", isFinal: true });
         expect(lost({ trail: [act("not-known", at(14, 1))] })).toMatchObject({ id: "cannot-be-told", isFinal: true });
         expect(lost({ trail: [act("going", at(14, 1))] })).toBeNull();
-        // One that arrived late: refused, as its look was too old, or not known what it is.
+        // One that arrived late.
         expect(lost({ trail: [act("refused", at(14, 2, 2))] })).toEqual(NOT_BEGUN);
         expect(lost({ trail: [act("going", at(14, 2, 2))] })).toBeNull();
         expect(lost({}, service({ asked: { verb: "start", sinceMs: at(14, 1) } }))).toMatchObject({ id: "not-known", isFinal: false });
@@ -931,8 +938,8 @@ describe("the result of a press", () => {
       test("a trail that was cut, or that could not be read, tells nothing unless it reaches back to the look", () => {
         expect(lost({ trailCut: true })).toBeNull();
         expect(lost({ trailCut: undefined })).toBeNull();
-        expect(lost({ trailCut: true, trail: [act("done", at(14, 1, 5), "stop")] })).toBeNull();
-        expect(lost({ trailCut: true, trail: [act("done", at(14, 1, 5), "stop"), act("done", at(14, 0), "stop")] })).toEqual(NOT_BEGUN);
+        expect(lost({ trailCut: true, trail: [act("done", at(14, 1, 5), OTHER)] })).toBeNull();
+        expect(lost({ trailCut: true, trail: [act("done", at(14, 1, 5), OTHER), act("done", at(14, 0), OTHER)] })).toEqual(NOT_BEGUN);
       });
 
       test("nor is it said of a press that was answered", () => {

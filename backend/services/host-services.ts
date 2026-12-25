@@ -57,8 +57,6 @@ const PREVIEW_FOR_MS = 60_000;
 const DECIDED_AFTER_MS = 70_000;
 /** The rows of this time are looked through for outcomes that a restart left open. */
 const TAKEN_UP_FOR_MS = 24 * 60 * 60_000;
-/** The most rows of one service that are read to find whether an action has its second row. */
-const TAKEN_UP_ROWS = 1_000;
 const STOP_WAIT_MS = 5_000;
 /** The most acts that a trail tells. */
 const TRAIL_MAX = 20;
@@ -101,10 +99,10 @@ export type HostServicesAudit = {
   /** The rows of one service, the newest first, at most so many. */
   of(name: string, limit: number): HostServiceAuditSeen[];
   /**
-   * The rows "change" since that time, of every service, the newest first: for the outcomes that
-   * a restart left open.
+   * The rows of allowed actions since that time, of every service, the newest first: each with the
+   * row of how it ended, for the outcomes that a restart left open.
    */
-  changesSince(sinceMs: number): HostServiceAuditSeen[];
+  allowedSince(sinceMs: number): HostServiceAuditSeen[];
 };
 
 /** Who asks, as the routes found it. */
@@ -599,11 +597,17 @@ export function createHostServices({
     return wasKnown;
   }
 
-  /** Takes what an answer about one service told of it, when nothing newer is known. */
-  function learn(service: HelperService, asked: Asked): void {
+  /**
+   * Takes what an answer about one service told of it, when nothing newer is known. begun: the
+   * operation that this answer says to have begun. What is known without it was seen before it
+   * began, also when it was asked for later.
+   */
+  function learn(service: HelperService, asked: Asked, begun: string | null = null): void {
     if (told === null || asked.stretch !== stretch) return;
     const known = told.services.get(service.name);
-    if (known === undefined || known.turn > asked.turn) return;
+    if (known === undefined) return;
+    const isBefore = begun !== null && !known.service.operations.some(({ id }) => id === begun);
+    if (known.turn > asked.turn && !isBefore) return;
     told.services.set(service.name, { turn: asked.turn, service });
   }
 
@@ -713,7 +717,8 @@ export function createHostServices({
       (currentList(atMs) ?? []).some(({ operations }) =>
         operations.some((operation) => isGoing(operation) && isFollowed(operation.beganAtMs, atMs)),
       );
-    const names = new Set(followed.map(({ name }) => name));
+    // One that the newest list does not have is asked for no more: the lists alone settle it.
+    const names = new Set(followed.flatMap(({ name }) => (told === null || told.services.has(name) ? [name] : [])));
     const [name] = names;
     // The list keeps its own pace, as it gets old too. Between two of them the one service is enough.
     if (samplesSince >= everySamples || isSomethingGoing || names.size > 1) askList(atMs);
@@ -790,7 +795,7 @@ export function createHostServices({
     const { name, operations, deciding } = service;
     for (const outcome of [...outcomes.values()]) {
       if (outcome.name !== name || outcome.phase === "sent") continue;
-      const operation = operations.find(({ id }) => id === outcome.preview);
+      const operation = operations.find(({ id, verb }) => id === outcome.preview && verb === outcome.verb);
       if (operation !== undefined) {
         if (operation.state === "going") outcome.phase = "begun";
         else if (operation.state === "done") close(outcome, CHANGE_DONE);
@@ -827,18 +832,16 @@ export function createHostServices({
   function takeUpOpen(atMs: number): void {
     if (hasTakenUp) return;
     try {
-      const rowsOf = new Map<string, HostServiceAuditSeen[]>();
+      const rows = audit.allowedSince(atMs - TAKEN_UP_FOR_MS);
+      // Its second row is newer than itself, so it is among them when there is one.
+      const seconds = secondRows(rows);
       // The oldest first, as everything that is open.
-      for (const row of [...audit.changesSince(atMs - TAKEN_UP_FOR_MS)].reverse()) {
+      for (const row of [...rows].reverse()) {
         const { name, actorUserId } = row;
         const verb = verbOf(row.action);
         const preview = previewOfChange(row);
         if (name === null || verb === null || preview === null || outcomes.has(preview)) continue;
-        const rows = rowsOf.get(name) ?? audit.of(name, TAKEN_UP_ROWS);
-        rowsOf.set(name, rows);
-        // Its second row is newer than itself. When not even itself is among the rows, that one may be missing too.
-        if (!rows.some((each) => previewOfChange(each) === preview)) continue;
-        if (secondRows(rows).has(preview)) continue;
+        if (seconds.has(preview)) continue;
         outcomes.set(preview, {
           name,
           verb,
@@ -926,7 +929,7 @@ export function createHostServices({
       // Without a name it was somebody all the same: null says that it did not go through here.
       const who = row.who ?? "somebody";
       if (row.decision === "deny") {
-        trail.push({ atMs, verb, who, outcome: "refused", reason });
+        trail.push({ id: null, atMs, verb, who, outcome: "refused", reason });
         continue;
       }
       const preview = previewOfChange(row);
@@ -937,6 +940,7 @@ export function createHostServices({
       const operation = operations.find(({ id }) => id === preview);
       const second = seconds.get(preview);
       trail.push({
+        id: preview,
         atMs,
         verb,
         who,
@@ -951,7 +955,7 @@ export function createHostServices({
       if (own.has(id)) continue;
       // Its row may stand just behind the end of those that were read.
       if (isCut && beganAtMs - DECIDED_AFTER_MS < oldestAtMs) continue;
-      trail.push({ atMs: beganAtMs, verb, who: null, outcome: state, reason, endedAtMs });
+      trail.push({ id, atMs: beganAtMs, verb, who: null, outcome: state, reason, endedAtMs });
     }
     trail.sort((a, b) => b.atMs - a.atMs);
     return { trail: trail.slice(0, TRAIL_MAX), trailCut: isCut || trail.length > TRAIL_MAX };
@@ -1021,19 +1025,23 @@ export function createHostServices({
     const { service, decisions } = answer;
     const { id, validForMs } = answer.preview;
     const { name, revision, cards } = service;
-    const { state: instance } = service.states.instance;
-    const isIdle = instance === "ended" || instance === "failed";
+    const { state: instance, reason } = service.states.instance;
+    // One that did not end in time has failed and may be there all the same.
+    const isIdle = instance === "ended" || (instance === "failed" && reason !== "stop-timeout");
     const cameAtMs = now();
-    learn(service, asked);
     for (const [known, look] of looks) {
       if (Math.abs(cameAtMs - look.cameAtMs) >= PREVIEW_FOR_MS) looks.delete(known);
     }
+    // An id that is given out twice stands for two looks: neither can be acted on.
+    if (looks.delete(id) || outcomes.has(id)) return notAnswered("not-understood", null, null);
+    learn(service, asked);
     looks.set(id, { personId, name, cameAtMs, revision, cards, isIdle, decisions, usedFor: null });
     return {
       status: 200,
       body: {
         name,
         atMs: answer.atMs,
+        mode,
         id,
         validForMs,
         service: withOwn(service),
@@ -1073,7 +1081,8 @@ export function createHostServices({
   // ------------------------------------------------------------------ an action
 
   /**
-   * It is certain that this request began nothing. earlier: the same preview had begun an
+   * It is certain that this request began nothing, and a look that began nothing is used up: its
+   * row says how that press ended, and another press has a look of its own. earlier: the same preview had begun an
    * operation before, which is followed as if this press had not been. hadBegun without it: that
    * operation is over and has its second row, which stays the last word about this preview.
    */
@@ -1086,7 +1095,10 @@ export function createHostServices({
   ): void {
     if (earlier !== null) outcomes.set(earlier.preview, earlier);
     else if (hadBegun) outcomes.delete(outcome.preview);
-    else close(outcome, CHANGE_FAILED, failedBy(word, ground));
+    else {
+      looks.delete(outcome.preview);
+      close(outcome, CHANGE_FAILED, failedBy(word, ground));
+    }
   }
 
   function takeResult(
@@ -1109,7 +1121,7 @@ export function createHostServices({
       return { status: 202, body: { result: "not-known", service: serviceNow(name, now()) } };
     }
     const { result, repeated, refusal, decision, service } = answer;
-    learn(service, asked);
+    learn(service, asked, result === "begun" ? outcome.preview : null);
     if (result === "refused" || refusal !== null) {
       const word: HelperRefusal = refusal ?? "grounds";
       const unmet = word === "grounds" ? decision.grounds.find(({ met }) => met !== true) : undefined;

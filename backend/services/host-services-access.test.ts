@@ -36,17 +36,20 @@ describe("decideServiceAct", () => {
     for (const [mode, flags] of Object.entries(MODES)) {
       test("a real service, " + who + ", mode: " + mode, () => {
         // No mode stands in for a person here.
-        expect(decideServiceAct({ ...facts, ...flags }, false)).toEqual(decision);
+        expect(decideServiceAct({ ...facts, ...flags }, { isExample: false, isSignedIn: true })).toEqual(decision);
+        // Nor does a person whom everybody gets who comes without a login.
+        expect(decideServiceAct({ ...facts, ...flags }, { isExample: false, isSignedIn: false }).allow).toBe(false);
       });
     }
 
     test("an example service, " + who, () => {
-      expect(decideServiceAct({ ...facts, ...MODES.neither }, true)).toEqual(decision);
-      expect(decideServiceAct({ ...facts, ...MODES["legacy bypass"] }, true)).toEqual({
+      const how = { isExample: true, isSignedIn: false };
+      expect(decideServiceAct({ ...facts, ...MODES.neither }, how)).toEqual(decision);
+      expect(decideServiceAct({ ...facts, ...MODES["legacy bypass"] }, how)).toEqual({
         allow: true,
         reason: "legacy_bypass",
       });
-      expect(decideServiceAct({ ...facts, ...MODES["tunnel for one person"] }, true)).toEqual({
+      expect(decideServiceAct({ ...facts, ...MODES["tunnel for one person"] }, how)).toEqual({
         allow: true,
         reason: "edge_trusted_tunnel",
       });
@@ -55,7 +58,7 @@ describe("decideServiceAct", () => {
 
   test("the facts that were handed in stay as they were", () => {
     const facts: SetupAccessFacts = { legacyBypass: true, edgeTunnel: true, bootstrapped: true, user: null };
-    decideServiceAct(facts, false);
+    decideServiceAct(facts, { isExample: false, isSignedIn: true });
     expect(facts).toEqual({ legacyBypass: true, edgeTunnel: true, bootstrapped: true, user: null });
   });
 });

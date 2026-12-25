@@ -230,7 +230,7 @@ function bench({
           audit.readsOf++;
           return audit.rows.filter((row) => row.name === name).slice(0, limit);
         },
-        changesSince: (sinceMs) => audit.rows.filter((row) => row.reason === "change" && row.atMs >= sinceMs),
+        allowedSince: (sinceMs) => audit.rows.filter((row) => row.decision === "allow" && row.atMs >= sinceMs),
       },
       now: () => clock.atMs,
       onList: (told) => lists.push(told),
@@ -451,7 +451,7 @@ describe("what is told", () => {
       intervalMs: SAMPLE_MS,
       counts: { begin: () => ({ end() {}, gaveUp() {} }) },
       pauseCause: () => null,
-      audit: { write() {}, of: () => [], changesSince: () => [] },
+      audit: { write() {}, of: () => [], allowedSince: () => [] },
       now: () => T0,
       onList() {
         throw new Error("not mine");
@@ -567,6 +567,7 @@ describe("a preview", () => {
     expect(body).toMatchObject({
       name: NAME,
       id: idOf(1),
+      mode: "act",
       validForMs: MINUTE,
       state: "ok",
       service: { name: NAME, look: [], asked: null },
@@ -667,6 +668,17 @@ describe("a preview", () => {
     b.asked.length = 0;
     expect(refusalOf(await b.services.preview("nobody-knows", ONE))).toEqual([404, "unknown_service"]);
     expect(b.asked).toEqual([]);
+  });
+
+  test("an id that the helper gives out twice stands for no look", async () => {
+    const b = bench();
+    await b.step();
+    const id = await b.look();
+    b.helper.previews = 0;
+    b.change(NAME, () => ({ revision: "aaaaaaaaaaaa" }));
+    expect(refusalOf(await b.services.preview(NAME, ONE))).toEqual([503, "not-understood"]);
+    expect(refusalOf(await b.services.act(NAME, "start", id, ONE))).toEqual([409, "preview_unknown"]);
+    expect(b.verbs()).not.toContain("start");
   });
 
   test("a fault of the exchange has its state as the reason", async () => {
@@ -926,14 +938,48 @@ describe("an action", () => {
     }
   });
 
-  test("a preview that never reached the helper is told as nothing started, with every press", async () => {
+  test("a preview that never reached the helper is told as nothing started, and is used up", async () => {
     const b = bench();
     await b.step();
     b.helper.on.start = () => ({ fault: "no-helper", sent: false });
     const { id, reply } = await b.press();
     expect((reply.body as { error: string }).error).toContain("Nothing was started.");
-    const again = await b.services.act(NAME, "start", id, ONE);
-    expect((again.body as { error: string }).error).toContain("Nothing was started.");
+    // Its row says how that press ended. Another press would mix its end into that one.
+    delete b.helper.on.start;
+    expect(refusalOf(await b.services.act(NAME, "start", id, ONE))).toEqual([409, "preview_unknown"]);
+    expect(b.verbs().filter((verb) => verb === "start")).toHaveLength(1);
+    expect((await b.press()).reply.status).toBe(200);
+    expect(b.trail().map(({ outcome }) => outcome)).toEqual(["going", "refused", "not-begun"]);
+  });
+
+  test("a list that saw the service before it began does not hide that it has begun", async () => {
+    const b = bench();
+    await b.step();
+    const id = await b.look();
+    const late = deferred<Reply>();
+    const before = b.helper.services;
+    b.helper.on.start = () => late.promise;
+    const sent = b.services.act(NAME, "start", id, ONE);
+    // Asked for after the press and answered before it.
+    await b.steady(3);
+    const operation = operationOf(id, { beganAtMs: b.clock.atMs });
+    late.resolve(
+      line({
+        verb: "start", atMs: b.clock.atMs, result: "begun", repeated: false, refusal: null, decision: decisionOf("begin"),
+        service: { ...before[0], operations: [operation] },
+      }),
+    );
+    expect((await sent).status).toBe(200);
+    expect(b.service()?.operations).toEqual([operation]);
+  });
+
+  test("an operation with its id and another verb is not its own", async () => {
+    const b = bench();
+    await b.step();
+    const { id } = await b.press("stop");
+    b.change(NAME, () => ({ operations: [operationOf(id, { verb: "start", state: "done", endedAtMs: b.clock.atMs })] }));
+    await b.step();
+    expect(b.reasons()).toEqual(["change"]);
   });
 });
 
@@ -1038,6 +1084,9 @@ describe("an action whose answer never comes", () => {
     b.helper.services = [];
     await b.steady(13);
     expect(b.reasons()).toEqual(["change"]);
+    // From the first list without it on, nobody asks for it by its name.
+    const lists = b.verbs().indexOf("list", 3);
+    expect(b.verbs().slice(lists).every((verb) => verb === "list")).toBe(true);
     await b.steady(3);
     expect(b.reasons()).toEqual(["change", "change_unknown"]);
   });
@@ -1098,6 +1147,15 @@ describe("a restart in the middle of an action", () => {
     expect(b.audit.rows).toHaveLength(4);
     expect(b.service()?.asked).toBeNull();
   });
+
+  test("an open row is found behind any number of refusals", async () => {
+    const refusals = Array.from({ length: 1_200 }, (_, i) =>
+      changeRow("", T0 - SECOND - i, { decision: "deny", reason: "may_not_act", data: { verb: "start" } }),
+    );
+    const b = bench({ rows: [...refusals, changeRow(idOf(7), T0 - MINUTE)] });
+    await b.step();
+    expect(b.service()?.asked).toEqual({ verb: "start", sinceMs: T0 - MINUTE });
+  });
 });
 
 describe("the trail", () => {
@@ -1125,6 +1183,7 @@ describe("the trail", () => {
     await b.step();
     const expected: HostServiceAct[] = [
       {
+        id: idOf(9),
         atMs: T0 - MINUTE,
         verb: "restart",
         who: null,
@@ -1133,8 +1192,9 @@ describe("the trail", () => {
         // Of one that did not go through here it is the operation's own end.
         endedAtMs: T0 - 30 * SECOND,
       },
-      { atMs: T0 - 2 * MINUTE, verb: "start", who: "Somebody Else", outcome: "refused", reason: "action_under_way" },
+      { id: null, atMs: T0 - 2 * MINUTE, verb: "start", who: "Somebody Else", outcome: "refused", reason: "action_under_way" },
       {
+        id: idOf(3),
         atMs: T0 - 5 * MINUTE,
         verb: "stop",
         who: "Somebody Else",
@@ -1143,6 +1203,7 @@ describe("the trail", () => {
         endedAtMs: T0 - 4 * MINUTE,
       },
       {
+        id: idOf(2),
         atMs: T0 - 7 * MINUTE,
         verb: "start",
         who: "somebody",
@@ -1165,6 +1226,7 @@ describe("the trail", () => {
     await b.step();
     expect(b.trail()).toEqual([
       {
+        id,
         atMs: sentAtMs,
         verb: "start",
         who: "Name of person-1",
@@ -1187,6 +1249,13 @@ describe("the trail", () => {
     anew.sample(b.clock.atMs);
     await settled();
     expect(anew.one(NAME, b.clock.atMs, ONE).trail).toMatchObject([{ verb: "stop", idle: true }]);
+  });
+
+  test("a stop of one that did not end in time is not such a one: it may be there all the same", async () => {
+    const b = bench({ services: [serviceOf(NAME, { states: { ...OFF, instance: say("failed", "stop-timeout") } })] });
+    await b.step();
+    await b.press("stop");
+    expect(dataOf(b, "change")).not.toHaveProperty("idle");
   });
 
   test("a stop of one that runs, and a start of one that does not, are not", async () => {
@@ -1275,6 +1344,7 @@ describe("the trail", () => {
     expect(b.reasons()).toEqual(["change", "change", "change_done"]);
     expect(b.trail()).toEqual([
       {
+        id,
         atMs: lastAtMs,
         verb: "start",
         who: "Name of person-1",

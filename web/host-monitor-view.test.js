@@ -8654,7 +8654,7 @@ describe("the services that the host defines", () => {
   const decision = (would, grounds = []) => ({ would, grounds, effect: { cards: [1], endsRequests: null, usualMs: 45_000 } });
   const lookReply = (start = decision("begin", [ground("definition"), ground("not-running")])) =>
     reply(200, {
-      name: NAME, atMs: START_MS, id: LOOK_ID, validForMs: 60_000, service: service(),
+      mode: "act", name: NAME, atMs: START_MS, id: LOOK_ID, validForMs: 60_000, service: service(),
       decisions: { start, stop: decision("nothing"), restart: decision("nothing") },
     });
   const begunReply = () => reply(200, { result: "begun", repeated: false, service: service({ operations: [operation("going")] }) });
@@ -9172,7 +9172,7 @@ describe("the services that the host defines", () => {
       expect([line(page), verbs(page)]).toEqual(["The host has begun it.", ["Stop…"]]);
       await page.advance(15_000);
       await settled();
-      expect([line(page), verbs(page)]).toEqual([expect.stringMatching(/^Ready since \d\d:\d\d:\d\d\.$/), ["Stop…", "Restart…"]]);
+      expect([line(page), verbs(page)]).toEqual([expect.stringMatching(/^It got ready at \d\d:\d\d:\d\d\.$/), ["Stop…", "Restart…"]]);
       expect(page.state.acts).toEqual([ACT]);
     });
 
@@ -9206,7 +9206,7 @@ describe("the services that the host defines", () => {
 
     test("its row is found also where the preview was long on its way", async () => {
       const { slow, release } = later();
-      const row = { atMs: START_MS + 600, verb: "start", who: "User A", outcome: "going", reason: null, endedAtMs: null };
+      const row = { id: LOOK_ID, atMs: START_MS + 600, verb: "start", who: "User A", outcome: "going", reason: null, endedAtMs: null };
       const page = await onDetail({
         look: () => slow, act: () => Promise.reject(new Error("no answer")),
         service: (_name, count) => oneReply(service(), { trail: count === 1 ? [] : [row] }),
@@ -9229,7 +9229,23 @@ describe("the services that the host defines", () => {
       expect(verbs(page)).toEqual([]);
       release(oneReply());
       await settled();
-      expect(verbs(page)).toEqual(["Start…"]);
+      // The server does not know of the press either, so it can still be on its way.
+      expect(verbs(page)).toEqual([]);
+      await page.advance(75_000);
+      await settled();
+      expect([line(page), verbs(page)]).toEqual(["It did not begin. Nothing was started or ended.", ["Start…"]]);
+    });
+
+    test("a preview goes by its own mode and its own service, not by those of the detail before it", async () => {
+      const look = async () => {
+        const body = await lookReply().json();
+        return reply(200, { ...body, mode: "example", service: service({ model: "example-org/other-model" }) });
+      };
+      const page = await onPreview({ look });
+      const texts = page.one("detail").textContent;
+      expect(texts).toContain("This is example data. Nothing on this server is started or stopped.");
+      expect(texts).toContain("example-org/other-model");
+      expect(texts).not.toContain("example-org/example-embed");
     });
 
     test("a refusal by the grounds of now shows them and offers another look", async () => {

@@ -150,8 +150,9 @@
     const nowBy = ({ preview, askedAt }) => preview.atMs + view.passedSince(askedAt);
 
     function previewTold(own) {
-      const { mode = null, may = null } = view.serviceNow?.answer ?? {};
-      return serviceWords.servicePreview(own.preview, own.verb, { mode, mayAct: may?.act === true, nowMs: nowBy(own) });
+      const { may = null } = view.serviceNow?.answer ?? {};
+      // The mode is that of the preview: the server can have been started anew since the detail was read.
+      return serviceWords.servicePreview(own.preview, own.verb, { mode: own.preview.mode, mayAct: may?.act === true, nowMs: nowBy(own) });
     }
 
     function stopOldTimer() {
@@ -234,6 +235,8 @@
       if (view.press !== own) return;
       if (ok && data.known(body?.atMs) !== null && typeof body.id === "string" && body.decisions) {
         Object.assign(own, { step: "preview", preview: { ...body, name }, cameAt: view.moment() });
+        // What stands around the preview is what it was decided on.
+        takeService(name, body.service);
         waitForOld(own);
         waitForReady(own);
         // Never to the acting button.
@@ -301,8 +304,10 @@
     function followPress() {
       const own = view.press;
       if (own?.step !== "result") return;
-      own.isBehind = false;
       const { service, trail, trailCut } = view.serviceNow.answer;
+      // One without an answer that the server does not know of either can still be on its way: until
+      // that is over no button invites to press it again.
+      own.isBehind = own.result.id === "not-known" && own.isFollowed && !service?.asked && view.passedSince(own.sentAt) < serviceWords.TRACE_WITHIN_MS;
       // In a pause nothing is told of the service, and so nothing of the action.
       if (!own.isFollowed || !service) return;
       const { verb, preview, result, sentAt, sentAtMs } = own;
@@ -311,7 +316,7 @@
         verb,
         cards: preview.decisions[verb]?.effect?.cards ?? null,
         // The server knows whether there was anything to stop.
-        isIdle: (trail ?? []).find((each) => each.verb === verb && each.outcome !== "refused")?.idle === true,
+        isIdle: (trail ?? []).find((each) => each.id === preview.id)?.idle === true,
         wasLost: result.id === "not-known",
         trail: trail ?? [],
         trailCut: trailCut !== false,
@@ -323,6 +328,7 @@
       if (later === null) return;
       own.later = later;
       own.isFollowed = !later.isFinal;
+      if (later.isFinal || later.id === "begun") own.isBehind = false;
     }
 
     // "Cancel", or Escape, while there is something to cancel; says whether there was. An action
