@@ -272,7 +272,7 @@ describe("which buttons there are", () => {
       ["ended", null, false], ["ended", "never-started", false], ["ended", "host-restarted", false],
       ["failed", "exited", false], ["failed", "stop-timeout", null], ["unknown", null, null], ["a-newer-word", null, null],
     ];
-    const RIGHTS = [[MAY, true], [{ act: false, whyNot: "mode" }, true], [{ act: false, whyNot: "role" }, false], [undefined, false]];
+    const RIGHTS = [[MAY, true], [{ act: false, whyNot: "mode" }, false], [{ act: false, whyNot: "role" }, false], [undefined, false]];
     const expected = ({ isThere, definition, going, asked, pause, mayLook }) => {
       if (!mayLook || pause !== null) return [];
       if (going !== null) return going === "stop" ? [] : ["stop"];
@@ -310,7 +310,9 @@ describe("which buttons there are", () => {
     const ended = told("ended");
     for (const [own, options, words] of [
       [service(), { may: { act: false, whyNot: "role" } }, "You can see the services here. Only an owner or administrator who signed in can start or stop them."],
-      [service(), { mode: "preview", may: { act: false, whyNot: "mode" } }, "Starting and stopping are not switched on here. You can look at what would happen."],
+      // Let in by the instance's mode alone, without a sign-in: the same as a person without the role.
+      [service(), { may: { act: false, whyNot: "mode" } }, "You can see the services here. Only an owner or administrator who signed in can start or stop them."],
+      [service(), { mode: "preview" }, "Starting and stopping are not switched on here. You can look at what would happen."],
       [service(), { pause: "file" }, "The host pauses DeckTerm. Nothing can be started, stopped or looked up until the pause is over. The host's own tools still work."],
       [service(), { pause: "unchecked" }, "The pause file could not be checked, so nothing can be started, stopped or looked up now."],
       [service(), { pause: "first-look" }, "DeckTerm has just started and is looking whether the host pauses. Try again in a few seconds."],
@@ -373,7 +375,7 @@ describe("the detail of a service", () => {
     expect(sectionOf(detail(service(), {}, role), "service-actions")).toMatchObject({
       empty: "You can see the services here. Only an owner or administrator who signed in can start or stop them.", parts: [], buttons: [],
     });
-    const looks = sectionOf(detail(service(), {}, { mode: "preview", may: { act: false, whyNot: "mode" } }), "service-actions");
+    const looks = sectionOf(detail(service(), {}, { mode: "preview" }), "service-actions");
     expect([looks.empty, looks.buttons.length, notesOf(looks)]).toEqual([
       "", 2, ["Starting and stopping are not switched on here. You can look at what would happen."],
     ]);
