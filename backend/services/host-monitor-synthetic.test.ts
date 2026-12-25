@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHostReadsLedger } from "./host-monitor-reads";
-import type { GpuReading, HostHolders } from "./host-monitor-types";
+import type { GpuReading, HostHolder, HostHolders } from "./host-monitor-types";
 import {
   SYNTHETIC_CYCLE_MS,
   createSyntheticGpuProvider,
@@ -13,8 +13,11 @@ import {
   syntheticHolders,
   syntheticHost,
   syntheticRunRecord,
+  syntheticRunsUntil,
   syntheticVolumes,
+  type SyntheticServiceCards,
 } from "./host-monitor-synthetic";
+import { createExampleHelper, createExampleHost, exampleServiceCards } from "./host-services-example";
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
@@ -664,6 +667,114 @@ describe("synthetic provider", () => {
     });
     expect(count).toBe(0);
     expect(h.timers.size).toBe(0);
+  });
+});
+
+describe("cards that only services hold", () => {
+  /** What the provider delivers at one moment. */
+  function deliveredAt(atMs: number, services?: SyntheticServiceCards): { gpus: GpuReading[]; list: HostHolder[] } {
+    let gpus: GpuReading[] = [];
+    let list: HostHolder[] = [];
+    const provider = createSyntheticGpuProvider({ now: () => atMs, setTimer: () => 0, clearTimer: () => {}, services });
+    provider.start({
+      intervalMs: 5_000,
+      onReading: (read) => void (gpus = read),
+      onError: () => {},
+      holdersEveryMs: 15_000,
+      onHolders: (holders) => void (list = holders?.list ?? []),
+    });
+    return { gpus, list };
+  }
+
+  const holderOn = (...cards: number[]): HostHolder => ({
+    ...syntheticHolders(START + 10 * MINUTE)[0]!,
+    id: "c:service",
+    cards: cards.map((index) => ({ index, memoryUsedBytes: 8 * GIB, processes: 1 })),
+  });
+
+  test("without the option there are four cards, as ever", () => {
+    for (let second = 0; second < 1_200; second += 60) {
+      const at = START + second * 1_000;
+      expect(deliveredAt(at)).toEqual({ gpus: syntheticGpuReadings(at), list: syntheticHolders(at) });
+    }
+  });
+
+  test("with it the first four are as without it, and the ones behind idle but for what is told of them", () => {
+    const told = new Map<number, Partial<GpuReading>>([[5, { memoryUsedBytes: 8 * GIB, utilPercent: 50, tempC: 60 }]]);
+    for (const minute of [1, 4, 10, 17]) {
+      const at = START + minute * MINUTE;
+      const { gpus, list } = deliveredAt(at, { cards: 2, at: () => ({ holders: [holderOn(5)], readings: told }) });
+      expect(gpus.map(({ index }) => index)).toEqual([0, 1, 2, 3, 4, 5]);
+      expect(gpus.slice(0, 4)).toEqual(syntheticGpuReadings(at));
+      expect(gpus[4]).toMatchObject({ name: "Example GPU 48GB", utilPercent: 0, memoryTotalBytes: 48 * GIB, powerLimitW: 300 });
+      expect(gpus[4]!.memoryUsedBytes!).toBeLessThan(600 * MIB);
+      expect(gpus[4]!.powerW!).toBeLessThan(40);
+      expect(gpus[5]).toMatchObject({ utilPercent: 50, memoryUsedBytes: 8 * GIB, tempC: 60, tempMarginC: 30 });
+      expect(list).toEqual([...syntheticHolders(at), holderOn(5)]);
+    }
+  });
+
+  test("a figure that is told as not reported stays so", () => {
+    const told = new Map<number, Partial<GpuReading>>([[4, { tempC: null, powerW: null }]]);
+    const { gpus } = deliveredAt(START, { cards: 1, at: () => ({ holders: [], readings: told }) });
+    expect(gpus[4]).toMatchObject({ tempC: null, tempMarginC: null, powerW: null });
+  });
+
+  test("a service never gets a card of the example's runs, whatever is told", () => {
+    const told = new Map<number, Partial<GpuReading>>([[0, { memoryUsedBytes: 8 * GIB }], [6, { memoryUsedBytes: 8 * GIB }]]);
+    const { gpus, list } = deliveredAt(START, {
+      cards: 2,
+      at: () => ({ holders: [holderOn(0, 1), holderOn(3, 4), holderOn(6)], readings: told }),
+    });
+    expect(gpus).toHaveLength(6);
+    expect(gpus.slice(0, 4)).toEqual(syntheticGpuReadings(START));
+    expect(list).toEqual([holderOn(4)]);
+  });
+
+  test("through a whole cycle no service and no example run are on one card; a service is there with its container", () => {
+    let now = START;
+    const host = createExampleHost({ now: () => now });
+    const helper = createExampleHelper({ host, now: () => now });
+    const services = { cards: 2, at: exampleServiceCards(host) };
+    const large = host.service("chat-large").instance!.container;
+    const press = (verb: "start" | "stop", name: string) => {
+      const looked = JSON.parse(helper.ask(JSON.stringify({ v: 1, verb: "preview", name }))) as { preview: { id: string } };
+      const answer = JSON.parse(helper.ask(JSON.stringify({ v: 1, verb, name, preview: looked.preview.id }))) as { result: string };
+      expect([verb, name, answer.result]).toEqual([verb, name, "begun"]);
+    };
+    press("start", "embed-small");
+    const embed = host.service("embed-small").instance!.container;
+    let runs = 0;
+    for (let second = 0; second < 1_200; second += 5) {
+      now = START + second * 1_000;
+      if (second === 60) press("stop", "chat-large");
+      const { gpus, list } = deliveredAt(now, services);
+      const ofServices = list.filter(({ container }) => container === large || container === embed);
+      expect([second, ofServices.map(({ container, cards }) => [container, cards.map(({ index }) => index)])]).toEqual([
+        second,
+        second < 75 ? [[large, [4]], [embed, [5]]] : [[embed, [5]]],
+      ]);
+      const ofRuns = list.filter((holder) => !ofServices.includes(holder));
+      expect(ofRuns).toEqual(syntheticHolders(now));
+      runs += ofRuns.length;
+      const held = list.flatMap(({ cards }) => cards);
+      expect(new Set(held.map(({ index }) => index)).size).toBe(held.length);
+      // The tiles and the table of holders tell the same memory.
+      for (const { index, memoryUsedBytes } of held) expect(gpus[index]!.memoryUsedBytes).toBe(memoryUsedBytes);
+    }
+    expect(runs).toBeGreaterThan(0);
+  });
+
+  test("the example's runs hold their cards from minute 3 to minute 16 of every cycle, and it is known until when", () => {
+    for (const cycle of [0, 7]) {
+      const from = START + cycle * SYNTHETIC_CYCLE_MS;
+      for (let second = 0; second < 1_200; second++) {
+        const at = from + second * 1_000;
+        const until = second >= 180 && second < 960 ? from + 16 * MINUTE : null;
+        expect([second, syntheticRunsUntil(at)]).toEqual([second, until]);
+        if (syntheticHolders(at).length > 0) expect(until).not.toBeNull();
+      }
+    }
   });
 });
 
