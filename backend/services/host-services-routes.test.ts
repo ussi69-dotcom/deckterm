@@ -126,7 +126,7 @@ async function bench({
     audit: {
       ...audit,
       of: (name, limit) => seen.filter((row) => row.name === name).slice(0, limit),
-      changesSince: () => [],
+      allowedSince: () => [],
     },
     now: () => clock.atMs,
     logFailure() {},

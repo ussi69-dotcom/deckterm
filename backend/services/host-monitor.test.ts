@@ -241,7 +241,7 @@ function setup(over: Partial<Parameters<typeof createHostMonitor>[0]> = {}) {
 
 /** Somebody who may act, and a trail that keeps nothing: what the rows say is tested beside the service. */
 const PERSON = { id: "person-1", mayAct: true, whyNot: null, auditActorId: "person-1" };
-const NO_TRAIL: HostServicesAudit = { write: () => {}, of: () => [], changesSince: () => [] };
+const NO_TRAIL: HostServicesAudit = { write: () => {}, of: () => [], allowedSince: () => [] };
 
 /** The part "services" over an example host of its own. */
 function exampleServices(now: () => number) {

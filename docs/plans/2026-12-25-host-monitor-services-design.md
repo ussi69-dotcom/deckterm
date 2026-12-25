@@ -582,11 +582,15 @@ open and is waited for.
   not. So a new function beside it, in `host-services-access.ts`:
 
 ```ts
-/** Real services: an enabled owner or administrator, whatever the mode. Example services: whoever may read. */
-export function decideServiceAct(facts: SetupAccessFacts, isExample: boolean): SetupAccessDecision {
-  return decideSetupAccess(isExample ? facts : { ...facts, legacyBypass: false, edgeTunnel: false });
-}
+/** Real services: an enabled owner or administrator who signed in, whatever the mode. Example services: whoever may read. */
+export function decideServiceAct(
+  facts: SetupAccessFacts,
+  { isExample, isSignedIn }: { isExample: boolean; isSignedIn: boolean },
+): SetupAccessDecision;
 ```
+
+Whoever comes without a login can have a person too, even an owner: that person is then everybody who reaches the
+server, so for a real service it counts as none.
 
 That is the strictness of `requireRole(c, ["owner", "admin"], …)`, which guards the management of people, and it uses
 the same facts (`setupAccessFacts`). **No new capability**: the capabilities of today are for terminals and folders and
@@ -595,7 +599,7 @@ have this one. A grant for one service can come when a second kind of person nee
 
 The page gets `may` with the answer and shows no button where it is false. The button is a courtesy; the route is the
 gate. `may.act` is that decision for the person who asks, and `may.whyNot` says why it is false: `"role"` for a
-person who signed in and is neither owner nor administrator, `"mode"` for whoever one of the two modes alone let in.
+person who signed in and is neither owner nor administrator, `"mode"` for whoever one of the two modes alone let in, or who has no login.
 That only previews are switched on is told by `mode`, never by `may`: an owner under the setting `preview` gets
 `may.act` true and buttons that only look.
 
@@ -905,7 +909,7 @@ and a mark, never by colour alone. The last two count as not met.
 | definition | The definition is complete. | The definition is not complete, or its image or model is missing. | Whether the definition is complete could not be checked. |
 | not-taken-out | It is not taken out. | The host has taken it out. | Whether it is taken out is not known. |
 | not-running | No instance of it is there. | An instance of it is there. | Whether an instance is there is not known. |
-| no-operation | Nothing else is being done with it. | A {start} of it is going on since {time}. | Whether something is being done with it is not known. |
+| no-operation | Nothing else is being done with it. (a stop in the middle of another operation: "A {start} of it is going on since {time}. The stop would end that too.") | A {start} of it is going on since {time}. | Whether something is being done with it is not known. |
 | cards-note | No card of this server is taken for a measurement. | {GPU 0, GPU 1} are taken for a measurement. | Whether cards are taken for a measurement could not be read. |
 | measuring-note | The measuring side says that nothing of it runs. | The measuring side says that it is running something. | What the measuring side says could not be read, or is too old. |
 | measuring-over | Every measurement that began is over, and the cards were given free. | A measurement began and is not told as over, or the cards were not given free. | Whether the last measurement is over is not known. |
@@ -941,11 +945,11 @@ Behind each that was looked at: "{source}, seen {time}".
 | … resolved: failed, without its operation | "It failed. Look at its state above." |
 | no answer at all, and no trace 70 seconds after the press | "It did not begin. Nothing was started or ended." |
 | … cannot be told | "Whether it began can no longer be told. Look at its state above." |
-| done: start, stop, restart | "Ready since {time}." · "Ended at {time}. {GPU 4} given back. It stays off until somebody starts it." (without an instance: "Noted: it stays off until somebody starts it.") · "Restarted. Ready since {time}." |
+| done: start, stop, restart | "It got ready at {time}." · "Ended at {time}. {GPU 4} given back. It stays off until somebody starts it." (without an instance: "Noted: it stays off until somebody starts it.") · "Restarted. It got ready at {time}." |
 | failed | "The start failed at {time}: {reason}." (stop, restart likewise). For a stop also: "Its cards may still be in use." |
 
 **No trace** means: an answer about the service that came at least 70 seconds after the press has no operation of it, no
-`asked`, and no row of its verb since the look but refused ones, and the trail reaches back to the look. That is safe to
+`asked`, and no row with the id of its look, and the trail reaches back to the look. That is safe to
 say: DeckTerm writes its row before it sends anything to the host, and a preview is of no use after 60 seconds, so a
 request that still arrives later is refused. Before that, and where the trail is cut or could not be read, the sentence
 of "not known" stays. A limit: the 70 seconds go by the longer of the page's two clocks, so when the computer's clock is

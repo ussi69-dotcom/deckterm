@@ -503,7 +503,10 @@
       refused: "there was no instance to end, or that was not known",
     },
     "no-operation": {
-      met: () => "Nothing else is being done with it.",
+      met: ({ verb, going, nowMs }) =>
+        going && verb === "stop"
+          ? `A ${nounOf(going.verb)} of it is going on${timed(" since ", going.beganAtMs, nowMs)}. The stop would end that too.`
+          : "Nothing else is being done with it.",
       notMet: ({ going, nowMs }) =>
         going ? `A ${nounOf(going.verb)} of it is going on${timed(" since ", going.beganAtMs, nowMs)}.` : "Something else is being done with it.",
       notKnown: "Whether something is being done with it is not known.",
@@ -563,7 +566,7 @@
   function groundText(ground, mark, { verb, going, nowMs }) {
     const words = wordIn(GROUNDS, ground.id);
     if (words === null) return isText(ground.text) ? `The host says: ${ground.text}` : unknownGroundText(ground.id);
-    if (mark === "met") return words.met({ cards: ground.cards });
+    if (mark === "met") return words.met({ cards: ground.cards, verb, going, nowMs });
     if (mark === "not-met") return words.notMet({ cards: ground.cards, going, nowMs });
     if (mark === "not-known") return words.notKnown;
     return words.notLookedAt ?? `The host left this out on purpose, as the ${nounOf(verb)} is refused already.`;
@@ -782,7 +785,8 @@
     }
     if (route === "act" && status === 200 && result === "nothing") return view("nothing", "Nothing had to be done: it is so already.");
     if (status === 429 || reason === "rate_limited") return view("refused", TOO_OFTEN[route]);
-    const refusal = wordIn(REFUSALS, code) ?? wordIn(REFUSALS, reason);
+    // Of the helper's own words only these two have a sentence here: another one could be the word of something else.
+    const refusal = (code === "busy" || code === "unknown-name" ? REFUSALS[code] : null) ?? wordIn(REFUSALS, reason);
     if (refusal !== null && status >= 400) {
       const going = goingOf(body.service);
       const grounds = listOf(body.decision?.grounds).map((ground) => groundView(ground, { verb, going, nowMs }));
@@ -803,8 +807,9 @@
   }
 
   function doneText({ verb, endedAtMs }, { cards, isIdle, isTakenOut, nowMs }) {
-    if (verb === "start") return `Ready${timed(" since ", endedAtMs, nowMs)}.`;
-    if (verb === "restart") return `Restarted. Ready${timed(" since ", endedAtMs, nowMs)}.`;
+    // In the past: somebody else can have ended it since.
+    if (verb === "start") return `It got ready${timed(" at ", endedAtMs, nowMs)}.`;
+    if (verb === "restart") return `Restarted. It got ready${timed(" at ", endedAtMs, nowMs)}.`;
     const after = isTakenOut ? "It stays taken out." : "It stays off until somebody starts it.";
     if (isIdle) return isTakenOut ? after : "Noted: it stays off until somebody starts it.";
     const given = cardLabels(cards);
@@ -817,12 +822,12 @@
   const hasNotBegun = ({ outcome }) => outcome === "not-begun" || outcome === "refused";
 
   // What the trail knows of a press that has no operation; null when it cannot tell.
-  function laterByTrail({ verb, wasLost, trail, trailCut, lookedAtMs, sinceMs, passedMs }) {
+  function laterByTrail({ id, wasLost, trail, trailCut, lookedAtMs, sinceMs, passedMs }) {
     if (known(sinceMs) === null) return null;
-    // Its row is never older than the look that it was decided on. One before that is another press.
+    // Its row is never older than the look that it was decided on.
     const fromMs = known(lookedAtMs) ?? sinceMs;
-    const rows = listOf(trail).filter((each) => each.verb === verb && each.atMs >= fromMs);
-    const act = rows.find(({ atMs }) => Math.abs(atMs - sinceMs) <= DECIDED_WITHIN_MS);
+    // By its look alone: somebody else can have asked for the same in the same moment.
+    const act = listOf(trail).find((each) => isText(id) && each.id === id);
     if (act && hasNotBegun(act)) return DID_NOT_BEGIN;
     // Nothing had to be done, or its operation is not among the newest two any more.
     if (act?.outcome === "done") return { id: "done", text: "It is done. Look at its state above.", isFinal: true };
@@ -830,11 +835,11 @@
     if (act?.outcome === "not-known") return { id: "cannot-be-told", text: CANNOT_BE_TOLD, isFinal: true };
     // The server writes a row before it sends anything to the host, and refuses a preview that is
     // older than a minute. So once that is over, a press without a row was never sent and cannot be
-    // any more; a row of one that was refused, also of a late one, says the same. A trail that
-    // does not reach back to the look, or that could not be read, tells nothing.
+    // any more; one that DeckTerm refused has a row without its look. A trail that does not reach
+    // back to the look, or that could not be read, tells nothing.
     const isOver = wasLost && known(passedMs) !== null && passedMs >= TRACE_WITHIN_MS;
     const reachesBack = !trailCut || listOf(trail).some(({ atMs }) => atMs < fromMs);
-    return isOver && reachesBack && rows.every(hasNotBegun) ? DID_NOT_BEGIN : null;
+    return isOver && reachesBack && !act ? DID_NOT_BEGIN : null;
   }
 
   function laterView(service, {
@@ -855,7 +860,7 @@
     }
     if (service?.asked) return { id: "not-known", text: NO_ANSWER_YET, isFinal: false };
     // Without an operation the trail is what knows it. Its row was written just before it was sent.
-    return laterByTrail({ verb, wasLost, trail, trailCut, lookedAtMs, sinceMs, passedMs });
+    return laterByTrail({ id, wasLost, trail, trailCut, lookedAtMs, sinceMs, passedMs });
   }
 
   // -------------------------------------------------------------- the trail
@@ -1046,6 +1051,7 @@
     LOOK_AGAIN,
     LOOK_OLD_MS,
     TITLE,
+    TRACE_WITHIN_MS,
     buttonsFor,
     decisionView,
     detailView,

@@ -410,7 +410,7 @@ describe("the forms of the fields", () => {
       expect(answer.decisions.start.grounds[0]!.text).toBe(text);
     }
     // Never shown cut or cleaned: the whole answer is not understood.
-    for (const text of ["", "a".repeat(161), "a\nb", "a\u001b[31m", "a\u0000", "a\u009b"]) {
+    for (const text of ["", "a".repeat(161), "a\nb", "a\u001b[31m", "a\u0000", "a\u009b", " ", "\u200b", "a\u202eb", "a\u2028b"]) {
       expect(preview(at("text"), text)).toEqual(notUnderstood("form"));
     }
 

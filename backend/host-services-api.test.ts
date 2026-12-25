@@ -82,6 +82,7 @@ beforeAll(async () => {
 afterEach(async () => {
   served.setHostMonitorForTests(null);
   for (const monitor of monitors.splice(0)) await monitor.stop();
+  login = {};
   delete process.env.DECKTERM_PUBLISH_MODE;
   delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
 });
@@ -136,11 +137,21 @@ function rowsSince(rowid: number): Row[] {
 /** A row in short: what was asked for, of which service, and what became of it. */
 const brief = ({ action, name, decision, reason }: Row) => [action, name, decision, reason];
 
+/** What the owner's login adds to every request; empty: nobody signed in. */
+let login: Record<string, string> = {};
+const OWNER_LOGIN = "owner@example.com";
+/** From here to the end of the test the owner comes with a login of their own, and not as whoever has none. */
+function signIn() {
+  process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
+  login = { "Cf-Access-Authenticated-User-Email": OWNER_LOGIN };
+}
+
 type Answered = { status: number; body: any; rows: Row[]; caching: string | null };
 
 /** One request, a POST where there is a body: its answer and the rows it left. */
-async function call(path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Answered> {
+async function call(path: string, body?: unknown, given: Record<string, string> = {}): Promise<Answered> {
   const before = lastRowid();
+  const headers = { ...login, ...given };
   const init =
     body === undefined
       ? { headers }
@@ -360,6 +371,14 @@ describe("with an owner", () => {
       }),
     );
     if (res.status !== 200) throw new Error(`bootstrap failed: ${res.status}`);
+    withDb((db) =>
+      db
+        .query(
+          `INSERT INTO auth_identities (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at)
+           VALUES ('owner-login', 'cloudflare_tunnel', '', ?1, 'anonymous', ?1, '2027-01-01T00:00:00.000Z', '2027-01-01T00:00:00.000Z')`,
+        )
+        .run(OWNER_LOGIN),
+    );
   });
 
   test("where the monitor or the part is off every route answers 404, without a row", async () => {
@@ -377,6 +396,7 @@ describe("with an owner", () => {
   });
 
   test("the list, one service and the summary come from memory, and asking changes no count", async () => {
+    signIn();
     const clock = clockAt();
     const { asked, provider } = realHelper(clock);
     const { monitor } = await bench({ mode: "act", clock, provider });
@@ -470,6 +490,7 @@ describe("with an owner", () => {
   });
 
   test("an action whose outcome a restart of DeckTerm left open is taken up from its row, however many came after it", async () => {
+    signIn();
     const clock = clockAt();
     const { provider } = realHelper(clock);
     const before = await bench({ mode: "act", clock, provider });
@@ -507,6 +528,16 @@ describe("with an owner", () => {
         data: { preview },
       },
     ]);
+  });
+
+  test("an owner without a login sees the services and can start none: whoever has none is the same person", async () => {
+    const clock = clockAt();
+    const { asked, provider } = realHelper(clock);
+    await bench({ mode: "act", clock, provider });
+    expect((await call(LIST)).body).toMatchObject({ state: "ok", may: { act: false, whyNot: "mode" } });
+    const preview = await call(PREVIEW, { name: "embed-small" });
+    expect([preview.status, preview.body.reason]).toEqual([403, "may_not_act"]);
+    expect(asked).toEqual(["list"]);
   });
 
   test("whoever may not read is refused everywhere, each with the row of what was asked for", async () => {
@@ -582,6 +613,7 @@ describe("with an owner", () => {
   });
 
   test("a service that the host does not define is 404, and while no list is known the state is the reason", async () => {
+    signIn();
     await bench();
     const unknown = await call(PREVIEW, { name: "not-defined" });
     expect([unknown.status, unknown.body.reason]).toEqual([404, "unknown_service"]);
@@ -600,6 +632,7 @@ describe("with an owner", () => {
   });
 
   test("with the setting preview an owner may look, and an action is refused and never sent", async () => {
+    signIn();
     const clock = clockAt();
     const { asked, provider } = realHelper(clock);
     await bench({ mode: "preview", clock, provider });
@@ -614,6 +647,7 @@ describe("with an owner", () => {
   });
 
   test("a look that nobody was given here, or that is older than a minute, begins nothing", async () => {
+    signIn();
     const clock = clockAt();
     const { asked, provider } = realHelper(clock);
     const { pass } = await bench({ mode: "act", clock, provider });
@@ -628,6 +662,7 @@ describe("with an owner", () => {
   });
 
   test("while an action has no outcome yet a second one is refused", async () => {
+    signIn();
     const clock = clockAt();
     const gate = Promise.withResolvers<void>();
     const { asked, provider } = realHelper(clock, async (verb, ask) => {
@@ -649,6 +684,7 @@ describe("with an owner", () => {
   });
 
   test("in a pause nothing can be asked for, and it is told whose pause it is", async () => {
+    signIn();
     const clock = clockAt();
     const { asked, provider } = realHelper(clock);
     const { monitor } = await bench({ mode: "act", clock, provider });
@@ -682,6 +718,7 @@ describe("with an owner", () => {
   });
 
   test("too many presses in a minute are refused, looks and actions each by their own limit", async () => {
+    signIn();
     const clock = clockAt();
     const { asked, provider } = realHelper(clock);
     const { pass } = await bench({ mode: "act", clock, provider });
@@ -701,6 +738,7 @@ describe("with an owner", () => {
   });
 
   test("an action whose row cannot be written is not sent", async () => {
+    signIn();
     const clock = clockAt();
     const { asked, provider } = realHelper(clock);
     await bench({ mode: "act", clock, provider });
@@ -724,6 +762,7 @@ describe("with an owner", () => {
   });
 
   test("no text of the host, no path and no key is in any row, and none that is not of the contract in an answer", async () => {
+    signIn();
     const TOO_MUCH = { path: "/run/a/secret/place", key: "a-key-of-somebody" };
     // Within a measurement, so that the grounds have a text of the host.
     const clock = clockAt(10);
@@ -764,6 +803,7 @@ describe("with an owner", () => {
   });
 
   test("where the helper's socket is said to be stands in no answer, no row and no line of the log", async () => {
+    signIn();
     const place = join(workDir, "no-such-place", "control.sock");
     const spies = (["log", "warn", "error"] as const).map((method) => spyOn(console, method).mockImplementation(() => {}));
     try {

@@ -51,7 +51,8 @@ const SHORT_ID = /^[0-9a-f]{12}$/;
 /** A word of a list: also one that a newer helper has and this DeckTerm does not know. */
 const WORD = /^[a-z][a-z-]{0,39}$/;
 const GROUND_ID = /^[a-z][a-z0-9-]{0,39}$/;
-const CONTROL = /\p{Cc}/u;
+/** Control characters, and those that nobody sees: one could turn the text around it, or be all of it. */
+const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 
 // ------------------------------------------------------------------ the words
 
@@ -235,7 +236,7 @@ function matching(value: unknown, form: RegExp): string {
 /** Characters are counted as a person counts them, not in the halves that some of them have here. */
 function textOf(value: unknown, most: number): string {
   const text = stringOf(value);
-  if (text === "" || CONTROL.test(text) || [...text].length > most) throw new Misfit("form");
+  if (text.trim() === "" || CONTROL.test(text) || [...text].length > most) throw new Misfit("form");
   return text;
 }
 

@@ -1092,11 +1092,10 @@ const hostServicesAudit: HostServicesAudit = {
       { resourceType: HOST_SERVICE_RESOURCE, resourceId: name },
       { limit },
     ).rows.map(hostServiceRowSeen),
-  changesSince(sinceMs) {
+  allowedSince(sinceMs) {
     const db = openFoundationDb();
     const from = new Date(sinceMs).toISOString();
     const rows: HostServiceAuditSeen[] = [];
-    // The trail has no filter by reason, so all of them are gone through, page by page.
     let cursor: AuditCursor | null = null;
     do {
       const page: ReturnType<typeof listAuditPage> = listAuditPage(
@@ -1104,7 +1103,7 @@ const hostServicesAudit: HostServicesAudit = {
         { resourceType: HOST_SERVICE_RESOURCE, decision: "allow", from },
         { limit: AUDIT_PAGE_MAX, cursor },
       );
-      rows.push(...page.rows.filter(({ reason }) => reason === "change").map(hostServiceRowSeen));
+      rows.push(...page.rows.map(hostServiceRowSeen));
       cursor = page.nextCursor === null ? null : decodeAuditCursor(page.nextCursor);
     } while (cursor !== null);
     return rows;
@@ -5229,6 +5228,8 @@ async function hostMonitorAccess(c: any): Promise<
       /** What the decision was made from, and the resolved person: for a route that asks for more. */
       facts: SetupAccessFacts;
       personId: string;
+      /** Not so for whoever comes without a login, also where such a one has a person. */
+      isSignedIn: boolean;
     }
   | {
       ok: false;
@@ -5267,7 +5268,9 @@ async function hostMonitorAccess(c: any): Promise<
     decision.reason === "user_disabled"
       ? personId
       : actor.id;
-  if (decision.allow) return { ok: true, state, auditActorId, facts, personId };
+  if (decision.allow) {
+    return { ok: true, state, auditActorId, facts, personId, isSignedIn: actor.source !== "legacy_dev" };
+  }
   return {
     ok: false,
     status: 403,
@@ -5299,15 +5302,15 @@ const hostServicesCaller: HostServicesRouteDeps["caller"] = async (c) => {
     const { status, body, reason, auditActorId } = access;
     return { ok: false, status, body, reason, auditActorId };
   }
-  const { facts, personId } = access;
+  const { facts, personId, isSignedIn } = access;
   const isExample = activeHostMonitor?.services()?.mode === "example";
-  const decision = decideServiceAct(facts, isExample);
+  const decision = decideServiceAct(facts, { isExample, isSignedIn });
   // As above: a decision made on the person names that person, not the login.
   const isOnPerson =
     decision.reason === "role_admin" ||
     decision.reason === "missing_role" ||
     decision.reason === "user_disabled";
-  const isLetInByMode = facts.legacyBypass || facts.edgeTunnel;
+  const isLetInByMode = facts.legacyBypass || facts.edgeTunnel || !isSignedIn;
   return {
     ok: true,
     person: {
