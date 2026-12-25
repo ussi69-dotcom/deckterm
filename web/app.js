@@ -11046,6 +11046,44 @@ class TerminalManager {
         fetch(`/api/host/energy?edges=${edges.join(",")}&cards=${cards.join(",")}`, {
           signal: hostMonitorSignal(signal),
         }),
+      fetchServices: ({ signal } = {}) =>
+        fetch("/api/host/services", { signal: hostMonitorSignal(signal) }),
+      fetchService: (name, { signal } = {}) =>
+        fetch(`/api/host/service?name=${encodeURIComponent(name)}`, {
+          signal: hostMonitorSignal(signal),
+        }),
+      postServicePreview: (name) =>
+        fetch("/api/host/services/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+          signal: hostMonitorSignal(),
+        }),
+      postServiceAct: ({ name, verb, preview }) =>
+        fetch("/api/host/services/act", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, verb, preview }),
+          // The server itself waits up to 15 seconds for the host: its answer
+          // that nobody knows what became of it must still arrive.
+          signal: AbortSignal.timeout?.(20000),
+        }),
+      // An action was answered after its detail, or the whole Monitor, was left.
+      onNotice: ({ text, action, place }) =>
+        this.notify({
+          key: `host-service-${place.detail.name}`,
+          kind: "info",
+          title: text,
+          actions: [
+            {
+              label: action,
+              run: () =>
+                void this.openMonitorPanel({
+                  place: { ...this.monitorPlace, ...place },
+                }),
+            },
+          ],
+        }),
       postQuiet: (quiet) =>
         fetch("/api/host/quiet", {
           method: "POST",
