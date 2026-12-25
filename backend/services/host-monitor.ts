@@ -675,15 +675,20 @@ function cardsAndEngineIn(
   const temp = known("temp");
   const tokens = enginePort === null ? undefined : found.get(tokensKey);
   const lengthS = Math.max(0, toS - fromS);
-  const ofS = readableS(lengthS, heldS(fromS, toS));
+  const held = heldS(fromS, toS);
+  const ofS = readableS(lengthS, held);
+  // All of it lies in pauses by the file, but for less than a second: what a row of a minute
+  // lends it was read before or after them. The two go together, as energy is power over time
+  // and is kept only with it.
+  const isUnread = held > 0 && ofS < 1;
   // The least-covered card, by the power, which the energy is made of: under nine
   // tenths of the length it says that the energy of some card is not all there.
   const powerCoverS = keysOf("power").map((key) => found.get(key)?.coveredS ?? 0);
   const busyS = sumOf(util.map(({ avg, coveredS }) => avg * coveredS));
   return {
     utilPercent: tidy(busyS === null ? null : busyS / sumOf(util.map((card) => card.coveredS))!),
-    powerW: tidy(sumOf(power.map(({ avg }) => avg))),
-    energyWh: tidy(sumOf(power.map((line) => wattHours(line, ofS)))),
+    powerW: isUnread ? null : tidy(sumOf(power.map(({ avg }) => avg))),
+    energyWh: isUnread ? null : tidy(sumOf(power.map((line) => wattHours(line, ofS)))),
     hottestC: temp.length === 0 ? null : Math.max(...temp.map(({ max }) => max)),
     coveredS: own.length === 0 ? 0 : Math.floor(Math.min(...powerCoverS)),
     lengthS,
@@ -800,9 +805,10 @@ export function hostEnergy(
   const heldOfAll = spans.reduce((sum, { held }) => sum + held, 0);
   const figureOf = (line: Read | undefined, ofS: number, held: number): HostEnergyFigure => {
     const readable = readableS(ofS, held);
-    // A stretch that lies wholly in such a pause has no energy that could be told: what a row
-    // of a minute lends it from before the pause is no figure of it, and 0 would be one.
-    if (!line || (held > 0 && readable === 0)) return { energyWh: null, coveredS: 0, whole: false };
+    // A stretch that lies in such a pause, but for less than a second, has no energy that could
+    // be told: what a row of a minute lends it from before the pause is no figure of it, and 0
+    // would be one.
+    if (!line || (held > 0 && readable < 1)) return { energyWh: null, coveredS: 0, whole: false };
     return {
       energyWh: tidy(wattHours(line, readable)),
       coveredS: Math.floor(line.coveredS),
@@ -2449,7 +2455,9 @@ export function createHostMonitor({
           if (!quiet) dropReading();
           else {
             recordsReader?.end();
-            // Nobody expects an answer during a pause.
+            // Nobody expects an answer during a pause. In the host's pause this holds too, though the
+            // file alone leaves such a concern open: the switch is a person's own word that no answer
+            // is expected, also after the host's pause has ended.
             tellWatch((each) => each.drop(now(), ["reader-silent"]));
           }
         }
