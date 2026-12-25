@@ -263,6 +263,8 @@
     "sensor-hot": ofHealth,
     // A share of the time between two reads: the first one after a pause has none.
     "memory-pressure": ({ health }) => isTold(health) && known(health.pressure?.memory?.full) !== null,
+    // The field stays in a pause; the time in it is gone until a new list came.
+    "service-down": ({ services }) => (services === undefined ? undefined : known(services?.atMs) !== null),
   };
 
   // Whether what an open concern is about was not read again yet since the pause file went. Its

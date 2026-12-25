@@ -12,7 +12,8 @@
 // A place is what an address says of the Monitor:
 //   { tab, detail, rangeS, mode }
 //   tab: the id of the shown tab; with a detail that of the tab under it.
-//   detail: null, { kind: "run", ref }, { kind: "card", index } or { kind: "reads" }, which is
+//   detail: null, { kind: "run", ref }, { kind: "card", index }, { kind: "service", name }, which
+//     is a service that the host defines (web/host-services.js), or { kind: "reads" }, which is
 //     what the Monitor reads (web/host-monitor-reads.js) and has nothing beside its kind.
 //   rangeS: the chosen range in seconds, one of data.RANGES.
 //   mode: which cards are chosen, as the view has it: "cards" (all), "summary" or the
@@ -26,7 +27,8 @@
 // writeAddress(search, place) -> the new query, "" or beginning with "?".
 //   place: as above, where only tab is needed; null: the Monitor is closed. Every other
 //   parameter of the page stays as it is written and in its order, ours stand behind them.
-//   A reference that is not one is never written: the address is then that of the tab.
+//   A reference that is not one, or a name that no service can have, is never written: the
+//   address is then that of the tab. Whether there is such a service is not known here.
 //
 // PARTS OF A DETAIL
 //
@@ -186,8 +188,8 @@
 
   // ------------------------------------------------------------- addresses
 
-  const PARAMETERS = ["monitor", "run", "card", "from", "range", "cards"];
-  const DETAIL_KINDS = ["run", "card", "reads"];
+  const PARAMETERS = ["monitor", "run", "card", "service", "from", "range", "cards"];
+  const DETAIL_KINDS = ["run", "card", "service", "reads"];
   const FIRST_TAB = "overview";
   const USUAL_RANGE_S = data.RANGES.find(({ initial }) => initial).seconds;
 
@@ -197,13 +199,16 @@
   const refIn = (value) => (typeof value === "string" && isRef(value.toLowerCase()) ? value.toLowerCase() : null);
   // The position of a card, or null.
   const positionIn = (value) => (/^(0|[1-9]\d{0,3})$/.test(String(value)) ? Number(value) : null);
+  // The name of a service, as the server and the host's helper take it.
+  const isServiceName = (value) => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(value);
   const tabIn = (value) => tabs.TABS.find(({ id }) => id === value)?.id ?? FIRST_TAB;
   const rangeIn = (value) => data.RANGES.find(({ seconds }) => String(seconds) === String(value))?.seconds ?? USUAL_RANGE_S;
   const modeIn = (value) => (value === "summary" ? value : (positionIn(value) ?? "cards"));
 
-  function detailIn(kind, { ref, index }) {
+  function detailIn(kind, { ref, index, name }) {
     if (kind === "run" && refIn(ref) !== null) return { kind, ref: refIn(ref) };
     if (kind === "card" && positionIn(index) !== null) return { kind, index: positionIn(index) };
+    if (kind === "service" && isServiceName(name)) return { kind, name };
     if (kind === "reads") return { kind };
     return null;
   }
@@ -214,7 +219,7 @@
     const named = params.get("monitor");
     return {
       tab: tabIn(DETAIL_KINDS.includes(named) ? params.get("from") : named),
-      detail: detailIn(named, { ref: params.get("run"), index: params.get("card") }),
+      detail: detailIn(named, { ref: params.get("run"), index: params.get("card"), name: params.get("service") }),
       rangeS: rangeIn(params.get("range")),
       mode: modeIn(params.get("cards")),
     };
@@ -231,7 +236,7 @@
       const detail = detailIn(place.detail?.kind, place.detail ?? {});
       const [rangeS, mode] = [rangeIn(place.rangeS), modeIn(place.mode)];
       written.push(`monitor=${detail?.kind ?? tab}`);
-      const which = detail?.ref ?? detail?.index ?? null;
+      const which = detail?.ref ?? detail?.index ?? detail?.name ?? null;
       if (which !== null) written.push(`${detail.kind}=${which}`);
       if (detail) written.push(`from=${tab}`);
       if (rangeS !== USUAL_RANGE_S) written.push(`range=${rangeS}`);

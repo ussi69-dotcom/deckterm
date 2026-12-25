@@ -23,6 +23,8 @@
 //     "driver", "engines", "files": the three tables, a row per kind, with
 //       rows [{ key, what, often, state, last, times, failed, took }], all of them texts.
 //       key: the kind. The parts and their headers are READ_COLUMNS.
+//     "helper": such a table for the questions to the host's helper about its services, where
+//       the server asks one. An older server, or one where that part is off, has none.
 //     "deckterm": such a table for what the rest of DeckTerm reads, some of which a pause by
 //       the host's file holds back, as its intro says where such a file is set; its note says
 //       whether operators' sessions are looked for by a timer. An older server does not count
@@ -48,7 +50,8 @@
 //     and tells its pauses until its end. id: stays the same while the run goes on, and with
 //     its end. over: whether the run has ended.
 //   section: the one for runDetail(), with the id "reads". Its part has a fact per kind, with
-//     the kind as id, and "starts", which the example does not have, and then one per kind of
+//     the kind as id, with those of the host's helper where one of them was counted, and
+//     "starts", which the example does not have, and then one per kind of
 //     the rest of DeckTerm where the server counts them; its first note is the
 //     sentence, and others say what is not known yet. Without a count empty says why, and the
 //     note tells the pauses all the same, as their times are exact.
@@ -192,6 +195,30 @@
   const NAMED = KINDS.filter(({ name }) => name);
   const OWN_FILES = KINDS.filter(({ kind, name }) => !name && kind !== PAUSE_FILE);
 
+  // What is asked of the host's helper about the services: the Monitor's own reads too, but only
+  // where the host has such a helper. Where that part is off nothing is said of it.
+  const HELPER_KINDS = [
+    {
+      kind: "services", name: "the state of the services",
+      what: "The state of the services that the host defines",
+      open: "the state of the services that the host defines",
+      often: (ms) => `${every(ms)}; more often while one is being started or stopped`,
+    },
+    {
+      kind: "service-actions", name: "looks and actions for a service",
+      what: "Looks and actions for a service",
+      open: "a look or an action for a service",
+      often: () => "only when somebody presses",
+    },
+  ];
+  const asksHelper = (answer) => HELPER_KINDS.some(({ kind }) => (readOf(answer, kind)?.state ?? "off") !== "off");
+  // An answer for a time tells no state: there a part that is off shows by having no count.
+  const countsHelper = (answer) =>
+    HELPER_KINDS.some(({ kind }) => {
+      const { times, failures } = readOf(answer, kind) ?? {};
+      return (known(times) ?? 0) > 0 || (known(failures) ?? 0) > 0;
+    });
+
   // What the rest of DeckTerm reads, in the order of its table, of the facts and of its
   // sentence for a run. Only those that a pause by the host's file holds back can be waited
   // for, so only they have words for that (open).
@@ -237,7 +264,7 @@
   const countsOthers = ({ reads }) => (reads ?? []).some(({ kind }) => isOther(kind));
 
   const openText = (stillOpen) =>
-    [...KINDS, ...OTHER_KINDS].filter(({ kind, open }) => open && stillOpen.includes(kind)).map(({ open }) => open).join("; ");
+    [...KINDS, ...HELPER_KINDS, ...OTHER_KINDS].filter(({ kind, open }) => open && stillOpen.includes(kind)).map(({ open }) => open).join("; ");
 
   const readOf = (answer, kind) => (answer.reads ?? []).find((read) => read.kind === kind) ?? null;
 
@@ -249,6 +276,7 @@
     ["volumes", "how full the filesystems are"],
     ["groups", "who uses the server"],
     ["health", "temperatures, software arrays, memory errors and pressure"],
+    ["services", "the state of the services that the host defines"],
   ];
   const HELD_OTHERS = [
     ["toolbar", "the toolbar's figures"],
@@ -315,8 +343,9 @@
   const HELPER_NOT_COUNTED =
     "Where each person has an account of their own on the server, the questions that go through a helper to that person's own terminal server are not counted; those to DeckTerm's shared one are.";
   // Whoever measures has to know what no pause stops, with a pause file and without one.
-  const NOT_COUNTED_HERE = [
-    "Not counted, and stopped by no pause: what a person starts by a click (git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; git that a page starts by itself (its view of changes when the folder changes, and fetching by a timer where a person has set one); the start of the server; and DeckTerm's reads of its own logs and database.",
+  // counted: the questions of such a click that are counted all the same.
+  const notCountedHere = (counted) => [
+    `Not counted, and stopped by no pause: what a person starts by a click (git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server${counted}, which are counted above; git that a page starts by itself (its view of changes when the folder changes, and fetching by a timer where a person has set one); the start of the server; and DeckTerm's reads of its own logs and database.`,
     HELPER_NOT_COUNTED,
   ];
   // The same for an older server, which counts nothing of the rest of DeckTerm: what that reads
@@ -527,6 +556,10 @@
     return section(id, heading, { empty: rows.length > 0 ? "" : "Not known", rows });
   }
 
+  function helperSection(answer) {
+    return section("helper", "Asks the host's helper", { rows: rowsOf(answer, HELPER_KINDS) });
+  }
+
   function othersSection(answer) {
     const { operatorAlerts, paused } = answer;
     const held = data.heldWords(answer);
@@ -573,6 +606,8 @@
     // One of the lines says already that these are the turns of the example.
     const readerTold = Boolean(answer.cardReader) || !answer.example;
     const others = countsOthers(answer);
+    const helper = asksHelper(answer);
+    const notCounted = others ? notCountedHere(helper ? " and to the host's helper" : "") : OTHER_READS;
     return {
       state: "shown",
       text: "",
@@ -582,9 +617,10 @@
       sections: [
         ...(readerTold ? [readerSection(answer)] : []),
         ...TABLES.map((table) => tableSection(answer, table)),
+        ...(helper ? [helperSection(answer)] : []),
         ...(others ? [othersSection(answer)] : []),
         pausesSection(answer),
-        section("not-counted", "Not counted here", { parts: [part([], others ? NOT_COUNTED_HERE : OTHER_READS)] }),
+        section("not-counted", "Not counted here", { parts: [part([], notCounted)] }),
       ],
     };
   }
@@ -721,8 +757,12 @@
     return times > 0 || files > 0 ? howMany(files, "file") : "";
   }
 
+  // The kinds of the host's helper that belong into the sentences for a run. One without a count
+  // is from before the part was there, and says nothing of those that have one.
+  const helperKinds = (answer) => (countsHelper(answer) ? HELPER_KINDS.filter(({ kind }) => known(readOf(answer, kind)?.times) !== null) : []);
+
   function countsSentence(answer, span) {
-    const named = NAMED.map(({ kind, name }) => {
+    const named = [...NAMED, ...helperKinds(answer)].map(({ kind, name }) => {
       const read = readOf(answer, kind);
       const files = read === null ? "" : filesText(read);
       return `${name} ${timesText(known(read?.times))}${files === "" ? "" : ` (${files})`}`;
@@ -732,7 +772,7 @@
   }
 
   function failuresSentence(answer) {
-    const failures = sumOf(answer, [...NAMED, ...OWN_FILES], "failures");
+    const failures = sumOf(answer, [...NAMED, ...OWN_FILES, ...helperKinds(answer)], "failures");
     if (failures === null) return "How many failed is not known.";
     return failures === 0 ? "None failed." : `${countText(failures)} failed.`;
   }
@@ -990,7 +1030,8 @@
       example ? exampleInRun(answer) : "",
     ];
     const facts = (kinds) => kinds.map((each) => kindFact(answer, each));
-    return part([...facts(KINDS), ...starts, ...(countsOthers(answer) ? facts(OTHER_KINDS) : [])], [sentence.filter(Boolean).join(" "), ...notes]);
+    const own = [...KINDS, ...(countsHelper(answer) ? HELPER_KINDS : [])];
+    return part([...facts(own), ...starts, ...(countsOthers(answer) ? facts(OTHER_KINDS) : [])], [sentence.filter(Boolean).join(" "), ...notes]);
   }
 
   // One from while the run was taken to go on can count more than it: it is none of this run.

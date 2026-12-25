@@ -64,6 +64,13 @@
     return typeof require !== "undefined" ? require("./host-monitor-format") : null;
   }
 
+  // Asked for only when it is needed: that file needs this one. A page that has not loaded it
+  // offers nothing of the services.
+  function resolveServices() {
+    if (typeof window !== "undefined" && window.HostServices) return window.HostServices;
+    return typeof require !== "undefined" ? require("./host-services") : null;
+  }
+
   // The rules of a pause by the host's file, which the toolbar shares: whether it holds, its
   // clauses inside a sentence, and what stands in the place of a figure of the server.
   // summary: the newest one, or null.
@@ -589,9 +596,11 @@
   // the hottest of that kind. Every line is asked for, as a kind that is gone now may
   // have been there in the range; one without a value in it is not drawn.
   const HEALTH_SERIES = "host.health";
-  // Two parts that are no panel: the cards' tiles, and the holders with their engines.
+  // Three parts that are no panel: the cards' tiles, the holders with their engines, and the
+  // services that the host defines.
   const CARDS_PLACE = "cards";
   const HOLDERS_PLACE = "holders";
+  const SERVICES_PLACE = "defined-services";
   const SENSOR_LINES = [
     { kind: "cpu", label: "Hottest processor" },
     { kind: "nvme", label: "Hottest NVMe device" },
@@ -1176,9 +1185,19 @@
     return pair(Math.floor(hours / 24), "d", hours % 24, "h");
   }
 
+  // The name of the service that a holder belongs to, or null. By the first characters of the
+  // container's id and never by the cards: two can hold one card.
+  const CONTAINER_CHARS = 12;
+  function serviceOf({ container }, services) {
+    if (!container || container.length < CONTAINER_CHARS) return null;
+    const id = container.slice(0, CONTAINER_CHARS);
+    return services.find((service) => service.container?.slice(0, CONTAINER_CHARS) === id)?.name ?? null;
+  }
+
   // One per holder, in the order of their first card, so that a row keeps its
-  // place whatever the order of the answer.
-  function holderRows(holders) {
+  // place whatever the order of the answer. services: those that the host defines, where
+  // they are known; a holder that belongs to one has its name behind its own.
+  function holderRows(holders, services = null) {
     return holdersOf(holders)
       .map((holder) => {
         const held = cardsHeld(holder);
@@ -1187,9 +1206,10 @@
         const noContainer = holder.kind === "container" ? NOT_REPORTED : "–";
         // Both times are the server's: the browser's clock may differ.
         const startedAtS = known(holder.startedAtS);
+        const service = serviceOf(holder, services ?? []);
         return {
           id: holder.id,
-          who: holderName(holder),
+          who: service === null ? holderName(holder) : `${holderName(holder)} · service ${service}`,
           model: holder.model || NOT_REPORTED,
           cards: held.map(({ index, memoryUsedBytes }) => ({ ...namedCard(index), memory: bytesText(memoryUsedBytes) })),
           // A sum without one of its cards would be too small.
@@ -2899,9 +2919,16 @@
     return `The server is short of memory: ${now === null ? waitedForMemory(figure, "up to ") : waitedForMemory(now)}`;
   }
 
+  // Its words stand with the others of the services.
+  function serviceText({ service }, { past }) {
+    const words = resolveServices();
+    if (words === null) return past ? "Something else needed a look" : "Something else needs a look";
+    return words.serviceDownText(service, { past });
+  }
+
   // now: while it holds, with the summary's own figure where that is known, else
   // with the worst; past: once it is over. panel: the part of the Monitor that the
-  // sentence on top leads to, by its series or one of the two places without one.
+  // sentence on top leads to, by its series or one of the three places without one.
   const CONCERN_TEXTS = {
     "card-hot": {
       now: hotNow,
@@ -2966,6 +2993,11 @@
       now: pressureNow,
       past: ({ figure }) => `The server was short of memory: ${waitedForMemory(figure, "up to ")}`,
       panel: HEALTH_SERIES,
+    },
+    "service-down": {
+      now: ({ subject }) => serviceText(subject, { past: false }),
+      past: ({ subject }) => serviceText(subject, { past: true }),
+      panel: SERVICES_PLACE,
     },
   };
 
@@ -3123,6 +3155,7 @@
     PANELS,
     RANGES,
     RECORDED_CUT_TEXT,
+    SERVICES_PLACE,
     SUMMARY_STYLE,
     axisFor,
     barSpan,

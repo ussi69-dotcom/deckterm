@@ -589,6 +589,13 @@ describe("while the pause file holds", () => {
     const full = { watch: { concerns: [{ kind: "volume-full" }] } };
     expect(lookText(1, { ...sampled, ...full, volumes: null })).toBe("1 thing needed a look when last read");
     expect(lookText(1, { ...gone, ...full, volumes: { atMs: 1, list: [] } })).toBe("1 thing needs a look");
+    // So have the services of the host: the field is there all the time, and its time only with a new list.
+    const down = { watch: { concerns: [{ kind: "service-down" }] } };
+    const services = (atMs) => ({ services: { state: atMs === null ? "not-asked-yet" : "ok", atMs, defined: null, ready: null, needLook: null } });
+    expect(lookText(1, { ...sampled, ...down, ...services(null) })).toBe("1 thing needed a look when last read");
+    expect(lookText(1, { ...gone, ...down, ...services(1) })).toBe("1 thing needs a look");
+    // A server without that part never says it: then the first sample decides, as for a kind that is not known.
+    expect([gone, sampled].map((summary) => lookText(1, { ...summary, ...down }))).toEqual(["1 thing needed a look when last read", "1 thing needs a look"]);
     // Without the setting nothing is different, whatever the server knows of itself.
     for (const summary of [{ host: NOTHING }, { ...paused({ file: "none", fileSinceMs: null }), host: NOTHING }]) {
       expect([awaitsSample(summary), lookText(1, summary), lookCount({ ...summary, watch: { concerns: [] } })]).toEqual([false, "1 thing needs a look", 0]);
