@@ -39,13 +39,28 @@ test("describeServerStats: disk warns later than CPU/RAM; missing data shows --"
     memory: { percent: 75 },
     disk: { percent: 85 },
   });
-  expect(chips.map((c) => c.level)).toEqual(["danger", "warning", "warning"]);
+  expect(chips.map((c) => c.level)).toEqual(["danger", "warning", ""]);
   expect(chips[1].title).toBe("Memory: 75% in use");
 
   const empty = describeServerStats(null);
   expect(empty.map((c) => c.value)).toEqual(["--%", "--%", "--%"]);
   expect(empty.every((c) => c.level === "")).toBe(true);
   expect(empty[0].title).toBe("CPU: no data yet");
+});
+
+test("describeServerStats: the disk warns from 90 %, as the host monitor does, and is in danger from 95 %", () => {
+  for (const [percent, level] of [
+    [80, ""],
+    [85, ""],
+    [89, ""],
+    [90, "warning"],
+    [94, "warning"],
+    [95, "danger"],
+    [100, "danger"],
+  ]) {
+    const disk = describeServerStats({ disk: { percent } }).find(({ id }) => id === "disk");
+    expect([percent, disk.level]).toEqual([percent, level]);
+  }
 });
 
 test("heldAgeText: one unit, rounded down, and never a guess", () => {

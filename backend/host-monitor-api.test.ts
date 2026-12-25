@@ -507,7 +507,7 @@ describe("what the server reads for its pages, counted", () => {
 
   /** Stand-ins that write down what was asked of them, in its order. */
   function toolbar(
-    over: { meminfo?: () => Promise<string>; statfs?: () => Promise<{ blocks: number; bfree: number }>; cpuUsage?: () => Promise<number | null> } = {},
+    over: { meminfo?: () => Promise<string>; statfs?: () => Promise<{ blocks: number; bfree: number; bavail: number }>; cpuUsage?: () => Promise<number | null> } = {},
   ) {
     const asked: string[] = [];
     const sources = {
@@ -524,7 +524,7 @@ describe("what the server reads for its pages, counted", () => {
           },
           statfs: (path: string) => {
             asked.push(path);
-            return over.statfs?.() ?? Promise.resolve({ blocks: 100, bfree: 40 });
+            return over.statfs?.() ?? Promise.resolve({ blocks: 100, bfree: 40, bavail: 40 });
           },
         };
       },
@@ -570,8 +570,12 @@ describe("what the server reads for its pages, counted", () => {
     const cases = [
       [{ meminfo: nothing }, { ...WHOLE, memory: FREE_ONLY }],
       [{ meminfo: async () => "MemTotal: 1000 kB\nMemFree: 100 kB\n" }, { ...WHOLE, memory: FREE_ONLY }],
-      [{ statfs: nothing }, { ...WHOLE, disk: { percent: 0 } }],
-      [{ statfs: async () => ({ blocks: 0, bfree: 0 }) }, { ...WHOLE, disk: { percent: NaN } }],
+      // The disk's share is left out where its figures say nothing, and is never 0 then.
+      [{ statfs: nothing }, { ...WHOLE, disk: {} }],
+      [{ statfs: async () => ({ blocks: 0, bfree: 0, bavail: 0 }) }, { ...WHOLE, disk: {} }],
+      [{ statfs: async () => ({ blocks: 100, bfree: NaN, bavail: 40 }) }, { ...WHOLE, disk: {} }],
+      [{ statfs: async () => ({ blocks: 100, bfree: 140, bavail: 140 }) }, { ...WHOLE, disk: {} }],
+      [{ statfs: async () => ({ blocks: 100, bfree: 40, bavail: -1 }) }, { ...WHOLE, disk: {} }],
       // The processor's share is left out where the meter does not know it, and is never 0 then.
       [{ cpuUsage: async () => null }, { ...WHOLE, cpu: {} }],
     ] as const;
@@ -579,6 +583,20 @@ describe("what the server reads for its pages, counted", () => {
       expect(await served.readToolbarStats(toolbar(over).sources)).toEqual(answer);
       expect([i, ledger.of("toolbar")]).toMatchObject([i, { times: i + 1, failures: 0, open: 0, lastOutcome: "part" }]);
     }
+  });
+
+  test("the toolbar's disk is as full as \"df\" says, also where a part is kept back from ordinary accounts", async () => {
+    const ledger = counted();
+    // 600 of the 704 blocks that can be reached are used, 85.2 %, which is rounded up; of all
+    // 1000 it would be 60 %.
+    const statfs = async () => ({ blocks: 1000, bfree: 400, bavail: 104 });
+    expect(await served.readToolbarStats(toolbar({ statfs }).sources)).toEqual({ ...WHOLE, disk: { percent: 86 } });
+    // Nothing left for them is full, and an empty disk is a 0 that is known.
+    const full = async () => ({ blocks: 1000, bfree: 50, bavail: 0 });
+    expect(await served.readToolbarStats(toolbar({ statfs: full }).sources)).toEqual({ ...WHOLE, disk: { percent: 100 } });
+    const empty = async () => ({ blocks: 1000, bfree: 1000, bavail: 950 });
+    expect(await served.readToolbarStats(toolbar({ statfs: empty }).sources)).toEqual({ ...WHOLE, disk: { percent: 0 } });
+    expect(ledger.of("toolbar")).toMatchObject({ times: 3, failures: 0, open: 0, lastOutcome: "whole" });
   });
 
   test("held, the toolbar has its last figures with their age, and none of its sources is asked", async () => {
@@ -654,11 +672,11 @@ describe("what the server reads for its pages, counted", () => {
     const read = served.createToolbarStats({ hold, now: () => clock });
     /** A read that has all but the disk, which answers when the test says so. */
     const readWithSlowDisk = async () => {
-      const disk = Promise.withResolvers<{ blocks: number; bfree: number }>();
+      const disk = Promise.withResolvers<{ blocks: number; bfree: number; bavail: number }>();
       const { asked, sources } = toolbar({ statfs: () => disk.promise });
       const answer = read(sources);
       while (!asked.includes("/")) await Bun.sleep(1);
-      return { answer, goOn: () => disk.resolve({ blocks: 100, bfree: 40 }) };
+      return { answer, goOn: () => disk.resolve({ blocks: 100, bfree: 40, bavail: 40 }) };
     };
     const older = await readWithSlowDisk();
     clock = 5_000;
@@ -692,12 +710,12 @@ describe("what the server reads for its pages, counted", () => {
     const nothingOfNow = { cpu: {}, memory: {}, disk: {} };
     /** A read that waits for its disk, over a pause that begins and ends. */
     const acrossPause = async () => {
-      const disk = Promise.withResolvers<{ blocks: number; bfree: number }>();
+      const disk = Promise.withResolvers<{ blocks: number; bfree: number; bavail: number }>();
       const { asked, sources } = toolbar({ statfs: () => disk.promise });
       const answer = read(sources);
       while (!asked.includes("/")) await Bun.sleep(1);
       pause();
-      return { answer, goOn: () => disk.resolve({ blocks: 100, bfree: 40 }) };
+      return { answer, goOn: () => disk.resolve({ blocks: 100, bfree: 40, bavail: 40 }) };
     };
     const alone = await acrossPause();
     alone.goOn();

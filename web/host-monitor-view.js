@@ -1631,15 +1631,19 @@
     // Why a tab has none of its parts to show.
     function drawEmpties() {
       const waiting = view.summary === null ? data.stateLine(null, { missedPolls: view.missed }).text : "Loading";
+      // That there are no cards is how this server is, and nothing that passes.
+      const noCards = view.summary?.provider === "none";
       const words = {
         measuring: () => {
           if (!view.ui.runs.hidden) return "";
+          if (noCards) return "This server has no cards, so there are no runs on cards to show.";
           return view.summary && cards().length === 0 ? "Runs are read with the cards, and no card is known here" : waiting;
         },
         services: () => {
           if (!view.ui.holders.hidden) return "";
           if (view.summary === null) return waiting;
           if (view.summary.holders === undefined) return "";
+          if (noCards) return "This server has no cards, so nothing holds one.";
           return tabs.knowsHolders(view.summary, { missedPolls: view.missed }) ? "No process is listed on the cards" : "Who holds the cards is not known now";
         },
         events: () => {

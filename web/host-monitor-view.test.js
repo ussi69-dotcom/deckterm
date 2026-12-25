@@ -5882,7 +5882,18 @@ describe("the tabs", () => {
     for (const old of [{ stale: true }, { quiet: true, quietState: "on" }]) {
       expect(await words(summary({ holders: nobody, ...old }), "services")).toBe("Who holds the cards is not known now");
     }
-    expect(await words(summary({ provider: "none", gpus: [] }), "measuring")).toBe("Runs are read with the cards, and no card is known here");
+    // Cards that are not in the reading now may come back.
+    const unseen = { gpus: [], holders: null };
+    expect(await words(summary(unseen), "measuring")).toBe("Runs are read with the cards, and no card is known here");
+    expect(await words(summary(unseen), "services")).toBe("Who holds the cards is not known now");
+    // A server without cards is no fault that passes, whatever else its answer says.
+    for (const also of [{}, { stale: true }, { quiet: true, quietState: "on" }]) {
+      const bare = { provider: "none", ...unseen, ...also };
+      expect(await words(summary(bare), "measuring")).toBe("This server has no cards, so there are no runs on cards to show.");
+      expect(await words(summary(bare), "services")).toBe("This server has no cards, so nothing holds one.");
+    }
+    // One that does not tell who holds the cards has nothing to say of it.
+    expect(await words(summary({ provider: "none", gpus: [], holders: undefined }), "services")).toBeNull();
     expect(await words({ ...summary({ watch: undefined }), events: null }, "events")).toBe("This server does not tell what happened");
     for (const id of ["overview", "measuring", "services", "events"]) expect([id, await words({}, id)]).toEqual([id, null]);
   });

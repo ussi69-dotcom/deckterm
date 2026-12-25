@@ -3980,7 +3980,7 @@ export type ToolbarSources = {
   os(): Promise<{ totalmem(): number; freemem(): number }>;
   fs(): Promise<{
     readFile(path: string, encoding: "utf8"): Promise<string>;
-    statfs(path: string): Promise<{ blocks: number; bfree: number }>;
+    statfs(path: string): Promise<{ blocks: number; bfree: number; bavail: number }>;
   }>;
   /** Null: not known, which only the first ones after restartCpuUsage() can be. */
   cpuUsage(): Promise<number | null>;
@@ -4113,14 +4113,21 @@ async function takeToolbarStats(
 
     const memUsage = ((totalMem - availableMem) / totalMem) * 100;
 
-    let diskUsage = 0;
+    // Null: not known, and then left out of the answer.
+    let diskUsage: number | null = null;
     const endsAtDisk = hold.ends();
     try {
-      const stat = await fs.statfs("/");
-      diskUsage = ((stat.blocks - stat.bfree) / stat.blocks) * 100;
+      const { blocks, bfree, bavail } = await fs.statfs("/");
+      // Counted as "df" does, over what an ordinary account can reach, and rounded up. The host
+      // monitor shows the same disk, so the two must count alike: volumeOf in
+      // services/host-monitor-disks.ts, and fillText in web/host-monitor-data.js.
+      const used = blocks - bfree;
+      const reach = used + bavail;
+      if (blocks > 0 && used >= 0 && bavail >= 0 && reach > 0) {
+        diskUsage = Math.ceil(Math.round((used / reach) * 10_000) / 100);
+      }
     } catch {
       // statfs not available
-      hasStandIn = true;
     }
 
     const areNumbers = [cpuUsage, memUsage, diskUsage].every(Number.isFinite);
@@ -4140,7 +4147,7 @@ async function takeToolbarStats(
                 freeBytes: Math.round(freeMem),
                 totalBytes: Math.round(totalMem),
               },
-        disk: endsAtDisk !== ends ? {} : { percent: Math.round(diskUsage) },
+        disk: diskUsage === null || endsAtDisk !== ends ? {} : { percent: diskUsage },
       },
       isComplete,
     );
