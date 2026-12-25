@@ -400,6 +400,11 @@ the shared one.
 
 ## The pause from the host
 
+**Replaced by [the second step's design](2026-12-25-host-monitor-host-pause-design.md)**, which was written when the
+pause was built: where the two differ, that one holds. In short, what changed: in the host's pause the Monitor reads
+nothing of the machine but the look at the pause file (the server's own figures stop too), and the rest of DeckTerm
+holds back what can wait. What follows is the first design, kept as it was.
+
 **`DECKTERM_HOST_MONITOR_QUIET_FILE`**: an absolute path, none by default. Without it there is no look and nothing here
 happens, except that a state file left from before is removed at the start. With another value the server does not
 start.
@@ -473,7 +478,8 @@ what is read on the server: whoever measures there is told before.
 
 - Up to 5 seconds pass before the file is seen, 7 when the look hangs; then the reader ends, killed after one second. A
   read of the process table that hangs keeps the state at "stopping" for as long as it hangs.
-- A file of `volumes` or `health` that hangs is given up alone and is not seen as open; no pause ends these two kinds.
+- A file of `volumes` or `health` that hangs is given up alone at its limit. Since the second step such a read stays
+  open until the system has come back with it, and the host's pause ends these two kinds as well.
 - A stop of the Monitor that is shorter than about two samples cannot be seen in `sampledS`.
 - Where the process table hides the processes of other accounts altogether, a process that may not be seen looks like one
   that has ended, and the look at the processes reads as whole.
