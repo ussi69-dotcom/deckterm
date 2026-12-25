@@ -170,6 +170,7 @@ function setup(cards: number[] = []) {
     silent: (ms: number, which: HostHolder) => current.watch.takeEngines(set(ms), [], [which], [which.id]),
     run: (kind: "run-began" | "run-ended", which: HostRun, unseen = false) => current.watch.takeRun(kind, which, unseen),
     drop: (ms: number, kinds: HostConcern["kind"][]) => current.watch.drop(set(ms), kinds),
+    hostPauses: (ms: number) => current.watch.hostPauses(set(ms)),
     now: () => current.watch.now()?.concerns ?? [],
     told: () => current.watch.now(),
     kinds: () => (current.watch.now()?.concerns ?? []).map(({ kind }) => kind),
@@ -1651,6 +1652,231 @@ describe("before everything was looked at", () => {
     expect(h.told()).toBeNull();
     h.server(5_000, 50, true);
     expect(h.kinds()).toEqual(["volume-full"]);
+  });
+});
+
+describe("a pause by the host, in which nothing is read", () => {
+  type Reads = ReturnType<typeof setup>;
+  const HEALTH = 30_000;
+  const HOUR = 60 * MINUTE;
+  const raid = (missing: number) => ({
+    arrays: [{ name: "md0", level: "raid1", devices: 2, missing, running: true, action: "idle", progress: null }],
+  });
+  const sensor = (celsius: number) => ({
+    temperatures: [{ id: "nvme-nvme0", kind: "nvme" as const, name: "NVMe nvme0", celsius, limitC: 80 }],
+  });
+  const waits = (full: number) => ({
+    pressure: { cpu: { some: 0 }, memory: { some: 0, full }, io: { some: 0, full: 0 } },
+  });
+  const errors = (corrected: number, uncorrected = 0) => ({ memoryErrors: { corrected, uncorrected } });
+  /**
+   * Every kind but the corrected memory errors: how far apart its readings are, how many bad
+   * ones it needs to begin, one reading, and the cards that are known.
+   */
+  const KINDS: [string, number, number, (h: Reads, ms: number, isBad: boolean) => void, number[]][] = [
+    ["card-hot", EVERY, 3, (h, ms, isBad) => h.cards(ms, at(0, isBad ? 88 : 50)), [0]],
+    ["card-gone", EVERY, 3, (h, ms, isBad) => h.cards(ms, ...(isBad ? [] : [at(0, 50)])), [0]],
+    [
+      "card-unheld",
+      EVERY,
+      13,
+      (h, ms, isBad) => {
+        h.holders(ms, []);
+        h.cards(ms, { ...card(0, 40, 50), utilPercent: isBad ? 100 : 0, memoryUsedBytes: 0 });
+      },
+      [0],
+    ],
+    ["reader-silent", EVERY, 7, (h, ms, isBad) => (isBad ? h.server(ms, 50, true) : h.cards(ms, at(0, 50))), [0]],
+    ["memory-low", EVERY, 3, (h, ms, isBad) => h.server(ms, isBad ? 2 : 50), []],
+    ["volume-full", MINUTE, 1, (h, ms, isBad) => h.volumes(ms, volume("/data", isBad ? 95 : 50)), []],
+    ["engine-waiting", LISTS, 9, (h, ms, isBad) => h.engine(ms, isBad ? 4 : 0, 0), []],
+    ["array-degraded", HEALTH, 1, (h, ms, isBad) => h.health(ms, raid(isBad ? 1 : 0)), []],
+    ["memory-uncorrected", HEALTH, 1, (h, ms, isBad) => h.health(ms, errors(0, isBad ? 1 : 0)), []],
+    ["sensor-hot", HEALTH, 1, (h, ms, isBad) => h.health(ms, sensor(isBad ? 78 : 50)), []],
+    ["memory-pressure", HEALTH, 3, (h, ms, isBad) => h.health(ms, waits(isBad ? 40 : 0)), []],
+  ];
+  /** Bad readings one after the other, the first at the given time; answers when the next one would come. */
+  const bad = (h: Reads, everyMs: number, read: (typeof KINDS)[number][3], count: number, fromMs = 0) => {
+    for (let i = 0; i < count; i++) read(h, fromMs + i * everyMs, true);
+    return fromMs + count * everyMs;
+  };
+
+  for (const lastsMs of [0, HOUR]) {
+    const length = lastsMs === 0 ? "of less than one interval" : "of an hour";
+
+    test.each(KINDS)(`%s: open through one ${length}, and the first good reading after it ends it as unseen`, (name, everyMs, needed, read, cards) => {
+      const h = setup(cards);
+      const nextMs = bad(h, everyMs, read, needed);
+      const open = h.now();
+      expect(open.map((concern) => String(concern.kind))).toEqual([name]);
+      h.hostPauses(nextMs - 1_000);
+      expect(h.now()).toEqual(open);
+      expect(h.query(2 * 3_600).concerns).toEqual(open);
+      read(h, nextMs + lastsMs, false);
+      expect(h.now()).toEqual([]);
+      const endedAtS = S0 + (nextMs + lastsMs) / 1000;
+      expect(h.query(2 * 3_600).concerns).toEqual([{ ...open[0]!, endedAtS, endedUnseen: true }]);
+    });
+
+    test.each(KINDS)(`%s: one that still holds after one ${length} goes on as the same row`, (_name, everyMs, needed, read, cards) => {
+      const h = setup(cards);
+      const nextMs = bad(h, everyMs, read, needed);
+      const open = h.now();
+      h.hostPauses(nextMs - 1_000);
+      bad(h, everyMs, read, needed, nextMs + lastsMs);
+      expect(open).toHaveLength(1);
+      expect(h.now()).toEqual(open);
+    });
+  }
+
+  test.each(KINDS.filter(([, , needed]) => needed > 1))("%s: bad readings from before it do not count after it, however short it was", (name, everyMs, needed, read, cards) => {
+    const h = setup(cards);
+    const nextMs = bad(h, everyMs, read, needed - 1);
+    h.hostPauses(nextMs - 1_000);
+    expect(h.told()).toBeNull();
+    const lastMs = bad(h, everyMs, read, needed - 1, nextMs);
+    expect(h.now()).toEqual([]);
+    read(h, lastMs, true);
+    expect(h.now().map(({ kind, beganAtS }) => [String(kind), beganAtS])).toEqual([[name, S0 + nextMs / 1000]]);
+  });
+
+  test("good readings from before it and after it are not in a row either", () => {
+    const h = setup();
+    for (let i = 0; i < 3; i++) h.server(i * EVERY, 2);
+    for (let i = 3; i < 5; i++) h.server(i * EVERY, 50);
+    const [open] = h.now();
+    h.hostPauses(24_000);
+    // At the edge first: it holds, and is watched again.
+    h.server(25_000, 6);
+    for (let i = 6; i < 8; i++) h.server(i * EVERY, 50);
+    expect(h.now()).toEqual([open!]);
+    h.server(40_000, 50);
+    expect(h.query().concerns).toEqual([{ ...open!, endedAtS: S0 + 30, endedUnseen: false }]);
+  });
+
+  test("nor are the answers that did not name what a concern is about", () => {
+    const h = setup();
+    h.volumes(0, volume("/data", 95));
+    h.health(0, raid(1));
+    const open = h.now();
+    expect(open).toHaveLength(2);
+    const without = (minute: number) => {
+      h.volumes(minute * MINUTE);
+      h.health(minute * MINUTE, { arrays: [] });
+    };
+    for (let minute = 1; minute < 10; minute++) without(minute);
+    h.hostPauses(9 * MINUTE + 1_000);
+    for (let minute = 10; minute < 19; minute++) without(minute);
+    expect(h.now()).toEqual(open);
+    without(19);
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns.map(({ endedAtS, endedUnseen }) => [endedAtS, endedUnseen])).toEqual([[S0 + 1_140, true], [S0 + 1_140, true]]);
+  });
+
+  test("nor the lists that had an engine's holder without the engine; that an engine tells no figures stays told", () => {
+    const nameless = holder({ engine: null, model: null, enginePort: null, program: "python" });
+    const h = setup();
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
+    const [open] = h.now();
+    h.lists(9 * LISTS, nameless);
+    h.lists(10 * LISTS, nameless);
+    h.hostPauses(10 * LISTS + 1_000);
+    h.lists(11 * LISTS, nameless);
+    h.lists(12 * LISTS, nameless);
+    expect(h.now()).toEqual([open!]);
+    for (let i = 13; i < 23; i++) h.silent(i * LISTS, holder());
+    const silent: HostConcern = { ...open!, noFigures: "unanswered" };
+    expect(h.now()).toEqual([silent]);
+    h.hostPauses(22 * LISTS + 1_000);
+    expect(h.now()).toEqual([silent]);
+  });
+
+  describe("memory errors that were corrected", () => {
+    /** The count grew by 3 half a minute after the start. */
+    const grown = () => {
+      const h = setup();
+      h.health(0, errors(5));
+      h.health(HEALTH, errors(8));
+      const open = h.now();
+      expect(open).toEqual([expect.objectContaining({ kind: "memory-corrected", beganAtS: S0 + 30, figure: 3 })]);
+      h.hostPauses(HEALTH + 1_000);
+      expect(h.now()).toEqual(open);
+      return { h, open: open[0]! };
+    };
+
+    test("hold after it until the hour since the last growth is over", () => {
+      const { h, open } = grown();
+      h.health(20 * MINUTE, errors(8));
+      expect(h.now()).toEqual([open]);
+    });
+
+    test("ended with that hour when the first read comes after it, and nobody saw it", () => {
+      const { h, open } = grown();
+      h.health(2 * HOUR, errors(8));
+      expect(h.now()).toEqual([]);
+      expect(h.query(3 * 3_600).concerns).toEqual([{ ...open, endedAtS: S0 + 30 + 3_600, endedUnseen: true }]);
+    });
+
+    test("what was counted in it is found by the first read after it, also when the monitor started in it", () => {
+      const { h, open } = grown();
+      h.restart("crash");
+      h.hostPauses(10 * MINUTE);
+      expect(h.now()).toEqual([open]);
+      h.health(20 * MINUTE, errors(12));
+      expect(h.now()).toEqual([{ ...open, figure: 7 }]);
+    });
+  });
+
+  test("that nothing needs a look is not said in it, and after it only with enough new readings", () => {
+    const h = setup();
+    const look = (fromMs: number, untilCards: number) => {
+      for (let i = 0; i < 3; i++) h.server(fromMs + i * EVERY, 50, true);
+      for (let i = 0; i < untilCards; i++) h.cards(fromMs + 11_000 + i * EVERY, at(0, 50));
+    };
+    look(0, 3);
+    expect(h.told()?.concerns).toEqual([]);
+    h.hostPauses(22_000);
+    expect(h.told()).toBeNull();
+    look(25_000, 0);
+    expect(h.told()).toBeNull();
+    for (const ms of [36_000, 41_000]) h.cards(ms, at(0, 50));
+    expect(h.told()).toBeNull();
+    h.cards(46_000, at(0, 50));
+    expect(h.told()?.concerns).toEqual([]);
+  });
+
+  test("a start in it tells what was open, as of that moment; without anything open it says nothing", () => {
+    const h = setup();
+    h.restart();
+    h.hostPauses(1_000);
+    expect(h.told()).toBeNull();
+    h.volumes(5_000, volume("/data", 95));
+    const open = h.now();
+    h.restart("crash");
+    expect(h.told()).toBeNull();
+    h.hostPauses(MINUTE);
+    expect(h.told()).toEqual({ atMs: T0 + MINUTE, concerns: open });
+    // In a pause that goes on, the time stays that of the first word.
+    h.hostPauses(2 * MINUTE);
+    expect(h.told()).toEqual({ atMs: T0 + MINUTE, concerns: open });
+  });
+
+  test("what the file does not have yet is written at its beginning; a write that fails takes nothing back", () => {
+    const h = setup();
+    for (let i = 0; i < 3; i++) h.server(i * EVERY, 3);
+    h.server(15_000, 2);
+    const [open] = h.now();
+    expect(open).toMatchObject({ kind: "memory-low", figure: 2 });
+    h.breakWrites(true);
+    expect(() => h.hostPauses(16_000)).toThrow("disk full");
+    expect(h.now()).toEqual([open!]);
+    h.breakWrites(false);
+    h.hostPauses(17_000);
+    h.restart("crash");
+    h.hostPauses(18_000);
+    expect(h.now()).toEqual([open!]);
+    h.server(20_000, 50);
+    expect(h.query().concerns).toEqual([{ ...open!, endedAtS: S0 + 20, endedUnseen: true }]);
   });
 });
 

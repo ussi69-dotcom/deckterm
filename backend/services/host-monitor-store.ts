@@ -69,7 +69,11 @@ const LAST_LIST_KEY = "holdersListAtMs";
 const INTERVALS_KEY = "sampleIntervals";
 /** Recorded with every sample of the server, whatever else can be read. */
 const SERVER_KEY = "host.mem";
-/** The server is read with every sample, also in a pause: its counts say when was counted. */
+/**
+ * The server is read with every sample, but not in a pause by the file: then only the marker
+ * (OTHERS_COUNTED_SERIES) is written, which an older version did not know. So the larger of the
+ * two counts of a row says how often there was a sample that counted.
+ */
 const COUNTED_KEY = readSeries("server");
 
 /** Whole minutes in a row from fromS on: of every series that was asked for the mean of each, null where it has none. */
@@ -102,9 +106,10 @@ export type HostMonitorStore = {
   /**
    * The counts between two moments: only from rows that lie inside as a whole and are
    * written completely, all of one table, that of span(). sampledS is the length of the rows
-   * in which the server was read as often as it was due, and of the others the time that
-   * their samples stand for. It is exact to two samples a row: a timer that is a little late
-   * every time loses one now and then, and that is no time in which nothing was counted.
+   * that have as many samples as were due, whether the server was read with them or a pause
+   * by the file held that back, and of the others the time that their samples stand for. It
+   * is exact to two samples a row: a timer that is a little late every time loses one now
+   * and then, and that is no time in which nothing was counted.
    */
   readsBetween(fromS: number, toS: number): ReadsBetween;
   query(
@@ -568,15 +573,24 @@ function rawColumn(
 }
 
 /**
+ * Does one of these stops lie between a figure and the beginning of a step behind it? Then
+ * reading was held back in between, and the figure says nothing of that step. All in milliseconds.
+ */
+const isStoppedBetween = (stops: number[], figureMs: number, stepMs: number) =>
+  stops.some((stop) => figureMs <= stop && stop <= stepMs);
+
+/**
  * The column of a series that is recorded more rarely than the others: every
  * figure also stands in the empty steps after it, for as long as the next one may
- * take. Otherwise its line would be single points with holes between them.
+ * take, but not beyond a stop. Otherwise its line would be single points with holes
+ * between them.
  */
 function carriedColumn(
   column: Array<number | null>,
   series: RawSeries | undefined,
   t: number[],
   everyMs: number,
+  stops: number[],
 ): Array<number | null> {
   if (!series) return column;
   const { at, values } = series;
@@ -586,16 +600,19 @@ function carriedColumn(
     const start = Math.round(t[step]! * 1000);
     while (next < at.length && at[next]! <= start) next++;
     if (value !== null || next === 0 || start - at[next - 1]! > holdMs) return value;
-    return tidy(values[next - 1]!);
+    return isStoppedBetween(stops, at[next - 1]!, start) ? null : tidy(values[next - 1]!);
   });
 }
 
-/** Writes every figure into the empty steps after it too; steps: at most how many, by its own step. */
-function carryOn(column: Array<number | null>, steps: number[]): void {
+/**
+ * Writes every figure into the empty steps after it too; steps: at most how many, by its own
+ * step; isStopped: may it not go from its own step into that one?
+ */
+function carryOn(column: Array<number | null>, steps: number[], isStopped: (from: number, to: number) => boolean): void {
   let last = -1;
   for (let step = 0; step < column.length; step++) {
     if (column[step] !== null) last = step;
-    else if (last >= 0 && step - last <= steps[last]!) column[step] = column[last]!;
+    else if (last >= 0 && step - last <= steps[last]! && !isStopped(last, step)) column[step] = column[last]!;
   }
 }
 
@@ -604,6 +621,7 @@ export function createHostMonitorStore({
   file = HOST_MONITOR_FILE,
   intervalMs,
   everyMsOf = (_key, sampledEveryMs) => sampledEveryMs,
+  stopsMs = () => [],
   now = Date.now,
 }: {
   /** The folder of the file; null keeps everything in memory. */
@@ -616,6 +634,8 @@ export function createHostMonitorStore({
    * apart, where it is longer than that.
    */
   everyMsOf?: (key: string, sampledEveryMs: number) => number;
+  /** The moments at which a pause by the file was asked for: no figure is carried over one. In milliseconds, the oldest first. */
+  stopsMs?: () => number[];
   now?: () => number;
 }): HostMonitorStore {
   const db = openDatabase(dir, file);
@@ -855,10 +875,11 @@ export function createHostMonitorStore({
     const t = stepsUntil(now(), rangeS, stepS);
     const rawFromMs = Math.min(...series.map(({ at }) => at[0] ?? Infinity), Infinity);
     if (minutesReachFurther(keys, t[0]!, rawFromMs)) return null;
+    const stops = stopsMs();
     const columns = keys.map((key): Columns => {
       const column = rawColumn(raw.get(key), t, stepS, show);
       const everyMs = everyMsOf(key, intervalMs);
-      return { avg: everyMs > intervalMs ? carriedColumn(column, raw.get(key), t, everyMs) : column };
+      return { avg: everyMs > intervalMs ? carriedColumn(column, raw.get(key), t, everyMs, stops) : column };
     });
     return { t, stepS, columns };
   }
@@ -872,6 +893,7 @@ export function createHostMonitorStore({
   /** The rows of one table on the steps t, which are stepS apart; every step is one row or several. */
   function tierColumns({ table, bucketS }: Tier, keys: string[], t: number[], stepS: number): Columns[] {
     const first = t[0];
+    const stops = stopsMs();
     const select = db.query<
       { step: number; newest: number; min: number; avg: number; max: number },
       [number, number, number, number]
@@ -887,12 +909,15 @@ export function createHostMonitorStore({
       // One that comes more rarely than the rows would be points with holes between
       // them. How rarely it came is that of the row's own time.
       const carried = t.map(() => 0);
+      /** When the newest row of every step begins: where in the row its samples lie is not known. */
+      const rowsMs = t.map(() => 0);
       const id = ids.get(key);
       if (id !== undefined && first !== undefined) {
         for (const row of select.all(first, stepS, id, first + t.length * stepS)) {
           avg[row.step] = tidy(row.avg);
           min[row.step] = tidy(row.min);
           max[row.step] = tidy(row.max);
+          rowsMs[row.step] = row.newest * 1000;
           // The first interval also stands for all that is older. One that began inside
           // the row is the row's: the next figure comes by it. Carried are only the steps
           // before the one that is planned for that figure: without it there is a gap.
@@ -901,7 +926,8 @@ export function createHostMonitorStore({
           carried[row.step] = Math.ceil(everyMs / (stepS * 1000)) - 1;
         }
       }
-      for (const column of [avg, min, max]) carryOn(column, carried);
+      const isStopped = (from: number, to: number) => isStoppedBetween(stops, rowsMs[from]!, t[to]! * 1000);
+      for (const column of [avg, min, max]) carryOn(column, carried, isStopped);
       return { avg, min, max };
     });
   }
@@ -948,20 +974,25 @@ export function createHostMonitorStore({
     });
   }
 
+  /** The two series that say when was counted; no series has the number -1, which stands for one that is not there. */
+  const countedIds = (): [number, number] => [ids.get(COUNTED_KEY) ?? -1, ids.get(OTHERS_COUNTED_SERIES) ?? -1];
+
   /**
    * The seconds in which was counted, from whole rows of one table; both moments are edges of
-   * them. A row that lacks no more than one sample, and one more for every hundred that are
-   * due in it, counts as a whole; one that lacks more counts the interval of each sample it
-   * has, which is less than its length. By the interval of the row's own time, as in
-   * tierFigures, whose figures weigh by the samples and so stay as they are.
+   * them. The samples of a row are the larger count of the two series: a minute in which a
+   * pause by the file begins has fewer reads of the server than samples. A row that lacks no
+   * more than one sample, and one more for every hundred that are due in it, counts as a
+   * whole; one that lacks more counts the interval of each sample it has, which is less than
+   * its length. By the interval of the row's own time, as in tierFigures, whose figures
+   * weigh by the samples and so stay as they are.
    */
   function countedS({ table, bucketS }: Tier, fromS: number, toS: number): number {
-    const id = ids.get(COUNTED_KEY);
-    if (id === undefined) return 0;
+    const [id, markerId] = countedIds();
     const lengthMs = bucketS * 1000;
-    const select = db.query<{ ms: number | null }, [number, number, number, number, number, number]>(
-      `SELECT sum(CASE WHEN count >= ?4 THEN ?5 ELSE count * ?6 END) AS ms
-       FROM ${table} WHERE series_id = ?1 AND bucket >= ?2 AND bucket < ?3`,
+    const select = db.query<{ ms: number | null }, [number, number, number, number, number, number, number]>(
+      `SELECT sum(CASE WHEN samples >= ?5 THEN ?6 ELSE samples * ?7 END) AS ms FROM (
+         SELECT max(count) AS samples FROM ${table}
+         WHERE series_id IN (?1, ?2) AND bucket >= ?3 AND bucket < ?4 GROUP BY bucket)`,
     );
     const parts = intervals.map((entry, i) => {
       // The first one also stands for all that is older.
@@ -971,21 +1002,23 @@ export function createHostMonitorStore({
       const everyMs = everyMsOf(COUNTED_KEY, entry.intervalMs);
       const due = lengthMs / everyMs;
       const enough = due - 1 - Math.floor(due / 100);
-      return select.get(id, rowsFromS, rowsToS, enough, lengthMs, everyMs)!.ms ?? 0;
+      return select.get(id, markerId, rowsFromS, rowsToS, enough, lengthMs, everyMs)!.ms ?? 0;
     });
     return Math.floor(parts.reduce((sum, ms) => sum + ms, 0) / 1000);
   }
 
-  /** See ReadsBetween: with each count of the server's figures there is one of the marker, in the same row. */
+  /**
+   * See ReadsBetween: with each count of the server's figures there is one of the marker, in
+   * the same row. A row of a pause by the file has the marker alone.
+   */
   function othersCounted({ table }: Tier, fromS: number, toS: number): boolean {
-    const [id, markerId] = [ids.get(COUNTED_KEY), ids.get(OTHERS_COUNTED_SERIES)];
-    if (id === undefined || markerId === undefined) return false;
+    const [id, markerId] = countedIds();
     const { counted, marked } = db
       .query<{ counted: number; marked: number }, [number, number, number, number]>(
-        `SELECT count(*) AS counted, count(CASE WHEN marker.count >= own.count THEN 1 END) AS marked
-         FROM ${table} AS own
-         LEFT JOIN ${table} AS marker ON marker.series_id = ?2 AND marker.bucket = own.bucket
-         WHERE own.series_id = ?1 AND own.bucket >= ?3 AND own.bucket < ?4`,
+        `SELECT count(*) AS counted, count(CASE WHEN marks >= reads THEN 1 END) AS marked FROM (
+           SELECT sum(CASE WHEN series_id = ?1 THEN count ELSE 0 END) AS reads,
+                  sum(CASE WHEN series_id = ?2 THEN count ELSE 0 END) AS marks
+           FROM ${table} WHERE series_id IN (?1, ?2) AND bucket >= ?3 AND bucket < ?4 GROUP BY bucket)`,
       )
       .get(id, markerId, fromS, toS)!;
     return counted > 0 && marked === counted;
@@ -993,12 +1026,12 @@ export function createHostMonitorStore({
 
   /** Before anything was written in this run: the minute of the newest count may lack some. */
   function newestCountS(): number | null {
-    const id = ids.get(COUNTED_KEY);
-    if (id === undefined) return null;
     const { table } = MINUTES;
     return db
-      .query<{ newest: number | null }, [number]>(`SELECT max(bucket) AS newest FROM ${table} WHERE series_id = ?`)
-      .get(id)!.newest;
+      .query<{ newest: number | null }, [number, number]>(
+        `SELECT max(bucket) AS newest FROM ${table} WHERE series_id IN (?, ?)`,
+      )
+      .get(...countedIds())!.newest;
   }
 
   const store: HostMonitorStore = {
