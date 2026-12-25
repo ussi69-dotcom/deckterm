@@ -6124,9 +6124,11 @@ describe("the pause from the host", () => {
       expect(h.cards.calls).toEqual(["start", "stop"]);
       h.file.release();
       await turn();
-      await h.pass(INTERVAL);
+      // Up to the next sample and no further: this clock would run the limit of that look out before its answer.
+      h.clock.advance(INTERVAL - 2_000);
+      await turn();
       expect(h.cards.calls).toEqual(["start", "stop", "start"]);
-      expect(h.monitor.reads().pauses).toMatchObject([{ askedMs: T0 + INTERVAL, endedMs: T0 + 3 * INTERVAL + 2_000, seen: true }]);
+      expect(h.monitor.reads().pauses).toMatchObject([{ askedMs: T0 + INTERVAL, endedMs: T0 + 3 * INTERVAL, seen: true }]);
       await h.monitor.stop();
     });
 
