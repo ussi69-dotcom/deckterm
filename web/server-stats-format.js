@@ -107,7 +107,9 @@
         label: "Disk",
         value: value(disk),
         title: title("Disk", disk, `${disk}% full`),
-        level: level(disk, 80, 95),
+        // The warning begins where the host monitor calls a volume full, so that one page
+        // has one rule: WATCH_RULES["volume-full"] in backend/services/host-monitor-watch.ts.
+        level: level(disk, 90, 95),
         old,
       },
     ];
