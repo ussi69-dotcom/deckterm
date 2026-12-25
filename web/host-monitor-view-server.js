@@ -31,10 +31,12 @@
 
   // What takes the place of the health and of who uses the server while the pause file holds,
   // as both are gone then. held: the clauses of data.heldWords(), null without such a pause;
-  // reads: the answer about what the Monitor reads. Without one both are named.
+  // reads: the answer about what the Monitor reads. Without one it is not known which of the
+  // two this server has at all, so none is named and nothing is said to come back.
   function unreadText(held, reads) {
     if (held === null) return "";
-    const isRead = (kind) => !NEVER_READ.includes(reads?.reads.find((read) => read.kind === kind)?.state);
+    if (!reads) return `The server is not read ${held.during}.`;
+    const isRead = (kind) => !NEVER_READ.includes(reads.reads.find((read) => read.kind === kind)?.state);
     const [health, groups] = [isRead("health"), isRead("groups")];
     const parts = "Temperatures, software arrays, memory errors and pressure";
     const back = "They and their charts come back after it.";

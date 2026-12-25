@@ -7650,9 +7650,11 @@ describe("the details", () => {
     const readsReply = (...args) => reply(200, readsBody(...args));
     const windowReply = (fromS, toS) => reply(200, windowBody(fromS, toS));
     const never = () => new Promise(() => {});
-    const told = (overrides = {}) => reply(200, full({ paused: pausedAs(), ...overrides }));
+    // Whether the server says that the cards' reader has ended and none of their reads is open.
+    const [ENDED, RUNS] = [{ cardsStopped: true }, { cardsStopped: false }];
+    const told = (overrides = {}) => reply(200, full({ paused: pausedAs(RUNS), ...overrides }));
     // The switch is on, or the host pauses: nothing is known of the cards.
-    const resting = (causes) => reply(200, paused({ holders: null, watch: { atMs: START_MS, concerns: [] }, paused: pausedAs(causes) }));
+    const resting = (causes) => reply(200, paused({ holders: null, watch: { atMs: START_MS, concerns: [] }, paused: pausedAs({ ...ENDED, ...causes }) }));
     const withReads = (options = {}) => {
       const page = telling({ summaries: [told()], reads: () => readsReply(), readsWindow: windowReply, ...options });
       // What was read during a run is asked for behind the runs.
@@ -8297,7 +8299,8 @@ describe("the details", () => {
         const holding = (causes, overrides = {}) =>
           reply(200, paused({
             host: Object.fromEntries(Object.keys(OF_SERVER.host).map((field) => [field, null])),
-            volumes: null, groups: null, health: null, holders: null, engines: null, watch: null, paused: pausedAs(causes), ...overrides,
+            volumes: null, groups: null, health: null, holders: null, engines: null, watch: null,
+            paused: pausedAs({ ...(overrides.quietState === "stopping" ? RUNS : ENDED), ...causes }), ...overrides,
           }));
         const PANELS = [
           ["host.cpu", "Server CPU"], ["host.mem", "Server memory"], ["host.load", "Load"],
@@ -8314,6 +8317,8 @@ describe("the details", () => {
           groups: `Who uses the server is not read ${during}. It and its chart come back after it.`,
         });
         const BY_FILE = linesFor("while the host pauses");
+        // As long as it is not known what this server reads.
+        const GENERAL = "The server is not read while the host pauses.";
         // The answer of the reads comes behind the summary that makes the page ask for it.
         const nextSummary = async (page) => {
           await page.advance(5000);
@@ -8386,18 +8391,22 @@ describe("the details", () => {
           }
         });
 
-        test("without that answer both are named, and it is asked for again", async () => {
+        test("without that answer no part is named and nothing is said to come back, and it is asked for again", async () => {
           const page = withReads({ summaries: [holding(BY_HOST)], reads: (count) => (count === 1 ? reply(500, {}) : lacking("off", "groups")) });
           await page.open({ tab: "server" });
           await settle();
-          expect([page.state.askedReads, unread(page)]).toEqual([1, BY_FILE.both]);
+          expect([page.state.askedReads, unread(page)]).toEqual([1, GENERAL]);
           await page.advance(15_000);
           await settle();
           expect([page.state.askedReads, unread(page)]).toEqual([2, BY_FILE.health]);
           // A page that cannot ask.
           const mute = withReads({ summaries: [holding(BY_HOST)], reads: null, readsWindow: null });
           await mute.open({ tab: "server" });
-          expect([mute.state.askedReads, unread(mute)]).toEqual([0, BY_FILE.both]);
+          expect([mute.state.askedReads, unread(mute)]).toEqual([0, GENERAL]);
+          // Nor before the file could be looked at.
+          const starting = withReads({ summaries: [holding(FIRST_LOOK)], reads: never });
+          await starting.open({ tab: "server" });
+          expect([starting.state.askedReads, unread(starting)]).toEqual([1, "The server is not read until the pause file can be checked."]);
         });
 
         test("an enlarged chart hides the line for as long as it is large", async () => {
@@ -8443,7 +8452,7 @@ describe("the details", () => {
           ]) {
             const refusal = {
               error: SENTENCE, reason: "paused_by_host", quiet: true, quietState, quietSinceMs: START_MS,
-              paused: pausedAs({ ...BY_HOST, ...BY_SWITCH, stillOpen }),
+              paused: pausedAs({ ...ENDED, ...BY_HOST, ...BY_SWITCH, stillOpen }),
             };
             const legend = () => page.panel("host.cpu").find("host-monitor-legend-value")[0].textContent;
             const before = paused({ ...OF_SERVER, holders: null, watch: { atMs: START_MS, concerns: [] }, paused: pausedAs(BY_SWITCH) });
@@ -8457,9 +8466,47 @@ describe("the details", () => {
             expect([page.state.quiet, page.state.summaries]).toEqual([[false], 2]);
             expect([state(page), page.one("state-error").textContent]).toEqual([words, SENTENCE]);
             expect([visible(page.one("quiet")), page.one("confirm").hidden, page.doc.activeElement === page.one("line-reads")]).toEqual([false, true, true]);
-            expect([rowOf(page), partsThere(page), unread(page)]).toEqual([Array(3).fill("Paused by the host"), [false, false], BY_FILE.both]);
+            expect([rowOf(page), partsThere(page), unread(page)]).toEqual([Array(3).fill("Paused by the host"), [false, false], GENERAL]);
             expect([headerOf(page, "host.volumes").textContent, legend()]).toEqual(["Paused by the host", "n/a"]);
             expect(visible(page.one("line-look"))).toBe(false);
+          }
+        });
+
+        test("cards that the switch has stopped stay without figures while the pause file comes and a filesystem hangs", async () => {
+          const hanging = holding({ ...ENDED, ...BY_HOST, ...BY_SWITCH, stillOpen: ["volumes"] }, { quietState: "stopping" });
+          const page = withReads({ summaries: [told({ ...OF_SERVER, gpus: [card(0), card(1)] }), resting(BY_SWITCH), hanging] });
+          await page.open({ tab: "cards" });
+          const texts = (name) => page.all(name).map((el) => el.textContent);
+          expect(texts("tile-busy")).toEqual(["0%", "10%"]);
+          for (const [words, header] of [["GPU sampling paused", "n/a"], ["Pausing for the host", "Paused by the host"]]) {
+            await nextSummary(page);
+            expect([state(page), texts("tile-busy"), headerOf(page, "gpus.util").textContent]).toEqual([words, ["n/a", "n/a"], header]);
+            for (const note of texts("tile-note")) expect(note).toMatch(/^Last reading \d\d:\d\d:\d\d$/);
+          }
+        });
+
+        test("a legend without a pointer has no figure from before a pause, neither in it nor after it until there is a newer one", async () => {
+          for (const [pause, tab, series, during] of [
+            [resting(BY_SWITCH), "cards", "gpus.util", "n/a"],
+            [holding(BY_HOST), "cards", "gpus.util", "n/a"],
+            [holding(BY_HOST), "server", "host.cpu", "n/a"],
+            // The switch leaves the server's own figures on.
+            [resting(BY_SWITCH), "server", "host.cpu", "3%"],
+          ]) {
+            let newestS = START_MS / 1000;
+            const history = (keys) =>
+              reply(200, { t: [newestS - 12, newestS - 6, newestS], stepS: 6, series: keys.map((key) => ({ key, avg: [1, 2, 3] })) });
+            const page = withReads({ summaries: [reading(), pause, reading()], history });
+            const legend = () => page.panel(series).find("host-monitor-legend-value")[0].textContent;
+            await page.open({ tab });
+            expect([series, legend()]).toEqual([series, "3%"]);
+            for (let i = 0; i < 2; i += 1) {
+              await nextSummary(page);
+              expect([series, i, legend()]).toEqual([series, i, during]);
+            }
+            newestS += 20;
+            await nextSummary(page);
+            expect([series, legend()]).toEqual([series, "3%"]);
           }
         });
 

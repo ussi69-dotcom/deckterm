@@ -522,8 +522,8 @@ const exampleEnergy = (edges: number[], cards: number[], drawn: (fromS: number, 
 const steadily = (fromS: number, toS: number): Drawn => ({ watts: 400, coveredS: toS - fromS });
 
 // What pauses the reads, in the summary and in what the Monitor reads.
-type Paused = { switchSinceMs: number | null; fileSinceMs: number | null; file: "none" | "absent" | "present" | "unknown"; stillOpen: string[] };
-const notPaused = (): Paused => ({ switchSinceMs: null, fileSinceMs: null, file: "absent", stillOpen: [] });
+type Paused = { switchSinceMs: number | null; fileSinceMs: number | null; file: "none" | "absent" | "present" | "unknown"; stillOpen: string[]; cardsStopped: boolean };
+const notPaused = (): Paused => ({ switchSinceMs: null, fileSinceMs: null, file: "absent", stillOpen: [], cardsStopped: false });
 // Each kind with whom it asks, its pace and its limit, and which pause ends it: any, that of the
 // host alone, or none.
 type ReadKind = [string, "driver" | "engine" | "files" | "deckterm", number | null, number | null, "any" | "host" | "none"];
@@ -962,7 +962,7 @@ test.describe("the Monitor", () => {
     groups = null;
     health = null;
     watch = open.length > 0 ? { atMs: Date.now(), concerns: open } : null;
-    paused = { ...notPaused(), file: "present", fileSinceMs: Date.now(), ...causes };
+    paused = { ...notPaused(), file: "present", fileSinceMs: Date.now(), cardsStopped: true, ...causes };
   };
 
   // Every part that a tab can have is there.
@@ -3141,7 +3141,7 @@ test.describe("the Monitor", () => {
       await expect(busy).toHaveText(["100%", "0%", "0%", "0%"]);
 
       pause();
-      paused = { ...notPaused(), switchSinceMs: Date.now() };
+      paused = { ...notPaused(), switchSinceMs: Date.now(), cardsStopped: true };
       await expect(busy).toHaveText(NONE);
       await expect(notes).toHaveText(LAST);
       await expect(headers).toHaveText(NONE);
@@ -4047,7 +4047,7 @@ test.describe("the Monitor", () => {
           lasting();
           tellsReads = true;
           pause();
-          paused = { ...notPaused(), switchSinceMs: Date.now() };
+          paused = { ...notPaused(), switchSinceMs: Date.now(), cardsStopped: true };
           await open(page, "?monitor=reads&from=server");
           await expectDetail(page, "Server", READS_TITLE, { monitor: "reads", from: "server" });
           await expect(section(page, OTHERS).locator(".host-monitor-detail-note")).toHaveText([

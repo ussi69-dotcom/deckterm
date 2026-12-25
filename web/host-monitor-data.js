@@ -70,10 +70,39 @@
   const hostPauses = (summary) => resolveFormat().hostPauses(summary);
   const heldWords = (summary) => resolveFormat().heldWords(summary);
   const heldFigure = (summary, name) => resolveFormat().heldFigure(summary, name);
+  const awaitsSample = (summary) => resolveFormat().awaitsSample(summary);
+  const neededWhen = (summary) => resolveFormat().neededWhen(summary);
 
-  // Whether a pause is in force, by whatever cause: nothing reads the cards now, and what the
-  // summary has of them is what was read last. One that is only asked for is none yet.
-  const cardsRest = (summary) => Boolean(summary?.quiet) && summary.quietState === "on";
+  // Whether a pause of the cards is in force, by whatever cause: nothing reads them now, and
+  // what the summary has of them is what was read last. One that is only asked for is none yet.
+  // The server says it by itself, as quietState also waits for reads that are none of the cards:
+  // where the switch has stopped them already, a filesystem that hangs as the pause file comes
+  // does not make their last figures new. Without such a file, and with an older server, it is
+  // quietState that counts.
+  function cardsRest(summary) {
+    if (!summary?.quiet) return false;
+    const stopped = summary.paused?.cardsStopped;
+    return hasPauseFile(summary) && typeof stopped === "boolean" ? stopped : summary.quietState === "on";
+  }
+
+  // Whether a pause file is set on this server. Without one the page is as it was before there
+  // was such a setting.
+  const hasPauseFile = (summary) => (summary?.paused?.file ?? "none") !== "none";
+
+  // Until when the figures from before the newest pause reach, in milliseconds by the server's
+  // clock: of the cards and their engines, which either cause pauses, and of the server itself,
+  // which only the file does. In a pause nothing is recorded, so whatever is newer is from after
+  // it. summary: as the server gave it; before: what was known until now.
+  const NEVER_PAUSED = { cards: -Infinity, server: -Infinity };
+  function readUntil(summary, before = NEVER_PAUSED) {
+    if (!hasPauseFile(summary)) return before;
+    const newest = (...times) => Math.max(...times.map((time) => known(time) ?? -Infinity));
+    return {
+      // The reader can still have delivered after the pause was asked for.
+      cards: cardsRest(summary) ? newest(before.cards, summary.quietSinceMs, summary.atMs) : before.cards,
+      server: hostPauses(summary) ? newest(before.server, summary.paused.fileSinceMs) : before.server,
+    };
+  }
 
   // Number(null) is 0, so a missing figure must not go through Number().
   function known(value) {
@@ -838,6 +867,18 @@
     });
   }
 
+  // The lines of the cards and of their engines, and those of the counts of reads.
+  const isOfCards = (key) => /^(gpus?|engine)\./.test(key);
+  const isCount = (key) => key.startsWith("reads.");
+
+  // Whether the newest step of a line, which begins at atMs, is from before the last pause: by
+  // what the page saw of that pause, and as long as the summary has no reading since.
+  function isFromBefore(key, atMs, { summary, until }) {
+    if (isCount(key)) return false;
+    if (isOfCards(key)) return atMs <= until.cards || (hasPauseFile(summary) && known(summary.atMs) === null);
+    return atMs <= until.server || awaitsSample(summary);
+  }
+
   // index: the step under the cursor, or null for the newest values, which a panel
   // with lineNow takes from the summary and the others from the history. span: the
   // lowest and highest value of that step where it covers several samples.
@@ -845,14 +886,20 @@
   // keys are of; detail: what more there is to say of one now.
   // While the summary's pause file holds there is no newest value of a figure of the
   // machine: in a long range the last steps are hours, and the last figure in them would
-  // read as if it were of now. Only the counts of reads go on.
-  function legendFor(panel, { keys, history, index = null, summary = null, runs = null, volumes = [] }) {
+  // read as if it were of now. Only the counts of reads go on. Where such a file is set, the
+  // same holds for the cards and the engines in a pause by the switch alone.
+  // readUntil: what readUntil() gives, for a legend that tells of now: after a pause a step that
+  // begins before its end is not the newest value either. null: of a time that may be long over.
+  function legendFor(panel, { keys, history, index = null, summary = null, runs = null, volumes = [], readUntil: until = null }) {
     const format = panel.pastFormat ?? panel.format;
     const held = index === null && hostPauses(summary);
+    const cardsHeld = held || (index === null && hasPauseFile(summary) && cardsRest(summary));
     return linesOf(panel, { keys, history, summary, runs, volumes }).map(({ key, card, label, style, title = "", sample = "" }) => {
-      const unread = held && !key.startsWith("reads.");
+      const unread = isOfCards(key) ? cardsHeld : held && !isCount(key);
       const now = index === null && !unread ? panel.lineNow?.(summary, key) : null;
-      const row = index ?? (unread ? null : newestIndex(history, key));
+      const newest = unread ? null : newestIndex(history, key);
+      const isOld = newest !== null && until !== null && isFromBefore(key, history.t[newest] * 1000, { summary, until });
+      const row = index ?? (isOld ? null : newest);
       const line = lineOf(history, key);
       const low = format(row === null ? null : line?.min?.[row]);
       const high = format(row === null ? null : line?.max?.[row]);
@@ -2918,12 +2965,39 @@
     },
   };
 
-  // While the pause file holds one without an end is told in the words of the past, which
-  // claim nothing of now: those of the present take the last figures as if they were.
+  // Whether the summary has something read of what a concern is about, by the concern's place.
+  // null: not now; undefined: a server that never says it. With the switch on the cards are not
+  // waited for.
+  const READ_OF_PLACE = {
+    [CARDS_PLACE]: ({ quiet, atMs }) => Boolean(quiet) || known(atMs) !== null,
+    [HOLDERS_PLACE]: ({ quiet, holders }) => Boolean(quiet) || holders !== null,
+    "host.volumes": ({ volumes }) => volumes !== null,
+    [HEALTH_SERIES]: ({ health }) => health !== null,
+  };
+
+  // Whether what an open concern is about was not read again yet since the pause file went. That
+  // the reader is silent is told by the samples of the server, not by an answer of it.
+  function awaitsReading(kind, summary) {
+    if (summary?.paused?.file !== "absent") return false;
+    if (awaitsSample(summary)) return true;
+    const isRead = kind === "reader-silent" ? undefined : READ_OF_PLACE[CONCERN_TEXTS[kind]?.panel];
+    return isRead !== undefined && !isRead(summary);
+  }
+
+  // Why a concern without an end is told in the words of the past, or null. They claim nothing
+  // of now: those of the present take the last figures as if they were. So it is while the pause
+  // file holds, and after that until what the concern is about was read again.
+  function whyPast({ kind, endedAtS }, summary) {
+    if (known(endedAtS) !== null) return null;
+    const held = heldWords(summary);
+    if (held !== null) return `not read ${held.during}`;
+    return awaitsReading(kind, summary) ? "not read again yet" : null;
+  }
+
   function concernText(concern, summary = null, { missedPolls = 0 } = {}) {
     const texts = CONCERN_TEXTS[concern.kind];
-    const held = known(concern.endedAtS) === null ? heldWords(summary) : null;
-    if (held !== null) return `${texts ? texts.past(concern) : "Something else needed a look"} · not read ${held.during}`;
+    const why = whyPast(concern, summary);
+    if (why !== null) return `${texts ? texts.past(concern) : "Something else needed a look"} · ${why}`;
     // A kind that only a newer server knows.
     if (!texts) return "Something else needs a look";
     return known(concern.endedAtS) === null ? texts.now(concern, summary, { missedPolls }) : texts.past(concern);
@@ -2932,19 +3006,19 @@
   // The line on top and one sentence per concern, with the part it leads to where
   // there is one; null when the server does not
   // say, or has not answered for a while, and when the pause file holds and nothing was open
-  // before. The times are the server's own; in such a pause a length would stand still.
+  // before. The times are the server's own; in such a pause, and until what it is about was
+  // read again, a length would stand still.
   function watchLine(summary, { missedPolls = 0 } = {}) {
     const format = resolveFormat();
     const count = format.lookCount(summary, { missedPolls: missedPolls >= STALE_AFTER_MISSES ? missedPolls : 0 });
     if (count === null) return null;
     const { atMs, concerns } = summary.watch;
-    const held = hostPauses(summary);
     return {
       text: format.lookText(count, summary),
       items: concerns.map((concern) => {
         const panel = CONCERN_TEXTS[concern.kind]?.panel;
         const what = concernText(concern, summary, { missedPolls });
-        const text = held ? what : `${what} · for ${heldText(atMs / 1000 - concern.beganAtS)}`;
+        const text = whyPast(concern, summary) !== null ? what : `${what} · for ${heldText(atMs / 1000 - concern.beganAtS)}`;
         return { id: concern.id, text, ...(panel && { panel }) };
       }),
     };
@@ -2962,16 +3036,19 @@
 
   // The range's concerns and happenings, the newest first; of one second in the
   // order of the answer. held: how long it held, or that it still does, or that nobody reads
-  // now whether it does. detail: what a run used.
+  // now whether it does, or has read it again yet. detail: what a run used.
   function eventRows(answer, { rangeS, summary = null, missedPolls = 0 }) {
     if (!answer) return [];
     const range = { toS: answer.toS, rangeS };
-    const still = hostPauses(summary) ? "not read now" : "still";
+    const still = (concern) => {
+      if (whyPast(concern, summary) === null) return "still";
+      return hostPauses(summary) ? "not read now" : "not read yet";
+    };
     const concerns = answer.concerns.map((concern) => {
       const { id, beganAtS, endedAtS, endedUnseen } = concern;
       const length = endedUnseen ? "ended unseen" : heldText(endedAtS - beganAtS);
       const holds = known(endedAtS) === null;
-      return { key: id, atS: beganAtS, what: concernText(concern, summary, { missedPolls }), held: holds ? still : length, detail: "" };
+      return { key: id, atS: beganAtS, what: concernText(concern, summary, { missedPolls }), held: holds ? still(concern) : length, detail: "" };
     });
     const happenings = answer.happenings.map((happening) => {
       const { id, atS, kind, run } = happening;
@@ -3056,6 +3133,7 @@
     HOLDERS_PLACE,
     INCOMPLETE_TEXT,
     NAMELESS,
+    NEVER_PAUSED,
     NOT_REPORTED,
     PANELS,
     RANGES,
@@ -3104,9 +3182,11 @@
     momentText,
     namedCard,
     nearestInTime,
+    neededWhen,
     newestValue,
     panelForSeries,
     pauseCause,
+    readUntil,
     readsEngines,
     recordNumbers,
     recordedName,

@@ -145,6 +145,7 @@
         summary: view.summary,
         runs: view.shownRuns(),
         volumes: view.volumes,
+        readUntil: view.readUntil,
       });
       writeLegend(entry, items);
     }

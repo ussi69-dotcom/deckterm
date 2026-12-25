@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describeHostSummary, figureTooltip, heldFigure, heldWords, hostPauses, lookCount, lookText, pauseCause } from "./host-monitor-format";
+import { awaitsSample, describeHostSummary, figureTooltip, heldFigure, heldWords, hostPauses, lookCount, lookText, pauseCause } from "./host-monitor-format";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -525,7 +525,7 @@ describe("a figure and its limit", () => {
 });
 
 describe("while the pause file holds", () => {
-  const paused = (overrides) => ({ paused: { switchSinceMs: null, fileSinceMs: 1000, file: "present", stillOpen: [], ...overrides } });
+  const paused = (overrides) => ({ paused: { switchSinceMs: null, fileSinceMs: 1000, file: "present", stillOpen: [], cardsStopped: true, ...overrides } });
   const PRESENT = paused();
   const UNCHECKED = paused({ file: "unknown" });
   const FIRST_LOOK = paused({ file: "unknown", fileSinceMs: null });
@@ -573,6 +573,21 @@ describe("while the pause file holds", () => {
     }
     expect(lookCount({ watch: { concerns: [] } })).toBe(0);
     expect(lookCount({ watch: { concerns: [] } }, { missedPolls: 1 })).toBeNull();
+  });
+
+  test("after it, until the first sample of the server, things needed a look when last read, and none is not known", () => {
+    const NOTHING = { cpuPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, load1: null };
+    const gone = { ...paused({ file: "absent", fileSinceMs: null, cardsStopped: false }), host: NOTHING };
+    expect(awaitsSample(gone)).toBe(true);
+    expect([0, 1, 2].map((count) => lookText(count, gone))).toEqual(["", "1 thing needed a look when last read", "2 things needed a look when last read"]);
+    expect([lookCount({ ...gone, watch: { concerns: [] } }), lookCount({ ...gone, watch: { concerns: [{}] } })]).toEqual([null, 1]);
+    // The first sample has the memory; the processor's share comes with the second one.
+    const sampled = { ...gone, host: { ...NOTHING, memoryUsedBytes: 1, memoryTotalBytes: 2 } };
+    expect([awaitsSample(sampled), lookText(1, sampled), lookCount({ ...sampled, watch: { concerns: [] } })]).toEqual([false, "1 thing needs a look", 0]);
+    // Without the setting nothing is different, whatever the server knows of itself.
+    for (const summary of [{ host: NOTHING }, { ...paused({ file: "none", fileSinceMs: null }), host: NOTHING }]) {
+      expect([awaitsSample(summary), lookText(1, summary), lookCount({ ...summary, watch: { concerns: [] } })]).toEqual([false, "1 thing needs a look", 0]);
+    }
   });
 });
 

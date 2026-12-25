@@ -48,9 +48,9 @@ const answer = (overrides = {}) => ({
 // The three states of the pause file in which nothing is read: it is there, it could not be
 // looked at, and it was not yet.
 const HELD_BY = [
-  { switchSinceMs: null, fileSinceMs: 1_000_000, file: "present", stillOpen: [] },
-  { switchSinceMs: null, fileSinceMs: 1_000_000, file: "unknown", stillOpen: [] },
-  { switchSinceMs: null, fileSinceMs: null, file: "unknown", stillOpen: [] },
+  { switchSinceMs: null, fileSinceMs: 1_000_000, file: "present", stillOpen: [], cardsStopped: true },
+  { switchSinceMs: null, fileSinceMs: 1_000_000, file: "unknown", stillOpen: [], cardsStopped: true },
+  { switchSinceMs: null, fileSinceMs: null, file: "unknown", stillOpen: [], cardsStopped: true },
 ];
 
 const ok = (body) => ({ ok: true, status: 200, json: async () => body });
@@ -439,7 +439,7 @@ describe("the strip", () => {
   test("the last figures of a pause raise no warning; it comes back with the first reading", async () => {
     const hot = (hottestC, overrides = {}) => ok(answer({ totals: { ...answer().totals, hottestC }, ...overrides }));
     const on = { quiet: true, quietState: "on" };
-    const bySwitch = { ...on, paused: { switchSinceMs: 1_000_000, fileSinceMs: null, file: "absent", stillOpen: [] } };
+    const bySwitch = { ...on, paused: { switchSinceMs: 1_000_000, fileSinceMs: null, file: "absent", stillOpen: [], cardsStopped: true } };
     for (const [degrees, level] of [[85, "warning"], [89, "danger"]]) {
       for (const pause of [on, bySwitch, ...HELD_BY.map((paused) => ({ ...on, paused }))]) {
         const { root, strip, buttons, tick } = stripHarness([

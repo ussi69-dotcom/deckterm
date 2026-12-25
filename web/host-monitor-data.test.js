@@ -10,6 +10,7 @@ import {
   HEALTH_PANELS,
   HEALTH_SERIES,
   HOLDERS_PLACE,
+  NEVER_PAUSED,
   PANELS,
   RANGES,
   SUMMARY_STYLE,
@@ -47,6 +48,7 @@ import {
   newestValue,
   panelForSeries,
   nearestInTime,
+  readUntil,
   readsEngines,
   recordNumbers,
   resolutionText,
@@ -131,8 +133,11 @@ const NO_HOST = {
   cpuPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, load1: null,
   diskReadBytesPerS: null, diskWrittenBytesPerS: null, netReceivedBytesPerS: null, netSentBytesPerS: null,
 };
-const heldSummary = (paused, overrides = {}) =>
-  summary({ quiet: true, quietState: "on", paused, host: NO_HOST, volumes: null, groups: null, health: null, holders: null, engines: null, ...overrides });
+// cardsStopped as the server says it where nothing but the cards' own reads is still open.
+const heldSummary = (cause, { quietState = "on", ...overrides } = {}) => {
+  const paused = cause && { cardsStopped: quietState === "on", ...cause };
+  return summary({ quiet: true, quietState, paused, host: NO_HOST, volumes: null, groups: null, health: null, holders: null, engines: null, ...overrides });
+};
 
 describe("ranges", () => {
   test("seven ranges from five minutes to thirty days, 15 minutes first shown", () => {
@@ -393,6 +398,21 @@ describe("the seven panels", () => {
     expect(cardsRest(null)).toBe(false);
   });
 
+  test("cards that the switch has stopped stay at rest while the pause file comes and another read of the server hangs", () => {
+    const both = pausedAs({ switchSinceMs: 980_000, stillOpen: ["volumes"] });
+    const hanging = heldSummary({ ...both, cardsStopped: true }, { quietState: "stopping" });
+    expect(cardsRest(hanging)).toBe(true);
+    expect(valueNow(PANELS[0], hanging, "cards")).toBe("Paused by the host");
+    // Their reader has not ended, or one of their reads is open; and a server from before the field.
+    expect(cardsRest(heldSummary({ ...both, stillOpen: ["card-list"], cardsStopped: false }, { quietState: "stopping" }))).toBe(false);
+    expect(cardsRest(summary({ quiet: true, quietState: "stopping", paused: both }))).toBe(false);
+    // Without the setting the whole pause of the switch is waited for, as before the field.
+    const unset = { ...both, file: "none", fileSinceMs: null, stillOpen: ["records"], cardsStopped: true };
+    expect(cardsRest(summary({ quiet: true, quietState: "stopping", paused: unset }))).toBe(false);
+    // Without a pause the field is no pause: there may be no reader at all.
+    expect(cardsRest(summary({ paused: pausedAs({ file: "absent", fileSinceMs: null, cardsStopped: true }) }))).toBe(false);
+  });
+
   test("used memory without a known total says so", () => {
     const s = summary({ host: { cpuPercent: null, memoryUsedBytes: 42 * GIB, memoryTotalBytes: null, load1: null } });
     expect(valueNow(panelForSeries("host.mem"), s, "cards")).toBe("42 GiB");
@@ -609,7 +629,25 @@ describe("legend", () => {
       expect(legendFor(reads, { keys: ["reads.toolbar"], history: counted, summary: heldSummary(PRESENT) })[0].text).toBe("0");
     });
 
-    test("with the switch alone, and with an older server, the newest value stays", () => {
+    test("where such a file is set the cards and the engines have none in a pause by the switch either, and the server goes on", () => {
+      const bySwitch = pausedAs({ file: "absent", fileSinceMs: null, switchSinceMs: 990_000 });
+      const newest = (panel, key, overrides = {}) => {
+        const own = { t: [0, 3600], stepS: 3600, series: [line(key, [50, 60])] };
+        return legendFor(panel, { keys: [key], history: own, summary: heldSummary(bySwitch, { host: summary().host, ...overrides }) })[0].text;
+      };
+      for (const [panel, key, text] of [
+        [panelForSeries("gpus.util"), "gpu.0.util", "60%"],
+        [panelForSeries("gpus.util"), "gpus.util", "60%"],
+        [ENGINE_PANEL, "engine.8000.out", "60 tokens/s"],
+      ]) {
+        expect([key, newest(panel, key)]).toEqual([key, "n/a"]);
+        // Only asked for: the reader may still deliver.
+        expect([key, newest(panel, key, { quietState: "stopping" })]).toEqual([key, text]);
+      }
+      expect(newest(panelForSeries("host.cpu"), "host.cpu")).toBe("60%");
+    });
+
+    test("with the switch alone and no such file, and with an older server, the newest value stays", () => {
       const bySwitch = pausedAs({ file: "none", fileSinceMs: null, switchSinceMs: 990_000 });
       for (const paused of [bySwitch, undefined]) {
         for (const series of ["gpus.util", "host.cpu"]) {
@@ -617,6 +655,50 @@ describe("legend", () => {
           expect(legendFor(panelForSeries(series), { keys: [series], history: own, summary: heldSummary(paused) })[0].text).toBe("20%");
         }
       }
+    });
+  });
+
+  describe("after a pause", () => {
+    const over = (overrides = {}) => summary({ paused: pausedAs({ file: "absent", fileSinceMs: null, cardsStopped: false }), ...overrides });
+    // The newest step begins 1200 seconds after the epoch.
+    const newest = (key, options) => {
+      const own = { t: [600, 1200], stepS: 600, series: [line(key, [50, 60])] };
+      return legendFor(panelForSeries(key), { keys: [key], history: own, summary: over(), ...options })[0].text;
+    };
+
+    test("until when the figures before it reach: the cards' by either cause, the server's by the file alone", () => {
+      const bySwitch = heldSummary(pausedAs({ file: "absent", fileSinceMs: null, switchSinceMs: 900_000 }), { quietSinceMs: 900_000, atMs: 901_000 });
+      const byFile = heldSummary(PRESENT, { quietSinceMs: 990_000, atMs: 985_000 });
+      expect(readUntil(bySwitch)).toEqual({ cards: 901_000, server: -Infinity });
+      expect(readUntil(byFile)).toEqual({ cards: 990_000, server: 990_000 });
+      // The cards' reader may still deliver, the server's own figures are gone already.
+      expect(readUntil(heldSummary(PRESENT, { quietState: "stopping", quietSinceMs: 990_000 }))).toEqual({ cards: -Infinity, server: 990_000 });
+      // It is kept after the pause, and one that nobody looked for yet has no time.
+      const known = readUntil(byFile);
+      expect(readUntil(over(), known)).toEqual(known);
+      expect(readUntil(heldSummary(FIRST_LOOK, { atMs: null }), known)).toEqual(known);
+      // Without the setting nothing is noted.
+      for (const paused of [undefined, pausedAs({ file: "none", fileSinceMs: null, switchSinceMs: 900_000 })]) {
+        expect(readUntil(heldSummary(paused, { quietSinceMs: 900_000 }))).toEqual(NEVER_PAUSED);
+      }
+    });
+
+    test("a step that begins before the end of what was read before it is not the newest value, one behind it is", () => {
+      for (const [key, own, other] of [["gpus.util", "cards", "server"], ["host.cpu", "server", "cards"]]) {
+        expect([key, newest(key, { readUntil: { ...NEVER_PAUSED, [own]: 1_200_000 } })]).toEqual([key, "n/a"]);
+        expect([key, newest(key, { readUntil: { ...NEVER_PAUSED, [own]: 1_199_000 } })]).toEqual([key, "60%"]);
+        expect([key, newest(key, { readUntil: { ...NEVER_PAUSED, [other]: 1_200_000 } })]).toEqual([key, "60%"]);
+        // Under the cursor, and in the chart of a run that may be long over, it stays.
+        expect([key, newest(key, { index: 1, readUntil: { cards: Infinity, server: Infinity } }), newest(key, {})]).toEqual([key, "60%", "60%"]);
+      }
+    });
+
+    test("a page that did not see the pause waits for the first reading too", () => {
+      const waits = (key, overrides) => newest(key, { summary: over(overrides), readUntil: NEVER_PAUSED });
+      expect([waits("gpus.util", { atMs: null }), waits("gpus.util")]).toEqual(["n/a", "60%"]);
+      expect([waits("host.cpu", { host: NO_HOST }), waits("host.cpu")]).toEqual(["n/a", "60%"]);
+      const unset = { atMs: null, host: NO_HOST, paused: undefined };
+      expect([waits("gpus.util", unset), waits("host.cpu", unset)]).toEqual(["60%", "60%"]);
     });
   });
 });
@@ -2921,10 +3003,50 @@ describe("what needs a look", () => {
         expect(rows(held(paused, concerns))).toEqual([[`GPU 2 was hot: up to 88 °C · ${clause}`, "not read now"], ["GPU 0 was gone", "40 s"]]);
       }
       const bySwitch = pausedAs({ file: "absent", fileSinceMs: null, switchSinceMs: 990_000 });
+      // The switch leaves the server's own figures on.
+      const goingOn = (paused, open) => ({ ...held(paused, open), host: summary().host, volumes: undefined, health: undefined });
       for (const paused of [bySwitch, undefined]) {
-        expect(rows(held(paused, concerns))[0]).toEqual(["GPU 2 is hot: 87 °C, 3 °C under where it slows down", "still"]);
-        expect(watchLine(held(paused, [concerns[1]]))).toMatchObject({ text: "1 thing needs a look", items: [{ text: "GPU 1 is gone · for 4 min" }] });
+        expect(rows(goingOn(paused, concerns))[0]).toEqual(["GPU 2 is hot: 87 °C, 3 °C under where it slows down", "still"]);
+        expect(watchLine(goingOn(paused, [concerns[1]]))).toMatchObject({ text: "1 thing needs a look", items: [{ text: "GPU 1 is gone · for 4 min" }] });
       }
+    });
+
+    describe("after it", () => {
+      const GONE = pausedAs({ file: "absent", fileSinceMs: null });
+      // The file is gone, and nothing was read since.
+      // paused: left out, the file is gone; given, also as undefined (an older server), it is what the server says.
+      const after = (overrides = {}, ...paused) =>
+        heldSummary(paused.length > 0 ? paused[0] : GONE, { quiet: false, quietState: "off", atMs: null, watch: { atMs: AT_S * 1000, concerns }, ...overrides });
+      const textOf = (value, kind) => watchLine(value).items.find(({ id }) => id === kind).text;
+
+      test("until the first sample every kind stays in the words of the past, and is not called still open", () => {
+        const { text, items } = watchLine(after());
+        expect(text).toBe("13 things needed a look when last read");
+        expect(items.map((item) => item.text)).toEqual(OPEN.map(([, , , past]) => `${past} · not read again yet`));
+        const over = concern("card-gone", { card: 0 }, null, { id: "over", beganAtS: AT_S - 3000, endedAtS: AT_S - 2960 });
+        const events = { fromS: AT_S - 3600, toS: AT_S, happenings: [], truncated: false, unknown: [], concerns: [over, concerns[4]] };
+        expect(eventRows(events, { rangeS: 3600, summary: after() }).map(({ what, held: last }) => [what, last])).toEqual([
+          ["/data was up to 93 % full · not read again yet", "not read yet"], ["GPU 0 was gone", "40 s"],
+        ]);
+      });
+
+      test("each is told as of now once what it is about was read again", () => {
+        const sampled = after({ host: summary().host });
+        expect(watchLine(sampled).text).toBe("13 things need a look");
+        for (const kind of ["card-hot", "volume-full", "engine-waiting", "sensor-hot"]) expect(textOf(sampled, kind)).toEndWith(" · not read again yet");
+        // Told by the samples themselves.
+        for (const kind of ["memory-low", "reader-silent"]) expect(textOf(sampled, kind)).toEndWith(" · for 4 min");
+        const volumes = { atMs: AT_S * 1000, list: [{ id: "data", mount: "/data", totalBytes: 100, usedBytes: 92, fillPercent: 92 }] };
+        expect(textOf(after({ host: summary().host, volumes }), "volume-full")).toBe("/data is 92 % full · for 4 min");
+        expect(textOf(after({ host: summary().host, atMs: AT_S * 1000 }), "card-gone")).toBe("GPU 1 is gone · for 4 min");
+      });
+
+      test("without the setting, and with an older server, nothing of this is said", () => {
+        for (const paused of [undefined, pausedAs({ file: "none", fileSinceMs: null })]) {
+          expect(watchLine(after({}, paused)).text).toBe("13 things need a look");
+          expect(textOf(after({}, paused), "volume-full")).toBe("/data is full: up to 93 % · for 4 min");
+        }
+      });
     });
   });
 
