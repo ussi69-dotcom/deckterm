@@ -428,10 +428,10 @@ function outcomeOfRound(found: OperatorInfo[]): "whole" | "part" | "failed" {
   return found.some(({ unreadable }) => unreadable) ? "part" : "whole";
 }
 
-/** The host pauses reading, so nobody looks, and no list is known from before the pause. */
+/** Reading is paused, so nobody looks, and no list is known from before the pause. */
 export class OperatorsHeld extends Error {
   constructor() {
-    super("nobody looks for operator sessions while the host pauses reading");
+    super("nobody looks for operator sessions while reading is paused");
     this.name = "OperatorsHeld";
   }
 }

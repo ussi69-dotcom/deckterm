@@ -11452,7 +11452,7 @@ function readProcessSnapshot(): Promise<ProcessSnapshot> {
  * no process is found, not even the pane's own, which the sync takes as "not
  * known": it neither counts nor clears an agent.
  */
-const NO_PROCESSES: ProcessSnapshot = { argsByPid: new Map(), childrenByParent: new Map() };
+export const NO_PROCESSES: ProcessSnapshot = { argsByPid: new Map(), childrenByParent: new Map() };
 
 // Drains tmux pipe logs between /api/terminals polls so agent notifications
 // (and the web push they trigger) arrive while no browser tab is polling —
@@ -11744,6 +11744,19 @@ async function getProcessTreeArgs(
   );
 }
 
+/** The tree of a pane's process in one snapshot, for the runtime sync; null: not known. */
+export function readPaneProcessTree(
+  panePid: number,
+  snapshot: Promise<ProcessSnapshot>,
+): Promise<string[] | null> {
+  return getProcessTreeArgs(panePid, snapshot).then(
+    // The tree always contains the pane process itself; an empty one
+    // means the ps snapshot failed, so the sample is inconclusive.
+    (args) => (args.length > 0 ? args : null),
+    () => null,
+  );
+}
+
 // S12: the argument lines of every process running in a terminal, read now
 // (a fresh ps, never a shared snapshot); null when they cannot be read. A tmux
 // terminal is read from its pane's process (a brokered one only when the
@@ -11881,13 +11894,7 @@ async function syncTmuxRuntimeState(
     term.cwd = cwd;
   }
 
-  const readProcessTree = () =>
-    getProcessTreeArgs(panePid, getProcessSnapshot()).then(
-      // The tree always contains the pane process itself; an empty one
-      // means the ps snapshot failed, so the sample is inconclusive.
-      (args) => (args.length > 0 ? args : null),
-      () => null,
-    );
+  const readProcessTree = () => readPaneProcessTree(panePid, getProcessSnapshot());
   const [capture, processTree] = await Promise.all([
     // No answer from tmux is not an empty screen: give up this sync and
     // keep what is known (limits S11). Other failures read as before.
@@ -17230,8 +17237,8 @@ export function createWebApp(
   //    lastActivityAt, attachedTerminalId }]. Empty when the feature is off,
   // for an e2e run actor (a test never sees the host's real operators), and
   // for operators whose folder this actor may not open a terminal in. While the
-  // host pauses reading, each row is the last one known and has `heldAgeMs`
-  // (null: the clock was set back); where none is known the answer is 503.
+  // pause file holds reading back, each row is the last one known and has
+  // `heldAgeMs` (null: the clock was set back); without a list the answer is 503.
   app.get("/api/operators", async (c) => {
     const actor = getCurrentActor(c);
     if (!operatorsAvailable() || getE2ERunIdFromActorId(actor.id)) {
@@ -17260,7 +17267,7 @@ export function createWebApp(
         return c.json(
           {
             error:
-              "Nobody looks for operator sessions while the host pauses reading, and none was looked for since the start of DeckTerm.",
+              "Nobody looks for operator sessions while reading is paused, and no list is known from before the pause.",
             reason: "paused_by_host",
           },
           503,

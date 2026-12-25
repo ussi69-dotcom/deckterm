@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { createHostHold, type HostHold } from "./services/host-hold";
 import { createHostReadsLedger } from "./services/host-monitor-reads";
 import { setHostReadsLedger } from "./services/host-read-counter";
-import { collectProcessTreeArgs, parseProcessTable } from "./services/runtime-sync-cache";
 import {
   classifyAgentOutputPhase,
   createGitProjectRootDetector,
@@ -636,10 +635,9 @@ test("inferTmuxRuntimeState does not count a sample whose process tree read fail
   expect(state.agentMissedSamples).toBe(1);
 });
 
-test("inferTmuxRuntimeState: an empty table of processes, as while the host pauses reading, clears no agent", () => {
-  const tree = collectProcessTreeArgs(parseProcessTable(""), 4_321);
-  // Not even the pane's own process is in it: the server hands on "not known".
-  expect(tree).toEqual([]);
+// While the host pauses reading, no sample knows the process tree. That the server makes "not
+// known" of the empty table it then has is tested in host-monitor-api.test.ts.
+test("inferTmuxRuntimeState: samples without a known process tree clear no agent, however many", () => {
   let state: TmuxRuntimeState = {
     running: false,
     lastExitCode: null,
@@ -651,7 +649,7 @@ test("inferTmuxRuntimeState: an empty table of processes, as while the host paus
     state = inferTmuxRuntimeState({ ...CLAUDE_GONE_SAMPLE, processTree: null, previousState: state });
     expect(state).toMatchObject({ agentName: "claude", agentMissedSamples: 1 });
   }
-  // The first real table after it counts on from there.
+  // The first known tree after them counts on from there.
   expect(inferTmuxRuntimeState({ ...CLAUDE_GONE_SAMPLE, previousState: state }).agentName).toBeNull();
 });
 

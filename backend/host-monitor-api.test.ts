@@ -35,6 +35,8 @@ import type {
   HostRuns,
   HostSummary,
 } from "./services/host-monitor-types";
+import { parseProcessTable } from "./services/runtime-sync-cache";
+import { inferTmuxRuntimeState } from "./telemetry";
 
 // The routes of the host monitor (GET /api/host/summary, GET
 // /api/host/history, GET /api/host/runs, GET /api/host/run, GET /api/host/events, GET /api/host/energy, GET
@@ -669,6 +671,29 @@ describe("what the server reads for its pages, counted", () => {
     };
     await expect(served.takeProcessSnapshot(broken)).rejects.toThrow("no such program");
     expect(count()).toMatchObject({ times: 4, failures: 3, open: 0 });
+  });
+
+  test("the empty table that a held list of terminals has makes the tree of a pane not known, and clears no agent", async () => {
+    const pane = 4_321;
+    const treeIn = (table: ReturnType<typeof parseProcessTable>) => served.readPaneProcessTree(pane, Promise.resolve(table));
+    const held = await treeIn(served.NO_PROCESSES);
+    expect(held).toBeNull();
+    // One sample without the agent was counted; another one that is known would clear it.
+    const agentAfter = (processTree: string[] | null) =>
+      inferTmuxRuntimeState({
+        paneCurrentCommand: "bash",
+        processTree,
+        capture: "> \n",
+        previousCapture: "> \n",
+        previousState: { running: false, lastExitCode: null, agentName: "claude", agentState: "thinking", agentMissedSamples: 1 },
+        hasUserPrompted: true,
+      });
+    expect(agentAfter(held)).toMatchObject({ agentName: "claude", agentMissedSamples: 1 });
+    const known = await treeIn(parseProcessTable(`${pane} 1 -bash\n`));
+    expect(known).toEqual(["-bash"]);
+    expect(agentAfter(known).agentName).toBeNull();
+    // A list that failed is not known either.
+    expect(await served.readPaneProcessTree(pane, Promise.reject(new Error("no such program")))).toBeNull();
   });
 
   test("the server's monitor lends its ledger from its start to its stop, and not when its start failed", async () => {
@@ -1864,6 +1889,12 @@ describe("with an owner", () => {
       expect(body).toHaveProperty("ageMs");
     });
 
+    test("a server without operators answers none, as ever, and no 503", async () => {
+      hostHold.set("host");
+      const { status, body } = await call(new ApiRequest("http://deckterm.test/api/operators"));
+      expect([status, body]).toEqual([200, []]);
+    });
+
     test("the list of terminals is answered, and what git would say of a new folder is not known", async () => {
       const id = "held-list-session";
       withDb((db) =>
@@ -1877,9 +1908,7 @@ describe("with an owner", () => {
         expect(status).toBe(200);
         const row = body.find((each: { id: string }) => each.id === id);
         expect(row).toMatchObject({ isWorktree: null, projectRoot: null });
-        for (const kind of ["process-list", "list-git"] as const) {
-          expect(ledger.of(kind)).toMatchObject({ times: 0, open: 0 });
-        }
+        expect(ledger.of("list-git")).toMatchObject({ times: 0, open: 0 });
       } finally {
         withDb((db) => db.query("DELETE FROM terminal_sessions WHERE id = ?").run(id));
       }
