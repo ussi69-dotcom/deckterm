@@ -507,6 +507,24 @@ export function createWatchRules({
     },
 
     /**
+     * Nothing is read from now on, until the host allows it again. Readings from before and
+     * after that are not in a row, however short it is, and of what ended meanwhile nobody saw
+     * the moment: as after a restart. What the readings said stays, also the count of
+     * corrected memory errors and that an engine tells no figures.
+     */
+    hostPauses(): void {
+      pending.clear();
+      unanswered = null;
+      for (const entry of held.values()) {
+        entry.seenMs = null;
+        entry.ending = null;
+        entry.without = null;
+        // Of an engine this is told, and ends nothing.
+        if (entry.concern.kind !== "engine-waiting") entry.absent = 0;
+      }
+    },
+
+    /**
      * A sample of the server. expected: is the cards' reader to answer? Counted in
      * samples, not by the clock: that may be set, and the machine may stand still.
      */
@@ -733,6 +751,13 @@ export type HostWatch = {
   takeHealth(health: HostHealth): void;
   drop(atMs: number, kinds: HostConcernKind[]): void;
   /**
+   * The host pauses all reading, or the monitor starts in such a pause: told once each time,
+   * and no reading is given until its end. What needed a look stays as it is, and nothing
+   * begins or ends by the silence. Whether nothing needs a look is not known from here on,
+   * until there are enough new readings. It throws as the others do.
+   */
+  hostPauses(atMs: number): void;
+  /**
    * Null while nothing is known to need a look and there are not yet three samples of the
    * server and, where the cards' reader is to answer, three answers of it in a row.
    */
@@ -938,6 +963,18 @@ export function createHostWatch({
     takeHealth: (health) => take(health.atMs, rules.health(health)),
     drop(atMs, kinds) {
       for (const concern of rules.drop(atMs, kinds)) unsaved.set(concern.id, concern);
+      save();
+    },
+
+    hostPauses(atMs) {
+      rules.hostPauses();
+      samples = 0;
+      cardAnswers = 0;
+      cardsMs = -Infinity;
+      // After a start nothing was read yet, and what is open would not be told.
+      lastMs ??= atMs;
+      // No sample comes that would write it.
+      noteFigures();
       save();
     },
 
