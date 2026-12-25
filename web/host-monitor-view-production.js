@@ -19,6 +19,9 @@
   const ACTIONS = "service-actions";
   // A sign beside the word of each ground.
   const SIGNS = { met: "✓", "not-met": "✕", "not-known": "?", "not-looked-at": "–" };
+  // So long the acting button of a new preview takes no press: a quick second tap on the button
+  // before it can land there, and not every browser counts taps.
+  const NO_PRESS_MS = 500;
 
   function productionPart(view, kit) {
     const {
@@ -125,8 +128,10 @@
     // view.press is null, or what was pressed in the open detail:
     //   step: "asking" (the host is asked what it would do), "preview" (it said so), "sending"
     //     (the acting button was pressed) or "result".
-    //   name, verb. preview: the answer, and at: the page's moment of it. told: the preview as it
-    //   was drawn at the press; sentAtMs: when that was, by the server's clock.
+    //   name, verb. preview: the answer. askedAt, cameAt: the page's moments of the question and of
+    //   the answer. isReady: whether the acting button takes a press yet. told: the preview as it
+    //   was drawn at the press; sentAt, sentAtMs: when that was, on the page and by the server's
+    //   clock.
     //   result, and later: what the words say of the answer and of what became of it.
     //   isFollowed: whether more is to come of it. isBehind: whether what is known of the service
     //   is from before the answer, so that no button may go by it.
@@ -134,13 +139,15 @@
     // The actions without an answer, by the service's name. They outlast their detail.
     const underWay = new Map();
     let oldTimer = null;
+    let readyTimer = null;
     // The section "service-actions" as it was told last, without what stands in it.
     let bare = null;
 
     const pauseNow = () => serviceWords.pauseOf(view.summary, view.serviceNow?.answer?.state ?? null);
 
-    // The server's time of now, by the preview.
-    const nowBy = ({ preview, at }) => preview.atMs + view.passedSince(at);
+    // The server's time of now, by the preview. How long its answer was on the way is not known
+    // and counts as its age, so that it is never taken for younger than it is.
+    const nowBy = ({ preview, askedAt }) => preview.atMs + view.passedSince(askedAt);
 
     function previewTold(own) {
       const { mode = null, may = null } = view.serviceNow?.answer ?? {};
@@ -152,17 +159,23 @@
       oldTimer = null;
     }
 
+    function stopReadyTimer() {
+      if (readyTimer !== null) clearTimer(readyTimer);
+      readyTimer = null;
+    }
+
     // Another place is shown, or this look is over: a look is lost with it. name: that of the
     // service whose detail is shown now, or null; an action of it that is under way is told there.
     function turnPress(name) {
       stopOldTimer();
+      stopReadyTimer();
       view.press = name === null ? null : (underWay.get(name) ?? null);
     }
 
     // Draws the preview once more at the moment when it is too old to be acted on; asks for nothing.
     function waitForOld(own) {
       stopOldTimer();
-      const leftMs = serviceWords.LOOK_OLD_MS - view.passedSince(own.at);
+      const leftMs = serviceWords.LOOK_OLD_MS - view.passedSince(own.askedAt);
       if (leftMs < 0) return;
       oldTimer = setTimer(() => {
         oldTimer = null;
@@ -170,6 +183,17 @@
         waitForOld(own);
         view.drawDetail();
       }, leftMs + 1);
+    }
+
+    // Draws the preview once more when its acting button takes a press. It only enables the button.
+    function waitForReady(own) {
+      stopReadyTimer();
+      readyTimer = setTimer(() => {
+        readyTimer = null;
+        if (view.press !== own || own.step !== "preview") return;
+        own.isReady = true;
+        view.drawDetail();
+      }, NO_PRESS_MS);
     }
 
     // The keyboard was on held, which went with the last drawing. From the acting button it goes
@@ -182,13 +206,14 @@
     }
 
     // Draws the detail and gives the keyboard to what to() names, unless somebody has taken it
-    // elsewhere meanwhile. A button that is hidden or off may have given it away.
+    // elsewhere meanwhile. A button that is hidden or off may have given it away. Before the first
+    // summary of a Monitor that was opened again the section is not drawn: then to() names nothing.
     function drawAndFocus(to) {
       const held = doc.activeElement;
-      const { el, heading } = view.ui.press;
-      const isHere = !held || held === doc.body || held === heading || el.contains(held);
+      const { el = null, heading = null } = view.ui.press ?? {};
+      const isHere = !held || held === doc.body || held === heading || Boolean(el?.contains(held));
       view.drawDetail();
-      if (isHere) to().focus();
+      if (isHere) to()?.focus();
     }
 
     // Asks the host once what this would do. Nothing is started or stopped by it.
@@ -196,8 +221,8 @@
       if (view.press?.step === "asking" || view.press?.step === "sending") return;
       const { name } = view.detail;
       const own = {
-        step: "asking", name, verb, preview: null, at: null, told: null, sentAtMs: null, result: null, later: null,
-        isFollowed: false, isBehind: false,
+        step: "asking", name, verb, preview: null, askedAt: view.moment(), cameAt: null, isReady: false, told: null, sentAt: null, sentAtMs: null,
+        result: null, later: null, isFollowed: false, isBehind: false,
       };
       turnPress(null);
       view.press = own;
@@ -208,8 +233,9 @@
       // Cancelled, or left: nobody waits for it.
       if (view.press !== own) return;
       if (ok && data.known(body?.atMs) !== null && typeof body.id === "string" && body.decisions) {
-        Object.assign(own, { step: "preview", preview: { ...body, name }, at: view.moment() });
+        Object.assign(own, { step: "preview", preview: { ...body, name }, cameAt: view.moment() });
         waitForOld(own);
+        waitForReady(own);
         // Never to the acting button.
         drawAndFocus(() => view.ui.press.heading);
         return;
@@ -224,7 +250,7 @@
     // THE ONLY PLACE THAT SENDS AN ACTION. It is called by the acting button and by nothing else.
     async function act() {
       const own = view.press;
-      if (own?.step !== "preview") return;
+      if (own?.step !== "preview" || !own.isReady) return;
       // As of this moment: the button may have been drawn before the look got old or the pause came.
       const told = previewTold(own);
       if (!told.act.isThere || pauseNow() !== null) {
@@ -234,7 +260,9 @@
       // From here on no press finds a preview, so this one sends one action.
       own.step = "sending";
       own.told = told;
-      own.sentAtMs = nowBy(own);
+      own.sentAt = view.moment();
+      // Never later than it was, as the server's row of it is looked for from then on.
+      own.sentAtMs = own.preview.atMs + view.passedSince(own.cameAt);
       underWay.set(own.name, own);
       stopOldTimer();
       const asking = createRequest().send(() => [postServiceAct({ name: own.name, verb: told.act.verb, preview: told.act.id })]);
@@ -249,9 +277,9 @@
         tellLeft(own);
         return;
       }
-      own.isFollowed = own.result.id === "begun" || own.result.isOpen;
+      own.isFollowed = own.result.isOpen;
       own.isBehind = !takeService(own.name, body?.service);
-      drawAndFocus(() => view.ui.press.line);
+      drawAndFocus(() => view.ui.press?.line);
       view.askServiceNow();
     }
 
@@ -274,10 +302,10 @@
       const own = view.press;
       if (own?.step !== "result") return;
       own.isBehind = false;
-      const { service, trail } = view.serviceNow.answer;
+      const { service, trail, trailCut } = view.serviceNow.answer;
       // In a pause nothing is told of the service, and so nothing of the action.
       if (!own.isFollowed || !service) return;
-      const { verb, preview, result, sentAtMs } = own;
+      const { verb, preview, result, sentAt, sentAtMs } = own;
       const later = serviceWords.laterView(service, {
         id: preview.id,
         verb,
@@ -286,7 +314,10 @@
         isIdle: (trail ?? []).find((each) => each.verb === verb && each.outcome !== "refused")?.idle === true,
         wasLost: result.id === "not-known",
         trail: trail ?? [],
+        trailCut: trailCut !== false,
+        lookedAtMs: preview.atMs,
         sinceMs: sentAtMs,
+        passedMs: view.passedSince(sentAt),
         nowMs: view.serverNow(view.serviceNow),
       });
       if (later === null) return;
@@ -327,10 +358,10 @@
         const offer = pauseNow() === null ? result.offer : null;
         return { ...there, buttons: own.isBehind ? [] : there.buttons, press: { line: (later ?? result).text, groundsNow: result.grounds, offer } };
       }
-      if (own.step === "sending") return { ...bare, heading: own.told.heading, press: { preview: own.told, line: serviceWords.DECIDING_TEXT, isSent: true } };
+      if (own.step === "sending") return { ...bare, heading: own.told.heading, press: { preview: own.told, line: serviceWords.DECIDING_TEXT } };
       const preview = previewTold(own);
       const { text = "", offer = null } = preview.instead ?? {};
-      return { ...bare, heading: preview.heading, press: { preview, line: text, offer, isOpen: true } };
+      return { ...bare, heading: preview.heading, press: { preview, line: text, offer, isOpen: true, isReady: own.isReady } };
     }
 
     // A parent and what is in it, by key, as arrange() takes them.
@@ -430,7 +461,7 @@
     // section: "service-actions" as pressedSections() gives it.
     function drawPress({ buttons, press = null }) {
       const ui = view.ui.press;
-      const { preview = null, line = "", groundsNow = [], offer = null, isOpen = false, isSent = false } = press ?? {};
+      const { preview = null, line = "", groundsNow = [], offer = null, isOpen = false, isReady = false } = press ?? {};
       drawLines(ui.effect, preview?.effect ?? []);
       drawAbove(ui.above, preview?.above ?? []);
       drawGrounds(ui.grounds, preview?.grounds ?? []);
@@ -443,7 +474,8 @@
       ui.again.hidden = offer === null;
       write(ui.act, preview?.act.label ?? "");
       ui.act.hidden = !preview?.act.isThere;
-      ui.act.disabled = isSent;
+      // Off right after the preview was drawn, and again from the press on.
+      ui.act.disabled = !isReady;
       ui.actions.hidden = ui.cancel.hidden && ui.again.hidden && ui.act.hidden;
       const verbs = arrange(ui.verbs.el, ui.verbs.shown, buttons.map(({ verb }) => verb), buildVerb);
       buttons.forEach(({ label, tooltip }, place) => {

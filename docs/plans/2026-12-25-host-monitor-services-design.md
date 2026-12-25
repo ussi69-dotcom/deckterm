@@ -788,7 +788,12 @@ cards.
   words, and the setting is `act` or `example`. The page does not judge a ground: it shows what the host said, and the
   host decides again.
 - **After 55 seconds** the button goes and "Look again" takes its place, so that nobody presses on an old picture. 5
-  seconds are left for the way.
+  seconds are left for the way. They count from the moment the look was asked for, so that the way of its answer is in
+  them.
+- **In its first 500 milliseconds** the button of a new preview is off: a quick second tap on the button before it,
+  which not every browser tells as a double click, cannot land on it. A timer only enables it and never sends anything.
+  A limit: the time counts from the first drawing of the preview, so a button that appears in an open preview only later,
+  because the right or the setting changed, takes a press at once.
 - The keyboard goes to the heading of the preview and never to the button that acts. Enter on a button that was held
   from step 1 does nothing (`event.repeat`). Escape is "Cancel".
 - **Which buttons there are:** start while no instance is there; stop and restart while one is; "Stop…" also without an
@@ -921,10 +926,20 @@ Behind each that was looked at: "{source}, seen {time}".
 | busy; `action_under_way` | "Something is being decided for this service right now. Try again in a few seconds." |
 | not known (202) | "The host gave no answer. Whether it began is not known yet. DeckTerm asks for the state and says it here. Do not press again." |
 | … resolved: began | "It had begun, at {time}." |
-| … resolved: not begun | "It did not begin. Nothing was started or ended." |
+| … resolved: not begun, or refused | "It did not begin. Nothing was started or ended." |
+| … resolved: done, without its operation | "It is done. Look at its state above." |
+| … resolved: failed, without its operation | "It failed. Look at its state above." |
+| no answer at all, and no trace 70 seconds after the press | "It did not begin. Nothing was started or ended." |
 | … cannot be told | "Whether it began can no longer be told. Look at its state above." |
 | done: start, stop, restart | "Ready since {time}." · "Ended at {time}. {GPU 4} given back. It stays off until somebody starts it." (without an instance: "Noted: it stays off until somebody starts it.") · "Restarted. Ready since {time}." |
 | failed | "The start failed at {time}: {reason}." (stop, restart likewise). For a stop also: "Its cards may still be in use." |
+
+**No trace** means: an answer about the service that came at least 70 seconds after the press has no operation of it, no
+`asked`, and no row of its verb since the look but refused ones, and the trail reaches back to the look. That is safe to
+say: DeckTerm writes its row before it sends anything to the host, and a preview is of no use after 60 seconds, so a
+request that still arrives later is refused. Before that, and where the trail is cut or could not be read, the sentence
+of "not known" stays. A limit: the 70 seconds go by the longer of the page's two clocks, so when the computer's clock is
+set forward just after a lost press, the sentence can come too early; no action follows from it.
 
 **Why there is no button, or why DeckTerm refuses**
 
@@ -941,12 +956,14 @@ Behind each that was looked at: "{source}, seen {time}".
 | taken out | "The host has taken this service out." |
 | too often | "Too many looks in a minute. Wait a moment." · "Too many actions in a minute. Wait a moment." |
 | audit row | "Nothing was sent, because it could not be recorded. Try again." |
+| the part was switched off since | "The services are switched off on this server. Nothing was sent." |
+| 403 without a reason that is known here | the server's own words; without any, the sentence of the first row |
 
 **In place of the list**
 
 | State | Text |
 |---|---|
-| nothing defined | "Nothing is defined to run here yet: the host's operator keeps the list of services, and it is empty. What holds the cards now stands below." |
+| nothing defined | "Nothing is defined to run here yet: the host's operator keeps the list of services, and it is empty. What holds the cards now stands below." On a server without cards the last sentence is left out. |
 | not asked yet | "The host was not asked yet." |
 | no-helper | "The host's helper is not there, or not where DeckTerm was told to look, so nothing is known of the services. DeckTerm asks again every 15 seconds." |
 | not-allowed | "DeckTerm may not ask the host's helper. The host's operator gives it that right." |

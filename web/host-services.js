@@ -94,13 +94,16 @@
 // resultView({ verb, route, status, body, nowMs, pause })
 //     -> { id, text, offer, grounds, isOpen }, or null for a preview that was answered
 //   route: "act" or "preview", the one that was asked. status: null or 0 when no answer came.
-//   isOpen: whether the outcome is still to come, which laterView() then says.
+//   isOpen: whether the outcome is still to come, which laterView() then says: of an action
+//     that has begun, and of one of which that is not known.
 //
-// laterView(service, { id, verb, cards, isIdle, wasLost, trail, sinceMs, nowMs })
+// laterView(service, { id, verb, cards, isIdle, wasLost, trail, trailCut, lookedAtMs, sinceMs, passedMs, nowMs })
 //     -> { id, text, isFinal }, or null when there is nothing to say
 //   What became of a press: id is that of its preview, cards those of its effect. isIdle:
-//   there was no instance to end. wasLost: its answer never came. trail, sinceMs: the
-//   detail's trail, and when it was sent, by which an outcome without an operation is found.
+//   there was no instance to end. wasLost: its answer never came. trail, trailCut: the
+//   detail's, by which an outcome without an operation is found. lookedAtMs, sinceMs: the
+//   time of its preview, and when it was sent. passedMs: how long ago that was for the page
+//   when this answer about the service came.
 //
 // trailRows(trail, { operations, nowMs }) -> [{ key, when, text }]
 // toastFor({ name, verb, result }) -> { text, action }, result being what resultView() gave
@@ -138,6 +141,9 @@
   const OLD_PACES = 3;
   // The server gives an action so long to be decided: its row can be so much older than its operation.
   const DECIDED_WITHIN_MS = 15_000;
+  // After a minute the preview of a press is of no use, and the rest is for the way: a press
+  // that left no trace by then leaves none any more.
+  const TRACE_WITHIN_MS = 70_000;
 
   // ----------------------------------------------------------------- words
 
@@ -342,8 +348,9 @@
   };
   const stateSentence = ({ state, code }) => wordIn(STATES, state)?.(code) ?? "What the host says of its services is not known.";
 
-  const NOTHING_DEFINED =
-    "Nothing is defined to run here yet: the host's operator keeps the list of services, and it is empty. What holds the cards now stands below.";
+  // On a server without cards no holders stand below the list.
+  const NOTHING_DEFINED_NO_CARDS = "Nothing is defined to run here yet: the host's operator keeps the list of services, and it is empty.";
+  const NOTHING_DEFINED = `${NOTHING_DEFINED_NO_CARDS} What holds the cards now stands below.`;
   const NOT_DEFINED = "The host defines no service with this name.";
   // The words of the Monitor's own line for the same case.
   const SILENT = "The server does not answer. Trying again.";
@@ -412,7 +419,9 @@
   function listView(answer, { summary = null, nowMs = null, failed = false } = {}) {
     const { isKnown, ...told } = toldOf(answer, { has: Array.isArray(answer?.list), summary, nowMs, failed });
     if (!isKnown) return { ...told, rows: [] };
-    if (answer.list.length === 0 && told.state === "shown") return { ...told, state: "none", line: "", sentence: NOTHING_DEFINED, rows: [] };
+    if (answer.list.length === 0 && told.state === "shown") {
+      return { ...told, state: "none", line: "", sentence: summary?.provider === "none" ? NOTHING_DEFINED_NO_CARDS : NOTHING_DEFINED, rows: [] };
+    }
     return { ...told, rows: answer.list.map((service) => listRow(service, known(nowMs) ?? answer.atMs)) };
   }
 
@@ -742,6 +751,7 @@
     not_switched_on: { text: () => NOT_SWITCHED_ON, offer: false },
     paused_on_page: { text: () => PAUSES.switch, offer: false },
     audit_unavailable: { text: () => "Nothing was sent, because it could not be recorded. Try again.", offer: true },
+    off: { text: () => "The services are switched off on this server. Nothing was sent.", offer: false },
     unknown_service: { text: () => NOT_DEFINED, offer: false },
     "unknown-name": { text: () => NOT_DEFINED, offer: false },
     invalid_name: { text: () => NOT_TAKEN, offer: true },
@@ -767,8 +777,8 @@
     if (route === "preview" && status === 200) return null;
     if (route === "act" && status === 200 && result === "begun") {
       return body.repeated === true
-        ? view("begun", "The host had begun it already with this same look.")
-        : view("begun", "The host has begun it.");
+        ? view("begun", "The host had begun it already with this same look.", { isOpen: true })
+        : view("begun", "The host has begun it.", { isOpen: true });
     }
     if (route === "act" && status === 200 && result === "nothing") return view("nothing", "Nothing had to be done: it is so already.");
     if (status === 429 || reason === "rate_limited") return view("refused", TOO_OFTEN[route]);
@@ -781,7 +791,8 @@
     const byState = status >= 400 ? refusedByState(reason, { route, verb, code, pause }) : null;
     if (byState !== null) return view("refused", byState);
     if (status === 401 || status === 403) {
-      return view("refused", resolveAccessDenied()?.describeAccessDenied(body, { status })?.text ?? NO_RIGHT);
+      // A refusal without a known reason can have another cause than the role: the server's own words come first.
+      return view("refused", resolveAccessDenied()?.refusalText(body, { status, fallback: NO_RIGHT }) ?? NO_RIGHT);
     }
     if (status >= 400 && status < 500) {
       return view("refused", `${route === "act" ? "Refused: " : "The look was refused: "}${NO_REASON}.${route === "act" ? ` ${nothingWas(verb)}` : ""}`);
@@ -801,8 +812,34 @@
   }
 
   const CANNOT_BE_TOLD = "Whether it began can no longer be told. Look at its state above.";
+  const DID_NOT_BEGIN = { id: "not-begun", text: "It did not begin. Nothing was started or ended.", isFinal: true };
+  // The outcomes in the trail of what certainly never began.
+  const hasNotBegun = ({ outcome }) => outcome === "not-begun" || outcome === "refused";
 
-  function laterView(service, { id, verb, cards = null, isIdle = false, wasLost = false, trail = [], sinceMs = null, nowMs = null }) {
+  // What the trail knows of a press that has no operation; null when it cannot tell.
+  function laterByTrail({ verb, wasLost, trail, trailCut, lookedAtMs, sinceMs, passedMs }) {
+    if (known(sinceMs) === null) return null;
+    // Its row is never older than the look that it was decided on. One before that is another press.
+    const fromMs = known(lookedAtMs) ?? sinceMs;
+    const rows = listOf(trail).filter((each) => each.verb === verb && each.atMs >= fromMs);
+    const act = rows.find(({ atMs }) => Math.abs(atMs - sinceMs) <= DECIDED_WITHIN_MS);
+    if (act && hasNotBegun(act)) return DID_NOT_BEGIN;
+    // Nothing had to be done, or its operation is not among the newest two any more.
+    if (act?.outcome === "done") return { id: "done", text: "It is done. Look at its state above.", isFinal: true };
+    if (act?.outcome === "failed") return { id: "failed", text: "It failed. Look at its state above.", isFinal: true };
+    if (act?.outcome === "not-known") return { id: "cannot-be-told", text: CANNOT_BE_TOLD, isFinal: true };
+    // The server writes a row before it sends anything to the host, and refuses a preview that is
+    // older than a minute. So once that is over, a press without a row was never sent and cannot be
+    // any more; a row of one that was refused, also of a late one, says the same. A trail that
+    // does not reach back to the look, or that could not be read, tells nothing.
+    const isOver = wasLost && known(passedMs) !== null && passedMs >= TRACE_WITHIN_MS;
+    const reachesBack = !trailCut || listOf(trail).some(({ atMs }) => atMs < fromMs);
+    return isOver && reachesBack && rows.every(hasNotBegun) ? DID_NOT_BEGIN : null;
+  }
+
+  function laterView(service, {
+    id, verb, cards = null, isIdle = false, wasLost = false, trail = [], trailCut = true, lookedAtMs = null, sinceMs = null, passedMs = null, nowMs = null,
+  }) {
     const operation = operationsOf(service).find((each) => each.id === id);
     if (operation) {
       const own = { ...operation, verb };
@@ -818,10 +855,7 @@
     }
     if (service?.asked) return { id: "not-known", text: NO_ANSWER_YET, isFinal: false };
     // Without an operation the trail is what knows it. Its row was written just before it was sent.
-    const act = listOf(trail).find((each) => each.verb === verb && known(sinceMs) !== null && Math.abs(each.atMs - sinceMs) <= DECIDED_WITHIN_MS);
-    if (act?.outcome === "not-begun") return { id: "not-begun", text: "It did not begin. Nothing was started or ended.", isFinal: true };
-    if (act?.outcome === "not-known") return { id: "cannot-be-told", text: CANNOT_BE_TOLD, isFinal: true };
-    return null;
+    return laterByTrail({ verb, wasLost, trail, trailCut, lookedAtMs, sinceMs, passedMs });
   }
 
   // -------------------------------------------------------------- the trail
