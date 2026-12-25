@@ -47,10 +47,12 @@ const answer = (overrides = {}) => ({
   mayQuiet: true,
   ...overrides,
 });
-const paused = (overrides = {}) =>
-  answer({
-    quiet: true,
-    quietState: "on",
+// In a pause that began while the reader ran: the server keeps every figure of the cards as
+// it was read last, with the time of that reading, and knows of no holder.
+const paused = (overrides = {}) => answer({ quiet: true, quietState: "on", ...overrides });
+// From a server that was started in a pause: nothing was ever read.
+const pausedFromStart = (overrides = {}) =>
+  paused({
     atMs: null,
     gpus: [card(0, NO_FIGURES), card(1, NO_FIGURES)],
     totals: { count: 2, utilPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, powerW: null, powerLimitW: null, hottestC: null, hottestIndex: null },
@@ -3078,7 +3080,8 @@ describe("the quiet switch", () => {
     test("with cards known to be free a pause asks what it always did, and resuming asks nothing", async () => {
       const h = await open(answer({ gpus: idle, holders: nobody }));
       expect([h.one("confirm").hidden, asked(h)]).toEqual([false, ""]);
-      const free = await open(paused({ holders: nobody }));
+      // Its reader has not ended yet, so the list is still told.
+      const free = await open(answer({ gpus: idle, quiet: true, quietState: "stopping", holders: nobody }));
       expect(free.state.quiet).toEqual([false]);
       expect(free.one("confirm").hidden).toBe(true);
     });
@@ -3102,9 +3105,10 @@ describe("the quiet switch", () => {
       }
     });
 
-    // After a pause nothing is read, so not known is the usual case.
+    // After a pause nothing is read, so not known is the usual case, also when a card was busy
+    // in the last reading. A reader that could not be stopped goes on telling of the cards.
     for (const [name, overrides, words] of [
-      ["while something runs", { holders: holding }, RUNNING],
+      ["while something runs", { quietState: "failed", holders: null }, RUNNING],
       ["when it is not known", { holders: null }, UNKNOWN],
       ["on a server that sends no holders", {}, UNKNOWN],
     ]) {
@@ -3304,6 +3308,17 @@ describe("states", () => {
     expect(h.all("tile-busy").map((el) => el.textContent)).toEqual(["n/a", "n/a"]);
     expect(notes(h)[0]).toMatch(/^Last reading \d\d:\d\d:\d\d$/);
     expect(h.panel("host.cpu").find("host-monitor-panel-value")[0].textContent).toBe("32%");
+  });
+
+  test("opened in a pause: the time of the last reading, and without one the card's name", async () => {
+    for (const [summary, note] of [[paused(), /^Last reading \d\d:\d\d:\d\d$/], [pausedFromStart(), /^Example GPU 48GB$/]]) {
+      const h = onCards({ summaries: [reply(200, summary)] });
+      await h.open();
+      await h.advance(5000);
+      expect(h.all("tile-busy").map((el) => el.textContent)).toEqual(["n/a", "n/a"]);
+      expect(notes(h)).toEqual([expect.stringMatching(note), expect.stringMatching(note)]);
+      expect(["util", "mem", "temp", "power"].map((name) => h.panel(`gpus.${name}`).find("host-monitor-panel-value")[0].textContent)).toEqual(Array(4).fill("n/a"));
+    }
   });
 
   test("no fresh data: the last values stay, with their time", async () => {
@@ -8282,7 +8297,7 @@ describe("the details", () => {
         const holding = (causes, overrides = {}) =>
           reply(200, paused({
             host: Object.fromEntries(Object.keys(OF_SERVER.host).map((field) => [field, null])),
-            volumes: null, groups: null, health: null, holders: null, watch: null, paused: pausedAs(causes), ...overrides,
+            volumes: null, groups: null, health: null, holders: null, engines: null, watch: null, paused: pausedAs(causes), ...overrides,
           }));
         const PANELS = [
           ["host.cpu", "Server CPU"], ["host.mem", "Server memory"], ["host.load", "Load"],
@@ -8430,10 +8445,11 @@ describe("the details", () => {
               error: SENTENCE, reason: "paused_by_host", quiet: true, quietState, quietSinceMs: START_MS,
               paused: pausedAs({ ...BY_HOST, ...BY_SWITCH, stillOpen }),
             };
+            const legend = () => page.panel("host.cpu").find("host-monitor-legend-value")[0].textContent;
             const before = paused({ ...OF_SERVER, holders: null, watch: { atMs: START_MS, concerns: [] }, paused: pausedAs(BY_SWITCH) });
             const page = withReads({ summaries: [reply(200, before), never(), reply(200, before)], quietReplies: [reply(409, refusal)] });
             await page.open({ tab: "server" });
-            expect(partsThere(page)).toEqual([true, true]);
+            expect([partsThere(page), legend()]).toEqual([[true, true], "3%"]);
             await page.click(page.one("quiet-button"));
             await page.click(page.one("confirm-pause"));
             await settle();
@@ -8442,8 +8458,53 @@ describe("the details", () => {
             expect([state(page), page.one("state-error").textContent]).toEqual([words, SENTENCE]);
             expect([visible(page.one("quiet")), page.one("confirm").hidden, page.doc.activeElement === page.one("line-reads")]).toEqual([false, true, true]);
             expect([rowOf(page), partsThere(page), unread(page)]).toEqual([Array(3).fill("Paused by the host"), [false, false], BY_FILE.both]);
-            expect(headerOf(page, "host.volumes").textContent).toBe("Paused by the host");
+            expect([headerOf(page, "host.volumes").textContent, legend()]).toEqual(["Paused by the host", "n/a"]);
             expect(visible(page.one("line-look"))).toBe(false);
+          }
+        });
+
+        test("the cards' last figures stand nowhere as if they were of now once the pause is in force, though the server keeps them", async () => {
+          const engine = {
+            holderId: "c:one", port: 8000, atMs: START_MS, requestsRunning: 1, requestsWaiting: 0, tokensOutPerS: 150, tokensInPerS: 100,
+            firstTokenS: 0.3, cachePercent: 10, tokensOutTotal: 1000, tokensOutGrowth: 10,
+          };
+          const CARD_PANELS = [
+            ["gpus.util", "GPU busy"], ["gpus.mem", "GPU memory"], ["gpus.temp", "Temperature"], ["gpus.power", "Power"], ["engines.out", "Tokens per second"],
+          ];
+          const texts = (page, name) => page.all(name).map((el) => el.textContent);
+          const overviewBusy = (page) => page.all("overview-busy").map((el) => el.find("host-monitor-overview-value")[0].textContent);
+          for (const [causes, text, why] of [
+            [BY_HOST, "Paused by the host", "not read while the host pauses"],
+            [{ ...BY_HOST, ...BY_SWITCH }, "Paused by the host", "not read while the host pauses"],
+            [UNCHECKED, "Paused", "not read until the pause file can be checked"],
+            [FIRST_LOOK, "Not read yet", "not read yet: DeckTerm is looking whether the pause file is there"],
+          ]) {
+            const started = pausedFromStart({ holders: null, engines: null, watch: null, paused: pausedAs(causes) });
+            const page = withReads({
+              summaries: [
+                told({ ...OF_SERVER, gpus: [card(0), card(1)], engines: [engine] }),
+                holding(causes, { quietState: "stopping" }),
+                holding(causes),
+                // The server was started anew in the same pause.
+                reply(200, started),
+              ],
+            });
+            await page.open({ tab: "cards" });
+            expect([headerOf(page, "gpus.util").textContent, headerOf(page, "engines.out").textContent]).toEqual(["Mean 5%", "150 tokens/s"]);
+            // While it is only asked for the reader may still deliver.
+            await nextSummary(page);
+            expect([headerOf(page, "gpus.util").textContent, texts(page, "tile-busy"), overviewBusy(page)]).toEqual(["Mean 5%", ["0%", "10%"], ["0%", "10%"]]);
+            for (let i = 0; i < 2; i += 1) {
+              await nextSummary(page);
+              expect([texts(page, "tile-busy"), overviewBusy(page)]).toEqual([["n/a", "n/a"], ["n/a", "n/a"]]);
+              for (const note of texts(page, "tile-note")) expect(note).toMatch(/^Last reading \d\d:\d\d:\d\d$/);
+              for (const [series, title] of CARD_PANELS) {
+                const header = headerOf(page, series);
+                expect([series, header.textContent, header.title, page.panel(series).getAttribute("aria-label")]).toEqual([
+                  series, text, `${title}, ${why}`, `${title}, ${why}`,
+                ]);
+              }
+            }
           }
         });
       });

@@ -71,6 +71,10 @@
   const heldWords = (summary) => resolveFormat().heldWords(summary);
   const heldFigure = (summary, name) => resolveFormat().heldFigure(summary, name);
 
+  // Whether a pause is in force, by whatever cause: nothing reads the cards now, and what the
+  // summary has of them is what was read last. One that is only asked for is none yet.
+  const cardsRest = (summary) => Boolean(summary?.quiet) && summary.quietState === "on";
+
   // Number(null) is 0, so a missing figure must not go through Number().
   function known(value) {
     return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -680,11 +684,15 @@
   const isCardPanel = (panel) => panel.series.startsWith("gpus.");
   const panelForSeries = (series) => [...PANELS, ENGINE_PANEL, ...EXTRA_AND_HEALTH, ...Object.values(GROUP_PANELS)].find((panel) => panel.series === series) ?? null;
 
-  // While the pause file holds nobody reads the server, and its panels say that. The cards'
-  // keep what was read last, as in a pause by the switch.
+  // What a panel's header has in place of a figure while the pause file holds, as heldFigure()
+  // gives it, or null. The server's own go as soon as that pause is asked for; the cards' and
+  // the engines' only when it is in force, as their reader may still deliver until then.
+  const heldValue = (panel, summary) =>
+    isServerPanel(panel) || cardsRest(summary) ? heldFigure(summary, panel.title) : null;
+
   function valueNow(panel, summary, mode) {
     if (!summary) return NOT_REPORTED;
-    const held = isServerPanel(panel) ? heldFigure(summary, panel.title) : null;
+    const held = heldValue(panel, summary);
     if (held !== null) return held.text;
     if (panel.now) return panel.now(summary);
     if (typeof mode === "number") return `GPU ${mode} · ${panel.one(cardOf(summary, mode))}`;
@@ -3058,6 +3066,7 @@
     cardKey,
     cardStyle,
     cardsNow,
+    cardsRest,
     chartInput,
     chunk,
     clockText,
@@ -3076,6 +3085,7 @@
     groupsSentence,
     healthFacts,
     heldFigure,
+    heldValue,
     heldWords,
     holderLine,
     holderName,

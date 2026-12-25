@@ -112,7 +112,8 @@
   // The columns that are there only when there are such figures.
   const USAGE_PARTS = ["busy", "energy", "power", "hottest", "covered"];
 
-  // A summary as the server gives it once the reader has stopped: names,
+  // A summary with nothing of the cards as if it were of now, for a pause that is in force: the
+  // server goes on sending what was read last, for the toolbar. The cards' names,
   // capacities and power limits stay, and so do the server's own figures.
   // Who holds the cards and what their engines do is not known then; a server
   // that never said stays so.
@@ -692,7 +693,8 @@
     }
 
     // Says whether it names a card that was not known before.
-    function takeSummary(next) {
+    function takeSummary(given) {
+      const next = data.cardsRest(given) ? withoutReadings(given) : given;
       // Who scrolled on meanwhile stays there.
       if (view.calledTop !== null && view.ui.view.scrollTop !== view.calledTop) view.calledSeries = null;
       view.summary = next;
@@ -705,9 +707,10 @@
       view.summariesTaken += 1;
       noteHolders();
       const before = view.seen.size;
-      for (const gpu of next.gpus || []) {
+      // As it was given: in a pause that is in force it has the time of the last reading.
+      for (const gpu of given.gpus || []) {
         const { live } = data.tiles({ gpus: [gpu] })[0];
-        if (live) view.seen.set(gpu.index, { gpu, atMs: next.atMs });
+        if (live) view.seen.set(gpu.index, { gpu, atMs: given.atMs });
         else view.seen.set(gpu.index, { gpu, atMs: view.seen.get(gpu.index)?.atMs ?? null });
       }
       correctPlace();
@@ -1265,7 +1268,7 @@
         const { quietState, quietSinceMs } = body;
         view.summary = { ...view.summary, quiet: body.quiet, quietState, quietSinceMs, paused: body.paused ?? view.summary.paused };
         // Only a confirmed stop: any other reader may still be reading.
-        if (body.quiet && quietState === "on") view.summary = withoutReadings(view.summary);
+        if (data.cardsRest(view.summary)) view.summary = withoutReadings(view.summary);
         // The server's own figures go from the moment the host's pause is asked for.
         if (data.hostPauses(view.summary)) {
           view.summary = withoutServer(view.summary);
@@ -1285,6 +1288,8 @@
       view.readsNow = null;
       if (showsReads()) void askReads();
       drawReading();
+      // Without a pointer they tell of now too, and the next summary can be long in coming.
+      view.drawLegends();
       // The button gave the focus away while it was disabled.
       if (!doc.activeElement || doc.activeElement === doc.body) (heldByHost() ? focusBesideQuiet : focusQuiet)();
     }
@@ -1701,8 +1706,8 @@
       if (doc.activeElement !== chosen) view.ui.rangeMenu.focus({ preventScroll: true });
     }
 
-    // Why no figure of the server stands here while the host pauses; "" for one that is of now.
-    const whyHeld = (panel) => (data.isServerPanel(panel) ? (data.heldFigure(view.summary, panel.title)?.title ?? "") : "");
+    // Why no figure stands in this panel's header while the host pauses; "" where one can.
+    const whyHeld = (panel) => data.heldValue(panel, view.summary)?.title ?? "";
 
     // The value now in every panel's header and in the server's row.
     function drawValues() {

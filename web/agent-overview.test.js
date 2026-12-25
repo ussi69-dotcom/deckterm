@@ -710,7 +710,7 @@ describe("operator rows", () => {
       [null, "earlier"],
     ]) {
       expect(tooltipAt(heldAgeMs)).toBe(
-        `${OPERATOR_TOOLTIP} · as of ${age}, as the host pauses reading · ${status}`,
+        `${OPERATOR_TOOLTIP} · as of ${age}, as reading is paused · ${status}`,
       );
     }
     // Without a pause, and from an older server, there is no such field.
@@ -726,8 +726,8 @@ describe("operator rows", () => {
     expect(orderSessions(merged).map((s) => s.id)).toEqual(orderSessions(plain).map((s) => s.id));
     expect(summaryCounts(merged)).toEqual(summaryCounts(plain));
     const html = renderAgentListHtml(merged, {});
-    expect(html.split("as of 4 min ago, as the host pauses reading")).toHaveLength(ops.length + 1);
-    expect(renderAgentListHtml(plain, {})).not.toContain("as the host pauses reading");
+    expect(html.split("as of 4 min ago, as reading is paused")).toHaveLength(ops.length + 1);
+    expect(renderAgentListHtml(plain, {})).not.toContain("as reading is paused");
   });
 
   test("row ids round-trip and refuse anything else", () => {

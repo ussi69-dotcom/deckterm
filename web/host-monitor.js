@@ -228,6 +228,8 @@
     function draw(view) {
       if (buttons.size === 0) build(view);
       const switched = SWITCH_STATES.includes(view.state);
+      // A level speaks of now, and in a pause that is in force the figures are the last ones read.
+      const isPaused = view.state === "paused";
       for (const figure of view.figures) {
         const { button, value, bars } = buttons.get(figure.id);
         const word = switched && Boolean(bars);
@@ -237,8 +239,8 @@
         const tooltip = format.figureTooltip(view, figure);
         button.title = tooltip;
         button.setAttribute("aria-label", tooltip);
-        button.classList.toggle("warning", figure.level === "warning");
-        button.classList.toggle("danger", figure.level === "danger");
+        button.classList.toggle("warning", !isPaused && figure.level === "warning");
+        button.classList.toggle("danger", !isPaused && figure.level === "danger");
         if (bars) {
           drawBars(bars, figure.bars, view.read);
           // Beside a word the toolbar may leave the bars out.
