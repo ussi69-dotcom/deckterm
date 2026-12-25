@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describeHostSummary, figureTooltip, pauseCause } from "./host-monitor-format";
+import { describeHostSummary, figureTooltip, heldFigure, heldWords, hostPauses, lookCount, lookText, pauseCause } from "./host-monitor-format";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -292,7 +292,9 @@ describe("the state of the group", () => {
       [{ file: "present", fileSinceMs: 1000 }, "host", "Paused by the host: nothing reads the cards"],
       [{ file: "present", fileSinceMs: 1000, switchSinceMs: 1000 }, "both", "Paused by the host and on this page: nothing reads the cards"],
       [{ file: "unknown", fileSinceMs: 1000 }, "unchecked", "Paused: the pause file could not be checked. Nothing reads the cards"],
-      [{ file: "unknown", switchSinceMs: 1000 }, "unchecked", "Paused: the pause file could not be checked. Nothing reads the cards"],
+      [{ file: "unknown", fileSinceMs: 1000, switchSinceMs: 1000 }, "unchecked", "Paused: the pause file could not be checked. Nothing reads the cards"],
+      [{ file: "unknown" }, "first-look", "Reading has not begun: DeckTerm is looking whether the pause file is there"],
+      [{ file: "unknown", switchSinceMs: 1000 }, "first-look", "Reading has not begun: DeckTerm is looking whether the pause file is there"],
     ];
 
     test("the tooltip begins with it", () => {
@@ -316,6 +318,18 @@ describe("the state of the group", () => {
       const paused = causeOf({ file: "present", fileSinceMs: 1000 });
       expect(quietAs("stopping", { paused }).state).toBe("pausing");
       expect(quietAs("failed", { paused }).state).toBe("failed");
+    });
+
+    test("before the first reading: that nobody has looked for the file yet, and nothing of last figures", () => {
+      const view = quietAs("on", { paused: causeOf({ file: "unknown" }), atMs: null, gpus: [card(0, { utilPercent: null, memoryUsedBytes: null, powerW: null, tempC: null })], totals: { utilPercent: null } });
+      expect(figureTooltip(view, view.figures[0])).toBe(
+        "Reading has not begun: DeckTerm is looking whether the pause file is there. Busy share of the card: not read yet.",
+      );
+    });
+
+    test("a read outside the Monitor that the pause waits for has its words too", () => {
+      const paused = causeOf({ file: "present", fileSinceMs: 1000, stillOpen: ["operators", "toolbar"] });
+      expect(quietAs("stopping", { paused }).note).toBe("Pausing. Still open: the toolbar's figures; a look for operator sessions");
     });
   });
 
@@ -507,6 +521,58 @@ describe("a figure and its limit", () => {
   test("no warning without the limit", () => {
     expect(figure(summary({ totals: { memoryTotalBytes: null } }), "gpu-mem").level).toBe("normal");
     expect(figure(summary({ totals: { powerW: 9000, powerLimitW: null } }), "gpu-power").level).toBe("normal");
+  });
+});
+
+describe("while the pause file holds", () => {
+  const paused = (overrides) => ({ paused: { switchSinceMs: null, fileSinceMs: 1000, file: "present", stillOpen: [], ...overrides } });
+  const PRESENT = paused();
+  const UNCHECKED = paused({ file: "unknown" });
+  const FIRST_LOOK = paused({ file: "unknown", fileSinceMs: null });
+  // The file does not hold the reading, or nobody says anything of one.
+  const NOT_HELD = [null, undefined, {}, { paused: null }, paused({ file: "none", fileSinceMs: null }), paused({ file: "absent", fileSinceMs: null, switchSinceMs: 1000 })];
+
+  test("it holds while it is there, cannot be checked or was not looked at, whatever became of the reader", () => {
+    for (const held of [PRESENT, UNCHECKED, FIRST_LOOK]) {
+      for (const quietState of ["on", "stopping", "failed"]) expect(hostPauses({ ...held, quietState })).toBe(true);
+    }
+    for (const summary of NOT_HELD) expect([summary, hostPauses(summary)]).toEqual([summary, false]);
+  });
+
+  test("its clauses: the host is named only where the file was seen", () => {
+    expect(heldWords(PRESENT)).toEqual({ during: "while the host pauses", began: "when the host paused" });
+    for (const held of [UNCHECKED, FIRST_LOOK]) {
+      expect(heldWords(held)).toEqual({ during: "until the pause file can be checked", began: "when reading paused" });
+    }
+    for (const summary of NOT_HELD) expect(heldWords(summary)).toBeNull();
+  });
+
+  test("what stands in the place of a figure of the server", () => {
+    const BY_HOST = { text: "Paused by the host", title: "Server CPU, not read while the host pauses" };
+    expect(heldFigure(PRESENT, "Server CPU")).toEqual(BY_HOST);
+    expect(heldFigure(paused({ switchSinceMs: 1000 }), "Server CPU")).toEqual(BY_HOST);
+    expect(heldFigure(UNCHECKED, "Server CPU")).toEqual({ text: "Paused", title: "Server CPU, not read until the pause file can be checked" });
+    expect(heldFigure(FIRST_LOOK, "Load")).toEqual({
+      text: "Not read yet", title: "Load, not read yet: DeckTerm is looking whether the pause file is there",
+    });
+    for (const summary of NOT_HELD) expect(heldFigure(summary, "Server CPU")).toBeNull();
+  });
+
+  test("how many things needed a look: in the past, and never that nothing does", () => {
+    expect([1, 2].map((count) => lookText(count, PRESENT))).toEqual(["1 thing needed a look when the host paused", "2 things needed a look when the host paused"]);
+    for (const held of [UNCHECKED, FIRST_LOOK]) expect(lookText(2, held)).toBe("2 things needed a look when reading paused");
+    for (const held of [PRESENT, UNCHECKED, FIRST_LOOK]) {
+      expect(lookText(0, held)).toBe("");
+      expect([lookCount({ ...held, watch: { concerns: [] } }), lookCount({ ...held, watch: null }), lookCount({ ...held, watch: { concerns: [{}] } })]).toEqual([null, null, 1]);
+    }
+  });
+
+  test("without it, and with an older server, the count reads as before", () => {
+    for (const summary of [undefined, ...NOT_HELD]) {
+      expect([0, 1, 2].map((count) => lookText(count, summary))).toEqual(["Nothing needs a look", "1 thing needs a look", "2 things need a look"]);
+    }
+    expect(lookCount({ watch: { concerns: [] } })).toBe(0);
+    expect(lookCount({ watch: { concerns: [] } }, { missedPolls: 1 })).toBeNull();
   });
 });
 

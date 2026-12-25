@@ -12,7 +12,8 @@
 //   has no field "paused": such a server is not asked, and text says that it does not tell.
 //   state: "shown", or without an answer "loading", "failed" or "not-told"; text: the one
 //     line of those three, "" when shown. lines and sections are empty then.
-//   lines: whole sentences for below the title: the state, since when it counts, and with
+//   lines: whole sentences for below the title: the state, while a pause by the host's file
+//     is in force what is not read either and what still is, since when it counts, and with
 //     example data that it is the example's.
 //   facts: always empty. The card reader's four stand in a section, below its name.
 //   sections: { id, heading, intro, empty, parts, rows, link } as in web/host-monitor-detail.js,
@@ -22,9 +23,10 @@
 //     "driver", "engines", "files": the three tables, a row per kind, with
 //       rows [{ key, what, often, state, last, times, failed, took }], all of them texts.
 //       key: the kind. The parts and their headers are READ_COLUMNS.
-//     "deckterm": such a table for what the rest of DeckTerm reads, which no pause stops; its
-//       note says whether operators' sessions are looked for by a timer. An older server does
-//       not count these, and then there is no such section.
+//     "deckterm": such a table for what the rest of DeckTerm reads, some of which a pause by
+//       the host's file holds back, as its intro says where such a file is set; its note says
+//       whether operators' sessions are looked for by a timer. An older server does not count
+//       these, and then there is no such section.
 //     "pauses": a note for each of the newest, the newest first.
 //     "not-counted": what is not counted, in the sentences for such a server or an older one.
 //
@@ -191,16 +193,19 @@
   const OWN_FILES = KINDS.filter(({ kind, name }) => !name && kind !== PAUSE_FILE);
 
   // What the rest of DeckTerm reads, in the order of its table, of the facts and of its
-  // sentence for a run. No pause waits for any of them, so they have no words for that.
+  // sentence for a run. Only those that a pause by the host's file holds back can be waited
+  // for, so only they have words for that (open).
   const OTHER_KINDS = [
     {
       kind: "toolbar", name: "the toolbar's figures",
       what: "Processor, memory and disk figures for the toolbar",
+      open: "the toolbar's figures",
       often: () => "every 10 s for each page that is in view",
     },
     {
       kind: "process-list", name: "the list of all processes",
       what: "The list of all processes, by which DeckTerm tells which agent runs in a terminal",
+      open: "the list of all processes for a page",
       often: () => "for the lists of an open page, when an agent says that it is done, when a session is taken up again, and for alerts when an operator session is found",
     },
     {
@@ -217,11 +222,13 @@
     {
       kind: "operators", name: "looks for operator sessions", per: " per question",
       what: "The look for operator sessions",
+      open: "a look for operator sessions",
       often: () => "with the lists of an open page",
     },
     {
       kind: "list-git", name: "git for the list of terminals", per: " per program",
       what: "git for the folders in the list of terminals",
+      open: "git for the list of terminals",
       often: () => "each folder is looked at once a minute at most, which can take several short programs, while a page asks for the list",
     },
   ];
@@ -229,9 +236,37 @@
   // Whether the server counts them; an older one does not.
   const countsOthers = ({ reads }) => (reads ?? []).some(({ kind }) => isOther(kind));
 
-  const openText = (stillOpen) => KINDS.filter(({ kind }) => stillOpen.includes(kind)).map(({ open }) => open).join("; ");
+  const openText = (stillOpen) =>
+    [...KINDS, ...OTHER_KINDS].filter(({ kind, open }) => open && stillOpen.includes(kind)).map(({ open }) => open).join("; ");
 
   const readOf = (answer, kind) => (answer.reads ?? []).find((read) => read.kind === kind) ?? null;
+
+  // What a pause by the host's file holds back beside the reads of the cards, and what goes on
+  // in it, each as it is named inside a sentence.
+  const HELD_OWN = [
+    ["server", "processor time, memory and load"],
+    ["flows", "what goes to the disks and over the network"],
+    ["volumes", "how full the filesystems are"],
+    ["groups", "who uses the server"],
+    ["health", "temperatures, software arrays, memory errors and pressure"],
+  ];
+  const HELD_OTHERS = [
+    ["toolbar", "the toolbar's figures"],
+    ["process-list", "the list of all processes for the lists of a page"],
+    ["operators", "the look for operator sessions"],
+    ["list-git", "git for the list of terminals"],
+  ];
+  const GOES_ON = [
+    ["process-list", "the list of all processes when an agent says that it is done and when a session is taken up again"],
+    ["self-check", "DeckTerm's check of itself"],
+    ["own-tmux", "questions to its own terminal server"],
+  ];
+  // "a and b", "a, b, and c"
+  const inSeries = (names) => (names.length < 3 ? names.join(" and ") : `${names.slice(0, -1).join(", ")}, and ${names.at(-1)}`);
+  const HELD_OTHERS_TEXT = inSeries(HELD_OTHERS.map(([, text]) => text));
+
+  // Whether such a file is set. An older server says "none", or nothing.
+  const hasPauseFile = ({ paused }) => (paused?.file ?? "none") !== "none";
 
   // --------------------------------------------------- the place in the page
 
@@ -255,19 +290,34 @@
   // What the rest of DeckTerm reads is real with example data too: where it is counted, that is said.
   const EXAMPLE_BESIDE_OTHERS =
     "These are the turns of the example: the Monitor itself reads nothing of this server. The other parts of DeckTerm, below, are counted as they are.";
+  // The look at a pause file is real too, and so is the pause.
+  const EXAMPLE_WITH_PAUSE_FILE =
+    "These are the turns of the example: the Monitor itself reads nothing of this server but whether the pause file is there, and while the host pauses the turns stop too. The other parts of DeckTerm, below, are counted as they are.";
   const EXAMPLE_IN_RUN = "The Monitor's own counts are the turns of the example: it reads nothing of this server.";
+  const EXAMPLE_IN_RUN_WITH_PAUSE_FILE =
+    "The Monitor's own counts are the turns of the example: it reads nothing of this server but whether the pause file is there.";
   const OTHERS_ARE_REAL = "The other parts of DeckTerm are counted as they are.";
   // The server tells no count of them already where a part of the time lacks them.
   const OTHERS_NOT_KNOWN =
     "What the other parts of DeckTerm read in this time is not known: for at least a part of it they were not counted.";
   const OTHERS_TITLE = "Other parts of DeckTerm";
-  const OTHERS_INTRO = "Read by DeckTerm outside the Monitor. No pause stops these.";
+  // By what the server says of the pause file.
+  const OTHERS_INTROS = {
+    none: "Read by DeckTerm outside the Monitor. No pause stops these.",
+    absent: `Read by DeckTerm outside the Monitor. The switch on this page stops none of these. A pause by the host holds back ${HELD_OTHERS_TEXT}.`,
+    held: "Read by DeckTerm outside the Monitor. Some of these are held back now; the state of each says so.",
+  };
   const ALERTS_ON =
     "Alerts for operator sessions are on: a timer of 20 seconds makes DeckTerm look for operator sessions, also while no page is open, unless a look is under way or a fresh one can answer; a look that finds one reads the list of all processes.";
   const ALERTS_OFF = "Alerts for operator sessions are off.";
+  const alertsHeld = (during) =>
+    `Alerts for operator sessions are on, but nobody looks for operator sessions ${during}. One that begins to wait for an answer meanwhile is announced after the pause.`;
+  const HELPER_NOT_COUNTED =
+    "Where each person has an account of their own on the server, the questions that go through a helper to that person's own terminal server are not counted; those to DeckTerm's shared one are.";
+  // Whoever measures has to know what no pause stops, with a pause file and without one.
   const NOT_COUNTED_HERE = [
-    "Not counted: what a person starts by a click (git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; the start of the server; and DeckTerm's reads of its own logs and database.",
-    "Where each person has an account of their own on the server, the questions that go through a helper to that person's own terminal server are not counted; those to DeckTerm's shared one are.",
+    "Not counted, and stopped by no pause: what a person starts by a click (git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; git that a page starts by itself (its view of changes when the folder changes, and fetching by a timer where a person has set one); the start of the server; and DeckTerm's reads of its own logs and database.",
+    HELPER_NOT_COUNTED,
   ];
   // The same for an older server, which counts nothing of the rest of DeckTerm: what that reads
   // of the server and starts by itself.
@@ -308,25 +358,48 @@
         return `Paused by the host${sinceText(answer, "file", paused.fileSinceMs)}, and on this page: ${NOTHING_READS}`;
       case "unchecked":
         return "Paused: the pause file could not be checked. Nothing reads the cards.";
+      case "first-look":
+        return "Reading has not begun: DeckTerm is looking whether the pause file is there.";
       default:
         return `Paused: ${NOTHING_READS}`;
     }
   }
 
+  // In force is a pause only when no read that it ends is open any more, also where a
+  // server says "on" before that.
+  const isInForce = ({ quietState, paused }) => quietState === "on" && (paused?.stillOpen ?? []).length === 0;
+
   function stateText(answer) {
     const { quietState, paused } = answer;
     if (quietState === "failed") return "Cannot stop the reader: it may still be reading the cards.";
-    const stillOpen = paused?.stillOpen ?? [];
-    // In force is a pause only when no read that it ends is open any more, also where a
-    // server says "on" before that.
-    if (quietState === "on" && stillOpen.length === 0) return pausedLine(answer);
+    if (isInForce(answer)) return pausedLine(answer);
     // Something pauses and it is not in force.
     if (quietState === "on" || quietState === "stopping" || data.pauseCause(paused) !== null) {
-      if (stillOpen.length === 0) return "Pausing. The card reader has not ended yet.";
+      const stillOpen = paused?.stillOpen ?? [];
+      const pausing = paused?.file === "present" ? "Pausing for the host." : "Pausing.";
+      if (stillOpen.length === 0) return `${pausing} The card reader has not ended yet.`;
       const open = openText(stillOpen);
-      return open === "" ? "Pausing. A read of the server has not come back yet." : `Pausing. Still open: ${open}.`;
+      return open === "" ? `${pausing} A read of the server has not come back yet.` : `${pausing} Still open: ${open}.`;
     }
     return "Reading. Nothing is paused.";
+  }
+
+  // What else is not read while a pause by the file is in force, and what still is: two lines,
+  // else none. What is off or not there is in neither, as no pause changes it. Before the
+  // first look nothing has begun that could be held back.
+  function heldLines(answer) {
+    if (!data.hostPauses(answer) || !isInForce(answer) || data.pauseCause(answer.paused) === "first-look") return [];
+    const named = (kinds) =>
+      kinds.filter(([kind]) => !["off", "not-there"].includes(readOf(answer, kind)?.state ?? "off")).map(([, text]) => text);
+    const [own, others, goOn] = [named(HELD_OWN), named(HELD_OTHERS), named(GOES_ON)];
+    const during = answer.paused.file === "present" ? "while the host pauses" : "until the file can be checked";
+    const beside = others.length === 0 ? "" : ` And, of the other parts of DeckTerm: ${inSeries(others)}.`;
+    const stillRead = goOn.length === 0 ? "" : ` Still read by the other parts of DeckTerm: ${inSeries(goOn)}.`;
+    return [
+      // The server's own figures are never off, so there is always one to name.
+      ...(own.length === 0 ? [] : [`Not read either ${during}: ${own.join("; ")}.${beside}`]),
+      `Still read by the Monitor: only whether the pause file is there.${stillRead}`,
+    ];
   }
 
   function linesOf(answer, failed) {
@@ -336,10 +409,12 @@
       : "Open pages do not change these counts.";
     const lines = [
       stateText(answer),
+      ...heldLines(answer),
       `Counted since the Monitor started, ${orNotKnown(answer.sinceMs, (ms) => datedClock(ms, { seconds: false }))}. ${pages}`,
     ];
     if (failed) lines.unshift(`The newest counts could not be read. Trying again. These are from ${datedClock(answer.atMs)}.`);
-    if (answer.example) lines.push(others ? EXAMPLE_BESIDE_OTHERS : EXAMPLE_TURNS);
+    const beside = hasPauseFile(answer) ? EXAMPLE_WITH_PAUSE_FILE : EXAMPLE_BESIDE_OTHERS;
+    if (answer.example) lines.push(others ? beside : EXAMPLE_TURNS);
     return lines;
   }
 
@@ -391,6 +466,17 @@
     return `${what} (${clock(Math.max(lastMs ?? sinceMs, sinceMs ?? lastMs))})`;
   }
 
+  // What a kind reads that the pause file holds back. alsoHere: whether the switch pauses it too.
+  function heldState({ paused }, kind, alsoHere) {
+    if (data.pauseCause(paused) === "first-look") return "Not begun: the pause file is being looked for";
+    if (paused?.file === "unknown") return "Paused: the pause file could not be checked";
+    // The two events are the same on every server that a file can pause, so no field names them.
+    if (kind === "process-list") {
+      return "Paused by the host for the lists of a page; still read when an agent says that it is done and when a session is taken up again";
+    }
+    return `Paused by the host${alsoHere ? " and on this page" : ""}`;
+  }
+
   function readState(answer, read) {
     const { kind, state, pausedBy, partly } = read;
     const by = (cause) => (pausedBy ?? []).includes(cause);
@@ -403,7 +489,7 @@
       case "paused": {
         const waits = notInForce(answer, kind);
         if (waits !== "") return waits;
-        if (by("file")) return `Paused by the host${by("switch") ? " and on this page" : ""}`;
+        if (by("file")) return heldState(answer, kind, by("switch"));
         return by("switch") ? "Paused on this page" : "Paused";
       }
       case "failing":
@@ -442,15 +528,23 @@
   }
 
   function othersSection(answer) {
-    const { operatorAlerts } = answer;
-    const alerts = typeof operatorAlerts === "boolean" ? [part([], [operatorAlerts ? ALERTS_ON : ALERTS_OFF])] : [];
-    return section("deckterm", OTHERS_TITLE, { intro: OTHERS_INTRO, rows: rowsOf(answer, OTHER_KINDS), parts: alerts });
+    const { operatorAlerts, paused } = answer;
+    const held = data.heldWords(answer);
+    const on = held === null ? ALERTS_ON : alertsHeld(held.during);
+    const alerts = typeof operatorAlerts === "boolean" ? [part([], [operatorAlerts ? on : ALERTS_OFF])] : [];
+    const intro = held === null ? (OTHERS_INTROS[paused?.file] ?? OTHERS_INTROS.none) : OTHERS_INTROS.held;
+    return section("deckterm", OTHERS_TITLE, { intro, rows: rowsOf(answer, OTHER_KINDS), parts: alerts });
   }
+
+  // Whether a pause by the file is one in which nobody ever saw the file: it could only not be
+  // checked, and is not told as the host's. A server that does not say saw it.
+  const isUnchecked = ({ by, seen }) => by === "file" && seen === false;
 
   // One pause of the list. It holds from when the reads had stopped, not from when it was
   // asked for.
-  function pauseText({ by, askedMs, stoppedMs, endedMs, endUnseen }) {
-    const who = by === "file" ? "By the host" : "On this page";
+  function pauseText({ by, askedMs, stoppedMs, endedMs, endUnseen, seen }) {
+    const byFile = isUnchecked({ by, seen }) ? "The pause file could not be checked" : "By the host";
+    const who = by === "file" ? byFile : "On this page";
     const [beganMs, overMs] = [known(stoppedMs), known(endedMs)];
     if (beganMs === null) {
       const asked = `${who}: asked for ${datedClock(askedMs)}`;
@@ -715,11 +809,11 @@
     const [firstMs, lastMs] = [fromS * 1000, toS * 1000];
     return pauses
       .filter(({ stoppedMs, endUnseen }) => known(stoppedMs) !== null || endUnseen)
-      .map(({ by, askedMs, stoppedMs, endedMs, endUnseen }) => {
+      .map(({ by, askedMs, stoppedMs, endedMs, endUnseen, seen }) => {
         const beganMs = known(stoppedMs) ?? askedMs;
         const overMs = known(endedMs) ?? Infinity;
         return {
-          by, isSure: !endUnseen, wasInForce: known(stoppedMs) !== null, beganMs, overMs,
+          by, seen, isSure: !endUnseen, wasInForce: known(stoppedMs) !== null, beganMs, overMs,
           fromMs: Math.max(beganMs, firstMs), toMs: Math.min(overMs, lastMs),
           opens: beganMs > firstMs, ends: overMs < lastMs,
         };
@@ -728,34 +822,44 @@
       .sort((a, b) => a.fromMs - b.fromMs);
   }
 
-  // Who paused all of this time, or null.
-  function pausedThroughout(pauses, { fromS, toS }) {
-    const covers = (causes) => {
-      const [first] = joined(pauses.filter(({ by }) => causes.includes(by)));
-      return first !== undefined && first.fromMs <= fromS * 1000 && first.toMs >= toS * 1000;
-    };
-    const [host, page] = [covers(["file"]), covers(["switch"])];
-    if (host !== page) return host ? "by the host" : "on this page";
-    return host || covers(["file", "switch"]) ? "by the host and on this page" : null;
+  function byWhom({ by, seen }) {
+    if (isUnchecked({ by, seen })) return "by a failed check of the pause file";
+    return by === "file" ? "by the host" : "on this page";
   }
 
-  const byWhom = (by) => (by === "file" ? "by the host" : "on this page");
+  // "a, b and c"
+  const listed = (names) => (names.length < 2 ? names.join() : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
 
-  function onePause({ by, fromMs, toMs, opens, ends }, besideMs) {
+  // Who paused all of this time, or null.
+  function pausedThroughout(pauses, { fromS, toS }) {
+    const covers = (own) => {
+      const [first] = joined(own);
+      return first !== undefined && first.fromMs <= fromS * 1000 && first.toMs >= toS * 1000;
+    };
+    const [host, page] = ["file", "switch"].map((cause) => pauses.filter(({ by }) => by === cause));
+    const [byHost, onPage] = [covers(host), covers(page)];
+    if (!byHost && !onPage && !covers(pauses)) return null;
+    // Where one alone held all of the time, the other adds nothing.
+    const meant = [...(onPage && !byHost ? [] : host), ...(byHost && !onPage ? [] : page)];
+    return listed([...new Set(meant.map(byWhom))]);
+  }
+
+  function onePause({ by, seen, fromMs, toMs, opens, ends }, besideMs) {
     const from = datedClock(fromMs, { besideMs });
     let when = "all the time";
     if (opens && ends) when = `from ${from} to ${datedClock(toMs, { besideMs: fromMs })}`;
     else if (opens) when = `from ${from} on`;
     else if (ends) when = `until ${datedClock(toMs, { besideMs })}`;
-    return `${byWhom(by)} ${when}`;
+    return `${byWhom({ by, seen })} ${when}`;
   }
 
   // One whose end nobody saw, with all that is certain of it.
-  function unseenPause({ by, beganMs, overMs, wasInForce }, besideMs) {
+  function unseenPause({ by, seen, beganMs, overMs, wasInForce }, besideMs) {
     const from = datedClock(beganMs, { besideMs });
     const over = Number.isFinite(overMs) ? ` (it was over by ${datedClock(overMs, { besideMs: beganMs })})` : "";
-    if (wasInForce) return `a pause ${byWhom(by)} began ${from} and nobody saw its end${over}`;
-    return `a pause ${byWhom(by)} was asked for ${from} and nobody saw whether it was in force${over}`;
+    const who = byWhom({ by, seen });
+    if (wasInForce) return `a pause ${who} began ${from} and nobody saw its end${over}`;
+    return `a pause ${who} was asked for ${from} and nobody saw whether it was in force${over}`;
   }
 
   // The first of them, and how many more there are.
@@ -763,7 +867,7 @@
     const told = pauses.slice(0, MANY_PAUSES).map(write);
     const left = pauses.length - told.length;
     if (left > 0) told.push(`${left} more ${left === 1 ? "time" : "times"}`);
-    return told.length === 1 ? told[0] : `${told.slice(0, -1).join(", ")} and ${told.at(-1)}`;
+    return listed(told);
   }
 
   // For what time the pauses are told, at the beginning of each sentence of them, as each can
@@ -780,7 +884,7 @@
   // told: the time that the answer knows, which ends before the run where it is an older one,
   // and begins after its beginning where the run is longer than what can be asked for.
   // besideMs: a moment whose day is said already, or null. who: "it", or "the Monitor" where the
-  // sentence before it is about the rest of DeckTerm, which no pause stops.
+  // sentence before it is about the rest of DeckTerm.
   function pausesSentence(answer, span, told, besideMs, who = "it") {
     if (!Array.isArray(answer.pauses) || told.toS <= told.fromS) return `Whether ${who} was paused is not known.`;
     const isAll = told.fromS <= span.fromS && told.toS >= span.toS;
@@ -812,6 +916,17 @@
       found.push(sentence(`may have been paused${length}: ${list}.`));
     }
     return `${found.join(" ")}${more}`;
+  }
+
+  const HELD_IN_RUN = `DeckTerm also read nothing of the server itself, and held back ${HELD_OTHERS_TEXT}. Its look for the pause file, the list of all processes at an agent's end and at a session's return, its check of itself and the questions to its own terminal server went on.`;
+
+  // What a pause by the file holds back beside the cards, once behind the pauses, where one
+  // that is certain lies in the run; else "". told: as for pausesSentence().
+  function heldSentence(answer, told) {
+    if (!Array.isArray(answer.pauses)) return "";
+    const byFile = pausesInside(answer, told).filter(({ by, isSure }) => by === "file" && isSure);
+    if (byFile.length === 0) return "";
+    return `While the ${byFile.every(isUnchecked) ? "pause file could not be checked" : "host paused"}, ${HELD_IN_RUN}`;
   }
 
   // Since when nothing is known of the run's time, where another answer is waited for, else "".
@@ -849,9 +964,15 @@
     return fact(kind, what, `${timesText(times)}${rateText(times, answer.sampledS)}`, detail.filter(Boolean).join(", "));
   }
 
+  // This answer does not say whether a pause file is set: a look that was counted does, and so
+  // does a pause by the file.
+  const lookedForFile = (answer) =>
+    (known(readOf(answer, PAUSE_FILE)?.times) ?? 0) > 0 || (answer.pauses ?? []).some(({ by }) => by === "file");
+
   function exampleInRun(answer) {
     if (!countsOthers(answer)) return EXAMPLE_TURNS;
-    return knowsOthers(answer) ? `${EXAMPLE_IN_RUN} ${OTHERS_ARE_REAL}` : EXAMPLE_IN_RUN;
+    const own = lookedForFile(answer) ? EXAMPLE_IN_RUN_WITH_PAUSE_FILE : EXAMPLE_IN_RUN;
+    return knowsOthers(answer) ? `${own} ${OTHERS_ARE_REAL}` : own;
   }
 
   function countedPart(answer, span, { told, intervalMs, example }, notes) {
@@ -864,6 +985,7 @@
       others,
       unknownSentence(answer, intervalMs, knowsOthers(answer) ? "these" : "its"),
       pausesSentence(answer, span, told, answer.fromS * 1000, others === "" ? "it" : "the Monitor"),
+      heldSentence(answer, told),
       // In the same note, as this is what is quoted.
       example ? exampleInRun(answer) : "",
     ];
@@ -888,7 +1010,7 @@
     const notes = ask === null ? [] : [missingText(answer, span, told.toS), failed ? FAILED_AGAIN : ""].filter(Boolean);
     const why = whyNoCount(answer, span);
     if (why !== "") {
-      const words = [pausesSentence(answer, span, told, null), example ? exampleInRun(answer) : ""];
+      const words = [pausesSentence(answer, span, told, null), heldSentence(answer, told), example ? exampleInRun(answer) : ""];
       return { ask, section: build({ empty: why, parts: [part([], [words.filter(Boolean).join(" "), ...notes])] }) };
     }
     return { ask, section: build({ parts: [countedPart(answer, span, { told, intervalMs, example }, notes)] }) };

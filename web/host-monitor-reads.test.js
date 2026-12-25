@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHostMonitor } from "../backend/services/host-monitor";
 import { createHostMonitorStore } from "../backend/services/host-monitor-store";
 import { recordedTimes, runTimes } from "./host-monitor-data";
-import { READ_COLUMNS, readsDetail, runReads } from "./host-monitor-reads";
+import { READ_COLUMNS, openText, readsDetail, runReads } from "./host-monitor-reads";
 
 // A moment of the third of February, or of another day, in the time zone of the test.
 const ms = (hour, minute, second = 0, day = 3) => new Date(2026, 1, day, hour, minute, second).getTime();
@@ -35,7 +35,8 @@ describe("what the Monitor reads", () => {
     health: { everyMs: 30_000, limitMs: 2000 },
     "pause-file": { limitMs: 2000 },
   };
-  const pausedAs = (overrides = {}) => ({ switchSinceMs: null, fileSinceMs: null, file: "absent", stillOpen: [], ...overrides });
+  // Without a pause file, which is also what an older server says.
+  const pausedAs = (overrides = {}) => ({ switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [], ...overrides });
   // changed: by the kind, what is other than usual.
   const answer = (overrides = {}, changed = {}) => ({
     atMs: ms(10, 30), sinceMs: ms(8, 50), example: false, quietState: "off", paused: pausedAs(),
@@ -68,7 +69,7 @@ describe("what the Monitor reads", () => {
 
     test("reading", () => {
       expect(first("off")).toBe("Reading. Nothing is paused.");
-      expect(first("off", { file: "none" })).toBe("Reading. Nothing is paused.");
+      expect(first("off", { file: "absent" })).toBe("Reading. Nothing is paused.");
     });
 
     test("each cause of a pause, and both", () => {
@@ -114,13 +115,38 @@ describe("what the Monitor reads", () => {
 
     test("not in force yet: what is still open, and never that nothing reads", () => {
       expect(first("stopping", { switchSinceMs: TWO_PAST, stillOpen: ["card-list"] })).toBe("Pausing. Still open: a short question to the cards' driver.");
-      expect(first("stopping", { file: "present", stillOpen: ["engines", "card-list"] })).toBe(
+      expect(first("stopping", { switchSinceMs: TWO_PAST, stillOpen: ["engines", "card-list"] })).toBe(
         "Pausing. Still open: a short question to the cards' driver; the engines' own figures.",
       );
       expect(first("stopping", { switchSinceMs: TWO_PAST })).toBe("Pausing. The card reader has not ended yet.");
       expect(first("stopping", { switchSinceMs: TWO_PAST, stillOpen: ["something-new"] })).toBe("Pausing. A read of the server has not come back yet.");
       // The server names a cause and does not say that it is in force.
-      expect(first("off", { file: "present", fileSinceMs: TWO_PAST })).toBe("Pausing. The card reader has not ended yet.");
+      expect(first("off", { switchSinceMs: TWO_PAST })).toBe("Pausing. The card reader has not ended yet.");
+    });
+
+    test("not in force yet and asked for by the host: that it is the host's, also where the switch is on too", () => {
+      for (const switchSinceMs of [null, ms(9, 0)]) {
+        const byHost = { file: "present", fileSinceMs: TWO_PAST, switchSinceMs };
+        expect(first("stopping", { ...byHost, stillOpen: ["card-list"] })).toBe("Pausing for the host. Still open: a short question to the cards' driver.");
+        for (const quietState of ["stopping", "off"]) expect(first(quietState, byHost)).toBe("Pausing for the host. The card reader has not ended yet.");
+        expect(first("on", { ...byHost, stillOpen: ["something-new"] })).toBe("Pausing for the host. A read of the server has not come back yet.");
+      }
+      // The four reads of the rest of DeckTerm that it holds back, behind the Monitor's own.
+      const stillOpen = ["list-git", "operators", "process-list", "toolbar", "volumes"];
+      expect(first("stopping", { file: "present", fileSinceMs: TWO_PAST, stillOpen })).toBe(
+        "Pausing for the host. Still open: how full the filesystems are; the toolbar's figures; the list of all processes for a page; a look for operator sessions; git for the list of terminals.",
+      );
+      expect(openText(["self-check", "own-tmux"])).toBe("");
+      // Of a file that could not be checked it is not said that the host pauses.
+      expect(first("stopping", { file: "unknown", fileSinceMs: TWO_PAST })).toBe("Pausing. The card reader has not ended yet.");
+    });
+
+    test("before the first look: that nothing has begun, whatever the switch says, and no more lines", () => {
+      for (const switchSinceMs of [null, TWO_PAST]) {
+        const { lines } = readsDetail(answer({ quietState: "on", paused: pausedAs({ file: "unknown", switchSinceMs }) }));
+        expect(lines[0]).toBe("Reading has not begun: DeckTerm is looking whether the pause file is there.");
+        expect(lines[1]).toStartWith("Counted since the Monitor started, ");
+      }
     });
 
     test("a server that says it is on while a read is still open: not in force", () => {
@@ -353,6 +379,14 @@ describe("what the Monitor reads", () => {
       expect(line({ stoppedMs: null, endedMs: ms(10, 0, 4), endUnseen: true })).toBe("By the host: asked for 3 Feb 10:00:01, over by 10:00:04, nobody saw whether it was in force");
     });
 
+    test("one in which nobody saw the file is not told as the host's", () => {
+      expect(line({ seen: false })).toBe("The pause file could not be checked: 3 Feb 10:00:02 to 11:00:07");
+      expect(line({ seen: false, endedMs: null })).toBe("The pause file could not be checked: 3 Feb 10:00:02, still going on");
+      expect(line({ seen: false, stoppedMs: null, endedMs: null })).toBe("The pause file could not be checked: asked for 3 Feb 10:00:01, not in force yet");
+      expect(line({ seen: true })).toBe("By the host: 3 Feb 10:00:02 to 11:00:07");
+      expect(line({ by: "switch", seen: false })).toBe("On this page: 3 Feb 10:00:02 to 11:00:07");
+    });
+
     test("in the order of the answer; none is said, and so is that there can be more", () => {
       expect(notesOf(told(pause({ by: "switch" }), pause())).map((note) => note.split(":")[0])).toEqual(["On this page", "By the host"]);
       expect(told()).toMatchObject({ empty: "None that is known", parts: [] });
@@ -445,7 +479,7 @@ describe("what the Monitor reads", () => {
     test("what is still not counted: two sentences, always the same", () => {
       for (const overrides of [{}, { operatorAlerts: true }, { example: true }]) {
         expect(notesOf(sectionOf(readsDetail(counting(overrides)), "not-counted"))).toEqual([
-          "Not counted: what a person starts by a click (git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; the start of the server; and DeckTerm's reads of its own logs and database.",
+          "Not counted, and stopped by no pause: what a person starts by a click (git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; git that a page starts by itself (its view of changes when the folder changes, and fetching by a timer where a person has set one); the start of the server; and DeckTerm's reads of its own logs and database.",
           "Where each person has an account of their own on the server, the questions that go through a helper to that person's own terminal server are not counted; those to DeckTerm's shared one are.",
         ]);
       }
@@ -453,6 +487,134 @@ describe("what the Monitor reads", () => {
 
     test("an older server has no such table", () => {
       expect(sectionOf(readsDetail(answer()), "deckterm")).toBeUndefined();
+    });
+
+    describe("with a pause file", () => {
+      const CARDS = ["cards", "card-list", "processes", "engines", "records"];
+      const OWN = ["server", "flows", "volumes", "groups", "health"];
+      const HELD = ["toolbar", "process-list", "operators", "list-git"];
+      const NO_READER = { pid: null, startedAtMs: null, intervalMs: 5000, starts: 1 };
+      const PRESENT = { file: "present", fileSinceMs: ms(10, 0) };
+      const UNCHECKED = { file: "unknown", fileSinceMs: ms(10, 0) };
+      const FIRST_LOOK = { file: "unknown", fileSinceMs: null };
+      // As the server answers while the file holds: the switch pauses the cards' kinds only.
+      const held = (paused, overrides = {}, changed = {}) => {
+        const cards = { state: "paused", pausedBy: paused.switchSinceMs ? ["switch", "file"] : ["file"] };
+        const states = [...CARDS.map((kind) => [kind, cards]), ...[...OWN, ...HELD].map((kind) => [kind, { state: "paused", pausedBy: ["file"] }])];
+        return counting({ quietState: "on", paused: pausedAs(paused), cardReader: NO_READER, ...overrides }, { ...Object.fromEntries(states), ...changed });
+      };
+      const linesOf = (...args) => readsDetail(held(...args)).lines;
+      const statesOf = (...args) => {
+        const rows = readsDetail(held(...args)).sections.flatMap(({ rows: all }) => all);
+        return (kinds) => kinds.map((kind) => rows.find(({ key }) => key === kind).state);
+      };
+      const NOT_READ =
+        "processor time, memory and load; what goes to the disks and over the network; how full the filesystems are; who uses the server; temperatures, software arrays, memory errors and pressure. And, of the other parts of DeckTerm: the toolbar's figures, the list of all processes for the lists of a page, the look for operator sessions, and git for the list of terminals.";
+      const STILL_READ =
+        "Still read by the Monitor: only whether the pause file is there. Still read by the other parts of DeckTerm: the list of all processes when an agent says that it is done and when a session is taken up again, DeckTerm's check of itself, and questions to its own terminal server.";
+
+      test("two more lines behind the first while it is in force: what is not read either, and what still is", () => {
+        const lines = linesOf(PRESENT);
+        expect(lines.slice(0, 3)).toEqual(["Paused by the host (asked for 10:00:00): nothing reads the cards.", `Not read either while the host pauses: ${NOT_READ}`, STILL_READ]);
+        expect(lines[3]).toStartWith("Counted since the Monitor started, ");
+        expect(linesOf({ ...PRESENT, switchSinceMs: ms(9, 0) }).slice(1)).toEqual(lines.slice(1));
+        expect(linesOf(UNCHECKED).slice(0, 3)).toEqual([
+          "Paused: the pause file could not be checked. Nothing reads the cards.", `Not read either until the file can be checked: ${NOT_READ}`, STILL_READ,
+        ]);
+      });
+
+      test("neither line while it is not in force, before the first look, for the switch alone and with an older server", () => {
+        const cases = [
+          linesOf(PRESENT, { quietState: "stopping" }),
+          linesOf({ ...PRESENT, stillOpen: ["volumes"] }),
+          linesOf(PRESENT, { quietState: "failed" }),
+          linesOf(FIRST_LOOK),
+          ...["none", "absent"].map((file) => readsDetail(counting({ quietState: "on", paused: pausedAs({ file, switchSinceMs: ms(10, 0) }) })).lines),
+        ];
+        for (const lines of cases) {
+          expect(lines).toHaveLength(2);
+          expect(lines[1]).toStartWith("Counted since the Monitor started, ");
+        }
+      });
+
+      test("what is off or not there is in neither line", () => {
+        const [, notRead, stillRead] = linesOf(PRESENT, {}, {
+          groups: { state: "off" }, health: { state: "not-there" }, operators: { state: "off" }, "list-git": { state: "off" }, "own-tmux": { state: "off" },
+        });
+        expect(notRead).toBe(
+          "Not read either while the host pauses: processor time, memory and load; what goes to the disks and over the network; how full the filesystems are. And, of the other parts of DeckTerm: the toolbar's figures and the list of all processes for the lists of a page.",
+        );
+        expect(stillRead).toBe(
+          "Still read by the Monitor: only whether the pause file is there. Still read by the other parts of DeckTerm: the list of all processes when an agent says that it is done and when a session is taken up again and DeckTerm's check of itself.",
+        );
+        const none = Object.fromEntries(OTHERS.map((kind) => [kind, { state: "off" }]));
+        const alone = linesOf(PRESENT, {}, none);
+        expect(alone[1]).toEndWith("; temperatures, software arrays, memory errors and pressure.");
+        expect(alone[2]).toBe("Still read by the Monitor: only whether the pause file is there.");
+      });
+
+      test("the state of every row, in each state of the file", () => {
+        const BY_HOST = "Paused by the host";
+        const LISTS = "Paused by the host for the lists of a page; still read when an agent says that it is done and when a session is taken up again";
+        const all = [...CARDS, ...OWN, ...HELD];
+        const byHost = all.map((kind) => (kind === "process-list" ? LISTS : BY_HOST));
+        expect(statesOf(PRESENT)(all)).toEqual(byHost);
+        // The switch pauses only the cards' kinds too.
+        const both = statesOf({ ...PRESENT, switchSinceMs: ms(9, 0) });
+        expect([both(CARDS), both([...OWN, ...HELD])]).toEqual([CARDS.map(() => "Paused by the host and on this page"), byHost.slice(CARDS.length)]);
+        for (const switchSinceMs of [null, ms(9, 0)]) {
+          expect(statesOf({ ...UNCHECKED, switchSinceMs })(all)).toEqual(all.map(() => "Paused: the pause file could not be checked"));
+          expect(statesOf({ ...FIRST_LOOK, switchSinceMs })(all)).toEqual(all.map(() => "Not begun: the pause file is being looked for"));
+        }
+        for (const paused of [PRESENT, UNCHECKED]) expect(statesOf(paused)(["self-check", "own-tmux", "pause-file"])).toEqual(["Reading", "Reading", "Reading"]);
+        expect(statesOf(UNCHECKED, {}, { "pause-file": { state: "failing", failingSinceMs: ms(10, 2, 40) } })(["pause-file"])).toEqual(["Failing since 10:02"]);
+      });
+
+      test("one that is still open is pausing", () => {
+        const states = statesOf({ ...PRESENT, stillOpen: ["volumes", "toolbar", "process-list"] }, { quietState: "stopping" });
+        expect(states(["volumes", "toolbar", "process-list", "cards", "health", "operators"])).toEqual([
+          "Pausing", "Pausing", "Pausing", "Paused by the host", "Paused by the host", "Paused by the host",
+        ]);
+      });
+
+      test("the line above the table, by what the server says of the file", () => {
+        const intro = (paused) => table({ paused }).intro;
+        for (const paused of [undefined, null, pausedAs()]) expect(intro(paused)).toBe("Read by DeckTerm outside the Monitor. No pause stops these.");
+        expect(intro(pausedAs({ file: "absent" }))).toBe(
+          "Read by DeckTerm outside the Monitor. The switch on this page stops none of these. A pause by the host holds back the toolbar's figures, the list of all processes for the lists of a page, the look for operator sessions, and git for the list of terminals.",
+        );
+        for (const paused of [PRESENT, UNCHECKED, FIRST_LOOK]) {
+          expect(intro(pausedAs(paused))).toBe("Read by DeckTerm outside the Monitor. Some of these are held back now; the state of each says so.");
+        }
+      });
+
+      test("the line below it: while the file holds nobody looks for operator sessions", () => {
+        const alerts = (paused, operatorAlerts = true) => notesOf(table({ paused: pausedAs(paused), operatorAlerts }));
+        const words = (when) => [
+          `Alerts for operator sessions are on, but nobody looks for operator sessions ${when}. One that begins to wait for an answer meanwhile is announced after the pause.`,
+        ];
+        expect(alerts(PRESENT)).toEqual(words("while the host pauses"));
+        for (const paused of [UNCHECKED, FIRST_LOOK]) expect(alerts(paused)).toEqual(words("until the pause file can be checked"));
+        expect(alerts(PRESENT, false)).toEqual(["Alerts for operator sessions are off."]);
+        expect(alerts({ file: "absent" })[0]).toStartWith("Alerts for operator sessions are on: a timer of 20 seconds ");
+      });
+
+      test("what is not counted: also that no pause stops it, and git that a page starts by itself", () => {
+        for (const paused of [{ file: "absent" }, PRESENT, UNCHECKED, FIRST_LOOK]) {
+          expect(notesOf(sectionOf(readsDetail(counting({ paused: pausedAs(paused) })), "not-counted"))).toEqual([
+            "Not counted, and stopped by no pause: what a person starts by a click (git, search, files, tasks, Setup), but for its questions to DeckTerm's own terminal server, which are counted above; git that a page starts by itself (its view of changes when the folder changes, and fetching by a timer where a person has set one); the start of the server; and DeckTerm's reads of its own logs and database.",
+            "Where each person has an account of their own on the server, the questions that go through a helper to that person's own terminal server are not counted; those to DeckTerm's shared one are.",
+          ]);
+        }
+      });
+
+      test("with example data the look at the file is real, and the pause stops the turns", () => {
+        for (const paused of [{ file: "absent" }, PRESENT]) {
+          expect(readsDetail(counting({ example: true, paused: pausedAs(paused) })).lines.at(-1)).toBe(
+            "These are the turns of the example: the Monitor itself reads nothing of this server but whether the pause file is there, and while the host pauses the turns stop too. The other parts of DeckTerm, below, are counted as they are.",
+          );
+        }
+      });
     });
   });
 
@@ -514,6 +676,11 @@ describe("what the Monitor read during one run", () => {
   }
 
   const NO_SAMPLES = "the Monitor has no samples, so its counts can be incomplete.";
+  // What stands behind the pauses where one by the file that is certain is among them. The
+  // tests of the pauses alone leave it out.
+  const HELD =
+    " While the host paused, DeckTerm also read nothing of the server itself, and held back the toolbar's figures, the list of all processes for the lists of a page, the look for operator sessions, and git for the list of terminals. Its look for the pause file, the list of all processes at an agent's end and at a session's return, its check of itself and the questions to its own terminal server went on.";
+  const withoutHeld = (words) => words.replace(HELD, "");
 
   describe("the time to ask for", () => {
     const askOf = (own, options, moment) => told(own, options, moment).ask;
@@ -663,7 +830,7 @@ describe("what the Monitor read during one run", () => {
     });
 
     test("its pauses are told no further than it reaches", () => {
-      const pausedAt = (overrides) => notes(going, early({ pauses: [pause({ stoppedMs: ms(10, 3), endedMs: null, ...overrides })] }))[0].split("None failed. ")[1];
+      const pausedAt = (overrides) => withoutHeld(notes(going, early({ pauses: [pause({ stoppedMs: ms(10, 3), endedMs: null, ...overrides })] }))[0]).split("None failed. ")[1];
       expect(pausedAt()).toBe("Up to 10:05:43 it read nothing of the cards for 2 min 43 s: paused by the host from 10:03:00 on.");
       expect(pausedAt({ stoppedMs: ms(9, 0) })).toBe("Up to 10:05:43 it was paused by the host all the time.");
       expect(pausedAt({ stoppedMs: null, askedMs: ms(10, 3) })).toBe("Up to 10:05:43 it was not paused: a pause that was asked for was not in force.");
@@ -739,7 +906,7 @@ describe("what the Monitor read during one run", () => {
     const answer = (overrides = {}) => window({ fromS: first, toS: last, stepS: 900, sampledS: last - first, ...overrides });
     // Days before the part that is asked for, and inside the run.
     const before = pause({ askedMs: (fromS - 5 * DAY_S) * 1000, stoppedMs: (fromS - 5 * DAY_S) * 1000, endedMs: (fromS - 4 * DAY_S) * 1000 });
-    const said = (overrides, options = {}) => notesOf(told(own, { answer: answer(overrides), ...options }).section)[0].split("None failed. ")[1];
+    const said = (overrides, options = {}) => withoutHeld(notesOf(told(own, { answer: answer(overrides), ...options }).section)[0]).split("None failed. ")[1];
 
     test("its pauses are told of the part that was asked for, and of no more", () => {
       expect(said({ pauses: [before] })).toBe("In this part of the run it was not paused.");
@@ -850,7 +1017,7 @@ describe("what the Monitor read during one run", () => {
     });
 
     test("the pauses are told of the Monitor by its name", () => {
-      const end = (overrides) => sentence(counting(overrides)).split(" None of these failed. ")[1];
+      const end = (overrides) => withoutHeld(sentence(counting(overrides))).split(" None of these failed. ")[1];
       expect(end({ pauses: [pause()] })).toBe("The Monitor read nothing of the cards for 12 min 3 s: paused by the host from 10:10:02 to 10:22:05.");
       expect(end({ pausesToS: at(10, 30) })).toBe("Up to 10:30:00 the Monitor was not paused.");
       expect(end({ pausesCut: true })).toBe("Whether the Monitor was paused is not known: the list of pauses does not reach back to the beginning of this run.");
@@ -871,7 +1038,8 @@ describe("what the Monitor read during one run", () => {
 
     test("a time in which nobody counted them: said in one sentence, with and without example data, and never that they were counted", () => {
       const UNCOUNTED = "What the other parts of DeckTerm read in this time is not known: for at least a part of it they were not counted.";
-      const TURNS = "The Monitor's own counts are the turns of the example: it reads nothing of this server.";
+      // The look at the pause file was counted, so it is no turn of the example.
+      const TURNS = "The Monitor's own counts are the turns of the example: it reads nothing of this server but whether the pause file is there.";
       const [first] = sentence(window()).split(" It was not paused.");
       const words = `${first} ${UNCOUNTED} The Monitor was not paused.`;
       expect(sentence(counting({}, NOT_KNOWN))).toBe(words);
@@ -898,11 +1066,16 @@ describe("what the Monitor read during one run", () => {
     });
 
     test("with example data they are real, and only the Monitor's are the example's", () => {
-      const TURNS =
-        "The Monitor's own counts are the turns of the example: it reads nothing of this server. The other parts of DeckTerm are counted as they are.";
-      const example = told(run(), { answer: counting(), example: true }).section;
+      const turns = (what) => `The Monitor's own counts are the turns of the example: it reads ${what}. The other parts of DeckTerm are counted as they are.`;
+      const TURNS = turns("nothing of this server");
+      const example = told(run(), { answer: counting({}, { "pause-file": { times: 0 } }), example: true }).section;
       expect(notesOf(example)[0]).toEndWith(` ${TOLD} None of these failed. The Monitor was not paused. ${TURNS}`);
       expect(factsOf(example).map(({ id }) => id)).toEqual([...ORDER, ...OTHERS]);
+      // A look that was counted, and a pause by the file, say that there is one.
+      const WITH_FILE = turns("nothing of this server but whether the pause file is there");
+      for (const answer of [counting(), counting({ pauses: [pause()] }, { "pause-file": { times: null } })]) {
+        expect(notesOf(told(run(), { answer, example: true }).section)[0]).toEndWith(` ${WITH_FILE}`);
+      }
     });
   });
 
@@ -934,11 +1107,47 @@ describe("what the Monitor read during one run", () => {
   });
 
   describe("the pauses", () => {
-    const paused = (pauses, own = run(), overrides = {}, moment = {}) => sentence(window({ pauses, ...overrides }), own, moment).split(/None failed\. /)[1];
+    const all = (pauses, own = run(), overrides = {}, moment = {}) => sentence(window({ pauses, ...overrides }), own, moment).split(/None failed\. /)[1];
+    const paused = (...args) => withoutHeld(all(...args));
 
     test("for how long, and by whom", () => {
       expect(paused([pause()])).toBe("It read nothing of the cards for 12 min 3 s: paused by the host from 10:10:02 to 10:22:05.");
       expect(paused([pause({ by: "switch", endedMs: ms(10, 10, 30) })])).toBe("It read nothing of the cards for 28 s: paused on this page from 10:10:02 to 10:10:30.");
+    });
+
+    test("behind one by the file, once, what it held back beside the cards and what went on", () => {
+      const twice = [pause({ endedMs: ms(10, 11) }), pause({ stoppedMs: ms(10, 20), endedMs: ms(10, 21) })];
+      expect(all(twice)).toBe(
+        `It read nothing of the cards for 1 min 58 s: paused by the host from 10:10:02 to 10:11:00 and by the host from 10:20:00 to 10:21:00.${HELD}`,
+      );
+      // For all of the run, and where the list of pauses is cut.
+      expect(all([pause({ stoppedMs: ms(9, 0), endedMs: null })])).toBe(`It was paused by the host for all of this run.${HELD}`);
+      expect(all([pause()], run(), { pausesCut: true })).toEndWith(` to the beginning of this run.${HELD}`);
+    });
+
+    test("not behind one by the switch, one that lies outside, one not in force, or one whose end nobody saw", () => {
+      for (const pauses of [
+        [], [pause({ by: "switch" })], [pause({ stoppedMs: ms(9, 0), endedMs: ms(10, 0, 20) })], [pause({ stoppedMs: null, endedMs: null })], [pause({ endUnseen: true })],
+        [pause({ by: "switch" }), pause({ endUnseen: true, endedMs: ms(10, 30) })],
+      ]) {
+        expect(all(pauses)).not.toContain("DeckTerm also read nothing");
+      }
+    });
+
+    test("one in which nobody saw the file: by a failed check, never by the host", () => {
+      const NEVER_SEEN = HELD.replace("the host paused", "the pause file could not be checked");
+      const unchecked = (overrides = {}) => pause({ seen: false, ...overrides });
+      const whole = { stoppedMs: ms(9, 0), endedMs: ms(11, 0) };
+      expect(all([unchecked()])).toBe(`It read nothing of the cards for 12 min 3 s: paused by a failed check of the pause file from 10:10:02 to 10:22:05.${NEVER_SEEN}`);
+      expect(all([unchecked(whole)])).toBe(`It was paused by a failed check of the pause file for all of this run.${NEVER_SEEN}`);
+      expect(all([unchecked(whole), pause({ ...whole, by: "switch" })])).toBe(`It was paused by a failed check of the pause file and on this page for all of this run.${NEVER_SEEN}`);
+      expect(all([unchecked({ endUnseen: true })])).toBe(
+        "It may have been paused for up to 12 min 3 s: a pause by a failed check of the pause file began 10:10:02 and nobody saw its end (it was over by 10:22:05).",
+      );
+      // One that was seen among them: the host paused.
+      expect(all([unchecked({ endedMs: ms(10, 11) }), pause({ stoppedMs: ms(10, 20), seen: true })])).toEndWith(
+        `: paused by a failed check of the pause file from 10:10:02 to 10:11:00 and by the host from 10:20:00 to 10:22:05.${HELD}`,
+      );
     });
 
     test("a time in which both held counts once", () => {
@@ -1048,7 +1257,7 @@ describe("what the Monitor read during one run", () => {
       // The list can have all of a time in which nothing was counted.
       expect(why(run(), { ...nothing, toS: at(10, 41) })[2]).toEqual(["It was not paused."]);
       expect(why(run(), { ...nothing, toS: at(10, 41), pauses: [pause()] })[2]).toEqual([
-        "It read nothing of the cards for 12 min 3 s: paused by the host from 3 Feb 10:10:02 to 10:22:05.",
+        `It read nothing of the cards for 12 min 3 s: paused by the host from 3 Feb 10:10:02 to 10:22:05.${HELD}`,
       ]);
     });
 
