@@ -1305,7 +1305,7 @@ describe("runs over time", () => {
       expect(order).toEqual([
         ["overview", "empty", "overview-cards", "overview-running", "overview-look", "overview-server"],
         ["measuring", "empty", "runs"],
-        ["services", "empty", "holders", "engine-panels"],
+        ["services", "production", "empty", "holders", "engine-panels"],
         ["cards", "tiles", "gpu-panels"],
         ["server", "server", "panel"],
         ["events", "empty", "look", "events"],

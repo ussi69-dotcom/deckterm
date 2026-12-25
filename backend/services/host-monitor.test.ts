@@ -6970,8 +6970,8 @@ describe("the pause from the host", () => {
   describe("the services that the host defines", () => {
     const KINDS = ["services", "service-actions"] as const;
     /** What the summary says of the example, in which one of the five should run and does not. */
-    const AT_REST = { state: "ok", defined: 5, ready: 1, needLook: 1 };
-    const NOT_KNOWN = { state: "paused", atMs: null, defined: null, ready: null, needLook: null };
+    const AT_REST = { state: "ok" as const, defined: 5, ready: 1, needLook: 1 };
+    const NOT_KNOWN = { state: "paused" as const, atMs: null, defined: null, ready: null, needLook: null };
 
     function withServices(opts: Omit<NonNullable<Parameters<typeof watched>[0]>, "over"> = {}) {
       let its!: ReturnType<typeof exampleServices>;
