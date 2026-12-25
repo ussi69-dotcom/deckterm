@@ -108,8 +108,10 @@
         value: value(disk),
         title: title("Disk", disk, `${disk}% full`),
         // The warning begins where the host monitor calls a volume full, so that one page
-        // has one rule: WATCH_RULES["volume-full"] in backend/services/host-monitor-watch.ts.
-        level: level(disk, 90, 95),
+        // has one rule: WATCH_RULES["volume-full"] in backend/services/host-monitor-watch.ts,
+        // from 90 %. The share comes rounded up, so 91 is the first number that is surely
+        // past it: a chip that warned at a shown 90 could warn while the monitor is silent.
+        level: level(disk, 91, 95),
         old,
       },
     ];

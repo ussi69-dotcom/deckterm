@@ -3210,7 +3210,7 @@ class StatsManager {
     set(this.ramEl, stats.memory.percent, "RAM");
     this.updateClass(this.ramEl, stats.memory.percent);
     set(this.diskEl, stats.disk.percent, "Disk");
-    this.updateClass(this.diskEl, stats.disk.percent, 90, 95);
+    this.updateClass(this.diskEl, stats.disk.percent, 91, 95);
   }
 
   updateClass(el, value, warn = 70, danger = 90) {
