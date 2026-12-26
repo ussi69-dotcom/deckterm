@@ -236,6 +236,19 @@ function terminalStandIn() {
 // The part of the page that learns of the account and says so.
 function accountPage({ terminals = [], answers = [], companySignIn = false } = {}) {
   const asked = [];
+  // The page's two New buttons: the toolbar's and the Sessions list's.
+  const newButtons = Object.fromEntries(
+    ["new-terminal", "sessions-new-btn"].map((id) => [
+      id,
+      {
+        disabled: false,
+        attributes: {},
+        setAttribute(name, value) {
+          this.attributes[name] = value;
+        },
+      },
+    ]),
+  );
   const cards = [];
   const toasts = toastStandIn();
   const root = {
@@ -251,6 +264,8 @@ function accountPage({ terminals = [], answers = [], companySignIn = false } = {
       "noteSetupAccess",
       "showAccountDisabled",
       "stopForDisabledAccount",
+      "syncNewTerminalButtons",
+      "createTerminal",
       "setBootstrapPending",
       "syncWorkspaceLauncher",
       "refreshWorkspaceLauncher",
@@ -264,8 +279,9 @@ function accountPage({ terminals = [], answers = [], companySignIn = false } = {
       document: {
         body: { dataset: {} },
         activeElement: null,
-        getElementById: (id) => (id === "workspace-launcher" ? root : null),
+        getElementById: (id) => (id === "workspace-launcher" ? root : (newButtons[id] ?? null)),
       },
+      console: { error() {} },
       fetch: async (url) => {
         asked.push(String(url));
         const next = answers.length > 1 ? answers.shift() : answers[0];
@@ -282,7 +298,11 @@ function accountPage({ terminals = [], answers = [], companySignIn = false } = {
   page.setupStatus = null;
   page.terminals = new Map(terminals.map((terminal, index) => ["t" + (index + 1), terminal]));
   page.renderWorkspaceLauncher = () => cards.push(page.planLauncherSetup()?.kind ?? "launcher");
-  return { page, asked, cards, toasts };
+  page.waitForBootstrap = async () => {};
+  page.waitForFontMetrics = async () => {};
+  page.getCurrentDirectoryValue = () => "/x";
+  page.estimateInitialTerminalSize = () => ({ cols: 80, rows: 24 });
+  return { page, asked, cards, toasts, newButtons };
 }
 
 test("with terminals open, a turned-off account gives one lasting notice, however many requests are refused", () =>
@@ -638,3 +658,124 @@ test("the page listens for a refusal by a turned-off account, and stores nothing
     expect(methodSource(name)).not.toMatch(/localStorage|sessionStorage|settingsStore/);
   }
 });
+
+test("the one function that starts a terminal sends nothing while the account is turned off", () =>
+  withFreshFlag(async () => {
+    const { page, asked, toasts } = accountPage({
+      terminals: [terminalStandIn()],
+      answers: [personStatus(), () => jsonAnswer(403, USER_DISABLED)],
+    });
+    // Without the flag the request goes out.
+    await page.createTerminal();
+    expect(asked.filter((url) => url === "/api/terminals")).toHaveLength(1);
+
+    await page.noteAccountRefused();
+    AccessDenied.setCallerAccountOff(true);
+    asked.length = 0;
+    let requested = 0;
+    // New and the shortcut, a split, a folder, and a resumed conversation.
+    expect(await page.createTerminal()).toBe(null);
+    expect(await page.createTerminal(true)).toBe(null);
+    expect(await page.createTerminal(false, { cwd: "/y" })).toBe(null);
+    expect(await page.createTerminal(false, { createRequest: () => requested++ })).toBe(null);
+    expect(asked).toEqual([]);
+    expect(requested).toBe(0);
+    // The one notice explains it.
+    expect(toasts.has("account-off")).toBe(true);
+
+    // The page learns of the account while a press waits for the page start.
+    AccessDenied.setCallerAccountOff(false);
+    page.waitForBootstrap = async () => AccessDenied.setCallerAccountOff(true);
+    expect(await page.createTerminal()).toBe(null);
+    expect(asked).toEqual([]);
+  }));
+
+test("the New buttons are off from the moment the page knows of the account, and stay off", () =>
+  withFreshFlag(async () => {
+    const all = (newButtons) =>
+      Object.values(newButtons).map((b) => [b.disabled, b.attributes["aria-disabled"]]);
+    const off = [[true, "true"], [true, "true"]];
+    // An open page that a refused request made read the status.
+    const open = accountPage({ terminals: [terminalStandIn()], answers: [personStatus()] });
+    await open.page.noteAccountRefused();
+    expect(all(open.newButtons)).toEqual(off);
+
+    // The page start: known before the terminals are restored, and still off
+    // when the start is over.
+    AccessDenied.setCallerAccountOff(false);
+    const start = accountPage({ answers: [personStatus()] });
+    start.page.setBootstrapPending(true);
+    await start.page.loadSetupStatus();
+    expect(all(start.newButtons)).toEqual(off);
+    start.page.setBootstrapPending(false);
+    expect(all(start.newButtons)).toEqual(off);
+
+    // Everybody else: New waits for the page start only, and is never marked.
+    AccessDenied.setCallerAccountOff(false);
+    const other = accountPage({ answers: [personStatus({ disabled: false })] });
+    other.page.setBootstrapPending(true);
+    expect(all(other.newButtons)).toEqual([[true, undefined], [false, undefined]]);
+    await other.page.loadSetupStatus();
+    other.page.setBootstrapPending(false);
+    expect(all(other.newButtons)).toEqual([[false, undefined], [false, undefined]]);
+  }));
+
+test("a New button that is off has the neutral look of a button that waits, also under the pointer", () => {
+  const css = readFileSync(join(import.meta.dir, "styles.css"), "utf8");
+  const rule = css.match(/([^{}]*)\{\s*background: var\(--bg-tertiary\);[^{}]*cursor: not-allowed;\s*\}/);
+  for (const button of [".session-actions .btn-new", ".sessions-new-btn"]) {
+    expect(rule[1]).toContain(button + '[aria-disabled="true"],');
+    expect(rule[1]).toContain(button + '[aria-disabled="true"]:hover');
+  }
+});
+
+// What the page writes by itself when it starts, over the real settings
+// store: the saved default folder goes back into the working-directory field,
+// which saves it again.
+test("the page start writes no setting for a turned-off account", () =>
+  withFreshFlag(async () => {
+    const { createSettingsStore } = require("./settings-store.js");
+    const { createSettingsRuntime } = require("./settings-runtime.js");
+    const { SETTINGS_SCHEMA } = require("./settings-schema.js");
+    const { migrateLegacySettings, migrateDeprecatedStoreSettings } = require("./settings-migration.js");
+    const { migrateLayoutState } = require("./ide-shell.js");
+    const start = async ({ accountOff }) => {
+      const sent = [];
+      const jobs = [];
+      // This browser's copy of an earlier visit.
+      const copy = JSON.stringify({
+        "settings.migratedV1": true,
+        "settings.effectiveControlsV1": true,
+        "layout.schemaVersion": 4,
+        "files.defaultCwd": "/work",
+      });
+      const storage = { getItem: () => copy, setItem() {}, removeItem() {} };
+      const store = createSettingsStore({
+        fetchImpl: async (url, options = {}) => {
+          if (options.method === "PUT") sent.push(JSON.parse(options.body).settings);
+          return jsonAnswer(403, USER_DISABLED);
+        },
+        storage,
+        scheduler: { schedule: (fn) => jobs.push(fn), cancel() {} },
+      });
+      const page = buildMethods(["applyDefaultCwd", "setDirectoryValue"], {});
+      page.settingsStore = store;
+      page.shouldPreserveDirectoryDraft = () => false;
+      await store.load();
+      migrateDeprecatedStoreSettings(store, SETTINGS_SCHEMA);
+      migrateLegacySettings({ getItem: () => null }, store, SETTINGS_SCHEMA);
+      createSettingsRuntime({
+        store,
+        schema: SETTINGS_SCHEMA,
+        sideEffects: { "files.defaultCwd": (value) => page.applyDefaultCwd(value) },
+      }).applyAll();
+      migrateLayoutState(store);
+      // The status arrives before the store's short wait is over.
+      AccessDenied.setCallerAccountOff(accountOff);
+      for (const job of jobs.splice(0)) await job();
+      await Bun.sleep(0);
+      return sent;
+    };
+    expect(await start({ accountOff: false })).toEqual([{ "files.defaultCwd": "/work" }]);
+    expect(await start({ accountOff: true })).toEqual([]);
+  }));

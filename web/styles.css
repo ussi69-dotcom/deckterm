@@ -1484,9 +1484,15 @@ body {
 }
 
 /* A step that waits: the neutral look of .btn-secondary, kept on hover
-   (.btn:hover would paint it green) and muted, so it reads as unavailable. */
+   (.btn:hover would paint it green) and muted, so it reads as unavailable. The
+   New buttons look the same while the person's account is turned off
+   (aria-disabled); the short wait of the page start does not change them. */
 .launcher-setup-controls .btn:disabled,
-.launcher-setup-controls .btn:disabled:hover {
+.launcher-setup-controls .btn:disabled:hover,
+.session-actions .btn-new[aria-disabled="true"],
+.session-actions .btn-new[aria-disabled="true"]:hover,
+.sessions-new-btn[aria-disabled="true"],
+.sessions-new-btn[aria-disabled="true"]:hover {
   background: var(--bg-tertiary);
   border: 1px solid var(--border-primary);
   color: var(--text-muted);

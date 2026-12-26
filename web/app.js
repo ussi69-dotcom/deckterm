@@ -7369,8 +7369,7 @@ class TerminalManager {
   setBootstrapPending(isPending) {
     this.bootstrapPending = isPending;
     document.body.dataset.bootstrapState = isPending ? "pending" : "ready";
-    const newButton = document.getElementById("new-terminal");
-    if (newButton) newButton.disabled = isPending;
+    this.syncNewTerminalButtons();
     // Bootstrap may end with zero terminals (nothing to restore and the
     // create failed): show the launcher instead of a blank canvas.
     // A page of a person whose account is turned off says that instead.
@@ -7380,6 +7379,21 @@ class TerminalManager {
     }
     // The session the page settled on is the one the user sees.
     if (!isPending && this.agentsRenderedHtml) this.syncAttentionIndicators();
+  }
+
+  // The page's New buttons: the toolbar's (desktop, phone and phone landscape
+  // share it) and the Sessions list's. The toolbar's waits for the page start;
+  // both are off for good once the person's account is turned off, and only a
+  // reload brings them back.
+  syncNewTerminalButtons() {
+    const off = Boolean(window.AccessDenied?.callerAccountOff?.());
+    for (const id of ["new-terminal", "sessions-new-btn"]) {
+      const button = document.getElementById(id);
+      if (!button) continue;
+      button.disabled =
+        off || (id === "new-terminal" && Boolean(this.bootstrapPending));
+      if (off) button.setAttribute("aria-disabled", "true");
+    }
   }
 
   // --- Zero-terminal launcher -------------------------------------------------
@@ -7968,10 +7982,12 @@ class TerminalManager {
   // its terminals' connections and says it once: on the launcher's card when no
   // terminal is open, otherwise in one notice that stays, with the terminals'
   // last output in view. While the page is still restoring its terminals it
-  // waits (setBootstrapPending). A reload is the way back once the account is
-  // turned on again; nothing about this is stored.
+  // waits (setBootstrapPending). The New buttons are off at once. A reload is
+  // the way back once the account is turned on again; nothing about this is
+  // stored.
   showAccountDisabled() {
     this.stopForDisabledAccount();
+    this.syncNewTerminalButtons();
     if (this.bootstrapPending) return null;
     // The refusal that led here may have put up a toast with the same words.
     window.ToastService?.dismiss?.("refusal:user_disabled");
@@ -20865,6 +20881,13 @@ class TerminalManager {
         await this.waitForBootstrap();
       }
       await this.waitForFontMetrics();
+
+      // The person's account is turned off: nothing is sent, whatever asked
+      // for the terminal, and the card or the notice says why.
+      if (window.AccessDenied?.callerAccountOff?.()) {
+        this.showAccountDisabled();
+        return null;
+      }
 
       let cwd = cwdOverride || this.getCurrentDirectoryValue() || undefined;
       const { cols, rows } = this.estimateInitialTerminalSize(split);

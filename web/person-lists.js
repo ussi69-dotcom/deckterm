@@ -153,13 +153,14 @@ function listChange(settingsKey, before, after) {
 }
 
 // Whether the store takes list changes now: it knows whose settings it holds
-// and has not stopped (web/settings-store.js keeps a list change only as
-// queued steps while its owner is known). A store from an older cached
+// and has not stopped, for another owner or because the person's account is
+// turned off (web/settings-store.js keeps a list change only as queued steps
+// while its owner is known). A store from an older cached
 // script has no owner at all and takes them as before.
 function listsWritable(store) {
   if (!store) return false;
   if (!("owner" in store)) return true;
-  return Boolean(store.owner) && !store.ownerChanged;
+  return Boolean(store.owner) && !store.ownerChanged && !store.writesStopped;
 }
 
 // Writes one list through the store: only the change, when the store can
