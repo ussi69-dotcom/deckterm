@@ -774,6 +774,9 @@ phone does not meet them by accident.
 
 ### The detail of a service
 
+Its line "Told by the host at 14:02:10." has the time of the newest thing in it: a service that is asked for by itself is
+newer there than the list.
+
 A panel in place of the tab's content, like that of a run: `?monitor=service&service=chat-large&from=services`.
 `DETAIL_KINDS`, `parseAddress` and `writeAddress` (`web/host-monitor-detail.js`) learn the kind `service` with a name of
 the contract's form. "Back", Escape, the scroll place and the focus on the row that was pressed work as for the other
@@ -944,15 +947,15 @@ Behind each that was looked at: "{source}, seen {time}".
 | … resolved: done, without its operation | "It is done. Look at its state above." |
 | … resolved: failed, without its operation | "It failed. Look at its state above." |
 | no answer at all, and no trace 70 seconds after the press | "It did not begin. Nothing was started or ended." |
-| … cannot be told | "Whether it began can no longer be told. Look at its state above." |
+| … cannot be told, also where after 70 seconds the trail is cut or could not be read | "Whether it began can no longer be told. Look at its state above." |
 | done: start, stop, restart | "It got ready at {time}." · "Ended at {time}. {GPU 4} given back. It stays off until somebody starts it." (without an instance: "Noted: it stays off until somebody starts it.") · "Restarted. It got ready at {time}." |
 | failed | "The start failed at {time}: {reason}." (stop, restart likewise). For a stop also: "Its cards may still be in use." |
 
 **No trace** means: an answer about the service that came at least 70 seconds after the press has no operation of it, no
 `asked`, and no row with the id of its look, and the trail reaches back to the look. That is safe to
 say: DeckTerm writes its row before it sends anything to the host, and a preview is of no use after 60 seconds, so a
-request that still arrives later is refused. Before that, and where the trail is cut or could not be read, the sentence
-of "not known" stays. A limit: the 70 seconds go by the longer of the page's two clocks, so when the computer's clock is
+request that still arrives later is refused. Before that the sentence of "not known" stays. Where the trail is cut or
+could not be read, it cannot be told, until a later trail can tell it. A limit: the 70 seconds go by the longer of the page's two clocks, so when the computer's clock is
 set forward just after a lost press, the sentence can come too early; no action follows from it.
 
 **Why there is no button, or why DeckTerm refuses**

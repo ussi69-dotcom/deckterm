@@ -9212,7 +9212,7 @@ describe("the services that the host defines", () => {
       await press(cut, cut.one("press-act"));
       await cut.advance(75_000);
       await settled();
-      expect(line(cut)).toStartWith("The host gave no answer. Whether it began is not known yet.");
+      expect([line(cut), verbs(cut), cut.state.acts]).toEqual(["Whether it began can no longer be told. Look at its state above.", ["Start…"], [ACT]]);
     });
 
     test("its row is found also where the preview was long on its way", async () => {

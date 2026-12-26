@@ -17,7 +17,9 @@ export type HelperRequest =
 
 // Each of the four things of a service is a Told: its state, who said it and how old that is.
 
-export type Source = "definition" | "unit" | "launcher" | "engine" | "gateway" | "note" | "driver" | "record" | "helper";
+export type Source =
+  | "definition" | "unit" | "launcher" | "engine" | "gateway" | "note" | "driver" | "record" | "helper"
+  | "not-known";                  // DeckTerm's own, for a word that it does not know
 export type Told<S extends string> = {
   state: S | "unknown"; sinceMs: number | null; reason: Reason | null;
   source: Source | null;          // null only with "unknown"
