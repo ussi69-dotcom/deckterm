@@ -90,7 +90,7 @@ Workflow: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 
 Runs on pushes to `main`, `dev`, `feature/**`, `fix/**` and `chore/**`, on pull
 requests to `main` and `dev`, and by hand. A newer run on the same branch cancels
-an older one. Eight jobs, all on `ubuntu-24.04`:
+an older one. Nine jobs, all on `ubuntu-24.04`:
 
 | Job | Needs | What it does |
 |---|---|---|
@@ -102,6 +102,7 @@ an older one. Eight jobs, all on `ubuntu-24.04`:
 | `fresh-install-restore` | `unit` | `run.sh --restore`: an install, a backup, the loss of the machine and the restore of that backup on a new install; 25 minutes at most. |
 | `fresh-install-guide` | `unit` | `run.sh --guide`: the install through the installer's guided mode (`install.sh --guide`), its questions answered as a person would; 20 minutes at most. |
 | `fresh-install-isolation` | `unit` | `run.sh --isolation`: the company install (company sign-in and per-user isolation), two colleagues linked to their own Unix accounts and the wall between them checked, then an upgrade to a release whose root helper differs, the root step again and a rollback; 25 minutes at most. |
+| `fresh-install-isolation-later` | `unit` | `run.sh --isolation-later`: an install with company sign-in and without isolation, then per-user isolation added to it later (the installer with `--isolation`, the root step, the isolation switch) and a colleague's terminal under their own Unix account; 15 minutes at most. |
 
 ### Deploy Main
 
@@ -193,7 +194,7 @@ of the new version tag and change both.
 - `dev`: no approval needed (`DEV_REVIEW_COUNT`, default 0)
 - `main`: one approval (`MAIN_REVIEW_COUNT`, default 1)
 
-None of the five `fresh-install` jobs is a required check.
+None of the six `fresh-install` jobs is a required check.
 
 ## Deployment Script Behavior
 
