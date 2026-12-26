@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- Terminals: a new terminal no longer starts with "syntax error near unexpected token" when the person's shell has an alias named `codex` or `claude`. The rest of DeckTerm's shell integration was skipped there, so such a terminal did not tell when a command starts and ends, nor which Claude conversation it runs. The alias itself stays as the person set it.
+
 ## [1.0.0-rc.21] - 2026-12-26
 
 ### Added
