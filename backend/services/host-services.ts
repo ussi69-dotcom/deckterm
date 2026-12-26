@@ -1072,7 +1072,12 @@ export function createHostServices({
     const asked = askedNow(atMs);
     const reply = put("service-actions", { v: HELPER_VERSION, verb: "preview", name }, HELPER_LIMIT_MS, (exchange) => {
       looking.delete(name);
-      return takeLook(exchange, person.id, asked);
+      const taken = takeLook(exchange, person.id, asked);
+      // The host refused it or gave no answer that counts: a refused look too.
+      if ("reason" in taken.body) {
+        recordRefusal("host.service.preview", name, person.auditActorId ?? person.id, taken.body.reason, {});
+      }
+      return taken;
     });
     looking.set(name, { personId: person.id, reply });
     return reply;

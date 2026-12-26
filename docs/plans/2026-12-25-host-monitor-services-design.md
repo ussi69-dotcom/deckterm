@@ -611,7 +611,7 @@ Resource type `host-service`, resource id the service's name. The rule is that o
 | Action | When | Decision, reason | Data |
 |---|---|---|---|
 | `host.service.read` | a refused read | deny, as the access says | none |
-| `host.service.preview` | a refused preview; also an action without a valid verb by a person who may not act | deny, the reason | none |
+| `host.service.preview` | a refused preview, by DeckTerm or by the helper, and one without a usable answer; also an action without a valid verb by a person who may not act | deny, the reason | none |
 | `host.service.start`, `.stop`, `.restart` | refused by DeckTerm | deny, the reason | the verb |
 | the same | before it is sent | allow, `change` | preview id, revision, cards, each ground's id with met or not, `example` |
 | the same | it ended well | allow, `change_done` | preview id |

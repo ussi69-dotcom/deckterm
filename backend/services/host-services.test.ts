@@ -691,6 +691,25 @@ describe("a preview", () => {
     expect(status).toBe(503);
     expect(body).toMatchObject({ reason: "helper-error", code: "busy" });
   });
+
+  test("a look that the helper refused or did not answer has one row, also when it was pressed twice", async () => {
+    const b = bench();
+    await b.step();
+    b.helper.on.preview = () => NO_ANSWER;
+    await Promise.all([b.services.preview(NAME, ONE), b.services.preview(NAME, ONE)]);
+    expect(b.reasons()).toEqual(["no-answer"]);
+    b.helper.on.preview = () => errorLine("busy");
+    await b.services.preview(NAME, ONE);
+    expect(b.reasons()).toEqual(["no-answer", "helper-error"]);
+    expect(b.audit.rows[0]).toMatchObject({
+      actorUserId: ONE.id,
+      action: "host.service.preview",
+      name: NAME,
+      decision: "deny",
+      reason: "helper-error",
+      data: {},
+    });
+  });
 });
 
 describe("no action without a preview", () => {
