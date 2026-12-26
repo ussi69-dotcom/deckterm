@@ -230,6 +230,23 @@ describe("what the Monitor reads", () => {
       ]);
     });
 
+    test("the slot file has a row beside the run records, and none with a server that does not tell it", () => {
+      const own = answer();
+      const withSlot = (overrides = {}, others = {}) => ({ ...own, ...others, reads: [...own.reads, read("slot", { everyMs: 15_000, limitMs: 2000, ...overrides })] });
+      const files = (told) => sectionOf(readsDetail(told), "files").rows;
+      expect(files(own).map(({ key }) => key)).not.toContain("slot");
+      expect(files(withSlot()).slice(0, 4).map(({ key }) => key)).toEqual(["processes", "records", "slot", "server"]);
+      const [, , row] = files(withSlot());
+      expect([row.what, row.often, row.state]).toEqual(["The slot file: who has reserved the cards", "every 15 s · at most 2 s", "Reading"]);
+      expect(files(withSlot({ state: "off" }))[2]).toMatchObject({ often: "not read", state: "Off by the deployment" });
+      // A pause by the host ends it too, and says so.
+      const byHost = { quietState: "on", paused: pausedAs({ file: "present", fileSinceMs: ms(10, 0) }) };
+      const heldLine = (state) => readsDetail(withSlot({ state, pausedBy: ["file"] }, byHost)).lines[1];
+      expect(heldLine("paused")).toEndWith("; temperatures, software arrays, memory errors and pressure; who has reserved the cards.");
+      expect(heldLine("off")).toEndWith("; temperatures, software arrays, memory errors and pressure.");
+      expect(openText(["slot"])).toBe("who has reserved the cards");
+    });
+
     test("each row has a text for every column", () => {
       expect(READ_COLUMNS.map(([, header]) => header)).toEqual(["What", "How often", "State", "Last", "Times", "Failed", "Time taken"]);
       const rows = readsDetail(answer()).sections.flatMap((section) => section.rows);
@@ -1066,6 +1083,19 @@ describe("what the Monitor read during one run", () => {
     expect(unknown.text).toBe("not known");
   });
 
+  test("the slot file is one of the server's own files where it was counted, and a fact where the server tells it", () => {
+    const own = window();
+    const withSlot = (counts) => ({ ...own, reads: [...own.reads, { kind: "slot", of: "files", times: 160, failures: 0, totalMs: 160, longestMs: 2, files: null, ...counts }] });
+    const factOf = (answer) => factsOf(told(run(), { answer }).section).find(({ id }) => id === "slot");
+    expect(sentence(withSlot())).toContain(", run records 40 times, and the server's own files 1,400 times. None failed.");
+    expect(sentence(withSlot({ failures: 3 }))).toContain(" times. 3 failed. ");
+    expect(factOf(withSlot())).toMatchObject({ label: "The slot file: who has reserved the cards", text: "160 times · 4 a minute" });
+    // From a time before the server read it, the others are told as they were.
+    const before = withSlot({ times: null, failures: null, totalMs: null, longestMs: null });
+    expect(sentence(before)).toBe(sentence(own));
+    expect([factOf(before).text, factOf(own)]).toEqual(["not known", undefined]);
+  });
+
   describe("where the host's helper was asked for its services", () => {
     const asking = (services, actions) => {
       const own = window();
@@ -1469,7 +1499,7 @@ describe("both sides together", () => {
       ]);
       expect(place.sections.map(({ id }) => id)).toEqual(["driver", "engines", "files", "deckterm", "pauses", "not-counted"]);
       expect(rowsOf(place).map(({ key, times }) => [key, times.split(" ")[0]])).toEqual(
-        ["cards", "card-list", "engines", "processes", "records", "server", "flows", "volumes", "groups", "health", "pause-file", ...OTHERS].map((kind) => [
+        ["cards", "card-list", "engines", "processes", "records", "slot", "server", "flows", "volumes", "groups", "health", "pause-file", ...OTHERS].map((kind) => [
           kind, String(now.reads.find((read) => read.kind === kind).times),
         ]),
       );
@@ -1491,7 +1521,7 @@ describe("both sides together", () => {
       // The end is in the answer, so nothing is asked for again.
       expect([before.ask, before.section.empty, notesOf(before.section).length]).toEqual([null, "", 1]);
       expect(notesOf(before.section)[0]).toMatch(
-        /^Between 3 Feb 10:01 and 10:04 \(UTC.*\), the 3 whole minutes of this run, the Monitor read: the cards 36 times, short questions to the cards' driver 12 times, processes \d+ times?( \(\d+ files?\))?, engines \d+ times?, run records 3 times, and the server's own files 93 times\. None failed\. Other parts of DeckTerm meanwhile: the toolbar's figures 0 times, .*, and git for the list of terminals 0 times\. None of these failed\. The Monitor was not paused\.$/,
+        /^Between 3 Feb 10:01 and 10:04 \(UTC.*\), the 3 whole minutes of this run, the Monitor read: the cards 36 times, short questions to the cards' driver 12 times, processes \d+ times?( \(\d+ files?\))?, engines \d+ times?, run records 3 times, and the server's own files 105 times\. None failed\. Other parts of DeckTerm meanwhile: the toolbar's figures 0 times, .*, and git for the list of terminals 0 times\. None of these failed\. The Monitor was not paused\.$/,
       );
 
       await monitor.setQuiet(true);

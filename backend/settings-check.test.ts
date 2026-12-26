@@ -262,6 +262,35 @@ describe("the host monitor's settings", () => {
     }
   });
 
+  test("DECKTERM_HOST_MONITOR_SLOT_FILE is the absolute path of one file or nothing, and no refusal shows the value", () => {
+    const name = "DECKTERM_HOST_MONITOR_SLOT_FILE";
+    for (const [value, path] of [
+      [undefined, null],
+      ["", null],
+      ["  ", null],
+      ["/run/example/slot", "/run/example/slot"],
+      [" /run/example/slot ", "/run/example/slot"],
+    ] as const) {
+      expect([value, checkSettings({ [name]: value })]).toEqual([value, []]);
+      expect([value, readFileSetting({ [name]: value }, name)]).toEqual([value, path]);
+    }
+    for (const value of ["slot", "./slot", "~/slot", "off", "/", "//run/slot", "/run//slot", "/run/slot/", "/run/../slot"]) {
+      // Word for word, so the value stands in neither text.
+      expect([value, checkSettings({ [name]: value })]).toEqual([
+        value,
+        [
+          {
+            level: "error",
+            key: name,
+            problem: "DECKTERM_HOST_MONITOR_SLOT_FILE is (value not shown), which is not the absolute path of one file.",
+            fix: 'Write the absolute path of one file, which begins with "/" and has no "." or ".." in it, or remove the line to have no slot file.',
+          },
+        ],
+      ]);
+      expect([value, readFileSetting({ [name]: value }, name)]).toEqual([value, null]);
+    }
+  });
+
   test("DECKTERM_HOST_SERVICES takes off, example, preview or act, is off by default and never follows the monitor", () => {
     const name = "DECKTERM_HOST_SERVICES";
     const setting = SETTINGS.find((s) => s.name === name)!;

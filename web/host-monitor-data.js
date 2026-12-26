@@ -3214,6 +3214,7 @@
     runKey,
     runRows,
     runTimes,
+    runningText,
     sensorRows,
     shareOfRange,
     stateLine,

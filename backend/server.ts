@@ -23956,6 +23956,7 @@ async function startOwnedWebServer(
     "DECKTERM_HOST_MONITOR",
   ) as HostMonitorMode;
   const hostPauseFile = readFileSetting(process.env, "DECKTERM_HOST_MONITOR_QUIET_FILE");
+  const hostSlotFile = readFileSetting(process.env, "DECKTERM_HOST_MONITOR_SLOT_FILE");
   startHostPause(DECKTERM_STATE_DIR, hostMonitorMode, hostPauseFile);
 
   const server = Bun.serve<WsData>({
@@ -24843,6 +24844,7 @@ async function startOwnedWebServer(
     ) as HostMonitorHealth,
     runRecords: readFolderSetting(process.env, "DECKTERM_HOST_MONITOR_RUN_RECORDS"),
     pauseFile: hostPauseFile,
+    slotFile: hostSlotFile,
     hold: hostHold,
     // Its rows are in the foundation state, which is open since the sessions were reconciled.
     services: hostServicesPart(

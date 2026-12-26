@@ -7063,10 +7063,11 @@ body.touch-input-mode .xterm .composition-view.active {
 /* ===== end HOST MONITOR events ===== */
 
 /* ===== HOST MONITOR: the first tab (web/host-monitor-view.js) =====
-   Four sections of compact rows on one screen, each row a button to the tab that has
-   more: the cards over the whole width, the runs and what needs a look beside each
-   other, the server in one line. Below 900 px all of them below each other, and below
-   720 px a card's figures in two columns under its name. */
+   Who has reserved the cards, where the server tells it (the same part stands on
+   Measuring), and four sections of compact rows on one screen, each row a button to the
+   tab that has more: the cards over the whole width, the runs and what needs a look
+   beside each other, the server in one line. Below 900 px all of them below each other,
+   and below 720 px a card's figures in two columns under its name. */
 .host-monitor-tabpanel[data-tab="overview"]:not([hidden]) {
   display: grid;
   flex: 0 0 auto;
@@ -7074,6 +7075,7 @@ body.touch-input-mode .xterm .composition-view.active {
   align-items: start;
 }
 
+.host-monitor-reserved,
 .host-monitor-overview-cards,
 .host-monitor-overview-running,
 .host-monitor-overview-look,
@@ -7085,6 +7087,7 @@ body.touch-input-mode .xterm .composition-view.active {
   border-radius: var(--radius-md);
 }
 
+.host-monitor-reserved,
 .host-monitor-overview-cards,
 .host-monitor-overview-server,
 .host-monitor-tabpanel[data-tab="overview"] > .host-monitor-empty {
@@ -7096,11 +7099,44 @@ body.touch-input-mode .xterm .composition-view.active {
   grid-column: 1 / -1;
 }
 
+.host-monitor-reserved-title,
 .host-monitor-overview-title {
   margin: 0;
   padding: 0 var(--space-3) var(--space-1);
   font-size: var(--type-small-size);
   font-weight: var(--weight-strong);
+}
+
+/* The words of the slot file, side by side as far as there is room; one can be long. */
+.host-monitor-reserved {
+  flex: 0 0 auto;
+}
+
+.host-monitor-reserved-line,
+.host-monitor-reserved-outside {
+  margin: 0;
+  padding: 5px var(--space-3);
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-reserved-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+}
+
+.host-monitor-reserved-line > span {
+  min-width: 0;
+}
+
+.host-monitor-reserved-job {
+  color: var(--text);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-reserved-outside {
+  padding-top: 0;
 }
 
 .host-monitor-overview-none {
@@ -7247,6 +7283,10 @@ body.touch-input-mode .xterm .composition-view.active {
 @container host-monitor (max-width: 719px) {
   :is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all) {
     min-height: 44px;
+    font-size: var(--type-small-size);
+  }
+
+  :is(.host-monitor-reserved-line, .host-monitor-reserved-outside) {
     font-size: var(--type-small-size);
   }
 

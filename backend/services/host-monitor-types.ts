@@ -862,7 +862,8 @@ export type HostQuietResult = {
  * What the monitor reads (design: docs/plans/2026-12-24-host-monitor-reads-design.md):
  *   cards: their figures, by one program that keeps running; card-list: who holds memory on
  *   them; processes: the facts about such a process; engines: the engines' own pages;
- *   records: what a harness wrote about its runs; server: processor time, memory and load;
+ *   records: what a harness wrote about its runs; slot: the file that says who has reserved the
+ *   cards; server: processor time, memory and load;
  *   flows: what goes to the disks and over the network; volumes: how full the filesystems
  *   are; groups: who uses the server; health: what the system reports about the machine;
  *   pause-file: whether the file is there that pauses the reading; services: what the host's
@@ -882,6 +883,7 @@ export type HostReadKind =
   | "processes"
   | "engines"
   | "records"
+  | "slot"
   | "server"
   | "flows"
   | "volumes"
@@ -998,7 +1000,7 @@ export type HostReads = {
    * It looks with no page open too.
    */
   operatorAlerts: boolean;
-  /** In the order of HostReadKind: all nineteen, or seventeen where the part "services" is off. */
+  /** In the order of HostReadKind: all twenty, or eighteen where the part "services" is off. */
   reads: HostRead[];
   /** The program that reads the cards; pid and startedAtMs are null while there is none, pid also when its number is not known. Null without cards and with example cards. */
   cardReader: { pid: number | null; startedAtMs: number | null; intervalMs: number; starts: number } | null;
@@ -1024,7 +1026,7 @@ export type HostReadsWindow = {
    */
   sampledS: number;
   /**
-   * In the order of HostReadKind: all nineteen. Where the part "services" is off its two are told
+   * In the order of HostReadKind: all twenty. Where the part "services" is off its two are told
    * only when some of them were counted then.
    */
   reads: Array<{

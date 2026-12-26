@@ -55,6 +55,7 @@ import {
   createPauseFileLook,
   type HostReaderState,
 } from "./host-monitor-pause";
+import { createSlotFileRead, type HostSlotSeen } from "./host-monitor-slot";
 import {
   HOST_PAUSE_GOES_ON,
   HOST_READ_KINDS,
@@ -77,6 +78,7 @@ import {
   syntheticHolders,
   syntheticHost,
   syntheticRunRecord,
+  syntheticSlot,
   syntheticVolumes,
 } from "./host-monitor-synthetic";
 import { createHostServices, type HostServicesAudit, type HostServicesPause } from "./host-services";
@@ -4629,6 +4631,7 @@ describe("what the monitor reads", () => {
       processes: "not-there",
       engines: "off",
       records: "off",
+      slot: "off",
       server: "reading",
       flows: "reading",
       volumes: "reading",
@@ -4669,18 +4672,18 @@ describe("what the monitor reads", () => {
 
   test("the paces and the limits follow the interval as the reads do", async () => {
     for (const [intervalMs, every] of [
-      [5_000, [5_000, 15_000, null, 15_000, 60_000, 5_000, 5_000, 60_000, 15_000, 30_000, 5_000]],
-      [60_000, [60_000, 60_000, null, 60_000, 60_000, 60_000, 60_000, 60_000, 180_000, 60_000, 5_000]],
+      [5_000, [5_000, 15_000, null, 15_000, 60_000, 15_000, 5_000, 5_000, 60_000, 15_000, 30_000, 5_000]],
+      [60_000, [60_000, 60_000, null, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000, 180_000, 60_000, 5_000]],
     ] as const) {
       const h = counting(() => ({ intervalMs, stateDir: join(stateDir, String(intervalMs)) }));
       const { reads } = h.monitor.reads();
       // The interval says nothing about the reads of the rest of DeckTerm.
       expect(reads.map(({ everyMs }) => everyMs)).toEqual([...every, null, null, 60_000, null, null, null]);
       expect(reads.map(({ limitMs }) => limitMs)).toEqual([
-        ...[null, 5_000, 5_000, 2_000, 2_000, null, null, 2_000, 2_000, 2_000, 2_000],
+        ...[null, 5_000, 5_000, 2_000, 2_000, 2_000, null, null, 2_000, 2_000, 2_000, 2_000],
         ...[null, null, 2_000, 5_000, 2_000, 3_000],
       ]);
-      expect(reads.map(({ of }) => of)).toEqual(["driver", "driver", "files", "engine", ...Array(7).fill("files"), ...Array(6).fill("deckterm")]);
+      expect(reads.map(({ of }) => of)).toEqual(["driver", "driver", "files", "engine", ...Array(8).fill("files"), ...Array(6).fill("deckterm")]);
     }
   });
 
@@ -4702,13 +4705,13 @@ describe("what the monitor reads", () => {
       deckTermParts: () => ({ tmux: true, operators: true, operatorAlerts: true }),
     }));
     await h.monitor.start();
-    const reading = Object.fromEntries(WITHOUT_SERVICES.map((kind) => [kind, "reading"]));
-    expect(statesOf(h)).toEqual({ ...reading, "pause-file": "off" });
+    const reading = { ...Object.fromEntries(WITHOUT_SERVICES.map((kind) => [kind, "reading"])), slot: "off", "pause-file": "off" };
+    expect(statesOf(h)).toEqual(reading);
     expect(h.monitor.reads().cardReader).toEqual({ pid: null, startedAtMs: null, intervalMs: INTERVAL, starts: 0 });
     h.clock.advance(INTERVAL);
     await h.monitor.setQuiet(true);
     const paused = { cards: "paused", "card-list": "paused", processes: "paused", engines: "paused", records: "paused" };
-    expect(statesOf(h)).toEqual({ ...reading, ...paused, "pause-file": "off" });
+    expect(statesOf(h)).toEqual({ ...reading, ...paused });
     for (const { kind, state, pausedBy } of h.monitor.reads().reads) {
       expect([kind, pausedBy]).toEqual([kind, state === "paused" ? ["switch"] : []]);
     }
@@ -4718,7 +4721,7 @@ describe("what the monitor reads", () => {
     expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: T0 + INTERVAL });
     expect(h.summary().paused).toEqual(told);
     await h.monitor.setQuiet(false);
-    expect(statesOf(h)).toEqual({ ...reading, "pause-file": "off" });
+    expect(statesOf(h)).toEqual(reading);
     expect(h.summary().paused).toEqual({ ...pausedBySwitch(null), switchEndedMs: T0 + INTERVAL });
     await h.monitor.stop();
   });
@@ -4934,7 +4937,7 @@ describe("what the monitor reads", () => {
       for (const kind of ["cards", "card-list", "processes", "engines", "records"]) {
         expect([kind, by(inside)[kind]]).toMatchObject([kind, { times: 0, failures: 0 }]);
       }
-      expect(by(inside)).toMatchObject({ processes: { files: 0 }, server: { times: 96 }, flows: { times: 96 }, volumes: { times: 8 } });
+      expect(by(inside)).toMatchObject({ processes: { files: 0 }, slot: { times: 32 }, server: { times: 96 }, flows: { times: 96 }, volumes: { times: 8 } });
 
       await h.monitor.stop();
       h.clock.advance(10 * MINUTE);
@@ -5009,7 +5012,7 @@ describe("what the monitor reads", () => {
       await h.monitor.stop();
     });
 
-    test("a time in which an older version did not count the rest of DeckTerm: its six are not known, the eleven are", async () => {
+    test("a time in which an older version did not count the rest of DeckTerm: its six are not known, the twelve are", async () => {
       let isOlder = true;
       const h = counting(() => ({
         createStore: (opts) => {
@@ -5556,6 +5559,7 @@ describe("what the monitor reads", () => {
         processes,
         engines: calls.pages,
         records: calls.passes,
+        slot: 0,
         server: calls.server,
         flows: calls.flows,
         volumes: calls.volumes,
@@ -5606,6 +5610,7 @@ describe("what the monitor reads", () => {
         // The one engine that is read serves for eleven of twenty minutes.
         engines: 3 * 44,
         records: 61,
+        slot: 241,
         server: 721,
         flows: 721,
         volumes: 61,
@@ -6240,6 +6245,42 @@ describe("the pause from the host", () => {
         await h.monitor.stop();
       }
     }
+  });
+
+  test("who has reserved the cards is not known from the look that sees the file, whatever comes back later, and is read anew after it", async () => {
+    const asked: number[] = [];
+    let until: Promise<void> = Promise.resolve();
+    const h = await started({
+      over: ({ ledger }) => ({
+        slotFile: "/run/example/slot",
+        createSlotRead: () => async (atMs): Promise<HostSlotSeen> => {
+          asked.push(atMs - T0);
+          const read = ledger.begin("slot");
+          await until;
+          read.end("whole");
+          return { slot: { taken: false, readAtMs: atMs }, code: null };
+        },
+      }),
+    });
+    const gate = Promise.withResolvers<void>();
+    until = gate.promise;
+    await h.pass(15_000);
+    expect([asked, h.summary().slot]).toEqual([[0, 15_000], { taken: false, readAtMs: T0 }]);
+    h.file.now = "there";
+    await h.pass(INTERVAL);
+    expect(h.summary()).toMatchObject({ slot: null, quietState: "stopping", paused: { stillOpen: ["slot"], cardsStopped: true } });
+    expect(h.one("slot")).toMatchObject({ state: "paused", pausedBy: ["file"], open: 1 });
+    gate.resolve();
+    await turn();
+    expect(h.summary()).toMatchObject({ slot: null, quietState: "on" });
+    await h.pass(MINUTE);
+    h.file.now = "gone";
+    await h.pass(INTERVAL);
+    expect([asked.length, h.summary().quiet, h.summary().slot]).toEqual([2, false, null]);
+    await h.pass(INTERVAL);
+    expect([asked, h.summary().slot]).toEqual([[0, 15_000, 90_000], { taken: false, readAtMs: T0 + 90_000 }]);
+    expect(h.failures).toEqual([]);
+    await h.monitor.stop();
   });
 
   describe("the end of a pause", () => {
@@ -7430,6 +7471,191 @@ test("a request for the counts has no times at all, or both of a span of up to 3
   ] as const) {
     expect([fromS, toS, parseHostReadsQuery(fromS, toS)]).toEqual([fromS, toS, { ok: false, error: "invalid_span" }]);
   }
+});
+
+describe("who has reserved the cards", () => {
+  const MINUTE = 60_000;
+  const PATH = "/run/example/slot";
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const free = (atMs: number): HostSlotSeen => ({ slot: { taken: false, readAtMs: atMs }, code: null });
+  const never = () => {
+    throw new Error("not to be read");
+  };
+  /** The read as a stand-in: when it was asked, after T0, and for which path. */
+  function standIn(answer: (atMs: number) => HostSlotSeen | Promise<HostSlotSeen> = free) {
+    const calls = { paths: [] as string[], askedAt: [] as number[] };
+    const createSlotRead: typeof createSlotFileRead = ({ path }) => {
+      calls.paths.push(path);
+      return async (atMs) => {
+        calls.askedAt.push(atMs - T0);
+        return answer(atMs);
+      };
+    };
+    return { calls, createSlotRead };
+  }
+  async function pass(h: ReturnType<typeof setup>, ms: number, step = INTERVAL) {
+    for (let left = ms; left > 0; left -= step) {
+      h.clock.advance(Math.min(left, step));
+      await turn();
+    }
+  }
+  const kindOf = (h: ReturnType<typeof setup>) => h.monitor.reads().reads.find(({ kind }) => kind === "slot")!;
+
+  test("without a file nothing is read, the answer has no such field and the kind is off", async () => {
+    const h = setup({ createSlotRead: never });
+    await h.monitor.start();
+    await pass(h, MINUTE);
+    expect(h.summary()).not.toHaveProperty("slot");
+    expect(kindOf(h)).toMatchObject({ state: "off", times: 0, lastAtMs: null });
+    await h.monitor.stop();
+    // Neither is anything made for a monitor that is off.
+    const off = setup({ mode: "off", slotFile: PATH, createSlotRead: never });
+    expect(off.monitor.summary({ mayQuiet: true })).toEqual({ enabled: false });
+  });
+
+  test("with the sampler, every 15 seconds and with every sample at most", async () => {
+    for (const [intervalMs, everyMs] of [[1_000, 15_000], [4_000, 16_000], [5_000, 15_000], [7_000, 21_000], [60_000, 60_000]] as const) {
+      const reader = standIn();
+      const h = setup({ intervalMs, stateDir: join(stateDir, String(intervalMs)), slotFile: PATH, createSlotRead: reader.createSlotRead });
+      await h.monitor.start();
+      await pass(h, 3 * everyMs, intervalMs);
+      expect([intervalMs, reader.calls]).toEqual([intervalMs, { paths: [PATH], askedAt: [0, everyMs, 2 * everyMs, 3 * everyMs] }]);
+      expect(kindOf(h)).toMatchObject({ of: "files", state: "reading", everyMs, limitMs: 2_000 });
+      await h.monitor.stop();
+      expect(h.clock.timers.size).toBe(0);
+    }
+  });
+
+  test("told as soon as it was read, until it is older than three intervals; not from the future", async () => {
+    let answers = true;
+    let backMs = 0;
+    const reader = standIn((atMs) => (answers ? free(atMs) : new Promise<HostSlotSeen>(() => {})));
+    const h: ReturnType<typeof setup> = setup({
+      slotFile: PATH,
+      createSlotRead: reader.createSlotRead,
+      now: () => h.clock.deps.now() - backMs,
+    });
+    const starting = h.monitor.start();
+    expect(h.summary().slot).toBeNull();
+    await starting;
+    await turn();
+    expect(h.summary().slot).toEqual({ taken: false, readAtMs: T0 });
+    backMs = 1;
+    expect(h.summary().slot).toBeNull();
+    backMs = 0;
+    answers = false;
+    await pass(h, 45_000);
+    expect(h.summary().slot).toEqual({ taken: false, readAtMs: T0 });
+    h.clock.advance(1);
+    expect(h.summary().slot).toBeNull();
+    await h.monitor.stop();
+  });
+
+  test("a read without a clear answer takes away what was known, and the log has its code once for each change", async () => {
+    const unknown = (code: string | null): HostSlotSeen => ({ slot: null, code });
+    const answers = [free(T0), unknown("EACCES"), unknown("EACCES"), unknown("EIO"), free(T0 + 60_000), unknown("EIO"), unknown(null)];
+    const reader = standIn(() => answers.shift()!);
+    const h = setup({ slotFile: PATH, createSlotRead: reader.createSlotRead });
+    await h.monitor.start();
+    await turn();
+    const told = [h.summary().slot];
+    while (answers.length > 0) {
+      await pass(h, 15_000);
+      told.push(h.summary().slot);
+    }
+    expect(told.map((slot) => slot?.readAtMs ?? null)).toEqual([T0, null, null, null, T0 + 60_000, null, null]);
+    expect(h.failures).toEqual([
+      "host-monitor: the slot file could not be read (EACCES)",
+      "host-monitor: the slot file could not be read (EIO)",
+      "host-monitor: the slot file could not be read (EIO)",
+      "host-monitor: the slot file could not be read",
+    ]);
+    await h.monitor.stop();
+  });
+
+  test("the quiet switch does not end it", async () => {
+    const reader = standIn();
+    const h = setup({ gpuProvider: fakeProvider().provider, slotFile: PATH, createSlotRead: reader.createSlotRead });
+    await h.monitor.start();
+    await h.monitor.setQuiet(true);
+    await pass(h, 30_000);
+    expect(reader.calls.askedAt).toEqual([0, 15_000, 30_000]);
+    expect(h.summary()).toMatchObject({ quietState: "on", slot: { taken: false, readAtMs: T0 + 30_000 } });
+    expect(kindOf(h)).toMatchObject({ state: "reading", pausedBy: [] });
+    await h.monitor.stop();
+  });
+
+  test("what comes back after a stop is not told, also when it runs again, and the next start uses the same read", async () => {
+    const late = Promise.withResolvers<HostSlotSeen>();
+    let isFirst = true;
+    const reader = standIn((atMs) => {
+      if (!isFirst) return free(atMs);
+      isFirst = false;
+      return late.promise;
+    });
+    const h = setup({ slotFile: PATH, createSlotRead: reader.createSlotRead });
+    await h.monitor.start();
+    await h.monitor.stop();
+    h.clock.advance(1_000);
+    await h.monitor.start();
+    await turn();
+    late.resolve({ slot: null, code: "EIO" });
+    await turn();
+    expect(h.summary().slot).toEqual({ taken: false, readAtMs: T0 + 1_000 });
+    await h.monitor.stop();
+    expect(h.summary().slot).toBeNull();
+    expect([reader.calls.paths, h.failures]).toEqual([[PATH], []]);
+  });
+
+  test("a real file from its first line to the answer; its path is in no answer and not in the log", async () => {
+    const folder = join(stateDir, "slot-folder");
+    const path = join(folder, "slot");
+    mkdirSync(folder);
+    writeFileSync(path, "who: lab\njob: Batch sizes\nuntil: 2030-01-31T18:00:00Z\ncards: 1 0\nnote: not told\n");
+    const h = setup({ slotFile: path });
+    /** Until the read that has begun came back. */
+    const settled = async () => {
+      for (let i = 0; i < 1_000 && kindOf(h).open > 0; i++) await Bun.sleep(1);
+      await turn();
+    };
+    await h.monitor.start();
+    await settled();
+    const reserved = h.summary();
+    expect(reserved.slot).toEqual({
+      taken: true,
+      who: "lab",
+      job: "Batch sizes",
+      sinceMs: null,
+      untilMs: Date.UTC(2030, 0, 31, 18),
+      cards: [0, 1],
+      readAtMs: T0,
+    });
+    rmSync(path);
+    h.clock.advance(15_000);
+    await settled();
+    expect(h.summary().slot).toEqual({ taken: false, readAtMs: T0 + 15_000 });
+    rmSync(folder, { recursive: true });
+    h.clock.advance(15_000);
+    await settled();
+    const unknown = h.summary();
+    expect(unknown.slot).toBeNull();
+    expect(kindOf(h)).toMatchObject({ state: "failing", times: 3, failures: 1, failingSinceMs: T0 + 30_000 });
+    expect(h.failures).toEqual(["host-monitor: the slot file could not be read (ENOENT)"]);
+    const told = JSON.stringify([reserved, unknown, h.monitor.reads(), h.failures]);
+    expect([told.includes("slot-folder"), told.includes("not told")]).toEqual([false, false]);
+    await h.monitor.stop();
+  });
+
+  test("the example has a reservation of its own, whatever the setting says, and no file is read for it", async () => {
+    for (const slotFile of [null, PATH]) {
+      const h = setup({ mode: "synthetic", gpuProvider: undefined, stateDir: join(stateDir, String(slotFile !== null)), slotFile, createSlotRead: never });
+      await h.monitor.start();
+      h.clock.advance(10 * MINUTE);
+      expect(h.summary().slot).toEqual(syntheticSlot(T0 + 10 * MINUTE));
+      expect(kindOf(h)).toMatchObject({ state: "reading", times: 41, failures: 0 });
+      await h.monitor.stop();
+    }
+  });
 });
 
 describe("when something fails", () => {
