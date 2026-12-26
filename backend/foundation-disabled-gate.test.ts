@@ -379,11 +379,64 @@ test("an enabled person, a login without a person, two claims on one login and a
   expect(await ask("", "/api/terminals", { headers: service })).toEqual({ status: 401, body: "Unauthorized" });
   // The health address asks nobody who they are, whatever the method.
   expect(await ask("off-sub", "/api/health", { method: "POST", body: "{}" })).toEqual({ status: 404, body: "404 Not Found" });
-  // A test-run cookie that does not parse.
-  const cookie = { cookie: "deckterm_e2e_run=invalid" };
-  expect(await reasonOf("on-sub", "/api/stats", { headers: cookie })).toEqual([200, null]);
-  expect(await ask("on-sub", "/api/terminals", { headers: cookie })).toEqual({ status: 403, body: "Forbidden" });
+  expect(await ask("", "/api/host/summary", { headers: service })).toEqual({ status: 200, body: { enabled: false } });
   expect(rowsSince(before).filter((row) => row.action === "account.refused")).toEqual([]);
+});
+
+// A test-run cookie counts only in the exact development harness. Anywhere else the request is refused,
+// whoever sends it: one that does not parse, and one that would be right there.
+const TEST_RUN_COOKIES = {
+  e2e_run_cookie_invalid: "deckterm_e2e_run=invalid",
+  e2e_run_context_invalid: "deckterm_e2e_run=0123456789abcdef0123456789abcdef",
+};
+const FORBIDDEN = { status: 403, body: "Forbidden" };
+
+test("with a test-run cookie that is not accepted no registered route answers but the health answer, whoever asks", async () => {
+  const answered = new Set<string>();
+  for (const cookie of Object.values(TEST_RUN_COOKIES)) {
+    for (const login of ["on-sub", "off-sub"]) {
+      for (const { key, method, path } of registeredRoutes(app)) {
+        const { status } = await ask(login, path, { method, headers: { cookie }, ...bodyFor(method) });
+        if (status < 400) answered.add(key);
+      }
+    }
+  }
+  expect([...answered]).toEqual(["GET /api/health"]);
+});
+
+test("the routes that tell everybody the same refuse such a cookie like the others do, with no audit row, and answer without it", async () => {
+  const before = lastRow();
+  for (const cookie of Object.values(TEST_RUN_COOKIES)) {
+    for (const login of ["on-sub", "off-sub"]) {
+      for (const path of ["/api/stats", "/api/harnesses", "/api/host/summary", "/api/terminals"]) {
+        expect([login, path, await ask(login, path, { headers: { cookie } })]).toEqual([login, path, FORBIDDEN]);
+      }
+    }
+  }
+  // Also while the host monitor is on.
+  served.setHostMonitorForTests({ mode: "synthetic" } as never);
+  try {
+    const headers = { cookie: TEST_RUN_COOKIES.e2e_run_cookie_invalid };
+    expect(await ask("on-sub", "/api/host/summary", { headers })).toEqual(FORBIDDEN);
+  } finally {
+    served.setHostMonitorForTests(null);
+  }
+  expect(rowsSince(before)).toEqual([]);
+  for (const path of ["/api/stats", "/api/harnesses", "/api/host/summary"]) {
+    expect([path, (await ask("on-sub", path)).status]).toEqual([path, 200]);
+  }
+});
+
+test("the routes with a refusal of their own for such a cookie keep it, with its row; an address without a route stays 404", async () => {
+  for (const [reason, cookie] of Object.entries(TEST_RUN_COOKIES)) {
+    const before = lastRow();
+    for (const login of ["on-sub", "off-sub"]) {
+      expect(await ask(login, "/api/users", { headers: { cookie } })).toEqual({ status: 403, body: { error: "Forbidden", reason } });
+      expect((await ask(login, "/api/nothing-here", { headers: { cookie } })).status).toBe(404);
+    }
+    const row = { actor: null, action: "users.list", decision: "deny", reason: "unauthenticated" };
+    expect(rowsSince(before)).toMatchObject([row, row]);
+  }
 });
 
 test("with the development bypass nobody is refused here", async () => {

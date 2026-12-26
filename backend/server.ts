@@ -9477,6 +9477,21 @@ async function findRequestPerson(
   }
 }
 
+/**
+ * For a route that can answer without asking who somebody is: a test-run
+ * cookie that is not accepted is refused there too, with the error and the
+ * answer of the other routes (app.onError: 403). A request without an identity
+ * goes on.
+ */
+function refuseInvalidTestRun(c: Parameters<typeof getCurrentActor>[0]): void {
+  try {
+    getCurrentActor(c);
+  } catch (error) {
+    if (error instanceof UnauthorizedRequestError && error.status === 401) return;
+    throw error;
+  }
+}
+
 async function requirePushNotificationUser(c: {
   get: (key: string) => CloudflareAccessPayload | undefined;
   req?: {
@@ -15963,7 +15978,10 @@ export function createWebApp(
   }
 
   // Server stats endpoint (CPU, RAM, Disk)
-  app.get("/api/stats", async (c) => c.json(await readToolbarStats()));
+  app.get("/api/stats", async (c) => {
+    refuseInvalidTestRun(c);
+    return c.json(await readToolbarStats());
+  });
 
   // The host monitor (docs/plans/2026-12-22-host-monitor-design.md). No route
   // here ever causes a query of the cards: they answer from what the one
@@ -15976,6 +15994,7 @@ export function createWebApp(
   // exists the route answers 503 instead: whoever is setting DeckTerm up is
   // asked about again by the next poll.
   app.get("/api/host/summary", async (c) => {
+    refuseInvalidTestRun(c);
     const monitor = activeHostMonitor;
     if (!monitor || monitor.mode === "off") return c.json({ enabled: false });
     const access = await hostMonitorAccess(c);

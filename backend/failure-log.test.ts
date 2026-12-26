@@ -74,6 +74,7 @@ const FAILURE_MESSAGES: ReadonlyArray<[tag: string, text: string]> = [
   ["reaper", "could not end ${id} (${detail})"],
   ["tmux", "pipe pump failed"],
   ["operators", "blocked alert check failed"],
+  ["account", "the row of a refused request could not be written"],
 ];
 
 const source = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
