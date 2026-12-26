@@ -431,13 +431,13 @@ describe("words that are not known", () => {
     }
     expect(service(["states", "instance", "reason"], "moon-phase").states.instance.reason).toBe("not-known");
     expect(service(["operations", 0, "reason"], "moon-phase").operations[0]!.reason).toBe("not-known");
-    // The helper told it; which of its sources that was is not known.
+    // It is never told as another source, not as the helper either.
     expect(service(["states", "instance", "source"], "oracle").states.instance).toMatchObject({
       state: "starting",
-      source: "helper",
+      source: "not-known",
     });
     const answer = answerOf(preview(["decisions", "start", "grounds", 0, "source"], "oracle")) as HelperPreviewAnswer;
-    expect(answer.decisions.start.grounds[0]).toMatchObject({ id: "not-running", met: true, source: "helper" });
+    expect(answer.decisions.start.grounds[0]).toMatchObject({ id: "not-running", met: true, source: "not-known" });
   });
 
   test("names that every object has are words like any other", () => {

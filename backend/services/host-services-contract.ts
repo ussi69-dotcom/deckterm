@@ -93,6 +93,7 @@ const SOURCES: Words<Source> = {
   driver: true,
   record: true,
   helper: true,
+  "not-known": true,
 };
 const REASONS: Words<Reason> = {
   "never-started": true,
@@ -258,7 +259,7 @@ function oneOfOr<W extends string, Other extends string>(value: unknown, words: 
 }
 
 /** The helper told it; which of its sources an unknown word means is not known. */
-const sourceOf = (value: unknown): Source => oneOfOr(value, SOURCES, "helper");
+const sourceOf = (value: unknown): Source => oneOfOr(value, SOURCES, "not-known");
 const reasonOf = (value: unknown): Reason => oneOfOr(value, REASONS, "not-known");
 
 function noneTwice(values: ReadonlyArray<string | number>): void {

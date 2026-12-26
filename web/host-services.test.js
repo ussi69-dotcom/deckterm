@@ -348,6 +348,15 @@ describe("which buttons there are", () => {
 });
 
 describe("the detail of a service", () => {
+  test("its time is that of the newest thing it shows, which can be newer than the list", () => {
+    const line = (states, overrides) => detail(service({ states }), {}, overrides).line;
+    const LIST = { toldAtMs: at(14, 1, 50) };
+    expect(line({ instance: told("running", { confirmedAtMs: at(14, 1, 58) }), model: told("ready", { confirmedAtMs: at(14, 1, 40) }), definition: UNKNOWN }, LIST)).toBe("Told by the host at 14:01:58.");
+    const older = told("running", { confirmedAtMs: at(14, 1, 40) });
+    expect(line({ definition: older, instance: older, model: older }, LIST)).toBe("Told by the host at 14:01:50.");
+    expect(line({ instance: older }, { toldAtMs: null })).toBe("Told by the host.");
+  });
+
   test("its four sections in their order, with what each has", () => {
     const view = detail(service(), { runRef: "3f9a0c51d2e7" });
     expect([view.state, view.title, view.line, view.sentence, view.muted]).toEqual(["shown", "chat-large", "Told by the host at 14:02:10.", "", false]);
@@ -452,7 +461,7 @@ describe("the detail of a service", () => {
 
   test("a fault: the older one stays, muted; without it the sentence and the trail; before an answer a word", () => {
     const NO_ANSWER = "The host's helper gave no answer in time.";
-    expect(detail(service(), {}, { state: "no-answer", toldAtMs: at(14, 1, 40) })).toMatchObject({ state: "older", sentence: `Last told at 14:01:40. ${NO_ANSWER}`, muted: true });
+    expect(detail(service(), {}, { state: "no-answer", toldAtMs: at(14, 2, 5) })).toMatchObject({ state: "older", sentence: `Last told at 14:02:05. ${NO_ANSWER}`, muted: true });
     const without = clean(detailView(one(null, { state: "no-answer" }), { name: "chat-large", nowMs: NOW }));
     expect([without.state, without.sentence, without.sections.map(({ id }) => id)]).toEqual(["unknown", NO_ANSWER, ["service-state", "service-trail"]]);
     expect(clean(detailView(null, { name: "chat-large" }))).toMatchObject({ state: "loading", title: "chat-large", sentence: "Loading", sections: [] });
@@ -935,10 +944,13 @@ describe("the result of a press", () => {
         expect(lost({}, ended("start", "going"))).toMatchObject({ id: "begun", isFinal: false });
       });
 
-      test("a trail that was cut, or that could not be read, tells nothing unless it reaches back to the look", () => {
-        expect(lost({ trailCut: true })).toBeNull();
-        expect(lost({ trailCut: undefined })).toBeNull();
-        expect(lost({ trailCut: true, trail: [act("done", at(14, 1, 5), OTHER)] })).toBeNull();
+      test("a trail that was cut, or that could not be read, cannot tell it unless it reaches back to the look", () => {
+        // Not the last word: a later trail can be whole again.
+        const CANNOT = { id: "cannot-be-told", text: "Whether it began can no longer be told. Look at its state above.", isFinal: false };
+        expect(lost({ trailCut: true })).toEqual(CANNOT);
+        expect(lost({ trailCut: undefined })).toEqual(CANNOT);
+        expect(lost({ trailCut: true, passedMs: 69_999 })).toBeNull();
+        expect(lost({ trailCut: true, trail: [act("done", at(14, 1, 5), OTHER)] })).toEqual(CANNOT);
         expect(lost({ trailCut: true, trail: [act("done", at(14, 1, 5), OTHER), act("done", at(14, 0), OTHER)] })).toEqual(NOT_BEGUN);
       });
 

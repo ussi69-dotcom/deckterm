@@ -835,11 +835,12 @@
     if (act?.outcome === "not-known") return { id: "cannot-be-told", text: CANNOT_BE_TOLD, isFinal: true };
     // The server writes a row before it sends anything to the host, and refuses a preview that is
     // older than a minute. So once that is over, a press without a row was never sent and cannot be
-    // any more; one that DeckTerm refused has a row without its look. A trail that does not reach
-    // back to the look, or that could not be read, tells nothing.
+    // any more; one that DeckTerm refused has a row without its look. By a trail that does not reach
+    // back to the look, or that could not be read, it cannot be told, unless a later one can.
     const isOver = wasLost && known(passedMs) !== null && passedMs >= TRACE_WITHIN_MS;
     const reachesBack = !trailCut || listOf(trail).some(({ atMs }) => atMs < fromMs);
-    return isOver && reachesBack && !act ? DID_NOT_BEGIN : null;
+    if (!isOver || act) return null;
+    return reachesBack ? DID_NOT_BEGIN : { id: "cannot-be-told", text: CANNOT_BE_TOLD, isFinal: false };
   }
 
   function laterView(service, {
@@ -995,9 +996,17 @@
     return section("service-trail", "What was done", { parts: [part(facts, cut)] });
   }
 
+  // A service is asked for by itself too, so what stands in its detail can be newer than the list.
+  function lastToldAtMs({ toldAtMs, service }) {
+    if (known(toldAtMs) === null) return null;
+    const confirmed = Object.values(service?.states ?? {}).map((thing) => known(thing?.confirmedAtMs) ?? toldAtMs);
+    return Math.max(toldAtMs, ...confirmed);
+  }
+
   function detailView(one, { name, summary = null, nowMs = null, failed = false, runRef = null } = {}) {
     const service = one?.service ?? null;
-    const { isKnown, ...told } = toldOf(one, { has: service !== null, summary, nowMs, failed });
+    const answer = one && { ...one, toldAtMs: lastToldAtMs(one) };
+    const { isKnown, ...told } = toldOf(answer, { has: service !== null, summary, nowMs, failed });
     const besideMs = known(nowMs) ?? one?.atMs ?? null;
     const base = { title: service?.name ?? name ?? "Service", cards: [], buttons: [] };
     // With a list and without this name the host has answered.
