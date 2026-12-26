@@ -13754,6 +13754,73 @@ async function resolvePtyExecutionContext(
 }
 
 /**
+ * Under per-user isolation, whoever connects to a terminal in memory has
+ * their Unix account looked up first, as for a file request and a new
+ * terminal. Null when they may be attached. "unavailable" is "not now":
+ *
+ * - the account could not be checked: nothing is ended or written, and the
+ *   next try looks again;
+ * - the link is suspended or gone, or names another account than the one the
+ *   terminal runs as;
+ * - the account has changed or no longer meets the rules. The lookup has
+ *   suspended the link then, and the person's access is taken away once, by
+ *   the path that a judged session uses. The answer does not wait for that.
+ *
+ * "actor_source_untrusted" is a sign-in that DeckTerm did not check itself: it
+ * never selects a Unix account.
+ */
+function refuseAttachForAccount(
+  state: FoundationState,
+  {
+    actor,
+    ownerId,
+    terminalId,
+    exec,
+    auditData,
+  }: {
+    actor: DeckTermActor;
+    ownerId: string;
+    terminalId: string;
+    exec: BrokeredExecContext;
+    auditData: { data?: Record<string, unknown> };
+  },
+): "unavailable" | "actor_source_untrusted" | null {
+  const ctx = resolveExecutionContext(state.db, { actor, env: process.env });
+  if (ctx.kind === "legacy") return null;
+  if (ctx.kind === "brokered") {
+    const sameAccount =
+      ctx.uid === exec.uid &&
+      ctx.gid === exec.gid &&
+      ctx.osUsername === exec.osUsername;
+    return sameAccount ? null : "unavailable";
+  }
+  if (ctx.reason === "os_account_unchecked") {
+    warnAccountLookupFailed(ownerId, ctx.failedLookup ?? ctx.reason);
+    return "unavailable";
+  }
+  const untrusted = ctx.reason === "actor_source_untrusted";
+  if (!untrusted && !ctx.suspendedUserId) return "unavailable";
+  if (ctx.suspendedUserId) {
+    const userId = ctx.suspendedUserId;
+    trackShutdownWrite(
+      revokeAsJudged(state.db, userId, `os_mapping:${ctx.reason}`),
+    ).catch((err) =>
+      logFailure("revocation", `taking the access of ${userId} away failed`, err),
+    );
+  }
+  writeAuditEvent(state.db, {
+    actorUserId: ownerId,
+    action: "terminal.attach",
+    resourceType: "terminal",
+    resourceId: terminalId,
+    decision: "deny",
+    reason: ctx.reason,
+    ...auditData,
+  });
+  return untrusted ? "actor_source_untrusted" : "unavailable";
+}
+
+/**
  * Review round 2: the audit data of the people routes holds a fixed
  * vocabulary, never the request's raw value. A role is "owner", "admin",
  * "member" or "invalid"; disabled is a boolean or "invalid". An absent value
@@ -24118,6 +24185,21 @@ async function startOwnedWebServer(
         };
         let attach = decideAttach();
         if (attach.refused) return attach.refused;
+
+        // A terminal that runs as the person's Unix account: is it still
+        // theirs? A session that is brought back below has just been judged by
+        // the same lookup and is not looked up a second time.
+        if (term?.exec) {
+          const refusal = refuseAttachForAccount(state, {
+            actor: auth.actor!,
+            ownerId,
+            terminalId: id,
+            exec: term.exec,
+            auditData: checkAudit,
+          });
+          if (refusal === "unavailable") return refuseForNow();
+          if (refusal) return refuse(403, "Forbidden", isolationRefusal(refusal).body);
+        }
 
         if (!term && recordedSession) {
           const restored = await restoreRecordedTerminalAfterE2ERunBoundary({

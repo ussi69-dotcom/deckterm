@@ -36,6 +36,7 @@ const FAILURE_MESSAGES: ReadonlyArray<[tag: string, text: string]> = [
   ["revocation", "recording the session failed for ${term.id}"],
   ["revocation", "could not end ${id} (${detail})"],
   ["revocation", "audit write failed for ${id}"],
+  ["revocation", "taking the access of ${userId} away failed"],
   ["terminal", "resize failed for ${term.id}"],
   ["terminal", "write failed for ${term.id}"],
   ["tmux", "scroll control failed for ${term.id}"],

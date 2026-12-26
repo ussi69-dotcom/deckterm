@@ -250,9 +250,16 @@ const realEligibility = await import("./services/os-mapping-eligibility");
 const realGatherFacts = realEligibility.gatherOsAccountFacts;
 const realResolvePolicy = realEligibility.resolveEligibilityPolicy;
 const standInAccounts = new Map<string, { uid: number; gid: number }>();
+// Accounts whose lookup fails, and every account that was looked up.
+const failingLookups = new Set<string>();
+const lookedUp: string[] = [];
 mock.module("./services/os-mapping-eligibility", () => ({
   ...realEligibility,
   gatherOsAccountFacts: (username: string, protectedPaths: string[]) => {
+    lookedUp.push(username);
+    if (failingLookups.has(username)) {
+      throw new realEligibility.OsAccountUncheckedError("getent passwd: exit status 3");
+    }
     const account = standInAccounts.get(username);
     if (!account) return realGatherFacts(username, protectedPaths);
     const policy = realResolvePolicy(process.env);
@@ -299,7 +306,7 @@ const dirs: string[] = [];
 
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 let db: import("bun:sqlite").Database;
-let signJwt: (sub: string) => Promise<string>;
+let signJwt: (sub: string, claims?: Record<string, unknown>) => Promise<string>;
 let startWebServer: (
   host: string,
   port: number,
@@ -339,7 +346,7 @@ beforeAll(async () => {
   }) as typeof fetch;
   const encode = (value: unknown) =>
     Buffer.from(JSON.stringify(value)).toString("base64url");
-  signJwt = async (sub: string) => {
+  signJwt = async (sub: string, claims: Record<string, unknown> = {}) => {
     const now = Math.floor(Date.now() / 1000);
     const content = `${encode({ alg: "RS256", kid: "key-1" })}.${encode({
       sub,
@@ -348,6 +355,7 @@ beforeAll(async () => {
       aud: [AUD],
       iat: now,
       exp: now + 3600,
+      ...claims,
     })}`;
     const signature = await crypto.subtle.sign(
       "RSASSA-PKCS1-v1_5",
@@ -2482,6 +2490,223 @@ describe("with the web server started", () => {
     expect(await suspendLink(zita.userId)).toBe(200);
     expect(scopeStops(63092)).toBe(2);
     expect(status(zita.id)).toBe("ended");
+  }, 15_000);
+
+  const UNAVAILABLE = "This session is still running, but DeckTerm cannot open it right now.";
+
+  /** What a refused socket, or the page's question about it, is answered. */
+  async function knock(
+    method: "GET" | "POST",
+    id: string,
+    sub: string,
+    headers: Record<string, string> = {},
+  ): Promise<[number, string | undefined]> {
+    const res = await fetch(`http://127.0.0.1:${server.port}/ws/terminals/${id}`, {
+      method,
+      headers: {
+        origin: "https://deckterm.example.test",
+        "cf-access-jwt-assertion": await signJwt(sub),
+        ...(method === "GET" ? { connection: "Upgrade", upgrade: "websocket" } : {}),
+        ...headers,
+      },
+    });
+    if (method === "GET") return [res.status, await res.text()];
+    return [res.status, ((await res.json()) as { reason?: string }).reason];
+  }
+  const linkOf = (userId: string) =>
+    db
+      .query("SELECT status, suspend_reason FROM user_os_mappings WHERE user_id = ?")
+      .get(userId) as { status: string; suspend_reason: string | null };
+  const revokedRowsOf = (id: string) =>
+    auditRows(id).filter(([action]) => action === "terminal.revoked");
+
+  for (const [what, method, name, uid] of [
+    ["a socket", "GET", "arno", 63101],
+    ["the page's question", "POST", "anke", 63102],
+  ] as const) {
+    test(`the uid of a person's Unix account has changed while their terminal is open: ${what} is refused, the link is suspended and the session is stopped`, async () => {
+      const opened = await openSession(name, uid);
+      const page = await openSocket(opened.id, `${name}-sub`);
+      const rowsBefore = auditRows(opened.id).length;
+      standInAccounts.set(`dk-ae-${name}`, { uid: 63999, gid: uid });
+
+      expect(await knock(method, opened.id, `${name}-sub`)).toEqual(
+        method === "GET" ? [503, UNAVAILABLE] : [503, "session_unavailable"],
+      );
+      expect(linkOf(opened.userId)).toEqual({
+        status: "suspended",
+        suspend_reason: "os_mapping_drift",
+      });
+      expect(await until(() => status(opened.id) === "ended")).toBe(true);
+      expect(await until(() => page.ws.readyState === WebSocket.CLOSED)).toBe(true);
+      expect(scopeStops(uid)).toBe(1);
+      expect(attachSpawnsOf(opened.id)).toHaveLength(1);
+      // One refusal, and no row of an attach that was allowed.
+      expect(
+        auditRows(opened.id)
+          .slice(rowsBefore)
+          .filter(([action]) => action === "terminal.attach"),
+      ).toEqual([["terminal.attach", "deny", "os_mapping_drift"]]);
+      expect(auditData(opened.id, "os_mapping_drift")).toEqual([
+        method === "POST" ? { check: true } : {},
+      ]);
+      expect(revokedRowsOf(opened.id)).toEqual([
+        ["terminal.revoked", "allow", "os_mapping:os_mapping_drift"],
+      ]);
+      expect((await knock(method, opened.id, `${name}-sub`))[0]).toBe(404);
+    }, 15_000);
+  }
+
+  test("while the stop for a changed account is not proven, the person's pages get 503 and nobody is asked again", async () => {
+    const axel = await openSession("axel", 63103);
+    killAnswers.set(scopeKey(63103), 71);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      standInAccounts.set("dk-ae-axel", { uid: 63999, gid: 63103 });
+      expect(await knock("POST", axel.id, "axel-sub")).toEqual([503, "session_unavailable"]);
+      expect(await until(() => axel.attach.exited && scopeStops(63103) === 1)).toBe(true);
+      await Bun.sleep(300);
+      const rows = auditRows(axel.id).length;
+      const looked = lookedUp.length;
+      for (let n = 0; n < 3; n++) {
+        expect(await knock("GET", axel.id, "axel-sub")).toEqual([503, UNAVAILABLE]);
+      }
+      expect([scopeStops(63103), auditRows(axel.id).length, lookedUp.length]).toEqual([1, rows, looked]);
+      expect(status(axel.id)).toBe("active");
+    } finally {
+      errors.mockRestore();
+      killAnswers.delete(scopeKey(63103));
+    }
+  }, 15_000);
+
+  test("an error while the access of a person with a changed account is taken away is one line in the log, and the page still gets 503", async () => {
+    const anton = await openSession("anton", 63110);
+    standInAccounts.set("dk-ae-anton", { uid: 63999, gid: 63110 });
+    const lines: string[] = [];
+    const errors = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    });
+    const { Database } = await import("bun:sqlite");
+    const query = Database.prototype.query;
+    const failing = spyOn(Database.prototype, "query").mockImplementation(function (
+      this: InstanceType<typeof Database>,
+      sql: string,
+    ) {
+      if (/^SELECT count\(\*\) AS n FROM terminal_sessions/.test(sql)) {
+        throw new Error("no count in this test");
+      }
+      return query.call(this, sql);
+    } as never);
+    const line = `[revocation] taking the access of ${anton.userId} away failed: Error: no count in this test`;
+    try {
+      expect(await knock("POST", anton.id, "anton-sub")).toEqual([503, "session_unavailable"]);
+      expect(await until(() => lines.includes(line))).toBe(true);
+    } finally {
+      failing.mockRestore();
+      errors.mockRestore();
+    }
+    expect(lines.filter((each) => each === line)).toHaveLength(1);
+    expect(linkOf(anton.userId).status).toBe("suspended");
+  }, 15_000);
+
+  test("a person's Unix account cannot be checked: 503 for the page that connects, while the link, the terminal and the pages that are open stay; it opens once the lookup answers", async () => {
+    const alma = await openSession("alma", 63104);
+    const page = await openSocket(alma.id, "alma-sub");
+    const rows = auditRows(alma.id).length;
+    const lines: string[] = [];
+    const warnings = spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    });
+    failingLookups.add("dk-ae-alma");
+    try {
+      expect(await knock("GET", alma.id, "alma-sub")).toEqual([503, UNAVAILABLE]);
+      expect(await knock("POST", alma.id, "alma-sub")).toEqual([503, "session_unavailable"]);
+    } finally {
+      failingLookups.delete("dk-ae-alma");
+      warnings.mockRestore();
+    }
+    await Bun.sleep(200);
+    expect(lines.filter((line) => line.includes("a lookup for a person's Unix account failed"))).toEqual([
+      "[reconciliation] isolation: a lookup for a person's Unix account failed (getent passwd: exit status 3)",
+    ]);
+    expect(linkOf(alma.userId)).toEqual({ status: "active", suspend_reason: null });
+    expect([status(alma.id), auditRows(alma.id).length, scopeStops(63104)]).toEqual(["active", rows, 0]);
+    expect([alma.attach.exited, page.ws.readyState]).toEqual([false, WebSocket.OPEN]);
+
+    const again = await openSocket(alma.id, "alma-sub");
+    again.ws.close();
+    page.ws.close();
+  }, 15_000);
+
+  test("a terminal in memory is not attached while the person's link is suspended or names another account than the terminal runs as; nothing is stopped or written", async () => {
+    const abel = await openSession("abel", 63105);
+    const rows = auditRows(abel.id).length;
+    suspendOsMapping(db, { userId: abel.userId, reason: "test" });
+    expect(await knock("GET", abel.id, "abel-sub")).toEqual([503, UNAVAILABLE]);
+    reactivateOsMapping(db, { userId: abel.userId });
+
+    const linkTo = (uid: number) => {
+      db.query("UPDATE user_os_mappings SET os_uid = ? WHERE user_id = ?").run(uid, abel.userId);
+      standInAccounts.set("dk-ae-abel", { uid, gid: 63105 });
+    };
+    linkTo(63106);
+    expect(await knock("GET", abel.id, "abel-sub")).toEqual([503, UNAVAILABLE]);
+    expect(await knock("POST", abel.id, "abel-sub")).toEqual([503, "session_unavailable"]);
+    await Bun.sleep(200);
+    expect(linkOf(abel.userId).status).toBe("active");
+    expect([status(abel.id), auditRows(abel.id).length, abel.attach.exited]).toEqual(["active", rows, false]);
+    expect([scopeStops(63105), scopeStops(63106)]).toEqual([0, 0]);
+
+    linkTo(63105);
+    (await openSocket(abel.id, "abel-sub")).ws.close();
+  }, 15_000);
+
+  test("somebody without the right to open a terminal causes no account lookup, and a session that is brought back is looked up once", async () => {
+    const aron = await openSession("aron", 63107);
+    await openSession("agda", 63108);
+    const lost = lostSession(aron, "aron", 1);
+    const looks = () => lookedUp.filter((name) => name === "dk-ae-aron").length;
+    standInAccounts.set("dk-ae-aron", { uid: 63999, gid: 63107 });
+    const before = lookedUp.length;
+    for (const sub of ["agda-sub", ownerSub]) {
+      expect((await knock("GET", aron.id, sub))[0]).toBe(403);
+      expect(await knock("POST", aron.id, sub)).toEqual([403, "foreign_person_terminal"]);
+    }
+    expect(lookedUp).toHaveLength(before);
+    expect(linkOf(aron.userId).status).toBe("active");
+
+    standInAccounts.set("dk-ae-aron", { uid: 63107, gid: 63107 });
+    const looked = looks();
+    (await openSocket(lost, "aron-sub")).ws.close();
+    expect(looks() - looked).toBe(1);
+    (await openSocket(lost, "aron-sub")).ws.close();
+    expect(looks() - looked).toBe(2);
+  }, 15_000);
+
+  test("a sign-in that DeckTerm did not check itself attaches no terminal that runs as a person's Unix account", async () => {
+    const arvid = await openSession("arvid", 63109);
+    db.query(
+      `INSERT INTO auth_identities
+         (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at)
+       VALUES ('identity-arvid', 'cloudflare_tunnel', '', 'arvid@example.test', ?, NULL, '2026-01-01', '2026-01-01')`,
+    ).run(arvid.userId);
+    process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
+    try {
+      const headers = {
+        "cf-access-jwt-assertion": await signJwt("arvid-sub", { email: undefined }),
+        "cf-access-authenticated-user-email": "arvid@example.test",
+      };
+      expect(await knock("GET", arvid.id, "arvid-sub", headers)).toEqual([403, "Forbidden"]);
+      expect(await knock("POST", arvid.id, "arvid-sub", headers)).toEqual([403, "actor_source_untrusted"]);
+    } finally {
+      delete process.env.DECKTERM_PUBLISH_MODE;
+    }
+    expect(auditRows(arvid.id).slice(1)).toEqual([
+      ["terminal.attach", "deny", "actor_source_untrusted"],
+      ["terminal.attach", "deny", "actor_source_untrusted"],
+    ]);
+    expect([linkOf(arvid.userId).status, status(arvid.id)]).toEqual(["active", "active"]);
+    (await openSocket(arvid.id, "arvid-sub")).ws.close();
   }, 15_000);
 
   test("a page that reconnects gets the screen of the person's own tmux server, at that window's size, also when the resize is refused", async () => {
