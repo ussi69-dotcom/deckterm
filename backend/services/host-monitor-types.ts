@@ -1135,10 +1135,36 @@ export type HostSummary =
        * the moment a pause by the file is asked for, in which nothing new begins or ends.
        */
       watch: HostWatchNow | null;
+      /**
+       * Who has reserved the cards; absent where no slot file is set, and on an older server.
+       * Null when that is not known now: before the first read, in a pause by the file, after a
+       * read without a clear answer, and when the newest is older than three of its intervals.
+       */
+      slot?: HostSlot | null;
       /** How the services that the host defines are doing; absent where that part is off, and on an older server. */
       services?: HostServicesSummary;
       /** May this caller flip the quiet switch (owner or administrator)? */
       mayQuiet: boolean;
+    };
+
+/**
+ * What the slot file says: who has reserved the cards (design:
+ * docs/plans/2026-12-26-host-monitor-slot-design.md). The words are somebody else's, cleaned
+ * and cut; null: the file does not say it, or not so that it can be read. It is no ground for
+ * an action: it is up to 15 seconds old.
+ */
+export type HostSlot =
+  | { taken: false; readAtMs: number }
+  | {
+      taken: true;
+      who: string | null;
+      job: string | null;
+      sinceMs: number | null;
+      untilMs: number | null;
+      /** Ascending, each once. */
+      cards: number[] | null;
+      /** When the file was read, by the server's clock. */
+      readAtMs: number;
     };
 
 /**
