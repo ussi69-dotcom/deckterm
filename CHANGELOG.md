@@ -17,6 +17,7 @@ release candidate.
 
 - Toolbar: the Disk chip counts as `df` and the Monitor do (used of what this account can use, rounded up) and warns from 91 %, not from 80 %. A figure that could not be read is left out; before, it read 0 %.
 - Monitor: a server without cards says so in plain words where the cards, their holders or services would stand.
+- The command that switches per-user isolation on (`scripts/isolation-on.sh`): when a grant to everything belongs to a person who no longer exists, its message now points to the documents that describe the review request and the fields to send. It named a section that does not mention the request.
 
 ### Fixed
 
@@ -57,7 +58,6 @@ release candidate.
 - The audit trail page says in a sentence why a session could not be ended, and names the clean-up of linked views and the sessions that a start stopped after their terminal had ended. Under Result it shows "Failed" for a change that was allowed and then failed, and for a session that could not be stopped when its person's access was taken away. The Result filter goes by the recorded decision, as before.
 - Per-user isolation: when an End fails, the owner's page also says that disabling the person or suspending their Unix account link stops everything they run through DeckTerm.
 - Deploy workflow: the unpacked upload of a release (`<DEPLOY_ROOT>/incoming/<commit>`) is removed once the release is installed, as the upgrade command already does with its own. Until now every deploy left its copy there. After a failed deploy the upload stays for a look. Folders left by earlier deploys are not touched; they can be removed by hand, the installed releases are copies of their own.
-- The command that switches per-user isolation on (`scripts/isolation-on.sh`): when a grant to everything belongs to a person who no longer exists, its message now points to the documents that describe the review request and the fields to send. It named a section that does not mention the request.
 
 ### Fixed
 
