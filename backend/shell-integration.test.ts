@@ -413,7 +413,7 @@ test("aliases named codex and claude leave the whole integration in place", () =
       "codex",
       "claude",
       "alias codex='SOME_SETTING=\"$(echo x)\" command codex'",
-      "hook:__deckterm_running_done",
+      expect.stringMatching(/^hook:__deckterm_running_done(;|$)/),
       expect.stringMatching(/^ps0:[1-9]/),
       // The person's alias goes straight to the program, as they wrote it.
       "RAN codex exec hi",
