@@ -2641,8 +2641,15 @@ test.skipIf(!TMUX_AVAILABLE)(
     expect(h.output.join("")).not.toContain(`Recovered session: ${sessionName(h, id)} `);
 
     await h.set("refuse-stop", false);
-    await h.clockAt(1);
-    await waitFor(() => dbStatus(h, id) === "ended", "the row to end");
+    // The failed try is noted once tmux has answered, which can be after this
+    // line. So the clock goes on, a minute with every look, until the next try
+    // is due.
+    let minute = 0;
+    await waitFor(async () => {
+      minute += 1;
+      await h.clockAt(minute);
+      return dbStatus(h, id) === "ended";
+    }, "the row to end");
     expect(await tmuxHasSession(h, id)).toBe(false);
     // The server writes this row right after the session's own.
     await waitFor(() => revokedRows(h, id).length > 0, "the audit row");
