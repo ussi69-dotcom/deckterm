@@ -19,6 +19,7 @@ export const HOST_READ_SOURCES: Readonly<Record<HostReadKind, HostRead["of"]>> =
   processes: "files",
   engines: "engine",
   records: "files",
+  slot: "files",
   server: "files",
   flows: "files",
   volumes: "files",

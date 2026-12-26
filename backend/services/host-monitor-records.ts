@@ -110,7 +110,7 @@ export async function readRecordFile(path: string, maxBytes: number): Promise<Re
 }
 
 /** A text as it may be told: no control characters, not too long; null when nothing is left. */
-function wordsOf(value: unknown, mostChars: number): string | null {
+export function wordsOf(value: unknown, mostChars: number): string | null {
   if (typeof value !== "string") return null;
   const clean = value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "").trim();
   return [...clean].slice(0, mostChars).join("").trimEnd() || null;
@@ -137,7 +137,7 @@ function numbersOf(value: unknown): HostRunRecord["numbers"] {
 }
 
 /** A time as "2030-01-01T10:00:00Z" in milliseconds since the epoch, or null. */
-function timeOf(value: unknown): number | null {
+export function timeOf(value: unknown): number | null {
   const day = typeof value === "string" && ISO_TIME.exec(value)?.[1];
   if (!day) return null;
   // The 31st of February is no error to the parser, but another day.

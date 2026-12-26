@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Added
+
+- Monitor: who has reserved the cards. On a machine that several people or scripts share, the agreement on who has the cards is often one small file. With `DECKTERM_HOST_MONITOR_SLOT_FILE` set to its absolute path, the server reads that file every 15 seconds, and a part "Reserved" stands first on the tabs Overview and Measuring: for what the cards are reserved, by whom, which of them and until when, with the time that is left, or that nobody has reserved them. A card that somebody holds beside the reserved ones is named below. What cannot be read is said as not known, never as free. The file is plain text with a `key: value` per line (`who`, `job`, `since`, `until`, `cards`), at most 4 KiB; its words are shown to owners and administrators as plain text, and its path is shown to nobody. This only shows what the file says: DeckTerm reserves and frees nothing by it and never writes the file. A pause from the host ends this read too. For API users, `GET /api/host/summary` has the field `slot`. Without the setting the Monitor is as before. Design: `docs/plans/2026-12-26-host-monitor-slot-design.md`.
+
 ### Fixed
 
 - Monitor: the control of services keeps to its design in the places where it did not. An answer of the host's program whose result does not follow from its decision is not understood, instead of being shown as done. An end that a list told while the answer to the press was still awaited is kept and written into the audit trail, and a late preview takes nothing back that a list told. A look has one end in the trail, however often it was sent, also when the host's program refused it or did not answer. While the trail's rows from before the server's start cannot be read, only a stop is sent; anything else is refused with 503 `audit_unavailable`, and the page says that nothing was sent.

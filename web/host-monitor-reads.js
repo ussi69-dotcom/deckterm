@@ -154,6 +154,12 @@
       often: every,
     },
     {
+      kind: "slot", of: "files",
+      what: "The slot file: who has reserved the cards",
+      open: "who has reserved the cards",
+      often: every,
+    },
+    {
       kind: "server", of: "files",
       what: "Processor time, memory and load",
       open: "processor time, memory and load",
@@ -194,6 +200,10 @@
   const PAUSE_FILE = "pause-file";
   const NAMED = KINDS.filter(({ name }) => name);
   const OWN_FILES = KINDS.filter(({ kind, name }) => !name && kind !== PAUSE_FILE);
+  // The newest of them. An older server does not tell it, and has no count of it for a time
+  // before it was there: the others are added up without it then.
+  const SLOT_FILE = "slot";
+  const ownFiles = (answer) => OWN_FILES.filter(({ kind }) => kind !== SLOT_FILE || known(readOf(answer, kind)?.times) !== null);
 
   // What is asked of the host's helper about the services: the Monitor's own reads too, but only
   // where the host has such a helper. Where that part is off nothing is said of it.
@@ -276,6 +286,7 @@
     ["volumes", "how full the filesystems are"],
     ["groups", "who uses the server"],
     ["health", "temperatures, software arrays, memory errors and pressure"],
+    ["slot", "who has reserved the cards"],
     ["services", "the state of the services that the host defines"],
   ];
   const HELD_OTHERS = [
@@ -767,12 +778,12 @@
       const files = read === null ? "" : filesText(read);
       return `${name} ${timesText(known(read?.times))}${files === "" ? "" : ` (${files})`}`;
     });
-    const own = `and the server's own files ${timesText(sumOf(answer, OWN_FILES, "times"))}`;
+    const own = `and the server's own files ${timesText(sumOf(answer, ownFiles(answer), "times"))}`;
     return `${betweenText(answer)}, ${stepsText(answer, span)}, the Monitor read: ${[...named, own].join(", ")}.`;
   }
 
   function failuresSentence(answer) {
-    const failures = sumOf(answer, [...NAMED, ...OWN_FILES, ...helperKinds(answer)], "failures");
+    const failures = sumOf(answer, [...NAMED, ...ownFiles(answer), ...helperKinds(answer)], "failures");
     if (failures === null) return "How many failed is not known.";
     return failures === 0 ? "None failed." : `${countText(failures)} failed.`;
   }
@@ -1030,7 +1041,8 @@
       example ? exampleInRun(answer) : "",
     ];
     const facts = (kinds) => kinds.map((each) => kindFact(answer, each));
-    const own = [...KINDS, ...(countsHelper(answer) ? HELPER_KINDS : [])];
+    const ofMonitor = KINDS.filter(({ kind }) => kind !== SLOT_FILE || readOf(answer, kind) !== null);
+    const own = [...ofMonitor, ...(countsHelper(answer) ? HELPER_KINDS : [])];
     return part([...facts(own), ...starts, ...(countsOthers(answer) ? facts(OTHER_KINDS) : [])], [sentence.filter(Boolean).join(" "), ...notes]);
   }
 

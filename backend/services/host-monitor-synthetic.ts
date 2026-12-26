@@ -26,6 +26,7 @@ import type {
   HostRecordedRun,
   HostRun,
   HostRunRecord,
+  HostSlot,
   HostVolumes,
 } from "./host-monitor-types";
 
@@ -329,6 +330,28 @@ export function syntheticRecordedRuns(atMs: number): HostRecordedRun[] {
       record: { kind: "measured", final: true, marks: [], axis: RECORD_AXIS, value: "32", reference: false, ...over },
     };
   });
+}
+
+/** The example's cards are reserved anew every so often, each time with some time before and after it. */
+const SLOT_EVERY_MS = 4 * 60 * MINUTE_MS;
+const SLOT_MARGIN_MS = 40 * MINUTE_MS;
+
+/**
+ * Who has reserved the example cards: whoever measures with the two example engines, on their
+ * cards. The process on the last card is no part of it, so one card is in use outside the
+ * reservation. It always began some time ago and goes on for some time.
+ */
+export function syntheticSlot(atMs: number): HostSlot {
+  const turnMs = Math.floor(atMs / SLOT_EVERY_MS) * SLOT_EVERY_MS;
+  return {
+    taken: true,
+    who: "lab",
+    job: "Batch sizes of the example engines",
+    sinceMs: turnMs - SLOT_MARGIN_MS,
+    untilMs: turnMs + SLOT_EVERY_MS + SLOT_MARGIN_MS,
+    cards: [0, 1, 2],
+    readAtMs: atMs,
+  };
 }
 
 /** A turn of the example is counted as the read it stands for, though nothing is read. */
