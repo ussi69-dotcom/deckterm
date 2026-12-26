@@ -48,6 +48,12 @@ describe("what the file says", () => {
     });
   });
 
+  test("every sign that ends a line ends the value: nothing of another line is told with it", () => {
+    for (const end of ["\r", "\u0085", "\u2028", "\u2029"]) {
+      expect(reservationIn(`who: lab${end}password: example${end}cards: 1`)).toEqual({ ...NOTHING_SAID, who: "lab", cards: [1] });
+    }
+  });
+
   test("an empty text, and one with none of the keys, say nothing more", () => {
     for (const text of ["", "\n\n", "12345", "who:\njob:   \nsince:\nuntil:\ncards:"]) {
       expect([text, reservationIn(text)]).toEqual([text, NOTHING_SAID]);
@@ -75,6 +81,8 @@ describe("what the file says", () => {
       ["0, -1", null],
       ["1.5", null],
       [",", null],
+      ["0,,2", null],
+      ["0 1,", null],
     ];
     for (const [value, cards] of values) {
       expect([value, reservationIn(`cards: ${value}`).cards]).toEqual([value, cards]);
