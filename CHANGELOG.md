@@ -9,6 +9,7 @@ release candidate.
 
 ### Fixed
 
+- Monitor: the control of services keeps to its design in the places where it did not. An answer of the host's program whose result does not follow from its decision is not understood, instead of being shown as done. An end that a list told while the answer to the press was still awaited is kept and written into the audit trail, and a late preview takes nothing back that a list told. A look has one end in the trail, however often it was sent, also when the host's program refused it or did not answer. While the trail's rows from before the server's start cannot be read, only a stop is sent; anything else is refused with 503 `audit_unavailable`, and the page says that nothing was sent.
 - Phones: the Monitor, Setup, Tasks and Sessions sheets reach the bottom of the screen when neither the action bar nor the extra keys stand there. Before, an empty strip of the bar's height stayed below them.
 
 ## [1.0.0-rc.21] - 2026-12-26
