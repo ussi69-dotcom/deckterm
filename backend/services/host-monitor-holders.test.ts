@@ -9,10 +9,12 @@ import {
   engineOf,
   holdersOf,
   listHolders,
+  readFailureOf,
   readStart,
   type CardProcess,
   type HolderSystem,
   type ListedProcesses,
+  type ReadFailure,
 } from "./host-monitor-holders";
 
 // Every process here is a fixture in a temporary folder; the real process
@@ -97,6 +99,26 @@ function lists(over?: HolderSystem) {
 }
 /** The process table has nothing of it any more. */
 const end = (pid: number) => rmSync(join(root, `proc/${pid}`), { recursive: true });
+
+describe("why a file could not be read", () => {
+  test("only what is not there, or has ended, is gone", () => {
+    const codes = ["ENOENT", "ESRCH", "EACCES", "EPERM", "EIO", "EISDIR", undefined];
+    const gone = codes.filter((code) => readFailureOf(Object.assign(new Error("no"), { code })) === "gone");
+    expect(gone).toEqual(["ENOENT", "ESRCH"]);
+    expect([readFailureOf(null), readFailureOf("ENOENT")]).toEqual(["unreadable", "unreadable"]);
+  });
+
+  test("whoever reads the start of a file is told, and the answer is null as before", async () => {
+    addProcess(50);
+    // A folder can be opened, but not read as a file, whoever runs the test.
+    mkdirSync(join(root, "proc/50/comm"));
+    const told: Array<[string, ReadFailure]> = [];
+    const start = (file: string) => readStart(join(root, "proc", file), 100, (why) => told.push([file, why]));
+    expect([await start("50/cgroup"), await start("50/comm"), await start("51/comm")]).toEqual(["0::/user.slice\n", null, null]);
+    expect(told).toEqual([["50/comm", "unreadable"], ["51/comm", "gone"]]);
+    expect(await readStart(join(root, "proc/51/comm"), 100)).toBeNull();
+  });
+});
 
 describe("the container of a process", () => {
   test.each([

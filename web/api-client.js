@@ -28,6 +28,12 @@
 //   - "deckterm:signin-required": the body's reason is "signin_required"
 //     (company sign-in: the sign-in session has ended).
 //   - "deckterm:unauthorized": any other 401.
+//
+// A 403 answer whose reason is "user_disabled" is announced once per answer as
+// "deckterm:account-disabled": the server refuses because the person's account
+// is turned off. app.js then reads the status, and only that answer decides
+// (noteAccountRefused). No other 403 is announced.
+//
 // Nothing here reads, copies or stores a session cookie or anyone's identity.
 //
 // Every same-origin /api/ request also carries X-Requested-With:
@@ -43,6 +49,7 @@
   const SIGNIN_REQUIRED_EVENT = "deckterm:signin-required";
   const ACCESS_SIGNIN_ENDED_EVENT = "deckterm:access-signin-ended";
   const UNAUTHORIZED_EVENT = "deckterm:unauthorized";
+  const ACCOUNT_DISABLED_EVENT = "deckterm:account-disabled";
   const REQUESTED_WITH_HEADER = "X-Requested-With";
   const REQUESTED_WITH_VALUE = "XMLHttpRequest";
   const TRUSTED_INPUT_EVENTS = ["keydown", "pointerdown", "touchstart"];
@@ -124,6 +131,24 @@
       );
     };
 
+    const announceAccountDisabled = (response) => {
+      if (!response || response.status !== 403) return;
+      let copy;
+      try {
+        copy = response.clone();
+      } catch {
+        return;
+      }
+      copy.json().then(
+        (body) => {
+          if (body && body.reason === "user_disabled") {
+            announce(ACCOUNT_DISABLED_EVENT);
+          }
+        },
+        () => {},
+      );
+    };
+
     win.fetch = function (input, init) {
       const url = new URL(
         input instanceof Request ? input.url : input,
@@ -144,6 +169,7 @@
       if (recentlyActive()) headers.set(ACTIVITY_HEADER, "1");
       return nativeFetch(input, { ...init, headers }).then((response) => {
         announceUnauthorized(response);
+        announceAccountDisabled(response);
         return response;
       });
     };
@@ -159,6 +185,7 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       ACCESS_SIGNIN_ENDED_EVENT,
+      ACCOUNT_DISABLED_EVENT,
       ACTIVITY_HEADER,
       ACTIVITY_WINDOW_MS,
       REQUESTED_WITH_HEADER,

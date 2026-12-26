@@ -12,6 +12,7 @@ import type {
   HostRun,
   HostVolume,
 } from "./host-monitor-types";
+import type { HelperService, Reason, Told } from "./host-services-types";
 import { HOST_MONITOR_FILE, createHostMonitorStore, type HostMonitorStore } from "./host-monitor-store";
 import { WATCH_RULES, createHostWatch, createWatchRules } from "./host-monitor-watch";
 
@@ -102,6 +103,39 @@ const healthy = (): HostHealth => ({
   pressure: { cpu: { some: 0 }, memory: { some: 0, full: 0 }, io: { some: 0, full: 0 } },
 });
 
+/** One of the four things of a service, as the helper tells it. */
+function told(state: "unknown"): Told<never>;
+function told<S extends string>(state: S, reason?: Reason | null): Told<S>;
+function told(state: string, reason: Reason | null = null): Told<string> {
+  const known = state !== "unknown";
+  return { state, sinceMs: known ? T0 : null, reason, source: known ? "launcher" : null, confirmedAtMs: known ? T0 : null };
+}
+/** A service that should run and does; over: what of its states is another. */
+const service = (over: Partial<HelperService["states"]> = {}, rest: Partial<HelperService> = {}): HelperService => ({
+  name: "chat-large",
+  revision: "0123456789ab",
+  engine: "vLLM",
+  model: "example-org/example-model",
+  cards: [2],
+  container: null,
+  states: {
+    definition: told("should-run"),
+    instance: told("running"),
+    model: told("ready"),
+    intake: told("unknown"),
+    ...over,
+  },
+  operations: [],
+  deciding: false,
+  ...rest,
+});
+/** The same when its instance has ended. */
+const ended = (reason: Reason, rest: Partial<HelperService> = {}) =>
+  service({ instance: told("ended", reason), model: told("not-loaded") }, rest);
+const going = (verb: "start" | "stop" | "restart"): Pick<HelperService, "operations"> => ({
+  operations: [{ id: "0123456789abcdef0123456789abcdef", verb, state: "going", beganAtMs: T0, endedAtMs: null, reason: null }],
+});
+
 let dir: string;
 let stores: HostMonitorStore[];
 beforeEach(() => {
@@ -164,12 +198,17 @@ function setup(cards: number[] = []) {
     /** One read of the server's health, in which everything is in order but what is given. */
     health: (ms: number, over: Partial<HostHealth> = {}) =>
       current.watch.takeHealth({ ...healthy(), atMs: set(ms), ...over }),
+    /** A list of the services that the host defines, as it comes. */
+    services: (ms: number, ...list: HelperService[]) => current.watch.takeServices({ atMs: set(ms), list }),
+    /** It is not known any more. */
+    noServices: () => current.watch.takeServices(null),
     /** A list of the holders after which nothing is known of any engine. */
     lists: (ms: number, ...holders: HostHolder[]) => current.watch.takeEngines(set(ms), [], holders),
     /** The same when the page of the holder's engine was asked and did not answer. */
     silent: (ms: number, which: HostHolder) => current.watch.takeEngines(set(ms), [], [which], [which.id]),
     run: (kind: "run-began" | "run-ended", which: HostRun, unseen = false) => current.watch.takeRun(kind, which, unseen),
     drop: (ms: number, kinds: HostConcern["kind"][]) => current.watch.drop(set(ms), kinds),
+    hostPauses: (ms: number) => current.watch.hostPauses(set(ms)),
     now: () => current.watch.now()?.concerns ?? [],
     told: () => current.watch.now(),
     kinds: () => (current.watch.now()?.concerns ?? []).map(({ kind }) => kind),
@@ -1588,6 +1627,219 @@ describe("an engine that has requests waiting and writes nothing", () => {
   });
 });
 
+describe("a service that should run and does not", () => {
+  const down = (reason: Reason | null, part: "instance" | "model" = "instance") => ({ service: { name: "chat-large", part, reason } });
+
+  test("begins with the second list in a row, tells since the first, and ends with the first in which its model is ready", () => {
+    const h = setup();
+    h.services(0, ended("exited"));
+    expect(h.now()).toEqual([]);
+    h.services(LISTS, ended("exited"));
+    const [open] = h.now();
+    expect(h.now()).toEqual([
+      {
+        id: expect.any(String),
+        kind: "service-down",
+        subject: down("exited"),
+        beganAtS: S0,
+        endedAtS: null,
+        endedUnseen: false,
+        figure: null,
+      },
+    ]);
+    // It runs again, and its model is on its way.
+    h.services(2 * LISTS, service({ model: told("loading") }));
+    expect(h.now()).toEqual([open!]);
+    h.services(3 * LISTS, service());
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns).toEqual([{ ...open!, endedAtS: S0 + 45 }]);
+  });
+
+  test("one list between two in which it runs is none", () => {
+    const h = setup();
+    [ended("exited"), service(), ended("exited"), service()].forEach((which, i) => h.services(i * LISTS, which));
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns).toEqual([]);
+  });
+
+  for (const [what, states, subject] of [
+    ["an instance that has failed", { instance: told("failed", "start-timeout"), model: told("not-loaded") }, down("start-timeout")],
+    ["an instance and a model that have failed", { instance: told("failed", "out-of-memory"), model: told("failed", "model-failed") }, down("out-of-memory")],
+    ["a model that has failed", { model: told("failed", "model-failed") }, down("model-failed", "model")],
+    ["an instance that has ended without a reason", { instance: told("ended"), model: told("not-loaded") }, down(null)],
+  ] as [string, Partial<HelperService["states"]>, HostConcern["subject"]][]) {
+    test(what + " is such too, told by its own part", () => {
+      const h = setup();
+      for (let i = 0; i < 2; i++) h.services(i * LISTS, service(states));
+      expect(h.now().map((concern) => concern.subject)).toEqual([subject]);
+    });
+  }
+
+  test("another reason is the same concern, and the newest is told and written at once", () => {
+    const h = setup();
+    h.services(0, ended("exited"));
+    h.services(LISTS, ended("out-of-memory"));
+    const [open] = h.now();
+    expect(open).toMatchObject({ beganAtS: S0, subject: down("out-of-memory") });
+    h.services(2 * LISTS, service({ model: told("failed", "model-failed") }));
+    expect(h.now()).toEqual([{ ...open!, subject: down("model-failed", "model") }]);
+    expect(h.store().openConcerns()).toEqual(h.now());
+    const saves = h.saves();
+    h.services(3 * LISTS, service({ model: told("failed", "model-failed") }));
+    expect(h.saves()).toBe(saves);
+    expect(h.query().concerns).toHaveLength(1);
+  });
+
+  // Each on a file of its own: what one of them ended stays in the history.
+  for (const state of ["should-be-off", "taken-out"] as const) {
+    test("a stop ends it, and one that is " + state + " never begins", () => {
+      const off = { instance: told("ended" as const, "stopped"), model: told("not-loaded" as const) };
+      const h = setup();
+      for (let i = 0; i < 4; i++) h.services(i * LISTS, service({ ...off, definition: told(state) }));
+      expect([state, h.now()]).toEqual([state, []]);
+
+      const stopped = setup();
+      for (let i = 0; i < 2; i++) stopped.services(i * LISTS, ended("exited"));
+      expect(stopped.kinds()).toEqual(["service-down"]);
+      stopped.services(2 * LISTS, service({ ...off, definition: told(state) }));
+      expect([state, stopped.now()]).toEqual([state, []]);
+      expect(stopped.query().concerns).toMatchObject([{ endedAtS: S0 + 30, endedUnseen: false }]);
+    });
+  }
+
+  test("an operation that goes on neither begins nor ends it", () => {
+    const h = setup();
+    for (let i = 0; i < 6; i++) h.services(i * LISTS, ended("exited", going("start")));
+    expect(h.now()).toEqual([]);
+    // The two around it are not in a row.
+    h.services(6 * LISTS, ended("exited"));
+    h.services(7 * LISTS, ended("exited", going("start")));
+    h.services(8 * LISTS, ended("exited"));
+    expect(h.now()).toEqual([]);
+    h.services(9 * LISTS, ended("exited"));
+    const open = h.now();
+    expect(open).toMatchObject([{ beganAtS: S0 + 120 }]);
+    // Its own end says how it went, not a state on the way.
+    h.services(10 * LISTS, service({}, going("restart")));
+    expect(h.now()).toEqual(open);
+    h.services(11 * LISTS, service());
+    expect(h.now()).toEqual([]);
+  });
+
+  const unknown = {
+    definition: service({ definition: told("unknown"), instance: told("ended", "exited"), model: told("not-loaded") }),
+    instance: service({ instance: told("unknown"), model: told("unknown") }),
+    model: service({ model: told("unknown") }),
+  };
+  for (const [part, which] of Object.entries(unknown)) {
+    test("nor does a state that is not known: the " + part, () => {
+      const h = setup();
+      for (let i = 0; i < 4; i++) h.services(i * LISTS, which);
+      expect(h.now()).toEqual([]);
+      for (let i = 4; i < 6; i++) h.services(i * LISTS, ended("exited"));
+      const open = h.now();
+      expect(open).toHaveLength(1);
+      for (let i = 6; i < 10; i++) h.services(i * LISTS, which);
+      expect(h.now()).toEqual(open);
+    });
+  }
+
+  test("one that is not in three lists in a row is no longer followed", () => {
+    const h = setup();
+    const other = service({}, { name: "embed-small" });
+    for (let i = 0; i < 2; i++) h.services(i * LISTS, ended("exited"), other);
+    const [open] = h.now();
+    for (const i of [2, 3]) h.services(i * LISTS, other);
+    // It is there again, so the count begins anew.
+    h.services(4 * LISTS, ended("exited"), other);
+    for (const i of [5, 6]) h.services(i * LISTS, other);
+    expect(h.now()).toEqual([open!]);
+    h.services(7 * LISTS, other);
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns).toEqual([{ ...open!, endedAtS: S0 + 105, endedUnseen: true }]);
+
+    // Nor does it begin with two lists that had one without it between them.
+    const apart = setup();
+    apart.services(0, ended("exited"));
+    apart.services(LISTS);
+    apart.services(2 * LISTS, ended("exited"));
+    expect(apart.now()).toEqual([]);
+  });
+
+  test("each service has its own", () => {
+    const h = setup();
+    for (let i = 0; i < 2; i++) h.services(i * LISTS, ended("exited"), ended("image-missing", { name: "embed-small" }));
+    expect(h.now().map(({ subject }) => [subject.service!.name, subject.service!.reason])).toEqual([
+      ["chat-large", "exited"],
+      ["embed-small", "image-missing"],
+    ]);
+    h.services(2 * LISTS, service(), ended("image-missing", { name: "embed-small" }));
+    expect(h.now().map(({ subject }) => subject.service!.name)).toEqual(["embed-small"]);
+  });
+
+  test("a list that is not known any more is no end of it, and of an end meanwhile nobody saw the moment", () => {
+    const h = setup();
+    h.services(0, ended("exited"));
+    h.noServices();
+    h.services(LISTS, ended("exited"));
+    // What came before the gap does not count.
+    expect(h.now()).toEqual([]);
+    h.services(2 * LISTS, ended("exited"));
+    const [open] = h.now();
+    expect(open!.beganAtS).toBe(S0 + 15);
+    for (let i = 0; i < 5; i++) h.noServices();
+    expect(h.now()).toEqual([open!]);
+    h.services(3 * LISTS, service());
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns).toEqual([{ ...open!, endedAtS: S0 + 45, endedUnseen: true }]);
+  });
+
+  for (const how of ["clean", "crash"] as const) {
+    test("through a restart of the monitor (" + how + ") it goes on as the same one, and ends unseen when the service runs again", () => {
+      const h = setup();
+      for (let i = 0; i < 2; i++) h.services(i * LISTS, ended("exited"));
+      const open = h.now();
+      h.restart(how);
+      h.services(10 * LISTS, ended("exited"));
+      expect([how, h.now()]).toEqual([how, open]);
+      h.restart(how);
+      h.services(20 * LISTS, service());
+      expect(h.now()).toEqual([]);
+      expect(h.query().concerns).toEqual([{ ...open[0]!, endedAtS: S0 + 300, endedUnseen: true }]);
+    });
+  }
+
+  test("after a restart of the host it is told until somebody starts the service or says that it stays off", () => {
+    const restarted = () => {
+      const h = setup();
+      h.services(0, service());
+      for (let i = 1; i < 240; i++) h.services(i * LISTS, ended("host-restarted"));
+      expect(h.now()).toMatchObject([{ beganAtS: S0 + 15, subject: down("host-restarted") }]);
+      return h;
+    };
+    const started = restarted();
+    started.services(240 * LISTS, service({ instance: told("starting"), model: told("not-loaded") }, going("start")));
+    started.services(241 * LISTS, service({ model: told("loading") }, going("start")));
+    expect(started.kinds()).toEqual(["service-down"]);
+    started.services(242 * LISTS, service());
+    expect(started.now()).toEqual([]);
+
+    const stopped = restarted();
+    stopped.services(240 * LISTS, ended("host-restarted", going("stop")));
+    expect(stopped.kinds()).toEqual(["service-down"]);
+    stopped.services(241 * LISTS, service({ definition: told("should-be-off"), instance: told("ended", "host-restarted"), model: told("not-loaded") }));
+    expect(stopped.now()).toEqual([]);
+  });
+
+  test("where the part is switched off, what was open has ended unseen", () => {
+    const h = setup();
+    for (let i = 0; i < 2; i++) h.services(i * LISTS, ended("exited"));
+    h.drop(2 * LISTS, ["service-down"]);
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns).toMatchObject([{ endedAtS: S0 + 30, endedUnseen: true }]);
+  });
+});
+
 test("the time of the newest sample stands when a reading of a moment before comes after it", () => {
   const h = setup();
   h.server(10_000);
@@ -1651,6 +1903,232 @@ describe("before everything was looked at", () => {
     expect(h.told()).toBeNull();
     h.server(5_000, 50, true);
     expect(h.kinds()).toEqual(["volume-full"]);
+  });
+});
+
+describe("a pause by the host, in which nothing is read", () => {
+  type Reads = ReturnType<typeof setup>;
+  const HEALTH = 30_000;
+  const HOUR = 60 * MINUTE;
+  const raid = (missing: number) => ({
+    arrays: [{ name: "md0", level: "raid1", devices: 2, missing, running: true, action: "idle", progress: null }],
+  });
+  const sensor = (celsius: number) => ({
+    temperatures: [{ id: "nvme-nvme0", kind: "nvme" as const, name: "NVMe nvme0", celsius, limitC: 80 }],
+  });
+  const waits = (full: number) => ({
+    pressure: { cpu: { some: 0 }, memory: { some: 0, full }, io: { some: 0, full: 0 } },
+  });
+  const errors = (corrected: number, uncorrected = 0) => ({ memoryErrors: { corrected, uncorrected } });
+  /**
+   * Every kind but the corrected memory errors: how far apart its readings are, how many bad
+   * ones it needs to begin, one reading, and the cards that are known.
+   */
+  const KINDS: [string, number, number, (h: Reads, ms: number, isBad: boolean) => void, number[]][] = [
+    ["card-hot", EVERY, 3, (h, ms, isBad) => h.cards(ms, at(0, isBad ? 88 : 50)), [0]],
+    ["card-gone", EVERY, 3, (h, ms, isBad) => h.cards(ms, ...(isBad ? [] : [at(0, 50)])), [0]],
+    [
+      "card-unheld",
+      EVERY,
+      13,
+      (h, ms, isBad) => {
+        h.holders(ms, []);
+        h.cards(ms, { ...card(0, 40, 50), utilPercent: isBad ? 100 : 0, memoryUsedBytes: 0 });
+      },
+      [0],
+    ],
+    ["reader-silent", EVERY, 7, (h, ms, isBad) => (isBad ? h.server(ms, 50, true) : h.cards(ms, at(0, 50))), [0]],
+    ["memory-low", EVERY, 3, (h, ms, isBad) => h.server(ms, isBad ? 2 : 50), []],
+    ["volume-full", MINUTE, 1, (h, ms, isBad) => h.volumes(ms, volume("/data", isBad ? 95 : 50)), []],
+    ["engine-waiting", LISTS, 9, (h, ms, isBad) => h.engine(ms, isBad ? 4 : 0, 0), []],
+    ["array-degraded", HEALTH, 1, (h, ms, isBad) => h.health(ms, raid(isBad ? 1 : 0)), []],
+    ["memory-uncorrected", HEALTH, 1, (h, ms, isBad) => h.health(ms, errors(0, isBad ? 1 : 0)), []],
+    ["sensor-hot", HEALTH, 1, (h, ms, isBad) => h.health(ms, sensor(isBad ? 78 : 50)), []],
+    ["memory-pressure", HEALTH, 3, (h, ms, isBad) => h.health(ms, waits(isBad ? 40 : 0)), []],
+    ["service-down", LISTS, 2, (h, ms, isBad) => h.services(ms, isBad ? ended("exited") : service()), []],
+  ];
+  /** Bad readings one after the other, the first at the given time; answers when the next one would come. */
+  const bad = (h: Reads, everyMs: number, read: (typeof KINDS)[number][3], count: number, fromMs = 0) => {
+    for (let i = 0; i < count; i++) read(h, fromMs + i * everyMs, true);
+    return fromMs + count * everyMs;
+  };
+
+  for (const lastsMs of [0, HOUR]) {
+    const length = lastsMs === 0 ? "of less than one interval" : "of an hour";
+
+    test.each(KINDS)(`%s: open through one ${length}, and the first good reading after it ends it as unseen`, (name, everyMs, needed, read, cards) => {
+      const h = setup(cards);
+      const nextMs = bad(h, everyMs, read, needed);
+      const open = h.now();
+      expect(open.map((concern) => String(concern.kind))).toEqual([name]);
+      h.hostPauses(nextMs - 1_000);
+      expect(h.now()).toEqual(open);
+      expect(h.query(2 * 3_600).concerns).toEqual(open);
+      read(h, nextMs + lastsMs, false);
+      expect(h.now()).toEqual([]);
+      const endedAtS = S0 + (nextMs + lastsMs) / 1000;
+      expect(h.query(2 * 3_600).concerns).toEqual([{ ...open[0]!, endedAtS, endedUnseen: true }]);
+    });
+
+    test.each(KINDS)(`%s: one that still holds after one ${length} goes on as the same row`, (_name, everyMs, needed, read, cards) => {
+      const h = setup(cards);
+      const nextMs = bad(h, everyMs, read, needed);
+      const open = h.now();
+      h.hostPauses(nextMs - 1_000);
+      bad(h, everyMs, read, needed, nextMs + lastsMs);
+      expect(open).toHaveLength(1);
+      expect(h.now()).toEqual(open);
+    });
+  }
+
+  test.each(KINDS.filter(([, , needed]) => needed > 1))("%s: bad readings from before it do not count after it, however short it was", (name, everyMs, needed, read, cards) => {
+    const h = setup(cards);
+    const nextMs = bad(h, everyMs, read, needed - 1);
+    h.hostPauses(nextMs - 1_000);
+    expect(h.told()).toBeNull();
+    const lastMs = bad(h, everyMs, read, needed - 1, nextMs);
+    expect(h.now()).toEqual([]);
+    read(h, lastMs, true);
+    expect(h.now().map(({ kind, beganAtS }) => [String(kind), beganAtS])).toEqual([[name, S0 + nextMs / 1000]]);
+  });
+
+  test("good readings from before it and after it are not in a row either", () => {
+    const h = setup();
+    for (let i = 0; i < 3; i++) h.server(i * EVERY, 2);
+    for (let i = 3; i < 5; i++) h.server(i * EVERY, 50);
+    const [open] = h.now();
+    h.hostPauses(24_000);
+    // At the edge first: it holds, and is watched again.
+    h.server(25_000, 6);
+    for (let i = 6; i < 8; i++) h.server(i * EVERY, 50);
+    expect(h.now()).toEqual([open!]);
+    h.server(40_000, 50);
+    expect(h.query().concerns).toEqual([{ ...open!, endedAtS: S0 + 30, endedUnseen: false }]);
+  });
+
+  test("nor are the answers that did not name what a concern is about", () => {
+    const h = setup();
+    h.volumes(0, volume("/data", 95));
+    h.health(0, raid(1));
+    const open = h.now();
+    expect(open).toHaveLength(2);
+    const without = (minute: number) => {
+      h.volumes(minute * MINUTE);
+      h.health(minute * MINUTE, { arrays: [] });
+    };
+    for (let minute = 1; minute < 10; minute++) without(minute);
+    h.hostPauses(9 * MINUTE + 1_000);
+    for (let minute = 10; minute < 19; minute++) without(minute);
+    expect(h.now()).toEqual(open);
+    without(19);
+    expect(h.now()).toEqual([]);
+    expect(h.query().concerns.map(({ endedAtS, endedUnseen }) => [endedAtS, endedUnseen])).toEqual([[S0 + 1_140, true], [S0 + 1_140, true]]);
+  });
+
+  test("nor the lists that had an engine's holder without the engine; that an engine tells no figures stays told", () => {
+    const nameless = holder({ engine: null, model: null, enginePort: null, program: "python" });
+    const h = setup();
+    for (let i = 0; i < 9; i++) h.engine(i * LISTS, 4, 0);
+    const [open] = h.now();
+    h.lists(9 * LISTS, nameless);
+    h.lists(10 * LISTS, nameless);
+    h.hostPauses(10 * LISTS + 1_000);
+    h.lists(11 * LISTS, nameless);
+    h.lists(12 * LISTS, nameless);
+    expect(h.now()).toEqual([open!]);
+    for (let i = 13; i < 23; i++) h.silent(i * LISTS, holder());
+    const silent: HostConcern = { ...open!, noFigures: "unanswered" };
+    expect(h.now()).toEqual([silent]);
+    h.hostPauses(22 * LISTS + 1_000);
+    expect(h.now()).toEqual([silent]);
+  });
+
+  describe("memory errors that were corrected", () => {
+    /** The count grew by 3 half a minute after the start. */
+    const grown = () => {
+      const h = setup();
+      h.health(0, errors(5));
+      h.health(HEALTH, errors(8));
+      const open = h.now();
+      expect(open).toEqual([expect.objectContaining({ kind: "memory-corrected", beganAtS: S0 + 30, figure: 3 })]);
+      h.hostPauses(HEALTH + 1_000);
+      expect(h.now()).toEqual(open);
+      return { h, open: open[0]! };
+    };
+
+    test("hold after it until the hour since the last growth is over", () => {
+      const { h, open } = grown();
+      h.health(20 * MINUTE, errors(8));
+      expect(h.now()).toEqual([open]);
+    });
+
+    test("ended with that hour when the first read comes after it, and nobody saw it", () => {
+      const { h, open } = grown();
+      h.health(2 * HOUR, errors(8));
+      expect(h.now()).toEqual([]);
+      expect(h.query(3 * 3_600).concerns).toEqual([{ ...open, endedAtS: S0 + 30 + 3_600, endedUnseen: true }]);
+    });
+
+    test("what was counted in it is found by the first read after it, also when the monitor started in it", () => {
+      const { h, open } = grown();
+      h.restart("crash");
+      h.hostPauses(10 * MINUTE);
+      expect(h.now()).toEqual([open]);
+      h.health(20 * MINUTE, errors(12));
+      expect(h.now()).toEqual([{ ...open, figure: 7 }]);
+    });
+  });
+
+  test("that nothing needs a look is not said in it, and after it only with enough new readings", () => {
+    const h = setup();
+    const look = (fromMs: number, untilCards: number) => {
+      for (let i = 0; i < 3; i++) h.server(fromMs + i * EVERY, 50, true);
+      for (let i = 0; i < untilCards; i++) h.cards(fromMs + 11_000 + i * EVERY, at(0, 50));
+    };
+    look(0, 3);
+    expect(h.told()?.concerns).toEqual([]);
+    h.hostPauses(22_000);
+    expect(h.told()).toBeNull();
+    look(25_000, 0);
+    expect(h.told()).toBeNull();
+    for (const ms of [36_000, 41_000]) h.cards(ms, at(0, 50));
+    expect(h.told()).toBeNull();
+    h.cards(46_000, at(0, 50));
+    expect(h.told()?.concerns).toEqual([]);
+  });
+
+  test("a start in it tells what was open, as of that moment; without anything open it says nothing", () => {
+    const h = setup();
+    h.restart();
+    h.hostPauses(1_000);
+    expect(h.told()).toBeNull();
+    h.volumes(5_000, volume("/data", 95));
+    const open = h.now();
+    h.restart("crash");
+    expect(h.told()).toBeNull();
+    h.hostPauses(MINUTE);
+    expect(h.told()).toEqual({ atMs: T0 + MINUTE, concerns: open });
+    // In a pause that goes on, the time stays that of the first word.
+    h.hostPauses(2 * MINUTE);
+    expect(h.told()).toEqual({ atMs: T0 + MINUTE, concerns: open });
+  });
+
+  test("what the file does not have yet is written at its beginning; a write that fails takes nothing back", () => {
+    const h = setup();
+    for (let i = 0; i < 3; i++) h.server(i * EVERY, 3);
+    h.server(15_000, 2);
+    const [open] = h.now();
+    expect(open).toMatchObject({ kind: "memory-low", figure: 2 });
+    h.breakWrites(true);
+    expect(() => h.hostPauses(16_000)).toThrow("disk full");
+    expect(h.now()).toEqual([open!]);
+    h.breakWrites(false);
+    h.hostPauses(17_000);
+    h.restart("crash");
+    h.hostPauses(18_000);
+    expect(h.now()).toEqual([open!]);
+    h.server(20_000, 50);
+    expect(h.query().concerns).toEqual([{ ...open!, endedAtS: S0 + 20, endedUnseen: true }]);
   });
 });
 

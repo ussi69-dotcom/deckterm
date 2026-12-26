@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describeHostSummary, figureTooltip } from "./host-monitor-format";
+import { awaitsSample, describeHostSummary, figureTooltip, heldFigure, heldWords, hostPauses, lookCount, lookText, pauseCause } from "./host-monitor-format";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -284,10 +284,78 @@ describe("the state of the group", () => {
     expect(quietAs("on").mark).toBe("paused");
   });
 
+  describe("whose pause it is, where the server tells", () => {
+    const causeOf = (overrides) => ({ switchSinceMs: null, fileSinceMs: null, file: "absent", stillOpen: [], ...overrides });
+    const CAUSES = [
+      [{ switchSinceMs: 1000 }, "switch", "Paused: nothing reads the cards"],
+      [{ switchSinceMs: 1000, file: "none" }, "switch", "Paused: nothing reads the cards"],
+      [{ file: "present", fileSinceMs: 1000 }, "host", "Paused by the host: nothing reads the cards"],
+      [{ file: "present", fileSinceMs: 1000, switchSinceMs: 1000 }, "both", "Paused by the host and on this page: nothing reads the cards"],
+      [{ file: "unknown", fileSinceMs: 1000 }, "unchecked", "Paused: the pause file could not be checked. Nothing reads the cards"],
+      [{ file: "unknown", fileSinceMs: 1000, switchSinceMs: 1000 }, "unchecked", "Paused: the pause file could not be checked. Nothing reads the cards"],
+      [{ file: "unknown" }, "first-look", "Reading has not begun: DeckTerm is looking whether the pause file is there"],
+      [{ file: "unknown", switchSinceMs: 1000 }, "first-look", "Reading has not begun: DeckTerm is looking whether the pause file is there"],
+    ];
+
+    test("the tooltip begins with it", () => {
+      for (const [told, cause, note] of CAUSES) {
+        const paused = causeOf(told);
+        expect([told, pauseCause(paused)]).toEqual([told, cause]);
+        const view = quietAs("on", { paused });
+        expect([view.state, view.mark, view.note]).toEqual(["paused", "paused", note]);
+        expect(figureTooltip(view, view.figures[0])).toBe(`${note}. These are the last figures read. ${view.figures[0].title}`);
+      }
+    });
+
+    test("without a cause it reads as before", () => {
+      for (const paused of [undefined, null, causeOf({}), causeOf({ file: "none" })]) {
+        expect(pauseCause(paused)).toBeNull();
+        expect(quietAs("on", { paused }).note).toBe("Paused: nothing reads the cards");
+      }
+    });
+
+    test("a cause alone is no pause: only the server's word that the reader has ended", () => {
+      const paused = causeOf({ file: "present", fileSinceMs: 1000 });
+      expect(quietAs("stopping", { paused }).state).toBe("pausing");
+      expect(quietAs("failed", { paused }).state).toBe("failed");
+    });
+
+    test("before the first reading: that nobody has looked for the file yet, and nothing of last figures", () => {
+      const view = quietAs("on", { paused: causeOf({ file: "unknown" }), atMs: null, gpus: [card(0, { utilPercent: null, memoryUsedBytes: null, powerW: null, tempC: null })], totals: { utilPercent: null } });
+      expect(figureTooltip(view, view.figures[0])).toBe(
+        "Reading has not begun: DeckTerm is looking whether the pause file is there. Busy share of the card: not read yet.",
+      );
+    });
+
+    test("a read outside the Monitor that the pause waits for has its words too", () => {
+      const paused = causeOf({ file: "present", fileSinceMs: 1000, stillOpen: ["operators", "toolbar"] });
+      expect(quietAs("stopping", { paused }).note).toBe("Pausing. Still open: the toolbar's figures; a look for operator sessions");
+    });
+  });
+
   test("a reader that was told to stop and has not ended is pausing, not paused", () => {
     const view = quietAs("stopping", { stale: true });
     expect([view.state, view.mark]).toEqual(["pausing", "pausing"]);
     expect(view.note).toBe("Pausing: the card reader was told to stop and has not ended yet");
+  });
+
+  test("a read that the pause still waits for is named as the place of the reads names it", () => {
+    const noteOf = (stillOpen) =>
+      quietAs("stopping", { paused: { switchSinceMs: 1000, fileSinceMs: null, file: "none", stillOpen } }).note;
+    expect(noteOf([])).toBe("Pausing: the card reader was told to stop and has not ended yet");
+    expect(noteOf(["engines"])).toBe("Pausing. Still open: the engines' own figures");
+    expect(noteOf(["engines", "card-list"])).toBe("Pausing. Still open: a short question to the cards' driver; the engines' own figures");
+    // One that this page has no word for.
+    expect(noteOf(["something-new"])).toBe("Pausing: a read of the server has not come back yet");
+    const view = quietAs("stopping", { paused: { stillOpen: ["engines"] } });
+    expect([view.state, view.mark]).toEqual(["pausing", "pausing"]);
+    expect(figureTooltip(view, view.figures[0])).toBe(`Pausing. Still open: the engines' own figures. ${view.figures[0].title}`);
+  });
+
+  test("a server that says it is on while a read is still open: not in force, as the place of the reads says", () => {
+    const view = quietAs("on", { paused: { switchSinceMs: 1000, fileSinceMs: null, file: "none", stillOpen: ["card-list"] } });
+    expect([view.state, view.mark, view.note]).toEqual(["pausing", "pausing", "Pausing. Still open: a short question to the cards' driver"]);
+    expect(figureTooltip(view, view.figures[0])).not.toMatch(/paused|nothing reads/i);
   });
 
   test("a reader that could not be stopped is a fault, and may still be reading", () => {
@@ -453,6 +521,85 @@ describe("a figure and its limit", () => {
   test("no warning without the limit", () => {
     expect(figure(summary({ totals: { memoryTotalBytes: null } }), "gpu-mem").level).toBe("normal");
     expect(figure(summary({ totals: { powerW: 9000, powerLimitW: null } }), "gpu-power").level).toBe("normal");
+  });
+});
+
+describe("while the pause file holds", () => {
+  const paused = (overrides) => ({ paused: { switchSinceMs: null, fileSinceMs: 1000, fileEndedMs: null, switchEndedMs: null, file: "present", stillOpen: [], cardsStopped: true, ...overrides } });
+  const PRESENT = paused();
+  const UNCHECKED = paused({ file: "unknown" });
+  const FIRST_LOOK = paused({ file: "unknown", fileSinceMs: null });
+  // The file does not hold the reading, or nobody says anything of one.
+  const NOT_HELD = [null, undefined, {}, { paused: null }, paused({ file: "none", fileSinceMs: null }), paused({ file: "absent", fileSinceMs: null, switchSinceMs: 1000 })];
+
+  test("it holds while it is there, cannot be checked or was not looked at, whatever became of the reader", () => {
+    for (const held of [PRESENT, UNCHECKED, FIRST_LOOK]) {
+      for (const quietState of ["on", "stopping", "failed"]) expect(hostPauses({ ...held, quietState })).toBe(true);
+    }
+    for (const summary of NOT_HELD) expect([summary, hostPauses(summary)]).toEqual([summary, false]);
+  });
+
+  test("its clauses: the host is named only where the file was seen", () => {
+    expect(heldWords(PRESENT)).toEqual({ during: "while the host pauses", began: "when the host paused" });
+    for (const held of [UNCHECKED, FIRST_LOOK]) {
+      expect(heldWords(held)).toEqual({ during: "until the pause file can be checked", began: "when reading paused" });
+    }
+    for (const summary of NOT_HELD) expect(heldWords(summary)).toBeNull();
+  });
+
+  test("what stands in the place of a figure of the server", () => {
+    const BY_HOST = { text: "Paused by the host", title: "Server CPU, not read while the host pauses" };
+    expect(heldFigure(PRESENT, "Server CPU")).toEqual(BY_HOST);
+    expect(heldFigure(paused({ switchSinceMs: 1000 }), "Server CPU")).toEqual(BY_HOST);
+    expect(heldFigure(UNCHECKED, "Server CPU")).toEqual({ text: "Paused", title: "Server CPU, not read until the pause file can be checked" });
+    expect(heldFigure(FIRST_LOOK, "Load")).toEqual({
+      text: "Not read yet", title: "Load, not read yet: DeckTerm is looking whether the pause file is there",
+    });
+    for (const summary of NOT_HELD) expect(heldFigure(summary, "Server CPU")).toBeNull();
+  });
+
+  test("how many things needed a look: in the past, and never that nothing does", () => {
+    expect([1, 2].map((count) => lookText(count, PRESENT))).toEqual(["1 thing needed a look when the host paused", "2 things needed a look when the host paused"]);
+    for (const held of [UNCHECKED, FIRST_LOOK]) expect(lookText(2, held)).toBe("2 things needed a look when reading paused");
+    for (const held of [PRESENT, UNCHECKED, FIRST_LOOK]) {
+      expect(lookText(0, held)).toBe("");
+      expect([lookCount({ ...held, watch: { concerns: [] } }), lookCount({ ...held, watch: null }), lookCount({ ...held, watch: { concerns: [{}] } })]).toEqual([null, null, 1]);
+    }
+  });
+
+  test("without it, and with an older server, the count reads as before", () => {
+    for (const summary of [undefined, ...NOT_HELD]) {
+      expect([0, 1, 2].map((count) => lookText(count, summary))).toEqual(["Nothing needs a look", "1 thing needs a look", "2 things need a look"]);
+    }
+    expect(lookCount({ watch: { concerns: [] } })).toBe(0);
+    expect(lookCount({ watch: { concerns: [] } }, { missedPolls: 1 })).toBeNull();
+  });
+
+  test("after it, until the first sample of the server, things needed a look when last read, and none is not known", () => {
+    const NOTHING = { cpuPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, load1: null };
+    const gone = { ...paused({ file: "absent", fileSinceMs: null, cardsStopped: false }), host: NOTHING };
+    expect(awaitsSample(gone)).toBe(true);
+    const open = (count) => ({ ...gone, watch: { concerns: Array(count).fill({ kind: "memory-low" }) } });
+    expect([0, 1, 2].map((count) => lookText(count, open(count)))).toEqual(["", "1 thing needed a look when last read", "2 things needed a look when last read"]);
+    expect([lookCount({ ...gone, watch: { concerns: [] } }), lookCount({ ...gone, watch: { concerns: [{}] } })]).toEqual([null, 1]);
+    // The first sample has the memory; the processor's share comes with the second one.
+    const sampled = { ...gone, host: { ...NOTHING, memoryUsedBytes: 1, memoryTotalBytes: 2 } };
+    expect([awaitsSample(sampled), lookText(1, { ...open(1), ...sampled }), lookCount({ ...sampled, watch: { concerns: [] } })]).toEqual([false, "1 thing needs a look", 0]);
+    // A filesystem has a read of its own, which comes later or earlier than that sample.
+    const full = { watch: { concerns: [{ kind: "volume-full" }] } };
+    expect(lookText(1, { ...sampled, ...full, volumes: null })).toBe("1 thing needed a look when last read");
+    expect(lookText(1, { ...gone, ...full, volumes: { atMs: 1, list: [] } })).toBe("1 thing needs a look");
+    // So have the services of the host: the field is there all the time, and its time only with a new list.
+    const down = { watch: { concerns: [{ kind: "service-down" }] } };
+    const services = (atMs) => ({ services: { state: atMs === null ? "not-asked-yet" : "ok", atMs, defined: null, ready: null, needLook: null } });
+    expect(lookText(1, { ...sampled, ...down, ...services(null) })).toBe("1 thing needed a look when last read");
+    expect(lookText(1, { ...gone, ...down, ...services(1) })).toBe("1 thing needs a look");
+    // A server without that part never says it: then the first sample decides, as for a kind that is not known.
+    expect([gone, sampled].map((summary) => lookText(1, { ...summary, ...down }))).toEqual(["1 thing needed a look when last read", "1 thing needs a look"]);
+    // Without the setting nothing is different, whatever the server knows of itself.
+    for (const summary of [{ host: NOTHING }, { ...paused({ file: "none", fileSinceMs: null }), host: NOTHING }]) {
+      expect([awaitsSample(summary), lookText(1, summary), lookCount({ ...summary, watch: { concerns: [] } })]).toEqual([false, "1 thing needs a look", 0]);
+    }
   });
 });
 

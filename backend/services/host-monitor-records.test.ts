@@ -3,6 +3,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync
 import { open, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHostReadsLedger } from "./host-monitor-reads";
 import { createRunRecordsReader, listFolder, readRecordFile, statFile } from "./host-monitor-records";
 
 // The folder here is always one of the test's own with made-up records: no test reads a
@@ -439,8 +440,11 @@ describe("the bounds", () => {
     await h.giveUp(reading);
     expect([h.labelOf(), h.labelOf(id("b2")), h.records.state().incomplete]).toEqual([null, "two", true]);
     release();
-    await Bun.sleep(5);
-    await h.records.read();
+    // How soon the released look has come back depends on the machine.
+    for (let i = 0; i < 400 && (i === 0 || h.records.state().incomplete); i++) {
+      await Bun.sleep(5);
+      await h.records.read();
+    }
     expect([h.labelOf(), h.records.state().incomplete]).toEqual(["one", false]);
     const refused = await readOnce({ realPath: () => Promise.reject(new Error("refused")) });
     expect([refused.labelOf(), refused.records.state().incomplete]).toEqual([null, true]);
@@ -496,6 +500,85 @@ describe("the bounds", () => {
     expect([h.labelOf(), h.records.state()]).toEqual(["one", { readAtS: T0 / 1000, incomplete: false }]);
     await h.records.read();
     expect(h.labelOf()).toBe("two");
+  });
+});
+
+describe("what is counted", () => {
+  test("one read for each pass, however many files it opens", async () => {
+    const ledger = createHostReadsLedger();
+    put("one", { ...FINAL });
+    put("two", { ...FINAL, container_id: id("b2") });
+    const h = reader({ ledger });
+    // The second call waits for the pass of the first.
+    await Promise.all([h.records.read(), h.records.read()]);
+    expect(ledger.of("records")).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    put("three", "{broken");
+    await h.records.read();
+    expect(ledger.of("records")).toMatchObject({ times: 2, failures: 0, lastOutcome: "part" });
+  });
+
+  test("a named folder that is not there is missing, and one that cannot be listed is a failure", async () => {
+    const ledger = createHostReadsLedger();
+    await readOnce({ ledger, root: join(root, "later") });
+    expect(ledger.of("records")).toMatchObject({ times: 1, failures: 0, lastOutcome: "missing" });
+    await readOnce({ ledger, listFolder: () => Promise.reject(new Error("refused")) });
+    expect(ledger.of("records")).toMatchObject({ times: 2, failures: 1, lastOutcome: "failed" });
+  });
+
+  test("a pass that throws is a failure", async () => {
+    const ledger = createHostReadsLedger();
+    let first = true;
+    const h = reader({
+      ledger,
+      now: () => {
+        if (first) return T0;
+        throw new Error("no time");
+      },
+    });
+    await h.records.read();
+    first = false;
+    await expect(h.records.read()).rejects.toThrow("no time");
+    expect(ledger.of("records")).toMatchObject({ times: 2, failures: 1, open: 0 });
+  });
+
+  test("a pass that is told to end is no failure, and is open until its last answer came", async () => {
+    const ledger = createHostReadsLedger();
+    let release: (entries: []) => void = () => {};
+    const h = reader({ ledger, listFolder: () => new Promise((resolve) => (release = resolve)) });
+    const reading = h.records.read();
+    await Bun.sleep(1);
+    h.records.end();
+    expect(ledger.of("records")).toMatchObject({ times: 0, open: 1 });
+    release([]);
+    await reading;
+    expect(ledger.of("records")).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "part" });
+  });
+
+  test("a pass of which one file hangs is counted when it returns, and stays open until that file has come back", async () => {
+    const ledger = createHostReadsLedger();
+    const records = () => ledger.of("records");
+    put("one", { ...FINAL });
+    put("two", { ...FINAL, container_id: id("b2") });
+    let release = () => {};
+    let opened = 0;
+    const h = reader({
+      ledger,
+      readFile: async (path, maxBytes) => {
+        if (path.endsWith("one/run.json") && opened++ === 0) await new Promise<void>((resolve) => (release = resolve));
+        return readRecordFile(path, maxBytes);
+      },
+    });
+    const reading = h.records.read();
+    while (opened === 0 || h.timers.size !== 1) await Bun.sleep(1);
+    await h.giveUp(reading);
+    expect(records()).toMatchObject({ times: 1, failures: 0, open: 1, lastOutcome: "part" });
+    // The next pass does not ask for that file, and ends by itself; an end of the reading changes nothing.
+    await h.records.read();
+    h.records.end();
+    expect(records()).toMatchObject({ times: 2, failures: 0, open: 1 });
+    release();
+    for (let i = 0; i < 400 && records().open > 0; i++) await Bun.sleep(5);
+    expect(records()).toMatchObject({ times: 2, failures: 0, open: 0 });
   });
 });
 

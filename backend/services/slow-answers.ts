@@ -8,6 +8,9 @@
 //   whose handler needs longer than that before its first byte is cut after
 //   about 12 s (Bun's timer ticks every few seconds): the page gets no answer
 //   at all while the work goes on in the server.
+// - An upgrade to a WebSocket is not cut by this limit (Bun 1.4.5 was still
+//   waiting after 20 s). The socket of a terminal therefore has a limit of its
+//   own for the session it waits for (UPGRADE_RESTORE_WAIT_MS in server.ts).
 // - A request whose body stops arriving for that long (an upload from a phone
 //   that changes cells) is cut the same way, before DeckTerm's own upload rule
 //   (UPLOAD_IDLE_TIMEOUT_MS, 30 s) can answer 408 "Upload timed out".

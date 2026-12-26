@@ -5,7 +5,10 @@ import {
   createOperatorBlockedTracker,
   operatorVisibleToPushUser,
 } from "./services/operator-alerts";
+import { createHostHold } from "./services/host-hold";
 import {
+  OperatorsHeld,
+  createOperatorDiscoveryCache,
   discoverOperators,
   type OperatorConfig,
   type OperatorDiscoveryDeps,
@@ -356,6 +359,66 @@ describe("operator blocked alerts", () => {
     ]);
     expect(again).toBe("done");
     expect(sent).toHaveLength(4);
+  });
+
+  test("an operator that waits before a pause by the host and after it is announced once", async () => {
+    let clock = 0;
+    const hold = createHostHold();
+    const host = fakeOperatorHost();
+    const cache = createOperatorDiscoveryCache(() => discoverOperators(host.deps), { now: () => clock, hold });
+    const sent: string[] = [];
+    const alerts = createOperatorBlockedAlerts({
+      discover: () => cache.get(),
+      recipients: async () => ["owner"],
+      mayView: async () => true,
+      send: async (_userId, operator) => {
+        sent.push(operator.name);
+      },
+    });
+    host.screen = "BLOCKED";
+    await alerts.tick();
+    expect(sent).toEqual(["op1"]);
+
+    hold.set("host");
+    const asked = host.calls.length;
+    clock += 3_600_000;
+    // The server's timer does not even ask; one that does gets the list of before.
+    await alerts.tick();
+    expect(host.calls).toHaveLength(asked);
+
+    hold.set(null);
+    await alerts.tick();
+    expect(host.calls.length).toBeGreaterThan(asked);
+    expect(sent).toEqual(["op1"]);
+    // Its episode was kept, and the next one is news as ever.
+    host.screen = "WORK";
+    clock += 20_000;
+    await alerts.tick();
+    host.screen = "BLOCKED";
+    clock += 20_000;
+    await alerts.tick();
+    expect(sent).toEqual(["op1", "op1"]);
+  });
+
+  test("a look that is held back with no list known ends no wait", async () => {
+    const host = fakeOperatorHost();
+    let isHeld = false;
+    const sent: string[] = [];
+    const alerts = createOperatorBlockedAlerts({
+      discover: () => (isHeld ? Promise.reject(new OperatorsHeld()) : discoverOperators(host.deps)),
+      recipients: async () => ["owner"],
+      mayView: async () => true,
+      send: async (_userId, operator) => {
+        sent.push(operator.name);
+      },
+    });
+    host.screen = "BLOCKED";
+    await alerts.tick();
+    isHeld = true;
+    await expect(alerts.tick()).rejects.toBeInstanceOf(OperatorsHeld);
+    isHeld = false;
+    await alerts.tick();
+    expect(sent).toEqual(["op1"]);
   });
 
   test("the server-side poll interval is a named constant of a few seconds", () => {

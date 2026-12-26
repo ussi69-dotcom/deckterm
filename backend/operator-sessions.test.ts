@@ -1,8 +1,9 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  OperatorsHeld,
   buildOperatorAttachArgv,
   createOperatorDiscoveryCache,
   detectOperatorAgent,
@@ -20,6 +21,9 @@ import {
   type OperatorDiscoveryDeps,
   type OperatorInfo,
 } from "./services/operator-sessions";
+import { createHostHold } from "./services/host-hold";
+import { createHostReadsLedger } from "./services/host-monitor-reads";
+import { setHostReadsLedger } from "./services/host-read-counter";
 import { parseProcessTable } from "./services/runtime-sync-cache";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : 1000;
@@ -216,6 +220,41 @@ function fakeDeps(
 }
 
 describe("discovery", () => {
+  afterEach(() => setHostReadsLedger(null));
+
+  test("the host monitor counts one read for a round, with what it brought, and none for a shared list", async () => {
+    const ledger = createHostReadsLedger();
+    setHostReadsLedger(ledger);
+    const socket = { isSocket: true, uid: 7 };
+    const count = () => ledger.of("operators");
+    const deps = fakeDeps({
+      entries: { "op-a": socket, "op-b": socket },
+      panes: { a: "1\t100\t0\t/home/u/a\ta", b: "1\t200\t0\t/home/u/b\tb" },
+    });
+    const cache = createOperatorDiscoveryCache(() => discoverOperators(deps), { now: () => 0 });
+    const [list] = await Promise.all([cache.get(), cache.get()]);
+    expect(list.map(({ name }) => name)).toEqual(["a", "b"]);
+    await cache.get();
+    expect(count()).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    // That there is none is an answer.
+    expect(await discoverOperators(fakeDeps())).toEqual([]);
+    expect(count()).toMatchObject({ times: 2, failures: 0, lastOutcome: "whole" });
+
+    const run = deps.run;
+    const mute = { ok: false, stdout: "", unanswered: true as const };
+    deps.run = async (argv) => (argv.includes("=b:") ? mute : run(argv));
+    expect((await discoverOperators(deps)).map(({ unreadable }) => unreadable)).toEqual([undefined, true]);
+    expect(count()).toMatchObject({ times: 3, failures: 0, lastOutcome: "part" });
+    deps.run = async () => mute;
+    expect(await discoverOperators(deps)).toHaveLength(2);
+    expect(count()).toMatchObject({ times: 4, failures: 1 });
+    deps.run = async () => {
+      throw new Error("broken");
+    };
+    await expect(discoverOperators(deps)).rejects.toThrow("broken");
+    expect(count()).toMatchObject({ times: 5, failures: 2, open: 0 });
+  });
+
   test("candidates: sockets of the service uid with a valid name only", async () => {
     const deps = fakeDeps({
       entries: {
@@ -368,6 +407,152 @@ describe("discovery", () => {
     await expect(cache.get()).rejects.toThrow("boom");
     await cache.get();
     expect(runs).toBe(2);
+  });
+});
+
+describe("the list while the host pauses reading", () => {
+  const row = (name: string): OperatorInfo => ({
+    name,
+    cwd: `/home/u/${name}`,
+    agentName: null,
+    agentStatus: null,
+    agentStatusRule: null,
+    agentRulesVersion: null,
+    lastActivityAt: 0,
+  });
+
+  /** A cache whose looks end when the test says so. */
+  function heldCache() {
+    let clock = 0;
+    const looks: Array<{ answer: (list: OperatorInfo[]) => void; fail: (err: Error) => void }> = [];
+    const hold = createHostHold();
+    const cache = createOperatorDiscoveryCache(
+      () => new Promise<OperatorInfo[]>((answer, fail) => looks.push({ answer, fail })),
+      { ttlMs: 3_000, maxInFlightMs: 10_000, now: () => clock, hold },
+    );
+    return { cache, hold, looks, pass: (ms: number) => void (clock += ms) };
+  }
+
+  test("the last list is answered however old, and the first request after the pause looks", async () => {
+    const { cache, hold, looks, pass } = heldCache();
+    expect(cache.listAgeMs()).toBeNull();
+    const first = cache.get();
+    looks[0]!.answer([row("a")]);
+    await first;
+    hold.set("host");
+    pass(3_600_000);
+    expect(await cache.get()).toEqual([row("a")]);
+    expect(cache.listAgeMs()).toBe(3_600_000);
+    // It makes a list old and does not forget it.
+    cache.invalidate();
+    expect(await cache.get()).toEqual([row("a")]);
+    // The clock was set back: the age is not known.
+    pass(-7_200_000);
+    expect(await cache.get()).toEqual([row("a")]);
+    expect(cache.listAgeMs()).toBeNull();
+    expect(looks).toHaveLength(1);
+    expect(hold.open()).toEqual([]);
+
+    pass(7_200_000);
+    hold.set(null);
+    const next = cache.get();
+    expect(looks).toHaveLength(2);
+    looks[1]!.answer([row("b")]);
+    expect(await next).toEqual([row("b")]);
+    expect(cache.listAgeMs()).toBe(0);
+  });
+
+  test("without a hold a list that was made old is not answered again", async () => {
+    const { cache, looks } = heldCache();
+    const first = cache.get();
+    looks[0]!.answer([row("a")]);
+    await first;
+    cache.invalidate();
+    const next = cache.get();
+    expect(looks).toHaveLength(2);
+    looks[1]!.answer([row("b")]);
+    expect(await next).toEqual([row("b")]);
+  });
+
+  test("without a list the look that is under way is waited for, and it keeps the pause from being in force", async () => {
+    const { cache, hold, looks } = heldCache();
+    const begun = cache.get();
+    hold.set("host");
+    const asked = cache.get();
+    expect(hold.open()).toEqual(["operators"]);
+    looks[0]!.answer([row("a")]);
+    expect(await Promise.all([begun, asked])).toEqual([[row("a")], [row("a")]]);
+    expect(hold.open()).toEqual([]);
+    expect(looks).toHaveLength(1);
+  });
+
+  test("where that look fails, whoever began it is told how, and the others that nothing is known", async () => {
+    const { cache, hold, looks } = heldCache();
+    const begun = cache.get().catch((err: unknown) => err);
+    hold.set("host");
+    const asked = cache.get().catch((err: unknown) => err);
+    looks[0]!.fail(new Error("broken"));
+    expect(String(await begun)).toBe("Error: broken");
+    expect(await asked).toBeInstanceOf(OperatorsHeld);
+    expect(hold.open()).toEqual([]);
+  });
+
+  test("whoever waits in a pause for a look that hangs is told that nothing is known once it has taken too long", async () => {
+    const { cache, hold, looks, pass } = heldCache();
+    const begun = cache.get();
+    hold.set("host");
+    // 10 ms are left of its time, and those pass by the real clock.
+    pass(9_990);
+    const asked = cache.get().catch((err: unknown) => err);
+    const waits = Bun.sleep(1_000).then(() => "still waits");
+    expect(await Promise.race([asked, waits])).toBeInstanceOf(OperatorsHeld);
+    // The look itself is still waited for before the pause is in force, and its list counts.
+    expect(hold.open()).toEqual(["operators"]);
+    looks[0]!.answer([row("a")]);
+    expect(await begun).toEqual([row("a")]);
+    expect(hold.open()).toEqual([]);
+    expect(await cache.get()).toEqual([row("a")]);
+    expect(looks).toHaveLength(1);
+  });
+
+  test("with nothing known it says so, and never that there are none", async () => {
+    const { cache, hold, looks, pass } = heldCache();
+    hold.set("first-look");
+    await expect(cache.get()).rejects.toBeInstanceOf(OperatorsHeld);
+    expect(looks).toHaveLength(0);
+    hold.set(null);
+    // One that hangs is not handed to a later request, held or not.
+    void cache.get();
+    hold.set("host");
+    pass(10_000);
+    await expect(cache.get()).rejects.toBeInstanceOf(OperatorsHeld);
+    expect(looks).toHaveLength(1);
+    expect(hold.open()).toEqual(["operators"]);
+  });
+
+  test("a look that began before the pause goes on to its end, with its list of processes", async () => {
+    const hold = createHostHold();
+    const deps = fakeDeps({
+      entries: { "op-a": { isSocket: true, uid: 7 } },
+      panes: { a: "1\t100\t0\t/home/u/a\ta" },
+    });
+    const { run, processSnapshot } = deps;
+    let lists = 0;
+    deps.run = (argv) => {
+      hold.set("host");
+      return run(argv);
+    };
+    deps.processSnapshot = () => {
+      lists += 1;
+      return processSnapshot();
+    };
+    const cache = createOperatorDiscoveryCache(() => discoverOperators(deps), { now: () => 0, hold });
+    const list = await cache.get();
+    expect(hold.why()).toBe("host");
+    expect(list.map(({ name, agentName, unreadable }) => [name, agentName, unreadable])).toEqual([
+      ["a", "claude", undefined],
+    ]);
+    expect(lists).toBe(1);
   });
 });
 

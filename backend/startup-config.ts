@@ -22,7 +22,8 @@ import {
   NO_NEW_PRIVILEGES_ISOLATION,
   type NoNewPrivsFact,
 } from "./no-new-privileges";
-import { checkSettings, settingRelationWarnings } from "./settings-check";
+import { HOST_SERVICES_SOCKET_MAX_BYTES } from "./services/host-services-socket";
+import { checkSettings, readChoiceSetting, settingRelationWarnings } from "./settings-check";
 import {
   checkTmuxClient,
   tmuxClientFinding,
@@ -196,6 +197,55 @@ function validModesText(): string {
   return "local, cloudflare-access, cloudflare-tunnel, nginx, direct (cloudflare is the older name of cloudflare-access; empty means local)";
 }
 
+/**
+ * The services of the host monitor (DECKTERM_HOST_SERVICES,
+ * docs/plans/2026-12-25-host-monitor-services-design.md): values that are each
+ * fine and do not fit together. They refuse the start, unlike the pairs of
+ * settingRelationWarnings: whoever wrote "act" believes that it is on, so it is
+ * not taken for "off" in silence. The socket's path is never shown.
+ */
+function hostServicesProblems(env: StartupEnv): StartupProblem[] {
+  const problems: StartupProblem[] = [];
+  const error = (key: string, problem: string, fix: string) =>
+    problems.push({ level: "error", key, problem, fix });
+  // A word that is refused by itself reads as "off", and is told by its own check.
+  const services = readChoiceSetting(env, "DECKTERM_HOST_SERVICES");
+  const monitor = readChoiceSetting(env, "DECKTERM_HOST_MONITOR");
+  const place = (env.DECKTERM_HOST_SERVICES_SOCKET || "").trim();
+
+  if (Buffer.byteLength(place) > HOST_SERVICES_SOCKET_MAX_BYTES) {
+    error(
+      "DECKTERM_HOST_SERVICES_SOCKET",
+      `DECKTERM_HOST_SERVICES_SOCKET is longer than a socket's path can be (${HOST_SERVICES_SOCKET_MAX_BYTES} bytes).`,
+      "Ask the host's operator for a shorter path, or remove the line to have no helper for services.",
+    );
+  }
+  if (services === "example" && monitor !== "synthetic") {
+    error(
+      "DECKTERM_HOST_SERVICES",
+      "DECKTERM_HOST_SERVICES is example, but DECKTERM_HOST_MONITOR is not synthetic: example services would stand beside real cards.",
+      "Set DECKTERM_HOST_MONITOR to synthetic, or remove the line.",
+    );
+  }
+  if (services === "preview" || services === "act") {
+    if (place === "") {
+      error(
+        "DECKTERM_HOST_SERVICES_SOCKET",
+        `DECKTERM_HOST_SERVICES is ${services}, but DECKTERM_HOST_SERVICES_SOCKET names no socket: there is nobody to ask.`,
+        "Write the path that the host's operator gave, or set DECKTERM_HOST_SERVICES to off.",
+      );
+    }
+    if (monitor !== "auto") {
+      error(
+        "DECKTERM_HOST_SERVICES",
+        `DECKTERM_HOST_SERVICES is ${services}, but DECKTERM_HOST_MONITOR is not auto: real services need the monitor that counts what is read and that the host can pause.`,
+        "Set DECKTERM_HOST_MONITOR to auto, or DECKTERM_HOST_SERVICES to off.",
+      );
+    }
+  }
+  return problems;
+}
+
 export function validateStartupConfig(
   env: StartupEnv,
   {
@@ -356,6 +406,7 @@ export function validateStartupConfig(
   // and choice setting with its bounds; a value that cannot be read refuses
   // instead of silently meaning "no limit" or "off".
   problems.push(...checkSettings(env));
+  problems.push(...hostServicesProblems(env));
   // Settings that are each fine but do not fit together: warnings only
   // (limits S11: a per-person terminal cap above the server-wide one).
   problems.push(...settingRelationWarnings(env));

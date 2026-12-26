@@ -26,6 +26,25 @@
     ["room", "To the limit"],
   ];
 
+  // The states of a kind that this server does not read, whoever pauses.
+  const NEVER_READ = ["off", "not-there"];
+
+  // What takes the place of the health and of who uses the server while the pause file holds,
+  // as both are gone then. held: the clauses of data.heldWords(), null without such a pause;
+  // reads: the answer about what the Monitor reads. Without one it is not known which of the
+  // two this server has at all, so none is named and nothing is said to come back.
+  function unreadText(held, reads) {
+    if (held === null) return "";
+    if (!reads) return `The server is not read ${held.during}.`;
+    const isRead = (kind) => !NEVER_READ.includes(reads.reads.find((read) => read.kind === kind)?.state);
+    const [health, groups] = [isRead("health"), isRead("groups")];
+    const parts = "Temperatures, software arrays, memory errors and pressure";
+    const back = "They and their charts come back after it.";
+    if (health && groups) return `${parts}, and who uses the server, are not read ${held.during}. ${back}`;
+    if (health) return `${parts} are not read ${held.during}. ${back}`;
+    return groups ? `Who uses the server is not read ${held.during}. It and its chart come back after it.` : "";
+  }
+
   function serverPart(view, kit) {
     const {
       doc, data, WARNING_SIGN, drawIcons, element, arrange, write, buildRadios, markRadio, buildTable,
@@ -141,7 +160,19 @@
       view.ui.serverPanels.append(...data.PANELS.filter(data.isServerPanel).map(view.buildPanel));
       view.ui.extraPanels = element("div", "extra-panels");
       view.ui.server.append(row, view.ui.serverPanels, view.ui.extraPanels);
+      // In the page only while it says something (drawUnread).
+      view.ui.unread = element("p", "unread host-monitor-sentence");
       return view.ui.server;
+    }
+
+    // Stands where the health and who uses the server were, below all charts.
+    function drawUnread() {
+      const { server, unread } = view.ui;
+      const text = view.enlarged === null ? unreadText(data.heldWords(view.summary), view.readsKnown) : "";
+      write(unread, text);
+      const isThere = server.contains(unread);
+      if (text !== "" && !isThere) server.append(unread);
+      else if (text === "" && isThere) unread.remove();
     }
 
     function buildGroupRow() {
@@ -338,7 +369,7 @@
     }
 
     return {
-      placeHealth, buildEnergy, buildGroups, buildServer, drawGroups, drawHealth, drawEnergy,
+      placeHealth, buildEnergy, buildGroups, buildServer, drawUnread, drawGroups, drawHealth, drawEnergy,
       drawEnergyNote,
     };
   }

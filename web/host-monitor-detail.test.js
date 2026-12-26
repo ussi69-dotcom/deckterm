@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { chartInput, legendFor, panelForSeries, RANGES, tierFor } from "./host-monitor-data";
 import { askDue, cardDetail, findRun, ignoresSpans, parseAddress, runCase, runDetail, writeAddress } from "./host-monitor-detail";
+import { runReads } from "./host-monitor-reads";
 
 const GIB = 1024 * 1024 * 1024;
 const REF = "3f9a0c51d2e7";
@@ -111,6 +112,52 @@ describe("addresses", () => {
     // The other detail's own parameter does not help.
     expect(parseAddress(`?monitor=card&run=${REF}`).detail).toBeNull();
     expect(parseAddress(`?monitor=run&run=${REF}&from=run`).tab).toBe("overview");
+  });
+
+  test("what the Monitor reads is a detail with nothing beside its kind, over the tab it was opened from", () => {
+    const pairs = [
+      ["?monitor=reads&from=server", place({ tab: "server", detail: { kind: "reads" } })],
+      ["?monitor=reads&from=cards&range=3600&cards=1", place({ tab: "cards", detail: { kind: "reads" }, rangeS: 3600, mode: 1 })],
+    ];
+    for (const [search, read] of pairs) {
+      expect(parseAddress(search)).toEqual(read);
+      expect(writeAddress("", read)).toBe(search);
+    }
+    expect(writeAddress("?session=abc&monitor=reads&from=server", null)).toBe("?session=abc");
+    // What belongs to another detail is not taken along.
+    expect(parseAddress(`?monitor=reads&run=${REF}&card=1`)).toEqual(place({ detail: { kind: "reads" } }));
+    expect(writeAddress("", place({ detail: { kind: "reads", ref: REF, index: 1 } }))).toBe("?monitor=reads&from=overview");
+    // It is no tab.
+    expect(parseAddress("?monitor=card&card=1&from=reads").tab).toBe("overview");
+  });
+
+  test("a service has its name in the address, over the tab it was opened from", () => {
+    const longest = `a${"-".repeat(39)}`;
+    const pairs = [
+      ["?monitor=service&service=chat-large&from=services", place({ tab: "services", detail: { kind: "service", name: "chat-large" } })],
+      ["?monitor=service&service=4&from=events&range=3600", place({ tab: "events", detail: { kind: "service", name: "4" }, rangeS: 3600 })],
+      [`?monitor=service&service=${longest}&from=overview`, place({ detail: { kind: "service", name: longest } })],
+    ];
+    for (const [search, read] of pairs) {
+      expect(parseAddress(search)).toEqual(read);
+      expect(writeAddress("", read)).toBe(search);
+    }
+    // What belongs to another detail is not taken along, nor is the name left behind.
+    expect(parseAddress(`?monitor=service&service=chat-large&run=${REF}&card=1&from=services`)).toEqual(pairs[0][1]);
+    expect(writeAddress("?session=abc&monitor=service&service=chat-large&from=services", place({ tab: "cards" }))).toBe("?session=abc&monitor=cards");
+    expect(writeAddress("?session=abc&monitor=service&service=chat-large&from=services", null)).toBe("?session=abc");
+    // It is no tab.
+    expect(parseAddress("?monitor=card&card=1&from=service").tab).toBe("overview");
+  });
+
+  test("a name that no service can have counts as left out, and is never written", () => {
+    const tab = place({ tab: "services" });
+    for (const name of ["", "-chat", "Chat-Large", "chat_large", "chat large", "chat/large", "chat.large", "a".repeat(41), "chat-large\n"]) {
+      expect([name, parseAddress(`?monitor=service&service=${encodeURIComponent(name)}&from=services`)]).toEqual([name, tab]);
+      expect([name, writeAddress("", place({ tab: "services", detail: { kind: "service", name } }))]).toEqual([name, "?monitor=services"]);
+    }
+    expect(parseAddress("?monitor=service&from=services")).toEqual(tab);
+    for (const name of [null, undefined, 4, ["chat-large"]]) expect(writeAddress("", place({ detail: { kind: "service", name } }))).toBe("?monitor=overview");
   });
 
   test("a reference in capital digits is the same one, and is written in small ones", () => {
@@ -259,6 +306,49 @@ describe("the detail of a run", () => {
       // A section says something, or in one line why not.
       for (const { id, empty, parts } of told.sections) expect([id, empty === ""]).toEqual([id, parts.length > 0]);
     }
+  });
+
+  describe("what the Monitor read meanwhile", () => {
+    const meanwhile = { id: "reads", heading: "What the Monitor read meanwhile", empty: "Loading", parts: [], rows: [], link: null };
+    const idsOf = ({ sections }) => sections.map(({ id }) => id);
+
+    test("is the last section, and nothing else changes by it", () => {
+      const [without, told] = [detail(run()), detail(run(), { reads: meanwhile })];
+      expect(told.sections).toEqual([...without.sections, meanwhile]);
+      expect({ ...told, sections: [] }).toEqual({ ...without, sections: [] });
+      for (const reads of [null, undefined, () => null]) expect(idsOf(detail(run(), { reads }))).toEqual(idsOf(without));
+    });
+
+    test("can be worked out for the very run that is shown, with its times", () => {
+      const asked = [];
+      const reads = (...given) => {
+        asked.push(given);
+        return meanwhile;
+      };
+      const seen = run(going);
+      expect(idsOf(detail(seen, { reads })).at(-1)).toBe("reads");
+      const recorded = runDetail(REF, { runs: answer([], { recorded: [alone()] }), range: RANGE, reads });
+      expect(idsOf(recorded).at(-1)).toBe("reads");
+      expect(asked.map(([own]) => own)).toEqual([seen, alone()]);
+      expect(asked[0][1]).toMatchObject({ state: "running", toS: TO_S });
+      expect(asked[1][1]).toMatchObject({ both: true, startS: at(14, 18), endS: at(14, 24) });
+      // Without a run there is nothing to work out.
+      expect(runDetail(REF, { runs: answer([]), range: RANGE, reads }).sections).toEqual([]);
+      expect(asked).toHaveLength(2);
+    });
+
+    test("fits the section of the rules for the reads", () => {
+      let ask = null;
+      const told = detail(run(), {
+        reads: (own, times) => {
+          const found = runReads(own, times);
+          ask = found.ask;
+          return found.section;
+        },
+      });
+      expect(told.sections.at(-1)).toMatchObject({ id: "reads", heading: "What the Monitor read meanwhile", empty: "Loading" });
+      expect(ask).toMatchObject({ fromS: at(14, 18), toS: at(14, 24) });
+    });
   });
 
   test("on top what it is, on which cards and from when to when", () => {

@@ -30,7 +30,7 @@
   function tabsFor(summary, { tellsRuns = false } = {}) {
     const offered = {
       measuring: () => tellsRuns,
-      services: () => summary.holders !== undefined || summary.engines !== undefined,
+      services: () => [summary.holders, summary.engines, summary.services].some((told) => told !== undefined),
       cards: () => cardsOf(summary).length > 0 || summary.provider !== "none",
     };
     return TABS.map(({ id }) => id).filter((id) => !summary || (offered[id]?.() ?? true));
@@ -41,6 +41,7 @@
   const TAB_OF_PART = new Map([
     [data.CARDS_PLACE, "cards"],
     [data.HOLDERS_PLACE, "services"],
+    [data.SERVICES_PLACE, "services"],
     [data.HEALTH_SERIES, "server"],
     [data.ENGINE_PANEL.series, "services"],
     [data.ENERGY_PANEL.series, "server"],
@@ -58,7 +59,7 @@
   const ASKS = new Map([
     ["overview", ["runs"]],
     ["measuring", ["runs"]],
-    ["services", ["history", "runs"]],
+    ["services", ["history", "runs", "services"]],
     ["cards", ["history", "runs"]],
     ["server", ["history", "runs", "energy"]],
     ["events", ["events"]],
@@ -66,7 +67,7 @@
 
   function asksOf(tab) {
     const asks = (what) => (ASKS.get(tab) ?? []).includes(what);
-    return { history: asks("history"), runs: asks("runs"), events: asks("events"), energy: asks("energy") };
+    return { history: asks("history"), runs: asks("runs"), events: asks("events"), energy: asks("energy"), services: asks("services") };
   }
 
   // What the tile of a card in the reading says of who holds it (holderLine).

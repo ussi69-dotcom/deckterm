@@ -380,3 +380,30 @@ test("the Tasks view poll asks nothing while the page is hidden or the view is o
   await view.pollTick();
   expect(fetched).toBe(1);
 });
+
+test("the Tasks view poll asks nothing once the person's account is turned off", async () => {
+  const { setCallerAccountOff } = require("./access-denied");
+  let fetched = 0;
+  const tm = {
+    taskState: { items: [], selectedId: null },
+    refreshTasks: async () => {
+      fetched += 1;
+    },
+  };
+  const view = new TasksViewController({
+    document: { visibilityState: "visible" },
+    getTaskManager: () => tm,
+  });
+  view.render = () => {};
+  view.root = { getClientRects: () => [{}] };
+  await view.pollTick();
+  expect(fetched).toBe(1);
+  setCallerAccountOff(true);
+  try {
+    await view.pollTick();
+    await view.pollTick();
+    expect(fetched).toBe(1);
+  } finally {
+    setCallerAccountOff(false);
+  }
+});

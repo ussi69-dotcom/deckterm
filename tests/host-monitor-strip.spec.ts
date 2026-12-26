@@ -607,3 +607,189 @@ test.describe("GPU group in the toolbar", () => {
     });
   }
 });
+
+// What DeckTerm outside the Monitor answers while the host pauses reading
+// (docs/plans/2026-12-25-host-monitor-host-pause-design.md), given here too.
+test.describe("The rest of the page while the host pauses reading", () => {
+  const FRESH = {
+    cpu: { usage: 12 },
+    memory: { percent: 75, totalBytes: 64 * GIB, availableBytes: 16 * GIB, freeBytes: 8 * GIB },
+    disk: { percent: 96 },
+  };
+  const CHIPS = ["cpu", "ram", "disk"];
+  let load: unknown;
+
+  test.beforeEach(async ({ page }) => {
+    load = FRESH;
+    // Without the GPU group the three chips have the strip to themselves.
+    await page.route(
+      (url) => url.pathname === "/api/host/summary",
+      (route) => route.fulfill({ json: { enabled: false } }),
+    );
+    await page.route(
+      (url) => url.pathname === "/api/stats",
+      (route) => route.fulfill({ json: load }),
+    );
+    await resizeWindow(page, 1920, 900);
+  });
+
+  const open = async (page: Page) => {
+    await resetAppState(page, BASE_URL);
+    await waitForTerminal(page);
+  };
+  const chip = (page: Page, id: string) => page.locator("#stat-" + id);
+  const showLoad = async (page: Page, next: unknown) => {
+    load = next;
+    await page.evaluate(() => (window as any).statsManager.fetchStats());
+  };
+  const isMuted = (page: Page, id: string) =>
+    chip(page, id).evaluate((el) => {
+      const probe = document.createElement("i");
+      probe.style.color = "var(--muted)";
+      el.append(probe);
+      const same = getComputedStyle(el).color === getComputedStyle(probe).color;
+      probe.remove();
+      return same;
+    });
+  // One that is on its way already may have an old answer; the second is new.
+  const refreshLists = (page: Page) =>
+    page.evaluate(async () => {
+      await (window as any).terminalManager.refreshTerminalTelemetry();
+      await (window as any).terminalManager.refreshTerminalTelemetry();
+    });
+
+  const expectFresh = async (page: Page) => {
+    await expect(chip(page, "cpu")).toHaveAttribute("aria-label", "CPU: 12% busy");
+    await expect(chip(page, "ram")).toHaveClass(/warning/);
+    await expect(chip(page, "disk")).toHaveClass(/danger/);
+    for (const id of CHIPS) {
+      await expect(chip(page, id)).not.toHaveAttribute("data-old", "");
+      expect(await isMuted(page, id)).toBe(false);
+    }
+  };
+
+  test("the load chips keep their last figures, muted and with their age, and are fresh again after it", async ({ page }) => {
+    await open(page);
+    await expectFresh(page);
+
+    await showLoad(page, { ...FRESH, pausedBy: "host", ageMs: 252_000 });
+    await expect(page.locator("#server-stats .stat-value")).toHaveText(["12%", "75%", "96%"]);
+    for (const [id, title] of [
+      ["cpu", "CPU: 12% busy, read 4 min ago. Paused by the host."],
+      ["ram", "Memory: 75% in use (48.0 GB of 64.0 GB; 16.0 GB available), read 4 min ago. Paused by the host."],
+      ["disk", "Disk: 96% full, read 4 min ago. Paused by the host."],
+    ] as const) {
+      await expect(chip(page, id)).toHaveAttribute("aria-label", title);
+      await expect(chip(page, id)).toHaveAttribute("data-old", "");
+      await expect(chip(page, id)).not.toHaveClass(/warning|danger/);
+      expect(await isMuted(page, id)).toBe(true);
+    }
+
+    // The toolbar's own line about a chip without room takes nothing of it away.
+    await resizeWindow(page, 1240, 900);
+    await expect(chip(page, "disk")).toBeHidden();
+    await expect(chip(page, "cpu")).toHaveAttribute(
+      "title",
+      /^CPU: 12% busy, read 4 min ago\. Paused by the host\.\nNot shown here: Disk 96%\.$/,
+    );
+    await resizeWindow(page, 1920, 900);
+    await expect(chip(page, "disk")).toBeVisible();
+
+    await showLoad(page, FRESH);
+    await expectFresh(page);
+  });
+
+  test("a pause from the start of the service: load chips without figures, and never 0%", async ({ page }) => {
+    load = { pausedBy: "host", ageMs: null };
+    await open(page);
+    for (const [id, name] of [
+      ["cpu", "CPU"],
+      ["ram", "Memory"],
+      ["disk", "Disk"],
+    ] as const) {
+      await expect(chip(page, id)).toHaveAttribute(
+        "aria-label",
+        name + ": not known, as none was read before the pause. Paused by the host.",
+      );
+      await expect(chip(page, id)).toHaveAttribute("data-old", "");
+    }
+    await expect(page.locator("#server-stats .stat-value")).toHaveText(["--%", "--%", "--%"]);
+
+    await showLoad(page, FRESH);
+    await expectFresh(page);
+  });
+
+  test("the list of operators stays with a refusal for the pause, and goes with any other", async ({ page }) => {
+    const row = {
+      name: "e2e-alpha",
+      cwd: "/srv/e2e/alpha",
+      agentName: "claude",
+      agentStatus: "idle",
+      agentStatusRule: "live_prompt_box",
+      agentRulesVersion: "claude@e2e",
+      lastActivityAt: 1_000_000,
+      attachedTerminalId: null,
+    };
+    let operators: { status?: number; json: unknown } = { json: [row] };
+    await page.route(
+      (url) => url.pathname === "/api/operators",
+      (route) => route.fulfill(operators),
+    );
+    await open(page);
+    await refreshLists(page);
+    const alpha = page.locator('#agents-panel [data-operator-name="e2e-alpha"]');
+    await expect(alpha).toBeVisible();
+    await expect(alpha).toHaveAttribute("title", /only detaches\. · Idle · rule live_prompt_box/);
+
+    operators = { json: [{ ...row, heldAgeMs: 252_000 }] };
+    await refreshLists(page);
+    await expect(alpha).toHaveAttribute(
+      "title",
+      /only detaches\. · as of 4 min ago, as reading is paused · Idle/,
+    );
+
+    // The service was started anew in the pause and knows of none.
+    const held = {
+      error: "Nobody looks for operator sessions while reading is paused, and no list is known from before the pause.",
+      reason: "paused_by_host",
+    };
+    operators = { status: 503, json: held };
+    await refreshLists(page);
+    await expect(alpha).toBeVisible();
+    await expect(alpha).toHaveAttribute(
+      "title",
+      /only detaches\. · as of earlier, as reading is paused · Idle/,
+    );
+
+    operators = { status: 503, json: { error: "Not available" } };
+    await refreshLists(page);
+    await expect(alpha).toHaveCount(0);
+  });
+
+  test("a tab keeps its worktree mark while nobody may look", async ({ page }) => {
+    await open(page);
+    const rows = await (await page.request.get(BASE_URL + "/api/terminals")).json();
+    let isWorktree: boolean | null | undefined;
+    await page.route(
+      (url) => url.pathname === "/api/terminals",
+      (route) => {
+        if (route.request().method() !== "GET") return route.fallback();
+        // JSON leaves an undefined field out, as an older server does.
+        return route.fulfill({ json: rows.map((row: object) => ({ ...row, isWorktree })) });
+      },
+    );
+    const tab = page.locator("#terminals-tabs .tab").first();
+    for (const [answered, mark] of [
+      [true, "true"],
+      [null, "true"],
+      [false, "false"],
+      [null, "false"],
+      [true, "true"],
+      [undefined, "false"],
+    ] as const) {
+      isWorktree = answered;
+      await refreshLists(page);
+      await expect(tab).toHaveAttribute("data-is-worktree", mark);
+    }
+  });
+});

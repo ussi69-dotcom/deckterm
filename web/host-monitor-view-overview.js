@@ -159,8 +159,8 @@
       return row;
     }
 
-    function drawOverviewLook(part, { known, items, more }) {
-      writeNone(part, known ? (items.length === 0 ? "Nothing needs a look" : "") : "What needs a look is not known now");
+    function drawOverviewLook(part, { known, items, more, why = "What needs a look is not known now" }) {
+      writeNone(part, known ? (items.length === 0 ? "Nothing needs a look" : "") : why);
       const rows = arrange(part.list, part.rows, items.map(({ id }) => id), () => {
         const row = { panel: null, text: element("span", "overview-text") };
         row.el = button("overview-concern", "", () => view.openConcern(row.panel));

@@ -759,3 +759,98 @@ test("a 400 without DeckTerm's error body is no refusal: no notice, and the valu
   expect(puts).toEqual([{ "dock.height": 40 }, { "dock.height": 40, "dock.enabled": true }]);
   expect(notices).toEqual([]);
 });
+
+// The person's account is turned off (web/access-denied.js, callerAccountOff):
+// the server refuses every write, so the store sends none, keeps none for
+// later and says nothing; the page's one card or notice says it.
+const { setCallerAccountOff } = require("./access-denied.js");
+
+function accountStore({ answer, lists = false } = {}) {
+  const calls = [];
+  const notices = [];
+  const scheduler = createFakeScheduler();
+  const storage = createFakeStorage();
+  const store = createSettingsStore({
+    fetchImpl: async (url, options = {}) => {
+      calls.push(options.method || "GET");
+      if (answer) return answer(options);
+      return new Response(
+        JSON.stringify({ settings: lists ? { "palette.savedCommands": [] } : {}, owner: "o1", versions: {} }),
+        { status: 200 },
+      );
+    },
+    storage,
+    scheduler,
+    onOwnerChanged: () => notices.push("owner"),
+    onSettingsFull: () => notices.push("full"),
+    onWriteRefused: () => notices.push("refused"),
+  });
+  return { store, calls, notices, scheduler, storage };
+}
+
+test("a turned-off account: no setting is sent, none is kept, and no caller sees an error", async () => {
+  const { store, calls, notices, scheduler, storage } = accountStore({ lists: true });
+  await store.load();
+  // One change waits for its PUT when the page learns of the account.
+  store.set("dock.height", 40);
+  const addX = (list) => [...(list || []), { name: "x", command: "y" }];
+  store.setRebased("palette.savedCommands", addX([]), addX);
+  const copy = storage.getItem("deckterm.settings.cache.v1");
+  calls.length = 0;
+  expect(store.writesStopped).toBe(false);
+  setCallerAccountOff(true);
+  try {
+    expect(store.writesStopped).toBe(true);
+    await scheduler.runAll();
+    // The page shows a later change, and that is all.
+    expect(store.set("dock.enabled", true)).toBe(false);
+    expect(store.setRebased("dock.order", ["a"], () => ["a"])).toBe(false);
+    expect(store.set("workspace.recentFolders", [])).toBe(false);
+    expect(store.get("dock.enabled")).toBe(true);
+    expect(await store.flush()).toBeUndefined();
+    await scheduler.runAll();
+    expect(storage.getItem("deckterm.settings.cache.v1")).toBe(copy);
+  } finally {
+    setCallerAccountOff(false);
+  }
+  // Nothing was put aside for a later flush.
+  await store.flush();
+  await scheduler.runAll();
+  expect(calls).toEqual([]);
+  expect(notices).toEqual([]);
+});
+
+test("a turned-off account: a flush that is reading the lists sends no PUT after it", async () => {
+  const { store, calls } = accountStore({ lists: true });
+  await store.load();
+  const addX = (list) => [...(list || []), { name: "x", command: "y" }];
+  store.setRebased("palette.savedCommands", addX([]), addX);
+  calls.length = 0;
+  try {
+    const flushing = store.flush();
+    setCallerAccountOff(true);
+    expect(await flushing).toBeUndefined();
+  } finally {
+    setCallerAccountOff(false);
+  }
+  await store.flush();
+  expect(calls).toEqual(["GET"]);
+});
+
+test("a turned-off account: a first load without an answer is not tried again, and a refresh asks nothing", async () => {
+  const { store, calls, scheduler } = accountStore({
+    answer: () => {
+      throw new TypeError("network down");
+    },
+  });
+  await store.load();
+  calls.length = 0;
+  setCallerAccountOff(true);
+  try {
+    await scheduler.runAll();
+    expect(await store.refresh("attention.seen")).toBeUndefined();
+    expect(calls).toEqual([]);
+  } finally {
+    setCallerAccountOff(false);
+  }
+});

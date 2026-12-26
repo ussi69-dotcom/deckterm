@@ -1023,3 +1023,42 @@ test("E (point 6): a legacy command the bounds refuse is kept aside even when it
   const aside = JSON.parse(browser.getItem("deckterm-saved-commands.not-imported.v1"));
   expect(aside).toEqual([cmd("deploy", "y".repeat(2001))]);
 });
+
+test("a turned-off account: the browser's old lists stay where they are until a page can save them", async () => {
+  const { setCallerAccountOff } = require("./access-denied.js");
+  const server = createFakeServer();
+  const old = {
+    [LEGACY_COMMANDS]: JSON.stringify([{ name: "deploy", command: "git push" }]),
+    [LEGACY_RECENT]: JSON.stringify([{ cwd: "/srv/a", label: "a", lastUsedAt: 1 }]),
+  };
+  const open = async (browser) => {
+    const store = createSettingsStore({
+      fetchImpl: server.fetchAs("ann"),
+      storage: createFakeStorage(),
+      scheduler: createFakeScheduler(),
+    });
+    await store.load();
+    return { store, run: () => importBrowserListsOnce(browser, store) };
+  };
+  const browser = createFakeStorage(old);
+  // The page knows before the import starts, or learns it while it saves.
+  const before = await open(browser);
+  const during = await open(browser);
+  try {
+    setCallerAccountOff(true);
+    expect(listsWritable(before.store)).toBe(false);
+    expect((await before.run()).imported).toEqual([]);
+    setCallerAccountOff(false);
+    const importing = during.run();
+    setCallerAccountOff(true);
+    expect((await importing).imported).toEqual([]);
+  } finally {
+    setCallerAccountOff(false);
+  }
+  expect(browser.getItem(LEGACY_COMMANDS)).toBe(old[LEGACY_COMMANDS]);
+  expect(browser.getItem(LEGACY_RECENT)).toBe(old[LEGACY_RECENT]);
+  expect(server.settingsOf("ann")).toEqual({});
+  // The account is on again: the next page load moves them.
+  expect((await (await open(browser)).run()).imported.sort()).toEqual([LEGACY_COMMANDS, LEGACY_RECENT].sort());
+  expect(server.settingsOf("ann")["palette.savedCommands"]).toEqual([{ name: "deploy", command: "git push" }]);
+});

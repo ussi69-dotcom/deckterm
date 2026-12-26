@@ -30,6 +30,17 @@
 // which takes the place of the tab's content. What is shown, with the range and the choice of
 // cards, is a place: the page keeps it in its address, tells it to open() or goTo(), and is
 // told by onPlace() when a person changed it here, or when it cannot be shown as it was named.
+// What the Monitor itself reads on the server is such a place too, of the kind "reads"
+// (docs/plans/2026-12-24-host-monitor-reads-design.md), and a run's detail has a section of
+// what was read meanwhile. Both are asked for only while they are open, and only from a server
+// whose summary has the field "paused"; the first one also once by the Server tab while the
+// host pauses, which names what is not read. Their words come from web/host-monitor-reads.js.
+//
+// A server whose summary has the field "services" has a part more on the tab Services and a
+// detail of each service (docs/plans/2026-12-25-host-monitor-services-design.md): the list is
+// asked for while that tab is shown, one service while its detail is open. Their words come from
+// web/host-services.js; what is pressed there, and the way to its result, is in the part
+// "production".
 //
 // The code of the parts is in files of its own beside this one, host-monitor-view-<part>.js:
 // the element helpers (dom), the chart panels (charts), one for each tab and one for the
@@ -53,6 +64,10 @@
   // For this long after an answer its open runs are taken to go on. Later
   // nobody knows, and the page must not say that they do.
   const RUNS_HOLD_MS = 45_000;
+  // What the Monitor reads, while that place is open.
+  const READS_EVERY_MS = 15_000;
+  // The services that the host defines, or the one whose detail is open.
+  const SERVICES_EVERY_MS = 15_000;
   // A timer that fires a little early must not cost a whole interval.
   const TIMER_SLACK_MS = 200;
   // How many earlier runs the table shows, and how many each press adds.
@@ -84,6 +99,10 @@
   const RUNS_SENTENCE =
     "From the list of holders, read every few seconds: times are that exact, and a very short run can be missing.";
   const NO_ANSWER_TEXT = "The switch got no answer from the server. Try again.";
+  // Leads to the place of that, on top and in the question of the switch.
+  const READS_TEXT = "What is read";
+  // The causes of a pause (data.pauseCause) that the switch cannot end.
+  const HOST_CAUSES = ["host", "both", "unchecked", "first-look"];
 
   // What a card and all cards together report while nothing reads them.
   const NO_FIGURES = { utilPercent: null, memoryUsedBytes: null, powerW: null, tempC: null, tempLimitC: null };
@@ -101,7 +120,8 @@
   // The columns that are there only when there are such figures.
   const USAGE_PARTS = ["busy", "energy", "power", "hottest", "covered"];
 
-  // A summary as the server gives it once the reader has stopped: names,
+  // A summary with nothing of the cards as if it were of now, for a pause that is in force: the
+  // server goes on sending what was read last, for the toolbar. The cards' names,
   // capacities and power limits stay, and so do the server's own figures.
   // Who holds the cards and what their engines do is not known then; a server
   // that never said stays so.
@@ -113,6 +133,19 @@
       totals: { ...summary.totals, ...NO_TOTALS },
       holders: summary.holders === undefined ? undefined : null,
       engines: summary.engines === undefined ? undefined : null,
+    };
+  }
+
+  // The same of the server's own figures, which the host's pause ends too. What an older
+  // server never sends stays so.
+  function withoutServer(summary) {
+    const unread = (part) => (part === undefined ? undefined : null);
+    return {
+      ...summary,
+      host: Object.fromEntries(Object.keys(summary.host ?? {}).map((field) => [field, null])),
+      volumes: unread(summary.volumes),
+      groups: unread(summary.groups),
+      health: unread(summary.health),
     };
   }
 
@@ -136,6 +169,23 @@
     return typeof require !== "undefined" ? require("./host-monitor-detail") : null;
   }
 
+  // null: it did not load, and nothing of what is read is shown.
+  function resolveReads() {
+    if (typeof window !== "undefined" && window.HostMonitorReads) return window.HostMonitorReads;
+    return typeof require !== "undefined" ? require("./host-monitor-reads") : null;
+  }
+
+  // null: it did not load, and nothing of the services that the host defines is shown.
+  function resolveServices() {
+    if (typeof window !== "undefined" && window.HostServices) return window.HostServices;
+    return typeof require !== "undefined" ? require("./host-services") : null;
+  }
+
+  function resolveGuide() {
+    if (typeof window !== "undefined" && window.FeatureGuide) return window.FeatureGuide;
+    return typeof require !== "undefined" ? require("./feature-guide") : null;
+  }
+
   // The files of the parts, in the order in which they are joined.
   const PARTS = {
     dom: () => require("./host-monitor-view-dom"),
@@ -143,6 +193,7 @@
     overview: () => require("./host-monitor-view-overview"),
     measuring: () => require("./host-monitor-view-measuring"),
     services: () => require("./host-monitor-view-services"),
+    production: () => require("./host-monitor-view-production"),
     cards: () => require("./host-monitor-view-cards"),
     server: () => require("./host-monitor-view-server"),
     events: () => require("./host-monitor-view-events"),
@@ -203,8 +254,19 @@
   //   the server has no such route, the view shows nothing of them;
   //   fetchRun(ref, { signal }): the same for one run, by its reference; without it a
   //   run that the runs' answer does not have cannot be shown, and its detail says so;
+  //   fetchReads({ signal }): the same for what the Monitor reads; without it there is no
+  //   way to that place, and its address shows the tab under it;
+  //   fetchReadsWindow(fromS, toS, { signal }): the same for what it read between two
+  //   moments; without it a run's detail has no section of that;
   //   fetchEvents(rangeS, { signal }): the same for what happened;
   //   fetchEnergy(edges, cards, { signal }): the same for the energy;
+  //   fetchServices({ signal }), fetchService(name, { signal }): the same for the services that
+  //   the host defines and for one of them; postServicePreview(name) and
+  //   postServiceAct({ name, verb, preview }): the same for a look at what an action would do,
+  //   and for the action. Without one of the four the view shows nothing of the services;
+  //   onNotice({ text, action, place }): an action was answered after its detail was left. To be
+  //   told once; action is the name of the button that leads to place, which has a tab and a
+  //   detail;
   //   onState(line): the state line changed ({ kind, text, demo, error };
   //   kind "ended": this person or this server has no Monitor);
   //   onPlace(place, { added }): a person went to another place in the view: a tab, a
@@ -222,23 +284,34 @@
     fetchHistorySpan = null,
     fetchRuns = null,
     fetchRun = null,
+    fetchReads = null,
+    fetchReadsWindow = null,
     fetchEvents = null,
     fetchEnergy = null,
+    fetchServices = null,
+    fetchService = null,
+    postServicePreview = null,
+    postServiceAct = null,
     postQuiet,
     createChart = window.HostChart.createChart,
     setTimer = (fn, ms) => setTimeout(fn, ms),
     clearTimer = (id) => clearTimeout(id),
     now = Date.now,
+    // A clock that nobody can set.
+    steadyNow = () => performance.now(),
     isHidden = () => false,
     onState,
     onPlace = null,
     onBack = null,
+    onNotice = null,
   }) {
     const doc = root.ownerDocument;
     const data = resolveData();
     const tabs = resolveTabs();
     const { HEADINGS, overview } = resolveOverview();
     const details = resolveDetails();
+    const reads = resolveReads();
+    const serviceWords = resolveServices();
     const summaryRequest = createRequest();
     const historyRequest = createRequest();
     const runsRequest = createRequest();
@@ -248,6 +321,9 @@
     const quietRequest = createRequest();
     // The requests for the figures over time of the open detail: one for each ask's id.
     const spanRequests = new Map();
+    // What the Monitor reads now, and what it read during the run of the open detail.
+    const readsRequest = createRequest();
+    const runReadsRequest = createRequest();
 
     const view = {
       // The elements in the page; null while closed.
@@ -262,16 +338,21 @@
       noOne: fetchRun === null,
       // This page cannot ask for the history between two moments.
       noSpans: fetchHistorySpan === null,
+      // Nor for what the Monitor reads.
+      noReads: fetchReads === null || reads === null,
       // The same for what happened.
       noEvents: fetchEvents === null,
       // And for the energy.
       noEnergy: fetchEnergy === null,
+      // And for the services that the host defines, which need all of these.
+      noServices: [serviceWords, fetchServices, fetchService, postServicePreview, postServiceAct].includes(null),
       pollTimer: null,
       // The pause the waiting timer was set with.
       pollEveryMs: null,
       calledTimer: null,
       runsTimer: null,
       eventsTimer: null,
+      readsTimer: null,
 
       summary: undefined,
       missed: undefined,
@@ -306,7 +387,7 @@
       // When the newest answer came, and the timer for the moment it gets old.
       runsAnsweredAtMs: undefined,
       // The detail in place of the tab's content: { kind: "run", ref }, { kind: "card",
-      // index } or null. And where the open details were opened from, the tab first: each
+      // index }, { kind: "reads" } or null. And where the open details were opened from, the tab first: each
       // { place, scrollTop, row }, by the names of nameOf() and the key of the pressed row.
       detail: undefined,
       trail: undefined,
@@ -321,6 +402,27 @@
       // Whether an answer showed that the server knows no spans: none is asked for again
       // until the Monitor is opened anew.
       spansIgnored: undefined,
+      // What the Monitor reads, for that place: { askedAtMs, failed, answer } of the newest
+      // request, answer being the newest one that came. The same with its ask for what it
+      // read during the run of the detail, and with answered, the ask that the answer is for.
+      // null: not asked for yet.
+      readsNow: undefined,
+      readsOfRun: undefined,
+      // Until when the figures from before the newest pause reach, as data.readUntil() tells it:
+      // no legend shows one of them as if it were of now.
+      readUntil: undefined,
+      // The newest answer about what the Monitor reads since it was opened, or null. It outlasts
+      // that place: the Server tab takes from it what this server reads at all.
+      readsKnown: undefined,
+      // The services that the host defines, and the one whose detail is open:
+      // { askedAtMs, failed, answer, at, heldMs } of the newest request, answer being the newest
+      // one that came and at the moment of that (moment()); heldMs: how old it was when nobody
+      // asked any more, else null. null: not asked for yet.
+      servicesNow: undefined,
+      serviceNow: undefined,
+      // What was pressed in the open detail of a service, and what came of it, or null
+      // (host-monitor-view-production.js).
+      press: undefined,
       // The answer for the detail's run alone, or null; whether the newest request for it
       // failed; when and for which reference it was asked for, and when it came.
       one: undefined,
@@ -425,10 +527,18 @@
       onState,
       onPlace,
       onBack,
+      onNotice,
+      postServicePreview,
+      postServiceAct,
+      createRequest,
       doc,
       data,
       tabs,
       details,
+      reads,
+      serviceWords,
+      // The line of the feature guide for what has this key there.
+      tooltipOf: (key) => resolveGuide()?.describeAction?.(key) ?? "",
       HEADINGS,
       overview,
       summaryRequest,
@@ -495,6 +605,16 @@
       view.spans = new Map();
     }
 
+    // The same for what the Monitor reads and what it read during the detail's run.
+    function dropReads() {
+      if (view.readsTimer !== null) clearTimer(view.readsTimer);
+      view.readsTimer = null;
+      readsRequest.drop();
+      runReadsRequest.drop();
+      view.readsNow = null;
+      view.readsOfRun = null;
+    }
+
     // Once the newest answer for the runs has the detail's run, an older one for it alone
     // must not come back when a later answer lacks it: it is asked for anew then. One that is
     // still on its way is waited for: of two runs with one reference it says which is meant,
@@ -511,8 +631,14 @@
       view.unrestored = null;
       dropOne();
       dropSpans();
+      dropReads();
+      view.readsKnown = null;
+      view.servicesNow = null;
+      view.serviceNow = null;
+      view.press = null;
       view.spansIgnored = false;
       view.summary = null;
+      view.readUntil = data.NEVER_PAUSED;
       view.missed = 0;
       view.seen = new Map();
       noHistory();
@@ -575,10 +701,13 @@
     const groupsPanel = () => data.GROUP_PANELS[view.groupChoice];
     const hasCard = (mode) => typeof mode !== "number" || view.seen.has(mode);
     // The tabs there are now, what is asked for what is shown, and whether a part is
-    // shown. The tab under a detail shows nothing and asks for nothing.
-    const offered = () => tabs.tabsFor(view.summary, { tellsRuns: !view.noRuns });
+    // shown. The tab under a detail shows nothing and asks for nothing; what the Monitor
+    // reads is asked for by itself (readsDue).
+    const offered = () => tabs.tabsFor(offeredBy(), { tellsRuns: !view.noRuns });
+    // Services that this page cannot ask for are none.
+    const offeredBy = () => (view.noServices && view.summary?.services !== undefined ? { ...view.summary, services: undefined } : view.summary);
     const asks = () =>
-      view.detail === null ? tabs.asksOf(view.tab) : { history: false, runs: true, events: view.detail.kind === "card", energy: false };
+      view.detail === null ? tabs.asksOf(view.tab) : { history: false, runs: view.detail.kind !== "reads", events: view.detail.kind === "card", energy: false };
     const isHere = (series) => view.detail === null && tabs.tabOf(series) === view.tab;
     const panelsHere = () => [...view.ui.panels.values()].filter(({ panel }) => isHere(panel.series));
     const keysNow = () =>
@@ -621,16 +750,26 @@
     }
 
     // Says whether it names a card that was not known before.
-    function takeSummary(next) {
+    function takeSummary(given) {
+      const next = data.cardsRest(given) ? withoutReadings(given) : given;
       // Who scrolled on meanwhile stays there.
       if (view.calledTop !== null && view.ui.view.scrollTop !== view.calledTop) view.calledSeries = null;
       view.summary = next;
+      // From the summary as it was given, which has the time of the last reading.
+      view.readUntil = data.readUntil(given, view.readUntil);
+      // The server's word that the host pauses holds until the first summary behind it that
+      // has no such pause, which can be over before any summary had it.
+      if (view.ui.refusedByHost && !heldByHost()) {
+        view.ui.refusedByHost = false;
+        view.ui.error = "";
+      }
       view.summariesTaken += 1;
       noteHolders();
       const before = view.seen.size;
-      for (const gpu of next.gpus || []) {
+      // As it was given: in a pause that is in force it has the time of the last reading.
+      for (const gpu of given.gpus || []) {
         const { live } = data.tiles({ gpus: [gpu] })[0];
-        if (live) view.seen.set(gpu.index, { gpu, atMs: next.atMs });
+        if (live) view.seen.set(gpu.index, { gpu, atMs: given.atMs });
         else view.seen.set(gpu.index, { gpu, atMs: view.seen.get(gpu.index)?.atMs ?? null });
       }
       correctPlace();
@@ -642,15 +781,22 @@
       view.placePanel(data.ENGINE_PANEL, view.readsEngines, view.ui.enginePanels);
       for (const panel of data.EXTRA_PANELS) view.placePanel(panel, view.extras.includes(panel), view.ui.extraPanels, "host.load");
       view.families = next.groups?.recorded.map(({ family }) => family) ?? view.families;
-      view.placePanel(groupsPanel(), Boolean(next.groups), view.ui.server, "host.load", view.buildGroups);
-      view.placeHealth(Boolean(next.health));
+      placeServerParts();
       if (view.seen.size !== before) drawModes();
       drawReading();
+      askReadsWhenDue();
+      askServicesWhenDue();
       view.drawHistory();
       if (runsBehind()) void askRuns();
       if (eventsBehind()) void askEvents();
       if (view.calledSeries !== null) focusSeries(view.calledSeries);
       return view.seen.size !== before;
+    }
+
+    // Who uses the server and its health are there only while the summary has them.
+    function placeServerParts() {
+      view.placePanel(groupsPanel(), Boolean(view.summary.groups), view.ui.server, "host.load", view.buildGroups);
+      view.placeHealth(Boolean(view.summary.health));
     }
 
     // null: it is not known who holds the cards, which is not nobody.
@@ -859,6 +1005,205 @@
         dropSpans();
       } else view.spans.set(ask.id, failed ? { ...sent, failed } : { ...sent, failed, answer: body, answered: ask });
       view.drawDetail();
+    }
+
+    // An older server does not say what pauses it, and is not asked what it reads.
+    const tellsReads = () => !view.noReads && Boolean(view.summary?.paused);
+    const tellsRunReads = () => tellsReads() && fetchReadsWindow !== null;
+
+    // Only while that place is open and the page is seen: at once, then every 15 seconds.
+    const showsReads = () => view.detail?.kind === "reads" && tellsReads() && !isHidden();
+    // While the host pauses the Server tab names what is not read, of which a server can have
+    // parts switched off. One answer is enough for that: it stays so until the server starts anew.
+    const lacksReads = () =>
+      view.readsKnown === null && view.detail === null && view.tab === "server" && data.hostPauses(view.summary) && tellsReads() && !isHidden();
+    function readsDue() {
+      if (!(showsReads() || lacksReads()) || readsRequest.busy()) return false;
+      return view.readsNow === null || now() - view.readsNow.askedAtMs >= READS_EVERY_MS - TIMER_SLACK_MS;
+    }
+
+    function askReadsWhenDue() {
+      if (readsDue()) void askReads();
+    }
+
+    async function askReads() {
+      // Until this one is answered, what is known is what the one before brought.
+      const { failed: failedBefore = false, answer = null } = view.readsNow ?? {};
+      const sent = { askedAtMs: now(), failed: failedBefore, answer };
+      view.readsNow = sent;
+      // The summaries can come less often than that.
+      if (view.readsTimer !== null) clearTimer(view.readsTimer);
+      view.readsTimer = setTimer(() => {
+        view.readsTimer = null;
+        askReadsWhenDue();
+      }, READS_EVERY_MS);
+      const answers = await readsRequest.send((signal) => [fetchReads({ signal })]);
+      // Leaving the place gives it up (dropReads), also between the end of the request and here.
+      if (!answers || !view.ui || view.readsNow !== sent) return;
+      if (refused(answers)) return finish(REFUSED_TEXT);
+      const [{ ok, body }] = answers;
+      const failed = !ok || !Array.isArray(body?.reads);
+      view.readsNow = failed ? { ...sent, failed } : { ...sent, failed, answer: body };
+      if (!failed) view.readsKnown = body;
+      view.drawDetail();
+      view.drawUnread();
+    }
+
+    // What is known for this ask of runReads(), or undefined.
+    const runReadsFor = (ask) => (ask !== null && view.readsOfRun?.ask.id === ask.id ? view.readsOfRun : undefined);
+
+    // As for the figures over time: one request for an ask, and again when its pace says so.
+    function askRunReads(ask) {
+      if (ask === null || isHidden()) return;
+      const last = runReadsFor(ask);
+      if (last && runReadsRequest.busy()) return;
+      if (details.askDue(ask, last, { nowMs: now(), intervalMs: intervalMs() })) void sendRunReads(ask);
+    }
+
+    async function sendRunReads(ask) {
+      const { failed: failedBefore = false, answer = null, answered = null } = runReadsFor(ask) ?? {};
+      const sent = { ask, askedAtMs: now(), failed: failedBefore, answer, answered };
+      view.readsOfRun = sent;
+      const answers = await runReadsRequest.send((signal) => [fetchReadsWindow(ask.fromS, ask.toS, { signal })]);
+      if (!answers || !view.ui || view.readsOfRun !== sent) return;
+      if (refused(answers)) return finish(REFUSED_TEXT);
+      const [{ ok, body }] = answers;
+      const failed = !ok || !Array.isArray(body?.reads) || data.known(body.fromS) === null;
+      view.readsOfRun = failed ? { ...sent, failed } : { ...sent, failed, answer: body, answered: ask };
+      view.drawDetail();
+    }
+
+    // A moment on the page, and how much time has passed on it since then: the longer one of two
+    // clocks, as one can be set back and the other can stand still while the computer sleeps.
+    const moment = () => ({ byDayMs: now(), steadyMs: steadyNow() });
+    const passedSince = ({ byDayMs, steadyMs }) => Math.max(0, now() - byDayMs, steadyNow() - steadyMs);
+
+    // The server's time of now by what is known of the services: that of the answer and what
+    // passed on the page since it came. The browser's own time of day has no part in it.
+    const serverNow = (told) => (told?.answer ? told.answer.atMs + (told.heldMs ?? passedSince(told.at)) : null);
+
+    // An older server, or one where this is off, has no such field and is asked for nothing.
+    const tellsServices = () => !view.noServices && Boolean(view.summary?.services);
+
+    // One of the two questions about the services: once when what needs it is shown, then every
+    // 15 seconds while it is, one request at a time.
+    //   field: where view has what is known; isWanted(): whether that is shown now;
+    //   start({ signal }): sends it; onAnswer({ failed }): it came, or could not be read.
+    function createServicePoll({ field, isWanted, start, onAnswer }) {
+      const request = createRequest();
+      let timer = null;
+
+      function stopTimer() {
+        if (timer !== null) clearTimer(timer);
+        timer = null;
+      }
+
+      // Nobody asks for a while, so what is known gets no older by it: that the server is
+      // silent can be said only of one that was asked.
+      function hold() {
+        const told = view[field];
+        if (told?.answer && told.heldMs === null) view[field] = { ...told, heldMs: passedSince(told.at) };
+      }
+
+      // What needs it was left: an answer on its way is given up, and the way back asks at once.
+      function rest() {
+        stopTimer();
+        request.drop();
+        hold();
+        if (view[field]) view[field] = { ...view[field], askedAtMs: -Infinity };
+      }
+
+      function drop() {
+        stopTimer();
+        request.drop();
+        view[field] = null;
+      }
+
+      function askWhenDue() {
+        if (request.busy()) return;
+        if (!isWanted()) {
+          hold();
+          return;
+        }
+        const sinceMs = view[field] === null ? Infinity : now() - view[field].askedAtMs;
+        // Less than nothing: the computer's clock was set back.
+        if (sinceMs < 0 || sinceMs >= SERVICES_EVERY_MS - TIMER_SLACK_MS) void send();
+      }
+
+      // In place of one that is on its way: that one is from before what happened.
+      function askNow() {
+        request.drop();
+        if (view[field]) view[field] = { ...view[field], askedAtMs: -Infinity };
+        askWhenDue();
+      }
+
+      async function send() {
+        // Until this one is answered, what is known is what the one before brought.
+        const { failed: failedBefore = false, answer = null, at = null, heldMs = null } = view[field] ?? {};
+        const sent = { askedAtMs: now(), failed: failedBefore, answer, at, heldMs };
+        view[field] = sent;
+        stopTimer();
+        // The summaries can come less often than that.
+        timer = setTimer(() => {
+          timer = null;
+          askWhenDue();
+        }, SERVICES_EVERY_MS);
+        const answers = await request.send((signal) => [start({ signal })]);
+        // Leaving gives it up, also between the end of the request and here.
+        if (!answers || !view.ui || view[field] !== sent) return;
+        if (refused(answers)) {
+          finish(REFUSED_TEXT);
+          return;
+        }
+        const [{ ok, status, body }] = answers;
+        if (status === 404) {
+          loseServices();
+          return;
+        }
+        const failed = !ok || typeof body?.state !== "string" || data.known(body.atMs) === null;
+        view[field] = failed ? { ...sent, failed, heldMs: null } : { ...sent, failed, answer: body, at: moment(), heldMs: null };
+        onAnswer({ failed });
+      }
+
+      return { rest, drop, askWhenDue, askNow };
+    }
+
+    const listPoll = createServicePoll({
+      field: "servicesNow",
+      isWanted: () => Boolean(asks().services) && tellsServices() && !isHidden(),
+      start: fetchServices,
+      onAnswer: () => {
+        view.drawProduction();
+        // Their names stand in the table of the holders.
+        view.drawHolders();
+        drawPlaces();
+      },
+    });
+
+    const servicePoll = createServicePoll({
+      field: "serviceNow",
+      isWanted: () => view.detail?.kind === "service" && tellsServices() && !isHidden(),
+      start: (options) => fetchService(view.detail.name, options),
+      onAnswer: ({ failed }) => {
+        if (!failed) view.followPress();
+        view.drawDetail();
+      },
+    });
+
+    function askServicesWhenDue() {
+      listPoll.askWhenDue();
+      servicePoll.askWhenDue();
+    }
+
+    // This server has no such route: nothing of the services is there until the page is loaded
+    // anew.
+    function loseServices() {
+      view.noServices = true;
+      listPoll.drop();
+      servicePoll.drop();
+      correctPlace();
+      view.drawHolders();
+      drawPlaces();
     }
 
     // The time of that answer. As in the band, a run that goes on in it is taken to do so
@@ -1086,37 +1431,62 @@
       // Nor is a run asked for with the runs that came while the page was hidden.
       if ((view.oneFailed || view.oneAskedRef !== view.detail?.ref) && oneDue()) void askOne();
       if (view.eventsFailedRangeS !== null && eventsDue()) void askEvents();
+      askReadsWhenDue();
+      askServicesWhenDue();
     }
 
-    const mayQuiet = () => Boolean(view.summary?.mayQuiet) && view.summary.provider !== "none";
+    // Whether the host pauses, or its file could not be looked at: no switch ends that.
+    const heldByHost = () => HOST_CAUSES.includes(data.pauseCause(view.summary?.paused));
+    const mayQuiet = () => Boolean(view.summary?.mayQuiet) && view.summary.provider !== "none" && !heldByHost();
 
     async function setQuiet(quiet) {
       if (!mayQuiet()) return;
       view.ui.confirm.hidden = true;
       closeMenu();
       view.ui.error = "";
+      view.ui.refusedByHost = false;
       const asking = quietRequest.send(() => [postQuiet(quiet)]);
       drawQuiet();
       drawState();
       const answers = await asking;
       if (!answers || !view.ui) return;
       if (refused(answers)) return finish(REFUSED_TEXT);
-      const [{ ok, body }] = answers;
+      const [{ ok, status, body }] = answers;
       if (!ok) view.ui.error = body?.error || NO_ANSWER_TEXT;
-      // What the server says holds, not what was asked for. A summary that was
-      // asked for before the switch may still tell the old state.
-      if (typeof body?.quiet === "boolean") {
+      // The host began to pause meanwhile: nothing was switched. A refusal that does not say
+      // what pauses leaves that to the next summary.
+      view.ui.refusedByHost = status === 409;
+      const tells = typeof body?.quiet === "boolean" && (!view.ui.refusedByHost || Boolean(body.paused));
+      // What the server says holds, not what was asked for.
+      if (tells) {
         const { quietState, quietSinceMs } = body;
-        view.summary = { ...view.summary, quiet: body.quiet, quietState, quietSinceMs };
+        view.summary = { ...view.summary, quiet: body.quiet, quietState, quietSinceMs, paused: body.paused ?? view.summary.paused };
+        view.readUntil = data.readUntil(view.summary, view.readUntil);
         // Only a confirmed stop: any other reader may still be reading.
-        if (body.quiet && quietState === "on") view.summary = withoutReadings(view.summary);
+        if (data.cardsRest(view.summary)) view.summary = withoutReadings(view.summary);
+        // The server's own figures go from the moment the host's pause is asked for.
+        if (data.hostPauses(view.summary)) {
+          view.summary = withoutServer(view.summary);
+          placeServerParts();
+        }
         noteHolders();
+      }
+      // A summary that was asked for before the switch may still tell the old state.
+      if (tells || view.ui.refusedByHost) {
         summaryRequest.drop();
         void askSummary();
       }
+      // What the open place says of now is from before this answer, whatever it is, and so is
+      // one on its way to it. The place says that it loads: a request that fails must not
+      // bring the old words back.
+      readsRequest.drop();
+      view.readsNow = null;
+      if (showsReads()) void askReads();
       drawReading();
+      // Without a pointer they tell of now too, and the next summary can be long in coming.
+      view.drawLegends();
       // The button gave the focus away while it was disabled.
-      if (!doc.activeElement || doc.activeElement === doc.body) focusQuiet();
+      if (!doc.activeElement || doc.activeElement === doc.body) (heldByHost() ? focusBesideQuiet : focusQuiet)();
     }
 
     // ------------------------------------------------------------- elements
@@ -1151,6 +1521,15 @@
       return view.ui.quiet;
     }
 
+    // Says on every tab what the Monitor reads, also to who may not pause it.
+    function buildLineReads() {
+      view.ui.lineReads = button("line-reads", READS_TEXT, () => openReads(view.ui.lineReads));
+      view.ui.lineReads.title = resolveGuide()?.describeAction?.("monitor-reads") ?? "";
+      view.ui.lineReads.dataset.opens = "line reads";
+      view.ui.lineReads.hidden = true;
+      return view.ui.lineReads;
+    }
+
     function buildConfirm() {
       view.ui.confirm = element("div", "confirm");
       view.ui.confirm.hidden = true;
@@ -1162,7 +1541,11 @@
       view.ui.confirmText = element("p", "confirm-text");
       view.ui.confirmRunning = element("p", "confirm-running");
       const words = element("div", "confirm-words");
-      words.append(view.ui.confirmText, view.ui.confirmRunning);
+      // The question stays open meanwhile, for whoever wants to know before the answer.
+      view.ui.confirmReads = button("confirm-reads", READS_TEXT, () => openReads(view.ui.confirmReads));
+      view.ui.confirmReads.dataset.opens = "question reads";
+      view.ui.confirmReads.hidden = true;
+      words.append(view.ui.confirmText, view.ui.confirmRunning, view.ui.confirmReads);
       view.ui.confirm.append(words, actions);
       return view.ui.confirm;
     }
@@ -1206,7 +1589,7 @@
       view.ui.lineText = element("span", "line-text");
       view.ui.lineLook.append(view.ui.lineMark, view.ui.lineText);
       view.ui.lineMore = button("line-more", "", view.openEvents);
-      line.append(buildStatus(), buildQuiet(), view.ui.lineCards, view.ui.lineLook, view.ui.lineMore);
+      line.append(buildStatus(), buildQuiet(), buildLineReads(), view.ui.lineCards, view.ui.lineLook, view.ui.lineMore);
       return line;
     }
 
@@ -1273,6 +1656,10 @@
         // What the open question about the switch would set it to.
         askedQuiet: null,
         error: "",
+        // Whether that is the server's word that the host pauses.
+        refusedByHost: false,
+        // The elements of what was pressed in a service's detail, once it was drawn.
+        press: null,
       };
       view.ui.view = element("div", "view");
       view.ui.bar = element("div", "bar");
@@ -1289,7 +1676,8 @@
       const parts = {
         overview: [buildEmpty("overview"), ...view.buildOverview()],
         measuring: [buildEmpty("measuring"), view.buildRuns()],
-        services: [buildEmpty("services"), view.buildHolders(), view.ui.enginePanels],
+        // What it says while nobody holds a card stands where the holders do.
+        services: [view.buildProduction(), buildEmpty("services"), view.buildHolders(), view.ui.enginePanels],
         cards: [view.ui.tileRow, view.ui.gpuPanels],
         server: [view.buildServer(), view.buildEnergy()],
         events: [buildEmpty("events"), view.buildLook(), view.buildEvents()],
@@ -1330,7 +1718,10 @@
     }
 
     function drawQuiet() {
+      const held = doc.activeElement;
       const usable = mayQuiet();
+      view.ui.lineReads.hidden = !tellsReads();
+      view.ui.confirmReads.hidden = !tellsReads();
       view.ui.quiet.hidden = !usable;
       if (!usable) {
         view.ui.confirm.hidden = true;
@@ -1341,6 +1732,13 @@
       view.ui.confirmRunning.hidden = !words;
       write(view.ui.quietButton, view.summary?.quiet ? "Resume GPU sampling" : "Pause GPU sampling");
       view.ui.quietButton.disabled = quietRequest.busy();
+      // The host took the switch away from under the keyboard: what stands beside it gets it.
+      if (heldByHost() && [view.ui.quiet, view.ui.confirm].some((part) => part.contains(held))) focusBesideQuiet();
+    }
+
+    function focusBesideQuiet() {
+      if (view.ui.lineReads.hidden) focusTab();
+      else view.ui.lineReads.focus();
     }
 
     // Everything the newest summary changes.
@@ -1350,6 +1748,7 @@
       view.ui.view.dataset.cards = view.summary?.provider === "none" && view.seen.size === 0 ? "none" : "some";
       drawTabs();
       drawLine();
+      view.drawProduction();
       view.drawHolders();
       view.drawHealth();
       drawPlaces();
@@ -1405,7 +1804,7 @@
       const { cards: rows, running, look } = view.ui.overview;
       const parts = [
         ...view.ui.tabPanels.values(), view.ui.detail.el, ...view.ui.tabButtons.values(), view.ui.controls, view.ui.mode,
-        view.ui.lineCards, view.ui.lineLook, view.ui.lineMore,
+        view.ui.lineReads, view.ui.lineCards, view.ui.lineLook, view.ui.lineMore,
         rows.el, running.el, look.el, view.ui.moreGoing, view.ui.allConcerns,
       ];
       if (parts.some((part) => part.hidden && part.contains(held))) focusTab();
@@ -1424,15 +1823,20 @@
     // Why a tab has none of its parts to show.
     function drawEmpties() {
       const waiting = view.summary === null ? data.stateLine(null, { missedPolls: view.missed }).text : "Loading";
+      // That there are no cards is how this server is, and nothing that passes.
+      const noCards = view.summary?.provider === "none";
       const words = {
         measuring: () => {
           if (!view.ui.runs.hidden) return "";
+          if (noCards) return "This server has no cards, so there are no runs on cards to show.";
           return view.summary && cards().length === 0 ? "Runs are read with the cards, and no card is known here" : waiting;
         },
         services: () => {
           if (!view.ui.holders.hidden) return "";
           if (view.summary === null) return waiting;
           if (view.summary.holders === undefined) return "";
+          // With the services in view there is something, and no card is missed.
+          if (noCards) return view.ui.production.el.hidden ? "This server has no cards, so nothing holds one." : "";
           return tabs.knowsHolders(view.summary, { missedPolls: view.missed }) ? "No process is listed on the cards" : "Who holds the cards is not known now";
         },
         events: () => {
@@ -1468,11 +1872,14 @@
       const serverEnlarged = view.enlarged !== null && data.isServerPanel(data.panelForSeries(view.enlarged));
       const noTiles = none || view.enlarged !== null;
       const noHolders = noTiles || view.ui.rows.size === 0;
+      const noProduction = view.enlarged !== null || !tellsServices();
       // Before they are hidden: a browser may take the focus away with that.
       if (noTiles) view.leavePlace(view.ui.tileRow);
       if (noHolders) view.leavePlace(view.ui.holders);
+      if (noProduction) view.leavePlace(view.ui.production.el);
       view.ui.tileRow.hidden = noTiles;
       view.ui.holders.hidden = noHolders;
+      view.ui.production.el.hidden = noProduction;
       view.ui.compareToggle.hidden = view.ui.compared === null;
       view.ui.compareToggle.setAttribute("aria-expanded", String(view.compareOpen));
       view.ui.compare.hidden = view.ui.compareToggle.hidden || !view.compareOpen;
@@ -1495,6 +1902,7 @@
       view.ui.energy.el.hidden = view.noEnergy || view.enlarged !== null || (view.summary !== null && cards().length === 0);
       // An empty row would take room from the panel in view.
       for (const row of [view.ui.serverPanels, view.ui.extraPanels, view.ui.enginePanels]) row.hidden = [...row.children].every((el) => el.hidden);
+      view.drawUnread();
       drawEmpties();
     }
 
@@ -1505,15 +1913,22 @@
       if (doc.activeElement !== chosen) view.ui.rangeMenu.focus({ preventScroll: true });
     }
 
+    // Why no figure stands in this panel's header while the host pauses; "" where one can.
+    const whyHeld = (panel) => data.heldValue(panel, view.summary)?.title ?? "";
+
     // The value now in every panel's header and in the server's row.
     function drawValues() {
       for (const { panel, el, value } of view.ui.panels.values()) {
         const text = data.valueNow(panel, view.summary, view.mode);
+        const why = whyHeld(panel);
         write(value, text);
-        el.setAttribute("aria-label", `${panel.title}, now ${text}`);
+        value.title = why;
+        el.setAttribute("aria-label", why || `${panel.title}, now ${text}`);
       }
       data.PANELS.filter(data.isServerPanel).forEach((panel, place) => {
-        write(view.ui.serverValues[place], data.valueNow(panel, view.summary, view.mode));
+        const value = view.ui.serverValues[place];
+        write(value, data.valueNow(panel, view.summary, view.mode));
+        value.title = whyHeld(panel);
       });
     }
 
@@ -1600,7 +2015,8 @@
       });
     }
 
-    const nameOf = (tab, detail) => (detail === null ? tab : `${detail.kind} ${detail.ref ?? detail.index}`);
+    // What the Monitor reads is one place, without a reference or a position.
+    const nameOf = (tab, detail) => (detail === null ? tab : `${detail.kind} ${detail.ref ?? detail.index ?? detail.name ?? ""}`);
 
     // Shows one tab or detail in place of the other, with what it needs: at once what is
     // due, and nothing for the one that is left. Says whether it did.
@@ -1630,6 +2046,11 @@
       view.detail = detail;
       dropOne();
       dropSpans();
+      dropReads();
+      servicePoll.drop();
+      listPoll.rest();
+      // A look that is open is lost; an action under way is told where it was pressed.
+      view.turnPress(detail?.kind === "service" ? detail.name : null);
       view.endDetailCharts();
       if (ofCard && !asks().events) dropEvents();
       takeHistory();
@@ -1658,6 +2079,8 @@
       // Built or left while hidden, a chart has no width.
       for (const { chart } of panelsHere()) chart.resize();
       fillTab();
+      askReadsWhenDue();
+      askServicesWhenDue();
       return true;
     }
 
@@ -1712,6 +2135,16 @@
       byPerson(() => showPlace({ tab: view.tab, detail }, { pressed: el }), { added: true });
     }
 
+    // From el to what the Monitor reads; while that is shown already, to its beginning.
+    function openReads(el) {
+      if (view.detail?.kind !== "reads") {
+        openDetail({ kind: "reads" }, el);
+        return;
+      }
+      view.ui.view.scrollTop = 0;
+      view.focusDetail();
+    }
+
     // Out of a detail: the page knows the step before and answers with goTo().
     function goBack() {
       if (onBack) onBack();
@@ -1732,18 +2165,20 @@
       // Which cards and tabs there are is known with the first summary (takeSummary).
       const nextMode = view.summary === null || hasCard(mode) ? mode : "cards";
       const nextTab = offered().includes(tab) ? tab : "overview";
+      const lacks = { reads: () => view.noReads, service: () => view.noServices || (view.summary !== null && !tellsServices()) };
+      const nextDetail = lacks[detail?.kind]?.() ? null : detail;
       untoldly(() => {
         const [oldRangeS, oldMode] = [view.rangeS, view.mode];
         if (rangeS !== oldRangeS) takeRange(rangeS);
         if (nextMode !== oldMode) takeMode(nextMode);
-        const moved = showPlace({ tab: nextTab, detail }, { focus });
+        const moved = showPlace({ tab: nextTab, detail: nextDetail }, { focus });
         if (view.rangeS === oldRangeS && view.mode === oldMode) return;
         drawControls();
         view.drawEvents();
         // Before the first summary there is nothing to ask for; it asks for the rest.
         if (!moved && view.summary !== null) void askHistory();
       });
-      if (nextMode !== mode || nextTab !== tab) tellPlace();
+      if (nextMode !== mode || nextTab !== tab || nextDetail !== detail) tellPlace();
     }
 
     // Which cards and tabs there are has changed. An address can name a card that is not
@@ -1751,6 +2186,8 @@
     function correctPlace() {
       const before = JSON.stringify(placeNow());
       if (!hasCard(view.mode)) view.mode = "cards";
+      // A server that tells no services has no detail of one: its address leads to the tab.
+      if (view.detail?.kind === "service" && !tellsServices()) showPlace({ tab: view.tab });
       offerTabs();
       if (JSON.stringify(placeNow()) !== before) tellPlace();
     }
@@ -1835,6 +2272,7 @@
     const otherPlaces = () => ({
       [data.CARDS_PLACE]: view.ui.tileRow,
       [data.HOLDERS_PLACE]: view.ui.holders,
+      [data.SERVICES_PLACE]: view.ui.production.el,
       [data.HEALTH_SERIES]: view.ui.health?.el,
     });
     const placeOf = (series) => view.ui.panels.get(series)?.el ?? otherPlaces()[series];
@@ -1908,8 +2346,10 @@
         closeMenu();
         focusQuiet();
       } else if (view.enlarged !== null) view.setEnlarged(null);
-      else if (view.detail !== null) goBack();
-      else return;
+      else if (view.detail !== null) {
+        // In a service's detail it is the "Cancel" of an open look first.
+        if (!view.cancelPress()) goBack();
+      } else return;
       event.preventDefault();
       event.stopPropagation();
     }
@@ -1929,6 +2369,10 @@
       view.eventsTimer = null;
       for (const request of [summaryRequest, historyRequest, runsRequest, runRequest, eventsRequest, energyRequest, quietRequest]) request.drop();
       dropSpans();
+      dropReads();
+      listPoll.drop();
+      servicePoll.drop();
+      view.turnPress(null);
       if (!view.ui) return;
       view.endDetailCharts();
       const { panels, topObserver } = view.ui;
@@ -1996,7 +2440,8 @@
       cards, groupsPanel, offered, asks, isHere, panelsHere, keysNow, askHistory, energyDue, askEnergy,
       eventsHoldForMs, runsHoldForMs, runsTold, runsComing, oneRange, keepKeyboard, focusTab, drawEmpty,
       drawEmpties, openPlace, drawPlaces, focusRange, drawValues, drawControls, setMode, showTab,
-      byPerson, askSpans, openDetail, renameDetail, goBack, placeOf, resize,
+      byPerson, askSpans, tellsReads, tellsRunReads, runReadsFor, askReadsWhenDue, askRunReads, openDetail,
+      renameDetail, goBack, placeOf, resize, moment, passedSince, serverNow, tellsServices, askServiceNow: servicePoll.askNow,
     });
 
     return { open, close, resize, focusSeries, goTo: (place) => goTo(place), showTab, wake };

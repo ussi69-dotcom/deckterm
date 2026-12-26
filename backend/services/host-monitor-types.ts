@@ -7,6 +7,8 @@
 // - Nothing here identifies hardware beyond a model name: serial numbers and
 //   device ids stay out of the shapes that reach the page.
 
+import type { HostServicesSummary, Reason } from "./host-services-types";
+
 /** One card as a provider read it. */
 export type GpuReading = {
   /** The card's position on the host, from 0. */
@@ -329,7 +331,10 @@ export type HostRunUsage = {
   energyWh: number | null;
   /** The highest temperature one of its cards reported. */
   hottestC: number | null;
-  /** The seconds of the run the history has power figures for on its least-covered card, at most lengthS. */
+  /**
+   * The seconds of the run the history has power figures for on its least-covered card, at most
+   * lengthS without the time that pauses by the file took of it.
+   */
   coveredS: number;
   /** From its first sight to its end, to its last sight when it ended unseen, or to now. */
   lengthS: number;
@@ -618,7 +623,9 @@ export type HostConcernKind =
   /** A sensor is close to the limit its device names. */
   | "sensor-hot"
   /** All work waited for memory for a good part of the time. */
-  | "memory-pressure";
+  | "memory-pressure"
+  /** A service that the host wants to run has ended or failed, or its model has. */
+  | "service-down";
 
 export type HostConcern = {
   /** Opaque, and the same for as long as the concern is kept. */
@@ -636,6 +643,8 @@ export type HostConcern = {
     array?: string;
     /** The sensor's id and name (HostTemperature). */
     sensor?: { id: string; name: string };
+    /** The service's name, what of it has ended or failed, and the newest reason for that. */
+    service?: { name: string; part: "instance" | "model"; reason: Reason | null };
   };
   /** The first and the last reading by which it held, in seconds since the epoch; null while it holds. */
   beganAtS: number;
@@ -739,7 +748,8 @@ export type HostEnergyFigure = {
   energyWh: number | null;
   /**
    * The seconds of the stretch the history has power figures for, by its rows: each can
-   * count up to one sampling interval more than was read.
+   * count up to one sampling interval more than was read. Never more than the stretch has
+   * outside the pauses by the file.
    */
   coveredS: number;
   /** At least 90 % of the stretch was read, so the figure stands for all of it. */
@@ -818,9 +828,10 @@ export type HostSeriesInfo = {
 };
 
 /**
- * Where the quiet switch stands. Only "on" promises that nothing queries the
- * cards: "stopping" means the reader was told to end and has not ended yet,
- * "failed" that it could not be stopped (it may still run).
+ * How far a pause has come, whoever asked for it: the quiet switch, the pause file
+ * or both. Only "on" promises that nothing queries the cards: "stopping" means the
+ * reader was told to end and has not ended yet, or a read that the pause ends has
+ * not come back, "failed" that the reader could not be stopped (it may still run).
  */
 export type QuietState = "off" | "stopping" | "on" | "failed";
 
@@ -832,12 +843,210 @@ export type QuietState = "off" | "stopping" | "on" | "failed";
 export type HostQuietResult = {
   /** What this request asked for. */
   requested: boolean;
-  /** The switch as it was last asked for. Whether the reader has stopped: quietState. */
+  /** Is a pause asked for, as in the summary? Whether the reader has stopped: quietState. */
   quiet: boolean;
   quietState: QuietState;
   quietSinceMs: number | null;
   /** False when this request's own wish could not be written down: it would not survive a restart. */
   saved: boolean;
+  /**
+   * "paused_by_host": the request asked for the end of a pause that the file holds, and
+   * changed nothing. Null: it was carried out.
+   */
+  refused: "paused_by_host" | null;
+  /** What pauses the reading, the same as in the summary. */
+  paused: HostPaused;
+};
+
+/**
+ * What the monitor reads (design: docs/plans/2026-12-24-host-monitor-reads-design.md):
+ *   cards: their figures, by one program that keeps running; card-list: who holds memory on
+ *   them; processes: the facts about such a process; engines: the engines' own pages;
+ *   records: what a harness wrote about its runs; server: processor time, memory and load;
+ *   flows: what goes to the disks and over the network; volumes: how full the filesystems
+ *   are; groups: who uses the server; health: what the system reports about the machine;
+ *   pause-file: whether the file is there that pauses the reading; services: what the host's
+ *   helper tells of the services that the host defines; service-actions: a preview or an action
+ *   for one of them, after a press.
+ * And what the rest of DeckTerm reads, which is counted with them. The switch ends none of it;
+ * a pause by the file holds back toolbar, operators, list-git and, for the lists of a page,
+ * process-list:
+ *   toolbar: the processor, memory and disk figures of GET /api/stats; process-list: the
+ *   program that lists all processes; self-check: DeckTerm's health checks; own-tmux: a
+ *   question to its own tmux server; operators: a look for the sessions of operators;
+ *   list-git: git for the list of terminals.
+ */
+export type HostReadKind =
+  | "cards"
+  | "card-list"
+  | "processes"
+  | "engines"
+  | "records"
+  | "server"
+  | "flows"
+  | "volumes"
+  | "groups"
+  | "health"
+  | "pause-file"
+  | "services"
+  | "service-actions"
+  | "toolbar"
+  | "process-list"
+  | "self-check"
+  | "own-tmux"
+  | "operators"
+  | "list-git";
+
+/** Why reading is paused, and how far the pause has come. */
+export type HostPaused = {
+  /** Since when the quiet switch is on; null: it is off. */
+  switchSinceMs: number | null;
+  /**
+   * Since when the file was seen, or could not be looked at. Null: it does not pause, or it was
+   * not looked at yet: then file is "unknown", and nothing is read before the first look.
+   */
+  fileSinceMs: number | null;
+  /** "none": no such file is set. "unknown": it cannot be looked at, or was not yet, which counts as there. */
+  file: "none" | "absent" | "present" | "unknown";
+  /** The reads that the pause ends and that have not come back yet. */
+  stillOpen: HostReadKind[];
+  /**
+   * The cards alone, whatever else is still being read: the process of their reader has ended,
+   * or there is none, and no read of the cards or of what holds them is open, nor a preview or an
+   * action for a service, for which the host's helper may look at the cards. False while the
+   * reader runs, while it is being stopped and when it could not be stopped. quietState is about
+   * all that the pause ends, so it can go back to "stopping" while the cards have long stopped.
+   */
+  cardsStopped: boolean;
+  /**
+   * When the newest pause by the file that is over came to its end, and the same of the quiet
+   * switch: what the history has from before that moment is from before a pause. Null: none is
+   * known, in the 30 days for which pauses are kept. Told also while nothing pauses; while a newer
+   * pause of that cause goes on it is the end of the one before. An end that nobody saw counts
+   * with the moment at which it was found.
+   */
+  fileEndedMs: number | null;
+  switchEndedMs: number | null;
+};
+
+/** One kind of read, counted since the monitor started. */
+export type HostRead = {
+  kind: HostReadKind;
+  /**
+   * Who is asked: the cards' driver, an engine, the system by its files, or the host's helper for
+   * services. "deckterm": it is no read of the monitor but one of the rest of DeckTerm, whoever
+   * is asked.
+   */
+  of: "driver" | "engine" | "files" | "helper" | "deckterm";
+  /**
+   * The first that fits. "off": by a setting, or that part of DeckTerm is not there.
+   * "not-there": this server has no such thing. "paused": of the rest of DeckTerm only those
+   * that a pause by the file holds back; process-list goes on in it for its two events.
+   * "failing": the newest one that ended failed, of the engines one of the newest round, or
+   * the cards' program is silent.
+   */
+  state: "off" | "not-there" | "paused" | "failing" | "reading";
+  /** Empty unless paused. */
+  pausedBy: Array<"switch" | "file">;
+  /** The first failure since the last good read. */
+  failingSinceMs: number | null;
+  /** The newest one lacked something. */
+  partly: boolean;
+  /** How far apart they are meant to be; null for those without a pace of their own: "processes", "service-actions", and of the rest of DeckTerm all but "self-check". */
+  everyMs: number | null;
+  /** After this one is given up, or for some kinds one file or one answer of it; null: never. */
+  limitMs: number | null;
+  /** Null: none has ended yet. */
+  lastAtMs: number | null;
+  /** How many have begun and have not come back, also those that were given up. */
+  open: number;
+  times: number;
+  failures: number;
+  /** Null for "cards": their program repeats by itself, and how long it takes is not seen. */
+  totalMs: number | null;
+  longestMs: number | null;
+  /** How many files were opened; null for all but "processes". */
+  files: number | null;
+};
+
+/** One pause. */
+export type HostPauseSpan = {
+  by: "switch" | "file";
+  /** When it was asked for. */
+  askedMs: number;
+  /** When it was in force: the reader had ended and no read that it ends was open. Null: not yet, or it ended before that. */
+  stoppedMs: number | null;
+  /** Null while it goes on. */
+  endedMs: number | null;
+  /** Nobody saw its end: it was over by endedMs. */
+  endUnseen: boolean;
+  /** Of a pause by the file: whether the file was seen at least once in it. False: it could only not be checked. */
+  seen?: boolean;
+};
+
+/** GET /api/host/reads: what the monitor reads now, and how often it did since it started. */
+export type HostReads = {
+  atMs: number;
+  /** The start of the monitor, from which it counts. */
+  sinceMs: number;
+  /** True with example cards: the counts are the turns of the example, and nothing is read. Those of the rest of DeckTerm are real all the same. */
+  example: boolean;
+  quietState: QuietState;
+  paused: HostPaused;
+  /**
+   * Does the timer that looks for operators' sessions, for their alerts, do anything here?
+   * It looks with no page open too.
+   */
+  operatorAlerts: boolean;
+  /** In the order of HostReadKind: all nineteen, or seventeen where the part "services" is off. */
+  reads: HostRead[];
+  /** The program that reads the cards; pid and startedAtMs are null while there is none, pid also when its number is not known. Null without cards and with example cards. */
+  cardReader: { pid: number | null; startedAtMs: number | null; intervalMs: number; starts: number } | null;
+  /** The newest ten, the newest first. */
+  pauses: HostPauseSpan[];
+};
+
+/**
+ * GET /api/host/reads?fromS=1800000000&toS=1800003600: the same counts between two times,
+ * from the whole rows of the history that lie inside: minutes when the time begins where
+ * all of them are still kept (HostHistorySpan has the border), else quarters of an hour. A
+ * history that cannot be read is no answer: 503, history_unreadable.
+ */
+export type HostReadsWindow = {
+  /** What was counted; equal when no whole row lies inside. */
+  fromS: number;
+  toS: number;
+  stepS: 60 | 900;
+  /**
+   * The seconds of it in which the monitor ran and counted, by rows: a row that lacks at most
+   * one sample, and one more for every hundred that are due in it, counts as a whole; one
+   * that lacks more counts the time of its samples. With 0 no count is known.
+   */
+  sampledS: number;
+  /**
+   * In the order of HostReadKind: all nineteen. Where the part "services" is off its two are told
+   * only when some of them were counted then.
+   */
+  reads: Array<{
+    kind: HostReadKind;
+    of: HostRead["of"];
+    times: number | null;
+    failures: number | null;
+    totalMs: number | null;
+    longestMs: number | null;
+    files: number | null;
+  }>;
+  /** How often the program that reads the cards was started; example cards have none. */
+  readerStarts: number | null;
+  /** Those that touch what was asked for, not only what was counted; the oldest first. */
+  pauses: HostPauseSpan[];
+  /**
+   * Until when the pauses are told: the end of what was asked for, or now where that is
+   * earlier. Of the time after it nothing is known, also not that an open pause goes on.
+   */
+  pausesToS: number;
+  /** There may have been more: older ones are not kept, or it begins before the list of them does. */
+  pausesCut: boolean;
 };
 
 /** GET /api/host/summary. With enabled false nothing but that field is present. */
@@ -847,14 +1056,17 @@ export type HostSummary =
       enabled: true;
       /** "none": the monitor runs but found no card source on this host. */
       provider: GpuProviderId | "none";
-      /** The quiet switch as it was asked for. Whether the reader has really stopped: quietState. */
+      /** Is a pause asked for, by the quiet switch or by the pause file? Whether the reader has really stopped: quietState. */
       quiet: boolean;
       quietState: QuietState;
+      /** Since when one of the two has held without a break. */
       quietSinceMs: number | null;
+      /** What pauses the reading, the same as in HostReads. */
+      paused: HostPaused;
       intervalMs: number;
       /** When the newest card reading was taken; null before the first. */
       atMs: number | null;
-      /** True when the newest reading is older than three intervals (and the switch is not the reason). */
+      /** True when the newest reading is older than three intervals (and no pause is the reason). */
       stale: boolean;
       /** Why the last read failed, in a few plain words, or null. */
       error: string | null;
@@ -881,6 +1093,7 @@ export type HostSummary =
         hottestC: number | null;
         hottestIndex: number | null;
       };
+      /** Every field is null while a pause by the file is asked for, and volumes, groups and health are null then too. */
       host: HostReading;
       /**
        * How full the server's filesystems are, read once a minute. Null before
@@ -918,9 +1131,12 @@ export type HostSummary =
       /**
        * What needs a look now; null after a stop, and after a start until there are three
        * samples of the server and, with cards, after a start or a pause until three
-       * answers of their reader, unless something is known to need a look.
+       * answers of their reader, unless something is known to need a look. The same holds from
+       * the moment a pause by the file is asked for, in which nothing new begins or ends.
        */
       watch: HostWatchNow | null;
+      /** How the services that the host defines are doing; absent where that part is off, and on an older server. */
+      services?: HostServicesSummary;
       /** May this caller flip the quiet switch (owner or administrator)? */
       mayQuiet: boolean;
     };

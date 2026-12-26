@@ -12,6 +12,7 @@
 // names is taken from the answer. What cannot be read is not known, never 0.
 
 import { get } from "node:http";
+import type { HostOneRead, HostReadRound, HostReadsLedger } from "./host-monitor-reads";
 import type { HostEngineFigures, HostHolder } from "./host-monitor-types";
 
 type Figure = "running" | "waiting" | "cache" | "out" | "in" | "firstSum" | "firstCount";
@@ -81,7 +82,7 @@ const MAX_PAGE_BYTES = 2 * 1024 * 1024;
 const MAX_LINES = 50_000;
 const MAX_LINE_CHARS = 8 * 1024;
 const MAX_SERIES = 1_024;
-const PAGE_TIMEOUT_MS = 2_000;
+export const PAGE_TIMEOUT_MS = 2_000;
 const MAX_AT_ONCE = 8;
 /** Less than the time between two lists of holders, so that a round ends before the next one is due. */
 const ROUND_MS = 10_000;
@@ -373,7 +374,15 @@ const isSamePage = (a: PageToAsk, b: PageToAsk) =>
   a.port === b.port && a.engine === b.engine && a.holderIds.join("\n") === b.holderIds.join("\n");
 
 /** One round of reads: nothing of it counts before it has ended by itself or by its time. */
-type Round = { ending: AbortController; reads: Map<number, PageRead>; unanswered: string[]; lastPort: number };
+type Round = {
+  ending: AbortController;
+  reads: Map<number, PageRead>;
+  unanswered: string[];
+  lastPort: number;
+  /** Its requests, as they are counted, and judged together. */
+  asked: HostReadRound | undefined;
+  counted: HostOneRead[];
+};
 
 export function createEngineReader({
   fetchPage = fetchEnginePage,
@@ -381,6 +390,7 @@ export function createEngineReader({
   clock = () => performance.now(),
   maxWindowMs = Infinity,
   roundMs = ROUND_MS,
+  ledger,
 }: {
   fetchPage?: FetchEnginePage;
   /** The time of day, told with the figures. */
@@ -391,6 +401,8 @@ export function createEngineReader({
   maxWindowMs?: number;
   /** How long one round may take. */
   roundMs?: number;
+  /** Where every request is counted. */
+  ledger?: HostReadsLedger;
 } = {}): EngineReader {
   let stopped = false;
   /** The round that is under way. Each has a signal of its own: nothing piles up on the reader. */
@@ -401,19 +413,26 @@ export function createEngineReader({
   let lastPort = 0;
   let unanswered: string[] = [];
 
-  async function readPage(of: PageToAsk, { ending, reads, unanswered }: Round): Promise<HostEngineFigures[]> {
+  async function readPage(of: PageToAsk, { ending, reads, unanswered, asked, counted }: Round): Promise<HostEngineFigures[]> {
     const { port, engine, holderIds } = of;
+    const request = asked?.begin();
+    if (request) counted.push(request);
     let text: string | null = null;
     try {
       text = await fetchPage(port, ending.signal);
     } catch {
       // Not known, then.
     }
-    if (ending.signal.aborted) return [];
+    if (ending.signal.aborted) {
+      // Ended by a pause or a newer list, which is no failure; by its round's time it has failed already.
+      request?.end("part");
+      return [];
+    }
     if (text === null) unanswered.push(...holderIds);
     const clockMs = clock();
     const atMs = now();
     const page = text === null ? null : parsePage(text, engine);
+    request?.end(page ? "whole" : "failed");
     if (!page) return [];
     reads.set(port, { page, clockMs, of });
     // Worked out once for the page, and told to each holder on it.
@@ -436,6 +455,8 @@ export function createEngineReader({
   }
 
   function abandon(): void {
+    // Its requests end as a part, which is no word about the engines.
+    round?.asked?.abandon();
     round?.ending.abort();
     round = null;
   }
@@ -444,11 +465,21 @@ export function createEngineReader({
     async read(holders) {
       if (stopped) return null;
       abandon();
-      const own: Round = { ending: new AbortController(), reads: new Map(), unanswered: [], lastPort };
+      const own: Round = {
+        ending: new AbortController(),
+        reads: new Map(),
+        unanswered: [],
+        lastPort,
+        asked: ledger?.round("engines"),
+        counted: [],
+      };
       round = own;
       const { signal } = own.ending;
       const ended = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
-      const limit = setTimeout(() => own.ending.abort(), roundMs);
+      const limit = setTimeout(() => {
+        for (const request of own.counted) request.gaveUp();
+        own.ending.abort();
+      }, roundMs);
       const pages = pagesToAsk(holders);
       // A read before counts only while the same holders are on that port.
       for (const [port, { of }] of last) if (!pages.some((page) => isSamePage(page, of))) last.delete(port);
@@ -458,6 +489,7 @@ export function createEngineReader({
         await Promise.race([readPages(pages, found, own), ended]);
       } finally {
         clearTimeout(limit);
+        own.asked?.end();
       }
       // Abandoned meanwhile, by a newer list or by a stop.
       if (round !== own) return null;

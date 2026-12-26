@@ -121,6 +121,20 @@
   const OPERATOR_TOOLTIP =
     "Operator: runs outside DeckTerm in its own unit. Opens an attached view; closing it only detaches.";
 
+  // While the host pauses reading nobody looks for operators: the server then
+  // answers what its last look saw, with its age (heldAgeMs; null: not known).
+  // It does not say whether the pause file was seen or could only not be
+  // checked, so the words name no cause.
+  // The words for the age are the load chips'. The browser loads
+  // server-stats-format.js first; Bun tests require it.
+  function heldWords(ageMs) {
+    const format =
+      (typeof window !== "undefined" && window.ServerStatsFormat) ||
+      (typeof require === "function" ? require("./server-stats-format") : null);
+    const age = format?.heldAgeText?.(ageMs) || "earlier";
+    return `as of ${age}, as reading is paused`;
+  }
+
   function isOperatorRow(session) {
     return session?.kind === "operator";
   }
@@ -179,6 +193,8 @@
         typeof op.attachedTerminalId === "string" ? op.attachedTerminalId : null,
       sessionStatus: "active",
       status: "active",
+      // Without a pause there is no such field; 0 and null say something.
+      ...(op.heldAgeMs === undefined ? {} : { heldAgeMs: op.heldAgeMs }),
     };
   }
 
@@ -697,7 +713,11 @@
         { ...plain, agentName: session.operatorAgent || "operator" },
         resolved,
       );
-      return `${OPERATOR_TOOLTIP} · ${inner}`;
+      const held =
+        session.heldAgeMs === undefined
+          ? ""
+          : ` · ${heldWords(session.heldAgeMs)}`;
+      return `${OPERATOR_TOOLTIP}${held} · ${inner}`;
     }
     if (tier === TIER_RESUMABLE) return resumeTooltip(session);
     const status = session?.agentStatus;

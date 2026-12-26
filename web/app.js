@@ -642,6 +642,11 @@ class ReconnectingWebSocket {
 
   connect() {
     if (this.intentionallyClosed) return;
+    // The person's account is turned off: the server refuses every socket.
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.stopForAccountOff();
+      return;
+    }
     const isReconnectTransport = this.openedOnce || this.retryCount > 0;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
@@ -843,6 +848,27 @@ class ReconnectingWebSocket {
     this.discardQueuedInput({ notify: true });
     this.stopHeartbeat();
     this.callbacks.onStatusChange("signin_required");
+  }
+
+  // The person's account is turned off (TerminalManager.showAccountDisabled):
+  // no socket and no reconnect on this page any more. A terminal that had
+  // ended or stopped before keeps the state it has.
+  stopForAccountOff() {
+    const stoppedBefore = this.intentionallyClosed;
+    this.intentionallyClosed = true;
+    this.awaitingReconnectReady = false;
+    this.waiting = false;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    // Without the "retype it" notice: the page's one notice says why.
+    this.discardQueuedInput();
+    this.stopHeartbeat();
+    if (this.ws && this.ws.readyState < WebSocket.CLOSING) {
+      try {
+        this.ws.close();
+      } catch {}
+    }
+    if (!stoppedBefore) this.callbacks.onStatusChange("refused");
   }
 
   // One GET /api/auth/me after a failed connect in company sign-in mode: 401
@@ -3163,6 +3189,7 @@ class StatsManager {
   }
 
   async fetchStats() {
+    if (window.AccessDenied?.callerAccountOff?.()) return;
     try {
       const res = await fetch("/api/stats");
       if (!res.ok) return;
@@ -3190,6 +3217,9 @@ class StatsManager {
       el.setAttribute("aria-label", chip.title);
       el.classList.toggle("warning", chip.level === "warning");
       el.classList.toggle("danger", chip.level === "danger");
+      // Read before a pause by the host: the muted colour (styles.css).
+      if (chip.old) el.setAttribute("data-old", "");
+      else el.removeAttribute("data-old");
     }
   }
 
@@ -3207,7 +3237,7 @@ class StatsManager {
     set(this.ramEl, stats.memory.percent, "RAM");
     this.updateClass(this.ramEl, stats.memory.percent);
     set(this.diskEl, stats.disk.percent, "Disk");
-    this.updateClass(this.diskEl, stats.disk.percent, 80, 95);
+    this.updateClass(this.diskEl, stats.disk.percent, 91, 95);
   }
 
   updateClass(el, value, warn = 70, danger = 90) {
@@ -6755,6 +6785,10 @@ class TerminalManager {
         this.showSignInEnded();
       }
     });
+    // The server refused a request because this person's account is turned off.
+    window.addEventListener("deckterm:account-disabled", () =>
+      void this.noteAccountRefused(),
+    );
     this.telemetryRefreshTimer = null;
     this.telemetryRefreshPromise = null;
     this.telemetryRefreshInterval = null;
@@ -7335,13 +7369,31 @@ class TerminalManager {
   setBootstrapPending(isPending) {
     this.bootstrapPending = isPending;
     document.body.dataset.bootstrapState = isPending ? "pending" : "ready";
-    const newButton = document.getElementById("new-terminal");
-    if (newButton) newButton.disabled = isPending;
+    this.syncNewTerminalButtons();
     // Bootstrap may end with zero terminals (nothing to restore and the
     // create failed): show the launcher instead of a blank canvas.
-    if (!isPending) this.syncWorkspaceLauncher();
+    // A page of a person whose account is turned off says that instead.
+    if (!isPending) {
+      if (window.AccessDenied?.callerAccountOff?.()) this.showAccountDisabled();
+      else this.syncWorkspaceLauncher();
+    }
     // The session the page settled on is the one the user sees.
     if (!isPending && this.agentsRenderedHtml) this.syncAttentionIndicators();
+  }
+
+  // The page's New buttons: the toolbar's (desktop, phone and phone landscape
+  // share it) and the Sessions list's. The toolbar's waits for the page start;
+  // both are off for good once the person's account is turned off, and only a
+  // reload brings them back.
+  syncNewTerminalButtons() {
+    const off = Boolean(window.AccessDenied?.callerAccountOff?.());
+    for (const id of ["new-terminal", "sessions-new-btn"]) {
+      const button = document.getElementById(id);
+      if (!button) continue;
+      button.disabled =
+        off || (id === "new-terminal" && Boolean(this.bootstrapPending));
+      if (off) button.setAttribute("aria-disabled", "true");
+    }
   }
 
   // --- Zero-terminal launcher -------------------------------------------------
@@ -7362,6 +7414,10 @@ class TerminalManager {
       if (root) root.hidden = true;
       this.workspaceLauncherVisible = false;
       return;
+    }
+    // The card of a turned-off account says what its notice said.
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      window.ToastService?.dismiss?.("account-off");
     }
     if (!root) {
       root = document.createElement("div");
@@ -7402,6 +7458,8 @@ class TerminalManager {
     // Paint at once from the cached catalog, then again with fresh data.
     this.renderWorkspaceLauncher(root, { loading: !this._sessionCatalog });
     if (keepFocus) focusNewButton();
+    // The account is turned off: the card stands, and nothing is asked.
+    if (window.AccessDenied?.callerAccountOff?.()) return;
     // Re-read the foundation status only while it can still change the card.
     const setupStatusReady =
       !this.setupStatus ||
@@ -7655,6 +7713,14 @@ class TerminalManager {
     retry = null,
     notice = null,
   } = {}) {
+    // The account is turned off and the page says so already, on the card or
+    // in the one notice: no second toast for it.
+    if (
+      payload?.reason === "user_disabled" &&
+      window.AccessDenied?.callerAccountOff?.()
+    ) {
+      return this.showAccountDisabled();
+    }
     const setupRefusal = payload?.reason === "bootstrap_required";
     // The setup card is (or, once page load settles, will be) on screen:
     // no terminal is open and the status plans a card for this refusal.
@@ -7900,6 +7966,59 @@ class TerminalManager {
         },
       ],
     });
+  }
+
+  // The server refused something because this person's account is turned off
+  // (web/api-client.js, or a terminal's own refusal check). The status answer
+  // decides (noteSetupAccess), so one odd refusal never closes a working page.
+  // Company sign-in signs such a person out, and that has its own notice.
+  async noteAccountRefused() {
+    if (this.companySignIn || window.AccessDenied?.callerAccountOff?.()) return;
+    await this.loadSetupStatus();
+  }
+
+  // The status says that this person's account is turned off. The page stops
+  // asking the server (every poll reads AccessDenied.callerAccountOff), closes
+  // its terminals' connections and says it once: on the launcher's card when no
+  // terminal is open, otherwise in one notice that stays, with the terminals'
+  // last output in view. While the page is still restoring its terminals it
+  // waits (setBootstrapPending). The New buttons are off at once. A reload is
+  // the way back once the account is turned on again; nothing about this is
+  // stored.
+  showAccountDisabled() {
+    this.stopForDisabledAccount();
+    this.syncNewTerminalButtons();
+    if (this.bootstrapPending) return null;
+    // The refusal that led here may have put up a toast with the same words.
+    window.ToastService?.dismiss?.("refusal:user_disabled");
+    if (this.terminals.size === 0) {
+      this.syncWorkspaceLauncher({ refresh: true });
+      return null;
+    }
+    if (window.ToastService?.has?.("account-off")) return null;
+    const notice = window.AccessDenied.accountOffNotice();
+    return this.notify({
+      key: "account-off",
+      kind: "warning",
+      title: notice.title,
+      body: notice.body,
+      timeoutMs: 0,
+      dismissible: false,
+      actions: [
+        {
+          label: notice.actionLabel,
+          primary: true,
+          run: () => window.location.reload(),
+        },
+      ],
+    });
+  }
+
+  stopForDisabledAccount() {
+    for (const [id, t] of this.terminals) {
+      t.ws?.stopForAccountOff?.();
+      this.updateOverlay(id, "refused");
+    }
   }
 
   // The sign-in page, coming back to this address afterwards.
@@ -10673,6 +10792,7 @@ class TerminalManager {
     const cwd = this.getCurrentDirectoryValue?.();
     return Boolean(
       cwd &&
+      !window.AccessDenied?.callerAccountOff?.() &&
       !this.autoFetchBlockedCwds.has(cwd) &&
       // Per-user isolation (slice I12): never fetch when the status lists
       // network git as unavailable.
@@ -11029,6 +11149,12 @@ class TerminalManager {
         fetch(`/api/host/run?ref=${encodeURIComponent(ref)}`, {
           signal: hostMonitorSignal(signal),
         }),
+      fetchReads: ({ signal } = {}) =>
+        fetch("/api/host/reads", { signal: hostMonitorSignal(signal) }),
+      fetchReadsWindow: (fromS, toS, { signal } = {}) =>
+        fetch(`/api/host/reads?fromS=${fromS}&toS=${toS}`, {
+          signal: hostMonitorSignal(signal),
+        }),
       fetchEvents: (rangeS, { signal } = {}) =>
         fetch(`/api/host/events?rangeS=${rangeS}`, {
           signal: hostMonitorSignal(signal),
@@ -11036,6 +11162,44 @@ class TerminalManager {
       fetchEnergy: (edges, cards, { signal } = {}) =>
         fetch(`/api/host/energy?edges=${edges.join(",")}&cards=${cards.join(",")}`, {
           signal: hostMonitorSignal(signal),
+        }),
+      fetchServices: ({ signal } = {}) =>
+        fetch("/api/host/services", { signal: hostMonitorSignal(signal) }),
+      fetchService: (name, { signal } = {}) =>
+        fetch(`/api/host/service?name=${encodeURIComponent(name)}`, {
+          signal: hostMonitorSignal(signal),
+        }),
+      postServicePreview: (name) =>
+        fetch("/api/host/services/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+          signal: hostMonitorSignal(),
+        }),
+      postServiceAct: ({ name, verb, preview }) =>
+        fetch("/api/host/services/act", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, verb, preview }),
+          // The server itself waits up to 15 seconds for the host: its answer
+          // that nobody knows what became of it must still arrive.
+          signal: AbortSignal.timeout?.(20000),
+        }),
+      // An action was answered after its detail, or the whole Monitor, was left.
+      onNotice: ({ text, action, place }) =>
+        this.notify({
+          key: `host-service-${place.detail.name}`,
+          kind: "info",
+          title: text,
+          actions: [
+            {
+              label: action,
+              run: () =>
+                void this.openMonitorPanel({
+                  place: { ...this.monitorPlace, ...place },
+                }),
+            },
+          ],
         }),
       postQuiet: (quiet) =>
         fetch("/api/host/quiet", {
@@ -11892,6 +12056,7 @@ class TerminalManager {
     this.taskSignalLast = null;
 
     const poll = async (trigger) => {
+      if (window.AccessDenied?.callerAccountOff?.()) return;
       const ask = window.TaskSignals.shouldFetchTasks({
         trigger,
         visible: document.visibilityState === "visible",
@@ -14665,6 +14830,7 @@ class TerminalManager {
   }
 
   async refreshTerminalTelemetry() {
+    if (window.AccessDenied?.callerAccountOff?.()) return;
     if (this.telemetryRefreshPromise) return this.telemetryRefreshPromise;
     this.telemetryRefreshPromise = (async () => {
       try {
@@ -14729,7 +14895,11 @@ class TerminalManager {
               { render: false },
             );
             terminal.ports = normalizeWorkspacePorts(next.ports);
-            terminal.isWorktree = Boolean(next.isWorktree);
+            // null: not looked at while the host pauses reading, so the tab
+            // keeps the mark it has.
+            if (next.isWorktree !== null) {
+              terminal.isWorktree = Boolean(next.isWorktree);
+            }
             terminal.backendMode = next.backendMode || null;
             terminal.supportsLinkedView = Boolean(next.supportsLinkedView);
             terminal.recentTools = Array.isArray(next.recentTools)
@@ -15354,6 +15524,7 @@ class TerminalManager {
   }
 
   saveAttentionSeenMap() {
+    if (window.AccessDenied?.callerAccountOff?.()) return;
     const merge = window.AgentOverview?.mergeSeenMaps;
     const value = merge
       ? merge(this._attentionSeen || {}, {})
@@ -15399,6 +15570,7 @@ class TerminalManager {
   async refreshAttentionSeenFromServer() {
     const merge = window.AgentOverview?.mergeSeenMaps;
     if (!this.settingsStore?.refresh || !merge) return;
+    if (window.AccessDenied?.callerAccountOff?.()) return;
     const local = this.getAttentionSeenMap();
     const merged = await this.settingsStore.refresh(
       "attention.seen",
@@ -15735,7 +15907,8 @@ class TerminalManager {
   // own onboarding decision, answered as auth.maySetup (web/access-denied.js).
   // The same answer's auth.notInvited (a person who passed Cloudflare Access
   // but has no DeckTerm account) turns the folder refusals into the sentence
-  // that asks them to send their ID to the owner.
+  // that asks them to send their ID to the owner. Its auth.user.disabled (the
+  // person's account is turned off) stops this page until it is loaded again.
   noteSetupAccess(status) {
     const mayOf = window.AccessDenied?.maySetupFromStatus;
     window.AccessDenied?.setCallerMaySetup?.(mayOf ? mayOf(status) : false);
@@ -15743,6 +15916,12 @@ class TerminalManager {
     window.AccessDenied?.setCallerNotInvited?.(
       notInvitedOf ? notInvitedOf(status) : false,
     );
+    if (window.AccessDenied?.accountDisabledFromStatus?.(status)) {
+      window.AccessDenied.setCallerAccountOff(true);
+      // The card is planned from the answer that says so.
+      this.setupStatus = status;
+      this.showAccountDisabled();
+    }
   }
 
   // Per-user isolation (plan slice I12): the features the server lists as
@@ -16553,15 +16732,25 @@ class TerminalManager {
   }
 
   // GET /api/operators. A refused or unknown answer (older server, feature
-  // off) is no operators; a network failure keeps the last list.
+  // off) is no operators; a network failure keeps the last list. So does the
+  // refusal of a server that may not look while the host pauses reading and
+  // has no list itself: nobody says then how old the kept rows are.
   async fetchOperatorCatalog() {
+    const lastList = () =>
+      Array.isArray(this._operatorCatalog) ? this._operatorCatalog : [];
     try {
       const res = await fetch("/api/operators");
+      if (res.status === 503) {
+        const refusal = await res.json().catch(() => null);
+        if (refusal?.reason === "paused_by_host") {
+          return lastList().map((row) => ({ ...row, heldAgeMs: null }));
+        }
+      }
       if (!res.ok) return [];
       const list = await res.json();
       return Array.isArray(list) ? list : [];
     } catch {
-      return Array.isArray(this._operatorCatalog) ? this._operatorCatalog : [];
+      return lastList();
     }
   }
 
@@ -18398,7 +18587,8 @@ class TerminalManager {
       const res = await fetch("/api/terminals", {
         headers: { "X-DeckTerm-Client-Id": this.clientInstanceId },
       });
-      const serverTerminals = await res.json();
+      // A refused list is not a list: what the status says decides below.
+      const serverTerminals = res.ok ? await res.json() : [];
       const reconnectableTerminals = serverTerminals.filter(
         (terminal) =>
           terminal?.sessionStatus !== "ended" &&
@@ -18428,6 +18618,8 @@ class TerminalManager {
         this.restoringTabOrder = true;
         try {
           for (const action of bootstrapActions) {
+            // The status arrived meanwhile: the account is turned off.
+            if (window.AccessDenied?.callerAccountOff?.()) break;
             const terminalInfo = reconnectableTerminals.find(
               (terminal) => terminal.id === action.terminalId,
             );
@@ -20041,6 +20233,13 @@ class TerminalManager {
     clearInterval(t.reconnectCountdownTimer);
     t.reconnectCountdownTimer = null;
 
+    // The person's account is turned off: the page's one notice says why the
+    // terminal stopped, and its last output stays in view.
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      overlay.classList.add("hidden");
+      return;
+    }
+
     const formatAttempt = window.ReconnectClassify.formatReconnectAttempt;
     // M8b: Open Setup only where it can help (before the first owner exists,
     // or for a caller the server lets into Setup, auth.maySetup); the server
@@ -20249,6 +20448,12 @@ class TerminalManager {
     this.updateOverlay(id, effectiveStatus, extra);
     if (effectiveStatus === "signin_required") {
       this.showSignInEnded({ again: true });
+    }
+    if (
+      effectiveStatus === "refused" &&
+      extra?.payload?.reason === "user_disabled"
+    ) {
+      void this.noteAccountRefused();
     }
     if (id === this.activeId) {
       this.updateConnectionStatus(
@@ -20676,6 +20881,13 @@ class TerminalManager {
         await this.waitForBootstrap();
       }
       await this.waitForFontMetrics();
+
+      // The person's account is turned off: nothing is sent, whatever asked
+      // for the terminal, and the card or the notice says why.
+      if (window.AccessDenied?.callerAccountOff?.()) {
+        this.showAccountDisabled();
+        return null;
+      }
 
       let cwd = cwdOverride || this.getCurrentDirectoryValue() || undefined;
       const { cols, rows } = this.estimateInitialTerminalSize(split);

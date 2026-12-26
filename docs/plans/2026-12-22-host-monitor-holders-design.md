@@ -115,6 +115,8 @@ the summary they already read; no new route.
   to when) and marking them in the charts is the next slice.
 - No container names, images or logs (see the table above), and no figures from the engines
   themselves (requests, tokens per second): both need a decision of the host's owner.
+- Not tried on a card that is split into instances (MIG): how the driver lists the processes of
+  such a card has not been looked at, so nothing is promised there.
 - Per-process busy share is not reported by the driver's process list; the table shows memory.
 - Engines are recognised from their command lines; one started through an unknown wrapper is
   shown by its program name.

@@ -12,7 +12,9 @@
 // A place is what an address says of the Monitor:
 //   { tab, detail, rangeS, mode }
 //   tab: the id of the shown tab; with a detail that of the tab under it.
-//   detail: null, { kind: "run", ref } or { kind: "card", index }.
+//   detail: null, { kind: "run", ref }, { kind: "card", index }, { kind: "service", name }, which
+//     is a service that the host defines (web/host-services.js), or { kind: "reads" }, which is
+//     what the Monitor reads (web/host-monitor-reads.js) and has nothing beside its kind.
 //   rangeS: the chosen range in seconds, one of data.RANGES.
 //   mode: which cards are chosen, as the view has it: "cards" (all), "summary" or the
 //     position of one card. Whether there is such a card is not known here.
@@ -25,7 +27,8 @@
 // writeAddress(search, place) -> the new query, "" or beginning with "?".
 //   place: as above, where only tab is needed; null: the Monitor is closed. Every other
 //   parameter of the page stays as it is written and in its order, ours stand behind them.
-//   A reference that is not one is never written: the address is then that of the tab.
+//   A reference that is not one, or a name that no service can have, is never written: the
+//   address is then that of the tab. Whether there is such a service is not known here.
 //
 // PARTS OF A DETAIL
 //
@@ -101,7 +104,7 @@
 //   line of the detail. why: for "seen" why no record is known now; for "recorded" that
 //   the run may also be listed as seen, where that can be; else "".
 // runDetail(ref, { runs, range, one, oneRange, failed, figure, references, summary, history,
-//   spansIgnored })
+//   spansIgnored, reads })
 //   runs: the newest answer for the runs of the chosen range, or null.
 //   range: { rangeS, fromS, toS, old } of it, as data.runBand() is given it.
 //   one: the answer of GET /api/host/run for this very reference, or null while there is
@@ -112,6 +115,10 @@
 //   figure, references: what is chosen under Measuring, as data.compareRuns() takes them.
 //   summary: the newest one, or null; for the pace, the limits and the time of now.
 //   history, spansIgnored: see above.
+//   reads: the section "What the Monitor read meanwhile", as runReads() of
+//     web/host-monitor-reads.js gives it, or a function (run, times) that returns it, called
+//     with the run that is shown and with its times. null, or left out: no such section, as for
+//     a server that does not tell its reads.
 //   -> { state, text, ref, note, key, case, head, sections }
 //   state: "shown", or without a run "loading", "failed" (it could not be read) or
 //     "not-kept" (the server knows none, or could not look at every record; text says which).
@@ -124,7 +131,8 @@
 //   note: that another run has the same address, or "". key: the run's key.
 //   case: runCase(). head: { title, facts, cards }, title being the heading, facts as in a
 //     section, cards the cards that lead to their details, none when they are not known.
-//   sections, always in this order: "result", "valid", "varied", "against", "cards", "time".
+//   sections, always in this order: "result", "valid", "varied", "against", "cards", "time",
+//     and last "reads", only when reads gives it.
 //
 // A CARD
 //
@@ -180,8 +188,8 @@
 
   // ------------------------------------------------------------- addresses
 
-  const PARAMETERS = ["monitor", "run", "card", "from", "range", "cards"];
-  const DETAIL_KINDS = ["run", "card"];
+  const PARAMETERS = ["monitor", "run", "card", "service", "from", "range", "cards"];
+  const DETAIL_KINDS = ["run", "card", "service", "reads"];
   const FIRST_TAB = "overview";
   const USUAL_RANGE_S = data.RANGES.find(({ initial }) => initial).seconds;
 
@@ -191,13 +199,17 @@
   const refIn = (value) => (typeof value === "string" && isRef(value.toLowerCase()) ? value.toLowerCase() : null);
   // The position of a card, or null.
   const positionIn = (value) => (/^(0|[1-9]\d{0,3})$/.test(String(value)) ? Number(value) : null);
+  // The name of a service, as the server and the host's helper take it.
+  const isServiceName = (value) => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(value);
   const tabIn = (value) => tabs.TABS.find(({ id }) => id === value)?.id ?? FIRST_TAB;
   const rangeIn = (value) => data.RANGES.find(({ seconds }) => String(seconds) === String(value))?.seconds ?? USUAL_RANGE_S;
   const modeIn = (value) => (value === "summary" ? value : (positionIn(value) ?? "cards"));
 
-  function detailIn(kind, { ref, index }) {
+  function detailIn(kind, { ref, index, name }) {
     if (kind === "run" && refIn(ref) !== null) return { kind, ref: refIn(ref) };
     if (kind === "card" && positionIn(index) !== null) return { kind, index: positionIn(index) };
+    if (kind === "service" && isServiceName(name)) return { kind, name };
+    if (kind === "reads") return { kind };
     return null;
   }
 
@@ -207,7 +219,7 @@
     const named = params.get("monitor");
     return {
       tab: tabIn(DETAIL_KINDS.includes(named) ? params.get("from") : named),
-      detail: detailIn(named, { ref: params.get("run"), index: params.get("card") }),
+      detail: detailIn(named, { ref: params.get("run"), index: params.get("card"), name: params.get("service") }),
       rangeS: rangeIn(params.get("range")),
       mode: modeIn(params.get("cards")),
     };
@@ -224,7 +236,9 @@
       const detail = detailIn(place.detail?.kind, place.detail ?? {});
       const [rangeS, mode] = [rangeIn(place.rangeS), modeIn(place.mode)];
       written.push(`monitor=${detail?.kind ?? tab}`);
-      if (detail) written.push(`${detail.kind}=${detail.ref ?? detail.index}`, `from=${tab}`);
+      const which = detail?.ref ?? detail?.index ?? detail?.name ?? null;
+      if (which !== null) written.push(`${detail.kind}=${which}`);
+      if (detail) written.push(`from=${tab}`);
       if (rangeS !== USUAL_RANGE_S) written.push(`range=${rangeS}`);
       if (mode !== "cards") written.push(`cards=${mode}`);
     }
@@ -726,7 +740,7 @@
   const NOT_FOUND = "No run with this address was found; not every run record could be read.";
   const withoutRun = (state, text) => ({ state, text, ref: null, note: "", key: null, case: null, head: null, sections: [] });
 
-  function runDetail(ref, { runs = null, range = null, one = null, oneRange = null, failed = false, figure = null, references = new Map(), summary = null, history = null, spansIgnored = false } = {}) {
+  function runDetail(ref, { runs = null, range = null, one = null, oneRange = null, failed = false, figure = null, references = new Map(), summary = null, history = null, spansIgnored = false, reads = null } = {}) {
     if (!isRef(ref)) return withoutRun("not-kept", NOT_KEPT);
     const listed = findRun(runs, ref);
     // Its run can have another reference than the one that was asked for.
@@ -745,6 +759,7 @@
     const times = only ? data.recordedTimes(run, drawn) : data.runTimes(run, answer, drawn);
     const which = runCase(run, answer);
     const told = { run, answer, range: drawn, times, only, why: which.why };
+    const readsTold = typeof reads === "function" ? reads(run, times) : reads;
     return {
       state: "shown",
       text: "",
@@ -760,6 +775,7 @@
         againstSection({ ...told, runs, range, figure, references }),
         cardsSection(told),
         runTimeSection(told, { summary, history, spansIgnored }),
+        ...(readsTold ? [readsTold] : []),
       ],
     };
   }

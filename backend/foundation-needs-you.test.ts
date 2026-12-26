@@ -226,8 +226,8 @@ test("a disabled person is refused", async () => {
     expect(res.status).toBe(403);
     expect(((await res.json()) as { reason: string }).reason).toBe("user_disabled");
     expect(auditSince(mark)).toContainEqual({
-      action: "terminal.write",
-      resource_id: id,
+      action: "account.refused",
+      resource_id: "POST /api/terminals/:id/needs-you",
       decision: "deny",
       reason: "user_disabled",
     });

@@ -1,4 +1,5 @@
 import { runBoundedCommand } from "./services/bounded-command";
+import { countHostRead } from "./services/host-read-counter";
 
 export type TmuxSessionClient = {
   tty: string;
@@ -91,9 +92,16 @@ async function listTmuxSessionClients(
     "-F",
     "#{client_tty}\t#{client_pid}\t#{session_name}",
   ];
-  const res = await runBoundedCommand(command, { env, timeoutMs });
-  if (res.timedOut) return null;
-  return parseTmuxSessionClients(res.stdout, sessionName);
+  const read = countHostRead("own-tmux");
+  let outcome: "whole" | "failed" = "failed";
+  try {
+    const res = await runBoundedCommand(command, { env, timeoutMs });
+    if (res.code !== null) outcome = "whole";
+    if (res.timedOut) return null;
+    return parseTmuxSessionClients(res.stdout, sessionName);
+  } finally {
+    read?.end(outcome);
+  }
 }
 
 export async function syncTmuxSessionClients(

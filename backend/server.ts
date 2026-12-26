@@ -30,6 +30,13 @@ import {
   downloadHeaders,
 } from "./services/transfers";
 import {
+  REFUSED_CHANGE_ROW_EVERY_MS,
+  disabledPersonPace,
+  refusalRowEveryMs,
+  refusedPersonId,
+  refusedRoute,
+} from "./services/disabled-person-gate";
+import {
   SLOW_ANSWER_MARGIN_SECONDS,
   allowAnswerWithin,
   allowSlowAnswer,
@@ -80,6 +87,7 @@ import {
   effectivePerPersonTerminalCap,
   numberSettingOrDefault,
   readChoiceSetting,
+  readFileSetting,
   readFolderSetting,
 } from "./settings-check";
 import { createPipeLogTrimmer, pipeLogKeepBytes } from "./services/pipe-log-trim";
@@ -107,6 +115,7 @@ import {
 } from "./tmux-version";
 import {
   HEALTH_CACHE_MS,
+  HEALTH_JOURNAL_INTERVAL_MS,
   checkDatabase,
   checkFreeSpace,
   checkHelper,
@@ -185,19 +194,46 @@ import {
 } from "./services/brokered-sync-pace";
 import { readProcessOwnerUid } from "./services/proc-owner";
 import { createCpuUsageMeter } from "./services/cpu-usage";
+import { hostHold, type HostHold, type HostHoldReason } from "./services/host-hold";
+import {
+  createHostServices,
+  type HostServiceAction,
+  type HostServiceAuditSeen,
+  type HostServicesAudit,
+} from "./services/host-services";
+import { decideServiceAct } from "./services/host-services-access";
+import {
+  createExampleHelper,
+  createExampleHost,
+  createExampleProvider,
+  exampleServiceCards,
+} from "./services/host-services-example";
+import {
+  registerHostServicesRoutes,
+  type HostServicesRouteDeps,
+} from "./services/host-services-routes";
+import { createSocketProvider } from "./services/host-services-socket";
+import type { HostServicesMode, HostServicesProvider } from "./services/host-services-types";
 import {
   createHostMonitor,
   parseHostEnergyQuery,
   parseHostHistoryQuery,
   parseHostRangeS,
+  parseHostReadsQuery,
   parseHostRunRef,
   quietNotSavedText,
+  quietRefusedText,
+  type HostDeckTermParts,
   type HostMonitor,
   type HostMonitorEngines,
   type HostMonitorGroups,
   type HostMonitorHealth,
   type HostMonitorMode,
+  type HostServicesPart,
 } from "./services/host-monitor";
+import { prepareHostPause } from "./services/host-monitor-pause";
+import { createHostReadsLedger, type HostReadsLedger } from "./services/host-monitor-reads";
+import { countHostRead, setHostReadsLedger } from "./services/host-read-counter";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
 import {
   readSettings,
@@ -224,12 +260,15 @@ import {
   AUDIT_PAGE_DEFAULT,
   AUDIT_PAGE_MAX,
   createAuditExportSlots,
+  decodeAuditCursor,
   describeAuditFilter,
   listAuditPage,
   panelChangeDataProblem,
   parseAuditQuery,
   planAuditExport,
   streamAuditExport,
+  type AuditCursor,
+  type AuditRow,
 } from "./services/audit-trail";
 import {
   planAgentResume,
@@ -243,6 +282,7 @@ import {
 } from "./services/static-assets";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { matchedRoutes } from "hono/route";
 import type { ServerWebSocket, Subprocess } from "bun";
 import { Database } from "bun:sqlite";
 import {
@@ -486,6 +526,7 @@ import {
   createInvitedUser,
   deletePushSubscriptionForUser,
   disableOrphanGrantPrincipal,
+  findUserForActor,
   getFoundationUserById,
   getScopedGrantById,
   getTerminalSession,
@@ -711,6 +752,7 @@ import {
   buildOperatorAttachArgv,
   createOperatorDiscoveryCache,
   discoverOperators,
+  OperatorsHeld,
   isValidOperatorName,
   parseOperatorAttachClient,
   probeOperator,
@@ -1006,10 +1048,169 @@ const hostCpuUsage = createCpuUsageMeter({ readCpus: () => cpus() });
 // on. It is null until the server starts, and in tests that build only the
 // routes; the routes answer that like "off".
 let activeHostMonitor: HostMonitor | null = null;
+/** The clock of the host's services: of their routes and their audit rows. */
+let hostServicesClock: () => number = Date.now;
 
-/** Tests of the routes put their own monitor here (null takes it away). */
-export function setHostMonitorForTests(monitor: HostMonitor | null): void {
+/** Tests of the routes put their own monitor here (null takes it away), with the clock that it goes by. */
+export function setHostMonitorForTests(
+  monitor: HostMonitor | null,
+  now: () => number = Date.now,
+): void {
   activeHostMonitor = monitor;
+  hostServicesClock = now;
+}
+
+const HOST_SERVICE_RESOURCE = "host-service";
+/** The cards behind the four of the example's runs, on which only example services stand. */
+const EXAMPLE_SERVICE_CARDS = 2;
+
+/**
+ * The foundation state's database for a caller that cannot wait for it. It is open by then:
+ * start-up opens it before the monitor is made, and a route before it knows who asks.
+ */
+function openFoundationDb(): Database {
+  if (!openedFoundationState) throw new Error("the foundation state is not open");
+  return openedFoundationState.db;
+}
+
+const hostServiceRowSeen = (row: AuditRow): HostServiceAuditSeen => ({
+  atMs: Date.parse(row.at),
+  who: row.actorName ?? row.actorId,
+  actorUserId: row.actorId,
+  // Rows of this resource are written by hostServicesAudit alone.
+  action: row.action as HostServiceAction,
+  name: row.resourceId,
+  decision: row.decision === "deny" ? "deny" : "allow",
+  reason: row.reason ?? "",
+  data: row.data,
+});
+
+/** The audit rows of the host's services (docs/plans/2026-12-25-host-monitor-services-design.md). */
+const hostServicesAudit: HostServicesAudit = {
+  write({ name, ...row }) {
+    writeAuditEvent(openFoundationDb(), {
+      ...row,
+      resourceType: HOST_SERVICE_RESOURCE,
+      resourceId: name,
+      now: new Date(hostServicesClock()),
+    });
+  },
+  of: (name, limit) =>
+    listAuditPage(
+      openFoundationDb(),
+      { resourceType: HOST_SERVICE_RESOURCE, resourceId: name },
+      { limit },
+    ).rows.map(hostServiceRowSeen),
+  allowedSince(sinceMs) {
+    const db = openFoundationDb();
+    const from = new Date(sinceMs).toISOString();
+    const rows: HostServiceAuditSeen[] = [];
+    let cursor: AuditCursor | null = null;
+    do {
+      const page: ReturnType<typeof listAuditPage> = listAuditPage(
+        db,
+        { resourceType: HOST_SERVICE_RESOURCE, decision: "allow", from },
+        { limit: AUDIT_PAGE_MAX, cursor },
+      );
+      rows.push(...page.rows.map(hostServiceRowSeen));
+      cursor = page.nextCursor === null ? null : decodeAuditCursor(page.nextCursor);
+    } while (cursor !== null);
+    return rows;
+  },
+};
+
+/**
+ * The part "services" of the host monitor, as DECKTERM_HOST_SERVICES asks for it; null: it is
+ * off. With "example" one example host stands behind the services and behind their two cards.
+ * socketPath: where the host's helper listens. It is handed on and told nowhere. A test gives a
+ * clock and a provider of its own; the example cards are then left out.
+ */
+export function hostServicesPart(
+  mode: HostServicesMode,
+  socketPath: string | null,
+  { now = Date.now, provider }: { now?: () => number; provider?: HostServicesProvider } = {},
+): HostServicesPart | null {
+  if (mode === "off") return null;
+  const partOf = (asked: HostServicesProvider): HostServicesPart => ({
+    create: (ports) =>
+      createHostServices({
+        ...ports,
+        mode,
+        provider: asked,
+        audit: hostServicesAudit,
+        logFailure: (what) => logFailure("host-services", what),
+      }),
+  });
+  if (provider) return partOf(provider);
+  if (mode === "example") {
+    const host = createExampleHost({ now });
+    const helper = createExampleHelper({ host, now });
+    return {
+      ...partOf(createExampleProvider(helper)),
+      cards: { cards: EXAMPLE_SERVICE_CARDS, at: exampleServiceCards(host) },
+    };
+  }
+  // Start-up refuses these two words without a place, so nobody is left without a word about it.
+  return socketPath === null ? null : partOf(createSocketProvider({ path: socketPath }));
+}
+
+/**
+ * Makes `hostMonitor` the one of this process and starts it. From then on the
+ * rest of DeckTerm counts its reads in `ledger`, until the stop that this
+ * answers with, or until the start has failed. The stop tells the card reader
+ * to end before it returns; it resolves when the reader has ended, at the
+ * latest after HOST_MONITOR_STOP_WAIT_MS, and when what was asked of the host's
+ * helper has come back, at the latest after 5 seconds. It never rejects.
+ */
+export function runHostMonitor(
+  hostMonitor: HostMonitor,
+  ledger: HostReadsLedger,
+): () => Promise<void> {
+  // A newer server's monitor in this process keeps its own.
+  const isActive = () => activeHostMonitor === hostMonitor;
+  activeHostMonitor = hostMonitor;
+  void hostMonitor.start().catch((err) => {
+    if (isActive()) setHostReadsLedger(null);
+    logFailure("host-monitor", "the host monitor did not start", err);
+  });
+  setHostReadsLedger(hostMonitor.mode === "off" ? null : ledger);
+  return async () => {
+    if (isActive()) {
+      activeHostMonitor = null;
+      setHostReadsLedger(null);
+    }
+    try {
+      await hostMonitor.stop();
+    } catch (err) {
+      logFailure("host-monitor", "the host monitor did not stop cleanly", err);
+    }
+  };
+}
+
+/**
+ * The pause from the host (docs/plans/2026-12-25-host-monitor-host-pause-design.md), before the
+ * server listens: a page's request can come before the monitor is made, and must not read under
+ * a pause file. With the monitor off nobody would look at that file, so nothing is held and the
+ * log says it.
+ */
+export function startHostPause(
+  stateDir: string,
+  mode: HostMonitorMode,
+  /** The path of the pause file, or null when none is set. */
+  pauseFile: string | null,
+  hold: Pick<HostHold, "set"> = hostHold,
+): void {
+  const isMonitorOn = mode !== "off";
+  if (!prepareHostPause(stateDir, isMonitorOn, pauseFile, hold)) {
+    console.error(
+      "[host-monitor] what the last run wrote about a pause could be neither removed from the state folder nor replaced: it may still say that reading is paused",
+    );
+  }
+  if (pauseFile !== null && !isMonitorOn) {
+    console.log(
+      "[host-monitor] a pause file is set, but the host monitor is off: nobody looks at it, and it pauses nothing.",
+    );
+  }
 }
 
 // Stopping the card reader waits until its process is gone. A process stuck
@@ -1050,6 +1251,21 @@ const OPERATOR_ATTACH_SETTLE_MS = 250;
 
 function operatorsAvailable(): boolean {
   return TMUX_BACKEND && operatorConfig !== null && !isOsIsolationEnabled(process.env);
+}
+
+/** Does the timer for the operators' alerts look at all? Only while push can
+ *  reach anyone: without it the looks buy nothing. */
+function operatorAlertsLook(): boolean {
+  return operatorsAvailable() && resolveWebPushConfig(process.env) !== null;
+}
+
+/** For the host monitor's counts: which parts of DeckTerm that read are there. */
+export function hostDeckTermParts(): HostDeckTermParts {
+  return {
+    tmux: TMUX_BACKEND,
+    operators: operatorsAvailable(),
+    operatorAlerts: operatorAlertsLook(),
+  };
 }
 const TMUX_SESSION_NAMESPACE = resolveTmuxSessionNamespace({
   namespace: process.env.TMUX_SESSION_NAMESPACE,
@@ -4372,6 +4588,187 @@ async function reportStartupTmuxFault(): Promise<void> {
   );
 }
 
+/** Where the toolbar's figures come from. */
+export type ToolbarSources = {
+  os(): Promise<{ totalmem(): number; freemem(): number }>;
+  fs(): Promise<{
+    readFile(path: string, encoding: "utf8"): Promise<string>;
+    statfs(path: string): Promise<{ blocks: number; bfree: number; bavail: number }>;
+  }>;
+  /** Null: not known, which only the first ones after restartCpuUsage() can be. */
+  cpuUsage(): Promise<number | null>;
+  /** The next cpuUsage() is measured anew, and not since the one before it. */
+  restartCpuUsage?(): void;
+};
+const TOOLBAR_SOURCES: ToolbarSources = {
+  os: () => import("os"),
+  fs: () => import("fs/promises"),
+  cpuUsage: () => hostCpuUsage.read(),
+  restartCpuUsage: () => hostCpuUsage.restart(),
+};
+
+/** What one read of the toolbar's figures brought. */
+export type ToolbarStats = {
+  /** A figure that is not known is left out, here and below: an older page shows a null as 0 %. */
+  cpu: { usage?: number };
+  memory: { percent?: number; availableBytes?: number; freeBytes?: number; totalBytes?: number };
+  disk: { percent?: number };
+};
+
+/**
+ * The answer of GET /api/stats. While the host pauses reading it says so (pausedBy) and has the
+ * newest figures with their age, which is null when the clock was set back; so does the answer
+ * of a read that began before the pause and came back in it. One that came back after the pause
+ * leaves out what it took before the end of it. Where nothing was read since the start of the
+ * service the figures are left out: an older page shows a null as 0 %.
+ */
+export type ToolbarAnswer =
+  | ToolbarStats
+  | (Partial<ToolbarStats> & { pausedBy: HostHoldReason; ageMs: number | null });
+
+/** Makes the function that answers GET /api/stats. Only a test gives a hold or a clock. */
+export function createToolbarStats({
+  hold = hostHold,
+  now = Date.now,
+}: {
+  hold?: Pick<HostHold, "run" | "why" | "ends">;
+  now?: () => number;
+} = {}): (sources?: ToolbarSources) => Promise<ToolbarAnswer> {
+  /** The newest figures: turn and atMs tell when they were taken, not when their read came back. */
+  let last: { stats: ToolbarStats; turn: number; atMs: number } | null = null;
+  let turns = 0;
+  let endsSeen = hold.ends();
+
+  /** Asked only while held, so there is a reason. */
+  function whileHeld(): ToolbarAnswer {
+    const pausedBy = hold.why()!;
+    if (!last) return { pausedBy, ageMs: null };
+    const ageMs = now() - last.atMs;
+    return { ...last.stats, pausedBy, ageMs: ageMs < 0 ? null : ageMs };
+  }
+
+  return (sources = TOOLBAR_SOURCES) =>
+    hold.run<ToolbarAnswer>(
+      "toolbar",
+      () => {
+        let turn = 0;
+        let atMs = 0;
+        return takeToolbarStats(sources, hold, {
+          beforeCpu() {
+            turn = ++turns;
+            atMs = now();
+            // The meter tells the share since its last sample: after a pause that would be the
+            // mean of all of it, and not what the processor does now.
+            if (hold.ends() === endsSeen) return;
+            endsSeen = hold.ends();
+            sources.restartCpuUsage?.();
+          },
+          answer(stats, isComplete) {
+            // One that waited long for the disk has older figures than those that began after it.
+            if (isComplete && (!last || turn > last.turn)) last = { stats, turn, atMs };
+            return hold.why() === null ? stats : whileHeld();
+          },
+        });
+      },
+      whileHeld,
+    );
+}
+
+/** GET /api/stats. Only a test gives other sources. */
+export const readToolbarStats = createToolbarStats();
+
+/**
+ * One read of the toolbar's figures, counted for the host monitor. The count
+ * says "part" where a figure of the answer is a stand-in, no number or left out.
+ */
+async function takeToolbarStats(
+  sources: ToolbarSources,
+  /** A figure that was asked for before a pause ended is not one of now, and is left out. */
+  hold: Pick<HostHold, "ends">,
+  {
+    beforeCpu,
+    answer,
+  }: {
+    /** Called in the same turn before the processor is read. */
+    beforeCpu(): void;
+    /** Called in the turn in which that is decided. isComplete: no pause ended since the first figure. */
+    answer(stats: ToolbarStats, isComplete: boolean): ToolbarAnswer;
+  },
+): Promise<ToolbarAnswer> {
+  const os = await sources.os();
+  const fs = await sources.fs();
+
+  const read = countHostRead("toolbar");
+  let outcome: "whole" | "part" | "failed" = "failed";
+  try {
+    let hasStandIn = false;
+    // Busy share since the previous /api/stats read (not since boot).
+    beforeCpu();
+    const endsAtCpu = hold.ends();
+    const cpuUsage = await sources.cpuUsage();
+
+    const endsAtMemory = hold.ends();
+    const totalMem = os.totalmem();
+    const freeMem = os.freemem();
+    let availableMem = freeMem;
+    try {
+      const meminfo = await fs.readFile("/proc/meminfo", "utf8");
+      const match = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+      if (match) {
+        availableMem = parseInt(match[1], 10) * 1024;
+      } else {
+        hasStandIn = true;
+      }
+    } catch {
+      // /proc/meminfo not available, fall back to freeMem
+      hasStandIn = true;
+    }
+
+    const memUsage = ((totalMem - availableMem) / totalMem) * 100;
+
+    // Null: not known, and then left out of the answer.
+    let diskUsage: number | null = null;
+    const endsAtDisk = hold.ends();
+    try {
+      const { blocks, bfree, bavail } = await fs.statfs("/");
+      // Counted as "df" does, over what an ordinary account can reach, and rounded up. The host
+      // monitor shows the same disk, so the two must count alike: volumeOf in
+      // services/host-monitor-disks.ts, and fillText in web/host-monitor-data.js.
+      const used = blocks - bfree;
+      const reach = used + bavail;
+      if (blocks > 0 && used >= 0 && bavail >= 0 && reach > 0) {
+        diskUsage = Math.ceil(Math.round((used / reach) * 10_000) / 100);
+      }
+    } catch {
+      // statfs not available
+    }
+
+    const areNumbers = [cpuUsage, memUsage, diskUsage].every(Number.isFinite);
+    const ends = hold.ends();
+    // The processor is asked first, so a pause that ended after any of them ended after it.
+    const isComplete = endsAtCpu === ends;
+    outcome = areNumbers && !hasStandIn && isComplete ? "whole" : "part";
+    return answer(
+      {
+        cpu: cpuUsage === null || endsAtCpu !== ends ? {} : { usage: Math.round(cpuUsage) },
+        memory:
+          endsAtMemory !== ends
+            ? {}
+            : {
+                percent: Math.round(memUsage),
+                availableBytes: Math.round(availableMem),
+                freeBytes: Math.round(freeMem),
+                totalBytes: Math.round(totalMem),
+              },
+        disk: diskUsage === null || endsAtDisk !== ends ? {} : { percent: diskUsage },
+      },
+      isComplete,
+    );
+  } finally {
+    read?.end(outcome);
+  }
+}
+
 /** Every health check, each bounded on its own (services/health-checks.ts). */
 async function runHealthChecks(): Promise<HealthCheck[]> {
   const state = openedFoundationState;
@@ -4833,7 +5230,16 @@ function setupAccessFacts(
 // The caller writes the audit rows: a refusal of a deliberate call and every
 // flip of the switch are audited, an allowed read is not (the page polls).
 async function hostMonitorAccess(c: any): Promise<
-  | { ok: true; state: FoundationState; auditActorId: string }
+  | {
+      ok: true;
+      state: FoundationState;
+      auditActorId: string;
+      /** What the decision was made from, and the resolved person: for a route that asks for more. */
+      facts: SetupAccessFacts;
+      personId: string;
+      /** Not so for whoever comes without a login, also where such a one has a person. */
+      isSignedIn: boolean;
+    }
   | {
       ok: false;
       status: 401 | 403;
@@ -4871,7 +5277,9 @@ async function hostMonitorAccess(c: any): Promise<
     decision.reason === "user_disabled"
       ? personId
       : actor.id;
-  if (decision.allow) return { ok: true, state, auditActorId };
+  if (decision.allow) {
+    return { ok: true, state, auditActorId, facts, personId, isSignedIn: actor.source !== "legacy_dev" };
+  }
   return {
     ok: false,
     status: 403,
@@ -4893,6 +5301,35 @@ async function hostMonitorAccess(c: any): Promise<
     auditActorId,
   };
 }
+
+// Who asks for the services that the host defines: whoever may read the host monitor reads them
+// too. For a real service a preview and an action need an enabled owner or administrator, whatever
+// mode let this person in to read (services/host-services-access.ts).
+const hostServicesCaller: HostServicesRouteDeps["caller"] = async (c) => {
+  const access = await hostMonitorAccess(c);
+  if (!access.ok) {
+    const { status, body, reason, auditActorId } = access;
+    return { ok: false, status, body, reason, auditActorId };
+  }
+  const { facts, personId, isSignedIn } = access;
+  const isExample = activeHostMonitor?.services()?.mode === "example";
+  const decision = decideServiceAct(facts, { isExample, isSignedIn });
+  // As above: a decision made on the person names that person, not the login.
+  const isOnPerson =
+    decision.reason === "role_admin" ||
+    decision.reason === "missing_role" ||
+    decision.reason === "user_disabled";
+  const isLetInByMode = facts.legacyBypass || facts.edgeTunnel || !isSignedIn;
+  return {
+    ok: true,
+    person: {
+      id: personId,
+      auditActorId: isOnPerson ? personId : access.auditActorId,
+      mayAct: decision.allow,
+      whyNot: decision.allow ? null : isLetInByMode ? "mode" : "role",
+    },
+  };
+};
 
 // B3-S3 admin surfaces (/api/users*, /api/grants*): new privileged routes,
 // strict from birth (invariant §9.5) — unlike requireFoundationCapability /
@@ -8693,9 +9130,11 @@ async function getDefaultBrowseRoot(): Promise<string> {
 
 const detectGitWorktree = createGitWorktreeDetector({
   resolveAllowedPath,
+  hold: hostHold,
 });
 const detectGitProjectRoot = createGitProjectRootDetector({
   resolveAllowedPath,
+  hold: hostHold,
 });
 
 // Isolation plan slice I10 (round 2): the terminal list runs git as the
@@ -9011,6 +9450,47 @@ function getCurrentUser(c: {
     ownerEmail: actor.email,
     ownerSource: actor.source,
   };
+}
+
+/**
+ * The person of this request, for the look at every /api request (the gate in
+ * createWebApp). It reads and changes nothing, also for a login whose identity
+ * row the routes' own lookup would bring up to date. Null for a request that
+ * is nobody's here: without an identity, with an invalid test-run cookie,
+ * claimed by two people, or of a login without a person. The routes have
+ * their own answers for these.
+ */
+async function findRequestPerson(
+  c: Parameters<typeof getCurrentActor>[0],
+): Promise<FoundationUser | null> {
+  try {
+    const actor = getCurrentActor(c);
+    const state = await getFoundationState();
+    return findUserForActor(state.db, actor, process.env);
+  } catch (error) {
+    if (
+      error instanceof UnauthorizedRequestError ||
+      error instanceof IdentityConflictError
+    ) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/**
+ * For a route that can answer without asking who somebody is: a test-run
+ * cookie that is not accepted is refused there too, with the error and the
+ * answer of the other routes (app.onError: 403). A request without an identity
+ * goes on.
+ */
+function refuseInvalidTestRun(c: Parameters<typeof getCurrentActor>[0]): void {
+  try {
+    getCurrentActor(c);
+  } catch (error) {
+    if (error instanceof UnauthorizedRequestError && error.status === 401) return;
+    throw error;
+  }
 }
 
 async function requirePushNotificationUser(c: {
@@ -9655,8 +10135,6 @@ let shutdownInProgress = false;
  *  and the page should reconnect at once (web/reconnect-classify.js). */
 export const SERVER_RESTART_CLOSE_CODE = 1012;
 const SERVER_RESTART_CLOSE_REASON = "server restarting";
-/** How often the health checks run for the journal (audit item R2). */
-const HEALTH_JOURNAL_INTERVAL_MS = 60_000;
 
 /** Database writes queued in promise chains (the session catalogue, audit
  *  rows, agent resume rows, task transitions). A graceful stop waits for
@@ -11904,18 +12382,22 @@ async function completeTmuxReconnectReplay(
 }
 
 // One operator discovery at a time, shared by every list poll for 3 s. The
-// operator screens it reads stay in memory for one rule evaluation each.
-const operatorDiscovery = createOperatorDiscoveryCache(() =>
-  operatorConfig
-    ? discoverOperators({
-        config: operatorConfig,
-        run: (argv) => runOperatorArgv(argv),
-        readDir: readOperatorDir,
-        statEntry: statOperatorEntry,
-        processSnapshot: () => readProcessSnapshot(),
-        evaluate: (agent, input) => evaluateAgentScreen(agent, input),
-      })
-    : Promise.resolve([]),
+// operator screens it reads stay in memory for one rule evaluation each. While
+// the host pauses reading, none begins; one that began takes its list of
+// processes too.
+const operatorDiscovery = createOperatorDiscoveryCache(
+  () =>
+    operatorConfig
+      ? discoverOperators({
+          config: operatorConfig,
+          run: (argv) => runOperatorArgv(argv),
+          readDir: readOperatorDir,
+          statEntry: statOperatorEntry,
+          processSnapshot: () => readProcessSnapshot(),
+          evaluate: (agent, input) => evaluateAgentScreen(agent, input),
+        })
+      : Promise.resolve([]),
+  { hold: hostHold },
 );
 
 // A blocked operator pushes like a blocked terminal (operator-alerts.ts).
@@ -11999,15 +12481,45 @@ async function notifyOperatorBlockedPush(userId: string, name: string) {
   }
 }
 
-async function readProcessSnapshot(): Promise<ProcessSnapshot> {
-  const proc = Bun.spawn(["ps", "-eo", "pid=,ppid=,args="], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const output = await new Response(proc.stdout).text();
-  await proc.exited;
-  return parseProcessTable(output);
+/**
+ * One list of all processes, from the program that `start` starts, counted for
+ * the host monitor. The count says "failed" for a program that could not be
+ * started, ended with an error or listed nothing; the callers get what they
+ * always got. It has no time limit, so one that hangs stays open. Only a test
+ * gives a program of its own.
+ */
+export async function takeProcessSnapshot(
+  start: () => { stdout: ReadableStream<Uint8Array>; exited: Promise<number> },
+): Promise<ProcessSnapshot> {
+  const read = countHostRead("process-list");
+  let outcome: "whole" | "failed" = "failed";
+  try {
+    const proc = start();
+    const output = await new Response(proc.stdout as ReadableStream).text();
+    const exitCode = await proc.exited;
+    const snapshot = parseProcessTable(output);
+    if (exitCode === 0 && snapshot.argsByPid.size > 0) outcome = "whole";
+    return snapshot;
+  } finally {
+    read?.end(outcome);
+  }
 }
+
+function readProcessSnapshot(): Promise<ProcessSnapshot> {
+  return takeProcessSnapshot(() =>
+    Bun.spawn(["ps", "-eo", "pid=,ppid=,args="], {
+      stdout: "pipe",
+      stderr: "pipe",
+    }),
+  );
+}
+
+/**
+ * What GET /api/terminals has while the host pauses reading. In an empty table
+ * no process is found, not even the pane's own, which the sync takes as "not
+ * known": it neither counts nor clears an agent.
+ */
+export const NO_PROCESSES: ProcessSnapshot = { argsByPid: new Map(), childrenByParent: new Map() };
 
 // Drains tmux pipe logs between /api/terminals polls so agent notifications
 // (and the web push they trigger) arrive while no browser tab is polling —
@@ -12299,6 +12811,19 @@ async function getProcessTreeArgs(
   );
 }
 
+/** The tree of a pane's process in one snapshot, for the runtime sync; null: not known. */
+export function readPaneProcessTree(
+  panePid: number,
+  snapshot: Promise<ProcessSnapshot>,
+): Promise<string[] | null> {
+  return getProcessTreeArgs(panePid, snapshot).then(
+    // The tree always contains the pane process itself; an empty one
+    // means the ps snapshot failed, so the sample is inconclusive.
+    (args) => (args.length > 0 ? args : null),
+    () => null,
+  );
+}
+
 // S12: the argument lines of every process running in a terminal, read now
 // (a fresh ps, never a shared snapshot); null when they cannot be read. A tmux
 // terminal is read from its pane's process (a brokered one only when the
@@ -12436,13 +12961,7 @@ async function syncTmuxRuntimeState(
     term.cwd = cwd;
   }
 
-  const readProcessTree = () =>
-    getProcessTreeArgs(panePid, getProcessSnapshot()).then(
-      // The tree always contains the pane process itself; an empty one
-      // means the ps snapshot failed, so the sample is inconclusive.
-      (args) => (args.length > 0 ? args : null),
-      () => null,
-    );
+  const readProcessTree = () => readPaneProcessTree(panePid, getProcessSnapshot());
   const [capture, processTree] = await Promise.all([
     // No answer from tmux is not an empty screen: give up this sync and
     // keep what is known (limits S11). Other failures read as before.
@@ -13235,6 +13754,73 @@ async function resolvePtyExecutionContext(
 }
 
 /**
+ * Under per-user isolation, whoever connects to a terminal in memory has
+ * their Unix account looked up first, as for a file request and a new
+ * terminal. Null when they may be attached. "unavailable" is "not now":
+ *
+ * - the account could not be checked: nothing is ended, no audit row is
+ *   written, and the next try looks again;
+ * - the link is suspended or gone, or names another account than the one the
+ *   terminal runs as;
+ * - the account has changed or no longer meets the rules. The lookup has
+ *   suspended the link then, and the person's access is taken away once, by
+ *   the path that a judged session uses. The answer does not wait for that.
+ *
+ * "actor_source_untrusted" is a sign-in that DeckTerm did not check itself: it
+ * never selects a Unix account.
+ */
+function refuseAttachForAccount(
+  state: FoundationState,
+  {
+    actor,
+    ownerId,
+    terminalId,
+    exec,
+    auditData,
+  }: {
+    actor: DeckTermActor;
+    ownerId: string;
+    terminalId: string;
+    exec: BrokeredExecContext;
+    auditData: { data?: Record<string, unknown> };
+  },
+): "unavailable" | "actor_source_untrusted" | null {
+  const ctx = resolveExecutionContext(state.db, { actor, env: process.env });
+  if (ctx.kind === "legacy") return null;
+  if (ctx.kind === "brokered") {
+    const sameAccount =
+      ctx.uid === exec.uid &&
+      ctx.gid === exec.gid &&
+      ctx.osUsername === exec.osUsername;
+    return sameAccount ? null : "unavailable";
+  }
+  if (ctx.reason === "os_account_unchecked") {
+    warnAccountLookupFailed(ownerId, ctx.failedLookup ?? ctx.reason);
+    return "unavailable";
+  }
+  const untrusted = ctx.reason === "actor_source_untrusted";
+  if (!untrusted && !ctx.suspendedUserId) return "unavailable";
+  if (ctx.suspendedUserId) {
+    const userId = ctx.suspendedUserId;
+    trackShutdownWrite(
+      revokeAsJudged(state.db, userId, `os_mapping:${ctx.reason}`),
+    ).catch((err) =>
+      logFailure("revocation", `taking the access of ${userId} away failed`, err),
+    );
+  }
+  writeAuditEvent(state.db, {
+    actorUserId: ownerId,
+    action: "terminal.attach",
+    resourceType: "terminal",
+    resourceId: terminalId,
+    decision: "deny",
+    reason: ctx.reason,
+    ...auditData,
+  });
+  return untrusted ? "actor_source_untrusted" : "unavailable";
+}
+
+/**
  * Review round 2: the audit data of the people routes holds a fixed
  * vocabulary, never the request's raw value. A role is "owner", "admin",
  * "member" or "invalid"; disabled is a boolean or "invalid". An absent value
@@ -13522,6 +14108,63 @@ export function createWebApp(
   // passes the session gate before any route reads an actor and before the
   // static handler.
   if (oidcHttp) app.use("/*", createOidcSessionGate(oidcHttp));
+
+  // A person whose account is turned off gets one answer from every /api
+  // address, registered or not: 403 user_disabled, before a body is read, an
+  // upload takes its transfer slot or a route runs. Which few addresses stay
+  // open, who goes on to the routes and how often a refusal gets an audit row:
+  // services/disabled-person-gate.ts. A new route needs no entry anywhere;
+  // backend/foundation-disabled-gate.test.ts tries every registered one. The
+  // routes keep their own checks, which look again right before a side effect,
+  // for an account that is turned off while a request is under way. With
+  // company sign-in the gate above answers first: 401 for such a person's
+  // session.
+  app.use("/api/*", async (c, next) => {
+    const personId = await refusedPersonId(c.req, {
+      companySignIn: oidcHttp !== null,
+      legacyBypass: isFoundationLegacyBypassEnabled,
+      findPerson: () => findRequestPerson(c),
+    });
+    if (personId === null) return next();
+    const refused = refusedRoute(c.req, matchedRoutes(c));
+    try {
+      const { db } = await getFoundationState();
+      disabledPersonPace.record(
+        personId,
+        refused.isRead ? "read" : refused.route,
+        refusalRowEveryMs(refused),
+        (suppressed) =>
+          writeAuditEvent(db, {
+            actorUserId: personId,
+            action: "account.refused",
+            resourceType: "route",
+            resourceId: refused.route,
+            decision: "deny",
+            reason: "user_disabled",
+            data: {
+              ...(refused.id === null ? {} : { id: refused.id }),
+              suppressed,
+            },
+          }),
+      );
+    } catch (error) {
+      // The refusal stands, whether or not it could be recorded.
+      logFailure("account", "the row of a refused request could not be written", error);
+    }
+    // This answer leaves before the cache headers below are set.
+    c.header("Cache-Control", NO_STORE_CACHE_CONTROL);
+    c.header("CDN-Cache-Control", "no-store");
+    c.header("Cloudflare-CDN-Cache-Control", "no-store");
+    return c.json(
+      foundationGateJson({
+        message: "DeckTerm account disabled",
+        reason: "user_disabled",
+        resourceType: "server",
+        resourceId: "*",
+      }),
+      403,
+    );
+  });
 
   // The bounded read of one upload's body, left by the upload middleware
   // below for its route (keyed by the request's Hono context, so it lives
@@ -15404,45 +16047,8 @@ export function createWebApp(
 
   // Server stats endpoint (CPU, RAM, Disk)
   app.get("/api/stats", async (c) => {
-    const os = await import("os");
-    const fs = await import("fs/promises");
-
-    // Busy share since the previous /api/stats read (not since boot).
-    const cpuUsage = await hostCpuUsage.read();
-
-    const totalMem = os.totalmem();
-    const freeMem = os.freemem();
-    let availableMem = freeMem;
-    try {
-      const meminfo = await fs.readFile("/proc/meminfo", "utf8");
-      const match = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
-      if (match) {
-        availableMem = parseInt(match[1], 10) * 1024;
-      }
-    } catch {
-      // /proc/meminfo not available, fall back to freeMem
-    }
-
-    const memUsage = ((totalMem - availableMem) / totalMem) * 100;
-
-    let diskUsage = 0;
-    try {
-      const stat = await fs.statfs("/");
-      diskUsage = ((stat.blocks - stat.bfree) / stat.blocks) * 100;
-    } catch {
-      // statfs not available
-    }
-
-    return c.json({
-      cpu: { usage: Math.round(cpuUsage) },
-      memory: {
-        percent: Math.round(memUsage),
-        availableBytes: Math.round(availableMem),
-        freeBytes: Math.round(freeMem),
-        totalBytes: Math.round(totalMem),
-      },
-      disk: { percent: Math.round(diskUsage) },
-    });
+    refuseInvalidTestRun(c);
+    return c.json(await readToolbarStats());
   });
 
   // The host monitor (docs/plans/2026-12-22-host-monitor-design.md). No route
@@ -15454,8 +16060,10 @@ export function createWebApp(
   // per poll and nothing told, as GET /api/operators answers an empty list.
   // That answer ends the page's polling for good, so before the first owner
   // exists the route answers 503 instead: whoever is setting DeckTerm up is
-  // asked about again by the next poll.
+  // asked about again by the next poll. A person whose account is turned off
+  // does not get here: the look in front of every /api route answers 403.
   app.get("/api/host/summary", async (c) => {
+    refuseInvalidTestRun(c);
     const monitor = activeHostMonitor;
     if (!monitor || monitor.mode === "off") return c.json({ enabled: false });
     const access = await hostMonitorAccess(c);
@@ -15596,6 +16204,44 @@ export function createWebApp(
     return c.json(monitor.energy(query.edges, query.cards));
   });
 
+  // The services that the host defines (docs/plans/2026-12-25-host-monitor-services-design.md).
+  // The two GET routes answer from memory; a preview and an action ask the host's helper once.
+  registerHostServicesRoutes(app, {
+    services: () => activeHostMonitor?.services() ?? null,
+    caller: hostServicesCaller,
+    audit: hostServicesAudit,
+    now: () => hostServicesClock(),
+    logFailure: (what) => logFailure("host-services", what),
+  });
+
+  // What the monitor reads, how often it did and what is paused: since its start, or
+  // between two times. The counts are the ones it keeps anyway; asking changes none.
+  app.get("/api/host/reads", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.read",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+      });
+      return c.json(access.body, access.status);
+    }
+    const query = parseHostReadsQuery(c.req.query("fromS"), c.req.query("toS"));
+    if (!query.ok) return c.json({ error: query.error }, 400);
+    if (query.span === null) return c.json(monitor.reads());
+    // An empty answer would say that nothing was read.
+    const counts = monitor.readsWindow(query.span.fromS, query.span.toS);
+    if (counts === null) return c.json({ error: "history_unreadable" }, 503);
+    return c.json(counts);
+  });
+
   // The quiet switch: on, nothing queries the cards until it is flipped back.
   app.post("/api/host/quiet", async (c) => {
     const monitor = activeHostMonitor;
@@ -15621,6 +16267,30 @@ export function createWebApp(
       return c.json({ error: "Send {\"quiet\": true} or {\"quiet\": false}." }, 400);
     }
     const result = await monitor.setQuiet(quiet);
+    // Whether the pause file is there, for the audit row; never where it is.
+    const file = result.paused.file;
+    if (result.refused === "paused_by_host") {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.quiet",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: result.refused,
+        data: { quiet, file },
+      });
+      return c.json(
+        {
+          error: quietRefusedText(result.paused),
+          reason: result.refused,
+          quiet: result.quiet,
+          quietState: result.quietState,
+          quietSinceMs: result.quietSinceMs,
+          paused: result.paused,
+        },
+        409,
+      );
+    }
     // The state as it really is now: "stopping" and "failed" are no pause yet.
     writeAuditEvent(access.state.db, {
       actorUserId: access.auditActorId,
@@ -15633,6 +16303,7 @@ export function createWebApp(
         saved: result.saved,
         quiet: result.quiet,
         quietState: result.quietState,
+        ...(file === "none" ? {} : { file }),
       },
     });
     if (!result.saved) return c.json({ error: quietNotSavedText(result), ...result }, 500);
@@ -17505,10 +18176,9 @@ export function createWebApp(
     // bypass still resolves to the raw actor id (no user rows), unchanged.
     const actor = getCurrentActor(c);
     let ownerId: string;
-    let user: FoundationUser | null = null;
     try {
       if (isFoundationLegacyBypassEnabled()) ownerId = actor.id;
-      else ({ ownerId, user } = resolveCanonicalOwnerId(state, actor));
+      else ({ ownerId } = resolveCanonicalOwnerId(state, actor));
     } catch (err) {
       if (err instanceof IdentityConflictError) {
         return c.json(
@@ -17521,26 +18191,15 @@ export function createWebApp(
       }
       throw err;
     }
-    // A disabled person is refused as on the other terminal routes, before a
-    // row is read or a restore is started. No audit row: an open page asks for
-    // the list every few seconds.
-    if (user?.disabled) {
-      return c.json(
-        foundationGateJson({
-          message: "DeckTerm account disabled",
-          reason: "user_disabled",
-          capability: "terminal.attach",
-          resourceType: "terminal",
-          resourceId: "*",
-        }),
-        403,
-      );
-    }
     const recordedSessions = listCatalogSessions(state.db, ownerId);
     const seenIds = new Set<string>();
     // One `ps` snapshot per request, taken only if some session needs a
-    // fresh runtime sync (cached syncs reuse their earlier result).
-    const getProcessSnapshot = createLazyOnce(readProcessSnapshot);
+    // fresh runtime sync (cached syncs reuse their earlier result). A pause by
+    // the host holds back only this one: an agent's "done" and a session that is
+    // taken up again list the processes themselves.
+    const getProcessSnapshot = createLazyOnce(() =>
+      hostHold.run("process-list", readProcessSnapshot, () => NO_PROCESSES),
+    );
 
     const list = await Promise.all(
       recordedSessions.map(async (recordedSession) => {
@@ -17956,7 +18615,9 @@ export function createWebApp(
   // [{ name, cwd, agentName, agentStatus, agentStatusRule, agentRulesVersion,
   //    lastActivityAt, attachedTerminalId }]. Empty when the feature is off,
   // for an e2e run actor (a test never sees the host's real operators), and
-  // for operators whose folder this actor may not open a terminal in.
+  // for operators whose folder this actor may not open a terminal in. While the
+  // pause file holds reading back, each row is the last one known and has
+  // `heldAgeMs` (null: the clock was set back); without a list the answer is 503.
   app.get("/api/operators", async (c) => {
     const actor = getCurrentActor(c);
     if (!operatorsAvailable() || getE2ERunIdFromActorId(actor.id)) {
@@ -17978,8 +18639,21 @@ export function createWebApp(
     try {
       operators = await operatorDiscovery.get();
     } catch (err) {
-      logFailure("operators", "discovery failed", err);
+      const isHeld = err instanceof OperatorsHeld;
+      if (!isHeld) logFailure("operators", "discovery failed", err);
+      // An empty list would say that there are no operators.
+      if (isHeld || hostHold.why() !== null) {
+        return c.json(
+          {
+            error:
+              "Nobody looks for operator sessions while reading is paused, and no list is known from before the pause.",
+            reason: "paused_by_host",
+          },
+          503,
+        );
+      }
     }
+    const held = hostHold.why() === null ? {} : { heldAgeMs: operatorDiscovery.listAgeMs() };
     const visible = [];
     for (const operator of operators) {
       // A server that gave no answer this time has no pane to list.
@@ -17990,6 +18664,7 @@ export function createWebApp(
       if (!access.ok) continue;
       visible.push({
         ...operator,
+        ...held,
         attachedTerminalId: findOperatorView(ownerId, operator.name)?.id ?? null,
       });
     }
@@ -22821,13 +23496,27 @@ export function setRefusalCheckRestoreWaitMsForTests(ms: number): void {
   refusalCheckRestoreWaitMs = ms;
 }
 
-/** The restore as that question sees it: null when it takes longer than the
- *  wait. The restore itself goes on, and the next attempt to open the
+/** How long a socket's own request waits for the same. A slow restore still
+ *  opens the terminal with this request: the checks behind it may take 5 s
+ *  each. A silent one gets its answer below the 10 s after which Bun drops an
+ *  ordinary request that has none (BUN_IDLE_TIMEOUT_SECONDS in
+ *  services/slow-answers.ts). An upgrade is not dropped then (Bun 1.4.5 was
+ *  still waiting after 20 s), so this limit is what ends its wait. */
+export const UPGRADE_RESTORE_WAIT_MS = 8_000;
+let upgradeRestoreWaitMs = UPGRADE_RESTORE_WAIT_MS;
+/** Test-only, as above. */
+export function setUpgradeRestoreWaitMsForTests(ms: number): void {
+  upgradeRestoreWaitMs = ms;
+}
+
+/** The restore as a request that waits this long sees it: null when it takes
+ *  longer. The restore itself goes on, and the next attempt to open the
  *  terminal joins it or finds the terminal. */
-async function restoreWithinRefusalCheck(
+async function restoreWithin(
+  waitMs: number,
   restore: () => Promise<Terminal | null>,
 ): Promise<Terminal | null> {
-  const outcome = await runWithDeadline(restore, refusalCheckRestoreWaitMs);
+  const outcome = await runWithDeadline(restore, waitMs);
   if (outcome.ok) return outcome.value;
   if (!outcome.timedOut) throw outcome.error;
   return null;
@@ -23251,6 +23940,13 @@ async function startOwnedWebServer(
     oidcClient: oidcSignInConfig ? createOidcClient(oidcSignInConfig) : undefined,
   });
 
+  const hostMonitorMode = readChoiceSetting(
+    process.env,
+    "DECKTERM_HOST_MONITOR",
+  ) as HostMonitorMode;
+  const hostPauseFile = readFileSetting(process.env, "DECKTERM_HOST_MONITOR_QUIET_FILE");
+  startHostPause(DECKTERM_STATE_DIR, hostMonitorMode, hostPauseFile);
+
   const server = Bun.serve<WsData>({
     port,
     hostname: host,
@@ -23272,27 +23968,33 @@ async function startOwnedWebServer(
         // M8b: a POST to the same URL is the page asking why its upgrade was
         // refused (a browser cannot read the answer to a refused upgrade).
         // It runs the same checks in the same order and answers the reason
-        // as JSON with the same status. Like an upgrade attempt, it follows
-        // the path up to the attach decision, so it may bring a recorded
-        // session back into memory (restoreRecordedTmuxSessionSafely, for
-        // which it waits at most REFUSAL_CHECK_RESTORE_WAIT_MS) and record a
-        // missing session row, and it writes deny rows (marked check). After
-        // the decision it stops: it never upgrades, writes no
-        // allow row and does not cancel a scheduled close. The trusted-origin
-        // rule above applies to it as to an upgrade (a page's POST carries an
-        // Origin). The upgrade's own answers stay plain text.
+        // as JSON with the same status. Like an upgrade attempt, it may record
+        // a missing session row and, once the caller has passed the attach
+        // decision, bring a recorded session back into memory
+        // (restoreRecordedTmuxSessionSafely, for which it waits at most
+        // REFUSAL_CHECK_RESTORE_WAIT_MS, an upgrade UPGRADE_RESTORE_WAIT_MS),
+        // and it writes deny rows (marked check). After the last check it
+        // stops: it never upgrades, writes no allow row and does not cancel a
+        // scheduled close. The trusted-origin rule above applies to it as to
+        // an upgrade (a page's POST carries an Origin). The upgrade's own
+        // answers stay plain text.
         const checkOnly = req.method === "POST";
         const refuse = (status: number, text: string, body: object) =>
           checkOnly
             ? Response.json(body, { status })
             : new Response(text, { status });
-        const checkAudit = checkOnly ? { data: { check: true } } : {};
+        const checkAudit: { data?: { check: true } } = checkOnly
+          ? { data: { check: true } }
+          : {};
         const id = url.pathname.split("/").pop();
         if (!id) {
           return refuse(400, "Terminal ID required", {
             error: "Terminal ID required",
           });
         }
+        // An audit row of a refusal keeps an id that somebody made up only to
+        // its first 128 characters.
+        const refusedId = id.slice(0, 128);
 
         const auth = await authenticateWebSocketRequest(req);
         if (!auth.ok) {
@@ -23346,7 +24048,7 @@ async function startOwnedWebServer(
               actorUserId: auth.ownerId,
               action: routeCapability.capability,
               resourceType: routeCapability.resourceType,
-              resourceId: id,
+              resourceId: refusedId,
               decision: "deny",
               reason: "identity_conflict",
               ...checkAudit,
@@ -23359,12 +24061,59 @@ async function startOwnedWebServer(
           throw err;
         }
 
+        const refuseAttach = (reason: string) =>
+          refuse(
+            403,
+            "Forbidden",
+            foundationGateJson({
+              message: "DeckTerm capability denied",
+              reason,
+              capability: "terminal.attach",
+              resourceType: "terminal",
+              resourceId: id,
+            }),
+          );
+        const refuseForNow = () =>
+          refuse(503, SESSION_UNAVAILABLE_SENTENCE, {
+            error: "Session not available",
+            reason: "session_unavailable",
+            message: SESSION_UNAVAILABLE_SENTENCE,
+          });
+
+        // A person whose account is turned off gets the same 403 for every
+        // terminal id, known or not, before anything is looked up or brought
+        // back. An open page tries again and again, so these refusals share one
+        // audit row in 10 minutes (services/disabled-person-gate.ts).
+        if (!isFoundationLegacyBypassEnabled() && isPersonDisabled(state, ownerId)) {
+          try {
+            disabledPersonPace.record(
+              ownerId,
+              routeCapability.capability,
+              REFUSED_CHANGE_ROW_EVERY_MS,
+              (suppressed) =>
+                writeAuditEvent(state.db, {
+                  actorUserId: ownerId,
+                  action: routeCapability.capability,
+                  resourceType: routeCapability.resourceType,
+                  resourceId: refusedId,
+                  decision: "deny",
+                  reason: "user_disabled",
+                  data: { ...checkAudit.data, suppressed },
+                }),
+            );
+          } catch (error) {
+            // The refusal stands, whether or not it could be recorded.
+            logFailure("account", "the row of a refused request could not be written", error);
+          }
+          return refuseAttach("user_disabled");
+        }
+
         if (!isFoundationLegacyBypassEnabled() && !isBootstrapComplete(state)) {
           writeAuditEvent(state.db, {
             actorUserId: ownerId,
             action: routeCapability.capability,
             resourceType: routeCapability.resourceType,
-            resourceId: id,
+            resourceId: refusedId,
             decision: "deny",
             reason: "bootstrap_required",
             ...checkAudit,
@@ -23382,97 +24131,128 @@ async function startOwnedWebServer(
         }
 
         let term = terminals.get(id);
-
+        let recordedSession = getTerminalSession(state.db, id);
+        const notFound = () =>
+          refuse(404, "Terminal not found", { error: "Terminal not found" });
         if (
-          term &&
           crossesE2ERunNamespaceForRequest({
             actorId: ownerId,
-            resourceOwnerId: term.ownerId,
+            resourceOwnerId: term
+              ? term.ownerId
+              : recordedSession?.actorUserId,
             requestUrl: req.url,
             env: process.env,
           })
         ) {
-          return refuse(404, "Terminal not found", {
-            error: "Terminal not found",
-          });
+          return notFound();
         }
 
-        if (!term) {
-          const recordedSession = getTerminalSession(state.db, id);
-          if (recordedSession) {
-            const restored = await restoreRecordedTerminalAfterE2ERunBoundary({
-              actorId: ownerId,
-              recordedOwnerId: recordedSession.actorUserId,
-              requestUrl: req.url,
-              restore: () => {
-                const restore = () =>
-                  restoreRecordedTmuxSessionSafely(state, recordedSession);
-                return checkOnly
-                  ? restoreWithinRefusalCheck(restore)
-                  : restore();
-              },
-            });
-            if (!restored.ok) {
-              return refuse(404, "Terminal not found", {
-                error: "Terminal not found",
-              });
-            }
-            term = restored.terminal ?? undefined;
-          }
-        }
-
-        // Nothing to attach to. The row is read again, because the attempt
-        // above may have ended it. A row that is still active goes on to the
-        // attach decision first: whoever may not attach gets the refusal of
-        // an open terminal, everyone else 503 after it. Without tmux no
+        // Nothing to attach to and nothing to bring back. Without tmux no
         // session outlives its terminal, so there is nothing to wait for.
         if (
           !term &&
-          !(TMUX_BACKEND && getTerminalSession(state.db, id)?.status === "active")
+          !(TMUX_BACKEND && recordedSession?.status === "active")
         ) {
-          return refuse(404, "Terminal not found", {
-            error: "Terminal not found",
-          });
+          return notFound();
         }
 
-        if (term) ensureTerminalSessionRecorded(state, term);
-
-        const attachDecision = authorizeTerminalAttach(state.db, {
-          actorUserId: ownerId,
-          terminalId: id,
-        });
-        if (!attachDecision.allow) {
-          writeAuditEvent(state.db, {
+        // The attach decision, then whether the session's person is losing
+        // their access at this moment ("not now"). It is asked before a
+        // session is brought back, so nobody's request starts that without the
+        // right to open the terminal, and once more after that wait.
+        const decideAttach = ():
+          | { refused: Response }
+          | { refused: null; reason: string } => {
+          if (term) ensureTerminalSessionRecorded(state, term);
+          const attachDecision = authorizeTerminalAttach(state.db, {
             actorUserId: ownerId,
-            action: routeCapability.capability,
-            resourceType: routeCapability.resourceType,
-            resourceId: id,
-            decision: "deny",
-            reason: attachDecision.reason,
-            ...checkAudit,
+            terminalId: id,
           });
-          return refuse(
-            403,
-            "Forbidden",
-            foundationGateJson({
-              message: "DeckTerm capability denied",
+          if (!attachDecision.allow) {
+            writeAuditEvent(state.db, {
+              actorUserId: ownerId,
+              action: routeCapability.capability,
+              resourceType: routeCapability.resourceType,
+              resourceId: refusedId,
+              decision: "deny",
               reason: attachDecision.reason,
-              capability: "terminal.attach",
-              resourceType: "terminal",
-              resourceId: id,
-            }),
-          );
-        }
-        // Allowed, but there is no terminal, or only one that is being stopped
-        // because its owner's access is taken away: try again later. Nothing
-        // is written, and a scheduled close stays scheduled.
-        if (!term || isAccessBeingTakenFrom(term.ownerId)) {
-          return refuse(503, SESSION_UNAVAILABLE_SENTENCE, {
-            error: "Session not available",
-            reason: "session_unavailable",
-            message: SESSION_UNAVAILABLE_SENTENCE,
+              ...checkAudit,
+            });
+            return { refused: refuseAttach(attachDecision.reason) };
+          }
+          const sessionOwnerId =
+            term?.ownerId ?? recordedSession?.actorUserId ?? null;
+          return isAccessBeingTakenFrom(sessionOwnerId)
+            ? { refused: refuseForNow() }
+            : { refused: null, reason: attachDecision.reason };
+        };
+        let attach = decideAttach();
+        if (attach.refused) return attach.refused;
+
+        // A sign-in that DeckTerm did not check itself never uses a person's
+        // Unix account.
+        const refuseUntrusted = () =>
+          refuse(403, "Forbidden", isolationRefusal("actor_source_untrusted").body);
+
+        // A terminal that runs as the person's Unix account: is it still
+        // theirs, and may this sign-in use it?
+        if (term?.exec) {
+          const refusal = refuseAttachForAccount(state, {
+            actor: auth.actor!,
+            ownerId,
+            terminalId: refusedId,
+            exec: term.exec,
+            auditData: checkAudit,
           });
+          if (refusal === "unavailable") return refuseForNow();
+          if (refusal) return refuseUntrusted();
         }
+
+        if (!term && recordedSession) {
+          // Under isolation every session that is brought back runs as a
+          // person's Unix account, so the sign-in is asked first. The account
+          // itself is looked up by the restore. Without isolation the kind of
+          // sign-in refuses nobody.
+          if (
+            isOsIsolationEnabled(process.env) &&
+            !isTrustedActorSourceForIsolation(auth.actor!.source)
+          ) {
+            writeAuditEvent(state.db, {
+              actorUserId: ownerId,
+              action: routeCapability.capability,
+              resourceType: routeCapability.resourceType,
+              resourceId: refusedId,
+              decision: "deny",
+              reason: "actor_source_untrusted",
+              ...checkAudit,
+            });
+            return refuseUntrusted();
+          }
+          const toRestore = recordedSession;
+          const restored = await restoreRecordedTerminalAfterE2ERunBoundary({
+            actorId: ownerId,
+            recordedOwnerId: toRestore.actorUserId,
+            requestUrl: req.url,
+            restore: () =>
+              restoreWithin(
+                checkOnly ? refusalCheckRestoreWaitMs : upgradeRestoreWaitMs,
+                () => restoreRecordedTmuxSessionSafely(state, toRestore),
+              ),
+          });
+          if (!restored.ok) return notFound();
+          // What the server holds now decides, not what the attempt returned: a
+          // terminal can be gone again by now (its attach client exited at
+          // once), and the attempt may have ended the row.
+          term = terminals.get(id);
+          recordedSession = getTerminalSession(state.db, id);
+          if (!term && recordedSession?.status !== "active") return notFound();
+          attach = decideAttach();
+          if (attach.refused) return attach.refused;
+        }
+        // Allowed, but the session could not be brought back, or not within the
+        // wait (the restore then goes on): try again later. Nothing is written,
+        // and a scheduled close stays scheduled.
+        if (!term) return refuseForNow();
         // The check stops here: this caller's upgrade would pass the attach
         // decision (the disabled re-check below only closes a race window).
         if (checkOnly) return Response.json({ ok: true });
@@ -23482,7 +24262,7 @@ async function startOwnedWebServer(
           resourceType: routeCapability.resourceType,
           resourceId: id,
           decision: "allow",
-          reason: attachDecision.reason,
+          reason: attach.reason,
         });
 
         // A successful reattach is the user's undo action for a recently
@@ -23527,7 +24307,7 @@ async function startOwnedWebServer(
             actorUserId: ownerId,
             action: routeCapability.capability,
             resourceType: routeCapability.resourceType,
-            resourceId: id,
+            resourceId: refusedId,
             decision: "deny",
             reason: "user_disabled",
           });
@@ -23943,9 +24723,9 @@ async function startOwnedWebServer(
       );
     }, TMUX_PIPE_PUMP_INTERVAL_MS),
     setInterval(() => {
-      // Only while push can reach anyone: without it the looks buy nothing.
-      if (!operatorsAvailable() || shutdownInProgress) return;
-      if (!resolveWebPushConfig(process.env)) return;
+      if (shutdownInProgress || !operatorAlertsLook()) return;
+      // The blocked episodes stay as they are until somebody may look again.
+      if (hostHold.why() !== null) return;
       void operatorBlockedAlerts.tick().catch((err) =>
         logFailure("operators", "blocked alert check failed", err),
       );
@@ -24026,8 +24806,13 @@ async function startOwnedWebServer(
 
   // The host monitor: its sampler and card reader run only when
   // DECKTERM_HOST_MONITOR switches them on ("off" starts nothing).
+  // Its ledger also counts what the rest of DeckTerm reads of the machine, from
+  // here on: what was read before, for the server's start, is not counted.
+  const hostReadsLedger = createHostReadsLedger();
   const hostMonitor = createHostMonitor({
-    mode: readChoiceSetting(process.env, "DECKTERM_HOST_MONITOR") as HostMonitorMode,
+    ledger: hostReadsLedger,
+    deckTermParts: hostDeckTermParts,
+    mode: hostMonitorMode,
     intervalMs: numberSettingOrDefault(
       process.env,
       "DECKTERM_HOST_MONITOR_INTERVAL_MS",
@@ -24046,22 +24831,16 @@ async function startOwnedWebServer(
       "DECKTERM_HOST_MONITOR_HEALTH",
     ) as HostMonitorHealth,
     runRecords: readFolderSetting(process.env, "DECKTERM_HOST_MONITOR_RUN_RECORDS"),
+    pauseFile: hostPauseFile,
+    hold: hostHold,
+    // Its rows are in the foundation state, which is open since the sessions were reconciled.
+    services: hostServicesPart(
+      readChoiceSetting(process.env, "DECKTERM_HOST_SERVICES") as HostServicesMode,
+      readFileSetting(process.env, "DECKTERM_HOST_SERVICES_SOCKET"),
+    ),
     stopWaitMs: HOST_MONITOR_STOP_WAIT_MS,
   });
-  activeHostMonitor = hostMonitor;
-  void hostMonitor
-    .start()
-    .catch((err) => logFailure("host-monitor", "the host monitor did not start", err));
-  // Tells the card reader to end before it returns; resolves when the reader has
-  // ended, at the latest after HOST_MONITOR_STOP_WAIT_MS, and never rejects.
-  const stopHostMonitor = async (): Promise<void> => {
-    if (activeHostMonitor === hostMonitor) activeHostMonitor = null;
-    try {
-      await hostMonitor.stop();
-    } catch (err) {
-      logFailure("host-monitor", "the host monitor did not stop cleanly", err);
-    }
-  };
+  const stopHostMonitor = runHostMonitor(hostMonitor, hostReadsLedger);
 
   // Deliberate service shutdown (deploy/restart), a graceful stop (audit
   // item R2). Tmux-backed sessions survive the restart (state-dir-scoped
@@ -24084,8 +24863,10 @@ async function startOwnedWebServer(
   //      rows, the session catalogue, agent resume rows, task transitions),
   //      at most DECKTERM_SHUTDOWN_GRACE_MS (default 5000, below the unit's
   //      TimeoutStopSec=10), and beside that for the host monitor's card reader
-  //      to end, at most HOST_MONITOR_STOP_WAIT_MS; then remove runtime.json,
-  //      release the state folder and exit 0.
+  //      to end, at most HOST_MONITOR_STOP_WAIT_MS, and for what was asked of the
+  //      host's helper for services, at most 5 seconds, as its audit row is
+  //      written with the answer; then remove runtime.json, release the state
+  //      folder and exit 0.
   // A second SIGTERM or SIGINT while waiting exits at once (exit code 1).
   const shutdownState = await getFoundationState();
   const stopListening = server.stop.bind(server);

@@ -505,8 +505,11 @@ test("a disabled person is refused by Setup and sees no folder path; everyone el
       for (const [path, body] of [APPLY, REMEDIATE]) {
         const res = await call(email, "POST", path, body);
         const refused = (await res.json()) as { reason?: string };
-        const action = path === APPLY[0] ? "onboarding.apply" : "onboarding.remediate";
-        const rows = queryAudit("action = ? and actor_user_id = ? and decision = 'deny'", action, personId);
+        const rows = queryAudit(
+          "action = 'account.refused' and resource_id = ? and actor_user_id = ? and decision = 'deny'",
+          `POST ${path}`,
+          personId,
+        );
         seen.push([path, res.status, refused.reason, await readFile(settingsFile, "utf8") === settings, rows.map((row) => row.reason)]);
         await writeFile(settingsFile, settings);
       }
@@ -518,18 +521,19 @@ test("a disabled person is refused by Setup and sees no folder path; everyone el
         "/api/settings/env-info",
         "/api/onboarding/doctor",
       ]) {
-        const text = JSON.stringify(await ok(email, "GET", path));
+        const res = await call(email, "GET", path);
+        const text = await res.text();
         const folders = [allowedRoot, stateDir, process.env.HOME as string];
-        seen.push([path, folders.filter((folder) => text.includes(folder)).length]);
+        seen.push([path, res.status, folders.filter((folder) => text.includes(folder)).length]);
       }
     }
     const refusedPerson = [
       [APPLY[0], 403, "user_disabled", true, ["user_disabled"]],
       [REMEDIATE[0], 403, "user_disabled", true, ["user_disabled"]],
       ["maySetup", false],
-      ["/api/foundation/status", 0],
-      ["/api/settings/env-info", 0],
-      ["/api/onboarding/doctor", 0],
+      ["/api/foundation/status", 200, 0],
+      ["/api/settings/env-info", 403, 0],
+      ["/api/onboarding/doctor", 403, 0],
     ];
     expect(seen).toEqual([...refusedPerson, ...refusedPerson]);
 

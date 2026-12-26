@@ -63,6 +63,13 @@
 // an error whose code is "settings_refused". A later change is saved as
 // usual. A 400 without such a body (an answer of something in front of
 // DeckTerm) is a failure like any other: the batch stays for the next flush.
+//
+// The person's account is turned off (web/access-denied.js,
+// callerAccountOff): the server refuses every request, so the store asks and
+// sends nothing more. A change is shown by the page and otherwise dropped, also
+// one that was waiting: set/setRebased return false, a flush resolves without a
+// request, no notice is raised, and writesStopped is true. The page's one card
+// or notice says why.
 
 const SETTINGS_CACHE_STORAGE_KEY = "deckterm.settings.cache.v1";
 const PERSON_PRIVATE_SETTINGS_KEYS = Object.freeze([
@@ -110,6 +117,22 @@ function isSettingsRefusal(status) {
   return status === 401 || status === 403;
 }
 
+// The page's one flag for a person whose account is turned off; false where
+// the module cannot be resolved.
+function settingsAccountOff() {
+  if (typeof window !== "undefined" && window.AccessDenied) {
+    return Boolean(window.AccessDenied.callerAccountOff?.());
+  }
+  if (typeof require !== "undefined") {
+    try {
+      return Boolean(require("./access-denied").callerAccountOff());
+    } catch {
+      // fall through
+    }
+  }
+  return false;
+}
+
 function createSettingsStore({
   fetchImpl = typeof fetch === "function" ? fetch.bind(globalThis) : null,
   storage = typeof localStorage !== "undefined" ? localStorage : null,
@@ -148,7 +171,7 @@ function createSettingsStore({
   // while it was in flight already live in `pending` and win. A
   // person-private key is never put back (its steps never left the queue).
   function requeue(entries) {
-    if (ownerChanged) return;
+    if (ownerChanged || settingsAccountOff()) return;
     for (const [key, value] of Object.entries(entries)) {
       if (isPersonPrivateSetting(key)) continue;
       if (Object.prototype.hasOwnProperty.call(pending, key) || hasQueue(key)) continue;
@@ -218,6 +241,13 @@ function createSettingsStore({
     }
   }
 
+  // Every change that was not sent yet goes; the cache keeps what the page
+  // shows.
+  function dropUnsent() {
+    pending = {};
+    queue = {};
+  }
+
   function stopRetries() {
     retriesStopped = true;
     if (retryHandle !== null) {
@@ -264,8 +294,10 @@ function createSettingsStore({
   }
 
   // GET /api/settings: { status, body } with a body only for a usable answer
-  // (one with a settings object). Throws when there is no answer.
+  // (one with a settings object). Throws when there is no answer. For a
+  // turned-off account it is the refusal the server would give, unasked.
   async function readSettingsAnswer() {
+    if (settingsAccountOff()) return { status: 403, body: null };
     const res = await fetchImpl("/api/settings");
     const status = Number(res?.status) || 0;
     if (!res || !res.ok) return { status, body: null };
@@ -466,6 +498,11 @@ function createSettingsStore({
         let expectVersions = null;
         if (Object.keys(steps).length) {
           const read = await readSettingsAnswer();
+          // The page learned meanwhile that the account is turned off.
+          if (settingsAccountOff()) {
+            dropUnsent();
+            return;
+          }
           if (isSettingsRefusal(read.status)) {
             dropListChanges();
             throw new Error(`Settings sync refused: HTTP ${read.status}`);
@@ -572,6 +609,10 @@ function createSettingsStore({
       cancel(flushHandle);
       flushHandle = null;
     }
+    if (settingsAccountOff()) {
+      dropUnsent();
+      return Promise.resolve();
+    }
     if (ownerChanged) return Promise.reject(settingsOwnerChangedError());
     // Server merges are not revisioned. Serialize every PUT so an earlier
     // request cannot complete after a newer write and restore stale values.
@@ -602,8 +643,9 @@ function createSettingsStore({
       return false;
     }
     if (owner === null) return false;
-    (queue[key] ||= []).push({ rebase });
     putInCache(key, value);
+    if (settingsAccountOff()) return false;
+    (queue[key] ||= []).push({ rebase });
     scheduleFlush();
     return true;
   }
@@ -617,7 +659,7 @@ function createSettingsStore({
       return queueListStep(key, value, () => whole);
     }
     putInCache(key, value);
-    if (ownerChanged) return false;
+    if (ownerChanged || settingsAccountOff()) return false;
     delete queue[key];
     pending[key] = value === undefined ? null : value;
     writeStorageCache();
@@ -633,7 +675,7 @@ function createSettingsStore({
     if (typeof rebase !== "function") return set(key, value);
     if (isPersonPrivateSetting(key)) return queueListStep(key, value, rebase);
     putInCache(key, value);
-    if (ownerChanged) return false;
+    if (ownerChanged || settingsAccountOff()) return false;
     const steps = (queue[key] ||= []);
     // A whole value set() and not yet sent becomes the first step.
     if (!steps.length && Object.prototype.hasOwnProperty.call(pending, key)) {
@@ -744,6 +786,10 @@ function createSettingsStore({
     /** True once an answer named another owner; nothing is sent any more. */
     get ownerChanged() {
       return ownerChanged;
+    },
+    /** True while the person's account is turned off: no change is saved. */
+    get writesStopped() {
+      return settingsAccountOff();
     },
   };
 }

@@ -317,7 +317,7 @@ test("a disabled user cannot start a task worker", async () => {
     expect(
       auditSince(mark).some(
         (row) =>
-          row.action === "terminal.create" &&
+          row.action === "account.refused" &&
           row.decision === "deny" &&
           row.reason === "user_disabled",
       ),
@@ -742,7 +742,7 @@ test("F: a disabled user cannot type a task message into the worker terminal", a
     expect(
       auditSince(mark).some(
         (row) =>
-          row.action === "terminal.write" &&
+          row.action === "account.refused" &&
           row.decision === "deny" &&
           row.reason === "user_disabled",
       ),

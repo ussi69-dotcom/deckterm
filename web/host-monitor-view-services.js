@@ -1,5 +1,7 @@
 // The Monitor's tab Services: who holds the cards, a row per holder with its settings,
 // its engine and what its cards did so far. Its name leads to its run, its cards to theirs.
+// In front of it stand the services that the host defines (host-monitor-view-production.js);
+// a holder that belongs to one has its name here too.
 // A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
@@ -93,7 +95,7 @@
 
     function drawHolders() {
       const holders = view.summary?.holders;
-      const next = data.holderRows(holders);
+      const next = data.holderRows(holders, view.definedServices());
       // The list goes with its last row, which may have the keyboard.
       if (next.length === 0) view.leavePlace(view.ui.holders);
       const rows = arrange(view.ui.holderList, view.ui.rows, next.map(({ id }) => id), buildHolderRow);

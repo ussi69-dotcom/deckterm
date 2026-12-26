@@ -6,9 +6,9 @@
 //
 // Before this server has an owner it shows a two-step setup card instead
 // (planLauncherSetup), when the server cannot sign the visitor in it says
-// so rather than offering a terminal that cannot open, and a person who passed
+// so rather than offering a terminal that cannot open, a person who passed
 // Cloudflare Access but has no DeckTerm account sees their own ID to send to
-// the owner.
+// the owner, and one whose account is turned off reads that it is.
 //
 // The plan* helpers are pure and unit-tested; renderWorkspaceLauncher builds
 // the DOM from their output (browser-only). TerminalManager in app.js owns
@@ -57,6 +57,20 @@
     if (typeof require !== "undefined") {
       try {
         return require("./brand-mark").brandMarkSvg;
+      } catch {
+        // fall through
+      }
+    }
+    return null;
+  }
+
+  function resolveAccessDenied() {
+    if (typeof window !== "undefined" && window.AccessDenied) {
+      return window.AccessDenied;
+    }
+    if (typeof require !== "undefined") {
+      try {
+        return require("./access-denied");
       } catch {
         // fall through
       }
@@ -250,6 +264,22 @@
     };
   }
 
+  // A person whose account is turned off (auth.user.disabled, in the Access
+  // and tunnel sign-in modes). The words are the page's own
+  // (web/access-denied.js); nothing of the server's answer is shown.
+  function planAccountOff(status) {
+    const access = resolveAccessDenied();
+    if (!access?.accountDisabledFromStatus?.(status)) return null;
+    const { title, body, actionLabel } = access.accountOffNotice();
+    return {
+      kind: "account-off",
+      title,
+      text: body,
+      steps: [],
+      action: { id: "reload", label: actionLabel },
+    };
+  }
+
   // `status`: the GET /api/foundation/status payload, or { httpStatus, reason }
   // when that request failed. Options:
   // - refused: a terminal request was just refused with bootstrap_required;
@@ -277,6 +307,9 @@
         action: { id: "reload", label: "Reload page" },
       };
     }
+
+    const accountOff = planAccountOff(status);
+    if (accountOff) return accountOff;
 
     const bootstrap = status.bootstrap;
     if (!bootstrap || typeof bootstrap !== "object") return null;

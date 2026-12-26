@@ -1,6 +1,9 @@
-// The Monitor's detail of a run and of a card: a panel in place of the shown tab's content,
-// with the button "Back", a head and the sections in their order. What it says comes from
-// web/host-monitor-detail.js; which detail is open, and what is asked for it, is in the core.
+// The Monitor's detail of a run, of a card and of a service that the host defines, and the place
+// of what the Monitor itself reads: a panel in place of the shown tab's content, with the button
+// "Back", a head and the sections in their order. What it says comes from
+// web/host-monitor-detail.js, of what is read from web/host-monitor-reads.js, and of a service
+// from web/host-services.js, whose buttons and what they lead to are drawn by
+// host-monitor-view-production.js; which detail is open, and what is asked for it, is in the core.
 // Here is also what the lists of the tabs need to lead to a detail and to get the keyboard
 // back from it: every such row or button has its key in data-opens.
 // A part of web/host-monitor-view.js, which joins it with the others.
@@ -25,7 +28,8 @@
     ["memory", "Memory on this card"],
     ["running", "Running"],
   ];
-  // The sections that can have rows, all of a card's detail.
+  // The sections that can have rows, all of a card's detail. Those of what the Monitor reads
+  // have the columns that its rules name (addReadTable).
   const TABLES = new Map([
     ["holders", HOLDER_COLUMNS],
     ["release", RUN_COLUMNS],
@@ -34,7 +38,7 @@
 
   function detailPart(view, kit) {
     const {
-      now, doc, data, details, references, NO_FIGURES, element, button, icon, cardName, arrange, write,
+      now, doc, data, details, reads, serviceWords, references, NO_FIGURES, element, button, icon, cardName, arrange, write,
       buildTable, buildRow,
     } = kit;
     const { findRun, runDetail, cardDetail } = details;
@@ -207,6 +211,12 @@
       ui.sign.style.color = token ? `var(${token})` : "";
       drawTexts(ui.lines, ui.shownLines, lines.filter(Boolean), "detail-line");
       const rows = drawFacts(ui.facts, ui.shownFacts, facts);
+      drawFactCards(rows, facts, cards);
+    }
+
+    // The cards of the fact "cards" as buttons in place of its text; a detail has one such fact.
+    function drawFactCards(rows, facts, cards) {
+      const ui = view.ui.detail;
       const place = facts.findIndex(({ id }) => id === "cards");
       if (place === -1) return;
       rows[place].text.hidden = cards.length > 0;
@@ -223,17 +233,26 @@
       heading.id = `host-monitor-detail-${id}`;
       el.setAttribute("aria-labelledby", heading.id);
       const section = {
-        el, heading, tab: null,
+        el, heading, tab: null, detail: null,
         empty: element("p", "detail-empty"),
         parts: element("div", "detail-parts"), shownParts: new Map(),
-        link: button("detail-link", "", () => view.showTab(section.tab)),
-        table: null, charts: null,
+        link: button("detail-link", "", () => {
+          if (section.detail === null) view.showTab(section.tab);
+          else view.openDetail(section.detail, section.link);
+        }),
+        intro: null, table: null, caption: null, charts: null, press: null,
       };
       el.append(heading, section.empty);
+      // What can be done with a service stands above the word on why there is no more.
+      if (id === "service-actions") {
+        section.press = view.buildPress(heading);
+        el.insertBefore(section.press, section.empty);
+      }
       if (TABLES.has(id)) {
-        const { table, list } = buildTable("detail-rows", "detail-column", "", TABLES.get(id));
+        const columns = TABLES.get(id);
+        const { table, list } = buildTable("detail-rows", "detail-column", "", columns);
         table.dataset.rows = id === "holders" ? "holders" : "runs";
-        Object.assign(section, { table, list, rows: new Map() });
+        Object.assign(section, { table, list, columns, rows: new Map() });
         el.append(table);
       }
       el.append(section.parts);
@@ -245,16 +264,42 @@
       return section;
     }
 
-    function drawRows({ table, list, rows: shown }, { id, heading, rows: told }) {
-      const columns = TABLES.get(id);
-      table.setAttribute("aria-label", heading);
+    // A table of what the Monitor reads, named by a caption that is only read out: the
+    // heading above it says the same.
+    function addReadTable(section, id) {
+      const columns = reads.READ_COLUMNS;
+      const { table, list } = buildTable("detail-rows", "detail-column", "", columns);
+      table.dataset.rows = "reads";
+      const caption = element("caption", "detail-rows-caption");
+      caption.id = `host-monitor-detail-${id}-caption`;
+      table.setAttribute("aria-labelledby", caption.id);
+      table.insertBefore(caption, table.children[0]);
+      Object.assign(section, { table, list, columns, caption, rows: new Map() });
+      section.el.insertBefore(table, section.parts);
+    }
+
+    // The line above a section's rows; most sections have none.
+    function drawIntro(section, text) {
+      if (section.intro === null) {
+        if (text === "") return;
+        section.intro = element("p", "detail-note");
+        section.el.insertBefore(section.intro, section.empty);
+      }
+      write(section.intro, text);
+      section.intro.hidden = text === "";
+    }
+
+    function drawRows({ table, list, columns, caption, rows: shown }, { id, heading, rows: told }) {
+      if (caption) write(caption, heading);
+      else table.setAttribute("aria-label", heading);
       table.hidden = told.length === 0;
       const rows = arrange(list, shown, told.map(({ key }) => key), (key) =>
         Object.assign(buildRow("detail-row", "detail-cell", columns, { focusable: false }), { key, open: null }),
       );
       told.forEach((row, place) => {
         for (const [part] of columns) if (part !== "who") write(rows[place][part], row[part]);
-        writeWho(rows[place], row.who, row.ref, { place: id });
+        // What is read leads nowhere: it has no such cell.
+        if (rows[place].who) writeWho(rows[place], row.who, row.ref, { place: id });
       });
     }
 
@@ -272,15 +317,19 @@
 
     function drawSection(section, told) {
       write(section.heading, told.heading);
+      drawIntro(section, told.intro ?? "");
       write(section.empty, told.empty);
       section.empty.hidden = told.empty === "";
+      if (section.press) view.drawPress(told);
+      if (section.table === null && told.rows.length > 0) addReadTable(section, told.id);
       if (section.table) drawRows(section, told);
       const parts = inOrder(section.parts, section.shownParts, told.parts, buildPartOf);
       told.parts.forEach(({ heading, facts, notes }, place) => {
         const part = parts[place];
         write(part.heading, heading);
         part.heading.hidden = heading === "";
-        drawFacts(part.facts, part.shownFacts, facts);
+        const rows = drawFacts(part.facts, part.shownFacts, facts);
+        if (told.cards) drawFactCards(rows, facts, told.cards);
         drawTexts(part.notes, part.shownNotes, notes, "detail-note");
       });
       section.parts.hidden = told.parts.length === 0;
@@ -291,13 +340,17 @@
         section.el.dataset.charts = String(charts.length > 0);
       }
       section.tab = told.link?.tab ?? null;
-      section.link.hidden = section.tab === null || !view.offered().includes(section.tab);
+      section.detail = told.link?.detail ?? null;
+      // The way back finds it by this.
+      if (section.detail !== null) section.link.dataset.opens = `${told.id} link`;
+      section.link.hidden = section.detail === null && (section.tab === null || !view.offered().includes(section.tab));
       write(section.link, told.link?.text ?? "");
     }
 
     // ---------------------------------------------------------- what it shows
 
-    const PLAIN = { name: "", mark: "", token: "", lines: [], facts: [], cards: [], message: "", sections: [] };
+    // readsAsk: what is still to be asked for of what was read during a run, or null.
+    const PLAIN = { name: "", mark: "", token: "", lines: [], facts: [], cards: [], message: "", sections: [], readsAsk: null, muted: false };
 
     // The newest answer for the runs, as both details take it.
     function runsAndRange() {
@@ -311,18 +364,46 @@
     // Before the first summary: that it is on its way, or that the server does not answer.
     const waitingText = () => data.stateLine(null, { missedPolls: view.missed }).text;
 
+    // What the Monitor read during this run, by what is known for the ask that belongs to it.
+    // nowS: the server's time of now, as the newest answers have it.
+    function tellRunReads(run, times, nowS) {
+      const ofNow = { nowS, intervalMs: view.summary.intervalMs, example: view.summary.provider === "synthetic" };
+      const { answer = null, answered = null, failed = false } = view.runReadsFor(reads.runReads(run, times, ofNow).ask) ?? {};
+      return reads.runReads(run, times, { ...ofNow, answer, asked: answered, failed });
+    }
+
+    function tellReads() {
+      const { answer = null, failed = false } = view.readsNow ?? {};
+      // Whether the server tells it is known with the first summary.
+      const waits = view.summary === null;
+      const { title, text, lines, facts, sections } = reads.readsDetail(answer, { failed, told: waits || view.tellsReads() });
+      return { ...PLAIN, title, lines, facts, sections, message: waits ? waitingText() : text };
+    }
+
     function tellRun() {
       if (view.summary === null) return { ...PLAIN, title: "Run", message: waitingText() };
+      const { runs, range } = runsAndRange();
+      const oneRange = view.one && view.oneRange();
+      let readsAsk = null;
+      const readsOf = (run, times) => {
+        // The run is from one of these two answers.
+        const nowS = Math.max(range?.toS ?? 0, (oneRange ?? view.one)?.toS ?? 0);
+        const { ask, section } = tellRunReads(run, times, nowS);
+        readsAsk = ask;
+        return section;
+      };
       const told = runDetail(view.detail.ref, {
-        ...runsAndRange(),
+        runs,
+        range,
         one: view.one,
-        oneRange: view.one && view.oneRange(),
+        oneRange,
         failed: view.oneFailed || (view.noOne && view.runsFailedRangeS === view.rangeS),
         figure: view.compareFigure,
         references,
         summary: view.summary,
         history: historyTold(),
         spansIgnored: view.spansIgnored,
+        reads: view.tellsRunReads() ? readsOf : null,
       });
       if (told.state !== "shown") {
         const cannotAsk = told.state === "loading" && view.noOne && !view.runsComing();
@@ -339,6 +420,7 @@
         facts: told.head.facts,
         cards: told.head.cards,
         sections: told.sections,
+        readsAsk,
       };
     }
 
@@ -366,14 +448,45 @@
       return { ...PLAIN, title, name, mark, token, lines: [head.text, head.note], sections };
     }
 
+    // The run of the holder that belongs to this service, while the Monitor sees one. Which
+    // holder that is says the table of the holders: the one that gets the service's name.
+    function runRefOf(service) {
+      const holders = view.summary.holders;
+      const unnamed = data.holderRows(holders);
+      const own = data.holderRows(holders, [service]).find(({ who }, place) => who !== unnamed[place].who);
+      return own ? refOfHolder(own.id) : null;
+    }
+
+    function tellService() {
+      const { name } = view.detail;
+      if (view.summary === null) return { ...PLAIN, title: name, message: waitingText() };
+      const { answer = null, failed = false } = view.serviceNow ?? {};
+      const runRef = answer?.service ? runRefOf(answer.service) : null;
+      const nowMs = view.serverNow(view.serviceNow);
+      const told = serviceWords.detailView(answer, { name, summary: view.summary, nowMs, failed, runRef });
+      const { title, line, sentence, muted, cards, sections } = told;
+      return {
+        ...PLAIN,
+        title,
+        lines: [line],
+        // Where the first section says it already it is not said twice.
+        message: sections[0]?.empty === sentence ? "" : sentence,
+        muted,
+        sections: view.pressedSections(sections).map((section) => (section.id === "service-about" ? { ...section, cards } : section)),
+      };
+    }
+
+    const TELLERS = { run: tellRun, card: tellCard, reads: tellReads, service: tellService };
+
     function drawDetail() {
       if (view.detail === null) return;
       const { el, message, sections, shownSections } = view.ui.detail;
       const held = doc.activeElement;
       const focused = el.contains(held);
       const before = detailIsWhole() ? { scrollTop: view.ui.view.scrollTop, row: focused ? rowOf(held) : null } : null;
-      const told = view.detail.kind === "run" ? tellRun() : tellCard();
+      const told = TELLERS[view.detail.kind]();
       el.dataset.kind = view.detail.kind;
+      el.dataset.muted = String(told.muted);
       drawHead(told);
       write(message, told.message);
       message.hidden = told.message === "";
@@ -384,8 +497,9 @@
       told.sections.forEach((section, place) => drawSection(shown[place], section));
       if (focused) {
         // What only changed its place gets the keyboard back; when it is gone, the heading.
-        if (findShown(el, (each) => each === held) === null) focusDetail();
-        else if (doc.activeElement !== held) held.focus({ preventScroll: true });
+        if (findShown(el, (each) => each === held) === null) {
+          if (!view.passFocus(held)) focusDetail();
+        } else if (doc.activeElement !== held) held.focus({ preventScroll: true });
       }
       if (before !== null && !detailIsWhole()) {
         // Its run left the runs' answer and is asked for by itself now.
@@ -395,9 +509,11 @@
       restoreDetail();
       // Drawn with every summary, this is also the clock of what is asked for again.
       view.askSpans(time?.asks ?? []);
+      view.askRunReads(told.readsAsk);
+      view.askReadsWhenDue();
     }
 
-    return { refOf, refOfHolder, runsKnow, writeWho, rowOf, focusRow, buildDetail, resetDetail, focusDetail, detailIsWhole, drawDetail };
+    return { refOf, refOfHolder, runsKnow, writeWho, rowOf, focusRow, buildDetail, resetDetail, focusDetail, detailIsWhole, drawDetail, drawTexts };
   }
 
   if (typeof window !== "undefined") {

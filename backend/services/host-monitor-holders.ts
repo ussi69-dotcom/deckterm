@@ -37,7 +37,7 @@ export type HolderSystem = {
   ownUid?: number | null;
   /** Tell each engine's port on this server? Otherwise nothing is read for it. */
   enginePorts?: boolean;
-  /** Every file here is opened through this one: the start of a file, or null when it cannot be read. */
+  /** Every file here is opened through this one: the start of a file, or null when it cannot be read, and failed says why. */
   readFile?: typeof readStart;
 };
 
@@ -379,12 +379,25 @@ function forwarderOf(argv: string[]): Forwarder | null {
   return { hostPort, address, port };
 }
 
+/** Why a file could not be read. "gone": there is no such file or process; "unreadable": any other reason. */
+export type ReadFailure = "gone" | "unreadable";
+
+/** Of a process that ends while its file is open the system says ESRCH. */
+export function readFailureOf(err: unknown): ReadFailure {
+  const { code } = (err ?? {}) as { code?: unknown };
+  return code === "ENOENT" || code === "ESRCH" ? "gone" : "unreadable";
+}
+
 /**
- * The start of a file, or null when it cannot be read. Never read in one go by
- * its size: the files of /proc say 0. Not the synchronous kind either: the
- * kernel can hold a read of a stuck process, and the server must go on.
+ * The start of a file, or null when it cannot be read; failed is told why, before that.
+ * Never read in one go by its size: the files of /proc say 0. Not the synchronous kind
+ * either: the kernel can hold a read of a stuck process, and the server must go on.
  */
-export async function readStart(path: string, maxBytes: number): Promise<string | null> {
+export async function readStart(
+  path: string,
+  maxBytes: number,
+  failed?: (why: ReadFailure) => void,
+): Promise<string | null> {
   try {
     const file = await open(path, "r");
     try {
@@ -400,7 +413,8 @@ export async function readStart(path: string, maxBytes: number): Promise<string 
     } finally {
       await file.close();
     }
-  } catch {
+  } catch (err) {
+    failed?.(readFailureOf(err));
     return null;
   }
 }

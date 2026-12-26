@@ -194,6 +194,111 @@
     );
   }
 
+  // Why the reads are paused, from the summary's field "paused": "switch" (on this page),
+  // "host" (by the pause file), "both", or "unchecked": the pause file could not be looked
+  // at, which counts as a pause whatever the switch says. "first-look": the server has only
+  // started and nobody has looked for the file yet, before which nothing is read. null: no
+  // cause is told, as by a server from before that field.
+  function pauseCause(paused) {
+    const bySwitch = known(paused?.switchSinceMs) !== null;
+    if (paused?.file === "unknown") return known(paused.fileSinceMs) === null ? "first-look" : "unchecked";
+    if (paused?.file === "present") return bySwitch ? "both" : "host";
+    return bySwitch ? "switch" : null;
+  }
+
+  // Whether the pause file holds the reading: it is there, or could not be looked at, or was
+  // not yet. Then the server's own figures are not read either, which the switch leaves on.
+  // They are gone from the moment the pause is asked for, so this does not wait for
+  // quietState. summary: HostSummary, or HostReads, which has the same field.
+  const hostPauses = (summary) => summary?.paused?.file === "present" || summary?.paused?.file === "unknown";
+
+  // The clauses of such a pause for sentences about what is not read in it, or null without
+  // one: { during, began }. That the host pauses is said only where the file was seen.
+  function heldWords(summary) {
+    if (!hostPauses(summary)) return null;
+    if (summary.paused.file === "present") return { during: "while the host pauses", began: "when the host paused" };
+    return { during: "until the pause file can be checked", began: "when reading paused" };
+  }
+
+  // What stands in the place of a figure of the server in such a pause, or null without one:
+  // { text, title }, text for a narrow place and title for the tooltip and the spoken name.
+  // name: of the figure, as "Server CPU". "n/a" would say that the server does not report it.
+  function heldFigure(summary, name) {
+    const held = heldWords(summary);
+    if (held === null) return null;
+    if (pauseCause(summary.paused) === "first-look") {
+      return { text: "Not read yet", title: `${name}, not read yet: DeckTerm is looking whether the pause file is there` };
+    }
+    const text = summary.paused.file === "present" ? "Paused by the host" : "Paused";
+    return { text, title: `${name}, not read ${held.during}` };
+  }
+
+  // Whether nothing of the server was read yet since the pause file went, or since a start: all
+  // its figures are null until the first sample, which can be a minute away. What needs a look
+  // is then still told as it was read last. Only where a pause file is set.
+  function awaitsSample(summary) {
+    if (summary?.paused?.file !== "absent") return false;
+    const figures = Object.values(summary.host ?? {});
+    return figures.length > 0 && figures.every((value) => known(value) === null);
+  }
+
+  // Whether what a concern is about was read since the pause file went, by the field of the
+  // summary that has it; undefined where a server never says it. What the switch pauses is not
+  // waited for, but where it was on already as the file went nothing was read since either.
+  const isTold = (part) => (part === undefined ? undefined : part !== null);
+  const switchHeldOn = ({ switchSinceMs, fileEndedMs }) =>
+    known(switchSinceMs) !== null && known(fileEndedMs) !== null && switchSinceMs <= fileEndedMs;
+  const underSwitch = (isRead) => (summary) => (summary.quiet ? !switchHeldOn(summary.paused) : isRead(summary));
+  const ofCards = underSwitch(({ atMs }) => known(atMs) !== null);
+  const ofHealth = ({ health }) => isTold(health);
+  const OWN_READS = {
+    "card-hot": ofCards,
+    "card-gone": ofCards,
+    "card-unheld": ofCards,
+    "volume-full": ({ volumes }) => isTold(volumes),
+    "engine-waiting": underSwitch(({ holders }) => isTold(holders)),
+    "array-degraded": ofHealth,
+    "memory-uncorrected": ofHealth,
+    "memory-corrected": ofHealth,
+    "sensor-hot": ofHealth,
+    // A share of the time between two reads: the first one after a pause has none.
+    "memory-pressure": ({ health }) => isTold(health) && known(health.pressure?.memory?.full) !== null,
+    // The field stays in a pause; the time in it is gone until a new list came.
+    "service-down": ({ services }) => (services === undefined ? undefined : known(services?.atMs) !== null),
+  };
+
+  // Whether what an open concern is about was not read again yet since the pause file went. Its
+  // own read decides. The first sample of the server does for the others: its memory, a kind
+  // that only a newer server knows, and that the cards' reader is silent, which the samples tell.
+  function awaitsReading({ kind }, summary) {
+    if (summary?.paused?.file !== "absent") return false;
+    const isRead = OWN_READS[kind]?.(summary);
+    return isRead === undefined ? awaitsSample(summary) : !isRead;
+  }
+
+  const PAUSED_NOTE = "Paused: nothing reads the cards";
+  const PAUSED_NOTES = {
+    host: "Paused by the host: nothing reads the cards",
+    both: "Paused by the host and on this page: nothing reads the cards",
+    unchecked: "Paused: the pause file could not be checked. Nothing reads the cards",
+    "first-look": "Reading has not begun: DeckTerm is looking whether the pause file is there",
+  };
+
+  // Asked for only when it is needed: that file needs this one through the data's.
+  function resolveReads() {
+    if (typeof window !== "undefined" && window.HostMonitorReads) return window.HostMonitorReads;
+    return typeof require !== "undefined" ? require("./host-monitor-reads") : null;
+  }
+
+  // Told to pause and not in force yet: the card reader has not ended, or another read that
+  // the pause ends has not come back. paused: the summary's; an older server sends none.
+  function pausingNote(paused) {
+    const stillOpen = paused?.stillOpen ?? [];
+    if (stillOpen.length === 0) return "Pausing: the card reader was told to stop and has not ended yet";
+    const open = resolveReads()?.openText(stillOpen) ?? "";
+    return open === "" ? "Pausing: a read of the server has not come back yet" : `Pausing. Still open: ${open}`;
+  }
+
   function readerFault(error) {
     const reason = error === "no answer" ? "" : ` (${error})`;
     return `card reader gives no answer${reason}`;
@@ -208,16 +313,18 @@
       return { state: "stale", mark: "stale", note: `The server did not answer the last ${which}` };
     }
     // "Nothing reads the cards" is a promise somebody may measure by, so only
-    // a reader the server says has ended (quietState "on") is called paused.
+    // a reader the server says has ended (quietState "on") is called paused, and
+    // only when no read that the pause ends is still open.
     const { quietState } = summary;
-    if (quietState === "on") {
-      return { state: "paused", mark: "paused", note: "Paused: nothing reads the cards" };
+    const isOpen = (summary.paused?.stillOpen ?? []).length > 0;
+    if (quietState === "on" && !isOpen) {
+      return { state: "paused", mark: "paused", note: PAUSED_NOTES[pauseCause(summary.paused)] ?? PAUSED_NOTE };
     }
-    if (quietState === "stopping") {
+    if (quietState === "stopping" || quietState === "on") {
       return {
         state: "pausing",
         mark: "pausing",
-        note: "Pausing: the card reader was told to stop and has not ended yet",
+        note: pausingNote(summary.paused),
       };
     }
     if (quietState === "failed") {
@@ -271,14 +378,36 @@
     };
   }
 
-  // How many things the server says need a look; null when that is not known: an
-  // older server, one without a sample yet, or a page that got no answer for long.
-  function lookCount(summary, { missedPolls = 0 } = {}) {
-    return missedPolls === 0 && Array.isArray(summary?.watch?.concerns) ? summary.watch.concerns.length : null;
+  // When it was that these concerns needed a look, where nobody can say of all of them that they
+  // still do: the pause file holds, or one of them was not read again yet since. null: they do
+  // now. concerns: those that a sentence counts, else all that are open.
+  function neededWhen(summary, concerns = summary?.watch?.concerns ?? []) {
+    const held = heldWords(summary);
+    if (held !== null) return held.began;
+    return concerns.some((concern) => awaitsReading(concern, summary)) ? "when last read" : null;
   }
 
-  const lookText = (count) =>
-    count === 0 ? "Nothing needs a look" : `${count} ${count === 1 ? "thing needs" : "things need"} a look`;
+  // Whether nobody can say that nothing needs a look.
+  const isUnwatched = (summary) => hostPauses(summary) || awaitsSample(summary);
+
+  // How many things the server says need a look; null when that is not known: an
+  // older server, one without a sample yet, or a page that got no answer for long. While the
+  // pause file holds nobody looks, so that there is none is not known either, nor is it after
+  // that before the first sample.
+  function lookCount(summary, { missedPolls = 0 } = {}) {
+    if (missedPolls !== 0 || !Array.isArray(summary?.watch?.concerns)) return null;
+    const count = summary.watch.concerns.length;
+    return count === 0 && isUnwatched(summary) ? null : count;
+  }
+
+  // summary: for whether that is of now (neededWhen); else the words are those of the past, and
+  // none for a count of 0.
+  function lookText(count, summary = null) {
+    if (count === 0) return isUnwatched(summary) ? "" : "Nothing needs a look";
+    const when = neededWhen(summary);
+    if (when !== null) return `${count} ${count === 1 ? "thing" : "things"} needed a look ${when}`;
+    return `${count} ${count === 1 ? "thing needs" : "things need"} a look`;
+  }
 
   const EXAMPLE_NOTE = "These figures are example data, not real cards.";
 
@@ -294,7 +423,9 @@
     return parts.join(" ");
   }
 
-  const HostMonitorFormat = { describeHostSummary, figureTooltip, lookCount, lookText, EXAMPLE_NOTE };
+  const HostMonitorFormat = {
+    awaitsReading, awaitsSample, describeHostSummary, figureTooltip, heldFigure, heldWords, hostPauses, lookCount, lookText, neededWhen, pauseCause, EXAMPLE_NOTE,
+  };
 
   if (typeof window !== "undefined") {
     window.HostMonitorFormat = HostMonitorFormat;

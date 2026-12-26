@@ -217,6 +217,30 @@ test("the Monitor has its lines, and What's what leaves out what is not offered"
   expect(titles({ hidden: ["monitor"] })).toEqual(titles().filter((title) => title !== "Monitor"));
 });
 
+test("what the Monitor reads has its own line, which its button shows", () => {
+  const text = describeAction("monitor-reads");
+  expect(text).toMatch(/reads/);
+  expect(text).toMatch(/how often/);
+  expect(text).toMatch(/pause/);
+  expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
+  expect(text).not.toMatch(/\n/);
+  const view = readFileSync(new URL("./host-monitor-view.js", import.meta.url), "utf8");
+  expect(view).toContain('describeAction?.("monitor-reads")');
+});
+
+test("the services of the host have their four lines: the part and its three buttons", () => {
+  const lines = {
+    "monitor-services": "What the host defines to run here, the state of each service, and what would start, stop or restart it",
+    "service-start": "Shows first what a start would do and what stands against it; only then can you start the service",
+    "service-stop": "Shows first what a stop would end; only then can you stop the service and give its cards back",
+    "service-restart": "Shows first what a restart would end and start again; the service keeps its cards meanwhile",
+  };
+  for (const [key, line] of Object.entries(lines)) {
+    expect(describeAction(key)).toBe(line);
+    expect(line.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
+  }
+});
+
 test("planLauncherTips resolves exactly three tips with their shortcuts", () => {
   const tips = planLauncherTips(LAUNCHER_TIPS, KEYBOARD_SHORTCUTS);
   expect(tips.map((tip) => tip.title)).toEqual([

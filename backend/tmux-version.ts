@@ -21,6 +21,7 @@
 import { lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { countHostRead } from "./services/host-read-counter";
 
 /** The oldest tmux DeckTerm supports (Ubuntu 24.04's version). */
 export const TMUX_MINIMUM = { major: 3, minor: 4 } as const;
@@ -170,11 +171,19 @@ export async function askTmuxServerVersion({
   timeoutMs?: number;
 }): Promise<TmuxServerFact> {
   if (!isSocket(socketPath)) return { status: "none" };
-  const run = await runBounded(
-    [binary, "-S", socketPath, "display-message", "-p", "#{version}"],
-    env,
-    timeoutMs,
-  );
+  // Counted for the host monitor. The other questions here are not: they are put to the tmux
+  // program itself, not to DeckTerm's server.
+  const read = countHostRead("own-tmux");
+  let run: RunResult | null = null;
+  try {
+    run = await runBounded(
+      [binary, "-S", socketPath, "display-message", "-p", "#{version}"],
+      env,
+      timeoutMs,
+    );
+  } finally {
+    read?.end(run && run.exitCode !== null ? "whole" : "failed");
+  }
   if (run.timedOut) return { status: "no_answer" };
   if (run.exitCode === 0 && run.stdout.trim()) return { status: "answered", version: run.stdout.trim() };
   const said = `${run.stderr}\n${run.stdout}`;

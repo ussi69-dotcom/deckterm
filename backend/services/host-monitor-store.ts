@@ -13,10 +13,22 @@
 // which nobody read them. What a run is and when it is written is decided in
 // host-monitor-runs.ts; here are only the rows. The same holds for the events:
 // what needed a look and when a run began or ended (host-monitor-watch.ts).
+//
+// The counts of what the monitor reads (host-monitor-reads.ts) are rows of the two tables
+// too, but no lines of a chart: they are never in memory, and their series are a fixed
+// list beside the limit of the others.
 
 import { Database } from "bun:sqlite";
 import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
+import {
+  HOST_READ_SERIES,
+  OTHERS_COUNTED_SERIES,
+  readSeries,
+  type HostReadRow,
+  type HostReadSum,
+} from "./host-monitor-reads";
+import type { Reason } from "./host-services-types";
 import type {
   HostConcern,
   HostConcernKind,
@@ -39,11 +51,11 @@ export const PRUNE_BATCH_ROWS = 5_000;
 const RAW_KEEP_MS = 3_600_000;
 /** One sample a second for an hour, the shortest interval there is. */
 const RAW_MAX_SAMPLES = 3_600;
-/** The most series the store has room for. */
+/** The most series the store has room for, beside those of HOST_READ_SERIES. */
 export const MAX_SERIES = 256;
 const MAX_STEPS = 720;
 
-type Tier = { table: "minutes" | "quarters"; bucketS: number; keepS: number };
+type Tier = { table: "minutes" | "quarters"; bucketS: 60 | 900; keepS: number };
 const MINUTES: Tier = { table: "minutes", bucketS: 60, keepS: 48 * 3_600 };
 const QUARTERS: Tier = { table: "quarters", bucketS: 900, keepS: 30 * 86_400 };
 const TIERS = [MINUTES, QUARTERS];
@@ -58,15 +70,49 @@ const LAST_LIST_KEY = "holdersListAtMs";
 const INTERVALS_KEY = "sampleIntervals";
 /** Recorded with every sample of the server, whatever else can be read. */
 const SERVER_KEY = "host.mem";
+/**
+ * The server is read with every sample, but not in a pause by the file: then only the marker
+ * (OTHERS_COUNTED_SERIES) is written, which an older version did not know. So the larger of the
+ * two counts of a row says how often there was a sample that counted.
+ */
+const COUNTED_KEY = readSeries("server");
 
 /** Whole minutes in a row from fromS on: of every series that was asked for the mean of each, null where it has none. */
 export type MinuteMeans = { fromS: number; means: Map<string, Array<number | null>> };
 /** One series over a stretch: its mean and highest figure, and how many seconds have one. */
 export type StretchFigures = { avg: number; max: number; coveredS: number };
 
+/** What was read between two moments, from the whole rows of one table; fromS equals toS when there is none. */
+export type ReadsBetween = {
+  fromS: number;
+  toS: number;
+  stepS: 60 | 900;
+  /** In how many of these seconds the monitor counted at all; worked out row by row, see countedS. */
+  sampledS: number;
+  /**
+   * Were the reads of the rest of DeckTerm counted all that time? Not where one of the rows
+   * is, also only in part, from a version that did not count them, nor where there is none.
+   */
+  othersCounted: boolean;
+  /** By key; a series without a row is absent. */
+  sums: Map<string, HostReadSum>;
+};
+
 export type HostMonitorStore = {
-  /** Records one moment; a null is not stored. */
-  record(atMs: number, values: Record<string, number | null>): void;
+  /**
+   * Records one moment; a null is not stored. reads: the counts of the reads that have ended
+   * and were not written yet, each into the rows of its own minute; all of it or nothing.
+   */
+  record(atMs: number, values: Record<string, number | null>, reads?: HostReadRow[]): void;
+  /**
+   * The counts between two moments: only from rows that lie inside as a whole and are
+   * written completely, all of one table, that of span(). sampledS is the length of the rows
+   * that have as many samples as were due, whether the server was read with them or a pause
+   * by the file held that back, and of the others the time that their samples stand for. It
+   * is exact to two samples a row: a timer that is a little late every time loses one now
+   * and then, and that is no time in which nothing was counted.
+   */
+  readsBetween(fromS: number, toS: number): ReadsBetween;
   query(
     keys: string[],
     rangeS: number,
@@ -102,6 +148,7 @@ export type HostMonitorStore = {
    */
   prune(): number;
   close(): void;
+  /** Without the counts of the reads, which take nobody's place. */
   seriesCount(): number;
   /** The keys that begin like this, the oldest series first. */
   seriesKeys(prefix: string): string[];
@@ -320,6 +367,11 @@ const SUBJECTS: Record<HostConcernKind, (subject: any) => HostConcern["subject"]
     return isText(id) && isText(name) ? { sensor: { id, name } } : null;
   },
   "memory-pressure": () => ({}),
+  "service-down": (subject) => {
+    const { name, part, reason } = subject?.service ?? {};
+    if (!isText(name) || (part !== "instance" && part !== "model") || !isTextOrNull(reason)) return null;
+    return { service: { name, part, reason: reason as Reason | null } };
+  },
 };
 
 function cardSubject(subject: any): HostConcern["subject"] | null {
@@ -527,15 +579,24 @@ function rawColumn(
 }
 
 /**
+ * Does one of these stops lie between a figure and the beginning of a step behind it? Then
+ * reading was held back in between, and the figure says nothing of that step. All in milliseconds.
+ */
+const isStoppedBetween = (stops: number[], figureMs: number, stepMs: number) =>
+  stops.some((stop) => figureMs <= stop && stop <= stepMs);
+
+/**
  * The column of a series that is recorded more rarely than the others: every
  * figure also stands in the empty steps after it, for as long as the next one may
- * take. Otherwise its line would be single points with holes between them.
+ * take, but not beyond a stop. Otherwise its line would be single points with holes
+ * between them.
  */
 function carriedColumn(
   column: Array<number | null>,
   series: RawSeries | undefined,
   t: number[],
   everyMs: number,
+  stops: number[],
 ): Array<number | null> {
   if (!series) return column;
   const { at, values } = series;
@@ -545,16 +606,19 @@ function carriedColumn(
     const start = Math.round(t[step]! * 1000);
     while (next < at.length && at[next]! <= start) next++;
     if (value !== null || next === 0 || start - at[next - 1]! > holdMs) return value;
-    return tidy(values[next - 1]!);
+    return isStoppedBetween(stops, at[next - 1]!, start) ? null : tidy(values[next - 1]!);
   });
 }
 
-/** Writes every figure into the empty steps after it too; steps: at most how many, by its own step. */
-function carryOn(column: Array<number | null>, steps: number[]): void {
+/**
+ * Writes every figure into the empty steps after it too; steps: at most how many, by its own
+ * step; isStopped: may it not go from its own step into that one?
+ */
+function carryOn(column: Array<number | null>, steps: number[], isStopped: (from: number, to: number) => boolean): void {
   let last = -1;
   for (let step = 0; step < column.length; step++) {
     if (column[step] !== null) last = step;
-    else if (last >= 0 && step - last <= steps[last]!) column[step] = column[last]!;
+    else if (last >= 0 && step - last <= steps[last]! && !isStopped(last, step)) column[step] = column[last]!;
   }
 }
 
@@ -563,6 +627,7 @@ export function createHostMonitorStore({
   file = HOST_MONITOR_FILE,
   intervalMs,
   everyMsOf = (_key, sampledEveryMs) => sampledEveryMs,
+  stopsMs = () => [],
   now = Date.now,
 }: {
   /** The folder of the file; null keeps everything in memory. */
@@ -575,6 +640,8 @@ export function createHostMonitorStore({
    * apart, where it is longer than that.
    */
   everyMsOf?: (key: string, sampledEveryMs: number) => number;
+  /** The moments at which a pause by the file was asked for: no figure is carried over one. In milliseconds, the oldest first. */
+  stopsMs?: () => number[];
   now?: () => number;
 }): HostMonitorStore {
   const db = openDatabase(dir, file);
@@ -591,6 +658,9 @@ export function createHostMonitorStore({
   const raw = new Map<string, RawSeries>();
   let ignored = 0;
   let closed = false;
+  /** Until when the counts of the reads are complete; null before the first were written. */
+  let countedUntilS: number | null = null;
+  const seriesCount = () => [...ids.keys()].filter((key) => !HOST_READ_SERIES.has(key)).length;
 
   const addSeries = db.query<{ id: number }, [string]>(
     "INSERT INTO series (key) VALUES (?) RETURNING id",
@@ -607,15 +677,40 @@ export function createHostMonitorStore({
     ),
   }));
 
-  const writeSample = db.transaction((atS: number, entries: Array<[string, number]>) => {
+  // Several values at once. Their lowest is not told, so their mean stands for it.
+  const readUpserts = TIERS.map(({ table, bucketS }) => ({
+    bucketS,
+    statement: db.query<unknown, [number, number, number, number, number, number]>(
+      `INSERT INTO ${table} (series_id, bucket, min, avg, max, count) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (series_id, bucket) DO UPDATE SET
+         min = min(min, excluded.min),
+         avg = (avg * count + excluded.avg * excluded.count) / (count + excluded.count),
+         max = max(max, excluded.max),
+         count = count + excluded.count`,
+    ),
+  }));
+
+  function idOf(key: string): number {
+    let id = ids.get(key);
+    if (id === undefined) {
+      id = addSeries.get(key)!.id;
+      ids.set(key, id);
+    }
+    return id;
+  }
+
+  const writeSample = db.transaction((atS: number, entries: Array<[string, number]>, reads: HostReadRow[]) => {
     for (const [key, value] of entries) {
-      let id = ids.get(key);
-      if (id === undefined) {
-        id = addSeries.get(key)!.id;
-        ids.set(key, id);
-      }
+      const id = idOf(key);
       for (const { bucketS, statement } of upserts) {
         statement.run(id, Math.floor(atS / bucketS) * bucketS, value, value, value);
+      }
+    }
+    for (const row of reads) {
+      const id = idOf(row.key);
+      const mean = row.total / row.count;
+      for (const { bucketS, statement } of readUpserts) {
+        statement.run(id, Math.floor(row.atS / bucketS) * bucketS, mean, mean, row.max, row.count);
       }
     }
   });
@@ -786,10 +881,11 @@ export function createHostMonitorStore({
     const t = stepsUntil(now(), rangeS, stepS);
     const rawFromMs = Math.min(...series.map(({ at }) => at[0] ?? Infinity), Infinity);
     if (minutesReachFurther(keys, t[0]!, rawFromMs)) return null;
+    const stops = stopsMs();
     const columns = keys.map((key): Columns => {
       const column = rawColumn(raw.get(key), t, stepS, show);
       const everyMs = everyMsOf(key, intervalMs);
-      return { avg: everyMs > intervalMs ? carriedColumn(column, raw.get(key), t, everyMs) : column };
+      return { avg: everyMs > intervalMs ? carriedColumn(column, raw.get(key), t, everyMs, stops) : column };
     });
     return { t, stepS, columns };
   }
@@ -803,6 +899,7 @@ export function createHostMonitorStore({
   /** The rows of one table on the steps t, which are stepS apart; every step is one row or several. */
   function tierColumns({ table, bucketS }: Tier, keys: string[], t: number[], stepS: number): Columns[] {
     const first = t[0];
+    const stops = stopsMs();
     const select = db.query<
       { step: number; newest: number; min: number; avg: number; max: number },
       [number, number, number, number]
@@ -818,12 +915,15 @@ export function createHostMonitorStore({
       // One that comes more rarely than the rows would be points with holes between
       // them. How rarely it came is that of the row's own time.
       const carried = t.map(() => 0);
+      /** When the newest row of every step begins: where in the row its samples lie is not known. */
+      const rowsMs = t.map(() => 0);
       const id = ids.get(key);
       if (id !== undefined && first !== undefined) {
         for (const row of select.all(first, stepS, id, first + t.length * stepS)) {
           avg[row.step] = tidy(row.avg);
           min[row.step] = tidy(row.min);
           max[row.step] = tidy(row.max);
+          rowsMs[row.step] = row.newest * 1000;
           // The first interval also stands for all that is older. One that began inside
           // the row is the row's: the next figure comes by it. Carried are only the steps
           // before the one that is planned for that figure: without it there is a gap.
@@ -832,7 +932,8 @@ export function createHostMonitorStore({
           carried[row.step] = Math.ceil(everyMs / (stepS * 1000)) - 1;
         }
       }
-      for (const column of [avg, min, max]) carryOn(column, carried);
+      const isStopped = (from: number, to: number) => isStoppedBetween(stops, rowsMs[from]!, t[to]! * 1000);
+      for (const column of [avg, min, max]) carryOn(column, carried, isStopped);
       return { avg, min, max };
     });
   }
@@ -879,14 +980,74 @@ export function createHostMonitorStore({
     });
   }
 
+  /** The two series that say when was counted; no series has the number -1, which stands for one that is not there. */
+  const countedIds = (): [number, number] => [ids.get(COUNTED_KEY) ?? -1, ids.get(OTHERS_COUNTED_SERIES) ?? -1];
+
+  /**
+   * The seconds in which was counted, from whole rows of one table; both moments are edges of
+   * them. The samples of a row are the larger count of the two series: a minute in which a
+   * pause by the file begins has fewer reads of the server than samples. A row that lacks no
+   * more than one sample, and one more for every hundred that are due in it, counts as a
+   * whole; one that lacks more counts the interval of each sample it has, which is less than
+   * its length. By the interval of the row's own time, as in tierFigures, whose figures
+   * weigh by the samples and so stay as they are.
+   */
+  function countedS({ table, bucketS }: Tier, fromS: number, toS: number): number {
+    const [id, markerId] = countedIds();
+    const lengthMs = bucketS * 1000;
+    const select = db.query<{ ms: number | null }, [number, number, number, number, number, number, number]>(
+      `SELECT sum(CASE WHEN samples >= ?5 THEN ?6 ELSE samples * ?7 END) AS ms FROM (
+         SELECT max(count) AS samples FROM ${table}
+         WHERE series_id IN (?1, ?2) AND bucket >= ?3 AND bucket < ?4 GROUP BY bucket)`,
+    );
+    const parts = intervals.map((entry, i) => {
+      // The first one also stands for all that is older.
+      const rowsFromS = Math.max(fromS - bucketS + 1, i === 0 ? 0 : entry.sinceS);
+      const rowsToS = Math.min(toS, intervals[i + 1]?.sinceS ?? toS);
+      if (rowsFromS >= rowsToS) return 0;
+      const everyMs = everyMsOf(COUNTED_KEY, entry.intervalMs);
+      const due = lengthMs / everyMs;
+      const enough = due - 1 - Math.floor(due / 100);
+      return select.get(id, markerId, rowsFromS, rowsToS, enough, lengthMs, everyMs)!.ms ?? 0;
+    });
+    return Math.floor(parts.reduce((sum, ms) => sum + ms, 0) / 1000);
+  }
+
+  /**
+   * See ReadsBetween: with each count of the server's figures there is one of the marker, in
+   * the same row. A row of a pause by the file has the marker alone.
+   */
+  function othersCounted({ table }: Tier, fromS: number, toS: number): boolean {
+    const [id, markerId] = countedIds();
+    const { counted, marked } = db
+      .query<{ counted: number; marked: number }, [number, number, number, number]>(
+        `SELECT count(*) AS counted, count(CASE WHEN marks >= reads THEN 1 END) AS marked FROM (
+           SELECT sum(CASE WHEN series_id = ?1 THEN count ELSE 0 END) AS reads,
+                  sum(CASE WHEN series_id = ?2 THEN count ELSE 0 END) AS marks
+           FROM ${table} WHERE series_id IN (?1, ?2) AND bucket >= ?3 AND bucket < ?4 GROUP BY bucket)`,
+      )
+      .get(id, markerId, fromS, toS)!;
+    return counted > 0 && marked === counted;
+  }
+
+  /** Before anything was written in this run: the minute of the newest count may lack some. */
+  function newestCountS(): number | null {
+    const { table } = MINUTES;
+    return db
+      .query<{ newest: number | null }, [number, number]>(
+        `SELECT max(bucket) AS newest FROM ${table} WHERE series_id IN (?, ?)`,
+      )
+      .get(...countedIds())!.newest;
+  }
+
   const store: HostMonitorStore = {
-    record(atMs, values) {
+    record(atMs, values, reads) {
       const entries: Array<[string, number]> = [];
       let fresh = 0;
       for (const [key, value] of Object.entries(values)) {
         if (value === null || !Number.isFinite(value)) continue;
         if (!ids.has(key)) {
-          if (ids.size + fresh >= MAX_SERIES) {
+          if (seriesCount() + fresh >= MAX_SERIES) {
             ignored++;
             continue;
           }
@@ -896,10 +1057,11 @@ export function createHostMonitorStore({
       }
       for (const [key, value] of entries) remember(atMs, key, value);
       forgetOld(atMs);
-      if (entries.length === 0) return;
+      const counts = (reads ?? []).filter(({ key, count }) => HOST_READ_SERIES.has(key) && count > 0);
       const known = new Set(ids.keys());
       try {
-        writeSample(Math.floor(atMs / 1000), entries);
+        if (entries.length > 0 || counts.length > 0) writeSample(Math.floor(atMs / 1000), entries, counts);
+        if (reads) countedUntilS = Math.floor(atMs / 1000);
       } catch (err) {
         // The transaction took the new series back, so their ids are void.
         for (const key of [...ids.keys()]) if (!known.has(key)) ids.delete(key);
@@ -961,6 +1123,30 @@ export function createHostMonitorStore({
       return found;
     },
 
+    readsBetween(fromS, toS) {
+      const { tier, ...asked } = answeredSpan(fromS, toS, now() / 1000);
+      const { table, bucketS } = tier;
+      const untilS = Math.min(asked.toS, countedUntilS ?? newestCountS() ?? -Infinity);
+      const firstS = Math.ceil(asked.fromS / bucketS) * bucketS;
+      const lastS = Math.max(firstS, Math.floor(untilS / bucketS) * bucketS);
+      const select = db.query<{ count: number | null; total: number; max: number }, [number, number, number]>(
+        `SELECT sum(count) AS count, sum(avg * count) AS total, max(max) AS max
+         FROM ${table} WHERE series_id = ? AND bucket >= ? AND bucket < ?`,
+      );
+      const sums = new Map<string, HostReadSum>();
+      for (const key of HOST_READ_SERIES) {
+        const id = ids.get(key);
+        const { count, total, max } = (id !== undefined && select.get(id, firstS, lastS)) || { count: null, total: 0, max: 0 };
+        if (count !== null) sums.set(key, { count, total, max });
+      }
+      return {
+        ...{ fromS: firstS, toS: lastS, stepS: bucketS },
+        sampledS: countedS(tier, firstS, lastS),
+        othersCounted: othersCounted(tier, firstS, lastS),
+        sums,
+      };
+    },
+
     minutesIn(keys, fromS, toS) {
       const { table, bucketS } = MINUTES;
       const firstS = Math.max(Math.ceil(fromS / bucketS) * bucketS, minutesFromS(now() / 1000));
@@ -1006,7 +1192,7 @@ export function createHostMonitorStore({
       db.close();
     },
 
-    seriesCount: () => ids.size,
+    seriesCount,
 
     seriesKeys: (prefix) =>
       [...ids]

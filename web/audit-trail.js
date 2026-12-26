@@ -74,6 +74,7 @@
     "auth.signin": "Sign in",
     "auth.signout": "Sign out",
     "auth.sessions.revoke": "End sign-ins",
+    "account.refused": "Use a turned-off account",
     "bootstrap.admin.create": "Make the owner",
     "onboarding.apply": "Apply a Setup change",
     "onboarding.remediate": "Apply a Setup fix",
@@ -82,6 +83,13 @@
     "task.start": "Start a task",
     "task.delete": "Delete a task",
     "retention.prune": "Clean up old records",
+    "host.read": "Read the host monitor",
+    "host.quiet": "Pause or resume GPU sampling",
+    "host.service.read": "Read the services",
+    "host.service.preview": "Look at a service",
+    "host.service.start": "Start a service",
+    "host.service.stop": "Stop a service",
+    "host.service.restart": "Restart a service",
     "audit.read": "Read the audit trail",
     "audit.export": "Export the audit trail",
   });
@@ -95,6 +103,9 @@
     surface: "Feature",
     audit: "Audit trail",
     onboarding: "Setup",
+    host: "Host monitor",
+    "host-service": "Service",
+    route: "Request",
   });
 
   const REASON_LABELS = Object.freeze({
@@ -103,6 +114,9 @@
     // second row says when the change then failed.
     change: "Change made",
     change_failed: "Change failed",
+    // How the start, stop or restart of a service ended: its second row.
+    change_done: "Done",
+    change_unknown: "Outcome not known",
     owner: "Their own",
     role_owner: "Owner",
     role_admin: "Administrator",
@@ -148,6 +162,18 @@
     "linked-view": "the clean-up of linked views that are no longer open",
   });
 
+  // The same reason of a service's row: it was refused, did not begin or failed later.
+  const SERVICE_REASON_LABELS = Object.freeze({
+    change_failed: "Did not happen",
+  });
+
+  function reasonLabel(action, reason) {
+    if (action.startsWith("host.service.") && Object.hasOwn(SERVICE_REASON_LABELS, reason)) {
+      return SERVICE_REASON_LABELS[reason];
+    }
+    return Object.hasOwn(REASON_LABELS, reason) ? REASON_LABELS[reason] : reason;
+  }
+
   // Suggestions for the action filter; a value ending in "." matches every
   // action that starts with it.
   const ACTION_SUGGESTIONS = Object.freeze([
@@ -158,6 +184,7 @@
     "users.",
     "grants.",
     "auth.",
+    "account.",
     "audit.",
     ...Object.keys(ACTION_LABELS),
   ]);
@@ -322,9 +349,7 @@
                 ? "Refused"
                 : text(row.decision),
           resultKind: allowed ? "allow" : "deny",
-          why:
-            describeFailedEnd(row, action, reason) ??
-            (Object.hasOwn(REASON_LABELS, reason) ? REASON_LABELS[reason] : reason),
+          why: describeFailedEnd(row, action, reason) ?? reasonLabel(action, reason),
           reasonCode: reason,
         };
       });

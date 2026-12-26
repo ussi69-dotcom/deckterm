@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { describeAction } from "./feature-guide";
+import { READ_COLUMNS, readsDetail } from "./host-monitor-reads";
 import { createHostMonitorView } from "./host-monitor-view";
 
 const GIB = 1024 * 1024 * 1024;
@@ -45,10 +47,12 @@ const answer = (overrides = {}) => ({
   mayQuiet: true,
   ...overrides,
 });
-const paused = (overrides = {}) =>
-  answer({
-    quiet: true,
-    quietState: "on",
+// In a pause that began while the reader ran: the server keeps every figure of the cards as
+// it was read last, with the time of that reading, and knows of no holder.
+const paused = (overrides = {}) => answer({ quiet: true, quietState: "on", ...overrides });
+// From a server that was started in a pause: nothing was ever read.
+const pausedFromStart = (overrides = {}) =>
+  paused({
     atMs: null,
     gpus: [card(0, NO_FIGURES), card(1, NO_FIGURES)],
     totals: { count: 2, utilPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, powerW: null, powerLimitW: null, hottestC: null, hottestIndex: null },
@@ -208,10 +212,14 @@ function energyOf({ watts = () => 200, read = (fromS, toS) => toS - fromS, card:
 // events(rangeS, count): the same for what happened.
 // run(ref, count): the same for one run by its reference.
 // spans(keys, fromS, toS, count): the same for the history between two moments.
+// reads(count), readsWindow(fromS, toS, count): the same for what the Monitor reads, now and
+// between two moments.
+// services(count), service(name, count): the same for the services that the host defines and for
+// one of them; look(name, count), act(asked, count): for what an action would do, and for it.
 // energy(edges, cards, count): the answer about the energy, by default 100 W on each of
 // two cards, all of it read; null: no way to ask for it.
 // tab: the one open() opens on when it is not told another place; without it the view's own.
-function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, run = null, spans = null, events = null, energy = energyOf(), tab } = {}) {
+function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, run = null, spans = null, reads = null, readsWindow = null, events = null, energy = energyOf(), services = null, service = null, look = null, act = null, tab } = {}) {
   const state = {
     nowMs: START_MS + 3000,
     hidden: false,
@@ -224,6 +232,10 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     oneSignals: [],
     askedSpans: [],
     spanSignals: [],
+    askedReads: 0,
+    readsSignals: [],
+    askedWindows: [],
+    windowSignals: [],
     // What the page was told: each place with whether a detail was added, and how often
     // somebody wanted to go back.
     places: [],
@@ -232,6 +244,13 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     eventSignals: [],
     askedEnergy: [],
     energySignals: [],
+    // How far the clock that nobody can set is ahead of the other one.
+    steadyAheadMs: 0,
+    askedServices: 0,
+    askedService: [],
+    looks: [],
+    acts: [],
+    notices: [],
     quiet: [],
     charts: [],
     states: [],
@@ -283,6 +302,20 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
         state.askedSpans.push([keys, fromS, toS]);
         return spans(keys, fromS, toS, state.askedSpans.length);
       }),
+    fetchReads:
+      reads &&
+      (async ({ signal } = {}) => {
+        state.readsSignals.push(signal);
+        state.askedReads += 1;
+        return reads(state.askedReads);
+      }),
+    fetchReadsWindow:
+      readsWindow &&
+      (async (fromS, toS, { signal } = {}) => {
+        state.windowSignals.push(signal);
+        state.askedWindows.push([fromS, toS]);
+        return readsWindow(fromS, toS, state.askedWindows.length);
+      }),
     fetchEvents:
       events &&
       (async (rangeS, { signal } = {}) => {
@@ -296,6 +329,30 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
         state.energySignals.push(signal);
         state.askedEnergy.push({ edges, cards });
         return energy(edges, cards, state.askedEnergy.length);
+      }),
+    fetchServices:
+      services &&
+      (async () => {
+        state.askedServices += 1;
+        return services(state.askedServices);
+      }),
+    fetchService:
+      service &&
+      (async (name) => {
+        state.askedService.push(name);
+        return service(name, state.askedService.length);
+      }),
+    postServicePreview:
+      look &&
+      (async (name) => {
+        state.looks.push(name);
+        return look(name, state.looks.length);
+      }),
+    postServiceAct:
+      act &&
+      (async (asked) => {
+        state.acts.push(asked);
+        return act(asked, state.acts.length);
       }),
     postQuiet: async (quiet) => {
       state.quiet.push(quiet);
@@ -328,12 +385,14 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     },
     clearTimer: (id) => state.timers.delete(id),
     now: () => state.nowMs,
+    steadyNow: () => state.nowMs + state.steadyAheadMs,
     isHidden: () => state.hidden,
     onState: (line) => state.states.push(line),
     onPlace: (place, { added }) => state.places.push([place, added]),
     onBack: () => {
       state.backs += 1;
     },
+    onNotice: (notice) => state.notices.push(notice),
   });
   const advance = async (ms) => {
     const end = state.nowMs + ms;
@@ -1246,7 +1305,7 @@ describe("runs over time", () => {
       expect(order).toEqual([
         ["overview", "empty", "overview-cards", "overview-running", "overview-look", "overview-server"],
         ["measuring", "empty", "runs"],
-        ["services", "empty", "holders", "engine-panels"],
+        ["services", "production", "empty", "holders", "engine-panels"],
         ["cards", "tiles", "gpu-panels"],
         ["server", "server", "panel"],
         ["events", "empty", "look", "events"],
@@ -3056,7 +3115,8 @@ describe("the quiet switch", () => {
     test("with cards known to be free a pause asks what it always did, and resuming asks nothing", async () => {
       const h = await open(answer({ gpus: idle, holders: nobody }));
       expect([h.one("confirm").hidden, asked(h)]).toEqual([false, ""]);
-      const free = await open(paused({ holders: nobody }));
+      // Its reader has not ended yet, so the list is still told.
+      const free = await open(answer({ gpus: idle, quiet: true, quietState: "stopping", holders: nobody }));
       expect(free.state.quiet).toEqual([false]);
       expect(free.one("confirm").hidden).toBe(true);
     });
@@ -3080,9 +3140,10 @@ describe("the quiet switch", () => {
       }
     });
 
-    // After a pause nothing is read, so not known is the usual case.
+    // After a pause nothing is read, so not known is the usual case, also when a card was busy
+    // in the last reading. A reader that could not be stopped goes on telling of the cards.
     for (const [name, overrides, words] of [
-      ["while something runs", { holders: holding }, RUNNING],
+      ["while something runs", { quietState: "failed", holders: null }, RUNNING],
       ["when it is not known", { holders: null }, UNKNOWN],
       ["on a server that sends no holders", {}, UNKNOWN],
     ]) {
@@ -3282,6 +3343,17 @@ describe("states", () => {
     expect(h.all("tile-busy").map((el) => el.textContent)).toEqual(["n/a", "n/a"]);
     expect(notes(h)[0]).toMatch(/^Last reading \d\d:\d\d:\d\d$/);
     expect(h.panel("host.cpu").find("host-monitor-panel-value")[0].textContent).toBe("32%");
+  });
+
+  test("opened in a pause: the time of the last reading, and without one the card's name", async () => {
+    for (const [summary, note] of [[paused(), /^Last reading \d\d:\d\d:\d\d$/], [pausedFromStart(), /^Example GPU 48GB$/]]) {
+      const h = onCards({ summaries: [reply(200, summary)] });
+      await h.open();
+      await h.advance(5000);
+      expect(h.all("tile-busy").map((el) => el.textContent)).toEqual(["n/a", "n/a"]);
+      expect(notes(h)).toEqual([expect.stringMatching(note), expect.stringMatching(note)]);
+      expect(["util", "mem", "temp", "power"].map((name) => h.panel(`gpus.${name}`).find("host-monitor-panel-value")[0].textContent)).toEqual(Array(4).fill("n/a"));
+    }
   });
 
   test("no fresh data: the last values stay, with their time", async () => {
@@ -5845,7 +5917,18 @@ describe("the tabs", () => {
     for (const old of [{ stale: true }, { quiet: true, quietState: "on" }]) {
       expect(await words(summary({ holders: nobody, ...old }), "services")).toBe("Who holds the cards is not known now");
     }
-    expect(await words(summary({ provider: "none", gpus: [] }), "measuring")).toBe("Runs are read with the cards, and no card is known here");
+    // Cards that are not in the reading now may come back.
+    const unseen = { gpus: [], holders: null };
+    expect(await words(summary(unseen), "measuring")).toBe("Runs are read with the cards, and no card is known here");
+    expect(await words(summary(unseen), "services")).toBe("Who holds the cards is not known now");
+    // A server without cards is no fault that passes, whatever else its answer says.
+    for (const also of [{}, { stale: true }, { quiet: true, quietState: "on" }]) {
+      const bare = { provider: "none", ...unseen, ...also };
+      expect(await words(summary(bare), "measuring")).toBe("This server has no cards, so there are no runs on cards to show.");
+      expect(await words(summary(bare), "services")).toBe("This server has no cards, so nothing holds one.");
+    }
+    // One that does not tell who holds the cards has nothing to say of it.
+    expect(await words(summary({ provider: "none", gpus: [], holders: undefined }), "services")).toBeNull();
     expect(await words({ ...summary({ watch: undefined }), events: null }, "events")).toBe("This server does not tell what happened");
     for (const id of ["overview", "measuring", "services", "events"]) expect([id, await words({}, id)]).toEqual([id, null]);
   });
@@ -5859,7 +5942,7 @@ describe("the tabs", () => {
       await page.open();
       const line = page.one("line");
       expect([line.getAttribute("role"), line.getAttribute("aria-label")]).toEqual(["group", "Now"]);
-      expect(line.children.map((el) => el.className.replace("host-monitor-", ""))).toEqual(["status", "quiet", "line-cards", "line-look", "line-more"]);
+      expect(line.children.map((el) => el.className.replace("host-monitor-", ""))).toEqual(["status", "quiet", "line-reads", "line-cards", "line-look", "line-more"]);
       for (const id of IDS) {
         await page.show(id);
         expect([id, visible(line)]).toEqual([id, true]);
@@ -7567,6 +7650,1678 @@ describe("the details", () => {
       expect(page.state.places).toEqual([[ofCard(0), false]]);
       await goTo(page, place());
       expect([isOpen(page), tabPanel(page, "overview").hidden]).toEqual([false, false]);
+    });
+  });
+
+  describe("what the Monitor reads", () => {
+    const TITLE = "What the Monitor reads";
+    const READS = place({ detail: { kind: "reads" } });
+    const SECTIONS = ["reader", "driver", "engines", "files", "pauses", "not-counted"];
+    const KINDS = [
+      ["cards", "driver"], ["card-list", "driver"], ["processes", "files"], ["engines", "engine"], ["records", "files"], ["server", "files"],
+      ["flows", "files"], ["volumes", "files"], ["groups", "files"], ["health", "files"], ["pause-file", "files"],
+    ];
+    const pausedAs = (overrides = {}) => ({ switchSinceMs: null, fileSinceMs: null, fileEndedMs: null, switchEndedMs: null, file: "absent", stillOpen: [], ...overrides });
+    const counts = (kind, times) => ({
+      times, failures: 0, totalMs: kind === "cards" ? null : 7200, longestMs: kind === "cards" ? null : 40, files: kind === "processes" ? 11 : null,
+    });
+    // times: how often each was read since an hour ago.
+    const readsBody = (overrides = {}, times = 720) => ({
+      atMs: START_MS, sinceMs: START_MS - 3_600_000, example: false, quietState: "off", paused: pausedAs(),
+      reads: KINDS.map(([kind, of]) => ({
+        kind, of, state: "reading", pausedBy: [], failingSinceMs: null, partly: false, everyMs: 5000, limitMs: 2000,
+        lastAtMs: START_MS, open: 0, ...counts(kind, times),
+      })),
+      cardReader: { pid: 4711, startedAtMs: START_MS - 3_600_000, intervalMs: 5000, starts: 1 },
+      pauses: [{ by: "switch", askedMs: START_MS - 600_000, stoppedMs: START_MS - 599_000, endedMs: START_MS - 500_000, endUnseen: false }],
+      ...overrides,
+    });
+    // The whole minutes inside what was asked for, all of them counted.
+    const windowBody = (fromS, toS) => {
+      const [first, last] = [Math.ceil(fromS / 60) * 60, Math.floor(toS / 60) * 60];
+      return {
+        fromS: first, toS: last, stepS: 60, sampledS: last - first, reads: KINDS.map(([kind, of]) => ({ kind, of, ...counts(kind, 48) })),
+        readerStarts: 0, pauses: [], pausesCut: false,
+      };
+    };
+    // The same from a server that counts the other parts of DeckTerm too.
+    const OTHERS = ["toolbar", "process-list", "self-check", "own-tmux", "operators", "list-git"];
+    const countingBody = (overrides = {}) => {
+      const own = readsBody(overrides);
+      return {
+        ...own, operatorAlerts: false, ...overrides,
+        reads: [...own.reads, ...OTHERS.map((kind) => ({ ...own.reads[5], kind, of: "deckterm", everyMs: kind === "self-check" ? 60_000 : null }))],
+      };
+    };
+    const readsReply = (...args) => reply(200, readsBody(...args));
+    const windowReply = (fromS, toS) => reply(200, windowBody(fromS, toS));
+    const never = () => new Promise(() => {});
+    // Whether the server says that the cards' reader has ended and none of their reads is open.
+    const [ENDED, RUNS] = [{ cardsStopped: true }, { cardsStopped: false }];
+    const told = (overrides = {}) => reply(200, full({ paused: pausedAs(RUNS), ...overrides }));
+    // The switch is on, or the host pauses: nothing is known of the cards.
+    const resting = (causes) => reply(200, paused({ holders: null, watch: { atMs: START_MS, concerns: [] }, paused: pausedAs({ ...ENDED, ...causes }) }));
+    const withReads = (options = {}) => {
+      const page = telling({ summaries: [told()], reads: () => readsReply(), readsWindow: windowReply, ...options });
+      // What was read during a run is asked for behind the runs.
+      const open = async (...args) => {
+        await page.open(...args);
+        await settle();
+      };
+      return { ...page, open };
+    };
+    const linesOf = (page) => page.all("detail-line").map((el) => el.textContent);
+    const rowsOf = (page, id) => inSection(page, id, "detail-row");
+    const opened = (page) => page.state.places.at(-1);
+    const escape = (page) => page.one("view").fire("keydown", { key: "Escape" }).stopped;
+
+    describe("the place", () => {
+      test("the words of the rules: its lines, the card reader, three tables, the pauses and what is not counted", async () => {
+        const page = withReads();
+        await page.open({ place: READS });
+        const rules = readsDetail(readsBody());
+        expect([isOpen(page), title(page), message(page), linesOf(page)]).toEqual([true, TITLE, "", rules.lines]);
+        expect([sections(page), page.one("detail").dataset.kind]).toEqual([SECTIONS, "reads"]);
+        expect(inSection(page, "reader", "detail-text").map((el) => el.textContent)).toEqual(rules.sections[0].parts[0].facts.map(({ text }) => text));
+        for (const { id, heading, rows } of rules.sections.slice(1, 4)) {
+          const [table] = inSection(page, id, "detail-rows-table");
+          const [caption] = inSection(page, id, "detail-rows-caption");
+          expect([id, table.tagName, table.children[0] === caption, caption.tagName, caption.textContent]).toEqual([id, "table", true, "caption", heading]);
+          expect(table.getAttribute("aria-labelledby")).toBe(caption.id);
+          const heads = inSection(page, id, "detail-column");
+          expect(heads.map((el) => [el.tagName, el.textContent])).toEqual(READ_COLUMNS.map(([, header]) => ["th", header]));
+          expect(rowsOf(page, id).map((row) => row.children.map((cell) => cell.textContent))).toEqual(rows.map((row) => READ_COLUMNS.map(([part]) => row[part])));
+          // What a narrow sheet writes before each text.
+          for (const row of rowsOf(page, id)) expect(row.children.map((cell) => cell.dataset.label)).toEqual(READ_COLUMNS.map(([, header]) => header));
+        }
+        for (const id of ["pauses", "not-counted"]) {
+          const { parts } = rules.sections.find((each) => each.id === id);
+          expect(inSection(page, id, "detail-note").map((el) => el.textContent)).toEqual(parts[0].notes);
+        }
+        expect(page.all("detail-link").filter(visible)).toEqual([]);
+        expect([tabPanel(page, "overview").hidden, visible(page.one("controls"))]).toEqual([true, false]);
+      });
+
+      test("the other parts of DeckTerm: a fourth table with a line above its rows and one below, before the pauses", async () => {
+        // An older server first, as when it is updated meanwhile.
+        const page = withReads({ reads: (count) => (count === 1 ? readsReply() : reply(200, countingBody({ operatorAlerts: count === 2 }))) });
+        await page.open({ place: READS });
+        expect(sections(page)).toEqual(SECTIONS);
+        await page.advance(15_000);
+        const rules = readsDetail(countingBody({ operatorAlerts: true }));
+        expect([linesOf(page), sections(page)]).toEqual([rules.lines, [...SECTIONS.slice(0, 4), "deckterm", ...SECTIONS.slice(4)]]);
+        const { heading, intro, rows, parts } = rules.sections.find(({ id }) => id === "deckterm");
+        expect(inSection(page, "deckterm", "detail-rows-caption").map((el) => el.textContent)).toEqual([heading]);
+        expect(rowsOf(page, "deckterm").map((row) => row.children.map((cell) => cell.textContent))).toEqual(rows.map((row) => READ_COLUMNS.map(([part]) => row[part])));
+        const notes = () => inSection(page, "deckterm", "detail-note").map((el) => el.textContent);
+        expect(notes()).toEqual([intro, ...parts[0].notes]);
+        const order = section(page, "deckterm").children.filter(visible).map((el) => el.className.replace("host-monitor-", ""));
+        expect(order).toEqual(["detail-heading", "detail-note", "detail-rows-table", "detail-parts"]);
+        const before = rowsOf(page, "deckterm");
+        await page.advance(15_000);
+        expect([rowsOf(page, "deckterm"), notes()]).toEqual([before, [intro, "Alerts for operator sessions are off."]]);
+      });
+
+      test("a kind without a row, and a row that comes later", async () => {
+        const page = withReads({ reads: (count) => (count === 1 ? readsReply({ reads: [] }) : readsReply()) });
+        await page.open({ place: READS });
+        expect(SECTIONS.slice(1, 4).map((id) => [rowsOf(page, id).length, inSection(page, id, "detail-empty")[0].textContent])).toEqual([
+          [0, "Not known"], [0, "Not known"], [0, "Not known"],
+        ]);
+        await page.advance(15_000);
+        expect(SECTIONS.slice(1, 4).map((id) => rowsOf(page, id).length)).toEqual([2, 1, 8]);
+      });
+
+      test("before the first summary, before an answer, and after a failure", async () => {
+        const silent = withReads({ summaries: [new Error("no answer")] });
+        await silent.open({ place: READS });
+        expect([title(silent), message(silent)]).toEqual([TITLE, "Loading"]);
+        await silent.advance(10_000);
+        expect([message(silent), silent.state.askedReads]).toEqual(["The server does not answer. Trying again.", 0]);
+
+        const slow = withReads({ reads: never });
+        await slow.open({ place: READS });
+        expect([title(slow), message(slow), sections(slow)]).toEqual([TITLE, "Loading", []]);
+
+        const page = withReads({ reads: (count) => (count === 2 ? readsReply() : reply(500, {})) });
+        await page.open({ place: READS });
+        expect([message(page), sections(page)]).toEqual(["The counts could not be read. Trying again.", []]);
+        await page.advance(15_000);
+        expect([message(page), sections(page)]).toEqual(["", SECTIONS]);
+        // The older answer stays, and the first line says so.
+        await page.advance(15_000);
+        expect([linesOf(page), sections(page)]).toEqual([readsDetail(readsBody(), { failed: true }).lines, SECTIONS]);
+      });
+
+      test("a refusal ends the Monitor", async () => {
+        const page = withReads({ reads: () => reply(403, {}) });
+        await page.open({ place: READS });
+        expect([page.root.textContent, page.state.timers.size]).toEqual(["The Monitor is not available for this sign-in.", 0]);
+      });
+
+      test("a refresh keeps the elements and changes their text", async () => {
+        const page = withReads({ reads: (count) => readsReply({}, count === 1 ? 720 : 1440) });
+        await page.open({ place: READS });
+        const before = rowsOf(page, "files");
+        const times = () => before[0].children.find((cell) => cell.dataset.part === "times").textContent;
+        expect(times()).toBe("720 · 12 a minute");
+        await page.advance(15_000);
+        expect([rowsOf(page, "files"), times()]).toEqual([before, "1,440 · 24 a minute"]);
+      });
+    });
+
+    describe("what is asked for", () => {
+      test("at once and every 15 seconds while it is open and seen; hidden or closed, never", async () => {
+        const page = withReads();
+        await page.open();
+        await page.advance(15_000);
+        expect(page.state.askedReads).toBe(0);
+        await goTo(page, READS);
+        expect(page.state.askedReads).toBe(1);
+        await page.advance(14_000);
+        expect(page.state.askedReads).toBe(1);
+        await page.advance(1000);
+        expect(page.state.askedReads).toBe(2);
+        await page.advance(15_000);
+        expect(page.state.askedReads).toBe(3);
+
+        page.state.hidden = true;
+        await page.advance(60_000);
+        expect(page.state.askedReads).toBe(3);
+        page.state.hidden = false;
+        page.view.wake();
+        await settle();
+        expect(page.state.askedReads).toBe(4);
+
+        await goTo(page, place());
+        await page.advance(60_000);
+        expect(page.state.askedReads).toBe(4);
+        await goTo(page, READS);
+        expect(page.state.askedReads).toBe(5);
+        page.view.close();
+        await page.advance(60_000);
+        expect([page.state.askedReads, page.state.timers.size]).toEqual([5, 0]);
+      });
+
+      test("also where the summaries come less often", async () => {
+        const page = withReads({ summaries: [told({ intervalMs: 60_000 })] });
+        await page.open({ place: READS });
+        await page.advance(45_000);
+        expect([page.state.askedReads, page.state.summaries]).toEqual([4, 1]);
+      });
+
+      test("nothing else than the summary", async () => {
+        const page = withReads();
+        await page.open({ tab: "server" });
+        await goTo(page, place({ tab: "server", detail: { kind: "reads" } }));
+        expect(await asking(page, () => page.advance(15_000))).toEqual({ ...NOTHING, summary: 3 });
+        expect(page.state.askedWindows).toEqual([]);
+      });
+
+      test("a confirmed answer of the switch asks at once, and the 15 seconds begin anew", async () => {
+        const BY_SWITCH = { switchSinceMs: START_MS };
+        const pausing = {
+          summaries: [told(), resting(BY_SWITCH)],
+          quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })],
+        };
+        const inForce = { by: "switch", askedMs: START_MS, stoppedMs: START_MS, endedMs: null, endUnseen: false };
+        const after = () => readsReply({ quietState: "on", paused: pausedAs(BY_SWITCH), pauses: [inForce] });
+        const press = async (page) => {
+          await page.click(page.one("quiet-button"));
+          await page.click(page.one("confirm-pause"));
+          await settle();
+        };
+        const PAUSED = /^Paused on this page since .*: nothing reads the cards\.$/;
+
+        const page = withReads({ ...pausing, reads: (count) => (count === 1 ? readsReply() : after()) });
+        await page.open({ place: READS });
+        await page.advance(3000);
+        expect([page.state.askedReads, linesOf(page)[0]]).toEqual([1, "Reading. Nothing is paused."]);
+        await press(page);
+        expect([page.state.quiet, page.state.askedReads]).toEqual([[true], 2]);
+        expect(linesOf(page)[0]).toMatch(PAUSED);
+        await page.advance(14_000);
+        expect(page.state.askedReads).toBe(2);
+        await page.advance(1000);
+        expect(page.state.askedReads).toBe(3);
+
+        // One that was on its way tells of the time before the switch.
+        const { slow, release } = later();
+        const early = withReads({ ...pausing, reads: (count) => (count === 1 ? slow : after()) });
+        await early.open({ place: READS });
+        await press(early);
+        expect([early.state.askedReads, early.state.readsSignals[0].aborted]).toEqual([2, true]);
+        release(readsReply());
+        await settle();
+        expect(linesOf(early)[0]).toMatch(PAUSED);
+
+        // While the place is closed nothing is asked for.
+        const closed = withReads(pausing);
+        await closed.open();
+        await press(closed);
+        expect([closed.state.quiet, closed.state.askedReads]).toEqual([[true], 0]);
+      });
+
+      test("after any answer of the switch the words of before are gone, also when the next request fails", async () => {
+        const BY_SWITCH = { switchSinceMs: START_MS };
+        const before = () => readsReply({ quietState: "on", paused: pausedAs(BY_SWITCH) });
+        const now = { quiet: false, quietState: "off", quietSinceMs: null };
+        const FAILED = "The counts could not be read. Trying again.";
+        for (const answered of [reply(200, now), reply(409, { error: "Reading is paused by the host.", ...now }), reply(500, {}), new Error("offline")]) {
+          const { slow, release } = later();
+          const page = withReads({
+            summaries: [resting(BY_SWITCH)],
+            quietReplies: [answered],
+            reads: (count) => [before(), slow][count - 1] ?? reply(500, {}),
+          });
+          const press = async () => {
+            await page.click(page.one("quiet-button"));
+            await page.click(page.one("confirm-pause"));
+            await settle();
+          };
+          await page.open({ place: READS });
+          expect(linesOf(page)[0]).toMatch(/: nothing reads the cards\.$/);
+          await press();
+          expect([page.state.quiet, page.state.askedReads, message(page), linesOf(page), sections(page)]).toEqual([[false], 2, "Loading", [], []]);
+          release(reply(500, {}));
+          await settle();
+          expect([message(page), linesOf(page), sections(page)]).toEqual([FAILED, [], []]);
+        }
+
+        // One that was on its way is given up after a refusal too.
+        const { slow, release } = later();
+        const early = withReads({
+          summaries: [resting(BY_SWITCH)],
+          quietReplies: [reply(409, { error: "Reading is paused by the host.", ...now })],
+          reads: (count) => (count === 1 ? slow : reply(500, {})),
+        });
+        await early.open({ place: READS });
+        await early.click(early.one("quiet-button"));
+        await early.click(early.one("confirm-pause"));
+        await settle();
+        expect([early.state.askedReads, early.state.readsSignals[0].aborted]).toEqual([2, true]);
+        release(before());
+        await settle();
+        expect([message(early), linesOf(early)]).toEqual([FAILED, []]);
+      });
+
+      test("a slow answer is not asked for twice", async () => {
+        const page = withReads({ reads: never });
+        await page.open({ place: READS });
+        await page.advance(60_000);
+        expect([page.state.askedReads, message(page)]).toEqual([1, "Loading"]);
+      });
+
+      test("an answer for a place that was left is dropped, however far it has come", async () => {
+        const { slow, release } = later();
+        const page = withReads({ reads: (count) => (count === 1 ? slow : readsReply({}, 1440)) });
+        await page.open({ place: READS });
+        await goTo(page, place());
+        expect(page.state.readsSignals[0].aborted).toBe(true);
+        release(readsReply());
+        await settle();
+        expect(isOpen(page)).toBe(false);
+        await goTo(page, READS);
+        expect(rowsOf(page, "files")[0].children.find((cell) => cell.dataset.part === "times").textContent).toBe("1,440 · 24 a minute");
+
+        for (const passes of range(20, (i) => i)) {
+          const { slow: first, release: answerFirst } = later();
+          const again = withReads({ reads: (count) => (count === 1 ? first : never()) });
+          await again.open({ place: READS });
+          answerFirst(readsReply());
+          for (let i = 0; i < passes; i += 1) await Promise.resolve();
+          again.view.goTo(place());
+          again.view.goTo(READS);
+          await settle();
+          expect([passes, again.state.askedReads, message(again), sections(again)]).toEqual([passes, 2, "Loading", []]);
+        }
+      });
+    });
+
+    describe("the ways in", () => {
+      test("the button on top, on every tab and also for who may not pause; the way back gives it the keyboard", async () => {
+        for (const mayQuiet of [true, false]) {
+          const page = withReads({ summaries: [told({ mayQuiet })] });
+          await page.open();
+          const way = page.one("line-reads");
+          expect([way.tagName, way.textContent, page.one("quiet").hidden]).toEqual(["button", "What is read", !mayQuiet]);
+          expect(way.title).toBe(describeAction("monitor-reads"));
+          for (const tab of ["overview", "measuring", "services", "cards", "server", "events"]) {
+            await goTo(page, place({ tab }));
+            expect([tab, visible(way)]).toEqual([tab, true]);
+            way.focus();
+            await page.click(way);
+            expect([title(page), opened(page)]).toEqual([TITLE, [place({ tab, detail: { kind: "reads" } }), true]]);
+            expect(page.doc.activeElement).toBe(page.one("detail-title"));
+            await goTo(page, place({ tab }));
+            expect([isOpen(page), page.doc.activeElement === way]).toEqual([false, true]);
+          }
+        }
+      });
+
+      test("pressed again while the place is open it leads to its beginning", async () => {
+        const page = withReads();
+        await page.open();
+        await page.click(page.one("line-reads"));
+        page.one("view").scrollTop = 200;
+        page.one("line-reads").focus();
+        await page.click(page.one("line-reads"));
+        expect([page.one("view").scrollTop, focusOn(page), page.state.places.length, page.state.askedReads]).toEqual([0, "detail-title", 1, 1]);
+      });
+
+      test("the link in the question of the switch, which stays open meanwhile", async () => {
+        const page = withReads();
+        await page.open({ tab: "cards" });
+        await page.click(page.one("quiet-button"));
+        const way = page.one("confirm-reads");
+        expect([visible(way), way.tagName, way.textContent]).toEqual([true, "button", "What is read"]);
+        way.focus();
+        await page.click(way);
+        expect([title(page), focusOn(page), page.one("confirm").hidden, page.state.quiet]).toEqual([TITLE, "detail-title", false, []]);
+        await goTo(page, place({ tab: "cards" }));
+        expect([isOpen(page), page.doc.activeElement === way]).toEqual([false, true]);
+        // Escape closes the question first, then the place.
+        await page.click(way);
+        expect([escape(page), page.one("confirm").hidden, page.state.backs]).toEqual([true, true, 0]);
+        expect([escape(page), page.state.backs]).toEqual([true, 1]);
+      });
+
+      test("Back and Escape ask the page, and the place stays until it answers", async () => {
+        const page = withReads();
+        await page.open();
+        await page.click(page.one("line-reads"));
+        await page.click(page.one("detail-back"));
+        expect([page.state.backs, isOpen(page)]).toEqual([1, true]);
+        expect([escape(page), page.state.backs, isOpen(page)]).toEqual([true, 2, true]);
+        await goTo(page, place());
+        expect([isOpen(page), escape(page)]).toEqual([false, false]);
+      });
+
+      test("its address opens it over the tab in it, and the tab gets the keyboard from it", async () => {
+        const page = withReads();
+        await page.open({ place: place({ tab: "server", detail: { kind: "reads" } }) });
+        expect([title(page), page.one("view").dataset.tab, focusOn(page), page.state.places]).toEqual([TITLE, "server", "detail-title", []]);
+        await goTo(page, place({ tab: "server" }));
+        expect([isOpen(page), page.doc.activeElement === tabButton(page, "server")]).toEqual([false, true]);
+      });
+
+      test("from an older server there is none, and it is not asked", async () => {
+        const page = withReads({ summaries: [reply(200, full())] });
+        await page.open({ place: ofRun(OTHER) });
+        expect([visible(page.one("line-reads")), sections(page)]).toEqual([false, RUN_SECTIONS]);
+        await page.click(page.one("quiet-button"));
+        expect([page.one("confirm").hidden, visible(page.one("confirm-reads"))]).toEqual([false, false]);
+        await goTo(page, READS);
+        expect([title(page), message(page), sections(page)]).toEqual([TITLE, "This server does not tell what the Monitor reads.", []]);
+        await page.advance(60_000);
+        expect([page.state.askedReads, page.state.askedWindows]).toEqual([0, []]);
+      });
+
+      test("nor on a page that cannot ask: its address shows the tab under it, and the page is told", async () => {
+        const page = withReads({ reads: null, readsWindow: null });
+        await page.open({ place: place({ tab: "cards", detail: { kind: "reads" } }) });
+        expect([isOpen(page), page.one("view").dataset.tab, page.state.places]).toEqual([false, "cards", [[place({ tab: "cards" }), false]]]);
+        expect(visible(page.one("line-reads"))).toBe(false);
+        await goTo(page, ofRun(OTHER));
+        expect(sections(page)).toEqual(RUN_SECTIONS);
+      });
+    });
+
+    describe("during one run", () => {
+      const OVER = [NOW_S - 800, NOW_S - 540];
+      const empty = (page) => inSection(page, "reads", "detail-empty").filter(visible).map((el) => el.textContent);
+      const notes = (page) => inSection(page, "reads", "detail-note").map((el) => el.textContent);
+
+      test("a run that ended: one request, the sentence and a fact for each kind", async () => {
+        const page = withReads();
+        await page.open({ place: ofRun(OTHER) });
+        expect(sections(page)).toEqual([...RUN_SECTIONS, "reads"]);
+        expect(page.state.askedWindows).toEqual([OVER]);
+        expect(notes(page)).toHaveLength(1);
+        expect(notes(page)[0]).toContain(", the 4 whole minutes of this run, the Monitor read: the cards 48 times, ");
+        expect(notes(page)[0]).toEndWith(" None failed. It was not paused.");
+        expect(inSection(page, "reads", "detail-fact").map((el) => el.dataset.fact)).toEqual([...KINDS.map(([kind]) => kind), "starts"]);
+        await page.advance(300_000);
+        expect([page.state.askedWindows.length, page.state.askedReads]).toEqual([1, 0]);
+      });
+
+      test("a server that counts the other parts of DeckTerm: a second sentence and their facts", async () => {
+        const counting = (fromS, toS) => {
+          const own = windowBody(fromS, toS);
+          return reply(200, { ...own, reads: [...own.reads, ...OTHERS.map((kind) => ({ kind, of: "deckterm", ...counts(kind, 7) }))] });
+        };
+        const page = withReads({ readsWindow: counting });
+        await page.open({ place: ofRun(OTHER) });
+        expect(notes(page)).toHaveLength(1);
+        expect(notes(page)[0]).toContain(" None failed. Other parts of DeckTerm meanwhile: the toolbar's figures 7 times, ");
+        expect(notes(page)[0]).toEndWith(" None of these failed. The Monitor was not paused.");
+        expect(inSection(page, "reads", "detail-fact").map((el) => el.dataset.fact)).toEqual([...KINDS.map(([kind]) => kind), "starts", ...OTHERS]);
+      });
+
+      test("one that goes on is asked for again every minute", async () => {
+        const page = withReads();
+        await page.open({ place: ofRun(REF) });
+        expect(page.state.askedWindows.map(([fromS]) => fromS)).toEqual([NOW_S - 450]);
+        expect(notes(page)[0]).toContain(" of this run so far, the Monitor read: ");
+        await page.advance(55_000);
+        expect(page.state.askedWindows.length).toBe(1);
+        await page.advance(5000);
+        expect(page.state.askedWindows.length).toBe(2);
+        await page.advance(60_000);
+        expect(page.state.askedWindows.length).toBe(3);
+      });
+
+      test("one that ends is asked for once more after its end, also when its last whole minute was here", async () => {
+        // The same last whole minute at both requests, and a pause between them.
+        const ended = run("c:one", { lastSeenS: NOW_S + 35, endedAtS: NOW_S + 40 });
+        const inPause = { by: "switch", askedMs: START_MS + 10_000, stoppedMs: START_MS + 10_000, endedMs: START_MS + 20_000, endUnseen: false };
+        const page = withReads({
+          runs: (rangeS, count) => (count === 1 ? runsReply(rangeS, BOTH, { toS: NOW_S + 3 }) : runsReply(rangeS, [ended], { toS: NOW_S + 45 })),
+          readsWindow: (fromS, toS, count) => reply(200, { ...windowBody(fromS, toS), pauses: count === 1 ? [] : [inPause] }),
+        });
+        await page.open({ place: ofRun(REF) });
+        expect(page.state.askedWindows).toEqual([[NOW_S - 450, NOW_S + 3]]);
+        await page.advance(30_000);
+        expect(page.state.askedWindows.length).toBe(1);
+        expect(notes(page)[0]).toMatch(/ of this run, the Monitor read: .* Up to .*\d\d:\d\d:03 it was not paused\.$/);
+        expect(notes(page).slice(1)).toEqual([expect.stringMatching(/^Whether it was paused after .*\d\d:\d\d:03 is not known yet\.$/)]);
+        await page.advance(30_000);
+        expect(page.state.askedWindows.slice(1)).toEqual([[NOW_S - 450, NOW_S + 40]]);
+        expect(notes(page)).toEqual([expect.stringMatching(/ None failed\. It read nothing of the cards for 10 s: paused on this page from .*\d\d:\d\d:10 to .*\d\d:\d\d:20\.$/)]);
+        await page.advance(300_000);
+        expect(page.state.askedWindows.length).toBe(2);
+      });
+
+      test("one that goes on while the next requests fail: until when the answer holds, and since when nothing is known", async () => {
+        const page = withReads({
+          runs: (rangeS, count) => runsReply(rangeS, BOTH, { toS: NOW_S + 15 * (count - 1) }),
+          readsWindow: (fromS, toS, count) => (count === 1 ? windowReply(fromS, toS) : reply(503, { error: "history_unreadable" })),
+        });
+        await page.open({ place: ofRun(REF) });
+        expect(notes(page)[0]).toContain(" of this run so far, the Monitor read: ");
+        await page.advance(120_000);
+        expect(page.state.askedWindows.length).toBeGreaterThan(1);
+        expect(notes(page)[0]).toMatch(/ of this run until .*\d\d:\d\d, the Monitor read: .* Up to .*\d\d:\d\d:\d\d it was not paused\.$/);
+        expect(notes(page).slice(1)).toEqual([
+          expect.stringMatching(/^What the Monitor read after .* is not known yet, nor whether it was paused after .*\.$/),
+          "The newest counts could not be read. Trying again.",
+        ]);
+      });
+
+      test("with example data its sentence says so, and no start of a card reader is told", async () => {
+        const page = withReads({ summaries: [told({ provider: "synthetic" })] });
+        await page.open({ place: ofRun(OTHER) });
+        expect(notes(page)[0]).toEndWith(" It was not paused. These are the turns of the example: nothing of this server is read.");
+        expect(inSection(page, "reads", "detail-fact").map((el) => el.dataset.fact)).toEqual(KINDS.map(([kind]) => kind));
+      });
+
+      test("one of which nobody reads now whether it goes on: until now, and again every minute", async () => {
+        const unknown = [{ fromS: NOW_S - 60, toS: NOW_S }];
+        for (const answers of [
+          { runs: (rangeS) => runsReply(rangeS, BOTH, { unknown }) },
+          // The chosen range does not have it: it is asked for by itself.
+          { runs: [], run: () => oneReply([run("c:one")], { unknown }) },
+        ]) {
+          const page = withReads(answers);
+          await page.open({ place: ofRun(REF) });
+          expect(page.state.askedWindows).toEqual([[NOW_S - 450, NOW_S]]);
+          expect(notes(page)[0]).toMatch(/ of this run so far \(last seen \d\d:\d\d\), the Monitor read: /);
+          await page.advance(60_000);
+          expect(page.state.askedWindows.length).toBe(2);
+        }
+      });
+
+      test("how much may be missing goes by how often the server samples", async () => {
+        for (const [intervalMs, words] of [
+          [10_000, " None failed. It was not paused."],
+          [5000, " None failed. For 15 s of these 4 minutes the Monitor has no samples, so its counts can be incomplete. It was not paused."],
+        ]) {
+          const page = withReads({
+            summaries: [told({ intervalMs })],
+            readsWindow: (fromS, toS) => reply(200, { ...windowBody(fromS, toS), sampledS: 225 }),
+          });
+          await page.open({ place: ofRun(OTHER) });
+          expect(notes(page)[0]).toEndWith(words);
+        }
+      });
+
+      test("on its way, and after a failure, which is tried again", async () => {
+        const slow = withReads({ readsWindow: never });
+        await slow.open({ place: ofRun(REF) });
+        await slow.advance(180_000);
+        expect([slow.state.askedWindows.length, empty(slow)]).toEqual([1, ["Loading"]]);
+
+        const page = withReads({ readsWindow: (fromS, toS, count) => (count === 1 ? reply(503, { error: "history_unreadable" }) : windowReply(fromS, toS)) });
+        await page.open({ place: ofRun(OTHER) });
+        expect(empty(page)).toEqual(["These counts could not be read. Trying again."]);
+        await page.advance(60_000);
+        expect([page.state.askedWindows, empty(page), notes(page).length]).toEqual([[OVER, OVER], [], 1]);
+      });
+
+      test("nothing on a hidden page, and what is on its way is given up with the detail", async () => {
+        const { slow, release } = later();
+        const page = withReads({ readsWindow: (fromS, toS, count) => (count === 1 ? slow : windowReply(fromS, toS)) });
+        await page.open();
+        page.state.hidden = true;
+        await goTo(page, ofRun(REF));
+        await page.advance(120_000);
+        expect(page.state.askedWindows).toEqual([]);
+        page.state.hidden = false;
+        page.view.wake();
+        await settle();
+        await settle();
+        expect(page.state.askedWindows.length).toBe(1);
+        // Another run: the answer for the one before is not told of it.
+        await goTo(page, ofRun(OTHER));
+        expect(page.state.windowSignals[0].aborted).toBe(true);
+        release(windowReply(NOW_S - 450, NOW_S));
+        await settle();
+        expect(page.state.askedWindows.slice(1)).toEqual([OVER]);
+        expect(notes(page)[0]).toContain(", the 4 whole minutes of this run, ");
+        await goTo(page, place());
+        await page.advance(120_000);
+        expect(page.state.askedWindows.length).toBe(2);
+      });
+
+      test("a refusal ends the Monitor", async () => {
+        const page = withReads({ readsWindow: () => reply(403, {}) });
+        await page.open({ place: ofRun(OTHER) });
+        expect(page.root.textContent).toBe("The Monitor is not available for this sign-in.");
+      });
+
+      test("its link leads to what is read now, and the way back to the link", async () => {
+        const page = withReads();
+        await page.open();
+        await page.click(page.all("overview-run")[0]);
+        const [link] = inSection(page, "reads", "detail-link");
+        expect([visible(link), link.textContent]).toEqual([true, "What the Monitor reads now"]);
+        page.one("view").scrollTop = 300;
+        link.focus();
+        await page.click(link);
+        expect([title(page), opened(page), focusOn(page)]).toEqual([TITLE, [READS, true], "detail-title"]);
+        await goTo(page, ofRun(REF));
+        expect([sections(page).at(-1), focusOn(page), page.one("view").scrollTop]).toEqual(["reads", "reads link", 300]);
+      });
+
+      test("a page that can ask only for what is read now has no such section", async () => {
+        const page = withReads({ readsWindow: null });
+        await page.open({ place: ofRun(OTHER) });
+        expect([sections(page), visible(page.one("line-reads"))]).toEqual([RUN_SECTIONS, true]);
+      });
+    });
+
+    describe("a pause by the host", () => {
+      const SENTENCE = "Reading is paused by the host. It goes on when the pause file is gone.";
+      const BY_SWITCH = { switchSinceMs: START_MS };
+      const BY_HOST = { file: "present", fileSinceMs: START_MS };
+      const state = (page) => page.one("state-text").textContent;
+
+      test("no button for as long as the host pauses or the file could not be checked, whatever the switch says", async () => {
+        for (const [causes, words] of [
+          [BY_HOST, /^Paused by the host since \d\d:\d\d$/],
+          [{ ...BY_HOST, ...BY_SWITCH }, /^Paused by the host and on this page$/],
+          [{ file: "unknown", fileSinceMs: START_MS }, /^Paused: the pause file could not be checked$/],
+          [{ file: "unknown", fileSinceMs: START_MS, ...BY_SWITCH }, /^Paused: the pause file could not be checked$/],
+          [{ file: "unknown" }, /^Looking for the pause file$/],
+          [{ file: "unknown", ...BY_SWITCH }, /^Looking for the pause file$/],
+        ]) {
+          const page = withReads({ summaries: [resting(causes), told()] });
+          await page.open();
+          expect(state(page)).toMatch(words);
+          expect([visible(page.one("quiet")), visible(page.one("line-reads"))]).toEqual([false, true]);
+          await page.advance(5000);
+          expect([visible(page.one("quiet")), page.one("quiet-button").textContent]).toEqual([true, "Pause GPU sampling"]);
+        }
+      });
+
+      test("a pause of the page keeps its button", async () => {
+        const page = withReads({ summaries: [resting(BY_SWITCH)] });
+        await page.open();
+        expect([state(page), visible(page.one("quiet-button")), page.one("quiet-button").textContent]).toEqual(["GPU sampling paused", true, "Resume GPU sampling"]);
+      });
+
+      test("one that begins while a question is open closes it, and the keyboard goes to what stands beside it", async () => {
+        for (const [first, causes] of [[told(), BY_HOST], [resting(BY_SWITCH), { ...BY_HOST, ...BY_SWITCH }]]) {
+          const page = withReads({ summaries: [first, resting(causes)] });
+          await page.open();
+          await page.click(page.one("quiet-button"));
+          expect([page.one("confirm").hidden, page.doc.activeElement === page.one("confirm-cancel")]).toEqual([false, true]);
+          await page.advance(5000);
+          expect([page.one("confirm").hidden, page.doc.activeElement === page.one("line-reads"), page.state.quiet]).toEqual([true, true, []]);
+        }
+      });
+
+      test("a 409 to a resume shows the server's sentence and changes nothing; it goes with the pause", async () => {
+        const { slow, release } = later();
+        const page = withReads({
+          summaries: [resting(BY_SWITCH), slow, resting(BY_SWITCH)],
+          quietReplies: [reply(409, { error: SENTENCE, quiet: false, quietState: "off", quietSinceMs: null })],
+        });
+        await page.open();
+        await page.click(page.one("quiet-button"));
+        await page.click(page.one("confirm-pause"));
+        const error = () => page.one("state-error").textContent;
+        expect([page.state.quiet, error(), page.one("confirm").hidden]).toEqual([[false], SENTENCE, true]);
+        expect([state(page), page.one("quiet-button").textContent]).toEqual(["GPU sampling paused", "Resume GPU sampling"]);
+        // The summary is asked for at once, and has the cause.
+        release(resting({ ...BY_HOST, ...BY_SWITCH }));
+        await settle();
+        expect([state(page), visible(page.one("quiet")), error()]).toEqual(["Paused by the host and on this page", false, SENTENCE]);
+        await page.advance(5000);
+        expect([state(page), visible(page.one("quiet")), error()]).toEqual(["GPU sampling paused", true, ""]);
+      });
+
+      test("the sentence of a 409 goes with the next summary also when that pause was over before any had it", async () => {
+        const { slow, release } = later();
+        const page = withReads({
+          summaries: [resting(BY_SWITCH), slow, resting(BY_SWITCH)],
+          quietReplies: [reply(409, { error: SENTENCE, quiet: false, quietState: "off", quietSinceMs: null })],
+        });
+        await page.open();
+        await page.click(page.one("quiet-button"));
+        await page.click(page.one("confirm-pause"));
+        const error = () => page.one("state-error").textContent;
+        expect(error()).toBe(SENTENCE);
+        release(resting(BY_SWITCH));
+        await settle();
+        expect([state(page), visible(page.one("quiet")), error()]).toEqual(["GPU sampling paused", true, ""]);
+      });
+
+      describe("the server's own figures", () => {
+        const UNCHECKED = { file: "unknown", fileSinceMs: START_MS };
+        const FIRST_LOOK = { file: "unknown" };
+        const FLOWS = { diskReadBytesPerS: 2048, diskWrittenBytesPerS: 0, netReceivedBytesPerS: 1024, netSentBytesPerS: 0 };
+        const OF_SERVER = {
+          host: { ...answer().host, ...FLOWS },
+          volumes: { atMs: START_MS, list: [{ id: "root", mount: "/", totalBytes: 100 * GIB, usedBytes: 40 * GIB, fillPercent: 40 }] },
+          groups: { atMs: START_MS, processors: 64, list: [], more: null, restProcessorsBusy: 0, truncated: false, recorded: [] },
+          health: {
+            atMs: START_MS, incomplete: false, temperatures: [], arrays: [], memoryErrors: { corrected: 0, uncorrected: 0 },
+            pressure: { cpu: { some: 12 }, memory: { some: 0, full: 0 }, io: { some: 3, full: 1 } },
+          },
+        };
+        const reading = () => told(OF_SERVER);
+        // What the server knows of itself is gone with the first summary of the pause.
+        const holding = (causes, overrides = {}) =>
+          reply(200, paused({
+            host: Object.fromEntries(Object.keys(OF_SERVER.host).map((field) => [field, null])),
+            volumes: null, groups: null, health: null, holders: null, engines: null, watch: null,
+            paused: pausedAs({ ...(overrides.quietState === "stopping" ? RUNS : ENDED), ...causes }), ...overrides,
+          }));
+        const PANELS = [
+          ["host.cpu", "Server CPU"], ["host.mem", "Server memory"], ["host.load", "Load"],
+          ["host.volumes", "Disk space"], ["host.disk", "Disk activity"], ["host.net", "Network"],
+        ];
+        const headerOf = (page, series) => page.panel(series).find("host-monitor-panel-value")[0];
+        const rowOf = (page) => page.all("server-value").map((el) => el.textContent);
+        const partsThere = (page) => ["host.health", "host.groups"].map((series) => page.panel(series) !== undefined);
+        // The line in place of the parts that are gone; undefined: it is not in the page.
+        const unread = (page) => page.one("unread")?.textContent;
+        const linesFor = (during) => ({
+          both: `Temperatures, software arrays, memory errors and pressure, and who uses the server, are not read ${during}. They and their charts come back after it.`,
+          health: `Temperatures, software arrays, memory errors and pressure are not read ${during}. They and their charts come back after it.`,
+          groups: `Who uses the server is not read ${during}. It and its chart come back after it.`,
+        });
+        const BY_FILE = linesFor("while the host pauses");
+        // As long as it is not known what this server reads.
+        const GENERAL = "The server is not read while the host pauses.";
+        // The answer of the reads comes behind the summary that makes the page ask for it.
+        const nextSummary = async (page) => {
+          await page.advance(5000);
+          await settle();
+        };
+        // What this server reads, but for these kinds.
+        const lacking = (state, ...kinds) => {
+          const body = readsBody();
+          return reply(200, { ...body, reads: body.reads.map((read) => (kinds.includes(read.kind) ? { ...read, state } : read)) });
+        };
+
+        test("words in their place in each state of the file; health and who uses the server go, a line says why, and all come back", async () => {
+          const NOT_CHECKED = "until the pause file can be checked";
+          for (const [causes, text, why, during] of [
+            [BY_HOST, "Paused by the host", "not read while the host pauses", "while the host pauses"],
+            [{ ...BY_HOST, ...BY_SWITCH }, "Paused by the host", "not read while the host pauses", "while the host pauses"],
+            [UNCHECKED, "Paused", `not read ${NOT_CHECKED}`, NOT_CHECKED],
+            [FIRST_LOOK, "Not read yet", "not read yet: DeckTerm is looking whether the pause file is there", NOT_CHECKED],
+          ]) {
+            const page = withReads({ summaries: [reading(), holding(causes), reading()] });
+            await page.open({ tab: "server" });
+            const before = () => {
+              expect([rowOf(page), partsThere(page), unread(page)]).toEqual([["32%", "42 / 128 GiB", "3.24"], [true, true], undefined]);
+              expect(page.panel("host.cpu").getAttribute("aria-label")).toBe("Server CPU, now 32%");
+              expect([headerOf(page, "host.cpu").title, page.all("server-value")[0].title]).toEqual(["", ""]);
+            };
+            before();
+            await nextSummary(page);
+            expect(rowOf(page)).toEqual([text, text, text]);
+            expect(page.all("server-value").map((el) => el.title)).toEqual(PANELS.slice(0, 3).map(([, title]) => `${title}, ${why}`));
+            for (const [series, title] of PANELS) {
+              const header = headerOf(page, series);
+              expect([series, header.textContent, header.title, page.panel(series).getAttribute("aria-label")]).toEqual([
+                series, text, `${title}, ${why}`, `${title}, ${why}`,
+              ]);
+            }
+            expect([partsThere(page), unread(page)]).toEqual([[false, false], linesFor(during).both]);
+            expect(visible(page.one("unread"))).toBe(true);
+            await nextSummary(page);
+            before();
+          }
+        });
+
+        test("the switch alone changes none of it, and nothing more is asked for", async () => {
+          const page = withReads({ summaries: [reply(200, paused({ ...OF_SERVER, holders: null, watch: { atMs: START_MS, concerns: [] }, paused: pausedAs(BY_SWITCH) }))] });
+          await page.open({ tab: "server" });
+          await nextSummary(page);
+          expect([rowOf(page), partsThere(page), unread(page), page.state.askedReads]).toEqual([["32%", "42 / 128 GiB", "3.24"], [true, true], undefined, 0]);
+          expect(page.panel("host.cpu").getAttribute("aria-label")).toBe("Server CPU, now 32%");
+        });
+
+        test("the line names only what this server reads, by one answer that is asked for on this tab alone", async () => {
+          for (const [reads, line] of [
+            [() => readsReply(), BY_FILE.both],
+            [() => lacking("off", "groups"), BY_FILE.health],
+            [() => lacking("not-there", "health"), BY_FILE.groups],
+            [() => lacking("off", "health", "groups"), undefined],
+          ]) {
+            const page = withReads({ summaries: [reading(), holding(BY_HOST)], reads });
+            await page.open();
+            await nextSummary(page);
+            expect(page.state.askedReads).toBe(0);
+            await goTo(page, place({ tab: "server" }));
+            await settle();
+            expect([page.state.askedReads, unread(page)]).toEqual([1, line]);
+            await page.advance(60_000);
+            await goTo(page, place());
+            await goTo(page, place({ tab: "server" }));
+            expect([page.state.askedReads, unread(page)]).toEqual([1, line]);
+          }
+        });
+
+        test("without that answer no part is named and nothing is said to come back, and it is asked for again", async () => {
+          const page = withReads({ summaries: [holding(BY_HOST)], reads: (count) => (count === 1 ? reply(500, {}) : lacking("off", "groups")) });
+          await page.open({ tab: "server" });
+          await settle();
+          expect([page.state.askedReads, unread(page)]).toEqual([1, GENERAL]);
+          await page.advance(15_000);
+          await settle();
+          expect([page.state.askedReads, unread(page)]).toEqual([2, BY_FILE.health]);
+          // A page that cannot ask.
+          const mute = withReads({ summaries: [holding(BY_HOST)], reads: null, readsWindow: null });
+          await mute.open({ tab: "server" });
+          expect([mute.state.askedReads, unread(mute)]).toEqual([0, GENERAL]);
+          // Nor before the file could be looked at.
+          const starting = withReads({ summaries: [holding(FIRST_LOOK)], reads: never });
+          await starting.open({ tab: "server" });
+          expect([starting.state.askedReads, unread(starting)]).toEqual([1, "The server is not read until the pause file can be checked."]);
+        });
+
+        test("an enlarged chart hides the line for as long as it is large", async () => {
+          const page = withReads({ summaries: [holding(BY_HOST)] });
+          await page.open({ tab: "server" });
+          const enlarge = page.panel("host.cpu").find("host-monitor-enlarge")[0];
+          await page.click(enlarge);
+          expect(unread(page)).toBeUndefined();
+          await page.click(enlarge);
+          expect(unread(page)).toBe(BY_FILE.both);
+        });
+
+        test("Overview and Events: what was open is told as past, and without anything nothing is called good", async () => {
+          const full = { id: "full", kind: "volume-full", subject: { volume: "/data" }, beganAtS: NOW_S - 240, endedAtS: null, endedUnseen: false, figure: 92 };
+          for (const [causes, during, began] of [
+            [BY_HOST, "while the host pauses", "when the host paused"],
+            [UNCHECKED, "until the pause file can be checked", "when reading paused"],
+            [FIRST_LOOK, "until the pause file can be checked", "when reading paused"],
+          ]) {
+            const page = withReads({ summaries: [holding(causes, { watch: { atMs: START_MS, concerns: [full] } }), holding(causes)] });
+            const none = (name) => page.one(`overview-${name}`).find("host-monitor-overview-none").filter(visible).map((el) => el.textContent);
+            const server = () => page.one("overview-server-line").find("host-monitor-overview-text")[0].textContent;
+            const sentence = `/data was up to 92 % full · not read ${during}`;
+            await page.open();
+            const [concern] = page.all("overview-concern");
+            expect([concern.find("host-monitor-overview-text")[0].textContent, concern.getAttribute("aria-label")]).toEqual([sentence, `${sentence}. Opens Server.`]);
+            expect([server(), none("look"), none("running")]).toEqual([`1 thing on the server needed a look ${began}`, [], ["Runs are not known now"]]);
+            expect([visible(page.one("line-look")), page.one("line-text").textContent]).toEqual([true, sentence]);
+            await goTo(page, place({ tab: "events" }));
+            expect([page.one("look-text").textContent, page.all("look-item").map((el) => el.textContent)]).toEqual([`1 thing needed a look ${began}`, [sentence]]);
+            await goTo(page, place());
+
+            await nextSummary(page);
+            expect([page.all("overview-concern"), none("look"), server()]).toEqual([[], [`Not read ${during}`], `The server is not read ${during}`]);
+            expect([visible(page.one("line-look")), page.one("look").hidden, page.one("overview-server").dataset.state]).toEqual([false, true, "unread"]);
+          }
+        });
+
+        test("a 409 that says what pauses: the page takes that from it at once, and nothing of the server stays as if it were of now", async () => {
+          for (const [quietState, stillOpen, words] of [
+            ["on", [], "Paused by the host and on this page"],
+            ["stopping", ["volumes"], "Pausing for the host"],
+          ]) {
+            const refusal = {
+              error: SENTENCE, reason: "paused_by_host", quiet: true, quietState, quietSinceMs: START_MS,
+              paused: pausedAs({ ...ENDED, ...BY_HOST, ...BY_SWITCH, stillOpen }),
+            };
+            const legend = () => page.panel("host.cpu").find("host-monitor-legend-value")[0].textContent;
+            const before = paused({ ...OF_SERVER, holders: null, watch: { atMs: START_MS, concerns: [] }, paused: pausedAs(BY_SWITCH) });
+            const page = withReads({ summaries: [reply(200, before), never(), reply(200, before)], quietReplies: [reply(409, refusal)] });
+            await page.open({ tab: "server" });
+            expect([partsThere(page), legend()]).toEqual([[true, true], "3%"]);
+            await page.click(page.one("quiet-button"));
+            await page.click(page.one("confirm-pause"));
+            await settle();
+            // The summary behind it is asked for and does not come.
+            expect([page.state.quiet, page.state.summaries]).toEqual([[false], 2]);
+            expect([state(page), page.one("state-error").textContent]).toEqual([words, SENTENCE]);
+            expect([visible(page.one("quiet")), page.one("confirm").hidden, page.doc.activeElement === page.one("line-reads")]).toEqual([false, true, true]);
+            expect([rowOf(page), partsThere(page), unread(page)]).toEqual([Array(3).fill("Paused by the host"), [false, false], GENERAL]);
+            expect([headerOf(page, "host.volumes").textContent, legend()]).toEqual(["Paused by the host", "n/a"]);
+            expect(visible(page.one("line-look"))).toBe(false);
+          }
+        });
+
+        test("cards that the switch has stopped stay without figures while the pause file comes and a filesystem hangs", async () => {
+          const hanging = holding({ ...ENDED, ...BY_HOST, ...BY_SWITCH, stillOpen: ["volumes"] }, { quietState: "stopping" });
+          const page = withReads({ summaries: [told({ ...OF_SERVER, gpus: [card(0), card(1)] }), resting(BY_SWITCH), hanging] });
+          await page.open({ tab: "cards" });
+          const texts = (name) => page.all(name).map((el) => el.textContent);
+          expect(texts("tile-busy")).toEqual(["0%", "10%"]);
+          for (const [words, header] of [["GPU sampling paused", "n/a"], ["Pausing for the host", "Paused by the host"]]) {
+            await nextSummary(page);
+            expect([state(page), texts("tile-busy"), headerOf(page, "gpus.util").textContent]).toEqual([words, ["n/a", "n/a"], header]);
+            for (const note of texts("tile-note")) expect(note).toMatch(/^Last reading \d\d:\d\d:\d\d$/);
+          }
+        });
+
+        test("a legend without a pointer has no figure from before a pause, neither in it nor after it until there is a newer one", async () => {
+          for (const [pause, tab, series, during] of [
+            [resting(BY_SWITCH), "cards", "gpus.util", "n/a"],
+            [holding(BY_HOST), "cards", "gpus.util", "n/a"],
+            [holding(BY_HOST), "server", "host.cpu", "n/a"],
+            // The switch leaves the server's own figures on.
+            [resting(BY_SWITCH), "server", "host.cpu", "3%"],
+          ]) {
+            let newestS = START_MS / 1000;
+            const history = (keys) =>
+              reply(200, { t: [newestS - 12, newestS - 6, newestS], stepS: 6, series: keys.map((key) => ({ key, avg: [1, 2, 3] })) });
+            const page = withReads({ summaries: [reading(), pause, reading()], history });
+            const legend = () => page.panel(series).find("host-monitor-legend-value")[0].textContent;
+            await page.open({ tab });
+            expect([series, legend()]).toEqual([series, "3%"]);
+            for (let i = 0; i < 2; i += 1) {
+              await nextSummary(page);
+              expect([series, i, legend()]).toEqual([series, i, during]);
+            }
+            newestS += 20;
+            await nextSummary(page);
+            expect([series, legend()]).toEqual([series, "3%"]);
+          }
+        });
+
+        test("nor on a page that saw nothing of the pause, by the end that the server tells", async () => {
+          const [N_A, SHOWN] = ["n/a", "3%"];
+          for (const [ended, tab, series, first] of [
+            [{ fileEndedMs: START_MS }, "cards", "gpus.util", N_A],
+            [{ switchEndedMs: START_MS }, "cards", "gpus.util", N_A],
+            [{ fileEndedMs: START_MS }, "server", "host.cpu", N_A],
+            [{ switchEndedMs: START_MS }, "server", "host.cpu", SHOWN],
+          ]) {
+            let newestS = START_MS / 1000;
+            const history = (keys) =>
+              reply(200, { t: [newestS - 12, newestS - 6, newestS], stepS: 6, series: keys.map((key) => ({ key, avg: [1, 2, 3] })) });
+            // The cards and the server were read again, and the history does not have it yet.
+            const after = told({ ...OF_SERVER, atMs: START_MS + 1000, paused: pausedAs({ ...RUNS, ...ended }) });
+            const page = withReads({ summaries: [after], history });
+            const legend = () => page.panel(series).find("host-monitor-legend-value")[0].textContent;
+            await page.open({ tab });
+            expect([series, legend()]).toEqual([series, first]);
+            newestS += 20;
+            await nextSummary(page);
+            expect([series, legend()]).toEqual([series, SHOWN]);
+          }
+        });
+
+        test("the cards' last figures stand nowhere as if they were of now once the pause is in force, though the server keeps them", async () => {
+          const engine = {
+            holderId: "c:one", port: 8000, atMs: START_MS, requestsRunning: 1, requestsWaiting: 0, tokensOutPerS: 150, tokensInPerS: 100,
+            firstTokenS: 0.3, cachePercent: 10, tokensOutTotal: 1000, tokensOutGrowth: 10,
+          };
+          const CARD_PANELS = [
+            ["gpus.util", "GPU busy"], ["gpus.mem", "GPU memory"], ["gpus.temp", "Temperature"], ["gpus.power", "Power"], ["engines.out", "Tokens per second"],
+          ];
+          const texts = (page, name) => page.all(name).map((el) => el.textContent);
+          const overviewBusy = (page) => page.all("overview-busy").map((el) => el.find("host-monitor-overview-value")[0].textContent);
+          for (const [causes, text, why] of [
+            [BY_HOST, "Paused by the host", "not read while the host pauses"],
+            [{ ...BY_HOST, ...BY_SWITCH }, "Paused by the host", "not read while the host pauses"],
+            [UNCHECKED, "Paused", "not read until the pause file can be checked"],
+            [FIRST_LOOK, "Not read yet", "not read yet: DeckTerm is looking whether the pause file is there"],
+          ]) {
+            const started = pausedFromStart({ holders: null, engines: null, watch: null, paused: pausedAs(causes) });
+            const page = withReads({
+              summaries: [
+                told({ ...OF_SERVER, gpus: [card(0), card(1)], engines: [engine] }),
+                holding(causes, { quietState: "stopping" }),
+                holding(causes),
+                // The server was started anew in the same pause.
+                reply(200, started),
+              ],
+            });
+            await page.open({ tab: "cards" });
+            expect([headerOf(page, "gpus.util").textContent, headerOf(page, "engines.out").textContent]).toEqual(["Mean 5%", "150 tokens/s"]);
+            // While it is only asked for the reader may still deliver.
+            await nextSummary(page);
+            expect([headerOf(page, "gpus.util").textContent, texts(page, "tile-busy"), overviewBusy(page)]).toEqual(["Mean 5%", ["0%", "10%"], ["0%", "10%"]]);
+            for (let i = 0; i < 2; i += 1) {
+              await nextSummary(page);
+              expect([texts(page, "tile-busy"), overviewBusy(page)]).toEqual([["n/a", "n/a"], ["n/a", "n/a"]]);
+              for (const note of texts(page, "tile-note")) expect(note).toMatch(/^Last reading \d\d:\d\d:\d\d$/);
+              for (const [series, title] of CARD_PANELS) {
+                const header = headerOf(page, series);
+                expect([series, header.textContent, header.title, page.panel(series).getAttribute("aria-label")]).toEqual([
+                  series, text, `${title}, ${why}`, `${title}, ${why}`,
+                ]);
+              }
+            }
+          }
+        });
+      });
+    });
+  });
+});
+
+describe("the services that the host defines", () => {
+  const NAME = "embed-small";
+  const LOOK_ID = "0d4e8a7b1c2f4356a9b8c7d6e5f40312";
+  const CONTAINER = "5f0c2a91be37";
+  const ACT = { name: NAME, verb: "start", preview: LOOK_ID };
+  const PLACE = { tab: "services", detail: { kind: "service", name: NAME } };
+
+  const thing = (state, overrides = {}) => ({ state, sinceMs: START_MS - 60_000, reason: null, source: "unit", confirmedAtMs: START_MS, ...overrides });
+  const NOT_TOLD = thing("unknown", { sinceMs: null, source: null, confirmedAtMs: null });
+  const OFF = {
+    definition: thing("should-be-off"), instance: thing("ended", { sinceMs: null, reason: "never-started" }), model: thing("not-loaded"), intake: NOT_TOLD,
+  };
+  const ON = { definition: thing("should-run"), instance: thing("running"), model: thing("ready"), intake: NOT_TOLD };
+  const service = (overrides = {}) => ({
+    name: NAME, revision: "9f2c41d07ab3", engine: "vLLM", model: "example-org/example-embed", cards: [1], container: null, states: OFF,
+    operations: [], deciding: false, look: [], asked: null, ...overrides,
+  });
+  const operation = (state, overrides = {}) => ({ id: LOOK_ID, verb: "start", state, beganAtMs: START_MS + 1000, endedAtMs: null, reason: null, ...overrides });
+  // The server's time stands still in every answer; only the page's moves.
+  const base = { atMs: START_MS, mode: "act", state: "ok", code: null, failingSinceMs: null, toldAtMs: START_MS, may: { act: true, whyNot: null } };
+  const listReply = (list = [service()], overrides = {}) => reply(200, { ...base, list, ...overrides });
+  const oneReply = (one = service(), overrides = {}) => reply(200, { ...base, service: one, trail: [], trailCut: false, ...overrides });
+  const ground = (id, overrides = {}) => ({ id, met: true, source: "unit", seenAtMs: START_MS, cards: [], text: null, ...overrides });
+  const decision = (would, grounds = []) => ({ would, grounds, effect: { cards: [1], endsRequests: null, usualMs: 45_000 } });
+  const lookReply = (start = decision("begin", [ground("definition"), ground("not-running")])) =>
+    reply(200, {
+      mode: "act", name: NAME, atMs: START_MS, id: LOOK_ID, validForMs: 60_000, service: service(),
+      decisions: { start, stop: decision("nothing"), restart: decision("nothing") },
+    });
+  const begunReply = () => reply(200, { result: "begun", repeated: false, service: service({ operations: [operation("going")] }) });
+
+  const summaryOf = (overrides = {}) =>
+    reply(200, answer({ holders: { atMs: START_MS, list: [] }, services: { state: "ok", atMs: START_MS, defined: 1, ready: 0, needLook: 0 }, ...overrides }));
+  const pausedAs = (overrides) => ({
+    switchSinceMs: null, fileSinceMs: null, fileEndedMs: null, switchEndedMs: null, file: "absent", stillOpen: [], cardsStopped: true, ...overrides,
+  });
+  const byFile = () => summaryOf({ quiet: true, quietState: "on", holders: null, paused: pausedAs({ file: "present", fileSinceMs: START_MS }) });
+  const bySwitch = () => summaryOf({ quiet: true, quietState: "on", holders: null, paused: pausedAs({ switchSinceMs: START_MS }) });
+
+  const telling = (options = {}) =>
+    harness({
+      tab: "services", summaries: [summaryOf()], services: () => listReply(), service: () => oneReply(), look: () => lookReply(), act: begunReply, ...options,
+    });
+  const later = () => {
+    let release;
+    const slow = new Promise((resolve) => (release = resolve));
+    return { slow, release };
+  };
+  // What asks after an answer needs a second round.
+  const settled = async () => {
+    await settle();
+    await settle();
+  };
+  const open = async (page, ...args) => {
+    await page.open(...args);
+    await settled();
+  };
+  const press = async (page, el) => {
+    await page.click(el);
+    await settled();
+  };
+  const goTo = async (page, place) => {
+    page.view.goTo(place);
+    await settled();
+  };
+  const inSight = (el) => el !== undefined && !el.hidden && (el.parent === null || inSight(el.parent));
+  const lead = (page) => page.all("lead").find((el) => el.dataset.opens === `service ${NAME}`);
+  const verbs = (page) => page.all("press-verb").filter(inSight).map((el) => el.textContent);
+  const verb = (page, name) => page.all("press-verb").find((el) => el.dataset.verb === name);
+  const actions = (page) => page.all("detail-section").find((el) => el.dataset.section === "service-actions");
+  const heading = (page) => actions(page).find("host-monitor-detail-heading")[0];
+  const line = (page) => (inSight(page.one("press-line")) ? page.one("press-line").textContent : "");
+  const why = (page) => actions(page).find("host-monitor-detail-empty")[0].textContent;
+  const isThere = (page, name) => inSight(page.one(`press-${name}`));
+
+  const onDetail = async (options) => {
+    const page = telling(options);
+    await open(page);
+    await press(page, lead(page));
+    return page;
+  };
+  const onNewPreview = async (options) => {
+    const page = await onDetail(options);
+    await press(page, verb(page, "start"));
+    return page;
+  };
+  // Its acting button takes a press now.
+  const onPreview = async (options) => {
+    const page = await onNewPreview(options);
+    await page.advance(500);
+    return page;
+  };
+
+  describe("what is asked for", () => {
+    test("the list when its tab is shown and every 15 seconds while it is, never on a hidden page or a closed Monitor", async () => {
+      const page = telling();
+      const { state, view, advance, show } = page;
+      await open(page);
+      expect([state.askedServices, state.askedService]).toEqual([1, []]);
+      await advance(14_000);
+      expect(state.askedServices).toBe(1);
+      await advance(1000);
+      await settled();
+      expect(state.askedServices).toBe(2);
+      await show("cards");
+      await advance(60_000);
+      expect(state.askedServices).toBe(2);
+      await show("services");
+      expect(state.askedServices).toBe(3);
+      state.hidden = true;
+      await advance(60_000);
+      expect(state.askedServices).toBe(3);
+      state.hidden = false;
+      view.wake();
+      await settled();
+      expect(state.askedServices).toBe(4);
+      view.close();
+      expect(state.timers.size).toBe(0);
+      await advance(60_000);
+      expect([state.askedServices, state.looks, state.acts]).toEqual([4, [], []]);
+    });
+
+    test("one request at a time, and an answer that comes after the tab was left is dropped", async () => {
+      const { slow, release } = later();
+      const page = telling({ services: (count) => (count === 1 ? slow : listReply([])) });
+      await open(page);
+      expect(page.one("production-sentence").textContent).toBe("Loading");
+      await page.advance(40_000);
+      expect(page.state.askedServices).toBe(1);
+      await page.show("cards");
+      release(listReply());
+      await settled();
+      expect(page.all("defined")).toEqual([]);
+      await page.show("services");
+      expect(page.state.askedServices).toBe(2);
+      expect(page.one("production-sentence").textContent).toStartWith("Nothing is defined to run here yet");
+    });
+
+    test("one service while its detail is open, at the same pace, and the list not meanwhile", async () => {
+      const page = await onDetail();
+      expect([page.state.askedServices, page.state.askedService]).toEqual([1, [NAME]]);
+      await page.advance(15_000);
+      await settled();
+      expect([page.state.askedServices, page.state.askedService]).toEqual([1, [NAME, NAME]]);
+      await goTo(page, { tab: "services" });
+      await page.advance(10_000);
+      expect([page.state.askedServices, page.state.askedService.length]).toEqual([2, 2]);
+    });
+
+    test("the computer's clock is set back an hour: it goes on being asked", async () => {
+      const page = await onDetail();
+      const hourMs = 3_600_000;
+      page.state.nowMs -= hourMs;
+      // What was set by a length of time ends after that length all the same.
+      for (const timer of page.state.timers.values()) timer.atMs -= hourMs;
+      await page.advance(15_000);
+      await settled();
+      expect(page.state.askedService).toEqual([NAME, NAME]);
+    });
+
+    test("an older server is asked nothing: the tab is as before, and the address of a service leads to it", async () => {
+      const page = telling({ summaries: [reply(200, answer({ holders: { atMs: START_MS, list: [] } }))] });
+      await open(page, { place: { ...PLACE, rangeS: 900, mode: "cards" } });
+      await page.advance(60_000);
+      expect([page.state.askedServices, page.state.askedService]).toEqual([0, []]);
+      expect([page.one("production").hidden, page.one("detail").hidden]).toEqual([true, true]);
+      expect(page.state.places).toEqual([[{ tab: "services", detail: null, rangeS: 900, mode: "cards" }, false]]);
+      expect(page.all("empty").find(inSight).textContent).toBe("No process is listed on the cards");
+    });
+
+    test("nor is a server asked by a page that has no way to ask, whatever the summary says", async () => {
+      const page = telling({ act: null, summaries: [summaryOf({ holders: undefined })] });
+      await open(page);
+      expect(page.state.askedServices).toBe(0);
+      expect(page.all("tab").filter((el) => !el.hidden).map((el) => el.dataset.tab)).not.toContain("services");
+    });
+
+    test("a 404 of either route makes the part go, and nothing is asked again", async () => {
+      const gone = () => reply(404, { error: "off", reason: "off" });
+      const list = telling({ services: gone });
+      await open(list);
+      await list.advance(60_000);
+      expect([list.state.askedServices, list.one("production").hidden]).toEqual([1, true]);
+
+      const one = await onDetail({ service: gone });
+      expect([one.one("detail").hidden, one.one("production").hidden]).toEqual([true, true]);
+      expect(one.state.places.at(-1)).toEqual([{ tab: "services", detail: null, rangeS: 900, mode: "cards" }, false]);
+      await one.advance(60_000);
+      expect([one.state.askedServices, one.state.askedService.length]).toEqual([1, 1]);
+    });
+
+    test("a request that fails leaves the older rows, muted, and is sent again", async () => {
+      const page = telling({ services: (count) => (count === 2 ? reply(500, {}) : listReply()) });
+      await open(page);
+      expect([page.one("production").dataset.muted, page.one("production-line").textContent]).toEqual(["false", expect.stringMatching(/^Told by the host at /)]);
+      await page.advance(15_000);
+      await settled();
+      expect([page.all("defined").length, page.one("production").dataset.muted, page.one("production-line").textContent]).toEqual([1, "true", ""]);
+      await page.advance(15_000);
+      await settled();
+      expect([page.state.askedServices, page.one("production").dataset.muted]).toEqual([3, "false"]);
+    });
+  });
+
+  describe("the list and the detail", () => {
+    test("a row per service without a button that acts; its name and its cards lead to their details", async () => {
+      const page = telling({ services: () => listReply([service({ states: ON, look: ["should-be-off"] })]) });
+      await open(page);
+      const [row] = page.all("defined");
+      const cell = (part) => row.children.find((el) => el.dataset.part === part);
+      expect(cell("state").textContent).toBe("Should run · Running · Model ready · Intake not known");
+      expect(cell("model").textContent).toBe("vLLM · example-org/example-embed");
+      expect([row.find("host-monitor-defined-sign")[0].hidden, row.find("host-monitor-defined-look-text")[0].textContent]).toEqual([false, "Runs, but should be off"]);
+      expect(page.all("press-verb")).toEqual([]);
+      await press(page, cell("cards").children[0]);
+      expect(page.state.places.at(-1)[0].detail).toEqual({ kind: "card", index: 1 });
+    });
+
+    test("four sections in their order, and the buttons with their lines of the guide", async () => {
+      const page = await onDetail();
+      expect(page.state.places.at(-1)).toEqual([{ ...PLACE, rangeS: 900, mode: "cards" }, true]);
+      expect(page.one("detail-title").textContent).toBe(NAME);
+      expect(page.all("detail-section").map((el) => el.dataset.section)).toEqual(["service-state", "service-actions", "service-about", "service-trail"]);
+      expect([verbs(page), verb(page, "start").title]).toEqual([["Start…"], describeAction("service-start")]);
+      expect(page.all("detail-card").map((el) => el.dataset.opens)).toEqual(["head card 1"]);
+    });
+
+    test("the way back has the row and its keyboard, also after a long stay", async () => {
+      const page = await onDetail();
+      await page.advance(120_000);
+      page.view.goTo({ tab: "services" });
+      // Before the list is answered anew.
+      expect(page.doc.activeElement).toBe(lead(page));
+      expect(page.one("production-line").textContent).toMatch(/^Told by the host at /);
+    });
+
+    const holder = {
+      id: "c:one", kind: "container", container: CONTAINER, account: "root", own: false, startedAtS: null, engine: "vLLM", model: "example-org/example-embed",
+      program: "python3", settings: [], enginePort: null, enginePage: false, cards: [{ index: 1, memoryUsedBytes: 4 * GIB, processes: 1 }],
+    };
+
+    test("a holder of a service has its name behind its own", async () => {
+      const page = telling({
+        summaries: [summaryOf({ holders: { atMs: START_MS, list: [holder] } })],
+        services: () => listReply([service({ states: ON, container: CONTAINER })]),
+      });
+      await open(page);
+      expect(page.one("holder").children[0].textContent).toBe(`vLLM · service ${NAME}`);
+    });
+
+    test("\"Its run\" leads to the run of its holder, and is not there while none is seen", async () => {
+      const [NOW_S, REF] = [START_MS / 1000, "3f9a0c51d2e7"];
+      const run = {
+        id: "c:one", ref: REF, kind: "container", container: CONTAINER, account: "root", own: false, engine: "vLLM", model: "example-org/example-embed",
+        program: "python3", settings: [], enginePort: null, cards: [1], startedAtS: null, firstSeenS: NOW_S - 450, lastSeenS: NOW_S - 5, endedAtS: null,
+        endedUnseen: false, peakMemoryBytes: null,
+      };
+      const link = (page) => page.all("detail-section").find((el) => el.dataset.section === "service-about").find("host-monitor-detail-link")[0];
+      const page = await onDetail({
+        summaries: [summaryOf({ holders: { atMs: START_MS, list: [holder] } })],
+        runs: (rangeS) => reply(200, { fromS: NOW_S - rangeS, toS: NOW_S, runs: [run], truncated: false, unknown: [] }),
+        service: () => oneReply(service({ states: ON, container: CONTAINER })),
+      });
+      expect([link(page).hidden, link(page).textContent]).toEqual([false, "Its run"]);
+      await press(page, link(page));
+      expect(page.state.places.at(-1)[0]).toMatchObject({ tab: "services", detail: { kind: "run", ref: REF } });
+
+      expect(link(await onDetail()).hidden).toBe(true);
+    });
+
+    test("one that the host has taken out has no button but a stop of what still runs, and says why", async () => {
+      const definition = thing("taken-out");
+      const off = await onDetail({ service: () => oneReply(service({ states: { ...OFF, definition } })) });
+      expect([verbs(off), why(off)]).toEqual([[], "The host has taken this service out."]);
+      const on = await onDetail({ service: () => oneReply(service({ states: { ...ON, definition } })) });
+      expect([verbs(on), actions(on).find("host-monitor-detail-note").map((el) => el.textContent)]).toEqual([["Stop…"], ["The host has taken this service out."]]);
+      expect(on.all("detail-section").find((el) => el.dataset.section === "service-state").textContent).toContain(
+        "The host's operator has taken this service out: it cannot be started, and only the operator puts it back.",
+      );
+    });
+
+    test("one that the host does not define: its name, one sentence, and nothing to press", async () => {
+      const page = await onDetail({ service: () => oneReply(null) });
+      expect([page.one("detail-title").textContent, page.one("detail-message").textContent]).toEqual([NAME, "The host defines no service with this name."]);
+      expect([page.one("detail-message").hidden, page.all("detail-section"), verbs(page)]).toEqual([false, [], []]);
+      // It is an answer all the same: the detail stays, and it is asked for again.
+      await page.advance(15_000);
+      await settled();
+      expect([page.one("detail").hidden, page.state.askedService.length]).toEqual([false, 2]);
+    });
+  });
+
+  describe("from the button to the result", () => {
+    test("one press asks for one preview, however often it is pressed until the answer", async () => {
+      const { slow, release } = later();
+      const page = await onDetail({ look: () => slow });
+      const start = verb(page, "start");
+      start.fire("click");
+      start.fire("click");
+      await settled();
+      expect([page.state.looks, line(page), verbs(page)]).toEqual([[NAME], "Asking the host what this would do.", []]);
+      release(lookReply());
+      await settled();
+      expect([page.state.looks, page.state.acts]).toEqual([[NAME], []]);
+      expect(heading(page).textContent).toBe(`What a start of ${NAME} would do`);
+      expect(page.one("press-act").textContent).toBe(`Start ${NAME} now`);
+      expect(page.all("ground").map((el) => el.dataset.mark)).toEqual(["met", "met"]);
+    });
+
+    test("the keyboard goes to the heading of the preview, never to the button that acts", async () => {
+      const page = await onPreview();
+      expect(page.doc.activeElement).toBe(heading(page));
+    });
+
+    test("nor is it taken from somebody who went on meanwhile", async () => {
+      const { slow, release } = later();
+      const page = await onDetail({ look: () => slow });
+      await press(page, verb(page, "start"));
+      page.one("detail-back").focus();
+      release(lookReply());
+      await settled();
+      expect([isThere(page, "act"), page.doc.activeElement]).toEqual([true, page.one("detail-back")]);
+    });
+
+    test("one press sends one action: the button is off in the same turn", async () => {
+      const { slow, release } = later();
+      const page = await onPreview({ act: () => slow });
+      const act = page.one("press-act");
+      act.fire("click");
+      // Nothing was awaited since the press.
+      expect([page.state.acts, act.disabled, line(page), isThere(page, "cancel")]).toEqual([[ACT], true, "Asked for. The host is deciding.", false]);
+      act.fire("click");
+      await press(page, act);
+      const asked = page.state.askedService.length;
+      release(begunReply());
+      await settled();
+      act.fire("click");
+      await settled();
+      expect(page.state.acts).toEqual([ACT]);
+      expect([line(page), page.doc.activeElement]).toEqual(["The host has begun it.", page.one("press-line")]);
+      expect(page.state.askedService.length).toBe(asked + 1);
+    });
+
+    test("nothing but a press on that button sends an action", async () => {
+      const others = [
+        "detail-back", "press-cancel", "press-again", "press-line", "press-verb", "detail-heading", "detail-title", "detail-card", "ground", "tab",
+        "line-cards", "more", "quiet-button", "press",
+      ];
+      for (const name of others) {
+        const page = await onPreview();
+        expect(isThere(page, "act")).toBe(true);
+        for (const el of page.all(name)) {
+          el.fire("click");
+          for (const key of ["Enter", " ", "Escape"]) el.fire("keydown", { key });
+        }
+        await settled();
+        expect([name, page.state.acts]).toEqual([name, []]);
+      }
+      const page = await onPreview();
+      await page.advance(300_000);
+      page.state.hidden = true;
+      page.view.wake();
+      page.state.hidden = false;
+      page.view.wake();
+      await settled();
+      expect(page.state.acts).toEqual([]);
+    });
+
+    test("nor does a key that is held, the second click of a double click, or Enter right after the preview", async () => {
+      const page = await onPreview();
+      const act = page.one("press-act");
+      const prevented = (event) => {
+        let count = 0;
+        act.fire("keydown", { ...event, preventDefault: () => (count += 1) });
+        return count;
+      };
+      // Without its default a key makes no click.
+      expect([prevented({ key: "Enter", repeat: true }), prevented({ key: " ", repeat: true }), prevented({ key: "Enter" })]).toEqual([1, 1, 0]);
+      act.fire("click", { detail: 2 });
+      page.doc.activeElement.fire("keydown", { key: "Enter" });
+      await settled();
+      expect(page.state.acts).toEqual([]);
+      act.fire("click", { detail: 1 });
+      act.fire("click", { detail: 2 });
+      await settled();
+      expect(page.state.acts).toEqual([ACT]);
+    });
+
+    test("a refusal has no button that acts, and says what stands against it", async () => {
+      const refusal = decision("refuse", [
+        ground("cards-note", { met: false, source: "note", cards: [0] }), ground("cards-idle", { met: null, source: "driver", seenAtMs: null, cards: [1] }),
+      ]);
+      const page = await onPreview({ look: () => lookReply(refusal) });
+      expect(page.all("ground").map((el) => [el.dataset.mark, el.find("host-monitor-ground-word")[0].textContent])).toEqual([
+        ["not-met", "Not met:"], ["not-looked-at", "Not looked at:"],
+      ]);
+      expect([isThere(page, "act"), isThere(page, "cancel"), isThere(page, "above")]).toEqual([false, true, true]);
+      page.one("press-act").fire("click");
+      await settled();
+      expect(page.state.acts).toEqual([]);
+    });
+
+    test("a preview gets old by the page's clock: the button goes, and what takes its place has the keyboard", async () => {
+      const page = await onDetail();
+      await page.advance(1000);
+      await press(page, verb(page, "start"));
+      const act = page.one("press-act");
+      act.focus();
+      await page.advance(54_900);
+      expect([isThere(page, "act"), isThere(page, "again")]).toEqual([true, false]);
+      await page.advance(200);
+      expect([isThere(page, "act"), isThere(page, "again"), page.one("press-again").textContent]).toEqual([false, true, "Look again"]);
+      expect(page.doc.activeElement).toBe(page.one("press-again"));
+      act.fire("click");
+      await settled();
+      expect([page.state.acts, page.state.looks.length]).toEqual([[], 1]);
+      await press(page, page.one("press-again"));
+      expect([page.state.looks.length, isThere(page, "act")]).toEqual([2, true]);
+    });
+
+    test("its age counts from the question, not from the answer", async () => {
+      const { slow, release } = later();
+      const page = await onDetail({ look: () => slow });
+      await press(page, verb(page, "start"));
+      await page.advance(6000);
+      release(lookReply());
+      await settled();
+      await page.advance(48_900);
+      expect([isThere(page, "act"), isThere(page, "again")]).toEqual([true, false]);
+      await page.advance(200);
+      expect([isThere(page, "act"), isThere(page, "again")]).toEqual([false, true]);
+    });
+
+    test("its acting button is off for the first half second: a press then sends nothing and leaves the preview as it is", async () => {
+      const page = await onNewPreview();
+      const act = page.one("press-act");
+      await page.advance(100);
+      expect([isThere(page, "act"), act.disabled]).toEqual([true, true]);
+      await press(page, act);
+      expect([page.state.acts, page.state.looks.length, isThere(page, "act"), isThere(page, "cancel"), line(page)]).toEqual([[], 1, true, true, ""]);
+      await page.advance(500);
+      // It was only enabled.
+      expect([page.state.acts, act.disabled]).toEqual([[], false]);
+      await press(page, act);
+      await press(page, act);
+      expect(page.state.acts).toEqual([ACT]);
+    });
+
+    test("a new look begins that half second again", async () => {
+      const page = await onPreview();
+      const act = page.one("press-act");
+      expect(act.disabled).toBe(false);
+      await page.advance(55_000);
+      await press(page, page.one("press-again"));
+      await page.advance(499);
+      expect([isThere(page, "act"), act.disabled]).toEqual([true, true]);
+      await press(page, act);
+      expect(page.state.acts).toEqual([]);
+      await page.advance(1);
+      await press(page, act);
+      expect(page.state.acts).toEqual([ACT]);
+    });
+
+    test("its timers go with it", async () => {
+      const page = await onDetail();
+      const before = page.state.timers.size;
+      await press(page, verb(page, "start"));
+      expect(page.state.timers.size).toBe(before + 2);
+      await press(page, page.one("press-cancel"));
+      expect(page.state.timers.size).toBe(before);
+      await press(page, verb(page, "start"));
+      page.view.close();
+      expect(page.state.timers.size).toBe(0);
+    });
+
+    test("also when the computer's clock was set back, and a press before the page was drawn again sends nothing", async () => {
+      const page = await onPreview();
+      page.state.steadyAheadMs = 55_000;
+      expect(isThere(page, "act")).toBe(true);
+      page.one("press-act").fire("click");
+      await settled();
+      expect([page.state.acts, isThere(page, "act"), isThere(page, "again")]).toEqual([[], false, true]);
+    });
+
+    test("Escape is Cancel first, then the Monitor's own; both give the keyboard back to the button", async () => {
+      for (const cancel of [(page) => heading(page).fire("keydown", { key: "Escape" }), (page) => page.one("press-cancel").fire("click")]) {
+        const page = await onPreview();
+        cancel(page);
+        expect([page.state.backs, isThere(page, "act"), verbs(page), heading(page).textContent]).toEqual([0, false, ["Start…"], "What can be done"]);
+        expect(page.doc.activeElement).toBe(verb(page, "start"));
+        page.doc.activeElement.fire("keydown", { key: "Escape" });
+        expect([page.state.backs, page.state.acts]).toEqual([1, []]);
+      }
+    });
+
+    test("a preview whose answer comes after Back or Escape is dropped", async () => {
+      for (const leave of [(page) => page.view.goTo({ tab: "services" }), (page) => heading(page).fire("keydown", { key: "Escape" })]) {
+        const { slow, release } = later();
+        const page = await onDetail({ look: () => slow });
+        await press(page, verb(page, "start"));
+        leave(page);
+        release(lookReply());
+        await settled();
+        await goTo(page, PLACE);
+        expect([isThere(page, "act"), line(page), page.state.notices]).toEqual([false, "", []]);
+      }
+    });
+
+    test("an action whose detail, or the whole Monitor, was left is told once by the notice, with the way back", async () => {
+      for (const leave of [(page) => page.view.goTo({ tab: "services" }), (page) => page.view.close()]) {
+        const { slow, release } = later();
+        const page = await onPreview({ act: () => slow });
+        await press(page, page.one("press-act"));
+        leave(page);
+        release(begunReply());
+        await settled();
+        expect(page.state.notices).toEqual([{ text: `${NAME}: start asked for, the host has begun it`, action: "Show", place: PLACE }]);
+        expect(page.state.acts).toEqual([ACT]);
+      }
+    });
+
+    test("who comes back before the answer finds the action there, and no notice", async () => {
+      const { slow, release } = later();
+      const page = await onPreview({ act: () => slow });
+      await press(page, page.one("press-act"));
+      await goTo(page, { tab: "services" });
+      await goTo(page, PLACE);
+      expect([line(page), verbs(page), page.one("press-act").disabled]).toEqual(["Asked for. The host is deciding.", [], true]);
+      release(begunReply());
+      await settled();
+      expect([line(page), page.state.notices, page.state.acts]).toEqual(["The host has begun it.", [], [ACT]]);
+    });
+
+    test("an answer that meets a detail which is not drawn yet is told with the first summary", async () => {
+      const [answered, summary] = [later(), later()];
+      const page = await onPreview({ act: () => answered.slow, summaries: [summaryOf(), () => summary.slow] });
+      await press(page, page.one("press-act"));
+      page.view.close();
+      await open(page, { place: { ...PLACE, rangeS: 900, mode: "cards" } });
+      expect(page.all("press")).toEqual([]);
+      answered.release(begunReply());
+      await settled();
+      summary.release(summaryOf());
+      await settled();
+      expect([line(page), page.state.notices, page.state.acts]).toEqual(["The host has begun it.", [], [ACT]]);
+    });
+
+    test("what became of it is told with the answers about the service, until it is final", async () => {
+      const going = service({ states: { ...ON, instance: thing("starting"), model: thing("loading") }, operations: [operation("going")] });
+      const ready = service({ states: ON, operations: [operation("done", { endedAtMs: START_MS + 45_000 })] });
+      const page = await onPreview({ service: (_name, count) => oneReply([service(), going, ready][count - 1] ?? ready) });
+      await press(page, page.one("press-act"));
+      expect([line(page), verbs(page)]).toEqual(["The host has begun it.", ["Stop…"]]);
+      await page.advance(15_000);
+      await settled();
+      expect([line(page), verbs(page)]).toEqual([expect.stringMatching(/^It got ready at \d\d:\d\d:\d\d\.$/), ["Stop…", "Restart…"]]);
+      expect(page.state.acts).toEqual([ACT]);
+    });
+
+    test("an answer that got lost is told as not known, without a button to press again", async () => {
+      for (const lost of [() => reply(202, { result: "not-known", service: service({ asked: { verb: "start", sinceMs: START_MS } }) }), () => Promise.reject(new Error("no answer"))]) {
+        const asked = service({ asked: { verb: "start", sinceMs: START_MS } });
+        const page = await onPreview({ act: lost, service: (_name, count) => oneReply(count === 1 ? service() : asked) });
+        await press(page, page.one("press-act"));
+        expect(line(page)).toStartWith("The host gave no answer. Whether it began is not known yet.");
+        expect([isThere(page, "again"), verbs(page), page.state.acts]).toEqual([false, ["Stop…"], [ACT]]);
+      }
+    });
+
+    test("a press without an answer and without a trace did not begin, once 70 seconds have passed", async () => {
+      const act = () => Promise.reject(new Error("no answer"));
+      const page = await onPreview({ act });
+      await press(page, page.one("press-act"));
+      await page.advance(60_000);
+      await settled();
+      expect(line(page)).toStartWith("The host gave no answer. Whether it began is not known yet.");
+      await page.advance(15_000);
+      await settled();
+      expect([line(page), page.state.acts]).toEqual(["It did not begin. Nothing was started or ended.", [ACT]]);
+
+      const cut = await onPreview({ act, service: () => oneReply(service(), { trailCut: true }) });
+      await press(cut, cut.one("press-act"));
+      await cut.advance(75_000);
+      await settled();
+      expect([line(cut), verbs(cut), cut.state.acts]).toEqual(["Whether it began can no longer be told. Look at its state above.", ["Start…"], [ACT]]);
+    });
+
+    test("its row is found also where the preview was long on its way", async () => {
+      const { slow, release } = later();
+      const row = { id: LOOK_ID, atMs: START_MS + 600, verb: "start", who: "User A", outcome: "going", reason: null, endedAtMs: null };
+      const page = await onDetail({
+        look: () => slow, act: () => Promise.reject(new Error("no answer")),
+        service: (_name, count) => oneReply(service(), { trail: count === 1 ? [] : [row] }),
+      });
+      await press(page, verb(page, "start"));
+      await page.advance(4000);
+      release(lookReply());
+      await settled();
+      await page.advance(500);
+      await press(page, page.one("press-act"));
+      await page.advance(75_000);
+      await settled();
+      expect([line(page), page.state.acts]).toEqual([expect.stringMatching(/^The host gave no answer\./), [ACT]]);
+    });
+
+    test("while nothing newer is known of the service than before the answer, no button goes by it", async () => {
+      const { slow, release } = later();
+      const page = await onPreview({ act: () => reply(500, {}), service: (_name, count) => (count === 1 ? oneReply() : slow) });
+      await press(page, page.one("press-act"));
+      expect(verbs(page)).toEqual([]);
+      release(oneReply());
+      await settled();
+      // The server does not know of the press either, so it can still be on its way.
+      expect(verbs(page)).toEqual([]);
+      await page.advance(75_000);
+      await settled();
+      expect([line(page), verbs(page)]).toEqual(["It did not begin. Nothing was started or ended.", ["Start…"]]);
+    });
+
+    test("a preview goes by its own mode and its own service, not by those of the detail before it", async () => {
+      const look = async () => {
+        const body = await lookReply().json();
+        return reply(200, { ...body, mode: "example", service: service({ model: "example-org/other-model" }) });
+      };
+      const page = await onPreview({ look });
+      const texts = page.one("detail").textContent;
+      expect(texts).toContain("This is example data. Nothing on this server is started or stopped.");
+      expect(texts).toContain("example-org/other-model");
+      expect(texts).not.toContain("example-org/example-embed");
+    });
+
+    test("a refusal by the grounds of now shows them and offers another look", async () => {
+      const refused = reply(409, { result: "refused", reason: "grounds", error: "Refused", decision: decision("refuse", [ground("not-running", { met: false })]) });
+      const page = await onPreview({ act: () => refused });
+      await press(page, page.one("press-act"));
+      expect(line(page)).toBe("Refused: something changed since you looked. Nothing was started.");
+      expect([page.all("ground").map((el) => el.dataset.mark), isThere(page, "act")]).toEqual([["not-met"], false]);
+      await press(page, page.one("press-again"));
+      expect([page.state.looks.length, page.state.acts, isThere(page, "act")]).toEqual([2, [ACT], true]);
+    });
+
+    test("a refused action or look does not end the Monitor", async () => {
+      const refused = () => reply(403, { error: "No", reason: "may_not_act" });
+      const looked = await onPreview({ look: refused });
+      expect([line(looked), looked.state.acts]).toEqual([expect.stringMatching(/^You can see the services here\./), []]);
+      const acted = await onPreview({ act: refused });
+      await press(acted, acted.one("press-act"));
+      expect(line(acted)).toMatch(/^You can see the services here\./);
+    });
+  });
+
+  describe("who may, and pauses", () => {
+    test("who may only look has one sentence and no button", async () => {
+      const page = await onDetail({ service: () => oneReply(service(), { may: { act: false, whyNot: "role" } }) });
+      expect([verbs(page), why(page)]).toEqual([[], expect.stringMatching(/^You can see the services here\./)]);
+    });
+
+    test("a pause by the file closes an open preview and leaves one sentence, but an answer under way is told", async () => {
+      const page = await onPreview({ summaries: [summaryOf(), byFile()] });
+      await page.advance(5000);
+      expect([isThere(page, "act"), verbs(page), heading(page).textContent]).toEqual([false, [], "What can be done"]);
+      expect(why(page)).toStartWith("The host pauses DeckTerm.");
+      page.one("press-act").fire("click");
+      await settled();
+      expect(page.state.acts).toEqual([]);
+
+      const { slow, release } = later();
+      const sent = await onPreview({ summaries: [summaryOf(), byFile()], act: () => slow });
+      await press(sent, sent.one("press-act"));
+      await sent.advance(5000);
+      expect(line(sent)).toBe("Asked for. The host is deciding.");
+      release(begunReply());
+      await settled();
+      expect([line(sent), sent.state.acts]).toEqual(["The host has begun it.", [ACT]]);
+    });
+
+    test("in it the list has its one sentence; by the switch it goes on, without buttons in the detail", async () => {
+      const file = telling({ summaries: [byFile()] });
+      await open(file);
+      expect([file.all("defined"), file.one("production-sentence").textContent]).toEqual([[], "The services are not read while the host pauses."]);
+
+      const page = await onDetail({ summaries: [bySwitch()] });
+      expect([page.all("defined").length, verbs(page)]).toEqual([1, []]);
+      expect(why(page)).toStartWith("GPU sampling is paused on this page.");
+    });
+
+    test("a preview that comes in a pause is not shown", async () => {
+      const { slow, release } = later();
+      const page = await onDetail({ summaries: [summaryOf(), byFile()], look: () => slow });
+      await press(page, verb(page, "start"));
+      await page.advance(5000);
+      release(lookReply());
+      await settled();
+      expect([isThere(page, "act"), line(page)]).toEqual([false, ""]);
     });
   });
 });

@@ -36,6 +36,7 @@ const FAILURE_MESSAGES: ReadonlyArray<[tag: string, text: string]> = [
   ["revocation", "recording the session failed for ${term.id}"],
   ["revocation", "could not end ${id} (${detail})"],
   ["revocation", "audit write failed for ${id}"],
+  ["revocation", "taking the access of ${userId} away failed"],
   ["terminal", "resize failed for ${term.id}"],
   ["terminal", "write failed for ${term.id}"],
   ["tmux", "scroll control failed for ${term.id}"],
@@ -74,6 +75,7 @@ const FAILURE_MESSAGES: ReadonlyArray<[tag: string, text: string]> = [
   ["reaper", "could not end ${id} (${detail})"],
   ["tmux", "pipe pump failed"],
   ["operators", "blocked alert check failed"],
+  ["account", "the row of a refused request could not be written"],
 ];
 
 const source = readFileSync(join(import.meta.dir, "server.ts"), "utf8");

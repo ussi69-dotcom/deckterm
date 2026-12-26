@@ -90,7 +90,7 @@ Workflow: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 
 Runs on pushes to `main`, `dev`, `feature/**`, `fix/**` and `chore/**`, on pull
 requests to `main` and `dev`, and by hand. A newer run on the same branch cancels
-an older one. Eight jobs, all on `ubuntu-24.04`:
+an older one. Nine jobs, all on `ubuntu-24.04`:
 
 | Job | Needs | What it does |
 |---|---|---|
@@ -102,6 +102,7 @@ an older one. Eight jobs, all on `ubuntu-24.04`:
 | `fresh-install-restore` | `unit` | `run.sh --restore`: an install, a backup, the loss of the machine and the restore of that backup on a new install; 25 minutes at most. |
 | `fresh-install-guide` | `unit` | `run.sh --guide`: the install through the installer's guided mode (`install.sh --guide`), its questions answered as a person would; 20 minutes at most. |
 | `fresh-install-isolation` | `unit` | `run.sh --isolation`: the company install (company sign-in and per-user isolation), two colleagues linked to their own Unix accounts and the wall between them checked, then an upgrade to a release whose root helper differs, the root step again and a rollback; 25 minutes at most. |
+| `fresh-install-isolation-later` | `unit` | `run.sh --isolation-later`: an install with company sign-in and without isolation, then per-user isolation added to it later (the installer with `--isolation`, the root step, the isolation switch) and a colleague's terminal under their own Unix account; 15 minutes at most. |
 
 ### Deploy Main
 
@@ -193,7 +194,7 @@ of the new version tag and change both.
 - `dev`: no approval needed (`DEV_REVIEW_COUNT`, default 0)
 - `main`: one approval (`MAIN_REVIEW_COUNT`, default 1)
 
-None of the five `fresh-install` jobs is a required check.
+None of the six `fresh-install` jobs is a required check.
 
 ## Deployment Script Behavior
 
@@ -481,6 +482,10 @@ the default. A switch also tolerates `false`, `no` and `off` (any letter case) a
 | `DECKTERM_TASK_PROVIDERS` | list | one or more of `codex`, `claude`, comma-separated | `codex,claude` | agents tasks may use |
 | `DECKTERM_HOST_MONITOR` | choice | one of `off`, `auto`, `synthetic` | `off` | the host monitor: off, the server's own figures and its GPUs (auto), or example figures (synthetic) |
 | `DECKTERM_HOST_MONITOR_INTERVAL_MS` | whole number | 1000 to 60000 | 5000 | time between two samples of the host monitor, in milliseconds |
+| `DECKTERM_HOST_MONITOR_ENGINES` | choice | one of `off`, `auto` | `off` | whether the host monitor asks the inference engines on the cards for their own figures (auto) or asks no engine anything (off) |
+| `DECKTERM_HOST_MONITOR_GROUPS` | choice | one of `off`, `auto` | `auto` | whether the host monitor reads which accounts, services and containers use the server (auto) or reads nothing of it (off) |
+| `DECKTERM_HOST_MONITOR_HEALTH` | choice | one of `off`, `auto` | `auto` | whether the host monitor reads what the system reports about the machine, such as temperatures and software arrays (auto), or reads nothing of it (off) |
+| `DECKTERM_HOST_SERVICES` | choice | one of `off`, `example`, `preview`, `act` | `off` | the services that the host defines, in the host monitor: off, example services (example), the host's helper asked for its list and for previews (preview), or also to start, stop and restart (act) |
 
 ## Known operational notes
 
