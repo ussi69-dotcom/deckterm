@@ -12,6 +12,7 @@
 // the preflight integrity check, the port and state-folder locks) stay where
 // they are in server.ts: they are not configuration and keep their own order.
 
+import { normalizeAudienceList } from "./cloudflare-access-guards";
 import { configuredBrowserBoundary } from "./services/browser-boundary";
 import {
   hasExplicitLegacyDevActorMode,
@@ -258,6 +259,14 @@ export function validateStartupConfig(
       "CF_ACCESS_AUD",
       "CF_ACCESS_REQUIRED=1 but CF_ACCESS_AUD is empty. Server-side audience pinning cannot run; refusing to start in a silently-unprotected state.",
       "Set CF_ACCESS_AUD or unset CF_ACCESS_REQUIRED.",
+    );
+  } else if (accessRequired && normalizeAudienceList(env.CF_ACCESS_AUD).length === 0) {
+    // Split at commas as the server splits it: with no audience left, the
+    // server would not compare the token's audience at all.
+    error(
+      "CF_ACCESS_AUD",
+      "CF_ACCESS_REQUIRED=1 but CF_ACCESS_AUD names no audience (only commas and spaces), so a token made for any application of the team would be accepted; refusing to start in a silently-unprotected state.",
+      "Set CF_ACCESS_AUD to the Access application's audience tag or unset CF_ACCESS_REQUIRED.",
     );
   }
 

@@ -7,6 +7,13 @@ import {
   readSync,
 } from "node:fs";
 import { join } from "node:path";
+import {
+  resizeTmuxInOrder,
+  TMUX_CLIENT_SIZES_FORMAT,
+  tmuxClientsHaveSize,
+  TmuxResizeRefusedError,
+  type TmuxSize,
+} from "../tmux-client-size";
 import { buildTmuxSessionName } from "../tmux-session-names";
 import {
   brokerExec,
@@ -80,6 +87,11 @@ const PANE_INFO_FORMAT =
   "#{window_width}\t#{window_height}\t#{pane_pid}\t#{pane_current_path}";
 const PANE_COMMAND_FORMAT = "#{pane_current_command}";
 const BROKERED_LIVENESS_TIMEOUT_MS = 5_000;
+// Each request of a live terminal's resize, as TMUX_QUERY_TIMEOUT_MS bounds
+// the shared server's: the next size waits behind it.
+const BROKERED_RESIZE_TIMEOUT_MS = 5_000;
+// How long a resize waits for tmux to take the attach client's new size.
+const BROKERED_CLIENT_SIZE_WAIT_MS = 200;
 // Isolation plan slice I10 (round 2): every answer comes from a tmux server
 // the person controls, so what the service reads of it is capped. The
 // history capture (capture()) gets 16 MiB; everything else 256 KiB (the
@@ -317,7 +329,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     // broker itself when it starts the per-user server (protocol 3); a
     // `set-option -g` from here was always refused.
     await this.hideStatusBar(sessionName);
-    await this.resize(sessionName, cols, rows);
+    await this.resizeWindow(sessionName, cols, rows);
     const { pipePath, pipeOffset } = await this.ensurePipeCapture(sessionName);
 
     return {
@@ -367,7 +379,7 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     options: TerminalBackendAttachOptions,
   ): Promise<TerminalBackendAttachResult> {
     await this.hideStatusBar(sessionName);
-    await this.resize(sessionName, options.cols, options.rows);
+    await this.resizeWindow(sessionName, options.cols, options.rows);
     const { pipePath, pipeOffset } = await this.ensurePipeCapture(sessionName);
 
     // The attach client is a PTY: hand the server-owned terminal to the broker
@@ -412,32 +424,104 @@ export class BrokeredTmuxBackend implements TerminalBackend {
     return res.code === 0 ? res.stdout : null;
   }
 
+  /** Throws TmuxResizeRefusedError when tmux did not take the size. */
   async resize(
     sessionName: string,
     cols: number,
     rows: number,
     _options: { waitForClient?: boolean } = {},
   ): Promise<void> {
-    await this.control(sessionName, [
-      "resize-window",
-      "-t",
+    const code = await this.resizeWindow(
       sessionName,
-      "-x",
-      String(cols),
-      "-y",
-      String(rows),
-    ]);
-    await this.control(sessionName, [
-      "resize-pane",
-      "-t",
-      sessionName,
-      "-x",
-      String(cols),
-      "-y",
-      String(rows),
-    ]);
+      cols,
+      rows,
+      BROKERED_RESIZE_TIMEOUT_MS,
+    );
+    if (code !== 0) throw new TmuxResizeRefusedError(code);
     // Client-size sync (tmux-client-size) opens the socket directly and is not
-    // available in brokered mode; the resize-window/pane above bound the pane.
+    // available in brokered mode; the resize-window above bounds the pane.
+  }
+
+  /**
+   * TmuxTerminalBackend.resizeAttached for the person's own tmux server: the
+   * same order (resizeTmuxInOrder), through requests the broker allows. The
+   * attach client learns its new size from the kernel alone (the broker gives
+   * it the PTY as its controlling terminal).
+   */
+  async resizeAttached(
+    sessionName: string,
+    cols: number,
+    rows: number,
+    resizeClient: () => void,
+  ): Promise<void> {
+    await resizeTmuxInOrder(
+      {
+        readWindowSize: () => this.readWindowSize(sessionName),
+        resizeWindow: (size) =>
+          this.resizeWindow(
+            sessionName,
+            size.cols,
+            size.rows,
+            BROKERED_RESIZE_TIMEOUT_MS,
+          ),
+        resizeClient,
+        waitForClient: () => this.waitForClientSize(sessionName, cols, rows),
+      },
+      { cols, rows },
+    );
+  }
+
+  /** The window's size now; null when the server does not say. A broker
+   *  before protocol 3 refuses the question, so it is not asked. */
+  private async readWindowSize(sessionName: string): Promise<TmuxSize | null> {
+    if (!this.speaksServerProof()) return null;
+    const res = await this.control(
+      sessionName,
+      ["display-message", "-t", sessionName, "-p", PANE_INFO_FORMAT],
+      BROKERED_RESIZE_TIMEOUT_MS,
+    );
+    const match = /^([1-9][0-9]{0,4})\t([1-9][0-9]{0,4})\t/.exec(res.stdout);
+    if (res.code !== 0 || !match) return null;
+    return { cols: Number(match[1]), rows: Number(match[2]) };
+  }
+
+  // Bounded by time, not by a number of questions: each one is a run of the
+  // broker. Another view of the session keeps its own size, so with one open
+  // this waits its full time.
+  private async waitForClientSize(
+    sessionName: string,
+    cols: number,
+    rows: number,
+  ): Promise<void> {
+    const deadline = Date.now() + BROKERED_CLIENT_SIZE_WAIT_MS;
+    for (;;) {
+      const res = await this.control(
+        sessionName,
+        ["list-clients", "-F", TMUX_CLIENT_SIZES_FORMAT, "-t", sessionName],
+        BROKERED_RESIZE_TIMEOUT_MS,
+      );
+      if (tmuxClientsHaveSize(res.stdout, sessionName, cols, rows)) return;
+      if (Date.now() >= deadline) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  /**
+   * Sizes the window and answers the exit code. The panes are left to tmux, for
+   * the reason TmuxTerminalBackend.resizeWindow gives.
+   */
+  private async resizeWindow(
+    sessionName: string,
+    cols: number,
+    rows: number,
+    timeoutMs?: number,
+  ): Promise<number> {
+    const { code } = await this.control(
+      sessionName,
+      ["resize-window", "-t", sessionName, "-x", String(cols), "-y", String(rows)],
+      timeoutMs,
+    );
+    return code;
   }
 
   async scrollHistory(

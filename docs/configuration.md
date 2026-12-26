@@ -22,14 +22,14 @@ form; switches take only `1` or `0`. The bounds are in
 | `ALLOWED_FILE_ROOTS` | the service account's home folder | Folders, separated by commas, that the Files, Git and search panels may use. |
 | `DECKTERM_ALLOW_ROOT_FILESYSTEM` | unset | `1` allows `/` itself in `ALLOWED_FILE_ROOTS`; otherwise it is refused. |
 | `TMUX_BACKEND` | unset (off) | `1` keeps every terminal in tmux, so sessions survive reconnects and restarts. The installer sets `1`. |
-| `TMUX_SESSION_NAMESPACE` | `p<PORT>` | Name part of DeckTerm's tmux socket and sessions; two instances must differ. |
+| `TMUX_SESSION_NAMESPACE` | `p<PORT>` | Name part of DeckTerm's tmux socket and sessions; two instances must differ. Sessions are found by this name: end them before changing it or `PORT`. |
 | `TMUX_REQUIRE_EXTERNAL_SERVER` | unset | `1`: never start the tmux server from the service; it must come from the optional tmux unit (`deploy/README.md`). |
 | `OPENCODE_WEB_MAX_TERMINALS` | `40` | Terminals on the whole server, for everyone together. |
 | `MAX_TERMINALS_PER_USER` | `10` | Terminals per person; never more than `OPENCODE_WEB_MAX_TERMINALS` (a higher value starts with a warning and the server-wide value applies). |
 | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_WINDOW_MS` | `60000` | Window of the terminal-create rate limit. |
 | `TERMINAL_RATE_LIMIT_PER_USER_MAX` | `OPENCODE_WEB_TERMINAL_RATE_LIMIT_MAX_REQUESTS`, which defaults to `40` | Terminal creates per person per window. |
 | `TERMINAL_RATE_LIMIT_GLOBAL_MAX` | 4 × the per-person value | Terminal creates on the whole server per window. |
-| `TERMINAL_IDLE_TIMEOUT_MS` | unset (never) | End an attached terminal after this many milliseconds with no input and no output. `0` or empty: never. |
+| `TERMINAL_IDLE_TIMEOUT_MS` | unset (never) | End an attached terminal after this many milliseconds with no input and no output. `0` or empty: never. Once the session has ended, a page that has it open says "This session was ended because nothing happened in it for a long time." and offers New Terminal and Close. |
 | `DECKTERM_ORPHAN_TTL_HOURS` | unset (never) | End a detached terminal after this many hours with no input and no output. `0` or empty: never. |
 | `DECKTERM_TAB_CLOSE_GRACE_MS` | `900000` | How long a tab closed with its X can be restored before its session ends (at least 10000 outside development). |
 | `SCROLLBACK_MAX_LINES` | `2000` | Lines replayed on reconnect. |
@@ -53,8 +53,8 @@ form; switches take only `1` or `0`. The bounds are in
 | Variable | Default | Meaning |
 |---|---|---|
 | `DECKTERM_PUBLISH_MODE` | empty, the same as `local` | How DeckTerm is reached: `local`, `cloudflare-access` (DeckTerm checks the Cloudflare Access token; `cloudflare` is its older name), `cloudflare-tunnel` (trusts the tunnel's e-mail header without verifying it and answers 401 to a request without one; for one person only, on a server where nobody else has an account, behind a Cloudflare Access application, loopback bind), `nginx` or `direct`. Any other value refuses to start. Outside development a server also needs a sign-in source, or it refuses to start: `CF_ACCESS_REQUIRED=1` with team and audience (any mode), `cloudflare-tunnel`, or `DECKTERM_OIDC_REQUIRED=1`; `local`, `nginx` and `direct` alone sign nobody in. The installer writes `cloudflare-access` (or, for one person, `cloudflare-tunnel`). Start-up lists every configuration problem at once. |
-| `CF_ACCESS_REQUIRED` | unset (off) | `1`: every request needs a valid Cloudflare Access token. |
-| `CF_ACCESS_TEAM_NAME`, `CF_ACCESS_AUD` | empty | The Zero Trust team name and the Access application's audience tag; required with `CF_ACCESS_REQUIRED=1`. |
+| `CF_ACCESS_REQUIRED` | unset (off) | `1`: every request needs a valid Cloudflare Access token. This also works in `cloudflare-tunnel` mode. Setup does not switch it off, except when company sign-in replaces it; to switch it off, change it in the settings file on the server and restart DeckTerm. |
+| `CF_ACCESS_TEAM_NAME`, `CF_ACCESS_AUD` | empty | The Zero Trust team name and the Access application's audience tag; required with `CF_ACCESS_REQUIRED=1`. Several audiences are separated by commas; a value that names none refuses to start. While the running server verifies the token, Setup does not change either one: change them in the settings file on the server and restart DeckTerm. |
 | `TRUSTED_ORIGINS` | empty | Exact browser origins, separated by commas, without a path. Required unless the server is local on a loopback address. |
 | `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS` | unset | `1` lets `cloudflare-tunnel` bind an address that is not loopback. |
 | `DECKTERM_BOOTSTRAP_ADMIN_EMAIL` | unset | The account that finishes setup with one click instead of the setup token (Cloudflare Access only; the installer's `--owner-email`). |
@@ -96,6 +96,134 @@ form; switches take only `1` or `0`. The bounds are in
 | `DECKTERM_DOCTOR_SCRIPT` | `scripts/doctor.sh` | Command-line doctor the Setup panel runs. |
 | `DECKTERM_VAPID_PUBLIC_KEY`, `DECKTERM_VAPID_PRIVATE_KEY`, `DECKTERM_VAPID_SUBJECT` | unset | Key pair and contact for background push notifications (`docs/operations-guide.md`). |
 | `DECKTERM_PUSH_EXTRA_HOSTS` | unset | More hosts a push subscription may be on, separated by commas (`push.example.com`; a leading `*.` covers every name below, as in `*.push.example.com`). DeckTerm sends notifications only to the browsers' push services (`fcm.googleapis.com`, `jmt17.google.com`, `updates.push.services.mozilla.com`, names below `push.apple.com` and below `notify.windows.com`) and to the hosts listed here, over https on port 443; a subscription on any other host is refused. An entry that is not a host name is ignored, with a warning at start-up; a name with letters outside ASCII goes in its `xn--` form. |
+
+## Host monitor
+
+What the server and its GPUs are doing, in the toolbar strip and over time
+(`docs/plans/2026-12-22-host-monitor-design.md`).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DECKTERM_HOST_MONITOR` | `off` | `off`: nothing is sampled and the page shows no GPU figures. `auto`: one sampler reads the server's own counters and, where `nvidia-smi` answers, the cards, and keeps a history in `host-monitor.sqlite` in the state folder. `synthetic`: example figures of four example cards, for development and tests, kept apart in `host-monitor-synthetic.sqlite`; never on a server whose figures matter. Owners and administrators read it; a development instance and the single-person tunnel mode let their one person read it. |
+| `DECKTERM_HOST_MONITOR_INTERVAL_MS` | `5000` | Time between two samples, from 1000 to 60000. Pages never cause a query of their own, so the number of open tabs does not matter. |
+| `DECKTERM_HOST_MONITOR_ENGINES` | `off` | `off`: no inference engine is ever asked for anything. `auto`: while the monitor reads real cards (`DECKTERM_HOST_MONITOR=auto`), the page of figures of every vLLM and SGLang engine that holds them is read, see below. It is off by default and separate from `DECKTERM_HOST_MONITOR`: switching the monitor on never makes it ask an engine. Any other value is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_MONITOR_GROUPS` | `auto` | `auto`: wherever the monitor is on, it also reads which accounts, services and containers use the server's processors and memory, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_MONITOR_HEALTH` | `auto` | `auto`: wherever the monitor is on, it also reads what the system reports about the machine: temperatures, software arrays, memory errors and how much of the time work waits, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_MONITOR_RUN_RECORDS` | none | The absolute path of one folder in which a harness (a tuning script, a benchmark) keeps a record of every engine run it started, see below. Unset or empty: nothing is read. A value that is not an absolute path is a configuration problem: the server says so and does not start. A folder that is not there is no such problem; the runs' answer then says that not everything could be read. |
+
+An owner or administrator can pause the card reader (`POST /api/host/quiet`): while paused, nothing queries the
+cards, the server's own counters keep being sampled, and the pause survives a restart. The answer and the summary
+say where the switch stands: `off`, `stopping` (the reader was told to end and has not ended yet), `on` (the stop
+is confirmed) or `failed` (the reader could not be stopped and may still run). A pause that could not be written
+down is answered with an error, because it would not survive a restart.
+
+Those who may read the monitor also get the **Monitor** (More menu, command palette, or a click on a GPU figure or on
+the CPU, RAM or Disk chip): one tile per card and charts of the recorded history from 5 minutes to 30 days
+(`docs/plans/2026-12-22-host-monitor-view-design.md`), and how much energy the cards took in that time, in all, per card
+and per hour or day (`docs/plans/2026-12-23-host-monitor-energy-design.md`). It reads only what the sampler recorded and
+never causes a query of the cards. `GET /api/host/energy?edges=...&cards=0,1` answers with the energy between each two of 2 to
+64 moments (seconds since the epoch, ascending, within the last 31 days), of all cards and of up to 32 single ones, and with
+how long was read; it is open to those who may read the history. On a server without cards it shows the server's own charts.
+
+It also says **who uses the server**: processors in use, memory held and the number of tasks (processes and their
+threads) of each account, service and container, now and over time
+(`docs/plans/2026-12-23-host-monitor-groups-design.md`). About every 15 seconds, or with every third sample when samples
+are rarer, it reads the counts the system keeps for its control groups (version 2, in
+`/sys/fs/cgroup`); without them there is no such part. Programs that start and end within seconds are in these counts. No
+list of processes and no command line is read. Shown are account names, the names of units as the system has them, and the
+first 12 characters of a container's id. The pause of the card reader does not touch it;
+`DECKTERM_HOST_MONITOR_GROUPS=off` switches it off.
+
+The summary also has **the server's health** (`health`, `docs/plans/2026-12-23-host-monitor-health-design.md`): one
+temperature per sensor chip of the processors, the NVMe devices, the network cards and others, with the limit the device
+names; the software arrays (md) with their missing devices and what they are doing; the memory errors the system has
+counted since its start; and the share of the time in which work waited for processors, memory or disks. About every 30
+seconds, or with every sample when samples are rarer, it reads small files of the kernel in `/sys` and `/proc` that any
+account may read; no program is started and no rights are needed. The hottest sensor of each kind and the shares are
+recorded. What a system does not report is not known (`null`), never 0. The pause of the card reader does not touch it;
+`DECKTERM_HOST_MONITOR_HEALTH=off` switches it off.
+
+A run can have **the record of the harness that started it** (`docs/plans/2026-12-23-host-monitor-records-design.md`):
+its label, whether the harness counts it as a measurement, which setting it varied, and its own figures. With
+`DECKTERM_HOST_MONITOR_RUN_RECORDS` set, the files named `run.json` at most three folders below that folder are read,
+once a minute or with every sample when samples are rarer; the design lists the keys that are read, and nothing else of a
+file is kept, no command line either. A record belongs to the run whose container's id it names; links are not followed. The
+monitor keeps no copy, so a folder that is removed takes its records out of the answer. A pause of the card reader stops
+this too; what was read before stays known. The account the server runs as must be able to read the folder.
+
+The summary also says **who holds the cards**: each container or single process that holds memory on a card, with its
+account, age and program and, for a known inference engine, the model and a fixed list of start settings
+(`docs/plans/2026-12-22-host-monitor-holders-design.md`). No other argument of a command line is shown. The list is a
+second query of the cards: one short run of `nvidia-smi` at most every 15 seconds, or once per sample when samples are
+rarer (one more run after a start and when a card appears, to find the cards' positions). A pause stops it with the
+rest. While it is not known, the summary says so (`holders` is `null`); an empty list means the cards are free.
+
+From those lists the monitor keeps a record of **runs**: who held which cards from when to when, and the most memory
+held (`docs/plans/2026-12-22-host-monitor-runs-design.md`). `GET /api/host/runs?rangeS=3600` (60 seconds to 30 days,
+an hour by default) answers with the runs that overlap the range, at most 200, and with the stretches in which the
+holders were not read (`unknown`: a pause, a restart, failed reads, the time before the record began); it is open to
+those who may read the history. The record is in the same file as the history and causes no query of the cards. A run is
+kept for 30 days after its end, at most 5000 of them; its times are exact to one interval of the list, and a run
+shorter than that can be missed. An ended run also has its steady part (`steady`,
+`docs/plans/2026-12-23-host-monitor-compare-design.md`): the longest time in which its cards worked without a break of more
+than two minutes, without its first and its last minute, with the mean busy share, the mean power, the highest temperature and
+the mean tokens per second of that time, so that runs can be compared without their loading and their waiting. It is worked out
+once, at the run's end, or after a start for runs of the last 48 hours that have none yet; it is `null` for a run that is still
+going, for one without five such minutes and for one of more than 24 hours. In an answer a steady part also says whether another
+run held one of its cards in that time (`shared`); that is worked out for each answer from the whole record and is not stored.
+
+Every run in that answer, one known from its record alone too, has a short reference (`ref`,
+`docs/plans/2026-12-24-host-monitor-details-design.md`): 12 hexadecimal digits worked out from its key, which stay the same
+for as long as the run is kept. It names a run in an address and gives no access. `GET /api/host/run?ref=3f9a0c51d2e7` answers
+with that one run, however long ago it was, to the same readers. The answer has the shape of the runs' with at most one run in
+it, its range goes from the run's beginning to now, and `unique` is `false` when another run has the same reference; the one
+that began later is told then. The reference of a run known from its record alone goes on to work once the monitor has seen
+the record's container: it is answered with the seen run, the newest one of that container, which carries its own `ref`. A run
+that is not kept is an answer without a run (status 200); when not every record of the harness could be read,
+`records.incomplete` in it says so. Anything but 12 hexadecimal digits is refused (400, `invalid_ref`). When the history cannot
+be read, or the run was not found and the records were never read yet, the answer is 503 (`runs_unreadable`), as nobody knows
+then whether it is kept.
+
+The Monitor's first line says **what needs a look** now, and its "Events" what did in the chosen range
+(`docs/plans/2026-12-23-host-monitor-watch-design.md`): a card within 5 degrees of the temperature at which it slows
+down, a card that is gone, a card reader that is silent, a filesystem at least 90 % full, less than 5 % of the memory
+free, an engine that has requests waiting and wrote nothing for 2 minutes, and the runs that began and ended. Of the
+server's health: an array that misses a device or does not run, any memory error that could not be corrected, corrected
+memory errors whose count grew within the last hour, a sensor within 5 degrees of its device's limit (until three reads in a
+row are further below it), and three reads in a row in which all work waited for memory for at least 10 % of the time.
+It is worked out from the readings above and reads nothing itself. `GET /api/host/events?rangeS=3600` has the same range and the same
+readers as the runs, at most 500 entries, the stretches without any sample or from before events were kept (`unknown`) and
+those in which who held the cards was not read (`holdersUnread`, the same as the runs' `unknown`). "Nothing needs a look" is
+said after three samples of the server since a start and, with cards, after three answers in a row of their reader since a
+start or a pause. It does not wait for the rules that need longer: three reads of the server's health for the memory
+pressure, two minutes for an engine. A card that is gone is told, also across restarts, until it is back or for 7 days
+after it was last seen.
+The record is in the history file, at most 2000 entries. The thresholds cannot be set, and nothing is sent outside the page.
+
+With `DECKTERM_HOST_MONITOR_ENGINES=auto` the monitor also shows **what the engines do**: requests running and
+waiting, tokens per second written and read, the mean time to the first token and the share of the KV-cache in use
+(`docs/plans/2026-12-22-host-monitor-engines-design.md`). Right after each list of holders it sends one
+`GET http://127.0.0.1:<port>/metrics` to each vLLM and SGLang engine whose port on this server it can tell, with no key
+and no cookie, for at most 2 seconds and 2 MiB, never through a proxy and never following a redirect. An engine that
+shares the server's network is asked on its own port (its `--port`, or its default: vLLM 8000, SGLang 30000). For one
+in a container with a network of its own it is the port on which Docker's port forwarder (a `docker-proxy` process)
+listens for it on the local address or on all addresses; both are read from the process table, never from the container
+runtime. Only the wanted numbers are kept, no text of the page. SGLang has that page only when it was started with
+`--enable-metrics` (alone, or as `=true` or `=1`): without that switch in its command line it is not asked at all, and
+neither is another engine that names the same port. All requests after one list
+together take at most 10 seconds; what is under way then is abandoned, and the next list begins with the pages that
+were not asked. A new list ends what is still under way for the one before. A pause stops these requests with the rest and
+abandons one that is under way. An engine has no figures when its page cannot be
+read, when its port on this server cannot be told (a container without a published port, one published only on another
+address or over IPv6, a runtime without that forwarder, a `--port` that is no port number, a settings file (`--config`) without a `--port`,
+a socket file in place of a port, a command line longer than the 16 KB that are read), when two holders have the
+same port and are not the processes of one engine (nobody knows then whose page it is, and nobody on that port is
+asked), or when SGLang runs a pipeline
+of more than one stage. A run also keeps what its engine wrote: the engine's own count of tokens since its start, as
+last read during the run (with what was counted before, when the engine was started again inside the same holder). The
+page says "at least" when that read was more than two lists of holders before the run's end (30 seconds, or longer
+when samples are rarer), or before now for a run that is still going, and when nobody saw the end. The example
+provider has example figures of its own and never sends a request.
 
 Legacy compatibility note:
 

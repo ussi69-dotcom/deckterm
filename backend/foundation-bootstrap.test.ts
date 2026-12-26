@@ -182,6 +182,42 @@ test("foundation C0 bootstraps first admin with one-time token and allows termin
     user: { id: "anonymous" },
   });
 
+  // The server has its owner now: every further call is refused, with and
+  // without a token, and changes nobody.
+  const people = () => {
+    const db = new Database(join(stateDir, "deckterm.db"), { readonly: true });
+    try {
+      return db.query("SELECT * FROM users ORDER BY id").all();
+    } finally {
+      db.close();
+    }
+  };
+  const afterFirst = people();
+  expect(afterFirst).toEqual([
+    expect.objectContaining({ id: "anonymous", role: "owner" }),
+  ]);
+  for (const body of [{ token }, {}]) {
+    const again = await app.fetch(
+      new Request("http://deckterm.test/api/bootstrap", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    );
+    expect([again.status, (await again.json()) as unknown]).toEqual([
+      409,
+      { error: "Bootstrap already complete" },
+    ]);
+  }
+  expect(people()).toEqual(afterFirst);
+  const ownerStatus = await app.fetch(
+    new Request("http://deckterm.test/api/foundation/status"),
+  );
+  await expect(ownerStatus.json()).resolves.toMatchObject({
+    auth: { user: { id: "anonymous", role: "owner" } },
+    bootstrap: { bootstrapped: true },
+  });
+
   const forbiddenRootRes = await app.fetch(
     new Request("http://deckterm.test/api/terminals", {
       method: "POST",

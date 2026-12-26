@@ -653,7 +653,7 @@ test("desktop tab layout fails closed for invalid inputs", () => {
 
 test("overflow actions contain the secondary utilities", () => {
   const overflow = getOverflowActionIds();
-  expect(overflow).toHaveLength(13);
+  expect(overflow).toHaveLength(14);
   // The Agents panel action is always reachable in More; on desktop the
   // toolbar's top-left toggle replaces a pinned button.
   expect(overflow[0]).toBe("agents");
@@ -672,6 +672,10 @@ test("overflow actions contain the secondary utilities", () => {
   expect(overflow).not.toContain("font-increase");
   expect(overflow).toContain("help");
   expect(overflow).toContain("linked-view");
+  expect(overflow).toContain("monitor");
+  for (const pinned of [getDesktopPrimaryActionIds(), getMobilePrimaryActionIds()]) {
+    expect(pinned).not.toContain("monitor");
+  }
 });
 
 test("phones get Compose in the default action bar", () => {
@@ -705,11 +709,15 @@ test("the phone layout neither lists nor pins the desktop sessions dock", () => 
   ).not.toContain("dock-sessions");
 });
 
-// setupLayoutEditor() is read out of app.js and run against a stand-in tools
-// sheet, like the other app.js tests (see refusal-surfaces.test.js).
+// Methods are read out of app.js and run against a stand-in tools sheet, like
+// the other app.js tests (see refusal-surfaces.test.js).
 function layoutEditorSetup() {
+  return appMethod("setupLayoutEditor");
+}
+
+function appMethod(name) {
   const app = readFileSync(join(import.meta.dir, "app.js"), "utf8");
-  const start = app.search(/\n  setupLayoutEditor\(/);
+  const start = app.search(new RegExp(`\\n  ${name}\\(`));
   const open = app.indexOf(") {\n", start) + 2;
   let depth = 0;
   for (let i = open; i < app.length; i++) {
@@ -718,8 +726,60 @@ function layoutEditorSetup() {
       return new Function("return ({" + app.slice(start + 1, i + 1) + "});")();
     }
   }
-  throw new Error("setupLayoutEditor not found");
+  throw new Error(`${name} not found`);
 }
+
+// The Monitor is offered only to a person the host monitor answers; without it
+// More, the toolbar and the layout editor look as if there were no such action.
+test("the Monitor action shows up in More and in a pinned place only while it is offered", () => {
+  const manager = (monitorAvailable, pinned) => ({
+    ...appMethod("isActionOffered"),
+    monitorAvailable,
+    companySignIn: false,
+    navigationSurface: { getAvailableActionIds },
+    getLayoutPinnedActionIds: () => pinned,
+    getActionButtonConfig: () => ({}),
+  });
+  // FIXED_TOOLS_SHEET_ACTION_IDS is a constant of app.js.
+  globalThis.FIXED_TOOLS_SHEET_ACTION_IDS = [];
+  try {
+    for (const mode of ["desktop", "mobile"]) {
+      const inMore = (available, pinned = ["files"]) =>
+        Object.assign(manager(available, pinned), appMethod("getToolsSheetActionIds")).getToolsSheetActionIds(mode);
+      expect(inMore(true)).toContain("monitor");
+      expect(inMore(false)).toEqual(inMore(true).filter((id) => id !== "monitor"));
+      const pinnedShown = (available) =>
+        Object.assign(manager(available, ["files", "monitor"]), appMethod("getPrimaryActionIds")).getPrimaryActionIds(mode);
+      expect(pinnedShown(true)).toEqual(["files", "monitor", "more"]);
+      expect(pinnedShown(false)).toEqual(["files", "more"]);
+    }
+  } finally {
+    delete globalThis.FIXED_TOOLS_SHEET_ACTION_IDS;
+  }
+});
+
+test("the layout editor lists the Monitor only while it is offered", () => {
+  const shown = (monitorAvailable) => {
+    const buckets = {};
+    const host = Object.assign(appMethod("isActionOffered"), appMethod("renderLayoutEditor"), {
+      monitorAvailable,
+      toolsSheet: { querySelector: () => null },
+      navigationSurface: { getAvailableActionIds },
+      getLayoutEditorMode: () => "desktop",
+      getLayoutEditorPinnedKey: () => "desktopPinned",
+      getActionLayoutState: () => ({ desktopPinned: ["files"] }),
+      renderLayoutEditorChips: (_el, ids, bucket) => {
+        buckets[bucket] = ids;
+      },
+      renderToolsSheetView() {},
+    });
+    host.renderLayoutEditor();
+    return buckets;
+  };
+  expect(shown(true).available).toContain("monitor");
+  expect(shown(false).available).not.toContain("monitor");
+  expect(shown(false).pinned).toEqual(["files"]);
+});
 
 test("Edit layout opens on the tab of the device in use", () => {
   for (const chrome of ["mobile", "desktop"]) {

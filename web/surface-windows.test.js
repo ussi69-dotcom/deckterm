@@ -12,6 +12,7 @@ const {
   computeBottomChromeInset,
   planDockPlaceholder,
   OVERLAY_SURFACE_WINDOWS,
+  overlayWindowBounds,
   planSurfaceOpenCloses,
   planSurfaceToggle,
   planSessionsWindowFocus,
@@ -210,8 +211,8 @@ test("planDockPlaceholder fills the area above the docked terminals with surface
   expect(hinted.actions.find((a) => a.id === "files").keys).toBe("");
 });
 
-test("Sessions and Setup have desktop window configs that fit the layer", () => {
-  for (const id of ["sessions", "setup"]) {
+test("Sessions, Setup and Monitor have desktop window configs that fit the layer", () => {
+  for (const id of ["sessions", "setup", "monitor"]) {
     const config = OVERLAY_SURFACE_WINDOWS[id];
     expect(config).toBeTruthy();
     expect(config.title).toBeTruthy();
@@ -237,26 +238,57 @@ test("Sessions and Setup have desktop window configs that fit the layer", () => 
 
 test("planSurfaceOpenCloses: desktop windows coexist, phone sheets keep today's exclusions", () => {
   // Desktop: opening a window only dismisses the More (tools) sheet.
-  for (const id of ["sessions", "setup", "tasks"]) {
+  for (const id of ["sessions", "setup", "tasks", "monitor"]) {
     expect(planSurfaceOpenCloses(id, { windowed: true })).toEqual(["tools"]);
   }
-  // Phone / narrow: exactly the old behaviour.
+  // Phone / narrow: the old behaviour, and the Monitor makes way like Setup.
   expect(planSurfaceOpenCloses("sessions", { windowed: false })).toEqual([
     "tools",
     "tasks",
     "setup",
+    "monitor",
+  ]);
+  expect(planSurfaceOpenCloses("monitor", { windowed: false })).toEqual([
+    "tools",
+    "tasks",
+    "setup",
+    "sessions",
   ]);
   expect(planSurfaceOpenCloses("setup", { windowed: false })).toEqual([
     "tools",
     "tasks",
+    "monitor",
   ]);
   expect(planSurfaceOpenCloses("tasks", { windowed: false })).toEqual([
     "tools",
     "setup",
+    "monitor",
   ]);
   expect(planSurfaceOpenCloses("unknown", { windowed: false })).toEqual([
     "tools",
   ]);
+});
+
+test("overlayWindowBounds: the Monitor opens at 960 x 680, centred, whatever the screen", () => {
+  const { monitor, setup } = OVERLAY_SURFACE_WINDOWS;
+  expect(overlayWindowBounds(monitor, { width: 1920, height: 1000 })).toEqual({
+    x: 25,
+    y: 16,
+    width: 50,
+    height: 68,
+  });
+  // A smaller layer keeps a margin around the window.
+  expect(overlayWindowBounds(monitor, { width: 900, height: 500 })).toEqual({
+    x: 2,
+    y: 2,
+    width: 96,
+    height: 96,
+  });
+  // No size to go by, or a window placed in percent: the config's own bounds.
+  expect(overlayWindowBounds(monitor, { width: 0, height: 0 })).toEqual(monitor.bounds);
+  expect(overlayWindowBounds(monitor)).toEqual(monitor.bounds);
+  expect(overlayWindowBounds(setup, { width: 1920, height: 1000 })).toEqual(setup.bounds);
+  expect([monitor.minWidthPx, monitor.minHeightPx]).toEqual([420, 360]);
 });
 
 test("planSurfaceToggle: a buried open window comes to the front before it closes", () => {

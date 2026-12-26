@@ -87,7 +87,8 @@ test.describe("Workspace surface windows on desktop", () => {
       ).toBeVisible();
     }
     // No overlay backdrop dims the terminals any more.
-    await expect(page.locator(".setup-panel-backdrop")).toBeHidden();
+    await expect(page.locator("#setup-panel .setup-panel-backdrop")).toBeHidden();
+    await expect(page.locator("#monitor-panel .setup-panel-backdrop")).toBeHidden();
     await expect(
       page.locator("#sessions-panel .task-panel-backdrop"),
     ).toBeHidden();

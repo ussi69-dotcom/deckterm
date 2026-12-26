@@ -166,6 +166,121 @@ test("each row: local time with the exact time kept, name beside id, plain actio
   expect(buildAuditRows([null, {}, { id: "x" }]).length).toBe(1);
 });
 
+test("an end that failed, and a session a revoke could not stop, say so in a sentence with the cause", () => {
+  const base = {
+    at: "2026-12-12T10:05:00.000Z",
+    actorId: "user_b",
+    actorName: "Eva",
+    resourceType: "terminal",
+    resourceId: "term_1",
+  };
+  const read = (row) => {
+    const [out] = buildAuditRows([{ ...base, id: "a", ...row }], { formatTime: fixedTime });
+    return [out.what, out.onWhat, out.why, out.reasonCode];
+  };
+  const end = (data) =>
+    read({ action: "terminal.end", decision: "allow", reason: "change_failed", data });
+
+  // An End that a person asked for: the cause, and whose session it is.
+  for (const [detail, cause] of [
+    ["no_answer", "the stop got no answer in time"],
+    ["still_running", "the session is still running"],
+    ["unknown", "whether the session still runs could not be told"],
+    ["account_unavailable", "it runs as a Unix account that is not the person's linked account now"],
+    ["process_remains", "its program did not exit"],
+    ["revocation_unproven", "the stop of everything the person ran is not proven yet"],
+    ["end_not_recorded", "the session was stopped, but that could not be recorded"],
+    // A word this page does not know is shown as it is.
+    ["something_new", "something_new"],
+    ["toString", "toString"],
+  ]) {
+    expect(end({ detail, sessionOwnerId: "user_c" })).toEqual([
+      "End a terminal",
+      "Terminal term_1",
+      `The end failed: ${cause}. It is a session of user_c.`,
+      "change_failed",
+    ]);
+  }
+  // Their own session: who did it says it already.
+  expect(end({ detail: "no_answer", sessionOwnerId: "user_b" })[2]).toBe(
+    "The end failed: the stop got no answer in time.",
+  );
+
+  // An end that a timer tried: which one.
+  for (const [by, timer] of [
+    ["close-later", "the timer for closed tabs"],
+    ["cleanup", "the timer for idle terminals"],
+    ["reaper", "the timer for terminals nobody is connected to"],
+    ["linked-view", "the clean-up of linked views that are no longer open"],
+    ["something_new", "a timer"],
+  ]) {
+    expect(end({ by, detail: "still_running" })[2]).toBe(
+      `The end by ${timer} failed: the session is still running.`,
+    );
+  }
+
+  // A person's access was taken away and this session did not stop.
+  expect(
+    read({
+      action: "terminal.revoked",
+      decision: "deny",
+      reason: "session_stop_failed",
+      data: { detail: "no_answer" },
+    }),
+  ).toEqual([
+    "Terminal not ended by a revoke",
+    "Terminal term_1",
+    "The person's access was taken away, but this session may still run: the stop got no answer in time.",
+    "session_stop_failed",
+  ]);
+  expect(read({ action: "terminal.revoked", decision: "allow", reason: "user_disabled", data: {} })[0]).toBe(
+    "Terminal ended by a revoke",
+  );
+
+  // DeckTerm stopped a session by itself.
+  expect(
+    read({
+      action: "terminal.end",
+      decision: "allow",
+      reason: "session_left_behind",
+      data: { sessionName: "deckterm_x_term_1" },
+    }),
+  ).toEqual([
+    "End a terminal",
+    "Terminal term_1",
+    "DeckTerm stopped its session, which was still running after the terminal had ended",
+    "session_left_behind",
+  ]);
+
+  // Without a cause the short words stay, and a changed file keeps its own.
+  for (const data of [undefined, null, {}, { detail: 7 }]) {
+    expect(end(data)[2]).toBe("Change failed");
+    expect(
+      read({ action: "terminal.revoked", decision: "deny", reason: "session_stop_failed", data })[2],
+    ).toBe("The session may still run");
+  }
+  expect(
+    read({ action: "file.write", decision: "allow", reason: "change_failed", data: { detail: "no_answer" } })[2],
+  ).toBe("Change failed");
+});
+
+test("Result: what was allowed and then failed reads Failed, like a stop that did not work; an ordinary row reads as before", () => {
+  const result = (action, decision, reason, data = {}) => {
+    const [row] = buildAuditRows([{ ...API_ROWS[0], action, decision, reason, data }]);
+    return [row.result, row.resultKind];
+  };
+  const failed = ["Failed", "deny"];
+  expect(result("terminal.end", "allow", "change_failed", { detail: "no_answer" })).toEqual(failed);
+  expect(result("file.write", "allow", "change_failed")).toEqual(failed);
+  expect(result("git.commit", "allow", "change_failed")).toEqual(failed);
+  expect(result("terminal.revoked", "deny", "session_stop_failed", { detail: "no_answer" })).toEqual(failed);
+
+  expect(result("terminal.end", "allow", "role_end")).toEqual(["Allowed", "allow"]);
+  expect(result("file.write", "allow", "change")).toEqual(["Allowed", "allow"]);
+  expect(result("terminal.revoked", "allow", "user_disabled")).toEqual(["Allowed", "allow"]);
+  expect(result("terminal.end", "deny", "foreign_person_terminal")).toEqual(["Refused", "deny"]);
+});
+
 test("sentences: a bad filter names its field, a refusal is a sentence, an export says when its limit was reached", () => {
   expect(describeAuditError({ reason: "invalid_filter", field: "from" })).toBe(
     'The filter "From" is not valid. Correct it or clear the filters.',

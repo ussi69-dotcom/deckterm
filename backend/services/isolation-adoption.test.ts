@@ -90,6 +90,7 @@ function decide(over: Partial<Parameters<typeof decideBrokeredAdoption>[0]> = {}
     user: { disabled: false },
     mapping: mapping(),
     account: account(),
+    linkedView: false,
     binding: binding(),
     server: proven,
     sessions: oneSession,
@@ -122,9 +123,9 @@ describe("the table of design 5.4, one case per line", () => {
     ]);
   });
 
-  test("brokered, no binding (made before the upgrade): end and kill that session as the mapped account, isolation_reconcile_unbound", () => {
+  test("brokered, no binding (made before the upgrade): stop that session as the mapped account, then end, isolation_reconcile_unbound", () => {
     const d = decide({ binding: null });
-    expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_unbound", "end_and_kill_session"]);
+    expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_unbound", "stop_session_first"]);
     expect(d.kind === "end" && d.exec).toEqual(EXEC);
   });
 
@@ -186,6 +187,27 @@ describe("the table of design 5.4, one case per line", () => {
       const d = decide({ account: drifted });
       expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_drift", "revoke"]);
       expect(d.kind === "end" && d.suspendReason).toBe("os_mapping_drift");
+    }
+  });
+
+  test("account gone or changed while the group lookups failed (no policy): suspend and revoke all the same", () => {
+    for (const drifted of [
+      facts({ uid: 61009 }),
+      facts({ gid: 61009 }),
+      facts({ exists: false, uid: -1, gid: -1 }),
+    ]) {
+      const d = decide({ account: { facts: drifted, policy: null } });
+      expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_drift", "revoke"]);
+      expect(d.kind === "end" && d.suspendReason).toBe("os_mapping_drift");
+    }
+  });
+
+  test("account as linked while the group lookups failed (no policy), or no facts at all: unknown, the row is left alone", () => {
+    for (const unchecked of [{ facts: facts(), policy: null }, null]) {
+      expect(decide({ account: unchecked })).toEqual({
+        kind: "unknown",
+        detail: "account_not_checked",
+      });
     }
   });
 
@@ -257,7 +279,7 @@ describe("the cases the plan and the review notes name", () => {
   test("rows made before the upgrade: no binding is unbound whatever the server says, and is never adopted", () => {
     for (const server of [proven, null, { scopeActive: false, serverProven: null, listenerPid: null }]) {
       const d = decide({ binding: null, server });
-      expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_unbound", "end_and_kill_session"]);
+      expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_unbound", "stop_session_first"]);
     }
   });
 
@@ -267,10 +289,10 @@ describe("the cases the plan and the review notes name", () => {
     expect(d.kind === "end" && d.exec).toBeNull();
   });
 
-  test("a binding with no creation time is never adopted (unbound)", () => {
+  test("a binding with no creation time is never adopted (unbound): its session is stopped as the mapped account before the row ends", () => {
     const d = decide({ binding: binding({ tmuxSessionCreated: null }) });
-    expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_unbound", "end"]);
-    expect(d.kind === "end" && d.detail).toBe("no_creation_time");
+    expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_unbound", "stop_session_first"]);
+    expect(d).toMatchObject({ detail: "no_creation_time", exec: EXEC });
   });
 
   test("a binding of another person, another uid or another session name is not this row's binding", () => {
@@ -280,9 +302,39 @@ describe("the cases the plan and the review notes name", () => {
       binding({ tmuxSessionName: "deckterm_ns_term-2" }),
     ]) {
       const d = decide({ binding: other });
-      expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_unbound", "end"]);
-      expect(d.kind === "end" && d.detail).toBe("binding_does_not_match_row");
+      expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_unbound", "stop_session_first"]);
+      expect(d).toMatchObject({ detail: "binding_does_not_match_row", exec: EXEC });
     }
+    // Another account than the linked one: nobody to ask about the session as.
+    const foreign = decide({ binding: binding(), row: row({ osUid: 61005 }) });
+    expect(reasonOf(foreign)).toEqual(["end", "isolation_reconcile_unbound", "end"]);
+    expect(foreign).toMatchObject({ detail: "binding_does_not_match_row", exec: null });
+  });
+
+  test("a linked view is never given back and never judged by a binding: it ends as a view, as the mapped account", () => {
+    for (const other of [null, binding()]) {
+      const d = decide({ linkedView: true, binding: other });
+      expect(reasonOf(d)).toEqual(["end", "isolation_reconcile_unbound", "end_view"]);
+      expect(d).toMatchObject({ detail: "linked_view", exec: EXEC, stopRowUnit: false });
+    }
+    const foreign = decide({ linkedView: true, binding: null, row: row({ osUid: 61005 }) });
+    expect(reasonOf(foreign)).toEqual(["end", "isolation_reconcile_mapping_changed", "end"]);
+    expect(foreign).toMatchObject({ detail: "mapping_differs_from_row", stopRowUnit: false });
+  });
+
+  test("a linked view of a person without access goes the way of their other sessions, and an account that could not be checked leaves it alone", () => {
+    const view = { linkedView: true, binding: null };
+    for (const [over, reason] of [
+      [{ user: { disabled: true } }, "isolation_reconcile_user_disabled"],
+      [{ mapping: mapping({ status: "suspended" }) }, "isolation_reconcile_mapping_changed"],
+      [{ account: account({ uid: 61009 }) }, "isolation_reconcile_drift"],
+    ] as const) {
+      expect(reasonOf(decide({ ...view, ...over }))).toEqual(["end", reason, "revoke"]);
+    }
+    expect(decide({ ...view, account: null })).toEqual({
+      kind: "unknown",
+      detail: "account_not_checked",
+    });
   });
 
   test("two rows of one person, one replaced: one adopted, one ended, from the same facts", () => {
@@ -369,6 +421,7 @@ describe("the two steps", () => {
         user: { disabled: false },
         mapping: mapping(),
         account: account(),
+        linkedView: false,
         binding: binding(),
       }),
     ).toEqual({ kind: "verify", exec: EXEC });

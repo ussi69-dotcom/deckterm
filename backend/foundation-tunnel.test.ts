@@ -1,9 +1,13 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { initializeFoundationState } from "./services/foundation-state";
+import {
+  createInvitedUser,
+  grantScopedCapability,
+  initializeFoundationState,
+} from "./services/foundation-state";
 
 // Edge-trusted cloudflare-tunnel mode shares the module-level foundation-state
 // singleton in server.ts plus process-wide DECKTERM_PUBLISH_MODE, so this runs
@@ -12,7 +16,8 @@ import { initializeFoundationState } from "./services/foundation-state";
 // The foundation is intentionally left UN-bootstrapped: in tunnel mode the edge
 // already authenticated the human, so host-access must be allowed even with no
 // bootstrap/grant. This mirrors prod, where promoting the foundation must not
-// lock out an existing edge-protected deployment.
+// lock out an existing edge-protected deployment. Only the last test of this
+// file creates the first owner, because disabling a person needs one.
 //
 // Since 18 December 2026 (finding F1 of the security scan of 17 December, the
 // owner's ruling) "the edge authenticated the human" has to show on the
@@ -30,6 +35,10 @@ const ISOLATED_ENV_KEYS = [
   "DECKTERM_PUBLISH_MODE",
   "DECKTERM_LEGACY_NO_BOOTSTRAP",
   "CF_ACCESS_REQUIRED",
+  "DECKTERM_DOCTOR_SCRIPT",
+  "DECKTERM_DOCTOR_ENV",
+  "DECKTERM_DOCTOR_LIFECYCLE",
+  "TRUSTED_ORIGINS",
 ] as const;
 const previousEnv: Record<string, string | undefined> = {};
 for (const key of ISOLATED_ENV_KEYS) {
@@ -374,3 +383,159 @@ test("with the header the same routes answer as before: the page, a setting, the
     expect([path, res.status]).toEqual([path, 200]);
   }
 });
+
+// ---------------------------------------------------------------------------
+// A disabled person. Keep this test last: it creates the first owner.
+// ---------------------------------------------------------------------------
+
+test("a disabled person is refused by Setup and sees no folder path; everyone else in this mode uses Setup as before", async () => {
+  const OWNER = "lukas@example.com";
+  // Two people whose tunnel login resolves to a person: one whose person id
+  // is the e-mail address itself, one whose person id is an id of its own.
+  const BY_ADDRESS = "former@example.com";
+  const BY_IDENTITY = "second@example.com";
+  // A login with no person row: the usual case in this mode.
+  const NO_ROW = "guest@example.com";
+  const call = (email: string, method: string, path: string, body?: unknown) =>
+    app.fetch(
+      new Request(`http://deckterm.test${path}`, {
+        method,
+        headers: {
+          "content-type": "application/json",
+          "Cf-Access-Authenticated-User-Email": email,
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+    );
+  const ok = async (email: string, method: string, path: string, body?: unknown) => {
+    const res = await call(email, method, path, body);
+    const text = await res.text();
+    expect([path, res.status, res.status === 200 ? "" : text]).toEqual([path, 200, ""]);
+    return JSON.parse(text);
+  };
+
+  // The settings file Setup writes, with one line each request would change.
+  const settingsDir = await mkdtemp(join(process.env.HOME || "/tmp", ".deckterm-tunnel-settings-"));
+  const settingsFile = join(settingsDir, "settings.env");
+  const doctorScript = join(settingsDir, "doctor.sh");
+  const settings = [
+    "PORT=4174",
+    "HOST=0.0.0.0",
+    "DECKTERM_PUBLISH_MODE=cloudflare-tunnel",
+    "CF_ACCESS_REQUIRED=0",
+    "TRUSTED_ORIGINS=https://deckterm.example.com",
+    "",
+  ].join("\n");
+  await writeFile(settingsFile, settings);
+  // A doctor script that names the folders, as the real one can.
+  await writeFile(
+    doctorScript,
+    [
+      "#!/usr/bin/env bash",
+      "echo 'DeckTerm doctor'",
+      `echo 'OK: folder ${allowedRoot} and state ${stateDir}'`,
+      "",
+    ].join("\n"),
+  );
+  await chmod(doctorScript, 0o755);
+  process.env.DECKTERM_DOCTOR_SCRIPT = doctorScript;
+  process.env.DECKTERM_DOCTOR_ENV = settingsFile;
+  process.env.DECKTERM_DOCTOR_LIFECYCLE = "0";
+
+  const APPLY = ["/api/onboarding/apply", { profile: "cloudflare-tunnel" }] as const;
+  const REMEDIATE = [
+    "/api/onboarding/remediate",
+    { remediationId: "bind-localhost", profile: "cloudflare-tunnel" },
+  ] as const;
+  const mayUseSetup = async (email: string) => {
+    const status = await ok(email, "GET", "/api/foundation/status");
+    expect([email, status.auth.maySetup]).toEqual([email, true]);
+    expect(status.roots.map((root: { path: string }) => root.path)).toEqual([allowedRoot]);
+    const envInfo = JSON.stringify(await ok(email, "GET", "/api/settings/env-info"));
+    expect(envInfo).toContain(allowedRoot);
+    expect(envInfo).toContain(stateDir);
+    expect(JSON.stringify(await ok(email, "GET", "/api/onboarding/doctor"))).toContain(allowedRoot);
+    for (const [path, body] of [APPLY, REMEDIATE]) {
+      await writeFile(settingsFile, settings);
+      await ok(email, "POST", path, body);
+      expect([path, await readFile(settingsFile, "utf8")]).not.toEqual([path, settings]);
+    }
+    await writeFile(settingsFile, settings);
+  };
+
+  try {
+    // Before the first owner exists, and after.
+    await mayUseSetup(NO_ROW);
+    const before = await ok(OWNER, "GET", "/api/foundation/status");
+    await ok(OWNER, "POST", "/api/bootstrap", {
+      token: (await readFile(before.bootstrap.tokenPath, "utf8")).trim(),
+    });
+
+    const db = new Database(join(stateDir, "deckterm.db"));
+    let secondId: string;
+    try {
+      // A server-wide grant kept from an earlier release, held by an address
+      // with no person row: the owner's review of it can disable the holder.
+      grantScopedCapability(db, {
+        userId: BY_ADDRESS,
+        capability: "root.use",
+        resourceType: "*",
+        resourceId: "*",
+      });
+      secondId = createInvitedUser(db, {
+        provider: "cloudflare_tunnel",
+        issuer: "",
+        subject: BY_IDENTITY,
+        email: BY_IDENTITY,
+        role: "member",
+      }).user.id;
+    } finally {
+      db.close();
+    }
+    for (const email of [OWNER, NO_ROW, BY_ADDRESS, BY_IDENTITY]) await mayUseSetup(email);
+
+    await ok(OWNER, "POST", "/api/grants/review", {
+      principalId: BY_ADDRESS,
+      decision: "disable",
+    });
+    await ok(OWNER, "PATCH", `/api/users/${secondId}`, { disabled: true });
+
+    const seen: unknown[] = [];
+    for (const [email, personId] of [[BY_ADDRESS, BY_ADDRESS], [BY_IDENTITY, secondId]]) {
+      for (const [path, body] of [APPLY, REMEDIATE]) {
+        const res = await call(email, "POST", path, body);
+        const refused = (await res.json()) as { reason?: string };
+        const action = path === APPLY[0] ? "onboarding.apply" : "onboarding.remediate";
+        const rows = queryAudit("action = ? and actor_user_id = ? and decision = 'deny'", action, personId);
+        seen.push([path, res.status, refused.reason, await readFile(settingsFile, "utf8") === settings, rows.map((row) => row.reason)]);
+        await writeFile(settingsFile, settings);
+      }
+      const status = await ok(email, "GET", "/api/foundation/status");
+      expect(status.auth.user).toMatchObject({ id: personId, disabled: true });
+      seen.push(["maySetup", status.auth.maySetup]);
+      for (const path of [
+        "/api/foundation/status",
+        "/api/settings/env-info",
+        "/api/onboarding/doctor",
+      ]) {
+        const text = JSON.stringify(await ok(email, "GET", path));
+        const folders = [allowedRoot, stateDir, process.env.HOME as string];
+        seen.push([path, folders.filter((folder) => text.includes(folder)).length]);
+      }
+    }
+    const refusedPerson = [
+      [APPLY[0], 403, "user_disabled", true, ["user_disabled"]],
+      [REMEDIATE[0], 403, "user_disabled", true, ["user_disabled"]],
+      ["maySetup", false],
+      ["/api/foundation/status", 0],
+      ["/api/settings/env-info", 0],
+      ["/api/onboarding/doctor", 0],
+    ];
+    expect(seen).toEqual([...refusedPerson, ...refusedPerson]);
+
+    // The others are not touched by it.
+    for (const email of [OWNER, NO_ROW]) await mayUseSetup(email);
+  } finally {
+    await rm(settingsDir, { recursive: true, force: true });
+  }
+}, 60_000);

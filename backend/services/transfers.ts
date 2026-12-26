@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { open, realpath } from "node:fs/promises";
+import { open, realpath, type FileHandle } from "node:fs/promises";
 import {
   basename,
   join,
@@ -201,6 +201,49 @@ export function downloadHeaders(filename: string, size: number): Headers {
   });
 }
 
+// Without O_NONBLOCK the open of a named pipe waits for a writer; with it the
+// pipe is opened at once and then refused as "not a regular file".
+const DOWNLOAD_OPEN_FLAGS =
+  constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+/** The size of an opened file, or an error when it may not be downloaded. */
+async function checkedDownloadSize(
+  file: FileHandle,
+  root: string,
+): Promise<number> {
+  const resolvedRoot = await realpath(root);
+  const actual = await realpath(`/proc/self/fd/${file.fd}`);
+  const child = relativePath(resolvedRoot, actual);
+  if (
+    !child ||
+    isAbsolute(child) ||
+    child === ".." ||
+    child.startsWith(".." + sep) ||
+    actual.split(sep).includes(".deckterm-trash")
+  )
+    throw new Error("File escaped its allowed root");
+  const stat = await file.stat();
+  if (!stat.isFile()) throw new Error("Not a regular file");
+  return stat.size;
+}
+
+/** What streamLegacyDownload would answer, without a body: the same open and
+ *  the same checks, then the file is closed again and nothing is read. */
+export async function legacyDownloadHead(
+  root: string,
+  relative: string,
+): Promise<Response> {
+  const file = await open(join(root, relative), DOWNLOAD_OPEN_FLAGS);
+  try {
+    const size = await checkedDownloadSize(file, root);
+    return new Response(null, {
+      headers: downloadHeaders(basename(relative), size),
+    });
+  } finally {
+    await file.close();
+  }
+}
+
 /** Fixed-size, fd-bound reads; no whole-file buffering or file-growth loop. */
 export async function streamLegacyDownload(
   root: string,
@@ -208,10 +251,7 @@ export async function streamLegacyDownload(
   signal: AbortSignal,
   release: () => void,
 ): Promise<Response> {
-  const file = await open(
-    join(root, relative),
-    constants.O_RDONLY | constants.O_NOFOLLOW,
-  );
+  const file = await open(join(root, relative), DOWNLOAD_OPEN_FLAGS);
   let closed = false;
   let activeRead: Promise<unknown> | undefined;
   let closing: Promise<void> | undefined;
@@ -242,19 +282,7 @@ export async function streamLegacyDownload(
     void close();
   };
   try {
-    const resolvedRoot = await realpath(root);
-    const actual = await realpath(`/proc/self/fd/${file.fd}`);
-    const child = relativePath(resolvedRoot, actual);
-    if (
-      !child ||
-      isAbsolute(child) ||
-      child === ".." ||
-      child.startsWith(".." + sep) ||
-      actual.split(sep).includes(".deckterm-trash")
-    )
-      throw new Error("File escaped its allowed root");
-    const stat = await file.stat();
-    if (!stat.isFile()) throw new Error("Not a regular file");
+    const size = await checkedDownloadSize(file, root);
     if (signal.aborted) throw new Error("Download cancelled");
     let position = 0;
     const body = new ReadableStream<Uint8Array>({
@@ -265,13 +293,13 @@ export async function streamLegacyDownload(
         try {
           if (closed) return;
           clearTimeout(timer);
-          if (position >= stat.size) {
+          if (position >= size) {
             await close();
             c.close();
             return;
           }
           const buffer = Buffer.allocUnsafe(
-            Math.min(64 * 1024, stat.size - position),
+            Math.min(64 * 1024, size - position),
           );
           const reading = file.read(buffer, 0, buffer.length, position);
           activeRead = reading;
@@ -298,7 +326,7 @@ export async function streamLegacyDownload(
     signal.addEventListener("abort", abort, { once: true });
     timer = setTimeout(abort, 30_000);
     return new Response(body, {
-      headers: downloadHeaders(basename(relative), stat.size),
+      headers: downloadHeaders(basename(relative), size),
     });
   } catch (error) {
     await close();

@@ -1616,6 +1616,134 @@ describe("restart: adoption", () => {
     expect(rowStatus(aliceKeep)).toBe("active");
   }, 90000);
 
+  // Linked views: a second terminal on the tmux session of another one. A
+  // start never opens one again; what becomes of the session depends on
+  // whether anything else still uses it.
+  const sessionNameOf = (id: string) =>
+    buildTmuxSessionName({
+      namespace: resolveTmuxSessionNamespace({ port: new URL(h.baseUrl).port }),
+      terminalId: id,
+    });
+  // The socket of alice's tmux server and the shell of one terminal of hers.
+  const aliceShellOf = async (id: string) => {
+    const where = stripAnsi(
+      await h.runInTerminal(PERSONAS.alice, id, 'echo "SOCK=${TMUX%%,*} PID=$$"'),
+    );
+    const found = where.match(/SOCK=(\/\S+) PID=(\d+)/);
+    expect(found).not.toBeNull();
+    return { sock: found![1], pid: found![2] };
+  };
+  // Not caught: a list that cannot be read must not pass for an empty one
+  // (aliceKeep's session keeps the server running).
+  const aliceSessions = (sock: string) =>
+    sudo("-u", "dtalice", "tmux", "-S", sock, "list-sessions", "-F", "#{session_name}")
+      .split("\n")
+      .filter(Boolean);
+  // The owner is read too: the number of a process that has gone can be given
+  // to another one.
+  const runsAsAlice = (pid: string) => {
+    try {
+      return statSync(`/proc/${pid}`).uid === DTALICE_UID;
+    } catch {
+      return false;
+    }
+  };
+  const openLinkedView = async (sourceId: string) => {
+    const res = await h.fetchAs(PERSONAS.alice, `/api/terminals/${sourceId}/linked-view`, {
+      method: "POST",
+    });
+    expect(res.status).toBe(200);
+    const view = (await res.json()) as { id: string; sharedSessionKey: string };
+    expect(view.id).not.toBe(sourceId);
+    expect(view.sharedSessionKey).toBe(sessionNameOf(sourceId));
+    return view.id;
+  };
+  const endOfAlice = (id: string) =>
+    h.fetchAs(PERSONAS.alice, `/api/terminals/${id}`, { method: "DELETE" });
+  // The start ends a view before the port opens, unless its time runs out;
+  // then the next look at alice's list does.
+  const waitUntilEnded = async (id: string) => {
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline && rowStatus(id) !== "ended") {
+      await h.fetchAs(PERSONAS.alice, "/api/terminals");
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    expect(rowStatus(id)).toBe("ended");
+  };
+
+  test("alice closes a terminal while a linked view of it is open: after a restart no shell and no tmux session of it is left, and both rows are ended", async () => {
+    // Product rule: a linked view's row ends only once the session it shows is proven stopped, when nothing else uses that session (endOfLinkedView, applyIsolationDecisions in backend/server.ts).
+    const source = await newTerminal(PERSONAS.alice, ALICE_HOME);
+    const name = sessionNameOf(source);
+    const { sock, pid } = await aliceShellOf(source);
+    const view = await openLinkedView(source);
+    try {
+      const closed = await endOfAlice(source);
+      expect(closed.status).toBe(200);
+      expect(await closed.json()).toEqual({ ok: true, sessionKept: true });
+      expect([rowStatus(source), rowStatus(view)]).toEqual(["ended", "active"]);
+      // The same shell goes on in the view.
+      const inView = stripAnsi(
+        await h.runInTerminal(PERSONAS.alice, view, 'echo "VIEW PID=$$"'),
+      );
+      expect(inView).toContain(`VIEW PID=${pid}`);
+      expect(runsAsAlice(pid)).toBe(true);
+      expect(aliceSessions(sock)).toContain(name);
+
+      await h.restart();
+
+      await waitUntilEnded(view);
+      expect(rowStatus(source)).toBe("ended");
+      expect(adoptionRows(view)).toEqual([
+        ["session.reconcile_denied", "isolation_reconcile_unbound"],
+      ]);
+      // Read at once: the row may end only after the session has.
+      const left = aliceSessions(sock);
+      expect(left).not.toContain(name);
+      // Hung up by tmux, the shell takes a moment to go.
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline && runsAsAlice(pid)) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      expect(runsAsAlice(pid)).toBe(false);
+      // Only that session was stopped.
+      expect(left).toContain(sessionNameOf(aliceKeep));
+      expect(rowStatus(aliceKeep)).toBe("active");
+    } finally {
+      for (const id of [view, source]) await endOfAlice(id).catch(() => {});
+    }
+  }, 120000);
+
+  test("a linked view of alice's open terminal does not come back after a restart; the terminal does, with the same shell", async () => {
+    // Product rule: a linked view is never given back, and its end leaves a session alone that an active terminal uses (tmuxSessionUsedElsewhere in backend/server.ts).
+    const source = await newTerminal(PERSONAS.alice, ALICE_HOME);
+    const { sock, pid } = await aliceShellOf(source);
+    const view = await openLinkedView(source);
+    try {
+      expect(rowStatus(view)).toBe("active");
+
+      await h.restart();
+
+      await waitUntilEnded(view);
+      expect(adoptionRows(view)).toEqual([
+        ["session.reconcile_denied", "isolation_reconcile_unbound"],
+      ]);
+      expect((await h.attachTerminal(PERSONAS.alice, view)).opened).toBe(false);
+
+      expect(rowStatus(source)).toBe("active");
+      expect(adoptionRows(source)).toEqual([
+        ["session.reconcile_adopted", "isolation_reconcile_adopted"],
+      ]);
+      expect(aliceSessions(sock)).toContain(sessionNameOf(source));
+      const after = stripAnsi(
+        await h.runInTerminal(PERSONAS.alice, source, 'echo "BACK PID=$$"'),
+      );
+      expect(after).toContain(`BACK PID=${pid}`);
+    } finally {
+      for (const id of [view, source]) await endOfAlice(id).catch(() => {});
+    }
+  }, 120000);
+
   test("alice re-mapped while DeckTerm was stopped: her session is not adopted", async () => {
     await h.restart(() => {
       h.writeDb(
@@ -2013,6 +2141,40 @@ describe("upload, trash, offboarding and caps under isolation", () => {
       } catch {
         // already closed
       }
+      const enable = await setDisabled(userIds.bob, false);
+      expect(enable.status).toBe(200);
+    }
+  }, 90000);
+
+  test("the answer to a disable says that all of bob's sessions were stopped, and the users list counts none of his", async () => {
+    // Product rule: PATCH /api/users/:id {disabled: true} answers with revocation (revocationAnswer), and GET /api/users counts a person's active rows (activeSessionCount), backend/server.ts.
+    const bobUid = h.unixUid("dtbob");
+    const id = await newTerminal(PERSONAS.bob, BOB_HOME);
+    const countsOfBob = async () => {
+      const res = await h.fetchAs(PERSONAS.owner, "/api/users");
+      expect(res.status).toBe(200);
+      const { users } = (await res.json()) as {
+        users: Array<{ id: string; liveTerminalCount: number; activeSessionCount: number }>;
+      };
+      const bob = users.find((user) => user.id === userIds.bob);
+      return { live: bob?.liveTerminalCount, active: bob?.activeSessionCount };
+    };
+    try {
+      expect(await countsOfBob()).toEqual({ live: 1, active: 1 });
+      expect(scopeActive(bobUid)).toBe(true);
+
+      const disable = await setDisabled(userIds.bob, true);
+      expect(disable.status).toBe(200);
+      expect((await disable.json()).revocation).toEqual({
+        stopped: true,
+        keptSessions: 0,
+        retry: "manual",
+      });
+      expect(await countsOfBob()).toEqual({ live: 0, active: 0 });
+      // What the answer says is so.
+      expect(rowStatus(id)).toBe("ended");
+      expect(scopeActive(bobUid)).toBe(false);
+    } finally {
       const enable = await setDisabled(userIds.bob, false);
       expect(enable.status).toBe(200);
     }

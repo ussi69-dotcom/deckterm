@@ -4,14 +4,22 @@ import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
   cancelTerminalSessionTermination,
+  countActiveSessionsByPerson,
+  countActiveTerminalSessions,
+  createInvitedUser,
   getFoundationUserById,
   getTerminalSession,
+  listActiveSessionIds,
+  listActiveSharedSessionIds,
+  listSessionIdsDueToClose,
+  listSharedSessionsOfDisabledPeople,
   grantScopedCapability,
   hasScopedGrant,
   initializeFoundationState,
   markTerminalSessionEnded,
   recordTerminalSession,
   scheduleTerminalSessionTermination,
+  setUserDisabled,
 } from "./services/foundation-state";
 import {
   authorizeTerminalSessionAccess,
@@ -438,4 +446,103 @@ test("foundation C1 ignores the legacy anonymous user when deciding bootstrap co
     ),
   ).toBe(true);
   state.db.close();
+});
+
+test("the active sessions are listed, the oldest first, and counted per person; ended ones and those of nobody count for no one", async () => {
+  const stateDir = await createTempDir(".deckterm-c1-active-state-");
+  const projectRoot = await createTempDir(".deckterm-c1-active-root-");
+  const { db } = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [projectRoot],
+    env: {},
+  });
+  expect(listActiveSessionIds(db)).toEqual([]);
+  expect(countActiveSessionsByPerson(db)).toEqual(new Map());
+  for (const [id, actorUserId, minute] of [
+    ["second", "user_a", "02"],
+    ["first", "user_b", "01"],
+    ["third", "user_a", "03"],
+    ["nobodys", null, "04"],
+    ["ended", "user_a", "00"],
+    ["only_ended", "user_c", "00"],
+  ] as const) {
+    recordTerminalSession(db, {
+      id,
+      actorUserId,
+      cwd: projectRoot,
+      status: "active",
+      now: new Date(`2026-05-13T10:${minute}:00Z`),
+    });
+  }
+  markTerminalSessionEnded(db, "ended");
+  markTerminalSessionEnded(db, "only_ended");
+  expect(listActiveSessionIds(db)).toEqual(["first", "second", "third", "nobodys"]);
+  expect(countActiveSessionsByPerson(db)).toEqual(new Map([["user_a", 2], ["user_b", 1]]));
+  db.close();
+});
+
+test("the sessions due to close are the active ones whose deadline has passed, the longest overdue first", async () => {
+  const stateDir = await createTempDir(".deckterm-c1-due-state-");
+  const projectRoot = await createTempDir(".deckterm-c1-due-root-");
+  const { db } = await initializeFoundationState({
+    stateDir,
+    allowedFileRoots: [projectRoot],
+    env: {},
+  });
+  const at = (time: string) => new Date(`2026-05-13T${time}Z`);
+  for (const id of ["none", "later", "due", "overdue", "exact", "ended"]) {
+    recordTerminalSession(db, { id, cwd: projectRoot, status: "active" });
+  }
+  scheduleTerminalSessionTermination(db, "later", at("10:15:01"));
+  scheduleTerminalSessionTermination(db, "due", at("10:14:00"));
+  scheduleTerminalSessionTermination(db, "overdue", at("09:00:00"));
+  scheduleTerminalSessionTermination(db, "exact", at("10:15:00"));
+  scheduleTerminalSessionTermination(db, "ended", at("09:00:00"));
+  markTerminalSessionEnded(db, "ended");
+  expect(listSessionIdsDueToClose(db, at("10:15:00"))).toEqual(["overdue", "due", "exact"]);
+  cancelTerminalSessionTermination(db, "due");
+  expect(listSessionIdsDueToClose(db, at("10:15:00"))).toEqual(["overdue", "exact"]);
+  db.close();
+});
+
+test("the active sessions of a person, and those of disabled people that are not brokered", async () => {
+  const stateDir = await createTempDir(".deckterm-c1-revoked-state-");
+  const { db } = await initializeFoundationState({ stateDir, allowedFileRoots: [], env: {} });
+  const person = (subject: string) =>
+    createInvitedUser(
+      db,
+      { provider: "cloudflare_access", issuer: "test-team", subject, role: "member" },
+      {},
+    ).user.id;
+  const ada = person("ada-sub");
+  const bob = person("bob-sub");
+  const row = (
+    id: string,
+    actorUserId: string | null,
+    execKind: "legacy" | "brokered" | null = null,
+  ) => recordTerminalSession(db, { id, actorUserId, cwd: "/tmp", status: "active", execKind });
+  row("a-old", ada);
+  row("a-shared", ada, "legacy");
+  row("a-brokered", ada, "brokered");
+  row("a-ended", ada, "legacy");
+  markTerminalSessionEnded(db, "a-ended");
+  row("b-shared", bob, "legacy");
+  row("nobody", null, "legacy");
+  row("no-account", "someone-without-a-row", "legacy");
+
+  expect(listActiveSharedSessionIds(db, ada).sort()).toEqual(["a-old", "a-shared"]);
+  expect(countActiveTerminalSessions(db, ada)).toBe(3);
+  expect(countActiveTerminalSessions(db, "someone-else")).toBe(0);
+
+  expect(listSharedSessionsOfDisabledPeople(db)).toEqual([]);
+  setUserDisabled(db, { userId: ada, disabled: true });
+  expect(
+    listSharedSessionsOfDisabledPeople(db).sort((a, b) => a.id.localeCompare(b.id)),
+  ).toEqual([
+    { id: "a-old", userId: ada },
+    { id: "a-shared", userId: ada },
+  ]);
+  setUserDisabled(db, { userId: ada, disabled: false });
+  expect(listSharedSessionsOfDisabledPeople(db)).toEqual([]);
+  db.close();
 });

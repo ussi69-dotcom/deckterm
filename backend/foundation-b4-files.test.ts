@@ -1,6 +1,18 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile, mkdir, readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  chmod,
+  mkdtemp,
+  rm,
+  writeFile,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  readlink,
+  symlink,
+} from "node:fs/promises";
 import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
@@ -186,4 +198,97 @@ test("download returns the file bytes with attachment headers", async () => {
   expect(res.status).toBe(200);
   expect(res.headers.get("content-disposition")).toContain("top.txt");
   expect(await res.text()).toBe("top");
+});
+
+// The framework answers HEAD by running the GET route and dropping the body
+// unread, so a stream made for it would keep the file open and its transfer
+// slot taken until the idle timer ends it.
+const download = (method: "GET" | "HEAD", path: string) =>
+  app.fetch(
+    new Request(
+      `http://deckterm.test/api/files/download?path=${encodeURIComponent(path)}`,
+      { method },
+    ),
+  );
+
+async function openFilesInRoot(): Promise<string[]> {
+  const targets = await Promise.all(
+    (await readdir("/proc/self/fd")).map((fd) =>
+      readlink(`/proc/self/fd/${fd}`).catch(() => ""),
+    ),
+  );
+  return targets.filter((target) => target.startsWith(`${root}/`));
+}
+
+test("two HEAD requests for a download leave no file open and no transfer slot taken", async () => {
+  const path = join(root, "head-slot.txt");
+  await writeFile(path, "slot");
+  expect((await download("HEAD", path)).status).toBe(200);
+  expect((await download("HEAD", path)).status).toBe(200);
+  const res = await download("GET", path);
+  expect(res.status).toBe(200);
+  expect(await res.text()).toBe("slot");
+  expect(await openFilesInRoot()).toEqual([]);
+});
+
+test("a GET download read to its end gives its transfer slot back", async () => {
+  const path = join(root, "get-slot.txt");
+  await writeFile(path, "slot");
+  // One more than the two a person may have at once.
+  for (let i = 0; i < 3; i++) {
+    const res = await download("GET", path);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("slot");
+  }
+});
+
+test("a HEAD request for a download answers the GET's status and headers, without a body", async () => {
+  const path = join(root, "it's (one) č.bin");
+  await writeFile(path, Buffer.alloc(100_000, 7));
+  const head = await download("HEAD", path);
+  const full = await download("GET", path);
+  expect((await full.arrayBuffer()).byteLength).toBe(100_000);
+  expect(head.status).toBe(full.status);
+  expect(Object.fromEntries(head.headers)).toEqual(Object.fromEntries(full.headers));
+  expect(head.headers.get("content-length")).toBe("100000");
+  expect(await head.text()).toBe("");
+});
+
+test("a HEAD request for a download is refused as the GET is", async () => {
+  const unreadable = join(root, "unreadable.txt");
+  await writeFile(unreadable, "x");
+  await chmod(unreadable, 0);
+  const linkOut = join(root, "link-out.txt");
+  await symlink(join(outside, "secret.txt"), linkOut);
+  for (const [path, status] of [
+    [join(outside, "secret.txt"), 403],
+    [linkOut, 403],
+    [join(root, "missing.txt"), 403],
+    [join(root, ".deckterm-trash", "item"), 403],
+    [join(root, "sub"), 400],
+    [root, 400],
+    [unreadable, 400],
+    ["", 400],
+  ] as const) {
+    expect([path, (await download("GET", path)).status]).toEqual([path, status]);
+    expect([path, (await download("HEAD", path)).status]).toEqual([path, status]);
+  }
+});
+
+test("a named pipe is refused at once, by HEAD and by GET", async () => {
+  const pipe = join(root, "pipe");
+  expect(await Bun.spawn(["mkfifo", pipe]).exited).toBe(0);
+  try {
+    for (const method of ["HEAD", "GET"] as const) {
+      const status = await Promise.race([
+        Promise.resolve(download(method, pipe)).then((res) => res.status),
+        Bun.sleep(2000).then(() => "still waiting"),
+      ]);
+      expect([method, status]).toEqual([method, 400]);
+    }
+  } finally {
+    // Lets an open that waits for a writer go on.
+    await (await open(pipe, constants.O_RDWR | constants.O_NONBLOCK)).close();
+    await rm(pipe);
+  }
 });

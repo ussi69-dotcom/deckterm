@@ -1,0 +1,410 @@
+// The Monitor's detail of a run and of a card: a panel in place of the shown tab's content,
+// with the button "Back", a head and the sections in their order. What it says comes from
+// web/host-monitor-detail.js; which detail is open, and what is asked for it, is in the core.
+// Here is also what the lists of the tabs need to lead to a detail and to get the keyboard
+// back from it: every such row or button has its key in data-opens.
+// A part of web/host-monitor-view.js, which joins it with the others.
+
+// Wrapped so its helpers never leak into (or clash with) the other classic
+// <script> globals; the public surface is the exported function below.
+(function () {
+  const CANNOT_ASK_TEXT =
+    "The runs of the chosen range do not tell which run has this address, and this page cannot ask the server for one run alone.";
+
+  // The columns of each table: the part of a row and its header.
+  const RUN_COLUMNS = [
+    ["who", "Run"],
+    ["model", "Model"],
+    ["started", "Started"],
+    ["ended", "Ended"],
+    ["duration", "Duration"],
+  ];
+  const HOLDER_COLUMNS = [
+    ["who", "Holder"],
+    ["model", "Model"],
+    ["memory", "Memory on this card"],
+    ["running", "Running"],
+  ];
+  // The sections that can have rows, all of a card's detail.
+  const TABLES = new Map([
+    ["holders", HOLDER_COLUMNS],
+    ["release", RUN_COLUMNS],
+    ["runs", RUN_COLUMNS],
+  ]);
+
+  function detailPart(view, kit) {
+    const {
+      now, doc, data, details, references, NO_FIGURES, element, button, icon, cardName, arrange, write,
+      buildTable, buildRow,
+    } = kit;
+    const { findRun, runDetail, cardDetail } = details;
+
+    // ------------------------------------------------------------ the ways in
+
+    // The reference that leads to the run with this key in the lists; null when the
+    // server sent none.
+    function refOf(key) {
+      const { runs = [], recorded } = view.runs ?? {};
+      const run = runs.find((each) => data.runKey(each) === key) ?? (recorded ?? []).find(({ id }) => id === key);
+      return findRun(view.runs, run?.ref).run === null ? null : run.ref;
+    }
+
+    // Can the newest answer for the runs know this holder? Only when it has been listed
+    // without a break since before that was asked for: one that came back keeps its id,
+    // and the run without an end that the answer has of it is the earlier one.
+    const runsKnow = (id) => view.listedSince.get(id) <= view.runsAskedAfter;
+
+    // The same for a holder of now: once the runs have one of it without an end.
+    function refOfHolder(id) {
+      if (!runsKnow(id)) return null;
+      const run = view.runsTold()?.runs.find((each) => each.id === id && data.known(each.endedAtS) === null);
+      return run ? refOf(data.runKey(run)) : null;
+    }
+
+    // Writes whom a row is about into its cell: as a button to the run's detail while ref
+    // is known, else as plain text. row: with its key, and with open, that button or null.
+    // place: the name of the list; made(el): what else a new button gets.
+    function writeWho(row, text, ref, { place, made = null }) {
+      row.ref = ref;
+      if ((ref !== null) !== (row.open !== null)) {
+        const focused = row.open !== null && doc.activeElement === row.open;
+        row.open = ref === null ? null : button("lead", "", () => view.openDetail({ kind: "run", ref: row.ref }, row.open));
+        if (row.open) {
+          row.open.dataset.opens = `${place} ${row.key}`;
+          made?.(row.open);
+        }
+        row.who.replaceChildren(...(row.open ? [row.open] : []));
+        // The button took the keyboard along; the row has it where it can.
+        if (focused && row.el.tabIndex >= 0) row.el.focus({ preventScroll: true });
+      }
+      write(row.open ?? row.who, text);
+    }
+
+    // The first element in el, itself included, that fits and is not hidden, or null.
+    function findShown(el, fits) {
+      if (el.hidden) return null;
+      if (fits(el)) return el;
+      for (const child of el.children) {
+        const found = findShown(child, fits);
+        if (found) return found;
+      }
+      return null;
+    }
+
+    const rowOf = (el) => el?.dataset?.opens ?? null;
+
+    // Gives the keyboard to the row with this key, which may be another element by now.
+    // Says whether it has it.
+    function focusRow(key) {
+      const row = key === null ? null : findShown(view.ui.view, (el) => rowOf(el) === key);
+      row?.focus({ preventScroll: true });
+      return row !== null && doc.activeElement === row;
+    }
+
+    // -------------------------------------------------------------- the panel
+
+    function buildDetail() {
+      const el = element("section", "detail");
+      el.hidden = true;
+      const back = button("detail-back", "", () => view.goBack());
+      back.append(icon("chevron-left", "‹"), element("span", "detail-back-text", "Back"));
+      const sign = element("span", "mark");
+      sign.setAttribute("aria-hidden", "true");
+      const title = element("h3", "detail-title");
+      title.id = "host-monitor-detail-title";
+      // It takes the keyboard when a detail opens.
+      title.tabIndex = -1;
+      el.setAttribute("aria-labelledby", title.id);
+      const name = element("span", "detail-name");
+      const head = element("div", "detail-head");
+      head.append(back, sign, title, name);
+      const lines = element("div", "detail-lines");
+      const facts = element("dl", "detail-facts");
+      const message = element("p", "detail-message");
+      const sections = element("div", "detail-sections");
+      el.append(head, lines, facts, message, sections);
+      view.ui.detail = {
+        el, sign, title, name, message,
+        lines, shownLines: new Map(),
+        facts, shownFacts: new Map(),
+        // The buttons to a run's cards, which stand in place of the fact's text.
+        cards: element("span", "detail-cards"), shownCards: new Map(),
+        sections, shownSections: new Map(),
+        // The charts of the section "time", by their request and their name.
+        shownCharts: new Map(),
+      };
+      return el;
+    }
+
+    // Before another detail is drawn: nothing of the one before stays.
+    function resetDetail() {
+      const { lines, shownLines, facts, shownFacts, cards, shownCards, sections, shownSections } = view.ui.detail;
+      for (const shown of [shownLines, shownFacts, shownCards, shownSections]) shown.clear();
+      for (const el of [lines, facts, cards, sections]) el.replaceChildren();
+    }
+
+    const focusDetail = () => view.ui.detail.title.focus({ preventScroll: true });
+
+    // Without its sections it has only a word on why they are not there.
+    const detailIsWhole = () => view.ui.detail.shownSections.size > 0;
+
+    // Once the detail's run is here, or here again: what had to wait for it, once. Who has
+    // scrolled or moved the keyboard meanwhile stays there.
+    function restoreDetail() {
+      if (view.unrestored === null || !detailIsWhole()) return;
+      const { scrollTop, row } = view.unrestored;
+      view.unrestored = null;
+      if (view.ui.view.scrollTop === 0) view.ui.view.scrollTop = scrollTop;
+      if (doc.activeElement === view.ui.detail.title) focusRow(row);
+    }
+
+    // Items without a key of their own, by their places.
+    const inOrder = (parent, shown, items, build) => arrange(parent, shown, [...items.keys()], build);
+
+    function drawTexts(parent, shown, texts, name) {
+      const rows = inOrder(parent, shown, texts, () => ({ el: element("p", name) }));
+      texts.forEach((text, place) => write(rows[place].el, text));
+      parent.hidden = texts.length === 0;
+    }
+
+    function buildFact() {
+      const el = element("div", "detail-fact");
+      const value = element("dd", "detail-value");
+      const fact = { el, value, label: element("dt", "detail-label"), text: element("span", "detail-text"), more: element("span", "detail-more") };
+      value.append(fact.text, fact.more);
+      el.append(fact.label, value);
+      return fact;
+    }
+
+    function drawFacts(parent, shown, facts) {
+      const rows = inOrder(parent, shown, facts, buildFact);
+      facts.forEach(({ id, label, text, detail }, place) => {
+        const row = rows[place];
+        row.el.dataset.fact = id;
+        write(row.label, label);
+        write(row.text, text);
+        write(row.more, detail);
+        row.more.hidden = detail === "";
+      });
+      parent.hidden = facts.length === 0;
+      return rows;
+    }
+
+    function buildCardLink(card) {
+      const el = button("detail-card", "", () => view.openDetail({ kind: "card", index: card.index }, el));
+      el.dataset.opens = `head card ${card.index}`;
+      el.append(cardName("detail-card-name", card));
+      return { el };
+    }
+
+    function drawHead({ title, name, mark, token, lines, facts, cards }) {
+      const ui = view.ui.detail;
+      write(ui.title, title);
+      write(ui.name, name);
+      ui.name.hidden = name === "";
+      write(ui.sign, mark);
+      ui.sign.hidden = mark === "";
+      ui.sign.style.color = token ? `var(${token})` : "";
+      drawTexts(ui.lines, ui.shownLines, lines.filter(Boolean), "detail-line");
+      const rows = drawFacts(ui.facts, ui.shownFacts, facts);
+      const place = facts.findIndex(({ id }) => id === "cards");
+      if (place === -1) return;
+      rows[place].text.hidden = cards.length > 0;
+      if (!rows[place].value.contains(ui.cards)) rows[place].value.append(ui.cards);
+      const named = new Map(cards.map((card) => [card.index, card]));
+      arrange(ui.cards, ui.shownCards, [...named.keys()], (index) => buildCardLink(named.get(index)));
+      ui.cards.hidden = cards.length === 0;
+    }
+
+    function buildSectionOf(id) {
+      const el = element("section", "detail-section");
+      el.dataset.section = id;
+      const heading = element("h4", "detail-heading");
+      heading.id = `host-monitor-detail-${id}`;
+      el.setAttribute("aria-labelledby", heading.id);
+      const section = {
+        el, heading, tab: null,
+        empty: element("p", "detail-empty"),
+        parts: element("div", "detail-parts"), shownParts: new Map(),
+        link: button("detail-link", "", () => view.showTab(section.tab)),
+        table: null, charts: null,
+      };
+      el.append(heading, section.empty);
+      if (TABLES.has(id)) {
+        const { table, list } = buildTable("detail-rows", "detail-column", "", TABLES.get(id));
+        table.dataset.rows = id === "holders" ? "holders" : "runs";
+        Object.assign(section, { table, list, rows: new Map() });
+        el.append(table);
+      }
+      el.append(section.parts);
+      if (id === "time") {
+        section.charts = element("div", "detail-charts");
+        el.append(section.charts);
+      }
+      el.append(section.link);
+      return section;
+    }
+
+    function drawRows({ table, list, rows: shown }, { id, heading, rows: told }) {
+      const columns = TABLES.get(id);
+      table.setAttribute("aria-label", heading);
+      table.hidden = told.length === 0;
+      const rows = arrange(list, shown, told.map(({ key }) => key), (key) =>
+        Object.assign(buildRow("detail-row", "detail-cell", columns, { focusable: false }), { key, open: null }),
+      );
+      told.forEach((row, place) => {
+        for (const [part] of columns) if (part !== "who") write(rows[place][part], row[part]);
+        writeWho(rows[place], row.who, row.ref, { place: id });
+      });
+    }
+
+    function buildPartOf() {
+      const el = element("div", "detail-part");
+      const part = {
+        el,
+        heading: element("h5", "detail-part-heading"),
+        facts: element("dl", "detail-facts"), shownFacts: new Map(),
+        notes: element("div", "detail-notes"), shownNotes: new Map(),
+      };
+      el.append(part.heading, part.facts, part.notes);
+      return part;
+    }
+
+    function drawSection(section, told) {
+      write(section.heading, told.heading);
+      write(section.empty, told.empty);
+      section.empty.hidden = told.empty === "";
+      if (section.table) drawRows(section, told);
+      const parts = inOrder(section.parts, section.shownParts, told.parts, buildPartOf);
+      told.parts.forEach(({ heading, facts, notes }, place) => {
+        const part = parts[place];
+        write(part.heading, heading);
+        part.heading.hidden = heading === "";
+        drawFacts(part.facts, part.shownFacts, facts);
+        drawTexts(part.notes, part.shownNotes, notes, "detail-note");
+      });
+      section.parts.hidden = told.parts.length === 0;
+      if (section.charts) {
+        const charts = told.charts ?? [];
+        view.drawDetailCharts(section.charts, charts);
+        // They take the whole width; a sentence alone does not.
+        section.el.dataset.charts = String(charts.length > 0);
+      }
+      section.tab = told.link?.tab ?? null;
+      section.link.hidden = section.tab === null || !view.offered().includes(section.tab);
+      write(section.link, told.link?.text ?? "");
+    }
+
+    // ---------------------------------------------------------- what it shows
+
+    const PLAIN = { name: "", mark: "", token: "", lines: [], facts: [], cards: [], message: "", sections: [] };
+
+    // The newest answer for the runs, as both details take it.
+    function runsAndRange() {
+      const runs = view.runsTold();
+      return { runs, range: runs && view.runRange(runs) };
+    }
+
+    // What was answered for the figures over time; null: this page cannot ask for them.
+    const historyTold = () => (view.noSpans ? null : view.spans);
+
+    // Before the first summary: that it is on its way, or that the server does not answer.
+    const waitingText = () => data.stateLine(null, { missedPolls: view.missed }).text;
+
+    function tellRun() {
+      if (view.summary === null) return { ...PLAIN, title: "Run", message: waitingText() };
+      const told = runDetail(view.detail.ref, {
+        ...runsAndRange(),
+        one: view.one,
+        oneRange: view.one && view.oneRange(),
+        failed: view.oneFailed || (view.noOne && view.runsFailedRangeS === view.rangeS),
+        figure: view.compareFigure,
+        references,
+        summary: view.summary,
+        history: historyTold(),
+        spansIgnored: view.spansIgnored,
+      });
+      if (told.state !== "shown") {
+        const cannotAsk = told.state === "loading" && view.noOne && !view.runsComing();
+        return { ...PLAIN, title: "Run", message: cannotAsk ? CANNOT_ASK_TEXT : told.text };
+      }
+      // Asked for by its record's reference: the address gets the run's own.
+      if (told.ref !== view.detail.ref) view.renameDetail(told.ref);
+      const { line, why, id } = told.case;
+      return {
+        ...PLAIN,
+        title: told.head.title,
+        // Why no record is known stands in the section about its validity.
+        lines: [line, id === "recorded" ? why : "", told.note],
+        facts: told.head.facts,
+        cards: told.head.cards,
+        sections: told.sections,
+      };
+    }
+
+    // A card that was seen before and is not in the reading, in the words of its tile.
+    function lostCard(index) {
+      const reported = (view.summary.gpus ?? []).some((gpu) => gpu.index === index);
+      if (reported || !view.seen.has(index)) return null;
+      const line = data.stateLine(view.summary, { missedPolls: view.missed, nowMs: now() });
+      return { gpu: { ...view.seen.get(index).gpu, ...NO_FIGURES }, note: view.tileNote({ index, live: false }, false, line) };
+    }
+
+    function tellCard() {
+      const { index } = view.detail;
+      const { summary, missed: missedPolls } = view;
+      if (summary === null) {
+        const { label, mark, token } = data.namedCard(index);
+        return { ...PLAIN, title: label, mark, token, message: waitingText() };
+      }
+      const events = view.noEvents ? null : view.events;
+      const { head, sections } = cardDetail(index, {
+        summary, missedPolls, ...runsAndRange(), told: runsKnow, events, lost: lostCard(index),
+        lastHeld: view.lastHeld.get(index) ?? null, history: historyTold(), spansIgnored: view.spansIgnored,
+      });
+      const { title, name, mark, token } = head;
+      return { ...PLAIN, title, name, mark, token, lines: [head.text, head.note], sections };
+    }
+
+    function drawDetail() {
+      if (view.detail === null) return;
+      const { el, message, sections, shownSections } = view.ui.detail;
+      const held = doc.activeElement;
+      const focused = el.contains(held);
+      const before = detailIsWhole() ? { scrollTop: view.ui.view.scrollTop, row: focused ? rowOf(held) : null } : null;
+      const told = view.detail.kind === "run" ? tellRun() : tellCard();
+      el.dataset.kind = view.detail.kind;
+      drawHead(told);
+      write(message, told.message);
+      message.hidden = told.message === "";
+      const time = told.sections.find(({ id }) => id === "time");
+      // Before their section goes, or they would go on without a place.
+      if (!time?.charts) view.endDetailCharts();
+      const shown = arrange(sections, shownSections, told.sections.map(({ id }) => id), buildSectionOf);
+      told.sections.forEach((section, place) => drawSection(shown[place], section));
+      if (focused) {
+        // What only changed its place gets the keyboard back; when it is gone, the heading.
+        if (findShown(el, (each) => each === held) === null) focusDetail();
+        else if (doc.activeElement !== held) held.focus({ preventScroll: true });
+      }
+      if (before !== null && !detailIsWhole()) {
+        // Its run left the runs' answer and is asked for by itself now.
+        view.unrestored ??= before;
+        view.ui.view.scrollTop = 0;
+      }
+      restoreDetail();
+      // Drawn with every summary, this is also the clock of what is asked for again.
+      view.askSpans(time?.asks ?? []);
+    }
+
+    return { refOf, refOfHolder, runsKnow, writeWho, rowOf, focusRow, buildDetail, resetDetail, focusDetail, detailIsWhole, drawDetail };
+  }
+
+  if (typeof window !== "undefined") {
+    window.HostMonitorViewParts = { ...window.HostMonitorViewParts, detail: detailPart };
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = detailPart;
+  }
+})();

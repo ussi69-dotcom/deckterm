@@ -1,12 +1,13 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, mock, spyOn, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
   createOsMapping,
   getBrokeredSessionBinding,
+  getEndedSessionCreationTime,
   initializeFoundationState,
   migrateFoundationDb,
   recordBrokeredSessionBinding,
@@ -54,6 +55,9 @@ let listAnswer: (sessionName: string) => string | null = (name) =>
 let onNewSession: () => void = () => {};
 // What new-session answers; null = success.
 let newSessionAnswer: { code: number; stdout: string; stderr: string } | null = null;
+// Whether the person's tmux server scope is found inactive when asked; no test
+// but the one that sets it may ask.
+let scopeFoundInactive = false;
 mock.module("./services/broker-client", () => ({
   ...realBrokerClient,
   // The handshake does not run in tests; the brokered backend is told the
@@ -94,7 +98,10 @@ mock.module("./services/broker-client", () => ({
   brokerCheckDetailed: () => {
     throw new Error("brokerCheckDetailed must not run in this test");
   },
-  brokerVerifyServer: () => {
+  brokerVerifyServer: async () => {
+    if (scopeFoundInactive) {
+      return { scopeActive: false, serverProven: null, listenerPid: null } as any;
+    }
     throw new Error("brokerVerifyServer must not run in this test");
   },
 }));
@@ -105,9 +112,25 @@ const realEligibility = await import("./services/os-mapping-eligibility");
 const realGatherFacts = realEligibility.gatherOsAccountFacts;
 const realResolvePolicy = realEligibility.resolveEligibilityPolicy;
 const standInAccounts = new Map<string, { uid: number; gid: number }>();
+// True: the real probe runs with a stand-in `getent` that exits 3.
+let lookupsFail = false;
+function withFailingGetent<T>(lookup: () => T): T {
+  const dir = mkdtempSync(join(tmpdir(), "dk-lookup-"));
+  const before = process.env.PATH;
+  try {
+    writeFileSync(join(dir, "getent"), "#!/bin/sh\nexit 3\n");
+    chmodSync(join(dir, "getent"), 0o755);
+    process.env.PATH = `${dir}:${before}`;
+    return lookup();
+  } finally {
+    process.env.PATH = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 mock.module("./services/os-mapping-eligibility", () => ({
   ...realEligibility,
   gatherOsAccountFacts: (username: string, protectedPaths: string[]) => {
+    if (lookupsFail) return withFailingGetent(() => realGatherFacts(username, protectedPaths));
     const account = standInAccounts.get(username);
     if (!account) return realGatherFacts(username, protectedPaths);
     const policy = realResolvePolicy(process.env);
@@ -563,6 +586,47 @@ test("a create refused by the post-registration mapping re-check writes no bindi
   }
 });
 
+test("a create whose post-registration re-check could not check the account ends only that terminal", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  mapOwner("dk-bind-e", 63005);
+  const mapping = () =>
+    db.query("SELECT * FROM user_os_mappings WHERE user_id = ?").get(ownerId);
+  const statusOf = (id: string) =>
+    (db.query("SELECT status FROM terminal_sessions WHERE id = ?").get(id) as { status: string })
+      .status;
+  const first = await createTerminal();
+  expect(first.status).toBe(200);
+  const running = (await first.json()).id as string;
+  const before = mapping();
+  const bindingsBefore = bindingRows().length;
+  execCalls.length = 0;
+  killCalls.length = 0;
+  onNewSession = () => {
+    lookupsFail = true;
+  };
+  scopeFoundInactive = true;
+  try {
+    const res = await createTerminal();
+    expect(res.status).toBe(503);
+    expect((await res.json()).reason).toBe("os_account_unchecked");
+  } finally {
+    onNewSession = () => {};
+    lookupsFail = false;
+    scopeFoundInactive = false;
+  }
+  // Only the refused terminal's own tmux session is killed; its row is ended
+  // because the session is proven gone. The person's scope is not stopped.
+  const killed = execCalls.filter((call) => call.profileArgs[0] === "kill-session");
+  expect(killed).toHaveLength(1);
+  const refusedId = killed[0].session.slice(sessionName("").length);
+  expect(refusedId).not.toBe(running);
+  expect(statusOf(refusedId)).toBe("ended");
+  expect(killCalls).toEqual([]);
+  expect(statusOf(running)).toBe("active");
+  expect(mapping()).toEqual(before);
+  expect(bindingRows().length).toBe(bindingsBefore);
+});
+
 test("isolation off: a create makes no broker call and writes no binding", async () => {
   delete process.env.DECKTERM_OS_ISOLATION;
   mapOwner("dk-bind-c", 63003);
@@ -713,6 +777,12 @@ test("retention removes a binding together with its ended row, and nothing else"
   expect(getBrokeredSessionBinding(db, "term_ret_old")).toBeNull();
   expect(getBrokeredSessionBinding(db, "term_ret_fresh")).toBeNull();
   expect(getBrokeredSessionBinding(db, "term_ret_active")?.terminalId).toBe("term_ret_active");
+  // Its recorded creation time can be read on purpose, for an ended row only.
+  expect(getEndedSessionCreationTime(db, "term_ret_old")).toBe(
+    (bindingRows("term_ret_old")[0] as { tmux_session_created: number }).tmux_session_created,
+  );
+  expect(getEndedSessionCreationTime(db, "term_ret_active")).toBeNull();
+  expect(getEndedSessionCreationTime(db, "term_ret_nobody")).toBeNull();
 
   await runRetentionPrune(db, { now, endedSessionTtlDays: 30 });
 

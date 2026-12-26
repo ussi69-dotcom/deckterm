@@ -268,6 +268,9 @@ fi
 if [[ -e "$releases_dir/$version" || -L "$releases_dir/$version" ]]; then
   refuse "release $version is already installed on this server ($releases_dir/$version), though it is not the running one; upgrade.sh only installs a release this server does not have, and downgrades go through rollback.sh" "to switch back to it, run: bash $current_link/scripts/rollback.sh $version"
 fi
+# Only two published versions are ordered. A release installed from a checkout
+# (a version and a commit) is neither older nor newer than another, so this
+# check refuses nothing on a server that runs one.
 if record_command older "$version" "$active_release" >/dev/null 2>&1; then
   refuse "release $version is older than the running release $active_release; upgrade.sh only moves forward, downgrades go through rollback.sh" "to go back to a release this server still has, run: bash $current_link/scripts/rollback.sh <release> (without a release it goes back to the previous one)."
 fi

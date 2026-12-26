@@ -519,6 +519,108 @@ test("onboarding apply API for cloudflare-tunnel profile leaves CF_ACCESS_REQUIR
   expect(content).not.toContain("CF_ACCESS_REQUIRED=1");
 });
 
+// Tunnel mode where the server also verifies Cloudflare's signed token itself.
+const TUNNEL_TOKEN_CHECK_ON = [
+  "PORT=4174",
+  "HOST=0.0.0.0",
+  "TMUX_BACKEND=0",
+  "DECKTERM_PUBLISH_MODE=cloudflare-tunnel",
+  "CF_ACCESS_REQUIRED=1",
+  "CF_ACCESS_TEAM_NAME=example-team",
+  "CF_ACCESS_AUD=example-audience",
+  "TRUSTED_ORIGINS=https://deckterm.example.com",
+  "",
+].join("\n");
+
+test("onboarding apply API for cloudflare-tunnel profile keeps the server's token check on and still writes the other safe settings", async () => {
+  clearInheritedDoctorEnv();
+  const { dir, envFile } = await applyFixture(".deckterm-tunnel-token-apply-", TUNNEL_TOKEN_CHECK_ON);
+  process.env.DECKTERM_DOCTOR_SCRIPT = join(dir, "doctor.sh");
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("http://deckterm.test/api/onboarding/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      // The key itself is no input of Apply: naming it in the request changes nothing.
+      body: JSON.stringify({ profile: "cloudflare-tunnel", cfAccessRequired: "0", CF_ACCESS_REQUIRED: "0" }),
+    }),
+  );
+  expect(res.status).toBe(200);
+  const lines = (await readFile(envFile, "utf8")).split("\n");
+  expect(lines).toContain("CF_ACCESS_REQUIRED=1");
+  expect(lines).toContain("CF_ACCESS_TEAM_NAME=example-team");
+  expect(lines).toContain("CF_ACCESS_AUD=example-audience");
+  expect(lines).toContain("HOST=127.0.0.1");
+  expect(lines).toContain("TMUX_BACKEND=1");
+  expect(lines).toContain("DECKTERM_PUBLISH_MODE=cloudflare-tunnel");
+  const { applied } = await res.json();
+  expect(applied).toEqual(expect.arrayContaining(["PORT", "HOST", "DECKTERM_PUBLISH_MODE", "TMUX_BACKEND"]));
+  expect(applied).not.toContain("CF_ACCESS_REQUIRED");
+});
+
+test("onboarding doctor API does not propose to switch the token check off on a cloudflare-tunnel server that has it on", async () => {
+  clearInheritedDoctorEnv();
+  const { dir, envFile } = await applyFixture(".deckterm-tunnel-token-doctor-", TUNNEL_TOKEN_CHECK_ON);
+  process.env.DECKTERM_DOCTOR_SCRIPT = join(dir, "doctor.sh");
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  const { createWebApp } = await import("./server");
+  // With the profile named, and with none (the running profile is used).
+  for (const query of ["?profile=cloudflare-tunnel", ""]) {
+    const res = await createWebApp().fetch(
+      new Request(`http://deckterm.test/api/onboarding/doctor${query}`),
+    );
+    expect(res.status).toBe(200);
+    const { wizard } = await res.json();
+    expect(wizard.profile).toBe("cloudflare-tunnel");
+    const proposed = wizard.remediations.flatMap((r: { env?: Record<string, string> }) => Object.keys(r.env ?? {}));
+    expect(proposed).toContain("HOST");
+    expect(proposed).not.toContain("CF_ACCESS_REQUIRED");
+    // The settings to copy by hand say the same.
+    expect(wizard.snippets.env).toContain("CF_ACCESS_REQUIRED=1");
+    expect(wizard.snippets.env).not.toContain("CF_ACCESS_REQUIRED=0");
+  }
+});
+
+test("the settings to copy by hand never switch off a token check that is on, and show no example team name or audience for one that is set", async () => {
+  clearInheritedDoctorEnv();
+  const { dir, envFile } = await applyFixture(".deckterm-snippet-kept-", "");
+  process.env.DECKTERM_DOCTOR_SCRIPT = join(dir, "doctor.sh");
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  const { createWebApp } = await import("./server");
+  const app = createWebApp();
+  const accessLines = async (content: string, profile: string) => {
+    await writeFile(envFile, content);
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/onboarding/doctor?profile=${profile}`),
+    );
+    const { wizard } = await res.json();
+    return wizard.snippets.env.split("\n").filter((line: string) => line.includes("CF_ACCESS_"));
+  };
+  const kept = [
+    "CF_ACCESS_REQUIRED=1",
+    "# CF_ACCESS_TEAM_NAME: already set on this server; keep its value",
+    "# CF_ACCESS_AUD: already set on this server; keep its value",
+  ];
+  const strictOn = TUNNEL_TOKEN_CHECK_ON.replace("cloudflare-tunnel", "cloudflare-access");
+  for (const [content, profile] of [
+    [TUNNEL_TOKEN_CHECK_ON, "cloudflare-tunnel"],
+    [TUNNEL_TOKEN_CHECK_ON, "cloudflare-access"],
+    [strictOn, "cloudflare-access"],
+    [strictOn, "cloudflare-tunnel"],
+    [strictOn, "nginx"],
+    [strictOn, "direct"],
+  ]) {
+    expect({ profile, lines: await accessLines(content, profile) }).toEqual({ profile, lines: kept });
+  }
+  // Only what is missing is shown as an example value.
+  expect(
+    await accessLines(strictOn.replace("CF_ACCESS_AUD=example-audience\n", ""), "cloudflare-access"),
+  ).toEqual([kept[0], kept[1], "CF_ACCESS_AUD=your-cloudflare-access-application-aud"]);
+  // Company sign-in replaces the token check: a server uses exactly one of them.
+  expect(await accessLines(strictOn, "nginx-oidc")).toEqual(["CF_ACCESS_REQUIRED=0"]);
+});
+
 test("legacy DECKTERM_PUBLISH_MODE=cloudflare keeps strict Access semantics for backward compatibility", async () => {
   clearInheritedDoctorEnv();
   const dir = await createTempDir(".deckterm-onboarding-legacy-cloudflare-");
@@ -1300,6 +1402,233 @@ test("rank by what is enforced: nginx with Access switched on counts as DeckTerm
   expect(await readFile(named.envFile, "utf8")).toContain("DECKTERM_PUBLISH_MODE=cloudflare-tunnel");
 });
 
+// The token check (CF_ACCESS_REQUIRED=1 with a team name and an audience) has
+// a rule of its own beside the rank: the rank of tunnel mode is the same with
+// it on and off, so the rank alone does not see it go.
+
+const TOKEN_CHECK = { CF_ACCESS_REQUIRED: "1", CF_ACCESS_TEAM_NAME: "example-team", CF_ACCESS_AUD: "example-audience" };
+const tokenCheckLost = (subject: string, side: string) =>
+  `Not applied: after ${subject} DeckTerm's own check of Cloudflare's signed token (CF_ACCESS_REQUIRED=1 with CF_ACCESS_TEAM_NAME and CF_ACCESS_AUD) would be switched off, while ${side}; DeckTerm does not lower its own sign-in check from the page, so if you want that, change CF_ACCESS_REQUIRED in the settings file on the server and restart DeckTerm.`;
+
+test("an Apply that would leave a tunnel server without its token check, or without the team name or audience the check needs, is refused and writes nothing", async () => {
+  clearInheritedDoctorEnv();
+  const refusalOf = async (attempt: Promise<unknown>) => {
+    const err: any = await attempt.then(() => null, (caught) => caught);
+    return { reason: err?.reason, message: err?.message };
+  };
+
+  // HOST and TMUX_BACKEND differ from what Apply writes, so a partial write would show.
+  const on = await applyFixture(".deckterm-token-off-inputs-", TUNNEL_TOKEN_CHECK_ON);
+  for (const inputs of [
+    { cfAccessTeamName: "   " },
+    { cfAccessAud: "   " },
+    // The server splits the audience at commas: this one names none.
+    { cfAccessAud: " , " },
+  ]) {
+    expect(await refusalOf(on.apply("cloudflare-access", inputs))).toEqual({
+      reason: "sign_in_check_lowered",
+      message: tokenCheckLost(
+        'the profile "Cloudflare Tunnel + Access JWT (strict)"',
+        "this server's settings file asks for it",
+      ),
+    });
+    expect(await readFile(on.envFile, "utf8")).toBe(TUNNEL_TOKEN_CHECK_ON);
+  }
+
+  // The running server checks the token; its settings file says 0.
+  const fileOff = TUNNEL_TOKEN_CHECK_ON.replace("CF_ACCESS_REQUIRED=1", "CF_ACCESS_REQUIRED=0");
+  const running = await applyFixture(".deckterm-token-off-running-", fileOff);
+  expect(
+    await refusalOf(running.apply("cloudflare-tunnel", {}, { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel", ...TOKEN_CHECK })),
+  ).toEqual({
+    reason: "sign_in_check_lowered",
+    message: tokenCheckLost('the profile "Cloudflare Tunnel (edge access only)"', "this server makes it now"),
+  });
+  expect(await readFile(running.envFile, "utf8")).toBe(fileOff);
+});
+
+test("POST /api/onboarding/apply answers an attempt to remove the audience of the token check with 409, the reason and the sentence, before anything is written", async () => {
+  clearInheritedDoctorEnv();
+  const { dir, envFile } = await applyFixture(".deckterm-token-off-route-", TUNNEL_TOKEN_CHECK_ON);
+  process.env.DECKTERM_DOCTOR_SCRIPT = join(dir, "doctor.sh");
+  process.env.DECKTERM_DOCTOR_ENV = envFile;
+  const { createWebApp } = await import("./server");
+  const res = await createWebApp().fetch(
+    new Request("http://deckterm.test/api/onboarding/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile: "cloudflare-access", cfAccessAud: "," }),
+    }),
+  );
+  expect(res.status).toBe(409);
+  expect(await res.json()).toEqual({
+    reason: "sign_in_check_lowered",
+    error: tokenCheckLost(
+      'the profile "Cloudflare Tunnel + Access JWT (strict)"',
+      "this server's settings file asks for it",
+    ),
+  });
+  expect(await readFile(envFile, "utf8")).toBe(TUNNEL_TOKEN_CHECK_ON);
+});
+
+test("in every publish mode a write that switches the token check off, or takes away a value it needs, is refused", async () => {
+  const { settingsWriteRefusal } = await import("./onboarding-doctor");
+  const outcomes: Record<string, string> = {};
+  const expected: Record<string, string> = {};
+  for (const mode of ["cloudflare-tunnel", "cloudflare-access", "cloudflare", "nginx", "direct", "local"]) {
+    const settings = {
+      PORT: "4174",
+      HOST: "127.0.0.1",
+      DECKTERM_PUBLISH_MODE: mode,
+      TRUSTED_ORIGINS: "https://deckterm.example.com",
+      ...TOKEN_CHECK,
+    };
+    const updates: Array<Record<string, string>> = [
+      { CF_ACCESS_REQUIRED: "0" },
+      { CF_ACCESS_REQUIRED: "" },
+      { CF_ACCESS_REQUIRED: "true" },
+      { CF_ACCESS_TEAM_NAME: "" },
+      { CF_ACCESS_AUD: "" },
+      { CF_ACCESS_AUD: "," },
+    ];
+    for (const update of updates) {
+      const name = `${mode} ${JSON.stringify(update)}`;
+      const refusal = settingsWriteRefusal({
+        env: settings,
+        settings,
+        updates: update,
+        subject: { name: "the write", effect: "checks sign-ins" },
+      });
+      const saysSo = refusal?.message.includes("DeckTerm does not lower its own sign-in check from the page");
+      outcomes[name] = refusal ? `${refusal.reason}, sentence: ${saysSo}` : "allowed";
+      expected[name] = "sign_in_check_lowered, sentence: true";
+    }
+  }
+  expect(outcomes).toEqual(expected);
+});
+
+// While the running server verifies the token, the page may not point that
+// check at another team or another application either.
+
+const tokenCheckMoved = (subject: string) =>
+  `Not applied: ${subject} would change the team name or the audience (CF_ACCESS_TEAM_NAME, CF_ACCESS_AUD) of the check of Cloudflare's signed token that this server makes now; DeckTerm does not change them from the page while that check runs, so if you want that, change them in the settings file on the server and restart DeckTerm.`;
+
+test("a write that names another team or other audiences is refused while the running server checks the token, and allowed while only the settings file asks for the check", async () => {
+  const { settingsWriteRefusal } = await import("./onboarding-doctor");
+  const outcomes: Record<string, string> = {};
+  const expected: Record<string, string> = {};
+  const moved = `sign_in_check_lowered: ${tokenCheckMoved("the write")}`;
+  for (const mode of ["cloudflare-tunnel", "cloudflare-access"]) {
+    const settings = {
+      PORT: "4174",
+      HOST: "127.0.0.1",
+      DECKTERM_PUBLISH_MODE: mode,
+      TRUSTED_ORIGINS: "https://deckterm.example.com",
+      ...TOKEN_CHECK,
+      CF_ACCESS_AUD: "first-audience,second-audience",
+    };
+    const cases: Array<[string, Record<string, string>, string]> = [
+      ["another team", { CF_ACCESS_TEAM_NAME: "other-team" }, moved],
+      ["another audience", { CF_ACCESS_AUD: "other-audience" }, moved],
+      ["an added audience", { CF_ACCESS_AUD: "first-audience,second-audience,third-audience" }, moved],
+      ["an audience less", { CF_ACCESS_AUD: "first-audience" }, moved],
+      ["another order and spaces", { CF_ACCESS_AUD: " second-audience , first-audience ,", CF_ACCESS_TEAM_NAME: " example-team " }, "allowed"],
+      ["nothing changed", { CF_ACCESS_REQUIRED: "1", HOST: "127.0.0.1" }, "allowed"],
+    ];
+    const outcome = (env: Record<string, string>, updates: Record<string, string>) => {
+      const refusal = settingsWriteRefusal({ env, settings, updates, subject: { name: "the write", effect: "checks sign-ins" } });
+      return refusal ? `${refusal.reason}: ${refusal.message}` : "allowed";
+    };
+    for (const [name, updates, whileRunning] of cases) {
+      outcomes[`${mode}, running, ${name}`] = outcome(settings, updates);
+      expected[`${mode}, running, ${name}`] = whileRunning;
+      outcomes[`${mode}, file only, ${name}`] = outcome({ ...settings, CF_ACCESS_REQUIRED: "0" }, updates);
+      expected[`${mode}, file only, ${name}`] = "allowed";
+    }
+  }
+  expect(outcomes).toEqual(expected);
+});
+
+test("before the restart that starts the token check, the team name and the audience can still be entered and corrected through Setup", async () => {
+  clearInheritedDoctorEnv();
+  const { envFile, apply } = await applyFixture(
+    ".deckterm-token-first-",
+    fileOf("PORT=4174", "HOST=127.0.0.1", "DECKTERM_PUBLISH_MODE=cloudflare-tunnel", "CF_ACCESS_REQUIRED=0", ORIGIN),
+  );
+  // The running server is in tunnel mode without the check the whole time.
+  const env = { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel", CF_ACCESS_REQUIRED: "0" };
+  await apply("cloudflare-access", { cfAccessTeamName: "exmaple-team", cfAccessAud: "wrong-audience" }, env);
+  await apply("cloudflare-access", { cfAccessTeamName: "example-team", cfAccessAud: "example-audience" }, env);
+  const lines = (await readFile(envFile, "utf8")).split("\n");
+  expect(lines).toContain("CF_ACCESS_REQUIRED=1");
+  expect(lines).toContain("CF_ACCESS_TEAM_NAME=example-team");
+  expect(lines).toContain("CF_ACCESS_AUD=example-audience");
+});
+
+test("POST /api/onboarding/apply and /remediate answer another team name for a running token check with 409 and the sentence, before anything is written", async () => {
+  clearInheritedDoctorEnv();
+  const { createWebApp } = await import("./server");
+  const app = createWebApp();
+  const attempt = async (path: string, content: string, body: Record<string, string>) => {
+    const { dir, envFile } = await applyFixture(".deckterm-token-moved-route-", content);
+    process.env.DECKTERM_DOCTOR_SCRIPT = join(dir, "doctor.sh");
+    process.env.DECKTERM_DOCTOR_ENV = envFile;
+    // The running server's own settings: tunnel mode with the token check on.
+    Object.assign(process.env, TOKEN_CHECK, { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel" });
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/onboarding/${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Cf-Access-Authenticated-User-Email": "person@example.com" },
+        body: JSON.stringify(body),
+      }),
+    );
+    expect(await readFile(envFile, "utf8")).toBe(content);
+    return { status: res.status, body: await res.json() };
+  };
+  expect(
+    await attempt("apply", TUNNEL_TOKEN_CHECK_ON, { profile: "cloudflare-access", cfAccessTeamName: "other-team" }),
+  ).toEqual({
+    status: 409,
+    body: {
+      reason: "sign_in_check_lowered",
+      error: tokenCheckMoved('the profile "Cloudflare Tunnel + Access JWT (strict)"'),
+    },
+  });
+  // The fix is offered when the settings file says 0, here changed by hand.
+  expect(
+    await attempt("remediate", TUNNEL_TOKEN_CHECK_ON.replace("CF_ACCESS_REQUIRED=1", "CF_ACCESS_REQUIRED=0"), {
+      remediationId: "cloudflare-access",
+      profile: "cloudflare-access",
+      cfAccessTeamName: "other-team",
+      cfAccessAud: "example-audience",
+    }),
+  ).toEqual({
+    status: 409,
+    body: { reason: "sign_in_check_lowered", error: tokenCheckMoved('the fix "Configure Cloudflare Access"') },
+  });
+});
+
+test("a tunnel server without the token check applies the tunnel profile as before, can switch the check on, and tunnel mode has one rank either way", async () => {
+  clearInheritedDoctorEnv();
+  const tunnelOff = TUNNEL_TOKEN_CHECK_ON.replace("CF_ACCESS_REQUIRED=1", "CF_ACCESS_REQUIRED=0");
+  const env = { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel", CF_ACCESS_REQUIRED: "0" };
+  const { envFile, apply } = await applyFixture(".deckterm-token-stays-off-", tunnelOff);
+  const { applied } = await apply("cloudflare-tunnel", {}, env);
+  expect(applied).toContain("CF_ACCESS_REQUIRED");
+  const kept = await readFile(envFile, "utf8");
+  expect(kept).toContain("CF_ACCESS_REQUIRED=0");
+  expect(kept).toContain("HOST=127.0.0.1");
+
+  await apply("cloudflare-access", {}, env);
+  const raised = await readFile(envFile, "utf8");
+  expect(raised).toContain("DECKTERM_PUBLISH_MODE=cloudflare-access");
+  expect(raised).toContain("CF_ACCESS_REQUIRED=1");
+
+  const { signInCheckRank } = await import("./onboarding-doctor");
+  expect(signInCheckRank(env)).toBe(1);
+  expect(signInCheckRank({ ...env, ...TOKEN_CHECK })).toBe(1);
+});
+
 test("the baseline is the higher of the running process and the settings file", async () => {
   clearInheritedDoctorEnv();
   const strictEnv = {
@@ -1353,6 +1682,19 @@ test("ruling 4: Apply refuses, writing nothing, settings DeckTerm would not star
   // With the team and the audience given, the same Apply goes through.
   await apply("cloudflare-access", { cfAccessTeamName: "example-team", cfAccessAud: "example-audience" });
   expect(await readFile(envFile, "utf8")).toContain("CF_ACCESS_REQUIRED=1");
+});
+
+test("Apply does not switch the token check on with an audience setting that names no audience", async () => {
+  clearInheritedDoctorEnv();
+  const plain = fileOf("PORT=4174", "HOST=127.0.0.1", ORIGIN);
+  const { envFile, apply } = await applyFixture(".deckterm-apply-no-audience-", plain);
+  const err: any = await apply("cloudflare-access", { cfAccessTeamName: "example-team", cfAccessAud: " , " }).then(
+    () => null,
+    (caught) => caught,
+  );
+  expect(err?.reason).toBe("startup_check_failed");
+  expect(err?.message).toContain("CF_ACCESS_AUD names no audience");
+  expect(await readFile(envFile, "utf8")).toBe(plain);
 });
 
 test("ruling 4 at the route: 409 with reason startup_check_failed", async () => {
@@ -1436,6 +1778,36 @@ test("a Setup fix that keeps or raises who checks sign-ins still works", async (
   const kept = await keep.remediate("bind-localhost", { profile: "cloudflare-tunnel" });
   expect(kept.success).toBe(true);
   expect(await readFile(keep.envFile, "utf8")).toContain("HOST=127.0.0.1");
+});
+
+test("the Cloudflare Access fix keeps the team name and audience that are already set when the request names none", async () => {
+  clearInheritedDoctorEnv();
+  const strictOff = TUNNEL_FILE.replace("cloudflare-tunnel", "cloudflare-access");
+  const linesOf = async (envFile: string) => (await readFile(envFile, "utf8")).split("\n").filter((line) => line.startsWith("CF_ACCESS_"));
+
+  // Nothing named, or only spaces: both values stay and are not listed as written.
+  for (const inputs of [{}, { cfAccessTeamName: " ", cfAccessAud: " " }]) {
+    const both = await remediateFixture(".deckterm-fix-values-both-", strictOff);
+    const kept = await both.remediate("cloudflare-access", { profile: "cloudflare-access", ...inputs });
+    expect(await linesOf(both.envFile)).toEqual(["CF_ACCESS_REQUIRED=1", ...ACCESS_KEYS]);
+    expect(kept.applied).toEqual(["CF_ACCESS_REQUIRED"]);
+  }
+
+  // The same click while the running server checks the token.
+  const running = await remediateFixture(".deckterm-fix-values-running-", TUNNEL_FILE);
+  const again = await running.remediate(
+    "cloudflare-access",
+    { profile: "cloudflare-access" },
+    { DECKTERM_PUBLISH_MODE: "cloudflare-tunnel", ...TOKEN_CHECK },
+  );
+  expect(again.applied).toEqual(["CF_ACCESS_REQUIRED"]);
+  expect(await linesOf(running.envFile)).toEqual(["CF_ACCESS_REQUIRED=1", ...ACCESS_KEYS]);
+
+  // A named value still replaces the one that is set; the other one stays.
+  const named = await remediateFixture(".deckterm-fix-values-named-", strictOff);
+  const changed = await named.remediate("cloudflare-access", { profile: "cloudflare-access", cfAccessAud: "new-audience" });
+  expect(changed.applied).toEqual(["CF_ACCESS_REQUIRED", "CF_ACCESS_AUD"]);
+  expect(await linesOf(named.envFile)).toEqual(["CF_ACCESS_REQUIRED=1", ACCESS_KEYS[0], "CF_ACCESS_AUD=new-audience"]);
 });
 
 test("a Setup fix whose result DeckTerm would refuse to start with is refused and writes nothing", async () => {

@@ -92,6 +92,20 @@ test("listing sessions, pruning logs and preparing an attach are bounded", async
   expect(attach).toMatchObject({ settled: true, ok: false });
 });
 
+test("a resize of an attached terminal reports no answer instead of hanging", async () => {
+  const { dir, env } = await silentTmux();
+  const b = backend(dir, env);
+  const resized = await settlesWithin(
+    3_000,
+    b.resizeAttached("deckterm_noans_a", 80, 24, () => {}),
+  );
+  expect(resized).toMatchObject({
+    settled: true,
+    ok: false,
+    error: { name: "TmuxNoAnswerError" },
+  });
+});
+
 /**
  * A tmux that answers every call at once, except the pipe question
  * (display-message ... #{pane_pipe} ...), which fails as told. Every call is

@@ -13,6 +13,10 @@
     "lucide": {
       "version": "1.94.0",
       "license": "ISC and MIT for listed Feather-derived icons"
+    },
+    "uplot": {
+      "version": "1.6.32",
+      "license": "MIT"
     }
   },
   "nerdFonts": {
@@ -194,13 +198,22 @@
       }
     },
     {
-      "path": "lucide-1.94.0-subset-835ee52ee95b.js",
-      "bytes": 29466,
-      "sha256": "835ee52ee95bb29b520075fafc07a305b8cfddb668c8b43f767b4de1d9ee9906",
+      "path": "licenses/uplot-MIT.txt",
+      "bytes": 1078,
+      "sha256": "8f989229699b4fe2f1a0432d0e9edc338a8a911e250e2d1b01ecd770a5f5b1bd",
+      "source": {
+        "path": "node_modules/uplot/LICENSE",
+        "sha256": "8f989229699b4fe2f1a0432d0e9edc338a8a911e250e2d1b01ecd770a5f5b1bd"
+      }
+    },
+    {
+      "path": "lucide-1.94.0-subset-217d8f4d1453.js",
+      "bytes": 29726,
+      "sha256": "217d8f4d1453dcae565320110da6a3d516eb1c681bbe09a3cd74c48813a07743",
       "source": {
         "path": "node_modules/lucide/dist/umd/lucide.js",
         "sha256": "d99d9bf592682f40b4e0c29c46fabcd4f6ceefb2148eb887e7cec8bd161dd91e",
-        "transform": "Keep the runtime code and only the 87 icons listed in scripts/lucide-subset.ts, copied unchanged"
+        "transform": "Keep the runtime code and only the 88 icons listed in scripts/lucide-subset.ts, copied unchanged"
       }
     },
     {
@@ -219,6 +232,24 @@
       "source": {
         "path": "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.4.0/patched-fonts/NerdFontsSymbolsOnly/SymbolsNerdFontMono-Regular.ttf",
         "sha256": "f0f624d9b474bea1662cf7e862d44aebe1ae1f6c7f9cb7a0ca5d0e5ac9561c60"
+      }
+    },
+    {
+      "path": "uplot-1.6.32.iife.min.js",
+      "bytes": 51081,
+      "sha256": "19c8d4c6ad88929a79f4ae49d6f7161566dfd0ba3d15cc495e974f787eb78f1f",
+      "source": {
+        "path": "node_modules/uplot/dist/uPlot.iife.min.js",
+        "sha256": "19c8d4c6ad88929a79f4ae49d6f7161566dfd0ba3d15cc495e974f787eb78f1f"
+      }
+    },
+    {
+      "path": "uplot-1.6.32.min.css",
+      "bytes": 1857,
+      "sha256": "df630c6a8d6f8eeaff264b50f73ce5b114f646ffd9a0bb74f049b0a00135fa04",
+      "source": {
+        "path": "node_modules/uplot/dist/uPlot.min.css",
+        "sha256": "df630c6a8d6f8eeaff264b50f73ce5b114f646ffd9a0bb74f049b0a00135fa04"
       }
     }
   ]

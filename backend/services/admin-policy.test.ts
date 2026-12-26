@@ -12,6 +12,7 @@ import {
   countForeignPersonSessions,
   countIgnoredTerminalGrants,
   evaluateAdminPolicyCheck,
+  serializeRecordedSessionForAdmin,
   serializeSessionForAdmin,
   terminalEndedFrame,
 } from "./admin-policy";
@@ -240,6 +241,7 @@ test("terminalEndedFrame: names another person when the caller is not an adminis
 const ALLOWED_KEYS = [
   "agentName",
   "attached",
+  "connected",
   "displayName",
   "email",
   "folder",
@@ -320,12 +322,79 @@ test("serializeSessionForAdmin: emits exactly the allow-listed keys", () => {
     running: true,
     folder: "projects",
     attached: true,
+    connected: true,
   });
   const text = JSON.stringify(row);
   expect(text).not.toContain("SECRET");
   expect(text).not.toContain("31337");
   expect(text).not.toContain("4;1;77");
   expect(text).not.toContain("/srv");
+});
+
+test("serializeRecordedSessionForAdmin: a session no terminal is connected to has the same keys, with what its row holds", () => {
+  const recorded = {
+    id: "term_2",
+    actorUserId: "member_1",
+    rootId: "SECRET-root-id",
+    cwd: "/srv/projects/client-a/src",
+    status: "active",
+    createdAt: "2026-12-12T10:00:00.123Z",
+    updatedAt: "2026-12-12T10:05:59.999Z",
+    endedAt: null,
+    terminationScheduledAt: "2026-12-12T11:00:00.000Z",
+    lastEventId: 31337,
+    execKind: "brokered",
+    osUid: 31337,
+    agentName: "codex",
+    agentSessionId: "SECRET-conversation",
+    agentCwd: "/srv/SECRET-agent-folder",
+    agentSessionUpdatedAt: "2026-12-12T10:04:00.000Z",
+    agentResumeReservedAt: null,
+  };
+  const row = serializeRecordedSessionForAdmin(recorded as never, {
+    person: PERSON as never,
+    roots: ROOTS,
+  });
+  expect(Object.keys(row).sort()).toEqual(ALLOWED_KEYS);
+  expect(row).toEqual({
+    id: "term_2",
+    userId: "member_1",
+    displayName: "Member One",
+    email: null,
+    startedAt: Date.parse("2026-12-12T10:00:00.123Z"),
+    // The row's last change, rounded down to the minute.
+    lastActivityAt: Date.parse("2026-12-12T10:05:00.000Z"),
+    agentName: "codex",
+    status: null,
+    running: false,
+    folder: "projects",
+    attached: false,
+    connected: false,
+  });
+  const text = JSON.stringify(row);
+  expect(text).not.toContain("SECRET");
+  expect(text).not.toContain("31337");
+  expect(text).not.toContain("/srv");
+
+  // A session of nobody, with an agent name and times nobody can read.
+  const bare = serializeRecordedSessionForAdmin(
+    { ...recorded, actorUserId: null, agentName: "SECRET-agent", createdAt: "", updatedAt: "" } as never,
+    { person: null, roots: [] },
+  );
+  expect(bare).toEqual({
+    id: "term_2",
+    userId: "",
+    displayName: null,
+    email: null,
+    startedAt: 0,
+    lastActivityAt: 0,
+    agentName: null,
+    status: null,
+    running: false,
+    folder: null,
+    attached: false,
+    connected: false,
+  });
 });
 
 test("serializeSessionForAdmin: folder is the allowed root's name, never the path", () => {

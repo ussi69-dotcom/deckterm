@@ -1,6 +1,6 @@
 // Toolbar decisions that do not need a DOM: the desktop width budget that
-// picks the toolbar density tier, the connection dot state, and the saved
-// workspace-tab order.
+// picks the toolbar density tier, which load and GPU figures have room, the
+// connection dot state, and the saved workspace-tab order.
 // TerminalManager in app.js measures the elements and applies the result.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
@@ -15,6 +15,8 @@
   // Mirrors getDesktopTabLayout(): wrapThresholdWidth / minTabWidth.
   const SINGLE_ROW_MIN_TAB_WIDTH = 118;
   const WRAPPED_MIN_TAB_WIDTH = 96;
+  // The min-width of .tabs in styles.css.
+  const MIN_TAB_STRIP_WIDTH = 140;
 
   function widthForColumns(columns, tabWidth, gap = TAB_GAP) {
     return columns * tabWidth + Math.max(0, columns - 1) * gap;
@@ -112,6 +114,101 @@
     return { brand: brandState, label: savesRow ? "hidden" : smallest };
   }
 
+  // The part of the tab strip that no tab uses: one row whose tabs have reached
+  // their preferred width. Wrapped and overflowing tabs leave nothing.
+  function getFreeTabStripWidth({ tabsWidth, tabCount = 0, tabWidth, rowCount = 1 } = {}) {
+    const strip = Number(tabsWidth);
+    const count = Math.max(0, Math.trunc(Number(tabCount) || 0));
+    const used = count ? widthForColumns(count, Number(tabWidth)) : 0;
+    if (!Number.isFinite(strip) || !Number.isFinite(used) || rowCount !== 1) return 0;
+    return Math.max(0, strip - Math.max(used, MIN_TAB_STRIP_WIDTH));
+  }
+
+  // The parts of the load strip in the order they get room: the busy share of
+  // the cards (or the quiet switch's state in its place, whose bars are then a
+  // part of their own), the group's marks (another state, "demo"), the load
+  // chips, then the other GPU figures. A part is shown whole, with its label,
+  // or not at all, and the last of the list is the first to go. The chips are
+  // known by their element id, the GPU figures by their history series.
+  const STRIP_CHIPS = ["stat-cpu", "stat-ram", "stat-disk"];
+  const STRIP_PARTS = [
+    "gpus.util",
+    "bars",
+    "state",
+    "demo",
+    ...STRIP_CHIPS,
+    "gpus.mem",
+    "gpus.temp",
+    "gpus.power",
+  ];
+  // The parts that are no figure of their own.
+  const STRIP_EXTRAS = ["bars", "state", "demo"];
+  // The browser's fractional widths may add up to a hair more than their sum.
+  const WIDTH_TOLERANCE = 0.1;
+
+  // Which parts of the strip show in the given room.
+  //   widths: the width of each part that is there, all measured as shown;
+  //   chipGap: between two chips, and between the chips and the GPU group;
+  //   groupLead: what the group keeps free before it when it follows a chip;
+  //   groupEdge: the group's own outline.
+  // The answer depends on the room alone, never on what was shown before, and
+  // less room never brings a part back, so it cannot flip back and forth. The
+  // first part stays whatever the room.
+  // Returns { shown: [part], width }.
+  function planStripFigures({
+    room,
+    widths,
+    chipGap = 0,
+    groupLead = 0,
+    groupEdge = 0,
+  } = {}) {
+    const parts = STRIP_PARTS.filter((part) => Number(widths?.[part]) > 0);
+    const limit = Number.isFinite(room) ? room + WIDTH_TOLERANCE : Infinity;
+    const shown = [];
+    let width = 0;
+    let chips = 0;
+    let grouped = 0;
+    for (const part of parts) {
+      let next = width + Number(widths[part]);
+      const isChip = STRIP_CHIPS.includes(part);
+      if (isChip) {
+        if (chips > 0) next += chipGap;
+        else if (grouped > 0) next += chipGap + groupLead;
+      } else if (grouped === 0) {
+        next += groupEdge + (chips > 0 ? chipGap + groupLead : 0);
+      }
+      if (shown.length > 0 && next > limit) break;
+      shown.push(part);
+      width = next;
+      if (isChip) chips += 1;
+      else grouped += 1;
+    }
+    return { shown, width };
+  }
+
+  // The whole strip: which parts show, and whether the load chips keep their
+  // boxes. They drop them where that shows more figures, and where the last
+  // figure, which stays whatever the room, does not fit with its box.
+  //   boxed, plain: the strip's measures (planStripFigures) with the boxes and
+  //     without, taken with numbers of one width, never with the digits of now;
+  //   chipsRoom: what the three chips take without the group;
+  //   freeRoom: the part of the tab strip no tab uses, of which freeReserve is
+  //     left alone: it is what the chips' numbers may still grow by.
+  // Returns { shown: [part], width, boxes }.
+  function planLoadStrip({ chipsRoom, freeRoom = 0, freeReserve = 0, boxed, plain } = {}) {
+    const room = chipsRoom + Math.max(0, freeRoom - freeReserve);
+    const figures = ({ shown }) =>
+      shown.filter((part) => !STRIP_EXTRAS.includes(part)).length;
+    const tooWide = ({ width }) =>
+      width > room + WIDTH_TOLERANCE ? width - room : 0;
+    const withBoxes = planStripFigures({ ...boxed, room });
+    const without = planStripFigures({ ...plain, room });
+    const dropBoxes =
+      figures(without) > figures(withBoxes) ||
+      (tooWide(withBoxes) > 0 && tooWide(without) <= tooWide(withBoxes));
+    return dropBoxes ? { ...without, boxes: false } : { ...withBoxes, boxes: true };
+  }
+
   const STATUS_LABELS = {
     connected: "Connected",
     connecting: "Connecting",
@@ -199,6 +296,9 @@
     getDesktopTabReserveWidth,
     sumTierWidths,
     planToolbarBrand,
+    getFreeTabStripWidth,
+    planStripFigures,
+    planLoadStrip,
     getToolbarStatusIndicator,
     TAB_ORDER_STORAGE_KEY,
     normalizeTabOrder,

@@ -8,6 +8,7 @@
 import type { Database } from "bun:sqlite";
 import type { DoctorCheck } from "../onboarding-doctor";
 import type { AgentName } from "../telemetry";
+import type { RecordedTerminalSession } from "./foundation-state";
 
 /** A live terminal as the server holds it: only its id and owner are read. */
 export type LiveTerminalRef = { id: string; ownerId: string };
@@ -242,6 +243,9 @@ export type AdminSessionRow = {
   running: boolean;
   folder: string | null;
   attached: boolean;
+  /** Whether a terminal in the server belongs to the session. Without one it
+   *  still runs and can be ended; its state is not known. */
+  connected: boolean;
 };
 
 const MINUTE_MS = 60_000;
@@ -338,5 +342,31 @@ export function serializeSessionForAdmin(
       context.roots,
     ),
     attached: context.attached === true,
+    connected: true,
   };
+}
+
+/** The same row for a session recorded as running that no terminal in the
+ *  server belongs to: through the same allow-list, with what its record holds.
+ *  Nothing is asked about it, so it has no state. */
+export function serializeRecordedSessionForAdmin(
+  session: RecordedTerminalSession,
+  context: {
+    person: AdminSessionPerson | null;
+    roots: ReadonlyArray<{ name: string; path: string }>;
+  },
+): AdminSessionRow {
+  const row = serializeSessionForAdmin(
+    {
+      id: session.id,
+      cwd: session.cwd,
+      createdAt: Date.parse(session.createdAt),
+      lastActivityAt: Date.parse(session.updatedAt),
+      running: false,
+      agentName: session.agentName,
+      agentState: null,
+    },
+    { ...context, ownerId: session.actorUserId ?? "", attached: false },
+  );
+  return { ...row, connected: false };
 }

@@ -1,5 +1,6 @@
 // Toolbar server-load chips (CPU / RAM / Disk): short labelled values for the
-// chips and exact numbers for their tooltips. Pure; StatsManager in app.js
+// chips, exact numbers for their tooltips, and the tooltip line that names the
+// figures the toolbar has no room for. Pure; StatsManager in app.js
 // renders the result.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
@@ -72,7 +73,14 @@
     ];
   }
 
-  const ServerStatsFormat = { describeServerStats, statLevel };
+  // The figures the toolbar left out for want of room, as [{ label, value }]:
+  // the last line in the tooltip of every figure that is shown.
+  function notShownLine(figures = []) {
+    if (figures.length === 0) return "";
+    return `Not shown here: ${figures.map(({ label, value }) => `${label} ${value}`).join(", ")}.`;
+  }
+
+  const ServerStatsFormat = { describeServerStats, notShownLine, statLevel };
 
   if (typeof window !== "undefined") {
     window.ServerStatsFormat = ServerStatsFormat;

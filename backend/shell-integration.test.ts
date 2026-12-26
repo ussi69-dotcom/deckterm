@@ -289,6 +289,8 @@ describe("agent wrapper argument table", () => {
       ["login", "status"],
       ["mcp", "list"],
       ["apply"],
+      ["migrate-nfs-db"],
+      ["migrate-rollouts", "--dry-run"],
       ["--help"],
       ["--version"],
     ]) {
@@ -309,6 +311,7 @@ describe("agent wrapper argument table", () => {
       ["-c", "model_reasoning_effort=low", "-p", "work", "resume", U],
       ["--search", "--enable", "x", "-s", "read-only", "resume", U],
       ["-C", "/tmp", "--add-dir", "/w", "-a", "never", "resume", U],
+      ["--cloud", "--env", "env_1", "resume", U],
       ["resume", "-m", "gpt-5.6-luna", U],
       ["resume", "--model=x", "-c", "k=v", U, "continue please"],
     ]) {
@@ -341,6 +344,7 @@ describe("agent wrapper argument table", () => {
       ["-c", "k=v", "review"],
       ["-C", "/tmp", "exec", "hi"],
       ["--search", "exec", "hi"],
+      ["--env", "env_1", "exec", "hi"],
       ["-m", "x", "--help"],
     ]) {
       const r = run("codex", args);

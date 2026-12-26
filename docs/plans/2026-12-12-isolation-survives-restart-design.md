@@ -313,6 +313,14 @@ per row: one eligibility probe, one `list-sessions -F` as the user, one `verify-
 | Broker error or timeout, or socket missing while scope active | unknown | leave row active, do not attach, warn once a minute | none (log only) |
 | All of A1-A9 hold | adopt | keep row active; queue for attach | `isolation_reconcile_adopted` (allow) |
 
+**Note, 2026-12-24.** Three kinds of rows now end only once their session is proven stopped, and stay active
+otherwise: a row that is not brokered, a brokered row without a binding, and a brokered row whose binding has no
+creation time or does not match the row. (A brokered row that ran as another account than the linked one still
+ends without a stop of its session.) A linked view now has a record of the session it shows. It is never
+adopted, and it ends by the same rule after the person's other rows are decided. After the port is open, a start
+also looks for sessions that ran on after their row had ended. The rules are in
+`docs/plans/2026-12-24-session-end-proof.md`, section 10.
+
 The whole step runs inside the existing start-up deadline (`STARTUP_TMUX_TIMEOUT_MS`, `server.ts:1446-1452`). On
 timeout the remaining rows count as "unknown" and are verified later on demand. Start-up never stops a whole scope
 just because its rows ended as missing or unbound; only revocation reasons (disabled, mapping changed, drift) stop
@@ -612,7 +620,8 @@ session that is gone is asked nothing more and logs nothing), then one stop by e
 starts beside step 1, and before each stop it checks that start-up still waits and that the row is still active.
 Limits: with the tmux backend off nothing is asked, so a tmux server of an earlier start may still run; a program
 that detached itself from its terminal survives the session's end; a stop that fails is one journal line and the
-audit value, and nothing tries it again. V6 holds as written: no legacy row is resurrected, and a brokered row is
+audit value, and nothing tries it again (since 2026-12-24 such a row stays active and the stop is tried again, see
+the note in section 5.4). V6 holds as written: no legacy row is resurrected, and a brokered row is
 never probed or attached through the shared tmux server; the restart test asserts the liveness question and one
 stop, both about the legacy row's session, and no call about a brokered row. Decision record:
 `docs/plans/2026-12-14-isolation-switch-command.md`, section 2.2.

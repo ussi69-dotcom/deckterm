@@ -194,13 +194,16 @@ function planDockPlaceholder({ keysFor = () => "" } = {}) {
   };
 }
 
-// --- Setup and Sessions as desktop windows ---------------------------------
+// --- Setup, Sessions and Monitor as desktop windows ------------------------
 
 // Setup and Sessions used to be overlay panels with a backdrop on every
 // layout. On desktop they now open as windows like Files/Git/Tasks/Editor
 // (owner decision 2026-10-13); phones keep the sheets. Default geometry is in
 // layer percentages: Sessions is a narrow list near the left (the Files
 // window defaults to the right edge), Setup a wide report in the middle.
+// The Monitor's charts want the same room on every screen, so its default is
+// given in pixels (sizePx, see overlayWindowBounds); its bounds stand in where
+// the layer has no size to measure.
 const OVERLAY_SURFACE_WINDOWS = Object.freeze({
   sessions: Object.freeze({
     title: "Sessions",
@@ -216,15 +219,41 @@ const OVERLAY_SURFACE_WINDOWS = Object.freeze({
     minWidthPx: 520,
     minHeightPx: 320,
   }),
+  monitor: Object.freeze({
+    title: "Monitor",
+    icon: "∿",
+    sizePx: Object.freeze({ width: 960, height: 680 }),
+    bounds: Object.freeze({ x: 16, y: 8, width: 68, height: 82 }),
+    minWidthPx: 420,
+    minHeightPx: 360,
+  }),
 });
+
+// The most of the layer a window with a size in pixels takes by default.
+const OVERLAY_WINDOW_MAX_PCT = 96;
+
+// Where a window of OVERLAY_SURFACE_WINDOWS opens for the first time, in layer
+// percentages. layer: the windowing layer's width and height in pixels.
+function overlayWindowBounds(config, layer) {
+  const { sizePx, bounds } = config;
+  if (!sizePx || !(layer?.width > 0) || !(layer?.height > 0)) {
+    return { ...bounds };
+  }
+  const share = (px, of) => Math.min(OVERLAY_WINDOW_MAX_PCT, (px / of) * 100);
+  const width = share(sizePx.width, layer.width);
+  const height = share(sizePx.height, layer.height);
+  return { x: (100 - width) / 2, y: (100 - height) / 2, width, height };
+}
 
 // What opening a surface dismisses. "tools" is the More sheet, which always
 // closes. Windows coexist on desktop; the phone sheets keep their historical
-// exclusions (Sessions closes Tasks + Setup, Setup and Tasks close each other).
+// exclusions (Sessions closes Tasks + Setup, Setup and Tasks close each other);
+// the Monitor's sheet and those three close each other.
 const SHEET_EXCLUSIONS = Object.freeze({
-  sessions: Object.freeze(["tasks", "setup"]),
-  setup: Object.freeze(["tasks"]),
-  tasks: Object.freeze(["setup"]),
+  sessions: Object.freeze(["tasks", "setup", "monitor"]),
+  setup: Object.freeze(["tasks", "monitor"]),
+  tasks: Object.freeze(["setup", "monitor"]),
+  monitor: Object.freeze(["tasks", "setup", "sessions"]),
 });
 
 function planSurfaceOpenCloses(id, { windowed = false } = {}) {
@@ -738,6 +767,7 @@ const SurfaceWindows = {
   computeBottomChromeInset,
   planDockPlaceholder,
   OVERLAY_SURFACE_WINDOWS,
+  overlayWindowBounds,
   planSurfaceOpenCloses,
   planSurfaceToggle,
   planSessionsWindowFocus,

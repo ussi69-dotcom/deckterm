@@ -1,13 +1,15 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, mock, spyOn, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import {
   bootstrapFirstAdmin,
   createInvitedUser,
   createOsMapping,
+  grantScopedCapability,
   initializeFoundationState,
+  recordOsMappingRoot,
   recordTerminalSession,
   setUserDisabled,
   suspendOsMapping,
@@ -78,9 +80,10 @@ const realResolvePolicy = realEligibility.resolveEligibilityPolicy;
 const standInAccounts = new Map<string, { uid: number; gid: number }>();
 mock.module("./services/os-mapping-eligibility", () => ({
   ...realEligibility,
-  gatherOsAccountFacts: (username: string, protectedPaths: string[]) => {
+  gatherOsAccountFacts: (...args: Parameters<typeof realGatherFacts>) => {
+    const [username] = args;
     const account = standInAccounts.get(username);
-    if (!account) return realGatherFacts(username, protectedPaths);
+    if (!account) return realGatherFacts(...args);
     const policy = realResolvePolicy(process.env);
     return {
       exists: true,
@@ -330,6 +333,43 @@ test("disable under isolation ends a recorded brokered session with nothing in m
   ]);
 });
 
+test("disabling a person who is already disabled runs the stop again: a session kept because the first stop was not proven ends once one is", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const stops = [{ session: "term_abby_1" }, { tmuxServerUid: 61003 }];
+  try {
+    const abby = member("abby-sub");
+    createOsMapping(db, {
+      userId: abby,
+      osUsername: "dk-abby-x",
+      osUid: 61003,
+      osGid: 61003,
+      createdBy: "test",
+    });
+    recordedRow("term_abby_1", abby, 61003);
+
+    killCalls.length = 0;
+    killOutcome = async () => 71;
+    expect((await disable(abby)).status).toBe(200);
+    expect(killCalls).toEqual(stops);
+    expect(status("term_abby_1")).toBe("active");
+    expect(revokedReasons("term_abby_1")).toEqual([]);
+
+    // The person is disabled already, so this request changes nothing but the
+    // sessions.
+    killCalls.length = 0;
+    killOutcome = async () => 0;
+    const again = await disable(abby);
+    expect([again.status, (await again.json()).user.disabled]).toEqual([200, true]);
+    expect(killCalls).toEqual(stops);
+    expect(status("term_abby_1")).toBe("ended");
+    expect(revokedReasons("term_abby_1")).toEqual(["user_disabled"]);
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
 test("account drift under isolation ends the recorded sessions and stops the scope of the recorded uid", async () => {
   process.env.DECKTERM_OS_ISOLATION = "1";
   killCalls.length = 0;
@@ -364,6 +404,321 @@ test("account drift under isolation ends the recorded sessions and stops the sco
     { session: "term_carol_1" },
     { tmuxServerUid: recordedUid },
   ]);
+});
+
+// --- An account that could not be checked -------------------------------------
+
+/** The system's account lookups as the stand-in programs answer them: the
+ *  account and its groups are there ("works"), one of the three lookups ends
+ *  with an error, or the account is not there. */
+type Lookups =
+  | "works"
+  | "passwd fails"
+  | "groups fail"
+  | "required group fails"
+  | "account gone"
+  | "account gone, group fails"
+  | "account changed, groups fail";
+
+const LOOKUP_UID = 61300;
+const LOOKUP_GROUP = 61399;
+const pathBefore = process.env.PATH;
+let lookupDir = "";
+
+/** Puts stand-in `getent` and `id` first on PATH; null takes them away. */
+function setLookups(mode: Lookups | null, home = "/nonexistent-dk-un-home"): void {
+  if (mode === null) {
+    process.env.PATH = pathBefore;
+    return;
+  }
+  if (!lookupDir) {
+    lookupDir = mkdtempSync(join(tmpdir(), "dk-lookup-"));
+    dirs.push(lookupDir);
+  }
+  const passwd =
+    mode === "passwd fails"
+      ? "exit 3"
+      : mode.startsWith("account gone")
+        ? "exit 2"
+        : `echo "$2:x:${mode.startsWith("account changed") ? LOOKUP_UID + 1 : LOOKUP_UID}:${LOOKUP_UID}::${home}:/bin/bash"`;
+  const group = mode.endsWith("group fails") ? "exit 1" : `echo "$2:x:${LOOKUP_GROUP}:"`;
+  const programs = {
+    getent: `case "$1:$2" in passwd:*) ${passwd};; group:deckterm-users) ${group};; *) exit 2;; esac`,
+    id: mode.endsWith("groups fail") ? "exit 1" : `echo "${LOOKUP_UID} ${LOOKUP_GROUP}"`,
+  };
+  for (const [name, script] of Object.entries(programs)) {
+    writeFileSync(join(lookupDir, name), `#!/bin/sh\n${script}\n`);
+    chmodSync(join(lookupDir, name), 0o755);
+  }
+  process.env.PATH = `${lookupDir}:${pathBefore}`;
+}
+
+const FAILING: Lookups[] = ["passwd fails", "groups fail", "required group fails"];
+
+function linkToLookupAccount(userId: string, osUsername: string): void {
+  createOsMapping(db, {
+    userId,
+    osUsername,
+    osUid: LOOKUP_UID,
+    osGid: LOOKUP_UID,
+    createdBy: "test",
+  });
+}
+
+function wholeMapping(userId: string) {
+  return db.query("SELECT * FROM user_os_mappings WHERE user_id = ?").get(userId);
+}
+
+function uncheckedAudits(action: string) {
+  return db
+    .query(
+      "SELECT decision, data_json FROM audit_events WHERE action = ? AND reason = 'os_account_unchecked'",
+    )
+    .all(action) as Array<{ decision: string; data_json: string }>;
+}
+
+function browseHome(sub: string): Promise<Response> {
+  return as(sub, `/api/browse?path=${encodeURIComponent(process.env.HOME || "/tmp")}`);
+}
+
+test("an account that could not be checked: the request is refused with 503, the link stays active and no session is ended", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killCalls.length = 0;
+  killOutcome = async () => 0;
+  const uma = member("uma-sub");
+  linkToLookupAccount(uma, "dk-un-uma");
+  recordedRow("term_uma_1", uma, LOOKUP_UID);
+  const before = wholeMapping(uma);
+  try {
+    for (const [i, mode] of FAILING.entries()) {
+      setLookups(mode);
+      const res = await browseHome("uma-sub");
+      expect([mode, res.status]).toEqual([mode, 503]);
+      const body = await res.json();
+      expect([mode, body.reason]).toEqual([mode, "os_account_unchecked"]);
+      expect(body.message).toMatch(/^The server could not check your Unix account .+ [Tt]ry again.*\.$/);
+      expect([mode, wholeMapping(uma)]).toEqual([mode, before]);
+      expect([mode, status("term_uma_1")]).toEqual([mode, "active"]);
+      expect(revokedReasons("term_uma_1")).toEqual([]);
+      expect([mode, killCalls]).toEqual([mode, []]);
+      // One audit row for each refused request.
+      const audits = uncheckedAudits("surface.access");
+      expect([mode, audits.length, audits.at(-1)?.decision]).toEqual([mode, i + 1, "deny"]);
+    }
+    // The lookup answers again: the same person passes the account check (the
+    // refusal left is about the folder, which was never given to her).
+    setLookups("works");
+    const res = await browseHome("uma-sub");
+    expect(res.status).toBe(403);
+    expect((await res.json()).reason).toBe("missing_capability");
+    expect(wholeMapping(uma)).toEqual(before);
+  } finally {
+    setLookups(null);
+    db.query("DELETE FROM user_os_mappings WHERE user_id = ?").run(uma);
+  }
+});
+
+test("an account that could not be checked: a new terminal is refused, the running one is kept, and the next create works again", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const yara = member("yara-sub");
+  const home = db
+    .query("SELECT id FROM project_roots WHERE path = ?")
+    .get(realpathSync(process.env.HOME || "/tmp")) as { id: string };
+  for (const capability of ["terminal.create", "root.use"] as const) {
+    grantScopedCapability(db, {
+      userId: yara,
+      capability,
+      resourceType: "root",
+      resourceId: home.id,
+    });
+  }
+  linkToLookupAccount(yara, "dk-un-yara");
+  const before = wholeMapping(yara);
+  allowSpawn = true;
+  execAnswer = () => ({ code: 0, stdout: "", stderr: "" });
+  killOutcome = async () => 0;
+  const create = () =>
+    as("yara-sub", "/api/terminals", {
+      method: "POST",
+      body: JSON.stringify({ cwd: process.env.HOME || "/tmp", cols: 80, rows: 24 }),
+    });
+  try {
+    setLookups("works");
+    const first = await create();
+    expect(first.status).toBe(200);
+    const running = (await first.json()).id as string;
+    killCalls.length = 0;
+    spawnCalls.length = 0;
+
+    setLookups("passwd fails");
+    const refused = await create();
+    expect(refused.status).toBe(503);
+    expect((await refused.json()).reason).toBe("os_account_unchecked");
+    expect(spawnCalls).toEqual([]);
+    expect(killCalls).toEqual([]);
+    expect(status(running)).toBe("active");
+    expect(wholeMapping(yara)).toEqual(before);
+    expect(uncheckedAudits("terminal.create").map((r) => r.decision)).toEqual(["deny"]);
+
+    // The lookup fails only while the shell is being started: this create is
+    // refused and its own unit is stopped and its row ended, nothing else.
+    setLookups("works");
+    onSpawn = () => setLookups("groups fail");
+    const lastRow = (
+      db.query("SELECT MAX(rowid) AS id FROM audit_events").get() as { id: number }
+    ).id;
+    const late = await create();
+    onSpawn = null;
+    expect(late.status).toBe(503);
+    expect((await late.json()).reason).toBe("os_account_unchecked");
+    const lateId = (spawnCalls.at(-1) as { session: string }).session;
+    expect(killCalls).toEqual([{ session: lateId }]);
+    expect(status(lateId)).toBe("ended");
+    // Two deny rows: the re-check's own, and the taken-down terminal's, which
+    // names the re-check's reason.
+    const denied = db
+      .query(
+        "SELECT resource_id, reason, data_json FROM audit_events WHERE rowid > ? AND action = 'terminal.create' AND decision = 'deny' ORDER BY rowid",
+      )
+      .all(lastRow) as Array<{ resource_id: string | null; reason: string; data_json: string }>;
+    const denials = denied.map((r) => ({
+      terminal: r.resource_id,
+      reason: r.reason,
+      data: JSON.parse(r.data_json),
+    }));
+    expect(denials).toHaveLength(2);
+    expect(denials[0]).toMatchObject({
+      terminal: null,
+      reason: "os_account_unchecked",
+      data: { failedLookup: "id -G: exit status 1" },
+    });
+    expect(denials[1]).toMatchObject({
+      terminal: lateId,
+      reason: "os_mapping_postcheck",
+      data: { os_uid: LOOKUP_UID, recheck: "os_account_unchecked" },
+    });
+    expect(status(running)).toBe("active");
+    expect(wholeMapping(yara)).toEqual(before);
+
+    setLookups("works");
+    const again = await create();
+    expect(again.status).toBe(200);
+    expect(status((await again.json()).id)).toBe("active");
+  } finally {
+    onSpawn = null;
+    setLookups("works");
+    await as(ownerSub, `/api/os-mappings/${yara}/suspend`, {
+      method: "POST",
+      body: JSON.stringify({ reason: "test" }),
+    });
+    setLookups(null);
+    allowSpawn = false;
+    execAnswer = () => ({ code: 1, stdout: "", stderr: "mocked" });
+    db.query("DELETE FROM user_os_mappings WHERE user_id = ?").run(yara);
+  }
+});
+
+test("an account the lookup says is not there or changed still suspends the link and ends the sessions, also when a group lookup fails", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killOutcome = async () => 0;
+  try {
+    for (const [i, mode] of ([
+      "account gone",
+      "account gone, group fails",
+      "account changed, groups fail",
+    ] as const).entries()) {
+      killCalls.length = 0;
+      const vera = member(`vera${i}-sub`);
+      linkToLookupAccount(vera, `dk-un-vera${i}`);
+      recordedRow(`term_vera_${i}`, vera, LOOKUP_UID);
+      setLookups(mode);
+      const res = await browseHome(`vera${i}-sub`);
+      expect([mode, res.status]).toEqual([mode, 403]);
+      expect([mode, (await res.json()).reason]).toEqual([mode, "os_mapping_drift"]);
+      expect(wholeMapping(vera)).toMatchObject({
+        status: "suspended",
+        suspend_reason: "os_mapping_drift",
+      });
+      expect(status(`term_vera_${i}`)).toBe("ended");
+      expect(killCalls).toEqual([
+        { session: `term_vera_${i}` },
+        { tmuxServerUid: LOOKUP_UID },
+      ]);
+      db.query("DELETE FROM user_os_mappings WHERE user_id = ?").run(vera);
+    }
+  } finally {
+    setLookups(null);
+  }
+});
+
+test("an account that could not be checked is neither linked nor reactivated, and the list of links says so", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killOutcome = async () => 0;
+  const wes = member("wes-sub");
+  const xena = member("xena-sub");
+  const denials = (action: string, userId: string) =>
+    (
+      db
+        .query(
+          "SELECT reason FROM audit_events WHERE action = ? AND decision = 'deny' AND resource_id = ?",
+        )
+        .all(action, userId) as Array<{ reason: string }>
+    ).map((row) => row.reason);
+  try {
+    linkToLookupAccount(xena, "dk-un-xena");
+    suspendOsMapping(db, { userId: xena, reason: "test" });
+    const before = wholeMapping(xena);
+    for (const [i, mode] of FAILING.entries()) {
+      setLookups(mode);
+      const linked = await as(ownerSub, "/api/os-mappings", {
+        method: "POST",
+        body: JSON.stringify({ userId: wes, osUsername: "dk-un-wes" }),
+      });
+      expect([mode, linked.status]).toEqual([mode, 503]);
+      const refusal = await linked.json();
+      expect(refusal.reason).toBe("account_unchecked");
+      expect(refusal.message).toMatch(/^The server could not check .+\.$/);
+      expect(wholeMapping(wes)).toBeNull();
+      expect(denials("os_mapping.create", wes)).toEqual(Array(i + 1).fill("account_unchecked"));
+
+      const reactivated = await as(ownerSub, `/api/os-mappings/${xena}/reactivate`, {
+        method: "POST",
+      });
+      expect([mode, reactivated.status]).toEqual([mode, 503]);
+      const second = await reactivated.json();
+      expect(second.reason).toBe("account_unchecked");
+      expect(second.message).toMatch(/^The server could not check .+\.$/);
+      expect(wholeMapping(xena)).toEqual(before);
+      expect(denials("os_mapping.reactivate", xena)).toEqual(
+        Array(i + 1).fill("account_unchecked"),
+      );
+
+      const list = await as(ownerSub, "/api/os-mappings");
+      expect(list.status).toBe(200);
+      const row = ((await list.json()).mappings as Array<{ userId: string; probe: unknown }>).find(
+        (m) => m.userId === xena,
+      );
+      expect([mode, row?.probe]).toEqual([
+        mode,
+        {
+          exists: null,
+          uid: null,
+          gid: null,
+          drift: false,
+          eligible: null,
+          reason: "account_unchecked",
+        },
+      ]);
+    }
+    setLookups("works");
+    const reactivated = await as(ownerSub, `/api/os-mappings/${xena}/reactivate`, {
+      method: "POST",
+    });
+    expect(reactivated.status).toBe(200);
+  } finally {
+    setLookups(null);
+    db.query("DELETE FROM user_os_mappings WHERE user_id = ?").run(xena);
+  }
 });
 
 test("mapping suspend under isolation ends recorded sessions and stops the scope once", async () => {
@@ -623,6 +978,32 @@ function deleteMapping(userId: string): Promise<Response> {
   return as(ownerSub, `/api/os-mappings/${userId}`, { method: "DELETE" });
 }
 
+/** The one folder this server has registered. */
+function homeRoot(): { id: string; path: string } {
+  return db
+    .query("SELECT id, path FROM project_roots WHERE path = ?")
+    .get(realpathSync(process.env.HOME || "/tmp")) as { id: string; path: string };
+}
+
+function grantHome(userId: string, rootId: string): void {
+  grantScopedCapability(db, {
+    userId,
+    capability: "root.use",
+    resourceType: "root",
+    resourceId: rootId,
+  });
+}
+
+function hasHomeGrant(userId: string, rootId: string): boolean {
+  return (
+    db
+      .query(
+        "SELECT 1 FROM scoped_grants WHERE user_id = ? AND capability = 'root.use' AND resource_id = ?",
+      )
+      .get(userId, rootId) !== null
+  );
+}
+
 function auditRows(action: string, resourceId: string) {
   return db
     .query(
@@ -680,6 +1061,48 @@ test("B2: delete blocks the mapping before its first broker call; a re-check dur
     { session: "term_lena_late" },
     { tmuxServerUid: 61140 },
   ]);
+});
+
+test("removing a link needs only the account's passwd entry: a failed group lookup still revokes a home that has no record", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killOutcome = async () => 0;
+  const zoe = member("zoe-sub");
+  const home = homeRoot();
+  linkToLookupAccount(zoe, "dk-un-zoe");
+  // Given as the account's home while isolation was off: no record of it.
+  grantHome(zoe, home.id);
+  try {
+    setLookups("groups fail", home.path);
+    expect((await deleteMapping(zoe)).status).toBe(200);
+  } finally {
+    setLookups(null);
+  }
+  expect(mappingStatus(zoe)).toBeNull();
+  expect(hasHomeGrant(zoe, home.id)).toBe(false);
+});
+
+test("removing a link goes on when the account's home cannot be looked up: recorded homes are revoked and one log line says so", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  killOutcome = async () => 0;
+  const abe = member("abe-sub");
+  const home = homeRoot();
+  linkToLookupAccount(abe, "dk-un-abe");
+  grantHome(abe, home.id);
+  recordOsMappingRoot(db, { userId: abe, rootId: home.id });
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    setLookups("passwd fails", home.path);
+    expect((await deleteMapping(abe)).status).toBe(200);
+    const lines = errors.mock.calls.map((c) => c.map(String).join(" ")).filter((l) => l.includes(abe));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("the home folder of the Unix account could not be looked up");
+    expect(lines[0]).toContain("getent passwd: exit status 3");
+  } finally {
+    errors.mockRestore();
+    setLookups(null);
+  }
+  expect(mappingStatus(abe)).toBeNull();
+  expect(hasHomeGrant(abe, home.id)).toBe(false);
 });
 
 test("B3: a delete whose scope stop fails or times out keeps the mapping blocked and refuses; a later delete retries", async () => {
@@ -1169,4 +1592,396 @@ test("status says notInvited only to a Cloudflare Access person without an accou
   const disabled = await read("known-member-sub");
   expect(disabled.auth.user).toMatchObject({ id: known, disabled: true });
   expect("notInvited" in disabled.auth).toBe(false);
+});
+
+// --- What the answer says about the sessions of a person whose access is taken ---
+
+const suspend = (userId: string) =>
+  as(ownerSub, `/api/os-mappings/${userId}/suspend`, { method: "POST", body: "{}" });
+const reviewDisable = (userId: string) =>
+  as(ownerSub, `/api/users/${userId}/review`, {
+    method: "POST",
+    body: JSON.stringify({ decision: "disable" }),
+  });
+const reviewGrantsDisable = (principalId: string) =>
+  as(ownerSub, "/api/grants/review", {
+    method: "POST",
+    body: JSON.stringify({ principalId, decision: "disable" }),
+  });
+
+test("under isolation, disable, review and suspend say how many sessions were kept, and the same request again repeats the stop", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const [name, osUid, request] of [
+      ["disable", 61190, disable],
+      ["review", 61191, reviewDisable],
+      ["suspend", 61192, suspend],
+    ] as const) {
+      const person = member(`answer-${name}-sub`);
+      createOsMapping(db, {
+        userId: person,
+        osUsername: `dk-answer-${name}`,
+        osUid,
+        osGid: osUid,
+        createdBy: "test",
+      });
+      const id = `term_answer_${name}`;
+      recordedRow(id, person, osUid);
+      const answer = async () => {
+        killCalls.length = 0;
+        const res = await request(person);
+        return [name, res.status, (await res.json()).revocation, status(id), killCalls];
+      };
+      const stops = [{ session: id }, { tmuxServerUid: osUid }];
+      killOutcome = async () => 71;
+      expect(await answer()).toEqual([
+        name,
+        200,
+        { stopped: false, keptSessions: 1, retry: "manual" },
+        "active",
+        stops,
+      ]);
+      killOutcome = async () => 0;
+      expect(await answer()).toEqual([
+        name,
+        200,
+        { stopped: true, keptSessions: 0, retry: "manual" },
+        "ended",
+        stops,
+      ]);
+    }
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
+test("under isolation, a grants review that disables says how many sessions were kept; the stop is repeated by disabling that person, not by the same review", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const orphan = "orphan-answer";
+    // As a grant from before accounts had rows.
+    db.exec("PRAGMA foreign_keys = OFF");
+    grantScopedCapability(db, {
+      userId: orphan,
+      capability: "terminal.create",
+      resourceType: "*",
+      resourceId: "*",
+    });
+    db.exec("PRAGMA foreign_keys = ON");
+    recordedRow("term_orphan_1", orphan, 61193);
+    const res = await reviewGrantsDisable(orphan);
+    // No link says which account was theirs, so there is nothing to stop by.
+    expect([res.status, (await res.json()).revocation]).toEqual([
+      200,
+      { stopped: false, keptSessions: 1, retry: "manual" },
+    ]);
+    const again = await reviewGrantsDisable(orphan);
+    expect([again.status, (await again.json()).reason]).toEqual([400, "not_orphan"]);
+    killCalls.length = 0;
+    expect((await (await disable(orphan)).json()).revocation).toMatchObject({ keptSessions: 1 });
+    expect(killCalls).toEqual([{ session: "term_orphan_1" }]);
+  } finally {
+    errors.mockRestore();
+  }
+});
+
+test("a request that takes no access away says nothing about sessions", async () => {
+  process.env.DECKTERM_OS_ISOLATION = "1";
+  const person = member("answer-none-sub");
+  for (const [path, method, body] of [
+    [`/api/users/${person}`, "PATCH", { disabled: false }],
+    [`/api/users/${person}/review`, "POST", { decision: "make_member" }],
+  ] as const) {
+    const res = await as(ownerSub, path, { method, body: JSON.stringify(body) });
+    expect([path, res.status, "revocation" in (await res.json())]).toEqual([path, 200, false]);
+  }
+});
+
+test("isolation off: a suspend that leaves the person enabled is not tried again by itself, and says so", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  const person = member("answer-off-sub");
+  createOsMapping(db, {
+    userId: person,
+    osUsername: "dk-answer-off",
+    osUid: 61194,
+    osGid: 61194,
+    createdBy: "test",
+  });
+  killOutcome = async () => 0;
+  expect((await (await suspend(person)).json()).revocation).toEqual({
+    stopped: true,
+    keptSessions: 0,
+    retry: "manual",
+  });
+});
+
+test("isolation off: a suspend whose sessions all ended says stopped, also when the root helper cannot stop the account's own tmux server", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  const person = member("answer-helper-sub");
+  createOsMapping(db, {
+    userId: person,
+    osUsername: "dk-answer-helper",
+    osUid: 61196,
+    osGid: 61196,
+    createdBy: "test",
+  });
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const [n, fails] of [
+      [1, async () => 71],
+      [2, async () => {
+        throw new Error("no root helper here");
+      }],
+    ] as const) {
+      const id = `term_answer_helper_${n}`;
+      recordTerminalSession(db, {
+        id,
+        actorUserId: person,
+        cwd: process.env.HOME || "/tmp",
+        status: "active",
+      });
+      killCalls.length = 0;
+      killOutcome = fails;
+      expect([(await (await suspend(person)).json()).revocation, status(id), killCalls]).toEqual([
+        { stopped: true, keptSessions: 0, retry: "manual" },
+        "ended",
+        [{ tmuxServerUid: 61196 }],
+      ]);
+    }
+    expect(errors.mock.calls.map((call) => call.join(" "))).toEqual([
+      `[os-mapping] brokerKill tmux-server failed for ${person}: Error: no root helper here`,
+    ]);
+  } finally {
+    errors.mockRestore();
+    killOutcome = async () => 0;
+  }
+});
+
+// --- Isolation off, without tmux: a terminal is a program of the server itself ---
+
+/** A stand-in program that ends only when `yields` is set. */
+type StubbornProgram = { asked: string[]; yields: boolean };
+
+async function openStubbornTerminal(sub: string, whileItStarts: () => void = () => {}) {
+  const { RawTerminalBackend } = await import("./services/raw-terminal-backend");
+  const program: StubbornProgram = { asked: [], yields: false };
+  const attach = spyOn(RawTerminalBackend.prototype, "attach").mockImplementation((async (
+    _name: string,
+    options: { onExit?: (proc: unknown, code: number | null, signal: number) => void },
+  ) => {
+    whileItStarts();
+    let exited!: () => void;
+    const proc = {
+      pid: 2 ** 22 + 1,
+      exitCode: null as number | null,
+      signalCode: null as string | null,
+      exited: new Promise<void>((resolve) => (exited = resolve)),
+      kill(signal = "SIGTERM") {
+        program.asked.push(signal);
+        if (!program.yields || proc.signalCode) return;
+        proc.signalCode = signal;
+        options.onExit?.(proc, null, 15);
+        exited();
+      },
+    };
+    return { proc, pipePath: null, pipeOffset: 0 };
+  }) as never);
+  try {
+    const res = await as(sub, "/api/terminals", {
+      method: "POST",
+      body: JSON.stringify({ cwd: process.env.HOME || "/tmp", cols: 80, rows: 24 }),
+    });
+    return { status: res.status, body: (await res.json()) as any, program };
+  } finally {
+    attach.mockRestore();
+  }
+}
+
+/** Short limits and a clock of its own for the tries; quiet log. */
+async function withQuickStops(
+  run: (seams: { errors: () => string[]; timerAt: (minute: number) => Promise<void> }) => Promise<void>,
+) {
+  const { reapScheduledTerminalClosures, setSessionEndSeamsForTests } = await import("./server");
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  let clock = 0;
+  setSessionEndSeamsForTests({ limits: { processExitMs: 20 }, now: () => clock });
+  try {
+    await run({
+      errors: () => errors.mock.calls.map((call) => call.join(" ")),
+      timerAt: async (minute) => {
+        clock = minute * 60_000;
+        await reapScheduledTerminalClosures();
+      },
+    });
+  } finally {
+    setSessionEndSeamsForTests();
+    errors.mockRestore();
+  }
+}
+
+function revokedRows(id: string) {
+  return (
+    db
+      .query(
+        "SELECT decision, reason, data_json FROM audit_events WHERE action = 'terminal.revoked' AND resource_id = ? ORDER BY rowid",
+      )
+      .all(id) as Array<{ decision: string; reason: string; data_json: string }>
+  ).map(({ decision, reason, data_json }) => [decision, reason, JSON.parse(data_json)]);
+}
+
+function admin(subject: string): string {
+  return createInvitedUser(db, {
+    provider: "cloudflare_access",
+    issuer: TEAM,
+    subject,
+    role: "admin",
+  }).user.id;
+}
+
+test("isolation off, without tmux: a disabled person's terminal is recorded as ended only once its program has exited", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  killCalls.length = 0;
+  const person = admin("raw-off-sub");
+  const { status: created, body, program } = await openStubbornTerminal("raw-off-sub");
+  expect(created).toBe(200);
+  const id = body.id as string;
+  await withQuickStops(async ({ errors }) => {
+    expect((await disable(person)).status).toBe(200);
+    expect(program.asked).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(status(id)).toBe("active");
+    expect(revokedRows(id)).toEqual([
+      ["deny", "session_stop_failed", { detail: "process_remains", revocationReason: "user_disabled" }],
+    ]);
+    expect(errors()).toContain(`[revocation] could not end ${id} (process_remains)`);
+
+    program.yields = true;
+    expect((await disable(person)).status).toBe(200);
+    expect(status(id)).toBe("ended");
+    expect(revokedRows(id).at(-1)).toEqual(["allow", "user_disabled", {}]);
+  });
+  // Nothing of this goes through the root helper.
+  expect(killCalls).toEqual([]);
+});
+
+test("isolation off: a session whose end cannot be recorded stays active, and its row in the audit trail says so", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  const person = member("unwritten-off-sub");
+  recordTerminalSession(db, {
+    id: "term_unwritten",
+    actorUserId: person,
+    cwd: process.env.HOME || "/tmp",
+    status: "active",
+  });
+  db.exec(
+    `CREATE TRIGGER no_end_of_unwritten BEFORE UPDATE OF status ON terminal_sessions
+     WHEN NEW.id = 'term_unwritten' AND NEW.status = 'ended'
+     BEGIN SELECT RAISE(ABORT, 'not now'); END`,
+  );
+  await withQuickStops(async () => {
+    try {
+      expect((await disable(person)).status).toBe(200);
+      expect(status("term_unwritten")).toBe("active");
+      expect(revokedRows("term_unwritten")).toEqual([
+        [
+          "deny",
+          "session_record_failed",
+          { attached: false, detail: "end_not_recorded", revocationReason: "user_disabled" },
+        ],
+      ]);
+    } finally {
+      db.exec("DROP TRIGGER no_end_of_unwritten");
+    }
+    expect((await disable(person)).status).toBe(200);
+    expect(status("term_unwritten")).toBe("ended");
+  });
+});
+
+test("isolation off: the timer ends what a disabled person still has, and nothing of a brokered session; isolation on: it ends none of it", async () => {
+  const person = member("timer-sub");
+  const enabled = member("timer-enabled-sub");
+  const plainRow = (id: string, userId: string | null) =>
+    recordTerminalSession(db, {
+      id,
+      actorUserId: userId,
+      cwd: process.env.HOME || "/tmp",
+      status: "active",
+    });
+  plainRow("term_timer_1", person);
+  plainRow("term_timer_enabled", enabled);
+  plainRow("term_timer_nobody", null);
+  recordedRow("term_timer_brokered", person, 61195);
+  // As after a server that stopped in the middle of the disable.
+  setUserDisabled(db, { userId: person, disabled: true });
+  killCalls.length = 0;
+  await withQuickStops(async ({ timerAt }) => {
+    process.env.DECKTERM_OS_ISOLATION = "1";
+    await timerAt(0);
+    expect(status("term_timer_1")).toBe("active");
+    delete process.env.DECKTERM_OS_ISOLATION;
+    await timerAt(0);
+  });
+  expect(status("term_timer_1")).toBe("ended");
+  expect(revokedRows("term_timer_1")).toEqual([
+    ["allow", "user_disabled", { attached: false, revocationReason: "user_disabled" }],
+  ]);
+  for (const id of ["term_timer_enabled", "term_timer_nobody", "term_timer_brokered"]) {
+    expect([id, status(id), revokedRows(id)]).toEqual([id, "active", []]);
+  }
+  expect(killCalls).toEqual([]);
+});
+
+test("isolation off: a terminal of a person who was disabled while it started is recorded as ended only once its program has exited", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  const person = admin("late-off-sub");
+  await withQuickStops(async ({ errors, timerAt }) => {
+    const { status: refused, body, program } = await openStubbornTerminal("late-off-sub", () =>
+      setUserDisabled(db, { userId: person, disabled: true }),
+    );
+    expect([refused, body.reason]).toEqual([403, "user_disabled_postcheck"]);
+    const { id } = db
+      .query("SELECT id FROM terminal_sessions WHERE actor_user_id = ?")
+      .get(person) as { id: string };
+    expect(status(id)).toBe("active");
+    expect(revokedRows(id)).toEqual([
+      [
+        "deny",
+        "session_stop_failed",
+        { detail: "process_remains", revocationReason: "user_disabled_postcheck" },
+      ],
+    ]);
+    expect(errors()).toContain(`[revocation] could not end ${id} (process_remains)`);
+
+    program.yields = true;
+    await timerAt(1);
+    expect(status(id)).toBe("ended");
+  });
+});
+
+test("isolation off: a brokered session left from a time with isolation stays as it is and is not counted; one of the server's own that is kept is", async () => {
+  delete process.env.DECKTERM_OS_ISOLATION;
+  killCalls.length = 0;
+  const person = admin("leftover-sub");
+  recordedRow("term_leftover", person, 61197);
+  const revocation = async () => (await (await disable(person)).json()).revocation;
+  await withQuickStops(async () => {
+    expect(await revocation()).toEqual({ stopped: true, keptSessions: 0, retry: "automatic" });
+
+    setUserDisabled(db, { userId: person, disabled: false });
+    const { status: created, body, program } = await openStubbornTerminal("leftover-sub");
+    expect(created).toBe(200);
+    expect(await revocation()).toEqual({ stopped: false, keptSessions: 1, retry: "automatic" });
+    expect(status(body.id)).toBe("active");
+
+    program.yields = true;
+    expect(await revocation()).toEqual({ stopped: true, keptSessions: 0, retry: "automatic" });
+    expect(status(body.id)).toBe("ended");
+  });
+  expect([status("term_leftover"), revokedRows("term_leftover"), killCalls]).toEqual([
+    "active",
+    [],
+    [],
+  ]);
 });

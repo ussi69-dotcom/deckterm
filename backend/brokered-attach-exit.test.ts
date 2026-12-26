@@ -8,11 +8,16 @@ import {
   bootstrapFirstAdmin,
   createInvitedUser,
   createOsMapping,
+  getLinkedViewRecord,
   getOsMappingVersion,
+  getTerminalSession,
   initializeFoundationState,
   recordBrokeredSessionBinding,
   recordTerminalSession,
+  scheduleTerminalSessionTermination,
+  reactivateOsMapping,
   setUserDisabled,
+  suspendOsMapping,
 } from "./services/foundation-state";
 import { buildTmuxSessionName } from "./tmux-session-names";
 
@@ -43,6 +48,7 @@ type SpawnCall = {
   uid: number;
   profileArgs: string[];
   proc: { pid: number; kill: () => void };
+  terminal?: Bun.Terminal;
   onExit?: (proc: unknown, exitCode: number | null, signalCode?: number | null) => void;
   exited: boolean;
   at: number;
@@ -81,6 +87,12 @@ function holdExec(match: ExecHold["match"]): ExecHold {
   execHolds.push(hold);
   return hold;
 }
+// Per session: the screen its own tmux server answers a full capture with.
+const screens = new Map<string, string>();
+// Sessions whose own tmux server refuses to end them.
+const killRefused = new Set<string>();
+// Sessions whose own tmux server refuses to resize the window.
+const resizeRefused = new Set<string>();
 let nextPid = 7000;
 
 mock.module("./services/broker-client", () => ({
@@ -135,16 +147,27 @@ mock.module("./services/broker-client", () => ({
         };
       }
     }
+    if (sub === "capture-pane" && opts.profileArgs.includes("-S")) {
+      return { code: 0, stdout: screens.get(opts.session) ?? "", stderr: "" };
+    }
+    if (sub === "kill-session" && killRefused.has(opts.session)) {
+      return { code: 1, stdout: "", stderr: "refused by this test" };
+    }
+    if (sub === "resize-window" && resizeRefused.has(opts.session)) {
+      return { code: 1, stdout: "", stderr: "can't find window" };
+    }
     return { code: 0, stdout: "", stderr: "" };
   },
   brokerSpawn: (opts: {
     uid: number;
     profileArgs: string[];
+    terminal?: Bun.Terminal;
     onExit?: SpawnCall["onExit"];
   }) => {
     const call = {
       uid: opts.uid,
       profileArgs: [...opts.profileArgs],
+      terminal: opts.terminal,
       onExit: opts.onExit,
       exited: false,
       at: Date.now(),
@@ -203,6 +226,24 @@ function die(call: SpawnCall, signal = 9) {
   call.onExit?.(call.proc, null, signal);
 }
 
+// Terminals whose exit the task runner's exit listener fails on.
+const exitListenerFails = new Set<string>();
+const realTaskRunner = await import("./task-runner");
+// Taken before the mock, as above.
+const realCreateTaskRunner = realTaskRunner.createTaskRunner;
+mock.module("./task-runner", () => ({
+  ...realTaskRunner,
+  createTaskRunner: (...args: Parameters<typeof realCreateTaskRunner>) => {
+    const runner = realCreateTaskRunner(...args);
+    const handle = runner.handleTerminalExit.bind(runner);
+    runner.handleTerminalExit = (ownerId, terminalId) => {
+      if (exitListenerFails.has(terminalId)) throw new Error("listener failed in this test");
+      return handle(ownerId, terminalId);
+    };
+    return runner;
+  },
+}));
+
 // Stand-in Unix accounts: names starting with "dk-ae-" resolve to an eligible
 // account from this table.
 const realEligibility = await import("./services/os-mapping-eligibility");
@@ -249,6 +290,7 @@ const ENV_KEYS = [
   "TMUX_SESSION_NAMESPACE",
   "DECKTERM_STARTUP_TMUX_TIMEOUT_MS",
   "TERMINAL_IDLE_TIMEOUT_MS",
+  "DECKTERM_ORPHAN_TTL_HOURS",
 ] as const;
 const previousEnv: Record<string, string | undefined> = {};
 for (const key of ENV_KEYS) previousEnv[key] = process.env[key];
@@ -265,6 +307,8 @@ let startWebServer: (
 let stateDir = "";
 let workDir = "";
 const sharedCalls: string[] = [];
+// Sessions the shared tmux server ends when it is asked.
+const endedInSharedServer = new Set<string>();
 const ownerSub = "owner-sub";
 const NOW = Math.floor(Date.now() / 1000);
 
@@ -340,6 +384,8 @@ beforeAll(async () => {
   // Read when the server loads: the idle reaper (run by hand in the last
   // block, never by its 5-minute timer here) treats 50 ms as idle.
   process.env.TERMINAL_IDLE_TIMEOUT_MS = "50";
+  // The same for the reaper of detached terminals: 72 ms.
+  process.env.DECKTERM_ORPHAN_TTL_HOURS = "0.00002";
 
   const seed = await initializeFoundationState({
     stateDir,
@@ -376,15 +422,21 @@ beforeAll(async () => {
     "sessionLiveness",
     "getSessionInfo",
     "capture",
+    "resize",
+    "resizeAttached",
     "attach",
     "listSessions",
     "sessionExists",
     "kill",
+    "stopSessionExact",
   ] as const) {
     spyOn(TmuxTerminalBackend.prototype, method).mockImplementation((async (
       ...args: unknown[]
     ) => {
       sharedCalls.push(`${method}:${String(args[0])}`);
+      if (method === "stopSessionExact" && endedInSharedServer.has(String(args[0]))) {
+        return "ended";
+      }
       throw new Error(`the shared tmux backend was asked: ${method}`);
     }) as never);
   }
@@ -463,7 +515,7 @@ const livenessProbes = (since: number) =>
 const sharedAsked = (id: string) =>
   sharedCalls.filter(
     (call) =>
-      /^(sessionLiveness|attach|listSessions|sessionExists|kill):/.test(call) &&
+      /^(sessionLiveness|attach|listSessions|sessionExists|kill|stopSessionExact):/.test(call) &&
       call.includes(sessionName(id)),
   );
 
@@ -804,10 +856,919 @@ describe("a revocation that kills a brokered attach client", () => {
   }, 15_000);
 });
 
+const STOP_FAILED_SENTENCE =
+  "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.";
+
+/** One request as this person; the status and the JSON body. */
+async function ask(
+  sub: string,
+  method: string,
+  path: string,
+): Promise<{ status: number; body: any }> {
+  const res = await app.fetch(
+    new Request(`http://deckterm.test${path}`, {
+      method,
+      headers: { "cf-access-jwt-assertion": await signJwt(sub) },
+    }),
+  );
+  return { status: res.status, body: await res.json() };
+}
+
+const killsOf = (id: string) =>
+  execCalls.filter(
+    (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(id),
+  );
+
+function auditData(id: string, reason: string): Array<Record<string, unknown>> {
+  return (
+    db
+      .query(
+        "SELECT data_json FROM audit_events WHERE resource_id = ? AND reason = ? ORDER BY rowid",
+      )
+      .all(id, reason) as Array<{ data_json: string }>
+  ).map((r) => JSON.parse(r.data_json));
+}
+
+/** An active brokered row with its binding and its session in the person's own
+ *  server, and no terminal in this process (nothing has opened it). */
+function lostSession(owner: Opened, name: string, n: number): string {
+  const id = `ae-${name}-lost-${n}`;
+  const created = NOW - 90;
+  recordTerminalSession(db, {
+    id,
+    actorUserId: owner.userId,
+    cwd: workDir,
+    status: "active",
+    execKind: "brokered",
+    osUid: owner.uid,
+  });
+  const ok = recordBrokeredSessionBinding(db, {
+    terminalId: id,
+    userId: owner.userId,
+    osUsername: `dk-ae-${name}`,
+    osUid: owner.uid,
+    osGid: owner.uid,
+    mappingUpdatedAt: getOsMappingVersion(db, owner.userId)!,
+    tmuxSessionName: sessionName(id),
+    tmuxSessionCreated: created,
+    brokerProtocol: 3,
+  });
+  if (!ok) throw new Error(`binding not written for ${id}`);
+  servers.get(owner.uid)!.sessions.set(sessionName(id), created);
+  return id;
+}
+
+describe("ending a brokered session", () => {
+  test("a stop the person's own server refuses: 503, the row stays active and the terminal stays; the attach client dying meanwhile does not end the row either", async () => {
+    const nina = await openSession("nina", 63030);
+    killRefused.add(sessionName(nina.id));
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(nina.id),
+    );
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const end = ask("nina-sub", "DELETE", `/api/terminals/${nina.id}`);
+      expect(await until(() => held.waiting.length === 1)).toBe(true);
+      // While the stop runs the row is not touched, also when the attach
+      // client dies on its own.
+      expect(nina.attach.exited).toBe(false);
+      die(nina.attach);
+      await Bun.sleep(200);
+      expect(status(nina.id)).toBe("active");
+      for (const release of held.waiting.splice(0)) release();
+      expect(await end).toEqual({
+        status: 503,
+        body: {
+          error: "Session not ended",
+          reason: "session_stop_failed",
+          message: STOP_FAILED_SENTENCE,
+          detail: "still_running",
+        },
+      });
+      // The log line keeps the text of the refusal.
+      expect(
+        errors.mock.calls.some(
+          (call) =>
+            String(call[0]).startsWith(`[sessions] could not end ${nina.id} (still_running): `) &&
+            String(call[0]).includes("refused by this test"),
+        ),
+      ).toBe(true);
+    } finally {
+      errors.mockRestore();
+    }
+    // The session lives, so the dead client was a detach: re-attached.
+    expect(await until(() => attachSpawnsOf(nina.id).length === 2, 6000)).toBe(true);
+    expect(status(nina.id)).toBe("active");
+    expect(auditData(nina.id, "change_failed")).toEqual([
+      { detail: "still_running", sessionOwnerId: nina.userId },
+    ]);
+
+    killRefused.delete(sessionName(nina.id));
+    expect(await ask("nina-sub", "DELETE", `/api/terminals/${nina.id}`)).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    expect(status(nina.id)).toBe("ended");
+    expect(await until(() => attachSpawnsOf(nina.id)[1].exited)).toBe(true);
+    await Bun.sleep(300);
+    expect(attachSpawnsOf(nina.id)).toHaveLength(2);
+    expect(sharedAsked(nina.id)).toEqual([]);
+  }, 15_000);
+
+  test("a refused stop of a session that is already gone ends the row", async () => {
+    const omar = await openSession("omar", 63031);
+    killRefused.add(sessionName(omar.id));
+    servers.get(63031)!.sessions.delete(sessionName(omar.id));
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await ask("omar-sub", "DELETE", `/api/terminals/${omar.id}`)).toEqual({
+        status: 200,
+        body: { ok: true },
+      });
+      // Nothing failed, so nothing is logged.
+      expect(errors.mock.calls.filter((call) => String(call[0]).includes(omar.id))).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
+    expect(status(omar.id)).toBe("ended");
+    expect(auditData(omar.id, "change_failed")).toEqual([]);
+  }, 15_000);
+
+  test("an administrator ends another person's session that has no terminal here: every question goes to that person's own server, and an alive session keeps its row", async () => {
+    const paul = await openSession("paul", 63032);
+    const lost = lostSession(paul, "paul", 1);
+    // The administrator has an account and a proven server of their own, which
+    // does not have this session.
+    standInAccounts.set("dk-ae-admin", { uid: 63033, gid: 63033 });
+    createOsMapping(db, {
+      userId: ownerSub,
+      osUsername: "dk-ae-admin",
+      osUid: 63033,
+      osGid: 63033,
+      createdBy: "test",
+    });
+    servers.set(63033, { verify: proven(5933), pid: 5933, sessions: new Map([["admins-own", 1]]) });
+    killRefused.add(sessionName(lost));
+    const verifiedBefore = verifyCalls.length;
+
+    const refused = await ask(ownerSub, "DELETE", `/api/terminals/${lost}`);
+    expect([refused.status, refused.body.reason, refused.body.detail]).toEqual([
+      503,
+      "session_stop_failed",
+      "still_running",
+    ]);
+    expect(status(lost)).toBe("active");
+    const about = () => execCalls.filter((call) => call.session === sessionName(lost));
+    expect(about().map((call) => [call.uid, call.profileArgs[0]])).toEqual([
+      [63032, "kill-session"],
+      [63032, "list-sessions"],
+    ]);
+    expect(verifyCalls.slice(verifiedBefore).map((call) => call.uid)).toEqual([63032]);
+
+    killRefused.delete(sessionName(lost));
+    expect(await ask(ownerSub, "DELETE", `/api/terminals/${lost}`)).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    expect(status(lost)).toBe("ended");
+    expect(new Set(about().map((call) => call.uid))).toEqual(new Set([63032]));
+    expect(execCalls.filter((call) => call.uid === 63033)).toEqual([]);
+    expect(auditRows(lost)).toEqual([
+      ["terminal.end", "allow", "role_end"],
+      ["terminal.end", "allow", "change_failed"],
+      ["terminal.end", "allow", "role_end"],
+    ]);
+    expect(sharedAsked(lost)).toEqual([]);
+    expect(status(paul.id)).toBe("active");
+  }, 15_000);
+
+  test("another person gets on a session that has no terminal here exactly the refusals of that person's open terminal, and neither the row nor its deadline changes", async () => {
+    const sara = await openSession("sara", 63036);
+    const lost = lostSession(sara, "sara", 1);
+    createInvitedUser(db, {
+      provider: "cloudflare_access",
+      issuer: TEAM,
+      subject: "theo-sub",
+      role: "member",
+    });
+    const deadline = new Date(Date.now() + 3_600_000);
+    for (const id of [sara.id, lost]) scheduleTerminalSessionTermination(db, id, deadline);
+    for (const [who, method, path] of [
+      ["theo-sub", "DELETE", ""],
+      ["theo-sub", "POST", "/close-later"],
+      ["theo-sub", "DELETE", "/close-later"],
+      // An administrator may end the session, but not schedule or cancel.
+      [ownerSub, "POST", "/close-later"],
+      [ownerSub, "DELETE", "/close-later"],
+    ] as const) {
+      const open = await ask(who, method, `/api/terminals/${sara.id}${path}`);
+      const row = await ask(who, method, `/api/terminals/${lost}${path}`);
+      expect([who, method, path, row]).toEqual([who, method, path, open]);
+      expect([row.status, row.body.reason]).toEqual([403, "foreign_person_terminal"]);
+    }
+    expect(auditRows(lost)).toEqual(auditRows(sara.id).slice(1));
+    for (const id of [sara.id, lost]) {
+      expect(getTerminalSession(db, id)).toMatchObject({
+        status: "active",
+        terminationScheduledAt: deadline.toISOString(),
+      });
+      expect(killsOf(id)).toEqual([]);
+    }
+    expect(attachSpawnsOf(lost)).toEqual([]);
+  }, 15_000);
+
+  test("the closed-tab timer ends a session that has no terminal here on its person's own server, and leaves a row that a revocation keeps", async () => {
+    const ursa = await openSession("ursa", 63037);
+    const lost = lostSession(ursa, "ursa", 1);
+    expect((await ask("ursa-sub", "POST", `/api/terminals/${lost}/close-later`)).status).toBe(200);
+    const { reapScheduledTerminalClosures } = await import("./server");
+    const due = Date.now() + 16 * 60_000;
+    killRefused.add(sessionName(lost));
+    await reapScheduledTerminalClosures(due);
+    expect(status(lost)).toBe("active");
+    expect(killsOf(lost).map((call) => call.uid)).toEqual([63037]);
+    expect(auditData(lost, "change_failed")).toEqual([
+      { by: "close-later", detail: "still_running" },
+    ]);
+    // The person ends it at once; the timer's pause does not hold them back.
+    killRefused.delete(sessionName(lost));
+    expect((await ask("ursa-sub", "DELETE", `/api/terminals/${lost}`)).status).toBe(200);
+    expect(status(lost)).toBe("ended");
+
+    // Disabled, and the stop of the person's programs failed: the row waits
+    // for a stop that is proven, whatever that person's tmux server answers.
+    scheduleTerminalSessionTermination(db, ursa.id, new Date());
+    killAnswers.set(scopeKey(63037), 71);
+    await setDisabledByOwner(ursa.userId, true);
+    const asked = killsOf(ursa.id).length;
+    await reapScheduledTerminalClosures(due);
+    expect(status(ursa.id)).toBe("active");
+    expect(killsOf(ursa.id)).toHaveLength(asked);
+    killAnswers.delete(scopeKey(63037));
+    await setDisabledByOwner(ursa.userId, true);
+    expect(status(ursa.id)).toBe("ended");
+  }, 15_000);
+
+  test("a failed close that is no longer wanted is forgotten by the next look for closed tabs when no terminal belongs to it", async () => {
+    const tilda = await openSession("tilda", 63077);
+    const lost = lostSession(tilda, "tilda", 1);
+    const { reapScheduledTerminalClosures } = await import("./server");
+    const due = Date.now() + 16 * 60_000;
+    scheduleTerminalSessionTermination(db, lost, new Date());
+    killRefused.add(sessionName(lost));
+    await reapScheduledTerminalClosures(due);
+    expect(auditData(lost, "change_failed")).toHaveLength(1);
+    expect((await ask("tilda-sub", "DELETE", `/api/terminals/${lost}/close-later`)).status).toBe(200);
+    await reapScheduledTerminalClosures(due);
+    // Closed once more: the try that failed before says nothing about this one.
+    scheduleTerminalSessionTermination(db, lost, new Date());
+    const listed = await ask("tilda-sub", "GET", "/api/terminals");
+    const item = listed.body.find((t: { id: string }) => t.id === lost);
+    expect(item.sessionStatus).toBe("active");
+    expect(item).not.toHaveProperty("endFailed");
+    expect(killsOf(lost)).toHaveLength(1);
+    killRefused.delete(sessionName(lost));
+    expect((await ask("tilda-sub", "DELETE", `/api/terminals/${lost}`)).status).toBe(200);
+  }, 15_000);
+
+  test("a row kept because a person's programs are not proven stopped is not ended by an administrator either: nobody is asked about its session, and the disable that is repeated ends it", async () => {
+    const yara = await openSession("yara", 63041);
+    killAnswers.set(scopeKey(63041), 71);
+    await setDisabledByOwner(yara.userId, true);
+    expect(await until(() => yara.attach.exited)).toBe(true);
+    await Bun.sleep(300);
+    expect(status(yara.id)).toBe("active");
+    const requests = () => [
+      execCalls.filter((call) => call.uid === 63041).length,
+      verifyCalls.filter((call) => call.uid === 63041).length,
+      killCalls.length,
+    ];
+    const before = requests();
+
+    // Her own tmux server would answer that the session has ended.
+    expect(await ask(ownerSub, "DELETE", `/api/terminals/${yara.id}`)).toEqual({
+      status: 503,
+      body: {
+        error: "Session not ended",
+        reason: "session_stop_failed",
+        message: STOP_FAILED_SENTENCE,
+        detail: "revocation_unproven",
+      },
+    });
+    expect(requests()).toEqual(before);
+    expect(status(yara.id)).toBe("active");
+    expect(auditData(yara.id, "change_failed")).toEqual([
+      { detail: "revocation_unproven", sessionOwnerId: yara.userId },
+    ]);
+    // It is still kept: the same answer once more.
+    const again = await ask(ownerSub, "DELETE", `/api/terminals/${yara.id}`);
+    expect([again.status, again.body.detail]).toEqual([503, "revocation_unproven"]);
+    expect(requests()).toEqual(before);
+
+    killAnswers.delete(scopeKey(63041));
+    await setDisabledByOwner(yara.userId, true);
+    expect(status(yara.id)).toBe("ended");
+    expect(auditRows(yara.id).at(-1)).toEqual(["terminal.revoked", "allow", "user_disabled"]);
+  }, 15_000);
+
+  test("a disabled person's row that no terminal belongs to is held as well, also when nothing in this process remembers the disable", async () => {
+    const adam = await openSession("adam", 63043);
+    const lost = lostSession(adam, "adam", 1);
+    killAnswers.set(scopeKey(63043), 71);
+    await setDisabledByOwner(adam.userId, true);
+    expect(status(lost)).toBe("active");
+    // Disabled in the database only, as after a restart: no stop was tried
+    // here and no id was noted.
+    const bea = await openSession("bea", 63044);
+    const unseen = lostSession(bea, "bea", 1);
+    setUserDisabled(db, { userId: bea.userId, disabled: true });
+
+    for (const [id, userId] of [[lost, adam.userId], [unseen, bea.userId]] as const) {
+      const before = [execCalls.length, verifyCalls.length, killCalls.length];
+      const answer = await ask(ownerSub, "DELETE", `/api/terminals/${id}`);
+      expect([answer.status, answer.body.reason, answer.body.detail]).toEqual([
+        503,
+        "session_stop_failed",
+        "revocation_unproven",
+      ]);
+      expect([execCalls.length, verifyCalls.length, killCalls.length]).toEqual(before);
+      expect(status(id)).toBe("active");
+      expect(auditData(id, "change_failed")).toEqual([
+        { detail: "revocation_unproven", sessionOwnerId: userId },
+      ]);
+    }
+
+    // The disable, repeated with a stop that is proven, ends them.
+    killAnswers.delete(scopeKey(63043));
+    for (const { userId } of [adam, bea]) await setDisabledByOwner(userId, true);
+    expect([status(lost), status(unseen)]).toEqual(["ended", "ended"]);
+  }, 15_000);
+
+  test("a disabled person gets no list of terminals, and nobody is asked about their kept session; enabled again they get the row and it opens", async () => {
+    const olle = await openSession("olle", 63084);
+    killAnswers.set(scopeKey(63084), 71);
+    await setDisabledByOwner(olle.userId, true);
+    expect(await until(() => olle.attach.exited)).toBe(true);
+    await Bun.sleep(300);
+    expect(status(olle.id)).toBe("active");
+    const asked = () => [
+      execCalls.filter((call) => call.uid === 63084).length,
+      verifyCalls.filter((call) => call.uid === 63084).length,
+      spawnCalls.filter((call) => call.uid === 63084).length,
+      killCalls.length,
+    ];
+    const audited = () =>
+      db.query("SELECT count(*) AS n FROM audit_events WHERE actor_user_id = ?").get(olle.userId);
+    const before = { asked: asked(), audited: audited() };
+
+    const listed = await ask("olle-sub", "GET", "/api/terminals");
+    expect(listed).toEqual({
+      status: 403,
+      body: {
+        error: "DeckTerm account disabled",
+        message: "The current user is missing the required DeckTerm capability grant.",
+        reason: "user_disabled",
+        capability: "terminal.attach",
+        resourceType: "terminal",
+        resourceId: "*",
+      },
+    });
+    // Time for a restore, had one been started. A page asks for the list again
+    // and again, so the refusal leaves no audit row either.
+    await Bun.sleep(300);
+    expect({ asked: asked(), audited: audited() }).toEqual(before);
+    expect(status(olle.id)).toBe("active");
+    // The answer a new terminal is refused with, but for the right it names.
+    expect(await ask("olle-sub", "POST", "/api/terminals")).toEqual({
+      status: 403,
+      body: { ...listed.body, capability: "terminal.create" },
+    });
+    // An administrator's list still has the session.
+    const everyone = await ask(ownerSub, "GET", "/api/admin/sessions");
+    expect(everyone.status).toBe(200);
+    expect(everyone.body.sessions.map((s: { id: string }) => s.id)).toContain(olle.id);
+
+    killAnswers.delete(scopeKey(63084));
+    await setDisabledByOwner(olle.userId, false);
+    const again = await ask("olle-sub", "GET", "/api/terminals");
+    expect(again.status).toBe(200);
+    expect(again.body.map((t: { id: string }) => t.id)).toEqual([olle.id]);
+    expect(await until(() => attachSpawnsOf(olle.id).length === 2)).toBe(true);
+    await setDisabledByOwner(olle.userId, true);
+    expect(status(olle.id)).toBe("ended");
+  }, 15_000);
+
+  test("the closed-tab timer leaves a disabled person's session alone and ends it once the person is enabled again", async () => {
+    const cleo = await openSession("cleo", 63045);
+    const lost = lostSession(cleo, "cleo", 1);
+    const { reapScheduledTerminalClosures } = await import("./server");
+    scheduleTerminalSessionTermination(db, lost, new Date());
+    killAnswers.set(scopeKey(63045), 71);
+    await setDisabledByOwner(cleo.userId, true);
+
+    const before = [execCalls.length, verifyCalls.length, killCalls.length];
+    const audited = auditRows(lost);
+    const lines: string[] = [];
+    const spies = (["log", "warn", "error"] as const).map((method) =>
+      spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(String).join(" "));
+      }),
+    );
+    try {
+      await reapScheduledTerminalClosures(Date.now() + 1_000);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    expect(status(lost)).toBe("active");
+    expect(getTerminalSession(db, lost)?.terminationScheduledAt).toBeTruthy();
+    expect([execCalls.length, verifyCalls.length, killCalls.length]).toEqual(before);
+    expect(auditRows(lost)).toEqual(audited);
+    expect(lines.filter((line) => line.includes(lost))).toEqual([]);
+
+    // The run above was not a failed try: nothing holds the next one back.
+    await setDisabledByOwner(cleo.userId, false);
+    await reapScheduledTerminalClosures(Date.now() + 1_000);
+    expect(status(lost)).toBe("ended");
+    expect(killsOf(lost).map((call) => call.uid)).toEqual([63045]);
+  }, 15_000);
+
+  test("a disabled person's row that reads like a session of the shared tmux server is held under isolation, and ended by an administrator without it", async () => {
+    const dina = await openSession("dina", 63046);
+    const id = "ae-dina-shared";
+    recordTerminalSession(db, {
+      id,
+      actorUserId: dina.userId,
+      cwd: workDir,
+      status: "active",
+      execKind: "legacy",
+    });
+    endedInSharedServer.add(sessionName(id));
+    setUserDisabled(db, { userId: dina.userId, disabled: true });
+    const held = await ask(ownerSub, "DELETE", `/api/terminals/${id}`);
+    expect([held.status, held.body.detail]).toEqual([503, "revocation_unproven"]);
+    expect(sharedAsked(id)).toEqual([]);
+    expect(status(id)).toBe("active");
+
+    process.env.DECKTERM_OS_ISOLATION = "0";
+    try {
+      expect(await ask(ownerSub, "DELETE", `/api/terminals/${id}`)).toEqual({
+        status: 200,
+        body: { ok: true },
+      });
+    } finally {
+      process.env.DECKTERM_OS_ISOLATION = "1";
+    }
+    expect(status(id)).toBe("ended");
+    expect(sharedAsked(id)).toEqual([`stopSessionExact:${sessionName(id)}`]);
+  }, 15_000);
+
+  test("the row of an open terminal that is written late names the account it runs as", async () => {
+    const enzo = await openSession("enzo", 63047);
+    for (const [method, path] of [
+      ["POST", `/api/terminals/${enzo.id}/close-later`],
+      ["GET", "/api/terminals"],
+    ] as const) {
+      db.query("DELETE FROM terminal_sessions WHERE id = ?").run(enzo.id);
+      expect([path, (await ask("enzo-sub", method, path)).status]).toEqual([path, 200]);
+      expect(getTerminalSession(db, enzo.id)).toMatchObject({
+        actorUserId: enzo.userId,
+        cwd: workDir,
+        status: "active",
+        execKind: "brokered",
+        osUid: 63047,
+      });
+    }
+    expect((await ask("enzo-sub", "DELETE", `/api/terminals/${enzo.id}`)).status).toBe(200);
+    expect(sharedAsked(enzo.id)).toEqual([]);
+  }, 15_000);
+
+  test("an End whose stop is still running when the person is disabled does not end the row, which is kept from then on", async () => {
+    const zoe = await openSession("zoe", 63042);
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(zoe.id),
+    );
+    const end = ask("zoe-sub", "DELETE", `/api/terminals/${zoe.id}`);
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+    killAnswers.set(scopeKey(63042), 71);
+    await setDisabledByOwner(zoe.userId, true);
+    expect(status(zoe.id)).toBe("active");
+
+    // The stop now answers that it is done.
+    for (const release of held.waiting.splice(0)) release();
+    const answer = await end;
+    expect([answer.status, answer.body.reason, answer.body.detail]).toEqual([
+      503,
+      "session_stop_failed",
+      "revocation_unproven",
+    ]);
+    await Bun.sleep(300);
+    expect(status(zoe.id)).toBe("active");
+    // Still kept, and nothing is asked about it any more.
+    const kills = killsOf(zoe.id).length;
+    const again = await ask(ownerSub, "DELETE", `/api/terminals/${zoe.id}`);
+    expect([again.status, again.body.detail]).toEqual([503, "revocation_unproven"]);
+    expect(killsOf(zoe.id)).toHaveLength(kills);
+
+    killAnswers.delete(scopeKey(63042));
+    await setDisabledByOwner(zoe.userId, true);
+    expect(status(zoe.id)).toBe("ended");
+    expect(auditRows(zoe.id).at(-1)).toEqual(["terminal.revoked", "allow", "user_disabled"]);
+  }, 15_000);
+
+  test("a session whose account is not the person's linked one now is not ended and nobody is asked", async () => {
+    const quin = await openSession("quin", 63034);
+    const lost = lostSession(quin, "quin", 1);
+    db.query("UPDATE terminal_sessions SET os_uid = 63999 WHERE id = ?").run(lost);
+    const answer = await ask("quin-sub", "DELETE", `/api/terminals/${lost}`);
+    expect([answer.status, answer.body.detail]).toEqual([503, "account_unavailable"]);
+    expect(status(lost)).toBe("active");
+    expect(killsOf(lost)).toEqual([]);
+    expect(sharedAsked(lost)).toEqual([]);
+  }, 15_000);
+
+  /** An End of this person's open session, held at its stop. */
+  async function endHeldAtItsStop(name: string, uid: number) {
+    const person = await openSession(name, uid);
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(person.id),
+    );
+    const end = ask(`${name}-sub`, "DELETE", `/api/terminals/${person.id}`);
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+    return {
+      person,
+      answer: async () => {
+        for (const release of held.waiting.splice(0)) release();
+        return end;
+      },
+    };
+  }
+
+  const suspendByOwner = async (userId: string) => {
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/os-mappings/${userId}/suspend`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-access-jwt-assertion": await signJwt(ownerSub),
+        },
+        body: JSON.stringify({ reason: "test" }),
+      }),
+    );
+    expect(res.status).toBe(200);
+  };
+
+  for (const [name, uid, refused] of [
+    ["mila", 63071, true],
+    ["noel", 63072, false],
+  ] as const) {
+    test(`a link that is suspended while the stop runs: the row stays and nobody is asked as that account any more, when the stop ${refused ? "fails" : "is answered as done"}`, async () => {
+      const { person, answer } = await endHeldAtItsStop(name, uid);
+      if (refused) {
+        // The account's own server would answer that the session is gone.
+        killRefused.add(sessionName(person.id));
+        servers.get(uid)!.sessions.delete(sessionName(person.id));
+      }
+      suspendOsMapping(db, { userId: person.userId, reason: "test" });
+      const asked = verifyCalls.filter((call) => call.uid === uid).length;
+      const since = Date.now();
+      const { status: code, body } = await answer();
+      expect([name, code, body.reason, body.detail]).toEqual([
+        name,
+        503,
+        "session_stop_failed",
+        "account_unavailable",
+      ]);
+      expect(verifyCalls.filter((call) => call.uid === uid)).toHaveLength(asked);
+      expect(livenessProbes(since).filter((call) => call.uid === uid)).toEqual([]);
+      expect(status(person.id)).toBe("active");
+      expect(person.attach.exited).toBe(false);
+      expect(auditData(person.id, "change_failed")).toEqual([
+        { detail: "account_unavailable", sessionOwnerId: person.userId },
+      ]);
+
+      killRefused.delete(sessionName(person.id));
+      reactivateOsMapping(db, { userId: person.userId });
+      expect((await ask(`${name}-sub`, "DELETE", `/api/terminals/${person.id}`)).status).toBe(200);
+      expect(status(person.id)).toBe("ended");
+    }, 15_000);
+  }
+
+  test("a suspension while the stop runs decides about the row: kept while its own stop is not proven, else ended by it", async () => {
+    const kept = await endHeldAtItsStop("oona", 63073);
+    killRefused.add(sessionName(kept.person.id));
+    killAnswers.set(scopeKey(63073), 71);
+    await suspendByOwner(kept.person.userId);
+    const refused = await kept.answer();
+    expect([refused.status, refused.body.detail]).toEqual([503, "revocation_unproven"]);
+    expect(status(kept.person.id)).toBe("active");
+
+    const ended = await endHeldAtItsStop("pia", 63074);
+    killRefused.add(sessionName(ended.person.id));
+    await suspendByOwner(ended.person.userId);
+    expect(status(ended.person.id)).toBe("ended");
+    expect(await ended.answer()).toEqual({ status: 200, body: { ok: true } });
+    expect(auditData(ended.person.id, "change_failed")).toEqual([]);
+
+    killAnswers.delete(scopeKey(63073));
+    await suspendByOwner(kept.person.userId);
+    expect(status(kept.person.id)).toBe("ended");
+  }, 15_000);
+
+  test("an end of a disabled person's session does not wait for a restore first: an End answers what holds the row, and the timer does not count a failed try", async () => {
+    const { reapScheduledTerminalClosures, setSessionEndSeamsForTests } = await import("./server");
+    const remy = await openSession("remy", 63075);
+    const lost = lostSession(remy, "remy", 1);
+    const restore = holdExec(
+      (call) => call.profileArgs[0] === "capture-pane" && call.session === sessionName(lost),
+    );
+    const list = ask("remy-sub", "GET", "/api/terminals");
+    expect(await until(() => restore.waiting.length === 1)).toBe(true);
+    scheduleTerminalSessionTermination(db, lost, new Date());
+    setUserDisabled(db, { userId: remy.userId, disabled: true });
+    setSessionEndSeamsForTests({ waitAheadMs: 50 });
+    try {
+      await reapScheduledTerminalClosures(Date.now() + 1_000);
+      expect(auditData(lost, "change_failed")).toEqual([]);
+      const answer = await ask(ownerSub, "DELETE", `/api/terminals/${lost}`);
+      expect([answer.status, answer.body.reason, answer.body.detail]).toEqual([
+        503,
+        "session_stop_failed",
+        "revocation_unproven",
+      ]);
+    } finally {
+      setSessionEndSeamsForTests();
+      for (const release of restore.waiting.splice(0)) release();
+      await list;
+    }
+    expect(killsOf(lost)).toEqual([]);
+    await setDisabledByOwner(remy.userId, true);
+    expect(status(lost)).toBe("ended");
+  }, 15_000);
+
+  test("an exit listener that throws, and whose log line fails as well, does not turn the end of a session without a terminal into a failed one", async () => {
+    const sven = await openSession("sven", 63076);
+    const lost = lostSession(sven, "sven", 1);
+    exitListenerFails.add(lost);
+    const lines: string[] = [];
+    const errors = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      lines.push(String(args[0]));
+      if (lines.at(-1)!.includes("an exit listener failed")) throw new Error("no log");
+    });
+    try {
+      expect(await ask("sven-sub", "DELETE", `/api/terminals/${lost}`)).toEqual({
+        status: 200,
+        body: { ok: true },
+      });
+    } finally {
+      errors.mockRestore();
+    }
+    expect(lines.some((line) => line.includes("an exit listener failed"))).toBe(true);
+    expect(status(lost)).toBe("ended");
+    expect(auditData(lost, "change_failed")).toEqual([]);
+  }, 15_000);
+
+  test("while an end runs nothing brings the session back, and an end waits for a restore that is under way", async () => {
+    const rita = await openSession("rita", 63035);
+    const lost = lostSession(rita, "rita", 1);
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(lost),
+    );
+    const end = ask("rita-sub", "DELETE", `/api/terminals/${lost}`);
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+    const listed = await ask("rita-sub", "GET", "/api/terminals");
+    const item = listed.body.find((t: { id: string }) => t.id === lost);
+    expect([item.status, item.sessionStatus]).toEqual(["detached", "active"]);
+    expect(attachSpawnsOf(lost)).toEqual([]);
+    for (const release of held.waiting.splice(0)) release();
+    expect((await end).status).toBe(200);
+    expect(status(lost)).toBe("ended");
+
+    // The other way round: the restore is held at its pane capture.
+    const second = lostSession(rita, "rita", 2);
+    const restore = holdExec(
+      (call) => call.profileArgs[0] === "capture-pane" && call.session === sessionName(second),
+    );
+    const list = ask("rita-sub", "GET", "/api/terminals");
+    expect(await until(() => restore.waiting.length === 1)).toBe(true);
+    const late = ask("rita-sub", "DELETE", `/api/terminals/${second}`);
+    await Bun.sleep(200);
+    expect(killsOf(second)).toEqual([]);
+    for (const release of restore.waiting.splice(0)) release();
+    expect((await late).status).toBe(200);
+    await list;
+    expect(status(second)).toBe("ended");
+    expect(killsOf(second)).toHaveLength(1);
+    // What the restore attached was taken down with it.
+    expect(attachSpawnsOf(second)).toHaveLength(1);
+    expect(await until(() => attachSpawnsOf(second)[0].exited)).toBe(true);
+  }, 15_000);
+});
+
+describe("a linked view of a brokered session", () => {
+  /** A linked view whose source was closed; its own attach client. */
+  async function lastView(name: string, uid: number) {
+    const source = await openSession(name, uid);
+    const opened = await ask(`${name}-sub`, "POST", `/api/terminals/${source.id}/linked-view`);
+    expect([opened.status, status(opened.body.id)]).toEqual([200, "active"]);
+    const attach = attachSpawnsOf(source.id)[1];
+    expect(await ask(`${name}-sub`, "DELETE", `/api/terminals/${source.id}`)).toEqual({
+      status: 200,
+      body: { ok: true, sessionKept: true },
+    });
+    expect(killsOf(source.id)).toEqual([]);
+    return { source, view: opened.body.id as string, attach };
+  }
+
+  test("it is recorded with the session it shows; when the attach client of the last one dies, the session is stopped in the person's own server, then the row ends", async () => {
+    const { source, view, attach } = await lastView("vega", 63090);
+    expect(getLinkedViewRecord(db, view)).toMatchObject({
+      sourceTerminalId: source.id,
+      tmuxSessionName: sessionName(source.id),
+    });
+    expect(getTerminalSession(db, view)).toMatchObject({ execKind: "brokered", osUid: 63090 });
+
+    die(attach);
+    expect(await until(() => status(view) === "ended")).toBe(true);
+    expect(killsOf(source.id).map((call) => call.uid)).toEqual([63090]);
+    expect(sharedAsked(source.id)).toEqual([]);
+  }, 15_000);
+
+  test("a refused stop keeps the row of the last one active, and an End repeats the stop", async () => {
+    const { source, view, attach } = await lastView("wade", 63091);
+    killRefused.add(sessionName(source.id));
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      die(attach);
+      expect(await until(() => auditData(view, "change_failed").length === 1)).toBe(true);
+      expect(auditData(view, "change_failed")).toEqual([
+        { by: "linked-view", detail: "still_running" },
+      ]);
+    } finally {
+      errors.mockRestore();
+    }
+    expect(status(view)).toBe("active");
+    killRefused.delete(sessionName(source.id));
+    expect(await ask("wade-sub", "DELETE", `/api/terminals/${view}`)).toEqual({
+      status: 200,
+      body: { ok: true },
+    });
+    expect(status(view)).toBe("ended");
+    expect(killsOf(source.id).map((call) => call.uid)).toEqual([63091, 63091]);
+    expect(sharedAsked(source.id)).toEqual([]);
+  }, 15_000);
+});
+
 const scopeStops = (uid: number) =>
   killCalls.filter((t) => JSON.stringify(t) === scopeKey(uid)).length;
 const scopeStopFailedRows = (userId: string) =>
   userAudit(userId).filter(([, , reason]) => reason === "scope_stop_failed").length;
+
+describe("a judging that takes a person's access away", () => {
+  const suspendRoute = async (userId: string) =>
+    (
+      await app.fetch(
+        new Request(`http://deckterm.test/api/os-mappings/${userId}/suspend`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-access-jwt-assertion": await signJwt(ownerSub),
+          },
+          body: JSON.stringify({ reason: "test" }),
+        }),
+      )
+    ).status;
+
+  test("sessions without a terminal of a person whose link was suspended: the first list revokes once for all of them, and while they are kept nothing is asked again", async () => {
+    const yana = await openSession("yana", 63093);
+    const lost = [1, 2, 3].map((n) => lostSession(yana, "yana", n));
+    killAnswers.set(scopeKey(63093), 71);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // As after a server that stopped in the middle of the suspend.
+      suspendOsMapping(db, { userId: yana.userId, reason: "test" });
+      for (let n = 0; n < 3; n++) {
+        expect((await ask("yana-sub", "GET", "/api/terminals")).status).toBe(200);
+        await Bun.sleep(100);
+        expect([n, scopeStops(63093), scopeStopFailedRows(yana.userId)]).toEqual([n, 1, 1]);
+      }
+      expect(lost.map((id) => status(id))).toEqual(["active", "active", "active"]);
+    } finally {
+      errors.mockRestore();
+      killAnswers.delete(scopeKey(63093));
+    }
+    // The administrator's request tries again.
+    expect(await suspendRoute(yana.userId)).toBe(200);
+    expect(scopeStops(63093)).toBe(2);
+    expect(lost.map((id) => status(id))).toEqual(["ended", "ended", "ended"]);
+  }, 15_000);
+
+  test("one that waited for the account's lock stops nothing when the person has their access back by then; an administrator's request stops all the same", async () => {
+    const yves = await openSession("yves", 63094);
+    // A session without a binding: its stop holds the account's lock.
+    const unbound = "ae-yves-unbound";
+    recordTerminalSession(db, {
+      id: unbound,
+      actorUserId: yves.userId,
+      cwd: workDir,
+      status: "active",
+      execKind: "brokered",
+      osUid: 63094,
+    });
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(unbound),
+    );
+    const list = ask("yves-sub", "GET", "/api/terminals");
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+    const lost = lostSession(yves, "yves", 1);
+    suspendOsMapping(db, { userId: yves.userId, reason: "test" });
+    const judged = ask("yves-sub", "GET", "/api/terminals");
+    await Bun.sleep(300);
+    expect(scopeStops(63094)).toBe(0);
+    reactivateOsMapping(db, { userId: yves.userId });
+    for (const release of held.waiting.splice(0)) release();
+    await Promise.all([list, judged]);
+    await Bun.sleep(300);
+    expect(scopeStops(63094)).toBe(0);
+    expect(status(lost)).toBe("active");
+    expect(status(yves.id)).toBe("active");
+    expect(yves.attach.exited).toBe(false);
+    expect(auditRows(lost).filter(([action]) => action === "terminal.revoked")).toEqual([]);
+
+    // The same wait, but asked for by an administrator.
+    const again = "ae-yves-unbound-2";
+    recordTerminalSession(db, {
+      id: again,
+      actorUserId: yves.userId,
+      cwd: workDir,
+      status: "active",
+      execKind: "brokered",
+      osUid: 63094,
+    });
+    const heldAgain = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(again),
+    );
+    const second = ask("yves-sub", "GET", "/api/terminals");
+    expect(await until(() => heldAgain.waiting.length === 1)).toBe(true);
+    const request = suspendRoute(yves.userId);
+    await Bun.sleep(300);
+    expect(scopeStops(63094)).toBe(0);
+    reactivateOsMapping(db, { userId: yves.userId });
+    for (const release of heldAgain.waiting.splice(0)) release();
+    expect(await request).toBe(200);
+    await second;
+    expect(scopeStops(63094)).toBe(1);
+    expect(status(again)).toBe("ended");
+  }, 15_000);
+});
+
+describe("a linked view whose person loses their access while its client starts", () => {
+  for (const [what, name, uid, path, body, reason] of [
+    ["suspended", "yuri", 63095, "suspend", { reason: "test" }, "os_mapping_postcheck"],
+    ["disabled", "yola", 63096, "disable", { disabled: true }, "user_disabled_postcheck"],
+  ] as const) {
+    test(`${what}: the view is refused as a new terminal is, and nothing of it stays`, async () => {
+      const source = await openSession(name, uid);
+      const held = holdExec(
+        (call) => call.profileArgs[0] === "resize-window" && call.session === sessionName(source.id),
+      );
+      const opened = ask(`${name}-sub`, "POST", `/api/terminals/${source.id}/linked-view`);
+      expect(await until(() => held.waiting.length === 1)).toBe(true);
+      const taken = await app.fetch(
+        new Request(
+          path === "suspend"
+            ? `http://deckterm.test/api/os-mappings/${source.userId}/suspend`
+            : `http://deckterm.test/api/users/${source.userId}`,
+          {
+            method: path === "suspend" ? "POST" : "PATCH",
+            headers: {
+              "content-type": "application/json",
+              "cf-access-jwt-assertion": await signJwt(ownerSub),
+            },
+            body: JSON.stringify(body),
+          },
+        ),
+      );
+      expect(taken.status).toBe(200);
+      for (const release of held.waiting.splice(0)) release();
+      const answer = await opened;
+      expect([answer.status, answer.body.reason]).toEqual([403, reason]);
+
+      const attach = attachSpawnsOf(source.id)[1];
+      if (attach) expect(await until(() => attach.exited)).toBe(true);
+      await Bun.sleep(100);
+      expect(
+        db.query("SELECT id, status FROM terminal_sessions WHERE actor_user_id = ?").all(source.userId),
+      ).toEqual([{ id: source.id, status: "ended" }]);
+      expect(
+        db.query("SELECT * FROM terminal_linked_views WHERE source_terminal_id = ?").all(source.id),
+      ).toEqual([]);
+      const refused = db
+        .query("SELECT decision FROM audit_events WHERE action = 'terminal.create' AND reason = ? AND actor_user_id = ?")
+        .all(reason, source.userId);
+      expect(refused).toEqual([{ decision: "deny" }]);
+    }, 15_000);
+  }
+});
 
 // Round 3 of the slice: the fixes after the independent review.
 describe("after the review", () => {
@@ -824,14 +1785,14 @@ describe("after the review", () => {
       await setDisabledByOwner(sami.userId, true);
       expect(scopeStops(63014)).toBe(1);
 
-      // Each of the three retries judges the row, revokes again and fails
-      // again; then the policy stops.
+      // The first retry judges the row and revokes once more; that keeps the
+      // row, so the other retries ask nobody. Then the policy stops.
       await Bun.sleep(3000);
-      expect(scopeStops(63014)).toBe(4);
-      expect(scopeStopFailedRows(sami.userId)).toBe(4);
+      expect(scopeStops(63014)).toBe(2);
+      expect(scopeStopFailedRows(sami.userId)).toBe(2);
       await Bun.sleep(1500);
-      expect(scopeStops(63014)).toBe(4);
-      expect(scopeStopFailedRows(sami.userId)).toBe(4);
+      expect(scopeStops(63014)).toBe(2);
+      expect(scopeStopFailedRows(sami.userId)).toBe(2);
       expect(status(sami.id)).toBe("active");
       expect(attachSpawnsOf(sami.id)).toHaveLength(1);
     } finally {
@@ -950,6 +1911,7 @@ describe("with the web server started", () => {
   let server: { port?: number; stop: (force?: boolean) => unknown };
   let sigterm: ((signal: string) => void) | undefined;
   let cleanupIdleTerminals: (() => Promise<void>) | undefined;
+  let reapDetachedSessions: (() => Promise<void>) | undefined;
 
   beforeAll(async () => {
     const before = new Set(process.listeners("SIGTERM"));
@@ -957,6 +1919,9 @@ describe("with the web server started", () => {
     globalThis.setInterval = ((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
       if (fn.name === "cleanupIdleTerminals") {
         cleanupIdleTerminals = fn as unknown as () => Promise<void>;
+      }
+      if (fn.name === "reapDetachedSessions") {
+        reapDetachedSessions = fn as unknown as () => Promise<void>;
       }
       return realSetInterval(fn, ms, ...rest);
     }) as typeof setInterval;
@@ -1008,6 +1973,514 @@ describe("with the web server started", () => {
     } catch {
       // already closed by the reaper
     }
+  }, 15_000);
+
+  async function openSocket(id: string, sub: string) {
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/terminals/${id}`, {
+      headers: {
+        origin: "https://deckterm.example.test",
+        "cf-access-jwt-assertion": await signJwt(sub),
+      },
+    } as never);
+    ws.binaryType = "arraybuffer";
+    const received = { text: "" };
+    ws.addEventListener("message", (event) => {
+      const data = (event as MessageEvent).data as string | ArrayBuffer;
+      received.text += typeof data === "string" ? data : new TextDecoder().decode(data);
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", () => reject(new Error("socket refused")));
+    });
+    return { ws, received };
+  }
+
+  test("the socket route writes the missing row of an open terminal with the account it runs as, for the page's question and for the socket", async () => {
+    const ugo = await openSession("ugo", 63061);
+    const expectLateRow = () =>
+      expect(getTerminalSession(db, ugo.id)).toMatchObject({
+        actorUserId: ugo.userId,
+        cwd: workDir,
+        status: "active",
+        execKind: "brokered",
+        osUid: 63061,
+      });
+    const forget = () =>
+      db.query("DELETE FROM terminal_sessions WHERE id = ?").run(ugo.id);
+
+    forget();
+    const question = await fetch(
+      `http://127.0.0.1:${server.port}/ws/terminals/${ugo.id}`,
+      {
+        method: "POST",
+        headers: {
+          origin: "https://deckterm.example.test",
+          "cf-access-jwt-assertion": await signJwt("ugo-sub"),
+        },
+      },
+    );
+    expect([question.status, await question.json()]).toEqual([200, { ok: true }]);
+    expectLateRow();
+
+    forget();
+    const { ws } = await openSocket(ugo.id, "ugo-sub");
+    try {
+      expectLateRow();
+      expect((await ask("ugo-sub", "DELETE", `/api/terminals/${ugo.id}`)).status).toBe(200);
+      expect(status(ugo.id)).toBe("ended");
+      expect(sharedAsked(ugo.id)).toEqual([]);
+    } finally {
+      ws.close();
+    }
+  }, 15_000);
+
+  test("the idle timer: a refused stop leaves the row, the terminal and its page as they were and is tried again when due; the page is told only once the session has ended", async () => {
+    const { setSessionEndSeamsForTests } = await import("./server");
+    const vito = await openSession("vito", 63038);
+    const { ws, received } = await openSocket(vito.id, "vito-sub");
+    let clock = 0;
+    setSessionEndSeamsForTests({ now: () => clock });
+    killRefused.add(sessionName(vito.id));
+    try {
+      await Bun.sleep(150);
+      await cleanupIdleTerminals!();
+      expect(killsOf(vito.id)).toHaveLength(1);
+      await Bun.sleep(300);
+      expect(status(vito.id)).toBe("active");
+      expect(vito.attach.exited).toBe(false);
+      expect(ws.readyState).toBe(WebSocket.OPEN);
+      expect(received.text).not.toContain("idle_timeout");
+      expect(auditData(vito.id, "change_failed")).toEqual([
+        { by: "cleanup", detail: "still_running" },
+      ]);
+      const listed = await ask("vito-sub", "GET", "/api/terminals");
+      expect(listed.body.find((t: { id: string }) => t.id === vito.id)).toMatchObject({
+        endFailed: true,
+        status: "active",
+      });
+
+      // Not due yet, then due and refused again: no second audit row.
+      await cleanupIdleTerminals!();
+      expect(killsOf(vito.id)).toHaveLength(1);
+      clock = 60_000;
+      await cleanupIdleTerminals!();
+      expect(killsOf(vito.id)).toHaveLength(2);
+      expect(auditData(vito.id, "change_failed")).toHaveLength(1);
+
+      killRefused.delete(sessionName(vito.id));
+      clock = 6 * 60_000;
+      await cleanupIdleTerminals!();
+      expect(status(vito.id)).toBe("ended");
+      expect(await until(() => ws.readyState === WebSocket.CLOSED)).toBe(true);
+      expect(received.text).toContain('{"type":"idle_timeout"}');
+      expect(await until(() => vito.attach.exited)).toBe(true);
+      expect(attachSpawnsOf(vito.id)).toHaveLength(1);
+    } finally {
+      setSessionEndSeamsForTests();
+      ws.close();
+    }
+  }, 15_000);
+
+  test("the idle timer skips a terminal whose end is still running, and a person's own failed End is not one of its tries", async () => {
+    const wim = await openSession("wim", 63039);
+    const { ws } = await openSocket(wim.id, "wim-sub");
+    await Bun.sleep(150);
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(wim.id),
+    );
+    killRefused.add(sessionName(wim.id));
+    const end = ask("wim-sub", "DELETE", `/api/terminals/${wim.id}`);
+    expect(await until(() => held.waiting.length === 1)).toBe(true);
+    // The timer skips an id whose end is still running.
+    await cleanupIdleTerminals!();
+    expect(killsOf(wim.id)).toHaveLength(1);
+    for (const release of held.waiting.splice(0)) release();
+    expect((await end).status).toBe(503);
+    expect(auditData(wim.id, "change_failed")).toEqual([
+      { detail: "still_running", sessionOwnerId: wim.userId },
+    ]);
+    killRefused.delete(sessionName(wim.id));
+    expect((await ask("wim-sub", "DELETE", `/api/terminals/${wim.id}`)).status).toBe(200);
+    ws.close();
+  }, 15_000);
+
+  test("the timer for detached terminals: a refused stop keeps the row and the terminal, and the next due try ends them", async () => {
+    const { setSessionEndSeamsForTests } = await import("./server");
+    const xena = await openSession("xena", 63040);
+    let clock = 0;
+    setSessionEndSeamsForTests({ now: () => clock });
+    killRefused.add(sessionName(xena.id));
+    try {
+      await Bun.sleep(150);
+      expect(reapDetachedSessions).toBeDefined();
+      await reapDetachedSessions!();
+      expect(status(xena.id)).toBe("active");
+      expect(xena.attach.exited).toBe(false);
+      expect(auditData(xena.id, "change_failed")).toEqual([
+        { by: "reaper", detail: "still_running" },
+      ]);
+      killRefused.delete(sessionName(xena.id));
+      clock = 60_000;
+      await reapDetachedSessions!();
+      expect(status(xena.id)).toBe("ended");
+      expect(await until(() => xena.attach.exited)).toBe(true);
+    } finally {
+      setSessionEndSeamsForTests();
+    }
+  }, 15_000);
+
+  test("a failed end of a detached and of an idle terminal is tried again by the look for closed tabs, once its pause is over; one that is in use again is neither tried nor listed as failed", async () => {
+    const { reapScheduledTerminalClosures, setSessionEndSeamsForTests } = await import("./server");
+    const jude = await openSession("jude", 63078);
+    const kira = await openSession("kira", 63079);
+    const idle = await openSocket(kira.id, "kira-sub");
+    let clock = 0;
+    setSessionEndSeamsForTests({ now: () => clock });
+    for (const { id } of [jude, kira]) killRefused.add(sessionName(id));
+    const kills = () => [killsOf(jude.id).length, killsOf(kira.id).length];
+    const item = async (name: string, id: string) =>
+      (await ask(`${name}-sub`, "GET", "/api/terminals")).body.find(
+        (t: { id: string }) => t.id === id,
+      );
+    let back: Awaited<ReturnType<typeof openSocket>> | undefined;
+    try {
+      await Bun.sleep(150);
+      await reapDetachedSessions!();
+      await cleanupIdleTerminals!();
+      expect(kills()).toEqual([1, 1]);
+      expect(await item("jude", jude.id)).toMatchObject({ endFailed: true });
+      expect(await item("kira", kira.id)).toMatchObject({ endFailed: true });
+
+      clock = 59_999;
+      await reapScheduledTerminalClosures();
+      expect(kills()).toEqual([1, 1]);
+      clock = 60_000;
+      await reapScheduledTerminalClosures();
+      expect(kills()).toEqual([2, 2]);
+
+      // Somebody opens the detached terminal; the idle one's stop now works.
+      back = await openSocket(jude.id, "jude-sub");
+      expect(await item("jude", jude.id)).not.toHaveProperty("endFailed");
+      killRefused.delete(sessionName(kira.id));
+      clock = 6 * 60_000;
+      await reapScheduledTerminalClosures();
+      expect(kills()).toEqual([2, 3]);
+      expect([status(jude.id), status(kira.id)]).toEqual(["active", "ended"]);
+      expect(await until(() => idle.received.text.includes('{"type":"idle_timeout"}'))).toBe(true);
+
+      // It is left again: the end that failed is wanted once more.
+      back.ws.close();
+      killRefused.delete(sessionName(jude.id));
+      await Bun.sleep(150);
+      await reapScheduledTerminalClosures();
+      expect(status(jude.id)).toBe("ended");
+    } finally {
+      setSessionEndSeamsForTests();
+      idle.ws.close();
+      back?.ws.close();
+    }
+  }, 15_000);
+
+  /** Requests to resize or capture one session, in order. */
+  const sizeAndScreen = (id: string, from: number) =>
+    execCalls
+      .slice(from)
+      .filter(
+        (call) =>
+          call.session === sessionName(id) &&
+          (call.profileArgs[0] === "resize-window" ||
+            (call.profileArgs[0] === "capture-pane" && call.profileArgs.includes("-S"))),
+      )
+      .map(({ profileArgs: args }) =>
+        args[0] === "resize-window" ? `window ${args[4]}x${args[6]}` : "capture",
+      );
+
+  test("a socket's resize goes to the person's own tmux server, and one it refuses is logged", async () => {
+    const vera = await openSession("vera", 63020);
+    const { ws } = await openSocket(vera.id, "vera-sub");
+    const client = spyOn(vera.attach.terminal!, "resize");
+    let from = execCalls.length;
+    ws.send(JSON.stringify({ type: "resize", cols: 77, rows: 21 }));
+    expect(await until(() => sizeAndScreen(vera.id, from).includes("window 77x21"))).toBe(true);
+    expect(client.mock.calls).toEqual([[77, 21]]);
+
+    resizeRefused.add(sessionName(vera.id));
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      from = execCalls.length;
+      ws.send(JSON.stringify({ type: "resize", cols: 78, rows: 22 }));
+      const logged = () =>
+        errors.mock.calls.some((call) =>
+          String(call[0]).startsWith(`[terminal] resize failed for ${vera.id}: `),
+        );
+      expect(await until(logged)).toBe(true);
+    } finally {
+      errors.mockRestore();
+      resizeRefused.delete(sessionName(vera.id));
+    }
+    expect(sharedCalls.filter((call) => call.includes(sessionName(vera.id)))).toEqual([]);
+    ws.close();
+  }, 15_000);
+
+  test("a person whose access is taken away loses every open page before the first stop is answered, and the rows still end only on proof", async () => {
+    const first = await openSession("yuki", 63080);
+    const second = await openSession("yuki", 63080, { userId: first.userId, n: 2 });
+    const sockets = [
+      await openSocket(first.id, "yuki-sub"),
+      await openSocket(second.id, "yuki-sub"),
+    ];
+    const typed: string[] = [];
+    const write = spyOn(second.attach.terminal!, "write").mockImplementation(((data: unknown) => {
+      typed.push(typeof data === "string" ? data : new TextDecoder().decode(data as Uint8Array));
+      return 0;
+    }) as never);
+    const type = (text: string) =>
+      sockets[1].ws.send(JSON.stringify({ type: "input", data: text }));
+    type("before");
+    expect(await until(() => typed.includes("before"))).toBe(true);
+
+    // The stop of the first terminal's session does not come back yet.
+    const held = holdExec(
+      (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(first.id),
+    );
+    const revocation = setDisabledByOwner(first.userId, true);
+    try {
+      expect(await until(() => held.waiting.length === 1)).toBe(true);
+      expect(
+        await until(() => sockets.every(({ ws }) => ws.readyState === WebSocket.CLOSED), 2000),
+      ).toBe(true);
+      type("after");
+      await expect(openSocket(second.id, "yuki-sub")).rejects.toThrow("socket refused");
+      await Bun.sleep(100);
+      expect(typed.join("")).not.toContain("after");
+      // Its session has not been stopped yet, and no row has ended.
+      expect(killsOf(second.id)).toEqual([]);
+      expect(second.attach.exited).toBe(false);
+      expect([status(first.id), status(second.id)]).toEqual(["active", "active"]);
+    } finally {
+      for (const release of held.waiting.splice(0)) release();
+      await revocation;
+      write.mockRestore();
+    }
+    for (const { id } of [first, second]) {
+      expect(killsOf(id)).toHaveLength(1);
+      expect(status(id)).toBe("ended");
+      const revoked = auditRows(id).filter(([action]) => action === "terminal.revoked");
+      expect(revoked).toEqual([["terminal.revoked", "allow", "user_disabled"]]);
+    }
+  }, 15_000);
+
+  // What the owner's request answers; one that fails counts as well.
+  const ownerRequest = async (method: string, path: string, body: object) =>
+    (
+      await app.fetch(
+        new Request(`http://deckterm.test${path}`, {
+          method,
+          headers: {
+            "content-type": "application/json",
+            "cf-access-jwt-assertion": await signJwt(ownerSub),
+          },
+          body: JSON.stringify(body),
+        }),
+      )
+    ).status;
+  const suspendLink = (userId: string) =>
+    ownerRequest("POST", `/api/os-mappings/${userId}/suspend`, { reason: "test" });
+  const disablePerson = (userId: string) =>
+    ownerRequest("PATCH", `/api/users/${userId}`, { disabled: true });
+
+  for (const [what, name, uid, takeAway, refusal, reason] of [
+    [
+      "suspended",
+      "zora",
+      63081,
+      suspendLink,
+      [503, "session_unavailable"],
+      "os_mapping_suspended:test",
+    ],
+    ["disabled", "zeno", 63082, disablePerson, [403, "user_disabled"], "user_disabled"],
+  ] as const) {
+    test(`a page of a ${what} person that reconnects while their sessions are being stopped is refused at once, and nothing is stopped twice`, async () => {
+      const first = await openSession(name, uid);
+      const second = await openSession(name, uid, { userId: first.userId, n: 2 });
+      const page = await openSocket(second.id, `${name}-sub`);
+      const typed: string[] = [];
+      const write = spyOn(second.attach.terminal!, "write").mockImplementation(((data: unknown) => {
+        typed.push(typeof data === "string" ? data : new TextDecoder().decode(data as Uint8Array));
+        return 0;
+      }) as never);
+      const held = holdExec(
+        (call) => call.profileArgs[0] === "kill-session" && call.session === sessionName(first.id),
+      );
+      const taken = takeAway(first.userId);
+      let reopened = "not answered";
+      let question: unknown = "not answered";
+      try {
+        expect(await until(() => held.waiting.length === 1)).toBe(true);
+        expect(await until(() => page.ws.readyState === WebSocket.CLOSED, 2000)).toBe(true);
+        void openSocket(second.id, `${name}-sub`).then(
+          ({ ws }) => {
+            reopened = "opened";
+            ws.send(JSON.stringify({ type: "input", data: "after" }));
+          },
+          (err: Error) => (reopened = err.message),
+        );
+        void fetch(`http://127.0.0.1:${server.port}/ws/terminals/${second.id}`, {
+          method: "POST",
+          headers: {
+            origin: "https://deckterm.example.test",
+            "cf-access-jwt-assertion": await signJwt(`${name}-sub`),
+          },
+        }).then(async (res) => {
+          question = [res.status, ((await res.json()) as { reason?: string }).reason];
+        });
+        // At once: the stop of the first terminal is still held.
+        await until(() => reopened !== "not answered" && question !== "not answered", 1000);
+        expect([reopened, question]).toEqual(["socket refused", [...refusal]]);
+        await Bun.sleep(100);
+        expect(typed).toEqual([]);
+        expect(attachSpawnsOf(second.id)).toHaveLength(1);
+        expect(killsOf(second.id)).toEqual([]);
+        expect([status(first.id), status(second.id)]).toEqual(["active", "active"]);
+      } finally {
+        for (const release of held.waiting.splice(0)) release();
+        expect(await taken).toBe(200);
+        write.mockRestore();
+      }
+      // A second revocation would come after the first one.
+      await Bun.sleep(200);
+      expect(
+        killCalls.filter((target) => JSON.stringify(target) === scopeKey(uid)),
+      ).toHaveLength(1);
+      for (const { id } of [first, second]) {
+        expect(killsOf(id)).toHaveLength(1);
+        expect(status(id)).toBe("ended");
+        expect(auditRows(id).filter(([action]) => action === "terminal.revoked")).toEqual([
+          ["terminal.revoked", "allow", reason],
+        ]);
+      }
+      expect(
+        userAudit(first.userId).filter(([action]) => action === "tmux_server.stop"),
+      ).toEqual([["tmux_server.stop", "allow", reason]]);
+    }, 15_000);
+  }
+
+  test("a person's sessions open again once the taking away is over, also when it failed with an error, and a second one stops them again", async () => {
+    const zack = await openSession("zack", 63083);
+    const stops = () => killCalls.filter((target) => JSON.stringify(target) === scopeKey(63083));
+    // Its stop is not proven, and then the request fails on top of that.
+    killAnswers.set(scopeKey(63083), 71);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    const { Database } = await import("bun:sqlite");
+    const query = Database.prototype.query;
+    const failing = spyOn(Database.prototype, "query").mockImplementation(function (
+      this: InstanceType<typeof Database>,
+      sql: string,
+    ) {
+      if (/^SELECT count\(\*\) AS n FROM terminal_sessions/.test(sql)) {
+        throw new Error("no count in this test");
+      }
+      return query.call(this, sql);
+    } as never);
+    let answered: number;
+    try {
+      answered = await disablePerson(zack.userId);
+    } finally {
+      failing.mockRestore();
+      errors.mockRestore();
+      killAnswers.delete(scopeKey(63083));
+    }
+    expect(answered).toBe(500);
+    expect(stops()).toHaveLength(1);
+    expect(status(zack.id)).toBe("active");
+    await setDisabledByOwner(zack.userId, false);
+    expect((await ask("zack-sub", "GET", "/api/terminals")).status).toBe(200);
+    expect(await until(() => attachSpawnsOf(zack.id).length === 2)).toBe(true);
+
+    // The same after one that went well, and after the link was given back.
+    expect(await suspendLink(zack.userId)).toBe(200);
+    expect(stops()).toHaveLength(2);
+    expect(status(zack.id)).toBe("ended");
+    reactivateOsMapping(db, { userId: zack.userId });
+    const later = await openSession("zack", 63083, { userId: zack.userId, n: 2 });
+    expect(await suspendLink(zack.userId)).toBe(200);
+    expect(stops()).toHaveLength(3);
+    expect(status(later.id)).toBe("ended");
+  }, 15_000);
+
+  test("a page that waits for the kept session of a suspended person, and their list, make nobody ask the root helper again", async () => {
+    const zita = await openSession("zita", 63092);
+    killAnswers.set(scopeKey(63092), 71);
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await suspendLink(zita.userId)).toBe(200);
+      const stopRows = () =>
+        userAudit(zita.userId).filter(([action]) => action === "tmux_server.stop").length;
+      expect([scopeStops(63092), stopRows()]).toEqual([1, 1]);
+      // The exit of the terminal's own client asks once about the session.
+      await Bun.sleep(300);
+      const verified = verifyCalls.filter((call) => call.uid === 63092).length;
+      const rows = auditRows(zita.id).length;
+      for (let n = 0; n < 3; n++) {
+        const question = await fetch(`http://127.0.0.1:${server.port}/ws/terminals/${zita.id}`, {
+          method: "POST",
+          headers: {
+            origin: "https://deckterm.example.test",
+            "cf-access-jwt-assertion": await signJwt("zita-sub"),
+          },
+        });
+        expect([question.status, ((await question.json()) as { reason?: string }).reason]).toEqual([
+          503,
+          "session_unavailable",
+        ]);
+        const list = await ask("zita-sub", "GET", "/api/terminals");
+        expect(list.body).toEqual([expect.objectContaining({ id: zita.id, status: "detached" })]);
+      }
+      await Bun.sleep(200);
+      expect([scopeStops(63092), stopRows()]).toEqual([1, 1]);
+      expect(verifyCalls.filter((call) => call.uid === 63092)).toHaveLength(verified);
+      expect(auditRows(zita.id)).toHaveLength(rows);
+      expect(status(zita.id)).toBe("active");
+    } finally {
+      errors.mockRestore();
+      killAnswers.delete(scopeKey(63092));
+    }
+    // Only the repeated request tries again.
+    expect(await suspendLink(zita.userId)).toBe(200);
+    expect(scopeStops(63092)).toBe(2);
+    expect(status(zita.id)).toBe("ended");
+  }, 15_000);
+
+  test("a page that reconnects gets the screen of the person's own tmux server, at that window's size, also when the resize is refused", async () => {
+    const wanda = await openSession("wanda", 63021);
+    const name = sessionName(wanda.id);
+    screens.set(name, "from wanda's own server\n");
+    const first = await openSocket(wanda.id, "wanda-sub");
+    first.ws.close();
+    await Bun.sleep(100);
+
+    for (const refused of [false, true]) {
+      const errors = spyOn(console, "error").mockImplementation(() => {});
+      if (refused) resizeRefused.add(name);
+      try {
+        const from = execCalls.length;
+        const again = await openSocket(wanda.id, "wanda-sub");
+        again.ws.send(JSON.stringify({ type: "resume-ready" }));
+        expect(await until(() => again.received.text.includes("replay-complete"))).toBe(true);
+        expect(again.received.text).toContain("from wanda's own server");
+        expect(sizeAndScreen(wanda.id, from)).toEqual(["window 120x30", "capture"]);
+        const logged = errors.mock.calls.filter((call) =>
+          String(call[0]).startsWith(`[terminal] resize failed for ${wanda.id}: `),
+        );
+        expect(logged).toHaveLength(refused ? 1 : 0);
+        again.ws.close();
+        await Bun.sleep(100);
+      } finally {
+        errors.mockRestore();
+        resizeRefused.delete(name);
+      }
+    }
+    expect(sharedCalls.filter((call) => call.includes(name))).toEqual([]);
   }, 15_000);
 
   test("during shutdown an attach client that dies, also one whose probe is still running when shutdown begins, and a retry whose decision is still running, ends nothing and re-attaches nothing", async () => {

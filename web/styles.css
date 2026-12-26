@@ -77,6 +77,18 @@
   --shadow-float: 0 6px 20px rgb(0 0 0 / 0.26);
   --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.46);
 
+  /* The Monitor's lines (docs/plans/2026-12-22-host-monitor-view-design.md):
+     one colour per card, whatever its load, and one for all cards together. */
+  --chart-gpu-0: #59d9f9;
+  --chart-gpu-1: #baa0ff;
+  --chart-gpu-2: #56dbaa;
+  --chart-gpu-3: #ff93cc;
+  --chart-gpu-4: #84afff;
+  --chart-gpu-5: #a8dc82;
+  --chart-gpu-6: #ff9b9b;
+  --chart-gpu-7: #b9c9e2;
+  --chart-summary: #f0f3f8;
+
   /* Layers: today's numbers (design, open point 4). The toolbar sets no
      z-index today, so --z-bar is auto. */
   --z-bar: auto;
@@ -3503,6 +3515,7 @@ body.touch-input-mode .xterm .composition-view.active {
 .setup-status-badge.warning::before,
 .setup-check.warning span::before,
 .server-stats .stat.warning::before,
+.host-gpu-figure.warning::before,
 .size-warning::before,
 .session-row small.session-termination-countdown::before,
 .users-admin-badge.warn::before,
@@ -3951,6 +3964,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .server-stats {
   display: flex;
+  justify-content: flex-end;
   gap: 6px;
   font-size: var(--type-micro-size);
   color: var(--text-secondary);
@@ -3990,25 +4004,80 @@ body.touch-input-mode .xterm .composition-view.active {
   color: inherit;
 }
 
-/* The load chips follow the toolbar density tiers (syncDesktopToolbarDensity
-   counts them in the width budget): from "tight" on they drop the CPU/RAM/
-   DISK text and keep the value; the chip tooltip keeps the exact numbers. */
-.toolbar[data-tab-density="tight"] .server-stats,
-.toolbar[data-tab-density="icon-only"] .server-stats {
-  gap: 4px;
-}
-
-.toolbar[data-tab-density="tight"] .server-stats .stat-label,
-.toolbar[data-tab-density="icon-only"] .server-stats .stat-label {
+/* What is shown carries its label at every density tier. A chip or GPU figure
+   the toolbar has no room for (toolbar-layout.js planStripFigures decides,
+   fitServerStats in app.js applies) goes as a whole, without a gap. */
+.server-stats [data-no-room] {
   display: none;
 }
 
-.toolbar[data-tab-density="tight"] .server-stats .stat {
-  padding: 3px 6px;
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"], [data-chips="plain"]) .server-stats {
+  gap: 8px;
 }
 
-.toolbar[data-tab-density="icon-only"] .server-stats .stat {
+/* From "tight" on the chips are words and numbers without a box each: two of
+   them then fit where three bare numbers did. The roomier tiers drop the boxes
+   only where that shows one more figure (data-chips="plain",
+   toolbar-layout.js planLoadStrip); the GPU group keeps its outline. */
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"], [data-chips="plain"]) .server-stats .stat {
+  gap: 3px;
+  padding: 4px 0;
+  background: transparent;
+  border: 0;
+}
+
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"], [data-chips="plain"]) .server-stats .stat-label,
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"]) .host-gpu-label {
+  letter-spacing: 0;
+}
+
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"], [data-chips="plain"]) .server-stats .stat-value {
+  text-align: left;
+}
+
+/* Without a box there is no corner: the sign stands above the gap after the
+   number, clear of both chips. */
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"], [data-chips="plain"]) .server-stats .stat.warning::before {
+  top: -8px;
+  right: -6px;
+}
+
+/* More than four cards: thinner bars, so that the busy share alone never takes
+   more than the room of the three chips. */
+.toolbar:is([data-tab-density="tight"], [data-tab-density="icon-only"]) .host-gpu-bars:has(> :nth-child(5)) {
+  gap: 1px;
+  max-width: 32px;
+}
+
+/* While the toolbar is measured every number is as wide as "99%". */
+.toolbar[data-measuring] .server-stats .stat-value {
+  width: 3ch;
+}
+
+/* The yardstick for the strip's room, set only while syncDesktopToolbarDensity
+   measures and never painted: three chips that give up their labels from
+   "tight" on, and no GPU group. The group leaves the flow but stays rendered,
+   so a figure with the focus keeps it. */
+.toolbar[data-chips="bare"]:is([data-tab-density="tight"], [data-tab-density="icon-only"]) .server-stats {
+  gap: 4px;
+}
+
+.toolbar[data-chips="bare"]:is([data-tab-density="tight"], [data-tab-density="icon-only"]) .server-stats .stat-label {
+  display: none;
+}
+
+.toolbar[data-chips="bare"][data-tab-density="tight"] .server-stats .stat {
+  padding: 3px 6px;
+  border: 1px solid transparent;
+}
+
+.toolbar[data-chips="bare"][data-tab-density="icon-only"] .server-stats .stat {
   padding: 3px 5px;
+  border: 1px solid transparent;
+}
+
+.toolbar[data-chips="bare"] .host-gpu-stats {
+  position: absolute;
 }
 
 .server-stats .stat.warning {
@@ -4035,6 +4104,3511 @@ body.touch-input-mode .xterm .composition-view.active {
 .server-stats .stat.danger {
   color: var(--accent-red);
 }
+
+/* The GPU group (web/host-monitor.js): one outline around four figures, each a
+   button, with thin dividers between them. It shares the room of the load
+   chips, so the toolbar is as tight with it as without. */
+.host-gpu-stats {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.host-gpu-stats[hidden] {
+  display: none;
+}
+
+/* Something needs a look (web/host-monitor.js): a warning's sign on the top left
+   corner of the group, or of the CPU chip on a server without cards, out of the
+   flow and apart from the figures' own signs on the right. Its words are its name. */
+.host-look-sign {
+  position: absolute;
+  top: -8px;
+  left: -5px;
+  z-index: 1;
+  padding: 0 1px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  color: var(--text);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.host-look-sign::before {
+  content: "\26A0\FE0E";
+}
+
+.host-look-sign[hidden] {
+  display: none;
+}
+
+/* Set apart from the chips, when there is one before it. */
+.server-stats .stat:not([data-no-room]) ~ .host-gpu-stats {
+  margin-left: var(--space-2);
+}
+
+.host-gpu-figure {
+  position: relative;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  margin: 0;
+  padding: 3px 5px;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.host-gpu-figure + .host-gpu-figure {
+  border-left: 1px solid var(--border);
+  border-radius: 0;
+}
+
+.host-gpu-figure:hover {
+  background: var(--surface-3);
+}
+
+.host-gpu-figure:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.host-gpu-label {
+  color: var(--muted);
+  font-size: var(--type-micro-size);
+  font-weight: var(--weight-strong);
+  letter-spacing: 0.06em;
+}
+
+/* web/host-monitor.js gives each value the room of its widest usual text. */
+.host-gpu-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* The quiet switch's state in place of the busy share ("GPU cannot stop"). */
+.host-gpu-word {
+  font-family: inherit;
+  white-space: nowrap;
+}
+
+/* The busy share stays beside its bars. */
+.host-gpu-bars + .host-gpu-value {
+  text-align: left;
+}
+
+/* One track per card with the busy share rising in it. The fill is the text
+   colour: a busy card is the normal state, so no state colour marks it. */
+.host-gpu-bars {
+  display: inline-flex;
+  align-self: center;
+  gap: 2px;
+}
+
+.host-gpu-bar {
+  display: flex;
+  align-items: flex-end;
+  width: 3px;
+  height: 14px;
+  background: var(--border);
+}
+
+.host-gpu-fill {
+  width: 100%;
+  background: var(--text);
+}
+
+/* A card that does not report its share: a dotted line, not an empty track. */
+.host-gpu-bar.unknown {
+  background: repeating-linear-gradient(var(--muted) 0 1px, transparent 1px 3px);
+}
+
+.host-gpu-figure.warning {
+  color: var(--text);
+}
+
+/* The sign sits on the outline above the figure's corner, out of the flow like
+   a load chip's, and clear of the number. */
+.host-gpu-figure.warning::before {
+  position: absolute;
+  top: -8px;
+  right: -5px;
+  margin-right: 0;
+  background: var(--bg-secondary);
+  line-height: 1;
+  pointer-events: none;
+}
+
+.host-gpu-figure.danger {
+  color: var(--error);
+}
+
+.host-gpu-figure.warning .host-gpu-label,
+.host-gpu-figure.danger .host-gpu-label {
+  color: inherit;
+}
+
+/* Another state ("stale", "waiting") and "demo" in words, inside the outline. */
+.host-gpu-mark {
+  align-self: center;
+  padding-right: 5px;
+  color: var(--muted);
+  font-size: var(--type-micro-size);
+}
+
+.host-gpu-mark[hidden] {
+  display: none;
+}
+
+/* Paused is a choice: the figures step back. Stale is a fault: they fade. */
+.host-gpu-stats[data-state="paused"] .host-gpu-figure {
+  color: var(--muted);
+}
+
+.host-gpu-stats[data-state="paused"] .host-gpu-fill {
+  background: var(--muted);
+}
+
+.host-gpu-stats[data-state="stale"] .host-gpu-figure {
+  opacity: 0.6;
+}
+
+/* The reader could not be stopped: somebody asked for quiet and may not have
+   it, so the whole group says so, at every tier. */
+.host-gpu-stats[data-state="failed"] {
+  border-color: var(--error);
+}
+
+.host-gpu-stats[data-state="failed"] .host-gpu-word {
+  color: var(--error);
+}
+
+/* ===== MONITOR SURFACE: the ways in and the frame around the view =====
+   The CPU and RAM chips are buttons while the Monitor is available
+   (web/host-monitor.js): the same chip, with the GPU figures' hover and focus.
+   The frame is Setup's (.setup-panel): a window on desktop, a sheet on phones;
+   the view brings its own padding and scrolls by itself. */
+.server-stats .stat[role="button"] {
+  cursor: pointer;
+}
+
+.server-stats .stat[role="button"]:hover {
+  background: var(--surface-3);
+}
+
+.server-stats .stat[role="button"]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.monitor-panel .setup-panel-shell {
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.monitor-panel .setup-panel-header {
+  padding: var(--space-3) var(--space-3) var(--space-2);
+}
+
+.monitor-panel-body {
+  flex: 1;
+  min-height: 0;
+}
+
+/* The sheet on a touch screen wider than a phone (landscape, tablet): as high
+   as the page allows, not as high as its content. */
+@media (min-width: 769px) {
+  .monitor-panel .setup-panel-shell {
+    bottom: 12px;
+    width: min(960px, calc(100vw - 24px));
+  }
+}
+
+@media (pointer: coarse) {
+  #monitor-panel-close {
+    width: 44px;
+    height: 44px;
+  }
+}
+/* ===== end MONITOR SURFACE ===== */
+
+/* ===== HOST MONITOR: the Monitor's view (web/host-monitor-view.js) =====
+   One scrolling view that fills the element it is given: a bar that stays on top,
+   with the line of how things are, the tabs and the shown tab's controls, and below
+   it the panel of that tab. The view's own width decides the layout (container
+   queries), so the same rules hold in a window, docked and on a phone. From wide to
+   narrow: the tabs and the controls in one row from 1280 px, two columns of tiles
+   below 900 px, one column of charts below 720 px. Colour says which card
+   (--chart-gpu-N), never how loaded it is. */
+.host-monitor-view {
+  container: host-monitor / inline-size;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--surface-0);
+  color: var(--text);
+  font-size: var(--type-caption-size);
+  font-variant-numeric: tabular-nums;
+}
+
+.host-monitor-view [hidden] {
+  display: none;
+}
+
+.host-monitor-ended {
+  margin: 0;
+  padding: var(--space-6);
+  color: var(--secondary);
+  font-size: var(--type-small-size);
+  text-align: center;
+}
+
+/* The bar on top: the line, the question of the quiet switch, the tabs and what the
+   charts show. */
+.host-monitor-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border);
+}
+
+/* How things are, in one row: the collection, who has the cards, what needs a look. A
+   long part is cut (its title has all of it); the state wraps instead. */
+.host-monitor-line {
+  display: flex;
+  flex: 1 0 100%;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+
+.host-monitor-line-cards,
+.host-monitor-line-look,
+.host-monitor-line-more {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 28px;
+  margin: 0;
+  padding: 0 10px;
+  overflow: hidden;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.host-monitor-line-look {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-line-look[data-clear="true"] {
+  color: var(--secondary);
+  font-weight: inherit;
+}
+
+.host-monitor-line-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.host-monitor-line-more {
+  flex: 0 0 auto;
+}
+
+:is(.host-monitor-line-cards, .host-monitor-line-look, .host-monitor-line-more):hover {
+  background: var(--surface-3);
+}
+
+/* The tabs: one row, which alone scrolls sideways where it does not fit. The chosen
+   one has a line under it and strong text, so that no colour is needed to find it. */
+.host-monitor-tabs {
+  display: flex;
+  flex: 0 1 auto;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  overflow: auto hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.host-monitor-tab {
+  flex: 0 0 auto;
+  height: 28px;
+  margin: 0;
+  padding: 0 10px;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
+  font: inherit;
+  font-size: var(--type-small-size);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.host-monitor-tab:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.host-monitor-tab[aria-selected="true"] {
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  box-shadow: inset 0 -2px 0 var(--text);
+  color: var(--text);
+  font-weight: var(--weight-strong);
+}
+
+/* Inside: the row cuts what stands out of it. */
+.host-monitor-view .host-monitor-tab:focus-visible {
+  outline-offset: -2px;
+}
+
+.host-monitor-status {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px var(--space-2);
+  min-width: 0;
+  max-width: 40%;
+  min-height: 28px;
+  font-size: var(--type-small-size);
+}
+
+.host-monitor-dot {
+  flex: 0 0 8px;
+  height: 8px;
+  border: 1px solid var(--muted);
+  border-radius: 50%;
+}
+
+/* Filled while readings arrive. Neutral: green means "done" here. */
+.host-monitor-view[data-state="live"] .host-monitor-dot {
+  border-color: var(--text);
+  background: var(--text);
+}
+
+.host-monitor-view[data-state="cannot-stop"] .host-monitor-dot {
+  border-color: var(--error);
+  background: var(--error);
+}
+
+.host-monitor-view[data-state="cannot-stop"] .host-monitor-state-text,
+.host-monitor-state-error {
+  color: var(--error);
+}
+
+.host-monitor-demo {
+  padding: 1px 6px;
+  border: 1px dashed var(--muted);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: var(--type-micro-size);
+}
+
+/* Read out, never seen. */
+.host-monitor-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.host-monitor-quiet {
+  position: relative;
+}
+
+.host-monitor-more,
+.host-monitor-quiet-button,
+.host-monitor-confirm-cancel,
+.host-monitor-confirm-pause,
+.host-monitor-mode,
+.host-monitor-range-menu {
+  height: 28px;
+  margin: 0;
+  padding: 0 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--type-caption-size);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.host-monitor-more {
+  display: none;
+}
+
+.host-monitor-more:hover,
+.host-monitor-quiet-button:hover,
+.host-monitor-confirm-cancel:hover,
+.host-monitor-confirm-pause:hover,
+.host-monitor-mode:hover,
+.host-monitor-range-menu:hover {
+  background: var(--surface-3);
+}
+
+.host-monitor-quiet-button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.host-monitor-view :is(button, select):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.host-monitor-confirm {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.host-monitor-confirm-words {
+  flex: 1 1 320px;
+}
+
+.host-monitor-confirm-text,
+.host-monitor-confirm-running {
+  margin: 0;
+  font-size: var(--type-small-size);
+  line-height: 1.45;
+}
+
+.host-monitor-confirm-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.host-monitor-confirm-pause {
+  background: var(--primary-fill);
+  border-color: var(--primary-fill);
+  color: var(--primary-ink);
+}
+
+.host-monitor-confirm-pause:hover {
+  background: var(--primary-fill-hover);
+}
+
+.host-monitor-controls {
+  display: flex;
+  flex: 1 0 100%;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.host-monitor-ranges,
+.host-monitor-groups-choices {
+  display: inline-flex;
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.host-monitor-range,
+.host-monitor-groups-choice {
+  height: 26px;
+  margin: 0;
+  padding: 0 10px;
+  background: transparent;
+  border: 0;
+  border-left: 1px solid var(--border);
+  color: var(--secondary);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:is(.host-monitor-range, .host-monitor-groups-choice):first-child {
+  border-left: 0;
+  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+}
+
+:is(.host-monitor-range, .host-monitor-groups-choice):last-child {
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+
+:is(.host-monitor-range, .host-monitor-groups-choice, .host-monitor-compare-choice):hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+:is(.host-monitor-range, .host-monitor-groups-choice, .host-monitor-compare-choice)[aria-checked="true"] {
+  background: var(--surface-3);
+  box-shadow: inset 0 0 0 1px var(--text);
+  color: var(--text);
+}
+
+.host-monitor-range-menu {
+  display: none;
+}
+
+.host-monitor-resolution {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.host-monitor-time {
+  margin-left: auto;
+  overflow: hidden;
+  font-size: var(--type-small-size);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-monitor-content {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  padding: var(--space-3);
+}
+
+/* The parts of one tab below each other. */
+.host-monitor-tabpanel {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* Why a tab has nothing to show. */
+.host-monitor-empty {
+  margin: 0;
+  padding: var(--space-6);
+  color: var(--muted);
+  text-align: center;
+}
+
+/* A control that the keyboard reaches is not left under what stays on top. Not a
+   padding of the view: a focus in the bar, which is always in sight, would then
+   scroll the content. */
+.host-monitor-content button,
+.host-monitor-content [tabindex] {
+  scroll-margin-top: var(--host-monitor-top, 96px);
+}
+
+/* What needs a look, all of it: how much, then a sentence per thing. Neutral text with
+   a sign, as every warning here; the words say it. */
+.host-monitor-look {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  padding: 6px var(--space-3);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text);
+}
+
+.host-monitor-look[data-clear="true"] {
+  color: var(--secondary);
+}
+
+.host-monitor-look-line {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  margin: 0;
+  font-size: var(--type-small-size);
+}
+
+.host-monitor-look[data-clear="false"] .host-monitor-look-line {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-look-mark {
+  flex: 0 0 auto;
+}
+
+.host-monitor-look-list {
+  margin: 4px 0 0;
+  padding: 0 0 0 20px;
+  list-style: none;
+}
+
+.host-monitor-look-item {
+  padding: 1px 0;
+  overflow-wrap: anywhere;
+}
+
+/* A sentence that leads to the part it is about. */
+.host-monitor-look-open {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--muted);
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  cursor: pointer;
+}
+
+.host-monitor-look-open:hover {
+  text-decoration-color: currentColor;
+}
+
+/* One tile per card: one to four in a row, more in two rows. */
+.host-monitor-tiles {
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-2);
+  min-height: 144px;
+  color: var(--muted);
+}
+
+/* Before the first card is known: the place the tiles will take. */
+.host-monitor-tiles:not([data-count]) {
+  min-height: 156px;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-view[data-state="loading"] :is(.host-monitor-panel-value, .host-monitor-server-value) {
+  visibility: hidden;
+}
+
+/* A single card is as wide as the chart below it. */
+.host-monitor-tiles[data-count="1"],
+.host-monitor-tiles[data-count="2"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.host-monitor-tiles[data-count="3"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.host-monitor-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  min-height: 144px;
+  margin: 0;
+  padding: 8px var(--space-3);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.host-monitor-tile:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+.host-monitor-tile[aria-pressed="true"] {
+  background: var(--surface-3);
+  border-color: var(--text);
+}
+
+.host-monitor-tile-head,
+.host-monitor-tile-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.host-monitor-tile-label {
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-tile-busy {
+  margin-left: auto;
+  font-size: var(--type-heading-size);
+  font-weight: var(--weight-strong);
+  line-height: 1.2;
+}
+
+.host-monitor-mark {
+  flex: 0 0 auto;
+  font-size: var(--type-caption-size);
+  line-height: 1;
+}
+
+.host-monitor-busy-bar,
+.host-monitor-memory-bar {
+  display: block;
+  height: 6px;
+  overflow: hidden;
+  background: var(--border);
+  border-radius: var(--radius-pill);
+}
+
+.host-monitor-memory-bar {
+  height: 4px;
+}
+
+.host-monitor-fill {
+  display: block;
+  height: 100%;
+  background: var(--secondary);
+  transition: width var(--dur-step) var(--ease-out);
+}
+
+.host-monitor-tile-name {
+  color: var(--muted);
+}
+
+.host-monitor-tile-value {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0 6px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.host-monitor-tile-limit {
+  color: var(--muted);
+}
+
+.host-monitor-tile-limit:empty {
+  display: none;
+}
+
+/* Who holds the card: one line, cut before it could widen the tile. */
+.host-monitor-tile-holder {
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-monitor-tile-held .host-monitor-tile-name {
+  flex: 0 0 auto;
+}
+
+.host-monitor-tile-note {
+  min-height: 14px;
+  margin-top: auto;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--type-micro-size);
+  line-height: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Old figures step back, the time beside them does not. */
+.host-monitor-tile[data-live="false"] .host-monitor-tile-busy,
+.host-monitor-tile[data-live="false"] .host-monitor-tile-value,
+.host-monitor-tile[data-live="false"] .host-monitor-tile-holder {
+  color: var(--muted);
+}
+
+.host-monitor-view[data-state="stale"] :is(.host-monitor-tile-head, .host-monitor-tile-row, .host-monitor-busy-bar, .host-monitor-memory-bar, .host-monitor-panel-value, .host-monitor-server-value, .host-monitor-holders-table, .host-monitor-groups-table, .host-monitor-health-facts, .host-monitor-sensors-table) {
+  opacity: 0.6;
+}
+
+.host-monitor-server {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.host-monitor-gpu-panels,
+.host-monitor-server-panels,
+.host-monitor-extra-panels {
+  display: grid;
+  flex: 1 0 auto;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.host-monitor-server-panels,
+.host-monitor-extra-panels {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.host-monitor-server-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-6);
+  padding: var(--space-2) var(--space-3) 0;
+  font-size: var(--type-small-size);
+}
+
+.host-monitor-server-title,
+.host-monitor-panel-title {
+  margin: 0;
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-server-label {
+  margin-right: 6px;
+  color: var(--muted);
+}
+
+/* One figure: its value now, the chart, the values under the cursor and what
+   the figure means. */
+.host-monitor-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 6px var(--space-3) var(--space-2);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  /* A jump ends below what stays on top; the view measures it. */
+  scroll-margin: calc(var(--host-monitor-top, 96px) + var(--space-3)) 0 var(--space-3);
+}
+
+.host-monitor-panel.is-called,
+.host-monitor-tiles.is-called,
+.host-monitor-holders.is-called {
+  outline: 2px solid var(--focus);
+  outline-offset: -1px;
+}
+
+/* The row of tiles has no box of its own. */
+.host-monitor-tiles.is-called {
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-panel-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 28px;
+}
+
+.host-monitor-panel-value {
+  margin-left: auto;
+  overflow: hidden;
+  font-size: var(--type-lead-size);
+  font-weight: var(--weight-strong);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-monitor-enlarge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin: 0 -6px 0 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: var(--type-small-size);
+  cursor: pointer;
+}
+
+.host-monitor-enlarge:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.host-monitor-view svg.lucide {
+  width: 14px;
+  height: 14px;
+}
+
+/* The chart takes its size from the frame and never the other way round. */
+.host-monitor-chart-frame {
+  position: relative;
+  flex: 1 0 auto;
+  height: clamp(112px, 13cqw, 200px);
+}
+
+.host-monitor-chart {
+  position: absolute;
+  inset: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* The name of the dashed line across the chart, in the free strip above the
+   plot, where no line can run through it. */
+.host-monitor-limit {
+  position: absolute;
+  top: 0;
+  right: 0;
+  color: var(--muted);
+  font-size: var(--type-micro-size);
+  line-height: 14px;
+  pointer-events: none;
+}
+
+.host-monitor-limit::before {
+  display: inline-block;
+  width: 16px;
+  margin-right: 5px;
+  border-top: 1px dashed var(--muted);
+  vertical-align: middle;
+  content: "";
+}
+
+.host-monitor-chart-note {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-3);
+  color: var(--muted);
+  text-align: center;
+  pointer-events: none;
+}
+
+/* Lines of the range before, until the new ones are here. */
+.host-monitor-view[data-waiting="true"] .host-monitor-chart {
+  opacity: 0.4;
+}
+
+.host-monitor-view[data-fade="a"] .host-monitor-chart {
+  animation: host-monitor-fade-a var(--dur-quick) var(--ease-out);
+}
+
+.host-monitor-view[data-fade="b"] .host-monitor-chart {
+  animation: host-monitor-fade-b var(--dur-quick) var(--ease-out);
+}
+
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel {
+  animation: host-monitor-fade-a var(--dur-step) var(--ease-out);
+}
+
+@keyframes host-monitor-fade-a {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes host-monitor-fade-b {
+  from {
+    opacity: 0;
+  }
+}
+
+/* Columns of one width, so that a longer number moves nothing. */
+.host-monitor-legend {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 2px var(--space-2);
+  min-height: 19px;
+  padding-top: var(--space-1);
+}
+
+.host-monitor-legend-entry:only-child {
+  grid-column: 1 / -1;
+}
+
+.host-monitor-legend-entry {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.host-monitor-legend-label {
+  color: var(--muted);
+}
+
+/* A volume's sizes, beside its share. */
+.host-monitor-legend-detail {
+  color: var(--muted);
+}
+
+/* The lowest and highest value of an averaged step: with room for it only. */
+.host-monitor-legend-span {
+  display: none;
+  color: var(--muted);
+}
+
+.host-monitor-sentence {
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+/* One panel over the whole area. */
+.host-monitor-view[data-enlarged="true"] :is(.host-monitor-gpu-panels, .host-monitor-server-panels, .host-monitor-extra-panels) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.host-monitor-view[data-enlarged="true"] .host-monitor-server-row {
+  display: none;
+}
+
+.host-monitor-view[data-enlarged="true"] .host-monitor-chart-frame {
+  height: 280px;
+}
+
+.host-monitor-view[data-enlarged="true"] .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  font-size: var(--type-small-size);
+}
+
+.host-monitor-view[data-enlarged="true"] .host-monitor-legend-span {
+  display: inline;
+}
+
+/* The engines' panel stands alone below the holders, and its lines have long names. */
+.host-monitor-panel[data-series="engines.out"] .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
+}
+
+/* The energy of the range: a bar per hour or day over the whole width, below all of the
+   server's own parts. A bar with
+   an open, dashed top and stripes is a least figure, also when that is zero; a "?"
+   on the ground line is a time nobody knows of. */
+.host-monitor-panel[data-series="gpus.energy"] {
+  flex: 0 0 auto;
+}
+
+.host-monitor-panel[data-series="gpus.energy"] .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(170px, 100%), 1fr));
+}
+
+.host-monitor-energy-row {
+  display: flex;
+  flex: 1 0 auto;
+  gap: 2px;
+  height: 128px;
+  padding-top: var(--space-1);
+}
+
+.host-monitor-energy-bar {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: 2px;
+}
+
+.host-monitor-energy-track {
+  position: relative;
+  flex: 1 1 auto;
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.host-monitor-energy-fill {
+  --energy: color-mix(in srgb, var(--chart-summary) 62%, var(--surface-1));
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  max-width: 56px;
+  min-height: 2px;
+  margin: 0 auto;
+  background: var(--energy);
+  border-radius: 2px 2px 0 0;
+}
+
+.host-monitor-energy-bar[data-state="least"] .host-monitor-energy-fill {
+  min-height: 5px;
+  background: repeating-linear-gradient(135deg, var(--energy) 0 2px, transparent 2px 5px);
+  border-top: 2px dashed var(--energy);
+  border-radius: 0;
+}
+
+.host-monitor-energy-bar:hover .host-monitor-energy-fill,
+.host-monitor-energy-bar:focus-visible .host-monitor-energy-fill {
+  --energy: var(--chart-summary);
+}
+
+.host-monitor-view .host-monitor-energy-bar:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 0;
+}
+
+.host-monitor-energy-gap {
+  position: absolute;
+  right: 0;
+  bottom: 1px;
+  left: 0;
+  color: var(--muted);
+  font-size: var(--type-micro-size);
+  line-height: 1;
+  text-align: center;
+}
+
+/* Longer than its bar is wide: it stands out on both sides, the last one only to
+   the left. */
+.host-monitor-energy-label {
+  display: flex;
+  flex: 0 0 16px;
+  align-items: flex-end;
+  justify-content: center;
+  color: var(--muted);
+  font-size: var(--type-micro-size);
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+.host-monitor-energy-bar:last-child .host-monitor-energy-label {
+  justify-content: flex-end;
+}
+
+/* The bar that is pointed at, in words; below the cards that they need not add up to
+   the total; and in place of the cards where they are. */
+.host-monitor-energy-note,
+.host-monitor-energy-apart,
+.host-monitor-energy-hint {
+  min-height: 1.35em;
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+/* The range before, until the new one is here. */
+.host-monitor-panel[data-waiting="true"] > :is(.host-monitor-energy-row, .host-monitor-energy-note, .host-monitor-legend, .host-monitor-energy-apart),
+.host-monitor-panel[data-waiting="true"] .host-monitor-panel-value {
+  opacity: 0.4;
+}
+
+/* A mount point with its share and its sizes; a rate with the pattern of its line. */
+.host-monitor-panel[data-series="host.volumes"] .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
+}
+
+.host-monitor-panel:is([data-series="host.disk"], [data-series="host.net"]) .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr));
+}
+
+/* An account, or a unit's family, with what it uses. */
+.host-monitor-panel[data-series="host.groups"] .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
+}
+
+/* The hottest of a kind, or who waited for what. */
+.host-monitor-health-charts .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr));
+}
+
+/* With the span of an averaged step beside the value. */
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel:is([data-series="engines.out"], [data-series="host.volumes"], [data-series="host.disk"], [data-series="host.net"], [data-series="host.groups"], [data-series="host.health.temp"], [data-series="host.health.pressure"]) .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(400px, 100%), 1fr));
+}
+
+/* The line as the chart draws it; at this width no pattern ends in a stub. */
+.host-monitor-legend-sample {
+  flex: 0 0 23px;
+  align-self: center;
+  height: 2px;
+}
+
+.host-monitor-panel:is([data-series="engines.out"], [data-series="host.volumes"], [data-series="host.groups"]) .host-monitor-legend-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container host-monitor (min-width: 1280px) {
+  /* Beside the tabs. */
+  .host-monitor-controls {
+    flex: 1 1 0;
+  }
+
+  .host-monitor-content {
+    padding: var(--space-4);
+  }
+
+  .host-monitor-tabpanel,
+  .host-monitor-tiles,
+  .host-monitor-gpu-panels,
+  .host-monitor-server,
+  .host-monitor-server-panels,
+  .host-monitor-extra-panels {
+    gap: var(--space-3);
+  }
+
+  /* The tiles and the four charts of the cards in one window. */
+  .host-monitor-chart-frame {
+    height: 136px;
+  }
+}
+
+@container host-monitor (max-width: 899px) {
+  .host-monitor-tiles,
+  .host-monitor-tiles[data-count="3"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .host-monitor-chart-frame {
+    height: 128px;
+  }
+
+  /* Four cards make two rows of two, not three and one. */
+  .host-monitor-legend {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  }
+}
+
+@container host-monitor (max-width: 719px) {
+  .host-monitor-ranges,
+  .host-monitor-quiet-button {
+    display: none;
+  }
+
+  .host-monitor-range-menu {
+    display: block;
+  }
+
+  .host-monitor-more {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+  }
+
+  /* The moment under the cursor needs the room. */
+  .host-monitor-view[data-cursor="true"] .host-monitor-resolution {
+    display: none;
+  }
+
+  .host-monitor-time {
+    font-size: var(--type-caption-size);
+  }
+
+  .host-monitor-server-row {
+    column-gap: 14px;
+  }
+
+  /* The line in two rows: the state with its switch, then the two ways in. */
+  .host-monitor-line {
+    flex-wrap: wrap;
+  }
+
+  .host-monitor-status {
+    flex: 1 1 0;
+    max-width: none;
+  }
+
+  .host-monitor-line-cards,
+  .host-monitor-line-look {
+    flex: 1 1 0;
+  }
+
+  /* Closes the first row, whatever is in the second, and takes back its own gap. */
+  .host-monitor-line::before {
+    order: 1;
+    flex: 0 0 100%;
+    margin-top: calc(-1 * var(--space-2));
+    content: "";
+  }
+
+  :is(.host-monitor-line-cards, .host-monitor-line-look, .host-monitor-line-more) {
+    order: 2;
+    height: 44px;
+  }
+
+  .host-monitor-tab {
+    height: 44px;
+  }
+
+  /* The switch opens under the button that names it. */
+  .host-monitor-quiet[data-menu="open"] .host-monitor-quiet-button {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    display: block;
+    box-shadow: var(--shadow-float);
+  }
+
+  .host-monitor-more,
+  .host-monitor-quiet-button,
+  .host-monitor-confirm-cancel,
+  .host-monitor-confirm-pause,
+  .host-monitor-mode,
+  .host-monitor-range-menu {
+    height: 44px;
+    min-width: 44px;
+    font-size: var(--type-body-size);
+  }
+
+  .host-monitor-enlarge {
+    width: 44px;
+    height: 44px;
+    margin: -4px -12px -4px 0;
+  }
+
+  .host-monitor-tile {
+    padding: 8px 10px;
+  }
+
+  .host-monitor-gpu-panels,
+  .host-monitor-server-panels,
+  .host-monitor-extra-panels {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .host-monitor-chart-frame {
+    height: 140px;
+  }
+}
+
+@container host-monitor (max-width: 359px) {
+  .host-monitor-tiles,
+  .host-monitor-tiles[data-count="2"],
+  .host-monitor-tiles[data-count="3"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+/* ===== end HOST MONITOR ===== */
+
+/* ===== HOST MONITOR: who holds the cards (web/host-monitor-view.js) =====
+   A table by its elements and roles, a grid by its layout: every row has the
+   same tracks, so the columns line up and no text can widen them. From wide to
+   narrow: settings in a column of their own from 1280 px, on a second line
+   below that, and each holder as a card below 720 px. The runs
+   (next block) share the box, and their table the rows. */
+.host-monitor-holders,
+.host-monitor-runs {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 6px 0 0;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-holders-header,
+.host-monitor-runs-header {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: 0 var(--space-3);
+}
+
+.host-monitor-holders-title,
+.host-monitor-runs-title {
+  margin: 0;
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-holders-note {
+  color: var(--muted);
+}
+
+.host-monitor-holders-table,
+.host-monitor-holders-head,
+.host-monitor-holders-list,
+.host-monitor-earlier-table,
+.host-monitor-earlier-head,
+.host-monitor-earlier-list {
+  display: block;
+}
+
+.host-monitor-holders-names,
+.host-monitor-holder {
+  grid-template-columns: minmax(72px, 2fr) minmax(0, 5fr) 116px 56px 80px 88px 76px;
+}
+
+.host-monitor-holders-names,
+.host-monitor-holder,
+.host-monitor-earlier-names,
+.host-monitor-earlier-run {
+  display: grid;
+  gap: 4px var(--space-3);
+  align-items: baseline;
+  padding: 5px var(--space-3);
+}
+
+.host-monitor-holder,
+.host-monitor-earlier-run {
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-holder:last-child,
+.host-monitor-earlier-run:last-child {
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+}
+
+:is(.host-monitor-holders-table, .host-monitor-earlier-table) :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-monitor-holders-table th,
+.host-monitor-earlier-table th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+:is(.host-monitor-holders-table, .host-monitor-earlier-table) :is([data-part="memory"], [data-part="busy"], [data-part="energy"], [data-part="tokens"]) {
+  text-align: right;
+}
+
+
+.host-monitor-holder-who,
+.host-monitor-earlier-who {
+  font-weight: var(--weight-strong);
+}
+
+/* The settings name themselves. */
+.host-monitor-holders-table th[data-part="settings"] {
+  display: none;
+}
+
+.host-monitor-holders-table .host-monitor-holder-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.host-monitor-holder-card,
+.host-monitor-earlier-card,
+.host-monitor-run-card {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.host-monitor-holder-card-memory {
+  margin-left: auto;
+}
+
+.host-monitor-holders-table .host-monitor-holder-account {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.host-monitor-holder-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.host-monitor-holder-own {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-size: var(--type-micro-size);
+}
+
+.host-monitor-holders-table .host-monitor-holder-settings {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 2 / -1;
+  gap: 2px var(--space-3);
+}
+
+.host-monitor-holders-table .host-monitor-holder-settings:empty {
+  display: none;
+}
+
+/* What the engine says of itself: a line of its own that names its figures. */
+.host-monitor-holders-table th[data-part="engine"] {
+  display: none;
+}
+
+.host-monitor-holders-table .host-monitor-holder-engine {
+  grid-column: 2 / -1;
+  white-space: normal;
+}
+
+.host-monitor-holder-setting {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.host-monitor-holder-setting-name {
+  margin-right: 5px;
+  color: var(--muted);
+}
+
+/* The card's tile and the holder's row point at each other, and so do a run's
+   segments and its row. */
+:is(.host-monitor-holder, .host-monitor-earlier-run):hover,
+:is(.host-monitor-holder, .host-monitor-earlier-run)[data-lit="true"] {
+  background: var(--surface-3);
+}
+
+.host-monitor-tile[data-lit="true"]:not([aria-pressed="true"]) {
+  background: var(--surface-3);
+  border-color: var(--secondary);
+}
+
+:is(.host-monitor-holder, .host-monitor-earlier-run):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* What the cards did so far stands beside the running time; where that leaves no
+   room for the model, the model gets a line of its own. */
+@container host-monitor (min-width: 900px) {
+  .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
+    grid-template-columns: minmax(58px, 2fr) minmax(0, 5fr) 112px 50px 72px 82px 66px 34px 104px;
+    column-gap: 10px;
+  }
+}
+
+@container host-monitor (min-width: 720px) and (max-width: 899px) {
+  .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
+    grid-template-columns: minmax(0, 1fr) 112px 50px 72px 82px 66px 34px 104px;
+    column-gap: var(--space-2);
+  }
+
+  :is(.host-monitor-holders, .host-monitor-earlier)[data-usage="true"] :is(th, td)[data-part="model"] {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+}
+
+@container host-monitor (min-width: 1280px) {
+  .host-monitor-holders-names,
+  .host-monitor-holder {
+    grid-template-columns: minmax(96px, 2fr) minmax(0, 4fr) 116px 56px 96px 88px 76px minmax(0, 7fr);
+    column-gap: var(--space-4);
+  }
+
+  .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
+    grid-template-columns: minmax(80px, 2fr) minmax(0, 4fr) 116px 56px 80px 88px 68px 36px 104px minmax(0, 6fr);
+    column-gap: 14px;
+  }
+
+  .host-monitor-holders-table th[data-part="settings"] {
+    display: block;
+  }
+
+  .host-monitor-holders-table .host-monitor-holder-settings {
+    grid-column: auto;
+  }
+}
+
+@container host-monitor (max-width: 719px) {
+  /* Read out, never seen: every figure of a card carries its own label. */
+  .host-monitor-holders-head,
+  .host-monitor-earlier-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .host-monitor-holders {
+    padding: 0;
+    background: transparent;
+    border: 0;
+  }
+
+  .host-monitor-holders-header {
+    padding: 0 0 var(--space-1);
+  }
+
+  .host-monitor-holders-list,
+  .host-monitor-earlier-list {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .host-monitor-holder,
+  .host-monitor-holder:last-child,
+  .host-monitor-earlier-run,
+  .host-monitor-earlier-run:last-child {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px var(--space-4);
+    padding: 8px 10px;
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+
+  :is(.host-monitor-holder, .host-monitor-earlier-run):hover,
+  :is(.host-monitor-holder, .host-monitor-earlier-run)[data-lit="true"] {
+    background: var(--surface-3);
+  }
+
+  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:is([data-part="who"], [data-part="model"], [data-part="settings"], [data-part="engine"], [data-part="wrote"]) {
+    grid-column: 1 / -1;
+  }
+
+  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td[data-part="who"] {
+    font-size: var(--type-small-size);
+  }
+
+  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:is([data-part="memory"], [data-part="busy"], [data-part="energy"], [data-part="tokens"]) {
+    text-align: left;
+  }
+
+  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:not([data-part="who"], [data-part="settings"], [data-part="engine"])::before {
+    display: block;
+    color: var(--muted);
+    content: attr(data-label);
+  }
+
+  .host-monitor-holders-table .host-monitor-holder-account {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
+  .host-monitor-holders-table .host-monitor-holder-account::before {
+    flex: 1 0 100%;
+  }
+
+  .host-monitor-holders-table .host-monitor-holder-cards {
+    gap: 0;
+  }
+
+  .host-monitor-holder-card-memory {
+    margin-left: 0;
+  }
+}
+/* ===== end HOST MONITOR holders ===== */
+
+/* ===== HOST MONITOR: who uses the server (web/host-monitor-view.js) =====
+   A panel over the whole width: its sentence, the switch for the chart and the
+   table, the chart, and the table with the same columns at every width. The bar
+   stands in the column of the figure that is chosen, which is the wider one. */
+.host-monitor-panel[data-series="host.groups"] {
+  flex: 0 0 auto;
+  grid-column: 1 / -1;
+}
+
+.host-monitor-panel[data-series="host.groups"] .host-monitor-sentence {
+  margin: 0;
+}
+
+.host-monitor-groups-choices {
+  align-self: flex-start;
+  margin: var(--space-2) 0;
+}
+
+.host-monitor-groups-table {
+  --group-processors: minmax(150px, 2fr);
+  --group-memory: 96px;
+  display: block;
+  margin-top: var(--space-2);
+}
+
+.host-monitor-groups-table[data-choice="memory"] {
+  --group-processors: 96px;
+  --group-memory: minmax(150px, 2fr);
+}
+
+:is(.host-monitor-groups-head, .host-monitor-groups-list) {
+  display: block;
+}
+
+.host-monitor-groups-names,
+.host-monitor-group {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) var(--group-processors) var(--group-memory) 88px;
+  gap: var(--space-4);
+  align-items: baseline;
+  padding: 4px 0;
+}
+
+.host-monitor-group {
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-groups-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-monitor-groups-table th {
+  color: var(--muted);
+  font-weight: inherit;
+  white-space: normal;
+}
+
+.host-monitor-groups-table :is([data-part="who"], [data-part="processors"]),
+.host-monitor-groups-table[data-choice="memory"] [data-part="memory"] {
+  text-align: left;
+}
+
+.host-monitor-groups-table :is(.host-monitor-group-who, .host-monitor-group-processors),
+.host-monitor-groups-table[data-choice="memory"] .host-monitor-group-memory {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.host-monitor-group-name {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: var(--weight-strong);
+  text-overflow: ellipsis;
+}
+
+/* The others and the rest are no groups. */
+.host-monitor-group-kind {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.host-monitor-group-kind:empty {
+  display: none;
+}
+
+/* What runs in a container: cut before the twelve characters of its id are. */
+.host-monitor-group-runs {
+  flex: 0 99 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+}
+
+:is(.host-monitor-group-busy, .host-monitor-group-held) {
+  flex: 0 0 64px;
+}
+
+/* Its share of the server's processors, or of its memory. */
+.host-monitor-group-bar {
+  flex: 1 1 0;
+  align-self: center;
+  height: 4px;
+  overflow: hidden;
+  background: var(--border);
+  border-radius: var(--radius-pill);
+}
+
+@container host-monitor (max-width: 719px) {
+  .host-monitor-groups-names,
+  .host-monitor-group {
+    grid-template-columns: minmax(0, 1fr) 72px 60px 62px;
+    gap: var(--space-2);
+  }
+
+  .host-monitor-groups-names {
+    align-items: end;
+  }
+
+  /* The kind and what runs in it go under the name, the bar under the figure. */
+  .host-monitor-groups-table :is(.host-monitor-group-who, .host-monitor-group-processors),
+  .host-monitor-groups-table[data-choice="memory"] .host-monitor-group-memory {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .host-monitor-group-busy,
+  .host-monitor-group-held,
+  .host-monitor-group-runs,
+  .host-monitor-group-bar {
+    flex: 0 0 auto;
+    align-self: stretch;
+  }
+
+  .host-monitor-groups-choice {
+    height: 44px;
+    min-width: 88px;
+    font-size: var(--type-small-size);
+  }
+}
+/* ===== end HOST MONITOR groups ===== */
+
+/* ===== HOST MONITOR: the server's health (web/host-monitor-view.js) =====
+   A panel over the whole width: a sentence per array and for the memory, the table
+   of temperatures with the same columns at every width, and two charts side by
+   side, one below the other under 720 px. What is wrong has a sign and strong text,
+   as in the line on top. */
+.host-monitor-panel[data-series="host.health"] {
+  flex: 0 0 auto;
+  grid-column: 1 / -1;
+}
+
+/* These take the focus, and are still parts that a jump leads to: each selector is as
+   heavy as the one for what has a tabindex, and stands behind it. */
+.host-monitor-content .host-monitor-tiles[tabindex],
+.host-monitor-content .host-monitor-holders[tabindex],
+.host-monitor-content .host-monitor-panel[data-series="host.health"] {
+  scroll-margin-top: calc(var(--host-monitor-top, 96px) + var(--space-3));
+}
+
+.host-monitor-health-title {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+}
+
+.host-monitor-health-facts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.host-monitor-health-fact {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  padding: 1px 0;
+}
+
+.host-monitor-health-fact[data-look="true"] {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-health-mark {
+  flex: 0 0 auto;
+}
+
+.host-monitor-health-mark:empty {
+  display: none;
+}
+
+.host-monitor-health-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-sensors-table {
+  display: block;
+  /* Wider, a figure would stand too far from its name. */
+  max-width: 720px;
+  margin-top: var(--space-2);
+}
+
+:is(.host-monitor-sensors-head, .host-monitor-sensors-list) {
+  display: block;
+}
+
+.host-monitor-sensors-names,
+.host-monitor-sensor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 72px 72px 128px;
+  gap: var(--space-4);
+  align-items: baseline;
+  padding: 4px 0;
+}
+
+.host-monitor-sensor {
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-sensors-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  text-align: right;
+}
+
+.host-monitor-sensors-table th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-sensors-table [data-part="name"] {
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.host-monitor-sensor[data-near="true"] {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-sensor[data-near="true"] .host-monitor-sensor-room::before {
+  margin-right: 4px;
+  content: "\26A0\FE0E";
+}
+
+.host-monitor-health-charts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2) var(--space-6);
+  margin-top: var(--space-2);
+}
+
+/* They stand in the panel, so they have no box of their own. */
+.host-monitor-health-charts .host-monitor-panel {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+
+.host-monitor-view[data-enlarged="true"] .host-monitor-health-charts {
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 0;
+}
+
+@container host-monitor (max-width: 719px) {
+  .host-monitor-sensors-names,
+  .host-monitor-sensor {
+    grid-template-columns: minmax(0, 1fr) 48px 48px 112px;
+    gap: var(--space-2);
+  }
+
+  .host-monitor-sensors-names {
+    align-items: end;
+  }
+
+  .host-monitor-health-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .host-monitor-look-open {
+    min-height: 44px;
+    font-size: var(--type-small-size);
+  }
+}
+/* ===== end HOST MONITOR health ===== */
+
+/* ===== HOST MONITOR: runs over time (web/host-monitor-view.js) =====
+   The band, a lane per card on the time of the charts, and behind a line below
+   it the table of earlier runs, laid out as the holders' (block above). A lane
+   gives its segments their colour (currentColor) and holds all that is drawn in
+   it; an unread stretch is hatched in a neutral colour over everything there. */
+.host-monitor-earlier-names,
+.host-monitor-earlier-run {
+  grid-template-columns: minmax(72px, 2fr) minmax(0, 5fr) 116px 80px 112px 108px 84px;
+}
+
+/* These have no column: they are in the row's title, and on a narrow window's
+   card, which has no title to show. */
+.host-monitor-earlier-table :is([data-part="power"], [data-part="hottest"], [data-part="covered"], [data-part="wrote"]) {
+  display: none;
+}
+
+.host-monitor-earlier-table .host-monitor-earlier-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+/* Where a run is known from, and all its record says: a line of its own under the row. */
+.host-monitor-earlier-table th[data-part="source"] {
+  display: none;
+}
+
+.host-monitor-earlier-table .host-monitor-earlier-source {
+  grid-column: 2 / -1;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.host-monitor-earlier-note {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.host-monitor-runs-toggle,
+.host-monitor-compare-toggle {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+  height: 32px;
+  margin: 0;
+  padding: 0 var(--space-3);
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--border);
+  color: var(--secondary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.host-monitor-runs-toggle[aria-expanded="false"] {
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+}
+
+:is(.host-monitor-runs-toggle, .host-monitor-compare-toggle)[aria-expanded="true"] .host-monitor-icon {
+  transform: rotate(90deg);
+}
+
+.host-monitor-more-runs {
+  display: block;
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  padding: 0 var(--space-3);
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+  color: var(--secondary);
+  font: inherit;
+  cursor: pointer;
+}
+
+:is(.host-monitor-runs-toggle, .host-monitor-compare-toggle, .host-monitor-more-runs):hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.host-monitor-runs {
+  --run-row: 22px;
+  /* The narrowest segment, with its gap, and the narrowest unread stretch. */
+  --run-least: 5px;
+  /* Lets the run below and its label through. */
+  --run-hatch: repeating-linear-gradient(135deg, color-mix(in srgb, var(--secondary) 50%, transparent) 0 1px, transparent 1px 6px),
+    color-mix(in srgb, var(--surface-0) 18%, transparent);
+}
+
+.host-monitor-runs-key {
+  margin-left: auto;
+  color: var(--muted);
+}
+
+.host-monitor-runs-key::before {
+  display: inline-block;
+  width: 20px;
+  height: 10px;
+  margin-right: 6px;
+  background: var(--run-hatch);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  vertical-align: -1px;
+  content: "";
+}
+
+.host-monitor-runs-message {
+  margin: var(--space-1) 0 0;
+  padding: 0 var(--space-3) var(--space-2);
+  color: var(--muted);
+}
+
+/* The name of a card, then its lane; the time and the cursor line keep to the
+   lanes. */
+.host-monitor-run-lanes {
+  --run-names: 64px;
+  margin-top: var(--space-1);
+  padding: 0 var(--space-3) var(--space-2);
+}
+
+.host-monitor-run-lanes[data-recorded="true"] {
+  --run-names: 104px;
+}
+
+.host-monitor-run-plot {
+  position: relative;
+}
+
+.host-monitor-run-list {
+  display: grid;
+  gap: 4px;
+}
+
+.host-monitor-run-lane {
+  display: grid;
+  grid-template-columns: var(--run-names) minmax(0, 1fr);
+  align-items: center;
+}
+
+.host-monitor-run-track {
+  position: relative;
+  overflow: hidden;
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+}
+
+.host-monitor-run-gaps,
+.host-monitor-run-segments {
+  position: absolute;
+  inset: 0;
+}
+
+.host-monitor-run-gap {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: var(--run-least);
+  background: var(--run-hatch);
+}
+
+/* The segments below stay in reach of the pointer. */
+.host-monitor-run-gaps {
+  pointer-events: none;
+}
+
+/* The clear border on the right is the gap to the next run. */
+.host-monitor-run-segment {
+  position: absolute;
+  height: var(--run-row);
+  min-width: var(--run-least);
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: color-mix(in srgb, currentColor 26%, var(--surface-1)) padding-box;
+  border: 0 solid transparent;
+  border-right-width: 2px;
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+  container: host-run / inline-size;
+}
+
+/* A run that ended opens the list at its row. */
+.host-monitor-run-segment:is([data-state="ended"], [data-state="unseen"]) {
+  cursor: pointer;
+}
+
+/* A run whose beginning is in the range starts with a line in full colour. */
+.host-monitor-run-segment[data-before="false"] {
+  border-left: 2px solid currentColor;
+}
+
+/* Nobody saw the end: it fades into the unread stretch. */
+.host-monitor-run-segment:is([data-state="unseen"], [data-state="unread"]) {
+  background: linear-gradient(to right, color-mix(in srgb, currentColor 26%, var(--surface-1)) calc(100% - 16px), transparent) padding-box;
+}
+
+.host-monitor-run-segment:hover,
+.host-monitor-run-segment[data-lit="true"] {
+  background: color-mix(in srgb, currentColor 46%, var(--surface-1)) padding-box;
+}
+
+/* A run known from its record alone: a dashed outline without a filling.
+   It leads to its row in the list. */
+.host-monitor-run-segment[data-state="recorded"] {
+  background: transparent;
+  border: 1px dashed currentColor;
+  cursor: pointer;
+}
+
+.host-monitor-run-segment[data-state="recorded"]:is(:hover, [data-lit="true"]) {
+  background: color-mix(in srgb, currentColor 22%, transparent);
+}
+
+/* It began before the range: open on that side. */
+.host-monitor-run-segment[data-state="recorded"][data-before="true"] {
+  border-left-width: 0;
+}
+
+.host-monitor-view .host-monitor-run-segment:focus-visible {
+  outline-offset: -2px;
+}
+
+.host-monitor-run-label {
+  display: none;
+  padding: 0 6px;
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container host-run (min-width: 48px) {
+  .host-monitor-run-label {
+    display: block;
+  }
+}
+
+.host-monitor-run-over {
+  position: absolute;
+  inset: 0 0 0 var(--run-names);
+  pointer-events: none;
+}
+
+.host-monitor-run-cursor {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 0;
+  border-left: 1px dashed var(--text);
+}
+
+.host-monitor-run-edges {
+  display: flex;
+  justify-content: space-between;
+  padding: 2px 0 0 var(--run-names);
+  color: var(--muted);
+}
+
+.host-monitor-run-note {
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+}
+
+.host-monitor-run-text {
+  /* The place of two lines, so that pointing at a run moves nothing below. */
+  min-height: 2.7em;
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-run-band:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* Runs of the range before, until the new ones are here. */
+.host-monitor-view[data-waiting-runs="true"] :is(.host-monitor-run-track, .host-monitor-earlier-table, .host-monitor-compare-models, .host-monitor-overview-run) {
+  opacity: 0.4;
+}
+
+@container host-monitor (min-width: 900px) {
+  .host-monitor-earlier[data-usage="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
+    grid-template-columns: minmax(58px, 2fr) minmax(0, 6fr) 56px 78px 108px 100px 76px 34px 100px;
+    column-gap: 10px;
+  }
+
+  .host-monitor-earlier[data-tokens="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
+    grid-template-columns: minmax(58px, 2fr) minmax(0, 6fr) 56px 78px 108px 100px 76px 34px 100px 52px;
+  }
+}
+
+@container host-monitor (min-width: 720px) and (max-width: 899px) {
+  .host-monitor-earlier[data-usage="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
+    grid-template-columns: minmax(0, 1fr) 56px 78px 108px 100px 76px 34px 100px;
+    column-gap: var(--space-2);
+  }
+
+  /* No room for one more: under the energy, at the end of the model's line. */
+  .host-monitor-earlier[data-tokens="true"] :is(th, td)[data-part="model"] {
+    grid-column: 1 / -2;
+  }
+
+  .host-monitor-earlier-table :is(th, td)[data-part="tokens"] {
+    grid-row: 2;
+    grid-column: -2 / -1;
+  }
+}
+
+@container host-monitor (min-width: 1280px) {
+  .host-monitor-run-text {
+    min-height: 1.35em;
+  }
+
+  .host-monitor-earlier-names,
+  .host-monitor-earlier-run {
+    grid-template-columns: minmax(96px, 2fr) minmax(0, 7fr) minmax(116px, 2fr) 120px 140px 120px 100px;
+    column-gap: var(--space-4);
+  }
+
+  .host-monitor-earlier[data-usage="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
+    grid-template-columns: minmax(96px, 2fr) minmax(0, 6fr) minmax(116px, 2fr) 100px 128px 120px 80px 48px 110px;
+    column-gap: var(--space-4);
+  }
+
+  .host-monitor-earlier[data-tokens="true"] :is(.host-monitor-earlier-names, .host-monitor-earlier-run) {
+    grid-template-columns: minmax(96px, 2fr) minmax(0, 6fr) minmax(116px, 2fr) 100px 128px 120px 80px 48px 110px 56px;
+  }
+}
+
+@container host-monitor (max-width: 899px) {
+  .host-monitor-earlier-table .host-monitor-earlier-source {
+    grid-column: 1 / -1;
+  }
+
+  .host-monitor-earlier-names,
+  .host-monitor-earlier-run {
+    grid-template-columns: minmax(64px, 2fr) minmax(0, 3fr) 60px 80px 112px 104px 80px;
+    column-gap: var(--space-2);
+  }
+}
+
+@container host-monitor (max-width: 719px) {
+  .host-monitor-earlier-run,
+  .host-monitor-earlier-run:last-child {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    column-gap: var(--space-4);
+  }
+
+  .host-monitor-earlier-table td {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .host-monitor-earlier-table td:is([data-part="power"], [data-part="hottest"], [data-part="covered"], [data-part="wrote"]):not([hidden]) {
+    display: block;
+  }
+
+  .host-monitor-earlier-table .host-monitor-earlier-cards::before {
+    flex: 1 0 100%;
+  }
+
+  .host-monitor-earlier {
+    padding: var(--space-2) 10px 10px;
+  }
+
+  .host-monitor-runs-toggle,
+  .host-monitor-compare-toggle,
+  .host-monitor-more-runs {
+    height: 44px;
+    font-size: var(--type-small-size);
+  }
+
+  .host-monitor-more-runs {
+    margin-top: var(--space-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+
+  .host-monitor-earlier-note {
+    padding: var(--space-2) 0 0;
+    border-top: 0;
+  }
+
+  /* A finger needs more room, and a line has less. */
+  .host-monitor-runs {
+    --run-row: 44px;
+  }
+
+  /* The name of the lane has two lines there. */
+  .host-monitor-run-lanes[data-recorded="true"] {
+    --run-names: 80px;
+  }
+
+  .host-monitor-run-text {
+    min-height: 5.4em;
+  }
+}
+/* ===== end HOST MONITOR runs ===== */
+
+/* ===== HOST MONITOR: runs compared (web/host-monitor-view.js) =====
+   Behind a line between the band and the earlier runs: the choice of the figure,
+   and per model, or per axis of one, a table of its configurations, below it the runs
+   of the one that is opened, with their labels where they have records of their own.
+   The strip has a neutral colour: a card's colour means a card. From 720 to 899 px a
+   configuration's name has a line of its own; below that each configuration, and each
+   of its runs, is a card. */
+.host-monitor-compare {
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-compare-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.host-monitor-compare-choice,
+.host-monitor-compared-reference {
+  height: 26px;
+  margin: 0;
+  padding: 0 10px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.host-monitor-compare-model {
+  min-width: 0;
+  margin-top: var(--space-3);
+}
+
+.host-monitor-compare-model-name {
+  margin: 0 0 var(--space-1);
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-compare-note {
+  margin: 0 0 var(--space-1);
+  color: var(--muted);
+}
+
+:is(.host-monitor-compare-table, .host-monitor-compare-head, .host-monitor-compare-list),
+:is(.host-monitor-compared-table, .host-monitor-compared-head, .host-monitor-compared-list) {
+  display: block;
+}
+
+:is(.host-monitor-compare-names, .host-monitor-compare-row, .host-monitor-compared-names, .host-monitor-compared-run) {
+  display: grid;
+  gap: 4px var(--space-3);
+  align-items: baseline;
+  padding: 5px 0;
+}
+
+.host-monitor-compare-names,
+.host-monitor-compare-row {
+  grid-template-columns: minmax(0, 3fr) 48px 78px 140px 84px minmax(0, 2.4fr) minmax(110px, 1.6fr);
+}
+
+.host-monitor-compared-names,
+.host-monitor-compared-run {
+  grid-template-columns: 132px 116px 96px minmax(0, 1.2fr) minmax(0, 1fr);
+}
+
+:is(.host-monitor-compare-row, .host-monitor-compared-run) {
+  border-top: 1px solid var(--border);
+}
+
+:is(.host-monitor-compare-table, .host-monitor-compared-table) :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+:is(.host-monitor-compare-table, .host-monitor-compared-table) th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-compare-row:hover,
+.host-monitor-compared-run:hover,
+.host-monitor-compared-run[data-lit="true"] {
+  background: var(--surface-3);
+}
+
+/* Both read as text; the name opens its runs, and the start leads to its run. */
+.host-monitor-compare-name,
+.host-monitor-compared-open {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  cursor: pointer;
+}
+
+.host-monitor-compare-name {
+  position: relative;
+  padding-left: 14px;
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-compare-name::before {
+  position: absolute;
+  top: calc(0.7em - 4px);
+  left: 3px;
+  border-block: 4px solid transparent;
+  border-left: 5px solid var(--secondary);
+  content: "";
+}
+
+.host-monitor-compare-name[aria-expanded="true"]::before {
+  transform: rotate(90deg);
+}
+
+.host-monitor-compared-open {
+  text-decoration: underline;
+  text-decoration-color: var(--muted);
+  text-underline-offset: 3px;
+}
+
+.host-monitor-compare-name:hover,
+.host-monitor-compared-open:hover {
+  text-decoration: underline;
+}
+
+.host-monitor-compare-apart {
+  display: block;
+  color: var(--muted);
+}
+
+/* One scale for all strips of a table; its ends are in the head. */
+.host-monitor-compare-ends {
+  display: flex;
+  gap: var(--space-2);
+  justify-content: space-between;
+  color: var(--muted);
+}
+
+.host-monitor-compare-strip .host-monitor-compare-ends {
+  display: none;
+}
+
+/* The dots at both ends keep inside it. */
+.host-monitor-compare-track {
+  position: relative;
+  display: block;
+  height: 14px;
+  margin: 0 5px;
+}
+
+.host-monitor-compare-bar {
+  position: absolute;
+  top: 5px;
+  height: 4px;
+  background: var(--border);
+  border-radius: var(--radius-pill);
+}
+
+.host-monitor-compare-dots {
+  position: absolute;
+  inset: 0;
+}
+
+.host-monitor-compare-dot {
+  position: absolute;
+  top: 3px;
+  box-sizing: border-box;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  background: var(--secondary);
+  border-radius: 50%;
+}
+
+/* A run apart from the others is a ring; the word stands beside the spread. */
+.host-monitor-compare-dot[data-apart="true"] {
+  background: var(--surface-1);
+  border: 2px solid var(--secondary);
+}
+
+.host-monitor-compare-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text);
+}
+
+.host-monitor-compared {
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.host-monitor-compared-title {
+  margin: 0;
+  font-weight: var(--weight-strong);
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-compared-settings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+  margin-top: var(--space-1);
+}
+
+.host-monitor-compared-none {
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+}
+
+.host-monitor-compared-reference {
+  margin: var(--space-2) 0;
+}
+
+.host-monitor-compared-reference:not([aria-disabled="true"]):hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.host-monitor-compared-reference[aria-disabled="true"] {
+  border-color: transparent;
+  color: var(--muted);
+  cursor: default;
+}
+
+.host-monitor-compared-table .host-monitor-compared-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.host-monitor-compared-card {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.host-monitor-compare-sentences {
+  display: grid;
+  gap: var(--space-1);
+  margin-top: var(--space-3);
+}
+
+.host-monitor-compare-sentence {
+  margin: 0;
+  color: var(--muted);
+}
+
+@container host-monitor (min-width: 1280px) {
+  .host-monitor-compare-names,
+  .host-monitor-compare-row {
+    grid-template-columns: minmax(0, 3fr) 56px 88px 168px 100px minmax(0, 2.4fr) minmax(160px, 2fr);
+    column-gap: var(--space-4);
+  }
+}
+
+@container host-monitor (min-width: 720px) {
+  .host-monitor-compared-table[data-labels="true"] :is(.host-monitor-compared-names, .host-monitor-compared-run) {
+    grid-template-columns: 120px minmax(0, 0.8fr) 116px 96px minmax(0, 1.2fr) minmax(0, 1fr);
+  }
+}
+
+@container host-monitor (min-width: 720px) and (max-width: 899px) {
+  .host-monitor-compare-names,
+  .host-monitor-compare-row {
+    grid-template-columns: 48px 78px 140px 84px minmax(0, 1fr) 130px;
+  }
+
+  .host-monitor-compare-table :is(th, td)[data-part="who"] {
+    grid-column: 1 / -1;
+  }
+}
+
+@container host-monitor (max-width: 719px) {
+  /* Read out, never seen: every figure of a card carries its own label. */
+  .host-monitor-compare-head,
+  .host-monitor-compared-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .host-monitor-compare {
+    padding: var(--space-2) 10px 10px;
+  }
+
+  .host-monitor-compare-list,
+  .host-monitor-compared-list {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .host-monitor-compare-row,
+  .host-monitor-compared-run {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px var(--space-4);
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+
+  :is(.host-monitor-compare-table, .host-monitor-compared-table) td:is([data-part="who"], [data-part="strip"], [data-part="against"], [data-part="steady"], [data-part="said"]) {
+    grid-column: 1 / -1;
+  }
+
+  /* The strip stands under the name, with the ends of its scale. */
+  .host-monitor-compare-table td[data-part="who"] {
+    grid-row: 1;
+  }
+
+  .host-monitor-compare-table td[data-part="strip"] {
+    grid-row: 2;
+  }
+
+  .host-monitor-compare-strip .host-monitor-compare-ends:not([hidden]) {
+    display: flex;
+  }
+
+  :is(.host-monitor-compare-table, .host-monitor-compared-table) td:not([data-part="who"], [data-part="strip"])::before {
+    display: block;
+    color: var(--muted);
+    content: attr(data-label);
+  }
+
+  .host-monitor-compared-table .host-monitor-compared-cards::before {
+    flex: 1 0 100%;
+  }
+
+  .host-monitor-compared {
+    padding: var(--space-2) 10px 10px;
+  }
+
+  /* As high as a finger needs. */
+  .host-monitor-compare-choice,
+  .host-monitor-compared-reference {
+    height: 44px;
+    font-size: var(--type-small-size);
+  }
+
+  /* A record's figure can have a name that is wider than the screen: it takes two
+     lines, for which a finger's height has room. */
+  .host-monitor-compare-choice {
+    max-width: 100%;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .host-monitor-compare-name,
+  .host-monitor-compared-open {
+    min-width: 44px;
+    min-height: 44px;
+    font-size: var(--type-small-size);
+  }
+
+  .host-monitor-compare-name::before {
+    top: calc(50% - 4px);
+  }
+}
+/* ===== end HOST MONITOR compared ===== */
+
+/* ===== HOST MONITOR: what happened (web/host-monitor-view.js) =====
+   Behind a line that opens it, like the earlier runs. Three columns; below 720 px
+   the sentence has a line of its own under the time. */
+.host-monitor-events {
+  flex: 0 0 auto;
+  min-width: 0;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-events-toggle,
+.host-monitor-more-events {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+  height: 32px;
+  margin: 0;
+  padding: 0 var(--space-3);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-md);
+  color: var(--secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.host-monitor-more-events {
+  justify-content: center;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+}
+
+:is(.host-monitor-events-toggle, .host-monitor-more-events):hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.host-monitor-events-toggle[aria-expanded="true"] .host-monitor-icon {
+  transform: rotate(90deg);
+}
+
+.host-monitor-events[data-waiting="true"] .host-monitor-events-table {
+  opacity: 0.4;
+}
+
+.host-monitor-events-message {
+  margin: 0;
+  padding: var(--space-1) var(--space-3) var(--space-2);
+  color: var(--muted);
+}
+
+:is(.host-monitor-events-table, .host-monitor-events-head, .host-monitor-events-list) {
+  display: block;
+}
+
+.host-monitor-events-names,
+.host-monitor-event {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) 96px;
+  gap: 2px var(--space-3);
+  align-items: baseline;
+  padding: 5px var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-events-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  text-align: left;
+}
+
+.host-monitor-events-table th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-event-sentence {
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-event-detail {
+  display: block;
+  color: var(--muted);
+}
+
+@container host-monitor (max-width: 719px) {
+  /* Read out, never seen. */
+  .host-monitor-events-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .host-monitor-event {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .host-monitor-event [data-part="what"] {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+
+  .host-monitor-events-toggle,
+  .host-monitor-more-events {
+    height: 44px;
+    font-size: var(--type-small-size);
+  }
+}
+/* ===== end HOST MONITOR events ===== */
+
+/* ===== HOST MONITOR: the first tab (web/host-monitor-view.js) =====
+   Four sections of compact rows on one screen, each row a button to the tab that has
+   more: the cards over the whole width, the runs and what needs a look beside each
+   other, the server in one line. Below 900 px all of them below each other, and below
+   720 px a card's figures in two columns under its name. */
+.host-monitor-tabpanel[data-tab="overview"]:not([hidden]) {
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+
+.host-monitor-overview-cards,
+.host-monitor-overview-running,
+.host-monitor-overview-look,
+.host-monitor-overview-server {
+  min-width: 0;
+  padding: 6px 0 var(--space-1);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-overview-cards,
+.host-monitor-overview-server,
+.host-monitor-tabpanel[data-tab="overview"] > .host-monitor-empty {
+  grid-column: 1 / -1;
+}
+
+/* Alone in its row on a server without cards. */
+.host-monitor-overview-running[hidden] + .host-monitor-overview-look {
+  grid-column: 1 / -1;
+}
+
+.host-monitor-overview-title {
+  margin: 0;
+  padding: 0 var(--space-3) var(--space-1);
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-overview-none {
+  margin: 0;
+  padding: 5px var(--space-3);
+  color: var(--secondary);
+}
+
+:is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all) {
+  display: flex;
+  gap: 2px var(--space-3);
+  align-items: baseline;
+  width: 100%;
+  min-height: 28px;
+  margin: 0;
+  padding: 5px var(--space-3);
+  background: transparent;
+  border: 0;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+:is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all):hover {
+  background: var(--surface-3);
+}
+
+.host-monitor-view :is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all):focus-visible {
+  outline-offset: -2px;
+}
+
+/* The same tracks in every row, so that the figures line up. */
+.host-monitor-overview-card {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 3fr) 80px 160px 144px 80px minmax(0, 4fr);
+}
+
+.host-monitor-overview-name {
+  display: flex;
+  gap: 5px;
+  align-items: baseline;
+  font-weight: var(--weight-strong);
+}
+
+:is(.host-monitor-overview-model, .host-monitor-overview-holder, .host-monitor-overview-run-model) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:is(.host-monitor-overview-model, .host-monitor-overview-run-model, .host-monitor-overview-label) {
+  color: var(--muted);
+}
+
+.host-monitor-overview-label {
+  margin-right: 5px;
+}
+
+:is(.host-monitor-overview-busy, .host-monitor-overview-memory, .host-monitor-overview-power, .host-monitor-overview-temp) {
+  white-space: nowrap;
+}
+
+.host-monitor-overview-note {
+  grid-column: 2 / -1;
+  color: var(--muted);
+}
+
+/* Old figures step back here as in the tiles. */
+.host-monitor-view[data-state="stale"] :is(.host-monitor-overview-value, .host-monitor-overview-holder) {
+  opacity: 0.6;
+}
+
+.host-monitor-overview-run {
+  flex-wrap: wrap;
+}
+
+/* A label may be one long word. */
+.host-monitor-overview-run-who {
+  min-width: 0;
+  font-weight: var(--weight-strong);
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-overview-run[data-state="ended"] .host-monitor-overview-run-who {
+  font-weight: inherit;
+}
+
+.host-monitor-overview-run-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-2);
+}
+
+.host-monitor-overview-run-card {
+  display: inline-flex;
+  gap: 4px;
+  align-items: baseline;
+  white-space: nowrap;
+}
+
+:is(.host-monitor-overview-run-since, .host-monitor-overview-run-lasted) {
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+:is(.host-monitor-overview-concern, .host-monitor-overview-server-line) {
+  gap: 6px;
+}
+
+.host-monitor-overview-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-overview-server[data-state="look"] .host-monitor-overview-text {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-overview-server .host-monitor-look-mark:empty {
+  display: none;
+}
+
+:is(.host-monitor-overview-more-runs, .host-monitor-overview-all) {
+  color: var(--secondary);
+}
+
+@container host-monitor (max-width: 899px) {
+  .host-monitor-tabpanel[data-tab="overview"]:not([hidden]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* The holder below the figures. */
+  .host-monitor-overview-card {
+    grid-template-columns: 72px minmax(0, 1fr) 80px 150px 136px 80px;
+  }
+
+  .host-monitor-overview-holder {
+    grid-column: 2 / -1;
+  }
+}
+
+@container host-monitor (max-width: 719px) {
+  :is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all) {
+    min-height: 44px;
+    font-size: var(--type-small-size);
+  }
+
+  :is(.host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all) {
+    align-items: center;
+  }
+
+  .host-monitor-overview-card {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  :is(.host-monitor-overview-holder, .host-monitor-overview-note) {
+    grid-column: 1 / -1;
+  }
+}
+/* ===== end HOST MONITOR overview ===== */
+
+/* ===== HOST MONITOR: the detail of a run and of a card (web/host-monitor-view-detail.js) =====
+   A panel in place of the shown tab's content: "Back" with the heading, what the run or
+   the card is, then its sections below each other, those of a run in two columns from
+   1280 px. A section is a box as those of the tabs; its figures are a grid of names with
+   their values, its runs and holders a table with the same tracks in every row, and below
+   720 px a card for each. Also the ways in: a name that is a button reads as text. */
+.host-monitor-detail {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.host-monitor-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  align-items: center;
+  min-width: 0;
+}
+
+.host-monitor-detail-back,
+.host-monitor-detail-link,
+.host-monitor-detail-card,
+.host-monitor-tile-details,
+.host-monitor-run-details {
+  height: 26px;
+  margin: 0;
+  padding: 0 10px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:is(.host-monitor-detail-back, .host-monitor-detail-link, .host-monitor-detail-card, .host-monitor-tile-details, .host-monitor-run-details):hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.host-monitor-detail-back {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: var(--space-1);
+  align-items: center;
+  padding-left: 6px;
+}
+
+/* A label may be one long word. */
+.host-monitor-detail-title {
+  min-width: 0;
+  margin: 0;
+  font-size: var(--type-lead-size);
+  font-weight: var(--weight-strong);
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-detail-title:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.host-monitor-detail-name {
+  min-width: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+:is(.host-monitor-detail-line, .host-monitor-detail-note, .host-monitor-detail-empty) {
+  margin: 0;
+  color: var(--secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-detail-message {
+  margin: 0;
+  padding: var(--space-6);
+  color: var(--muted);
+  text-align: center;
+}
+
+/* The charts over a run's own time or since a card's release, one below the other over
+   the whole width. They are made of the pieces of the tabs' charts. */
+.host-monitor-detail-charts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+.host-monitor-detail-parts + .host-monitor-detail-charts {
+  margin-top: var(--space-3);
+}
+
+.host-monitor-detail-chart {
+  min-width: 0;
+}
+
+.host-monitor-detail-chart-header {
+  display: flex;
+  gap: var(--space-2);
+  align-items: baseline;
+  justify-content: space-between;
+  min-height: 22px;
+}
+
+/* The moment under the cursor. */
+.host-monitor-detail-chart-time {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The tab under the detail can still wait for its lines: these do not. */
+.host-monitor-view .host-monitor-detail .host-monitor-detail-chart .host-monitor-chart {
+  opacity: 1;
+}
+
+/* An engine's line has a long name. */
+.host-monitor-detail-chart[data-chart="tokens"] .host-monitor-legend {
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
+}
+
+.host-monitor-detail-chart[data-chart="tokens"] .host-monitor-legend-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Names above their values, as many beside each other as there is room for. */
+.host-monitor-detail-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+}
+
+.host-monitor-detail-fact {
+  min-width: 0;
+}
+
+.host-monitor-detail-label {
+  color: var(--muted);
+  /* A long name without a break must not widen a narrow sheet. */
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-detail-value {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-detail-more {
+  display: block;
+  color: var(--muted);
+}
+
+.host-monitor-detail-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.host-monitor-detail-card-name {
+  display: inline-flex;
+  gap: 5px;
+  align-items: baseline;
+}
+
+.host-monitor-detail-sections {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  align-items: start;
+}
+
+.host-monitor-detail-section {
+  min-width: 0;
+  padding: 6px var(--space-3) var(--space-2);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-detail-heading {
+  margin: 0 0 var(--space-1);
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-detail-parts {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.host-monitor-detail-part-heading {
+  margin: 0 0 var(--space-1);
+  color: var(--secondary);
+  font-size: var(--type-caption-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-detail-facts + .host-monitor-detail-notes {
+  margin-top: var(--space-2);
+}
+
+:is(.host-monitor-detail-rows-table, .host-monitor-detail-rows-head, .host-monitor-detail-rows-list) {
+  display: block;
+}
+
+.host-monitor-detail-rows-table + .host-monitor-detail-parts {
+  margin-top: var(--space-2);
+}
+
+.host-monitor-detail-rows-names,
+.host-monitor-detail-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 112px 132px 104px;
+  gap: 4px var(--space-3);
+  align-items: baseline;
+  padding: 5px 0;
+}
+
+[data-rows="holders"] :is(.host-monitor-detail-rows-names, .host-monitor-detail-row) {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 136px 88px;
+}
+
+.host-monitor-detail-row {
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-detail-rows-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.host-monitor-detail-rows-table th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-detail-link {
+  margin-top: var(--space-2);
+}
+
+/* A name that opens a run's detail, and a holder's card that opens the card's. */
+.host-monitor-lead,
+.host-monitor-holder-open {
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.host-monitor-lead {
+  overflow: hidden;
+  text-decoration: underline;
+  text-decoration-color: var(--muted);
+  text-overflow: ellipsis;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  white-space: inherit;
+}
+
+.host-monitor-lead:hover {
+  text-decoration-color: currentColor;
+}
+
+.host-monitor-holder-open {
+  display: block;
+  width: 100%;
+}
+
+.host-monitor-holder-open:hover {
+  text-decoration: underline;
+}
+
+/* Inside: the cells cut what stands out of them. */
+.host-monitor-view :is(.host-monitor-lead, .host-monitor-holder-open):focus-visible {
+  outline-offset: -2px;
+}
+
+/* A tile and the button to the card's detail below it. */
+.host-monitor-tile-place {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.host-monitor-tile-place .host-monitor-tile {
+  flex: 1 0 auto;
+}
+
+.host-monitor-tile-details {
+  align-self: flex-end;
+}
+
+.host-monitor-run-details {
+  max-width: 100%;
+  margin-top: var(--space-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container host-monitor (min-width: 1280px) {
+  .host-monitor-detail[data-kind="run"] .host-monitor-detail-sections {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .host-monitor-detail-section[data-charts="true"] {
+    grid-column: 1 / -1;
+  }
+}
+
+@container host-monitor (max-width: 719px) {
+  .host-monitor-detail-facts {
+    grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+  }
+
+  /* Read out, never seen: every figure of a card carries its own label. */
+  .host-monitor-detail-rows-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .host-monitor-detail-rows-list {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .host-monitor-detail-row,
+  [data-rows="holders"] .host-monitor-detail-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px var(--space-4);
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+
+  .host-monitor-detail-rows-table td:is([data-part="who"], [data-part="model"]) {
+    grid-column: 1 / -1;
+  }
+
+  .host-monitor-detail-rows-table td:not([data-part="who"])::before {
+    display: block;
+    color: var(--muted);
+    content: attr(data-label);
+  }
+
+  /* As high as a finger needs. */
+  .host-monitor-detail-back,
+  .host-monitor-detail-link,
+  .host-monitor-detail-card,
+  .host-monitor-tile-details,
+  .host-monitor-run-details {
+    height: 44px;
+    min-width: 44px;
+    font-size: var(--type-small-size);
+  }
+
+  .host-monitor-lead,
+  .host-monitor-holder-open {
+    min-width: 44px;
+    min-height: 44px;
+    font-size: var(--type-small-size);
+  }
+}
+/* ===== end HOST MONITOR details ===== */
 
 .status-dot {
   font-size: var(--type-caption-size);
@@ -12896,6 +16470,7 @@ body.ide-mode #file-explorer.ide-hosted .file-explorer-header {
   outline-offset: 2px;
 }
 
+.users-admin-btn:disabled,
 .users-admin-session-btn:disabled {
   cursor: default;
   opacity: 0.6;
@@ -13979,6 +17554,17 @@ html.still .touch-scroll-thumb {
   transition-duration: 0s;
 }
 
+/* The Monitor: its bars, a new range and the enlarged panel. */
+html.still .host-monitor-fill {
+  transition-duration: 0s;
+}
+
+html.still .host-monitor-view[data-fade="a"] .host-monitor-chart,
+html.still .host-monitor-view[data-fade="b"] .host-monitor-chart,
+html.still .host-monitor-view[data-enlarged="true"] .host-monitor-panel {
+  animation-duration: 0s;
+}
+
 /* The terminal area scrolls a tile into view at once. */
 html.still #terminal-container {
   scroll-behavior: auto;
@@ -14097,6 +17683,16 @@ html.still #terminal-container {
   html .settings-toggle::before,
   html .touch-scroll-thumb {
     transition-duration: 0s;
+  }
+
+  html .host-monitor-fill {
+    transition-duration: 0s;
+  }
+
+  html .host-monitor-view[data-fade="a"] .host-monitor-chart,
+  html .host-monitor-view[data-fade="b"] .host-monitor-chart,
+  html .host-monitor-view[data-enlarged="true"] .host-monitor-panel {
+    animation-duration: 0s;
   }
 
   html #terminal-container {

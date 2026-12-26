@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { numberSettingOrDefault } from "../settings-check";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { resolveTrustedPath } from "./trusted-path";
@@ -115,44 +115,200 @@ export function evaluateOsAccountEligibility(
 // without root or real accounts.
 // ---------------------------------------------------------------------------
 
+/**
+ * A lookup of the system's account database has three answers: the account
+ * (or group) is there, it is not there, or it could not be checked. The
+ * functions below return the entry for the first, null for the second, and
+ * throw this error for the third, so that no caller can read a lookup that
+ * failed as an account that is gone: whoever does not catch it changes
+ * nothing. The message names the program and what went wrong, never the
+ * account.
+ *
+ * What counts as which answer (getent of glibc 2.39 and id of coreutils 9.4,
+ * their manual pages and a trial with names that do not exist):
+ * - `getent passwd|group <name>` exits 0 and prints the entry when it is
+ *   there, and exits 2 without output when the key was not found (spaces and
+ *   line ends alone count as no output). 1 (missing
+ *   arguments or unknown database) and 3 (no enumeration) say nothing about
+ *   the account.
+ * - `id -G <name>` exits 0 and prints the group ids. It exits 1 for a name
+ *   that does not exist and for every other error alike, so its failure never
+ *   means "no groups"; it is asked only after getent found the account.
+ * - Each of the three prints exactly one line; an answer of several lines is
+ *   not an entry.
+ * - Everything else could not be checked: a program that could not be
+ *   started, was ended by a signal or by the time limit, exited with another
+ *   status or printed something that is not an entry.
+ *
+ * One limit stays: a directory service that is down in a way that makes
+ * getent itself answer "not found" (or id print fewer groups with exit 0)
+ * cannot be told from an account that is gone or changed.
+ */
+export class OsAccountUncheckedError extends Error {
+  constructor(detail: string) {
+    super(detail);
+    this.name = "OsAccountUncheckedError";
+  }
+}
+
+/**
+ * How long one lookup may take. A lookup normally answers within
+ * milliseconds, and one that asks a directory server over the network within
+ * a second or so. The call blocks the whole server while it waits, so the
+ * limit is kept to a few seconds; a slow directory usually has the answer
+ * ready when the person tries again. The first lookup that fails ends the
+ * check, so one check waits for this limit at most once.
+ */
+const OS_LOOKUP_TIMEOUT_MS = 3000;
+
+/**
+ * A lookup that ran into the time limit is not started again for this long.
+ * It blocked the whole server while it waited, and an open page asks again
+ * every few seconds, so without this pause one hanging directory would hold
+ * up everybody. It is kept per program and arguments: an account from the
+ * local files still answers while the directory hangs. Only a time-out is
+ * remembered. A lookup that failed at once costs nothing to repeat, and an
+ * answer is never kept, because every request must check the live account.
+ * All it can do is refuse a person for up to ten seconds longer than the
+ * directory was silent.
+ */
+const OS_LOOKUP_PAUSE_MS = 10_000;
+
+/** The lookups that ran into the time limit, each with the moment from which
+ *  it may be started again. */
+const pausedLookups = new Map<string, number>();
+// Monotonic, so a change of the system's clock never makes a pause longer.
+const monotonicClock = () => performance.now();
+let lookupClock: () => number = monotonicClock;
+
+/** Tests move the clock of the pause; without an argument the real one is
+ *  back. Either way every pause is forgotten. */
+export function setOsLookupClockForTests(now?: () => number): void {
+  pausedLookups.clear();
+  lookupClock = now ?? monotonicClock;
+}
+
+function pauseLookup(key: string): void {
+  const now = lookupClock();
+  for (const [other, until] of pausedLookups) {
+    if (until <= now) pausedLookups.delete(other);
+  }
+  pausedLookups.set(key, now + OS_LOOKUP_PAUSE_MS);
+}
+
+function runLookup(
+  program: "getent" | "id",
+  args: [string, string],
+): { status: number; stdout: string; unchecked: (what: string) => Error } {
+  const unchecked = (what: string) =>
+    new OsAccountUncheckedError(`${program} ${args[0]}: ${what}`);
+  const key = JSON.stringify([program, ...args]);
+  if (lookupClock() < (pausedLookups.get(key) ?? -Infinity)) {
+    throw unchecked(
+      `not started again yet, it gave no answer in the last ${OS_LOOKUP_PAUSE_MS / 1000} seconds`,
+    );
+  }
+  let res: SpawnSyncReturns<string>;
+  try {
+    res = spawnSync(program, args, {
+      encoding: "utf8",
+      timeout: OS_LOOKUP_TIMEOUT_MS,
+      // A lookup stuck in a directory client may not react to SIGTERM.
+      killSignal: "SIGKILL",
+    });
+  } catch {
+    throw unchecked("could not be started");
+  }
+  if (res.error) {
+    const code = (res.error as NodeJS.ErrnoException).code;
+    if (code === "ETIMEDOUT") {
+      pauseLookup(key);
+      throw unchecked(`no answer within ${OS_LOOKUP_TIMEOUT_MS} ms`);
+    }
+    throw unchecked(`could not be run (${code ?? "unknown error"})`);
+  }
+  if (res.status === null) {
+    throw unchecked(`ended by ${res.signal ?? "a signal"}`);
+  }
+  return { status: res.status, stdout: res.stdout ?? "", unchecked };
+}
+
+const NUMERIC_ID = /^\d+$/;
+
+/** The one line a lookup that worked prints, or null when it printed none or
+ *  several. */
+function onlyLine(stdout: string): string | null {
+  const line = stdout.replace(/\n$/, "");
+  return line.trim() === "" || line.includes("\n") ? null : line.trim();
+}
+
+/** One entry of a getent database, split at its colons; null when getent says
+ *  that the key is not there. */
+function getentEntry(
+  database: "passwd" | "group",
+  key: string,
+  fields: number,
+  numeric: number[],
+): string[] | null {
+  // getent, not /etc/passwd parsing, so NSS-backed accounts (LDAP/SSSD) resolve too.
+  const { status, stdout, unchecked } = runLookup("getent", [database, key]);
+  if (status === 2 && stdout.trim() === "") return null;
+  if (status !== 0) throw unchecked(`exit status ${status}`);
+  const parts = onlyLine(stdout)?.split(":");
+  if (
+    !parts ||
+    parts.length < fields ||
+    numeric.some((index) => !NUMERIC_ID.test(parts[index]!))
+  ) {
+    throw unchecked("unreadable output");
+  }
+  return parts;
+}
+
 function getentPasswd(username: string): {
   uid: number;
   gid: number;
   shell: string;
   home: string;
 } | null {
-  // getent, not /etc/passwd parsing, so NSS-backed accounts (LDAP/SSSD) resolve too.
-  const res = spawnSync("getent", ["passwd", username], { encoding: "utf8" });
-  if (res.status !== 0 || !res.stdout) return null;
   // name:passwd:uid:gid:gecos:home:shell
-  const parts = res.stdout.trim().split(":");
-  if (parts.length < 7) return null;
-  const uid = Number(parts[2]);
-  const gid = Number(parts[3]);
-  if (!Number.isInteger(uid) || !Number.isInteger(gid)) return null;
-  return { uid, gid, home: parts[5] ?? "", shell: parts[6] ?? "" };
+  const parts = getentEntry("passwd", username, 7, [2, 3]);
+  if (!parts) return null;
+  return {
+    uid: Number(parts[2]),
+    gid: Number(parts[3]),
+    home: parts[5] ?? "",
+    shell: parts[6] ?? "",
+  };
 }
 
-/** Resolve a group NAME to its numeric gid via getent; null if it doesn't exist. */
+/** The account's home folder from its passwd entry alone, for a caller that
+ *  needs nothing about its groups; null when the account is not there or its
+ *  entry names no home. Throws OsAccountUncheckedError when that could not be
+ *  checked. */
+export function lookupOsAccountHome(username: string): string | null {
+  return getentPasswd(username)?.home || null;
+}
+
+/** Resolve a group NAME to its numeric gid via getent; null if it doesn't
+ *  exist. Throws OsAccountUncheckedError when that could not be checked. */
 export function resolveGroupGid(groupName: string): number | null {
-  const res = spawnSync("getent", ["group", groupName], { encoding: "utf8" });
-  if (res.status !== 0 || !res.stdout) return null;
   // name:passwd:gid:members
-  const gid = Number(res.stdout.trim().split(":")[2]);
-  return Number.isInteger(gid) ? gid : null;
+  const parts = getentEntry("group", groupName, 4, [2]);
+  return parts ? Number(parts[2]) : null;
 }
 
+/** Asked only for an account getent has just found, so a failure is "could
+ *  not be checked", never "no groups". */
 function memberGroupGids(username: string, primaryGid: number): number[] {
   // `id -G` prints all group ids (primary + supplementary) space-separated.
-  const res = spawnSync("id", ["-G", username], { encoding: "utf8" });
-  const gids = new Set<number>([primaryGid]);
-  if (res.status === 0 && res.stdout) {
-    for (const tok of res.stdout.trim().split(/\s+/)) {
-      const g = Number(tok);
-      if (Number.isInteger(g)) gids.add(g);
-    }
+  const { status, stdout, unchecked } = runLookup("id", ["-G", username]);
+  if (status !== 0) throw unchecked(`exit status ${status}`);
+  const tokens = onlyLine(stdout)?.split(/\s+/);
+  if (!tokens || tokens.some((token) => !NUMERIC_ID.test(token))) {
+    throw unchecked("unreadable output");
   }
-  return [...gids];
+  return [...new Set([primaryGid, ...tokens.map(Number)])];
 }
 
 /**
@@ -195,11 +351,18 @@ function accountCanWritePath(
  * Gather the system facts the pure matrix needs. `protectedPaths` are the DeckTerm-protected
  * locations the account must not be able to write (state dir, config/repo dir, broker binary,
  * /etc/deckterm, sudoers drop-in). Returns `exists:false` facts (which the matrix rejects) if
- * the account can't be resolved.
+ * the account is not there, and throws OsAccountUncheckedError when the account or its groups
+ * could not be checked.
+ *
+ * `linked` is the uid and gid a person's link records. When the passwd entry already differs
+ * from them, the account has changed whatever its groups are, so they are not looked up and a
+ * failure there cannot hide the change. Those facts name the primary group only and count as
+ * able to write protected paths, so they never pass as eligible.
  */
 export function gatherOsAccountFacts(
   username: string,
   protectedPaths: string[],
+  linked?: { uid: number; gid: number },
 ): OsAccountFacts {
   const pw = getentPasswd(username);
   if (!pw) {
@@ -211,6 +374,18 @@ export function gatherOsAccountFacts(
       loginShell: "",
       home: "",
       groupGids: [],
+      canWriteProtectedPath: true,
+    };
+  }
+  if (linked && (pw.uid !== linked.uid || pw.gid !== linked.gid)) {
+    return {
+      exists: true,
+      username,
+      uid: pw.uid,
+      gid: pw.gid,
+      loginShell: pw.shell,
+      home: pw.home,
+      groupGids: [pw.gid],
       canWriteProtectedPath: true,
     };
   }
@@ -232,7 +407,9 @@ export function gatherOsAccountFacts(
 
 /**
  * Build the eligibility policy from env + the live process identity. The service account is the
- * uid the server runs as (`process.getuid()`), never a client-supplied value.
+ * uid the server runs as (`process.getuid()`), never a client-supplied value. Throws
+ * OsAccountUncheckedError when the required group or one of the privileged groups could not be
+ * checked: without the gid of a privileged group its members would pass as ordinary accounts.
  */
 export function resolveEligibilityPolicy(
   env: Record<string, string | undefined> = process.env,

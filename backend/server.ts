@@ -26,6 +26,7 @@ import {
   UPLOAD_MAX_BYTES,
   MULTIPART_OVERHEAD_BYTES,
   streamLegacyDownload,
+  legacyDownloadHead,
   downloadHeaders,
 } from "./services/transfers";
 import {
@@ -33,6 +34,7 @@ import {
   allowAnswerWithin,
   allowSlowAnswer,
   restoreBunIdleLimit,
+  suspendAnswerSeconds,
   unlinkAnswerSeconds,
 } from "./services/slow-answers";
 import {
@@ -77,6 +79,8 @@ import { logFailure } from "./failure-log";
 import {
   effectivePerPersonTerminalCap,
   numberSettingOrDefault,
+  readChoiceSetting,
+  readFolderSetting,
 } from "./settings-check";
 import { createPipeLogTrimmer, pipeLogKeepBytes } from "./services/pipe-log-trim";
 import {
@@ -86,6 +90,8 @@ import {
 } from "./services/pipe-log-drain";
 import {
   OUTPUT_OVERFLOW_CLOSE_CODE,
+  sendOutputEnvelope,
+  sendOutputText,
   sendTerminalOutput,
 } from "./services/socket-output-flow";
 import {
@@ -179,6 +185,19 @@ import {
 } from "./services/brokered-sync-pace";
 import { readProcessOwnerUid } from "./services/proc-owner";
 import { createCpuUsageMeter } from "./services/cpu-usage";
+import {
+  createHostMonitor,
+  parseHostEnergyQuery,
+  parseHostHistoryQuery,
+  parseHostRangeS,
+  parseHostRunRef,
+  quietNotSavedText,
+  type HostMonitor,
+  type HostMonitorEngines,
+  type HostMonitorGroups,
+  type HostMonitorHealth,
+  type HostMonitorMode,
+} from "./services/host-monitor";
 import { ATTENTION_SEEN_KEY, mergeSeenMaps } from "./services/attention-seen";
 import {
   readSettings,
@@ -352,6 +371,15 @@ import { supportsLinkedView as supportsTerminalLinkedView } from "./terminal-cap
 import { isPrimarySessionHandle } from "./services/session-handles";
 import { runWithDeadline } from "./services/startup-deadline";
 import {
+  SESSION_STOP_LIMITS,
+  stopSession,
+  type RawProcess,
+  type SessionStopFailure,
+  type SessionStopLimits,
+  type SessionStopTarget,
+  StopRetryPacing,
+} from "./services/session-stop";
+import {
   ADOPTED_REASON,
   decideBeforeServer,
   decideFromServer,
@@ -375,6 +403,7 @@ import {
 import {
   TmuxTerminalBackend,
   type TmuxPipeDelta,
+  type TmuxSessionListing,
   type TmuxSessionLiveness,
   TmuxNoAnswerError,
 } from "./services/tmux-terminal-backend";
@@ -453,6 +482,7 @@ import {
   bootstrapTokenExpiresAt,
   appendTerminalEvent,
   cancelTerminalSessionTermination,
+  countActiveSessionsByPerson,
   createInvitedUser,
   deletePushSubscriptionForUser,
   disableOrphanGrantPrincipal,
@@ -470,11 +500,17 @@ import {
   listTerminalEventsAfter,
   listResumableEndedSessionsForActor,
   listTerminalSessionsForActor,
+  listActiveLinkedViewIds,
+  countActiveTerminalSessions,
+  listActiveSessionIds,
+  listActiveSharedSessionIds,
+  listSessionIdsDueToClose,
+  listSharedSessionsOfDisabledPeople,
   listWildcardGrantPrincipals,
   clearAgentSession,
   clearAgentSessionOf,
   listCodexAgentRowsInFolder,
-  markTerminalSessionEnded,
+  markTerminalSessionEnded as writeTerminalSessionEnded,
   markUserReviewed,
   recordAgentSession,
   recordTerminalSession,
@@ -545,6 +581,7 @@ import {
   adminPolicyBootLine,
   countAdminPolicy,
   evaluateAdminPolicyCheck,
+  serializeRecordedSessionForAdmin,
   serializeSessionForAdmin,
   terminalEndedFrame,
   type AdminPolicyCounts,
@@ -561,6 +598,10 @@ import {
   reactivateOsMapping,
   recordBrokeredSessionBinding,
   getBrokeredSessionBinding,
+  getEndedSessionCreationTime,
+  deleteLinkedViewsWithoutSession,
+  getLinkedViewRecord,
+  recordLinkedViewSession,
   recordIsolationDeny,
   recordOsMappingRoot,
   revokeRootUseGrant,
@@ -569,6 +610,8 @@ import {
 import {
   gatherOsAccountFacts,
   evaluateOsAccountEligibility,
+  lookupOsAccountHome,
+  OsAccountUncheckedError,
   osMappingProtectedPathsFor,
   resolveEligibilityPolicy,
   resolveMappedHome,
@@ -957,6 +1000,23 @@ const webBuildFingerprint = createBuildFingerprint({
   ttlMs: 5000,
 });
 const hostCpuUsage = createCpuUsageMeter({ readCpus: () => cpus() });
+
+// The host monitor (docs/plans/2026-12-22-host-monitor-design.md): one per
+// process, made at start-up and off unless DECKTERM_HOST_MONITOR switches it
+// on. It is null until the server starts, and in tests that build only the
+// routes; the routes answer that like "off".
+let activeHostMonitor: HostMonitor | null = null;
+
+/** Tests of the routes put their own monitor here (null takes it away). */
+export function setHostMonitorForTests(monitor: HostMonitor | null): void {
+  activeHostMonitor = monitor;
+}
+
+// Stopping the card reader waits until its process is gone. A process stuck
+// in the driver may outlive the kill, so nobody waits longer than this: not the
+// quiet switch (its answer then says "stopping") and not the server's exit.
+const HOST_MONITOR_STOP_WAIT_MS = 3_000;
+
 declare module "hono" {
   interface ContextVariableMap {
     // Set when the static handler already chose this response's
@@ -1501,10 +1561,11 @@ function shownTerminalCwd(term: Terminal): string {
 // the user started running out) drops the row's resume data.
 function forgetAgentResumeOnUserClose(
   db: FoundationState["db"],
-  term: Terminal,
+  id: string,
 ) {
-  term.agentResumeClosedByUser = true;
-  clearAgentSession(db, term.id);
+  const term = terminals.get(id);
+  if (term) term.agentResumeClosedByUser = true;
+  clearAgentSession(db, id);
 }
 
 function processShellIntegrationChunk(
@@ -1700,7 +1761,7 @@ async function finalizeReconnectReady(
     if (term.sessionName) {
       try {
         await requestTerminalResize(term, term.cols, term.rows);
-        await sendTmuxPaneCapture(ws, term.sessionName, terminalId, {
+        await sendTmuxPaneCapture(ws, term, terminalId, {
           waitMs: 120,
           reason: "refresh",
         });
@@ -1882,9 +1943,10 @@ async function resolveClipboardHomeTarget(c: any): Promise<
   const ctx = execCtx.ctx;
   const state = await getFoundationState();
   const actor = getCurrentActor(c);
+  const personId = auditPersonId(state, actor);
   const deny = (reason: string) => {
     writeAuditEvent(state.db, {
-      actorUserId: actor.id,
+      actorUserId: personId,
       action: "clipboard.write",
       resourceType: "surface",
       resourceId: "clipboard",
@@ -1907,10 +1969,32 @@ async function resolveClipboardHomeTarget(c: any): Promise<
   const stateDir =
     process.env.DECKTERM_STATE_DIR ||
     `${process.env.HOME || "/home/deploy"}/.deckterm`;
-  const facts = gatherOsAccountFacts(
-    ctx.osUsername,
-    osMappingProtectedPathsFor(stateDir),
-  );
+  let facts: ReturnType<typeof gatherOsAccountFacts>;
+  try {
+    facts = gatherOsAccountFacts(
+      ctx.osUsername,
+      osMappingProtectedPathsFor(stateDir),
+    );
+  } catch (err) {
+    if (!(err instanceof OsAccountUncheckedError)) throw err;
+    writeAuditEvent(state.db, {
+      actorUserId: personId,
+      action: "clipboard.write",
+      resourceType: "surface",
+      resourceId: "clipboard",
+      decision: "deny",
+      reason: "os_account_unchecked",
+      data: {
+        osIsolation: true,
+        actorSource: actor.source,
+        failedLookup: err.message,
+      },
+    });
+    return {
+      ok: false,
+      ...isolationRefusal("os_account_unchecked", { surface: "clipboard" }),
+    };
+  }
   if (!facts.exists || facts.uid !== ctx.uid || !facts.home.startsWith("/")) {
     return deny("clipboard_home_missing");
   }
@@ -2113,9 +2197,18 @@ export async function reconcileSessionsOnStartup(
     }
     return fixed;
   }
+  // An older release deletes the row of a linked view without its record.
+  try {
+    deleteLinkedViewsWithoutSession(db);
+  } catch (err) {
+    console.error(
+      "[reconciliation] Deleting the records of linked views without a session failed:",
+      err,
+    );
+  }
   let fixed = 0;
   try {
-    const activeSessions = db
+    const recordedSessions = db
       .query(
         "SELECT id, actor_user_id, exec_kind, os_uid FROM terminal_sessions WHERE status = 'active'",
       )
@@ -2136,8 +2229,13 @@ export async function reconcileSessionsOnStartup(
     // resurrected under isolation, and nothing here asks the shared tmux
     // server (B2 §4.4.3, Codex #8 + integrated-review #3/#6 still hold).
     if (isOsIsolationEnabled(process.env)) {
-      return await reconcileIsolatedSessionsOnStartup(db, activeSessions);
+      return await reconcileIsolatedSessionsOnStartup(db, recordedSessions);
     }
+    // A session started under isolation runs in a person's own tmux server.
+    // The shared one knows nothing of it, so its row is left as it is.
+    const activeSessions = recordedSessions.filter(
+      (session) => session.exec_kind !== "brokered",
+    );
     // Limits S11: ONE bounded list-sessions call decides every row. A probe
     // per row (each allowed 5 s) kept the port closed for rows x 5 s when the
     // tmux server did not answer. No answer leaves every row as it is.
@@ -2153,10 +2251,7 @@ export async function reconcileSessionsOnStartup(
       return 0;
     }
     for (const session of activeSessions) {
-      const sessionName = buildTmuxSessionName({
-        namespace: TMUX_SESSION_NAMESPACE,
-        terminalId: session.id,
-      });
+      const sessionName = tmuxSessionNameOf(db, session.id);
       // Only proof of absence ends a row. An unreachable tmux server (EACCES,
       // protocol mismatch after a tmux upgrade, a wedged server) used to read
       // as "every session is missing" and ended live sessions wholesale.
@@ -2202,9 +2297,9 @@ const startupTmuxNoAnswer = new Set<string>();
 // Recover existing tmux sessions on startup (for TMUX_BACKEND)
 async function recoverTmuxSessions(): Promise<number> {
   if (!TMUX_BACKEND) return 0;
-  // B2: legacy recovery walks the SHARED tmux socket as the service account —
-  // never do that under isolation (reconcile already ended pre-existing rows;
-  // brokered recovery is a per-uid concern deferred past B2).
+  // This walk reads the SHARED tmux socket as the service account. Under
+  // isolation a person's sessions live in their own server and are judged
+  // row by row (reconcileIsolatedSessionsOnStartup), never here.
   if (isOsIsolationEnabled(process.env)) return 0;
 
   try {
@@ -2214,7 +2309,6 @@ async function recoverTmuxSessions(): Promise<number> {
     if (prunedLogs > 0) {
       console.log(`[tmux] Removed ${prunedLogs} orphaned pipe log(s)`);
     }
-    if (sessions.length === 0) return 0;
 
     let recovered = 0;
     const state = await getFoundationState();
@@ -2231,6 +2325,7 @@ async function recoverTmuxSessions(): Promise<number> {
         console.error(`[tmux] Failed to recover session ${sessionName}:`, err);
       }
     }
+    if (!startupTmuxRecoveryAbandoned) await endLinkedViewsOfEarlierStart(state);
 
     return recovered;
   } catch (err) {
@@ -2245,6 +2340,19 @@ async function recoverTmuxSessions(): Promise<number> {
     console.log("[tmux] No existing sessions to recover");
     return 0;
   }
+}
+
+/** The linked views that were open before this start: none is opened again.
+ *  Each row ends, and with the last view of a session that session. One whose
+ *  stop is not proven stays active and is tried again. */
+async function endLinkedViewsOfEarlierStart(state: FoundationState): Promise<void> {
+  const views = listActiveSessionIds(state.db).filter(
+    (id) =>
+      !terminals.has(id) &&
+      isLinkedView(state.db, id) &&
+      getTerminalSession(state.db, id)?.execKind !== "brokered",
+  );
+  await Promise.all(views.map((id) => runAutomaticEnd(endOfLinkedView(state, id))));
 }
 
 async function recoverTmuxSession(
@@ -2262,16 +2370,19 @@ async function recoverTmuxSession(
     );
     return false;
   }
+  // Its session is in a person's own tmux server, not in this one.
+  if (recordedSession.execKind === "brokered") return false;
   if (recordedSession.status !== "active") {
     // Its row is ended, so no surface can ever reach this session again. It
-    // outlived its row only because another handle (a linked view) still
-    // used it when the row ended; once no handle in this process uses it,
-    // nothing would ever stop the shell or the agent in it.
-    if (!hasOtherTerminalForSession(sessionName)) {
+    // outlived its row only because another terminal (a linked view) still
+    // used it when the row ended, or because its stop failed; once neither a
+    // terminal nor an active view uses it, nothing would ever stop the shell
+    // or the agent in it.
+    if (!terminals.has(id) && !tmuxSessionUsedElsewhere(state.db, sessionName, id)) {
       console.warn(
         `[tmux] Session ${sessionName} outlived its ${recordedSession.status} row and no view uses it; ending it`,
       );
-      await killTmuxSessionIfLast(sessionName);
+      await stopSessionOfEndedRow(state, recordedSession, sessionName);
     } else {
       console.warn(
         `[tmux] Inactive database session found for ${sessionName} (${recordedSession.status}), skipping recovery`,
@@ -2280,12 +2391,36 @@ async function recoverTmuxSession(
     return false;
   }
   if (terminals.has(id)) return false;
+  // A disabled person's session is not opened again: it is to be ended
+  // (endsOfDisabledPeople).
+  const personId = recordedSession.actorUserId;
+  if (isPersonDisabled(state, personId) || isAccessBeingTakenFrom(personId)) return false;
 
   await attachRecordedTmuxSession(state, recordedSession, sessionName);
   console.log(
     `[tmux] Recovered session: ${sessionName} -> terminal ${id} (root: ${recordedSession.rootId || "unknown"})`,
   );
   return true;
+}
+
+/** Stops a session that only an ended row names. There is no row left to keep
+ *  active, so a stop that is not proven is logged and the next start tries
+ *  again. */
+async function stopSessionOfEndedRow(
+  state: FoundationState,
+  { id, actorUserId }: RecordedTerminalSession,
+  sessionName: string,
+): Promise<void> {
+  let error: unknown;
+  const target = sessionStopTarget(state, id, sessionName, null, (err) => {
+    error = err;
+  });
+  const stop = await stopSession(target, {
+    mayStop: () => !terminals.has(id) && !isAccessBeingTakenFrom(actorUserId),
+    limits: sessionEndSeams.limits,
+  });
+  if (stop.outcome !== "failed") return;
+  logFailure("tmux", `could not end ${sessionName} (${stop.detail})`, error);
 }
 
 function resolveRecoveredOwnerEmail(
@@ -2391,8 +2526,8 @@ const tmuxRestoreFlights = new Map<string, Promise<Terminal | null>>();
 
 // A row whose restore throws (it never should, but one bad row must not take
 // the whole catalog or a reconnect down with it) is logged at most once a
-// minute per id and left active: the caller serializes it as detached / 404s
-// the upgrade, and the next ask retries.
+// minute per id and left active: the caller serializes it as detached, or
+// answers the upgrade with 503, and the next ask retries.
 const TMUX_RESTORE_FAILURE_WARN_INTERVAL_MS = 60_000;
 const tmuxRestoreFailureWarnedAt = new Map<string, number>();
 
@@ -2435,6 +2570,9 @@ function restoreRecordedTmuxSession(
 
   const inFlight = tmuxRestoreFlights.get(id);
   if (inFlight) return inFlight;
+  // Its session is being ended: nothing is attached to it meanwhile. When the
+  // end fails, the next ask restores it.
+  if (terminalEnds.has(id)) return Promise.resolve(null);
 
   // Every caller awaits the returned promise, so a rejection is handled.
   const flight: Promise<Terminal | null> = restoreRecordedTmuxSessionNow(
@@ -2452,15 +2590,32 @@ async function restoreRecordedTmuxSessionNow(
   recordedSession: RecordedTerminalSession,
 ): Promise<Terminal | null> {
   const id = recordedSession.id;
-  const sessionName = buildTmuxSessionName({
-    namespace: TMUX_SESSION_NAMESPACE,
-    terminalId: id,
-  });
+  // While a person's access is being taken away, that alone decides about
+  // their sessions. Under isolation, judging the row here would start the same
+  // once more, and whoever asks would wait for both.
+  if (isAccessBeingTakenFrom(recordedSession.actorUserId)) return null;
   // Isolation plan slice I7: under isolation no row is probed or attached
   // through the shared tmux server; the adoption decision judges it.
   if (isOsIsolationEnabled(process.env)) {
-    return restoreIsolatedSessionNow(state, recordedSession, sessionName);
+    const ownName = buildTmuxSessionName({
+      namespace: TMUX_SESSION_NAMESPACE,
+      terminalId: id,
+    });
+    return restoreIsolatedSessionNow(state, recordedSession, ownName);
   }
+  // A disabled person's session is not opened again: it is to be ended
+  // (endsOfDisabledPeople).
+  if (isPersonDisabled(state, recordedSession.actorUserId)) return null;
+  // A session started under isolation runs in a person's own tmux server: the
+  // shared one is not asked about it, and its row stays as it is.
+  if (recordedSession.execKind === "brokered") return null;
+  // A linked view is not opened again: its row ends. Not awaited, because an
+  // end waits for the restore under way of its terminal, which is this one.
+  if (isLinkedView(state.db, id)) {
+    void runAutomaticEnd(endOfLinkedView(state, id));
+    return null;
+  }
+  const sessionName = tmuxSessionNameOf(state.db, id);
   const liveness = await tmuxSessionLiveness(sessionName);
   if (liveness === "unknown") {
     // Not proof the session ended: keep the row, try again on the next ask.
@@ -2475,10 +2630,12 @@ async function restoreRecordedTmuxSessionNow(
   }
 
   // Re-check after the probe: another path may have attached the id or
-  // ended the row meanwhile.
+  // ended the row meanwhile, or the person's access is being taken away.
   const raced = terminals.get(id);
   if (raced) return raced;
   if (getTerminalSession(state.db, id)?.status !== "active") return null;
+  if (isPersonDisabled(state, recordedSession.actorUserId)) return null;
+  if (isAccessBeingTakenFrom(recordedSession.actorUserId)) return null;
 
   return attachRecordedTmuxSession(state, recordedSession, sessionName);
 }
@@ -2514,6 +2671,16 @@ const ADOPTION_LIST_TIMEOUT_MS = 5_000;
 /** Ids whose adoption start-up already audited: the background attach that
  *  follows does not write a second row for the same adoption. */
 const adoptionAuditedAtStartup = new Set<string>();
+
+function groupBy<T>(items: T[], keyOf: (item: T) => string): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const group = groups.get(keyOf(item));
+    if (group) group.push(item);
+    else groups.set(keyOf(item), [item]);
+  }
+  return groups;
+}
 
 async function mapWithLimit<T, R>(
   items: T[],
@@ -2562,19 +2729,56 @@ function readAdoptionBinding(db: Database, terminalId: string): AdoptionBinding 
   };
 }
 
+// A page that waits for a session asks again and again, and each ask looks the
+// person's account up. A lookup that keeps failing is logged at most once a
+// minute per person and reason.
+const ACCOUNT_LOOKUP_WARN_INTERVAL_MS = 60_000;
+const accountLookupWarnedAt = new Map<string, number>();
+
+function warnAccountLookupFailed(userId: string, reason: string) {
+  const now = Date.now();
+  for (const [key, at] of accountLookupWarnedAt) {
+    if (now - at >= ACCOUNT_LOOKUP_WARN_INTERVAL_MS) accountLookupWarnedAt.delete(key);
+  }
+  const key = `${userId}\u0000${reason}`;
+  if (accountLookupWarnedAt.has(key)) return;
+  accountLookupWarnedAt.set(key, now);
+  console.warn(
+    `[reconciliation] isolation: a lookup for a person's Unix account failed (${reason})`,
+  );
+}
+
 /** The live account probe resolveExecutionContext runs before every spawn:
- *  the same facts, the same protected paths and the same policy. */
-function probeAdoptionAccount(osUsername: string): AdoptionAccount {
+ *  the same facts, the same protected paths and the same policy. Null when
+ *  the account's facts could not be gathered; without a policy when only the
+ *  group lookups behind it failed. The rows of the person are then "unknown"
+ *  unless the facts alone show the account as gone or changed, so nothing is
+ *  suspended or ended because a lookup failed. */
+function probeAdoptionAccount(
+  userId: string,
+  mapping: NonNullable<AdoptionMapping>,
+): AdoptionAccount | null {
   const stateDir =
     process.env.DECKTERM_STATE_DIR ||
     `${process.env.HOME || "/home/deploy"}/.deckterm`;
-  return {
-    facts: gatherOsAccountFacts(
-      osUsername,
-      osMappingProtectedPathsFor(stateDir),
-    ),
-    policy: resolveEligibilityPolicy(process.env),
+  const orNull = <T>(lookup: () => T): T | null => {
+    try {
+      return lookup();
+    } catch (err) {
+      if (!(err instanceof OsAccountUncheckedError)) throw err;
+      warnAccountLookupFailed(userId, err.message);
+      return null;
+    }
   };
+  const facts = orNull(() =>
+    gatherOsAccountFacts(
+      mapping.osUsername,
+      osMappingProtectedPathsFor(stateDir),
+      { uid: mapping.osUid, gid: mapping.osGid },
+    ),
+  );
+  if (!facts) return null;
+  return { facts, policy: orNull(() => resolveEligibilityPolicy(process.env)) };
 }
 
 /**
@@ -2645,7 +2849,7 @@ function judgeIsolatedRowsLocally(
         mapping,
         account:
           user && !user.disabled && mapping?.status === "active"
-            ? probeAdoptionAccount(mapping.osUsername)
+            ? probeAdoptionAccount(userId, mapping)
             : null,
       };
       people.set(userId, found);
@@ -2654,10 +2858,15 @@ function judgeIsolatedRowsLocally(
   };
 
   return rows.map((row) => {
-    const sessionName = buildTmuxSessionName({
-      namespace: TMUX_SESSION_NAMESPACE,
-      terminalId: row.id,
-    });
+    // A brokered row is given back only under the name made from its id. A
+    // view opened before isolation shows the session its record names.
+    const sessionName =
+      row.exec_kind === "brokered"
+        ? buildTmuxSessionName({
+            namespace: TMUX_SESSION_NAMESPACE,
+            terminalId: row.id,
+          })
+        : tmuxSessionNameOf(db, row.id);
     const person = personFacts(row.actor_user_id);
     const decision = decideBeforeServer({
       row: {
@@ -2670,6 +2879,7 @@ function judgeIsolatedRowsLocally(
       user: person.user,
       mapping: person.mapping,
       account: person.account,
+      linkedView: getLinkedViewRecord(db, row.id) !== null,
       binding:
         row.exec_kind === "brokered" ? readAdoptionBinding(db, row.id) : null,
     });
@@ -2813,9 +3023,11 @@ function startLegacySharedSessionStop(
  * Carries out judged decisions. "end": the row is marked ended with one
  * `session.reconcile_denied` audit row naming the reason. A row without a
  * binding first has its own broker unit stopped (it may be a terminal started
- * without tmux, review P2-1): only a proven stop ends it; otherwise it stays
- * active with one log line and no audit row, and is judged again later.
- * "revoke": once per person, the mapping is suspended first when the
+ * without tmux, review P2-1). "stop_session_first": the row's tmux session is
+ * stopped as the mapped account. "end_view": the end of a linked view. Only a
+ * proven stop ends such a row; otherwise it stays active with one log line
+ * and no audit row, and is judged again later, at the pace of the failed ends
+ * (stopRetries). "revoke": once per person, the mapping is suspended first when the
  * decision says so (drift, as the resolver does), then the person's
  * revocation path runs (killUserSessions: the scope of the mapping's own uid
  * is stopped under that uid's lock, and each row is ended with a
@@ -2823,8 +3035,8 @@ function startLegacySharedSessionStop(
  * disabled person's sign-in sessions are revoked too (review P2-2), as the
  * disable route does. "adopt": one `session.reconcile_adopted` allow row
  * (on a restore, unless start-up already wrote it). "unknown": nothing is
- * written. Sessions to kill (rows made before the upgrade, replaced
- * sessions) are killed in the background as the mapped account.
+ * written. Replaced sessions are killed in the background as the mapped
+ * account.
  * `stillWanted` turns false when start-up stopped waiting; nothing new is
  * started then.
  */
@@ -2848,31 +3060,24 @@ async function applyIsolationDecisions(
   const signInsRevoked = new Set<string>();
   const kills: Array<{ userId: string; exec: AdoptionExec; sessionName: string }> = [];
   type EndDecision = Extract<AdoptionDecision, { kind: "end" }>;
-  const unitStops: Array<{
+  type EndItem = {
     row: IsolationRecordedRow;
     sessionName: string;
     decision: EndDecision;
-  }> = [];
+  };
+  // Rows whose own unit or session is stopped first.
+  const ownStops: EndItem[] = [];
+  const views: EndItem[] = [];
   // Rows opened before isolation was switched on (not brokered): their
   // shared tmux session is ended first, then the row (14 December 2026).
-  const sharedStops: Array<{
-    row: IsolationRecordedRow;
-    sessionName: string;
-    decision: EndDecision;
-  }> = [];
-  const endRow = (
+  const sharedStops: EndItem[] = [];
+  const rowStillActive = (id: string) =>
+    getTerminalSession(db, id)?.status === "active";
+  const auditEnd = (
     row: IsolationRecordedRow,
-    sessionName: string,
     decision: EndDecision,
     sharedSession?: LegacySharedSessionOutcome,
-  ) => {
-    // Only the call that really ends the row writes its audit row: a restore
-    // and the tail of start-up (a unit stop proven after the deadline) can
-    // reach the same row (re-check of the review).
-    if (getTerminalSession(db, row.id)?.status !== "active") return;
-    markTerminalSessionEnded(db, row.id);
-    rowsKeptForRevocation.delete(row.id);
-    result.ended++;
+  ) =>
     writeAuditEvent(db, {
       actorUserId: row.actor_user_id,
       action: "session.reconcile_denied",
@@ -2887,6 +3092,26 @@ async function applyIsolationDecisions(
         ...(sharedSession ? { sharedSession } : {}),
       },
     });
+  // A page that waits asks again and again, so a stop that failed is paced and
+  // not every failure is logged.
+  const notProven = (id: string, line: string) => {
+    result.unknown++;
+    if (stopRetries.failed(id).log) console.warn(`[reconciliation] isolation: ${line}`);
+  };
+  const endRow = (
+    row: IsolationRecordedRow,
+    sessionName: string,
+    decision: EndDecision,
+    sharedSession?: LegacySharedSessionOutcome,
+  ) => {
+    // Only the call that really ends the row writes its audit row: a restore
+    // and the tail of start-up (a unit stop proven after the deadline) can
+    // reach the same row (re-check of the review).
+    if (!rowStillActive(row.id)) return;
+    markTerminalSessionEnded(db, row.id);
+    rowsKeptForRevocation.delete(row.id);
+    result.ended++;
+    auditEnd(row, decision, sharedSession);
     if (
       decision.effect === "end_and_kill_session" &&
       decision.exec &&
@@ -2944,8 +3169,12 @@ async function applyIsolationDecisions(
       }
       continue;
     }
-    if (decision.stopRowUnit) {
-      unitStops.push({ row, sessionName, decision });
+    if (decision.effect === "end_view") {
+      views.push({ row, sessionName, decision });
+      continue;
+    }
+    if (decision.stopRowUnit || decision.effect === "stop_session_first") {
+      ownStops.push({ row, sessionName, decision });
       continue;
     }
     if (decision.reason === "isolation_reconcile_legacy_row") {
@@ -2965,51 +3194,77 @@ async function applyIsolationDecisions(
       if (revocation.suspendReason) {
         suspendOsMapping(db, { userId, reason: revocation.suspendReason });
       }
-      await killUserSessions(userId, revocation.reason);
+      await revokeAsJudged(db, userId, revocation.reason);
       for (const id of revocation.ids) {
         if (getTerminalSession(db, id)?.status === "ended") result.ended++;
       }
     },
   );
 
-  // Rows without a binding (review P2-1): the row's own broker unit is
-  // stopped first and the row is ended only on proof. These stops come after
-  // the revocations, so a unit that is slow to stop never delays taking
-  // access away from a person.
-  await mapWithLimit(unitStops, ADOPTION_CONCURRENCY, async (item) => {
-    if (!stillWanted()) return;
-    const error = await brokerKillOutcome({ session: item.row.id });
-    if (error !== null) {
+  // Rows without a binding (review P2-1) and rows whose binding cannot be
+  // used: the row's own broker unit, then its tmux session is stopped, and the
+  // row is ended only on proof. These stops come after the revocations, so a
+  // stop that is slow never delays taking access away from a person.
+  await mapWithLimit(ownStops, ADOPTION_CONCURRENCY, async (item) => {
+    const { row, sessionName, decision } = item;
+    if (!stillWanted() || isAccessBeingTakenFrom(row.actor_user_id)) return;
+    if (!stopRetries.mayTry(row.id, "automatic")) {
       result.unknown++;
-      console.warn(
-        `[reconciliation] isolation: could not prove the unit of session ${item.row.id} stopped (${error}); leaving the row active, it is judged again later`,
-      );
       return;
     }
-    endRow(item.row, item.sessionName, item.decision);
+    // The person has their access: no revocation holds this row any more.
+    rowsKeptForRevocation.delete(row.id);
+    if (decision.stopRowUnit) {
+      const error = await brokerKillOutcome({ session: row.id });
+      if (error !== null) {
+        notProven(
+          row.id,
+          `could not prove the unit of session ${row.id} stopped (${error}); leaving the row active, it is judged again later`,
+        );
+        return;
+      }
+    }
+    if (!decision.exec) {
+      endRow(row, sessionName, decision);
+      return;
+    }
+    const failure = await stopSessionOfRow(db, row, sessionName, decision.exec, stillWanted, () =>
+      endRow(row, sessionName, decision),
+    );
+    if (failure !== null) {
+      notProven(
+        row.id,
+        `could not end tmux session ${sessionName} of uid ${decision.exec.uid} (${failure}); leaving the row active, it is judged again later`,
+      );
+    }
   });
 
   // Rows opened before isolation (not brokered, so V6 holds: nothing is
   // resurrected, and no brokered row is asked about on the shared tmux
   // server): the shell of such a terminal runs as the service account in the
   // shared tmux server, and DeckTerm never gives it back with isolation on.
-  // Its session is ended (bounded), then the row, whatever the stop did; the
-  // audit row says what became of the session. Before each stop: start-up
-  // still waits, and the row is still active. A row the lane did not reach
-  // stays active and is judged again when next opened.
-  const rowStillActive = (id: string) =>
-    getTerminalSession(db, id)?.status === "active";
+  // Its session is ended (bounded), then the row; the audit row says what
+  // became of the session. When the stop is not proven, the row stays active:
+  // it can be ended by hand and is judged again when next opened. Before each
+  // stop: start-up still waits, and the row is still active. A row the lane
+  // did not reach stays active too.
   await mapWithLimit(sharedStops, ADOPTION_CONCURRENCY, async (item) => {
     if (!stillWanted() || !rowStillActive(item.row.id)) return;
+    if (!stopRetries.mayTry(item.row.id, "automatic")) {
+      result.unknown++;
+      return;
+    }
     const outcome = await endLegacySharedSessionOfRow(
       item.sessionName,
       () => stillWanted() && rowStillActive(item.row.id),
     );
     if (outcome === "not_reached") return;
     if (outcome === "not_ended") {
-      console.warn(
-        `[reconciliation] isolation: could not end tmux session ${item.sessionName} of terminal ${item.row.id} (opened before isolation) in DeckTerm's shared tmux server; its shell may still run under the service account`,
+      notProven(
+        item.row.id,
+        `could not end tmux session ${item.sessionName} of terminal ${item.row.id} (opened before isolation) in DeckTerm's shared tmux server; its shell may still run under the service account; leaving the row active, it is judged again later`,
       );
+      return;
     }
     const before = result.ended;
     endRow(item.row, item.sessionName, item.decision, outcome);
@@ -3019,31 +3274,141 @@ async function applyIsolationDecisions(
     }
   });
 
+  // Linked views come last: what became of the terminal a view was opened from
+  // decides whether anything else still uses the session.
+  await mapWithLimit(views, ADOPTION_CONCURRENCY, async ({ row, decision }) => {
+    if (!stillWanted() || !rowStillActive(row.id) || viewEndsAsked.has(row.id)) return;
+    viewEndsAsked.add(row.id);
+    try {
+      const state = await getFoundationState();
+      // The person has their access: no revocation holds this row any more.
+      rowsKeptForRevocation.delete(row.id);
+      const end = endOfLinkedView(state, row.id);
+      await withOsUidLock(decision.exec!.uid, () =>
+        runAutomaticEnd({
+          ...end,
+          wanted: () => stillWanted() && end.wanted(),
+          onEnded: () => {
+            end.onEnded();
+            auditEnd(row, decision);
+          },
+        }),
+      );
+    } finally {
+      viewEndsAsked.delete(row.id);
+    }
+    if (rowStillActive(row.id)) result.unknown++;
+    else result.ended++;
+  });
+
   if (kills.length > 0) killAdoptionSessionsInBackground(db, kills);
   return result;
 }
 
+/** The linked views whose end waits for the account's lock or runs: the next
+ *  ask does not queue another one. */
+const viewEndsAsked = new Set<string>();
+
+/** Whether the person's active link names exactly this account. */
+function linkNamesAccount(db: Database, userId: string | null, exec: AdoptionExec): boolean {
+  const mapping = userId ? readAdoptionMapping(db, userId) : null;
+  return (
+    mapping?.status === "active" &&
+    mapping.osUid === exec.uid &&
+    mapping.osGid === exec.gid &&
+    mapping.osUsername === exec.osUsername
+  );
+}
+
 /**
- * Kills tmux sessions whose rows were just ended (made before the upgrade,
- * or replaced), one by one as the mapped account, through that account's own
- * backend, never as a scope stop. Each kill runs only if the person's mapping
- * still names exactly that account; a failure is logged and left alone.
+ * Stops the tmux session of a brokered row in the person's own server, as the
+ * account the person is linked to, and calls `end` when that is proven, or
+ * when a linked view uses the session and it goes on. Runs under the account's
+ * lock and in the line of the session's other ends. While the person's access
+ * is being taken away, that alone decides, also about a stop answered since.
+ * Null, or why the stop is not proven; null as well when it was not wanted.
+ */
+async function stopSessionOfRow(
+  db: Database,
+  row: IsolationRecordedRow,
+  sessionName: string,
+  exec: AdoptionExec,
+  stillWanted: () => boolean,
+  end: () => void,
+): Promise<string | null> {
+  const isTheirs = () =>
+    !isAccessBeingTakenFrom(row.actor_user_id) &&
+    linkNamesAccount(db, row.actor_user_id, exec);
+  return withOsUidLock(exec.uid, async () => {
+    const leaveLine = await takeSessionTurn(sessionName, sessionEndSeams.waitAheadMs);
+    if (!leaveLine) return "no_answer";
+    try {
+      const stop = await stopSession(
+        {
+          kind: "person_server",
+          sessionName,
+          usedElsewhere: () => tmuxSessionUsedElsewhere(db, sessionName, row.id),
+          backend: brokeredTmuxCache.get(exec),
+        },
+        {
+          mayStop: () =>
+            stillWanted() &&
+            isTheirs() &&
+            getTerminalSession(db, row.id)?.status === "active",
+          limits: sessionEndSeams.limits,
+        },
+      );
+      if (stop.outcome === "not_wanted" || !isTheirs()) return null;
+      if (stop.outcome === "failed") return stop.detail;
+      end();
+      return null;
+    } finally {
+      leaveLine();
+    }
+  });
+}
+
+/** The revocations that a judging started, one per person at a time: the rows
+ *  of a person are often judged side by side, and the first one takes all of
+ *  the person's sessions. */
+const judgedRevocations = new Map<string, Promise<void>>();
+
+function revokeAsJudged(db: Database, userId: string, reason: string): Promise<void> {
+  const running = judgedRevocations.get(userId);
+  if (running) return running;
+  const revocation = (async () => {
+    const outcome = await killUserSessions(userId, reason, { judged: true });
+    if (outcome.stopped && outcome.recordFailures === 0) return;
+    // Nothing tries again by itself: a restore leaves these rows alone.
+    const kept = db.query(ACTIVE_BROKERED_ROWS_SQL).all(userId) as Array<{ id: string }>;
+    for (const { id } of kept) rowsKeptForRevocation.add(id);
+  })().finally(() => judgedRevocations.delete(userId));
+  judgedRevocations.set(userId, revocation);
+  return revocation;
+}
+
+/** Whether the person may use none of their sessions now: they are disabled,
+ *  or no active link names a Unix account of theirs. */
+function hasNoAccess(db: Database, userId: string | null): boolean {
+  return (
+    !userId ||
+    getFoundationUserById(db, userId)?.disabled !== false ||
+    getOsMapping(db, userId)?.status !== "active"
+  );
+}
+
+/**
+ * Kills tmux sessions whose rows were just ended (replaced), one by one as the
+ * mapped account, through that account's own backend, never as a scope stop.
+ * Each kill runs only if the person's mapping still names exactly that
+ * account; a failure is logged and left alone.
  */
 function killAdoptionSessionsInBackground(
   db: Database,
   kills: Array<{ userId: string; exec: AdoptionExec; sessionName: string }>,
 ): void {
   void mapWithLimit(kills, ADOPTION_CONCURRENCY, async (kill) => {
-    const mapping = readAdoptionMapping(db, kill.userId);
-    if (
-      !mapping ||
-      mapping.status !== "active" ||
-      mapping.osUid !== kill.exec.uid ||
-      mapping.osGid !== kill.exec.gid ||
-      mapping.osUsername !== kill.exec.osUsername
-    ) {
-      return;
-    }
+    if (!linkNamesAccount(db, kill.userId, kill.exec)) return;
     try {
       await brokeredTmuxCache.get(kill.exec).kill(kill.sessionName);
     } catch (err) {
@@ -3062,8 +3427,9 @@ function killAdoptionSessionsInBackground(
  * STARTUP_TMUX_TIMEOUT_MS (review P1-2). Step 1: every decision that needs no
  * broker answer is applied before the first broker question is sent, so a
  * disabled person is revoked and a row with a local reason is ended whatever
- * any account's broker answers do (a row without a binding, which waits for
- * the stop of its own unit, is applied beside step 2, and a row opened
+ * any account's broker answers do (a row that waits for the stop of its own
+ * unit or session is applied beside step 2, a linked view once every other row
+ * of its person is decided, and a row opened
  * before isolation, which waits for the stop of its shared tmux session, is
  * applied in its own lane beside step 1). Step 2: the server facts per account; the
  * rows of one account are decided and applied as soon as that account's
@@ -3101,11 +3467,36 @@ async function reconcileIsolatedSessionsOnStartup(
     const accounts = groupAdoptionRowsByAccount(judged);
     for (const { items } of accounts.values()) totals.waiting += items.length;
     const local = judged.filter((item) => item.decision.kind !== "verify");
-    // A row without a binding waits for the stop of its own unit, which the
-    // person can make slow: those rows are applied beside step 2, so they
-    // hold back nobody else.
-    const needsUnitStop = (item: JudgedIsolationRow) =>
-      item.decision.kind === "end" && item.decision.stopRowUnit;
+    // A row without a usable binding waits for the stop of its own unit or
+    // session, which the person can make slow: those rows are applied beside
+    // step 2, so they hold back nobody else.
+    const needsOwnStop = (item: JudgedIsolationRow) =>
+      item.decision.kind === "end" &&
+      (item.decision.stopRowUnit || item.decision.effect === "stop_session_first");
+    const isView = (item: JudgedIsolationRow) =>
+      item.decision.kind === "end" && item.decision.effect === "end_view";
+    // A linked view waits until the other rows of its person are decided; one
+    // person's slow account delays only their own views.
+    const personOf = (item: JudgedIsolationRow) => item.row.actor_user_id ?? "";
+    const viewsOf = groupBy(local.filter(isView), personOf);
+    const undecided = new Map<string, number>();
+    const beside = judged.filter(
+      (item) => item.decision.kind === "verify" || needsOwnStop(item),
+    );
+    for (const item of beside) {
+      undecided.set(personOf(item), (undecided.get(personOf(item)) ?? 0) + 1);
+    }
+    const viewEnds: Promise<void>[] = [];
+    const endViewsWhenDecided = (person: string, decided: number) => {
+      const left = (undecided.get(person) ?? 0) - decided;
+      undecided.set(person, left);
+      const views = viewsOf.get(person);
+      if (left > 0 || !views) return;
+      viewsOf.delete(person);
+      viewEnds.push(
+        applyIsolationDecisions(db, views, { stillWanted, startup: true }).then(count),
+      );
+    };
     // A row opened before isolation waits for the stop of its shared tmux
     // session (two calls, each limited to a quarter of the deadline): applied
     // in its own lane beside step 1, so it holds back nobody else and nobody
@@ -3124,15 +3515,24 @@ async function reconcileIsolatedSessionsOnStartup(
       count(
         await applyIsolationDecisions(
           db,
-          local.filter((item) => !needsUnitStop(item) && !needsSharedStop(item)),
+          local.filter(
+            (item) => !needsOwnStop(item) && !needsSharedStop(item) && !isView(item),
+          ),
           { stillWanted, startup: true },
         ),
       );
+      for (const person of [...viewsOf.keys()]) endViewsWhenDecided(person, 0);
       await Promise.all([
-        applyIsolationDecisions(db, local.filter(needsUnitStop), {
-          stillWanted,
-          startup: true,
-        }).then(count),
+        mapWithLimit(
+          [...groupBy(local.filter(needsOwnStop), personOf)],
+          ADOPTION_CONCURRENCY,
+          async ([person, items]) => {
+            count(
+              await applyIsolationDecisions(db, items, { stillWanted, startup: true }),
+            );
+            endViewsWhenDecided(person, items.length);
+          },
+        ),
         mapWithLimit(
           [...accounts.values()],
           ADOPTION_CONCURRENCY,
@@ -3145,9 +3545,11 @@ async function reconcileIsolatedSessionsOnStartup(
               await applyIsolationDecisions(db, items, { stillWanted, startup: true }),
             );
             totals.waiting -= items.length;
+            for (const item of items) endViewsWhenDecided(personOf(item), 1);
           },
         ),
       ]);
+      await Promise.all(viewEnds);
     })();
     await Promise.all([sharedLane, stepsInOrder]);
   }, STARTUP_TMUX_TIMEOUT_MS);
@@ -3191,6 +3593,182 @@ function attachAdoptedSessionsInBackground(ids: string[]): void {
   );
 }
 
+/** How many sessions of one person a look asks to stop. */
+const LEFT_BEHIND_STOPS_PER_PERSON = 20;
+
+/**
+ * Per-user isolation: stops the sessions that ran on in people's own tmux
+ * servers after their rows had ended. No active row names such a session, so
+ * nothing else finds it. One look per start, after the port is open; nothing
+ * waits for it, and no row changes.
+ */
+export async function stopSessionsLeftBehind(): Promise<void> {
+  if (!TMUX_BACKEND || !isOsIsolationEnabled(process.env)) return;
+  const { db } = await getFoundationState();
+  await mapWithLimit(listOsMappings(db), ADOPTION_CONCURRENCY, async ({ userId }) => {
+    try {
+      await stopSessionsLeftBehindBy(db, userId);
+    } catch (err) {
+      logFailure("sessions", `looking for sessions left behind by ${userId} failed`, err);
+    }
+  });
+}
+
+/**
+ * The look at one person's own server. A session is stopped only when all of
+ * this holds, and it is asked again right before the stop:
+ * 1. the server is proven as for giving a session back (decideFromServer);
+ * 2. the session has the name made from the id of an ended row, which is this
+ *    person's and ran as the account their active link names;
+ * 3. no terminal, active row or active linked view uses it;
+ * 4. it was created when the row's binding says, if the row has one.
+ * A session of this DeckTerm without any row is only counted.
+ */
+async function stopSessionsLeftBehindBy(db: Database, userId: string): Promise<void> {
+  const mayAsk = () =>
+    !shutdownInProgress && !isAccessBeingTakenFrom(userId) && !hasNoAccess(db, userId);
+  if (!mayAsk()) return;
+  const mapping = readAdoptionMapping(db, userId)!;
+  const account = probeAdoptionAccount(userId, mapping);
+  if (
+    !account?.policy ||
+    !account.facts.exists ||
+    account.facts.uid !== mapping.osUid ||
+    account.facts.gid !== mapping.osGid ||
+    !evaluateOsAccountEligibility(account.facts, account.policy).ok
+  ) {
+    return;
+  }
+  const exec: AdoptionExec = {
+    uid: mapping.osUid,
+    gid: mapping.osGid,
+    osUsername: mapping.osUsername,
+  };
+  type ServerFacts = Awaited<ReturnType<typeof readAdoptionServerFacts>>;
+  /** Conditions 1 and 4. Without a recorded time any one will do. */
+  const isListed = (facts: ServerFacts, name: string, recorded: number | null) => {
+    const created = recorded ?? facts.sessions?.byName.get(name)?.[0]?.created ?? null;
+    return (
+      created !== null &&
+      decideFromServer({
+        exec,
+        expectedSessionName: name,
+        bindingCreated: created,
+        server: facts.server,
+        sessions: facts.sessions,
+      }).kind === "adopt"
+    );
+  };
+  const isLeftBehind = (facts: ServerFacts, name: string, id: string) => {
+    const row = getTerminalSession(db, id);
+    return (
+      row?.status === "ended" &&
+      row.actorUserId === userId &&
+      row.osUid === exec.uid &&
+      !terminals.has(id) &&
+      !tmuxSessionUsedElsewhere(db, name, id) &&
+      isListed(facts, name, getEndedSessionCreationTime(db, id))
+    );
+  };
+
+  const facts = await readAdoptionServerFacts(exec);
+  const left: Array<{ id: string; name: string }> = [];
+  let withoutRow = 0;
+  for (const name of facts.sessions?.byName.keys() ?? []) {
+    const id = parseTmuxSessionName(name, TMUX_SESSION_PREFIX)?.terminalId;
+    // The person names their sessions: only the exact name counts.
+    if (
+      !id ||
+      name !== buildTmuxSessionName({ namespace: TMUX_SESSION_NAMESPACE, terminalId: id })
+    ) {
+      continue;
+    }
+    if (isLeftBehind(facts, name, id)) left.push({ id, name });
+    else if (!getTerminalSession(db, id) && !terminals.has(id) && isListed(facts, name, null)) {
+      withoutRow++;
+    }
+  }
+
+  const stopOne = ({
+    id,
+    name,
+  }: (typeof left)[number]): Promise<"stopped" | "not_stopped" | "no_answer"> =>
+    withOsUidLock(exec.uid, async () => {
+      const failed = (detail: string, error?: unknown) => {
+        logFailure("sessions", `could not end ${name}, whose terminal had ended (${detail})`, error);
+        return detail === "no_answer" ? "no_answer" : "not_stopped";
+      };
+      const isTheirs = () => mayAsk() && linkNamesAccount(db, userId, exec);
+      if (!isTheirs()) return "not_stopped";
+      const leaveLine = await takeSessionTurn(name, sessionEndSeams.waitAheadMs);
+      if (!leaveLine) return failed("no_answer");
+      try {
+        if (!isTheirs()) return "not_stopped";
+        const now = await readAdoptionServerFacts(exec);
+        const backend = brokeredTmuxCache.get(exec);
+        let error: unknown;
+        const stop = await stopSession(
+          {
+            kind: "person_server",
+            sessionName: name,
+            usedElsewhere: () => tmuxSessionUsedElsewhere(db, name, id),
+            backend: {
+              kill: (session) =>
+                backend.kill(session).catch((err) => {
+                  error = err;
+                  throw err;
+                }),
+              sessionLiveness: async (session, ms) =>
+                linkNamesAccount(db, userId, exec)
+                  ? backend.sessionLiveness(session, ms)
+                  : "unknown",
+            },
+          },
+          {
+            mayStop: () => isTheirs() && isLeftBehind(now, name, id),
+            limits: sessionEndSeams.limits,
+          },
+        );
+        if (stop.outcome === "failed") return failed(stop.detail, error);
+        if (stop.outcome !== "stopped") return "not_stopped";
+        writeAuditEvent(db, {
+          actorUserId: userId,
+          action: "terminal.end",
+          resourceType: "terminal",
+          resourceId: id,
+          decision: "allow",
+          reason: "session_left_behind",
+          data: { sessionName: name },
+        });
+        return "stopped";
+      } finally {
+        leaveLine();
+      }
+    });
+
+  let asked = 0;
+  let stopped = 0;
+  for (const session of left.slice(0, LEFT_BEHIND_STOPS_PER_PERSON)) {
+    if (!mayAsk()) break;
+    asked++;
+    // A shutdown waits, within its bound, for a stop and its audit row.
+    const result = await trackShutdownWrite(stopOne(session));
+    if (result === "stopped") stopped++;
+    // A server that does not answer is not asked twenty times.
+    if (result === "no_answer") break;
+  }
+  const waiting = left.length - asked;
+  const told = [
+    ...(stopped > 0 ? [`stopped ${stopped} session(s) whose terminal had ended`] : []),
+    ...(waiting > 0 ? [`${waiting} more wait for the next start`] : []),
+    ...(withoutRow > 0 ? [`${withoutRow} session(s) of no recorded terminal left alone`] : []),
+  ];
+  if (told.length === 0) return;
+  console.log(
+    `[reconciliation] isolation: tmux server of uid ${exec.uid}: ${told.join("; ")}`,
+  );
+}
+
 /**
  * The brokered branch of restoreRecordedTmuxSessionNow: the row is judged
  * again (the same decision as start-up), and only an adopted row is
@@ -3202,6 +3780,12 @@ async function restoreIsolatedSessionNow(
   sessionName: string,
 ): Promise<Terminal | null> {
   const id = recordedSession.id;
+  // A revocation has kept this row and the person's access is still taken
+  // away: only a repeated request, or a start, tries that stop again. Nobody
+  // is asked and nothing is written, however often a page asks.
+  if (rowsKeptForRevocation.has(id) && hasNoAccess(state.db, recordedSession.actorUserId)) {
+    return null;
+  }
   const [judged] = await judgeIsolatedRows(state.db, [
     {
       id,
@@ -3224,6 +3808,14 @@ async function restoreIsolatedSessionNow(
   const raced = terminals.get(id);
   if (raced) return raced;
   if (getTerminalSession(state.db, id)?.status !== "active") return null;
+  if (decision.kind === "end" && decision.effect === "end_view") {
+    // Not awaited: an end waits for the restore under way of its terminal,
+    // which is this one.
+    void applyIsolationDecisions(state.db, [judged]).catch((err) =>
+      console.error(`[reconciliation] isolation: ending linked view ${id} failed:`, err),
+    );
+    return null;
+  }
   const applied = await applyIsolationDecisions(state.db, [judged]);
   if (decision.kind !== "adopt" || applied.adopted.length !== 1) {
     // Isolation plan slice I8 (round 3): the retry state goes only with an
@@ -3663,6 +4255,22 @@ function resolveCanonicalOwnerId(
     ownerId: resolved?.user.id ?? actor.id,
     user: resolved?.user ?? null,
   };
+}
+
+/**
+ * Whom an audit row names: the person (`users.id`) the request's login
+ * belongs to, since the audit trail joins and filters on that id. For an
+ * invited person it is not the login's id. A login without a person, or one
+ * whose identity rows conflict (the gates refuse it), keeps its own id. What
+ * is tied to the login itself (a replace preview's token, a transfer slot)
+ * goes on using `actor.id`.
+ */
+function auditPersonId(state: FoundationState, actor: DeckTermActor): string {
+  try {
+    return resolveCanonicalOwnerId(state, actor).ownerId;
+  } catch {
+    return actor.id;
+  }
 }
 
 async function getFoundationState(): Promise<FoundationState> {
@@ -4110,9 +4718,8 @@ async function requireOnboardingAdmin(
   const decision = decideSetupAccess(facts);
   // Audit rows name whom the decision was about, as requireRole does: the
   // resolved person for a decision made on the person (role_admin,
-  // missing_role, user_disabled), the login's own id for one made before
-  // any person was found (the two open modes, bootstrap, an identity
-  // conflict).
+  // missing_role, user_disabled), the login's own id for every other one
+  // (the two open modes, bootstrap, an identity conflict).
   const auditActorId =
     decision.reason === "role_admin" ||
     decision.reason === "missing_role" ||
@@ -4216,6 +4823,74 @@ function setupAccessFacts(
       identityConflict,
       user: user ? { role: user.role, disabled: user.disabled } : null,
     },
+  };
+}
+
+// Who may read the host monitor and flip its quiet switch: the Setup decision
+// (services/setup-access.ts). Per-card figures show what other people run, so
+// these routes are not open to every signed-in person the way /api/stats is;
+// a development instance and the single-person tunnel mode keep working.
+// The caller writes the audit rows: a refusal of a deliberate call and every
+// flip of the switch are audited, an allowed read is not (the page polls).
+async function hostMonitorAccess(c: any): Promise<
+  | { ok: true; state: FoundationState; auditActorId: string }
+  | {
+      ok: false;
+      status: 401 | 403;
+      body: any;
+      state: FoundationState;
+      reason: string;
+      auditActorId: string | null;
+    }
+> {
+  const state = await getFoundationState();
+  let actor: DeckTermActor;
+  try {
+    actor = getCurrentActor(c);
+  } catch (err) {
+    if (err instanceof UnauthorizedRequestError) {
+      return {
+        ok: false,
+        status: err.status,
+        body:
+          err.status === 401
+            ? { error: err.message }
+            : { error: err.message, reason: err.reason },
+        state,
+        reason: err.status === 403 ? err.reason : "unauthenticated",
+        auditActorId: null,
+      };
+    }
+    throw err;
+  }
+  const { facts, personId } = setupAccessFacts(state, actor);
+  const decision = decideSetupAccess(facts);
+  const auditActorId =
+    decision.reason === "role_admin" ||
+    decision.reason === "missing_role" ||
+    decision.reason === "user_disabled"
+      ? personId
+      : actor.id;
+  if (decision.allow) return { ok: true, state, auditActorId };
+  return {
+    ok: false,
+    status: 403,
+    body: foundationGateJson({
+      message:
+        decision.reason === "bootstrap_required"
+          ? "DeckTerm bootstrap required"
+          : decision.reason === "user_disabled"
+            ? "DeckTerm account disabled"
+            : decision.reason === "identity_conflict"
+              ? "DeckTerm identity resolution conflict"
+              : "DeckTerm admin role required",
+      reason: decision.reason,
+      resourceType: "host",
+      resourceId: "*",
+    }),
+    state,
+    reason: decision.reason,
+    auditActorId,
   };
 }
 
@@ -4413,7 +5088,25 @@ async function requireRole(
   return { ok: true, user, ownerId };
 }
 
-function ensureTerminalSessionRecorded(state: FoundationState, term: Terminal) {
+/** What a permission check needs of a terminal. An active session that no
+ *  terminal of this process is attached to gives it from its row (without
+ *  `exec`: the row already says how it runs). */
+type TerminalRef = Pick<Terminal, "id" | "ownerId" | "cwd" | "exec">;
+
+/** The open terminal with this id, or what its row says while the session is
+ *  recorded active; null for an ended or unknown id. */
+function openOrActiveTerminal(
+  state: FoundationState,
+  id: string,
+): TerminalRef | null {
+  const term = terminals.get(id);
+  if (term) return term;
+  const row = getTerminalSession(state.db, id);
+  if (row?.status !== "active") return null;
+  return { id, ownerId: row.actorUserId ?? "", cwd: row.cwd };
+}
+
+function ensureTerminalSessionRecorded(state: FoundationState, term: TerminalRef) {
   if (getTerminalSession(state.db, term.id)) return;
   recordTerminalSession(state.db, {
     id: term.id,
@@ -4421,6 +5114,9 @@ function ensureTerminalSessionRecorded(state: FoundationState, term: Terminal) {
     rootId: resolveFoundationRootIdForPath(state, term.cwd),
     cwd: term.cwd,
     status: "active",
+    // As when it was created: once its terminal is gone, only the row says
+    // that the session runs as a person's account, not in the shared server.
+    ...(term.exec ? { execKind: "brokered" as const, osUid: term.exec.uid } : {}),
   });
 }
 
@@ -4430,7 +5126,7 @@ async function requireTerminalSessionAccess({
   capability,
 }: {
   actor: DeckTermActor;
-  term: Terminal;
+  term: TerminalRef;
   capability:
     | "terminal.attach"
     | "terminal.write"
@@ -6484,7 +7180,10 @@ type ReplaceFileResultState =
 
 async function applyReplace(
   ctx: FsExecutorContext,
+  // The login's id, which the preview's token is bound to.
   actorId: string,
+  // The person's id, which the audit rows name (auditPersonId).
+  personId: string,
   root: string,
   query: string,
   replacement: string,
@@ -6506,7 +7205,7 @@ async function applyReplace(
     body: Record<string, unknown>,
   ): { status: number; body: Record<string, unknown> } => {
     writeAuditEvent(denyState.db, {
-      actorUserId: actorId,
+      actorUserId: personId,
       action: "files.replace",
       resourceType: "root",
       resourceId: denyRootId || root,
@@ -6786,7 +7485,7 @@ async function applyReplace(
     // Per-file file.write-shaped audit row (Codex F4) — mirrors PUT
     // /api/files/content's audit shape; never the query/replacement/content.
     writeAuditEvent(state.db, {
-      actorUserId: actorId,
+      actorUserId: personId,
       action: "file.write",
       resourceType: "root",
       resourceId: rootId || root,
@@ -6803,7 +7502,7 @@ async function applyReplace(
   // ONE files.replace summary row per APPLY — counts only, NEVER the raw
   // query/replacement/content (Codex F4).
   writeAuditEvent(state.db, {
-    actorUserId: actorId,
+    actorUserId: personId,
     action: "files.replace",
     resourceType: "root",
     resourceId: rootId || root,
@@ -7395,13 +8094,13 @@ async function requireFileAccess(
   }
 
   const actor = getCurrentActor(c);
-  const ownerId = actor.id;
   const state = await getFoundationState();
+  const personId = auditPersonId(state, actor);
   const rootId = resolveFoundationRootIdForPath(state, resolvedPath);
 
   if (!rootId) {
     writeAuditEvent(state.db, {
-      actorUserId: ownerId,
+      actorUserId: personId,
       action: "file.access",
       resourceType: "root",
       decision: "deny",
@@ -7439,7 +8138,7 @@ async function requireFileAccess(
   // call is path-only (no rootId param yet), so this is a queryable migration
   // signal rather than per-request console spam.
   writeAuditEvent(state.db, {
-    actorUserId: ownerId,
+    actorUserId: personId,
     action: "file.access",
     resourceType: "root",
     resourceId: rootId,
@@ -7585,15 +8284,8 @@ async function beginPanelChange(
       state.roots.map((root) => root.id),
     );
     if (problem) throw new Error(`audit data refused: ${problem}`);
-    const actor = getCurrentActor(c);
-    let actorUserId = actor.id;
-    try {
-      actorUserId = resolveCanonicalOwnerId(state, actor).ownerId;
-    } catch {
-      // An identity conflict was refused at the gate; keep the raw id here.
-    }
     const row = {
-      actorUserId,
+      actorUserId: auditPersonId(state, getCurrentActor(c)),
       action,
       resourceType: "root",
       resourceId: rootId || null,
@@ -7634,13 +8326,38 @@ async function beginPanelChange(
   }
 }
 
+const OS_ACCOUNT_UNCHECKED_SENTENCE =
+  "The server could not check your Unix account just now, so it did not do this. Your link and your running sessions are unchanged. Try again in a moment.";
+
+/** The answer for a request the isolation resolver denied: 403, or 503 with a
+ *  sentence when the person's account could not be checked just now (nothing
+ *  is wrong with the person's access, and the same request may pass next). */
+function isolationRefusal(
+  reason: Extract<ExecutionContext, { kind: "deny" }>["reason"],
+  extra: Record<string, unknown> = {},
+): { status: 403 | 503; body: Record<string, unknown> } {
+  if (reason === "os_account_unchecked") {
+    return {
+      status: 503,
+      body: {
+        error: "OS account not checked",
+        reason,
+        message: OS_ACCOUNT_UNCHECKED_SENTENCE,
+        ...extra,
+      },
+    };
+  }
+  return { status: 403, body: { error: "OS isolation denied", reason, ...extra } };
+}
+
 /**
  * B4 (§5.1/§5.3): resolve the execution context for a non-PTY fs/git/search
  * surface. Legacy ⇒ `{kind:"legacy"}` (byte-identical service-account path).
  * Isolation ⇒ brokered exec identity, or a 403 deny (mirrors
  * `resolvePtyExecutionContext`: a drift/ineligibility deny already suspended the
  * mapping in the resolver, so we run that user's revocation kill path here — Codex
- * #6 — and audit every deny).
+ * #6 — and audit every deny). An account that could not be checked is a 503 that
+ * ends nothing.
  */
 async function resolveExecFsContext(
   c: any,
@@ -7668,19 +8385,20 @@ async function resolveExecFsContext(
     await killUserSessions(ec.suspendedUserId, `os_mapping:${ec.reason}`);
   }
   writeAuditEvent(state.db, {
-    actorUserId: actor.id,
+    actorUserId: auditPersonId(state, actor),
     action: "surface.access",
     resourceType: "surface",
     resourceId: surface,
     decision: "deny",
     reason: ec.reason,
-    data: { surface, osIsolation: true, actorSource: actor.source },
+    data: {
+      surface,
+      osIsolation: true,
+      actorSource: actor.source,
+      ...(ec.failedLookup ? { failedLookup: ec.failedLookup } : {}),
+    },
   });
-  return {
-    ok: false,
-    status: 403,
-    body: { error: "OS isolation denied", reason: ec.reason, surface },
-  };
+  return { ok: false, ...isolationRefusal(ec.reason, { surface }) };
 }
 
 /**
@@ -8659,16 +9377,14 @@ function summarizeAgentResume(
 }
 
 function serializeRecordedTerminalSession(
+  db: Database,
   session: RecordedTerminalSession,
   { resume = null }: { resume?: AgentResumeSummary | null } = {},
 ) {
   const status = getRecordedSessionCatalogStatus(session);
   const sharedSessionKey =
     TMUX_BACKEND && session.status === "active"
-      ? buildTmuxSessionName({
-          namespace: TMUX_SESSION_NAMESPACE,
-          terminalId: session.id,
-        })
+      ? tmuxSessionNameOf(db, session.id)
       : null;
 
   return {
@@ -8820,19 +9536,21 @@ function broadcastTerminalOutput(id: string, data: string) {
       continue;
     }
     try {
-      let frame = data;
+      let outcome: ReturnType<typeof sendTerminalOutput>;
       if (ws.data.type === "terminal" && ws.data.protocol === "v2") {
         v2Frame ??= JSON.stringify({
           type: "terminal_event",
           kind: "output",
           data,
         });
-        frame = v2Frame;
+        outcome = sendOutputEnvelope(ws, v2Frame);
+      } else {
+        outcome = sendTerminalOutput(ws, data);
       }
       // Limits S11: a socket that cannot keep up is closed (1013) instead of
       // queueing without bound or dropping frames silently; the page
       // reconnects and the reconnect redraws the screen.
-      if (sendTerminalOutput(ws, frame) === "overflow") {
+      if (outcome === "overflow") {
         console.warn(
           `[ws] terminal ${id}: a client fell more than its output limit behind; closed it (${OUTPUT_OVERFLOW_CLOSE_CODE}) so it reconnects and redraws`,
         );
@@ -9079,23 +9797,661 @@ async function killTmuxSessionIfLast(
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Ending a terminal session.
+//
+// A session is recorded in three places: its row, the tmux session (or the
+// process) and the terminal this process holds. endTerminalSession stops it
+// first, and only a proven stop (services/session-stop.ts) ends the row and
+// takes the terminal down. A stop that is not proven changes nothing, so the
+// session stays visible and can be ended again, with or without a terminal
+// attached to it in this process.
+// ---------------------------------------------------------------------------
+
+type TerminalEndResult =
+  /** kept_for_view: another terminal uses the tmux session, which goes on. */
+  | { ok: true; outcome: "stopped" | "already_gone" | "kept_for_view" }
+  /** mayStop said no: nothing was stopped and nothing changed. */
+  | { ok: false; reason: "not_wanted" }
+  /** Not proven: the row, the terminal and its sockets are as they were. */
+  | {
+      ok: false;
+      reason: "session_stop_failed";
+      /** revocation_unproven: the row is kept until all programs of a person
+       *  whose access is taken away are proven stopped (stopAndRecordEnd). */
+      detail: SessionStopFailure | "revocation_unproven";
+      error?: unknown;
+    }
+  /** The row could not be written; the terminal is as it was. `outcome`: what
+   *  had become of the session. A stopped one is found gone by the next end,
+   *  which then only writes the row. */
+  | {
+      ok: false;
+      reason: "end_not_recorded";
+      outcome: "stopped" | "already_gone" | "kept_for_view";
+      error: unknown;
+    };
+
+type TerminalEndOptions = {
+  /** Asked right before the stop: false leaves the session as it is. */
+  mayStop?: () => boolean;
+  /** Sent to the terminal's sockets, once it has ended, before they close. */
+  socketMessage?: string;
+  /** The person closed it: nothing is kept to resume. */
+  closedByItsPerson?: boolean;
+};
+
+/** The longest one stop can take: the stop itself, then the question whether
+ *  the session is still there (two requests in a person's own server). */
+const LONGEST_STOP_MS =
+  SESSION_STOP_LIMITS.helperStopMs + 2 * SESSION_STOP_LIMITS.livenessMs;
+
+/** `limits`: of one stop. `waitAheadMs`: how long an end waits for what has to
+ *  finish before it (a restore of the session, another end of the same tmux
+ *  session), all together: one stop at its longest. `now`: the clock that
+ *  paces the automatic ends that failed. */
+type SessionEndSeams = {
+  limits: Partial<SessionStopLimits>;
+  waitAheadMs: number;
+  now: () => number;
+};
+const SESSION_END_DEFAULTS: SessionEndSeams = {
+  limits: {},
+  waitAheadMs: LONGEST_STOP_MS,
+  now: Date.now,
+};
+let sessionEndSeams = SESSION_END_DEFAULTS;
+/** For tests: short limits, so that no test waits for a real one. Without an
+ *  argument the real ones are back. */
+export function setSessionEndSeamsForTests(seams: Partial<SessionEndSeams> = {}): void {
+  sessionEndSeams = { ...SESSION_END_DEFAULTS, ...seams };
+}
+
+/** The end that runs for a terminal id. Never rejects, and always settles:
+ *  each wait in it has a limit. */
+const terminalEnds = new Map<string, Promise<TerminalEndResult>>();
+/** Per tmux session name, the last end in line. Ends of one session run one
+ *  after another: a terminal and its linked view that are closed together
+ *  would otherwise each see the other one and leave the session running. */
+const sessionEndLines = new Map<string, Promise<void>>();
+
+/** What an exit of this terminal has to wait for; null when nothing runs. */
+function runningEndOf(id: string, sessionName?: string): Promise<unknown> | null {
+  const own = terminalEnds.get(id);
+  const line = sessionName ? sessionEndLines.get(sessionName) : undefined;
+  return own || line ? Promise.all([own, line]) : null;
+}
+
+/** Joins the line of a session. Resolves with the function that leaves it, or
+ *  with null when those ahead took longer than `ms` (the place is given up). */
+async function takeSessionTurn(
+  sessionName: string,
+  ms: number,
+): Promise<(() => void) | null> {
+  const ahead = sessionEndLines.get(sessionName);
+  let leave!: () => void;
+  const own = new Promise<void>((resolve) => {
+    leave = resolve;
+  });
+  const line = ahead ? ahead.then(() => own) : own;
+  sessionEndLines.set(sessionName, line);
+  void line.then(() => {
+    if (sessionEndLines.get(sessionName) === line) sessionEndLines.delete(sessionName);
+  });
+  if (ahead && !(await runWithDeadline(() => ahead, ms)).ok) {
+    leave();
+    return null;
+  }
+  return leave;
+}
+
+/** Ends one terminal session, whoever asks. A second end of an id joins the
+ *  one that runs, unless that one turned out not to be wanted. */
+async function endTerminalSession(
+  id: string,
+  options: TerminalEndOptions = {},
+): Promise<TerminalEndResult> {
+  for (let running = terminalEnds.get(id); running; running = terminalEnds.get(id)) {
+    const result = await running;
+    if (!result.ok && result.reason === "not_wanted") continue;
+    if (result.ok && options.closedByItsPerson) {
+      dropAgentResume((await getFoundationState()).db, id);
+    }
+    return result;
+  }
+  const end: Promise<TerminalEndResult> = runTerminalEnd(id, options)
+    .catch(
+      (error): TerminalEndResult => ({
+        ok: false,
+        reason: "session_stop_failed",
+        detail: "unknown",
+        error,
+      }),
+    )
+    .finally(() => terminalEnds.delete(id));
+  terminalEnds.set(id, end);
+  return end;
+}
+
+async function runTerminalEnd(
+  id: string,
+  options: TerminalEndOptions,
+): Promise<TerminalEndResult> {
+  const waitUntil = Date.now() + sessionEndSeams.waitAheadMs;
+  const state = await getFoundationState();
+  // No wait changes this answer, and running out of one must not hide it.
+  const held = refusedWhileHeld(state, id, options);
+  if (held) return held;
+  const tooLate = (): TerminalEndResult =>
+    refusedWhileHeld(state, id, options) ?? {
+      ok: false,
+      reason: "session_stop_failed",
+      detail: "no_answer",
+    };
+  // A restore under way may still attach a terminal. No new one starts while
+  // this end runs (restoreRecordedTmuxSession).
+  const restore = tmuxRestoreFlights.get(id);
+  if (restore) {
+    const waited = await runWithDeadline(() => restore, waitUntil - Date.now());
+    if (!waited.ok && waited.timedOut) return tooLate();
+  }
+  const sessionName = tmuxSessionNameOf(state.db, id);
+  const leaveLine = await takeSessionTurn(sessionName, waitUntil - Date.now());
+  if (!leaveLine) return tooLate();
+  try {
+    return await stopAndRecordEnd(state, id, sessionName, options);
+  } finally {
+    leaveLine();
+  }
+}
+
+/** The tmux session of each terminal that was taken down before its session
+ *  was proven stopped (takeAwayTerminal). An id is forgotten where its row
+ *  ends (markTerminalSessionEnded). */
+const takenDownSessionNames = new Map<string, string>();
+
+/** The tmux session a terminal uses. A linked view uses its source's: its
+ *  record names it, else the terminal attached to it does, also after that
+ *  was taken down. A name made from a view's own id would be a session that
+ *  never existed. */
+function tmuxSessionNameOf(db: Database, id: string): string {
+  return (
+    getLinkedViewRecord(db, id)?.tmuxSessionName ??
+    takenDownSessionNames.get(id) ??
+    terminals.get(id)?.sessionName ??
+    buildTmuxSessionName({ namespace: TMUX_SESSION_NAMESPACE, terminalId: id })
+  );
+}
+
+/** Whether a terminal shows the session of another one. */
+function isLinkedView(db: Database, id: string): boolean {
+  const ownName = buildTmuxSessionName({
+    namespace: TMUX_SESSION_NAMESPACE,
+    terminalId: id,
+  });
+  return tmuxSessionNameOf(db, id) !== ownName;
+}
+
+async function stopAndRecordEnd(
+  state: FoundationState,
+  id: string,
+  sessionName: string,
+  options: TerminalEndOptions,
+): Promise<TerminalEndResult> {
+  const term = terminals.get(id);
+  const row = getTerminalSession(state.db, id);
+  if (!term && row?.status !== "active") {
+    // It ended while this end waited. An end that is no longer wanted then
+    // changes nothing: a tab that was opened again keeps its resume data.
+    if (options.mayStop && !options.mayStop()) return { ok: false, reason: "not_wanted" };
+    if (options.closedByItsPerson) dropAgentResume(state.db, id);
+    return { ok: true, outcome: "already_gone" };
+  }
+
+  const personsServer =
+    sessionStopKind(state, id) === "person_server" ? personsTmuxServer(state.db, id) : null;
+  // The result of the stop does not carry why it failed.
+  let error: unknown;
+  const heldBefore = refusedWhileHeld(state, id, options);
+  if (heldBefore) return heldBefore;
+  const target = sessionStopTarget(state, id, sessionName, personsServer, (err) => {
+    error = err;
+  });
+  const stop = await stopSession(target, {
+    mayStop: options.mayStop,
+    limits: sessionEndSeams.limits,
+  });
+  if (stop.outcome === "not_wanted") return { ok: false, reason: "not_wanted" };
+  // Nothing is awaited from here to the row.
+  if (!openOrActiveTerminal(state, id)) {
+    // Whoever took the person's access away has ended it, on their own proof.
+    if (options.closedByItsPerson) dropAgentResume(state.db, id);
+    return { ok: true, outcome: "already_gone" };
+  }
+  // The person's access may have been taken away while the stop ran, or the
+  // person linked to another account. The first says what will end the row, so
+  // it comes first. The second takes the worth from whatever was answered as
+  // the old account; for a session kept for another view nobody was asked.
+  const heldMeanwhile = refusedWhileHeld(state, id, options);
+  if (heldMeanwhile) return heldMeanwhile;
+  if (
+    target.kind === "person_server" &&
+    stop.outcome !== "kept_for_view" &&
+    !personsServer?.stillTheirs()
+  ) {
+    return { ok: false, reason: "session_stop_failed", detail: "account_unavailable", error };
+  }
+  if (stop.outcome === "failed") {
+    return { ok: false, reason: "session_stop_failed", detail: stop.detail, error };
+  }
+
+  try {
+    markTerminalSessionEnded(state.db, id);
+  } catch (error) {
+    return { ok: false, reason: "end_not_recorded", outcome: stop.outcome, error };
+  }
+  // An id that is still noted gets here only when the root helper proved its
+  // unit gone, or the session was this server's own.
+  rowsKeptForRevocation.delete(id);
+  if (options.closedByItsPerson) dropAgentResume(state.db, id);
+  takeDownEndedTerminal(id, row?.actorUserId ?? term?.ownerId ?? "", options.socketMessage);
+  // A stop that tmux answered has deleted the log already; one without an
+  // answer, or of a session that had ended before, has not.
+  if (target.kind === "shared_server" && stop.outcome !== "kept_for_view") {
+    await tmuxTerminalBackend?.deletePipeLog(sessionName);
+  }
+  return { ok: true, outcome: stop.outcome };
+}
+
+/** What an end answers while only a revocation may end the row; null when any
+ *  end may. A row that has ended is held by nothing. */
+function refusedWhileHeld(
+  state: FoundationState,
+  id: string,
+  options: TerminalEndOptions,
+): TerminalEndResult | null {
+  if (!openOrActiveTerminal(state, id) || !isHeldForRevocation(state, id)) return null;
+  return options.mayStop && !options.mayStop()
+    ? { ok: false, reason: "not_wanted" }
+    : { ok: false, reason: "session_stop_failed", detail: "revocation_unproven" };
+}
+
+/** Whether only a revocation may end this row: a person's access was taken
+ *  away, and their sessions end once all their programs are proven stopped
+ *  (repeating the disable tries that again). An end of one session proves less,
+ *  and a tmux server that the person controls would be asked for it. The
+ *  person's own row is read as well as the noted ids: it also holds after a
+ *  restart and for a session that never had a terminal in this process. */
+function isHeldForRevocation(state: FoundationState, id: string): boolean {
+  if (rowsKeptForRevocation.has(id) && sessionStopKind(state, id) === "person_server") {
+    return true;
+  }
+  if (!isOsIsolationEnabled(process.env)) return false;
+  const personId =
+    getTerminalSession(state.db, id)?.actorUserId ?? terminals.get(id)?.ownerId;
+  return Boolean(personId && getFoundationUserById(state.db, personId)?.disabled);
+}
+
+/** What kind of session a terminal, or an active row without one, stands for. */
+function sessionStopKind(
+  state: FoundationState,
+  id: string,
+): SessionStopTarget["kind"] {
+  const term = terminals.get(id);
+  const brokered = term
+    ? Boolean(term.exec)
+    : getTerminalSession(state.db, id)?.execKind === "brokered";
+  if (!brokered) {
+    return TMUX_BACKEND && tmuxTerminalBackend ? "shared_server" : "raw_process";
+  }
+  const inTmux = term
+    ? Boolean(term.sessionName)
+    : TMUX_BACKEND || hasBrokeredSessionBinding(state, id);
+  if (inTmux) return "person_server";
+  if (isOsIsolationEnabled(process.env)) return "raw_unit";
+  // Isolation is off, so the root helper is not asked. Without a terminal
+  // there is nobody else to ask either (account_unavailable).
+  return term ? "raw_process" : "person_server";
+}
+
+/** Which session is to be stopped, and through which server. */
+function sessionStopTarget(
+  state: FoundationState,
+  id: string,
+  sessionName: string,
+  personsServer: PersonsTmuxServer | null,
+  onStopError: (err: unknown) => void,
+): SessionStopTarget {
+  const noting = <T>(stop: Promise<T>) =>
+    stop.catch((err) => {
+      onStopError(err);
+      throw err;
+    });
+  const usedElsewhere = () => tmuxSessionUsedElsewhere(state.db, sessionName, id);
+  const kind = sessionStopKind(state, id);
+  switch (kind) {
+    case "raw_unit":
+      return {
+        kind,
+        terminalId: id,
+        stopUnit: async (target) => {
+          const failure = await brokerKillOutcome(target);
+          if (failure !== null) onStopError(failure);
+          return failure;
+        },
+      };
+    case "person_server":
+      return {
+        kind,
+        sessionName,
+        usedElsewhere,
+        backend: personsServer && {
+          kill: (name) => noting(personsServer.backend.kill(name)),
+          // Asked after the stop: by then the link may name another account.
+          sessionLiveness: async (name, ms) =>
+            personsServer.stillTheirs()
+              ? personsServer.backend.sessionLiveness(name, ms)
+              : "unknown",
+        },
+      };
+    case "shared_server": {
+      const backend = tmuxTerminalBackend!;
+      return {
+        kind,
+        sessionName,
+        usedElsewhere,
+        backend: {
+          stopSessionExact: (name, ms) => noting(backend.stopSessionExact(name, ms)),
+          sessionLiveness: (name, ms) => backend.sessionLiveness(name, ms),
+        },
+      };
+    }
+    case "raw_process": {
+      const term = terminals.get(id);
+      return {
+        kind,
+        proc: term?.proc ?? GONE_PROCESS,
+        closeTerminal: () => term?.terminal.close(),
+      };
+    }
+  }
+}
+
+/** For a row that no terminal belongs to while tmux is off. This is an
+ *  assumption, not a proof: without tmux a session is a child of the server's
+ *  own process and is reachable only through its terminal in memory. A row left
+ *  active without one has no process this server could find or stop (at a start
+ *  every such row is ended), so its row is ended without a stop. */
+const GONE_PROCESS: RawProcess = {
+  exited: Promise.resolve(),
+  exitCode: 0,
+  signalCode: null,
+  kill() {},
+};
+
+/** Whether anything but this terminal uses the tmux session: a terminal in
+ *  this process, an active linked view, or the active session it was made for. */
+function tmuxSessionUsedElsewhere(
+  db: Database,
+  sessionName: string,
+  id: string,
+): boolean {
+  if (hasOtherTerminalForSession(sessionName, id)) return true;
+  if (listActiveLinkedViewIds(db, sessionName).some((view) => view !== id)) return true;
+  const madeFor = parseTmuxSessionName(sessionName, TMUX_SESSION_PREFIX)?.terminalId;
+  return Boolean(
+    madeFor && madeFor !== id && getTerminalSession(db, madeFor)?.status === "active",
+  );
+}
+
+/** The tmux server a brokered session runs in, asked as the account its own
+ *  person is linked to, never as the one who ends it: another person's server
+ *  would say "missing" of a session that runs. */
+type PersonsTmuxServer = {
+  backend: BrokeredTmuxBackend;
+  /** Whether the person's active link still names that account. */
+  stillTheirs: () => boolean;
+};
+
+/** Null when there is no account to ask as (personsAccount), and with
+ *  isolation off. */
+function personsTmuxServer(db: Database, id: string): PersonsTmuxServer | null {
+  const account = isOsIsolationEnabled(process.env) ? personsAccount(db, id) : null;
+  if (!account) return null;
+  return {
+    backend: brokeredTmuxCache.get(account),
+    stillTheirs: () => {
+      const now = personsAccount(db, id);
+      return (
+        now?.uid === account.uid &&
+        now.gid === account.gid &&
+        now.osUsername === account.osUsername
+      );
+    },
+  };
+}
+
+/** The account a session's own person is linked to. Null when that active link
+ *  does not name the account the session was started as (its uid, and its gid
+ *  where one is known). */
+function personsAccount(db: Database, id: string): BrokeredExecContext | null {
+  const term = terminals.get(id);
+  const row = getTerminalSession(db, id);
+  const ownerId = row?.actorUserId ?? term?.ownerId;
+  const uid = row?.osUid ?? term?.exec?.uid;
+  const gid = term?.exec?.gid ?? getBrokeredSessionBinding(db, id)?.osGid;
+  const link = ownerId ? getOsMapping(db, ownerId) : null;
+  if (link?.status !== "active" || link.osUid !== uid) return null;
+  if (gid !== undefined && link.osGid !== gid) return null;
+  return { uid: link.osUid, gid: link.osGid, osUsername: link.osUsername };
+}
+
+/** The session has ended and its row says so: tell the sockets and take down
+ *  what this process still holds of it. */
+function takeDownEndedTerminal(id: string, ownerId: string, socketMessage?: string) {
+  // A step that fails (a client that has exited) must not skip the others.
+  const attempt = (step: () => void) => {
+    try {
+      step();
+    } catch (err) {
+      logFailure("sessions", `cleanup failed for ${id}`, err);
+    }
+  };
+  const term = terminals.get(id);
+  attempt(() => closeTerminalSockets(id, socketMessage));
+  attempt(() => removeTerminalState(id));
+  attempt(() => forgetTmuxReattach(id));
+  if (term) {
+    // The exit of the client tells the exit listeners.
+    attempt(() => term.proc.kill());
+    attempt(() => term.terminal.close());
+    return;
+  }
+  attempt(() => agentsChangedCoalescer.notify(ownerId));
+  attempt(() => notifyTerminalExit(ownerId, id));
+}
+
+/** The session has ended, so a failure here must not read as a failed end. */
+function dropAgentResume(db: Database, id: string) {
+  try {
+    forgetAgentResumeOnUserClose(db, id);
+  } catch (err) {
+    logFailure("sessions", `clearing the agent row failed for ${id}`, err);
+  }
+}
+
+/** The second row of an end that failed; the first is the permission check's. */
+function recordFailedTerminalEnd(
+  db: Database,
+  id: string,
+  actorUserId: string | null,
+  data: Record<string, unknown>,
+) {
+  try {
+    writeAuditEvent(db, {
+      actorUserId,
+      action: "terminal.end",
+      resourceType: "terminal",
+      resourceId: id,
+      decision: "allow",
+      reason: "change_failed",
+      data,
+    });
+  } catch (err) {
+    logFailure("sessions", `audit write failed for ${id}`, err);
+  }
+}
+
+// --- Ends nobody asks for at that moment: the timers ------------------------
+//
+// A failed one is tried again by itself: after 1 minute, 5 minutes, then every
+// 15 (StopRetryPacing), for as long as the timer's own condition holds. The
+// look for closed tabs, which runs every few seconds, hands over the failed
+// ends of all timers, so a try does not wait for its timer's next run. An End
+// that a person asks for is never held back by this and never counted in it.
+
+const stopRetries = new StopRetryPacing(() => sessionEndSeams.now());
+/** Per terminal the automatic end that failed last, to be tried again. */
+const failedAutomaticEnds = new Map<string, AutomaticEnd>();
+
+/** Every row this server ends goes through here, so the failed tries of a
+ *  terminal are forgotten whoever ended it, also when its shell exits. */
+function markTerminalSessionEnded(db: Database, id: string) {
+  writeTerminalSessionEnded(db, id);
+  stopRetries.succeeded(id);
+  failedAutomaticEnds.delete(id);
+  takenDownSessionNames.delete(id);
+}
+
+/** The session list's `endFailed`: DeckTerm could not end this session yet and
+ *  tries again. */
+function automaticEndIsRetried(state: FoundationState, id: string): boolean {
+  const end = failedAutomaticEnds.get(id);
+  return end !== undefined && automaticEndIsWanted(state, end);
+}
+
+/** A tab that was opened again or a terminal in use is not ended, and neither
+ *  is a session that only a revocation may end. */
+function automaticEndIsWanted(state: FoundationState, end: AutomaticEnd): boolean {
+  return !isHeldForRevocation(state, end.id) && end.wanted();
+}
+
+/** The failed ends that are still wanted; runAutomaticEnd paces them. One that
+ *  is not is forgotten once its session has ended or has no terminal here. */
+function failedEndsToRetry(state: FoundationState): AutomaticEnd[] {
+  const ends: AutomaticEnd[] = [];
+  for (const [id, end] of failedAutomaticEnds) {
+    if (automaticEndIsWanted(state, end)) ends.push(end);
+    else if (!terminals.has(id) || getTerminalSession(state.db, id)?.status !== "active") {
+      failedAutomaticEnds.delete(id);
+    }
+  }
+  return ends;
+}
+
+type AutomaticEnd = {
+  id: string;
+  /** The timer, as the log lines and the row of a failed end name it;
+   *  "revocation": what a disabled person still has; "linked-view": a view
+   *  that has no attach client any more. */
+  by: "close-later" | "cleanup" | "reaper" | "revocation" | "linked-view";
+  /** The timer's own condition, asked again right before the stop. */
+  wanted: () => boolean;
+  options?: Omit<TerminalEndOptions, "mayStop">;
+  onEnded: () => void;
+  logFailed: (detail: string, error: unknown) => void;
+};
+
+/** All timers together end this many sessions at once, so one that does not
+ *  stop holds up nobody else's. */
+const AUTOMATIC_ENDS_AT_ONCE = 4;
+let automaticEndsRunning = 0;
+const automaticEndsWaiting: Array<() => void> = [];
+/** Running or waiting for a place: a later run of a timer skips them. */
+const automaticEndsTaken = new Set<string>();
+
+async function runAutomaticEnd(end: AutomaticEnd): Promise<void> {
+  const { id } = end;
+  if (automaticEndsTaken.has(id) || terminalEnds.has(id)) return;
+  if (!stopRetries.mayTry(id, "automatic")) return;
+  automaticEndsTaken.add(id);
+  if (automaticEndsRunning < AUTOMATIC_ENDS_AT_ONCE) automaticEndsRunning++;
+  // Whoever leaves hands over its place.
+  else await new Promise<void>((resolve) => automaticEndsWaiting.push(resolve));
+  try {
+    const state = await getFoundationState();
+    // Somebody ends it at this moment: theirs is not this timer's try.
+    if (shutdownInProgress || terminalEnds.has(id)) return;
+    const wanted = () => automaticEndIsWanted(state, end);
+    const result = await endTerminalSession(id, { ...end.options, mayStop: wanted });
+    if (result.ok) {
+      end.onEnded();
+      return;
+    }
+    if (result.reason === "not_wanted") return;
+    const row = getTerminalSession(state.db, id);
+    // It exited by itself meanwhile.
+    if (row?.status !== "active") return;
+    const detail =
+      result.reason === "session_stop_failed" ? result.detail : result.reason;
+    const { failures, log } = stopRetries.failed(id);
+    failedAutomaticEnds.set(id, end);
+    if (log) end.logFailed(detail, result.error);
+    // The request that took the access away has written the row of a session it
+    // could not end; the tries after it add none.
+    if (failures === 1 && end.by !== "revocation") {
+      recordFailedTerminalEnd(state.db, id, row.actorUserId, { by: end.by, detail });
+    }
+  } catch (err) {
+    end.logFailed("unknown", err);
+  } finally {
+    automaticEndsTaken.delete(id);
+    const next = automaticEndsWaiting.shift();
+    if (next) next();
+    else automaticEndsRunning--;
+  }
+}
+
+/** The end of a linked view whose attach client is gone: it is not opened
+ *  again. While something else uses its tmux session, only the view's row
+ *  ends; else the session is stopped first. A person whose access is taken
+ *  away loses their sessions through that alone. */
+function endOfLinkedView(
+  state: FoundationState,
+  id: string,
+  options?: AutomaticEnd["options"],
+): AutomaticEnd {
+  const personId =
+    getTerminalSession(state.db, id)?.actorUserId ?? terminals.get(id)?.ownerId ?? null;
+  return {
+    id,
+    by: "linked-view",
+    wanted: () => !isAccessBeingTakenFrom(personId) && !isPersonDisabled(state, personId),
+    options,
+    onEnded: () => console.log(`[sessions] Ended linked view ${id}`),
+    logFailed: (detail, err) =>
+      logFailure("sessions", `could not end ${id} (${detail})`, err),
+  };
+}
+
+function openSocketCount(id: string): number {
+  return terminalSockets.get(id)?.size ?? 0;
+}
+
+const SESSION_STOP_FAILED_SENTENCE =
+  "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.";
+const END_NOT_RECORDED_SENTENCE =
+  "The session was stopped, but that could not be recorded. Try again.";
+const VIEW_END_NOT_RECORDED_SENTENCE =
+  "This terminal's end could not be recorded. Its session is still open in another view. Try again.";
+
 // -----------------------------------------------------------------------
 // B3-S3 revocation kill primitive (plan §5, invariant §9.7).
 // -----------------------------------------------------------------------
 
 /**
- * Fix 4 (invariant §9.7): runs the canonical single-terminal kill sequence
- * (the same steps as `DELETE /api/terminals/:id` above) with EACH step in
- * its own try/catch. A failing step (e.g. a process that already exited, or
- * an already-closed socket) must never skip the steps after it — every
- * subsequent cleanup step still runs regardless of an earlier failure, and
- * the audit write failing must not abort the kill steps that already ran.
- * Shared by `killOwnedTerminalsFor`'s sweep loop and the post-registration
- * single-terminal kill on a disable race (Fix 2, POST /api/terminals).
- */
-/**
  * Isolation plan slice I8 (round 2): ids of terminals whose row a revocation
- * keeps until its broker stop is proven (killSingleTerminal with keepRow).
+ * keeps until its broker stop is proven (killSingleTerminal).
  * The attach client that revocation kills then exits; that exit must not end
  * the row (finalizeTerminalExit skips only the row write for these ids). An
  * id leaves the set when its row's owner ends the row
@@ -9113,37 +10469,50 @@ const rowsKeptForRevocation = new Set<string>();
 let terminalHandleGenerations = 0;
 const latestHandleGeneration = new Map<string, number>();
 
-async function killSingleTerminal(
-  state: FoundationState,
-  term: Terminal,
-  reason: string,
-  // Hardening H1-3: leave the session row (and its revoked audit row) to the
-  // caller, which ends it only after the broker stop is proven.
-  opts: { keepRow?: boolean } = {},
-): Promise<void> {
-  if (opts.keepRow) rowsKeptForRevocation.add(term.id);
-  if (!opts.keepRow) {
-    try {
-      markTerminalSessionEnded(state.db, term.id);
-    } catch (err) {
-      logFailure("revocation", `markTerminalSessionEnded failed for ${term.id}`, err);
-    }
-  }
-  try {
-    closeTerminalSockets(term.id, reason);
-  } catch (err) {
-    logFailure("revocation", `closeTerminalSockets failed for ${term.id}`, err);
-  }
-  try {
-    removeTerminalState(term.id);
-  } catch (err) {
-    logFailure("revocation", `removeTerminalState failed for ${term.id}`, err);
-  }
+/**
+ * Under per-user isolation: takes one terminal of a person whose access ends
+ * down, and asks the person's tmux server once to stop its session. That
+ * answer proves nothing (the person controls that server), so the row stays
+ * active: whoever proves the stop of the person's unit or server ends it, with
+ * its `terminal.revoked` row. Without isolation see takeAwayTerminal.
+ */
+async function killSingleTerminal(term: Terminal, reason: string): Promise<void> {
+  rowsKeptForRevocation.add(term.id);
+  closeSocketsOfRevoked(term, reason);
+  removeRevoked(term);
+  await stopSessionOfRevoked(term);
+}
+
+/** Asks once for the stop of its session, then ends its attach client. */
+async function stopSessionOfRevoked(term: Terminal): Promise<void> {
   try {
     await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
   } catch (err) {
     logFailure("revocation", `killTmuxSessionIfLast failed for ${term.id}`, err);
   }
+  closeClientOfRevoked(term);
+}
+
+// The steps that take a terminal down. One that fails (a process that has
+// exited, a socket that is closed) must not skip those after it.
+
+function closeSocketsOfRevoked(term: Terminal, reason: string) {
+  try {
+    closeTerminalSockets(term.id, reason);
+  } catch (err) {
+    logFailure("revocation", `closeTerminalSockets failed for ${term.id}`, err);
+  }
+}
+
+function removeRevoked(term: Terminal) {
+  try {
+    removeTerminalState(term.id);
+  } catch (err) {
+    logFailure("revocation", `removeTerminalState failed for ${term.id}`, err);
+  }
+}
+
+function closeClientOfRevoked(term: Terminal) {
   try {
     term.proc.kill();
   } catch (err) {
@@ -9153,19 +10522,6 @@ async function killSingleTerminal(
     term.terminal.close();
   } catch (err) {
     logFailure("revocation", `terminal.close failed for ${term.id}`, err);
-  }
-  if (opts.keepRow) return;
-  try {
-    writeAuditEvent(state.db, {
-      actorUserId: term.ownerId,
-      action: "terminal.revoked",
-      resourceType: "terminal",
-      resourceId: term.id,
-      decision: "allow",
-      reason,
-    });
-  } catch (err) {
-    logFailure("revocation", `audit write failed for ${term.id}`, err);
   }
 }
 
@@ -9207,34 +10563,66 @@ async function stopRefusedBrokeredUnit(
   });
 }
 
-/** Kills every live terminal owned by `userId`, running the same sequence as
- * the canonical `DELETE /api/terminals/:id` handler above (server.ts
- * `app.delete("/api/terminals/:id", ...)`. */
+/**
+ * A tmux terminal of a create that was refused because the account could not
+ * be checked: no revocation follows that would end its row. The row is ended
+ * here once the person's own server is proven not to hold the session any
+ * more; otherwise it stays active and is judged again when it is opened.
+ */
+async function endRefusedTmuxRowIfGone(
+  state: FoundationState,
+  term: Terminal,
+): Promise<void> {
+  if (!term.exec || !term.sessionName) return;
+  const liveness = await brokeredTmuxCache
+    .get(term.exec)
+    .sessionLiveness(term.sessionName);
+  if (liveness !== "missing") return;
+  try {
+    markTerminalSessionEnded(state.db, term.id);
+    rowsKeptForRevocation.delete(term.id);
+  } catch (err) {
+    logFailure("revocation", `markTerminalSessionEnded failed for ${term.id}`, err);
+  }
+}
+
+/** Under per-user isolation: takes down every live terminal owned by `userId`.
+ * Its row is ended by endRecordedBrokeredSessionsFor, only after its stop is
+ * proven. */
 async function killOwnedTerminalsFor(
   state: FoundationState,
   userId: string,
   reason: string,
-  // Hardening H1-3: under isolation a brokered terminal's row is ended by
-  // endRecordedBrokeredSessionsFor, only after its stop is proven.
-  keepBrokeredRows = false,
 ): Promise<void> {
   const owned = [...terminals.values()].filter(
     (term) => term.ownerId === userId,
   );
-  // Isolation plan slice I8 (round 3): every brokered row of the snapshot is
-  // kept before the first await, so a terminal that exits by itself while an
-  // earlier one is being torn down does not end its row before the stop of
-  // the person's processes is proven.
-  if (keepBrokeredRows) {
-    for (const term of owned) {
-      if (term.exec) rowsKeptForRevocation.add(term.id);
-    }
-  }
+  // Every row of the snapshot is kept before the first await, so a terminal
+  // that exits by itself while an earlier one is being torn down does not end
+  // its row before the stop of the person's processes is proven.
+  for (const term of owned) rowsKeptForRevocation.add(term.id);
+  // Each stop below may take long: no page of the person waits for it.
+  closePagesOf(state, userId, reason);
+  // All of them leave the server's memory before the first stop, so a page that
+  // reconnects meanwhile finds nothing to attach to. Each attach client goes
+  // on until its own session has been asked to stop.
   for (const term of owned) {
-    await killSingleTerminal(state, term, reason, {
-      keepRow: keepBrokeredRows && Boolean(term.exec),
-    });
+    removeRevoked(term);
+    forgetTmuxReattach(term.id);
   }
+  for (const term of owned) await stopSessionOfRevoked(term);
+}
+
+/** Closes every page on a terminal the person owns, and every page they have
+ *  open on somebody else's. Stops nothing. */
+function closePagesOf(state: FoundationState, userId: string, reason: string): void {
+  for (const term of terminals.values()) {
+    if (term.ownerId !== userId) continue;
+    closeSocketsOfRevoked(term, reason);
+    // The end of the session writes the row of their own terminal.
+    terminalSockets.get(term.id)?.clear();
+  }
+  closeAllSocketsFor(state, userId, reason);
 }
 
 /** Closes every live socket authenticated as `userId`, regardless of who owns
@@ -9257,6 +10645,8 @@ function closeAllSocketsFor(
       } catch {
         // ignore
       }
+      // A second look must not find it again and write a second row.
+      sockets.delete(ws);
       try {
         writeAuditEvent(state.db, {
           actorUserId: userId,
@@ -9340,10 +10730,12 @@ async function withOsUidLock<T>(
 
 /**
  * The full revocation kill primitive (plan §5) — used when a user is
- * disabled. Enumerates owned terminals and runs the canonical DELETE
- * sequence on each, then sweeps every `terminalSockets` set closing any
- * socket authenticated as this user (a disabled user attached to someone
- * else's terminal). Runs the whole thing a **second time** (Codex #8,
+ * disabled. Takes down the terminals they own, then sweeps every
+ * `terminalSockets` set closing any socket authenticated as this user (a
+ * disabled user attached to someone else's terminal); each session's row
+ * ends only once its stop is proven. Without per-user isolation see
+ * endRecordedSharedSessionsFor. Under isolation the taking down runs a
+ * **second time** (Codex #8,
  * invariant §9.7): the disabling mutation already committed before this
  * runs, but a terminal create/attach that raced the mutation could still be
  * in flight — the pre-side-effect `disabled` re-check on create/attach/WS
@@ -9367,8 +10759,10 @@ async function killUserSessions(
     // Called once before the first terminal is stopped, after the wait for
     // the creates in flight (the unlink route sets its time limit there).
     beforeStops?: () => void;
+    // Started by judging a recorded session, not by a request.
+    judged?: boolean;
   } = {},
-): Promise<RevocationOutcome | null> {
+): Promise<RevocationOutcome> {
   const state = await getFoundationState();
   // Company sign-in (slice O5a): disabling a person also ends their sign-in
   // sessions (none exist with company sign-in off). Review round 2: their
@@ -9391,9 +10785,24 @@ async function killUserSessions(
       revokeError = err;
     }
   }
-  const outcome = await revokeUserSessionsUnderLock(state, userId, reason, opts);
+  const running = { userId };
+  revocationsRunning.add(running);
+  let outcome: RevocationOutcome;
+  try {
+    outcome = await revokeUserSessionsUnderLock(state, userId, reason, opts);
+  } finally {
+    revocationsRunning.delete(running);
+  }
   if (revokeFailed) throw revokeError;
   return outcome;
+}
+
+/** Each revocation that runs at this moment, from the closing of the person's
+ *  pages to the last stop. */
+const revocationsRunning = new Set<{ userId: string }>();
+
+function isAccessBeingTakenFrom(userId: string | null): boolean {
+  return [...revocationsRunning].some((running) => running.userId === userId);
 }
 
 async function revokeUserSessionsUnderLock(
@@ -9405,12 +10814,17 @@ async function revokeUserSessionsUnderLock(
     uidLockHeld?: boolean;
     ownCreates?: number;
     beforeStops?: () => void;
+    judged?: boolean;
   },
-): Promise<RevocationOutcome | null> {
+): Promise<RevocationOutcome> {
   // Isolation plan I5: the uid whose tmux server scope is stopped is the
   // mapping's recorded uid, read before anything changes here. A caller that
   // changes or removes the mapping row passes the uid it read before that.
   const isolation = isOsIsolationEnabled(process.env);
+  // Access ends first: not even the wait for the account's lock or for a create
+  // in flight keeps a page open. (Without isolation nothing is waited for
+  // before that, see endRecordedSharedSessionsFor.)
+  if (isolation) closePagesOf(state, userId, reason);
   const firstUid = isolation
     ? (opts.osUid ?? getOsMapping(state.db, userId)?.osUid ?? null)
     : null;
@@ -9432,6 +10846,12 @@ async function revokeUserSessionsUnderLock(
   }
   return withOsUidLock(firstUid, () => {
     const now = getOsMapping(state.db, userId);
+    // Nobody asked for this one: when the person got their access back while it
+    // waited for the lock, what they started since is not stopped.
+    if (opts.judged && !hasNoAccess(state.db, userId) && now?.osUid === firstUid) {
+      const keptSessions = countActiveTerminalSessions(state.db, userId);
+      return Promise.resolve({ stopped: true, recordFailures: 0, keptSessions });
+    }
     const scopeUid = now && now.osUid === firstUid ? firstUid : null;
     return revokeUserSessions(
       state,
@@ -9451,7 +10871,7 @@ async function revokeUserSessions(
   scopeUid: number | null,
   ownCreates: number,
   beforeStops?: () => void,
-): Promise<RevocationOutcome | null> {
+): Promise<RevocationOutcome> {
   const isolation = isOsIsolationEnabled(process.env);
   // Hardening H1-4 (B2): wait (bounded) until no create of this person is in
   // flight; the caller has already made new creates refuse. A wait that runs
@@ -9475,26 +10895,294 @@ async function revokeUserSessions(
   } catch (err) {
     logFailure("os-mapping", `the time-limit hook failed for ${userId}`, err);
   }
-  await killOwnedTerminalsFor(state, userId, reason, isolation);
+  let stops: RevocationStops;
+  let keptSessions: number;
+  if (isolation) {
+    await killOwnedTerminalsFor(state, userId, reason);
+    closeAllSocketsFor(state, userId, reason);
+    await killOwnedTerminalsFor(state, userId, reason);
+    closeAllSocketsFor(state, userId, reason);
+    stops = await endRecordedBrokeredSessionsFor(
+      state,
+      userId,
+      reason,
+      scopeUid,
+      memoryUnits,
+      createsSettled,
+    );
+    keptSessions = countActiveTerminalSessions(state.db, userId);
+  } else {
+    stops = await endRecordedSharedSessionsFor(state, userId, reason);
+    // A brokered one left from a time with isolation is not counted: nothing
+    // ends it in this mode, neither this request nor the timer.
+    keptSessions = listActiveSharedSessionIds(state.db, userId).length;
+  }
+  return { ...stops, keptSessions };
+}
+
+/** What a revocation achieved. `stopped`: every stop it asked for was proven
+ *  (under isolation the broker answers 0 only on proof). `recordFailures`:
+ *  rows that could not be marked ended, or audit rows that could not be
+ *  written. `keptSessions`: the person's sessions that are still recorded
+ *  active after it, of those that a revocation ends in this mode. */
+type RevocationOutcome = RevocationStops & { keptSessions: number };
+type RevocationStops = { stopped: boolean; recordFailures: number };
+
+/** What a request that took a person's access away says about their sessions.
+ *  `retry`: "automatic" when the timer tries the kept ones again
+ *  (reapScheduledTerminalClosures), "manual" when only the same request, sent
+ *  again, does. */
+function revocationAnswer(
+  state: FoundationState,
+  userId: string,
+  { stopped, keptSessions }: RevocationOutcome,
+): { stopped: boolean; keptSessions: number; retry: "automatic" | "manual" } {
+  const retried =
+    !isOsIsolationEnabled(process.env) &&
+    isPersonDisabled(state, userId);
+  return { stopped, keptSessions, retry: retried ? "automatic" : "manual" };
+}
+
+// Without per-user isolation a person's sessions run in DeckTerm's own tmux
+// server, or as its own programs. Their access ends first and waits for no
+// stop. Then each session is stopped, and its row ends only on proof; a row
+// whose stop is not proven stays active.
+
+/** Takes everything a person has open away from them, without waiting for
+ *  anything. The ids of their terminals are added to `attached`. */
+function takeAwayTerminalsOf(
+  state: FoundationState,
+  userId: string,
+  reason: string,
+  attached: Set<string>,
+): void {
+  for (const term of [...terminals.values()]) {
+    if (term.ownerId !== userId) continue;
+    attached.add(term.id);
+    takeAwayTerminal(state, term, reason);
+  }
   closeAllSocketsFor(state, userId, reason);
-  await killOwnedTerminalsFor(state, userId, reason, isolation);
-  closeAllSocketsFor(state, userId, reason);
-  if (!isolation) return null;
-  return endRecordedBrokeredSessionsFor(
-    state,
-    userId,
-    reason,
-    scopeUid,
-    memoryUnits,
-    createsSettled,
+}
+
+/** Closes a terminal's sockets and takes the terminal down; its session runs
+ *  until it is stopped. Two kinds stay in memory without sockets, because the
+ *  end of the session needs them: a terminal without tmux, whose program is
+ *  reached only through it, and one that has no active row to be found by. */
+function takeAwayTerminal(state: FoundationState, term: Terminal, reason: string): void {
+  closeSocketsOfRevoked(term, reason);
+  let recorded = false;
+  try {
+    ensureTerminalSessionRecorded(state, term);
+    recorded = getTerminalSession(state.db, term.id)?.status === "active";
+  } catch (err) {
+    logFailure("revocation", `recording the session failed for ${term.id}`, err);
+  }
+  if (!term.exec) {
+    if (!TMUX_BACKEND || !recorded) {
+      terminalSockets.get(term.id)?.clear();
+      return;
+    }
+    // Only the terminal knows which session a linked view shows.
+    if (term.sessionName) takenDownSessionNames.set(term.id, term.sessionName);
+  }
+  removeRevoked(term);
+  forgetTmuxReattach(term.id);
+  closeClientOfRevoked(term);
+}
+
+/** Ends a person's access and then every active session of theirs that is not
+ *  brokered, also one that no terminal belongs to. A brokered one left from a
+ *  time with isolation stays as it is: the root helper is not asked. */
+async function endRecordedSharedSessionsFor(
+  state: FoundationState,
+  userId: string,
+  reason: string,
+): Promise<RevocationStops> {
+  const attached = new Set<string>();
+  takeAwayTerminalsOf(state, userId, reason, attached);
+  const { livenessMs } = { ...SESSION_STOP_LIMITS, ...sessionEndSeams.limits };
+  // A restore under way may still open a terminal of theirs.
+  const restores = [...tmuxRestoreFlights]
+    .filter(([id]) => getTerminalSession(state.db, id)?.actorUserId === userId)
+    .map(([, restore]) => restore);
+  if (restores.length > 0) {
+    await runWithDeadline(() => Promise.allSettled(restores), livenessMs);
+    takeAwayTerminalsOf(state, userId, reason, attached);
+  }
+
+  let stopped = true;
+  let recordFailures = 0;
+  const ids = new Set<string>();
+  try {
+    for (const id of listActiveSharedSessionIds(state.db, userId)) ids.add(id);
+  } catch (err) {
+    stopped = false;
+    recordFailures++;
+    logFailure("revocation", `recorded session lookup failed for ${userId}`, err);
+  }
+  for (const term of terminals.values()) {
+    if (term.ownerId === userId && !term.exec) ids.add(term.id);
+  }
+  if (ids.size === 0) return { stopped, recordFailures };
+
+  // One question for all of them first: when tmux does not answer it, nothing
+  // more is asked, so the request does not wait for each session in turn.
+  const listing: TmuxSessionListing | null = tmuxTerminalBackend
+    ? await tmuxTerminalBackend
+        .listSessionLiveness(livenessMs)
+        .catch(() => ({ kind: "unknown" as const }))
+    : null;
+  await mapWithLimit([...ids], AUTOMATIC_ENDS_AT_ONCE, async (id) => {
+    const session = { id, userId, reason, attached: attached.has(id) };
+    const end = await endRevokedSession(state, session, listing);
+    if (!end.proven) stopped = false;
+    if (!end.recorded) recordFailures++;
+  });
+  return { stopped, recordFailures };
+}
+
+type RevokedSession = {
+  id: string;
+  userId: string;
+  reason: string;
+  /** Whether the server had a terminal attached to it. */
+  attached: boolean;
+};
+
+/** Ends one session of a person whose access was taken away, once it is proven
+ *  stopped, and writes one `terminal.revoked` row: allow when it ended, deny
+ *  when its row stays active. `listing`: the sessions the shared tmux server
+ *  has, when it was asked. */
+async function endRevokedSession(
+  state: FoundationState,
+  session: RevokedSession,
+  listing: TmuxSessionListing | null = null,
+): Promise<{ proven: boolean; recorded: boolean }> {
+  const { id } = session;
+  // Somebody else has ended it meanwhile, on the same proof.
+  if (!openOrActiveTerminal(state, id)) return { proven: true, recorded: true };
+  const result: TerminalEndResult =
+    listing?.kind === "unknown"
+      ? { ok: false, reason: "session_stop_failed", detail: "no_answer" }
+      : listing && !mayStillRun(state.db, id, listing)
+        ? endGoneSession(state, session)
+        : await endTerminalSession(id);
+  if (result.ok) return { proven: true, recorded: recordRevokedSession(state, session) };
+
+  const detail = result.reason === "session_stop_failed" ? result.detail : result.reason;
+  // A try of the timers that was due counts as made. One that comes earlier,
+  // because somebody asked again, does not put theirs off.
+  const log = !stopRetries.mayTry(id, "automatic") || stopRetries.failed(id).log;
+  if (log) {
+    const error = "error" in result ? result.error : undefined;
+    logFailure("revocation", `could not end ${id} (${detail})`, error);
+  }
+  const proven = result.reason === "end_not_recorded";
+  const recorded = recordRevokedSession(state, session, {
+    reason: proven ? "session_record_failed" : "session_stop_failed",
+    detail,
+  });
+  return { proven, recorded: recorded && !proven };
+}
+
+/** Whether a session may be running: tmux named it, or something in this
+ *  process deals with it since tmux was asked. */
+function mayStillRun(
+  db: Database,
+  id: string,
+  listing: Exclude<TmuxSessionListing, { kind: "unknown" }>,
+): boolean {
+  return (
+    (listing.kind === "listed" && listing.names.has(tmuxSessionNameOf(db, id))) ||
+    terminals.has(id) ||
+    terminalEnds.has(id) ||
+    tmuxRestoreFlights.has(id)
   );
 }
 
-/** What revocation under isolation achieved. `stopped`: every broker stop it
- *  asked for was proven (the broker answers 0 only on proof). `recordFailures`:
- *  rows that could not be marked ended, or audit rows that could not be
- *  written. */
-type RevocationOutcome = { stopped: boolean; recordFailures: number };
+/** The session is gone already, so only its row is left to end. */
+function endGoneSession(state: FoundationState, { id, userId }: RevokedSession): TerminalEndResult {
+  try {
+    markTerminalSessionEnded(state.db, id);
+  } catch (error) {
+    return { ok: false, reason: "end_not_recorded", outcome: "already_gone", error };
+  }
+  takeDownEndedTerminal(id, userId);
+  return { ok: true, outcome: "already_gone" };
+}
+
+/** Takes down the terminal of a create that is refused after it was registered.
+ *  Without per-user isolation its session is then stopped and the row ended on
+ *  that proof; a session that is kept is tried again like every other one of a
+ *  disabled person. Under isolation the row waits for the proof of its unit or
+ *  of the person's server. */
+async function endRefusedTerminal(
+  state: FoundationState,
+  term: Terminal,
+  reason: string,
+): Promise<void> {
+  if (isOsIsolationEnabled(process.env)) return killSingleTerminal(term, reason);
+  takeAwayTerminal(state, term, reason);
+  await endRevokedSession(state, { id: term.id, userId: term.ownerId, reason, attached: true });
+}
+
+/** The sessions that disabled people still have while per-user isolation is
+ *  off: those whose stop was not proven, and those of a server that stopped in
+ *  the middle of a disable. The timer for closed tabs ends them, until the
+ *  person is enabled again. With isolation on only the revocation itself, with
+ *  its proof for the whole account, ends such a session. */
+function endsOfDisabledPeople(state: FoundationState): AutomaticEnd[] {
+  if (isOsIsolationEnabled(process.env)) return [];
+  return listSharedSessionsOfDisabledPeople(state.db).map(({ id, userId }) => {
+    const session = { id, userId, reason: "user_disabled", attached: terminals.has(id) };
+    return {
+      id,
+      by: "revocation",
+      wanted: () =>
+        isPersonDisabled(state, userId) &&
+        getTerminalSession(state.db, id)?.status === "active" &&
+        // A request that is ending them at this moment does it alone.
+        !isAccessBeingTakenFrom(userId),
+      onEnded: () => {
+        recordRevokedSession(state, session);
+        console.log(`[revocation] Ended terminal ${id} of a disabled person`);
+      },
+      logFailed: (detail, err) =>
+        logFailure("revocation", `could not end ${id} (${detail})`, err),
+    };
+  });
+}
+
+function isPersonDisabled(state: FoundationState, userId: string | null | undefined): boolean {
+  return Boolean(userId && getFoundationUserById(state.db, userId)?.disabled);
+}
+
+/** False when the row could not be written. */
+function recordRevokedSession(
+  state: FoundationState,
+  { id, userId, reason, attached }: RevokedSession,
+  kept?: { reason: string; detail: string },
+): boolean {
+  try {
+    writeAuditEvent(state.db, {
+      actorUserId: userId,
+      action: "terminal.revoked",
+      resourceType: "terminal",
+      resourceId: id,
+      decision: kept ? "deny" : "allow",
+      reason: kept?.reason ?? reason,
+      data: {
+        ...(attached ? {} : { attached: false }),
+        ...(kept ? { detail: kept.detail } : {}),
+        ...(attached && !kept ? {} : { revocationReason: reason }),
+      },
+    });
+    return true;
+  } catch (err) {
+    logFailure("revocation", `audit write failed for ${id}`, err);
+    return false;
+  }
+}
 
 /** Hardening H1-3: whether a binding (written only for a brokered tmux
  *  session) exists for this terminal id. A failed lookup reads as "none",
@@ -9581,7 +11269,7 @@ async function endRecordedBrokeredSessionsFor(
   memoryUnits: string[] = [],
   // Hardening H1-4: false when the wait for the creates in flight ran out.
   createsSettled = true,
-): Promise<RevocationOutcome> {
+): Promise<RevocationStops> {
   let recordFailures = 0;
   let rows: Array<{ id: string }> = [];
   try {
@@ -9910,52 +11598,70 @@ function advanceTmuxPipe(term: Terminal, delta: TmuxPipeDelta): void {
   }
 }
 
-async function syncTmuxSessionSize(
-  sessionName: string,
-  cols: number,
-  rows: number,
-  options: { waitForClient?: boolean } = {},
-): Promise<void> {
-  if (!tmuxTerminalBackend) return;
-  await tmuxTerminalBackend.resize(sessionName, cols, rows, options);
+// The tmux backend that holds this terminal's session: the one that created it
+// (a person's own tmux server), else the shared server. Asked anywhere else, tmux
+// does not know the session.
+function tmuxBackendOf(
+  term: Terminal,
+): BrokeredTmuxBackend | TmuxTerminalBackend | null {
+  return (
+    (term.backend as BrokeredTmuxBackend | undefined) ?? tmuxTerminalBackend
+  );
 }
 
 // One resize at a time per terminal, the last requested size wins (bug R1).
-// Unserialized resizes interleaved their tmux steps (resize-window of one,
-// resize-pane of another), and resizing the PTY before the tmux window let
+// Unserialized resizes interleaved their steps (the window of one, the attach
+// client of another), and resizing the PTY before the tmux window let
 // tmux paint '│···' fill frames that wrapped into the browser's scrollback.
-const terminalResizeRunners = new WeakMap<
-  Terminal,
-  (size: { cols: number; rows: number }) => Promise<void>
->();
+type TerminalResizeRunner = {
+  run: (size: { cols: number; rows: number }) => Promise<void>;
+  /** Whether the last size applied is known to have been taken. */
+  taken: boolean;
+};
+const terminalResizeRunners = new WeakMap<Terminal, TerminalResizeRunner>();
 
-function requestTerminalResize(
+/** Resolves false when it is not confirmed that the terminal took the size (a
+ *  failure is logged here). */
+async function requestTerminalResize(
   term: Terminal,
   cols: number,
   rows: number,
-): Promise<void> {
-  let run = terminalResizeRunners.get(term);
-  if (!run) {
-    run = createLatestWinsRunner(
-      async (size: { cols: number; rows: number }) => {
-        // A detached handle must not resize the session for its successor.
-        if (terminals.get(term.id) !== term) return;
-        if (TMUX_BACKEND && term.sessionName && tmuxTerminalBackend) {
-          await tmuxTerminalBackend.resizeAttached(
-            term.sessionName,
-            size.cols,
-            size.rows,
-            () => term.terminal.resize(size.cols, size.rows),
-          );
-          return;
-        }
-        term.terminal.resize(size.cols, size.rows);
-      },
-      (err) => logFailure("terminal", `resize failed for ${term.id}`, err),
-    );
-    terminalResizeRunners.set(term, run);
+): Promise<boolean> {
+  let runner = terminalResizeRunners.get(term);
+  if (!runner) {
+    const created: TerminalResizeRunner = {
+      taken: true,
+      run: createLatestWinsRunner(
+        async (size: { cols: number; rows: number }) => {
+          // A detached handle must not resize the session for its successor.
+          if (terminals.get(term.id) !== term) {
+            created.taken = false;
+            return;
+          }
+          const backend = tmuxBackendOf(term);
+          if (TMUX_BACKEND && term.sessionName && backend) {
+            await backend.resizeAttached(
+              term.sessionName,
+              size.cols,
+              size.rows,
+              () => term.terminal.resize(size.cols, size.rows),
+            );
+          } else {
+            term.terminal.resize(size.cols, size.rows);
+          }
+          created.taken = true;
+        },
+        (err) => {
+          created.taken = false;
+          logFailure("terminal", `resize failed for ${term.id}`, err);
+        },
+      ),
+    };
+    runner = created;
+    terminalResizeRunners.set(term, runner);
   }
-  return run({ cols, rows });
+  await runner.run({ cols, rows });
+  return runner.taken;
 }
 
 // Scroll control (slice M0): one ordered scroll queue per tmux-backed
@@ -10043,7 +11749,7 @@ async function scrollTmuxSessionHistory(
 
 async function sendTmuxPaneCapture(
   ws: ServerWebSocket<WsData>,
-  sessionName: string,
+  term: Terminal,
   terminalId: string,
   {
     clearFirst = true,
@@ -10058,12 +11764,16 @@ async function sendTmuxPaneCapture(
   if (waitMs > 0) {
     await sleep(waitMs);
   }
-  if (ws.readyState !== 1) return false;
+  if (ws.readyState !== 1 || !term.sessionName) return false;
 
-  const output = await captureTmuxPane(sessionName);
+  const output = await captureTmuxPane(
+    term.sessionName,
+    term.backend as BrokeredTmuxBackend | undefined,
+  );
   if (!output || ws.readyState !== 1) return false;
 
-  ws.send(
+  sendOutputText(
+    ws,
     `${clearFirst ? "\x1b[2J\x1b[H" : ""}${formatTmuxCaptureForTerminal(output)}`,
   );
   debug(
@@ -10096,7 +11806,7 @@ function replayScrollbackFallback(
 ): boolean {
   const buffered = getScrollbackSnapshot(term);
   if (buffered && ws.readyState === 1) {
-    ws.send(buffered);
+    sendOutputText(ws, buffered);
     debug(
       `[reconnect] Replayed ${buffered.length} bytes from in-memory scrollback for ${terminalId}`,
     );
@@ -10144,12 +11854,14 @@ async function completeTmuxReconnectReplay(
     }
 
     if (term.sessionName) {
-      await syncTmuxSessionSize(term.sessionName, term.cols, term.rows, {
-        waitForClient: reason === "client-ready",
-      });
+      // The capture has the terminal's own size. Another view may have left the
+      // window larger, so this keeps the order of a live resize: its page gets no
+      // fill frame. A size tmux does not take is logged, and the replay goes on
+      // at the size the window kept.
+      await requestTerminalResize(term, term.cols, term.rows);
       const replayed = await sendTmuxPaneCapture(
         ws,
-        term.sessionName,
+        term,
         terminalId,
         {
           waitMs: reason === "client-ready" ? 80 : 120,
@@ -10895,6 +12607,10 @@ async function createManagedTerminal({
     // The output ends here: what the decoder held goes out before the exit.
     flushTerminalOutput(id, terminal);
     closeTerminalSockets(id, JSON.stringify({ type: "exit", code: exitCode }));
+    // A terminal this process has taken down on purpose: the row is written by
+    // what did that (an end writes it before, a revocation once its stop is
+    // proven). This exit only cleans up and tells the listeners.
+    const takenDown = registered && !terminals.has(id);
     // Isolation plan slice I8 (round 2): a row a revocation keeps until its
     // stop is proven is ended by that revocation, not by this exit.
     // Read here and again at the write itself (round 3): a revocation may
@@ -10902,12 +12618,14 @@ async function createManagedTerminal({
     // this exit stays kept for this handle even if a later handle clears the
     // mark before the write runs (the reviewer's re-check).
     const keptAtExit = rowsKeptForRevocation.has(id);
-    void trackShutdownWrite(getFoundationState()
-      .then((state) => {
-        if (keptAtExit || rowsKeptForRevocation.has(id)) return;
-        markTerminalSessionEnded(state.db, id);
-      })
-      .catch((err) => logFailure("sessions", `failed to mark session ${id} ended`, err)));
+    if (!takenDown) {
+      void trackShutdownWrite(getFoundationState()
+        .then((state) => {
+          if (keptAtExit || rowsKeptForRevocation.has(id)) return;
+          markTerminalSessionEnded(state.db, id);
+        })
+        .catch((err) => logFailure("sessions", `failed to mark session ${id} ended`, err)));
+    }
     latestHandleGeneration.delete(id);
     notifyTerminalExit(ownerId, id);
     removeTerminalState(id);
@@ -10940,7 +12658,66 @@ async function createManagedTerminal({
     terminal.close();
   };
 
+  // The attach client of a linked view has exited. While something else uses
+  // the session, only the view ends; else the session is stopped first, and a
+  // stop that is not proven keeps the row active, without a terminal.
+  const endExitedView = async (
+    exitCode: number,
+    signalCode: number | NodeJS.Signals | null | undefined,
+    sessionName: string,
+  ) => {
+    await handleSettled;
+    const state = await getFoundationState();
+    const isHeld = () => registered && terminals.get(id)?.terminal === terminal;
+    if (isHeld() && !shutdownInProgress) {
+      // The output ends here: it goes out before the exit frame.
+      flushTerminalOutput(id, terminal);
+      await runAutomaticEnd(
+        endOfLinkedView(state, id, {
+          socketMessage: JSON.stringify({ type: "exit", code: exitCode }),
+        }),
+      );
+      // Somebody else may be ending it at this moment.
+      await runningEndOf(id, sessionName);
+    }
+    if (shutdownInProgress) return;
+    if (!isHeld()) {
+      // Whatever took the terminal down has written the row or will: this only
+      // cleans up and tells the exit listeners.
+      finalizeTerminalExit(exitCode, signalCode);
+      return;
+    }
+    console.warn(
+      `[lifecycle] attach client for linked view ${id} exited (code=${exitCode}, signal=${signalCode ?? "none"}) and tmux session ${sessionName} is not proven stopped; detaching, row stays active`,
+    );
+    closeTerminalSockets(id);
+    removeTerminalState(id);
+    terminal.close();
+  };
+
+  // An end of this session that runs decides first. When it succeeds, the
+  // terminal is gone and its row written; when it fails, the terminal is
+  // still there and this exit is judged like any other.
   const closeAndRemoveTerminal = (
+    exitCode: number,
+    signalCode?: number | NodeJS.Signals | null,
+  ) => {
+    const ending = runningEndOf(id, activeSessionName);
+    if (!ending) {
+      judgeAttachExit(exitCode, signalCode);
+      return;
+    }
+    void ending
+      .then(() => judgeAttachExit(exitCode, signalCode))
+      .catch((err) => {
+        console.error(
+          `[lifecycle] attach exit handling failed for ${id}:`,
+          err,
+        );
+      });
+  };
+
+  const judgeAttachExit = (
     exitCode: number,
     signalCode?: number | NodeJS.Signals | null,
   ) => {
@@ -10950,20 +12727,30 @@ async function createManagedTerminal({
     // tmux: the PTY is a `tmux attach-session` client, and its exit is not
     // proof the session ended — detach-client, a stray or child-first kill,
     // or the OOM killer all leave the pane running. Probe before any DB
-    // write; only a session proven missing is a terminal exit. Raw terminals,
-    // and linked views (a second client on another terminal's session, which
-    // restore cannot re-attach), keep the direct path.
+    // write; only a session proven missing is a terminal exit. Raw terminals
+    // keep the direct path; a linked view (a second client on another
+    // terminal's session) is not attached again and ends on its own path.
     const probedSessionName = activeSessionName;
-    const reattachable =
-      TMUX_BACKEND &&
-      probedSessionName !== undefined &&
-      probedSessionName ===
-        buildTmuxSessionName({
-          namespace: TMUX_SESSION_NAMESPACE,
-          terminalId: id,
-        });
-    if (!reattachable) {
+    if (!TMUX_BACKEND || probedSessionName === undefined) {
       finalizeTerminalExit(exitCode, signalCode);
+      return;
+    }
+    const ownSessionName = buildTmuxSessionName({
+      namespace: TMUX_SESSION_NAMESPACE,
+      terminalId: id,
+    });
+    if (probedSessionName !== ownSessionName) {
+      // With isolation off a brokered handle keeps the direct path.
+      if (exec && !isOsIsolationEnabled(process.env)) {
+        finalizeTerminalExit(exitCode, signalCode);
+        return;
+      }
+      void endExitedView(exitCode, signalCode, probedSessionName).catch((err) => {
+        console.error(
+          `[lifecycle] attach exit handling failed for ${id}:`,
+          err,
+        );
+      });
       return;
     }
     let probe: Promise<TmuxSessionLiveness>;
@@ -10992,14 +12779,22 @@ async function createManagedTerminal({
       probe = tmuxTerminalBackend.sessionLiveness(probedSessionName);
     }
     void Promise.all([probe, handleSettled])
-      .then(([liveness]) => {
+      .then(async ([liveness]) => {
+        // An end that began during the probe decides before its answer does.
+        await runningEndOf(id, probedSessionName);
         if (shutdownInProgress) return;
-        // DELETE, the reapers and revocation remove the handle BEFORE they
-        // kill: a registered handle that is gone now was torn down on
-        // purpose, which stays a terminal exit whatever tmux says.
+        // An end and a revocation take the handle down themselves: a
+        // registered handle that is gone now was torn down on purpose, which
+        // stays a terminal exit whatever tmux says.
         const tornDown = registered && !terminals.has(id);
         if (liveness === "missing" || tornDown) {
           finalizeTerminalExit(exitCode, signalCode);
+          // The shell has exited, so no stop deleted what the session printed.
+          if (liveness === "missing" && !exec && tmuxTerminalBackend) {
+            await trackShutdownWrite(
+              tmuxTerminalBackend.deletePipeLog(probedSessionName),
+            );
+          }
         } else {
           detachDeadAttach(exitCode, signalCode, probedSessionName, liveness);
         }
@@ -11305,8 +13100,9 @@ async function denyIfOsIsolationPending(
   if (!isOsIsolationEnabled(process.env)) return null;
   const actor = getCurrentActor(c);
   const state = await getFoundationState();
+  const personId = auditPersonId(state, actor);
   const count = recordIsolationDeny(state.db, {
-    actorUserId: actor.id,
+    actorUserId: personId,
     actorSource: actor.source,
     surface,
     reason: ISOLATION_PENDING,
@@ -11315,7 +13111,7 @@ async function denyIfOsIsolationPending(
   // First occurrence + every 100th thereafter get a full audit row.
   if (count === 1 || count % 100 === 0) {
     writeAuditEvent(state.db, {
-      actorUserId: actor.id,
+      actorUserId: personId,
       action: "surface.access",
       resourceType: "surface",
       resourceId: surface,
@@ -11351,8 +13147,9 @@ async function denyIfOsIsolationUnsupported(
   if (!isOsIsolationEnabled(process.env)) return null;
   const actor = getCurrentActor(c);
   const state = await getFoundationState();
+  const personId = auditPersonId(state, actor);
   const count = recordIsolationDeny(state.db, {
-    actorUserId: actor.id,
+    actorUserId: personId,
     actorSource: actor.source,
     surface,
     reason: ISOLATION_UNSUPPORTED,
@@ -11360,7 +13157,7 @@ async function denyIfOsIsolationUnsupported(
   });
   if (count === 1 || count % 100 === 0) {
     writeAuditEvent(state.db, {
-      actorUserId: actor.id,
+      actorUserId: personId,
       action: "surface.access",
       resourceType: "surface",
       resourceId: surface,
@@ -11387,7 +13184,8 @@ const isLoopbackHost = isLoopbackBindHost;
 
 /**
  * B2 (§4.3): resolve the execution context for a PTY surface and, on deny,
- * produce the 403 body + audit + revocation. Returns either the brokered exec
+ * produce the refusal (403, or 503 when the account could not be checked) +
+ * audit + revocation. Returns either the brokered exec
  * context to spawn with (undefined ⇒ legacy), or a `deny` with the JSON to
  * return. A drift/ineligibility deny already suspended the mapping in the
  * resolver; we run that user's revocation kill path here (Codex #6).
@@ -11401,7 +13199,7 @@ async function resolvePtyExecutionContext(
   opts: { ownCreates?: number } = {},
 ): Promise<
   | { ok: true; exec?: BrokeredExecContext }
-  | { ok: false; status: 403; body: Record<string, unknown> }
+  | { ok: false; status: 403 | 503; body: Record<string, unknown> }
 > {
   const ctx: ExecutionContext = resolveExecutionContext(state.db, {
     actor,
@@ -11426,13 +13224,14 @@ async function resolvePtyExecutionContext(
     resourceType: "terminal",
     decision: "deny",
     reason: ctx.reason,
-    data: { cwd, osIsolation: true, actorSource: actor.source },
+    data: {
+      cwd,
+      osIsolation: true,
+      actorSource: actor.source,
+      ...(ctx.failedLookup ? { failedLookup: ctx.failedLookup } : {}),
+    },
   });
-  return {
-    ok: false,
-    status: 403,
-    body: { error: "OS isolation denied", reason: ctx.reason },
-  };
+  return { ok: false, ...isolationRefusal(ctx.reason) };
 }
 
 /**
@@ -11996,16 +13795,22 @@ export function createWebApp(
         (terminalCounts.get(term.ownerId) || 0) + 1,
       );
     }
+    const sessionCounts = countActiveSessionsByPerson(state.db);
     const users = listFoundationUsers(state.db).map((user) => ({
       ...user,
       liveTerminalCount: terminalCounts.get(user.id) || 0,
+      // Running sessions by their rows, with or without a terminal here.
+      activeSessionCount: sessionCounts.get(user.id) || 0,
     }));
     return c.json({ users });
   });
 
-  // Admin see-and-end, slice 5: one row per live terminal, metadata only.
-  // Rows come from the allow-list serializer and fields already in memory;
-  // no runtime sync, pipe read or pane capture runs for this list.
+  // An administrator sees and ends: one row per running session, metadata only:
+  // the terminals in memory, then the sessions recorded as running that none
+  // of them belongs to (`connected` false), which End can end as well.
+  // Rows come from the allow-list serializer and fields already in memory or
+  // in the session's row; no runtime sync, pipe read, pane capture or question
+  // to tmux or the root helper runs for this list.
   app.get("/api/admin/sessions", async (c) => {
     const gate = await requireRole(c, ["owner", "admin"], "sessions.list");
     if (!gate.ok) return c.json(gate.body, gate.status as never);
@@ -12021,6 +13826,18 @@ export function createWebApp(
         attached: getTerminalSocketStats(term).activeConnectionCount > 0,
       });
     });
+    for (const id of listActiveSessionIds(state.db)) {
+      const recorded = terminals.has(id) ? null : getTerminalSession(state.db, id);
+      if (!recorded) continue;
+      sessions.push(
+        serializeRecordedSessionForAdmin(recorded, {
+          person: recorded.actorUserId
+            ? getFoundationUserById(state.db, recorded.actorUserId)
+            : null,
+          roots: state.roots,
+        }),
+      );
+    }
     return c.json({ sessions });
   });
 
@@ -12105,6 +13922,25 @@ export function createWebApp(
         400,
       );
     }
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+    const headers = {
+      "Content-Type":
+        auditFormat === "csv"
+          ? "text/csv; charset=utf-8"
+          : "application/x-ndjson; charset=utf-8",
+      "Content-Disposition": `attachment; filename="deckterm-audit-${stamp}Z.${auditFormat}"`,
+      "Cache-Control": "no-store",
+      // The most rows one export answers.
+      "X-DeckTerm-Audit-Limit": String(parsed.limit),
+    };
+    // The framework answers HEAD by running this route and dropping the body
+    // unread. A stream made for it would never end nor be cancelled, and its
+    // slot would stay taken until a restart. So HEAD stops here, with the
+    // headers known without reading rows: no slot, no stream, and no
+    // audit.export row, since nothing is exported.
+    if (c.req.method === "HEAD") {
+      return new Response(null, { status: 200, headers });
+    }
     // One export at a time per person and two for the server (review P2-2):
     // a further request is refused before any query and writes no row. The
     // slot is freed when the stream ends, is cancelled or fails.
@@ -12148,20 +13984,13 @@ export function createWebApp(
       release();
       throw err;
     }
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
     return new Response(stream, {
       status: 200,
       headers: {
-        "Content-Type":
-          auditFormat === "csv"
-            ? "text/csv; charset=utf-8"
-            : "application/x-ndjson; charset=utf-8",
-        "Content-Disposition": `attachment; filename="deckterm-audit-${stamp}Z.${auditFormat}"`,
-        "Cache-Control": "no-store",
-        // How many rows the file holds, the most one export answers, and
-        // whether that limit left older matching rows out.
+        ...headers,
+        // How many rows the file holds, and whether the limit left older
+        // matching rows out.
         "X-DeckTerm-Audit-Rows": String(plan.rows),
-        "X-DeckTerm-Audit-Limit": String(parsed.limit),
         "X-DeckTerm-Audit-Limit-Reached": plan.limitReached ? "1" : "0",
       },
     });
@@ -12444,10 +14273,15 @@ export function createWebApp(
     // The kill primitive runs AFTER the transaction commits (plan §5.1):
     // state before kill.
     if (wantsDisabled === true) {
-      await killUserSessions(targetId, "user_disabled", {
+      const outcome = await killUserSessions(targetId, "user_disabled", {
         actorUserId: gate.ownerId,
       });
-    } else if (wasAdmin && wantsRole === "member") {
+      return c.json({
+        user: updated,
+        revocation: revocationAnswer(state, targetId, outcome),
+      });
+    }
+    if (wasAdmin && wantsRole === "member") {
       await closeUserForeignAttachments(targetId, "role_demoted");
     }
 
@@ -12527,10 +14361,15 @@ export function createWebApp(
     })();
 
     if (decision === "disable") {
-      await killUserSessions(targetId, "user_disabled", {
+      const outcome = await killUserSessions(targetId, "user_disabled", {
         actorUserId: gate.ownerId,
       });
-    } else if (decision === "make_member") {
+      return c.json({
+        user: updated,
+        revocation: revocationAnswer(state, targetId, outcome),
+      });
+    }
+    if (decision === "make_member") {
       await closeUserForeignAttachments(targetId, "role_demoted");
     }
 
@@ -12618,12 +14457,15 @@ export function createWebApp(
     })();
 
     if (decision === "disable") {
-      await killUserSessions(principalId, "user_disabled", {
+      const outcome = await killUserSessions(principalId, "user_disabled", {
         actorUserId: gate.ownerId,
       });
-    } else {
-      await closeUserForeignAttachments(principalId, "grant_revoked");
+      return c.json({
+        user: updated,
+        revocation: revocationAnswer(state, principalId, outcome),
+      });
     }
+    await closeUserForeignAttachments(principalId, "grant_revoked");
 
     return c.json({ user: updated });
   });
@@ -12817,17 +14659,58 @@ export function createWebApp(
     return osMappingProtectedPathsFor(stateDir);
   }
 
+  /** The facts and the policy an account link is checked against, or null when
+   *  the account could not be checked just now. */
+  function checkOsAccount(osUsername: string): {
+    facts: ReturnType<typeof gatherOsAccountFacts>;
+    eligibility: ReturnType<typeof evaluateOsAccountEligibility>;
+  } | null {
+    try {
+      const facts = gatherOsAccountFacts(osUsername, osMappingProtectedPaths());
+      return {
+        facts,
+        eligibility: evaluateOsAccountEligibility(
+          facts,
+          resolveEligibilityPolicy(process.env),
+        ),
+      };
+    } catch (err) {
+      if (!(err instanceof OsAccountUncheckedError)) throw err;
+      console.warn(`[os-mapping] a Unix account could not be checked (${err.message})`);
+      return null;
+    }
+  }
+
+  const ACCOUNT_UNCHECKED_ANSWER = {
+    error: "account_unchecked",
+    reason: "account_unchecked",
+    message:
+      "The server could not check this Unix account just now, so the link was not changed. Try again in a moment.",
+  };
+
   app.get("/api/os-mappings", async (c) => {
     const gate = await requireRole(c, ["owner"], "os_mapping.list");
     if (!gate.ok) return c.json(gate.body, gate.status as never);
     const state = await getFoundationState();
-    const policy = resolveEligibilityPolicy(process.env);
-    const protectedPaths = osMappingProtectedPaths();
     const mappings = listOsMappings(state.db).map((m) => {
       // Live eligibility re-probe per row so the owner sees drift/ineligibility
       // before it bites at use time.
-      const facts = gatherOsAccountFacts(m.osUsername, protectedPaths);
-      const eligibility = evaluateOsAccountEligibility(facts, policy);
+      const checked = checkOsAccount(m.osUsername);
+      if (!checked) {
+        // Neither changed nor ineligible: nobody knows just now.
+        return {
+          ...m,
+          probe: {
+            exists: null,
+            uid: null,
+            gid: null,
+            drift: false,
+            eligible: null,
+            reason: "account_unchecked",
+          },
+        };
+      }
+      const { facts, eligibility } = checked;
       const drift =
         !facts.exists || facts.uid !== m.osUid || facts.gid !== m.osGid;
       return {
@@ -12857,7 +14740,7 @@ export function createWebApp(
     if (!gate.ok) return c.json(gate.body, gate.status as never);
 
     const state = await getFoundationState();
-    const deny = (reason: string, status: 400 | 404 | 409 = 400) => {
+    const auditDeny = (reason: string) =>
       writeAuditEvent(state.db, {
         actorUserId: gate.ownerId,
         action: "os_mapping.create",
@@ -12867,6 +14750,8 @@ export function createWebApp(
         reason,
         data: { userId, osUsername },
       });
+    const deny = (reason: string, status: 400 | 404 | 409 = 400) => {
+      auditDeny(reason);
       return c.json({ error: reason, reason }, status);
     };
 
@@ -12913,12 +14798,13 @@ export function createWebApp(
     // Resolve uid/gid server-side + enforce the full eligibility policy (the
     // same one the broker independently re-checks). The client never supplies
     // numeric ids (invariant §7.2).
-    const facts = gatherOsAccountFacts(osUsername, osMappingProtectedPaths());
+    const checked = checkOsAccount(osUsername);
+    if (!checked) {
+      auditDeny(ACCOUNT_UNCHECKED_ANSWER.reason);
+      return c.json(ACCOUNT_UNCHECKED_ANSWER, 503);
+    }
+    const { facts, eligibility } = checked;
     if (!facts.exists) return deny("account_missing");
-    const eligibility = evaluateOsAccountEligibility(
-      facts,
-      resolveEligibilityPolicy(process.env),
-    );
     if (!eligibility.ok) return deny(`ineligible:${eligibility.reason}`);
     if (
       existingMapping &&
@@ -13106,15 +14992,31 @@ export function createWebApp(
     // Under isolation killUserSessions stops the scope of the uid read
     // before the suspend (isolation plan I5); with isolation off the route
     // keeps its own call, unchanged.
-    await killUserSessions(userId, `os_mapping_suspended:${reason}`, {
-      osUid: suspendMapping.osUid,
-    });
-    if (!isOsIsolationEnabled(process.env)) {
-      try {
-        await brokerKill({ tmuxServerUid: suspendMapping.osUid });
-      } catch (err) {
-        logFailure("os-mapping", `brokerKill tmux-server failed for ${userId}`, err);
+    const isolation = isOsIsolationEnabled(process.env);
+    if (!isolation) {
+      // Each session is stopped and proven, which can outlast Bun's 10 s idle
+      // rule for a request without a body (services/slow-answers.ts).
+      allowAnswerWithin(
+        c,
+        suspendAnswerSeconds(countActiveTerminalSessions(state.db, userId)),
+      );
+    }
+    let outcome: RevocationOutcome;
+    try {
+      outcome = await killUserSessions(userId, `os_mapping_suspended:${reason}`, {
+        osUid: suspendMapping.osUid,
+      });
+      if (!isolation) {
+        try {
+          // No session of the person runs under that account's server now, so
+          // the answer does not depend on this stop.
+          await brokerKill({ tmuxServerUid: suspendMapping.osUid });
+        } catch (err) {
+          logFailure("os-mapping", `brokerKill tmux-server failed for ${userId}`, err);
+        }
       }
+    } finally {
+      restoreBunIdleLimit(c);
     }
     writeAuditEvent(state.db, {
       actorUserId: gate.ownerId,
@@ -13124,7 +15026,10 @@ export function createWebApp(
       decision: "allow",
       reason,
     });
-    return c.json({ mapping: getOsMapping(state.db, userId) });
+    return c.json({
+      mapping: getOsMapping(state.db, userId),
+      revocation: revocationAnswer(state, userId, outcome),
+    });
   });
 
   app.post("/api/os-mappings/:userId/reactivate", async (c) => {
@@ -13148,18 +15053,23 @@ export function createWebApp(
     }
     // Reactivation re-runs the full eligibility validation (§2 — suspension is
     // never auto-reversed).
-    const facts = gatherOsAccountFacts(
-      mapping.osUsername,
-      osMappingProtectedPaths(),
-    );
+    const checked = checkOsAccount(mapping.osUsername);
+    if (!checked) {
+      writeAuditEvent(state.db, {
+        actorUserId: gate.ownerId,
+        action: "os_mapping.reactivate",
+        resourceType: "user",
+        resourceId: userId,
+        decision: "deny",
+        reason: ACCOUNT_UNCHECKED_ANSWER.reason,
+      });
+      return c.json(ACCOUNT_UNCHECKED_ANSWER, 503);
+    }
+    const { facts, eligibility } = checked;
     const drift =
       !facts.exists ||
       facts.uid !== mapping.osUid ||
       facts.gid !== mapping.osGid;
-    const eligibility = evaluateOsAccountEligibility(
-      facts,
-      resolveEligibilityPolicy(process.env),
-    );
     if (drift || !eligibility.ok) {
       const reason = drift
         ? "drift"
@@ -13335,6 +15245,7 @@ export function createWebApp(
           stopped: Boolean(revocation?.stopped && second?.stopped),
           recordFailures:
             (revocation?.recordFailures ?? 0) + (second?.recordFailures ?? 0),
+          keptSessions: second.keptSessions,
         };
       }
       // Review fix B3: the mapping is deleted only when the stop is proven
@@ -13429,18 +15340,17 @@ export function createWebApp(
     // after a restart too; the account's home in the live root list stays a
     // second source (a home mapped while isolation was off has no record).
     // The account lookup is the second source only and runs before the
-    // transaction: when it fails (the account is already gone), the recorded
-    // home roots are still revoked.
-    let facts: { home: string } = { home: "" };
+    // transaction. It needs the passwd entry alone, not the account's groups.
+    // When the account is already gone or could not be looked up, the removal
+    // goes on (it cuts the person off and must not wait for a directory) and
+    // the recorded home roots are still revoked.
+    let accountHome = "";
     try {
-      facts = gatherOsAccountFacts(
-        mapping.osUsername,
-        osMappingProtectedPaths(),
-      );
+      accountHome = lookupOsAccountHome(mapping.osUsername) ?? "";
     } catch (err) {
-      logFailure("os-mapping", `account lookup failed for ${userId}`, err);
+      logFailure("os-mapping", `removing the link of ${userId}: the home folder of the Unix account could not be looked up, so a folder given outside the record may be left to this person (see Settings, Users)`, err);
     }
-    const homeCanon = facts.home ? canonicalizeLexical(facts.home) : null;
+    const homeCanon = accountHome ? canonicalizeLexical(accountHome) : null;
     const accountHomeRootId = homeCanon
       ? (state.roots.find((r) => canonicalizeLexical(r.path) === homeCanon)
           ?.id ?? null)
@@ -13464,7 +15374,7 @@ export function createWebApp(
               resourceId: rootId,
               decision: "allow",
               reason: "os_mapping_deleted",
-              data: { userId, home: facts.home },
+              data: { userId, home: accountHome },
             });
           }
         }
@@ -13535,6 +15445,200 @@ export function createWebApp(
     });
   });
 
+  // The host monitor (docs/plans/2026-12-22-host-monitor-design.md). No route
+  // here ever causes a query of the cards: they answer from what the one
+  // sampler last read.
+  //
+  // The strip polls the summary for every signed-in person. Someone who may
+  // not read it gets the answer of a server without the monitor: no audit row
+  // per poll and nothing told, as GET /api/operators answers an empty list.
+  // That answer ends the page's polling for good, so before the first owner
+  // exists the route answers 503 instead: whoever is setting DeckTerm up is
+  // asked about again by the next poll.
+  app.get("/api/host/summary", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") return c.json({ enabled: false });
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      if (access.status === 401) return c.json(access.body, 401);
+      if (access.reason === "bootstrap_required") {
+        return c.json({ error: "DeckTerm setup is not finished" }, 503);
+      }
+      return c.json({ enabled: false });
+    }
+    return c.json(monitor.summary({ mayQuiet: true }));
+  });
+
+  app.get("/api/host/history", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.read",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+      });
+      return c.json(access.body, access.status);
+    }
+    const query = parseHostHistoryQuery(
+      c.req.query("keys"),
+      c.req.query("rangeS"),
+      c.req.query("fromS"),
+      c.req.query("toS"),
+    );
+    if (!query.ok) return c.json({ error: query.error }, 400);
+    if (!("fromS" in query)) return c.json(monitor.history(query.keys, query.rangeS));
+    // An empty answer would say that nothing was recorded.
+    const span = monitor.historySpan(query.keys, query.fromS, query.toS);
+    if (span === null) return c.json({ error: "history_unreadable" }, 503);
+    return c.json(span);
+  });
+
+  app.get("/api/host/runs", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.read",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+      });
+      return c.json(access.body, access.status);
+    }
+    const rangeS = parseHostRangeS(c.req.query("rangeS"));
+    if (rangeS === null) return c.json({ error: "invalid_range" }, 400);
+    return c.json(monitor.runs(rangeS));
+  });
+
+  // One of these runs by its short reference. One that is not kept is an answer
+  // without a run: 404 stays the word for a monitor that is off.
+  app.get("/api/host/run", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.read",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+      });
+      return c.json(access.body, access.status);
+    }
+    const ref = parseHostRunRef(c.req.query("ref"));
+    if (ref === null) return c.json({ error: "invalid_ref" }, 400);
+    const run = monitor.run(ref);
+    if (run === null) return c.json({ error: "runs_unreadable" }, 503);
+    return c.json(run);
+  });
+
+  app.get("/api/host/events", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.read",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+      });
+      return c.json(access.body, access.status);
+    }
+    const rangeS = parseHostRangeS(c.req.query("rangeS"));
+    if (rangeS === null) return c.json({ error: "invalid_range" }, 400);
+    return c.json(monitor.events(rangeS));
+  });
+
+  app.get("/api/host/energy", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.read",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+      });
+      return c.json(access.body, access.status);
+    }
+    const query = parseHostEnergyQuery(
+      c.req.query("edges"),
+      c.req.query("cards"),
+      Math.floor(Date.now() / 1000),
+    );
+    if (!query.ok) return c.json({ error: query.error }, 400);
+    return c.json(monitor.energy(query.edges, query.cards));
+  });
+
+  // The quiet switch: on, nothing queries the cards until it is flipped back.
+  app.post("/api/host/quiet", async (c) => {
+    const monitor = activeHostMonitor;
+    if (!monitor || monitor.mode === "off") {
+      return c.json({ error: "The host monitor is off on this server." }, 404);
+    }
+    const body = await c.req.json().catch(() => null);
+    const quiet = body && typeof body === "object" ? body.quiet : undefined;
+    const access = await hostMonitorAccess(c);
+    if (!access.ok) {
+      writeAuditEvent(access.state.db, {
+        actorUserId: access.auditActorId,
+        action: "host.quiet",
+        resourceType: "host",
+        resourceId: null,
+        decision: "deny",
+        reason: access.reason,
+        data: typeof quiet === "boolean" ? { quiet } : {},
+      });
+      return c.json(access.body, access.status);
+    }
+    if (typeof quiet !== "boolean") {
+      return c.json({ error: "Send {\"quiet\": true} or {\"quiet\": false}." }, 400);
+    }
+    const result = await monitor.setQuiet(quiet);
+    // The state as it really is now: "stopping" and "failed" are no pause yet.
+    writeAuditEvent(access.state.db, {
+      actorUserId: access.auditActorId,
+      action: "host.quiet",
+      resourceType: "host",
+      resourceId: null,
+      decision: "allow",
+      data: {
+        requested: result.requested,
+        saved: result.saved,
+        quiet: result.quiet,
+        quietState: result.quietState,
+      },
+    });
+    if (!result.saved) return c.json({ error: quietNotSavedText(result), ...result }, 500);
+    return c.json(result);
+  });
+
   app.get("/api/onboarding/doctor", async (c) => {
     // The checks run child processes one after another (services/
     // slow-answers.ts). This route has no permission check of its own: every
@@ -13547,8 +15651,8 @@ export function createWebApp(
     const forwardedProto = c.req.header("x-forwarded-proto") || cfVisitorScheme;
     // The admin-policy check names the administrators and counts other
     // people's sessions, so only an enabled owner or admin gets it. The role
-    // is asked on its own: the path rule below also answers "all" in tunnel
-    // mode and before bootstrap, for anyone.
+    // is asked on its own: the path rule below also answers "all" to people
+    // who are not administrators, in tunnel mode and before bootstrap.
     const brokerLine = brokerVersionDoctorCheck(
       isOsIsolationEnabled(process.env),
       brokerHandshakeAtStartup,
@@ -13606,7 +15710,14 @@ export function createWebApp(
                   mappings: listOsMappings(wallState.db),
                   grants: listScopedGrants(wallState.db),
                   roots: wallState.roots,
-                  lookup: (username) => gatherOsAccountFacts(username, []),
+                  lookup: (username) => {
+                    try {
+                      return gatherOsAccountFacts(username, []);
+                    } catch (err) {
+                      if (err instanceof OsAccountUncheckedError) return null;
+                      throw err;
+                    }
+                  },
                 }),
               );
             } catch (err) {
@@ -13822,7 +15933,7 @@ export function createWebApp(
       if (!resolvedRoot) {
         const state = await getFoundationState();
         writeAuditEvent(state.db, {
-          actorUserId: ownerId,
+          actorUserId: auditPersonId(state, getCurrentActor(c)),
           action: "task.create",
           resourceType: "root",
           decision: "deny",
@@ -15042,9 +17153,9 @@ export function createWebApp(
         // after its proven stop; a tmux one's by the revocation that refused
         // this create (it waits for it) once the scope stop is proven, or by
         // the next one.
-        await killSingleTerminal(state, terminal, "user_disabled_postcheck", {
-          keepRow: Boolean(terminal.exec),
-        });
+        // Without isolation its session is stopped first, like every other
+        // one of a disabled person.
+        await endRefusedTerminal(state, terminal, "user_disabled_postcheck");
         await stopRefusedBrokeredUnit(state, terminal, "user_disabled_postcheck");
         writeAuditEvent(state.db, {
           actorUserId: ownerId,
@@ -15073,7 +17184,9 @@ export function createWebApp(
     // lands between the first resolution and the PTY spawn. Re-resolving here
     // (and only for a brokered terminal) catches it — a deny already suspended
     // the mapping and ran the kill path, and any uid change is a divergent
-    // identity — so we tear the just-created terminal down and 403.
+    // identity — so we tear the just-created terminal down and 403. When the
+    // account could not be checked, only this terminal is taken down, and the
+    // answer is the re-check's own 503.
     if (exec) {
       const recheck = await resolvePtyExecutionContext(
         state,
@@ -15090,13 +17203,13 @@ export function createWebApp(
       ) {
         // The resolver's own deny path may already have killed this terminal via
         // killUserSessions; guard so we don't double-kill (integrated-review
-        // residual #1). killSingleTerminal is idempotent, but skipping is cleaner.
+        // residual #1). Taking it down twice is harmless, but skipping is cleaner.
         if (terminals.has(terminal.id)) {
-          await killSingleTerminal(state, terminal, "os_mapping_postcheck", {
-            keepRow: Boolean(terminal.exec),
-          });
+          await endRefusedTerminal(state, terminal, "os_mapping_postcheck");
         }
         await stopRefusedBrokeredUnit(state, terminal, "os_mapping_postcheck");
+        const unchecked = !recheck.ok && recheck.status === 503;
+        if (unchecked) await endRefusedTmuxRowIfGone(state, terminal);
         writeAuditEvent(state.db, {
           actorUserId: ownerId,
           action: "terminal.create",
@@ -15104,8 +17217,14 @@ export function createWebApp(
           resourceId: terminal.id,
           decision: "deny",
           reason: "os_mapping_postcheck",
-          data: { cwd: resolvedCwd, os_uid: exec.uid },
+          // The re-check wrote its own deny row; its reason ties the two.
+          data: {
+            cwd: resolvedCwd,
+            os_uid: exec.uid,
+            ...(recheck.ok ? {} : { recheck: recheck.body.reason }),
+          },
         });
+        if (unchecked) return fail(c.json(recheck.body, recheck.status));
         return fail(c.json(
           { error: "OS isolation denied", reason: "os_mapping_postcheck" },
           403,
@@ -15265,27 +17384,110 @@ export function createWebApp(
 
     rateLimitState.record(ownerId);
 
-    const tmuxInfo = await getTmuxSessionInfo(sourceTerm.sessionName).catch(
-      () => null,
-    );
+    // Asked of the tmux server that holds the source's session. What a
+    // person's own server answers is that person's claim: its size counts only
+    // when it named a pane, held to the limits of any size, and the view keeps
+    // the folder the server checked for the source.
+    const ownBackend = sourceTerm.backend as BrokeredTmuxBackend | undefined;
+    const tmuxInfo = await getTmuxSessionInfo(
+      sourceTerm.sessionName,
+      ownBackend,
+    ).catch(() => null);
+    const viewSize = ownBackend
+      ? tmuxInfo && tmuxInfo.panePid > 0
+        ? normalizeTerminalSize(tmuxInfo.cols, tmuxInfo.rows)
+        : null
+      : tmuxInfo;
     const terminal = await createManagedTerminal({
-      cwd: tmuxInfo?.cwd || sourceTerm.cwd,
-      cols: tmuxInfo?.cols || sourceTerm.cols,
-      rows: tmuxInfo?.rows || sourceTerm.rows,
+      cwd: (!ownBackend && tmuxInfo?.cwd) || sourceTerm.cwd,
+      cols: viewSize?.cols || sourceTerm.cols,
+      rows: viewSize?.rows || sourceTerm.rows,
       ownerId,
       ownerEmail,
       sessionName: sourceTerm.sessionName,
       exec: linkExec.exec,
     });
-    recordTerminalSession(state.db, {
-      id: terminal.id,
-      actorUserId: ownerId,
-      rootId: resolveFoundationRootIdForPath(state, terminal.cwd),
-      cwd: terminal.cwd,
-      status: "active",
-      execKind: linkExec.exec ? "brokered" : "legacy",
-      osUid: linkExec.exec?.uid ?? null,
-    });
+    // The person may have lost their access while the view's client started,
+    // as on the create path. Only that client is taken down: the session is the
+    // source's, and nothing of the view is recorded.
+    const refuseView = (reason: string, data: Record<string, unknown> = {}) => {
+      if (terminals.has(terminal.id)) takeDownEndedTerminal(terminal.id, ownerId);
+      rowsKeptForRevocation.delete(terminal.id);
+      // The session list writes the row of an open terminal that has none.
+      if (getTerminalSession(state.db, terminal.id)?.status === "active") {
+        markTerminalSessionEnded(state.db, terminal.id);
+      }
+      writeAuditEvent(state.db, {
+        actorUserId: ownerId,
+        action: "terminal.create",
+        resourceType: "terminal",
+        resourceId: terminal.id,
+        decision: "deny",
+        reason,
+        data: { cwd: terminal.cwd, linkedViewOf: sourceId, ...data },
+      });
+    };
+    const refuseDisabled = () => {
+      if (isFoundationLegacyBypassEnabled() || !isPersonDisabled(state, ownerId)) return null;
+      refuseView("user_disabled_postcheck");
+      return c.json(
+        foundationGateJson({
+          message: "DeckTerm account disabled",
+          reason: "user_disabled_postcheck",
+          capability: "terminal.create",
+          resourceType: "terminal",
+          resourceId: "*",
+        }),
+        403,
+      );
+    };
+    const disabled = refuseDisabled();
+    if (disabled) return disabled;
+    if (linkExec.exec) {
+      const { uid, gid } = linkExec.exec;
+      const recheck = await resolvePtyExecutionContext(state, actor, ownerId, sourceTerm.cwd);
+      if (!recheck.ok || recheck.exec?.uid !== uid || recheck.exec.gid !== gid) {
+        refuseView("os_mapping_postcheck", {
+          os_uid: uid,
+          ...(recheck.ok ? {} : { recheck: recheck.body.reason }),
+        });
+        if (!recheck.ok && recheck.status === 503) return c.json(recheck.body, 503);
+        return c.json({ error: "OS isolation denied", reason: "os_mapping_postcheck" }, 403);
+      }
+      const disabledSince = refuseDisabled();
+      if (disabledSince) return disabledSince;
+    }
+    // Nothing is awaited from here to the record.
+    if (isAccessBeingTakenFrom(ownerId) || !terminals.has(terminal.id)) {
+      refuseView("session_unavailable");
+      // The page shows `error` as it is.
+      return c.json({ error: "The linked view was not opened. Try again." }, 503);
+    }
+
+    // The row and the name of the session it shows, both or neither: without
+    // that name the session could not be found once this terminal is gone.
+    try {
+      recordLinkedViewSession(state.db, {
+        id: terminal.id,
+        actorUserId: ownerId,
+        rootId: resolveFoundationRootIdForPath(state, terminal.cwd),
+        cwd: terminal.cwd,
+        status: "active",
+        execKind: linkExec.exec ? "brokered" : "legacy",
+        osUid: linkExec.exec?.uid ?? null,
+        sourceTerminalId: sourceId,
+        sourceSessionName: sourceTerm.sessionName,
+      });
+    } catch (err) {
+      logFailure("sessions", `recording the linked view failed for ${terminal.id}`, err);
+      // Only the view's own client goes; the session is the source's.
+      takeDownEndedTerminal(terminal.id, ownerId);
+      // The page shows `error` as it is.
+      return c.json(
+        { error: "The linked view was not opened, because it could not be recorded. Try again." },
+        503,
+      );
+    }
 
     return c.json(serializeTerminal(terminal));
   });
@@ -15303,10 +17505,10 @@ export function createWebApp(
     // bypass still resolves to the raw actor id (no user rows), unchanged.
     const actor = getCurrentActor(c);
     let ownerId: string;
+    let user: FoundationUser | null = null;
     try {
-      ownerId = isFoundationLegacyBypassEnabled()
-        ? actor.id
-        : resolveCanonicalOwnerId(state, actor).ownerId;
+      if (isFoundationLegacyBypassEnabled()) ownerId = actor.id;
+      else ({ ownerId, user } = resolveCanonicalOwnerId(state, actor));
     } catch (err) {
       if (err instanceof IdentityConflictError) {
         return c.json(
@@ -15318,6 +17520,21 @@ export function createWebApp(
         );
       }
       throw err;
+    }
+    // A disabled person is refused as on the other terminal routes, before a
+    // row is read or a restore is started. No audit row: an open page asks for
+    // the list every few seconds.
+    if (user?.disabled) {
+      return c.json(
+        foundationGateJson({
+          message: "DeckTerm account disabled",
+          reason: "user_disabled",
+          capability: "terminal.attach",
+          resourceType: "terminal",
+          resourceId: "*",
+        }),
+        403,
+      );
     }
     const recordedSessions = listCatalogSessions(state.db, ownerId);
     const seenIds = new Set<string>();
@@ -15361,6 +17578,7 @@ export function createWebApp(
 
           return {
             ...(stale ? { stale: true } : {}),
+            ...(automaticEndIsRetried(state, restoredTerm.id) ? { endFailed: true } : {}),
             ...serializeTerminal(restoredTerm, requestingClientId),
             needsYou: terminalNeedsYou(state, restoredTerm, ownerId),
             ...(await getTerminalTelemetry(
@@ -15381,11 +17599,12 @@ export function createWebApp(
               : getTerminalSession(state.db, recordedSession.id) ||
                 recordedSession
             : recordedSession;
-        const serialized = serializeRecordedTerminalSession(effectiveSession, {
+        const serialized = serializeRecordedTerminalSession(state.db, effectiveSession, {
           resume: summarizeAgentResume(state.db, ownerId, effectiveSession),
         });
         return {
           ...(stale ? { stale: true } : {}),
+          ...(automaticEndIsRetried(state, recordedSession.id) ? { endFailed: true } : {}),
           ...serialized,
           ...(await getTerminalTelemetry(
             {
@@ -15430,6 +17649,7 @@ export function createWebApp(
           }
           return {
             ...(stale ? { stale: true } : {}),
+            ...(automaticEndIsRetried(state, t.id) ? { endFailed: true } : {}),
             ...serializeTerminal(t, requestingClientId),
             needsYou: terminalNeedsYou(state, t, ownerId),
             ...(await getTerminalTelemetry(
@@ -15945,11 +18165,14 @@ export function createWebApp(
   });
 
   // Closing a browser tab first schedules termination instead of immediately
-  // killing the session. Reattaching within the grace window cancels it.
+  // killing the session. Reattaching within the grace window cancels it. The
+  // deadline is kept in the row, so both routes work as well on an active
+  // session that no terminal of this process is attached to.
   app.post("/api/terminals/:id/close-later", async (c) => {
     const actor = getCurrentActor(c);
     const id = c.req.param("id");
-    const term = terminals.get(id);
+    const state = await getFoundationState();
+    const term = openOrActiveTerminal(state, id);
     if (!term) return c.json({ error: "Terminal not found" }, 404);
     if (
       crossesE2ERunNamespaceForRequest({
@@ -15970,13 +18193,17 @@ export function createWebApp(
       return c.json(foundationGateJson(access), access.status);
     }
 
-    const state = await getFoundationState();
+    // It may have ended, or have got a terminal, while access was checked.
+    const open = terminals.get(id);
+    if (!openOrActiveTerminal(state, id)) {
+      return c.json({ error: "Terminal not found" }, 404);
+    }
     ensureTerminalSessionRecorded(state, term);
     const requestingClientId =
       c.req.header("x-deckterm-client-id")?.trim() || null;
-    if (getTerminalSocketStats(term, requestingClientId).hasForeignConnection) {
+    if (open && getTerminalSocketStats(open, requestingClientId).hasForeignConnection) {
       cancelTerminalSessionTermination(state.db, id);
-      term.terminationScheduledAt = undefined;
+      open.terminationScheduledAt = undefined;
       return c.json({
         ok: true,
         terminationScheduledAt: null,
@@ -15985,7 +18212,7 @@ export function createWebApp(
       });
     }
     const terminationScheduledAt = Date.now() + TERMINAL_TAB_CLOSE_GRACE_MS;
-    term.terminationScheduledAt = terminationScheduledAt;
+    if (open) open.terminationScheduledAt = terminationScheduledAt;
     scheduleTerminalSessionTermination(
       state.db,
       id,
@@ -16001,7 +18228,8 @@ export function createWebApp(
   app.delete("/api/terminals/:id/close-later", async (c) => {
     const actor = getCurrentActor(c);
     const id = c.req.param("id");
-    const term = terminals.get(id);
+    const state = await getFoundationState();
+    const term = openOrActiveTerminal(state, id);
     if (!term) return c.json({ error: "Terminal not found" }, 404);
     if (
       crossesE2ERunNamespaceForRequest({
@@ -16021,9 +18249,9 @@ export function createWebApp(
     if (!access.ok) {
       return c.json(foundationGateJson(access), access.status);
     }
-    const state = await getFoundationState();
     cancelTerminalSessionTermination(state.db, id);
-    term.terminationScheduledAt = undefined;
+    const open = terminals.get(id);
+    if (open) open.terminationScheduledAt = undefined;
     return c.json({ ok: true });
   });
 
@@ -16031,7 +18259,11 @@ export function createWebApp(
   app.delete("/api/terminals/:id", async (c) => {
     const actor = getCurrentActor(c);
     const id = c.req.param("id");
-    const term = terminals.get(id);
+    const state = await getFoundationState();
+    // Also an active session that no terminal of this process is attached to:
+    // whoever may end the open terminal may end it, and everyone else gets
+    // the same refusal.
+    const term = openOrActiveTerminal(state, id);
     if (!term) {
       return c.json({ error: "Terminal not found" }, 404);
     }
@@ -16053,21 +18285,18 @@ export function createWebApp(
     if (!access.ok) {
       return c.json(foundationGateJson(access), access.status);
     }
-    // Under per-user isolation the kill goes through the root helper
+    // The stop and its proof can take longer than Bun's idle limit
     // (services/slow-answers.ts).
     allowSlowAnswer(c, "DELETE /api/terminals/:id");
 
-    const state = await getFoundationState();
     // Admin see-and-end, slice 4: when someone else ends the session, the
     // person keeps their agent Resume data and is told who ended it.
-    const endedBySomeoneElse =
-      (getTerminalSession(state.db, id)?.actorUserId ?? term.ownerId) !==
-      access.ownerId;
-    markTerminalSessionEnded(state.db, id);
-    if (!endedBySomeoneElse) forgetAgentResumeOnUserClose(state.db, term);
-    closeTerminalSockets(
-      id,
-      endedBySomeoneElse
+    const sessionOwnerId =
+      getTerminalSession(state.db, id)?.actorUserId ?? term.ownerId;
+    const endedBySomeoneElse = sessionOwnerId !== access.ownerId;
+    const result = await endTerminalSession(id, {
+      closedByItsPerson: !endedBySomeoneElse,
+      socketMessage: endedBySomeoneElse
         ? terminalEndedFrame(
             ["owner", "admin"].includes(
               getFoundationUserById(state.db, access.ownerId)?.role ?? "",
@@ -16076,13 +18305,50 @@ export function createWebApp(
               : "another-person",
           )
         : undefined,
+    });
+    if (result.ok) {
+      return c.json({
+        ok: true,
+        // Another view of the same tmux session is open: only this terminal
+        // has ended.
+        ...(result.outcome === "kept_for_view" ? { sessionKept: true } : {}),
+      });
+    }
+    if (result.reason === "end_not_recorded") {
+      logFailure("sessions", `failed to mark session ${id} ended`, result.error);
+      recordFailedTerminalEnd(state.db, id, access.ownerId, {
+        detail: "end_not_recorded",
+        sessionOwnerId,
+      });
+      return c.json(
+        {
+          error: "Session end not recorded",
+          reason: "end_not_recorded",
+          message:
+            result.outcome === "kept_for_view"
+              ? VIEW_END_NOT_RECORDED_SENTENCE
+              : END_NOT_RECORDED_SENTENCE,
+        },
+        503,
+      );
+    }
+    // Nobody asked this end whether it is still wanted, so what is left is a
+    // stop without proof.
+    const { detail, error } =
+      result.reason === "session_stop_failed"
+        ? result
+        : { detail: "unknown" as const, error: undefined };
+    logFailure("sessions", `could not end ${id} (${detail})`, error);
+    recordFailedTerminalEnd(state.db, id, access.ownerId, { detail, sessionOwnerId });
+    return c.json(
+      {
+        error: "Session not ended",
+        reason: "session_stop_failed",
+        message: SESSION_STOP_FAILED_SENTENCE,
+        detail,
+      },
+      503,
     );
-    removeTerminalState(id);
-    await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
-
-    term.proc.kill();
-    term.terminal.close();
-    return c.json({ ok: true });
   });
 
   // The answer to a "needs you" card (design
@@ -16256,7 +18522,16 @@ export function createWebApp(
     term.rows = rows;
 
     // Resize the PTY (SIGWINCH) and the tmux window, serialized per terminal.
-    await requestTerminalResize(term, cols, rows);
+    if (!(await requestTerminalResize(term, cols, rows))) {
+      return c.json(
+        {
+          error: "Resize failed",
+          message:
+            "The server could not confirm that the terminal took the new size.",
+        },
+        502,
+      );
+    }
     debug(`Terminal ${id} resized to ${cols}x${rows}`);
 
     return c.json({ ok: true, cols, rows });
@@ -16383,7 +18658,8 @@ export function createWebApp(
   //  - the raw query text and cwd are NEVER audited (they can contain secrets);
   //    only queryLength/regex/matchCount/truncated are logged on allow.
   app.post("/api/files/search", async (c) => {
-    const { ownerId } = getCurrentUser(c);
+    const actor = getCurrentActor(c);
+    const personId = auditPersonId(await getFoundationState(), actor);
     const body = (await readJsonObjectBody(c.req)) as {
       cwd?: unknown;
       query?: unknown;
@@ -16459,7 +18735,7 @@ export function createWebApp(
       if (!scoped.ok) {
         const state = await getFoundationState();
         writeAuditEvent(state.db, {
-          actorUserId: ownerId,
+          actorUserId: personId,
           action: "files.search",
           resourceType: "root",
           decision: "deny",
@@ -16511,7 +18787,7 @@ export function createWebApp(
 
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.search",
         resourceType: "root",
         resourceId: scoped.rootId || scoped.root,
@@ -16535,7 +18811,7 @@ export function createWebApp(
     if (!resolvedRoot) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.search",
         resourceType: "root",
         decision: "deny",
@@ -16564,7 +18840,7 @@ export function createWebApp(
       // or cwd here — reason only, empty data.
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.search",
         resourceType: "root",
         decision: "deny",
@@ -16586,7 +18862,7 @@ export function createWebApp(
       secretCountComplete,
       invalidPattern,
     } = await runScopedSearch({
-        ownerId,
+        ownerId: actor.id,
         root: resolvedRoot,
         query,
         regex,
@@ -16602,7 +18878,7 @@ export function createWebApp(
     const state = await getFoundationState();
     const rootId = resolveFoundationRootIdForPath(state, resolvedRoot);
     writeAuditEvent(state.db, {
-      actorUserId: ownerId,
+      actorUserId: personId,
       action: "files.search",
       resourceType: "root",
       resourceId: rootId || resolvedRoot,
@@ -16644,7 +18920,7 @@ export function createWebApp(
   // is audited; the allow row logs COUNTS ONLY (no paths, no query — nothing
   // sensitive to leak into the audit log for a listing endpoint).
   app.get("/api/files/tree", async (c) => {
-    const { ownerId } = getCurrentUser(c);
+    const personId = auditPersonId(await getFoundationState(), getCurrentActor(c));
     const requestedCwd = c.req.query("cwd") || "";
 
     const TREE_MAX_CWD_LEN = 4096;
@@ -16663,7 +18939,7 @@ export function createWebApp(
     if (!resolvedRoot) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.tree",
         resourceType: "root",
         decision: "deny",
@@ -16688,7 +18964,7 @@ export function createWebApp(
     if (!fileAccess.ok) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.tree",
         resourceType: "root",
         decision: "deny",
@@ -16709,7 +18985,7 @@ export function createWebApp(
     const state = await getFoundationState();
     const rootId = resolveFoundationRootIdForPath(state, scope.root);
     writeAuditEvent(state.db, {
-      actorUserId: ownerId,
+      actorUserId: personId,
       action: "files.tree",
       resourceType: "root",
       resourceId: rootId || scope.root,
@@ -16733,6 +19009,28 @@ export function createWebApp(
       return c.json(scoped.body, { status: scoped.status as any });
     let release: (() => void) | undefined;
     try {
+      // The framework answers HEAD by running this route and dropping the
+      // body unread, so a stream made for it would hold its slot and the open
+      // file until the idle timer. HEAD is answered from the file's size: no
+      // slot, no stream. Under per-user isolation the root helper is asked for
+      // the size only, so a file the person's account may see but not read is
+      // refused by the GET alone.
+      if (c.req.method === "HEAD") {
+        allowSlowAnswer(c, "GET /api/files/download");
+        if (execCtx.ctx.kind === "legacy")
+          return await legacyDownloadHead(scoped.root, scoped.relPath);
+        const { kind, size } = await getFsExecutor(execCtx.ctx).statPath(
+          scoped.root,
+          scoped.relPath,
+        );
+        if (kind !== "file")
+          throw new FsExecError("not_regular", "not a regular file");
+        if (size > EDITOR_MAX_FILE_BYTES)
+          throw new FsExecError("too_large", "file too large");
+        return new Response(null, {
+          headers: downloadHeaders(basename(scoped.relPath), size),
+        });
+      }
       release = transferBudget.acquire(getCurrentUser(c).ownerId);
       // Only once the transfer slot is held (a full budget answers 429):
       // under per-user isolation the file is read whole through the root
@@ -17005,7 +19303,7 @@ export function createWebApp(
           );
         const kept = await fx.statPath(scoped.root, scoped.relPath);
         writeAuditEvent(state.db, {
-          actorUserId: getCurrentUser(c).ownerId,
+          actorUserId: binding.actorId,
           action: "file.write",
           resourceType: "root",
           decision: "allow",
@@ -17059,7 +19357,7 @@ export function createWebApp(
 
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: getCurrentUser(c).ownerId,
+        actorUserId: auditPersonId(state, getCurrentActor(c)),
         action: "file.write",
         resourceType: "root",
         decision: "allow",
@@ -17081,8 +19379,8 @@ export function createWebApp(
   // never writes; apply is token+nonce gated. See buildReplacePreview /
   // applyReplace above for the full threat model + invariants.
   app.post("/api/files/replace", async (c) => {
-    const { ownerId } = getCurrentUser(c);
     const actor = getCurrentActor(c);
+    const personId = auditPersonId(await getFoundationState(), actor);
     const body = (await readJsonObjectBody(c.req)) as {
       cwd?: unknown;
       query?: unknown;
@@ -17144,7 +19442,7 @@ export function createWebApp(
     if (!scoped.ok) {
       const state = await getFoundationState();
       writeAuditEvent(state.db, {
-        actorUserId: ownerId,
+        actorUserId: personId,
         action: "files.replace",
         resourceType: "root",
         decision: "deny",
@@ -17181,6 +19479,7 @@ export function createWebApp(
         const result = await applyReplace(
           execCtx.ctx,
           actor.id,
+          personId,
           scoped.root,
           query,
           replacement,
@@ -18770,27 +21069,30 @@ export function createWebApp(
   async function actorPathVisibility(c: any): Promise<PathVisibility> {
     const none: PathVisibility = { all: false, rootIds: new Set() };
     if (isFoundationLegacyBypassEnabled()) return { all: true };
-    if (isEdgeProtectedTunnelMode(process.env)) return { all: true };
     const state = await getFoundationState();
-    if (!isBootstrapComplete(state)) return none;
-    // Resolve like requireFoundationCapability: an owner/admin holds root.use
-    // through the role bundle (no grant rows exist for it), an invited
-    // user's grants are keyed by the canonical users.id, and disabled wins.
-    let ownerId: string;
+    // Resolve like requireFoundationCapability, in its order: an identity
+    // conflict and a disabled person see nothing, in the tunnel mode too,
+    // which otherwise shows everything (also to a login without a person).
+    // An owner/admin holds root.use through the role bundle (no grant rows
+    // exist for it), an invited user's grants are keyed by the canonical
+    // users.id.
+    let canonical: { ownerId: string; user: FoundationUser | null };
     try {
-      const canonical = resolveCanonicalOwnerId(state, getCurrentActor(c));
-      if (canonical.user?.disabled) return none;
-      if (
-        canonical.user &&
-        roleImpliesCapability(canonical.user.role, "root.use")
-      ) {
-        return { all: true };
-      }
-      ownerId = canonical.ownerId;
+      canonical = resolveCanonicalOwnerId(state, getCurrentActor(c));
     } catch (err) {
       if (err instanceof IdentityConflictError) return none;
       throw err;
     }
+    if (canonical.user?.disabled) return none;
+    if (isEdgeProtectedTunnelMode(process.env)) return { all: true };
+    if (!isBootstrapComplete(state)) return none;
+    if (
+      canonical.user &&
+      roleImpliesCapability(canonical.user.role, "root.use")
+    ) {
+      return { all: true };
+    }
+    const ownerId = canonical.ownerId;
     // One grant shows one root: the same per-root shape requireFileAccess
     // checks (hasScopedGrant also honours a "*" grant row).
     return {
@@ -19290,7 +21592,7 @@ export function createWebApp(
 
     const VALID_RESOLUTIONS = new Set(["ours", "theirs", "both"]);
     const state = await getFoundationState();
-    const actorId = getCurrentUser(c).ownerId;
+    const personId = auditPersonId(state, getCurrentActor(c));
     const pathCount = Array.isArray(paths) ? paths.length : 0;
 
     if (
@@ -19301,7 +21603,7 @@ export function createWebApp(
       !VALID_RESOLUTIONS.has(resolution)
     ) {
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "deny",
@@ -19318,7 +21620,7 @@ export function createWebApp(
     const seen = readSeenGitTop(body.gitTop);
     if (!seen.ok) {
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "deny",
@@ -19333,7 +21635,7 @@ export function createWebApp(
       if (!result.ok) {
         const refused = "refused" in result ? result.refused : null;
         writeAuditEvent(state.db, {
-          actorUserId: actorId,
+          actorUserId: personId,
           action: "merge.resolve",
           resourceType: "root",
           decision: "deny",
@@ -19349,7 +21651,7 @@ export function createWebApp(
         );
       }
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "allow",
@@ -19359,7 +21661,7 @@ export function createWebApp(
       return c.json({ ok: true });
     } catch (err) {
       writeAuditEvent(state.db, {
-        actorUserId: actorId,
+        actorUserId: personId,
         action: "merge.resolve",
         resourceType: "root",
         decision: "deny",
@@ -19963,7 +22265,7 @@ export function createWebApp(
         const { surface, reason } = isolationSurface("git");
         const state = await getFoundationState();
         writeAuditEvent(state.db, {
-          actorUserId: getCurrentActor(c).id,
+          actorUserId: auditPersonId(state, getCurrentActor(c)),
           action: "surface.access",
           resourceType: "surface",
           resourceId: `git.${op}`,
@@ -20301,46 +22603,132 @@ export async function restoreRecordedTerminalAfterE2ERunBoundary<T>({
 // Keep the lease strongly reachable even when the entrypoint discards the Bun
 // server wrapper. Native server liveness is not a JavaScript GC ownership root.
 const activeStateOwners = new Set<{ release(): void }>();
-// Ends every terminal whose close-later restore window ran out (the user
-// closed its tab and did not come back). Run by startWebServer's sweep
-// timer; exported so the S3 test can drive one sweep at a chosen time.
+// Ends every session whose close-later restore window ran out (the user
+// closed its tab and did not come back). The deadlines are read from the rows,
+// so a session that no terminal is attached to ends as well. When a stop is not
+// proven, the row and its deadline stay and a later run tries again; it also
+// tries the failed ends of the other timers again, and ends what disabled
+// people still have. Run by a timer of startWebServer; exported so that a test
+// can run it at a chosen time.
 export async function reapScheduledTerminalClosures(
   now: number = Date.now(),
 ): Promise<void> {
   const state = await getFoundationState();
-
-  for (const [id, term] of terminals) {
-    if (!term.terminationScheduledAt || term.terminationScheduledAt > now) {
-      continue;
-    }
-    const sockets = terminalSockets.get(id);
-    const activeSocketsCount = sockets ? sockets.size : 0;
-    if (activeSocketsCount > 0) {
+  const { db } = state;
+  const isDue = (id: string) => {
+    const deadline = getTerminalSession(db, id)?.terminationScheduledAt;
+    return Boolean(deadline) && parseSessionTimestamp(deadline!) <= now;
+  };
+  // A disabled person's session ends as part of taking their access away, also
+  // when its tab was closed before.
+  const ends: AutomaticEnd[] = endsOfDisabledPeople(state);
+  const revoked = new Set(ends.map((end) => end.id));
+  for (const id of listSessionIdsDueToClose(db, new Date(now))) {
+    if (revoked.has(id)) continue;
+    if (openSocketCount(id) > 0) {
       // Defensive race handling: a restored tab always wins over the timer.
-      cancelTerminalSessionTermination(state.db, id);
-      term.terminationScheduledAt = undefined;
+      cancelTerminalSessionTermination(db, id);
+      const term = terminals.get(id);
+      if (term) term.terminationScheduledAt = undefined;
       continue;
     }
-
-    console.log(
-      `[close-later] Ending terminal ${id} after ${Math.round(TERMINAL_TAB_CLOSE_GRACE_MS / 60_000)}min restore window`,
-    );
-    markTerminalSessionEnded(state.db, id);
-    // The user closed it: no Resume afterwards (S3).
-    forgetAgentResumeOnUserClose(state.db, term);
-    removeTerminalState(id);
-    try {
-      await killTmuxSessionIfLast(term.sessionName, undefined, term.backend);
-    } catch (err) {
-      logFailure("close-later", `tmux kill-session error for ${id}`, err);
-    }
-    try {
-      term.proc.kill();
-      term.terminal.close();
-    } catch (err) {
-      logFailure("close-later", `cleanup error for ${id}`, err);
-    }
+    ends.push({
+      id,
+      by: "close-later",
+      wanted: () => openSocketCount(id) === 0 && isDue(id),
+      // The user closed it: no Resume afterwards (S3).
+      options: { closedByItsPerson: true },
+      onEnded: () =>
+        console.log(
+          `[close-later] Ended terminal ${id} after ${Math.round(TERMINAL_TAB_CLOSE_GRACE_MS / 60_000)}min restore window`,
+        ),
+      logFailed: (detail, err) =>
+        logFailure("close-later", `could not end ${id} (${detail})`, err),
+    });
   }
+  const due = new Set(ends.map((end) => end.id));
+  ends.push(...failedEndsToRetry(state).filter((end) => !due.has(end.id)));
+  await Promise.all(ends.map(runAutomaticEnd));
+}
+
+/** How long nothing has happened in an attached terminal, when that is longer
+ *  than its person's policy allows; else null. Detached terminals belong to
+ *  reapDetachedSessions. */
+function idleTooLongMs(id: string): number | null {
+  const term = terminals.get(id);
+  if (!term || openSocketCount(id) === 0) return null;
+  // Disabled unless the deployment configures a window. An attached terminal
+  // quiet at a prompt — an agent waiting for the operator to answer — is
+  // indistinguishable from an abandoned one, and ending it is the worse
+  // mistake. Resolved per owner because C3 makes the policy per user on this
+  // seam, so the check cannot move to the constant.
+  const { idleTimeoutMs } = resolveSessionPolicy(term.ownerId);
+  if (!isReaperEnabled(idleTimeoutMs)) return null;
+  // Idle measured from the later of input/output: a terminal actively
+  // streaming output (a running job on a tab left open) is not idle.
+  const idleMs = idleMsSince(term, Date.now());
+  return idleMs > idleTimeoutMs ? idleMs : null;
+}
+
+/** The same for a terminal nobody is attached to. */
+function detachedTooLongMs(id: string): number | null {
+  const term = terminals.get(id);
+  if (!term?.lastDetachedAt || openSocketCount(id) > 0) return null;
+  // Disabled unless the deployment configures a window. A closed laptop is not
+  // a closed session: the ✕ is how a user says they are done, and
+  // reapScheduledTerminalClosures handles that intention. See
+  // session-reaper-policy.ts.
+  const { detachedTtlMs } = resolveSessionPolicy(term.ownerId);
+  if (!isReaperEnabled(detachedTtlMs)) return null;
+  // Reap a detached session only once it has produced neither input NOR live
+  // output for the detached TTL. Basing this on inactivity (not on how long
+  // the browser has been gone) is what lets an unattended job run overnight
+  // with the browser closed without being reaped — live PTY output keeps
+  // `lastOutputAt` fresh via the persistent attach.
+  const inactiveMs = idleMsSince(term, Date.now());
+  return inactiveMs > detachedTtlMs ? inactiveMs : null;
+}
+
+async function cleanupIdleTerminals(): Promise<void> {
+  const ends: AutomaticEnd[] = [];
+  for (const [id, term] of terminals) {
+    const idleMs = idleTooLongMs(id);
+    if (idleMs === null) continue;
+    ends.push({
+      id,
+      by: "cleanup",
+      wanted: () => idleTooLongMs(id) !== null,
+      // Says why the page's terminal is gone, so it is sent only once it is.
+      options: { socketMessage: JSON.stringify({ type: "idle_timeout" }) },
+      onEnded: () =>
+        console.log(
+          `[cleanup] Closed idle active terminal ${id} (idle: ${Math.round(idleMs / 1000 / 60)}min, owner: ${term.ownerEmail})`,
+        ),
+      logFailed: (detail, err) =>
+        logFailure("cleanup", `could not end ${id} (${detail})`, err),
+    });
+  }
+  await Promise.all(ends.map(runAutomaticEnd));
+}
+
+async function reapDetachedSessions(): Promise<void> {
+  const ends: AutomaticEnd[] = [];
+  for (const [id, term] of terminals) {
+    const inactiveMs = detachedTooLongMs(id);
+    if (inactiveMs === null) continue;
+    ends.push({
+      id,
+      by: "reaper",
+      wanted: () => detachedTooLongMs(id) !== null,
+      onEnded: () =>
+        console.log(
+          `[reaper] Reaped expired detached terminal ${id} (inactive: ${Math.round(inactiveMs / 1000 / 60)}min, owner: ${term.ownerEmail})`,
+        ),
+      logFailed: (detail, err) =>
+        logFailure("reaper", `could not end ${id} (${detail})`, err),
+    });
+  }
+  await Promise.all(ends.map(runAutomaticEnd));
 }
 
 // What Bun.serve does with an error nobody caught, unless NODE_ENV is
@@ -20414,6 +22802,35 @@ export function badRequestWithoutHost(): Response {
       "Cache-Control": NO_STORE_CACHE_CONTROL,
     },
   });
+}
+
+// A terminal whose recorded session is still active but could not be brought
+// back at this moment (the tmux server or the person's account gave no usable
+// answer): "not now", which a page may ask again, never "not there".
+const SESSION_UNAVAILABLE_SENTENCE =
+  "This session is still running, but DeckTerm cannot open it right now.";
+
+/** How long a page's question why its socket was refused waits for the
+ *  session to be brought back. The page gives up on the question after 5 s
+ *  (REFUSAL_CHECK_TIMEOUT_MS in web/reconnect-classify.js), and an account
+ *  that stays silent takes longer than that. */
+export const REFUSAL_CHECK_RESTORE_WAIT_MS = 2_500;
+let refusalCheckRestoreWaitMs = REFUSAL_CHECK_RESTORE_WAIT_MS;
+/** Test-only: the wait above, so no test waits for all of it. */
+export function setRefusalCheckRestoreWaitMsForTests(ms: number): void {
+  refusalCheckRestoreWaitMs = ms;
+}
+
+/** The restore as that question sees it: null when it takes longer than the
+ *  wait. The restore itself goes on, and the next attempt to open the
+ *  terminal joins it or finds the terminal. */
+async function restoreWithinRefusalCheck(
+  restore: () => Promise<Terminal | null>,
+): Promise<Terminal | null> {
+  const outcome = await runWithDeadline(restore, refusalCheckRestoreWaitMs);
+  if (outcome.ok) return outcome.value;
+  if (!outcome.timedOut) throw outcome.error;
+  return null;
 }
 
 export async function startWebServer(host: string, port: number) {
@@ -20857,9 +23274,10 @@ async function startOwnedWebServer(
         // It runs the same checks in the same order and answers the reason
         // as JSON with the same status. Like an upgrade attempt, it follows
         // the path up to the attach decision, so it may bring a recorded
-        // session back into memory (restoreRecordedTmuxSessionSafely) and
-        // record a missing session row, and it writes deny rows (marked
-        // check). After the decision it stops: it never upgrades, writes no
+        // session back into memory (restoreRecordedTmuxSessionSafely, for
+        // which it waits at most REFUSAL_CHECK_RESTORE_WAIT_MS) and record a
+        // missing session row, and it writes deny rows (marked check). After
+        // the decision it stops: it never upgrades, writes no
         // allow row and does not cancel a scheduled close. The trusted-origin
         // rule above applies to it as to an upgrade (a page's POST carries an
         // Origin). The upgrade's own answers stay plain text.
@@ -20986,8 +23404,13 @@ async function startOwnedWebServer(
               actorId: ownerId,
               recordedOwnerId: recordedSession.actorUserId,
               requestUrl: req.url,
-              restore: () =>
-                restoreRecordedTmuxSessionSafely(state, recordedSession),
+              restore: () => {
+                const restore = () =>
+                  restoreRecordedTmuxSessionSafely(state, recordedSession);
+                return checkOnly
+                  ? restoreWithinRefusalCheck(restore)
+                  : restore();
+              },
             });
             if (!restored.ok) {
               return refuse(404, "Terminal not found", {
@@ -20998,21 +23421,21 @@ async function startOwnedWebServer(
           }
         }
 
-        if (!term) {
+        // Nothing to attach to. The row is read again, because the attempt
+        // above may have ended it. A row that is still active goes on to the
+        // attach decision first: whoever may not attach gets the refusal of
+        // an open terminal, everyone else 503 after it. Without tmux no
+        // session outlives its terminal, so there is nothing to wait for.
+        if (
+          !term &&
+          !(TMUX_BACKEND && getTerminalSession(state.db, id)?.status === "active")
+        ) {
           return refuse(404, "Terminal not found", {
             error: "Terminal not found",
           });
         }
 
-        if (!getTerminalSession(state.db, id)) {
-          recordTerminalSession(state.db, {
-            id,
-            actorUserId: term.ownerId,
-            rootId: resolveFoundationRootIdForPath(state, term.cwd),
-            cwd: term.cwd,
-            status: "active",
-          });
-        }
+        if (term) ensureTerminalSessionRecorded(state, term);
 
         const attachDecision = authorizeTerminalAttach(state.db, {
           actorUserId: ownerId,
@@ -21039,6 +23462,16 @@ async function startOwnedWebServer(
               resourceId: id,
             }),
           );
+        }
+        // Allowed, but there is no terminal, or only one that is being stopped
+        // because its owner's access is taken away: try again later. Nothing
+        // is written, and a scheduled close stays scheduled.
+        if (!term || isAccessBeingTakenFrom(term.ownerId)) {
+          return refuse(503, SESSION_UNAVAILABLE_SENTENCE, {
+            error: "Session not available",
+            reason: "session_unavailable",
+            message: SESSION_UNAVAILABLE_SENTENCE,
+          });
         }
         // The check stops here: this caller's upgrade would pass the attach
         // decision (the disabled re-check below only closes a race window).
@@ -21488,132 +23921,20 @@ async function startOwnedWebServer(
       }
     })
     .catch(() => {});
-
-  const cleanupIdleTerminals = async () => {
-    const now = Date.now();
-
-    for (const [id, term] of terminals) {
-      const sockets = terminalSockets.get(id);
-      const activeSocketsCount = sockets ? sockets.size : 0;
-
-      // Only attached terminals; detached ones belong to reapDetachedSessions.
-      if (activeSocketsCount > 0) {
-        // Disabled unless the deployment configures a window. An attached
-        // terminal quiet at a prompt — an agent waiting for the operator to
-        // answer — is indistinguishable from an abandoned one, and ending it
-        // is the worse mistake. Resolved per owner because C3 makes the policy
-        // per user on this seam, so the check cannot move to the constant.
-        const { idleTimeoutMs } = resolveSessionPolicy(term.ownerId);
-        if (!isReaperEnabled(idleTimeoutMs)) continue;
-
-        // Idle measured from the later of input/output: a terminal actively
-        // streaming output (a running job on a tab left open) is not idle.
-        const idleTime = idleMsSince(term, now);
-
-        if (idleTime > idleTimeoutMs) {
-          console.log(
-            `[cleanup] Closing idle active terminal ${id} (idle: ${Math.round(idleTime / 1000 / 60)}min, owner: ${term.ownerEmail})`,
-          );
-          if (sockets) {
-            for (const ws of sockets) {
-              try {
-                ws.send(JSON.stringify({ type: "idle_timeout" }));
-                ws.close();
-              } catch {}
-            }
-          }
-
-          closeTerminalSockets(id);
-          removeTerminalState(id);
-          try {
-            await killTmuxSessionIfLast(
-              term.sessionName,
-              undefined,
-              term.backend,
-            );
-          } catch (err) {
-            if (term.sessionName) {
-              logFailure("cleanup", `tmux kill-session error for ${id}`, err);
-            }
-          }
-
-          try {
-            term.proc.kill();
-            term.terminal.close();
-          } catch (err) {
-            logFailure("cleanup", `cleanup failed for ${id}`, err);
-          }
-        }
-      }
-    }
-  };
-
-  const reapDetachedSessions = async () => {
-    const now = Date.now();
-    const state = await getFoundationState();
-
-    for (const [id, term] of terminals) {
-      const sockets = terminalSockets.get(id);
-      const activeSocketsCount = sockets ? sockets.size : 0;
-
-      // Only reap detached sessions (0 active connections)
-      if (activeSocketsCount === 0 && term.lastDetachedAt) {
-        // Disabled unless the deployment configures a window. A closed laptop
-        // is not a closed session: the ✕ is how a user says they are done, and
-        // reapScheduledTerminalClosures handles that intention. See
-        // session-reaper-policy.ts.
-        const { detachedTtlMs } = resolveSessionPolicy(term.ownerId);
-        if (!isReaperEnabled(detachedTtlMs)) continue;
-
-        // Reap a detached session only once it has produced neither input NOR
-        // live output for the detached TTL. Basing this on inactivity (not on
-        // how long the browser has been gone) is what lets an unattended job
-        // run overnight with the browser closed without being reaped — live
-        // PTY output keeps `lastOutputAt` fresh via the persistent attach.
-        const inactiveMs = idleMsSince(term, now);
-
-        if (inactiveMs > detachedTtlMs) {
-          console.log(
-            `[reaper] Reaping expired detached terminal ${id} (inactive: ${Math.round(inactiveMs / 1000 / 60)}min, owner: ${term.ownerEmail})`,
-          );
-
-          try {
-            await markTerminalSessionEnded(state.db, id);
-          } catch (err) {
-            logFailure("reaper", `failed to mark session ${id} ended in DB`, err);
-          }
-
-          removeTerminalState(id);
-
-          try {
-            await killTmuxSessionIfLast(
-              term.sessionName,
-              undefined,
-              term.backend,
-            );
-          } catch (err) {
-            if (term.sessionName) {
-              logFailure("reaper", `tmux kill-session error for ${id}`, err);
-            }
-          }
-
-          try {
-            term.proc.kill();
-            term.terminal.close();
-          } catch (err) {
-            logFailure("reaper", `cleanup error for ${id}`, err);
-          }
-        }
-      }
-    }
-  };
+  // Not awaited: neither the start nor a request waits for people's servers.
+  void stopSessionsLeftBehind().catch((err) =>
+    console.error("[reconciliation] isolation: looking for sessions left behind failed:", err),
+  );
 
   const lifecycleTimers = [
     setInterval(cleanupClipboardImages, 15 * 60 * 1000),
     setInterval(cleanupIdleTerminals, 5 * 60 * 1000),
     setInterval(reapDetachedSessions, 15 * 60 * 1000),
     setInterval(
-      () => void reapScheduledTerminalClosures(),
+      () =>
+        void reapScheduledTerminalClosures().catch((err) =>
+          logFailure("close-later", "looking for closed tabs failed", err),
+        ),
       TERMINAL_TAB_CLOSE_SWEEP_MS,
     ),
     setInterval(() => {
@@ -21703,6 +24024,45 @@ async function startOwnedWebServer(
     }, HEALTH_JOURNAL_INTERVAL_MS),
   );
 
+  // The host monitor: its sampler and card reader run only when
+  // DECKTERM_HOST_MONITOR switches them on ("off" starts nothing).
+  const hostMonitor = createHostMonitor({
+    mode: readChoiceSetting(process.env, "DECKTERM_HOST_MONITOR") as HostMonitorMode,
+    intervalMs: numberSettingOrDefault(
+      process.env,
+      "DECKTERM_HOST_MONITOR_INTERVAL_MS",
+    ),
+    stateDir: DECKTERM_STATE_DIR,
+    engines: readChoiceSetting(
+      process.env,
+      "DECKTERM_HOST_MONITOR_ENGINES",
+    ) as HostMonitorEngines,
+    groups: readChoiceSetting(
+      process.env,
+      "DECKTERM_HOST_MONITOR_GROUPS",
+    ) as HostMonitorGroups,
+    health: readChoiceSetting(
+      process.env,
+      "DECKTERM_HOST_MONITOR_HEALTH",
+    ) as HostMonitorHealth,
+    runRecords: readFolderSetting(process.env, "DECKTERM_HOST_MONITOR_RUN_RECORDS"),
+    stopWaitMs: HOST_MONITOR_STOP_WAIT_MS,
+  });
+  activeHostMonitor = hostMonitor;
+  void hostMonitor
+    .start()
+    .catch((err) => logFailure("host-monitor", "the host monitor did not start", err));
+  // Tells the card reader to end before it returns; resolves when the reader has
+  // ended, at the latest after HOST_MONITOR_STOP_WAIT_MS, and never rejects.
+  const stopHostMonitor = async (): Promise<void> => {
+    if (activeHostMonitor === hostMonitor) activeHostMonitor = null;
+    try {
+      await hostMonitor.stop();
+    } catch (err) {
+      logFailure("host-monitor", "the host monitor did not stop cleanly", err);
+    }
+  };
+
   // Deliberate service shutdown (deploy/restart), a graceful stop (audit
   // item R2). Tmux-backed sessions survive the restart (state-dir-scoped
   // socket + KillMode=process), so we only detach, and the people's shells
@@ -21723,8 +24083,9 @@ async function startOwnedWebServer(
   //   4. wait for requests in flight and the queued database writes (audit
   //      rows, the session catalogue, agent resume rows, task transitions),
   //      at most DECKTERM_SHUTDOWN_GRACE_MS (default 5000, below the unit's
-  //      TimeoutStopSec=10), then remove runtime.json, release the state
-  //      folder and exit 0.
+  //      TimeoutStopSec=10), and beside that for the host monitor's card reader
+  //      to end, at most HOST_MONITOR_STOP_WAIT_MS; then remove runtime.json,
+  //      release the state folder and exit 0.
   // A second SIGTERM or SIGINT while waiting exits at once (exit code 1).
   const shutdownState = await getFoundationState();
   const stopListening = server.stop.bind(server);
@@ -21751,6 +24112,9 @@ async function startOwnedWebServer(
       `[shutdown] ${signal}: detaching ${terminals.size} terminal(s) (${TMUX_BACKEND ? "tmux sessions preserved" : "raw sessions ended"}); waiting up to ${shutdownGraceMs} ms for requests and writes in flight`,
     );
     for (const timer of lifecycleTimers) clearTimeout(timer);
+    // Ends the card reader's process: it would otherwise outlive a service
+    // whose unit kills only the main process. The exit below waits for it.
+    const readerStopped = stopHostMonitor();
     try {
       void Promise.resolve(stopListening(false)).catch(() => {});
     } catch {
@@ -21774,7 +24138,10 @@ async function startOwnedWebServer(
         term.proc.kill();
       } catch {}
     }
-    void drainForShutdown(() => server.pendingRequests, shutdownGraceMs).then((outcome) => {
+    void Promise.all([
+      drainForShutdown(() => server.pendingRequests, shutdownGraceMs),
+      readerStopped,
+    ]).then(([outcome]) => {
       console.log(
         `[shutdown] told ${notified} open page(s) to reconnect; ${outcome}; exiting after ${Date.now() - startedAt} ms`,
       );
@@ -21787,10 +24154,12 @@ async function startOwnedWebServer(
   process.on("SIGTERM", onTerm);
   const stop = server.stop.bind(server);
   server.stop = async (force) => {
+    const readerStopped = stopHostMonitor();
     await stop(force);
     setBoundRuntime(null);
     removeRuntimeFileSync(DECKTERM_STATE_DIR);
     for (const timer of lifecycleTimers) clearTimeout(timer);
+    await readerStopped;
     process.off("SIGINT", onInt);
     process.off("SIGTERM", onTerm);
     // A draining server retains ownership until process exit. Do not let a new

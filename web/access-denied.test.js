@@ -436,6 +436,26 @@ test("a person whose Unix account is not linked or is suspended is told the owne
   }
 });
 
+test("a person whose Unix account could not be checked just now is told nothing was changed and to try again", () => {
+  for (const scope of ["terminal-create", "files"]) {
+    const notice = planRefusalNotice({
+      title: "Couldn't open a terminal",
+      status: 503,
+      payload: { error: "OS account not checked", reason: "os_account_unchecked" },
+      scope,
+    });
+    expect(notice.body).toBe(
+      "The server could not check your Unix account just now, so it did not do this. Your link and your running sessions are unchanged. Try again in a moment.",
+    );
+    expect(notice.action).toBe("retry");
+    expect(notice.key).toBe("refusal:os_account_unchecked");
+  }
+  // The server sends the same words.
+  const text = readFileSync(join(BACKEND, "server.ts"), "utf8");
+  const m = text.match(/OS_ACCOUNT_UNCHECKED_SENTENCE =\s*"([^"]+)"/);
+  expect(m?.[1]).toBe(refusalText({ reason: "os_account_unchecked" }, { status: 503 }));
+});
+
 test("the Unix account link refusals are plain sentences", () => {
   const cases = [
     ["account_missing", "There is no Unix account with that name on this server."],
@@ -450,6 +470,7 @@ test("the Unix account link refusals are plain sentences", () => {
     ["account_idle_unproven", "could not prove that nothing of this account still runs"],
     ["live_brokered_sessions", "still running under that account"],
     ["drift", "cannot be reactivated"],
+    ["account_unchecked", "could not check this Unix account just now"],
     ["no_mapping", "not linked to a Unix account any more"],
     ["mapping_busy", "Wait a moment"],
     ["missing_role", "Ask the DeckTerm owner"],
@@ -728,6 +749,7 @@ const PINNED_VARIABLE_REASONS = [
   "os_mapping_suspended",
   "os_mapping_drift",
   "os_mapping_ineligible",
+  "os_account_unchecked",
   // services/isolation-surfaces.ts ISOLATION_UNSUPPORTED / ISOLATION_PENDING.
   "os_isolation_unsupported",
   "os_isolation_pending",
@@ -758,6 +780,7 @@ const PINNED_VARIABLE_REASONS = [
   // The Unix account link routes: reactivate (drift, ineligible:<rule>) and
   // unlink (`reason: failure`).
   "drift",
+  "account_unchecked",
   "ineligible:uid_zero",
   "scope_stop_failed",
   "session_record_failed",
@@ -992,6 +1015,64 @@ test("the server's own sentence is kept; the copy is used when the answer has on
   // so the module's sentence is used.
   const perm = describeAccessDenied({ error: "Cannot read file", reason: "permission" });
   expect(perm.text).toContain("not allowed");
+});
+
+// The end of a session (DELETE /api/terminals/:id) that the server could not
+// prove, or could not record.
+const SESSION_STOP_FAILED =
+  "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.";
+
+test("session_stop_failed: the session may still be running, and a later try can end it", () => {
+  // The copy equals the server's constant.
+  expect(readFileSync(join(BACKEND, "server.ts"), "utf8")).toContain(JSON.stringify(SESSION_STOP_FAILED));
+  // Without a detail, with each detail that has no sentence of its own, and
+  // with one this page does not know.
+  for (const detail of [undefined, "no_answer", "still_running", "unknown", "process_remains", "toString", 7]) {
+    const out = describeAccessDenied({ error: "Session not ended", reason: "session_stop_failed", detail }, { status: 503 });
+    expect({ detail, ...out }).toEqual({
+      detail,
+      text: SESSION_STOP_FAILED,
+      showSetupCta: false,
+      action: "retry",
+      code: "session_stop_failed",
+    });
+  }
+});
+
+test("session_stop_failed, revocation_unproven: disabling the person again repeats the stop, a retry does not", () => {
+  const out = describeAccessDenied(
+    { error: "Session not ended", reason: "session_stop_failed", message: SESSION_STOP_FAILED, detail: "revocation_unproven" },
+    { status: 503 },
+  );
+  expect(out).toEqual({
+    text: "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Ending this one session cannot prove it. To repeat the stop, press Disable (or Disable again) for that person in the Users list.",
+    showSetupCta: false,
+    action: null,
+    code: "session_stop_failed",
+  });
+});
+
+test("session_stop_failed, account_unavailable: the link to the account has to come back first", () => {
+  const out = describeAccessDenied(
+    { error: "Session not ended", reason: "session_stop_failed", message: SESSION_STOP_FAILED, detail: "account_unavailable" },
+    { status: 503 },
+  );
+  expect(out).toEqual({
+    text: "This session could not be ended: it runs as a Unix account that is not this person's linked account now, so DeckTerm has nobody to act as. Give the person back the link to that account and end it again, or stop its programs on the server.",
+    showSetupCta: false,
+    action: null,
+    code: "session_stop_failed",
+  });
+});
+
+test("end_not_recorded: the server's own sentence wins, the module's is used without one", () => {
+  const own = "The session was stopped, but that could not be recorded. Try again.";
+  const bare = describeAccessDenied({ reason: "end_not_recorded" }, { status: 503 });
+  expect(bare).toEqual({ text: own, showSetupCta: false, action: "retry", code: "end_not_recorded" });
+  const other = "The session was closed, but its end could not be written down. End it once more.";
+  expect(
+    describeAccessDenied({ error: "Session end not recorded", reason: "end_not_recorded", message: other }, { status: 503 }).text,
+  ).toBe(other);
 });
 
 test("a folder the person was not given, answered as no matching root under isolation, is the folder sentence", () => {

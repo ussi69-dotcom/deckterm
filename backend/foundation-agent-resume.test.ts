@@ -1,5 +1,5 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
   chmodSync,
@@ -739,6 +739,79 @@ test("closing a terminal (DELETE) with its agent alive leaves nothing to resume"
   expect((await json(dry)).reason).toBe("not_resumable");
 });
 
+// A terminal whose program ignores every signal until the test lets it go
+// (a process the kernel cannot end at the moment), and how often it was asked.
+type StubbornProgram = { asked: number; yields: boolean; exit: () => void };
+
+async function createStubbornTerminal(
+  create: () => Promise<string>,
+): Promise<{ id: string; program: StubbornProgram }> {
+  const { RawTerminalBackend } = await import("./services/raw-terminal-backend");
+  const program: StubbornProgram = { asked: 0, yields: false, exit: () => {} };
+  const attach = spyOn(RawTerminalBackend.prototype, "attach").mockImplementation((async (
+    _name: string,
+    options: { onExit?: (proc: unknown, code: number | null, signal: number) => void },
+  ) => {
+    let exit!: () => void;
+    const proc = {
+      pid: 2 ** 22 + 1,
+      exitCode: null as number | null,
+      signalCode: null as string | null,
+      exited: new Promise<void>((resolve) => (exit = resolve)),
+      kill(signal?: string) {
+        if (signal === "SIGTERM") program.asked++;
+        if (program.yields) program.exit();
+      },
+    };
+    program.exit = () => {
+      if (proc.signalCode) return;
+      proc.signalCode = "SIGTERM";
+      options.onExit?.(proc, null, 15);
+      exit();
+    };
+    return { proc, pipePath: null, pipeOffset: 0 };
+  }) as never);
+  try {
+    return { id: await create(), program };
+  } finally {
+    attach.mockRestore();
+  }
+}
+
+/** Such a terminal in its own folder, with a recorded agent. */
+async function stubbornAgentTerminal(name: string, sid: string) {
+  const folder = join(allowedRoot, name);
+  mkdirSync(folder);
+  const made = await createStubbornTerminal(async () => (await createTerminal(folder)).id);
+  withDb((db) =>
+    recordAgentSession(db, made.id, { agentName: "claude", sessionId: sid, cwd: folder }),
+  );
+  return made;
+}
+
+test("a close that failed keeps the session and its agent data; the one that works clears it", async () => {
+  const { setSessionEndSeamsForTests } = await import("./server");
+  const { id, program } = await stubbornAgentTerminal("proj-stays", U2);
+  setSessionEndSeamsForTests({ limits: { processExitMs: 20 } });
+  try {
+    await deleteTerminal(id);
+  } finally {
+    setSessionEndSeamsForTests();
+  }
+  expect(program.asked).toBe(1);
+  expect(withDb((db) => getTerminalSession(db, id))).toMatchObject({
+    status: "active",
+    agentName: "claude",
+    agentSessionId: U2,
+  });
+  program.yields = true;
+  await deleteTerminal(id);
+  expect(withDb((db) => getTerminalSession(db, id))).toMatchObject({
+    status: "ended",
+    agentName: null,
+  });
+});
+
 test("the 15-minute close-later expiry the user started leaves nothing to resume", async () => {
   const term = await liveAgentTerminal("proj-close-later", U1);
   const scheduled = await post(`/api/terminals/${term.id}/close-later`, {});
@@ -754,6 +827,230 @@ test("the 15-minute close-later expiry the user started leaves nothing to resume
   });
   const listed = (await listTerminals()).find((row) => row.id === term.id);
   expect(listed?.resume).toBeNull();
+});
+
+// --- The closed-tab timer when a session does not stop -----------------------
+
+const rowNow = (id: string) => withDb((db) => getTerminalSession(db, id));
+const listItem = async (id: string) =>
+  (await listTerminals()).find((row) => row.id === id);
+const cancelClose = (id: string) =>
+  Promise.resolve(
+    app.fetch(
+      new Request(`http://deckterm.test/api/terminals/${id}/close-later`, {
+        method: "DELETE",
+      }),
+    ),
+  );
+
+function failedEnds(id: string): Array<{ actor: string | null; data: unknown }> {
+  return withDb((db) =>
+    (
+      db
+        .query(
+          `SELECT actor_user_id AS actor, data_json FROM audit_events
+           WHERE action = 'terminal.end' AND reason = 'change_failed'
+             AND decision = 'allow' AND resource_id = ? ORDER BY rowid`,
+        )
+        .all(id) as Array<{ actor: string | null; data_json: string }>
+    ).map((row) => ({ actor: row.actor, data: JSON.parse(row.data_json) })),
+  );
+}
+
+/** Runs the closed-tab timer as if every close were due, at a chosen minute of
+ *  the clock that paces the tries. */
+async function withClosedTabTimer(
+  run: (timerAt: (minute: number) => Promise<void>) => Promise<void>,
+  processExitMs = 10,
+) {
+  const { reapScheduledTerminalClosures, setSessionEndSeamsForTests } = await import("./server");
+  const due = Date.now() + 16 * 60_000;
+  let clock = 0;
+  setSessionEndSeamsForTests({ limits: { processExitMs }, now: () => clock });
+  try {
+    await run(async (minute) => {
+      clock = minute * 60_000;
+      await reapScheduledTerminalClosures(due);
+    });
+  } finally {
+    setSessionEndSeamsForTests();
+  }
+}
+
+test("a closed tab whose session does not stop stays listed and is tried again after 1, 5, then every 15 minutes; an End in between is not held back", async () => {
+  const { id, program } = await stubbornAgentTerminal("proj-retry", U2);
+  expect((await post(`/api/terminals/${id}/close-later`)).status).toBe(200);
+  const deadline = rowNow(id)!.terminationScheduledAt;
+  expect(deadline).toBeTruthy();
+  expect(await listItem(id)).not.toHaveProperty("endFailed");
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await withClosedTabTimer(async (timerAt) => {
+      await timerAt(0);
+      expect(program.asked).toBe(1);
+      expect(rowNow(id)).toMatchObject({
+        status: "active",
+        terminationScheduledAt: deadline,
+        agentName: "claude",
+        agentSessionId: U2,
+      });
+      expect(await listItem(id)).toMatchObject({
+        endFailed: true,
+        status: "active",
+        sessionStatus: "active",
+      });
+      for (const [minute, asked] of [
+        [0.9, 1],
+        [1, 2],
+        [5.9, 2],
+        [6, 3],
+        [20.9, 3],
+        [21, 4],
+      ] as const) {
+        await timerAt(minute);
+        expect([minute, program.asked]).toEqual([minute, asked]);
+      }
+      // A person is not held back, and their try does not move the timer's.
+      await deleteTerminal(id);
+      expect(program.asked).toBe(5);
+      await timerAt(35.9);
+      expect(program.asked).toBe(5);
+      expect(failedEnds(id).filter((row) => "by" in (row.data as object))).toEqual([
+        { actor: ownerId, data: { by: "close-later", detail: "process_remains" } },
+      ]);
+
+      program.yields = true;
+      await timerAt(36);
+      expect(program.asked).toBe(6);
+    });
+    expect(
+      errors.mock.calls.some((call) =>
+        String(call[0]).startsWith(`[close-later] could not end ${id} (process_remains)`),
+      ),
+    ).toBe(true);
+  } finally {
+    errors.mockRestore();
+  }
+  expect(rowNow(id)).toMatchObject({ status: "ended", agentName: null });
+  expect(await listItem(id)).not.toHaveProperty("endFailed");
+});
+
+test("a tab that is opened again after a failed end is no longer listed as failed or tried", async () => {
+  const { id, program } = await stubbornAgentTerminal("proj-back", U2);
+  await post(`/api/terminals/${id}/close-later`);
+  await withClosedTabTimer(async (timerAt) => {
+    await timerAt(0);
+    expect(await listItem(id)).toMatchObject({ endFailed: true });
+    expect(await json(await cancelClose(id))).toEqual({ ok: true });
+    expect(await listItem(id)).not.toHaveProperty("endFailed");
+    await timerAt(60);
+  });
+  expect(program.asked).toBe(1);
+  expect(rowNow(id)?.status).toBe("active");
+  program.yields = true;
+  await deleteTerminal(id);
+});
+
+test("a session that exits by itself after a failed end is forgotten by the timer", async () => {
+  const { id, program } = await stubbornAgentTerminal("proj-exits", U2);
+  await post(`/api/terminals/${id}/close-later`);
+  await withClosedTabTimer(async (timerAt) => {
+    await timerAt(0);
+    program.exit();
+    await waitFor(() => rowNow(id)?.status === "ended");
+    expect(await listItem(id)).not.toHaveProperty("endFailed");
+    // The same id again, due at once: nothing of the failed try is left.
+    withDb((db) => {
+      recordTerminalSession(db, { id, actorUserId: ownerId, cwd: allowedRoot, status: "active" });
+      scheduleTerminalSessionTermination(db, id, new Date());
+    });
+    await timerAt(0);
+    expect(rowNow(id)?.status).toBe("ended");
+  });
+});
+
+test("the timer ends at most four sessions at once and takes none twice", async () => {
+  const stubborn: Array<{ id: string; program: StubbornProgram }> = [];
+  for (let n = 0; n < 6; n++) {
+    const made = await stubbornAgentTerminal(`proj-many-${n}`, U2);
+    await post(`/api/terminals/${made.id}/close-later`);
+    stubborn.push(made);
+  }
+  const asked = () => stubborn.map(({ program }) => program.asked);
+  const total = () => asked().reduce((sum, n) => sum + n, 0);
+  await withClosedTabTimer(async (timerAt) => {
+    // Each try takes twice the limit below.
+    const first = timerAt(0);
+    await waitFor(() => total() >= 4);
+    await Bun.sleep(50);
+    expect(total()).toBe(4);
+    const second = timerAt(0);
+    await Bun.sleep(50);
+    expect(total()).toBe(4);
+    await Promise.all([first, second]);
+    expect(asked()).toEqual([1, 1, 1, 1, 1, 1]);
+  }, 200);
+  for (const { id, program } of stubborn) {
+    expect(rowNow(id)?.status).toBe("active");
+    program.yields = true;
+    await deleteTerminal(id);
+  }
+});
+
+test("a tab that is opened again while the timer's end of it waits keeps its agent data when its shell then exits by itself", async () => {
+  const stubborn: Array<{ id: string; program: StubbornProgram }> = [];
+  for (let n = 0; n < 5; n++) {
+    const made = await stubbornAgentTerminal(`proj-wait-${n}`, U2);
+    // The closes come due in this order.
+    await Bun.sleep(5);
+    await post(`/api/terminals/${made.id}/close-later`);
+    stubborn.push(made);
+  }
+  const last = stubborn.pop()!;
+  await withClosedTabTimer(async (timerAt) => {
+    // The first four take their time; the fifth waits for a place.
+    const run = timerAt(0);
+    await waitFor(() => stubborn.every(({ program }) => program.asked === 1));
+    expect(await json(await cancelClose(last.id))).toEqual({ ok: true });
+    last.program.exit();
+    await waitFor(() => rowNow(last.id)?.status === "ended");
+    await run;
+  }, 200);
+  expect(last.program.asked).toBe(0);
+  expect(rowNow(last.id)).toMatchObject({ agentName: "claude", agentSessionId: U2 });
+  for (const { id, program } of stubborn) {
+    program.yields = true;
+    await deleteTerminal(id);
+  }
+});
+
+test("closing later and Restore work on an active session with no terminal behind it", async () => {
+  const id = "lost-close-later";
+  withDb((db) => {
+    recordTerminalSession(db, { id, actorUserId: ownerId, cwd: allowedRoot, status: "active" });
+    recordAgentSession(db, id, { agentName: "claude", sessionId: U1, cwd: allowedRoot });
+  });
+  await withClosedTabTimer(async (timerAt) => {
+    const scheduled = await post(`/api/terminals/${id}/close-later`);
+    expect(scheduled.status).toBe(200);
+    const body = await json(scheduled);
+    expect(body.ok).toBe(true);
+    expect(Date.parse(rowNow(id)!.terminationScheduledAt!)).toBe(body.terminationScheduledAt);
+
+    // Restore: the deadline is gone, so the timer leaves the session alone.
+    const restored = await cancelClose(id);
+    expect([restored.status, await json(restored)]).toEqual([200, { ok: true }]);
+    expect(rowNow(id)?.terminationScheduledAt).toBeNull();
+    await timerAt(0);
+    expect(rowNow(id)?.status).toBe("active");
+
+    await post(`/api/terminals/${id}/close-later`);
+    await timerAt(0);
+  });
+  expect(rowNow(id)).toMatchObject({ status: "ended", agentName: null });
+  // It has ended: neither route finds it any more.
+  expect((await post(`/api/terminals/${id}/close-later`)).status).toBe(404);
+  expect((await cancelClose(id)).status).toBe(404);
 });
 
 // --- GET /api/terminals: resume on ended rows --------------------------------

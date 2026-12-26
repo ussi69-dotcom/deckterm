@@ -115,3 +115,116 @@ test("a dropped frame (send answers 0) also closes the socket", () => {
   expect(sendTerminalOutput(ws, "b")).toBe("skipped");
   expect(closed).toEqual([OUTPUT_OVERFLOW_CLOSE_CODE]);
 });
+
+// Output that is one JSON object. The page reads such a text frame as a
+// message of the server (web/app.js), so output never leaves as one.
+
+/** The frames one piece of output is sent as. */
+function framesOf(output: string): string[] {
+  const frames: string[] = [];
+  const outcome = sendTerminalOutput(
+    {
+      send: (frame) => frames.push(frame),
+      getBufferedAmount: () => 0,
+      close: () => {},
+    },
+    output,
+  );
+  expect(outcome).toBe("sent");
+  expect(frames.join("")).toBe(output);
+  return frames;
+}
+
+function isJsonObject(frame: string): boolean {
+  try {
+    const value = JSON.parse(frame);
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+test("output that is one JSON object is sent in two pieces, cut right after its first brace", () => {
+  const cases: Array<[string, string, string]> = [
+    ['{"type":"exit"}', "{", '"type":"exit"}'],
+    ["{}", "{", "}"],
+    [' \t\r\n{ "type" : "exit" } \r\n\t ', " \t\r\n{", ' "type" : "exit" } \r\n\t '],
+    ['{"a":{"type":"exit"}}', "{", '"a":{"type":"exit"}}'],
+    // A character of two UTF-16 units right behind the cut and before it.
+    ['{"\u{1F600}":"\u{1F600}"}', "{", '"\u{1F600}":"\u{1F600}"}'],
+  ];
+  for (const [output, head, tail] of cases) {
+    expect(framesOf(output)).toEqual([head, tail]);
+    expect([head, tail].some(isJsonObject)).toBe(false);
+  }
+});
+
+test("every other output is sent as it is, in one frame", () => {
+  for (const output of [
+    "",
+    " \r\n",
+    "$ ls\r\n",
+    "{",
+    "}",
+    " { ",
+    "{ echo hi; }",
+    '{{"type":"exit"}',
+    '{"type":"exit"}{"type":"exit"}',
+    '{"type":"exit"} $ ',
+    '\u001b[1m{"type":"exit"}',
+    // A no-break space is not JSON white space, so this parses as nothing.
+    '\u00a0{"type":"exit"}',
+    // JSON, but no object: the page shows these as text.
+    '[{"type":"exit"}]',
+    "42",
+    '"exit"',
+    "null",
+    "true",
+    "\u{1F600}{}\u{1F600}",
+  ]) {
+    expect(framesOf(output)).toEqual([output]);
+  }
+});
+
+test("large output between two braces is cut without being parsed, and no piece is one JSON object", () => {
+  const megabytes = "x".repeat(4 * 1024 * 1024);
+  const parse = JSON.parse;
+  let parsed = 0;
+  JSON.parse = ((text: string) => {
+    parsed = Math.max(parsed, text.length);
+    return parse(text);
+  }) as typeof JSON.parse;
+  let sent: string[][];
+  try {
+    sent = [
+      framesOf('{"type":"exit","x":"' + megabytes + '"}'),
+      // No JSON as a whole, but it would be one object without its first
+      // brace: the cut comes after all the braces it begins with.
+      framesOf('{ {{"type":"exit"}' + " ".repeat(megabytes.length)),
+      framesOf(megabytes),
+    ];
+  } finally {
+    JSON.parse = parse;
+  }
+  expect(sent.map((frames) => frames.length)).toEqual([2, 2, 1]);
+  expect(sent[0][0]).toBe("{");
+  expect(sent[1][0]).toBe("{ {{");
+  expect(sent.flat().some(isJsonObject)).toBe(false);
+  expect(parsed).toBeLessThanOrEqual(4096);
+});
+
+test("when the first piece already finds the socket too far behind, the second is not sent", () => {
+  const frames: string[] = [];
+  const ws = {
+    send: (frame: string) => {
+      frames.push(frame);
+      return 0;
+    },
+    getBufferedAmount: () => 0,
+    close: () => {},
+  };
+  expect(sendTerminalOutput(ws, '{"type":"exit"}')).toBe("overflow");
+  expect(frames).toEqual(["{"]);
+  expect(sendTerminalOutput(ws, '{"type":"exit"}')).toBe("skipped");
+  expect(frames).toEqual(["{"]);
+});

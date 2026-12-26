@@ -11,6 +11,7 @@ SHA-256 hash, source path or URL, version, license, and any documented transform
 | ---------------------------- | ------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | Lucide UMD, icon subset      | 1.94.0  | `node_modules/lucide/dist/umd/lucide.js`, cut down to the icons the page uses (below)                      | ISC, plus MIT for listed Feather-derived icons |
 | diff2html JavaScript and CSS | 3.8.17  | `node_modules/diff2html/bundles/`                                                                          | MIT                                            |
+| uPlot JavaScript and CSS     | 1.6.32  | `node_modules/uplot/dist/uPlot.iife.min.js` and `uPlot.min.css`                                            | MIT                                            |
 | JetBrains Mono 400           | 5.3.1   | `node_modules/@fontsource/jetbrains-mono/400.css` and its referenced font files                            | SIL OFL 1.1                                    |
 | Symbols Nerd Font Mono       | v3.4.0  | Nerd Fonts commit `fa7b859994228a9c8759f99c55a8d31ee92a1b5e`                                               | MIT                                            |
 
@@ -33,6 +34,11 @@ records the transform. `scripts/build-assets.test.ts` reads the page's code unde
 fails when the code asks for an icon that is not in the list, when the list holds an icon nothing
 asks for, or when an icon draws anything other than what the full set draws. To add an icon, use
 it in `web/`, add its name to `LUCIDE_ICONS` and run `bun run assets:build`.
+
+uPlot draws the charts of the Monitor. The page loads its script before `web/host-chart.js`, the
+only file that calls it. It fits the page's content security policy (scripts from DeckTerm's own
+address only, nothing made from text): `scripts/build-assets.test.ts` fails when a new version
+contains `eval`, `new Function` or code that writes markup.
 
 Run `bun run assets:build` after intentionally changing a pinned asset dependency.
 Run `bun run assets:check` in CI or before review. The check compares the

@@ -18,8 +18,8 @@ export const AGENT_UUID_SOURCE = "/proc/sys/kernel/random/uuid";
 const BASH_UUID_RE =
   "^[0123456789abcdef]{8}-[0123456789abcdef]{4}-[0123456789abcdef]{4}-[0123456789abcdef]{4}-[0123456789abcdef]{12}$";
 
-// Codex 0.163 options that take a value (`codex --help`, `codex resume
-// --help`), as a bash case pattern. Used to skip option values before the
+// Codex options that take a value (`codex --help`, `codex resume --help`,
+// last read from 0.180), as a bash case pattern. Used to skip option values before the
 // subcommand and before resume's SESSION_ID.
 const CODEX_VALUE_OPTIONS = [
   "-c",
@@ -28,6 +28,7 @@ const CODEX_VALUE_OPTIONS = [
   "--disable",
   "--remote",
   "--remote-auth-token-env",
+  "--env",
   "-i",
   "--image",
   "-m",
@@ -173,7 +174,7 @@ export function buildAgentWrapperShell({
     "      return 0",
     "      ;;",
     "    fork) return 0 ;;",
-    "    exec|e|review|login|logout|mcp|mcp-server|plugin|app-server|remote-control|completion|update|doctor|sandbox|debug|apply|a|queue|archive|delete|migrate-rollouts|unarchive|cloud|exec-server|features|help|agents|responses-api-proxy|stdio-to-uds)",
+    "    exec|e|review|login|logout|mcp|mcp-server|plugin|app-server|remote-control|completion|update|doctor|sandbox|debug|apply|a|queue|archive|delete|migrate-rollouts|migrate-nfs-db|unarchive|cloud|exec-server|features|help|agents|responses-api-proxy|stdio-to-uds)",
     "      __dt_plan=none",
     "      return 0",
     "      ;;",

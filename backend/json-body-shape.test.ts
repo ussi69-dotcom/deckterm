@@ -1,6 +1,6 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -179,6 +179,25 @@ test("terminals: POST /api/terminals answers a cwd that is not text without a 50
       cwd: label,
       serverError: false,
     });
+  }
+});
+
+test("terminals: a resize without tmux sizes the shell's own PTY", async () => {
+  // The shell is this process's child on a PTY.
+  const children = Bun.spawnSync(["ps", "-o", "pid=", "--ppid", String(process.pid)]).stdout.toString();
+  const tty = children.split("\n").map((pid) => {
+    try {
+      return readlinkSync(`/proc/${pid.trim()}/fd/0`);
+    } catch {
+      return "";
+    }
+  }).find((path) => path.startsWith("/dev/pts/"));
+  expect(tty).toBeDefined();
+  for (const [cols, rows] of [[101, 37], [64, 19]]) {
+    const answer = await send("POST", `/api/terminals/${terminalId}/resize`, JSON.stringify({ cols, rows }));
+    expect(answer).toEqual({ status: 200, body: JSON.stringify({ ok: true, cols, rows }) });
+    const size = Bun.spawnSync(["stty", "-F", tty!, "size"]).stdout.toString().trim();
+    expect(size).toBe(`${rows} ${cols}`);
   }
 });
 

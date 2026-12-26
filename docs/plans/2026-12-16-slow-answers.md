@@ -94,7 +94,7 @@ pausing body)? "Limit" = the per-request limit this change sets.
 | GET /api/browse (S:15540) | under isolation one list | 30 s | yes | 35 s |
 | POST /api/files/search (S:15659) | grep or the root helper | 5 s (SEARCH_TIMEOUT_MS) | no (body; and under 10 s) | none |
 | GET /api/files/tree (S:15916) | git ls-files or a walk, then a realpath of each result | 3 s + 3 s; the realpath pass none | yes if the realpaths are slow | none; open |
-| DELETE /api/terminals/:id (S:15305) | under isolation one kill-session through the root helper | 15 s | yes | 20 s |
+| DELETE /api/terminals/:id (S:15305) | under isolation one kill-session through the root helper | 15 s | yes | 55 s (20 s until 24 December 2026, see below) |
 | POST /api/terminals (S:14449), task start and judge | under isolation new-session, list, hide status, 2 resizes, pipe capture through the root helper | about 15 s each, about 95 s in all | no (body) | none |
 | DELETE /api/os-mappings/:userId (S:12505) | wait for creates (10 s), sweep, server stop, second pass (10 s each), uid check (5 s), one kill per terminal (10 s each); the account's lock | 45 s + 10 s per terminal; the lock none | yes (no body) | 150 s (10 terminals) |
 | POST /api/os-mappings/:userId/suspend, reactivate (S:12396), PATCH /api/users/:id | session sweep (10 s + 10 s per terminal), getent/id | as above; spawnSync none | no (the page sends `{}`) | none |
@@ -114,6 +114,16 @@ branches, show, commit-files and stash.
 
 Changed on 23 December 2026: when `git log` fails, the log route asks one more git call (a status, to
 tell a repository with no commit yet from a failure), so its limit is 51 s.
+
+Changed on 24 December 2026: the end of a terminal answers only when the stop is proven, so its limit is 55 s: 25 s for
+the stop and the question whether the session is still there (15 + 2 x 5), as long again for another end or a restore of
+the same session that has to finish first, and the 5 s margin ([2026-12-24-session-end-proof.md](2026-12-24-session-end-proof.md)).
+
+Also changed on 24 December 2026: without per-user isolation `POST /api/os-mappings/:userId/suspend` waits for the proof
+that each session of the person has stopped. A request without a body would be cut, so the route sets its own limit with
+`allowAnswerWithin` (`suspendAnswerSeconds`): 60 s for up to four active sessions, 95 s for five to eight, 130 s for nine
+to twelve, and so on. That is 10 s before the stops, 35 s for each four sessions, 10 s for the account's own tmux server
+and the 5 s margin. Past 255 s it has no idle limit until its own bound has passed.
 
 The upload middleware runs **before** the route's own permission checks: `S:11101` reads the body
 (and now sets the 35 s) after the sign-in gates (Cloudflare Access, the company sign-in gate, the

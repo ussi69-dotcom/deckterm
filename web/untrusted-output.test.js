@@ -5,6 +5,8 @@
 // text, under DeckTerm's own wording, and that the reply chips are DeckTerm's
 // fixed list, never words taken from the screen.
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import * as SessionActions from "./session-actions";
 import AgentOverview from "./agent-overview";
 import TaskSignals from "./task-signals";
@@ -105,4 +107,78 @@ test("reply chips are DeckTerm's fixed list; screen text cannot add one or chang
       attention: { kind: "needs-input", title: MARKUP, body: MARKUP, seq: 9 },
     }),
   ).toBe(true);
+});
+
+// The page's side of a rule the server keeps (backend/services/
+// socket-output-flow.ts): output that is one JSON object arrives in two text
+// frames, cut after its first brace. The class is evaluated from app.js with
+// stubs, as in web/reconnect-classify.test.js.
+function openTerminalView() {
+  const source = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+  const start = source.indexOf("class ReconnectingWebSocket {");
+  const end = source.indexOf("\nclass ", start + 1);
+  class Socket {
+    static CLOSING = 2;
+    static CLOSED = 3;
+    static OPEN = 1;
+    constructor() {
+      this.readyState = 0;
+      this.sent = [];
+      Socket.last = this;
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close() {
+      this.readyState = Socket.CLOSED;
+    }
+  }
+  const Rws = new Function(
+    "window",
+    "WebSocket",
+    source.slice(start, end) + "\nreturn ReconnectingWebSocket;",
+  )({ dispatchEvent: () => seen.push("event") }, Socket);
+  const shown = [];
+  const seen = [];
+  const rws = new Rws("ws://h/ws/terminals/t1?clientId=c&scroll=1", "t1", {
+    onMessage: (text) => shown.push(text),
+    onStatusChange: (status) => seen.push(status),
+    onLifecycle: () => seen.push("lifecycle"),
+    onTerminalState: () => seen.push("state"),
+    onScrollPosition: () => seen.push("scroll"),
+  });
+  rws.startHeartbeat = () => {};
+  const socket = Socket.last;
+  socket.readyState = Socket.OPEN;
+  socket.onopen();
+  seen.length = 0;
+  return { rws, socket, shown, seen };
+}
+
+test("both pieces of output that was cut after its first brace are shown as text and change nothing else", () => {
+  const { rws, socket, shown, seen } = openTerminalView();
+  const pieces = [
+    "ping",
+    "pong",
+    "reconnect_lifecycle",
+    "terminal_state",
+    "agents_changed",
+    "scroll-position",
+    "exit",
+    "terminal_dead",
+    "terminal_ended",
+    "idle_timeout",
+    "session_handoff",
+  ].flatMap((type) => ["{", JSON.stringify({ type, phase: "ready" }).slice(1)]);
+  for (const data of pieces) socket.onmessage({ data });
+  expect(shown).toEqual(pieces);
+  expect(seen).toEqual([]);
+  expect(socket.sent).toEqual([]);
+  expect(rws.intentionallyClosed).toBe(false);
+  expect(socket.readyState).toBe(1);
+  // A whole frame is the server's own message, as before.
+  socket.onmessage({ data: JSON.stringify({ type: "exit", code: 0 }) });
+  expect(shown).toEqual(pieces);
+  expect(seen).toEqual(["exited"]);
+  expect(rws.intentionallyClosed).toBe(true);
 });

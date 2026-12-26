@@ -144,12 +144,12 @@ downloaded files and the unpacked folder; the service runs its own copy in
 
 ```bash
 cd ~
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.19/deckterm-1.0.0-rc.19.tar.gz
-curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.19/SHA256SUMS
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.20/deckterm-1.0.0-rc.20.tar.gz
+curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.20/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
-`sha256sum -c` must print `deckterm-1.0.0-rc.19.tar.gz: OK`: the archive arrived
+`sha256sum -c` must print `deckterm-1.0.0-rc.20.tar.gz: OK`: the archive arrived
 whole. These lines name one release by its version. The releases so far are
 release candidates (pre-releases), which GitHub's "latest release" link does
 not show; https://github.com/ussi69-dotcom/deckterm/releases lists every
@@ -159,15 +159,15 @@ additionally proves which workflow of the repository built the archive, from
 which tag, with the same options `upgrade.sh` uses (section 4):
 
 ```bash
-gh attestation verify deckterm-1.0.0-rc.19.tar.gz --repo ussi69-dotcom/deckterm \
+gh attestation verify deckterm-1.0.0-rc.20.tar.gz --repo ussi69-dotcom/deckterm \
   --signer-workflow ussi69-dotcom/deckterm/.github/workflows/release.yml \
-  --source-ref refs/tags/v1.0.0-rc.19 --deny-self-hosted-runners
+  --source-ref refs/tags/v1.0.0-rc.20 --deny-self-hosted-runners
 ```
 
 **Unpack it and start the guided installer:**
 
 ```bash
-tar -xzf deckterm-1.0.0-rc.19.tar.gz && cd deckterm-1.0.0-rc.19
+tar -xzf deckterm-1.0.0-rc.20.tar.gz && cd deckterm-1.0.0-rc.20
 bash scripts/install.sh --guide
 ```
 
@@ -745,7 +745,8 @@ bash ~/apps/deckterm/current/scripts/upgrade.sh --archive <folder>/deckterm-<ver
 What you should see at the end: "Done: DeckTerm <version> is running (current ->
 releases/<version>)." A refusal ends with "Nothing was installed" and a "Next:"
 line. `upgrade.sh` only moves forward: a release that is already installed or
-older than the running one is refused (use `rollback.sh`). Every step and what
+older than the running one is refused (use `rollback.sh`); a release installed
+from a git checkout is not ordered against published ones. Every step and what
 each check proves: `docs/upgrade-and-backup-runbook.md`, section 8.
 
 **When a release names a newer Bun.** `upgrade.sh` installs DeckTerm's own
@@ -938,10 +939,10 @@ which features are unavailable under it, and what survives a restart:
    ```bash
    sudo install -d -o root -g root -m 0755 /usr/local/src/deckterm
    cd /usr/local/src/deckterm
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.19/deckterm-1.0.0-rc.19.tar.gz
-   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.19/SHA256SUMS
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.20/deckterm-1.0.0-rc.20.tar.gz
+   sudo curl -fLO https://github.com/ussi69-dotcom/deckterm/releases/download/v1.0.0-rc.20/SHA256SUMS
    sudo sha256sum -c SHA256SUMS
-   sudo tar -xzf deckterm-1.0.0-rc.19.tar.gz --strip-components=1
+   sudo tar -xzf deckterm-1.0.0-rc.20.tar.gz --strip-components=1
    ```
 
    On a server without internet access, copy the release archive and its
@@ -1892,7 +1893,11 @@ When someone leaves or must lose access:
    DeckTerm ends all their sign-ins, **stops their terminals** (the programs in
    them end) and closes their connections; in the tests this takes well under a
    second. A disabled person who signs in at Microsoft gets "Your DeckTerm
-   account is turned off".
+   account is turned off". When DeckTerm cannot prove that everything they ran
+   has stopped, a warning in their row says so and what comes next, and **Disable
+   again** repeats the stop; suspending a Unix account link warns in the same
+   way. The answer of the request itself says it in the field `revocation`
+   (`docs/security-model.md`, section 9.3).
 2. **Then remove them in Entra** (unassign them from the app, or block the
    account), as the company's process requires.
 

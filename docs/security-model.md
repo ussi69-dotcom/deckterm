@@ -56,7 +56,7 @@ In scope (defended):
 | Threat | Defense |
 | --- | --- |
 | Authenticated user A reading or modifying user B's files through the terminal, explorer, editor, git, search, upload or replace | Per-user isolation: every such operation runs as A's own Unix account through the root helper, or is refused (§9). Unix file permissions are the boundary. Without isolation there is no such boundary, which is why a second person needs isolation or a declared trusted team (§5). |
-| A member escalating through admin surfaces (rewriting the settings file in Setup, user management, grants) | Role-gated routes (`owner` / `admin`), deny-by-default capability checks, audited. Setup's changes (`POST /api/onboarding/apply` and `/remediate`) pass only `requireOnboardingAdmin` in `backend/server.ts`, whose decision is `decideSetupAccess` (`backend/services/setup-access.ts`: anyone under the legacy bypass or in edge-tunnel mode, otherwise an enabled owner or administrator after bootstrap). The gate finds the caller's person the way every other gate does (the resolved person, `resolveCanonicalOwnerId`, so a person added after the first owner counts with their own role), and an identity conflict is refused. `GET /api/foundation/status` answers the same decision as `auth.maySetup`; the page's "Open Setup" button follows it as a courtesy, not as this protection. |
+| A member escalating through admin surfaces (rewriting the settings file in Setup, user management, grants) | Role-gated routes (`owner` / `admin`), deny-by-default capability checks, audited. Setup's changes (`POST /api/onboarding/apply` and `/remediate`) pass only `requireOnboardingAdmin` in `backend/server.ts`, whose decision is `decideSetupAccess` (`backend/services/setup-access.ts`: anyone under the legacy bypass; in edge-tunnel mode every login except a disabled person's; otherwise an enabled owner or administrator after bootstrap). The gate finds the caller's person the way every other gate does (the resolved person, `resolveCanonicalOwnerId`, so a person added after the first owner counts with their own role), and an identity conflict is refused. `GET /api/foundation/status` answers the same decision as `auth.maySetup`; the page's "Open Setup" button follows it as a courtesy, not as this protection. |
 | Unauthenticated access | Actor resolution fails closed with 401; the bootstrap gate (no owner yet) refuses every capability until the owner is made with the setup token. |
 | A disabled or revoked user continuing to act | Disabled wins over grants; disabling a person ends their sign-ins, terminals and connections, and under isolation stops their tmux server (§9.3). |
 | Forged identity headers | `cloudflare-access` mode verifies the Access token server-side (issuer, audience, signature); company sign-in uses the authorization code flow with PKCE and a nonce and keeps sessions server-side. Header-trusting `cloudflare-tunnel` mode is for one person behind the tunnel only and **refuses to start on an address that is not loopback** outside development unless `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` is set. A loopback address does not keep out the server's own accounts and programs: each of them can reach the port and write the header itself. A request with no header is refused before any route or file (401; only reading `/api/health` stays open), which stops a browser or a scanner at a tunnel that has no Access application in front of it. It checks that a person is named, not that the name is true: a caller who writes the header is let in, also from outside where no Access application stands in front (DeckTerm cannot tell a header the edge added from one the visitor wrote). The mode therefore fits only a machine where nobody else has an account, behind a Cloudflare Access application (§5, §8). |
@@ -161,7 +161,7 @@ list, and the server refuses a list write made on a list that changed since it w
 | -------------------------------------------------------- | ------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `cloudflare-access`                                      | CF Access JWT verified by the app                 | **Yes**, with isolation or a declared trusted team | Required (or company sign-in) for isolation mode.                                                                                                   |
 | `oidc` (company sign-in, `DECKTERM_OIDC_REQUIRED=1`)     | Entra ID token verified by the app; server-side session | **Yes**, with isolation or a declared trusted team | Implemented. Microsoft Entra ID is the only provider in version 1. Honest limit: with isolation off every shell runs as the service account, so it can read the sign-in key file and rewrite the user database (session handles are stored hashed and cannot be replayed); only per-user isolation protects them. Setup: `docs/install-dedicated-server.md` section 8. |
-| `cloudflare-tunnel`                                      | Forwarded email header, **unverified by the app** | **No — trusted-proxy single-tenant only** | Safe only when the app binds loopback and is reachable solely through the tunnel. Every account and program on the same server can reach a loopback port and send the header itself. A request with no header is refused with 401 (until 18 December 2026 it was one default person, `tunnel`); a header the caller wrote is not told apart from one the edge added. So the tunnel's host name needs a Cloudflare Access application whose policy signs people in; a Bypass policy or a service token sends no e-mail. Isolation mode treats these actors as unmapped (deny). |
+| `cloudflare-tunnel`                                      | Forwarded email header, **unverified by the app** | **No — trusted-proxy single-tenant only** | Safe only when the app binds loopback and is reachable solely through the tunnel. Every account and program on the same server can reach a loopback port and send the header itself. A request with no header is refused with 401 (until 18 December 2026 it was one default person, `tunnel`); a header the caller wrote is not told apart from one the edge added. So the tunnel's host name needs a Cloudflare Access application whose policy signs people in; a Bypass policy or a service token sends no e-mail. Isolation mode treats these actors as unmapped (deny). A login that belongs to a disabled person is refused by terminals, files and Setup alike and is shown no folder path; a login with no person row is let in. |
 | development (`DECKTERM_RUNTIME_ENV=development`, CI, tests) | None (`anonymous`)                         | No                                        | Development and CI only; the `DECKTERM_LEGACY_NO_BOOTSTRAP=1` bypass works only there.                                                   |
 
 **A second person needs isolation or a declared trusted team.** With `DECKTERM_OS_ISOLATION`
@@ -250,6 +250,11 @@ Security-relevant configuration fails **closed**:
   nothing is started; the error is audited and the operation is not retried as anyone else.
 - A linked account that changed or stopped meeting the rules at use time (uid reused, account
   renamed or removed, group change) ⇒ the link is suspended, the request refused and audited.
+- A linked account that could not be checked (the system's account lookup failed, or gave no
+  answer within 3 seconds) ⇒ only that request is refused, with 503 `os_account_unchecked`, and
+  audited; the link and the running sessions stay as they are. A lookup that gave no answer in
+  time is not started again for 10 seconds; an answer is never remembered, so every request
+  checks the live account.
 - `cloudflare-tunnel` mode outside development on an address that is not loopback without
   `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` ⇒ refuses to start.
 - Isolation on with no owner, unreviewed admins, unreviewed wildcard grants, the legacy bypass,
@@ -298,7 +303,7 @@ refusal, `missing_role`, and the refusal is itself audited as `audit.read` or `a
   space or control characters, or that starts with a tab, carriage return or line feed, gets a
   leading apostrophe, so a spreadsheet shows it as text and never runs it) or JSON Lines for
   tools (one row per line). One export at a time per person and two for the whole server; a
-  further request gets 429 `export_busy` and writes no row. At most 50,000 rows per export; the answer's headers say
+  further request gets 429 `export_busy` and writes no row. A HEAD request for the export takes no slot and writes no row; it answers the export's headers without the row count. At most 50,000 rows per export; the answer's headers say
   how many rows it holds (`X-DeckTerm-Audit-Rows`), the limit (`X-DeckTerm-Audit-Limit`) and
   whether the limit left older rows out (`X-DeckTerm-Audit-Limit-Reached: 1`). Each export
   writes one `audit.export` row: who, the range and filter, the format and how many rows. The
@@ -335,6 +340,27 @@ tell).
 | Setup and the server | `onboarding.apply`, `onboarding.remediate`, `team.trusted_declared`, `policy.admin_see_and_end`, `multiuser.gate`, `broker.version`, `retention.prune` | As each happens. |
 | Tasks and push | `task.create`, `task.start`, `task.judge`, `task.run-checks`, `task.message`, `task.delete`, `push.subscribe`, `push.unsubscribe` | A task's refusals; a task that starts an agent records its terminal as `terminal.create`. `task.run-checks`, `task.message` and `push.subscribe` both (a subscription on a host that is no push service is a deny row with the host); `push.unsubscribe` allow. |
 | The trail itself | `audit.read` (refusals only), `audit.export` | Refusals, and one allow row per export. |
+
+`actor_user_id` is the person's id also where the sign-in has an id of its own; only a login that
+belongs to no person, or whose identity is in conflict, is named by the login's id. Rows of
+search, replace, the file list, the editor's save, folder access, resolved conflicts and isolation
+refusals written by earlier releases can hold the login's id of an invited person.
+
+A new terminal that is refused after it has started leaves two rows: the refusal with its reason,
+and `os_mapping_postcheck` for the terminal that was taken down, whose details name that reason
+as `recheck`.
+
+An end of a session that fails leaves two rows as well: the `terminal.end` row of the permission check, and a second
+`terminal.end` row with the reason `change_failed`, whose details name the cause (`detail`) and whose session it is. A
+successful end adds no second row. The timers that end closed, idle and detached sessions, and the end of a linked
+view that is no longer connected (`linked-view`), have no permission check: they write one `change_failed` row for the
+first failure of a session, naming the timer (`by`), and none for the tries that follow. This row is tried once; if it
+cannot be written, the server logs `[sessions] audit write failed for <id>`.
+
+A linked view that is refused after its client has started leaves a `terminal.create` deny row with the reason, and
+its details name the terminal it was opened from (`linkedViewOf`). A session that a start under isolation found still
+running after its terminal had ended (§9.4) gets one `terminal.end` allow row with the reason `session_left_behind`.
+That row names the session's person, although DeckTerm stopped the session by itself.
 
 Not recorded: a person's own display settings (`PUT /api/settings`), a task's status change
 (edit, pause, reset), a terminal resize beyond its `terminal.write` gate row, a download (its
@@ -524,6 +550,13 @@ ignore. Database writes caused by markers are bounded too: at most one stored st
 row per second per terminal, and one agent-row write at a time per terminal, for the newest
 marker only.
 
+On the terminal socket the page reads a text frame that is one JSON object as a message of the
+server, and every other frame as output. The server therefore never sends output as such a frame:
+output that is, apart from white space, one JSON object goes out as two frames, cut after its
+opening brace (`backend/services/socket-output-flow.ts`). The terminal shows the same text, and a
+printed line such as `{"type":"exit"}` stays a line of text. This holds for live output and for
+what a page gets again after a reconnect.
+
 Two effects act on a person's click, or without one, by design:
 
 - A plain `https://` address in the output opens in a new tab on a click, without a question;
@@ -553,7 +586,8 @@ Two effects act on a person's click, or without one, by design:
 The terminal area itself is the program's: it can draw anything there, including text that
 looks like DeckTerm. Tests with crafted output: `backend/untrusted-output.test.ts` (a real
 terminal of a real server), `backend/untrusted-output-pace.test.ts` (pushes, database writes,
-the agent-done check), `web/untrusted-output.test.js` (the page shows it as text), `web/terminal-clipboard.test.js` (the clipboard rules), and the
+the agent-done check), `backend/services/socket-output-flow.test.ts` and a tmux case in `backend/attach-exit-liveness.test.ts`
+(output that looks like a message of the server), `web/untrusted-output.test.js` (the page shows it as text), `web/terminal-clipboard.test.js` (the clipboard rules), and the
 parser tests in `backend/telemetry.test.ts` and `web/live-cwd.test.js`.
 
 ## 9. Per-user isolation
@@ -586,6 +620,8 @@ Setup doctor lines that show where grants and permissions disagree, are in
     by the owner (Suspend), when the account changed on the server since it was linked (removed,
     or its user or group number changed), when the account no longer meets the rules (the
     refusal names the rule), or while a removal could not finish (Remove link again retries).
+    A lookup that fails never suspends a link, and a link is neither made nor reactivated for an
+    account that could not be checked (503 `account_unchecked`).
 - **The rules an account must meet to be linked**: user id at least `DECKTERM_MIN_UID` (default
   1000) and not 0; primary group not 0; not the service account and not a member of its primary
   group; a member of `DECKTERM_OS_USERS_GROUP` (default `deckterm-users`); not a member of root's
@@ -604,16 +640,59 @@ Setup doctor lines that show where grants and permissions disagree, are in
   and it cannot see jobs scheduled for later (cron, at, timers of the person's own service
   manager) or files the person left behind (shell start-up files, keys). So an account one person
   has used is never given to another person: make a new account for the new person, and lock or
-  remove the old one with the system's own tools.
+  remove the old one with the system's own tools. The removal does not wait for the account
+  lookup: the home folders recorded for the link are revoked, and the server's log says when the
+  account's home could not be looked up, because a folder given outside that record may then be
+  left to the person.
 
 ### 9.3 Taking access away
 
-Disabling a person, suspending or removing their link, and an account found changed all end
-every active session of that person, also those nobody has open, and ask the root helper to stop
-that person's tmux server unit. A session row ends only after the stop is proven; when a stop
-cannot be proven, the row stays active, the person stays blocked, and an audit row and a log line
-say so (disable and suspend still answer 200). Removing a link waits for the stop and keeps the
-link suspended until it is proven.
+Disabling a person, suspending or removing their link, and an account found changed first close
+every page the person has open, on their own terminals and on other people's, before any session is
+asked to stop. Then they end every active session of that person, also those nobody has open, and
+under isolation ask the root helper to stop that person's tmux server unit. A session row ends only
+after the stop is proven; when a stop cannot be proven, the row stays active, the person stays
+blocked, and an audit row and a log line say so. Disable and suspend still answer 200, and the
+answer's field `revocation` says whether every stop is proven (`stopped`), how many sessions are
+recorded as active (`keptSessions`) and who tries again (`retry`); Settings, Users shows a warning.
+Removing a link waits for the stop and keeps the link suspended until it is proven.
+
+While a person's access is being taken away, none of their sessions is opened again, with and
+without isolation: a page that reconnects is answered at once, with 403 for a disabled person and 503
+`session_unavailable` for one whose link is being suspended. A disabled person is refused the list of
+their terminals as well (403 `user_disabled`), and asking for it opens no session again.
+
+Without isolation the person's sessions run in DeckTerm's own tmux server, and each one is stopped
+there and its row ended on proof. What a disabled person still has running after that is tried again
+by the server itself, after 1 minute, 5 minutes and then every 15 minutes, until it has ended or the
+person is enabled again (`retry` is `automatic`), and it is not opened again meanwhile, also not at
+a start. In every other case `retry` is `manual`: somebody has to send the request again. Without isolation a kept
+session gets one `terminal.revoked` deny row per request, with the reason `session_stop_failed` (or
+`session_record_failed` when it stopped but that could not be recorded) and the cause in `detail`;
+the server's own tries add no row until the session has ended, which writes an allow row.
+
+Under isolation neither an End nor a timer ends a session of a disabled person: only the stop of all their programs
+does, because the end of one session proves less. An End of one of them asks nobody, changes nothing and answers 503
+`session_stop_failed` with the detail `revocation_unproven`, whatever kind of session it is and also after a restart; the
+timers leave it alone. The same holds for a session in the person's own tmux server whose row was kept because the stop
+was not proven. "Disable again" in Settings, Users (or `PATCH /api/users/:id` with `{"disabled":true}`) repeats the stop.
+
+Under isolation DeckTerm can also find by itself, at a start or when somebody asks for a recorded session, that the
+person is disabled, their link is suspended or their account has changed. It then takes the access away once for all
+of their sessions. When that stop is not proven, the rows stay active, and while the access is still taken away only a
+repeated request or the next start tries again: a page or a list that asks for such a session asks nobody and writes
+nothing. A stop that DeckTerm started by itself looks again once it is its turn on the account: when the person is
+enabled and their active link names the same account, it stops nothing and ends no row. An administrator's request is
+always carried out.
+
+A linked view is checked again once its client has started. When its person was disabled meanwhile, their active link
+no longer names the same account, or their access is being taken away, the view is refused, only its own client is
+taken down, and the terminal it was opened from goes on.
+
+An End of anyone's session is asked as the account the session was started as, and only while the active link of the
+person whose session it is names that account. The link is read again after the stop: when it was suspended, removed or
+changed in the meantime, the answer given as the old account does not count, the row stays active and the End answers
+503 with the detail `account_unavailable`, unless taking the access away has ended the row by then.
 
 ### 9.4 What survives a restart of DeckTerm, and what does not
 
@@ -625,27 +704,57 @@ names (any re-link, even of the same account, breaks this); the Unix account sti
 recorded uid and gid and still meets the rules; the root helper proves that the tmux server on
 that account's socket is the one it started and recorded; and that server lists the session under
 its name with the recorded creation time. Every other session row is ended with one audit reason
-(`isolation_reconcile_*`). A person's tmux server is stopped at start-up only for a revocation
+(`isolation_reconcile_*`). For a session without a usable creation record, for a linked view and for
+a session opened before isolation was switched on, the session is stopped first and the row ends only
+when that is proven. Otherwise the row stays active, can be ended by hand, and the stop is tried again
+when somebody asks for the session and at the next start.
+A person's tmux server is stopped at start-up only for a revocation
 reason (a disabled person, a suspended link, a changed account, which also suspends the link),
 through the same path as on a running server. When the root helper gives no usable answer (a
 timeout, a host with only cgroup v1) the row is left active and unattached and judged again when
-it is next opened; it is never handed to anyone. A session started with isolation off is never
+it is next opened; it is never handed to anyone. A session whose account could not be checked at
+start-up (the lookup failed) is left the same way. An account that the lookup shows as gone, or
+with another user or group number than the link records, is acted on even when its groups could
+not be looked up: the link is suspended and the sessions are ended. A session started with isolation off is never
 brought back under isolation, and a session started under isolation is never looked up on
 DeckTerm's own shared tmux server. Folders given as a person's home are loaded again from the
 database at start-up, only when they still pass the home checks.
 
+A linked view is never given back after a start, with and without isolation. It is judged after its person's
+other sessions: while something else uses its tmux session, only the view's row ends; else the session is
+stopped first, and the row ends on proof. When the stop is not proven, the server tries again by itself.
+
+Without isolation, a start attaches the sessions that DeckTerm's own tmux server still has, except a disabled
+person's. Apart from linked views it ends a row only when its session is proven missing. It does not end a
+session that was started under isolation: that row stays active and the shared tmux server is asked nothing
+about it.
+
+A session can run on in a person's own tmux server although its row has ended. Under isolation each start
+looks for such sessions once, after the port is open, on the server of every person who is enabled and has an
+active link. It stops a session only when the root helper proves the server, the session has the name of an
+ended row of that person that ran as the linked account, nothing uses it, and its creation time is the recorded
+one, if one was recorded. At most 20 sessions of a person are asked to stop at one start.
+
 When the connection to a terminal dies (its attach process is killed or exits), the session is
 not ended: DeckTerm asks the person's own tmux server, ends the row only when the session is
 proven gone, and otherwise attaches again (after 1, 5 and 30 seconds, then when a browser opens
-it).
+it). A linked view is not attached again: it ends by the rule above.
+While an end of that session runs, the exit waits for its result first. A session that cannot be
+opened at the moment answers 503 `session_unavailable`, after the same permission check as an open one.
 
 What does not survive:
 
 - **A reboot of the machine** ends every session: the systemd units and the root helper's
   records live in memory-backed `/run`. Agents can be resumed from the session list.
 - Sessions that fail any of the checks above.
-- A session ended as "mapping changed" keeps running, unreachable, in the person's own tmux
-  server until their next revocation or a reboot.
+- A linked view, and what ran in its session when nothing else used it.
+- A session ended as "mapping changed" is not given back. When the person's active link names the account
+  the session ran as, the look for such sessions at a start stops it. Otherwise it keeps running,
+  unreachable, in that account until a stop of that account's tmux server or a reboot.
+- A session started before `PORT` or `TMUX_SESSION_NAMESPACE` was changed. Its name carries the earlier
+  value. A start asks for it under the new name, finds none and ends the row, and the look for sessions
+  left behind reads only names of the new value. The session keeps running, unreachable, in that account
+  until a stop of that account's tmux server or a reboot. End the sessions before such a change.
 
 Accepted limits: inside their own unit a person can replace their own tmux server or rename their
 own sessions. What that server says is the person's own word and decides only that person's own
@@ -780,11 +889,47 @@ another account could change (below).
 - **Stops that cannot be proven**: after a failed stop the person's tmux server may run on until
   the next revocation or a reboot; on a host with only cgroup v1 the root helper cannot prove that
   a tmux server is the one it started, so no session is given back after a restart there.
+- **What an End proves.** An End marks a session as ended only after its stop is proven, within these
+  limits (`docs/plans/2026-12-24-session-end-proof.md`):
+  - under isolation it trusts the answer of the person's own tmux server, which that person controls;
+    only taking the person's access away proves that everything they run through DeckTerm has stopped;
+  - a program that detached itself from its tmux session or terminal survives an End;
+  - without tmux, a session row that no terminal belongs to is ended without a stop, because the
+    server has no process it could find; for an End of a session under isolation the root helper is
+    asked, but a start without tmux ends every active row without a stop;
+  - when the root helper cannot tell whether a session is still there, a failed stop stays failed, also
+    when the session was already gone;
+  - the timers' failed tries are counted in memory and forgotten at a restart;
+  - nobody can mark a session as ended by hand when its stop is not proven, and no button forces an end.
+- **A session that will not stop.** Press End again first. With isolation on, disable the person or suspend
+  their link next: that stops everything they run through DeckTerm, and a stop that is not proven is reported.
+  With isolation off, end the process in the session's pane on the server, or restart the shared tmux server,
+  which ends everybody's sessions.
+- **Rows that end without a stop under isolation**:
+  - when a person has no link to a Unix account any more, or the link names another account than the one the
+    session ran as, DeckTerm has no account to act as; what ran there has to be stopped on the server. This
+    can arise when isolation was off, the link was removed, and isolation was switched on again;
+  - when another tmux server than the one the root helper started answers on a person's socket, that server is
+    asked nothing; what the person's first server still runs stays inside their account and its limits until
+    their access is taken away.
+- **Sessions whose row is gone**: the retention job deletes old ended rows together with their creation
+  records. The look at a start (§9.4) only counts a session of DeckTerm that has no row; it does not stop it.
+- **What taking access away does not end with isolation off**: a session that was started under
+  isolation. Neither the timers nor a start nor an End end it in this mode either, and `keptSessions`
+  does not count it. Settings, Users counts it while its row is active, so a disabled person's row can say that a
+  session may still be running although "Disable again" does nothing for it. With isolation on again,
+  disabling the person once more asks for the stop of their own tmux server, when they have a link to
+  a Unix account, and ends the rows on that proof.
 - **Groups of a running session**: a session keeps the groups it started with; removing a person
   from a group takes effect for new sessions only.
 - **Pasted images**: old images are removed only at the next paste, and a disable that lands
   while a paste is in flight does not stop that paste.
 - **Answer limits**: the answers of the file helper and of the git helper have no byte limit yet.
+- **Account lookups**: a directory service that is down in a way that makes the system's lookup
+  answer "not found" (or list fewer groups without an error) cannot be told from an account that
+  is gone or changed: the link is then suspended and the sessions are ended, as for a real
+  change. Only a lookup that fails or gives no answer is recognised as "could not be checked".
+  The lookups run one after another and the server waits for each, for 3 seconds at most.
 
 ### 9.8 Per-person limits
 

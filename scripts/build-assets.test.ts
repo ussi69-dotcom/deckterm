@@ -166,6 +166,39 @@ test("the page loads the subset and the full icon set is no longer shipped", () 
 });
 
 // ---------------------------------------------------------------------------
+// uPlot (the charts of the Monitor, through web/host-chart.js)
+// ---------------------------------------------------------------------------
+
+const uplotFile = (pattern: RegExp): string => {
+  const shipped = readdirSync(join(repositoryRoot, "web/assets")).filter((name) => pattern.test(name));
+  expect(shipped.length).toBe(1);
+  return shipped[0];
+};
+
+test("the page loads the shipped uPlot script and stylesheet, the script before the module that uses it", () => {
+  const html = readFileSync(join(repositoryRoot, "web/index.html"), "utf8");
+  const script = uplotFile(/^uplot-\d+\.\d+\.\d+\.iife\.min\.js$/);
+  const stylesheet = uplotFile(/^uplot-\d+\.\d+\.\d+\.min\.css$/);
+  const asked = [...html.matchAll(/\/assets\/uplot-[^"]+/g)].map(([path]) => path);
+  expect(asked.sort()).toEqual([`/assets/${script}`, `/assets/${stylesheet}`].sort());
+  const loaded = html.indexOf(`<script src="/assets/${script}"></script>`);
+  expect(loaded).toBeGreaterThan(-1);
+  expect(html.indexOf('<script src="/host-chart.js')).toBeGreaterThan(loaded);
+  expect(readFileSync(join(repositoryRoot, "web/assets/licenses/uplot-MIT.txt"), "utf8")).toContain("Leon Sorokin");
+});
+
+// The page's content security policy allows no code made from text. An update
+// that needs it would fail only in the browser, so it fails here.
+test("the shipped uPlot makes no code or markup from text", () => {
+  const source = readFileSync(join(repositoryRoot, "web/assets", uplotFile(/^uplot-.+\.js$/)), "utf8");
+  expect(source).not.toMatch(/\beval\b|\bFunction\s*\(|\bimport\s*\(|set(?:Timeout|Interval)\s*\(\s*["'`]/);
+  expect(source).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+  const uPlot = new Function(`${source}; return uPlot;`)() as { sync?: unknown };
+  expect(typeof uPlot).toBe("function");
+  expect(typeof uPlot.sync).toBe("function");
+});
+
+// ---------------------------------------------------------------------------
 // diff2html (the Git panel's fallback diff view)
 // ---------------------------------------------------------------------------
 

@@ -355,6 +355,10 @@ const OTHER_REFUSALS = Object.freeze({
     text: "The root helper (the part of DeckTerm that works under your own Unix account) is not answering, so nothing was done. Try again in a moment; if it keeps happening, tell an administrator.",
     action: "retry",
   },
+  os_account_unchecked: {
+    text: "The server could not check your Unix account just now, so it did not do this. Your link and your running sessions are unchanged. Try again in a moment.",
+    action: "retry",
+  },
   unsupported: {
     text: "The root helper on this server (the part of DeckTerm that works under your own Unix account) is older than this release and cannot do this. An administrator can install the root helper from this release.",
   },
@@ -389,6 +393,25 @@ const OTHER_REFUSALS = Object.freeze({
   invalid_resume_data: {
     text: "The saved agent data for this session is not valid",
     serverFirst: true,
+  },
+  // The end of a session. `byDetail`: the answer's `detail` names a cause
+  // that another try alone cannot clear, so it has a sentence of its own.
+  session_stop_failed: {
+    text: "This session could not be ended: the server did not get proof that it stopped, so it may still be running. Try again in a moment.",
+    action: "retry",
+    byDetail: {
+      revocation_unproven: {
+        text: "This session belongs to a person whose access was taken away, and the stop of their programs is not proven yet. Ending this one session cannot prove it. To repeat the stop, press Disable (or Disable again) for that person in the Users list.",
+      },
+      account_unavailable: {
+        text: "This session could not be ended: it runs as a Unix account that is not this person's linked account now, so DeckTerm has nobody to act as. Give the person back the link to that account and end it again, or stop its programs on the server.",
+      },
+    },
+  },
+  end_not_recorded: {
+    text: "The session was stopped, but that could not be recorded. Try again.",
+    serverFirst: true,
+    action: "retry",
   },
   resume_in_progress: {
     text: "This session is already being resumed",
@@ -468,6 +491,13 @@ function describeOtherRefusal(payload) {
   let entry = OTHER_REFUSALS[reason];
   if (entry.same) {
     return describeAccessDenied({ ...payload, reason: entry.same });
+  }
+  if (
+    entry.byDetail &&
+    typeof payload.detail === "string" &&
+    Object.hasOwn(entry.byDetail, payload.detail)
+  ) {
+    entry = entry.byDetail[payload.detail];
   }
   let text = entry.text;
   if (entry.serverFirst) {
@@ -561,6 +591,8 @@ const ACCOUNT_REFUSALS = Object.freeze({
     "This person is not linked to a Unix account any more. Reload the list to see the current state.",
   drift:
     "The Unix account has changed on the server since it was linked (it was removed, or its user or group number changed), so the link cannot be reactivated. Remove the link, then link the account again.",
+  account_unchecked:
+    "The server could not check this Unix account just now, so the link was not changed. Try again in a moment.",
   live_brokered_sessions:
     "A session of this person is still running under that account, so the link was not removed. End it under Sessions, then press Remove link again.",
   scope_stop_failed:

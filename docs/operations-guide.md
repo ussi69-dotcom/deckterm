@@ -34,7 +34,7 @@ Production's layout:
 
 ```text
 <DEPLOY_ROOT>/
-├── incoming/<commit>/        an uploaded release before the driver copies it
+├── incoming/<commit>/        an uploaded release, until the driver has installed it
 ├── prod/
 │   ├── current -> releases/<commit>
 │   ├── previous -> releases/<commit>
@@ -121,6 +121,8 @@ Runs on every push to `main`, and by hand with a ref that must already be on
    - downloads the artifact and copies it over SSH, with the host key pinned
    - unpacks it into `<DEPLOY_ROOT>/incoming/<commit>`
    - runs the active release's `scripts/deploy_release.sh` on the server
+   - removes the unpacked upload once the release is installed; after a failed
+     deploy it stays for a look, and the next run of the same commit replaces it
 
 ### Promote Dev To Main
 
@@ -274,7 +276,9 @@ To cut a release:
 
 1. On `dev`, pick the next number by [Semantic Versioning](https://semver.org/spec/v2.0.0.html): the first one is
    `1.0.0-rc.1`; then a fix raises the last number, a new feature the middle one, and a change that needs
-   people to act before they upgrade the first one.
+   people to act before they upgrade the first one. The number may not end in a dash and 7 to 40 hex digits
+   (`2.0.0-20261224`, for example): that form is kept for installs made from a git checkout, which an upgrade
+   never orders, and the release check refuses it.
 2. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>`, read it as a first-time
    user would, and put a new empty `## [Unreleased]` above it.
 3. Set `version` in `package.json` to the same number and run `bun run scripts/check-release-metadata.ts`
@@ -366,6 +370,69 @@ Failures print as one error line each, `[tag] what failed: ErrorName: message`, 
 `OPENCODE_WEB_DEBUG=1` is set; a failure that repeats prints once a minute with a count of the ones held back. The list
 is in the plan note above. `OPENCODE_WEB_DEBUG=1` adds only traffic and lifecycle detail.
 
+### When a session cannot be ended
+
+Three timers end sessions: closed tabs (`DECKTERM_TAB_CLOSE_GRACE_MS`), idle open terminals
+(`TERMINAL_IDLE_TIMEOUT_MS`) and detached terminals (`DECKTERM_ORPHAN_TTL_HOURS`); the last two are off unless they are
+set. A session is marked as ended only when its stop is proven, and only then does the journal say so:
+
+- `[close-later] Ended terminal <id> after 15min restore window` (the minutes follow the setting)
+- `[cleanup] Closed idle active terminal <id> (idle: ...)`
+- `[reaper] Reaped expired detached terminal <id> (inactive: ...)`
+
+Without per-user isolation the same look that ends closed tabs also ends what a disabled person still has running, with
+the line `[revocation] Ended terminal <id> of a disabled person`.
+
+A linked view is not opened again after a restart or when it loses its connection to tmux. It ends with the line
+`[sessions] Ended linked view <id>`, and when nothing else uses its session, that session is stopped first.
+
+When the stop is not proven, the session stays active and listed, and DeckTerm tries again after 1 minute, 5 minutes and
+then every 15 minutes, for as long as the timer's condition holds (for a disabled person: until they are enabled again).
+After a restart the count starts anew. The journal has `could not end <id> (<detail>)` under the timer's tag
+(`[close-later]`, `[cleanup]`, `[reaper]` or `[revocation]`; `[sessions]` for a linked view) for the first three
+failures of a session, then once an hour. An End that a person asked for logs the same text under `[sessions]` and is
+not tried again by itself. The details:
+
+- `no_answer`, `unknown`: tmux or the root helper did not answer, or not usefully. Check that it runs.
+- `still_running`, `process_remains`: the session or its program is there after the stop.
+- `account_unavailable`: the session runs as a Unix account that is not the person's linked account now.
+- `revocation_unproven` (an End only): the person's access was taken away; press Disable, or Disable again, in the
+  person's row in Settings, Users to repeat the stop.
+- `end_not_recorded` (not for an End): the session stopped, but the database could not be written. An End logs
+  `[sessions] failed to mark session <id> ended` for this.
+
+Disabling a person or suspending their Unix account link closes the terminals they have open in a browser at once,
+whatever the stops do. When a stop is not proven, the person's row in Settings, Users shows a warning, and the answer of
+the request says so in `revocation`. Without per-user isolation DeckTerm keeps trying for a disabled person. With
+isolation on it does not try again while it runs: the journal has
+`[revocation] could not prove the processes of user <id> stopped`, and somebody has to press Disable, or Disable again.
+Check first that the root helper answers. The sessions list in Settings, Users shows every running session, also one
+that no terminal in the server belongs to ("Not connected"), and offers End for each.
+
+A start also stops tmux sessions whose terminal had already ended. A stop that is not proven is logged, and the next
+start tries again:
+
+- Without per-user isolation: `[tmux] could not end <session> (<detail>)`.
+- With isolation on: `[sessions] could not end <session>, whose terminal had ended (<detail>)`. This look runs once,
+  after the port is open. For each person's tmux server where it stopped, postponed or counted something, it logs one
+  line such as `[reconciliation] isolation: tmux server of uid <uid>: stopped 2 session(s) whose terminal had ended; 1
+  more wait for the next start; 3 session(s) of no recorded terminal left alone`. Parts that are zero are left out.
+  This look never stops a session of no recorded terminal.
+
+With isolation on, a line `[reconciliation] isolation: could not ...; leaving the row active, it is judged again later`
+means that a session which cannot be given back is not proven stopped. It stays in the list and can be ended there.
+DeckTerm tries again when somebody asks for the session, and at the next start.
+
+### When a session cannot be opened
+
+After a restart, or when an attach client dies, DeckTerm attaches to a recorded session again, except to a linked view
+(see above). While tmux or, under per-user isolation, the root helper or the account lookup gives no usable answer, the
+row stays active and a connection to the terminal's socket (`/ws/terminals/:id`) is answered 503; the page's question
+about it gets the reason `session_unavailable`. It means "running, but not reachable right now", not "gone": nothing has
+to be repaired in the list, and an open page tries again every 30 seconds for up to an hour. 404 means that the session
+has ended or was never recorded. Look for the cause in the journal lines with `[tmux]` or `[reconciliation]`; repeated
+ones are held to one a minute.
+
 ### Checked settings
 
 Start-up checks every number and choice setting below (so do the installer and both doctors). A value that cannot be
@@ -412,6 +479,8 @@ the default. A switch also tolerates `false`, `no` and `off` (any letter case) a
 | `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS` | switch | `1` on; `0` or empty off | off | let cloudflare-tunnel bind an address that is not loopback |
 | `DECKTERM_LEGACY_NO_BOOTSTRAP` | switch | `1` on; `0` or empty off | off | switch database authorization off (development, CI and tests only) |
 | `DECKTERM_TASK_PROVIDERS` | list | one or more of `codex`, `claude`, comma-separated | `codex,claude` | agents tasks may use |
+| `DECKTERM_HOST_MONITOR` | choice | one of `off`, `auto`, `synthetic` | `off` | the host monitor: off, the server's own figures and its GPUs (auto), or example figures (synthetic) |
+| `DECKTERM_HOST_MONITOR_INTERVAL_MS` | whole number | 1000 to 60000 | 5000 | time between two samples of the host monitor, in milliseconds |
 
 ## Known operational notes
 

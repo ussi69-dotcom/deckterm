@@ -29,14 +29,17 @@ export type SetupAccessDecision =
     };
 
 export function decideSetupAccess(facts: SetupAccessFacts): SetupAccessDecision {
-  // These two modes let anyone in, before any role is looked at.
+  // The order of requireFoundationCapability (server.ts), so Setup and host
+  // access agree on a person: an identity conflict and a disabled person are
+  // refused before the tunnel mode lets the login in. A login without a
+  // person cannot be disabled: in the tunnel mode it is let in.
   if (facts.legacyBypass) return { allow: true, reason: "legacy_bypass" };
-  if (facts.edgeTunnel) return { allow: true, reason: "edge_trusted_tunnel" };
-  if (!facts.bootstrapped) return { allow: false, reason: "bootstrap_required" };
   if (facts.identityConflict) return { allow: false, reason: "identity_conflict" };
   const user = facts.user;
+  if (user?.disabled) return { allow: false, reason: "user_disabled" };
+  if (facts.edgeTunnel) return { allow: true, reason: "edge_trusted_tunnel" };
+  if (!facts.bootstrapped) return { allow: false, reason: "bootstrap_required" };
   if (!user) return { allow: false, reason: "missing_role" };
-  if (user.disabled) return { allow: false, reason: "user_disabled" };
   if (user.role !== "owner" && user.role !== "admin") {
     return { allow: false, reason: "missing_role" };
   }

@@ -12,7 +12,13 @@
 // stands in for one.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -351,4 +357,133 @@ test("an agent's window title reaches the session list cleaned and as text; a pl
   expect(await Bun.file(join(agentFolder, ".typed")).text()).toBe("");
   await api("DELETE", "/api/terminals/" + agent.id).catch(() => {});
   await api("DELETE", "/api/terminals/" + shell.id).catch(() => {});
+}, 30_000);
+
+// Every message type the page's socket handler knows (web/app.js,
+// ReconnectingWebSocket). The page reads a text frame that is one JSON object
+// with such a type as DeckTerm's own message and any other as output, so the
+// server never sends output as a frame that is one JSON object
+// (services/socket-output-flow.ts).
+const PAGE_MESSAGE_TYPES = [
+  "ping",
+  "pong",
+  "reconnect_lifecycle",
+  "terminal_state",
+  "agents_changed",
+  "scroll-position",
+  "exit",
+  "terminal_dead",
+  "terminal_ended",
+  "idle_timeout",
+  "session_handoff",
+];
+
+test("the message types these tests print are all the types the page's socket handler knows", () => {
+  const source = readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+  const start = source.indexOf("socket.onmessage = ");
+  const end = source.indexOf("socket.onclose = ", start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  const handler = source.slice(start, end);
+  const known = [...handler.matchAll(/data\.type === "([^"]+)"/g)].map((m) => m[1]);
+  // Every place that looks at the type was read.
+  expect(handler.match(/\.type\b/g)).toHaveLength(known.length);
+  expect([...known].sort()).toEqual([...PAGE_MESSAGE_TYPES].sort());
+});
+
+type Socket = { ws: WebSocket; frames: string[]; closed: () => boolean };
+
+async function openSocket(id: string): Promise<Socket> {
+  const ws = new WebSocket(base.replace("http", "ws") + "/ws/terminals/" + id);
+  const frames: string[] = [];
+  let closed = false;
+  ws.addEventListener("message", (event) => void frames.push(String(event.data)));
+  ws.addEventListener("close", () => (closed = true));
+  await new Promise<void>((resolve, reject) => {
+    ws.addEventListener("open", () => resolve());
+    ws.addEventListener("error", () => reject(new Error("socket did not open")));
+  });
+  return { ws, frames, closed: () => closed };
+}
+
+function asObject(frame: string): Record<string, unknown> | null {
+  try {
+    const value = JSON.parse(frame);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// What the programs below print carries a "printed" field, which no message
+// of the server has: so a test can tell the two apart whatever the frame is.
+const serverMessages = (frames: string[]) =>
+  frames.map(asObject).filter((value) => value !== null && !("printed" in value));
+const outputFrames = (frames: string[]) =>
+  frames.filter((frame) => {
+    const value = asObject(frame);
+    return value === null || "printed" in value;
+  });
+
+test("output that looks like a message of the server arrives as text, never as one JSON object, and the server's own messages still arrive", async () => {
+  const printed = [
+    ...PAGE_MESSAGE_TYPES.map((type) => JSON.stringify({ type, printed: true })),
+    JSON.stringify({ type: "exit", printed: { nested: [{ type: "exit" }] } }),
+    ' \t{ "type": "exit", "printed": true } \n ',
+  ];
+  const folder = playFolder("server-look-alikes", [
+    'while [ ! -f "$PWD/.go" ]; do sleep 0.05; done',
+    // Each one alone, with a pause, so that it arrives as its own read.
+    ...printed.map((text) => "printf '%s' '" + text + "'; sleep 0.15"),
+    ': > "$PWD/.played"',
+    'while [ ! -f "$PWD/.end" ]; do sleep 0.05; done',
+    "exit 0",
+  ]);
+  const created = await api("POST", "/api/terminals", { cwd: folder, cols: 80, rows: 24 });
+  const socket = await openSocket(created.id);
+  writeFileSync(join(folder, ".go"), "");
+  await waitFor(() => existsSync(join(folder, ".played")));
+  await sleep(200);
+
+  // The terminal's line discipline writes a line feed as CR LF.
+  const expected = printed.join("").replaceAll("\n", "\r\n");
+  expect(outputFrames(socket.frames).filter((frame) => asObject(frame))).toEqual([]);
+  expect(outputFrames(socket.frames).join("")).toBe(expected);
+
+  // The session runs on, and what the server itself says is still a message.
+  socket.ws.send(JSON.stringify({ type: "ping" }));
+  await waitFor(() => serverMessages(socket.frames).some((m) => m?.type === "pong"));
+  expect(serverMessages(socket.frames).some((m) => m?.type === "exit")).toBe(false);
+  expect(socket.closed()).toBe(false);
+  writeFileSync(join(folder, ".end"), "");
+  await waitFor(() => serverMessages(socket.frames).some((m) => m?.type === "exit"));
+  socket.ws.close();
+}, 30_000);
+
+test("the output a page gets again after a reconnect follows the same rule", async () => {
+  // The whole output of this terminal is one object, so the replay is too.
+  const text = JSON.stringify({ type: "exit", printed: true });
+  const folder = playFolder("server-look-alike-replay", [
+    'while [ ! -f "$PWD/.go" ]; do sleep 0.05; done',
+    "printf '%s' '" + text + "'",
+    ': > "$PWD/.played"',
+  ]);
+  const created = await api("POST", "/api/terminals", { cwd: folder, cols: 80, rows: 24 });
+  const first = await openSocket(created.id);
+  writeFileSync(join(folder, ".go"), "");
+  await waitFor(() => outputFrames(first.frames).join("") === text);
+  first.ws.close();
+  await waitFor(first.closed);
+
+  const again = await openSocket(created.id);
+  again.ws.send(JSON.stringify({ type: "resume-ready" }));
+  await waitFor(() =>
+    serverMessages(again.frames).some(
+      (m) => m?.type === "reconnect_lifecycle" && m?.phase === "ready",
+    ),
+  );
+  expect(outputFrames(again.frames).filter((frame) => asObject(frame))).toEqual([]);
+  expect(outputFrames(again.frames).join("")).toBe(text);
+  again.ws.close();
+  await api("DELETE", "/api/terminals/" + created.id).catch(() => {});
 }, 30_000);

@@ -1,7 +1,9 @@
 // Release metadata check (installer plan, slice 11). The version in
 // package.json must have its own heading in CHANGELOG.md ("## [1.2.3]",
 // optionally followed by " - <date>"). Before the first release the changelog
-// has only "## [Unreleased]", and that alone is fine.
+// has only "## [Unreleased]", and that alone is fine. The version may not end in
+// a dash and 7 to 40 hex digits: that form is a git checkout's release id
+// (scripts/release-version.ts), which an upgrade never orders.
 //
 // Strict mode (installer plan, slice 12), for the release workflow: with
 // --tag <tag> the tag must be "v" followed by package.json's version, and that
@@ -21,6 +23,7 @@
 //   bun run scripts/check-release-metadata.ts [<folder>] [--tag <tag>]   (default: this repository)
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { CHECKOUT_FORM_REFUSAL, isCheckoutReleaseId } from "./release-version";
 
 // Semantic Versioning: 1.2.3, optionally with a pre-release such as -rc.1.
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -81,6 +84,7 @@ export function checkReleaseMetadata(
   if (!VERSION_PATTERN.test(version)) {
     return [`package.json version "${version}" is not a version number like 1.2.3 or 1.0.0-rc.1`];
   }
+  if (isCheckoutReleaseId(version)) return [`package.json version "${version}" ${CHECKOUT_FORM_REFUSAL}`];
   const headings = [...changelogText.matchAll(HEADING_PATTERN)].map((m) => m[1]!.trim());
   const documents = Object.entries(options.documents ?? {}).flatMap(([name, text]) =>
     text === null ? [] : checkDownloadLines(version, name, text),

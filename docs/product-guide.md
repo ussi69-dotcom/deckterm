@@ -18,7 +18,7 @@ The current product is shaped by four influences:
 - PTY sessions run behind Bun and can be backed by tmux
 - Existing tmux sessions are recovered on server startup
 - Reconnect replay restores scrollback after transient disconnects
-- Linked views allow multiple DeckTerm views into the same tmux session
+- Linked views allow multiple DeckTerm views into the same tmux session; a linked view does not come back after a server restart
 
 ### 2. Workspace-oriented terminal UI
 
@@ -207,10 +207,26 @@ Core endpoints currently present:
 - `GET /api/stats`
 - `POST /api/terminals`
 - `POST /api/terminals/:id/linked-view`
-- `GET /api/terminals`
-- `DELETE /api/terminals/:id`
-- `POST /api/terminals/:id/resize`
-- `WS /ws/terminals/:id`
+- `GET /api/terminals` (a session whose automatic end failed and is tried again has `endFailed: true`)
+- `DELETE /api/terminals/:id` (ends a session, also one that no terminal in the server is attached to; may take up to 55 seconds)
+  - 200 `{"ok":true}`: the session has ended; with `"sessionKept":true` only this terminal has, because another view uses the session
+  - 503 `session_stop_failed`: the stop is not proven and nothing changed; `detail` is `no_answer`, `still_running`, `unknown`, `account_unavailable`, `process_remains` or `revocation_unproven`
+  - 503 `end_not_recorded`: the end could not be written down; ask again
+  - 404: the session has ended or was never recorded
+- `POST /api/terminals/:id/close-later` (schedules the end of a closed tab's session and answers `terminationScheduledAt`, which is null with `preservedByOtherClient` when another page has the terminal open) and `DELETE /api/terminals/:id/close-later` (cancels it); 404 when the session has ended or was never recorded
+- `POST /api/terminals/:id/resize` (answers 502 `Resize failed` when the server could not confirm that the terminal took the new size; the log then has a line `[terminal] resize failed for <id>`)
+- `WS /ws/terminals/:id` (503 when the session is running but cannot be opened right now, 404 when it has ended or was never recorded)
+
+### People and session APIs
+
+For the owner and administrators; the two reviews and the suspend are for the owner only.
+
+- `GET /api/users` (`activeSessionCount`: how many sessions of the person are running, with or without a terminal in the server)
+- `GET /api/admin/sessions` (every running session; `connected` is false for one that no terminal in the server belongs to, which comes with only what its record holds)
+- `PATCH /api/users/:id` with `{"disabled":true}`, `POST /api/users/:id/review` and `POST /api/grants/review` with the decision `disable`, and `POST /api/os-mappings/:userId/suspend` take a person's access away and answer 200 with `revocation`:
+  - `stopped`: every stop the request asked for is proven
+  - `keptSessions`: how many sessions of the person are still recorded as active after the request; with isolation off, a session started under isolation is not counted
+  - `retry`: `automatic` when the server tries again by itself (a disabled person, without per-user isolation), else `manual`: send the request again (after `POST /api/grants/review` send `PATCH /api/users/:id` instead)
 
 ### File APIs
 

@@ -436,6 +436,15 @@ const ACTION_BUTTON_CONFIG = Object.freeze({
     desktopTone: "secondary",
     description: describeFeature("tasks"),
   }),
+  // Shown only where the host monitor answers this person (isActionOffered).
+  monitor: Object.freeze({
+    label: "Monitor",
+    icon: "activity",
+    action: "monitor",
+    toolsId: "tools-sheet-monitor",
+    desktopTone: "secondary",
+    description: describeFeature("monitor"),
+  }),
   setup: Object.freeze({
     label: "Setup",
     icon: "shield-check",
@@ -619,6 +628,11 @@ class ReconnectingWebSocket {
     this.refusalCheck =
       window.ReconnectClassify?.createRefusalCheckGate?.() || null;
     this.refusal = null;
+    // The session runs, but the server cannot open it right now: the page
+    // waits for it (reconnect-classify.js, planWaitingTry). `waiting` is what
+    // the last failed try found, `waitingSince` when the wait began.
+    this.waiting = false;
+    this.waitingSince = null;
     this.connect();
   }
 
@@ -632,6 +646,8 @@ class ReconnectingWebSocket {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.stopHeartbeat();
+    // The wait's next try is under way: its countdown is over.
+    if (this.waiting) this.callbacks.onStatusChange("waiting", { delay: 0 });
 
     const previousSocket = this.ws;
     this.ws = null;
@@ -655,6 +671,8 @@ class ReconnectingWebSocket {
       if (!this.isCurrentSocket(socket)) return;
       socketOpened = true;
       this.refusalCheck?.reset();
+      this.waiting = false;
+      this.waitingSince = null;
       this.restartSince = null;
       this.restartTries = 0;
       this.startHeartbeat(socket);
@@ -751,6 +769,16 @@ class ReconnectingWebSocket {
           this.discardQueuedInput({ notify: true });
           this.stopHeartbeat(socket);
           this.callbacks.onStatusChange("dead");
+          return;
+        }
+        if (data.type === "idle_timeout") {
+          // The server ends a session nothing happened in for a long time;
+          // it closes the socket right after this.
+          this.intentionallyClosed = true;
+          this.awaitingReconnectReady = false;
+          this.discardQueuedInput({ notify: true });
+          this.stopHeartbeat(socket);
+          this.callbacks.onStatusChange("dead", { reason: "idle_timeout" });
           return;
         }
         if (data.type === "session_handoff") {
@@ -911,13 +939,16 @@ class ReconnectingWebSocket {
     // and the server may come back only to report the terminal as ended —
     // without re-checking, the client would churn to 10/10 "Connection lost"
     // instead of switching to the accurate dead/blocked overlay.
-    if (this.retryCount >= 3) {
+    if (this.retryCount >= (window.ReconnectClassify?.ASK_FROM_TRY ?? 3)) {
+      // Once the page has waited for this session, every try asks again.
+      if (this.waitingSince !== null) this.refusalCheck?.reset();
       this.classifyReconnect().then((outcome) => {
         if (
           !this.isCurrentSocket(socket) ||
           generation !== this.reconnectGeneration
         )
           return;
+        this.waiting = outcome === "waiting";
         const currentBehavior =
           this.callbacks.getReconnectBehavior?.() || "auto";
         if (currentBehavior !== "auto") {
@@ -957,12 +988,33 @@ class ReconnectingWebSocket {
           this.callbacks.onStatusChange("refused", this.refusal);
           return;
         }
-        // Genuinely transient — continue reconnecting.
-        this.callbacks.onStatusChange("reconnecting", {
-          attempt: this.retryCount,
-          maxRetries: this.maxRetries,
-          delay,
-        });
+        let nextDelay = delay;
+        if (this.waiting) {
+          const plan = window.ReconnectClassify.planWaitingTry({
+            waitingSince: this.waitingSince,
+            now: Date.now(),
+            retryCount: this.retryCount,
+            maxRetries: this.maxRetries,
+          });
+          this.waitingSince = plan.waitingSince;
+          this.retryCount = plan.retryCount;
+          if (plan.giveUp) {
+            this.waiting = false;
+            this.awaitingReconnectReady = false;
+            this.discardQueuedInput({ notify: true });
+            this.callbacks.onStatusChange("failed");
+            return;
+          }
+          nextDelay = plan.delay;
+          this.callbacks.onStatusChange("waiting", { delay: nextDelay });
+        } else {
+          // Genuinely transient — continue reconnecting.
+          this.callbacks.onStatusChange("reconnecting", {
+            attempt: this.retryCount,
+            maxRetries: this.maxRetries,
+            delay,
+          });
+        }
         if (!this.isCurrentSocket(socket)) return;
         this.reconnectTimer = setTimeout(() => {
           if (
@@ -971,7 +1023,7 @@ class ReconnectingWebSocket {
             (this.callbacks.getReconnectBehavior?.() || "auto") === "auto"
           )
             this.connect();
-        }, delay);
+        }, nextDelay);
       });
       return;
     }
@@ -1000,6 +1052,7 @@ class ReconnectingWebSocket {
     const classify = window.ReconnectClassify;
     if (classify?.askWhyRefused && this.refusalCheck?.take()) {
       const answer = await classify.askWhyRefused(fetch, this.url);
+      this.refusalCheck.note?.(answer);
       const outcome = classify.classifyRefusalCheck({
         ...answer,
         companySignIn: Boolean(this.callbacks.isCompanySignIn?.()),
@@ -1013,6 +1066,7 @@ class ReconnectingWebSocket {
     let catalogStatus = 0;
     let terminalInCatalog = false;
     let terminalEnded = false;
+    let terminalDetached = false;
     let bootstrapped = null;
     let signInEnded = false;
     try {
@@ -1038,6 +1092,7 @@ class ReconnectingWebSocket {
         terminalEnded = Boolean(
           entry && !window.SessionActions.isSessionLive(entry),
         );
+        terminalDetached = entry?.status === "detached";
       }
     } catch {
       // Network error — treat as transient, keep retrying.
@@ -1061,6 +1116,8 @@ class ReconnectingWebSocket {
       catalogStatus,
       terminalInCatalog,
       terminalEnded,
+      terminalDetached,
+      checkUnanswered: Boolean(this.refusalCheck?.unanswered?.()),
       bootstrapped,
       signInEnded,
     });
@@ -1210,7 +1267,10 @@ class ReconnectingWebSocket {
   }
 
   retry() {
-    this.retryCount = 0;
+    this.retryCount =
+      window.ReconnectClassify?.retryStartCount?.({ waiting: this.waiting }) ??
+      0;
+    this.waitingSince = null;
     this.refusalCheck?.reset();
     this.intentionallyClosed = false;
     this.awaitingReconnectReady = false;
@@ -3156,6 +3216,60 @@ class StatsManager {
     if (value >= danger) el.classList.add("danger");
     else if (value >= warn) el.classList.add("warning");
   }
+}
+
+// A request of the Monitor that hangs is given up, so the ones after it still
+// go out. signal: the view's own, for a request it no longer needs.
+function hostMonitorSignal(signal) {
+  const deadline = AbortSignal.timeout?.(15000);
+  if (!signal || !deadline) return signal || deadline;
+  return AbortSignal.any?.([signal, deadline]) || signal;
+}
+
+// The GPU group beside the load chips (web/host-monitor.js). It sits inside
+// #server-stats and shares the room of the chips; when its width changes the
+// room is shared out again. A new reading writes the tooltips of the chips and
+// the figures anew, so those that are shown name the ones without room again.
+// It also learns whether this person has the Monitor: only then is the action
+// offered, and are the CPU and RAM chips ways into it. Disk is one while the
+// server also says how full its filesystems are: an older one has no history of it.
+function startHostMonitorStrip(manager) {
+  const stats = document.getElementById("server-stats");
+  if (stats && manager) {
+    new MutationObserver(() => manager.nameHiddenFigures()).observe(stats, {
+      subtree: true,
+      attributeFilter: ["title"],
+    });
+  }
+  const root = document.getElementById("host-gpu-stats");
+  const create = window.HostMonitor?.createHostMonitorStrip;
+  if (!root || !create) return null;
+  const chipLinks = window.HostMonitor.createChipLinks([
+    { el: document.getElementById("stat-cpu"), series: "host.cpu" },
+    { el: document.getElementById("stat-ram"), series: "host.mem" },
+  ]);
+  const diskLink = window.HostMonitor.createChipLinks([
+    { el: document.getElementById("stat-disk"), series: "host.volumes" },
+  ]);
+  const strip = create({
+    root,
+    // Says that something needs a look where there is no GPU group.
+    chip: document.getElementById("stat-cpu"),
+    onAvailable: (available) => {
+      manager?.noteMonitorAvailable?.(available);
+      chipLinks.setLinked(available);
+    },
+    onVolumes: (given) => diskLink.setLinked(given),
+    // Given up before the next poll is due, so a request that hangs counts
+    // as missed instead of holding up the ones after it.
+    fetchSummary: () =>
+      fetch("/api/host/summary", { signal: AbortSignal.timeout?.(9000) }),
+    isHidden: () => document.hidden,
+    onChange: () => manager?.scheduleDesktopToolbarDensitySync?.(),
+  });
+  document.addEventListener("visibilitychange", () => strip.refresh());
+  strip.start();
+  return strip;
 }
 
 // =============================================================================
@@ -6855,6 +6969,7 @@ class TerminalManager {
     this.setupToolsSheet();
     this.setupTaskPanel();
     this.setupSetupPanel();
+    this.setupMonitorPanel();
     this.setupSessionsPanel();
 
     // Sessions button trigger
@@ -7705,6 +7820,24 @@ class TerminalManager {
     this.refreshToolsSheetIfOpen();
   }
 
+  // The strip in the toolbar learned whether the host monitor answers this
+  // person (web/host-monitor.js). Most people have the Monitor in More, which
+  // is drawn when it opens; the toolbar is drawn again only for a pinned one.
+  noteMonitorAvailable(available) {
+    if (Boolean(this.monitorAvailable) === available) return;
+    this.monitorAvailable = available;
+    const pinned = ["desktop", "mobile"].some((mode) =>
+      this.getLayoutPinnedActionIds(mode).includes("monitor"),
+    );
+    if (pinned) this.renderActionSurfaces();
+    else this.refreshToolsSheetIfOpen();
+    // Help keeps its rows once drawn, and one of them is the Monitor's.
+    document.getElementById("help-shortcuts")?.replaceChildren();
+    if (!document.getElementById("help-modal")?.classList.contains("hidden")) {
+      this.renderHelpShortcuts();
+    }
+  }
+
   refreshToolsSheetIfOpen() {
     if (this.toolsSheet && !this.toolsSheet.classList.contains("hidden")) {
       this.renderToolsSheetGrid();
@@ -7946,6 +8079,12 @@ class TerminalManager {
     return ACTION_BUTTON_CONFIG[actionId] || null;
   }
 
+  // The Monitor is offered only while the host monitor answers this person
+  // (noteMonitorAvailable); every other action always is.
+  isActionOffered(actionId) {
+    return actionId !== "monitor" || Boolean(this.monitorAvailable);
+  }
+
   getLayoutPinnedActionIds(mode) {
     const normalizedMode = mode === "mobile" ? "mobile" : "desktop";
     const state = this.getActionLayoutState();
@@ -7970,7 +8109,10 @@ class TerminalManager {
       actionIds.push("sign-out");
     }
 
-    return actionIds.filter((actionId) => this.getActionButtonConfig(actionId));
+    return actionIds.filter(
+      (actionId) =>
+        this.getActionButtonConfig(actionId) && this.isActionOffered(actionId),
+    );
   }
 
   getPrimaryActionIds(mode) {
@@ -7979,7 +8121,10 @@ class TerminalManager {
 
     actionIds.push("more");
 
-    return actionIds.filter((actionId) => this.getActionButtonConfig(actionId));
+    return actionIds.filter(
+      (actionId) =>
+        this.getActionButtonConfig(actionId) && this.isActionOffered(actionId),
+    );
   }
 
   getActionButtonId(actionId, surface) {
@@ -8142,8 +8287,8 @@ class TerminalManager {
   }
 
   // Width of every density-elastic toolbar group (primary actions, IDE
-  // toggle, server-load chips) at each tier, measured by applying the tier
-  // and reading the layout. Actions use scrollWidth (their bar clips).
+  // toggle, server-load chips) at each tier, measured by applying the tier and
+  // reading the layout. Actions use scrollWidth (their bar clips).
   measureDesktopActionWidthsByTier(root) {
     const toolbar = this.toolbar;
     if (!root || !toolbar) return null;
@@ -8189,6 +8334,125 @@ class TerminalManager {
       widthOf(ideButton) +
       widthOf(stats);
     return widthsByTier;
+  }
+
+  // The parts of the load strip that take room: the three chips and, while the
+  // GPU group is shown, its figures and marks, and the bars of the busy figure
+  // when they may go without it (web/host-monitor.js marks them then).
+  stripFigures() {
+    const noGroup = document.getElementById("host-gpu-stats")?.hidden !== false;
+    const parts =
+      document
+        .getElementById("server-stats")
+        ?.querySelectorAll(
+          ".stat, .host-gpu-figure, .host-gpu-mark, .host-gpu-bars[data-mark]",
+        ) || [];
+    return Array.from(parts)
+      .filter((el) => !noGroup || el.classList.contains("stat"))
+      .map((el) => ({ el, part: el.dataset.series || el.dataset.mark || el.id }));
+  }
+
+  // Every part of the strip shown, as before it was shared out.
+  clearServerStatsFit() {
+    delete this.toolbar.dataset.chips;
+    delete this.toolbar.dataset.measuring;
+    const stats = document.getElementById("server-stats");
+    if (stats) stats.style.minWidth = "";
+    // Also in a group that is hidden by now.
+    for (const el of stats?.querySelectorAll("[data-no-room]") || []) {
+      el.removeAttribute("data-no-room");
+    }
+    this.nameHiddenFigures();
+  }
+
+  // The strip's parts and the gaps between them as they are drawn right now.
+  measureServerStats(stats) {
+    const widthOf = (el) => el?.getBoundingClientRect().width || 0;
+    const group = document.getElementById("host-gpu-stats");
+    const figures = this.stripFigures().map((figure) => ({
+      ...figure,
+      width: widthOf(figure.el),
+    }));
+    const inGroup = figures.filter(
+      ({ el, part }) => part !== "bars" && !el.classList.contains("stat"),
+    );
+    const widths = Object.fromEntries(figures.map(({ part, width }) => [part, width]));
+    // The bars are measured inside the busy figure: with their gap they are the
+    // part of its width that can go.
+    if (widths.bars) {
+      const busy = figures.find(({ part }) => part === "gpus.util");
+      widths.bars += parseFloat(getComputedStyle(busy.el).columnGap) || 0;
+      widths["gpus.util"] -= widths.bars;
+    }
+    return {
+      widths,
+      chipGap: parseFloat(getComputedStyle(stats).columnGap) || 0,
+      groupLead: group ? parseFloat(getComputedStyle(group).marginLeft) || 0 : 0,
+      groupEdge:
+        inGroup.length > 0
+          ? widthOf(group) - inGroup.reduce((sum, { width }) => sum + width, 0)
+          : 0,
+    };
+  }
+
+  // Shares out the room of the load strip once tier, brand and tabs are
+  // settled. The room is what the three chips take as the tier's own rules
+  // draw them (data-chips="bare", still set here) and freeRoom, the part of
+  // the tab strip no tab uses. The strip never gets narrower than those chips,
+  // so what is beside it stays where it is whatever the strip shows. The chips
+  // are measured once with their boxes and once without (data-chips="plain");
+  // toolbar-layout.js planLoadStrip decides, this measures and applies.
+  fitServerStats(freeRoom) {
+    const toolbar = this.toolbar;
+    const stats = document.getElementById("server-stats");
+    if (!stats) return;
+    const widthOf = (el) => el?.getBoundingClientRect().width || 0;
+    const chipsRoom = widthOf(stats);
+    // A number is measured three characters wide and "100%" has four, so the
+    // three chips can grow by three characters: the width of one number.
+    const freeReserve = widthOf(stats.querySelector(".stat-value"));
+    delete toolbar.dataset.chips;
+    const boxed = this.measureServerStats(stats);
+    toolbar.dataset.chips = "plain";
+    const plain = this.measureServerStats(stats);
+    const plan = window.ToolbarLayout?.planLoadStrip?.({
+      chipsRoom,
+      freeRoom,
+      freeReserve,
+      boxed,
+      plain,
+    });
+    if (!plan || plan.boxes) delete toolbar.dataset.chips;
+    delete toolbar.dataset.measuring;
+    if (!plan) return;
+    for (const { el, part } of this.stripFigures()) {
+      if (boxed.widths[part] > 0 && !plan.shown.includes(part)) {
+        el.setAttribute("data-no-room", "");
+      }
+    }
+    stats.style.minWidth = `${chipsRoom}px`;
+    this.nameHiddenFigures();
+  }
+
+  // A figure without room is not lost: the tooltip of each one that is shown
+  // ends with a line that names it with its value. Safe to repeat: the line
+  // is written only where it differs.
+  nameHiddenFigures() {
+    const text = (el, selector) => el.querySelector(selector)?.textContent || "";
+    const figures = this.stripFigures().filter(({ el }) => !el.dataset.mark);
+    const hidden = figures.filter(({ el }) => el.hasAttribute("data-no-room"));
+    const line =
+      window.ServerStatsFormat?.notShownLine?.(
+        hidden.map(({ el }) => ({
+          label: text(el, ".stat-label, .host-gpu-label"),
+          value: text(el, ".stat-value, .host-gpu-value"),
+        })),
+      ) || "";
+    for (const { el } of figures) {
+      const own = el.title.split("\n")[0];
+      const title = line && !el.hasAttribute("data-no-room") ? `${own}\n${line}` : own;
+      if (el.title !== title) el.title = title;
+    }
   }
 
   getDesktopTabLayout() {
@@ -8466,6 +8730,7 @@ class TerminalManager {
       delete toolbar.dataset.tabDensity;
       delete toolbar.dataset.brand;
       delete toolbar.dataset.instance;
+      this.clearServerStatsFit();
       this.lastDesktopDensityTier = null;
       this.syncDesktopTabLayout();
       this.syncToolbarOverlayOffset();
@@ -8477,6 +8742,14 @@ class TerminalManager {
     // what gave way last time (no flip-flop at a boundary).
     if (toolbar.dataset.brand) delete toolbar.dataset.brand;
     if (toolbar.dataset.instance) delete toolbar.dataset.instance;
+    // The same for the load strip: until fitServerStats() below it is the
+    // three chips as the tier's plain rules draw them, without the GPU group,
+    // so the group never changes the tier, the brand or the tabs.
+    this.clearServerStatsFit();
+    toolbar.dataset.chips = "bare";
+    // Its numbers count three characters each, whatever they are now, so no
+    // change of digits moves a tier, a tab or a figure.
+    toolbar.dataset.measuring = "";
 
     // Budget: the elastic groups (actions, IDE toggle, server-load chips)
     // plus the tab strip share one width; the tabs keep their reserve and
@@ -8562,6 +8835,13 @@ class TerminalManager {
 
     const tabLayoutChanged = this.syncDesktopTabLayout();
     const tabCopyFitChanged = this.syncDesktopTabCopyFits();
+    this.fitServerStats(
+      window.ToolbarLayout?.getFreeTabStripWidth?.({
+        ...this.getDesktopTabLayout(),
+        tabsWidth: Math.floor(this.tabs?.getBoundingClientRect().width || 0),
+        tabCount,
+      }) || 0,
+    );
     if (tabLayoutChanged || tabCopyFitChanged) {
       requestAnimationFrame(() => {
         const active = this.getActiveTerminal();
@@ -8884,6 +9164,10 @@ class TerminalManager {
       document.getElementById("setup-panel") &&
       !document.getElementById("setup-panel").classList.contains("hidden"),
     );
+    const monitorPanel = this.getMonitorPanel();
+    const monitorOpen = Boolean(
+      monitorPanel && !monitorPanel.classList.contains("hidden"),
+    );
     const paletteOpen = this.isCommandPaletteOpen();
 
     const { filesOpen, gitOpen } = this.getFilesGitVisibility(surface);
@@ -8899,6 +9183,8 @@ class TerminalManager {
         button.classList.toggle("active", tasksOpen);
       } else if (actionId === "setup") {
         button.classList.toggle("active", setupOpen);
+      } else if (actionId === "monitor") {
+        button.classList.toggle("active", monitorOpen);
       } else if (actionId === "settings") {
         button.classList.toggle(
           "active",
@@ -8953,7 +9239,11 @@ class TerminalManager {
     else if (action === "git") await this.openGitPanel();
     else if (action === "tasks") await this.openTaskPanel();
     else if (action === "setup") await this.openSetupPanel();
-    else if (action === "settings") await this.openSettings();
+    else if (action === "monitor") {
+      // A figure of the GPU group (it names a series) opened the Monitor by
+      // its own event already.
+      if (!button?.dataset.series) await this.openMonitorPanel();
+    } else if (action === "settings") await this.openSettings();
     else if (action === "toggle-tools-sheet") this.toggleToolsSheet();
     else if (action === "open-dir-picker") this.openDirPicker();
     else if (action === "clipboard") this.clipboardManager.togglePanel();
@@ -9219,6 +9509,56 @@ class TerminalManager {
         toggle.textContent = "Show details";
       }
     });
+  }
+
+  setupMonitorPanel() {
+    const panel = this.getMonitorPanel();
+    if (!panel) return;
+    const intro = panel.querySelector("#monitor-panel-intro");
+    if (intro) {
+      intro.textContent = window.FeatureGuide?.PANEL_INTROS?.monitor || "";
+    }
+    const close = () => this.closeMonitorPanel();
+    panel
+      .querySelector(".setup-panel-backdrop")
+      ?.addEventListener("click", close);
+    panel
+      .querySelector("#monitor-panel-close")
+      ?.addEventListener("click", close);
+    // The browser's Back and Forward, and a phone's back gesture.
+    window.addEventListener("popstate", () => this.followMonitorAddress());
+    // Escape closes the sheet; in a window it is the window's own key. The
+    // view keeps it for itself while something inside it is open.
+    panel.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      if (this.isPanelInSurfaceWindow(panel)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    });
+    // The GPU figures and the CPU, RAM and Disk chips (web/host-monitor.js).
+    document.addEventListener("deckterm:host-monitor-open", (event) => {
+      void this.openMonitorPanel({ series: event.detail?.series });
+    });
+    // The view asks nothing while the page is hidden.
+    document.addEventListener("visibilitychange", () => {
+      if (!panel.classList.contains("hidden")) this.monitorView?.wake?.();
+    });
+  }
+
+  getMonitorPanel() {
+    return document.getElementById("monitor-panel");
+  }
+
+  // The keyboard is in the open Monitor. What focuses a terminal by itself (a
+  // reconnect, the second look of focusTerminal) then leaves it there.
+  monitorHasKeyboard() {
+    const panel = this.getMonitorPanel();
+    return Boolean(
+      panel &&
+        !panel.classList.contains("hidden") &&
+        panel.contains(document.activeElement),
+    );
   }
 
   getTaskPanel() {
@@ -9741,6 +10081,7 @@ class TerminalManager {
             agentChip,
             meta,
             terminationAt: Number(s.terminationScheduledAt) || 0,
+            endFailed: Boolean(s.endFailed),
           });
         })
         .join("");
@@ -10661,7 +11002,235 @@ class TerminalManager {
     }
   }
 
-  // --- Setup / Sessions hosting (window on desktop, sheet on phones) -------
+  // The Monitor's view (web/host-monitor-view.js) and its requests; null
+  // when its script, or that of a part of it, did not load.
+  createMonitorView(root) {
+    const create = window.HostMonitorView?.createHostMonitorView;
+    if (!create) return null;
+    const options = {
+      root,
+      fetchSummary: ({ signal } = {}) =>
+        fetch("/api/host/summary", { signal: hostMonitorSignal(signal) }),
+      fetchHistory: (keys, rangeS, { signal } = {}) =>
+        fetch(
+          `/api/host/history?keys=${keys.map(encodeURIComponent).join(",")}&rangeS=${rangeS}`,
+          { signal: hostMonitorSignal(signal) },
+        ),
+      fetchHistorySpan: (keys, fromS, toS, { signal } = {}) =>
+        fetch(
+          `/api/host/history?keys=${keys.map(encodeURIComponent).join(",")}&fromS=${fromS}&toS=${toS}`,
+          { signal: hostMonitorSignal(signal) },
+        ),
+      fetchRuns: (rangeS, { signal } = {}) =>
+        fetch(`/api/host/runs?rangeS=${rangeS}`, {
+          signal: hostMonitorSignal(signal),
+        }),
+      fetchRun: (ref, { signal } = {}) =>
+        fetch(`/api/host/run?ref=${encodeURIComponent(ref)}`, {
+          signal: hostMonitorSignal(signal),
+        }),
+      fetchEvents: (rangeS, { signal } = {}) =>
+        fetch(`/api/host/events?rangeS=${rangeS}`, {
+          signal: hostMonitorSignal(signal),
+        }),
+      fetchEnergy: (edges, cards, { signal } = {}) =>
+        fetch(`/api/host/energy?edges=${edges.join(",")}&cards=${cards.join(",")}`, {
+          signal: hostMonitorSignal(signal),
+        }),
+      postQuiet: (quiet) =>
+        fetch("/api/host/quiet", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ quiet }),
+          // Only the deadline: a switch that was pressed is still sent when
+          // the window closes right after.
+          signal: hostMonitorSignal(),
+        }),
+      isHidden: () => document.hidden,
+      // Refused, or the monitor is off: the strip asks at once, gets the same
+      // answer and takes the offer back.
+      onState: ({ kind }) => {
+        if (kind === "ended") window.hostMonitorStrip?.refresh?.();
+      },
+      onPlace: (place, { added = false } = {}) =>
+        this.writeMonitorAddress(place, { added }),
+      onBack: () => this.leaveMonitorDetail(),
+    };
+    try {
+      return create(options);
+    } catch (error) {
+      // Every press on the Monitor tries again; one line is enough.
+      if (!this.monitorViewFailed) {
+        console.error("The Monitor did not load:", error?.message);
+      }
+      this.monitorViewFailed = true;
+      return null;
+    }
+  }
+
+  // --- The Monitor's address (web/host-monitor-detail.js; design
+  // docs/plans/2026-12-24-host-monitor-details-design.md) ---------------------
+
+  // Writes what the Monitor shows into the page's query, or with null that it
+  // is closed; every other parameter stays. added: as a new entry in the
+  // browser's history, so that Back returns from it. That entry's state says
+  // that the page made it: only then is there surely a step to go back. When the
+  // browser refuses to add it, the view goes back to what the current one says.
+  writeMonitorAddress(place, { added = false } = {}) {
+    const address = window.HostMonitorDetail;
+    if (!address) return;
+    const search = address.writeAddress(location.search, place);
+    // Kept after a close too: the next opening shows the same tab.
+    if (place) this.monitorPlace = address.parseAddress(search);
+    if (search === location.search) return;
+    const url = `${location.pathname}${search}${location.hash}`;
+    try {
+      if (added) history.pushState({ monitorAdded: true }, "", url);
+      else history.replaceState(history.state, "", url);
+    } catch {
+      // Keep going: a browser may refuse many changes in a short time. But a
+      // detail without an entry of its own must not stand there: Back would
+      // leave the one before it too.
+      if (added) this.followMonitorAddress();
+    }
+  }
+
+  // What the view shows when it is opened without a place: the tab of the
+  // series, else the one shown last. An opening starts with the usual range
+  // and all cards; an open Monitor keeps its own, and a figure that leads to a
+  // tab leaves the detail.
+  monitorPlaceFor(series, wasHidden) {
+    const last = this.monitorPlace;
+    const home = window.HostMonitorTabs?.tabOf(series) ?? null;
+    const tab = home ?? last?.tab;
+    if (wasHidden || !last) return { tab, detail: null };
+    return { ...last, tab, detail: home === null ? last.detail : null };
+  }
+
+  // "Back" or Escape in a detail. One step in the browser where the page made
+  // the entry; popstate then shows the place. Else, as with an address opened
+  // from outside, the tab under the detail takes over the entry.
+  leaveMonitorDetail() {
+    // A second press before the browser has gone back would leave the page.
+    if (this.monitorGoesBack) return;
+    if (history.state?.monitorAdded === true) {
+      this.monitorGoesBack = true;
+      history.back();
+      return;
+    }
+    this.writeMonitorAddress({ ...this.monitorPlace, detail: null });
+    this.monitorView?.goTo(this.monitorPlace);
+  }
+
+  // The browser went back or forward. That never opens a closed Monitor, and
+  // an address without a place leaves an open one on its tab: the entry gets
+  // that place, or a reload of it would close the Monitor.
+  followMonitorAddress() {
+    this.monitorGoesBack = false;
+    const panel = this.getMonitorPanel();
+    if (!panel || panel.classList.contains("hidden")) {
+      this.writeMonitorAddress(null);
+      return;
+    }
+    const place = window.HostMonitorDetail?.parseAddress(location.search);
+    if (place) this.monitorPlace = place;
+    else this.writeMonitorAddress({ ...this.monitorPlace, detail: null });
+    this.monitorView?.goTo(this.monitorPlace);
+  }
+
+  // The address the page was loaded with. hasSession: it named a session too;
+  // on a phone that one wins, as the Monitor's sheet would cover its terminal.
+  async openMonitorFromAddress({ hasSession = false } = {}) {
+    const readPlace = () =>
+      window.HostMonitorDetail?.parseAddress(location.search);
+    if (!readPlace()) return;
+    if (hasSession && !this.isWindowedSurfaces()) {
+      this.writeMonitorAddress(null);
+      return;
+    }
+    // After the terminals, which take the focus, and after the saved layout: a
+    // restored IDE mode closes the Monitor's window. It is applied right after
+    // the settings are there, so the next task is late enough.
+    await this.waitForBootstrap().catch(() => {});
+    await this.settingsReady;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // Read again: by now somebody may have opened or closed the Monitor.
+    const place = readPlace();
+    if (!place || !this.getMonitorPanel()?.classList.contains("hidden")) return;
+    await this.openMonitorPanel({ place });
+  }
+
+  // Desktop: a SurfaceWindow; phones: a sheet. The view lives only while the
+  // surface is open, so nothing is asked for behind a closed one. series: the
+  // panel to show, also when the Monitor is open already. place: what to show
+  // instead, as an address says it.
+  async openMonitorPanel({ series, place } = {}) {
+    const panel = this.getMonitorPanel();
+    const root = panel?.querySelector("#monitor-panel-body");
+    if (root) this.monitorView ||= this.createMonitorView(root);
+    if (!root || !this.monitorView) {
+      // It stays closed, and an address must not say otherwise.
+      this.writeMonitorAddress(null);
+      return;
+    }
+
+    const wasHidden = panel.classList.contains("hidden");
+    this.closeSurfacesForOpen("monitor");
+    // Captured after the More sheet closed (it hands focus to its trigger).
+    if (wasHidden) {
+      this.monitorReturnFocus =
+        document.activeElement instanceof HTMLElement &&
+        !panel.contains(document.activeElement)
+          ? document.activeElement
+          : null;
+    }
+    const inWindow = await this.mountOverlayPanel("monitor", panel, () =>
+      this.closeMonitorPanel(),
+    );
+    panel.classList.remove("hidden");
+    panel.setAttribute("aria-hidden", "false");
+    // Written before the view opens: that may find that it cannot show this
+    // place, and then has the last word (onPlace).
+    this.writeMonitorAddress(place || this.monitorPlaceFor(series, wasHidden));
+    // Shown first: the charts take their size from the page.
+    this.monitorView.open({ series, place });
+    this.syncSurfaceButtonState();
+    if (!wasHidden) return;
+    this.monitorResizeObserver ||= new ResizeObserver(() =>
+      this.monitorView.resize(),
+    );
+    this.monitorResizeObserver.observe(root);
+    // A detail has put the focus on its own heading.
+    if (place?.detail && panel.contains(document.activeElement)) return;
+    if (inWindow) this.focusFirstPanelControl(panel);
+    else {
+      panel
+        .querySelector("#monitor-panel-close")
+        ?.focus({ preventScroll: true });
+    }
+  }
+
+  closeMonitorPanel({ restoreFocus = true } = {}) {
+    const panel = this.getMonitorPanel();
+    if (!panel || panel.classList.contains("hidden")) return;
+    const inWindow = this.isPanelInSurfaceWindow(panel);
+    this.monitorResizeObserver?.disconnect();
+    this.monitorView?.close();
+    this.monitorGoesBack = false;
+    this.writeMonitorAddress(null);
+    panel.classList.add("hidden");
+    panel.setAttribute("aria-hidden", "true");
+    if (inWindow) this.surfaceWindowManager?.close("monitor");
+    this.syncSurfaceButtonState();
+    const returnTarget = this.monitorReturnFocus;
+    this.monitorReturnFocus = null;
+    if (!restoreFocus) return;
+    if (!this.restorePanelFocus(returnTarget) && inWindow) {
+      this.focusActiveTerminalSoft();
+    }
+  }
+
+  // --- Setup / Sessions / Monitor hosting (window on desktop, sheet on phones)
 
   isPanelInSurfaceWindow(panel) {
     return Boolean(
@@ -10681,14 +11250,16 @@ class TerminalManager {
       else if (target === "tasks") this.closeTaskPanel();
       else if (target === "setup")
         this.closeSetupPanel({ restoreFocus: false });
+      else if (target === "monitor")
+        this.closeMonitorPanel({ restoreFocus: false });
       else if (target === "sessions") {
         this.closeSessionsPanel({ restoreFocus: false });
       }
     }
   }
 
-  // Mount Setup/Sessions in their SurfaceWindow on desktop (true), or give
-  // the element back to #app for the sheet (false).
+  // Mount Setup/Sessions/Monitor in their SurfaceWindow on desktop (true), or
+  // give the element back to #app for the sheet (false).
   async mountOverlayPanel(id, panel, onClose) {
     const config = window.SurfaceWindows?.OVERLAY_SURFACE_WINDOWS?.[id];
     if (config && this.isWindowedSurfaces()) {
@@ -10696,7 +11267,12 @@ class TerminalManager {
         title: config.title,
         icon: config.icon,
         contentEl: panel,
-        bounds: { ...config.bounds },
+        bounds: window.SurfaceWindows.overlayWindowBounds(
+          config,
+          document
+            .getElementById("surface-windows-layer")
+            ?.getBoundingClientRect(),
+        ),
         minWidthPx: config.minWidthPx,
         minHeightPx: config.minHeightPx,
         onClose,
@@ -10713,7 +11289,7 @@ class TerminalManager {
       panel?.querySelectorAll?.(
         'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
       ) || [],
-    ).find((el) => !el.hidden && el.getClientRects().length > 0);
+    ).find((el) => !el.hidden && el.tabIndex >= 0 && el.getClientRects().length > 0);
     first?.focus({ preventScroll: true });
   }
 
@@ -12157,9 +12733,12 @@ class TerminalManager {
     const mode = this.getLayoutEditorMode();
     const state = this.getActionLayoutState();
     const pinnedKey = this.getLayoutEditorPinnedKey();
-    const pinned = Array.isArray(state[pinnedKey]) ? state[pinnedKey] : [];
-    const available =
-      this.navigationSurface.getAvailableActionIds?.(mode, pinned) || [];
+    const offered = (actionId) => this.isActionOffered(actionId);
+    const allPinned = Array.isArray(state[pinnedKey]) ? state[pinnedKey] : [];
+    const pinned = allPinned.filter(offered);
+    const available = (
+      this.navigationSurface.getAvailableActionIds?.(mode, allPinned) || []
+    ).filter(offered);
 
     if (root) {
       root.dataset.mode = mode;
@@ -13014,6 +13593,23 @@ class TerminalManager {
       this.commandPaletteRegistry.register(action),
     );
 
+    // Only where the host monitor answers this person.
+    this.commandPaletteRegistry.registerProvider(() =>
+      this.monitorAvailable
+        ? describe([
+            {
+              id: "open-monitor",
+              title: "Open Monitor",
+              group: "Actions",
+              icon: "activity",
+              keywords: ["gpu", "cpu", "memory", "temperature", "power", "load", "charts", "history"],
+              priority: 35,
+              run: () => this.openMonitorPanel(),
+            },
+          ])
+        : [],
+    );
+
     // Company sign-in only: Sign out, saying who is signed in.
     this.commandPaletteRegistry.registerProvider(() =>
       this.companySignIn
@@ -13825,9 +14421,13 @@ class TerminalManager {
 
     terminalState.terminal.focus();
 
-    const syncPromptVisibility = () => {
+    // later: a moment after the call. By then the Monitor may have opened from
+    // the page's address and taken the keyboard; it keeps it.
+    const syncPromptVisibility = (later = false) => {
       const textarea = this.getTerminalTextarea(terminalState);
-      textarea?.focus?.({ preventScroll: true });
+      if (!(later && this.monitorHasKeyboard())) {
+        textarea?.focus?.({ preventScroll: true });
+      }
 
       if (scrollToPrompt) {
         terminalState.terminal.scrollToBottom();
@@ -13840,11 +14440,11 @@ class TerminalManager {
 
     syncPromptVisibility();
     requestAnimationFrame(() => {
-      syncPromptVisibility();
+      syncPromptVisibility(true);
     });
 
     if (scrollToPrompt) {
-      setTimeout(syncPromptVisibility, 32);
+      setTimeout(() => syncPromptVisibility(true), 32);
     }
 
     if (syncSize) {
@@ -13892,6 +14492,8 @@ class TerminalManager {
     if (normalized === "connecting" || normalized === "reconnecting") {
       return normalized;
     }
+    // Waiting for a session the server cannot open yet: still trying.
+    if (normalized === "waiting") return "reconnecting";
     if (
       [
         "disconnected",
@@ -15343,7 +15945,9 @@ class TerminalManager {
     const container = document.getElementById("help-shortcuts");
     if (!shortcuts || !container || container.childElementCount) return;
     shortcuts.renderHelpShortcuts(container, document);
-    window.FeatureGuide?.renderWhatsWhat(container, document, shortcuts.KEYBOARD_SHORTCUTS);
+    window.FeatureGuide?.renderWhatsWhat(container, document, shortcuts.KEYBOARD_SHORTCUTS, {
+      hidden: this.monitorAvailable ? [] : ["monitor"],
+    });
     const footnote = document.getElementById("help-footnote");
     if (footnote) footnote.textContent = shortcuts.SHORTCUT_FOOTNOTE || "";
   }
@@ -15498,12 +16102,15 @@ class TerminalManager {
     this.closeFileExplorer?.();
     this.closeGitPanel?.();
     this.closeTaskPanel?.();
-    // Setup/Sessions windows close too; they reopen as sheets from here on.
+    // Setup/Sessions/Monitor windows close too; they reopen as sheets.
     if (this.isPanelInSurfaceWindow(this.getSessionsPanel())) {
       this.closeSessionsPanel({ restoreFocus: false });
     }
     if (this.isPanelInSurfaceWindow(this.getSetupPanel())) {
       this.closeSetupPanel({ restoreFocus: false });
+    }
+    if (this.isPanelInSurfaceWindow(this.getMonitorPanel())) {
+      this.closeMonitorPanel({ restoreFocus: false });
     }
     if (this.surfaceWindowManager?.isOpen?.("settings")) {
       void this.closeSettings({ repairViewportFocus: true });
@@ -15528,7 +16135,7 @@ class TerminalManager {
     return this.surfaceWindowManager;
   }
 
-  // The Sessions/Setup sheets and the More sheet stack above the floating
+  // The Sessions/Setup/Monitor sheets and the More sheet stack above the floating
   // windows (styles.css) with a backdrop that dims them. A window opened while
   // one of those sheets is up (palette action, shortcut) would land under that
   // backdrop, so opening a window dismisses the sheets first. Sessions/Setup
@@ -15545,6 +16152,9 @@ class TerminalManager {
     }
     if (isSheetOpen(this.getSetupPanel())) {
       this.closeSetupPanel({ restoreFocus: false });
+    }
+    if (isSheetOpen(this.getMonitorPanel())) {
+      this.closeMonitorPanel({ restoreFocus: false });
     }
     const isOpen = (el) => Boolean(el && !el.classList.contains("hidden"));
     if (isOpen(this.toolsSheet)) this.closeToolsSheet();
@@ -15812,9 +16422,11 @@ class TerminalManager {
       this.renderAgentsOverview();
     });
     // A boot URL `/?session=<id>` (push deep link with no window open).
-    void (this.bootstrapPromise || Promise.resolve()).then(() =>
-      this.consumeSessionBootParam(),
-    );
+    // The Monitor's place in the same URL comes after it.
+    void (this.bootstrapPromise || Promise.resolve()).then(() => {
+      const hasSession = this.consumeSessionBootParam();
+      return this.openMonitorFromAddress({ hasSession });
+    });
   }
 
   // Fullscreen hides the panel too: not eligible there, so the panel state,
@@ -16273,14 +16885,15 @@ class TerminalManager {
     return this.activateAgentSession(id);
   }
 
+  // Returns whether the URL named a session.
   consumeSessionBootParam() {
     let url;
     try {
       url = new URL(window.location.href);
     } catch {
-      return;
+      return false;
     }
-    if (!url.searchParams.has("session")) return;
+    if (!url.searchParams.has("session")) return false;
     const raw = url.searchParams.get("session");
     url.searchParams.delete("session");
     try {
@@ -16293,6 +16906,7 @@ class TerminalManager {
       // Keep going: the parameter is harmless if it stays.
     }
     void this.openSessionFromDeepLink(raw);
+    return true;
   }
 
   // --- Agents panel width (right-edge sash, IDE sidebar sash contract) ------
@@ -17167,6 +17781,9 @@ class TerminalManager {
     }
     if (this.isPanelInSurfaceWindow(this.getSetupPanel())) {
       this.closeSetupPanel({ restoreFocus: false });
+    }
+    if (this.isPanelInSurfaceWindow(this.getMonitorPanel())) {
+      this.closeMonitorPanel({ restoreFocus: false });
     }
     // The scrollback-search overlay is positioned relative to the active
     // terminal's tile, which the IDE reflow can detach/resize mid-session —
@@ -19436,6 +20053,20 @@ class TerminalManager {
     // below; none for a wait of a second or less, reconnect-classify.js).
     const secondsLeft =
       window.ReconnectClassify.reconnectSecondsLeft ?? (() => 0);
+    // The sentence of the two overlays that count down to the next try.
+    const countdownMessage = (left) =>
+      status === "waiting"
+        ? window.ReconnectClassify.formatWaitingForSession({
+            secondsLeft: left,
+          })
+        : formatAttempt({
+            attempt: extra.attempt,
+            maxRetries: extra.maxRetries,
+            secondsLeft: left,
+          });
+    const firstCountdown = ["reconnecting", "waiting"].includes(status)
+      ? countdownMessage(secondsLeft({ delayMs: extra.delay }))
+      : "";
     const overlayConfigs = {
       connected: { hidden: true },
       // While the connection is down the overlay shows the look's Offline
@@ -19443,12 +20074,18 @@ class TerminalManager {
       // not an emoji.
       reconnecting: {
         mark: "offline",
-        message: formatAttempt({
-          attempt: extra.attempt,
-          maxRetries: extra.maxRetries,
-          secondsLeft: secondsLeft({ delayMs: extra.delay }),
-        }),
+        message: firstCountdown,
         actions: "",
+      },
+      // The session runs, but the server cannot open it right now; the page
+      // tries again by itself (ReconnectingWebSocket).
+      waiting: {
+        mark: "offline",
+        message: firstCountdown,
+        actions: `
+        <button class="btn" data-overlay-action="retry">Retry</button>
+        <button class="btn" data-overlay-action="close">Close</button>
+      `,
       },
       reconnect_prompt: {
         mark: "offline",
@@ -19472,7 +20109,9 @@ class TerminalManager {
       },
       dead: {
         icon: "💀",
-        message: "Terminal no longer exists",
+        message:
+          window.ReconnectClassify.endedOverlayMessage?.(extra) ??
+          "Terminal no longer exists",
         actions: `
         <button class="btn btn-primary" data-overlay-action="new-terminal">New Terminal</button>
         <button class="btn" data-overlay-action="close">Close</button>
@@ -19562,18 +20201,14 @@ class TerminalManager {
         }
       };
 
-      if (status === "reconnecting" && extra.delay > 1000) {
+      if (firstCountdown && extra.delay > 1000) {
         const startedAt = Date.now();
         t.reconnectCountdownTimer = setInterval(() => {
           const left = secondsLeft({
             delayMs: extra.delay,
             elapsedMs: Date.now() - startedAt,
           });
-          message.textContent = formatAttempt({
-            attempt: extra.attempt,
-            maxRetries: extra.maxRetries,
-            secondsLeft: left,
-          });
+          message.textContent = countdownMessage(left);
           if (left <= 0) {
             clearInterval(t.reconnectCountdownTimer);
             t.reconnectCountdownTimer = null;
@@ -19809,6 +20444,9 @@ class TerminalManager {
           }
           return;
         }
+        // A reload that opens the Monitor from the address is a reconnect for
+        // the terminal behind it: the keyboard stays where it is.
+        if (this.monitorHasKeyboard()) return;
         this.focusTerminal(id, {
           syncSize: false,
           scrollToPrompt: platformDetector.hasTouch,
@@ -20989,6 +21627,17 @@ class TerminalManager {
     }
     this.updateLinkedViewButton();
 
+    await this.scheduleTerminalClose(id, {
+      label: terminalLabel,
+      canUndo: Boolean(undoEntry),
+    });
+  }
+
+  // Asks the server to end a closed terminal's session later, and says what
+  // came of it (session-actions.js: closeRequestOutcome, planCloseNotice).
+  async scheduleTerminalClose(id, { label, canUndo }) {
+    let status = 0;
+    let result = null;
     try {
       const response = await fetch(
         `/api/terminals/${encodeURIComponent(id)}/close-later`,
@@ -20997,26 +21646,34 @@ class TerminalManager {
           headers: { "x-deckterm-client-id": this.clientInstanceId },
         },
       );
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const result = await response.json();
-      this.showSessionCloseToast(
-        terminalLabel,
-        result.terminationScheduledAt,
-        Boolean(result.preservedByOtherClient),
-        { canUndo: Boolean(undoEntry) },
-      );
+      status = response.status;
+      result = await response.json();
+    } catch (err) {
+      console.warn("Could not schedule terminal close:", err);
+    }
+    const outcome = window.SessionActions.closeRequestOutcome({
+      status,
+      result,
+    });
+    if (outcome === "scheduled") {
+      this.showSessionCloseToast(id, label, { outcome, result, canUndo });
       this.queueTelemetryRefresh(0);
       // The closed session is now restorable: list it in the launcher.
       this.syncWorkspaceLauncher({ refresh: true });
-    } catch (err) {
-      console.warn("Could not schedule terminal close:", err);
-      // No termination was scheduled, so the session (if it still exists)
-      // stays in Sessions — but a failed request can also mean it is gone,
-      // so do not promise a one-click Undo here.
-      this.showSessionCloseToast(terminalLabel, null, false, {
-        canUndo: false,
-      });
+      return;
     }
+    if (status) {
+      console.warn(`Could not schedule terminal close: HTTP ${status}`);
+    }
+    // Nothing was scheduled: the session is gone, or it runs on. Neither is
+    // a close that Undo takes back. One that runs on is not counted among the
+    // terminals closed with it either.
+    if (outcome === "failed" && this.closeUndoBatch) {
+      this.closeUndoBatch.entries = this.closeUndoBatch.entries.filter(
+        (entry) => entry.id !== id,
+      );
+    }
+    this.showSessionCloseToast(id, label, { outcome, canUndo: false });
   }
 
   // xterm 5.3 leaves two deferred callbacks un-cancelled on dispose: the
@@ -21095,23 +21752,23 @@ class TerminalManager {
   }
 
   // The close toast keeps id="session-close-toast" (e2e) and offers Undo
-  // (reattach the batch just closed) plus a shortcut into Sessions.
+  // (reattach the batch just closed) plus a shortcut into Sessions. A terminal
+  // that runs on has a toast of its own: the toast of a terminal closed in the
+  // same moment must not replace it.
   showSessionCloseToast(
+    id,
     label,
-    terminationScheduledAt,
-    preservedByOtherClient = false,
-    { canUndo = false } = {},
+    { outcome, result = null, canUndo = false } = {},
   ) {
     const batchSize = this.closeUndoBatch?.entries?.length || 0;
     const plural = batchSize > 1;
-    const subject = plural ? `${batchSize} terminals` : label;
-    const it = plural ? "them" : "it";
-    const scheduled = Boolean(terminationScheduledAt);
-    const body = preservedByOtherClient
-      ? `${plural ? "They remain" : "It remains"} active in another client. You can restore ${it} from Sessions.`
-      : scheduled
-        ? `Restore ${it} from Sessions within 15 minutes.`
-        : `Automatic termination could not be scheduled. ${plural ? "They remain" : "It remains"} in Sessions.`;
+    const notice = window.SessionActions.planCloseNotice({
+      outcome,
+      label,
+      batchSize,
+      terminationScheduledAt: result?.terminationScheduledAt,
+      preservedByOtherClient: Boolean(result?.preservedByOtherClient),
+    });
     const actions = [];
     if (canUndo && batchSize > 0) {
       actions.push({
@@ -21123,12 +21780,11 @@ class TerminalManager {
     }
     actions.push({ label: "Sessions", run: () => this.openSessionsPanel() });
     this.notify({
-      key: "session-close",
-      id: "session-close-toast",
+      ...(outcome === "failed"
+        ? { key: `session-close-failed:${id}` }
+        : { key: "session-close", id: "session-close-toast" }),
       className: "session-close-toast",
-      kind: preservedByOtherClient || scheduled ? "info" : "warning",
-      title: `${subject} closed`,
-      body,
+      ...notice,
       actions,
       timeoutMs: 15000,
     });
@@ -21788,5 +22444,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   window.terminalManager = new TerminalManager();
   window.statsManager = new StatsManager();
+  window.hostMonitorStrip = startHostMonitorStrip(window.terminalManager);
   window.gitManager = new GitManager();
 });
