@@ -95,7 +95,7 @@ can be ended by hand, and the server tries again (section 5).
 | `POST /api/terminals/:id/linked-view` | 403, reason `user_disabled_postcheck` or `os_mapping_postcheck` | while the view's client started, the person was disabled, or their active link stopped naming the same Unix account |
 | | 503 | their access is being taken away at that moment, or the view's client has exited already: "The linked view was not opened. Try again." When the Unix account could not be checked, the answer is the one a new terminal gets |
 | | 503 | the view could not be recorded (section 9): "The linked view was not opened, because it could not be recorded. Try again." |
-| `GET /api/terminals` | 403, reason `user_disabled` | the person is disabled: nothing is listed, no session is opened again, and no audit row is written |
+| `GET /api/terminals` | 403, reason `user_disabled` | the person is disabled: the server's early answer refuses them before the route runs, so nothing is listed and no session is opened again. All refused reads of a person share one `account.refused` audit row an hour (`docs/plans/2026-12-26-turned-off-account.md`) |
 
 The sentence of a 503 is in `message`; the two sentences about a linked view are in `error`. The three requests that end
 a terminal, schedule its end or cancel that work on an active session that no terminal in the server's memory belongs
@@ -195,10 +195,11 @@ What to do: press "Disable again" in the person's row in Settings, Users, or Dis
 `PATCH /api/users/:id` with `{"disabled":true}` does the same. That repeats the stop of all their programs and ends the
 rows once it is proven.
 
-**When DeckTerm finds by itself that the access is gone.** Under per-user isolation a start, or somebody who asks for a
-recorded session, can find that the session's person is disabled, that their link is suspended, or that their Unix
-account has changed or no longer meets the rules (which suspends the link). Then their access is taken away as above, in
-one go for all of the person's sessions.
+**When DeckTerm finds by itself that the access is gone.** Under per-user isolation a start, or somebody who may open a
+recorded session and asks for it, can find that the session's person is disabled, that their link is suspended, or that
+their Unix account has changed or no longer meets the rules (which suspends the link). Connecting to a terminal in the
+server's memory looks the account up first, so it can find a changed account too. Then their access is taken away as
+above, in one go for all of the person's sessions.
 
 - When the stop is not proven, the rows stay active. As long as the person is disabled or has no active link, a page
   that waits for such a session, or a list, asks nobody again and writes nothing. A repeated request of an administrator
@@ -217,11 +218,13 @@ answer, or because the row is a linked view that waits for its end (section 10).
 (`/ws/terminals/:id`) then answers 503 with "This session is still running, but DeckTerm cannot open it right now." The
 page's question why the socket was refused (a POST to the same address) gets the same as JSON, with the reason
 `session_unavailable`. 404 stays for a terminal that has ended or was never recorded, and for every terminal without a
-process when DeckTerm runs without tmux. The permission to attach is decided first, so a person who may not attach gets
-the refusal of an open terminal. A disabled person is one of them and gets 403.
+process when DeckTerm runs without tmux. The permission to attach is decided before the session is brought back, and
+again after the wait for it, so a person who may not attach gets the refusal of an open terminal and starts nothing. A
+disabled person gets 403 for every terminal id, known or not.
 
-The page gives up on its question after 5 seconds, so the server waits at most 2.5 seconds for the session to come back
-before it answers it. The attempt goes on, and the next connection uses it.
+An upgrade waits at most 8 seconds for the session to come back. The page gives up on its question after 5 seconds, so
+the server waits at most 2.5 seconds before it answers that one. The attempt goes on in both cases, and the next
+connection uses it.
 
 ## 8. The page
 
@@ -291,15 +294,15 @@ records whose session row is gone.
 
 When the server starts, it holds no terminals, only rows. It judges each active row: the session is attached again, or
 the row ends, or the row stays active because nothing is proven. A row that the start did not get to in its time
-(`DECKTERM_STARTUP_TMUX_TIMEOUT_MS`) stays active. The same rules apply later when somebody asks for an active session
-that no terminal belongs to, by opening its page or by reading their session list. This section is about a server that
-runs with tmux; without tmux every active row ends at a start (section 12).
+(`DECKTERM_STARTUP_TMUX_TIMEOUT_MS`) stays active. The same rules apply later when somebody who may open an active
+session that no terminal belongs to asks for it, by opening its page or by reading their session list. This section is
+about a server that runs with tmux; without tmux every active row ends at a start (section 12).
 
 **A linked view is never opened again**, with and without per-user isolation. While another active row or another open
 terminal uses its tmux session, only the view's row ends. When nothing else uses it, the session is stopped first and
 the row ends on proof. A stop that is not proven leaves the row active; it can be ended by hand, and the server tries
 again (section 5). A page that asks for the view gets 503 `session_unavailable` while the row is active, and 404 after
-that.
+that. Among the requests, only one of somebody who may open the view starts its end.
 
 **Without per-user isolation:**
 
@@ -326,7 +329,7 @@ the exceptions):
 - The stops in a person's own server wait for other actions on the same Unix account. While the person's access is being
   taken away they leave the row alone.
 - A stop that is not proven leaves the row active and writes a log line. The row can be ended by hand. The stop is tried
-  again when somebody asks for the session, at the pace of section 5, and at the next start.
+  again when somebody who may open the session asks for it, at the pace of section 5, and at the next start.
 - A row that ends in this way gets one `session.reconcile_denied` audit row. For a linked view its `detail` is
   `linked_view`.
 - When the person is disabled, their link is suspended or their account has changed, their access is taken away instead

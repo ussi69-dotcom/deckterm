@@ -230,7 +230,9 @@ monitor, `{"enabled": false}`, with no audit row per poll and nothing told. One 
 different: while the server's setup is not finished (no owner exists yet), the summary answers
 HTTP 503. The page takes that as a missed poll and asks again, where `{"enabled": false}` ends
 its asking for good: the page that is open during the first sign-in would otherwise never show
-the group. `/api/stats` is unchanged, so everyone keeps CPU, RAM and disk.
+the group. `/api/stats` is unchanged, so everyone keeps CPU, RAM and disk. A person whose account is
+turned off is answered 403 by the server's early answer before any of these routes runs, the summary
+included (`docs/plans/2026-12-26-turned-off-account.md`).
 
 **History in a file of its own.** `host-monitor.sqlite` in the state folder (the synthetic
 provider records into `host-monitor-synthetic.sqlite`, so example figures never mix with real

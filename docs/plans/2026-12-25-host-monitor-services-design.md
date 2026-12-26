@@ -567,6 +567,9 @@ export type HostServiceResult =
 | 409 | `paused_by_host`, `paused_on_page` | a pause |
 | 503 | `audit_unavailable` | the row before the action could not be written |
 
+A person whose account is turned off is answered 403 by the server's early answer before these routes run, also where
+the monitor or this part is off (`docs/plans/2026-12-26-turned-off-account.md`).
+
 A fault of the client is 503 with its state as the reason, where it is certain that nothing was sent or begun; else the
 answer is 202, "not known".
 

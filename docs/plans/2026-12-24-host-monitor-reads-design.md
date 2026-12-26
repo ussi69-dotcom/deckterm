@@ -96,7 +96,9 @@ again with the next sample.
 ## The route
 
 **`GET /api/host/reads`** stands behind the same decision as `/api/host/runs`; a refusal is audited as `host.read`. It
-never has a path, a command line, an account, a port, a device's name or the text of an error.
+never has a path, a command line, an account, a port, a device's name or the text of an error. A person whose account is
+turned off is answered 403 by the server's early answer before this route runs
+(`docs/plans/2026-12-26-turned-off-account.md`).
 
 ```ts
 type HostPaused = {

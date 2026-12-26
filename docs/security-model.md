@@ -58,7 +58,7 @@ In scope (defended):
 | Authenticated user A reading or modifying user B's files through the terminal, explorer, editor, git, search, upload or replace | Per-user isolation: every such operation runs as A's own Unix account through the root helper, or is refused (§9). Unix file permissions are the boundary. Without isolation there is no such boundary, which is why a second person needs isolation or a declared trusted team (§5). |
 | A member escalating through admin surfaces (rewriting the settings file in Setup, user management, grants) | Role-gated routes (`owner` / `admin`), deny-by-default capability checks, audited. Setup's changes (`POST /api/onboarding/apply` and `/remediate`) pass only `requireOnboardingAdmin` in `backend/server.ts`, whose decision is `decideSetupAccess` (`backend/services/setup-access.ts`: anyone under the legacy bypass; in edge-tunnel mode every login except a disabled person's; otherwise an enabled owner or administrator after bootstrap). The gate finds the caller's person the way every other gate does (the resolved person, `resolveCanonicalOwnerId`, so a person added after the first owner counts with their own role), and an identity conflict is refused. `GET /api/foundation/status` answers the same decision as `auth.maySetup`; the page's "Open Setup" button follows it as a courtesy, not as this protection. |
 | Unauthenticated access | Actor resolution fails closed with 401; the bootstrap gate (no owner yet) refuses every capability until the owner is made with the setup token. |
-| A disabled or revoked user continuing to act | Disabled wins over grants; disabling a person ends their sign-ins, terminals and connections, and under isolation stops their tmux server (§9.3). |
+| A disabled or revoked user continuing to act | Disabled wins over grants; disabling a person ends their sign-ins, terminals and connections, and under isolation stops their tmux server (§9.3). Every `/api` address, registered or not, answers such a person 403 `user_disabled` before a body is read or a route runs. Open are only `GET /api/health` and `GET /api/foundation/status`, and with company sign-in `GET /api/auth/me` and `POST /api/auth/logout`; there the session check answers 401 first. The routes keep their own checks right before a side effect (`backend/services/disabled-person-gate.ts`; rules and limits: `docs/plans/2026-12-26-turned-off-account.md`, §8). |
 | Forged identity headers | `cloudflare-access` mode verifies the Access token server-side (issuer, audience, signature); company sign-in uses the authorization code flow with PKCE and a nonce and keeps sessions server-side. Header-trusting `cloudflare-tunnel` mode is for one person behind the tunnel only and **refuses to start on an address that is not loopback** outside development unless `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` is set. A loopback address does not keep out the server's own accounts and programs: each of them can reach the port and write the header itself. A request with no header is refused before any route or file (401; only reading `/api/health` stays open), which stops a browser or a scanner at a tunnel that has no Access application in front of it. It checks that a person is named, not that the name is true: a caller who writes the header is let in, also from outside where no Access application stands in front (DeckTerm cannot tell a header the edge added from one the visitor wrote). The mode therefore fits only a machine where nobody else has an account, behind a Cloudflare Access application (§5, §8). |
 | A signed-in person making the server call an address inside its own network | A push subscription carries the address the server later sends its notification requests to. It is accepted only over https on the default port, with no user name or password, on a browser's push service or a host the administrator listed in `DECKTERM_PUSH_EXTRA_HOSTS` (`backend/services/push-endpoint-hosts.ts`). The check runs when the subscription is stored and again before every send, and what is sent is the address as the check read it. A refused subscription is an audit deny row with its host. |
 | The Files and search panels handing out DeckTerm's own state folder (the database, the setup token file, backups, transcripts) with one request | Without isolation the file routes (read, download, write, rename, delete, tree, search, replace) refuse every path in the state folder, also when it lies inside an allowed root, which is the usual layout, and no git call starts in it. They also refuse to rename, move or delete a folder that holds the state folder (reason `holds_state_folder`; an allowed root itself is refused by the rule for roots), which would take the live folder along. The git routes refuse a repository whose work tree holds the state folder, unless the repository ignores the folder and tracks nothing in it (reason `git_state_folder`). Task worktrees in it stay reachable, and an allowed root that is the state folder or a folder in it opens what it names (`backend/services/state-folder-guard.ts`). A search from a folder above the state folder does not read it, except for those open parts; when going around it would take more than 4000 folder entries or paths, or more than 512 KB of paths, or when a folder on the way cannot be listed or has a secret-looking name and holds plain files, the search reads the state folder too and drops its matches afterwards. Under isolation the routes run as the person's own Unix account, which cannot enter the service account's folder. Without isolation this is a hurdle, not a boundary: a shell reads the folder, and a repository's own configuration decides what git reads and runs (§5, §8). |
@@ -161,7 +161,7 @@ list, and the server refuses a list write made on a list that changed since it w
 | -------------------------------------------------------- | ------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `cloudflare-access`                                      | CF Access JWT verified by the app                 | **Yes**, with isolation or a declared trusted team | Required (or company sign-in) for isolation mode.                                                                                                   |
 | `oidc` (company sign-in, `DECKTERM_OIDC_REQUIRED=1`)     | Entra ID token verified by the app; server-side session | **Yes**, with isolation or a declared trusted team | Implemented. Microsoft Entra ID is the only provider in version 1. Honest limit: with isolation off every shell runs as the service account, so it can read the sign-in key file and rewrite the user database (session handles are stored hashed and cannot be replayed); only per-user isolation protects them. Setup: `docs/install-dedicated-server.md` section 8. |
-| `cloudflare-tunnel`                                      | Forwarded email header, **unverified by the app** | **No — trusted-proxy single-tenant only** | Safe only when the app binds loopback and is reachable solely through the tunnel. Every account and program on the same server can reach a loopback port and send the header itself. A request with no header is refused with 401 (until 18 December 2026 it was one default person, `tunnel`); a header the caller wrote is not told apart from one the edge added. So the tunnel's host name needs a Cloudflare Access application whose policy signs people in; a Bypass policy or a service token sends no e-mail. Isolation mode treats these actors as unmapped (deny). A login that belongs to a disabled person is refused by terminals, files and Setup alike and is shown no folder path; a login with no person row is let in. |
+| `cloudflare-tunnel`                                      | Forwarded email header, **unverified by the app** | **No — trusted-proxy single-tenant only** | Safe only when the app binds loopback and is reachable solely through the tunnel. Every account and program on the same server can reach a loopback port and send the header itself. A request with no header is refused with 401 (until 18 December 2026 it was one default person, `tunnel`); a header the caller wrote is not told apart from one the edge added. So the tunnel's host name needs a Cloudflare Access application whose policy signs people in; a Bypass policy or a service token sends no e-mail. Isolation mode treats these actors as unmapped (deny). A login that belongs to a disabled person is refused by every terminal and by every `/api` route but the health answer and the status answer, and is shown no folder path; a login with no person row is let in. |
 | development (`DECKTERM_RUNTIME_ENV=development`, CI, tests) | None (`anonymous`)                         | No                                        | Development and CI only; the `DECKTERM_LEGACY_NO_BOOTSTRAP=1` bypass works only there.                                                   |
 
 **A second person needs isolation or a declared trusted team.** With `DECKTERM_OS_ISOLATION`
@@ -205,9 +205,10 @@ installed production service or of its reverse proxy configuration.
 - A browser cannot read why an upgrade was refused, so the page may send one `POST` to the
   terminal socket's own URL after repeated failed connects. It passes the same origin rule and
   the same checks as the upgrade and answers the refusal's status and reason as JSON (`{ ok:
-  true }` when the upgrade would pass). Up to the attach decision it does what an upgrade
-  attempt does: it may bring a recorded session back into memory and record a missing session
-  row. After the decision it stops: it never opens a socket, writes no allow row and does not
+  true }` when the upgrade would pass). Like an upgrade it may record a missing session row and,
+  once the caller has passed the attach decision, bring a recorded session back into memory; it
+  waits at most 2.5 seconds for that, an upgrade at most 8. Permission is asked again after that
+  wait. After the last check it stops: it never opens a socket, writes no allow row and does not
   cancel a scheduled close. Its deny rows carry `{ "check": true }`. It tells the caller
   nothing the upgrade's own status did not.
 - File uploads are limited to 25 MiB plus 64 KiB multipart overhead; clipboard images to
@@ -254,7 +255,8 @@ Security-relevant configuration fails **closed**:
   answer within 3 seconds) ⇒ only that request is refused, with 503 `os_account_unchecked`, and
   audited; the link and the running sessions stay as they are. A lookup that gave no answer in
   time is not started again for 10 seconds; an answer is never remembered, so every request
-  checks the live account.
+  checks the live account. Connecting to an open terminal answers 503 `session_unavailable` for
+  it instead, and writes a log line and no audit row.
 - `cloudflare-tunnel` mode outside development on an address that is not loopback without
   `DECKTERM_DANGEROUSLY_TRUST_PROXY_HEADERS=1` ⇒ refuses to start.
 - Isolation on with no owner, unreviewed admins, unreviewed wildcard grants, the legacy bypass,
@@ -337,6 +339,7 @@ tell).
 | Git | `merge.resolve`, `git.stage`\*, `git.unstage`\*, `git.commit`\*, `git.checkout`\*, `git.branch`\*, `git.stash`\*, `git.discard`\*, `git.push`\*, `git.pull`\*, `git.fetch`\* | A change row before the change (`change`), a `change_failed` row when it then fails; the folder gate records refusals. |
 | People and access | `users.list`, `users.create`, `users.update`, `users.review`, `grants.list`, `grants.create`, `grants.revoke`, `grants.review`, `sessions.list`, `os_mapping.list`, `os_mapping.create`, `os_mapping.suspend`, `os_mapping.reactivate`, `os_mapping.delete`, `root.provision`, `root.provision_skipped`, `root.revoke` | Both. |
 | Sign-in and the owner | `auth.signin`, `auth.signin.suppressed`, `auth.signout`, `auth.sessions.revoke`, `bootstrap.admin.create`, `bootstrap.admin.create.suppressed` | Both. Refusals held back in a burst are counted in one `.suppressed` row. `auth.signin.evicted` is kept only in old rows: earlier releases wrote it when a new sign-in pushed sign-ins in progress out of a full table, which no longer exists (a sign-in in progress now lives in an encrypted cookie in the person's browser). |
+| A turned-off account | `account.refused` | Refusals only, at a limited pace (below). |
 | Setup and the server | `onboarding.apply`, `onboarding.remediate`, `team.trusted_declared`, `policy.admin_see_and_end`, `multiuser.gate`, `broker.version`, `retention.prune` | As each happens. |
 | Tasks and push | `task.create`, `task.start`, `task.judge`, `task.run-checks`, `task.message`, `task.delete`, `push.subscribe`, `push.unsubscribe` | A task's refusals; a task that starts an agent records its terminal as `terminal.create`. `task.run-checks`, `task.message` and `push.subscribe` both (a subscription on a host that is no push service is a deny row with the host); `push.unsubscribe` allow. |
 | The trail itself | `audit.read` (refusals only), `audit.export` | Refusals, and one allow row per export. |
@@ -345,6 +348,16 @@ tell).
 belongs to no person, or whose identity is in conflict, is named by the login's id. Rows of
 search, replace, the file list, the editor's save, folder access, resolved conflicts and isolation
 refusals written by earlier releases can hold the login's id of an invited person.
+
+A request of a person whose account is turned off is refused in front of every route and leaves an
+`account.refused` row (resource type `route`). Its resource id is the route's pattern, such as
+`POST /api/terminals/:id/resize`, never the address that was asked for; an id in the address stands
+in the details, at most 128 characters of it, and an address without a route is recorded as
+`/api/ (no such route)`. A refused change has one row per person and route in 10 minutes; all refused
+reads of a person share one row an hour. `suppressed` in the details counts the refusals since the
+row before. Refused tries of such a person to open a terminal share one `terminal.attach` row in 10
+minutes, with the same `suppressed`. The pace is kept in memory and forgotten at a restart. The
+audit page calls the action "Use a turned-off account".
 
 A new terminal that is refused after it has started leaves two rows: the refusal with its reason,
 and `os_mapping_postcheck` for the terminal that was taken down, whose details name that reason
@@ -413,6 +426,26 @@ in it.
   what git reads and runs, so a repository set up on purpose still gets at it. The settings
   file and the key files are not covered by that rule. Only isolation keeps people out.
 - Recordings and transcripts must be treated as sensitive, with their own retention.
+- **A turned-off account** (`docs/plans/2026-12-26-turned-off-account.md`):
+  - With Cloudflare Access or the tunnel sign-in, a turned-off person who still passes the sign-in
+    in front of DeckTerm can load the page's public files, the health answer and the status answer.
+    The status answer holds their own id and role, the fact that the account is off, and general
+    facts about the server, but no folder. With company sign-in only the health answer and the
+    sign-in pages with their files stay open.
+  - The early answer looks at the start of a request. A request that is already under way when the
+    person is turned off is stopped only by the checks right before its side effect.
+  - Refusals are recorded at a limited pace, which is forgotten at a restart (§7.2). The last ones of
+    a burst are counted only when another one follows.
+  - To find the person, the early answer opens the database on every `/api` request but the open
+    ones, so with a broken database light routes such as `GET /api/stats` answer 500 as well.
+- `GET /api/stats` (the processor, memory and disk figures of the toolbar) does not look at an
+  identity conflict; the sign-in in front of it is its protection.
+- A signed-in person who knows the id of somebody else's session can tell an active session (403)
+  from one that has ended or never existed (404).
+- A session that takes longer than 8 seconds to come back is answered 503 once or more while the
+  attempt goes on, and the page tries again, with 30 seconds between such tries. Bun's own 10-second
+  limit does not end an upgrade (seen with Bun 1.4.5: still waiting after 20 seconds); DeckTerm's 8
+  seconds do.
 
 ### 8.1 Files, git and execution under isolation
 
@@ -678,8 +711,10 @@ Removing a link waits for the stop and keeps the link suspended until it is prov
 
 While a person's access is being taken away, none of their sessions is opened again, with and
 without isolation: a page that reconnects is answered at once, with 403 for a disabled person and 503
-`session_unavailable` for one whose link is being suspended. A disabled person is refused the list of
-their terminals as well (403 `user_disabled`), and asking for it opens no session again.
+`session_unavailable` for one whose link is being suspended. A disabled person is refused every `/api`
+route but the open ones (§3), the list of their terminals included, and asking opens no session again.
+They get 403 `user_disabled` for every terminal id, known or not, and nothing is looked up or brought
+back for it.
 
 Without isolation the person's sessions run in DeckTerm's own tmux server, and each one is stopped
 there and its row ended on proof. What a disabled person still has running after that is tried again
@@ -696,11 +731,12 @@ does, because the end of one session proves less. An End of one of them asks nob
 timers leave it alone. The same holds for a session in the person's own tmux server whose row was kept because the stop
 was not proven. "Disable again" in Settings, Users (or `PATCH /api/users/:id` with `{"disabled":true}`) repeats the stop.
 
-Under isolation DeckTerm can also find by itself, at a start or when somebody asks for a recorded session, that the
-person is disabled, their link is suspended or their account has changed. It then takes the access away once for all
-of their sessions. When that stop is not proven, the rows stay active, and while the access is still taken away only a
-repeated request or the next start tries again: a page or a list that asks for such a session asks nobody and writes
-nothing. A stop that DeckTerm started by itself looks again once it is its turn on the account: when the person is
+Under isolation DeckTerm can also find by itself, at a start or when somebody who may open a recorded session asks for
+it, that the person is disabled, their link is suspended or their account has changed. When somebody connects to an open
+terminal it looks the account up as well, and finds one that has changed or stopped meeting the rules. It then takes the
+access away once for all of their sessions. When that stop is not proven, the rows stay active, and while the access is
+still taken away only a repeated request or the next start tries again: a page or a list that asks for such a session
+asks nobody and writes nothing. A stop that DeckTerm started by itself looks again once it is its turn on the account: when the person is
 enabled and their active link names the same account, it stops nothing and ends no row. An administrator's request is
 always carried out.
 
@@ -726,7 +762,7 @@ its name with the recorded creation time. Every other session row is ended with 
 (`isolation_reconcile_*`). For a session without a usable creation record, for a linked view and for
 a session opened before isolation was switched on, the session is stopped first and the row ends only
 when that is proven. Otherwise the row stays active, can be ended by hand, and the stop is tried again
-when somebody asks for the session and at the next start.
+when somebody who may open the session asks for it and at the next start.
 A person's tmux server is stopped at start-up only for a revocation
 reason (a disabled person, a suspended link, a changed account, which also suspends the link),
 through the same path as on a running server. When the root helper gives no usable answer (a
@@ -760,6 +796,7 @@ proven gone, and otherwise attaches again (after 1, 5 and 30 seconds, then when 
 it). A linked view is not attached again: it ends by the rule above.
 While an end of that session runs, the exit waits for its result first. A session that cannot be
 opened at the moment answers 503 `session_unavailable`, after the same permission check as an open one.
+That check comes before any attempt to bring the session back, and once more after the wait for it.
 
 What does not survive:
 
@@ -949,6 +986,15 @@ another account could change (below).
   is gone or changed: the link is then suspended and the sessions are ended, as for a real
   change. Only a lookup that fails or gives no answer is recognised as "could not be checked".
   The lookups run one after another and the server waits for each, for 3 seconds at most.
+- **Account lookups when a terminal is opened.** Each connection to a terminal in the server's memory
+  makes the same six lookups as a file request, one after another, and the server answers nobody while
+  they run: about 3 ms with local accounts. A page with ten terminals makes sixty; with an account
+  directory that takes 50 ms per lookup, a reload of such a page holds everybody up for about 3
+  seconds. A lookup that hangs costs 3 seconds once and is then not started again for 10 seconds.
+- **A page that is already connected** when its Unix account is changed or removed outside DeckTerm
+  stays connected until its next connection, its person's next checked request, a revocation in
+  DeckTerm or a restart. No timer looks at the account. To end it at once, disable the person or
+  suspend their link.
 
 ### 9.8 Per-person limits
 

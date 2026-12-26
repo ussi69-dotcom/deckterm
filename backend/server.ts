@@ -16060,7 +16060,8 @@ export function createWebApp(
   // per poll and nothing told, as GET /api/operators answers an empty list.
   // That answer ends the page's polling for good, so before the first owner
   // exists the route answers 503 instead: whoever is setting DeckTerm up is
-  // asked about again by the next poll.
+  // asked about again by the next poll. A person whose account is turned off
+  // does not get here: the look in front of every /api route answers 403.
   app.get("/api/host/summary", async (c) => {
     refuseInvalidTestRun(c);
     const monitor = activeHostMonitor;

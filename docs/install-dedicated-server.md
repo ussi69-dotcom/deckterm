@@ -1893,10 +1893,12 @@ When someone leaves or must lose access:
    DeckTerm ends all their sign-ins, **stops their terminals** (the programs in
    them end) and closes their connections; in the tests this takes well under a
    second. A disabled person who signs in at Microsoft gets "Your DeckTerm
-   account is turned off". When DeckTerm cannot prove that everything they ran
-   has stopped, a warning in their row says so and what comes next, and **Disable
-   again** repeats the stop; suspending a Unix account link warns in the same
-   way. The answer of the request itself says it in the field `revocation`
+   account is turned off". With Cloudflare Access or the tunnel sign-in, a page
+   that is still open says the same and stops asking the server; it works again
+   after a reload once the account is enabled. When DeckTerm cannot prove that
+   everything they ran has stopped, a warning in their row says so and what comes
+   next, and **Disable again** repeats the stop; suspending a Unix account link
+   warns in the same way. The answer of the request itself says it in the field `revocation`
    (`docs/security-model.md`, section 9.3).
 2. **Then remove them in Entra** (unassign them from the app, or block the
    account), as the company's process requires.
