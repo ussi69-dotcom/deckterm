@@ -1357,6 +1357,15 @@ export function createHostMonitor({
       store?.record(atMs, values);
       if (pausesUnsaved) savePauses();
     });
+    tellFullHistory();
+  }
+
+  let toldFullHistory = false;
+  /** Said once: a figure that has no place in the history would otherwise be missing without a word. */
+  function tellFullHistory(): void {
+    if (toldFullHistory || !((store?.ignoredCount() ?? 0) > 0)) return;
+    toldFullHistory = true;
+    note("the history is full (256 series): new figures are shown but not kept until an old one has left it");
   }
 
   /** The same with the reads that ended since the last time; what is not written is tried again. */
@@ -1367,6 +1376,7 @@ export function createHostMonitor({
       ledger.written();
       if (pausesUnsaved) savePauses();
     });
+    tellFullHistory();
   }
 
   /** Writes the remembered cards down. The source belongs to them: example cards must not stand in for real ones. */

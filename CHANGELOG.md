@@ -81,6 +81,8 @@ release candidate.
 - A page that reconnects no longer fills another, larger view of the same session with dots for a moment. Under per-user isolation the other view keeps its own size, so it can still happen there.
 - For API users: `POST /api/bootstrap` answers 409 "Bootstrap already complete" in every sign-in mode once the server has its owner. Before, without company sign-in, it answered 200 and changed nothing.
 - Agent badges and one-tap Resume recognise a Codex session started with Codex's `--env` option, and `codex migrate-nfs-db` is no longer taken for the start of an agent.
+- Monitor: the distance of a card's temperature from its slow-down limit no longer stays "n/a" for as long as the server runs when DeckTerm started before the cards' driver was ready. The card reader leaves that figure out only when the driver itself says that it does not know it.
+- Monitor: a history that has no place left for a new figure says so once in the server's log.
 
 ## [1.0.0-rc.19] - 2026-12-24
 

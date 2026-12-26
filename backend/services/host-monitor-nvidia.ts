@@ -52,6 +52,8 @@ const MIB = 1024 ** 2;
 /** The lines of one sample are over when none came for this long. */
 const SAMPLE_END_MS = 150;
 const RESTART_FIRST_MS = 1_000;
+/** What an older driver prints when it does not know the one field that may be missing. */
+const MARGIN_REFUSED = /not a valid field|tlimit/i;
 const RESTART_MAX_MS = 60_000;
 /** A child whose samples span this long ran well: the pauses start over. */
 const STABLE_RUN_MS = 30_000;
@@ -326,11 +328,11 @@ export function createNvidiaSmiProvider({
   ledger?: HostReadsLedger;
 } = {}): NvidiaSmiProvider {
   let dropped = 0;
-  // An older driver refuses the whole query for the one field it does not know,
-  // so a child that exits before its first sample is followed by one that does
-  // not ask for the margin. Once the full query has delivered, the driver knows
-  // the field, and an early exit has another reason. Both are remembered for as
-  // long as the provider lives.
+  // An older driver refuses the whole query for the one field it does not know, and
+  // says so: the next child does not ask for the margin. An early exit without that
+  // line has another reason (the driver is not loaded yet, say) and changes nothing.
+  // Once the full query has delivered, the driver knows the field. Both are
+  // remembered for as long as the provider lives.
   let fields = NVIDIA_QUERY_FIELDS;
   let fullQueryWorked = false;
   let saidWithoutMargin = false;
@@ -367,6 +369,13 @@ export function createNvidiaSmiProvider({
     let sample: GpuReading[] = [];
     let sampleAtMs = 0;
     let sampleTimer: unknown = null;
+    /** Lets go of the output of the child that has ended: it may say more until the next one starts. */
+    let letGo = () => {};
+
+    /** Any line of a child, also one that is read after its exit. */
+    const heed = (line: string) => {
+      if (!fullQueryWorked && MARGIN_REFUSED.test(line)) fields = FIELDS_WITHOUT_MARGIN;
+    };
 
     const cancelSampleTimer = () => {
       if (sampleTimer !== null) clearTimer(sampleTimer);
@@ -411,6 +420,7 @@ export function createNvidiaSmiProvider({
     function launch(): void {
       restartTimer = null;
       if (stopped) return;
+      letGo();
       let started: NvidiaSmiChild;
       try {
         started = spawn(argv(), CHILD_OPTIONS);
@@ -424,16 +434,18 @@ export function createNvidiaSmiProvider({
       unsure = true;
       firstSampleAtMs = null;
       const reader = started.stdout.getReader();
+      letGo = () => void reader.cancel().catch(() => {});
       let ended = false;
       readLines(
         reader,
         (line) => {
+          heed(line);
           if (!ended) takeLine(line);
         },
         () => {
           dropped++;
         },
-      ).catch(() => {
+      ).then(heed, () => {
         // A broken pipe: the exit below says what happened.
       });
       const onExit = () => {
@@ -442,10 +454,11 @@ export function createNvidiaSmiProvider({
         // Perhaps only some of the cards: half a sample is not delivered.
         cancelSampleTimer();
         sample = [];
-        reader.cancel().catch(() => {});
         ledger?.readerEnded(!stopped);
-        if (stopped) return;
-        if (!fullQueryWorked) fields = FIELDS_WITHOUT_MARGIN;
+        if (stopped) {
+          letGo();
+          return;
+        }
         failed("exited");
       };
       gone = new Promise((resolve) => {
@@ -474,6 +487,7 @@ export function createNvidiaSmiProvider({
         restartTimer = null;
         cancelSampleTimer();
         if (child) await endChild(child, gone);
+        else letGo();
       },
     };
   }

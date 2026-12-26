@@ -135,6 +135,8 @@ function harness({
     options: Parameters<SpawnFn>[1];
     signals: string[];
     write: (text: string) => void;
+    /** Its output ends. */
+    close: () => void;
     exit: () => void;
   }> = [];
   const spawn: SpawnFn = (argv, options) => {
@@ -158,6 +160,7 @@ function harness({
       options,
       signals,
       write: (text) => controller.enqueue(new TextEncoder().encode(text)),
+      close: () => controller.close(),
       exit,
     });
     return {
@@ -389,6 +392,34 @@ describe("the card reader process", () => {
     h.start();
     expect(h.children.map(queryOf).slice(2)).toEqual([SHORT_QUERY, SHORT_QUERY]);
     expect(h.errors).toEqual(["exited", WITHOUT_MARGIN, "exited"]);
+  });
+
+  test("a refusal that is read after the exit, without a line break, counts as well", async () => {
+    const h = harness();
+    h.start();
+    h.children[0]!.exit();
+    await settle();
+    h.children[0]!.write('Field "temperature.gpu.tlimit" is not a valid field to query.');
+    h.children[0]!.close();
+    await h.advance(1_000);
+    expect(h.children.map(queryOf)).toEqual([FULL_QUERY, SHORT_QUERY]);
+  });
+
+  test("an early exit for another reason, such as a driver that is not loaded yet, does not shorten the query", async () => {
+    const h = harness();
+    h.start();
+    h.children[0]!.write("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n");
+    await settle();
+    h.children[0]!.exit();
+    await h.advance(1_000);
+    h.children[1]!.exit();
+    await h.advance(2_000);
+    expect(h.children.map(queryOf)).toEqual(Array(3).fill(FULL_QUERY));
+    h.children[2]!.write(LINE_0 + "\n");
+    await h.advance(150);
+    expect(h.samples).toHaveLength(1);
+    expect(h.samples[0]!.gpus[0]!.tempMarginC).not.toBeNull();
+    expect(h.errors).toEqual(["exited", "exited"]);
   });
 
   test("a child that exits after a sample is followed by one that asks for the same", async () => {
@@ -876,7 +907,7 @@ describe("who holds the cards", () => {
       const h = await readOnce();
       h.reader.exit();
       await h.advance(1_000);
-      expect(h.errors).toEqual(["exited", "reader restarted without the slow-down temperature"]);
+      expect(h.errors).toEqual(["exited"]);
       expect(await listAgain(h)).toMatchObject([known]);
       expect(h.opened).toEqual([STAT]);
       expect(await listAgain(h)).toMatchObject([known]);
@@ -892,7 +923,7 @@ describe("who holds the cards", () => {
       expect(h.runs).toHaveLength(3);
       h.reader.exit();
       await h.advance(1_000);
-      expect(h.errors).toEqual(["exited", "reader restarted without the slow-down temperature"]);
+      expect(h.errors).toEqual(["exited"]);
       await h.answer(ROW);
       const another = { id: "p:42:900", engine: "Triton" };
       expect(h.seen[1]!.list).toMatchObject([another]);

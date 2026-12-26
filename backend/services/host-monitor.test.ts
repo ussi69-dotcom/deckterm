@@ -6413,6 +6413,21 @@ describe("the pause from the host", () => {
     await removed.monitor.stop();
   });
 
+  test("a history that has no place for a new figure says so in the log, once", async () => {
+    let ignored = 0;
+    const h = await started({
+      over: () => ({
+        createStore: (opts) => ({ ...createHostMonitorStore(opts), ignoredCount: () => ignored }),
+      }),
+    });
+    await h.pass(2 * INTERVAL);
+    const FULL = "[host-monitor] the history is full (256 series): new figures are shown but not kept until an old one has left it";
+    expect(h.notes).not.toContain(FULL);
+    ignored = 3;
+    await h.pass(3 * INTERVAL);
+    expect(h.notes.filter((line) => line === FULL)).toHaveLength(1);
+  });
+
   test("a stop of the reader that failed is tried again with the next look", async () => {
     const h = await started();
     let stops = 0;
