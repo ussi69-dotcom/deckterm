@@ -1303,8 +1303,8 @@ describe("runs over time", () => {
       expect(page.all("run-edge").map((el) => el.textContent.length > 0)).toEqual([true, true]);
       const order = page.one("content").children.map((el) => [el.dataset.tab, ...el.children.map((part) => part.className.replace("host-monitor-", ""))]);
       expect(order).toEqual([
-        ["overview", "empty", "overview-cards", "overview-running", "overview-look", "overview-server"],
-        ["measuring", "empty", "runs"],
+        ["overview", "empty", "reserved", "overview-cards", "overview-running", "overview-look", "overview-server"],
+        ["measuring", "reserved", "empty", "runs"],
         ["services", "production", "empty", "holders", "engine-panels"],
         ["cards", "tiles", "gpu-panels"],
         ["server", "server", "panel"],
