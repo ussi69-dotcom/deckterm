@@ -297,7 +297,8 @@ describe("the refusals, each before the ones behind it", () => {
         { ...deny, action: "host.service.read", name: NAME, data: {} },
         { ...deny, action: "host.service.preview", name: null, data: {} },
         { ...deny, action: "host.service.start", name: NAME, data: { verb: "start" } },
-        { ...deny, action: "host.service.read", name: null, data: {} },
+        // Without a verb it is a refused look.
+        { ...deny, action: "host.service.preview", name: null, data: {} },
       ]);
     }
     expect(b.asked).toEqual([]);

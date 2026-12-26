@@ -155,8 +155,8 @@ export function registerHostServicesRoutes(app: Hono, deps: HostServicesRouteDep
     // From here to the question to the host nothing is awaited.
     const asked = isServiceVerb(verb) ? verb : null;
     if (!caller.ok) {
-      // Without a verb it is no action that was refused, but that this person asks here at all.
-      const action = asked === null ? "host.service.read" : HOST_SERVICE_ACTIONS[asked];
+      // Without a verb it is a refused look: the right is the same, and every action begins with one.
+      const action = asked === null ? "host.service.preview" : HOST_SERVICE_ACTIONS[asked];
       recordRefusal(action, name, caller.auditActorId, caller.reason, asked === null ? {} : { verb: asked });
       return answer(caller.status, caller.body);
     }
