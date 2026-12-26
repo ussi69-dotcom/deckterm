@@ -13754,15 +13754,12 @@ async function resolvePtyExecutionContext(
 }
 
 /**
- * Under per-user isolation, whoever connects to a terminal that runs as a
- * person's Unix account has their own account looked up first, as for a file
- * request and a new terminal. A session that was brought back for this very
- * request (`justBroughtBack`) has just been judged by the same lookup: then
- * only the sign-in is asked, and the account is not looked up a second time.
- * Null when they may be attached. "unavailable" is "not now":
+ * Under per-user isolation, whoever connects to a terminal in memory has
+ * their Unix account looked up first, as for a file request and a new
+ * terminal. Null when they may be attached. "unavailable" is "not now":
  *
- * - the account could not be checked: nothing is ended or written, and the
- *   next try looks again;
+ * - the account could not be checked: nothing is ended, no audit row is
+ *   written, and the next try looks again;
  * - the link is suspended or gone, or names another account than the one the
  *   terminal runs as;
  * - the account has changed or no longer meets the rules. The lookup has
@@ -13779,19 +13776,15 @@ function refuseAttachForAccount(
     ownerId,
     terminalId,
     exec,
-    justBroughtBack,
     auditData,
   }: {
     actor: DeckTermActor;
     ownerId: string;
     terminalId: string;
     exec: BrokeredExecContext;
-    justBroughtBack: boolean;
     auditData: { data?: Record<string, unknown> };
   },
 ): "unavailable" | "actor_source_untrusted" | null {
-  // The resolver refuses any other sign-in before it looks an account up.
-  if (justBroughtBack && isTrustedActorSourceForIsolation(actor.source)) return null;
   const ctx = resolveExecutionContext(state.db, { actor, env: process.env });
   if (ctx.kind === "legacy") return null;
   if (ctx.kind === "brokered") {
@@ -14134,8 +14127,8 @@ export function createWebApp(
     });
     if (personId === null) return next();
     const refused = refusedRoute(c.req, matchedRoutes(c));
-    const { db } = await getFoundationState();
     try {
+      const { db } = await getFoundationState();
       disabledPersonPace.record(
         personId,
         refused.isRead ? "read" : refused.route,
@@ -23999,6 +23992,9 @@ async function startOwnedWebServer(
             error: "Terminal ID required",
           });
         }
+        // An audit row of a refusal keeps an id that somebody made up only to
+        // its first 128 characters.
+        const refusedId = id.slice(0, 128);
 
         const auth = await authenticateWebSocketRequest(req);
         if (!auth.ok) {
@@ -24052,7 +24048,7 @@ async function startOwnedWebServer(
               actorUserId: auth.ownerId,
               action: routeCapability.capability,
               resourceType: routeCapability.resourceType,
-              resourceId: id,
+              resourceId: refusedId,
               decision: "deny",
               reason: "identity_conflict",
               ...checkAudit,
@@ -24087,8 +24083,7 @@ async function startOwnedWebServer(
         // A person whose account is turned off gets the same 403 for every
         // terminal id, known or not, before anything is looked up or brought
         // back. An open page tries again and again, so these refusals share one
-        // audit row in 10 minutes (services/disabled-person-gate.ts); the row
-        // keeps an id that somebody made up only to its first 128 characters.
+        // audit row in 10 minutes (services/disabled-person-gate.ts).
         if (!isFoundationLegacyBypassEnabled() && isPersonDisabled(state, ownerId)) {
           try {
             disabledPersonPace.record(
@@ -24100,7 +24095,7 @@ async function startOwnedWebServer(
                   actorUserId: ownerId,
                   action: routeCapability.capability,
                   resourceType: routeCapability.resourceType,
-                  resourceId: id.slice(0, 128),
+                  resourceId: refusedId,
                   decision: "deny",
                   reason: "user_disabled",
                   data: { ...checkAudit.data, suppressed },
@@ -24118,7 +24113,7 @@ async function startOwnedWebServer(
             actorUserId: ownerId,
             action: routeCapability.capability,
             resourceType: routeCapability.resourceType,
-            resourceId: id,
+            resourceId: refusedId,
             decision: "deny",
             reason: "bootstrap_required",
             ...checkAudit,
@@ -24136,7 +24131,7 @@ async function startOwnedWebServer(
         }
 
         let term = terminals.get(id);
-        const recordedSession = getTerminalSession(state.db, id);
+        let recordedSession = getTerminalSession(state.db, id);
         const notFound = () =>
           refuse(404, "Terminal not found", { error: "Terminal not found" });
         if (
@@ -24178,7 +24173,7 @@ async function startOwnedWebServer(
               actorUserId: ownerId,
               action: routeCapability.capability,
               resourceType: routeCapability.resourceType,
-              resourceId: id,
+              resourceId: refusedId,
               decision: "deny",
               reason: attachDecision.reason,
               ...checkAudit,
@@ -24194,50 +24189,65 @@ async function startOwnedWebServer(
         let attach = decideAttach();
         if (attach.refused) return attach.refused;
 
+        // A sign-in that DeckTerm did not check itself never uses a person's
+        // Unix account.
+        const refuseUntrusted = () =>
+          refuse(403, "Forbidden", isolationRefusal("actor_source_untrusted").body);
+
         // A terminal that runs as the person's Unix account: is it still
         // theirs, and may this sign-in use it?
-        const checkAccount = (justBroughtBack: boolean): Response | null => {
-          if (!term?.exec) return null;
+        if (term?.exec) {
           const refusal = refuseAttachForAccount(state, {
             actor: auth.actor!,
             ownerId,
-            terminalId: id,
+            terminalId: refusedId,
             exec: term.exec,
-            justBroughtBack,
             auditData: checkAudit,
           });
-          if (refusal === null) return null;
-          return refusal === "unavailable"
-            ? refuseForNow()
-            : refuse(403, "Forbidden", isolationRefusal(refusal).body);
-        };
-        const accountRefusal = checkAccount(false);
-        if (accountRefusal) return accountRefusal;
+          if (refusal === "unavailable") return refuseForNow();
+          if (refusal) return refuseUntrusted();
+        }
 
         if (!term && recordedSession) {
+          // Under isolation every session that is brought back runs as a
+          // person's Unix account, so the sign-in is asked first. The account
+          // itself is looked up by the restore. Without isolation the kind of
+          // sign-in refuses nobody.
+          if (
+            isOsIsolationEnabled(process.env) &&
+            !isTrustedActorSourceForIsolation(auth.actor!.source)
+          ) {
+            writeAuditEvent(state.db, {
+              actorUserId: ownerId,
+              action: routeCapability.capability,
+              resourceType: routeCapability.resourceType,
+              resourceId: refusedId,
+              decision: "deny",
+              reason: "actor_source_untrusted",
+              ...checkAudit,
+            });
+            return refuseUntrusted();
+          }
+          const toRestore = recordedSession;
           const restored = await restoreRecordedTerminalAfterE2ERunBoundary({
             actorId: ownerId,
-            recordedOwnerId: recordedSession.actorUserId,
+            recordedOwnerId: toRestore.actorUserId,
             requestUrl: req.url,
             restore: () =>
               restoreWithin(
                 checkOnly ? refusalCheckRestoreWaitMs : upgradeRestoreWaitMs,
-                () => restoreRecordedTmuxSessionSafely(state, recordedSession),
+                () => restoreRecordedTmuxSessionSafely(state, toRestore),
               ),
           });
           if (!restored.ok) return notFound();
-          term = restored.terminal ?? undefined;
-          // The row is read again: the attempt may have ended it.
-          if (
-            !term &&
-            getTerminalSession(state.db, id)?.status !== "active"
-          ) {
-            return notFound();
-          }
+          // What the server holds now decides, not what the attempt returned: a
+          // terminal can be gone again by now (its attach client exited at
+          // once), and the attempt may have ended the row.
+          term = terminals.get(id);
+          recordedSession = getTerminalSession(state.db, id);
+          if (!term && recordedSession?.status !== "active") return notFound();
           attach = decideAttach();
           if (attach.refused) return attach.refused;
-          const signInRefusal = checkAccount(true);
-          if (signInRefusal) return signInRefusal;
         }
         // Allowed, but the session could not be brought back, or not within the
         // wait (the restore then goes on): try again later. Nothing is written,
@@ -24297,7 +24307,7 @@ async function startOwnedWebServer(
             actorUserId: ownerId,
             action: routeCapability.capability,
             resourceType: routeCapability.resourceType,
-            resourceId: id,
+            resourceId: refusedId,
             decision: "deny",
             reason: "user_disabled",
           });

@@ -55,6 +55,8 @@ type SpawnCall = {
 };
 const execCalls: Array<ExecCall & { at: number }> = [];
 const spawnCalls: SpawnCall[] = [];
+// Per session: what happens right after its attach client was started.
+const afterSpawn = new Map<string, (call: SpawnCall) => void>();
 const killCalls: unknown[] = [];
 const verifyCalls: Array<{ uid: number; at: number }> = [];
 // Per uid, the person's own tmux server as the broker sees it. verify null:
@@ -180,6 +182,9 @@ mock.module("./services/broker-client", () => ({
       },
     };
     spawnCalls.push(call);
+    for (const [session, then] of afterSpawn) {
+      if (call.profileArgs.includes(session)) queueMicrotask(() => then(call));
+    }
     return { ...call.proc, exited: new Promise(() => {}) } as any;
   },
   brokerKill: async (target: unknown) => {
@@ -2709,52 +2714,133 @@ describe("with the web server started", () => {
     (await openSocket(arvid.id, "arvid-sub")).ws.close();
   }, 15_000);
 
-  test("a sign-in that DeckTerm did not check itself is refused at the very connection that brings a session back, and that costs no second account lookup", async () => {
-    const aida = await openSession("aida", 63111);
-    const forSocket = lostSession(aida, "aida", 1);
-    const forQuestion = lostSession(aida, "aida", 2);
+  /** Another login of this person, one that DeckTerm does not check itself,
+   *  and the headers it comes with. */
+  async function uncheckedLogin(name: string, userId: string): Promise<Record<string, string>> {
     db.query(
       `INSERT INTO auth_identities
          (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at)
-       VALUES ('identity-aida', 'cloudflare_tunnel', '', 'aida@example.test', ?, NULL, '2026-01-01', '2026-01-01')`,
-    ).run(aida.userId);
-    const looks = () => lookedUp.filter((name) => name === "dk-ae-aida").length;
-    const looked = looks();
-    const answers: unknown[] = [];
+       VALUES (?, 'cloudflare_tunnel', '', ?, ?, NULL, '2026-01-01', '2026-01-01')`,
+    ).run(`identity-${name}`, `${name}@example.test`, userId);
+    return {
+      "cf-access-jwt-assertion": await signJwt(`${name}-sub`, { email: undefined }),
+      "cf-access-authenticated-user-email": `${name}@example.test`,
+    };
+  }
+
+  test("a sign-in that DeckTerm did not check itself brings no session back: 403, and nobody is asked about the session or the account", async () => {
+    const aida = await openSession("aida", 63111);
+    const forSocket = lostSession(aida, "aida", 1);
+    const forQuestion = lostSession(aida, "aida", 2);
+    const headers = await uncheckedLogin("aida", aida.userId);
+    const asked = () => [
+      lookedUp.filter((name) => name === "dk-ae-aida").length,
+      verifyCalls.filter((call) => call.uid === 63111).length,
+      execCalls.filter((call) => call.uid === 63111).length,
+    ];
+    const before = asked();
     process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
     try {
-      const headers = {
-        origin: "https://deckterm.example.test",
-        "cf-access-jwt-assertion": await signJwt("aida-sub", { email: undefined }),
-        "cf-access-authenticated-user-email": "aida@example.test",
-      };
-      // A real WebSocket, so that one that is let in does open.
-      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/terminals/${forSocket}`, {
-        headers,
-      } as never);
-      answers.push(
-        await new Promise((resolve) => {
-          ws.addEventListener("open", () => resolve("opened"));
-          ws.addEventListener("error", () => resolve("refused"));
-        }),
-      );
-      ws.close();
-      answers.push(await knock("POST", forQuestion, "aida-sub", headers));
+      expect(await knock("GET", forSocket, "aida-sub", headers)).toEqual([403, "Forbidden"]);
+      expect(await knock("POST", forQuestion, "aida-sub", headers)).toEqual([403, "actor_source_untrusted"]);
     } finally {
       delete process.env.DECKTERM_PUBLISH_MODE;
     }
-    expect(answers).toEqual(["refused", [403, "actor_source_untrusted"]]);
+    await Bun.sleep(200);
+    expect(asked()).toEqual(before);
     for (const [id, data] of [[forSocket, {}], [forQuestion, { check: true }]] as const) {
-      // It was brought back for this request, and nothing else happened to it.
-      expect(attachSpawnsOf(id)).toHaveLength(1);
-      expect(auditRows(id)).toEqual([ADOPTED, ["terminal.attach", "deny", "actor_source_untrusted"]]);
+      expect(attachSpawnsOf(id)).toEqual([]);
+      expect(auditRows(id)).toEqual([["terminal.attach", "deny", "actor_source_untrusted"]]);
       expect(auditData(id, "actor_source_untrusted")).toEqual([data]);
       expect(status(id)).toBe("active");
     }
-    // One lookup for each session that was judged, none for the connection.
-    expect(looks() - looked).toBe(2);
     expect(linkOf(aida.userId).status).toBe("active");
     (await openSocket(forSocket, "aida-sub")).ws.close();
+  }, 15_000);
+
+  test("a sign-in that DeckTerm did not check itself gets 403 also for a session that cannot be brought back now, where a checked one gets 503", async () => {
+    const adele = await openSession("adele", 63112);
+    const lost = lostSession(adele, "adele", 1);
+    const headers = await uncheckedLogin("adele", adele.userId);
+    // The person's own tmux server gives no usable answer.
+    servers.get(63112)!.verify = null;
+    process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
+    try {
+      expect(await knock("GET", lost, "adele-sub", headers)).toEqual([403, "Forbidden"]);
+      expect(await knock("POST", lost, "adele-sub", headers)).toEqual([403, "actor_source_untrusted"]);
+    } finally {
+      delete process.env.DECKTERM_PUBLISH_MODE;
+    }
+    expect(await knock("GET", lost, "adele-sub")).toEqual([503, UNAVAILABLE]);
+    expect(status(lost)).toBe("active");
+  }, 15_000);
+
+  test("a session whose attach client exits at once is not opened: 503 while its row is active, and 404 without a new row when the row is gone", async () => {
+    const ansel = await openSession("ansel", 63113);
+    const [kept, gone] = [lostSession(ansel, "ansel", 1), lostSession(ansel, "ansel", 2)];
+    afterSpawn.set(sessionName(kept), (call) => die(call));
+    afterSpawn.set(sessionName(gone), (call) => {
+      db.query("DELETE FROM terminal_sessions WHERE id = ?").run(gone);
+      die(call);
+    });
+    const warnings = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await knock("POST", kept, "ansel-sub")).toEqual([503, "session_unavailable"]);
+      expect(status(kept)).toBe("active");
+      expect((await knock("POST", gone, "ansel-sub"))[0]).toBe(404);
+      expect(status(gone)).toBe(null);
+    } finally {
+      afterSpawn.clear();
+      warnings.mockRestore();
+    }
+    // The next try opens it.
+    (await openSocket(kept, "ansel-sub")).ws.close();
+  }, 15_000);
+
+  test("every refusal keeps the terminal id only up to its first 128 characters in the audit trail", async () => {
+    const astrid = await openSession("astrid", 63114);
+    await openSession("amos", 63115);
+    const long = (start: string) => start + "x".repeat(300);
+    const recorded = long("ae-long-");
+    recordTerminalSession(db, {
+      id: recorded,
+      actorUserId: astrid.userId,
+      cwd: workDir,
+      status: "active",
+      execKind: "brokered",
+      osUid: 63114,
+    });
+    // One login that two identity rows claim, for two people.
+    for (const issuer of [TEAM, ""]) {
+      createInvitedUser(db, { provider: "cloudflare_access", issuer, subject: `twin${issuer}`, role: "member" });
+    }
+    db.query("UPDATE auth_identities SET provider_subject = 'twin-sub' WHERE provider_subject LIKE 'twin%'").run();
+    const headers = await uncheckedLogin("astrid", astrid.userId);
+    const idsOf = (reason: string) =>
+      (
+        db
+          .query("SELECT resource_id FROM audit_events WHERE action = 'terminal.attach' AND reason = ? AND resource_id LIKE 'ae-long-%'")
+          .all(reason) as Array<{ resource_id: string }>
+      ).map((row) => row.resource_id);
+
+    expect(await knock("POST", recorded, "amos-sub")).toEqual([403, "foreign_person_terminal"]);
+    expect(await knock("POST", long("ae-long-twin-"), "twin-sub")).toEqual([403, "identity_conflict"]);
+    process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
+    try {
+      expect(await knock("POST", recorded, "astrid-sub", headers)).toEqual([403, "actor_source_untrusted"]);
+    } finally {
+      delete process.env.DECKTERM_PUBLISH_MODE;
+    }
+    expect({
+      foreign: idsOf("foreign_person_terminal"),
+      conflict: idsOf("identity_conflict"),
+      untrusted: idsOf("actor_source_untrusted"),
+    }).toEqual({
+      foreign: [recorded.slice(0, 128)],
+      conflict: [long("ae-long-twin-").slice(0, 128)],
+      untrusted: [recorded.slice(0, 128)],
+    });
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE id = ?").run(recorded);
   }, 15_000);
 
   test("a page that reconnects gets the screen of the person's own tmux server, at that window's size, also when the resize is refused", async () => {

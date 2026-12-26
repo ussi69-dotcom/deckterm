@@ -573,6 +573,43 @@ test("the lookup that only reads finds the same person as the one the routes use
   }
 });
 
+test("the lookup that only reads sees one state of the database, also when another process gives the login its issuer meanwhile", async () => {
+  const { findUserForActor } = await import("./services/foundation-state");
+  const dir = mkdtempSync(join(workDir, "snapshot-"));
+  const env = { CF_ACCESS_TEAM_NAME: TEAM };
+  const { db: own } = await initializeFoundationState({ stateDir: join(dir, "state"), allowedFileRoots: [], env: {} });
+  // Another connection, as a command-line tool has one.
+  const other = new Database(own.filename);
+  try {
+    const id = createInvitedUser(own, { provider: "cloudflare_access", issuer: "", subject: "old", role: "member" }, env).user.id;
+    setUserDisabled(own, { userId: id, disabled: true });
+    const query = own.query.bind(own);
+    let reads = 0;
+    own.query = ((sql: string) => {
+      const statement = query(sql);
+      return {
+        get: (...args: never[]) => {
+          const row = statement.get(...args);
+          reads += 1;
+          if (reads === 1) {
+            other.query("UPDATE auth_identities SET issuer = ? WHERE user_id = ?").run(TEAM, id);
+          }
+          return row;
+        },
+      };
+    }) as never;
+    const actor: DeckTermActor = { id: "old", email: "old@example.test", source: "cloudflare_access" };
+    expect(findUserForActor(own, actor, env)).toMatchObject({ id, disabled: true });
+    expect(reads).toBeGreaterThan(1);
+    expect(query("SELECT issuer FROM auth_identities WHERE user_id = ?").get(id)).toEqual({ issuer: TEAM });
+    // The next request sees the new state, and finds the same person.
+    expect(findUserForActor(own, actor, env)).toMatchObject({ id, disabled: true });
+  } finally {
+    other.close();
+    own.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The audit trail
 // ---------------------------------------------------------------------------

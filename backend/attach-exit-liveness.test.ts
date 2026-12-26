@@ -1901,6 +1901,29 @@ test.skipIf(!TMUX_AVAILABLE)(
 );
 
 test.skipIf(!TMUX_AVAILABLE)(
+  "without per-user isolation the kind of sign-in refuses nobody: the development person's session is brought back for its socket",
+  async () => {
+    const h = await startHarness();
+    await createTerminal(h);
+    const id = "dev-lost";
+    expect(await tmux(h, ["new-session", "-d", "-s", sessionName(h, id), "sleep 600"])).toMatchObject({ code: 0 });
+    inDatabase(h, (db) =>
+      recordTerminalSession(db, {
+        id,
+        actorUserId: "anonymous",
+        cwd: h.workRoot,
+        status: "active",
+        execKind: "legacy",
+      }),
+    );
+    expect(await attachClientPids(h, id)).toEqual([]);
+    await attachWs(h, id);
+    expect(await attachClientPids(h, id)).toHaveLength(1);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
   "a caller without a right, and a disabled person, bring no session back: tmux is asked nothing about it, and its person opens it",
   async () => {
     const h = await startPeopleHarness();

@@ -3604,11 +3604,23 @@ export function resolveUserForActor(
  * (is this person's account turned off?), which must leave no trace. It
  * follows the same steps and throws the same IdentityConflictError; a test
  * asks both for every kind of login (backend/foundation-disabled-gate.test.ts).
+ *
+ * Its reads share one transaction, so they all see the same state of the
+ * database: another process may give the login's row its issuer meanwhile, and
+ * the row must not be missed between two reads.
  */
 export function findUserForActor(
   db: Database,
   actor: DeckTermActor,
   env: Record<string, string | undefined> = process.env,
+): FoundationUser | null {
+  return db.transaction(() => readUserForActor(db, actor, env))();
+}
+
+function readUserForActor(
+  db: Database,
+  actor: DeckTermActor,
+  env: Record<string, string | undefined>,
 ): FoundationUser | null {
   const triple = actorIdentityTriple(actor, env);
   const holderOf = (issuer: string): string | null => {
