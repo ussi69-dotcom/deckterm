@@ -338,7 +338,7 @@ function gateRefusals(stateDir: string, after: Record<string, string | undefined
       } else if (violation === "unreviewed_wildcard_grants") {
         lines.push(
           gate.wildcardPrincipals.length + " account(s) still hold grants to everything that are not reviewed (" + gate.wildcardPrincipals.map((p) => p.userId).join(", ") +
-            "), and DeckTerm refuses isolation until each is. The owner reviews each person in Settings, Users; a grant whose person no longer exists is reviewed with POST /api/grants/review (docs/security-model.md, section 9). Then run this command again.",
+            "), and DeckTerm refuses isolation until each is. The owner reviews each person in Settings, Users; a grant whose person no longer exists is reviewed with POST /api/grants/review (docs/product-guide.md, \"People and session APIs\"; the fields to send are in docs/plans/2026-07-03-b3-user-provisioning-roles-revocation.md, section 4). Then run this command again.",
         );
       }
       // legacy_bypass_conflict needs DECKTERM_LEGACY_NO_BOOTSTRAP=1, which
