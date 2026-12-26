@@ -29,15 +29,16 @@ type Reservation = Omit<Extract<HostSlot, { taken: true }>, "taken" | "readAtMs"
 
 /** Not said as a whole when one part is no number of a card: half a list would name the wrong cards. */
 function cardsOf(value: string | undefined): number[] | null {
-  const parts = (value ?? "").split(/[\s,]+/).filter((part) => part !== "");
-  if (parts.length === 0 || !parts.every((part) => CARD_NUMBER.test(part))) return null;
+  const parts = (value ?? "").split(/\s*,\s*|\s+/);
+  if (!parts.every((part) => CARD_NUMBER.test(part))) return null;
   return [...new Set(parts.map(Number))].sort((a, b) => a - b);
 }
 
 /** Reads the lines "key: value". Of a key that comes twice the first counts, also when its value does not fit. */
 export function reservationIn(text: string): Reservation {
   const said = new Map<string, string>();
-  for (const line of text.split("\n")) {
+  // By every sign that ends a line: what follows it is no part of the value before it.
+  for (const line of text.split(/[\r\n\u0085\u2028\u2029]/)) {
     const colon = line.indexOf(":");
     if (colon < 0) continue;
     const key = line.slice(0, colon).trim().toLowerCase();
