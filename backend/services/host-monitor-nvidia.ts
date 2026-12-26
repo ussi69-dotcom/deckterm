@@ -53,7 +53,7 @@ const MIB = 1024 ** 2;
 const SAMPLE_END_MS = 150;
 const RESTART_FIRST_MS = 1_000;
 /** What an older driver prints when it does not know the one field that may be missing. */
-const MARGIN_REFUSED = /not a valid field|tlimit/i;
+const MARGIN_REFUSED = /temperature\.gpu\.tlimit\b.*\bnot a valid\b/i;
 const RESTART_MAX_MS = 60_000;
 /** A child whose samples span this long ran well: the pauses start over. */
 const STABLE_RUN_MS = 30_000;

@@ -122,6 +122,7 @@ import {
 import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
+  MAX_SERIES,
   PRUNE_BATCH_ROWS,
   createHostMonitorStore,
   type HostMonitorStore,
@@ -1365,7 +1366,7 @@ export function createHostMonitor({
   function tellFullHistory(): void {
     if (toldFullHistory || !((store?.ignoredCount() ?? 0) > 0)) return;
     toldFullHistory = true;
-    note("the history is full (256 series): new figures are shown but not kept until an old one has left it");
+    note(`the history is full (${MAX_SERIES} series): new figures are shown but not kept until an old one has left it`);
   }
 
   /** The same with the reads that ended since the last time; what is not written is tried again. */

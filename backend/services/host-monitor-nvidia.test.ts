@@ -412,6 +412,9 @@ describe("the card reader process", () => {
     await settle();
     h.children[0]!.exit();
     await h.advance(1_000);
+    // Nor does a word on another field, or on this one that is no refusal.
+    h.children[1]!.write('Field "power.draw" is not a valid field to query.\nWarning: temperature.gpu.tlimit is slow.\n');
+    await settle();
     h.children[1]!.exit();
     await h.advance(2_000);
     expect(h.children.map(queryOf)).toEqual(Array(3).fill(FULL_QUERY));
