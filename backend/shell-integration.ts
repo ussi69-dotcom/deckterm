@@ -208,14 +208,18 @@ export function buildAgentWrapperShell({
     '  __deckterm_emit_marker "agent;${agent_name};done;${exit_code}"',
     '  return "$exit_code"',
     "}",
+    // The `function` word is needed: a person's start-up files are read before
+    // this, and where they hold an alias named codex or claude, bash would put
+    // the alias in place of the name in `codex() {`. That is a syntax error, and
+    // bash then skips the rest of this file. The person's alias stays as it is.
     "if command -v codex >/dev/null 2>&1; then",
     // Codex's alternate-screen TUI has no terminal scrollback. DeckTerm is a
     // browser terminal, so default Codex to inline mode and preserve completed
     // responses while later tool output continues to stream.
-    '  codex() { __deckterm_run_agent codex --no-alt-screen "$@"; }',
+    '  function codex { __deckterm_run_agent codex --no-alt-screen "$@"; }',
     "fi",
     "if command -v claude >/dev/null 2>&1; then",
-    '  claude() { __deckterm_run_agent claude "$@"; }',
+    '  function claude { __deckterm_run_agent claude "$@"; }',
     "fi",
   ];
 }

@@ -1,5 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,14 +20,16 @@ test("DeckTerm launches Codex inline so terminal scrollback is preserved", () =>
   const rc = buildBashIntegrationRcContents();
 
   expect(rc).toContain(
-    'codex() { __deckterm_run_agent codex --no-alt-screen "$@"; }',
+    'function codex { __deckterm_run_agent codex --no-alt-screen "$@"; }',
   );
 });
 
 test("DeckTerm leaves the Claude launch mode unchanged", () => {
   const rc = buildBashIntegrationRcContents();
 
-  expect(rc).toContain('claude() { __deckterm_run_agent claude "$@"; }');
+  expect(rc).toContain(
+    'function claude { __deckterm_run_agent claude "$@"; }',
+  );
   expect(rc).not.toContain("claude --no-alt-screen");
 });
 
@@ -363,6 +371,58 @@ describe("agent wrapper argument table", () => {
       { type: "agent-start", agentName: "claude", sessionId: U },
     ]);
   });
+});
+
+// A person's start-up files are read before DeckTerm's own part. An alias named
+// like an agent must not break that part: bash skips the rest of a file after a
+// syntax error, and with it the prompt hooks every terminal needs.
+test("aliases named codex and claude leave the whole integration in place", () => {
+  const dir = mkdtempSync(join(tmpdir(), "deckterm-agent-alias-"));
+  try {
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    for (const name of ["claude", "codex"]) {
+      writeFileSync(join(bin, name), "#!/bin/sh\necho \"RAN ${0##*/} $*\"\n");
+      chmodSync(join(bin, name), 0o755);
+    }
+    const rc = buildBashIntegrationRcContents();
+    const own = rc.slice(rc.indexOf("__deckterm_running_start() {"));
+    const rcFile = join(dir, "integration.rc");
+    writeFileSync(rcFile, own);
+    const script = [
+      "shopt -s expand_aliases",
+      "alias codex='SOME_SETTING=\"$(echo x)\" command codex'",
+      "alias claude='claude --model m'",
+      'source "$1"',
+      "declare -F codex claude",
+      "alias codex",
+      'echo "hook:$PROMPT_COMMAND"',
+      'echo "ps0:${#PS0}"',
+      "codex exec hi",
+      "claude --version",
+    ].join("\n");
+    const proc = Bun.spawnSync(
+      ["bash", "--norc", "--noprofile", "-c", script, "deckterm-test", rcFile],
+      {
+        env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, LANG: "C.UTF-8" },
+      },
+    );
+    expect(proc.stderr.toString()).toBe("");
+    const lines = proc.stdout.toString().trim().split("\n");
+    expect(lines).toEqual([
+      "codex",
+      "claude",
+      "alias codex='SOME_SETTING=\"$(echo x)\" command codex'",
+      "hook:__deckterm_running_done",
+      expect.stringMatching(/^ps0:[1-9]/),
+      // The person's alias goes straight to the program, as they wrote it.
+      "RAN codex exec hi",
+      // An alias that only adds options still runs through the wrapper.
+      "RAN claude --model m --version",
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // Audit R4: DeckTerm's prompt hook runs first in PROMPT_COMMAND, so a hook
