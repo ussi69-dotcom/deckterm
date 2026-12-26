@@ -440,8 +440,11 @@ describe("the bounds", () => {
     await h.giveUp(reading);
     expect([h.labelOf(), h.labelOf(id("b2")), h.records.state().incomplete]).toEqual([null, "two", true]);
     release();
-    await Bun.sleep(5);
-    await h.records.read();
+    // How soon the released look has come back depends on the machine.
+    for (let i = 0; i < 400 && (i === 0 || h.records.state().incomplete); i++) {
+      await Bun.sleep(5);
+      await h.records.read();
+    }
     expect([h.labelOf(), h.records.state().incomplete]).toEqual(["one", false]);
     const refused = await readOnce({ realPath: () => Promise.reject(new Error("refused")) });
     expect([refused.labelOf(), refused.records.state().incomplete]).toEqual([null, true]);

@@ -1798,6 +1798,7 @@ describe("with an owner", () => {
       "/api/host/run?ref=3f9a0c51d2e7",
       "/api/host/events?rangeS=3600",
       `/api/host/energy?edges=${hourEdges()}&cards=0`,
+      "/api/host/reads",
     ];
     process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
     try {
@@ -1823,6 +1824,7 @@ describe("with an owner", () => {
         run: [],
         events: [],
         energy: [],
+        reads: [],
         setQuiet: [],
       });
 

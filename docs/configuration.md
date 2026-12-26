@@ -111,6 +111,8 @@ What the server and its GPUs are doing, in the toolbar strip and over time
 | `DECKTERM_HOST_MONITOR_HEALTH` | `auto` | `auto`: wherever the monitor is on, it also reads what the system reports about the machine: temperatures, software arrays, memory errors and how much of the time work waits, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
 | `DECKTERM_HOST_MONITOR_RUN_RECORDS` | none | The absolute path of one folder in which a harness (a tuning script, a benchmark) keeps a record of every engine run it started, see below. Unset or empty: nothing is read. A value that is not an absolute path is a configuration problem: the server says so and does not start. A folder that is not there is no such problem; the runs' answer then says that not everything could be read. |
 | `DECKTERM_HOST_MONITOR_QUIET_FILE` | none | The absolute path of one file by which the host pauses the monitor: while something is there under that path, or when that cannot be checked, the Monitor reads nothing of the machine, and some reads of the rest of DeckTerm are held back, see below. Unset or empty: there is no such file and nobody looks. A value that is not the absolute path of a file, or that is DeckTerm's own state file (`host-monitor-reader.json` in the state folder), is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_SERVICES` | `off` | What the Monitor does with the services that the host defines. `off`: nothing is asked and nothing is shown. `example`: example services, only together with `DECKTERM_HOST_MONITOR=synthetic`. `preview`: the host's helper is asked what there is and what an action would do, and no action is ever sent. `act`: start, stop and restart are sent too. `preview` and `act` need `DECKTERM_HOST_MONITOR=auto` and the socket below. A pair that does not fit is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_SERVICES_SOCKET` | none | The absolute path of the socket on which the host's helper listens, at most 107 bytes. Unset or empty: there is no helper. Before every request DeckTerm checks that it is a socket that root owns. |
 
 **A person** can pause the card reader, if an owner or administrator (`POST /api/host/quiet`): while paused, nothing
 queries the cards, the server's own counters keep being sampled, and the pause survives a restart. The answer and the
@@ -231,6 +233,17 @@ start or a pause. It does not wait for the rules that need longer: three reads o
 pressure, two minutes for an engine. A card that is gone is told, also across restarts, until it is back or for 7 days
 after it was last seen.
 The record is in the history file, at most 2000 entries. The thresholds cannot be set, and nothing is sent outside the page.
+
+With `DECKTERM_HOST_SERVICES` the Monitor also shows **the services that the host defines** and can start and stop them
+(`docs/plans/2026-12-25-host-monitor-services-design.md`). DeckTerm does not run containers or engines and has no rights on
+them. It asks a program of the host's, the helper, over a local socket: one line of JSON there, one back. The list is
+asked for about every 15 seconds, one service more often while something is going on with it, and nothing while the
+monitor is paused. The helper is not part of DeckTerm: a server that has none keeps the setting `off`. Whoever may read
+the Monitor sees the services; a look at what an action would do, and the action, need an owner or administrator who
+signed in, in every mode. A page that came in without a login has no such right on a real service. An action needs the id
+of a look that is less than a minute old. DeckTerm writes the action to the audit trail before it sends it, and sends
+nothing when it cannot. When the answer does not come, the page says that it is not known whether it began and asks for
+the state; it never sends an action a second time by itself.
 
 With `DECKTERM_HOST_MONITOR_ENGINES=auto` the monitor also shows **what the engines do**: requests running and
 waiting, tokens per second written and read, the mean time to the first token and the share of the KV-cache in use
