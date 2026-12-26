@@ -387,6 +387,10 @@ name of this DeckTerm but without any row is only counted in the log line.
   terminal line of such a session closed when the server stopped.
 - A linked view does not come back after a restart. When it was the last to use its session, what ran in that session is
   ended with it.
+- A linked view that a release before 1.0.0-rc.20 opened has no record of its session (section 9). At the first start of
+  a newer release its row ends without a stop, because the session name made from its own id never existed. The session
+  it showed is then judged like any other: attached again while its own row is active, and stopped when that row had
+  ended and nothing else uses it.
 - Under isolation a row ends without a stop of its tmux session when its person has no link to a Unix account any more,
   or the link names another account than the one the session ran as: DeckTerm has no account to act as. What still runs
   there has to be stopped on the server. This can arise when isolation was off, the link was removed, and isolation was
