@@ -1218,7 +1218,7 @@ describe("ending a brokered session", () => {
       killCalls.length,
     ];
     const audited = () =>
-      db.query("SELECT count(*) AS n FROM audit_events WHERE actor_user_id = ?").get(olle.userId);
+      (db.query("SELECT count(*) AS n FROM audit_events WHERE actor_user_id = ?").get(olle.userId) as { n: number }).n;
     const before = { asked: asked(), audited: audited() };
 
     const listed = await ask("olle-sub", "GET", "/api/terminals");
@@ -1228,21 +1228,18 @@ describe("ending a brokered session", () => {
         error: "DeckTerm account disabled",
         message: "The current user is missing the required DeckTerm capability grant.",
         reason: "user_disabled",
-        capability: "terminal.attach",
-        resourceType: "terminal",
+        resourceType: "server",
         resourceId: "*",
       },
     });
     // Time for a restore, had one been started. A page asks for the list again
-    // and again, so the refusal leaves no audit row either.
+    // and again: all these refusals share one audit row an hour.
+    expect((await ask("olle-sub", "GET", "/api/terminals")).status).toBe(403);
     await Bun.sleep(300);
-    expect({ asked: asked(), audited: audited() }).toEqual(before);
+    expect({ asked: asked(), audited: audited() }).toEqual({ asked: before.asked, audited: before.audited + 1 });
     expect(status(olle.id)).toBe("active");
-    // The answer a new terminal is refused with, but for the right it names.
-    expect(await ask("olle-sub", "POST", "/api/terminals")).toEqual({
-      status: 403,
-      body: { ...listed.body, capability: "terminal.create" },
-    });
+    // The answer a new terminal is refused with.
+    expect(await ask("olle-sub", "POST", "/api/terminals")).toEqual(listed);
     // An administrator's list still has the session.
     const everyone = await ask(ownerSub, "GET", "/api/admin/sessions");
     expect(everyone.status).toBe(200);

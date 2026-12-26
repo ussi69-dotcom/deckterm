@@ -3599,6 +3599,55 @@ export function resolveUserForActor(
 }
 
 /**
+ * The person resolveUserForActor finds for this actor, found by reading alone:
+ * it changes no identity row and makes none. For the look at every request
+ * (is this person's account turned off?), which must leave no trace. It
+ * follows the same steps and throws the same IdentityConflictError; a test
+ * asks both for every kind of login (backend/foundation-disabled-gate.test.ts).
+ */
+export function findUserForActor(
+  db: Database,
+  actor: DeckTermActor,
+  env: Record<string, string | undefined> = process.env,
+): FoundationUser | null {
+  const triple = actorIdentityTriple(actor, env);
+  const holderOf = (issuer: string): string | null => {
+    const row = db
+      .query(
+        `SELECT user_id FROM auth_identities
+         WHERE provider = ? AND issuer = ? AND provider_subject = ?`,
+      )
+      .get(triple.provider, issuer, triple.subject) as { user_id: string } | null;
+    return row?.user_id ?? null;
+  };
+
+  if (actor.source === "oidc") {
+    const holder = isAcceptedOidcTriple(triple, env) ? holderOf(triple.issuer) : null;
+    return holder === null ? null : getFoundationUserById(db, holder);
+  }
+
+  const exact = holderOf(triple.issuer);
+  // The row of a release that did not record the issuer.
+  const grandfathered = triple.issuer === "" ? exact : holderOf("");
+  if (exact !== null && grandfathered !== null && exact !== grandfathered) {
+    throw new IdentityConflictError(
+      `dual identity ambiguity for provider=${triple.provider} issuer=${triple.issuer} subject=${triple.subject}`,
+    );
+  }
+  const holder = exact ?? grandfathered;
+  if (holder !== null) return getFoundationUserById(db, holder);
+
+  const bare = db
+    .query(
+      `SELECT id FROM users WHERE id = ?
+         AND NOT EXISTS (SELECT 1 FROM auth_identities
+           WHERE user_id = users.id AND provider = 'oidc')`,
+    )
+    .get(actor.id) as { id: string } | null;
+  return bare === null ? null : getFoundationUserById(db, bare.id);
+}
+
+/**
  * Whether the identities recorded for this user id resolve to exactly this
  * user, read from the database alone, for a decision made without a request
  * (an operator alert). False, failing closed, when:

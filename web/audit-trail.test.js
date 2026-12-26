@@ -299,6 +299,30 @@ test("the host monitor and its services: plain words for each action, the resour
   ]);
 });
 
+test("a request of a person whose account is turned off: plain words, the route it asked for, and account. among the suggestions", () => {
+  const row = {
+    ...API_ROWS[0],
+    action: "account.refused",
+    resourceType: "route",
+    resourceId: "POST /api/terminals/:id/resize",
+    decision: "deny",
+    reason: "user_disabled",
+  };
+  expect(buildAuditRows([row])[0]).toMatchObject({
+    what: "Use a turned-off account",
+    onWhat: "Request POST /api/terminals/:id/resize",
+    result: "Refused",
+    why: "Account disabled",
+    actionCode: "account.refused",
+  });
+  const suggested = renderAuditSection(fakeDocument(), { rows: [], filters: {} })
+    .all()
+    .filter((node) => node.tagName === "OPTION")
+    .map((node) => node.value);
+  expect(suggested).toContain("account.");
+  expect(suggested).toContain("account.refused");
+});
+
 test("sentences: a bad filter names its field, a refusal is a sentence, an export says when its limit was reached", () => {
   expect(describeAuditError({ reason: "invalid_filter", field: "from" })).toBe(
     'The filter "From" is not valid. Correct it or clear the filters.',

@@ -221,8 +221,9 @@ test("disabled admin actor is denied with 403 user_disabled, audited", async () 
     expect(body.reason).toBe("user_disabled");
 
     const rows = queryAudit(
-      "action = ? and reason = ? and actor_user_id = ?",
-      "users.list",
+      "action = ? and resource_id = ? and reason = ? and actor_user_id = ?",
+      "account.refused",
+      "GET /api/users",
       "user_disabled",
       "anonymous",
     );

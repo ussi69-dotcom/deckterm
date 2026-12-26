@@ -1,5 +1,5 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, beforeAll, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, expect, mock, test } from "bun:test";
 import {
   existsSync,
   lstatSync,
@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { disabledPersonPace } from "./services/disabled-person-gate";
 import {
   bootstrapFirstAdmin,
   createInvitedUser,
@@ -304,6 +305,9 @@ beforeAll(async () => {
   grant(dee, homes.ada);
 });
 
+// Each test sees the row of a turned-off person's refused paste.
+beforeEach(() => disabledPersonPace.reset());
+
 afterAll(() => {
   globalThis.fetch = originalFetch;
   for (const key of ENV_KEYS) {
@@ -539,19 +543,22 @@ test("a paste whose home folder could not be looked up is refused with 503 and a
   });
 });
 
-for (const [who, sub, reason] of [
-  ["an uninvited identity", "mallory-sub", "os_mapping_required"],
-  ["a member without a Unix account link", "dee-sub", "os_mapping_required"],
-  ["a disabled person", "eve-sub", "user_disabled"],
+// A disabled person is refused before the route is reached, with that row.
+const REFUSED_PASTE = ["account.refused", "POST /api/clipboard/image"] as const;
+
+for (const [who, sub, reason, [action, resource]] of [
+  ["an uninvited identity", "mallory-sub", "os_mapping_required", ["surface.access", "clipboard"]],
+  ["a member without a Unix account link", "dee-sub", "os_mapping_required", ["surface.access", "clipboard"]],
+  ["a disabled person", "eve-sub", "user_disabled", REFUSED_PASTE],
 ] as const) {
   test(`${who} is refused before anything is written, and the refusal is audited like an upload's`, async () => {
     fsCalls.length = 0;
     const before = (
       db
         .query(
-          "SELECT COUNT(*) AS n FROM audit_events WHERE action = 'surface.access' AND resource_id = 'clipboard' AND decision = 'deny' AND reason = ?",
+          "SELECT COUNT(*) AS n FROM audit_events WHERE action = ? AND resource_id = ? AND decision = 'deny' AND reason = ?",
         )
-        .get(reason) as { n: number }
+        .get(action, resource, reason) as { n: number }
     ).n;
     const res = await paste(sub, PNG, "image/png");
     expect(res.status).toBe(403);
@@ -562,9 +569,9 @@ for (const [who, sub, reason] of [
     const after = (
       db
         .query(
-          "SELECT COUNT(*) AS n FROM audit_events WHERE action = 'surface.access' AND resource_id = 'clipboard' AND decision = 'deny' AND reason = ?",
+          "SELECT COUNT(*) AS n FROM audit_events WHERE action = ? AND resource_id = ? AND decision = 'deny' AND reason = ?",
         )
-        .get(reason) as { n: number }
+        .get(action, resource, reason) as { n: number }
     ).n;
     expect(after).toBe(before + 1);
   });
@@ -645,7 +652,7 @@ test("a refused paste under isolation names the person; a login without a person
   }
   expect(refusalsAfter(start)).toEqual([
     `${personOf("cy-sub")} clipboard.write clipboard clipboard_home_not_root`,
-    `${personOf("eve-sub")} surface.access clipboard user_disabled`,
+    `${personOf("eve-sub")} ${REFUSED_PASTE.join(" ")} user_disabled`,
     "mallory-sub surface.access clipboard os_mapping_required",
     `${personOf("ada-sub")} clipboard.write clipboard os_account_unchecked`,
   ]);
@@ -761,10 +768,13 @@ for (const [who, sub, reason] of [
       fsCalls.length = 0;
       const filesBefore = serviceClipboardEntries();
       const rowsBefore = clipboardWriteRows().length;
+      const start = newestAuditRowId();
 
       const res = await paste(sub, PNG, "image/png");
       expect(res.status).toBe(403);
-      expect(await res.json()).toMatchObject({ reason, surface: "clipboard" });
+      expect(await res.json()).toMatchObject(
+        reason === "user_disabled" ? { reason, resourceType: "server" } : { reason, surface: "clipboard" },
+      );
 
       // A wrong content type is refused by the gate (403), not by the body
       // checks (400): the body is never looked at.
@@ -775,6 +785,12 @@ for (const [who, sub, reason] of [
       expect(serviceClipboardEntries()).toEqual(filesBefore);
       expect(fsCalls).toEqual([]);
       const rows = clipboardWriteRows().slice(rowsBefore);
+      if (reason === "user_disabled") {
+        // Refused before the route is reached: one row for both.
+        expect(rows).toEqual([]);
+        expect(refusalsAfter(start)).toEqual([`${personOf(sub)} ${REFUSED_PASTE.join(" ")} ${reason}`]);
+        return;
+      }
       expect(rows.length).toBe(2);
       for (const row of rows) {
         expect(row).toMatchObject({
@@ -832,15 +848,15 @@ test("with isolation off in the edge-protected tunnel mode, an identity without 
     expect(clipboardWriteRows().length).toBe(rowsBefore);
 
     const filesBefore = serviceClipboardEntries();
+    const start = newestAuditRowId();
     const refused = await paste("eve-sub", PNG, "image/png");
     expect(refused.status).toBe(403);
     expect(await refused.json()).toMatchObject({
       reason: "user_disabled",
-      surface: "clipboard",
+      resourceType: "server",
     });
     expect(serviceClipboardEntries()).toEqual(filesBefore);
-    const rows = clipboardWriteRows().slice(rowsBefore);
-    expect(rows.length).toBe(1);
-    expect(rows[0]).toMatchObject({ decision: "deny", reason: "user_disabled" });
+    expect(clipboardWriteRows().length).toBe(rowsBefore);
+    expect(refusalsAfter(start)).toEqual([`${personOf("eve-sub")} ${REFUSED_PASTE.join(" ")} user_disabled`]);
   });
 });

@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { disabledPersonPace } from "./services/disabled-person-gate";
 import { setUserDisabled, setUserRole, writeAuditEvent } from "./services/foundation-state";
 import { createHostHold } from "./services/host-hold";
 import { createHostMonitor, type HostMonitor } from "./services/host-monitor";
@@ -553,8 +554,21 @@ describe("with an owner", () => {
           [PREVIEW, { name: "chat-large" }, "host.service.preview", "chat-large", {}],
           [ACT, { name: "chat-large", verb: "stop", preview: NO_ID }, "host.service.stop", "chat-large", { verb: "stop" }],
         ] as const) {
+          disabledPersonPace.reset();
+          const since = lastRowid();
           const { status, body: told, rows } = await call(path, body);
           expect([path, status, told.reason]).toEqual([path, 403, reason]);
+          if (reason === "user_disabled") {
+            // Refused before the route is reached: the row names the route, and no service.
+            const route = `${body === undefined ? "GET" : "POST"} ${path.split("?")[0]}`;
+            const all = withDb((db) =>
+              db
+                .query("SELECT actor_user_id AS actor, action, resource_id AS id, decision, reason FROM audit_events WHERE rowid > ?")
+                .all(since),
+            );
+            expect(all).toEqual([{ actor: "anonymous", action: "account.refused", id: route, decision: "deny", reason }]);
+            continue;
+          }
           expect(rows.map((row) => [row.actor, ...brief(row), row.data])).toEqual([["anonymous", action, name, "deny", reason, data]]);
         }
       });

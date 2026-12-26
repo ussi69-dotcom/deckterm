@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { disabledPersonPace } from "./services/disabled-person-gate";
 import { createInvitedUser, recordTerminalSession, setUserDisabled, setUserRole } from "./services/foundation-state";
 import { createHostHold, hostHold } from "./services/host-hold";
 import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
@@ -403,6 +404,16 @@ function auditSince(rowid: number): AuditRow[] {
   );
 }
 
+/** The audit row of a refused read. A turned-off person is refused before the route is reached, and that has a row of its own. */
+const refusedRead = (reason: "missing_role" | "user_disabled"): AuditRow => ({
+  actor: "anonymous",
+  action: reason === "user_disabled" ? "account.refused" : "host.read",
+  decision: "deny",
+  reason,
+  resourceType: reason === "user_disabled" ? "route" : "host",
+  data: reason === "user_disabled" ? { suppressed: 0 } : {},
+});
+
 /** One request: its status, its body and the audit rows it left. */
 async function call(request: Request): Promise<{ status: number; body: any; audit: AuditRow[] }> {
   const before = lastAuditRowid();
@@ -478,7 +489,10 @@ beforeAll(async () => {
   await app.fetch(new ApiRequest("http://deckterm.test/api/foundation/status"));
 });
 
-beforeEach(() => useFake());
+beforeEach(() => {
+  useFake();
+  disabledPersonPace.reset();
+});
 
 afterEach(() => {
   setHostMonitorForTests(null);
@@ -1052,7 +1066,8 @@ describe("with an owner", () => {
           expect((await getSummary()).body).toEqual({ enabled: false });
         });
         await actingAs({ role: "admin", disabled: true }, async () => {
-          expect((await getSummary()).body).toEqual({ enabled: false });
+          const { status, body } = await getSummary();
+          expect([status, body.reason, body.holders, body.engines]).toEqual([403, "user_disabled", undefined, undefined]);
         });
       } finally {
         await monitor.stop();
@@ -1354,16 +1369,7 @@ describe("with an owner", () => {
           const { status, body, audit } = await getRuns();
           expect(status).toBe(403);
           expect(body.reason).toBe(reason);
-          expect(audit).toEqual([
-            {
-              actor: "anonymous",
-              action: "host.read",
-              decision: "deny",
-              reason,
-              resourceType: "host",
-              data: {},
-            },
-          ]);
+          expect(audit).toEqual([refusedRead(reason)]);
         });
       }
       expect(fake.calls.runs).toEqual([]);
@@ -1387,11 +1393,10 @@ describe("with an owner", () => {
         await actingAs(change, async () => {
           // Whether it is a reference at all is not told either, and it is not written down.
           for (const query of ["?ref=3f9a0c51d2e7", "?ref=wrong"]) {
+            disabledPersonPace.reset();
             const { status, body, audit } = await getRun(query);
             expect([status, body.reason]).toEqual([403, reason]);
-            expect(audit).toEqual([
-              { actor: "anonymous", action: "host.read", decision: "deny", reason, resourceType: "host", data: {} },
-            ]);
+            expect(audit).toEqual([refusedRead(reason)]);
           }
         });
       }
@@ -1415,10 +1420,10 @@ describe("with an owner", () => {
         await actingAs(change, async () => {
           const { status, body, audit } = await getEvents();
           expect([status, body.reason]).toEqual([403, reason]);
-          expect(audit.map(({ action, decision, reason }) => [action, decision, reason])).toEqual([
-            ["host.read", "deny", reason],
-          ]);
-          expect((await getSummary()).body).toEqual({ enabled: false });
+          expect(audit).toEqual([refusedRead(reason)]);
+          const summary = await getSummary();
+          if (reason === "user_disabled") expect([summary.status, summary.body.reason]).toEqual([403, reason]);
+          else expect(summary.body).toEqual({ enabled: false });
         });
       }
       expect(fake.calls.events).toEqual([]);
@@ -1496,11 +1501,10 @@ describe("with an owner", () => {
         await actingAs(change, async () => {
           // Refused before the query is looked at.
           for (const query of [undefined, "?edges=nonsense"]) {
+            disabledPersonPace.reset();
             const { status, body, audit } = await getEnergy(query);
             expect([status, body.reason]).toEqual([403, reason]);
-            expect(audit).toEqual([
-              { actor: "anonymous", action: "host.read", decision: "deny", reason, resourceType: "host", data: {} },
-            ]);
+            expect(audit).toEqual([refusedRead(reason)]);
           }
         });
       }
@@ -1543,11 +1547,10 @@ describe("with an owner", () => {
         await actingAs(change, async () => {
           // Refused before the times are looked at.
           for (const query of ["", "?fromS=1000&toS=4600", "?fromS=nonsense"]) {
+            disabledPersonPace.reset();
             const { status, body, audit } = await getReads(query);
             expect([status, body.reason]).toEqual([403, reason]);
-            expect(audit).toEqual([
-              { actor: "anonymous", action: "host.read", decision: "deny", reason, resourceType: "host", data: {} },
-            ]);
+            expect(audit).toEqual([refusedRead(reason)]);
           }
         });
       }
@@ -1698,9 +1701,7 @@ describe("with an owner", () => {
         await actingAs(change, async () => {
           const { status, body, audit } = await getSpan();
           expect([status, body.reason]).toEqual([403, reason]);
-          expect(audit).toEqual([
-            { actor: "anonymous", action: "host.read", decision: "deny", reason, resourceType: "host", data: {} },
-          ]);
+          expect(audit).toEqual([refusedRead(reason)]);
         });
       }
       expect(fake.calls.historySpan).toEqual([]);
@@ -1728,22 +1729,18 @@ describe("with an owner", () => {
     test("a turned-off administrator is told nothing by the summary", async () => {
       await actingAs({ role: "admin", disabled: true }, async () => {
         const { status, body } = await getSummary();
-        expect(status).toBe(200);
-        expect(body).toEqual({ enabled: false });
+        expect([status, body.reason]).toEqual([403, "user_disabled"]);
         expect(fake.calls.summary).toEqual([]);
       });
     });
 
     test("a turned-off administrator is refused the history and the quiet switch", async () => {
       await actingAs({ role: "admin", disabled: true }, async () => {
-        for (const [action, refused] of [
-          ["host.read", await getHistory()],
-          ["host.quiet", await postQuiet()],
-        ] as const) {
+        for (const refused of [await getHistory(), await postQuiet()]) {
           expect(refused.status).toBe(403);
           expect(refused.body.reason).toBe("user_disabled");
           expect(refused.audit.map((row) => [row.action, row.decision, row.reason])).toEqual([
-            [action, "deny", "user_disabled"],
+            ["account.refused", "deny", "user_disabled"],
           ]);
         }
         expect(fake.calls.history).toEqual([]);
@@ -1803,18 +1800,20 @@ describe("with an owner", () => {
     process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
     try {
       const summary = await as(OFF, "/api/host/summary");
-      expect([summary.status, summary.body]).toEqual([200, { enabled: false }]);
+      expect([summary.status, summary.body.reason]).toEqual([403, "user_disabled"]);
+      expect(summary.audit.map((row) => [row.action, row.decision, row.reason])).toEqual([
+        ["account.refused", "deny", "user_disabled"],
+      ]);
       for (const path of READS) {
         const refused = await as(OFF, path);
         expect([path, refused.status, refused.body.reason]).toEqual([path, 403, "user_disabled"]);
-        expect(refused.audit.map((row) => [row.action, row.decision, row.reason])).toEqual([
-          ["host.read", "deny", "user_disabled"],
-        ]);
+        // All refused reads of a person share the one row above.
+        expect(refused.audit).toEqual([]);
       }
       const quiet = await as(OFF, "/api/host/quiet", quietInit('{"quiet":true}'));
       expect([quiet.status, quiet.body.reason]).toEqual([403, "user_disabled"]);
       expect(quiet.audit.map((row) => [row.action, row.decision, row.reason])).toEqual([
-        ["host.quiet", "deny", "user_disabled"],
+        ["account.refused", "deny", "user_disabled"],
       ]);
       expect(fake.calls).toMatchObject({
         summary: [],

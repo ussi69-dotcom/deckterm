@@ -74,6 +74,7 @@
     "auth.signin": "Sign in",
     "auth.signout": "Sign out",
     "auth.sessions.revoke": "End sign-ins",
+    "account.refused": "Use a turned-off account",
     "bootstrap.admin.create": "Make the owner",
     "onboarding.apply": "Apply a Setup change",
     "onboarding.remediate": "Apply a Setup fix",
@@ -104,6 +105,7 @@
     onboarding: "Setup",
     host: "Host monitor",
     "host-service": "Service",
+    route: "Request",
   });
 
   const REASON_LABELS = Object.freeze({
@@ -182,6 +184,7 @@
     "users.",
     "grants.",
     "auth.",
+    "account.",
     "audit.",
     ...Object.keys(ACTION_LABELS),
   ]);

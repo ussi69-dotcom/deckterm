@@ -30,6 +30,12 @@ import {
   downloadHeaders,
 } from "./services/transfers";
 import {
+  disabledPersonPace,
+  refusalRowEveryMs,
+  refusedPersonId,
+  refusedRoute,
+} from "./services/disabled-person-gate";
+import {
   SLOW_ANSWER_MARGIN_SECONDS,
   allowAnswerWithin,
   allowSlowAnswer,
@@ -275,6 +281,7 @@ import {
 } from "./services/static-assets";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { matchedRoutes } from "hono/route";
 import type { ServerWebSocket, Subprocess } from "bun";
 import { Database } from "bun:sqlite";
 import {
@@ -518,6 +525,7 @@ import {
   createInvitedUser,
   deletePushSubscriptionForUser,
   disableOrphanGrantPrincipal,
+  findUserForActor,
   getFoundationUserById,
   getScopedGrantById,
   getTerminalSession,
@@ -9443,6 +9451,32 @@ function getCurrentUser(c: {
   };
 }
 
+/**
+ * The person of this request, for the look at every /api request (the gate in
+ * createWebApp). It reads and changes nothing, also for a login whose identity
+ * row the routes' own lookup would bring up to date. Null for a request that
+ * is nobody's here: without an identity, with an invalid test-run cookie,
+ * claimed by two people, or of a login without a person. The routes have
+ * their own answers for these.
+ */
+async function findRequestPerson(
+  c: Parameters<typeof getCurrentActor>[0],
+): Promise<FoundationUser | null> {
+  try {
+    const actor = getCurrentActor(c);
+    const state = await getFoundationState();
+    return findUserForActor(state.db, actor, process.env);
+  } catch (error) {
+    if (
+      error instanceof UnauthorizedRequestError ||
+      error instanceof IdentityConflictError
+    ) {
+      return null;
+    }
+    throw error;
+  }
+}
+
 async function requirePushNotificationUser(c: {
   get: (key: string) => CloudflareAccessPayload | undefined;
   req?: {
@@ -13992,6 +14026,63 @@ export function createWebApp(
   // static handler.
   if (oidcHttp) app.use("/*", createOidcSessionGate(oidcHttp));
 
+  // A person whose account is turned off gets one answer from every /api
+  // address, registered or not: 403 user_disabled, before a body is read, an
+  // upload takes its transfer slot or a route runs. Which few addresses stay
+  // open, who goes on to the routes and how often a refusal gets an audit row:
+  // services/disabled-person-gate.ts. A new route needs no entry anywhere;
+  // backend/foundation-disabled-gate.test.ts tries every registered one. The
+  // routes keep their own checks, which look again right before a side effect,
+  // for an account that is turned off while a request is under way. With
+  // company sign-in the gate above answers first: 401 for such a person's
+  // session.
+  app.use("/api/*", async (c, next) => {
+    const personId = await refusedPersonId(c.req, {
+      companySignIn: oidcHttp !== null,
+      legacyBypass: isFoundationLegacyBypassEnabled,
+      findPerson: () => findRequestPerson(c),
+    });
+    if (personId === null) return next();
+    const refused = refusedRoute(c.req, matchedRoutes(c));
+    const { db } = await getFoundationState();
+    try {
+      disabledPersonPace.record(
+        personId,
+        refused.isRead ? "read" : refused.route,
+        refusalRowEveryMs(refused),
+        (suppressed) =>
+          writeAuditEvent(db, {
+            actorUserId: personId,
+            action: "account.refused",
+            resourceType: "route",
+            resourceId: refused.route,
+            decision: "deny",
+            reason: "user_disabled",
+            data: {
+              ...(refused.id === null ? {} : { id: refused.id }),
+              suppressed,
+            },
+          }),
+      );
+    } catch (error) {
+      // The refusal stands, whether or not it could be recorded.
+      logFailure("account", "the row of a refused request could not be written", error);
+    }
+    // This answer leaves before the cache headers below are set.
+    c.header("Cache-Control", NO_STORE_CACHE_CONTROL);
+    c.header("CDN-Cache-Control", "no-store");
+    c.header("Cloudflare-CDN-Cache-Control", "no-store");
+    return c.json(
+      foundationGateJson({
+        message: "DeckTerm account disabled",
+        reason: "user_disabled",
+        resourceType: "server",
+        resourceId: "*",
+      }),
+      403,
+    );
+  });
+
   // The bounded read of one upload's body, left by the upload middleware
   // below for its route (keyed by the request's Hono context, so it lives
   // exactly as long as the request).
@@ -17997,10 +18088,9 @@ export function createWebApp(
     // bypass still resolves to the raw actor id (no user rows), unchanged.
     const actor = getCurrentActor(c);
     let ownerId: string;
-    let user: FoundationUser | null = null;
     try {
       if (isFoundationLegacyBypassEnabled()) ownerId = actor.id;
-      else ({ ownerId, user } = resolveCanonicalOwnerId(state, actor));
+      else ({ ownerId } = resolveCanonicalOwnerId(state, actor));
     } catch (err) {
       if (err instanceof IdentityConflictError) {
         return c.json(
@@ -18012,21 +18102,6 @@ export function createWebApp(
         );
       }
       throw err;
-    }
-    // A disabled person is refused as on the other terminal routes, before a
-    // row is read or a restore is started. No audit row: an open page asks for
-    // the list every few seconds.
-    if (user?.disabled) {
-      return c.json(
-        foundationGateJson({
-          message: "DeckTerm account disabled",
-          reason: "user_disabled",
-          capability: "terminal.attach",
-          resourceType: "terminal",
-          resourceId: "*",
-        }),
-        403,
-      );
     }
     const recordedSessions = listCatalogSessions(state.db, ownerId);
     const seenIds = new Set<string>();
