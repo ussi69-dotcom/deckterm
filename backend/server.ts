@@ -30,6 +30,7 @@ import {
   downloadHeaders,
 } from "./services/transfers";
 import {
+  REFUSED_CHANGE_ROW_EVERY_MS,
   disabledPersonPace,
   refusalRowEveryMs,
   refusedPersonId,
@@ -23885,12 +23886,12 @@ async function startOwnedWebServer(
         // M8b: a POST to the same URL is the page asking why its upgrade was
         // refused (a browser cannot read the answer to a refused upgrade).
         // It runs the same checks in the same order and answers the reason
-        // as JSON with the same status. Like an upgrade attempt, it follows
-        // the path up to the attach decision, so it may bring a recorded
-        // session back into memory (restoreRecordedTmuxSessionSafely, for
-        // which it waits at most REFUSAL_CHECK_RESTORE_WAIT_MS) and record a
-        // missing session row, and it writes deny rows (marked check). After
-        // the decision it stops: it never upgrades, writes no
+        // as JSON with the same status. Like an upgrade attempt, it may record
+        // a missing session row and, once the caller has passed the attach
+        // decision, bring a recorded session back into memory
+        // (restoreRecordedTmuxSessionSafely, for which it waits at most
+        // REFUSAL_CHECK_RESTORE_WAIT_MS), and it writes deny rows (marked
+        // check). After the last check it stops: it never upgrades, writes no
         // allow row and does not cancel a scheduled close. The trusted-origin
         // rule above applies to it as to an upgrade (a page's POST carries an
         // Origin). The upgrade's own answers stay plain text.
@@ -23899,7 +23900,9 @@ async function startOwnedWebServer(
           checkOnly
             ? Response.json(body, { status })
             : new Response(text, { status });
-        const checkAudit = checkOnly ? { data: { check: true } } : {};
+        const checkAudit: { data?: { check: true } } = checkOnly
+          ? { data: { check: true } }
+          : {};
         const id = url.pathname.split("/").pop();
         if (!id) {
           return refuse(400, "Terminal ID required", {
@@ -23972,6 +23975,54 @@ async function startOwnedWebServer(
           throw err;
         }
 
+        const refuseAttach = (reason: string) =>
+          refuse(
+            403,
+            "Forbidden",
+            foundationGateJson({
+              message: "DeckTerm capability denied",
+              reason,
+              capability: "terminal.attach",
+              resourceType: "terminal",
+              resourceId: id,
+            }),
+          );
+        const refuseForNow = () =>
+          refuse(503, SESSION_UNAVAILABLE_SENTENCE, {
+            error: "Session not available",
+            reason: "session_unavailable",
+            message: SESSION_UNAVAILABLE_SENTENCE,
+          });
+
+        // A person whose account is turned off gets the same 403 for every
+        // terminal id, known or not, before anything is looked up or brought
+        // back. An open page tries again and again, so these refusals share one
+        // audit row in 10 minutes (services/disabled-person-gate.ts); the row
+        // keeps an id that somebody made up only to its first 128 characters.
+        if (!isFoundationLegacyBypassEnabled() && isPersonDisabled(state, ownerId)) {
+          try {
+            disabledPersonPace.record(
+              ownerId,
+              routeCapability.capability,
+              REFUSED_CHANGE_ROW_EVERY_MS,
+              (suppressed) =>
+                writeAuditEvent(state.db, {
+                  actorUserId: ownerId,
+                  action: routeCapability.capability,
+                  resourceType: routeCapability.resourceType,
+                  resourceId: id.slice(0, 128),
+                  decision: "deny",
+                  reason: "user_disabled",
+                  data: { ...checkAudit.data, suppressed },
+                }),
+            );
+          } catch (error) {
+            // The refusal stands, whether or not it could be recorded.
+            logFailure("account", "the row of a refused request could not be written", error);
+          }
+          return refuseAttach("user_disabled");
+        }
+
         if (!isFoundationLegacyBypassEnabled() && !isBootstrapComplete(state)) {
           writeAuditEvent(state.db, {
             actorUserId: ownerId,
@@ -23995,97 +24046,90 @@ async function startOwnedWebServer(
         }
 
         let term = terminals.get(id);
-
+        const recordedSession = getTerminalSession(state.db, id);
+        const notFound = () =>
+          refuse(404, "Terminal not found", { error: "Terminal not found" });
         if (
-          term &&
           crossesE2ERunNamespaceForRequest({
             actorId: ownerId,
-            resourceOwnerId: term.ownerId,
+            resourceOwnerId: term
+              ? term.ownerId
+              : recordedSession?.actorUserId,
             requestUrl: req.url,
             env: process.env,
           })
         ) {
-          return refuse(404, "Terminal not found", {
-            error: "Terminal not found",
-          });
+          return notFound();
         }
 
-        if (!term) {
-          const recordedSession = getTerminalSession(state.db, id);
-          if (recordedSession) {
-            const restored = await restoreRecordedTerminalAfterE2ERunBoundary({
-              actorId: ownerId,
-              recordedOwnerId: recordedSession.actorUserId,
-              requestUrl: req.url,
-              restore: () => {
-                const restore = () =>
-                  restoreRecordedTmuxSessionSafely(state, recordedSession);
-                return checkOnly
-                  ? restoreWithinRefusalCheck(restore)
-                  : restore();
-              },
-            });
-            if (!restored.ok) {
-              return refuse(404, "Terminal not found", {
-                error: "Terminal not found",
-              });
-            }
-            term = restored.terminal ?? undefined;
-          }
-        }
-
-        // Nothing to attach to. The row is read again, because the attempt
-        // above may have ended it. A row that is still active goes on to the
-        // attach decision first: whoever may not attach gets the refusal of
-        // an open terminal, everyone else 503 after it. Without tmux no
+        // Nothing to attach to and nothing to bring back. Without tmux no
         // session outlives its terminal, so there is nothing to wait for.
         if (
           !term &&
-          !(TMUX_BACKEND && getTerminalSession(state.db, id)?.status === "active")
+          !(TMUX_BACKEND && recordedSession?.status === "active")
         ) {
-          return refuse(404, "Terminal not found", {
-            error: "Terminal not found",
-          });
+          return notFound();
         }
 
-        if (term) ensureTerminalSessionRecorded(state, term);
-
-        const attachDecision = authorizeTerminalAttach(state.db, {
-          actorUserId: ownerId,
-          terminalId: id,
-        });
-        if (!attachDecision.allow) {
-          writeAuditEvent(state.db, {
+        // The attach decision, then whether the session's person is losing
+        // their access at this moment ("not now"). It is asked before a
+        // session is brought back, so nobody's request starts that without the
+        // right to open the terminal, and once more after that wait.
+        const decideAttach = ():
+          | { refused: Response }
+          | { refused: null; reason: string } => {
+          if (term) ensureTerminalSessionRecorded(state, term);
+          const attachDecision = authorizeTerminalAttach(state.db, {
             actorUserId: ownerId,
-            action: routeCapability.capability,
-            resourceType: routeCapability.resourceType,
-            resourceId: id,
-            decision: "deny",
-            reason: attachDecision.reason,
-            ...checkAudit,
+            terminalId: id,
           });
-          return refuse(
-            403,
-            "Forbidden",
-            foundationGateJson({
-              message: "DeckTerm capability denied",
-              reason: attachDecision.reason,
-              capability: "terminal.attach",
-              resourceType: "terminal",
+          if (!attachDecision.allow) {
+            writeAuditEvent(state.db, {
+              actorUserId: ownerId,
+              action: routeCapability.capability,
+              resourceType: routeCapability.resourceType,
               resourceId: id,
-            }),
-          );
-        }
-        // Allowed, but there is no terminal, or only one that is being stopped
-        // because its owner's access is taken away: try again later. Nothing
-        // is written, and a scheduled close stays scheduled.
-        if (!term || isAccessBeingTakenFrom(term.ownerId)) {
-          return refuse(503, SESSION_UNAVAILABLE_SENTENCE, {
-            error: "Session not available",
-            reason: "session_unavailable",
-            message: SESSION_UNAVAILABLE_SENTENCE,
+              decision: "deny",
+              reason: attachDecision.reason,
+              ...checkAudit,
+            });
+            return { refused: refuseAttach(attachDecision.reason) };
+          }
+          const sessionOwnerId =
+            term?.ownerId ?? recordedSession?.actorUserId ?? null;
+          return isAccessBeingTakenFrom(sessionOwnerId)
+            ? { refused: refuseForNow() }
+            : { refused: null, reason: attachDecision.reason };
+        };
+        let attach = decideAttach();
+        if (attach.refused) return attach.refused;
+
+        if (!term && recordedSession) {
+          const restored = await restoreRecordedTerminalAfterE2ERunBoundary({
+            actorId: ownerId,
+            recordedOwnerId: recordedSession.actorUserId,
+            requestUrl: req.url,
+            restore: () => {
+              const restore = () =>
+                restoreRecordedTmuxSessionSafely(state, recordedSession);
+              return checkOnly ? restoreWithinRefusalCheck(restore) : restore();
+            },
           });
+          if (!restored.ok) return notFound();
+          term = restored.terminal ?? undefined;
+          // The row is read again: the attempt may have ended it.
+          if (
+            !term &&
+            getTerminalSession(state.db, id)?.status !== "active"
+          ) {
+            return notFound();
+          }
+          attach = decideAttach();
+          if (attach.refused) return attach.refused;
         }
+        // Allowed, but the session could not be brought back: try again later.
+        // Nothing is written, and a scheduled close stays scheduled.
+        if (!term) return refuseForNow();
         // The check stops here: this caller's upgrade would pass the attach
         // decision (the disabled re-check below only closes a race window).
         if (checkOnly) return Response.json({ ok: true });
@@ -24095,7 +24139,7 @@ async function startOwnedWebServer(
           resourceType: routeCapability.resourceType,
           resourceId: id,
           decision: "allow",
-          reason: attachDecision.reason,
+          reason: attach.reason,
         });
 
         // A successful reattach is the user's undo action for a recently

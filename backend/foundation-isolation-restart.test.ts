@@ -16,6 +16,7 @@ import {
   setUserDisabled,
   suspendOsMapping,
 } from "./services/foundation-state";
+import { disabledPersonPace } from "./services/disabled-person-gate";
 import { buildTmuxSessionName } from "./tmux-session-names";
 
 /**
@@ -1051,6 +1052,172 @@ describe("opening a session that cannot be restored right now", () => {
       expect(refused).toEqual({ status: 403, text: "Forbidden" });
       expect(asked).toMatchObject({ status: 403, body: { reason: "foreign_person_terminal" } });
     }
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  /** How often this account's own tmux server was asked anything. */
+  const askedOf = (uid: number) =>
+    verifyCalls.filter((asked) => asked === uid).length +
+    execCalls.filter((call) => call.uid === uid).length;
+
+  test("a caller without a right starts no restore: 403 at once, nobody is asked about the session and its row stays as it is", async () => {
+    const ruth = person("ruth", 62441);
+    person("sten", 62442);
+    row("rs-ruth-1", ruth, 62441);
+    bind("rs-ruth-1", ruth, "ruth", 62441, NOW - 100);
+    // Whoever has this row judged finds the session gone, and the row ends.
+    verifyAnswers.set(62441, {
+      ...proven(62441, 5441),
+      scopeActive: false,
+      serverProven: null,
+      listenerPid: null,
+    });
+    for (const sub of ["sten-sub", ownerSub]) {
+      expect(await upgrade("rs-ruth-1", sub)).toEqual({ status: 403, text: "Forbidden" });
+      expect(await check("rs-ruth-1", sub)).toMatchObject({
+        status: 403,
+        body: { reason: "foreign_person_terminal" },
+      });
+    }
+    expect([askedOf(62441), status("rs-ruth-1")]).toEqual([0, "active"]);
+    expect(auditRows("rs-ruth-1")).toEqual(
+      Array.from({ length: 4 }, () => ["terminal.attach", "deny", "foreign_person_terminal"]),
+    );
+
+    expect((await upgrade("rs-ruth-1", "ruth-sub")).status).toBe(404);
+    expect([askedOf(62441), status("rs-ruth-1")]).toEqual([1, "ended"]);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a disabled person gets 403 for every terminal id, known or not, and nobody is asked; their tries share one audit row in 10 minutes", async () => {
+    const dora = person("dora", 62443);
+    const egon = person("egon", 62444);
+    for (const [id, userId, name, uid] of [
+      ["rs-dora-1", dora, "dora", 62443],
+      ["rs-dora-ended", dora, "dora", 62443],
+      ["rs-egon-1", egon, "egon", 62444],
+    ] as const) {
+      row(id, userId, uid);
+      bind(id, userId, name, uid, NOW - 100);
+      verifyAnswers.set(uid, serverAnswers(id, uid, uid - 50_000));
+    }
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE id = 'rs-dora-ended'").run();
+    setUserDisabled(db, { userId: dora, disabled: true });
+    const stopsBefore = killCalls.length;
+    const rows = () =>
+      (
+        db
+          .query(
+            `SELECT action, resource_type, resource_id, decision, reason, data_json
+             FROM audit_events WHERE actor_user_id = ? ORDER BY rowid`,
+          )
+          .all(dora) as Array<Record<string, string>>
+      ).map(({ data_json, ...rest }): Record<string, unknown> => ({
+        ...rest,
+        data: JSON.parse(data_json!),
+      }));
+    const refusal = {
+      action: "terminal.attach",
+      resource_type: "terminal",
+      decision: "deny",
+      reason: "user_disabled",
+    };
+    let now = 0;
+    disabledPersonPace.reset(() => now);
+    try {
+      for (const id of ["rs-dora-1", "rs-dora-ended", "rs-egon-1", "rs-nobody-recorded"]) {
+        expect([id, await upgrade(id, "dora-sub")]).toEqual([id, { status: 403, text: "Forbidden" }]);
+        expect(await check(id, "dora-sub")).toMatchObject({
+          status: 403,
+          body: { reason: "user_disabled", capability: "terminal.attach", resourceId: id },
+        });
+      }
+      expect([askedOf(62443), askedOf(62444), killCalls.length - stopsBefore]).toEqual([0, 0, 0]);
+      expect([status("rs-dora-1"), status("rs-egon-1")]).toEqual(["active", "active"]);
+      expect(rows()).toEqual([{ ...refusal, resource_id: "rs-dora-1", data: { suppressed: 0 } }]);
+
+      now = 10 * 60_000;
+      await check("rs-nobody-recorded", "dora-sub");
+      now = 20 * 60_000;
+      // An id that somebody made up is kept only up to its first 128 characters.
+      await upgrade("n".repeat(300), "dora-sub");
+      expect(rows().slice(1)).toEqual([
+        { ...refusal, resource_id: "rs-nobody-recorded", data: { check: true, suppressed: 7 } },
+        { ...refusal, resource_id: "n".repeat(128), data: { suppressed: 0 } },
+      ]);
+    } finally {
+      disabledPersonPace.reset();
+    }
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a disabled person is refused also when the audit row cannot be written: one line in the log, and the next refusal has the row", async () => {
+    const fred = person("fred", 62445);
+    setUserDisabled(db, { userId: fred, disabled: true });
+    disabledPersonPace.reset();
+    const lines: string[] = [];
+    const errors = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    });
+    db.exec(
+      `CREATE TRIGGER no_row_in_this_test BEFORE INSERT ON audit_events
+       WHEN NEW.actor_user_id = '${fred}' BEGIN SELECT RAISE(ABORT, 'not now'); END`,
+    );
+    try {
+      expect(await upgrade("rs-fred-1", "fred-sub")).toEqual({ status: 403, text: "Forbidden" });
+    } finally {
+      db.exec("DROP TRIGGER no_row_in_this_test");
+      errors.mockRestore();
+    }
+    expect(lines.filter((line) => line.startsWith("[account] the row of a refused request could not be written"))).toHaveLength(1);
+    expect((await upgrade("rs-fred-1", "fred-sub")).status).toBe(403);
+    expect(auditRows("rs-fred-1")).toEqual([["terminal.attach", "deny", "user_disabled"]]);
+    expect(auditData("rs-fred-1")).toEqual({ suppressed: 1 });
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("the request of somebody who may not open a linked view does not end it; its person's own request does", async () => {
+    const liv = person("liv", 62446);
+    person("knut", 62447);
+    verifyAnswers.set(62446, proven(62446, 5446));
+    row("rs-liv-1", liv, 62446);
+    db.query("UPDATE terminal_sessions SET status = 'ended' WHERE id = 'rs-liv-1'").run();
+    recordLinkedViewSession(db, {
+      id: "rs-liv-view",
+      actorUserId: liv,
+      cwd: workDir,
+      status: "active",
+      execKind: "brokered",
+      osUid: 62446,
+      sourceTerminalId: "rs-liv-1",
+      sourceSessionName: sessionName("rs-liv-1"),
+    });
+    for (const sub of ["knut-sub", ownerSub]) {
+      expect((await upgrade("rs-liv-view", sub)).status).toBe(403);
+      expect((await check("rs-liv-view", sub)).status).toBe(403);
+    }
+    await Bun.sleep(200);
+    expect([kills("rs-liv-1", 62446).length, status("rs-liv-view")]).toEqual([0, "active"]);
+
+    // The end is not waited for: the view is still recorded as running.
+    expect(await check("rs-liv-view", "liv-sub")).toEqual(UNAVAILABLE_CHECK);
+    expect(await until(() => status("rs-liv-view") === "ended")).toBe(true);
+    expect(kills("rs-liv-1", 62446)).toHaveLength(1);
+    expect((await check("rs-liv-view", "liv-sub")).status).toBe(404);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("permission is asked again after a restore that was waited for: a person who is disabled meanwhile gets 403", async () => {
+    const pia = person("pia", 62448);
+    row("rs-pia-1", pia, 62448);
+    bind("rs-pia-1", pia, "pia", 62448, NOW - 100);
+    let answer: (facts: unknown) => void = () => {};
+    verifyAnswers.set(62448, new Promise((resolve) => (answer = resolve)));
+    const answers = Promise.all([upgrade("rs-pia-1", "pia-sub"), check("rs-pia-1", "pia-sub")]);
+    expect(await until(() => verifyCalls.includes(62448))).toBe(true);
+    await Bun.sleep(100);
+    setUserDisabled(db, { userId: pia, disabled: true });
+    answer(serverAnswers("rs-pia-1", 62448, 5448));
+    const [refused, asked] = await answers;
+    expect(refused).toEqual({ status: 403, text: "Forbidden" });
+    expect(asked).toMatchObject({ status: 403, body: { reason: "user_disabled" } });
+    expect(attachSpawnsOf("rs-pia-1")).toEqual([]);
+    expect(status("rs-pia-1")).toBe("active");
   }, SLOW_MACHINE_TIMEOUT_MS);
 
   test("the page's question does not wait for a server that stays silent: 503 session_unavailable at its limit, and the restore it left running still opens the terminal", async () => {

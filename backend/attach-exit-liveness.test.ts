@@ -8,6 +8,7 @@ import {
   bootstrapFirstAdmin,
   createInvitedUser,
   createOsMapping,
+  grantScopedCapability,
   initializeFoundationState,
   markTerminalSessionEnded,
   recordLinkedViewSession,
@@ -1900,6 +1901,86 @@ test.skipIf(!TMUX_AVAILABLE)(
 );
 
 test.skipIf(!TMUX_AVAILABLE)(
+  "a caller without a right, and a disabled person, bring no session back: tmux is asked nothing about it, and its person opens it",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    h.person("bob-sub");
+    const eve = h.person("eve-sub");
+    await openTerminal(h, OWNER);
+    const id = await sessionWithoutTerminal(h, "ada-lost", ada);
+    setUserDisabled(h.db, { userId: eve, disabled: true });
+    for (const sub of [OWNER, "bob-sub", "eve-sub"]) {
+      expect([sub, await askFor(h, sub, id)]).toEqual([sub, 403]);
+      await expect(attachWs(h, id, await h.signedIn(sub))).rejects.toThrow("WS failed to open");
+    }
+    const aboutIt = (await h.calls()).split("\n").filter((line) => line.includes(sessionName(h, id)));
+    expect(aboutIt).toEqual([]);
+    expect(await attachClientPids(h, id)).toEqual([]);
+    expect(dbStatus(h, id)).toBe("active");
+    // Only the disabled person gets 403 for a terminal that nobody recorded.
+    expect(await askFor(h, "eve-sub", "nobody-recorded")).toBe(403);
+    expect(await askFor(h, "bob-sub", "nobody-recorded")).toBe(404);
+
+    await attachWs(h, id, await h.signedIn("ada-sub"));
+    expect(await attachClientPids(h, id)).toHaveLength(1);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a session of no person is brought back for an administrator and for a person with a grant; who loses the right meanwhile is refused",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    const carl = createInvitedUser(h.db, {
+      provider: "cloudflare_access",
+      issuer: TEAM,
+      subject: "carl-sub",
+      role: "member",
+    }).user.id;
+    await openTerminal(h, OWNER);
+    for (const id of ["nobodys-1", "nobodys-2", "nobodys-3"]) {
+      await sessionWithoutTerminal(h, id, null);
+    }
+    grantScopedCapability(h.db, {
+      userId: carl,
+      capability: "terminal.attach",
+      resourceType: "terminal",
+      resourceId: "nobodys-2",
+    });
+    for (const [id, sub] of [["nobodys-1", "ada-sub"], ["nobodys-2", "carl-sub"]] as const) {
+      await attachWs(h, id, await h.signedIn(sub));
+      expect([id, (await attachClientPids(h, id)).length]).toEqual([id, 1]);
+    }
+
+    const id = "nobodys-3";
+    expect(await askFor(h, "carl-sub", id)).toBe(403);
+    await h.set("silent", true);
+    const answer = attachWs(h, id, await h.signedIn("ada-sub")).then(
+      () => "opened",
+      () => "refused",
+    );
+    await waitFor(
+      async () => (await h.calls()).includes(` has-session -t =${sessionName(h, id)}`),
+      "the restore to ask for the session",
+    );
+    h.db.query("UPDATE users SET role = 'member' WHERE id = ?").run(ada);
+    await h.set("silent", false);
+    expect(await answer).toBe("refused");
+    expect(
+      h.db
+        .query(
+          `SELECT decision, reason FROM audit_events
+           WHERE action = 'terminal.attach' AND actor_user_id = ? AND resource_id = ?`,
+        )
+        .all(ada, id),
+    ).toEqual([{ decision: "deny", reason: "missing_capability" }]);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
   "a terminal of a person who was disabled while it started is recorded as ended only once its session is proven stopped",
   async () => {
     const h = await startPeopleHarness();
@@ -2392,6 +2473,28 @@ test.skipIf(!TMUX_AVAILABLE)(
     expect([ended.status, await ended.json()]).toEqual([200, { ok: true }]);
     expect(dbStatus(h, second.view)).toBe("ended");
     expect(await tmuxHasSession(h, second.source)).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "the request of somebody who may not open a linked view does not end it; its person's own request does",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    h.person("bob-sub");
+    await openTerminal(h, OWNER);
+    const { source, view } = await lastViewWithoutTerminal(h, "ada-view", ada);
+    for (const sub of [OWNER, "bob-sub"]) {
+      expect([sub, await askFor(h, sub, view)]).toEqual([sub, 403]);
+    }
+    await Bun.sleep(400);
+    expect(await h.stopsAsked()).toEqual([]);
+    expect([dbStatus(h, view), await tmuxHasSession(h, source)]).toEqual(["active", true]);
+
+    await askFor(h, "ada-sub", view);
+    await waitFor(() => dbStatus(h, view) === "ended", "the view's row to end");
+    expect(await tmuxHasSession(h, source)).toBe(false);
   },
   60_000,
 );
