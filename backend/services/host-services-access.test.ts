@@ -49,10 +49,11 @@ describe("decideServiceAct", () => {
         allow: true,
         reason: "legacy_bypass",
       });
-      expect(decideServiceAct({ ...facts, ...MODES["tunnel for one person"] }, how)).toEqual({
-        allow: true,
-        reason: "edge_trusted_tunnel",
-      });
+      // The tunnel lets a login in, but nobody who is disabled or in conflict with a person.
+      const isRefusedFirst = facts.identityConflict === true || facts.user?.disabled === true;
+      expect(decideServiceAct({ ...facts, ...MODES["tunnel for one person"] }, how)).toEqual(
+        isRefusedFirst ? decision : { allow: true, reason: "edge_trusted_tunnel" },
+      );
     });
   }
 
