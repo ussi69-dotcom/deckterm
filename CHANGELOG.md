@@ -11,6 +11,7 @@ release candidate.
 
 - Terminals: where the tmux server runs in a unit of its own (`TMUX_REQUIRE_EXTERNAL_SERVER=1`) and that unit is not running, opening a new terminal now says so and that an administrator has to start the unit. Before, the page said only "Internal server error". Starting a task's worker or judge says the same; it showed the server's raw error text. For API users the answer is 503 with the reason `tmux_server_not_running`.
 - Terminals: a new terminal no longer starts with "syntax error near unexpected token" when the person's shell has an alias named `codex` or `claude`. The rest of DeckTerm's shell integration was skipped there, so such a terminal did not tell when a command starts and ends, nor which Claude conversation it runs. The alias itself stays as the person set it.
+- Phones: the Monitor, Setup, Tasks and Sessions sheets reach the bottom of the screen when neither the action bar nor the extra keys stand there. Before, an empty strip of the bar's height stayed below them.
 
 ## [1.0.0-rc.21] - 2026-12-26
 
