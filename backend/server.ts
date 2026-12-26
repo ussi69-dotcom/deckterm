@@ -23428,13 +23428,27 @@ export function setRefusalCheckRestoreWaitMsForTests(ms: number): void {
   refusalCheckRestoreWaitMs = ms;
 }
 
-/** The restore as that question sees it: null when it takes longer than the
- *  wait. The restore itself goes on, and the next attempt to open the
+/** How long a socket's own request waits for the same. A slow restore still
+ *  opens the terminal with this request: the checks behind it may take 5 s
+ *  each. A silent one gets its answer below the 10 s after which Bun drops an
+ *  ordinary request that has none (BUN_IDLE_TIMEOUT_SECONDS in
+ *  services/slow-answers.ts). An upgrade is not dropped then (Bun 1.4.5 was
+ *  still waiting after 20 s), so this limit is what ends its wait. */
+export const UPGRADE_RESTORE_WAIT_MS = 8_000;
+let upgradeRestoreWaitMs = UPGRADE_RESTORE_WAIT_MS;
+/** Test-only, as above. */
+export function setUpgradeRestoreWaitMsForTests(ms: number): void {
+  upgradeRestoreWaitMs = ms;
+}
+
+/** The restore as a request that waits this long sees it: null when it takes
+ *  longer. The restore itself goes on, and the next attempt to open the
  *  terminal joins it or finds the terminal. */
-async function restoreWithinRefusalCheck(
+async function restoreWithin(
+  waitMs: number,
   restore: () => Promise<Terminal | null>,
 ): Promise<Terminal | null> {
-  const outcome = await runWithDeadline(restore, refusalCheckRestoreWaitMs);
+  const outcome = await runWithDeadline(restore, waitMs);
   if (outcome.ok) return outcome.value;
   if (!outcome.timedOut) throw outcome.error;
   return null;
@@ -23890,11 +23904,12 @@ async function startOwnedWebServer(
         // a missing session row and, once the caller has passed the attach
         // decision, bring a recorded session back into memory
         // (restoreRecordedTmuxSessionSafely, for which it waits at most
-        // REFUSAL_CHECK_RESTORE_WAIT_MS), and it writes deny rows (marked
-        // check). After the last check it stops: it never upgrades, writes no
-        // allow row and does not cancel a scheduled close. The trusted-origin
-        // rule above applies to it as to an upgrade (a page's POST carries an
-        // Origin). The upgrade's own answers stay plain text.
+        // REFUSAL_CHECK_RESTORE_WAIT_MS, an upgrade UPGRADE_RESTORE_WAIT_MS),
+        // and it writes deny rows (marked check). After the last check it
+        // stops: it never upgrades, writes no allow row and does not cancel a
+        // scheduled close. The trusted-origin rule above applies to it as to
+        // an upgrade (a page's POST carries an Origin). The upgrade's own
+        // answers stay plain text.
         const checkOnly = req.method === "POST";
         const refuse = (status: number, text: string, body: object) =>
           checkOnly
@@ -24109,11 +24124,11 @@ async function startOwnedWebServer(
             actorId: ownerId,
             recordedOwnerId: recordedSession.actorUserId,
             requestUrl: req.url,
-            restore: () => {
-              const restore = () =>
-                restoreRecordedTmuxSessionSafely(state, recordedSession);
-              return checkOnly ? restoreWithinRefusalCheck(restore) : restore();
-            },
+            restore: () =>
+              restoreWithin(
+                checkOnly ? refusalCheckRestoreWaitMs : upgradeRestoreWaitMs,
+                () => restoreRecordedTmuxSessionSafely(state, recordedSession),
+              ),
           });
           if (!restored.ok) return notFound();
           term = restored.terminal ?? undefined;
@@ -24127,8 +24142,9 @@ async function startOwnedWebServer(
           attach = decideAttach();
           if (attach.refused) return attach.refused;
         }
-        // Allowed, but the session could not be brought back: try again later.
-        // Nothing is written, and a scheduled close stays scheduled.
+        // Allowed, but the session could not be brought back, or not within the
+        // wait (the restore then goes on): try again later. Nothing is written,
+        // and a scheduled close stays scheduled.
         if (!term) return refuseForNow();
         // The check stops here: this caller's upgrade would pass the attach
         // decision (the disabled re-check below only closes a race window).

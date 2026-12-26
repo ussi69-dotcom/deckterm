@@ -17,6 +17,7 @@ import {
   suspendOsMapping,
 } from "./services/foundation-state";
 import { disabledPersonPace } from "./services/disabled-person-gate";
+import { BUN_IDLE_TIMEOUT_SECONDS } from "./services/slow-answers";
 import { buildTmuxSessionName } from "./tmux-session-names";
 
 /**
@@ -1248,6 +1249,58 @@ describe("opening a session that cannot be restored right now", () => {
     expect(await opensSocket("rs-tara-1", "tara-sub")).toBe(true);
     // The question's restore and the socket's were one.
     expect(attachSpawnsOf("rs-tara-1")).toHaveLength(1);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a socket waits for a restore longer than the page's question does, and less than Bun gives an ordinary request", () => {
+    expect(serverModule.UPGRADE_RESTORE_WAIT_MS).toBe(8_000);
+    expect(serverModule.UPGRADE_RESTORE_WAIT_MS).toBeGreaterThan(
+      serverModule.REFUSAL_CHECK_RESTORE_WAIT_MS,
+    );
+    expect(serverModule.UPGRADE_RESTORE_WAIT_MS).toBeLessThan(BUN_IDLE_TIMEOUT_SECONDS * 1000);
+  });
+
+  test("a socket does not wait for a server that stays silent: 503 at its limit, and the restore it left running still opens the terminal", async () => {
+    const otto = person("otto", 62451);
+    row("rs-otto-1", otto, 62451);
+    bind("rs-otto-1", otto, "otto", 62451, NOW - 100);
+    let answer: (facts: unknown) => void = () => {};
+    verifyAnswers.set(62451, new Promise((resolve) => (answer = resolve)));
+    serverModule.setUpgradeRestoreWaitMsForTests?.(100);
+    try {
+      expect(await upgrade("rs-otto-1", "otto-sub")).toEqual(UNAVAILABLE_UPGRADE);
+      // The next try joins the same restore.
+      expect(await upgrade("rs-otto-1", "otto-sub")).toEqual(UNAVAILABLE_UPGRADE);
+    } finally {
+      serverModule.setUpgradeRestoreWaitMsForTests?.(serverModule.UPGRADE_RESTORE_WAIT_MS);
+    }
+    expect([status("rs-otto-1"), auditRows("rs-otto-1")]).toEqual(["active", []]);
+    expect(attachSpawnsOf("rs-otto-1")).toEqual([]);
+    expect(verifyCalls.filter((uid) => uid === 62451)).toHaveLength(1);
+
+    answer(serverAnswers("rs-otto-1", 62451, 5451));
+    expect(await opensSocket("rs-otto-1", "otto-sub")).toBe(true);
+    expect(attachSpawnsOf("rs-otto-1")).toHaveLength(1);
+  }, SLOW_MACHINE_TIMEOUT_MS);
+
+  test("a slow restore that ends within the socket's limit opens the terminal, also when the page's question was answered before", async () => {
+    const olaf = person("olaf", 62452);
+    row("rs-olaf-1", olaf, 62452);
+    bind("rs-olaf-1", olaf, "olaf", 62452, NOW - 100);
+    let answer: (facts: unknown) => void = () => {};
+    verifyAnswers.set(62452, new Promise((resolve) => (answer = resolve)));
+    serverModule.setRefusalCheckRestoreWaitMsForTests(100);
+    try {
+      const opened = opensSocket("rs-olaf-1", "olaf-sub");
+      expect(await check("rs-olaf-1", "olaf-sub")).toEqual(UNAVAILABLE_CHECK);
+      await Bun.sleep(300);
+      answer(serverAnswers("rs-olaf-1", 62452, 5452));
+      expect(await opened).toBe(true);
+    } finally {
+      serverModule.setRefusalCheckRestoreWaitMsForTests(
+        serverModule.REFUSAL_CHECK_RESTORE_WAIT_MS,
+      );
+    }
+    expect(attachSpawnsOf("rs-olaf-1")).toHaveLength(1);
   }, SLOW_MACHINE_TIMEOUT_MS);
 
   test("a session that the attempt itself proves gone ends its row and answers 404 on both, as a terminal nobody recorded does", async () => {
