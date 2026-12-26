@@ -5688,7 +5688,8 @@ describe("the pause from the host", () => {
 
   /** What the system says of the pause file; "no-folder": its folder is not there either. */
   type Answer = "there" | "gone" | "denied" | "no-folder" | "hangs";
-  function pauseFile(first: Answer) {
+  /** clock: the test's own, so that a machine that halts for a moment makes no look too late. */
+  function pauseFile(first: Answer, clock: () => number) {
     const errorOf = (code: string) => Object.assign(new Error(`${code}: ${PATH}`), { code });
     const own = {
       now: first,
@@ -5704,6 +5705,7 @@ describe("the pause from the host", () => {
       let answer: Answer = first;
       return createPauseFileLook({
         ...opts,
+        clock,
         lstat: async () => {
           own.asked++;
           own.onLook();
@@ -5763,7 +5765,7 @@ describe("the pause from the host", () => {
     clock.advance(atMs);
     const { now } = clock.deps;
     const ledger = createHostReadsLedger({ now, clock: () => 0 });
-    const file = pauseFile(first);
+    const file = pauseFile(first, now);
     const hold = createHostHold();
     const notes: string[] = [];
     const calls = { ...NO_CALLS };
