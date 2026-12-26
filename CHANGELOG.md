@@ -23,6 +23,7 @@ release candidate.
 
 - Monitor: the distance of a card's temperature from its slow-down limit no longer stays "n/a" for as long as the server runs when DeckTerm started before the cards' driver was ready. The card reader leaves that figure out only when the driver itself says that it does not know it.
 - Monitor: a history that has no place left for a new figure says so once in the server's log.
+- Phones: the Monitor, Setup, Tasks and Sessions sheets reach the bottom of the screen when neither the action bar nor the extra keys stand there. Before, an empty strip of the bar's height stayed below them.
 
 ## [1.0.0-rc.20] - 2026-12-26
 

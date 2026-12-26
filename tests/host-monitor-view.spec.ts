@@ -4381,6 +4381,40 @@ test.describe("the Monitor", () => {
       await expectNoMoreRequests(page);
     });
 
+    test("the sheet reaches the bottom of the screen where no bar stands there, and stops above one that does", async ({ page }) => {
+      await open(page);
+      const bar = page.locator("#mobile-action-bar");
+      const keys = page.locator("#extra-keys");
+      const bottom = () =>
+        surface(page)
+          .locator(".setup-panel-shell")
+          .evaluate((el) => el.getBoundingClientRect().bottom);
+      await expect(bar).toBeVisible();
+      await openToolsSheet(page);
+      await page.locator("#tools-sheet-monitor").tap();
+      await expect(surface(page)).toBeVisible();
+      const barTop = await bar.evaluate((el) => el.getBoundingClientRect().top);
+      await expect.poll(async () => Math.abs((await bottom()) - barTop)).toBeLessThanOrEqual(5);
+
+      // Every action unpinned hides the bar; the keys are switched off beside it.
+      await bar.evaluate((el) => {
+        (el as HTMLElement).hidden = true;
+      });
+      await keys.evaluate((el) => el.classList.add("hidden"));
+      await expect(bar).toBeHidden();
+      await expect(keys).toBeHidden();
+      await expect.poll(bottom).toBe(844);
+      const view = await surface(page)
+        .locator(".host-monitor-view")
+        .evaluate((el) => el.getBoundingClientRect().bottom);
+      expect(Math.abs(844 - view)).toBeLessThan(3);
+
+      // The keys alone keep their place.
+      await keys.evaluate((el) => el.classList.remove("hidden"));
+      await expect(keys).toBeVisible();
+      await expect.poll(bottom).toBeLessThan(844 - 30);
+    });
+
     test("the disks and the network are there too, one below the other inside the screen", async ({ page }) => {
       disks = exampleDisks();
       await open(page);
