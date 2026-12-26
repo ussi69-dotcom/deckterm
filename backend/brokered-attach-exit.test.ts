@@ -1662,6 +1662,42 @@ describe("a judging that takes a person's access away", () => {
     expect(lost.map((id) => status(id))).toEqual(["ended", "ended", "ended"]);
   }, 15_000);
 
+  test("lists asked for in a row after an administrator suspended the person's link stop nothing again for a session the suspend kept, and once in all for one that had no terminal", async () => {
+    // The stops that three lists may add to the suspend's own. A session whose
+    // terminal the suspend took away is kept by the suspend itself: none. One
+    // that had no terminal here is judged by the first list, which revokes
+    // once and keeps it: one, however many lists follow.
+    for (const { name, uid, withLost, added } of [
+      { name: "yoko", uid: 63097, withLost: false, added: 0 },
+      { name: "yuma", uid: 63098, withLost: true, added: 1 },
+    ]) {
+      const person = await openSession(name, uid);
+      const ids = [person.id, ...(withLost ? [lostSession(person, name, 1)] : [])].sort();
+      const counts = () => [scopeStops(uid), scopeStopFailedRows(person.userId)];
+      killAnswers.set(scopeKey(uid), 71);
+      const errors = spyOn(console, "error").mockImplementation(() => {});
+      try {
+        expect(await suspendRoute(person.userId)).toBe(200);
+        expect(counts()).toEqual([1, 1]);
+        for (let n = 1; n <= 3; n++) {
+          const list = await ask(`${name}-sub`, "GET", "/api/terminals");
+          expect(list.status).toBe(200);
+          const rows = list.body as Array<{ id: string; status: string; stale?: boolean }>;
+          // Not stale: the answer waited for the whole restore attempt, so a
+          // stop that this list started has been counted by now.
+          expect(
+            rows.map((row) => [row.id, row.status, row.stale ?? false]).sort(),
+          ).toEqual(ids.map((id) => [id, "detached", false]));
+          expect([name, n, ...counts()]).toEqual([name, n, 1 + added, 1 + added]);
+        }
+        expect(ids.map((id) => status(id))).toEqual(ids.map(() => "active"));
+      } finally {
+        errors.mockRestore();
+        killAnswers.delete(scopeKey(uid));
+      }
+    }
+  }, 15_000);
+
   test("one that waited for the account's lock stops nothing when the person has their access back by then; an administrator's request stops all the same", async () => {
     const yves = await openSession("yves", 63094);
     // A session without a binding: its stop holds the account's lock.
