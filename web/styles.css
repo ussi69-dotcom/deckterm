@@ -9608,7 +9608,12 @@ body.phone-landscape .landscape-primary-actions:not(:empty) {
   .setup-panel-shell {
     top: var(--toolbar-overlay-offset);
     right: 0;
-    bottom: calc(var(--mobile-action-bar-height) + 4px);
+    /* Above the bottom bars while one stands there (--bottom-chrome-inset,
+       measured in app.js), else down to the edge of the screen. */
+    bottom: min(
+      calc(var(--mobile-action-bar-height) + 4px),
+      var(--bottom-chrome-inset, 100vh)
+    );
     width: 100%;
     max-height: none;
     border-right: none;
