@@ -277,7 +277,7 @@ For the owner and administrators; the two reviews and the suspend are for the ow
 
 - port: `4174`
 - service: `deckterm-dev.service`
-- checkout: [`/home/deploy/deckterm_dev`](/home/deploy/deckterm_dev)
+- checkout: `<checkout>`, the folder this repository is cloned into
 - branch: `dev`
 
 ### Production
