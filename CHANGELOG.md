@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.20] - 2026-12-26
+
 ### Added
 
 - Host monitor: on a server with GPUs, the desktop toolbar can show what the cards are doing beside CPU, RAM and disk: how busy they are (with one small bar per card), how much memory they hold, the hottest card and the power they draw together. It is off until `DECKTERM_HOST_MONITOR=auto` is set; then one sampler on the server reads the cards every 5 seconds through `nvidia-smi`, whatever the number of open pages, and keeps a history for the charts that follow. Owners and administrators see the figures, and can pause the card reader with one request (`POST /api/host/quiet`) so that nothing queries the cards while a measurement runs. A server where the monitor is off looks as before, and a server without cards gets no GPU group. Details: `docs/configuration.md`, "Host monitor".
