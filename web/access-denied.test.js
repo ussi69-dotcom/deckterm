@@ -1430,3 +1430,55 @@ test("a page that has just loaded keeps the old 401 sentence; an open page with 
   expect(signInNoticeCovers401({ signInEnded: false, edgeSignIn: true })).toBe(true);
   expect(signInNoticeCovers401({ signInEnded: "true", edgeSignIn: 1 })).toBe(false);
 });
+
+// A person whose account is turned off, in the Access and tunnel sign-in
+// modes: the status answer says so as auth.user.disabled, and the page keeps
+// it in one flag that every poll asks.
+import AccessDeniedModule from "./access-denied";
+
+test("accountDisabledFromStatus reads auth.user.disabled of a person who signed in at the edge", () => {
+  const read = AccessDeniedModule.accountDisabledFromStatus;
+  const status = (source, disabled = true) => ({
+    auth: { actor: { id: "a", source }, user: { id: "u1", role: "member", disabled } },
+  });
+  expect(read(status("cloudflare_access"))).toBe(true);
+  expect(read(status("cloudflare_tunnel"))).toBe(true);
+  expect(read(status("cloudflare_access", false))).toBe(false);
+  // Only the exact value true counts.
+  expect(read(status("cloudflare_access", "true"))).toBe(false);
+  // Company sign-in signs such a person out; the page has nothing to add.
+  expect(read(status("oidc"))).toBe(false);
+  expect(read(status("legacy_dev"))).toBe(false);
+  for (const other of [
+    { auth: { actor: { source: "cloudflare_access" }, user: null } },
+    { auth: { user: { disabled: true } } },
+    { auth: null },
+    { httpStatus: 401 },
+    null,
+    undefined,
+  ]) {
+    expect(read(other)).toBe(false);
+  }
+});
+
+test("the account flag starts off and takes only true", () => {
+  const { callerAccountOff, setCallerAccountOff } = AccessDeniedModule;
+  expect(callerAccountOff()).toBe(false);
+  try {
+    setCallerAccountOff("yes");
+    expect(callerAccountOff()).toBe(false);
+    setCallerAccountOff(true);
+    expect(callerAccountOff()).toBe(true);
+  } finally {
+    setCallerAccountOff(false);
+  }
+  expect(callerAccountOff()).toBe(false);
+});
+
+test("the card and the notice of a turned-off account share one title and the known sentence", () => {
+  expect(AccessDeniedModule.accountOffNotice()).toEqual({
+    title: "You cannot use DeckTerm right now",
+    body: describeAccessDenied({ reason: "user_disabled" }).text,
+    actionLabel: "Reload page",
+  });
+});

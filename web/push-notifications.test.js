@@ -20,6 +20,7 @@ function response(body, ok = true) {
 function createHarness({
   postOk = true,
   config = null,
+  configStatus = 200,
   existingKey = null,
   permission = "default",
   subscribeFailures = 0,
@@ -88,6 +89,9 @@ function createHarness({
       return response(postOk ? { ok: true } : { error: "save failed" }, postOk);
     }
     if (options.method === "DELETE") return response({ ok: true });
+    if (configStatus !== 200) {
+      return { ok: false, status: configStatus, json: async () => ({}) };
+    }
     return response(config || { configured: true, publicKey });
   };
   const storage = new Map();
@@ -298,6 +302,21 @@ describe("PushNotificationManager", () => {
     expect(harness.calls.map((call) => call[0])).toEqual([
       "/api/notifications/push",
     ]);
+  });
+
+  test("a refused configuration (403) is unavailable for this account, not an error", async () => {
+    const harness = createHarness({ configStatus: 403 });
+    const status = await harness.manager.initialize();
+    expect(status.state).toBe("unavailable");
+    expect(status.description).toBe(
+      "Push notifications are not available for this account.",
+    );
+    expect(harness.calls.map((call) => call[0])).toEqual([
+      "/api/notifications/push",
+    ]);
+    // Any other failure stays an error the person can try again.
+    const broken = createHarness({ configStatus: 500 });
+    expect((await broken.manager.initialize()).state).toBe("error");
   });
 
   test("suppresses page-level fallback when this device has a push subscription", async () => {

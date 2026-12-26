@@ -171,3 +171,470 @@ test("opening an operator and the Git status line use the shared sentences", () 
   const status = methodSource("renderStatusFailure");
   expect(status).toMatch(/this\.state\.error = notRepository\s*\?\s*statusData\.error\s*:\s*formatGitError\(/);
 });
+
+// A person whose account is turned off (Access and tunnel sign-in modes): one
+// card when no terminal is open, one lasting notice when some are, and the
+// page asks the server nothing more on its own. Only the status answer
+// (auth.user.disabled) decides that; a refused request makes the page read it.
+import TaskSignals from "./task-signals.js";
+import WorkspaceLauncher from "./workspace-launcher.js";
+import * as ReconnectClassify from "./reconnect-classify";
+
+const OFF_SENTENCE = AccessDenied.describeAccessDenied({ reason: "user_disabled" }).text;
+const USER_DISABLED = { error: "DeckTerm account disabled", reason: "user_disabled" };
+
+const personStatus = ({ disabled = true, source = "cloudflare_access" } = {}) => ({
+  auth: { actor: { id: "sub-42", source }, user: { id: "u1", role: "member", disabled } },
+  bootstrap: { bootstrapped: true, mode: "complete" },
+  runtime: {},
+  roots: [],
+});
+
+// Runs with the account flag as it is after a page load, and leaves it so.
+async function withFreshFlag(run) {
+  AccessDenied.setCallerAccountOff(false);
+  try {
+    await run();
+  } finally {
+    AccessDenied.setCallerAccountOff(false);
+  }
+}
+
+// The page's toast service without a document: what is on screen, by key.
+function toastStandIn() {
+  const shown = [];
+  const visible = new Map();
+  return {
+    shown,
+    visible,
+    show(options) {
+      shown.push(options);
+      visible.set(options.key, options);
+      return { key: options.key };
+    },
+    has: (key) => visible.has(key),
+    dismiss: (key) => void visible.delete(key),
+  };
+}
+
+function terminalStandIn() {
+  const classes = new Set(["hidden"]);
+  const part = () => ({ textContent: "", dataset: {}, innerHTML: "", onclick: null });
+  const parts = { ".overlay-icon": part(), ".overlay-message": part(), ".overlay-actions": part() };
+  const stops = [];
+  return {
+    stops,
+    overlayHidden: () => classes.has("hidden"),
+    overlay: {
+      querySelector: (selector) => parts[selector],
+      classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
+    },
+    ws: { stopForAccountOff: () => stops.push("stop") },
+  };
+}
+
+// The part of the page that learns of the account and says so.
+function accountPage({ terminals = [], answers = [], companySignIn = false } = {}) {
+  const asked = [];
+  const cards = [];
+  const toasts = toastStandIn();
+  const root = {
+    hidden: false,
+    toggleAttribute() {},
+    contains: () => false,
+    querySelector: () => null,
+  };
+  const page = buildMethods(
+    [
+      "noteAccountRefused",
+      "loadSetupStatus",
+      "noteSetupAccess",
+      "showAccountDisabled",
+      "stopForDisabledAccount",
+      "setBootstrapPending",
+      "syncWorkspaceLauncher",
+      "refreshWorkspaceLauncher",
+      "planLauncherSetup",
+      "showRefusalNotice",
+      "updateOverlay",
+      "notify",
+    ],
+    {
+      window: { AccessDenied, WorkspaceLauncher, ReconnectClassify, ToastService: toasts },
+      document: {
+        body: { dataset: {} },
+        activeElement: null,
+        getElementById: (id) => (id === "workspace-launcher" ? root : null),
+      },
+      fetch: async (url) => {
+        asked.push(String(url));
+        const next = answers.length > 1 ? answers.shift() : answers[0];
+        return typeof next === "function" ? next() : jsonAnswer(200, next);
+      },
+    },
+  );
+  for (const name of ["noteCompanySignIn", "noteEdgeSignIn", "noteInstanceName", "noteUnavailableSurfaces"]) {
+    page[name] = () => {};
+  }
+  page.container = {};
+  page.companySignIn = companySignIn;
+  page.bootstrapPending = false;
+  page.setupStatus = null;
+  page.terminals = new Map(terminals.map((terminal, index) => ["t" + (index + 1), terminal]));
+  page.renderWorkspaceLauncher = () => cards.push(page.planLauncherSetup()?.kind ?? "launcher");
+  return { page, asked, cards, toasts };
+}
+
+test("with terminals open, a turned-off account gives one lasting notice, however many requests are refused", () =>
+  withFreshFlag(async () => {
+    const terminals = [terminalStandIn(), terminalStandIn()];
+    const { page, asked, toasts } = accountPage({ terminals, answers: [personStatus()] });
+    // A refused request of the person has put its own toast up already.
+    page.showRefusalNotice({ key: "dir-picker", title: "Couldn't open that folder", status: 403, payload: USER_DISABLED });
+    expect([...toasts.visible.keys()]).toEqual(["refusal:user_disabled"]);
+
+    await Promise.all([page.noteAccountRefused(), page.noteAccountRefused(), page.noteAccountRefused()]);
+    await page.noteAccountRefused();
+    // The status was read once, and one notice is on screen.
+    expect(asked).toEqual(["/api/foundation/status"]);
+    expect(AccessDenied.callerAccountOff()).toBe(true);
+    expect([...toasts.visible.keys()]).toEqual(["account-off"]);
+    const notice = toasts.visible.get("account-off");
+    expect(notice.title).toBe("You cannot use DeckTerm right now");
+    expect(notice.body).toBe(OFF_SENTENCE);
+    expect(notice.timeoutMs).toBe(0);
+    expect(notice.dismissible).toBe(false);
+    expect(notice.actions.map((action) => action.label)).toEqual(["Reload page"]);
+    for (const terminal of terminals) {
+      expect(terminal.stops).toEqual(["stop"]);
+      // Nothing lies over the last output.
+      expect(terminal.overlayHidden()).toBe(true);
+    }
+
+    // What the person asks for from now on is explained by the same notice.
+    page.showRefusalNotice({ key: "terminal-create", title: "Couldn't open a terminal", status: 403, payload: USER_DISABLED });
+    expect(toasts.shown.filter((toast) => toast.key === "account-off")).toHaveLength(1);
+    expect([...toasts.visible.keys()]).toEqual(["account-off"]);
+  }));
+
+test("with no terminal open, a turned-off account gives the card, and the card asks nothing", () =>
+  withFreshFlag(async () => {
+    const { page, asked, cards, toasts } = accountPage({ answers: [personStatus()] });
+    page.workspaceLauncherVisible = true;
+    await page.noteAccountRefused();
+    await Bun.sleep(0);
+    expect(cards.length).toBeGreaterThan(0);
+    expect(new Set(cards)).toEqual(new Set(["account-off"]));
+    expect(asked).toEqual(["/api/foundation/status"]);
+    expect(toasts.shown).toEqual([]);
+  }));
+
+test("the card takes the notice's place once the last terminal is closed", () =>
+  withFreshFlag(async () => {
+    const { page, cards, toasts } = accountPage({ terminals: [terminalStandIn()], answers: [personStatus()] });
+    await page.noteAccountRefused();
+    expect(toasts.has("account-off")).toBe(true);
+    page.terminals.clear();
+    page.syncWorkspaceLauncher();
+    expect(cards.at(-1)).toBe("account-off");
+    expect(toasts.has("account-off")).toBe(false);
+  }));
+
+test("a refused request alone closes nothing: the status answer decides", () =>
+  withFreshFlag(async () => {
+    const failing = () => {
+      throw new TypeError("network down");
+    };
+    for (const answer of [personStatus({ disabled: false }), () => jsonAnswer(503, {}), failing]) {
+      const terminal = terminalStandIn();
+      const { page, asked, toasts } = accountPage({ terminals: [terminal], answers: [answer] });
+      await page.noteAccountRefused();
+      expect(asked).toEqual(["/api/foundation/status"]);
+      expect(AccessDenied.callerAccountOff()).toBe(false);
+      expect(terminal.stops).toEqual([]);
+      expect(toasts.shown).toEqual([]);
+    }
+    // A later refusal asks again, and then the answer counts.
+    const terminal = terminalStandIn();
+    const later = accountPage({
+      terminals: [terminal],
+      answers: [personStatus({ disabled: false }), personStatus()],
+    });
+    await later.page.noteAccountRefused();
+    expect(terminal.stops).toEqual([]);
+    await later.page.noteAccountRefused();
+    expect(terminal.stops).toEqual(["stop"]);
+    expect(later.toasts.has("account-off")).toBe(true);
+  }));
+
+test("company sign-in keeps its own way: no status read, no card, no notice", () =>
+  withFreshFlag(async () => {
+    const terminal = terminalStandIn();
+    const { page, asked, toasts } = accountPage({
+      terminals: [terminal],
+      companySignIn: true,
+      answers: [personStatus({ source: "oidc" })],
+    });
+    await page.noteAccountRefused();
+    expect(asked).toEqual([]);
+    await page.loadSetupStatus();
+    expect(AccessDenied.callerAccountOff()).toBe(false);
+    expect(page.planLauncherSetup()).toBe(null);
+    expect(terminal.stops).toEqual([]);
+    expect(toasts.shown).toEqual([]);
+  }));
+
+test("a page that loads for a turned-off account waits for its terminals, then shows the notice or the card", () =>
+  withFreshFlag(async () => {
+    const terminal = terminalStandIn();
+    const some = accountPage({ answers: [personStatus()] });
+    some.page.setBootstrapPending(true);
+    await some.page.loadSetupStatus();
+    expect(some.toasts.shown).toEqual([]);
+    expect(some.cards).toEqual([]);
+    // A terminal that was on its way when the status arrived is stopped too.
+    some.page.terminals.set("t1", terminal);
+    some.page.setBootstrapPending(false);
+    expect(terminal.stops.length).toBeGreaterThan(0);
+    expect(some.toasts.has("account-off")).toBe(true);
+
+    AccessDenied.setCallerAccountOff(false);
+    const none = accountPage({ answers: [personStatus()] });
+    none.page.setBootstrapPending(true);
+    await none.page.loadSetupStatus();
+    none.page.setBootstrapPending(false);
+    expect(none.cards.at(-1)).toBe("account-off");
+    expect(none.toasts.shown).toEqual([]);
+  }));
+
+test("the page start reads no refused session list and opens no terminal for a turned-off account", () =>
+  withFreshFlag(async () => {
+    const start = ({ list, status, onRestore = () => {} }) => {
+      const log = { created: 0, restored: [], errors: [] };
+      const page = buildMethods(["checkExistingTerminals"], {
+        window: {
+          AccessDenied,
+          BootstrapRouting: {
+            planBootstrapTerminals: ({ serverTerminals }) =>
+              serverTerminals.map((t) => ({ type: "attach", terminalId: t.id })),
+          },
+        },
+        fetch: async () => list,
+        dbg() {},
+        console: { error: (...args) => log.errors.push(args) },
+      });
+      page.sessionRegistry = { cleanup() {}, get: () => null };
+      page.persistTabOrder = () => {};
+      page.loadSetupStatus = async () => {
+        page.setupStatus = status;
+      };
+      page.planLauncherSetup = () => WorkspaceLauncher.planLauncherSetup(page.setupStatus);
+      page.reconnectToTerminal = async (id) => {
+        log.restored.push(id);
+        onRestore();
+      };
+      page.createTerminal = async () => {
+        log.created += 1;
+      };
+      return { page, log };
+    };
+    // The list is refused and the status says why: the card, nothing else.
+    const refused = start({ list: jsonAnswer(403, USER_DISABLED), status: personStatus() });
+    await refused.page.checkExistingTerminals();
+    expect(refused.log).toEqual({ created: 0, restored: [], errors: [] });
+    // A refusal for another reason still leads to the ordinary first terminal.
+    const other = start({
+      list: jsonAnswer(403, { reason: "missing_capability" }),
+      status: personStatus({ disabled: false }),
+    });
+    await other.page.checkExistingTerminals();
+    expect(other.log).toEqual({ created: 1, restored: [], errors: [] });
+    // The list was answered, and the status arrives while terminals are being
+    // restored: no further one is opened.
+    const between = start({
+      list: jsonAnswer(200, [{ id: "a", cwd: "/x" }, { id: "b", cwd: "/x" }]),
+      status: personStatus(),
+      onRestore: () => AccessDenied.setCallerAccountOff(true),
+    });
+    await between.page.checkExistingTerminals();
+    expect(between.log).toEqual({ created: 0, restored: ["a"], errors: [] });
+  }));
+
+test("every poll of the page asks the server nothing while the account is turned off", () =>
+  withFreshFlag(async () => {
+    const asked = [];
+    const listeners = [];
+    const ticks = [];
+    const globals = {
+      window: { AccessDenied, TaskSignals, AgentOverview: { mergeSeenMaps: () => ({}), sanitizeSeenMap: (map) => map } },
+      fetch: async (url) => {
+        asked.push(String(url));
+        return jsonAnswer(403, {});
+      },
+      document: {
+        visibilityState: "visible",
+        createElement: () => ({ addEventListener() {} }),
+        addEventListener: (type, fn) => listeners.push(fn),
+        getElementById: () => null,
+      },
+      navigator: { onLine: true },
+      setInterval: (fn) => ticks.push(fn),
+      dbg() {},
+    };
+    const page = buildMethods(
+      [
+        "fetchStats",
+        "refreshTerminalTelemetry",
+        "initTaskSignalBadge",
+        "isAutoFetchEligible",
+        "runAutoFetch",
+        "refreshAttentionSeenFromServer",
+        "saveAttentionSeenMap",
+      ],
+      globals,
+    );
+    page.fetchOperatorCatalog = async () => void asked.push("/api/operators");
+    page.telemetryScheduler = { refreshDone() {} };
+    page.connectionStatus = { parentElement: { insertBefore() {} } };
+    page.isTaskSurfaceOpen = () => true;
+    page.getCurrentDirectoryValue = () => "/x";
+    page.autoFetchBlockedCwds = new Set();
+    page.getAttentionSeenMap = () => ({});
+    page.updateTabGroups = () => {};
+    page.renderAgentsOverview = () => {};
+    page.settingsStore = {
+      refresh: async () => void asked.push("/api/settings"),
+      set: () => void asked.push("PUT /api/settings"),
+    };
+
+    const askAll = async () => {
+      asked.length = 0;
+      page.taskSignalFetchedAt = null;
+      await page.fetchStats();
+      await page.refreshTerminalTelemetry();
+      for (const fn of [...ticks, ...listeners]) {
+        page.taskSignalFetchedAt = null;
+        fn();
+      }
+      await page.runAutoFetch().catch(() => {});
+      page.autoFetchBlockedCwds.clear();
+      await page.refreshAttentionSeenFromServer();
+      // Showing the page again can mark the session in view as seen.
+      page.saveAttentionSeenMap();
+      await Bun.sleep(0);
+      return [...new Set(asked)].sort();
+    };
+    page.initTaskSignalBadge();
+    expect(await askAll()).toEqual([
+      "/api/git/fetch",
+      "/api/operators",
+      "/api/settings",
+      "/api/stats",
+      "/api/tasks",
+      "/api/terminals",
+      "PUT /api/settings",
+    ]);
+    AccessDenied.setCallerAccountOff(true);
+    expect(await askAll()).toEqual([]);
+    expect(page.isAutoFetchEligible()).toBe(false);
+  }));
+
+// The real ReconnectingWebSocket of app.js over a stand-in socket.
+function loadReconnectingWebSocket() {
+  const start = APP.indexOf("class ReconnectingWebSocket {");
+  const source = APP.slice(start, APP.indexOf("\nclass ", start + 1));
+  class Socket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    static made = [];
+    constructor() {
+      this.readyState = Socket.CONNECTING;
+      Socket.made.push(this);
+    }
+    send() {}
+    close() {
+      this.readyState = Socket.CLOSED;
+      this.onclose?.({ code: 1000, reason: "" });
+    }
+  }
+  const Rws = new Function("window", "WebSocket", "fetch", source + "\nreturn ReconnectingWebSocket;")(
+    { AccessDenied, ReconnectClassify },
+    Socket,
+    async () => jsonAnswer(403, USER_DISABLED),
+  );
+  const statuses = [];
+  const ws = new Rws("ws://h/ws/terminals/t1", "t1", {
+    onMessage() {},
+    onStatusChange: (status) => statuses.push(status),
+  });
+  ws.startHeartbeat = () => {};
+  return { ws, Socket, statuses };
+}
+
+test("a turned-off account ends a terminal's reconnect, and nothing opens it again on this page", () =>
+  withFreshFlag(async () => {
+    // Waiting for its next try.
+    const waiting = loadReconnectingWebSocket();
+    waiting.Socket.made[0].readyState = waiting.Socket.CLOSED;
+    waiting.Socket.made[0].onclose({ code: 1006, reason: "" });
+    expect(waiting.ws.reconnectTimer).not.toBe(null);
+    // Still connected.
+    const open = loadReconnectingWebSocket();
+    open.Socket.made[0].readyState = open.Socket.OPEN;
+    open.Socket.made[0].onopen();
+
+    AccessDenied.setCallerAccountOff(true);
+    for (const { ws, Socket, statuses } of [waiting, open]) {
+      ws.stopForAccountOff();
+      expect(ws.reconnectTimer).toBe(null);
+      expect(Socket.made[0].readyState).toBe(Socket.CLOSED);
+      expect(statuses.at(-1)).toBe("refused");
+      expect(ws.sendInput("ls\r")).toBe(false);
+      // The page comes back into view, the setting changes, Retry is pressed.
+      ws.reconnectNow();
+      ws.applyReconnectBehavior("auto");
+      ws.retry();
+      expect(Socket.made).toHaveLength(1);
+      expect(ws.reconnectTimer).toBe(null);
+      expect(statuses.at(-1)).toBe("refused");
+    }
+    // A session that had ended before keeps its own state.
+    AccessDenied.setCallerAccountOff(false);
+    const ended = loadReconnectingWebSocket();
+    ended.Socket.made[0].onmessage({ data: JSON.stringify({ type: "exit", code: 0 }) });
+    AccessDenied.setCallerAccountOff(true);
+    ended.ws.stopForAccountOff();
+    expect(ended.statuses).toEqual(["exited"]);
+  }));
+
+test("a terminal's own refusal by a turned-off account makes the page read the status", () => {
+  let asked = 0;
+  const page = buildMethods(["handleStatusChange"], {
+    window: { AccessDenied, ReconnectClassify },
+    dbg() {},
+    console,
+  });
+  page.terminals = new Map();
+  page.updateOverlay = () => {};
+  page.normalizeConnectionStatus = () => "disconnected";
+  page.getWorkspaceTab = () => null;
+  page.tabs = { querySelector: () => null };
+  page.updatePaneControls = () => {};
+  page.noteAccountRefused = () => asked++;
+  page.handleStatusChange("t1", "refused", { status: 403, payload: { reason: "foreign_person_terminal" } });
+  page.handleStatusChange("t1", "refused");
+  expect(asked).toBe(0);
+  page.handleStatusChange("t1", "refused", { status: 403, payload: USER_DISABLED });
+  expect(asked).toBe(1);
+});
+
+test("the page listens for a refusal by a turned-off account, and stores nothing about it", () => {
+  expect(APP).toMatch(
+    /window\.addEventListener\("deckterm:account-disabled", \(\) =>\s*void this\.noteAccountRefused\(\)/,
+  );
+  for (const name of ["noteAccountRefused", "showAccountDisabled", "stopForDisabledAccount", "stopForAccountOff"]) {
+    expect(methodSource(name)).not.toMatch(/localStorage|sessionStorage|settingsStore/);
+  }
+});

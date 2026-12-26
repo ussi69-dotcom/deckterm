@@ -828,3 +828,79 @@ for (const hostile of HOSTILE) {
     );
   });
 }
+
+// --- A person whose account is turned off ---------------------------------
+// In the Access and tunnel sign-in modes the status answer says so as
+// auth.user.disabled; the card replaces the launcher, whose New terminal
+// button could only be refused.
+
+const accountOffStatus = (auth = {}) => ({
+  runtime: { environment: "production", backendMode: "tmux", port: "4174" },
+  auth: {
+    actor: { id: "sub-42", email: "ana@example.com", source: "cloudflare_access" },
+    user: { id: "u1", role: "member", disabled: true },
+    ...auth,
+  },
+  bootstrap: { bootstrapped: true, mode: "complete", expectedEmail: null },
+  roots: [],
+});
+const ACCOUNT_OFF_TEXT =
+  "Your DeckTerm account is turned off. The DeckTerm owner or an administrator can turn it on again in Settings, Users; then sign in again.";
+
+test("planLauncherSetup: a person whose account is turned off gets one card with Reload page", () => {
+  const card = {
+    kind: "account-off",
+    title: "You cannot use DeckTerm right now",
+    text: ACCOUNT_OFF_TEXT,
+    steps: [],
+    action: { id: "reload", label: "Reload page" },
+  };
+  expect(planLauncherSetup(accountOffStatus())).toEqual(card);
+  const tunnel = { id: "ana@example.com", email: "ana@example.com", source: "cloudflare_tunnel" };
+  expect(planLauncherSetup(accountOffStatus({ actor: tunnel }))).toEqual(card);
+});
+
+test("planLauncherSetup: no such card for an enabled person, in company sign-in, or for a failed sign-in", () => {
+  const user = (disabled) => ({ id: "u1", role: "member", disabled });
+  expect(planLauncherSetup(accountOffStatus({ user: user(false) }))).toBe(null);
+  expect(planLauncherSetup(accountOffStatus({ user: user("true") }))).toBe(null);
+  expect(planLauncherSetup(accountOffStatus({ actor: { id: "x", source: "oidc" } }))).toBe(null);
+  expect(planLauncherSetup({ ...accountOffStatus(), httpStatus: 401 }).kind).toBe("signed-out");
+});
+
+test("renderWorkspaceLauncher: the card of a turned-off account has one button, which reloads", () => {
+  const doc = listeningDoc();
+  const root = doc.createElement("div");
+  let reloads = 0;
+  renderWorkspaceLauncher(
+    root,
+    doc,
+    { sessions: [], directories: [], setup: planLauncherSetup(accountOffStatus()) },
+    { onReload: () => reloads++ },
+  );
+  const found = [];
+  walk(root, (node) => found.push(node));
+  const buttons = found.filter((n) => n.tag === "button");
+  expect(buttons.map((n) => [n.id, n.textContent])).toEqual([["launcher-reload", "Reload page"]]);
+  expect(found.find((n) => n.className === "launcher-subtitle").textContent).toBe(ACCOUNT_OFF_TEXT);
+  buttons[0].listeners.click();
+  expect(reloads).toBe(1);
+});
+
+for (const hostile of HOSTILE) {
+  test(`the card of a turned-off account never takes ${JSON.stringify(hostile)} as markup`, () => {
+    const doc = strictDoc([hostile]);
+    const root = doc.createElement("div");
+    const setup = planLauncherSetup(
+      accountOffStatus({
+        actor: { id: hostile, email: hostile, source: "cloudflare_access" },
+        user: { id: hostile, role: hostile, disabled: true },
+      }),
+    );
+    expect(setup.kind).toBe("account-off");
+    renderWorkspaceLauncher(root, doc, { setup }, {});
+    const found = [];
+    walk(root, (n) => found.push(n));
+    expect(found.find((n) => n.className === "launcher-subtitle").textContent).toBe(ACCOUNT_OFF_TEXT);
+  });
+}

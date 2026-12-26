@@ -88,6 +88,12 @@ class PushNotificationManager {
 
   async loadConfig() {
     const response = await this.fetchImpl("/api/notifications/push");
+    // Refused: this account has no push notifications. That is an answer, not
+    // a failure to try again.
+    if (response.status === 403) {
+      this.config = { available: false, configured: false, publicKey: null };
+      return this.config;
+    }
     if (!response.ok) throw new Error("Push configuration is unavailable.");
     const body = await response.json();
     this.config = {

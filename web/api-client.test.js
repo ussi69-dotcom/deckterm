@@ -384,3 +384,46 @@ test("the server's own JSON answer wins over the header of Cloudflare Access", a
   await Bun.sleep(0);
   expect(other.announced).toEqual([UNAUTHORIZED_EVENT]);
 });
+
+// A person whose account is turned off: the server refuses with a 403 whose
+// reason is "user_disabled". The page is told once per answer; it then asks
+// the status before it closes anything (app.js, noteAccountRefused).
+test("a 403 user_disabled answer is announced as a turned-off account, no other answer is", async () => {
+  const json = (status, body) => () =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  const body = {
+    error: "DeckTerm account disabled",
+    message: "x",
+    reason: "user_disabled",
+    resourceType: "server",
+    resourceId: "*",
+  };
+  const off = fakePage({ answer: json(403, body) });
+  const response = await off.win.fetch("/api/stats");
+  // The caller still reads the answer itself.
+  expect(await response.json()).toEqual(body);
+  await Bun.sleep(0);
+  expect(off.announced).toEqual(["deckterm:account-disabled"]);
+  // Another origin's answer says nothing about this page's person.
+  await off.win.fetch("https://other.example.test/api/stats");
+  await Bun.sleep(0);
+  expect(off.announced).toHaveLength(1);
+
+  for (const answer of [
+    json(403, { reason: "missing_capability" }),
+    json(403, { error: "user_disabled" }),
+    json(403, null),
+    json(200, body),
+    json(409, body),
+    json(503, body),
+    () => new Response("Forbidden", { status: 403 }),
+  ]) {
+    const page = fakePage({ answer });
+    await page.win.fetch("/api/stats");
+    await Bun.sleep(0);
+    expect(page.announced).toEqual([]);
+  }
+});

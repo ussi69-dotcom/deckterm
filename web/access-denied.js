@@ -188,6 +188,40 @@ function notInvitedFromStatus(status) {
   return Boolean(auth && typeof auth === "object" && auth.notInvited === true);
 }
 
+// A person whose account is turned off, in the Access and tunnel sign-in
+// modes: the server refuses everything they ask for, while GET
+// /api/foundation/status still answers and says so as auth.user.disabled.
+// The page keeps it here, and every poll asks callerAccountOff() before it
+// asks the server. Once true it stays true until the page is loaded again
+// (app.js, noteSetupAccess).
+let accountOff = false;
+
+function setCallerAccountOff(value) {
+  accountOff = value === true;
+}
+
+function callerAccountOff() {
+  return accountOff;
+}
+
+// auth.user.disabled from a GET /api/foundation/status answer; anything else
+// (a 401 answer, a failed read) is false. Company sign-in is left out: there
+// the server signs such a person out, and the page says that.
+function accountDisabledFromStatus(status) {
+  const auth = status && typeof status === "object" ? status.auth : null;
+  if (!auth || typeof auth !== "object") return false;
+  return auth.user?.disabled === true && isEdgeSignInSource(auth.actor?.source);
+}
+
+// The words of the launcher's card and of the one page notice for them.
+function accountOffNotice() {
+  return {
+    title: "You cannot use DeckTerm right now",
+    body: describeAccessDenied({ reason: "user_disabled" }).text,
+    actionLabel: "Reload page",
+  };
+}
+
 function callerMayOpenSetup() {
   return callerMaySetup === undefined || callerMaySetup === true;
 }
@@ -977,6 +1011,9 @@ function refusalText(payload, { status, scope = "", fallback = "" } = {}) {
 }
 
 const AccessDenied = {
+  accountDisabledFromStatus,
+  accountOffNotice,
+  callerAccountOff,
   clearCallerMaySetup,
   describeAccessDenied,
   endsSignIn,
@@ -989,6 +1026,7 @@ const AccessDenied = {
   knownRefusalReasons,
   maySetupFromStatus,
   notInvitedFromStatus,
+  setCallerAccountOff,
   setCallerMaySetup,
   setCallerNotInvited,
   setupOverlayOffersSetup,
@@ -1006,6 +1044,10 @@ if (typeof module !== "undefined" && module.exports) {
 }
 
 if (typeof exports !== "undefined") {
+  exports.accountDisabledFromStatus = accountDisabledFromStatus;
+  exports.accountOffNotice = accountOffNotice;
+  exports.callerAccountOff = callerAccountOff;
+  exports.setCallerAccountOff = setCallerAccountOff;
   exports.clearCallerMaySetup = clearCallerMaySetup;
   exports.maySetupFromStatus = maySetupFromStatus;
   exports.notInvitedFromStatus = notInvitedFromStatus;

@@ -49,6 +49,22 @@ function resolveEscapeHtml() {
       .replace(/'/g, "&#39;");
 }
 
+// The page's one flag for a person whose account is turned off
+// (web/access-denied.js); false where the module cannot be resolved.
+function isAccountOff() {
+  if (typeof window !== "undefined" && window.AccessDenied) {
+    return Boolean(window.AccessDenied.callerAccountOff?.());
+  }
+  if (typeof require !== "undefined") {
+    try {
+      return Boolean(require("./access-denied").callerAccountOff());
+    } catch {
+      // fall through
+    }
+  }
+  return false;
+}
+
 function getBoard() {
   if (typeof groupTasksForBoard === "function") {
     return { groupTasksForBoard };
@@ -393,8 +409,10 @@ class TasksViewController {
   // One tick of the live-update poll. Asks the server nothing while the page
   // is hidden or this view is not on screen (unmounted, IDE mode left, or the
   // Task Board tab behind another editor tab): Tasks polls only while it is
-  // open (Tasks freeze, audit 2026-12-11, R13).
+  // open (Tasks freeze, audit 2026-12-11, R13). Nothing either once the
+  // person's account is turned off.
   async pollTick() {
+    if (isAccountOff()) return;
     if (this.doc?.visibilityState === "hidden") return;
     const root = this.root;
     if (!root) return;
