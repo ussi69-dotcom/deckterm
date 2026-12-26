@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- Phones: the Monitor, Setup, Tasks and Sessions sheets reach the bottom of the screen when neither the action bar nor the extra keys stand there. Before, an empty strip of the bar's height stayed below them.
+
 ## [1.0.0-rc.21] - 2026-12-26
 
 ### Added
