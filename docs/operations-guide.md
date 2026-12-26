@@ -481,6 +481,10 @@ the default. A switch also tolerates `false`, `no` and `off` (any letter case) a
 | `DECKTERM_TASK_PROVIDERS` | list | one or more of `codex`, `claude`, comma-separated | `codex,claude` | agents tasks may use |
 | `DECKTERM_HOST_MONITOR` | choice | one of `off`, `auto`, `synthetic` | `off` | the host monitor: off, the server's own figures and its GPUs (auto), or example figures (synthetic) |
 | `DECKTERM_HOST_MONITOR_INTERVAL_MS` | whole number | 1000 to 60000 | 5000 | time between two samples of the host monitor, in milliseconds |
+| `DECKTERM_HOST_MONITOR_ENGINES` | choice | one of `off`, `auto` | `off` | whether the host monitor asks the inference engines on the cards for their own figures (auto) or asks no engine anything (off) |
+| `DECKTERM_HOST_MONITOR_GROUPS` | choice | one of `off`, `auto` | `auto` | whether the host monitor reads which accounts, services and containers use the server (auto) or reads nothing of it (off) |
+| `DECKTERM_HOST_MONITOR_HEALTH` | choice | one of `off`, `auto` | `auto` | whether the host monitor reads what the system reports about the machine, such as temperatures and software arrays (auto), or reads nothing of it (off) |
+| `DECKTERM_HOST_SERVICES` | choice | one of `off`, `example`, `preview`, `act` | `off` | the services that the host defines, in the host monitor: off, example services (example), the host's helper asked for its list and for previews (preview), or also to start, stop and restart (act) |
 
 ## Known operational notes
 

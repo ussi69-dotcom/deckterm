@@ -12,7 +12,8 @@ import {
 // The Monitor: its window on desktop, its sheet on phones and the ways in
 // (docs/plans/2026-12-22-host-monitor-view-design.md), its line on top, its tabs and its
 // Overview (docs/plans/2026-12-24-host-monitor-tabs-design.md), and the detail of a run and
-// of a card with its address (docs/plans/2026-12-24-host-monitor-details-design.md). The
+// of a card with its address (docs/plans/2026-12-24-host-monitor-details-design.md), and
+// what the Monitor itself reads (docs/plans/2026-12-24-host-monitor-reads-design.md). The
 // server's answers are given here, so no card and no monitor on the instance under test
 // takes part. The view itself has unit tests (web/host-monitor-view.test.js).
 
@@ -520,6 +521,97 @@ const exampleEnergy = (edges: number[], cards: number[], drawn: (fromS: number, 
 };
 const steadily = (fromS: number, toS: number): Drawn => ({ watts: 400, coveredS: toS - fromS });
 
+// What pauses the reads, in the summary and in what the Monitor reads.
+type Paused = {
+  switchSinceMs: number | null;
+  fileSinceMs: number | null;
+  // When the last pause of that cause ended; null: none is known.
+  fileEndedMs: number | null;
+  switchEndedMs: number | null;
+  file: "none" | "absent" | "present" | "unknown";
+  stillOpen: string[];
+  cardsStopped: boolean;
+};
+const notPaused = (): Paused => ({
+  switchSinceMs: null, fileSinceMs: null, fileEndedMs: null, switchEndedMs: null, file: "absent", stillOpen: [], cardsStopped: false,
+});
+// Each kind with whom it asks, its pace and its limit, and which pause ends it: any, that of the
+// host alone, or none.
+type ReadKind = [string, "driver" | "engine" | "files" | "deckterm", number | null, number | null, "any" | "host" | "none"];
+const READ_KINDS: ReadKind[] = [
+  ["cards", "driver", 5000, null, "any"],
+  ["card-list", "driver", 15_000, 5000, "any"],
+  ["processes", "files", null, 5000, "any"],
+  ["engines", "engine", 15_000, 2000, "any"],
+  ["records", "files", 60_000, 2000, "any"],
+  ["server", "files", 5000, null, "host"],
+  ["flows", "files", 5000, null, "host"],
+  ["volumes", "files", 60_000, 2000, "host"],
+  ["groups", "files", 15_000, 2000, "host"],
+  ["health", "files", 30_000, 2000, "host"],
+  ["pause-file", "files", 5000, 2000, "none"],
+];
+// What the rest of DeckTerm reads, which an older server does not count.
+const OTHER_READ_KINDS: ReadKind[] = [
+  ["toolbar", "deckterm", null, null, "host"],
+  ["process-list", "deckterm", null, null, "host"],
+  ["self-check", "deckterm", 60_000, 2000, "none"],
+  ["own-tmux", "deckterm", null, 5000, "none"],
+  ["operators", "deckterm", null, 2000, "host"],
+  ["list-git", "deckterm", null, 3000, "host"],
+];
+const readKinds = (countsOthers: boolean) => (countsOthers ? [...READ_KINDS, ...OTHER_READ_KINDS] : READ_KINDS);
+const readCounts = (kind: string, times: number) => ({
+  times,
+  failures: 0,
+  totalMs: kind === "cards" ? null : 63_000,
+  longestMs: kind === "cards" ? null : 240,
+  files: kind === "processes" ? 11 : null,
+});
+// Counted for a hundred minutes, with a pause of this page before the one that goes on.
+const exampleReads = (paused: Paused, countsOthers: boolean) => {
+  const atMs = Date.now();
+  const by = [...(paused.switchSinceMs === null ? [] : ["switch"]), ...(paused.file === "present" || paused.file === "unknown" ? ["file"] : [])];
+  const pausedBy = { any: by, host: by.filter((cause) => cause === "file"), none: [] as string[] };
+  return {
+    atMs,
+    sinceMs: atMs - 6_000_000,
+    example: false,
+    quietState: by.length > 0 ? "on" : "off",
+    paused,
+    ...(countsOthers ? { operatorAlerts: true } : {}),
+    reads: readKinds(countsOthers).map(([kind, of, everyMs, limitMs, ends]) => ({
+      kind, of, everyMs, limitMs, state: pausedBy[ends].length > 0 ? "paused" : "reading", pausedBy: pausedBy[ends],
+      failingSinceMs: null, partly: false, lastAtMs: atMs - 3000, open: 0, ...readCounts(kind, 1200),
+    })),
+    cardReader: { pid: 4711, startedAtMs: atMs - 6_000_000, intervalMs: 5000, starts: 1 },
+    pauses: [
+      ...by.map((cause) => {
+        const sinceMs = (cause === "file" ? paused.fileSinceMs : paused.switchSinceMs) ?? atMs;
+        return { by: cause, askedMs: sinceMs, stoppedMs: sinceMs, endedMs: null, endUnseen: false };
+      }),
+      { by: "switch", askedMs: atMs - 3_000_000, stoppedMs: atMs - 2_999_000, endedMs: atMs - 2_400_000, endUnseen: false },
+    ],
+  };
+};
+// The whole minutes between two moments, all of them counted.
+const exampleReadsWindow = (fromS: number, toS: number, countsOthers: boolean) => {
+  const [first, last] = [Math.ceil(fromS / 60) * 60, Math.floor(toS / 60) * 60];
+  return {
+    fromS: first,
+    toS: last,
+    stepS: 60,
+    sampledS: last - first,
+    reads: readKinds(countsOthers).map(([kind, of]) => ({ kind, of, ...readCounts(kind, (last - first) / 5) })),
+    readerStarts: 0,
+    pauses: [],
+    pausesToS: Math.min(toS, Math.floor(Date.now() / 1000)),
+    pausesCut: false,
+  };
+};
+const READS_TITLE = "What the Monitor reads";
+const READS_SECTIONS = ["The card reader", "Asks the cards' driver", "Asks the engines", "Reads files of the server", "Other parts of DeckTerm", "Pauses", "Not counted here"];
+
 const surface = (page: Page) => page.locator("#monitor-panel");
 const surfaceWindow = (page: Page) =>
   page.locator('.surface-window[data-window-id="monitor"]');
@@ -570,6 +662,27 @@ const lined = (charts: Locator) =>
       return found > 20;
     }).length,
   );
+// How far the server's line reaches in the chart of a panel, as a share of its width from the left.
+const reachOf = (chart: Locator) =>
+  chart.evaluate((el) => {
+    const canvas = el.querySelector("canvas")!;
+    const [whole, over] = [canvas.getBoundingClientRect(), el.querySelector(".u-over")!.getBoundingClientRect()];
+    const own = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    own.fillStyle = getComputedStyle(el.querySelector(".host-monitor-legend .host-monitor-mark")!).color;
+    own.fillRect(0, 0, 1, 1);
+    const wanted = own.getImageData(0, 0, 1, 1).data;
+    // Only where the lines are, without the axes and their labels.
+    const ratio = canvas.width / whole.width;
+    const [left, top] = [Math.ceil((over.left - whole.left) * ratio), Math.ceil((over.top - whole.top) * ratio)];
+    const [width, height] = [Math.floor(over.width * ratio), Math.floor(over.height * ratio)];
+    const { data } = canvas.getContext("2d")!.getImageData(left, top, width, height);
+    let last = 0;
+    for (let at = 0; at < data.length; at += 4) {
+      const isLine = data[at + 3] >= 100 && [0, 1, 2].every((part) => Math.abs(data[at + part] - wanted[part]) <= 16);
+      if (isLine) last = Math.max(last, ((at / 4) % width) + 1);
+    }
+    return last / width;
+  });
 const addressOf = (page: Page) => Object.fromEntries(new URL(page.url()).searchParams);
 // Open and with the keyboard on its heading; the line on top and the tabs stay, the controls
 // go. under: the tab it was opened from. address: all parameters of the page.
@@ -583,10 +696,10 @@ const expectDetail = async (page: Page, under: Tab, title: string, address: Reco
   await expect(surface(page).locator(".host-monitor-controls")).toBeHidden();
   await expect.poll(() => addressOf(page)).toEqual(address);
 };
-// The line on top: who has the cards ("cards"), what needs a look ("look") and how many
-// things more ("more").
+// The line on top: what the Monitor reads ("reads"), who has the cards ("cards"), what needs a
+// look ("look") and how many things more ("more").
 const nowLine = (page: Page) => surface(page).getByRole("group", { name: "Now", exact: true });
-const linePart = (page: Page, part: "cards" | "look" | "more") => nowLine(page).locator(`.host-monitor-line-${part}`);
+const linePart = (page: Page, part: "reads" | "cards" | "look" | "more") => nowLine(page).locator(`.host-monitor-line-${part}`);
 // What the cards' tiles stand in, which takes the focus from what leads to them.
 const tileGroup = (page: Page) => surface(page).getByRole("group", { name: "Cards", exact: true });
 // Low enough for the cards' tab to be longer than the window.
@@ -606,6 +719,8 @@ test.describe("the Monitor", () => {
   let health: ReturnType<typeof exampleHealth> | null | undefined;
   // The history keys the server has nothing for.
   let silent: RegExp | null = null;
+  // For so many seconds before now the history has nothing at all.
+  let unreadS = 0;
   // What the cards drew between two edges; null: the energy cannot be read.
   let drawn: ((fromS: number, toS: number) => Drawn) | null = steadily;
   // The card whose power nobody read.
@@ -620,8 +735,8 @@ test.describe("the Monitor", () => {
   let tellsRefs = true;
   // The references that were asked for one by one.
   let askedRun: string[] = [];
-  // What needs a look now; undefined: a server that does not send the field.
-  let watch: { atMs: number; concerns: ReturnType<typeof exampleConcern>[] } | undefined;
+  // What needs a look now; null: it is not known; undefined: a server that does not send the field.
+  let watch: { atMs: number; concerns: ReturnType<typeof exampleConcern>[] } | null | undefined;
   // The answer about what happened; null: a server without the route.
   let events: ((rangeS: number) => ReturnType<typeof exampleEvents>) | null = null;
   let askedEvents: number[] = [];
@@ -630,6 +745,13 @@ test.describe("the Monitor", () => {
   // Whether the server answers the history between two moments. One from before ignores them.
   let tellsSpans = false;
   let askedSpans: { keys: string[]; fromS: number; toS: number }[] = [];
+  // Whether the server tells what it reads and what pauses that. One from before does not.
+  let tellsReads = false;
+  // Whether it counts the reads of the other parts of DeckTerm too. One from before does not.
+  let countsOthers = true;
+  let paused = notPaused();
+  let askedReads = 0;
+  let askedWindows: { fromS: number; toS: number }[] = [];
   let quiet: { body: unknown; header: string | undefined }[] = [];
 
   test.beforeEach(async ({ page }) => {
@@ -640,6 +762,7 @@ test.describe("the Monitor", () => {
     groups = undefined;
     health = undefined;
     silent = null;
+    unreadS = 0;
     drawn = steadily;
     unread = null;
     askedEnergy = [];
@@ -655,6 +778,11 @@ test.describe("the Monitor", () => {
     asked = [];
     tellsSpans = false;
     askedSpans = [];
+    tellsReads = false;
+    countsOthers = true;
+    paused = notPaused();
+    askedReads = 0;
+    askedWindows = [];
     quiet = [];
     await page.route(
       (url) => url.pathname === "/api/host/summary",
@@ -662,7 +790,7 @@ test.describe("the Monitor", () => {
         summaries += 1;
         const own = { ...summary(), ...cards };
         const host = { ...own.host, ...disks?.flows };
-        const answer = { ...own, host, holders, engines, volumes: disks?.volumes, groups, health, watch };
+        const answer = { ...own, host, holders, engines, volumes: disks?.volumes, groups, health, watch, ...(tellsReads ? { paused } : {}) };
         return route.fulfill({ json: offered ? answer : { enabled: false } });
       },
     );
@@ -679,9 +807,11 @@ test.describe("the Monitor", () => {
         const rangeS = Number(query.get("rangeS"));
         asked.push({ keys, rangeS });
         const answer = history(keys, rangeS);
-        const series = answer.series.map((line) =>
-          silent?.test(line.key) ? { ...line, avg: line.avg.map(() => null) } : line,
-        );
+        const readUntilS = Date.now() / 1000 - unreadS;
+        const series = answer.series.map((line) => ({
+          ...line,
+          avg: line.avg.map((value, i) => (silent?.test(line.key) || answer.t[i] > readUntilS ? null : value)),
+        }));
         return route.fulfill({ json: { ...answer, series } });
       },
     );
@@ -715,6 +845,19 @@ test.describe("the Monitor", () => {
         return runs && tellsRefs
           ? route.fulfill({ json: exampleRun(withRefs(runs(KEPT_S)), ref) })
           : route.fulfill({ status: 404, json: { error: "Not found" } });
+      },
+    );
+    await page.route(
+      (url) => url.pathname === "/api/host/reads",
+      (route) => {
+        const query = new URL(route.request().url()).searchParams;
+        if (query.has("fromS")) {
+          const [fromS, toS] = [Number(query.get("fromS")), Number(query.get("toS"))];
+          askedWindows.push({ fromS, toS });
+          return route.fulfill({ json: exampleReadsWindow(fromS, toS, countsOthers) });
+        }
+        askedReads += 1;
+        return route.fulfill({ json: exampleReads(paused, countsOthers) });
       },
     );
     await page.route(
@@ -799,11 +942,38 @@ test.describe("the Monitor", () => {
       ...exampleConcern(), id: `full ${i}`, kind: "volume-full", subject: { volume: `/data/${i}` }, figure: 92,
     }));
 
-  // The switch is on and the reader has ended: no card reports a figure.
+  // The switch is on and the reader has ended: the server keeps the cards' figures as they were
+  // read last, with the time of that reading, and says nothing of who holds them.
   const pause = () => {
-    const none = null as unknown as number;
-    const gpus = summary().gpus.map((gpu) => ({ ...gpu, utilPercent: none, memoryUsedBytes: none, powerW: none, tempC: none }));
-    cards = { quiet: true, quietState: "on", quietSinceMs: Date.now(), gpus };
+    cards = { quiet: true, quietState: "on", quietSinceMs: Date.now(), atMs: Date.now() };
+    if (holders !== undefined) holders = null;
+    if (engines !== undefined) engines = null;
+  };
+  // The same pause (pause() or hold() first) from a server that was started in it: no card was
+  // ever read.
+  const startedInPause = () => {
+    const none = null as never;
+    const own = summary();
+    cards = {
+      ...cards,
+      atMs: none,
+      gpus: own.gpus.map((gpu) => ({ ...gpu, utilPercent: none, memoryUsedBytes: none, powerW: none, tempC: none, tempLimitC: none })),
+      totals: { ...own.totals, utilPercent: none, busyCount: none, memoryUsedBytes: none, memoryTotalBytes: none, powerW: none, powerLimitW: none, hottestC: none, hottestIndex: none },
+    };
+  };
+  // The pause file is there, or (causes) could not be looked at: the server knows nothing of
+  // itself either. open: what needed a look when that began.
+  const hold = (causes: Partial<Paused> = {}, open: ReturnType<typeof exampleConcern>[] = []) => {
+    pause();
+    const none = null as never;
+    cards = { ...cards, host: { cpuPercent: none, memoryUsedBytes: none, memoryTotalBytes: none, load1: none } };
+    disks = { volumes: none, flows: { diskReadBytesPerS: none, diskWrittenBytesPerS: none, netReceivedBytesPerS: none, netSentBytesPerS: none } };
+    holders = null;
+    engines = null;
+    groups = null;
+    health = null;
+    watch = open.length > 0 ? { atMs: Date.now(), concerns: open } : null;
+    paused = { ...notPaused(), file: "present", fileSinceMs: Date.now(), cardsStopped: true, ...causes };
   };
 
   // Every part that a tab can have is there.
@@ -2967,6 +3137,148 @@ test.describe("the Monitor", () => {
       await expect(said).toHaveText("No process is listed on the cards");
     });
 
+    test("Cards while reading is paused: no figure stands as if it were of now, by the switch and by the host", async ({ page }) => {
+      everything();
+      tellsReads = true;
+      await open(page);
+      await openMonitor(page);
+      await showTab(page, "Cards");
+      const busy = tabPanel(page, "Cards").locator(".host-monitor-tile-busy");
+      const notes = tabPanel(page, "Cards").locator(".host-monitor-tile-note");
+      const headers = tabPanel(page, "Cards").locator(".host-monitor-panel-value");
+      const onOverview = overview(page, "cards").locator(".host-monitor-overview-busy .host-monitor-overview-value");
+      const NONE = Array(4).fill("n/a");
+      const LAST = Array(4).fill(/^Last reading \d\d:\d\d:\d\d$/);
+      await expect(busy).toHaveText(["100%", "0%", "0%", "0%"]);
+
+      pause();
+      paused = { ...notPaused(), switchSinceMs: Date.now(), cardsStopped: true };
+      await expect(busy).toHaveText(NONE);
+      await expect(notes).toHaveText(LAST);
+      await expect(headers).toHaveText(NONE);
+      await expect(onOverview).toHaveText(NONE);
+
+      hold();
+      await expect(headers).toHaveText(Array(4).fill("Paused by the host"));
+      await expect(panel(page, "gpus.util")).toHaveAccessibleName("GPU busy, not read while the host pauses");
+      await expect(busy).toHaveText(NONE);
+      await expect(notes).toHaveText(LAST);
+      await expect(onOverview).toHaveText(NONE);
+
+      // The service is started anew in the pause: the page still knows when it saw the last one.
+      hold({ file: "unknown", fileSinceMs: null });
+      startedInPause();
+      await expect(headers).toHaveText(Array(4).fill("Not read yet"));
+      await expect(busy).toHaveText(NONE);
+      await expect(notes).toHaveText(LAST);
+
+      cards = {};
+      paused = { ...notPaused(), fileEndedMs: Date.now() };
+      everything();
+      await expect(busy).toHaveText(["100%", "0%", "0%", "0%"]);
+    });
+
+    test("Overview while the host pauses: what was open is told as past, and with nothing open nothing is called good", async ({ page }) => {
+      const full = { ...exampleConcern(), id: "volume", kind: "volume-full", subject: { volume: "/data" }, figure: 92 };
+      everything();
+      tellsReads = true;
+      events = (rangeS) => ({ ...exampleEvents(rangeS), concerns: [full] });
+      hold({}, [full]);
+      await open(page);
+      await openMonitor(page);
+      await expectTab(page, "Overview");
+      const look = overview(page, "look");
+      const concerns = look.locator(".host-monitor-overview-concern");
+      const server = overview(page, "server").locator(".host-monitor-overview-server-line");
+      const SENTENCE = "/data was up to 92 % full · not read while the host pauses";
+      await expect(concerns).toHaveCount(1);
+      await expect(concerns).toContainText(SENTENCE);
+      await expect(concerns).toHaveAccessibleName(`${SENTENCE}. Opens Server.`);
+      await expect(server).toContainText("1 thing on the server needed a look when the host paused");
+      await expect(linePart(page, "look")).toContainText(SENTENCE);
+      await expect(overview(page, "running")).toContainText("Runs are not known now");
+
+      await showTab(page, "Events");
+      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("1 thing needed a look when the host paused");
+      await expect(surface(page).locator(".host-monitor-look-item")).toHaveText([SENTENCE]);
+      const row = surface(page).locator(".host-monitor-event").filter({ hasText: "/data" });
+      await expect(row.locator('[data-part="what"]')).toContainText(SENTENCE);
+      await expect(row.locator('[data-part="held"]')).toHaveText("not read now");
+
+      await showTab(page, "Overview");
+      for (const [causes, during] of [
+        [{}, "while the host pauses"],
+        [{ file: "unknown" }, "until the pause file can be checked"],
+      ] as const) {
+        hold(causes);
+        await expect(look).toContainText(`Not read ${during}`);
+        await expect(concerns).toHaveCount(0);
+        await expect(server).toContainText(`The server is not read ${during}`);
+        await expect(tabPanel(page, "Overview")).not.toContainText(/Nothing needs a look|healthy/);
+        await expect(linePart(page, "look")).toBeHidden();
+      }
+    });
+
+    test("Server while the host pauses: words in place of its figures, a gap in its charts, and a line for the parts that are gone", async ({ page }) => {
+      everything();
+      tellsReads = true;
+      // Half of the quarter of an hour that is shown.
+      unreadS = 450;
+      await open(page);
+      await openMonitor(page);
+      await showTab(page, "Server");
+      const row = tabPanel(page, "Server").locator(".host-monitor-server-value");
+      const values = tabPanel(page, "Server").locator('.host-monitor-panel:not([data-series="gpus.energy"]) .host-monitor-panel-value');
+      const unread = tabPanel(page, "Server").locator(".host-monitor-unread");
+      const expectAll = async () => {
+        await expect(row).toHaveText(["4%", "20 / 128 GiB", "1.50"]);
+        await expect(panel(page, "host.health")).toBeVisible();
+        await expect(panel(page, "host.groups")).toBeVisible();
+        await expect(unread).toHaveCount(0);
+      };
+      await expectAll();
+
+      for (const [file, text, during] of [
+        ["present", "Paused by the host", "while the host pauses"],
+        ["unknown", "Paused", "until the pause file can be checked"],
+      ] as const) {
+        hold({ file });
+        await expect(row).toHaveText([text, text, text]);
+        await expect(panel(page, "host.health")).toHaveCount(0);
+        await expect(panel(page, "host.groups")).toHaveCount(0);
+        // The charts of the server, of its filesystems, its disks and its network stay.
+        await expect(values).toHaveText(Array(6).fill(text));
+        const why = `Server CPU, not read ${during}`;
+        await expect(panel(page, "host.cpu")).toHaveAccessibleName(why);
+        await expect(row.first()).toHaveAttribute("title", why);
+        await expect(unread).toHaveText(
+          `Temperatures, software arrays, memory errors and pressure, and who uses the server, are not read ${during}. They and their charts come back after it.`,
+        );
+      }
+
+      // The line ends where the reading did. Without the pointer nothing is told as of now, and
+      // under it what was read then.
+      const chart = panel(page, "host.cpu");
+      const told = chart.locator(".host-monitor-legend-value");
+      await expect(told).toHaveText("n/a");
+      await expect.poll(() => reachOf(chart)).toBeGreaterThan(0.35);
+      expect(await reachOf(chart)).toBeLessThan(0.6);
+      const over = chart.locator(".u-over");
+      const { width, height } = (await over.boundingBox())!;
+      await over.hover({ position: { x: width * 0.2, y: height / 2 } });
+      await expect(told).toHaveText(/^\d+%$/);
+      await over.hover({ position: { x: width * 0.8, y: height / 2 } });
+      await expect(told).toHaveText("n/a");
+      await page.mouse.move(0, 0);
+      // What this server reads at all is asked for once.
+      expect(askedReads).toBe(1);
+
+      cards = {};
+      paused = { ...notPaused(), fileEndedMs: Date.now() };
+      everything();
+      await expectAll();
+    });
+
     test("Cards, Overview and Cards again: the history of a long range is asked for once", async ({ page }) => {
       events = exampleEvents;
       await open(page);
@@ -3687,6 +3999,245 @@ test.describe("the Monitor", () => {
         await expect(tabPanel(page, "Cards").locator(".host-monitor-panel canvas")).toHaveCount(4);
       });
 
+      test.describe("what the Monitor reads", () => {
+        const COLUMNS = ["What", "How often", "State", "Last", "Times", "Failed", "Time taken"];
+        const tableOf = (page: Page, name: string) => detail(page).getByRole("table", { name, exact: true });
+        const cell = (page: Page, table: string, row: number, part: string) =>
+          tableOf(page, table).locator(".host-monitor-detail-row").nth(row).locator(`[data-part="${part}"]`);
+
+        test("from the line on top by the mouse and by the keyboard: its lines, its tables, and Back to the button", async ({ page }) => {
+          lasting();
+          tellsReads = true;
+          await open(page);
+          await openMonitor(page);
+          await showTab(page, "Cards");
+          const way = nowLine(page).getByRole("button", { name: "What is read", exact: true });
+          for (const press of [() => way.click(), () => way.press("Enter")]) {
+            await press();
+            await expectDetail(page, "Cards", READS_TITLE, { monitor: "reads", from: "cards" });
+            await detailBack(page).click();
+            await expectTab(page, "Cards");
+            await expect(way).toBeFocused();
+          }
+
+          await way.click();
+          await expect(detail(page).locator(".host-monitor-detail-line")).toHaveText([
+            "Reading. Nothing is paused.",
+            /^Counted since the Monitor started, \d+ \w+ \d\d:\d\d\. Open pages do not change the Monitor's own counts; those of the other parts of DeckTerm follow the pages that are open\.$/,
+          ]);
+          await expect(sections(page)).toHaveText(READS_SECTIONS);
+          await expect(detail(page).locator('[data-fact="process"] .host-monitor-detail-text')).toHaveText("4711");
+          for (const [name, count] of [["Asks the cards' driver", 2], ["Asks the engines", 1], ["Reads files of the server", 8], ["Other parts of DeckTerm", 6]] as const) {
+            await expect(tableOf(page, name).getByRole("columnheader")).toHaveText(COLUMNS);
+            await expect(tableOf(page, name).locator(".host-monitor-detail-row")).toHaveCount(count);
+          }
+          await expect(cell(page, "Asks the cards' driver", 0, "often")).toHaveText("every 5 s, by one program that keeps running · no limit");
+          await expect(cell(page, "Asks the cards' driver", 0, "took")).toHaveText("not known");
+          await expect(cell(page, "Reads files of the server", 2, "what")).toHaveText("Processor time, memory and load");
+          await expect(cell(page, "Reads files of the server", 2, "state")).toHaveText("Reading");
+          await expect(cell(page, "Reads files of the server", 2, "times")).toHaveText("1,200 · 12 a minute");
+          await expect(cell(page, "Reads files of the server", 2, "took")).toHaveText("63 s, the longest 0.24 s");
+          await expect(section(page, "Pauses")).toContainText(/On this page: .* to .*\d\d:\d\d:\d\d/);
+          await expect(section(page, "Not counted here")).toContainText("Not counted, and stopped by no pause: what a person starts by a click");
+
+          // Every cell under its header, and beside the one before it.
+          const [heads, first] = await tableOf(page, "Reads files of the server").evaluate((el) =>
+            [".host-monitor-detail-column", ".host-monitor-detail-row:first-child > *"].map((selector) =>
+              [...el.querySelectorAll(selector)].map((each) => each.getBoundingClientRect()).map(({ left, right }) => ({ left, right })),
+            ),
+          );
+          expect([heads.length, first.length]).toEqual([COLUMNS.length, COLUMNS.length]);
+          for (const [place, { left }] of first.entries()) {
+            expect(Math.abs(left - heads[place].left)).toBeLessThan(1);
+            if (place > 0) expect(left).toBeGreaterThan(first[place - 1].right);
+          }
+        });
+
+        test("the other parts of DeckTerm have a table of their own, with the line about the alerts, and the switch stops none of them", async ({ page }) => {
+          const OTHERS = "Other parts of DeckTerm";
+          lasting();
+          tellsReads = true;
+          pause();
+          paused = { ...notPaused(), switchSinceMs: Date.now(), cardsStopped: true };
+          await open(page, "?monitor=reads&from=server");
+          await expectDetail(page, "Server", READS_TITLE, { monitor: "reads", from: "server" });
+          await expect(section(page, OTHERS).locator(".host-monitor-detail-note")).toHaveText([
+            "Read by DeckTerm outside the Monitor. The switch on this page stops none of these. A pause by the host holds back the toolbar's figures, the list of all processes for the lists of a page, the look for operator sessions, and git for the list of terminals.",
+            "Alerts for operator sessions are on: a timer of 20 seconds makes DeckTerm look for operator sessions, also while no page is open, unless a look is under way or a fresh one can answer; a look that finds one reads the list of all processes.",
+          ]);
+          await expect(tableOf(page, OTHERS).locator('.host-monitor-detail-row [data-part="what"]')).toHaveText([
+            "Processor, memory and disk figures for the toolbar",
+            "The list of all processes, by which DeckTerm tells which agent runs in a terminal",
+            /^DeckTerm's check of itself: /,
+            "Questions to DeckTerm's own terminal server, a short program each",
+            "The look for operator sessions",
+            "git for the folders in the list of terminals",
+          ]);
+          await expect(cell(page, OTHERS, 0, "often")).toHaveText("every 10 s for each page that is in view · no limit");
+          await expect(cell(page, OTHERS, 2, "often")).toHaveText("every 60 s; a request for its health starts one more only when none is under way and none of the last 5 s can answer · at most 2 s per check");
+          await expect(cell(page, "Asks the cards' driver", 0, "state")).toHaveText("Paused on this page");
+          await expect(tableOf(page, OTHERS).locator('.host-monitor-detail-row [data-part="state"]')).toHaveText(Array(6).fill("Reading"));
+          // The line above the rows and the one below them.
+          const [above, table, below] = await Promise.all(
+            [section(page, OTHERS).locator(".host-monitor-detail-note").first(), tableOf(page, OTHERS), section(page, OTHERS).locator(".host-monitor-detail-note").last()].map(
+              (el) => el.evaluate((each) => each.getBoundingClientRect().top),
+            ),
+          );
+          expect([above < table, table < below]).toEqual([true, true]);
+        });
+
+        test("an older server, which does not count the other parts of DeckTerm: three tables, and what is read beside them in words", async ({ page }) => {
+          lasting();
+          tellsReads = true;
+          countsOthers = false;
+          await open(page, "?monitor=reads&from=server");
+          await expectDetail(page, "Server", READS_TITLE, { monitor: "reads", from: "server" });
+          await expect(sections(page)).toHaveText(READS_SECTIONS.filter((name) => name !== "Other parts of DeckTerm"));
+          await expect(detail(page).getByRole("table")).toHaveCount(3);
+          await expect(detail(page).locator(".host-monitor-detail-line").last()).toHaveText(/ Open pages do not change these counts\.$/);
+          await expect(section(page, "Not counted here").locator(".host-monitor-detail-note")).toHaveCount(5);
+          await expect(section(page, "Not counted here")).toContainText("Other parts of DeckTerm read the server too");
+        });
+
+        test("a run's detail with an older server: the Monitor's sentence and facts alone", async ({ page }) => {
+          lasting();
+          tellsReads = true;
+          countsOthers = false;
+          const ref = refFor("c:first");
+          await open(page, `?monitor=run&run=${ref}&from=measuring`);
+          const meanwhile = section(page, "What the Monitor read meanwhile");
+          await expect(meanwhile.locator(".host-monitor-detail-note")).toHaveText([/^Between .*, the Monitor read: .* None failed\. It was not paused\.$/]);
+          await expect(meanwhile.locator(".host-monitor-detail-fact")).toHaveCount(12);
+        });
+
+        test("a reload on its address opens it again, and Escape leads to the tab under it", async ({ page }) => {
+          lasting();
+          tellsReads = true;
+          const address = { example: "1", monitor: "reads", from: "server" };
+          await open(page, "?example=1&monitor=reads&from=server");
+          await expectDetail(page, "Server", READS_TITLE, address);
+          await expect(detail(page).getByRole("table")).toHaveCount(4);
+          // Not with every summary, of which there are two a second here.
+          expect(askedReads).toBe(1);
+          await summariesLater(3);
+          expect(askedReads).toBe(1);
+
+          await reload(page);
+          await expectDetail(page, "Server", READS_TITLE, address);
+          await expect(detail(page).getByRole("table")).toHaveCount(4);
+          expect(askedReads).toBe(2);
+          await page.keyboard.press("Escape");
+          await expectTab(page, "Server");
+          await expect(tab(page, "Server")).toBeFocused();
+          await expect.poll(() => addressOf(page)).toEqual({ example: "1", monitor: "server" });
+        });
+
+        test("a server that does not tell it: no button, its address says so, and nothing is asked for", async ({ page }) => {
+          lasting();
+          await open(page, "?monitor=reads&from=cards");
+          await expectDetail(page, "Cards", READS_TITLE, { monitor: "reads", from: "cards" });
+          await expect(detail(page).locator(".host-monitor-detail-message")).toHaveText("This server does not tell what the Monitor reads.");
+          await expect(linePart(page, "reads")).toBeHidden();
+          await summariesLater(3);
+          expect([askedReads, askedWindows]).toEqual([0, []]);
+        });
+
+        test("a run's detail says what was read meanwhile, and leads to what is read now and back", async ({ page }) => {
+          lasting();
+          tellsReads = true;
+          const ref = refFor("c:first");
+          await open(page, `?monitor=run&run=${ref}&from=measuring`);
+          await expectDetail(page, "Measuring", RUN_TITLE, { monitor: "run", run: ref, from: "measuring" });
+          await expect(sections(page)).toHaveText([
+            "Result", "Valid or not, and why", "What was varied", "Against the reference", "Its cards", "Over its time", "What the Monitor read meanwhile",
+          ]);
+          const meanwhile = section(page, "What the Monitor read meanwhile");
+          const sentence = meanwhile.locator(".host-monitor-detail-note");
+          await expect(sentence).toHaveText([/^Between .*, the [34] whole minutes of this run, the Monitor read: the cards \d+ times, .* None failed\. Other parts of DeckTerm meanwhile: the toolbar's figures \d+ times, .* None of these failed\. The Monitor was not paused\.$/]);
+          await expect(meanwhile.locator(".host-monitor-detail-fact")).toHaveCount(18);
+          // It ended: asked for once, for its own time.
+          await summariesLater(3);
+          expect(askedWindows.map(({ fromS, toS }) => toS - fromS)).toEqual([270]);
+
+          const way = meanwhile.getByRole("button", { name: "What the Monitor reads now", exact: true });
+          for (const press of [() => way.click(), () => way.press("Enter")]) {
+            await press();
+            await expectDetail(page, "Measuring", READS_TITLE, { monitor: "reads", from: "measuring" });
+            await detailBack(page).click();
+            await expect(detailTitle(page)).toHaveText(RUN_TITLE);
+            await expect(way).toBeFocused();
+          }
+        });
+
+        test("from the question of the switch, which stays open meanwhile", async ({ page }) => {
+          lasting();
+          tellsReads = true;
+          await open(page);
+          await openMonitor(page);
+          await nowLine(page).getByRole("button", { name: "Pause GPU sampling", exact: true }).click();
+          const question = surface(page).getByRole("group", { name: "Pause GPU sampling?", exact: true });
+          const way = question.getByRole("button", { name: "What is read", exact: true });
+          await way.click();
+          await expectDetail(page, "Overview", READS_TITLE, { monitor: "reads", from: "overview" });
+          await expect(question).toBeVisible();
+          await detailBack(page).click();
+          await expectTab(page, "Overview");
+          await expect(way).toBeFocused();
+          expect(quiet).toEqual([]);
+        });
+
+        test("a pause by the host: the line says so without a button to resume, which comes back when the pause is over", async ({ page }) => {
+          lasting();
+          tellsReads = true;
+          hold();
+          await open(page);
+          await openMonitor(page);
+          const state = nowLine(page).locator(".host-monitor-state-text");
+          await expect(state).toHaveText(/^Paused by the host since (\d+ \w+ )?\d\d:\d\d$/);
+          const theSwitch = nowLine(page).getByRole("button", { name: /GPU sampling$/ });
+          await expect(theSwitch).toHaveCount(0);
+          await linePart(page, "reads").click();
+          await expectDetail(page, "Overview", READS_TITLE, { monitor: "reads", from: "overview" });
+          // What is held back beside the cards, and what still runs, stand behind the first line.
+          await expect(detail(page).locator(".host-monitor-detail-line")).toHaveText([
+            /^Paused by the host since .*\d\d:\d\d:\d\d: nothing reads the cards\.$/,
+            "Not read either while the host pauses: processor time, memory and load; what goes to the disks and over the network; how full the filesystems are; who uses the server; temperatures, software arrays, memory errors and pressure. And, of the other parts of DeckTerm: the toolbar's figures, the list of all processes for the lists of a page, the look for operator sessions, and git for the list of terminals.",
+            "Still read by the Monitor: only whether the pause file is there. Still read by the other parts of DeckTerm: the list of all processes when an agent says that it is done and when a session is taken up again, DeckTerm's check of itself, and questions to its own terminal server.",
+            /^Counted since the Monitor started, /,
+          ]);
+          const BY_HOST = "Paused by the host";
+          const statesOf = (name: string) => tableOf(page, name).locator('.host-monitor-detail-row [data-part="state"]');
+          await expect(statesOf("Asks the cards' driver")).toHaveText([BY_HOST, BY_HOST]);
+          await expect(statesOf("Asks the engines")).toHaveText([BY_HOST]);
+          // The groups and the server's own files too; only the look for the pause file goes on.
+          await expect(statesOf("Reads files of the server")).toHaveText([...Array(7).fill(BY_HOST), "Reading"]);
+          await expect(statesOf("Other parts of DeckTerm")).toHaveText([
+            BY_HOST,
+            "Paused by the host for the lists of a page; still read when an agent says that it is done and when a session is taken up again",
+            "Reading",
+            "Reading",
+            BY_HOST,
+            BY_HOST,
+          ]);
+          await expect(section(page, "Other parts of DeckTerm").locator(".host-monitor-detail-note")).toHaveText([
+            "Read by DeckTerm outside the Monitor. Some of these are held back now; the state of each says so.",
+            "Alerts for operator sessions are on, but nobody looks for operator sessions while the host pauses. One that begins to wait for an answer meanwhile is announced after the pause.",
+          ]);
+
+          paused = { ...paused, file: "unknown" };
+          await expect(state).toHaveText("Paused: the pause file could not be checked");
+          await expect(theSwitch).toHaveCount(0);
+          // After a start of the server, before anybody has looked.
+          paused = { ...paused, fileSinceMs: null };
+          await expect(state).toHaveText("Looking for the pause file");
+          await expect(theSwitch).toHaveCount(0);
+          paused = notPaused();
+          cards = {};
+          await expect(theSwitch).toHaveText("Pause GPU sampling");
+          expect(quiet).toEqual([]);
+        });
+      });
+
       test("a server that sends no reference: a run leads where it led before, and only a card has a detail", async ({ page }) => {
         tellsRefs = false;
         lasting();
@@ -4241,6 +4792,81 @@ test.describe("the Monitor", () => {
       await detailBack(page).tap();
       await expectTab(page, "Overview");
       await expect(surface(page).locator(".host-monitor-detail canvas")).toHaveCount(0);
+    });
+
+    test("what the Monitor reads keeps inside a sheet of 320 pixels, with every text under the name of its column", async ({ page }) => {
+      lasting();
+      tellsReads = true;
+      // The longest words of a state.
+      hold({ switchSinceMs: Date.now() }, [exampleConcern()]);
+      await resizeWindow(page, 320, 844);
+      await open(page);
+      await openMonitor(page);
+      await expectTab(page, "Overview");
+      const edgesOf = (els: Locator) =>
+        els.evaluateAll((all) => all.map((el) => el.getBoundingClientRect()).filter(({ width }) => width > 0).map(({ left, right }) => ({ left, right })));
+      const expectInside = (edges: { left: number; right: number }[]) => {
+        expect(Math.min(...edges.map(({ left }) => left))).toBeGreaterThanOrEqual(0);
+        expect(Math.max(...edges.map(({ right }) => right))).toBeLessThanOrEqual(320);
+      };
+      const way = linePart(page, "reads");
+      await expect(way).toBeVisible();
+      expect((await way.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      expectInside(await edgesOf(nowLine(page).locator(":scope > *")));
+
+      await way.tap();
+      await expectDetail(page, "Overview", READS_TITLE, { monitor: "reads", from: "overview" });
+      await expect(detail(page).getByRole("heading", { level: 4 })).toHaveText(READS_SECTIONS);
+      await expect(detail(page).getByRole("table")).toHaveCount(4);
+      const rows = detail(page).locator(".host-monitor-detail-row");
+      await expect(rows).toHaveCount(17);
+      await expect(rows.first().locator('[data-part="state"]')).toHaveText("Paused by the host and on this page");
+      const lines = detail(page).locator(".host-monitor-detail-line");
+      await expect(lines).toHaveCount(4);
+      await expect(lines.nth(1)).toContainText("Not read either while the host pauses: processor time, memory and load; ");
+      await expect(lines.nth(2)).toContainText("Still read by the Monitor: only whether the pause file is there. ");
+      // The tables' heads are only read out there.
+      const edges = await edgesOf(
+        detail(page).locator(
+          ".host-monitor-detail-head > *, .host-monitor-detail-line, .host-monitor-detail-fact > *, .host-monitor-detail-section, .host-monitor-detail-note, .host-monitor-detail-row > *",
+        ),
+      );
+      expect(edges.length).toBeGreaterThan(119);
+      expectInside(edges);
+      const named = await rows.first().locator("[data-part]").evaluateAll((els) =>
+        els.map((el) => ({ label: (el as HTMLElement).dataset.label, display: getComputedStyle(el, "::before").display })),
+      );
+      expect(named).toEqual(["What", "How often", "State", "Last", "Times", "Failed", "Time taken"].map((label) => ({ label, display: "block" })));
+      for (const part of [".setup-panel-shell", ".host-monitor-view"]) {
+        expect(await surface(page).locator(part).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+      }
+      expect((await detailBack(page).boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await detailBack(page).tap();
+      await expectTab(page, "Overview");
+      await expect(way).toBeFocused();
+    });
+
+    test("Server while the host pauses keeps its words inside a sheet of 320 pixels", async ({ page }) => {
+      everything();
+      tellsReads = true;
+      hold();
+      startedInPause();
+      await resizeWindow(page, 320, 844);
+      await open(page);
+      await openMonitor(page);
+      await showTab(page, "Server");
+      const server = tabPanel(page, "Server");
+      await expect(server.locator(".host-monitor-server-value")).toHaveText(Array(3).fill("Paused by the host"));
+      await expect(server.locator(".host-monitor-unread")).toBeVisible();
+      const edges = await server
+        .locator(".host-monitor-server-item, .host-monitor-panel-header > *, .host-monitor-unread")
+        .evaluateAll((els) => els.map((el) => el.getBoundingClientRect()).filter(({ width }) => width > 0).map(({ left, right }) => ({ left, right })));
+      expect(edges.length).toBeGreaterThan(18);
+      expect(Math.min(...edges.map(({ left }) => left))).toBeGreaterThanOrEqual(0);
+      expect(Math.max(...edges.map(({ right }) => right))).toBeLessThanOrEqual(320);
+      for (const part of [".setup-panel-shell", ".host-monitor-view"]) {
+        expect(await surface(page).locator(part).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
+      }
     });
   });
 });

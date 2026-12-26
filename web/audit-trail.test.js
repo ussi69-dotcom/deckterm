@@ -281,6 +281,24 @@ test("Result: what was allowed and then failed reads Failed, like a stop that di
   expect(result("terminal.end", "deny", "foreign_person_terminal")).toEqual(["Refused", "deny"]);
 });
 
+test("the host monitor and its services: plain words for each action, the resource and how it ended", () => {
+  const why = { may_not_act: "may_not_act", change: "Change made", change_done: "Done", change_failed: "Did not happen", change_unknown: "Outcome not known" };
+  const row = (action, own = {}) => ({ ...API_ROWS[0], action, resourceType: "host-service", resourceId: "chat-large", ...own });
+  const what = (action) => buildAuditRows([row(action)])[0].what;
+  expect(["read", "preview", "start", "stop", "restart"].map((verb) => what(`host.service.${verb}`))).toEqual([
+    "Read the services", "Look at a service", "Start a service", "Stop a service", "Restart a service",
+  ]);
+  for (const [reason, words] of Object.entries(why)) {
+    expect(buildAuditRows([row("host.service.stop", { reason })])[0]).toMatchObject({ onWhat: "Service chat-large", why: words, reasonCode: reason });
+  }
+  // The same word of a change to files keeps its own label.
+  expect(buildAuditRows([row("file.write", { reason: "change_failed" })])[0].why).toBe("Change failed");
+  const older = { resourceType: "host", resourceId: null };
+  expect(buildAuditRows([row("host.read", older), row("host.quiet", older)]).map((each) => [each.what, each.onWhat])).toEqual([
+    ["Read the host monitor", "Host monitor"], ["Pause or resume GPU sampling", "Host monitor"],
+  ]);
+});
+
 test("sentences: a bad filter names its field, a refusal is a sentence, an export says when its limit was reached", () => {
   expect(describeAuditError({ reason: "invalid_filter", field: "from" })).toBe(
     'The filter "From" is not valid. Correct it or clear the filters.',

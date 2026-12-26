@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
+import type { HostReadOutcome, HostReadsLedger } from "./host-monitor-reads";
 import type { HostRecordedRun, HostRun, HostRunRecord, HostRunRecordsState } from "./host-monitor-types";
 
 /** How often the folder is read through, or with every sample when those are rarer. */
@@ -25,7 +26,7 @@ const MAX_FOLDERS = 4_000;
 const MAX_RECORDS = 2_000;
 const MAX_FILE_BYTES = 256 * 1024;
 /** A folder on a server that does not answer can take for ever. */
-const ANSWER_WAIT_MS = 2_000;
+export const ANSWER_WAIT_MS = 2_000;
 /** While so many reads hang nothing else is asked: each of them holds a worker of the process. */
 const MAX_HANGING = 64;
 const FOLDERS_AT_ONCE = 16;
@@ -229,8 +230,12 @@ function recordIn(text: string): Found | null {
 const underWay = new Map<string, Promise<unknown>>();
 const hanging = new Set<string>();
 
-/** One pass: was something there that could not be read, and was it told to end? */
-type Turn = { incomplete: boolean; over: boolean };
+/**
+ * One pass: was something there that could not be read, was it told to end, and did the named
+ * folder itself not come, because it is not there or cannot be listed? late: what it gave up
+ * and what may still hang.
+ */
+type Turn = { incomplete: boolean; over: boolean; noRoot: "missing" | "failed" | null; late: Array<Promise<unknown>> };
 /** A record that was read. final: its file is never opened again. */
 type Known = Found & { final: boolean; stamp: string };
 
@@ -259,6 +264,7 @@ export function createRunRecordsReader({
     return timer;
   },
   clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  ledger,
 }: {
   /** The named folder; it may be a link itself. */
   root: string;
@@ -270,6 +276,8 @@ export function createRunRecordsReader({
   realPath?: (path: string) => Promise<string>;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
+  /** Where every pass is counted. */
+  ledger?: HostReadsLedger;
 }): RunRecordsReader {
   /** By the folder of each, as a path below the named one. */
   let known = new Map<string, Known>();
@@ -297,7 +305,10 @@ export function createRunRecordsReader({
     const asked = answer;
     return new Promise((resolve) => {
       const timer = setTimer(() => {
-        if (underWay.get(key) === asked) hanging.add(whole);
+        if (underWay.get(key) === asked) {
+          hanging.add(whole);
+          turn.late.push(asked);
+        }
         resolve(null);
       }, ANSWER_WAIT_MS);
       void asked.then((came) => {
@@ -350,6 +361,7 @@ export function createRunRecordsReader({
     if (entries === null || entries === "missing") {
       // A folder that went since the list of the one above was made is no failure.
       if (entries === null || isRoot) turn.incomplete = true;
+      if (isRoot) turn.noRoot = entries ?? "failed";
       if (entries === null && !isRoot) {
         for (const [each, record] of known) if (each.startsWith(`${folder}/`)) next.set(each, record);
       }
@@ -415,18 +427,33 @@ export function createRunRecordsReader({
     state = { readAtS: Math.floor(atMs / 1000), incomplete: turn.incomplete };
   }
 
+  /** How a pass that has returned is counted. One that was told to end is no failure. */
+  function outcomeOf({ incomplete, over, noRoot }: Turn): HostReadOutcome {
+    if (over) return "part";
+    return noRoot ?? (incomplete ? "part" : "whole");
+  }
+
   return {
     read() {
       if (current) return current.reading;
-      const turn: Turn = { incomplete: false, over: false };
+      const turn: Turn = { incomplete: false, over: false, noRoot: null, late: [] };
+      const read = ledger?.begin("records");
+      // Counted when it has returned, but open for as long as a file or a folder of it hangs.
+      const count = (outcome: HostReadOutcome) => {
+        if (turn.late.length === 0) return read?.end(outcome);
+        read?.gaveUp(outcome);
+        void Promise.all(turn.late).then(() => read?.end(outcome));
+      };
       const reading = pass(turn)
         .catch((err) => {
+          count(turn.over ? "part" : "failed");
           // What was known stays, as of the pass before, but it is no longer all there is.
           if (!turn.over) state = { ...state, incomplete: true };
           turn.over = true;
           throw err;
         })
         .finally(() => {
+          count(outcomeOf(turn));
           if (current?.turn === turn) current = null;
         });
       current = { turn, reading };

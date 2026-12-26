@@ -3190,6 +3190,9 @@ class StatsManager {
       el.setAttribute("aria-label", chip.title);
       el.classList.toggle("warning", chip.level === "warning");
       el.classList.toggle("danger", chip.level === "danger");
+      // Read before a pause by the host: the muted colour (styles.css).
+      if (chip.old) el.setAttribute("data-old", "");
+      else el.removeAttribute("data-old");
     }
   }
 
@@ -3207,7 +3210,7 @@ class StatsManager {
     set(this.ramEl, stats.memory.percent, "RAM");
     this.updateClass(this.ramEl, stats.memory.percent);
     set(this.diskEl, stats.disk.percent, "Disk");
-    this.updateClass(this.diskEl, stats.disk.percent, 80, 95);
+    this.updateClass(this.diskEl, stats.disk.percent, 91, 95);
   }
 
   updateClass(el, value, warn = 70, danger = 90) {
@@ -11029,6 +11032,12 @@ class TerminalManager {
         fetch(`/api/host/run?ref=${encodeURIComponent(ref)}`, {
           signal: hostMonitorSignal(signal),
         }),
+      fetchReads: ({ signal } = {}) =>
+        fetch("/api/host/reads", { signal: hostMonitorSignal(signal) }),
+      fetchReadsWindow: (fromS, toS, { signal } = {}) =>
+        fetch(`/api/host/reads?fromS=${fromS}&toS=${toS}`, {
+          signal: hostMonitorSignal(signal),
+        }),
       fetchEvents: (rangeS, { signal } = {}) =>
         fetch(`/api/host/events?rangeS=${rangeS}`, {
           signal: hostMonitorSignal(signal),
@@ -11036,6 +11045,44 @@ class TerminalManager {
       fetchEnergy: (edges, cards, { signal } = {}) =>
         fetch(`/api/host/energy?edges=${edges.join(",")}&cards=${cards.join(",")}`, {
           signal: hostMonitorSignal(signal),
+        }),
+      fetchServices: ({ signal } = {}) =>
+        fetch("/api/host/services", { signal: hostMonitorSignal(signal) }),
+      fetchService: (name, { signal } = {}) =>
+        fetch(`/api/host/service?name=${encodeURIComponent(name)}`, {
+          signal: hostMonitorSignal(signal),
+        }),
+      postServicePreview: (name) =>
+        fetch("/api/host/services/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+          signal: hostMonitorSignal(),
+        }),
+      postServiceAct: ({ name, verb, preview }) =>
+        fetch("/api/host/services/act", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, verb, preview }),
+          // The server itself waits up to 15 seconds for the host: its answer
+          // that nobody knows what became of it must still arrive.
+          signal: AbortSignal.timeout?.(20000),
+        }),
+      // An action was answered after its detail, or the whole Monitor, was left.
+      onNotice: ({ text, action, place }) =>
+        this.notify({
+          key: `host-service-${place.detail.name}`,
+          kind: "info",
+          title: text,
+          actions: [
+            {
+              label: action,
+              run: () =>
+                void this.openMonitorPanel({
+                  place: { ...this.monitorPlace, ...place },
+                }),
+            },
+          ],
         }),
       postQuiet: (quiet) =>
         fetch("/api/host/quiet", {
@@ -14729,7 +14776,11 @@ class TerminalManager {
               { render: false },
             );
             terminal.ports = normalizeWorkspacePorts(next.ports);
-            terminal.isWorktree = Boolean(next.isWorktree);
+            // null: not looked at while the host pauses reading, so the tab
+            // keeps the mark it has.
+            if (next.isWorktree !== null) {
+              terminal.isWorktree = Boolean(next.isWorktree);
+            }
             terminal.backendMode = next.backendMode || null;
             terminal.supportsLinkedView = Boolean(next.supportsLinkedView);
             terminal.recentTools = Array.isArray(next.recentTools)
@@ -16553,15 +16604,25 @@ class TerminalManager {
   }
 
   // GET /api/operators. A refused or unknown answer (older server, feature
-  // off) is no operators; a network failure keeps the last list.
+  // off) is no operators; a network failure keeps the last list. So does the
+  // refusal of a server that may not look while the host pauses reading and
+  // has no list itself: nobody says then how old the kept rows are.
   async fetchOperatorCatalog() {
+    const lastList = () =>
+      Array.isArray(this._operatorCatalog) ? this._operatorCatalog : [];
     try {
       const res = await fetch("/api/operators");
+      if (res.status === 503) {
+        const refusal = await res.json().catch(() => null);
+        if (refusal?.reason === "paused_by_host") {
+          return lastList().map((row) => ({ ...row, heldAgeMs: null }));
+        }
+      }
       if (!res.ok) return [];
       const list = await res.json();
       return Array.isArray(list) ? list : [];
     } catch {
-      return Array.isArray(this._operatorCatalog) ? this._operatorCatalog : [];
+      return lastList();
     }
   }
 

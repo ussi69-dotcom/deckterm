@@ -37,6 +37,18 @@
     // Offered only where the host monitor answers this person.
     monitor:
       "GPU cards and server, 30 days back: Overview, Measuring, Services, Cards, Server and its health, Events",
+    // The button "What is read" on the Monitor's line on top.
+    "monitor-reads":
+      "What the Monitor itself reads on this server, how often and since when, and what a pause of it stops",
+    // The Monitor's part "Defined services" and the three buttons in a service's detail.
+    "monitor-services":
+      "What the host defines to run here, the state of each service, and what would start, stop or restart it",
+    "service-start":
+      "Shows first what a start would do and what stands against it; only then can you start the service",
+    "service-stop":
+      "Shows first what a stop would end; only then can you stop the service and give its cards back",
+    "service-restart":
+      "Shows first what a restart would end and start again; the service keeps its cards meanwhile",
     setup:
       "Check how this server is published and secured, and apply the suggested fixes",
     settings:

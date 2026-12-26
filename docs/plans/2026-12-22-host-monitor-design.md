@@ -97,14 +97,39 @@ fixture folders.
   readings above (`GET /api/host/events`). No switch of its own. Design:
   [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-design.md); the kinds
   about the server's health are in the design of that part.
+- **What is read**: `host-monitor-reads.ts` (the ledger), `host-read-counter.ts` (the way to it for
+  the rest of DeckTerm). How often each kind of read was made and how many failed
+  (`GET /api/host/reads`). No switch of its own. Design:
+  [2026-12-24-host-monitor-reads-design.md](2026-12-24-host-monitor-reads-design.md).
+  - A reader that is added reports its reads there (`begin` and `end`, `round` for reads that are
+    judged together). A new read by another part of DeckTerm is counted with `countHostRead(kind)`,
+    or named in the place's "Not counted here".
+  - A count never changes the steps, the answer or the errors of what it counts.
+- **The pause from the host**: `host-monitor-pause.ts` (the look at the file), `host-hold.ts` (the
+  hold for the rest of DeckTerm). While a file of the host's is there, or could not be checked, the
+  Monitor reads nothing of the machine but that look. Switch: `DECKTERM_HOST_MONITOR_QUIET_FILE`,
+  the path of one file, nothing by default. Design:
+  [2026-12-25-host-monitor-host-pause-design.md](2026-12-25-host-monitor-host-pause-design.md).
+  - Every read of the server's own figures starts in `sampleHost` behind `fileHolds()`; a read
+    elsewhere that can wait goes through `hostHold.run`; any other is named in that design's list of
+    what goes on.
+  - What is held is answered with what was known, never with an empty answer.
+  - The path never leaves the process, and a test that sets the hold takes it back.
+- **The services that the host defines**: `host-services.ts` and its files `-contract` (the one
+  parser), `-socket`, `-example` (a stand-in for the helper), `-routes` and `-types`. The list, a
+  look at what an action would do, and start, stop and restart. Switch: `DECKTERM_HOST_SERVICES`,
+  off by default, with `DECKTERM_HOST_SERVICES_SOCKET`. Design:
+  [2026-12-25-host-monitor-services-design.md](2026-12-25-host-monitor-services-design.md).
+  - An answer that got lost is "not known" until the helper's record says what became of it.
+  - Its tests use the stand-in and sockets of their own, never a real helper.
 
 **On the page**
 
 - **The GPU group in the toolbar**: `host-monitor.js`, `host-monitor-format.js`. Stands beside the
   load chips. Design: this file, "The strip".
   - It is what says whether the Monitor is offered.
-- **The Monitor**: `host-monitor-view.js` (the core), nine part files `host-monitor-view-<part>.js`
-  (`dom`, `charts`, one per tab and `detail`) and `host-monitor-data.js`. A window on desktop, a
+- **The Monitor**: `host-monitor-view.js` (the core), ten part files `host-monitor-view-<part>.js`
+  (`dom`, `charts`, one per tab, `detail` and `production`) and `host-monitor-data.js`. A window on desktop, a
   sheet on phones. Design:
   [2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-design.md).
   - The core and the part files are joined through two objects: `view` for the state and for every
@@ -130,6 +155,13 @@ fixture folders.
   only `app.js` touches the browser's history. Design:
   [2026-12-24-host-monitor-details-design.md](2026-12-24-host-monitor-details-design.md).
   - The pure file has every word of both details.
+- **The place "What the Monitor reads"**: `host-monitor-reads.js` (pure). Also a run's section on what
+  was read meanwhile. Design:
+  [2026-12-24-host-monitor-reads-design.md](2026-12-24-host-monitor-reads-design.md).
+  - Every word of them is there, and no sentence may claim more than the answer knows.
+- **The defined services**: `host-services.js` (pure), `host-monitor-view-production.js`. The list on
+  the tab Services, a service's detail and the way from a button to the result. Design:
+  [2026-12-25-host-monitor-services-design.md](2026-12-25-host-monitor-services-design.md).
 
 ## What it reuses
 

@@ -1,16 +1,23 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { HOST_HELD_KINDS, createHostHold, type HostHeldKind, type HostHoldReason } from "./host-hold";
 import type {
   GpuProvider,
   GpuReading,
+  HostConcern,
   HostFlows,
   HostGroup,
   HostHealth,
   HostHolder,
   HostHolders,
+  HostPaused,
+  HostPauseSpan,
+  HostReadKind,
   HostReading,
   HostRecordedRun,
   HostRun,
@@ -20,6 +27,7 @@ import type {
   QuietState,
 } from "./host-monitor-types";
 import {
+  ENDED_BY_FILE,
   createHostMonitor,
   createHostReader,
   hostEnergy,
@@ -29,13 +37,31 @@ import {
   parseHostEnergyQuery,
   parseHostHistoryQuery,
   parseHostRangeS,
+  parseHostReadsQuery,
   parseHostRunRef,
   quietNotSavedText,
+  quietRefusedText,
   steadyPart,
+  type HostServicesPart,
 } from "./host-monitor";
-import { createFlowReader } from "./host-monitor-disks";
+import { createFlowReader, createVolumeReader } from "./host-monitor-disks";
 import { createGroupReader, groupFamily, type GroupReader, type GroupReading } from "./host-monitor-groups";
 import { createHostHealthReader } from "./host-monitor-health";
+import { readStart } from "./host-monitor-holders";
+import { createNvidiaSmiProvider, type SpawnFn } from "./host-monitor-nvidia";
+import {
+  HOST_READER_STATE_FILE,
+  createHostReaderStateFile,
+  createPauseFileLook,
+  type HostReaderState,
+} from "./host-monitor-pause";
+import {
+  HOST_PAUSE_GOES_ON,
+  HOST_READ_KINDS,
+  MAX_PAUSES,
+  OTHERS_COUNTED_SERIES,
+  createHostReadsLedger,
+} from "./host-monitor-reads";
 import { createRunRecordsReader } from "./host-monitor-records";
 import {
   HOST_MONITOR_FILE,
@@ -53,6 +79,13 @@ import {
   syntheticRunRecord,
   syntheticVolumes,
 } from "./host-monitor-synthetic";
+import { createHostServices, type HostServicesAudit, type HostServicesPause } from "./host-services";
+import {
+  createExampleHelper,
+  createExampleHost,
+  createExampleProvider,
+  exampleServiceCards,
+} from "./host-services-example";
 
 // "auto" is only ever used here with a provider of the test's own (or null) and
 // with readers of its own for the disks, the network, the control groups and the health,
@@ -93,6 +126,17 @@ const card = (index: number, over: Partial<GpuReading> = {}): GpuReading => ({
   tempC: 50,
   tempMarginC: 40,
   ...over,
+});
+
+/** What an answer says of the pauses where no pause file is set. cardsStopped: by default as when the reader has ended with the pause. */
+const pausedBySwitch = (switchSinceMs: number | null, cardsStopped = switchSinceMs !== null): HostPaused => ({
+  switchSinceMs,
+  fileSinceMs: null,
+  file: "none",
+  stillOpen: [],
+  cardsStopped,
+  fileEndedMs: null,
+  switchEndedMs: null,
 });
 
 /** The reference of a run as the design has it, worked out without the monitor's own function. */
@@ -195,6 +239,46 @@ function setup(over: Partial<Parameters<typeof createHostMonitor>[0]> = {}) {
   return { clock, failures, monitor, build, summary };
 }
 
+/** Somebody who may act, and a trail that keeps nothing: what the rows say is tested beside the service. */
+const PERSON = { id: "person-1", mayAct: true, whyNot: null, auditActorId: "person-1" };
+const NO_TRAIL: HostServicesAudit = { write: () => {}, of: () => [], allowedSince: () => [] };
+
+/** The part "services" over an example host of its own. */
+function exampleServices(now: () => number) {
+  const host = createExampleHost({ now });
+  // No measurement of the example stands against a start here.
+  host.world.signs.byClock = false;
+  const helper = createExampleHelper({ host, now });
+  const provider = createExampleProvider(helper);
+  /** What every answer of the helper waits for. */
+  let until: Promise<void> = Promise.resolve();
+  const part: HostServicesPart = {
+    create: (ports) =>
+      createHostServices({
+        ...ports,
+        mode: "example",
+        audit: NO_TRAIL,
+        provider: {
+          id: "example",
+          async ask(line, limitMs) {
+            const answer = await provider.ask(line, limitMs);
+            await until;
+            return answer;
+          },
+        },
+      }),
+    cards: { cards: 2, at: exampleServiceCards(host) },
+  };
+  return {
+    host,
+    helper,
+    part,
+    holdBack: (gate: Promise<void>) => {
+      until = gate;
+    },
+  };
+}
+
 describe("off", () => {
   test("starts no timer, creates no file, answers only that it is off", async () => {
     const fake = fakeProvider();
@@ -211,6 +295,9 @@ describe("off", () => {
       quietState: "off",
       quietSinceMs: null,
       saved: false,
+      refused: null,
+      // There is no reader.
+      paused: pausedBySwitch(null, true),
     });
     expect(h.monitor.history(["host.cpu"], 3600).t).toEqual([]);
     await h.monitor.stop();
@@ -416,6 +503,8 @@ describe("the quiet switch", () => {
       quietState: "on",
       quietSinceMs: quietAt,
       saved: true,
+      refused: null,
+      paused: pausedBySwitch(quietAt),
     });
     expect(fake.calls).toEqual(["start", "stop"]);
 
@@ -440,6 +529,8 @@ describe("the quiet switch", () => {
       quietState: "off",
       quietSinceMs: null,
       saved: true,
+      refused: null,
+      paused: { ...pausedBySwitch(null), switchEndedMs: quietAt + 10 * INTERVAL },
     });
     expect(fake.calls).toEqual(["start", "stop", "start"]);
     await h.monitor.stop();
@@ -655,6 +746,8 @@ describe("the quiet switch", () => {
       quietState: "stopping",
       quietSinceMs: T0,
       saved: true,
+      refused: null,
+      paused: pausedBySwitch(T0, false),
     });
     expect(h.clock.timers.size).toBe(timers);
     // It ends after all: now, and only now, the pause is confirmed.
@@ -796,7 +889,7 @@ describe("the quiet switch", () => {
     broken = true;
     const resuming = h.monitor.setQuiet(false);
     fake.end().ok();
-    const now = { quiet: false, quietState: "off" as const, quietSinceMs: null };
+    const now = { quiet: false, quietState: "off" as const, quietSinceMs: null, refused: null, paused: { ...pausedBySwitch(null), switchEndedMs: T0 } };
     expect(await pausing).toEqual({ requested: true, saved: true, ...now });
     expect(await resuming).toEqual({ requested: false, saved: false, ...now });
     const stopping = h.monitor.stop();
@@ -843,6 +936,8 @@ describe("the quiet switch", () => {
       quietState: "on",
       quietSinceMs: T0,
       saved: false,
+      refused: null,
+      paused: pausedBySwitch(T0),
     });
     // In force all the same.
     expect(fake.calls).toEqual(["start", "stop"]);
@@ -1383,12 +1478,14 @@ describe("the engines' own figures", () => {
     expect(h.summary().engines).toBeNull();
     const again = h.monitor.setQuiet(true);
     end.ok();
-    expect((await again).quietState).toBe("on");
+    // The reader has ended, and the abandoned request has not let go yet.
+    expect((await again).quietState).toBe("stopping");
     await h.deliver(holder("c:a", 8000));
     h.clock.advance(600_000);
     // An answer that comes after all is not taken.
     h.requests[0]!.answer();
     await settle();
+    expect(h.summary().quietState).toBe("on");
     expect(h.summary().engines).toBeNull();
     expect(h.requests).toHaveLength(1);
     expect(h.monitor.history(["engine.8000.running"], 3600).series[0]!.avg.every((value) => value === null)).toBe(true);
@@ -4478,6 +4575,2863 @@ describe("the energy between edges", () => {
   });
 });
 
+describe("what the monitor reads", () => {
+  const S0 = T0 / 1000;
+  const MINUTE = 60_000;
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+  type Over = Partial<Parameters<typeof createHostMonitor>[0]>;
+
+  /** What is told where the part "services" is off, as it is in these tests. */
+  const WITHOUT_SERVICES = HOST_READ_KINDS.filter((kind) => kind !== "services" && kind !== "service-actions");
+
+  /** A monitor whose clock, and whose ledger, the test has before the monitor is made. */
+  function counting(over: (deps: ReturnType<typeof fakeClock>["deps"], ledger: ReturnType<typeof createHostReadsLedger>) => Over = () => ({})) {
+    const clock = fakeClock();
+    const ledger = createHostReadsLedger({ now: clock.deps.now, clock: () => 0 });
+    const calls = { server: 0 };
+    const readHost = createHostReader({
+      cpus: () => {
+        calls.server++;
+        return [];
+      },
+      meminfo: () => "MemAvailable: 1024 kB\n",
+      totalmem: () => 64 * GIB,
+      freemem: () => GIB,
+      load1: () => 1,
+      ledger,
+    });
+    const h = setup({ ...clock.deps, ledger, readHost, ...over(clock.deps, ledger) });
+    const one = (kind: HostReadKind) => h.monitor.reads().reads.find((read) => read.kind === kind)!;
+    return { ...h, clock, ledger, calls, one };
+  }
+  const statesOf = (h: Pick<ReturnType<typeof setup>, "monitor">): Record<string, string> =>
+    Object.fromEntries(h.monitor.reads().reads.map(({ kind, state }) => [kind, state]));
+
+  test("a server without cards, with everything else off: what is not there and what is off are told apart", async () => {
+    const h = counting();
+    await h.monitor.start();
+    h.clock.advance(MINUTE);
+    const answer = h.monitor.reads();
+    expect(answer).toMatchObject({
+      atMs: T0 + MINUTE,
+      sinceMs: T0,
+      example: false,
+      quietState: "off",
+      paused: { switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [] },
+      operatorAlerts: false,
+      cardReader: null,
+      pauses: [],
+    });
+    expect(answer.reads.map(({ kind }) => kind)).toEqual(WITHOUT_SERVICES);
+    expect(statesOf(h)).toEqual({
+      cards: "not-there",
+      "card-list": "not-there",
+      processes: "not-there",
+      engines: "off",
+      records: "off",
+      server: "reading",
+      flows: "reading",
+      volumes: "reading",
+      groups: "off",
+      health: "off",
+      "pause-file": "off",
+      toolbar: "reading",
+      "process-list": "reading",
+      "self-check": "reading",
+      "own-tmux": "off",
+      operators: "off",
+      "list-git": "reading",
+    });
+    expect(h.one("server")).toEqual({
+      kind: "server",
+      of: "files",
+      state: "reading",
+      pausedBy: [],
+      failingSinceMs: null,
+      partly: false,
+      everyMs: INTERVAL,
+      limitMs: null,
+      lastAtMs: T0 + MINUTE,
+      open: 0,
+      times: h.calls.server,
+      failures: 0,
+      totalMs: 0,
+      longestMs: 0,
+      files: null,
+    });
+    expect(h.calls.server).toBe(13);
+    // What was never read has no time of a last read, and its counts are real zeros.
+    expect(h.one("pause-file")).toMatchObject({ lastAtMs: null, times: 0, failures: 0, totalMs: 0, longestMs: 0, files: null });
+    expect(h.one("cards")).toMatchObject({ totalMs: null, longestMs: null, files: null });
+    expect(h.one("processes")).toMatchObject({ everyMs: null, files: 0 });
+    await h.monitor.stop();
+  });
+
+  test("the paces and the limits follow the interval as the reads do", async () => {
+    for (const [intervalMs, every] of [
+      [5_000, [5_000, 15_000, null, 15_000, 60_000, 5_000, 5_000, 60_000, 15_000, 30_000, 5_000]],
+      [60_000, [60_000, 60_000, null, 60_000, 60_000, 60_000, 60_000, 60_000, 180_000, 60_000, 5_000]],
+    ] as const) {
+      const h = counting(() => ({ intervalMs, stateDir: join(stateDir, String(intervalMs)) }));
+      const { reads } = h.monitor.reads();
+      // The interval says nothing about the reads of the rest of DeckTerm.
+      expect(reads.map(({ everyMs }) => everyMs)).toEqual([...every, null, null, 60_000, null, null, null]);
+      expect(reads.map(({ limitMs }) => limitMs)).toEqual([
+        ...[null, 5_000, 5_000, 2_000, 2_000, null, null, 2_000, 2_000, 2_000, 2_000],
+        ...[null, null, 2_000, 5_000, 2_000, 3_000],
+      ]);
+      expect(reads.map(({ of }) => of)).toEqual(["driver", "driver", "files", "engine", ...Array(7).fill("files"), ...Array(6).fill("deckterm")]);
+    }
+  });
+
+  test("the switch pauses the cards and what follows from them, and nothing else", async () => {
+    const fake = fakeProvider();
+    const h = counting(() => ({
+      gpuProvider: fake.provider,
+      engines: "auto",
+      groups: "auto",
+      health: "auto",
+      runRecords: "/example",
+      createRecords: () => ({
+        read: async () => {},
+        end: () => {},
+        recordOf: () => null,
+        recordedIn: () => [],
+        state: () => ({ readAtS: null, incomplete: false }),
+      }),
+      deckTermParts: () => ({ tmux: true, operators: true, operatorAlerts: true }),
+    }));
+    await h.monitor.start();
+    const reading = Object.fromEntries(WITHOUT_SERVICES.map((kind) => [kind, "reading"]));
+    expect(statesOf(h)).toEqual({ ...reading, "pause-file": "off" });
+    expect(h.monitor.reads().cardReader).toEqual({ pid: null, startedAtMs: null, intervalMs: INTERVAL, starts: 0 });
+    h.clock.advance(INTERVAL);
+    await h.monitor.setQuiet(true);
+    const paused = { cards: "paused", "card-list": "paused", processes: "paused", engines: "paused", records: "paused" };
+    expect(statesOf(h)).toEqual({ ...reading, ...paused, "pause-file": "off" });
+    for (const { kind, state, pausedBy } of h.monitor.reads().reads) {
+      expect([kind, pausedBy]).toEqual([kind, state === "paused" ? ["switch"] : []]);
+    }
+    const told = pausedBySwitch(T0 + INTERVAL);
+    expect(h.monitor.reads()).toMatchObject({ quietState: "on", paused: told });
+    // The summary has the same, and all that it had before.
+    expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: T0 + INTERVAL });
+    expect(h.summary().paused).toEqual(told);
+    await h.monitor.setQuiet(false);
+    expect(statesOf(h)).toEqual({ ...reading, "pause-file": "off" });
+    expect(h.summary().paused).toEqual({ ...pausedBySwitch(null), switchEndedMs: T0 + INTERVAL });
+    await h.monitor.stop();
+  });
+
+  test("a read that the pause ends is still open until it comes back, and only then is the pause in force", async () => {
+    const fake = fakeProvider();
+    let release: (page: null) => void = () => {};
+    const h = counting(() => ({
+      gpuProvider: fake.provider,
+      engines: "auto",
+      fetchEnginePage: () => new Promise((resolve) => (release = resolve)),
+    }));
+    await h.monitor.start();
+    const [example] = syntheticHolders(T0 + 10 * MINUTE);
+    fake.deliverHolders({ atMs: T0, list: [example!] });
+    await turn();
+    expect(h.one("engines")).toMatchObject({ state: "reading", open: 1, times: 0 });
+    // Without a pause nothing is waited for.
+    expect(h.monitor.reads().paused.stillOpen).toEqual([]);
+    // The request is answered when the reader has ended, and says that something is still open.
+    expect(await h.monitor.setQuiet(true)).toMatchObject({ requested: true, saved: true, quiet: true, quietState: "stopping" });
+    expect(fake.calls).toEqual(["start", "stop"]);
+    expect(h.monitor.reads().paused.stillOpen).toEqual(["engines"]);
+    expect(h.summary().paused.stillOpen).toEqual(["engines"]);
+    expect([h.monitor.reads().quietState, h.summary().quietState]).toEqual(["stopping", "stopping"]);
+    expect(h.monitor.reads().pauses).toMatchObject([{ askedMs: T0, stoppedMs: null, endedMs: null }]);
+    h.clock.advance(1_500);
+    release(null);
+    await turn();
+    expect(h.monitor.reads().paused.stillOpen).toEqual([]);
+    expect([h.monitor.reads().quietState, h.summary().quietState]).toEqual(["on", "on"]);
+    expect(h.monitor.reads().pauses).toMatchObject([{ askedMs: T0, stoppedMs: T0 + 1_500, endedMs: null }]);
+    expect(h.one("engines")).toMatchObject({ state: "paused", open: 0, times: 1, failures: 0 });
+    await h.monitor.stop();
+  });
+
+  test("the pause is in force with the last of all reads that it ends, also one that was given up; no other read counts", async () => {
+    const h = counting(() => ({ gpuProvider: fakeProvider().provider }));
+    await h.monitor.start();
+    const other = h.ledger.begin("groups");
+    const ended = (["card-list", "processes", "engines", "records"] as const).map((kind) => h.ledger.begin(kind));
+    ended[1]!.gaveUp();
+    await h.monitor.setQuiet(true);
+    for (const read of ended) {
+      expect(h.monitor.reads()).toMatchObject({ quietState: "stopping", pauses: [{ stoppedMs: null }] });
+      h.clock.advance(100);
+      read.end("part");
+    }
+    expect(h.monitor.reads()).toMatchObject({ quietState: "on", pauses: [{ askedMs: T0, stoppedMs: T0 + 400 }] });
+    other.end("whole");
+    await h.monitor.setQuiet(false);
+
+    // Over before the read came back: that pause was never in force.
+    const late = h.ledger.begin("processes");
+    await h.monitor.setQuiet(true);
+    h.clock.advance(100);
+    await h.monitor.setQuiet(false);
+    late.end("whole");
+    expect(h.monitor.reads().quietState).toBe("off");
+    expect(h.monitor.reads().pauses[0]).toMatchObject({ askedMs: T0 + 400, stoppedMs: null, endedMs: T0 + 500 });
+    await h.monitor.stop();
+  });
+
+  test("what the rest of DeckTerm reads is counted beside it, now and between two times, and no pause ends it", async () => {
+    let parts = { tmux: true, operators: true, operatorAlerts: true };
+    const h = counting(() => ({ gpuProvider: fakeProvider().provider, deckTermParts: () => parts }));
+    await h.monitor.start();
+    const rest = ["toolbar", "process-list", "self-check", "own-tmux", "operators", "list-git"] as const;
+    rest.forEach((kind, i) => {
+      for (let n = 0; n <= i; n++) h.ledger.begin(kind).end("whole");
+    });
+    h.ledger.begin("list-git").end("failed");
+    const open = h.ledger.begin("own-tmux");
+    h.clock.advance(MINUTE);
+    await h.monitor.setQuiet(true);
+    const answer = h.monitor.reads();
+    // One that is open does not hold the pause up, and none of them is paused.
+    expect(answer).toMatchObject({ quietState: "on", paused: { stillOpen: [] }, operatorAlerts: true });
+    expect(answer.reads.slice(-6).map(({ kind, state, pausedBy, times, failures, open: left, files }) => [kind, state, pausedBy, times, failures, left, files])).toEqual([
+      ["toolbar", "reading", [], 1, 0, 0, null],
+      ["process-list", "reading", [], 2, 0, 0, null],
+      ["self-check", "reading", [], 3, 0, 0, null],
+      ["own-tmux", "reading", [], 4, 0, 1, null],
+      ["operators", "reading", [], 5, 0, 0, null],
+      ["list-git", "failing", [], 7, 1, 0, null],
+    ]);
+    const window = h.monitor.readsWindow(S0, S0 + 60)!;
+    expect(window.sampledS).toBe(60);
+    expect(window.reads.slice(-6)).toEqual(
+      rest.map((kind, i) => ({
+        ...{ kind, of: "deckterm" as const, times: kind === "list-git" ? 7 : i + 1, failures: kind === "list-git" ? 1 : 0 },
+        ...{ totalMs: 0, longestMs: 0, files: null },
+      })),
+    );
+    // What is there is asked each time.
+    parts = { tmux: true, operators: false, operatorAlerts: false };
+    expect([h.one("own-tmux").state, h.one("operators").state, h.monitor.reads().operatorAlerts]).toEqual(["reading", "off", false]);
+    parts = { tmux: false, operators: false, operatorAlerts: false };
+    expect([h.one("own-tmux").state, h.one("operators").state]).toEqual(["off", "off"]);
+    open.end("whole");
+    expect(h.one("own-tmux")).toMatchObject({ times: 5, open: 0 });
+    await h.monitor.stop();
+  });
+
+  test("the example has no card reader, and a real one whose number is not known keeps its start", async () => {
+    const example = counting(() => ({ mode: "synthetic", gpuProvider: undefined }));
+    await example.monitor.start();
+    expect(example.monitor.reads().example).toBe(true);
+    expect(example.monitor.reads().cardReader).toBeNull();
+    await example.monitor.stop();
+    const h = counting(() => ({ gpuProvider: fakeProvider().provider }));
+    await h.monitor.start();
+    h.clock.advance(INTERVAL);
+    h.ledger.readerStarted(null);
+    expect(h.monitor.reads().cardReader).toEqual({ pid: null, startedAtMs: T0 + INTERVAL, intervalMs: INTERVAL, starts: 1 });
+    await h.monitor.stop();
+  });
+
+  test("failing: a read that failed until a good one, and cards that say nothing for three intervals", async () => {
+    let broken = false;
+    const fake = fakeProvider();
+    const h = counting((_, ledger) => ({
+      gpuProvider: fake.provider,
+      readHost: createHostReader({
+        cpus: () => {
+          if (broken) throw new Error("no counters");
+          return [];
+        },
+        meminfo: () => "MemAvailable: 1024 kB\n",
+        totalmem: () => 64 * GIB,
+        freemem: () => GIB,
+        load1: () => 1,
+        ledger,
+      }),
+    }));
+    await h.monitor.start();
+    broken = true;
+    h.clock.advance(2 * INTERVAL);
+    expect(h.one("server")).toMatchObject({ state: "failing", failingSinceMs: T0 + INTERVAL, times: 3, failures: 2 });
+    broken = false;
+    h.clock.advance(INTERVAL);
+    expect(h.one("server")).toMatchObject({ state: "reading", failingSinceMs: null, times: 4, failures: 2 });
+    // No read of the cards failed: there was none.
+    expect(h.one("cards")).toMatchObject({ state: "reading", failingSinceMs: null });
+    h.clock.advance(1);
+    expect(h.summary().stale).toBe(true);
+    expect(h.one("cards")).toMatchObject({ state: "failing", failingSinceMs: T0 + 3 * INTERVAL, times: 0, failures: 0 });
+    fake.deliver([card(0)], h.clock.deps.now());
+    expect(h.one("cards")).toMatchObject({ state: "reading", failingSinceMs: null });
+    h.clock.advance(MINUTE);
+    await h.monitor.setQuiet(true);
+    expect(h.one("cards")).toMatchObject({ state: "paused", failingSinceMs: null });
+    await h.monitor.stop();
+  });
+
+  test("what this server does not have is not there, and what lacked something says so", async () => {
+    const root = join(stateDir, "cgroup");
+    const h = counting((_, ledger) => ({
+      groups: "auto",
+      createGroups: (opts) => createGroupReader({ ...opts, root, passwdPath: join(root, "passwd") }),
+      readVolumes: createVolumeReader({
+        procRoot: join(stateDir, "proc"),
+        statfs: async (mount) => {
+          if (mount === "/data") throw new Error("input/output error");
+          return { bsize: 4096, blocks: 1000, bfree: 400, bavail: 300 };
+        },
+        ledger,
+      }),
+    }));
+    mkdirSync(join(stateDir, "proc/self"), { recursive: true });
+    writeFileSync(join(stateDir, "proc/self/mounts"), "/dev/sda2 / ext4 rw 0 0\n/dev/sdb1 /data ext4 rw 0 0\n");
+    await h.monitor.start();
+    for (let i = 0; i < 1_000 && h.one("groups").open + h.one("volumes").open > 0; i++) await Bun.sleep(1);
+    expect(h.one("groups")).toMatchObject({ state: "not-there", times: 1, failures: 0 });
+    expect(h.one("volumes")).toMatchObject({ state: "reading", partly: true, times: 1, failures: 0 });
+    await h.monitor.stop();
+  });
+
+  describe("between two times", () => {
+    const by = (window: ReturnType<ReturnType<typeof setup>["monitor"]["readsWindow"]>) =>
+      Object.fromEntries(window!.reads.map((read) => [read.kind, read]));
+
+    test("the counts are those that were made; zeros in a pause, and nothing known while the monitor was off", async () => {
+      const h = counting(() => ({ mode: "synthetic", gpuProvider: undefined, groups: "auto", health: "auto" }));
+      await h.monitor.start();
+      h.clock.advance(10 * MINUTE);
+      await h.monitor.setQuiet(true);
+      h.clock.advance(10 * MINUTE);
+      await h.monitor.setQuiet(false);
+      h.clock.advance(10 * MINUTE);
+
+      const half = h.monitor.readsWindow(S0, S0 + 1_800)!;
+      expect(half).toMatchObject({ fromS: S0, toS: S0 + 1_800, stepS: 60, sampledS: 1_800, readerStarts: 0, pausesCut: false });
+      // Sampled at both ends of each stretch; the last sample is in the minute that goes on.
+      const counts = by(half);
+      expect(counts.server).toEqual({ kind: "server", of: "files", times: 360, failures: 0, totalMs: 0, longestMs: 0, files: null });
+      expect(counts.cards).toEqual({ kind: "cards", of: "driver", times: 241, failures: 0, totalMs: null, longestMs: null, files: null });
+      expect(counts["card-list"]!.times).toBe(41 + 40);
+      expect([counts.volumes!.times, counts.groups!.times, counts.health!.times]).toEqual([30, 120, 60]);
+      expect(h.one("server").times).toBe(361);
+
+      const pause: HostPauseSpan = {
+        by: "switch",
+        askedMs: T0 + 10 * MINUTE,
+        stoppedMs: T0 + 10 * MINUTE,
+        endedMs: T0 + 20 * MINUTE,
+        endUnseen: false,
+      };
+      expect(half.pauses).toEqual([pause]);
+      // From inside the pause: the minutes at its edges are not shared out.
+      const inside = h.monitor.readsWindow(S0 + 605, S0 + 1_195)!;
+      expect(inside).toMatchObject({ fromS: S0 + 660, toS: S0 + 1_140, sampledS: 480, readerStarts: 0, pauses: [pause] });
+      for (const kind of ["cards", "card-list", "processes", "engines", "records"]) {
+        expect([kind, by(inside)[kind]]).toMatchObject([kind, { times: 0, failures: 0 }]);
+      }
+      expect(by(inside)).toMatchObject({ processes: { files: 0 }, server: { times: 96 }, flows: { times: 96 }, volumes: { times: 8 } });
+
+      await h.monitor.stop();
+      h.clock.advance(10 * MINUTE);
+      expect(h.monitor.readsWindow(S0, S0 + 1_800)).toBeNull();
+      await h.monitor.start();
+      const off = h.monitor.readsWindow(S0 + 1_860, S0 + 2_400)!;
+      expect(off).toMatchObject({ fromS: S0 + 1_860, toS: S0 + 2_400, sampledS: 0, readerStarts: null, pauses: [] });
+      for (const { kind, of: _, ...figures } of off.reads) {
+        expect([kind, Object.values(figures)]).toEqual([kind, [null, null, null, null, null]]);
+      }
+      // The counts of now begin with the start, those of before are still in the history.
+      expect(h.monitor.reads()).toMatchObject({ sinceMs: T0 + 40 * MINUTE, cardReader: null });
+      expect(h.ledger.reader().starts).toBe(0);
+      expect(by(h.monitor.readsWindow(S0, S0 + 1_800)).server!.times).toBe(360);
+      await h.monitor.stop();
+    });
+
+    test("the pauses are told up to now, never ahead, and the answer says until when", async () => {
+      const h = counting(() => ({ mode: "synthetic", gpuProvider: undefined }));
+      await h.monitor.start();
+      h.clock.advance(5 * MINUTE + 500);
+      const told = (fromS: number, toS: number) => {
+        const { pauses, pausesToS, pausesCut } = h.monitor.readsWindow(S0 + fromS, S0 + toS)!;
+        return { asked: pauses.map(({ askedMs }) => askedMs - T0), toS: pausesToS - S0, pausesCut };
+      };
+      // Nothing is paused yet, which is no word about the 25 minutes that are still to come.
+      expect(told(0, 1_800)).toEqual({ asked: [], toS: 300, pausesCut: false });
+      await h.monitor.setQuiet(true);
+      h.clock.advance(MINUTE);
+      expect(told(0, 1_800)).toEqual({ asked: [5 * MINUTE + 500], toS: 360, pausesCut: false });
+      expect(told(0, 120)).toEqual({ asked: [], toS: 120, pausesCut: false });
+      await h.monitor.stop();
+    });
+
+    test("too short for a whole minute: no count, and the pauses all the same", async () => {
+      const h = counting(() => ({ mode: "synthetic", gpuProvider: undefined }));
+      await h.monitor.start();
+      h.clock.advance(70_000);
+      await h.monitor.setQuiet(true);
+      h.clock.advance(50_000);
+      const short = h.monitor.readsWindow(S0 + 65, S0 + 115)!;
+      expect(short).toMatchObject({ fromS: S0 + 120, toS: S0 + 120, stepS: 60, sampledS: 0, readerStarts: null });
+      expect(short.pauses).toEqual([{ by: "switch", askedMs: T0 + 70_000, stoppedMs: T0 + 70_000, endedMs: null, endUnseen: false }]);
+      expect(h.monitor.readsWindow(S0, S0 + 60)!.pauses).toEqual([]);
+      await h.monitor.stop();
+    });
+
+    test("a write that fails is made up for with the next sample, and until then its minutes are not told", async () => {
+      let full = false;
+      const h = counting(() => ({
+        createStore: (opts) => {
+          const store = createHostMonitorStore(opts);
+          return {
+            ...store,
+            record: (...args) => {
+              if (full) throw new Error("disk full");
+              store.record(...args);
+            },
+          };
+        },
+      }));
+      await h.monitor.start();
+      h.clock.advance(MINUTE);
+      full = true;
+      h.clock.advance(2 * MINUTE);
+      expect(h.monitor.readsWindow(S0, S0 + 180)).toMatchObject({ toS: S0 + 60, sampledS: 60 });
+      full = false;
+      h.clock.advance(INTERVAL);
+      const window = h.monitor.readsWindow(S0, S0 + 180)!;
+      expect(window).toMatchObject({ toS: S0 + 180, sampledS: 180 });
+      expect(by(window).server!.times).toBe(36);
+      await h.monitor.stop();
+    });
+
+    test("a time in which an older version did not count the rest of DeckTerm: its six are not known, the eleven are", async () => {
+      let isOlder = true;
+      const h = counting(() => ({
+        createStore: (opts) => {
+          const store = createHostMonitorStore(opts);
+          return {
+            ...store,
+            record: (atMs, values, reads) =>
+              store.record(atMs, values, isOlder ? reads?.filter(({ key }) => key !== OTHERS_COUNTED_SERIES) : reads),
+          };
+        },
+      }));
+      await h.monitor.start();
+      h.ledger.begin("list-git").end("whole");
+      h.clock.advance(MINUTE - 1);
+      isOlder = false;
+      h.clock.advance(1);
+      h.ledger.begin("list-git").end("failed");
+      h.clock.advance(MINUTE);
+      const [older, newer, both] = [[0, 60], [60, 120], [0, 120]].map(([fromS, toS]) => h.monitor.readsWindow(S0 + fromS!, S0 + toS!)!);
+      for (const window of [older!, both!]) {
+        expect(window.reads.slice(-6).map(({ kind: _, of: __, ...figures }) => Object.values(figures))).toEqual(Array(6).fill(Array(5).fill(null)));
+        expect(by(window).engines).toMatchObject({ times: 0, failures: 0 });
+      }
+      expect([older, newer, both].map((window) => [window!.sampledS, by(window!).server!.times])).toEqual([[60, 12], [60, 12], [120, 24]]);
+      expect(by(newer!)).toMatchObject({ "list-git": { times: 1, failures: 1 }, toolbar: { times: 0, failures: 0, totalMs: 0, longestMs: 0 } });
+      // It is no part of the answer.
+      expect(newer).not.toHaveProperty("othersCounted");
+      await h.monitor.stop();
+    });
+
+    test("what ended after the last sample is written at a stop", async () => {
+      const h = counting();
+      await h.monitor.start();
+      h.clock.advance(2 * MINUTE);
+      h.ledger.begin("health").end("whole");
+      await h.monitor.stop();
+      const store = createHostMonitorStore({ dir: stateDir, intervalMs: INTERVAL, now: () => T0 + 3 * MINUTE });
+      store.record(T0 + 3 * MINUTE, {}, []);
+      expect(store.readsBetween(S0 + 120, S0 + 180).sums.get("reads.health")).toMatchObject({ count: 1 });
+      store.close();
+    });
+
+    test("a history that cannot be read is no answer", async () => {
+      const h = counting(() => ({
+        createStore: (opts) => ({
+          ...createHostMonitorStore({ ...opts, dir: null }),
+          readsBetween: () => {
+            throw new Error("disk full");
+          },
+        }),
+      }));
+      expect(h.monitor.readsWindow(S0, S0 + 60)).toBeNull();
+      await h.monitor.start();
+      expect(h.monitor.readsWindow(S0, S0 + 60)).toBeNull();
+      expect(h.failures).toEqual(["host-monitor: the counts of the reads could not be read"]);
+      // What is counted now does not come from there.
+      expect(h.one("server").times).toBe(1);
+      await h.monitor.stop();
+    });
+  });
+
+  describe("the list of pauses", () => {
+    /** Another start on the same files, so much later. */
+    async function startAt(ms: number, over: Over = {}) {
+      const h = setup({ gpuProvider: fakeProvider().provider, ...over });
+      h.clock.advance(ms);
+      await h.monitor.start();
+      return h;
+    }
+    const withFile = (step: (store: ReturnType<typeof createHostMonitorStore>) => void) => {
+      const store = createHostMonitorStore({ dir: stateDir, intervalMs: INTERVAL, now: () => T0 });
+      step(store);
+      store.close();
+    };
+
+    test("a pause is in force when the reader has ended, and the list says when that was", async () => {
+      const fake = fakeProvider();
+      let end = () => {};
+      fake.provider.stop = () => new Promise((resolve) => (end = resolve));
+      const h = await startAt(0, { gpuProvider: fake.provider });
+      const pausing = h.monitor.setQuiet(true);
+      const asked: HostPauseSpan = { by: "switch", askedMs: T0, stoppedMs: null, endedMs: null, endUnseen: false };
+      expect(h.monitor.reads()).toMatchObject({ quietState: "stopping", pauses: [asked] });
+      h.clock.advance(1_500);
+      end();
+      expect(await pausing).toMatchObject({ quietState: "on" });
+      expect(h.monitor.reads().pauses).toEqual([{ ...asked, stoppedMs: T0 + 1_500 }]);
+      // Asked for once more: it is the same one.
+      await h.monitor.setQuiet(true);
+      h.clock.advance(1_000);
+      await h.monitor.setQuiet(false);
+      expect(h.monitor.reads().pauses).toEqual([{ ...asked, stoppedMs: T0 + 1_500, endedMs: T0 + 2_500 }]);
+      const stopping = h.monitor.stop();
+      end();
+      await stopping;
+    });
+
+    test("one that ends before the reader did was never in force", async () => {
+      const fake = fakeProvider();
+      let end = () => {};
+      fake.provider.stop = () => new Promise((resolve) => (end = resolve));
+      const h = await startAt(0, { gpuProvider: fake.provider });
+      const pausing = h.monitor.setQuiet(true);
+      h.clock.advance(500);
+      const resuming = h.monitor.setQuiet(false);
+      end();
+      await Promise.all([pausing, resuming]);
+      expect(h.monitor.reads().pauses).toEqual([{ by: "switch", askedMs: T0, stoppedMs: null, endedMs: T0 + 500, endUnseen: false }]);
+      const stopping = h.monitor.stop();
+      end();
+      await stopping;
+    });
+
+    test("a pause that is on at a restart goes on as the same one", async () => {
+      const first = await startAt(0);
+      await first.monitor.setQuiet(true);
+      await first.monitor.stop();
+      const second = await startAt(MINUTE);
+      const pause: HostPauseSpan = { by: "switch", askedMs: T0, stoppedMs: T0, endedMs: null, endUnseen: false };
+      expect(second.monitor.reads()).toMatchObject({ quietState: "on", pauses: [pause] });
+      second.clock.advance(MINUTE);
+      await second.monitor.setQuiet(false);
+      await second.monitor.stop();
+      const third = await startAt(3 * MINUTE);
+      expect(third.monitor.reads().pauses).toEqual([{ ...pause, endedMs: T0 + 2 * MINUTE }]);
+      await third.monitor.stop();
+    });
+
+    test("one whose end was not written is over by the next start, and nobody saw the end", async () => {
+      const first = await startAt(0);
+      await first.monitor.setQuiet(true);
+      await first.monitor.stop();
+      withFile((store) => store.writeState("quietSinceMs", null));
+      const second = await startAt(MINUTE);
+      expect(second.monitor.reads()).toMatchObject({
+        quietState: "off",
+        pauses: [{ askedMs: T0, stoppedMs: T0, endedMs: T0 + MINUTE, endUnseen: true }],
+      });
+      await second.monitor.stop();
+    });
+
+    test("a switch that is on from before there was a list begins one; when it was in force is known from this start on", async () => {
+      withFile((store) => store.writeState("quietSinceMs", String(T0 - MINUTE)));
+      const h = await startAt(0);
+      expect(h.monitor.reads().pauses).toEqual([
+        { by: "switch", askedMs: T0 - MINUTE, stoppedMs: T0, endedMs: null, endUnseen: false },
+      ]);
+      await h.monitor.stop();
+    });
+
+    test("a list that does not parse is logged and begun anew; the switch is not touched", async () => {
+      withFile((store) => {
+        store.writeState("pauses", "{broken");
+        store.writeState("quietSinceMs", String(T0));
+      });
+      const h = await startAt(MINUTE);
+      expect(h.failures).toEqual(["host-monitor: the list of pauses could not be read"]);
+      expect(h.summary()).toMatchObject({ quiet: true, quietSinceMs: T0 });
+      expect(h.monitor.reads().pauses).toHaveLength(1);
+      await h.monitor.stop();
+    });
+
+    /** Does the answer for this time say that there may have been more pauses? */
+    const isCut = ({ monitor }: Pick<ReturnType<typeof setup>, "monitor">, fromS: number, toS: number) =>
+      monitor.readsWindow(S0 + fromS, S0 + toS)!.pausesCut;
+
+    test("of a time before the first start with a list nobody says that there was no pause, and later starts keep that border", async () => {
+      const first = await startAt(2 * MINUTE);
+      expect([isCut(first, 0, 60), isCut(first, 119, 180), isCut(first, 120, 180)]).toEqual([true, true, false]);
+      await first.monitor.stop();
+      const second = await startAt(10 * MINUTE);
+      expect([isCut(second, 0, 60), isCut(second, 119, 180), isCut(second, 120, 180)]).toEqual([true, true, false]);
+      await second.monitor.stop();
+    });
+
+    test("nor of the time before that start when the switch was on already", async () => {
+      withFile((store) => store.writeState("quietSinceMs", String(T0)));
+      const h = await startAt(2 * MINUTE);
+      expect(h.monitor.readsWindow(S0, S0 + 60)).toMatchObject({
+        pauses: [{ askedMs: T0, stoppedMs: T0 + 2 * MINUTE, endedMs: null }],
+        pausesCut: true,
+      });
+      expect(isCut(h, 120, 180)).toBe(false);
+      await h.monitor.stop();
+    });
+
+    test("a list that had to be begun again, or that is kept in memory only, is complete only from then on", async () => {
+      withFile((store) => store.writeState("pauses", "{broken"));
+      const again = await startAt(MINUTE);
+      expect([isCut(again, 0, 60), isCut(again, 60, 120)]).toEqual([true, false]);
+      await again.monitor.stop();
+      // It was written down at once, though nothing was paused.
+      const next = await startAt(5 * MINUTE);
+      expect([isCut(next, 0, 60), isCut(next, 60, 120)]).toEqual([true, false]);
+      expect(next.failures).toEqual([]);
+      await next.monitor.stop();
+
+      const dir = join(stateDir, "unusable");
+      mkdirSync(dir);
+      writeFileSync(join(dir, HOST_MONITOR_FILE), "not a database, ".repeat(400));
+      const inMemory = await startAt(MINUTE, { stateDir: dir });
+      expect([isCut(inMemory, 0, 60), isCut(inMemory, 60, 120)]).toEqual([true, false]);
+      await inMemory.monitor.stop();
+    });
+
+    test("one that was asked for before this start and never seen in force says nothing certain of the time before", async () => {
+      const asked: HostPauseSpan = { by: "switch", askedMs: T0, stoppedMs: null, endedMs: null, endUnseen: false };
+      const cases: Array<[pauses: HostPauseSpan[], isOn: boolean]> = [
+        [[asked], true],
+        // The switch was saved, and the list with its pause was not.
+        [[], true],
+        [[asked], false],
+      ];
+      for (const [i, [pauses, isOn]] of cases.entries()) {
+        withFile((store) => {
+          store.writeState("pauses", JSON.stringify({ sinceMs: T0 - 60 * MINUTE, pauses }));
+          store.writeState("quietSinceMs", isOn ? String(T0) : null);
+        });
+        const atS = (i + 1) * 120;
+        const atMs = T0 + atS * 1_000;
+        const h = await startAt(atS * 1_000);
+        // In force by what this start sees itself.
+        expect(h.monitor.reads().pauses).toEqual([
+          isOn ? { ...asked, stoppedMs: atMs } : { ...asked, endedMs: atMs, endUnseen: true },
+        ]);
+        expect([i, isCut(h, 0, 60), isCut(h, atS, atS + 60)]).toEqual([i, true, false]);
+        await h.monitor.stop();
+      }
+    });
+
+    test("a list that could not be saved is written after the next sample, and then not again", async () => {
+      const fake = fakeProvider();
+      let end = () => {};
+      fake.provider.stop = () => new Promise((resolve) => (end = resolve));
+      let full = false;
+      const written: string[] = [];
+      const h = await startAt(0, {
+        gpuProvider: fake.provider,
+        createStore: (opts) => {
+          const store = createHostMonitorStore(opts);
+          return {
+            ...store,
+            writeState: (key, value) => {
+              if (full) throw new Error("disk full");
+              store.writeState(key, value);
+              if (key === "pauses") written.push(value!);
+            },
+          };
+        },
+      });
+      const pausing = h.monitor.setQuiet(true);
+      // The request is in the file; that it came into force is not.
+      full = true;
+      h.clock.advance(1_500);
+      end();
+      await pausing;
+      expect(h.failures).toEqual(["host-monitor: the list of pauses was not saved"]);
+      expect(JSON.parse(written.at(-1)!).pauses).toMatchObject([{ askedMs: T0, stoppedMs: null }]);
+      h.clock.advance(INTERVAL);
+      full = false;
+      const before = written.length;
+      h.clock.advance(3 * INTERVAL);
+      expect(written).toHaveLength(before + 1);
+      expect(JSON.parse(written.at(-1)!).pauses).toMatchObject([{ askedMs: T0, stoppedMs: T0 + 1_500, endedMs: null }]);
+      await h.monitor.stop();
+    });
+
+    test("the newest ten are told with the counts of now, the newest first, and all of them in a window", async () => {
+      const h = await startAt(0);
+      for (let i = 0; i < 12; i++) {
+        await h.monitor.setQuiet(true);
+        h.clock.advance(1_000);
+        await h.monitor.setQuiet(false);
+        h.clock.advance(1_000);
+      }
+      const asked = Array.from({ length: 12 }, (_, i) => T0 + i * 2_000);
+      expect(h.monitor.reads().pauses.map(({ askedMs }) => askedMs)).toEqual(asked.slice(2).reverse());
+      expect(h.monitor.readsWindow(S0, S0 + 60)!.pauses.map(({ askedMs }) => askedMs)).toEqual(asked);
+      await h.monitor.stop();
+    });
+  });
+
+  // The counts never depend on who looks: an hour without a viewer, with one, and with ten
+  // that ask every route in turn, as pages do whose tabs are changed.
+  describe("an hour with no viewer, one and ten", () => {
+    const HOUR_S = 3_600;
+    const STEPS = (HOUR_S * 1_000) / INTERVAL;
+    /** The rest of DeckTerm is not here, and the monitor makes none of its reads. */
+    const NO_REST = { toolbar: 0, "process-list": 0, "self-check": 0, "own-tmux": 0, operators: 0, "list-git": 0 };
+
+    /** Every viewer asks one route every 15 seconds, each at its own moment and with another one next. */
+    function viewersOf(monitor: ReturnType<typeof createHostMonitor>, now: () => number, viewers: number) {
+      const nowS = () => Math.floor(now() / 1000);
+      const routes = [
+        () => monitor.summary({ mayQuiet: true }),
+        () => monitor.reads(),
+        () => monitor.readsWindow(S0, nowS()),
+        () => monitor.history(["gpus.util", "host.cpu"], HOUR_S),
+        () => monitor.historySpan(["gpus.power", "host.mem"], S0, Math.max(S0 + 60, nowS())),
+        () => monitor.runs(HOUR_S),
+        () => monitor.run(monitor.runs(HOUR_S).runs[0]?.ref ?? "0123456789ab"),
+        () => monitor.events(HOUR_S),
+        () => monitor.energy([S0 - 60, nowS()], [0]),
+      ];
+      const asked = routes.map(() => 0);
+      return {
+        asked,
+        look(step: number) {
+          for (let viewer = 0; viewer < viewers; viewer++) {
+            if ((step + viewer) % 3 !== 0) continue;
+            const route = (Math.floor(step / 3) + viewer) % routes.length;
+            routes[route]!();
+            asked[route]!++;
+          }
+        },
+      };
+    }
+
+    /** What the ledger and the history say at the end of the hour. */
+    function countsOf({ monitor }: Pick<ReturnType<typeof setup>, "monitor">) {
+      const now = monitor.reads().reads.map(({ kind, times, failures, files, open }) => [kind, { times, failures, files, open }] as const);
+      const { reads, readerStarts, sampledS } = monitor.readsWindow(S0, S0 + HOUR_S)!;
+      const written = reads.map(({ kind, times, failures, files }) => [kind, times, failures, files]);
+      return { now: Object.fromEntries(now), written, readerStarts, sampledS };
+    }
+
+    const LINE = "0, Example GPU 48GB, 97, 40800, 48000, 301.20, 300.00, 71, 19\n";
+
+    /** Every reader is the real one, on stand-ins that count how often they are asked. */
+    async function hourOnStandIns(viewers: number) {
+      const dir = mkdtempSync(join(stateDir, "hour-"));
+      const put = (path: string, text: string) => {
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        writeFileSync(join(dir, path), text);
+      };
+      put("proc/self/mounts", "/dev/sda2 / ext4 rw 0 0\n");
+      put("proc/diskstats", "   8      0 sda 1 2 3 4 5 6 7 8 9 10 11\n");
+      put("proc/net/dev", "eth0:1 2 3 4 5 6 7 8 9\n");
+      put("cgroup/cgroup.controllers", "cpu io memory pids\n");
+      put("cgroup/cpu.stat", "usage_usec 0\n");
+      put("passwd", "dev:x:1000:1000::/home/dev:/bin/sh\n");
+      mkdirSync(join(dir, "root/sys/block"), { recursive: true });
+      const calls = { cards: 0, lists: 0, starts: 0, files: 0, pages: 0, passes: 0, server: 0, flows: 0, volumes: 0, groups: 0, health: 0 };
+      const listed = new Set<number>();
+
+      const clock = fakeClock();
+      const { now, setRepeat, clearRepeat, setTimer, clearTimer } = clock.deps;
+      const ledger = createHostReadsLedger({ now, clock: () => 0 });
+      /** Another process every 20 minutes. */
+      const pidNow = () => 41 + Math.floor((now() - T0) / (20 * MINUTE));
+
+      const spawn: SpawnFn = (argv) => {
+        let controller!: ReadableStreamDefaultController<Uint8Array>;
+        const stdout = new ReadableStream<Uint8Array>({
+          start(own) {
+            controller = own;
+          },
+        });
+        const write = (text: string) => controller.enqueue(new TextEncoder().encode(text));
+        let exit!: (code: number) => void;
+        const exited = new Promise<number>((resolve) => (exit = resolve));
+        if (argv.includes("-lms")) {
+          calls.starts++;
+          const sample = () => {
+            calls.cards++;
+            write(LINE);
+          };
+          sample();
+          const repeat = setRepeat(sample, INTERVAL);
+          return {
+            pid: 4_711,
+            stdout,
+            exited,
+            kill: () => {
+              clearRepeat(repeat);
+              exit(143);
+            },
+          };
+        }
+        calls.lists++;
+        if (argv.some((arg) => arg.includes("compute-apps"))) {
+          listed.add(pidNow());
+          write(`GPU-aaaa, ${pidNow()}, 40000, vllm\n`);
+        } else {
+          write("0, GPU-aaaa\n");
+        }
+        controller.close();
+        exit(0);
+        return { stdout, exited, kill: () => {} };
+      };
+      /** What the process table says of any of these processes: an engine in the server's own network. */
+      const tableText = (path: string) => {
+        if (path === "/example/passwd") return "dev:x:1000:1000::/home/dev:/bin/sh\n";
+        if (path === "/example/proc/stat") return "btime 1700000000\n";
+        if (path.endsWith("/cgroup")) return "0::/\n";
+        if (path.endsWith("/stat")) return `41 (vllm) S ${"0 ".repeat(18)}700 0 0\n`;
+        if (path.endsWith("/status")) return "Name:\tvllm\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\n";
+        if (path.endsWith("/cmdline")) return "vllm\0serve\0example-model\0";
+        if (path.endsWith("/net/fib_trie")) return "  |-- 192.0.2.10\n     /32 host LOCAL\n";
+        return null;
+      };
+
+      const h = setup({
+        ...clock.deps,
+        stateDir: join(dir, "state"),
+        ledger,
+        gpuProvider: createNvidiaSmiProvider({
+          binary: "/opt/example/reader",
+          spawn,
+          now,
+          setTimer,
+          clearTimer,
+          ledger,
+          system: {
+            procRoot: "/example/proc",
+            cgroupRoot: "/example/cgroup",
+            passwdPath: "/example/passwd",
+            ownUid: 1000,
+            enginePorts: true,
+            readFile: async (path) => {
+              const text = tableText(path);
+              // One that is not there is not opened.
+              if (text !== null) calls.files++;
+              return text;
+            },
+          },
+        }),
+        engines: "auto",
+        fetchEnginePage: async () => {
+          calls.pages++;
+          return "vllm:generation_tokens_total 5\n";
+        },
+        runRecords: "/example/records",
+        createRecords: (opts) =>
+          createRunRecordsReader({
+            ...opts,
+            listFolder: async () => {
+              calls.passes++;
+              return [];
+            },
+          }),
+        readHost: createHostReader({
+          cpus: () => {
+            calls.server++;
+            return [];
+          },
+          meminfo: () => "MemAvailable: 1024 kB\n",
+          totalmem: () => 64 * GIB,
+          freemem: () => GIB,
+          load1: () => 1,
+          ledger,
+        }),
+        readFlows: undefined,
+        createFlows: (opts) =>
+          createFlowReader({
+            ...opts,
+            procRoot: join(dir, "proc"),
+            sysRoot: join(dir, "sys"),
+            // Asked once for each of the two files of a read.
+            clock: () => {
+              calls.flows += 0.5;
+              return now();
+            },
+          }),
+        readVolumes: createVolumeReader({
+          procRoot: join(dir, "proc"),
+          statfs: async () => {
+            calls.volumes++;
+            return { bsize: 4096, blocks: 1000, bfree: 400, bavail: 300 };
+          },
+          setTimer,
+          clearTimer,
+          ledger,
+        }),
+        groups: "auto",
+        createGroups: (opts) =>
+          createGroupReader({
+            ...opts,
+            root: join(dir, "cgroup"),
+            passwdPath: join(dir, "passwd"),
+            clock: now,
+            processors: () => 4,
+            readFile: (path, maxBytes) => {
+              if (path.endsWith("cgroup.controllers")) calls.groups++;
+              return readStart(path, maxBytes);
+            },
+          }),
+        health: "auto",
+        createHealth: (opts) =>
+          createHostHealthReader({
+            ...opts,
+            root: join(dir, "root"),
+            clock: now,
+            listFolder: (path) => {
+              if (path.endsWith("sys/block")) calls.health++;
+              return readdir(path);
+            },
+          }),
+      });
+
+      /** Until every read that has begun came back, and what follows from it has begun too. */
+      const settle = async () => {
+        for (let quiet = 0; quiet < 4; ) {
+          const isOpen = HOST_READ_KINDS.some((kind) => ledger.of(kind).open > 0);
+          await (isOpen ? Bun.sleep(1) : new Promise((resolve) => setImmediate(resolve)));
+          quiet = isOpen ? 0 : quiet + 1;
+        }
+      };
+      const { asked, look } = viewersOf(h.monitor, now, viewers);
+      await h.monitor.start();
+      await settle();
+      for (let step = 1; step <= STEPS; step++) {
+        // A sample of the cards is over a moment after its last line.
+        clock.advance(200);
+        await settle();
+        clock.advance(INTERVAL - 200);
+        await settle();
+        look(step);
+      }
+      clock.advance(200);
+      await settle();
+      const counts = countsOf(h);
+      expect(h.failures).toEqual([]);
+      await h.monitor.stop();
+      return { counts, calls, processes: listed.size, asked };
+    }
+
+    test("on stand-ins that count their own calls: the same calls and the same counts, and the two agree", async () => {
+      const [none, one, ten] = [await hourOnStandIns(0), await hourOnStandIns(1), await hourOnStandIns(10)];
+      expect(none.asked.every((times) => times === 0)).toBe(true);
+      expect(one.asked.every((times) => times > 5)).toBe(true);
+      expect(ten.asked.every((times) => times > 100)).toBe(true);
+      for (const { calls, counts, processes } of [one, ten]) {
+        expect(calls).toEqual(none.calls);
+        expect(counts).toEqual(none.counts);
+        expect(processes).toBe(none.processes);
+      }
+      const { calls, counts, processes } = none;
+      expect(calls).toMatchObject({ cards: STEPS + 1, starts: 1, server: STEPS + 1, flows: STEPS + 1, volumes: 61, groups: 241, health: 121, passes: 61 });
+      const times = Object.fromEntries(Object.entries(counts.now).map(([kind, count]) => [kind, count.times]));
+      expect(times).toEqual({
+        cards: calls.cards,
+        "card-list": calls.lists,
+        processes,
+        engines: calls.pages,
+        records: calls.passes,
+        server: calls.server,
+        flows: calls.flows,
+        volumes: calls.volumes,
+        groups: calls.groups,
+        health: calls.health,
+        "pause-file": 0,
+        ...NO_REST,
+      });
+      expect(processes).toBe(4);
+      expect(counts.now.processes!.files).toBe(calls.files);
+      expect(calls.pages).toBeGreaterThan(200);
+      for (const [kind, { failures, open }] of Object.entries(counts.now)) expect([kind, failures, open]).toEqual([kind, 0, 0]);
+      expect(counts).toMatchObject({ readerStarts: 1, sampledS: HOUR_S });
+      // The history has the hour without the sample at its very end.
+      expect(counts.written.find(([kind]) => kind === "server")).toEqual(["server", STEPS, 0, null]);
+    }, 180_000);
+
+    test("on the example: the same counts, by the turns that it is meant to take", async () => {
+      const hour = async (viewers: number) => {
+        const h = counting(() => ({
+          mode: "synthetic",
+          gpuProvider: undefined,
+          groups: "auto",
+          health: "auto",
+          stateDir: mkdtempSync(join(stateDir, "example-")),
+        }));
+        const { asked, look } = viewersOf(h.monitor, h.clock.deps.now, viewers);
+        await h.monitor.start();
+        for (let step = 1; step <= STEPS; step++) {
+          h.clock.advance(INTERVAL);
+          look(step);
+        }
+        const counts = countsOf(h);
+        expect(h.failures).toEqual([]);
+        await h.monitor.stop();
+        return { counts, asked };
+      };
+      const [none, one, ten] = [await hour(0), await hour(1), await hour(10)];
+      expect(ten.asked.every((times) => times > 100)).toBe(true);
+      expect(one.counts).toEqual(none.counts);
+      expect(ten.counts).toEqual(none.counts);
+      const times = Object.fromEntries(Object.entries(none.counts.now).map(([kind, count]) => [kind, count.times]));
+      expect(times).toEqual({
+        cards: 721,
+        "card-list": 241,
+        // Its three holders appear once in each of the three cycles.
+        processes: 3,
+        // The one engine that is read serves for eleven of twenty minutes.
+        engines: 3 * 44,
+        records: 61,
+        server: 721,
+        flows: 721,
+        volumes: 61,
+        groups: 241,
+        health: 121,
+        "pause-file": 0,
+        ...NO_REST,
+      });
+      expect(none.counts.now.processes!.files).toBe(45);
+    }, 180_000);
+
+    test("on the example with its services, one of them started and stopped in it: as often as the helper was asked, whoever looks", async () => {
+      const hour = async (viewers: number) => {
+        const clock = fakeClock();
+        const { now } = clock.deps;
+        const { helper, part } = exampleServices(now);
+        const h = setup({
+          ...clock.deps,
+          mode: "synthetic",
+          gpuProvider: undefined,
+          stateDir: mkdtempSync(join(stateDir, "services-")),
+          services: part,
+        });
+        await h.monitor.start();
+        await turn();
+        const services = h.monitor.services()!;
+        const act = async (verb: "start" | "stop") => {
+          const { status, body } = await services.preview("embed-small", PERSON);
+          if (!("id" in body)) throw new Error(`no preview: ${status}`);
+          expect(await services.act("embed-small", verb, body.id, PERSON)).toMatchObject({ status: 200, body: { result: "begun" } });
+        };
+        const ready: number[] = [];
+        for (let step = 1; step <= STEPS; step++) {
+          if (step === STEPS / 4) await act("start");
+          if (step === STEPS / 2) await act("stop");
+          clock.advance(INTERVAL);
+          await turn();
+          for (let viewer = 0; viewer < viewers; viewer++) {
+            h.monitor.summary({ mayQuiet: true });
+            services.answer(now(), PERSON);
+            services.one("embed-small", now(), PERSON);
+          }
+          if (step % (STEPS / 8) === 0) ready.push(h.summary().services!.ready!);
+        }
+        const counts = countsOf(h);
+        const asked = helper.requests();
+        const looks = helper.looks();
+        expect(h.failures).toEqual([]);
+        await h.monitor.stop();
+        return { counts, asked, looks, ready };
+      };
+      const [none, one, ten] = [await hour(0), await hour(1), await hour(10)];
+      expect(one).toEqual(none);
+      expect(ten).toEqual(none);
+      const { counts, asked, looks, ready } = none;
+      // It was started after a quarter of the hour and stopped after a half.
+      expect(ready).toEqual([1, 1, 2, 2, 1, 1, 1, 1]);
+      const { services, "service-actions": actions } = counts.now;
+      expect(services!.times + actions!.times).toBe(asked);
+      // Two previews and two actions, and a list every 15 seconds, more often while something went on.
+      expect(actions).toMatchObject({ times: 4, failures: 0, open: 0 });
+      expect(services).toMatchObject({ failures: 0, open: 0 });
+      expect(services!.times).toBeGreaterThan(241);
+      expect(services!.times).toBeLessThan(280);
+      // The cards were looked at for the first preview and for the start alone.
+      expect(looks).toBe(2);
+    }, 180_000);
+  });
+});
+
+describe("the pause from the host", () => {
+  const S0 = T0 / 1000;
+  const MINUTE = 60_000;
+  const PATH = "/run/example/quiet";
+  const NO_HOST: HostReading = { cpuPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, load1: null, ...NO_FLOWS };
+  type Over = Partial<Parameters<typeof createHostMonitor>[0]>;
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+  /** A folder of its own, for a test with several monitors. */
+  const ownDir = () => mkdtempSync(join(stateDir, "own-"));
+
+  /** What the system says of the pause file; "no-folder": its folder is not there either. */
+  type Answer = "there" | "gone" | "denied" | "no-folder" | "hangs";
+  /** clock: the test's own, so that a machine that halts for a moment makes no look too late. */
+  function pauseFile(first: Answer, clock: () => number) {
+    const errorOf = (code: string) => Object.assign(new Error(`${code}: ${PATH}`), { code });
+    const own = {
+      now: first,
+      /** What it says before that, one for each look. */
+      next: [] as Answer[],
+      asked: 0,
+      /** Called when a look has begun and was not answered yet. */
+      onLook: () => {},
+      /** One that hangs comes back, with what is there by then. */
+      release: () => {},
+    };
+    const createLook: typeof createPauseFileLook = (opts) => {
+      let answer: Answer = first;
+      return createPauseFileLook({
+        ...opts,
+        clock,
+        lstat: async () => {
+          own.asked++;
+          own.onLook();
+          answer = own.next.shift() ?? own.now;
+          if (answer === "hangs") {
+            await new Promise<void>((resolve) => (own.release = resolve));
+            answer = own.now;
+          }
+          if (answer === "there") return {};
+          throw errorOf(answer === "denied" ? "EACCES" : "ENOENT");
+        },
+        stat: async () => {
+          if (answer === "no-folder") throw errorOf("ENOENT");
+          return { isDirectory: () => true };
+        },
+      });
+    };
+    return Object.assign(own, { createLook });
+  }
+
+  const cpuSensor = { id: "cpu-0", kind: "cpu" as const, name: "CPU 1", celsius: 50, limitC: 100 };
+  const healthOf = (atMs: number, over: Partial<HostHealth> = {}): HostHealth => ({
+    atMs,
+    incomplete: false,
+    temperatures: [cpuSensor],
+    arrays: [{ name: "md0", level: "raid1", devices: 2, missing: 0, running: true, action: "idle", progress: null }],
+    memoryErrors: { corrected: 0, uncorrected: 0 },
+    pressure: { cpu: { some: 5 }, memory: { some: 2, full: 1 }, io: { some: 4, full: 3 } },
+    ...over,
+  });
+  const groupsOf = (atMs: number, processorsBusy: number | null = 1): GroupReading => ({
+    atMs,
+    processors: 64,
+    groups: [{ id: "service:web", kind: "service", label: "web", family: "unit-web", processorsBusy, memoryBytes: GIB, tasks: 2 }],
+    restProcessorsBusy: 0.2,
+    truncated: false,
+    unread: [],
+  });
+  const NO_CALLS = { server: 0, flows: 0, volumes: 0, groups: 0, health: 0, records: 0 };
+
+  /**
+   * A monitor with cards, everything switched on and a pause file, all of it stand-ins that
+   * count in its ledger and for themselves. atMs: its clock at the beginning, after T0.
+   */
+  function watched({
+    first = "gone",
+    atMs = 0,
+    dir = stateDir,
+    over = () => ({}),
+  }: {
+    first?: Answer;
+    atMs?: number;
+    dir?: string;
+    over?: (its: { now: () => number; ledger: ReturnType<typeof createHostReadsLedger> }) => Over;
+  } = {}) {
+    const clock = fakeClock();
+    clock.advance(atMs);
+    const { now } = clock.deps;
+    const ledger = createHostReadsLedger({ now, clock: () => 0 });
+    const file = pauseFile(first, now);
+    const hold = createHostHold();
+    const notes: string[] = [];
+    const calls = { ...NO_CALLS };
+    /** How many readers of the server's own figures were made. */
+    const made = { server: 0, flows: 0, groups: 0, health: 0 };
+    /** The reads of these kinds do not come back before their promise does. */
+    const gates = new Map<HostReadKind, Promise<void>>();
+    /** The keys of every figure that was recorded. */
+    const recorded: string[] = [];
+    /** onStart: called as the cards' reader is started; stop: what its end waits for. */
+    const reader = { onStart: () => {}, stop: async () => {} };
+
+    const cards = fakeProvider();
+    const start = cards.provider.start;
+    cards.provider.start = (opts) => {
+      reader.onStart();
+      start(opts);
+      ledger.readerStarted(4_711);
+    };
+    cards.provider.stop = async () => {
+      cards.calls.push("stop");
+      await reader.stop();
+      ledger.readerEnded(false);
+    };
+
+    async function come(kind: "volumes" | "groups" | "health" | "records") {
+      calls[kind]++;
+      const read = ledger.begin(kind);
+      await gates.get(kind);
+      read.end("whole");
+    }
+
+    const h = setup({
+      ...clock.deps,
+      ledger,
+      stateDir: dir,
+      gpuProvider: cards.provider,
+      engines: "auto",
+      fetchEnginePage: async () => null,
+      readHost: undefined,
+      createReadHost: (opts = {}) => {
+        made.server++;
+        return createHostReader({
+          ...opts,
+          cpus: () => {
+            calls.server++;
+            return [];
+          },
+          meminfo: () => "MemAvailable: 33554432 kB\n",
+          totalmem: () => 64 * GIB,
+          freemem: () => GIB,
+          load1: () => 1.5,
+        });
+      },
+      readFlows: undefined,
+      createFlows: (opts) => {
+        made.flows++;
+        return () => {
+          calls.flows++;
+          opts.ledger?.begin("flows").end("whole");
+          return FLOWS;
+        };
+      },
+      readVolumes: async (at) => {
+        await come("volumes");
+        return { atMs: at, list: [{ id: "data", mount: "/data", totalBytes: 100, usedBytes: 40, fillPercent: 40 }] };
+      },
+      groups: "auto",
+      createGroups: () => {
+        made.groups++;
+        return async (at) => {
+          await come("groups");
+          return groupsOf(at);
+        };
+      },
+      health: "auto",
+      createHealth: () => {
+        made.health++;
+        return {
+          read: async () => {
+            const at = now();
+            await come("health");
+            return healthOf(at);
+          },
+        };
+      },
+      runRecords: "/example",
+      createRecords: () => ({
+        read: () => come("records"),
+        end: () => {},
+        recordOf: () => null,
+        recordedIn: () => [],
+        state: () => ({ readAtS: null, incomplete: false }),
+      }),
+      deckTermParts: () => ({ tmux: true, operators: true, operatorAlerts: false }),
+      createStore: (opts) => {
+        const store = createHostMonitorStore(opts);
+        return {
+          ...store,
+          record: (at, values, reads) => {
+            for (const [key, value] of Object.entries(values)) if (value !== null) recorded.push(key);
+            store.record(at, values, reads);
+          },
+        };
+      },
+      pauseFile: PATH,
+      hold,
+      createLook: file.createLook,
+      logNote: (line) => notes.push(line),
+      ...over({ now, ledger }),
+    });
+
+    /** Goes on interval by interval, so that what was read arrives in between. each: what comes with every interval. */
+    async function pass(ms: number, each: (at: number) => void = () => {}) {
+      for (let left = ms; left > 0; left -= INTERVAL) {
+        clock.advance(Math.min(left, INTERVAL));
+        each(now());
+        await turn();
+      }
+    }
+    const one = (kind: HostReadKind) => h.monitor.reads().reads.find((read) => read.kind === kind)!;
+    const stateText = () => readFileSync(join(dir, HOST_READER_STATE_FILE), "utf8");
+    const state = (): HostReaderState => JSON.parse(stateText());
+    const cardsRun = () => cards.calls.at(-1) === "start";
+    return { ...h, clock, ledger, file, hold, notes, calls, made, gates, recorded, reader, cards, cardsRun, pass, one, state, stateText };
+  }
+  async function started(opts: Parameters<typeof watched>[0] = {}) {
+    const h = watched(opts);
+    await h.monitor.start();
+    await turn();
+    return h;
+  }
+  /** Works on the history of a folder while no monitor does. */
+  function withStore(dir: string, step: (store: ReturnType<typeof createHostMonitorStore>) => void) {
+    const store = createHostMonitorStore({ dir, intervalMs: INTERVAL, now: () => T0 });
+    step(store);
+    store.close();
+  }
+  const THERE = "[host-monitor] pause asked for: the pause file is there";
+  const GOES_ON = "[host-monitor] the pause file is gone: reading goes on";
+
+  test("every kind of read is ended by the file, held back or goes on; only the list of all processes is two of these", () => {
+    const lists = [ENDED_BY_FILE, HOST_HELD_KINDS, HOST_PAUSE_GOES_ON] as ReadonlyArray<readonly HostReadKind[]>;
+    for (const kind of HOST_READ_KINDS) {
+      expect([kind, lists.filter((list) => list.includes(kind)).length]).toEqual([kind, kind === "process-list" ? 2 : 1]);
+    }
+  });
+
+  test("with the file there at the start nothing is read for an hour: a first start, after a stop, after a crash, with the switch on", async () => {
+    type Case = { name: string; atMs: number; before: (dir: string) => void | Promise<void>; askedMs: number; sinceMs: number };
+    const crashed: HostPauseSpan = {
+      ...{ by: "file", askedMs: T0 - MINUTE, stoppedMs: T0 - MINUTE, endedMs: null, endUnseen: false, seen: true },
+    };
+    const cases: Case[] = [
+      { name: "a first start", atMs: 0, before: () => {}, askedMs: T0, sinceMs: T0 },
+      {
+        name: "after a clean stop",
+        atMs: MINUTE,
+        before: async (dir) => {
+          const h = await started({ first: "there", dir });
+          await h.monitor.stop();
+          expect(existsSync(join(dir, HOST_READER_STATE_FILE))).toBe(false);
+        },
+        ...{ askedMs: T0, sinceMs: T0 },
+      },
+      {
+        name: "after a crash",
+        atMs: 0,
+        before: (dir) => {
+          withStore(dir, (store) => store.writeState("pauses", JSON.stringify({ sinceMs: T0 - 60 * MINUTE, pauses: [crashed] })));
+          writeFileSync(join(dir, HOST_READER_STATE_FILE), JSON.stringify({ pausedByFile: false, reader: "running" }));
+        },
+        ...{ askedMs: T0 - MINUTE, sinceMs: T0 - MINUTE },
+      },
+      {
+        name: "with the switch on",
+        atMs: 0,
+        before: (dir) => withStore(dir, (store) => store.writeState("quietSinceMs", String(T0 - 2 * MINUTE))),
+        ...{ askedMs: T0, sinceMs: T0 - 2 * MINUTE },
+      },
+    ];
+    for (const { name, atMs, before, askedMs, sinceMs } of cases) {
+      const dir = ownDir();
+      await before(dir);
+      const h = await started({ first: "there", atMs, dir });
+      await h.pass(60 * MINUTE);
+      expect([name, h.calls, h.cards.calls, h.recorded]).toEqual([name, NO_CALLS, [], []]);
+      const answer = h.monitor.reads();
+      expect(answer.cardReader).toMatchObject({ pid: null, starts: 0 });
+      for (const { kind, times, failures, open, lastAtMs } of answer.reads) {
+        if (kind === "pause-file") continue;
+        expect([name, kind, times, failures, open, lastAtMs]).toEqual([name, kind, 0, 0, 0, null]);
+      }
+      // One look at the start and one every 5 seconds.
+      expect([h.file.asked, h.one("pause-file").times]).toEqual([721, 721]);
+      const fromS = S0 + atMs / 1000;
+      const window = h.monitor.readsWindow(fromS, fromS + 3_600)!;
+      expect(window).toMatchObject({ sampledS: 3_600, readerStarts: 0 });
+      expect(window.reads.filter(({ kind, times }) => kind !== "pause-file" && times !== 0)).toEqual([]);
+      expect(answer.pauses).toContainEqual({
+        ...{ by: "file", askedMs, stoppedMs: askedMs, endedMs: null, endUnseen: false, seen: true },
+      });
+      expect(answer.pauses.filter(({ by }) => by === "file")).toHaveLength(1);
+      expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: sinceMs, stale: false });
+      expect(h.summary().paused).toMatchObject({ file: "present", fileSinceMs: askedMs, stillOpen: [] });
+      expect(h.state()).toMatchObject({ pausedByFile: true, reader: "stopped", sinceMs: askedMs });
+      expect([h.notes, h.failures]).toEqual([[THERE], []]);
+      await h.monitor.stop();
+    }
+  }, 120_000);
+
+  test("a first look that hangs, has no permission or finds no folder pauses too, and is told as not known", async () => {
+    for (const [first, code] of [["hangs", "ETIMEDOUT"], ["denied", "EACCES"], ["no-folder", "ENOENT"]] as const) {
+      const h = watched({ first, dir: ownDir() });
+      const starting = h.monitor.start();
+      const unlooked: HostPaused = { ...pausedBySwitch(null, true), file: "unknown" };
+      expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: T0, paused: unlooked });
+      expect(h.monitor.reads().paused).toEqual(unlooked);
+      expect(h.state()).toMatchObject({ pausedByFile: false, reader: "starting", quiet: "file", file: "unknown", sinceMs: null });
+      expect([h.hold.why(), h.monitor.reads().pauses]).toEqual(["first-look", []]);
+      if (first === "hangs") h.clock.advance(2_000);
+      await starting;
+      const sinceMs = h.clock.deps.now();
+      expect(h.summary().paused).toEqual({ ...unlooked, fileSinceMs: sinceMs });
+      await h.pass(MINUTE);
+      expect([first, h.calls, h.cards.calls]).toEqual([first, NO_CALLS, []]);
+      expect(h.monitor.reads().pauses).toEqual([
+        { by: "file", askedMs: sinceMs, stoppedMs: sinceMs, endedMs: null, endUnseen: false, seen: false },
+      ]);
+      expect(h.state()).toMatchObject({ pausedByFile: true, file: "unknown", sinceMs });
+      expect(h.hold.why()).toBe("unchecked");
+      expect(h.notes).toEqual([`[host-monitor] pause asked for: the pause file could not be checked (${code})`]);
+      // One that hangs is not asked again.
+      expect(h.file.asked).toBe(first === "hangs" ? 1 : 13);
+
+      // It is there after all: the same pause, by the host from its beginning.
+      h.file.now = "there";
+      h.file.release();
+      await turn();
+      await h.pass(INTERVAL);
+      expect(h.monitor.reads().pauses).toMatchObject([{ askedMs: sinceMs, endedMs: null, seen: true }]);
+      expect([h.hold.why(), h.notes.at(-1)]).toEqual(["host", THERE]);
+      expect(h.cards.calls).toEqual([]);
+      await h.monitor.stop();
+    }
+  });
+
+  test("without the file reading begins with the first look's answer and not before it", async () => {
+    const h = watched();
+    const starting = h.monitor.start();
+    expect([h.calls, h.made, h.cards.calls]).toEqual([NO_CALLS, { server: 0, flows: 0, groups: 0, health: 0 }, []]);
+    expect(h.hold.why()).toBe("first-look");
+    await starting;
+    await turn();
+    expect(h.cards.calls).toEqual(["start"]);
+    expect(h.calls).toEqual({ server: 1, flows: 1, volumes: 1, groups: 1, health: 1, records: 1 });
+    expect(h.hold.why()).toBeNull();
+    expect(h.summary()).toMatchObject({ quiet: false, quietState: "off", quietSinceMs: null });
+    expect(h.summary().paused).toEqual({ ...pausedBySwitch(null), file: "absent" });
+    expect(h.one("pause-file")).toMatchObject({ state: "reading", times: 1, everyMs: 5_000, limitMs: 2_000 });
+    expect(h.state()).toEqual({
+      ...{ pausedByFile: false, reader: "running", quiet: null, file: "absent", sinceMs: null, readerPid: 4_711 },
+      ...{ stillOpen: [], goesOn: ["pause-file", "process-list", "self-check", "own-tmux"], pid: process.pid, writtenAtMs: T0 },
+    });
+    const written = h.stateText();
+    await h.pass(MINUTE);
+    expect(h.calls.server).toBe(13);
+    // It says the same, so it is not written again.
+    expect(h.stateText()).toBe(written);
+    expect(h.stateText()).not.toContain(PATH);
+    expect([h.monitor.reads().pauses, h.notes, h.failures]).toEqual([[], [], []]);
+    await h.monitor.stop();
+  });
+
+  test("without the setting nobody looks, no state file is written, and reading begins before the start is awaited", async () => {
+    let looks = 0;
+    const open: HostPauseSpan = { by: "file", askedMs: T0 - MINUTE, stoppedMs: T0 - MINUTE, endedMs: null, endUnseen: false, seen: true };
+    withStore(stateDir, (store) => store.writeState("pauses", JSON.stringify({ sinceMs: T0 - 60 * MINUTE, pauses: [open] })));
+    const h = watched({
+      first: "there",
+      over: () => ({
+        pauseFile: null,
+        createLook: () => {
+          looks++;
+          return async () => null;
+        },
+      }),
+    });
+    const starting = h.monitor.start();
+    expect([h.calls.server, h.cards.calls]).toEqual([1, ["start"]]);
+    await starting;
+    await h.pass(MINUTE);
+    expect([looks, h.file.asked, existsSync(join(stateDir, HOST_READER_STATE_FILE))]).toEqual([0, 0, false]);
+    expect(h.one("pause-file")).toMatchObject({ state: "off", times: 0 });
+    expect([h.summary().paused, h.hold.why()]).toEqual([{ ...pausedBySwitch(null), fileEndedMs: T0 }, null]);
+    // One that an earlier setting left open is over, and nobody saw when.
+    expect(h.monitor.reads().pauses).toEqual([{ ...open, endedMs: T0, endUnseen: true }]);
+    expect(h.clock.timers.size).toBe(2);
+    await h.monitor.stop();
+  });
+
+  test("whatever was under way as the file came keeps the pause from being in force, and its late answer goes nowhere", async () => {
+    const gated: HostReadKind[] = ["records", "volumes", "groups", "health"];
+    const isHeldKind = (kind: HostReadKind): kind is HostHeldKind => (HOST_HELD_KINDS as readonly HostReadKind[]).includes(kind);
+    const kinds: HostReadKind[] = ["card-list", "processes", "engines", ...gated, ...HOST_HELD_KINDS];
+    for (const kind of kinds) {
+      const h = watched({ dir: ownDir() });
+      const gate = Promise.withResolvers<void>();
+      let comeBack = () => gate.resolve();
+      if (gated.includes(kind)) h.gates.set(kind, gate.promise);
+      await h.monitor.start();
+      if (isHeldKind(kind)) {
+        void h.hold.run(kind, () => gate.promise, () => undefined);
+      } else if (!gated.includes(kind)) {
+        const read = h.ledger.begin(kind);
+        comeBack = () => read.end("whole");
+      }
+      h.file.now = "there";
+      await h.pass(INTERVAL);
+      const askedMs = T0 + INTERVAL;
+      const cardsStopped = !["card-list", "processes", "engines"].includes(kind);
+      expect([kind, h.monitor.reads().paused]).toEqual([
+        kind,
+        { ...pausedBySwitch(null, cardsStopped), fileSinceMs: askedMs, file: "present", stillOpen: [kind] },
+      ]);
+      expect([h.summary().quietState, h.cards.calls]).toEqual(["stopping", ["start", "stop"]]);
+      expect(h.monitor.reads().pauses).toMatchObject([{ askedMs, stoppedMs: null, endedMs: null }]);
+      expect(h.state()).toMatchObject({ pausedByFile: false, reader: "stopped", file: "present", sinceMs: null, stillOpen: [kind] });
+      expect(h.one(kind)).toMatchObject({ state: "paused", pausedBy: ["file"] });
+
+      h.clock.advance(1_500);
+      const before = h.recorded.length;
+      comeBack();
+      await turn();
+      expect(h.summary()).toMatchObject({ quietState: "on", volumes: null, groups: null, health: null });
+      expect(h.monitor.reads().pauses).toMatchObject([{ askedMs, stoppedMs: askedMs + 1_500, endedMs: null }]);
+      expect(h.state()).toMatchObject({ pausedByFile: true, sinceMs: askedMs + 1_500, stillOpen: [] });
+      expect([kind, h.recorded.length]).toEqual([kind, before]);
+      // Held from the moment the pause was asked for: the place answers without reading.
+      expect(await h.hold.run("toolbar", async () => "read", () => "held")).toBe("held");
+      await h.monitor.stop();
+    }
+  });
+
+  test("whether the cards have stopped is told by itself: a file that comes while another read hangs does not take it back", async () => {
+    const h = watched();
+    const filesystem = Promise.withResolvers<void>();
+    h.gates.set("volumes", filesystem.promise);
+    await h.monitor.start();
+    await turn();
+    const told = () => {
+      const { quietState, paused } = h.summary();
+      return [quietState, paused.cardsStopped, paused.stillOpen];
+    };
+    expect(told()).toEqual(["off", false, []]);
+    const list = h.ledger.begin("card-list");
+    await h.monitor.setQuiet(true);
+    expect(told()).toEqual(["stopping", false, ["card-list"]]);
+    list.end("whole");
+    // The switch does not wait for the filesystem.
+    expect(told()).toEqual(["on", true, []]);
+    h.file.now = "there";
+    await h.pass(INTERVAL);
+    expect(told()).toEqual(["stopping", true, ["volumes"]]);
+    expect(h.monitor.reads().paused).toEqual(h.summary().paused);
+    expect(h.cards.calls).toEqual(["start", "stop"]);
+    filesystem.resolve();
+    await turn();
+    expect(told()).toEqual(["on", true, []]);
+    await h.monitor.stop();
+  });
+
+  test("when the newest pause of each cause ended is told by itself, also while another one goes on and after a restart", async () => {
+    const h = await started();
+    const ends = ({ paused }: { paused: HostPaused }) => [paused.fileEndedMs, paused.switchEndedMs];
+    expect(ends(h.summary())).toEqual([null, null]);
+    h.file.now = "there";
+    await h.pass(INTERVAL);
+    // One that goes on has no end.
+    expect(ends(h.summary())).toEqual([null, null]);
+    h.file.now = "gone";
+    await h.pass(INTERVAL);
+    const fileEndedMs = T0 + 2 * INTERVAL;
+    expect(ends(h.summary())).toEqual([fileEndedMs, null]);
+    expect(ends(await h.monitor.setQuiet(true))).toEqual([fileEndedMs, null]);
+    h.clock.advance(1_000);
+    const both = [fileEndedMs, fileEndedMs + 1_000];
+    expect(ends(await h.monitor.setQuiet(false))).toEqual(both);
+
+    // While newer ones go on it is still the end of those before.
+    h.file.now = "there";
+    await h.pass(INTERVAL);
+    await h.monitor.setQuiet(true);
+    expect(h.summary().paused).toMatchObject({ file: "present", switchSinceMs: expect.any(Number) });
+    expect([ends(h.summary()), ends(h.monitor.reads())]).toEqual([both, both]);
+    await h.monitor.stop();
+
+    // The file went while nobody looked: its end is the time that the list has for it.
+    const again = await started({ atMs: MINUTE });
+    expect(again.monitor.reads().pauses.find(({ by }) => by === "file")).toMatchObject({ endedMs: T0 + MINUTE, endUnseen: true });
+    expect(ends(again.summary())).toEqual([T0 + MINUTE, both[1]!]);
+    await again.monitor.stop();
+  });
+
+  test("the reader's end is waited for, and the state file says how far it came", async () => {
+    const h = await started();
+    const ending = Promise.withResolvers<void>();
+    h.reader.stop = () => ending.promise;
+    h.file.now = "there";
+    await h.pass(INTERVAL);
+    expect(h.summary()).toMatchObject({ quietState: "stopping", error: "still stopping", paused: { cardsStopped: false } });
+    expect(h.state()).toMatchObject({ pausedByFile: false, reader: "stopping", readerPid: 4_711, sinceMs: null });
+    // The file goes while the reader still ends: it is started again only after that.
+    h.file.now = "gone";
+    await h.pass(INTERVAL);
+    expect([h.summary().quietState, h.cards.calls]).toEqual(["off", ["start", "stop"]]);
+    expect(h.monitor.reads().pauses).toMatchObject([{ askedMs: T0 + INTERVAL, stoppedMs: null, endedMs: T0 + 2 * INTERVAL }]);
+    ending.resolve();
+    await turn();
+    expect(h.cards.calls).toEqual(["start", "stop", "start"]);
+    expect(h.state()).toMatchObject({ pausedByFile: false, reader: "running", readerPid: 4_711 });
+    await h.monitor.stop();
+  });
+
+  test("the switch and the file in every order, with a restart in each state: reading goes on when both are gone, and the time has no break", async () => {
+    for (const order of [["switch", "file", "gone", "resume"], ["file", "switch", "gone", "resume"]] as const) {
+      for (const restarts of [false, true]) {
+        const dir = ownDir();
+        let h = await started({ dir });
+        let isOn = false;
+        let fileSinceMs: number | null = null;
+        for (const step of order) {
+          await h.pass(MINUTE - 2 * INTERVAL);
+          if (step === "file") h.file.now = "there";
+          if (step === "gone") h.file.now = "gone";
+          await h.pass(INTERVAL);
+          if (step === "switch" || step === "resume") {
+            isOn = step === "switch";
+            await h.monitor.setQuiet(isOn);
+          }
+          if (step === "file") fileSinceMs = h.clock.deps.now();
+          if (step === "gone") fileSinceMs = null;
+          const holds = fileSinceMs !== null;
+          if (restarts) {
+            await h.monitor.stop();
+            h = await started({ dir, atMs: h.clock.deps.now() - T0, first: holds ? "there" : "gone" });
+          }
+          const where = [order.join(), restarts, step];
+          const { quiet, quietState, quietSinceMs, paused } = h.summary();
+          const isPaused = isOn || holds;
+          // Since the first of the two, though that one may be over.
+          expect([where, quiet, quietState, quietSinceMs]).toEqual([
+            where,
+            isPaused,
+            isPaused ? "on" : "off",
+            isPaused ? T0 + MINUTE - INTERVAL : null,
+          ]);
+          expect([where, paused.fileSinceMs, paused.switchSinceMs !== null]).toEqual([where, fileSinceMs, isOn]);
+          expect([where, h.cardsRun()]).toEqual([where, !isPaused]);
+          const causes: Array<HostPauseSpan["by"]> = [];
+          if (isOn) causes.push("switch");
+          if (holds) causes.push("file");
+          expect([where, h.one("cards").pausedBy, h.one("server").pausedBy]).toEqual([where, causes, holds ? ["file"] : []]);
+          expect(h.state().quiet).toBe(isOn && holds ? "both" : holds ? "file" : isOn ? "switch" : null);
+          const before = h.calls.server;
+          await h.pass(INTERVAL);
+          expect([where, h.calls.server - before]).toEqual([where, holds ? 0 : 1]);
+        }
+        // New ones after the pause of the file, and none for the switch.
+        if (!restarts) expect(h.made).toEqual({ server: 2, flows: 2, groups: 2, health: 2 });
+        expect(h.failures).toEqual([]);
+        await h.monitor.stop();
+      }
+    }
+  });
+
+  describe("the end of a pause", () => {
+    /** In force since the second sample. */
+    async function paused(opts: Parameters<typeof watched>[0] = {}) {
+      const h = await started(opts);
+      h.file.now = "there";
+      await h.pass(INTERVAL);
+      expect(h.state()).toMatchObject({ pausedByFile: true, sinceMs: T0 + INTERVAL });
+      return h;
+    }
+
+    test("the state file takes its word back before the second look, and only that one lets reading begin", async () => {
+      const h = await paused();
+      const said: HostReaderState[] = [];
+      h.file.onLook = () => {
+        said.push(h.state());
+        expect(h.cards.calls).toEqual(["start", "stop"]);
+      };
+      h.file.now = "gone";
+      await h.pass(INTERVAL);
+      expect(said).toMatchObject([
+        { pausedByFile: true, file: "present", reader: "stopped" },
+        { pausedByFile: false, file: "absent", reader: "starting", sinceMs: null },
+      ]);
+      expect(h.cards.calls).toEqual(["start", "stop", "start"]);
+      expect(h.state()).toMatchObject({ pausedByFile: false, file: "absent", reader: "running", quiet: null });
+      expect(h.summary()).toMatchObject({ quiet: false, quietState: "off", quietSinceMs: null });
+      expect(h.monitor.reads().pauses).toEqual([
+        { by: "file", askedMs: T0 + INTERVAL, stoppedMs: T0 + INTERVAL, endedMs: T0 + 2 * INTERVAL, endUnseen: false, seen: true },
+      ]);
+      // That of the first look has ended too.
+      expect([h.hold.why(), h.hold.ends()]).toEqual([null, 2]);
+      expect(h.notes).toEqual([THERE, GOES_ON]);
+      await h.monitor.stop();
+    });
+
+    test("a file that is back at the second look: the pause never ended", async () => {
+      const h = await paused();
+      h.file.next = ["gone", "there"];
+      await h.pass(INTERVAL);
+      expect(h.file.next).toEqual([]);
+      expect(h.cards.calls).toEqual(["start", "stop"]);
+      expect(h.state()).toMatchObject({ pausedByFile: true, file: "present", sinceMs: T0 + INTERVAL });
+      expect(h.monitor.reads().pauses).toMatchObject([{ askedMs: T0 + INTERVAL, endedMs: null }]);
+      expect([h.hold.why(), h.notes]).toEqual(["host", [THERE]]);
+      await h.monitor.stop();
+    });
+
+    test("a second look that hangs: paused as before until its limit, then because the file could not be checked", async () => {
+      const h = await paused();
+      h.file.now = "gone";
+      h.file.next = ["gone", "hangs"];
+      await h.pass(INTERVAL);
+      expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", paused: { file: "present" } });
+      expect(h.state()).toMatchObject({ pausedByFile: false, file: "absent" });
+      // The pause has not ended, so nobody can end it from the page.
+      expect(await h.monitor.setQuiet(false)).toMatchObject({ refused: "paused_by_host", quiet: true });
+      h.clock.advance(2_000);
+      await turn();
+      expect(h.summary().paused).toMatchObject({ file: "unknown", fileSinceMs: T0 + INTERVAL });
+      expect(h.state()).toMatchObject({ pausedByFile: true, file: "unknown", sinceMs: T0 + INTERVAL });
+      expect(h.cards.calls).toEqual(["start", "stop"]);
+      h.file.release();
+      await turn();
+      // Up to the next sample and no further: this clock would run the limit of that look out before its answer.
+      h.clock.advance(INTERVAL - 2_000);
+      await turn();
+      expect(h.cards.calls).toEqual(["start", "stop", "start"]);
+      expect(h.monitor.reads().pauses).toMatchObject([{ askedMs: T0 + INTERVAL, endedMs: T0 + 3 * INTERVAL, seen: true }]);
+      await h.monitor.stop();
+    });
+
+    test("a script and the monitor, each with its two steps, in every order: never a true that a start of the reader follows", async () => {
+      // The script makes its file and then reads the state; the monitor takes its word back and then looks.
+      for (const makes of [0, 1, 2]) {
+        for (const reads of [0, 1, 2].filter((at) => at >= makes)) {
+          let place = -1;
+          let wasTrue = false as boolean;
+          const h: ReturnType<typeof watched> = await paused({
+            dir: ownDir(),
+            over: () => ({
+              createStateFile: (dir) => {
+                const real = createHostReaderStateFile(dir);
+                return {
+                  ...real,
+                  write: (state) => {
+                    // The first look said "gone", and the word is not taken back yet.
+                    if (place === 0 && state.file === "absent") script();
+                    return real.write(state);
+                  },
+                };
+              },
+            }),
+          });
+          const script = () => {
+            if (makes === place) h.file.now = "there";
+            if (reads === place) wasTrue = h.state().pausedByFile;
+            place++;
+          };
+          h.file.now = "gone";
+          h.file.onLook = () => {
+            if (place === 1) script();
+          };
+          place = 0;
+          await h.pass(INTERVAL);
+          expect([makes, reads, place]).toEqual([makes, reads, 2]);
+          script();
+          const isStarted = h.cards.calls.filter((call) => call === "start").length === 2;
+          expect([makes, reads, wasTrue && isStarted]).toEqual([makes, reads, false]);
+          expect(isStarted).toBe(makes === 2);
+          // Read before it was taken back it was true, and then the second look saw the file.
+          if (reads === 0) expect(wasTrue).toBe(true);
+          await h.pass(INTERVAL);
+          expect(h.state().pausedByFile).toBe(true);
+          expect(h.cardsRun()).toBe(false);
+          await h.monitor.stop();
+        }
+      }
+    });
+  });
+
+  test("a true that a crash left is taken back before the reader starts; while that cannot be done nothing is read", async () => {
+    const leave = (dir: string) => writeFileSync(join(dir, HOST_READER_STATE_FILE), JSON.stringify({ pausedByFile: true, reader: "stopped" }));
+    /** The state file of a disk that takes no writes: it can be neither replaced nor, perhaps, removed. */
+    const stuck = { isFull: true, canRemove: false };
+    const over = (): Over => ({
+      createStateFile: (dir) => {
+        const real = createHostReaderStateFile(dir);
+        return {
+          write: (state) => (stuck.isFull ? { ok: false, code: "EROFS" } : real.write(state)),
+          remove: () => (stuck.isFull && !stuck.canRemove ? false : real.remove()),
+        };
+      },
+    });
+    const NOT_WRITTEN = "host-monitor: the state file for the host's script could not be written (EROFS)";
+
+    const dirOf = ownDir();
+    leave(dirOf);
+    const crashed = watched({ dir: dirOf });
+    const said: boolean[] = [];
+    crashed.reader.onStart = () => said.push(crashed.state().pausedByFile);
+    await crashed.monitor.start();
+    expect([said, crashed.cards.calls]).toEqual([[false], ["start"]]);
+    await crashed.monitor.stop();
+
+    const dir = ownDir();
+    leave(dir);
+    const h = watched({ dir, over });
+    h.reader.onStart = () => said.push(h.state().pausedByFile);
+    await h.monitor.start();
+    await h.pass(MINUTE);
+    // The file is not there, but an old "true" is.
+    expect(h.state().pausedByFile).toBe(true);
+    expect([h.calls, h.cards.calls, h.hold.why()]).toEqual([NO_CALLS, [], "unchecked"]);
+    expect(h.summary().paused).toMatchObject({ file: "unknown", fileSinceMs: T0 });
+    expect(h.failures).toEqual([NOT_WRITTEN]);
+    expect(h.notes).toEqual(["[host-monitor] pause asked for: the state file for the host's script can be neither written nor removed"]);
+    stuck.isFull = false;
+    await h.pass(INTERVAL);
+    expect([said, h.cards.calls]).toEqual([[false, false], ["start"]]);
+    expect(h.notes.at(-1)).toBe(GOES_ON);
+    await h.monitor.stop();
+
+    // One that can only be removed is, and without it nothing is promised.
+    Object.assign(stuck, { isFull: true, canRemove: true });
+    const gone = ownDir();
+    leave(gone);
+    const removed = watched({ dir: gone, over });
+    await removed.monitor.start();
+    expect([removed.cards.calls, existsSync(join(gone, HOST_READER_STATE_FILE))]).toEqual([["start"], false]);
+    expect(removed.failures).toEqual([NOT_WRITTEN]);
+    await removed.monitor.stop();
+  });
+
+  test("a history that has no place for a new figure says so in the log, once", async () => {
+    let ignored = 0;
+    const h = await started({
+      over: () => ({
+        createStore: (opts) => ({ ...createHostMonitorStore(opts), ignoredCount: () => ignored }),
+      }),
+    });
+    await h.pass(2 * INTERVAL);
+    const FULL = "[host-monitor] the history is full (256 series): new figures are shown but not kept until an old one has left it";
+    expect(h.notes).not.toContain(FULL);
+    ignored = 3;
+    await h.pass(3 * INTERVAL);
+    expect(h.notes.filter((line) => line === FULL)).toHaveLength(1);
+  });
+
+  test("a stop of the reader that failed is tried again with the next look", async () => {
+    const h = await started();
+    let stops = 0;
+    h.reader.stop = async () => {
+      if (stops++ < 2) throw new Error("broken stop");
+    };
+    h.file.now = "there";
+    await h.pass(INTERVAL);
+    expect(h.summary()).toMatchObject({ quietState: "failed", error: "cannot stop", paused: { cardsStopped: false } });
+    expect(h.state()).toMatchObject({ pausedByFile: false, reader: "cannot-stop", sinceMs: null });
+    // Nobody is told that reading is paused.
+    const refused = await h.monitor.setQuiet(false);
+    expect(refused).toMatchObject({ refused: "paused_by_host", quietState: "failed" });
+    expect(quietRefusedText(refused.paused)).toStartWith("The host has asked for a pause of reading, which is not in force yet.");
+    await h.pass(INTERVAL);
+    expect(h.summary().quietState).toBe("failed");
+    await h.pass(INTERVAL);
+    expect(stops).toBe(3);
+    expect(h.summary()).toMatchObject({ quietState: "on", error: null });
+    expect(h.monitor.reads().pauses).toMatchObject([{ askedMs: T0 + INTERVAL, stoppedMs: T0 + 3 * INTERVAL }]);
+    expect(h.state()).toMatchObject({ pausedByFile: true, reader: "stopped" });
+    await h.monitor.stop();
+  });
+
+  test("a resume is refused in all three states of the file and changes nothing; a pause that is asked for outlives the file", async () => {
+    for (const [answer, file] of [["there", "present"], ["denied", "unknown"]] as const) {
+      const dir = ownDir();
+      const h = await started({ dir });
+      h.file.now = answer;
+      await h.pass(INTERVAL);
+      const sinceMs = T0 + INTERVAL;
+      const paused: HostPaused = { ...pausedBySwitch(null, true), fileSinceMs: sinceMs, file };
+      const refusal = { requested: false, saved: false, quiet: true, quietState: "on" as const, quietSinceMs: sinceMs, refused: "paused_by_host" as const };
+      expect(await h.monitor.setQuiet(false)).toEqual({ ...refusal, paused });
+
+      h.clock.advance(1_000);
+      const both = { ...paused, switchSinceMs: sinceMs + 1_000 };
+      expect(await h.monitor.setQuiet(true)).toEqual({ ...refusal, requested: true, saved: true, refused: null, paused: both });
+      expect(h.state()).toMatchObject({ pausedByFile: true, quiet: "both" });
+      expect(h.monitor.reads().pauses).toMatchObject([
+        { by: "switch", askedMs: sinceMs + 1_000, stoppedMs: sinceMs + 1_000, endedMs: null },
+        { by: "file", askedMs: sinceMs, stoppedMs: sinceMs, endedMs: null },
+      ]);
+      // Also when it is on: the switch stays.
+      expect(await h.monitor.setQuiet(false)).toEqual({ ...refusal, paused: both });
+
+      h.file.now = "gone";
+      h.clock.advance(4_000);
+      await turn();
+      expect(h.summary()).toMatchObject({ quiet: true, quietState: "on", quietSinceMs: sinceMs });
+      expect(h.summary().paused).toEqual({ ...pausedBySwitch(sinceMs + 1_000), file: "absent", fileEndedMs: sinceMs + 5_000 });
+      expect(h.state()).toMatchObject({ pausedByFile: false, reader: "stopped", quiet: "switch", file: "absent", sinceMs: null });
+      expect(h.notes.at(-1)).toBe("[host-monitor] the pause file is gone: the switch still pauses the cards");
+      const before = h.calls.server;
+      await h.pass(INTERVAL);
+      expect([h.calls.server - before, h.cards.calls]).toEqual([1, ["start", "stop"]]);
+      expect(await h.monitor.setQuiet(false)).toMatchObject({ quiet: false, quietSinceMs: null, refused: null, saved: true });
+      expect(h.cards.calls).toEqual(["start", "stop", "start"]);
+      await h.monitor.stop();
+    }
+
+    const unlooked = watched({ first: "hangs", dir: ownDir() });
+    const starting = unlooked.monitor.start();
+    const result = await unlooked.monitor.setQuiet(false);
+    expect(result).toMatchObject({ refused: "paused_by_host", saved: false, paused: { file: "unknown", fileSinceMs: null } });
+    unlooked.file.now = "gone";
+    unlooked.file.release();
+    await starting;
+    expect(unlooked.cards.calls).toEqual(["start"]);
+    await unlooked.monitor.stop();
+  });
+
+  describe("the counts of a pause", () => {
+    const by = (window: ReturnType<ReturnType<typeof setup>["monitor"]["readsWindow"]>) =>
+      Object.fromEntries(window!.reads.map((read) => [read.kind, read]));
+
+    test("a window inside it has zeros and not unknowns, in minutes and in quarters, also from the first moment of a history", async () => {
+      const h = await started();
+      await h.pass(10 * MINUTE - INTERVAL);
+      h.file.now = "there";
+      await h.pass(30 * MINUTE);
+      h.file.now = "gone";
+      await h.pass(10 * MINUTE + INTERVAL);
+
+      const inside = h.monitor.readsWindow(S0 + 660, S0 + 2_340)!;
+      expect(inside).toMatchObject({ fromS: S0 + 660, toS: S0 + 2_340, stepS: 60, sampledS: 1_680, readerStarts: 0 });
+      for (const { kind, times, failures } of inside.reads) {
+        expect([kind, times, failures]).toEqual([kind, kind === "pause-file" ? 336 : 0, 0]);
+      }
+      // The minute in which it begins has one read of the server and all its samples.
+      const edge = h.monitor.readsWindow(S0 + 600, S0 + 660)!;
+      expect([edge.sampledS, by(edge).server!.times]).toEqual([60, 1]);
+      const all = h.monitor.readsWindow(S0, S0 + 3_000)!;
+      expect([all.sampledS, by(all).server!.times, by(all).toolbar!.times]).toEqual([3_000, 121 + 119, 0]);
+      await h.monitor.stop();
+
+      // Days later only the quarters are left.
+      const later = await started({ atMs: 3 * 86_400_000 });
+      const quarter = later.monitor.readsWindow(S0 + 900, S0 + 1_800)!;
+      expect(quarter).toMatchObject({ stepS: 900, sampledS: 900, readerStarts: 0 });
+      for (const { kind, times } of quarter.reads) expect([kind, times]).toEqual([kind, kind === "pause-file" ? 180 : 0]);
+      await later.monitor.stop();
+
+      const fresh = await started({ first: "there", dir: ownDir() });
+      await fresh.pass(5 * MINUTE);
+      const first = fresh.monitor.readsWindow(S0, S0 + 240)!;
+      expect(first.sampledS).toBe(240);
+      for (const { kind, times } of first.reads) expect([kind, times]).toEqual([kind, kind === "pause-file" ? 48 : 0]);
+      await fresh.monitor.stop();
+    }, 60_000);
+
+    test("every interval leaves exactly one mark, with a read of the server or without one, also where a pause begins and ends and at a start", async () => {
+      /** How many reads of the server and how many marks each of the first minutes has, from the file itself. */
+      const minutesIn = (dir: string, minutes: number) => {
+        const db = new Database(join(dir, HOST_MONITOR_FILE));
+        const rows = db
+          .query<{ key: string; atS: number; count: number }, []>(
+            "SELECT series.key AS key, minutes.bucket AS atS, minutes.count AS count FROM minutes JOIN series ON series.id = minutes.series_id",
+          )
+          .all();
+        db.close();
+        const countsOf = (key: string) =>
+          Array.from({ length: minutes }, (_, minute) => rows.find((row) => row.key === key && row.atS === S0 + minute * 60)?.count ?? 0);
+        return { reads: countsOf("reads.server"), marks: countsOf(OTHERS_COUNTED_SERIES) };
+      };
+
+      const dir = ownDir();
+      const h = await started({ dir });
+      await h.pass(5 * MINUTE + 25_000);
+      h.file.now = "there";
+      // Seen half a minute into the sixth minute, right after the sample of that moment.
+      await h.pass(INTERVAL);
+      expect(h.summary().quiet).toBe(true);
+      await h.pass(2 * MINUTE + 30_000);
+      // Two looks that do not end it, in the ninth.
+      h.file.next = ["gone", "there"];
+      await h.pass(2 * MINUTE + 25_000);
+      expect([h.file.next, h.summary().quiet]).toEqual([[], true]);
+      h.file.now = "gone";
+      // And the two that do, half a minute into the eleventh.
+      await h.pass(INTERVAL);
+      expect(h.summary().quiet).toBe(false);
+      await h.pass(MINUTE + 30_000);
+      await h.monitor.stop();
+      expect(minutesIn(dir, 12)).toEqual({
+        reads: [12, 12, 12, 12, 12, 7, 0, 0, 0, 0, 5, 12],
+        marks: Array(12).fill(12),
+      });
+
+      for (const first of ["there", "gone"] as const) {
+        for (const atMs of [0, 20_000]) {
+          const own = ownDir();
+          const start = await started({ first, atMs, dir: own });
+          await start.pass(3 * MINUTE - atMs);
+          await start.monitor.stop();
+          // The start takes the first sample itself. On the minute that one is the first of twelve;
+          // 20 seconds later the minute that goes on has the eight that are left of it.
+          const marks = [atMs === 0 ? 12 : 8, 12, 12];
+          expect([first, atMs, minutesIn(own, 3)]).toEqual([first, atMs, { reads: first === "gone" ? marks : [0, 0, 0], marks }]);
+        }
+      }
+    }, 60_000);
+
+    test("an hour with a pause in it has the same counts with no viewer, one and ten", async () => {
+      const hour = async (viewers: number) => {
+        const h = await started({ dir: ownDir(), over: () => ({ mode: "synthetic", gpuProvider: undefined }) });
+        const ask = () => {
+          const nowS = Math.floor(h.clock.deps.now() / 1000);
+          h.summary();
+          h.monitor.reads();
+          h.monitor.readsWindow(S0, nowS);
+          h.monitor.history(["gpus.util", "host.cpu"], 3_600);
+          h.monitor.runs(3_600);
+          h.monitor.events(3_600);
+          h.monitor.energy([S0 - 60, nowS], [0]);
+        };
+        for (let step = 1; step <= 720; step++) {
+          if (step === 240) h.file.now = "there";
+          if (step === 480) h.file.now = "gone";
+          await h.pass(INTERVAL);
+          if (step % 12 === 0) for (let viewer = 0; viewer < viewers; viewer++) ask();
+        }
+        const { reads, readerStarts, sampledS } = h.monitor.readsWindow(S0, S0 + 3_600)!;
+        const now = h.monitor.reads().reads.map(({ kind, times, failures, files, open }) => ({ kind, times, failures, files, open }));
+        expect(h.failures).toEqual([]);
+        await h.monitor.stop();
+        return { reads, readerStarts, sampledS, now };
+      };
+      const [none, one, ten] = [await hour(0), await hour(1), await hour(10)];
+      expect(one).toEqual(none);
+      expect(ten).toEqual(none);
+      expect(none.sampledS).toBe(3_600);
+      // 721 samples, of which 240 lie in the pause.
+      expect(none.now.find(({ kind }) => kind === "server")!.times).toBe(481);
+    }, 180_000);
+  });
+
+  test("no figure is written for the time of a pause, and no zero that nobody gave; the same with the example", async () => {
+    const real = { over: () => ({}), file: HOST_MONITOR_FILE };
+    const example = { over: (): Over => ({ mode: "synthetic", gpuProvider: undefined }), file: HOST_MONITOR_SYNTHETIC_FILE };
+    for (const { over, file } of [real, example]) {
+      const dir = ownDir();
+      const h = await started({ dir, over });
+      const deliver = (atMs: number) => {
+        if (h.cardsRun()) h.cards.deliver([card(0)], atMs);
+      };
+      await h.pass(5 * MINUTE - INTERVAL, deliver);
+      h.file.now = "there";
+      await h.pass(20 * MINUTE, deliver);
+      h.file.now = "gone";
+      await h.pass(5 * MINUTE + INTERVAL, deliver);
+      const { t, series } = h.monitor.historySpan(["host.mem", "host.vol.data.fill", "health.temp.cpu", "gpu.0.util"], S0, S0 + 1_800)!;
+      for (const { key, avg } of series) {
+        const inPause = avg.filter((_, step) => t[step]! >= S0 + 360 && t[step]! < S0 + 1_500);
+        expect([key, inPause.length, inPause.every((value) => value === null)]).toEqual([key, 19, true]);
+        expect([key, avg[0] === null, avg.at(-1) === null]).toEqual([key, false, false]);
+      }
+      await h.monitor.stop();
+
+      const db = new Database(join(dir, file));
+      const rows = db
+        .query<{ key: string; atS: number; min: number }, []>(
+          "SELECT series.key AS key, minutes.bucket AS atS, minutes.min AS min FROM minutes JOIN series ON series.id = minutes.series_id",
+        )
+        .all();
+      db.close();
+      const inPause = rows.filter(({ atS }) => atS >= S0 + 360 && atS < S0 + 1_500);
+      expect([...new Set(inPause.map(({ key }) => key))].sort()).toEqual([OTHERS_COUNTED_SERIES, "reads.pause-file"]);
+      expect(inPause).toHaveLength(2 * 19);
+      if (file !== HOST_MONITOR_FILE) continue;
+      const zeros = rows.filter(({ key, min }) => min === 0 && !key.startsWith("reads."));
+      // This one the stand-in gave.
+      expect([...new Set(zeros.map(({ key }) => key))]).toEqual(["host.disk.written"]);
+    }
+  }, 60_000);
+
+  test("the switch alone changes nothing for the server: its figures are read, recorded and told by the same readers", async () => {
+    const h = await started();
+    const before = { ...h.calls };
+    await h.monitor.setQuiet(true);
+    h.recorded.length = 0;
+    await h.pass(2 * MINUTE);
+    expect(h.calls).toEqual({
+      ...{ server: before.server + 24, flows: before.flows + 24, volumes: before.volumes + 2 },
+      ...{ groups: before.groups + 8, health: before.health + 4, records: before.records },
+    });
+    expect(h.made).toEqual({ server: 1, flows: 1, groups: 1, health: 1 });
+    for (const key of ["host.mem", "host.vol.data.fill", "group.unit-web.cpu", "health.temp.cpu"]) expect(h.recorded).toContain(key);
+    const { host, volumes, groups, health, watch } = h.summary();
+    expect(host).toMatchObject({ memoryUsedBytes: 32 * GIB, ...FLOWS });
+    expect([volumes?.atMs, groups?.atMs, health?.atMs]).toEqual([T0 + 2 * MINUTE, T0 + 2 * MINUTE, T0 + 2 * MINUTE]);
+    expect(watch).toEqual({ atMs: T0 + 2 * MINUTE, concerns: [] });
+    expect(h.state()).toMatchObject({ pausedByFile: false, reader: "stopped", quiet: "switch", file: "absent" });
+    expect(h.hold.why()).toBeNull();
+    await h.monitor.stop();
+  });
+
+  test("no rate reaches over a pause, however short: the first read says none, the second that of the time since the first", async () => {
+    for (const intervals of [1, 4, 20]) {
+      let jump = 0;
+      const h = watched({
+        dir: ownDir(),
+        over: ({ now, ledger }) => {
+          const passedMs = () => now() - T0;
+          /** A counter that grows by ten a second, read as the real readers do: by the read before. */
+          const rateReader = () => {
+            let last: { value: number; atMs: number } | null = null;
+            return (): number | null => {
+              const read = { value: passedMs() / 100 + jump, atMs: now() };
+              const rate = last && ((read.value - last.value) * 1000) / (read.atMs - last.atMs);
+              last = read;
+              return rate;
+            };
+          };
+          return {
+            createReadHost: () =>
+              createHostReader({
+                // A quarter of the time is busy.
+                cpus: () => [{ times: { user: passedMs() + jump, idle: 3 * passedMs() } }],
+                meminfo: () => "MemAvailable: 33554432 kB\n",
+                totalmem: () => 64 * GIB,
+                freemem: () => GIB,
+                load1: () => 1,
+                ledger,
+              }),
+            createFlows: () => {
+              const rate = rateReader();
+              return () => {
+                const each = rate();
+                return { diskReadBytesPerS: each, diskWrittenBytesPerS: each, netReceivedBytesPerS: each, netSentBytesPerS: each };
+              };
+            },
+            createGroups: () => {
+              const rate = rateReader();
+              return async (atMs) => groupsOf(atMs, rate());
+            },
+            createHealth: () => {
+              const rate = rateReader();
+              return {
+                read: async () => {
+                  const some = rate();
+                  return healthOf(now(), { pressure: { cpu: { some }, memory: { some, full: some }, io: { some, full: some } } });
+                },
+              };
+            },
+          };
+        },
+      });
+      const rates = () => {
+        const { host, groups, health } = h.summary();
+        return {
+          cpu: host.cpuPercent,
+          flows: [host.diskReadBytesPerS, host.diskWrittenBytesPerS, host.netReceivedBytesPerS, host.netSentBytesPerS],
+          groups: groups?.list[0]?.processorsBusy,
+          pressure: health?.pressure?.cpu.some,
+        };
+      };
+      const NONE = { cpu: null, flows: Array(4).fill(null), groups: null, pressure: null };
+      const ALL = { cpu: 25, flows: Array(4).fill(10), groups: 10, pressure: 10 };
+      await h.monitor.start();
+      await turn();
+      expect(rates()).toEqual(NONE);
+      await h.pass(MINUTE);
+      expect(rates()).toEqual(ALL);
+
+      h.file.now = "there";
+      await h.pass(INTERVAL);
+      jump = 1_000_000;
+      await h.pass((intervals - 1) * INTERVAL);
+      h.file.now = "gone";
+      await h.pass(INTERVAL);
+      expect([intervals, h.summary().quiet]).toEqual([intervals, false]);
+      await h.pass(INTERVAL);
+      expect([intervals, rates()]).toEqual([intervals, NONE]);
+      await h.pass(INTERVAL);
+      expect([intervals, rates()]).toEqual([intervals, { ...ALL, groups: null, pressure: null }]);
+      // The groups come with every third sample, the health with every sixth.
+      await h.pass(2 * INTERVAL);
+      expect([intervals, rates()]).toEqual([intervals, { ...ALL, pressure: null }]);
+      await h.pass(3 * INTERVAL);
+      expect([intervals, rates()]).toEqual([intervals, ALL]);
+      await h.monitor.stop();
+    }
+  });
+
+  test("from the look that sees the file no figure of the server is told as of now, and with the first sample after it all are back", async () => {
+    const told = (h: ReturnType<typeof watched>) => {
+      const { host, volumes, groups, health } = h.summary();
+      return { host, volumes, groups, health };
+    };
+    const NOTHING = { host: NO_HOST, volumes: null, groups: null, health: null };
+    const isAll = (h: ReturnType<typeof watched>) => {
+      const { host, volumes, groups, health } = told(h);
+      return host.memoryUsedBytes !== null && volumes !== null && groups !== null && health !== null;
+    };
+    for (const answer of ["there", "denied"] as const) {
+      const h = await started({ dir: ownDir() });
+      await h.pass(INTERVAL);
+      expect(isAll(h)).toBe(true);
+      h.file.now = answer;
+      await h.pass(INTERVAL);
+      expect([answer, told(h)]).toEqual([answer, NOTHING]);
+      h.file.now = "gone";
+      await h.pass(INTERVAL);
+      // The pause is over, and nothing was read yet.
+      expect([h.summary().quiet, told(h)]).toEqual([false, NOTHING]);
+      await h.pass(INTERVAL);
+      expect(isAll(h)).toBe(true);
+
+      // Not looked at yet, after another start of the same monitor.
+      await h.monitor.stop();
+      h.file.next = ["hangs"];
+      const starting = h.monitor.start();
+      expect(told(h)).toEqual(NOTHING);
+      h.file.release();
+      await starting;
+      await turn();
+      expect(isAll(h)).toBe(true);
+      await h.monitor.stop();
+    }
+  });
+
+  describe("what needs a look", () => {
+    const seeds: Array<Pick<HostConcern, "kind" | "subject" | "figure">> = [
+      { kind: "card-hot", subject: { card: 0 }, figure: 88 },
+      { kind: "card-gone", subject: { card: 1 }, figure: null },
+      { kind: "card-unheld", subject: { card: 2 }, figure: 200 },
+      { kind: "reader-silent", subject: {}, figure: null },
+      { kind: "memory-low", subject: {}, figure: 2 },
+      { kind: "volume-full", subject: { volume: "/data" }, figure: 95 },
+      { kind: "array-degraded", subject: { array: "md0" }, figure: 1 },
+      { kind: "sensor-hot", subject: { sensor: { id: "cpu-0", name: "CPU 1" } }, figure: 97 },
+      { kind: "memory-uncorrected", subject: {}, figure: 1 },
+      { kind: "memory-corrected", subject: {}, figure: 2 },
+      { kind: "memory-pressure", subject: {}, figure: 40 },
+      {
+        kind: "engine-waiting",
+        subject: { engine: { holderId: "c:a", port: 8000, name: "vLLM", model: "example-org/example-model" } },
+        figure: 3,
+      },
+    ];
+    const kindsOf = (concerns: HostConcern[] | undefined) => concerns?.map(({ kind }) => kind).sort();
+
+    test("every kind that is open stays open through a pause and a restart in it, and has ended unseen with the first good reading", async () => {
+      withStore(stateDir, (store) => {
+        const concerns = seeds.map((seed): HostConcern => ({
+          ...seed,
+          ...{ id: `example-${seed.kind}`, beganAtS: S0 - 600, endedAtS: null, endedUnseen: false },
+        }));
+        store.saveEvents({ concerns, happenings: [] });
+        const facts = { name: "Example GPU 48GB", memoryTotalBytes: 48 * GIB, powerLimitW: 300, seenAtMs: T0 - 600_000 };
+        const cards = [0, 1, 2].map((index) => ({ index, ...facts, missing: index === 1 }));
+        store.writeState("cards", JSON.stringify({ source: "nvidia-smi", cards }));
+      });
+      const all = seeds.map(({ kind }) => kind).sort();
+      let h = watched({ first: "hangs" });
+      const starting = h.monitor.start();
+      // Told also before the first look.
+      expect(kindsOf(h.summary().watch?.concerns)).toEqual(all);
+      h.file.now = "there";
+      h.file.release();
+      await starting;
+      for (const ms of [INTERVAL, 60 * MINUTE]) {
+        await h.pass(ms);
+        expect([ms, kindsOf(h.summary().watch?.concerns)]).toEqual([ms, all]);
+      }
+      await h.monitor.stop();
+      const againMs = 60 * MINUTE + 2 * INTERVAL;
+      h = await started({ first: "there", atMs: againMs });
+      await h.pass(INTERVAL);
+      expect(kindsOf(h.summary().watch?.concerns)).toEqual(all);
+      const { concerns } = h.monitor.events(3 * 3_600);
+      expect(concerns).toHaveLength(seeds.length);
+      expect(concerns.filter(({ endedAtS }) => endedAtS !== null)).toEqual([]);
+      expect(h.monitor.reads().reads.filter(({ failures }) => failures > 0)).toEqual([]);
+
+      h.file.now = "gone";
+      await h.pass(INTERVAL);
+      await h.pass(INTERVAL, (atMs) => {
+        h.cards.deliver([card(0), card(1), card(2, { utilPercent: 20 })], atMs);
+        h.cards.deliverHolders({ atMs, list: [] });
+      });
+      const ended = h.monitor.events(3 * 3_600).concerns;
+      expect(kindsOf(ended)).toEqual(all);
+      for (const { kind, endedAtS, endedUnseen } of ended) {
+        expect([kind, endedAtS, endedUnseen]).toEqual([kind, S0 + (againMs + 3 * INTERVAL) / 1000, true]);
+      }
+      expect(h.failures).toEqual([]);
+      await h.monitor.stop();
+    }, 60_000);
+
+    test("readings from before and after a pause of one interval are not in a row, and what began ends unseen after the next one", async () => {
+      let isLow = true;
+      const h = await started({
+        over: () => ({ readHost: () => ({ ...HOST, memoryUsedBytes: (isLow ? 63 : 8) * GIB }) }),
+      });
+      const deliver = (atMs: number) => {
+        if (h.cardsRun()) h.cards.deliver([card(0, isLow ? { tempC: 88, tempMarginC: 2 } : {})], atMs);
+      };
+      const kinds = () => kindsOf(h.summary().watch?.concerns);
+      deliver(T0);
+      h.file.now = "there";
+      await h.pass(INTERVAL, deliver);
+      h.file.now = "gone";
+      await h.pass(INTERVAL, deliver);
+      // Two of the three that each of them needs were before the pause.
+      const after: unknown[] = [];
+      for (let i = 0; i < 3; i++) {
+        await h.pass(INTERVAL, deliver);
+        after.push(kinds());
+      }
+      expect(after).toEqual([undefined, undefined, ["card-hot", "memory-low"]]);
+
+      h.file.now = "there";
+      await h.pass(INTERVAL, deliver);
+      isLow = false;
+      h.file.now = "gone";
+      await h.pass(INTERVAL, deliver);
+      expect(kinds()).toEqual(["card-hot", "memory-low"]);
+      await h.pass(INTERVAL, deliver);
+      expect(h.monitor.events(3_600).concerns.map(({ endedAtS, endedUnseen }) => [endedAtS, endedUnseen])).toEqual([
+        [S0 + 40, true],
+        [S0 + 40, true],
+      ]);
+      await h.monitor.stop();
+    });
+
+    test("without any it is not known in a pause that nothing needs a look, and for a while after it", async () => {
+      const h = await started();
+      const deliver = (atMs: number) => {
+        if (h.cardsRun()) h.cards.deliver([card(0)], atMs);
+      };
+      await h.pass(3 * INTERVAL, deliver);
+      expect(h.summary().watch?.concerns).toEqual([]);
+      h.file.now = "there";
+      await h.pass(INTERVAL, deliver);
+      expect(h.summary().watch).toBeNull();
+      await h.pass(60 * MINUTE, deliver);
+      expect(h.summary().watch).toBeNull();
+      expect(h.monitor.events(2 * 3_600).concerns).toEqual([]);
+      h.file.now = "gone";
+      await h.pass(INTERVAL, deliver);
+      const after: unknown[] = [];
+      for (let i = 0; i < 3; i++) {
+        await h.pass(INTERVAL, deliver);
+        after.push(h.summary().watch?.concerns);
+      }
+      expect(after).toEqual([undefined, undefined, []]);
+      await h.monitor.stop();
+    }, 60_000);
+  });
+
+  test("after a stop during the first look, in a pause or between the two looks at its end nothing is read and no timer is left", async () => {
+    /** Nothing of this monitor goes on, and the next start has the pause. */
+    const isOver = async (h: ReturnType<typeof watched>, why: HostHoldReason) => {
+      const before = { ...h.calls };
+      const recorded = h.recorded.length;
+      const starts = h.cards.calls.filter((call) => call === "start").length;
+      expect(h.clock.timers.size).toBe(0);
+      await h.pass(MINUTE);
+      expect([h.calls, h.recorded.length]).toEqual([before, recorded]);
+      expect(h.cards.calls.filter((call) => call === "start")).toHaveLength(starts);
+      expect(h.hold.why()).toBe(why);
+      expect([h.notes.includes(GOES_ON), h.failures]).toEqual([false, []]);
+    };
+    const looking = watched({ first: "hangs", dir: ownDir() });
+    const starting = looking.monitor.start();
+    const stopping = looking.monitor.stop();
+    looking.file.now = "gone";
+    looking.file.release();
+    await Promise.all([starting, stopping]);
+    await turn();
+    expect([looking.calls, looking.cards.calls]).toEqual([NO_CALLS, []]);
+    await isOver(looking, "first-look");
+
+    for (const next of [[], ["gone", "hangs"]] as Answer[][]) {
+      const dir = ownDir();
+      const h = await started({ dir });
+      h.file.now = "there";
+      await h.pass(INTERVAL);
+      h.file.next = [...next];
+      await h.pass(INTERVAL);
+      await h.monitor.stop();
+      expect(existsSync(join(dir, HOST_READER_STATE_FILE))).toBe(false);
+      h.file.now = "gone";
+      h.file.release();
+      await turn();
+      await isOver(h, "host");
+      const again = await started({ dir, first: "there", atMs: MINUTE });
+      expect(again.monitor.reads().pauses).toMatchObject([{ askedMs: T0 + INTERVAL, endedMs: null }]);
+      await again.monitor.stop();
+    }
+  });
+
+  describe("the services that the host defines", () => {
+    const KINDS = ["services", "service-actions"] as const;
+    /** What the summary says of the example, in which one of the five should run and does not. */
+    const AT_REST = { state: "ok" as const, defined: 5, ready: 1, needLook: 1 };
+    const NOT_KNOWN = { state: "paused" as const, atMs: null, defined: null, ready: null, needLook: null };
+
+    function withServices(opts: Omit<NonNullable<Parameters<typeof watched>[0]>, "over"> = {}) {
+      let its!: ReturnType<typeof exampleServices>;
+      const h = watched({
+        ...opts,
+        over: ({ now }) => {
+          its = exampleServices(now);
+          return { services: its.part };
+        },
+      });
+      return { ...h, its };
+    }
+    async function startedWith(opts: Parameters<typeof withServices>[0] = {}) {
+      const h = withServices(opts);
+      await h.monitor.start();
+      await turn();
+      return h;
+    }
+
+    test("both kinds are ended by the file; the switch ends only what somebody asks for", async () => {
+      const elsewhere: readonly HostReadKind[] = [...HOST_HELD_KINDS, ...HOST_PAUSE_GOES_ON];
+      for (const kind of KINDS) {
+        expect([kind, ENDED_BY_FILE.includes(kind), elsewhere.includes(kind)]).toEqual([kind, true, false]);
+      }
+      const h = await startedWith();
+      const states = () => KINDS.map((kind) => [h.one(kind).state, h.one(kind).pausedBy]);
+      expect(h.one("services")).toMatchObject({ of: "helper", everyMs: 15_000, limitMs: 5_000, lastAtMs: T0, times: 1, open: 0, files: null });
+      expect(h.one("service-actions")).toMatchObject({ of: "helper", everyMs: null, limitMs: 15_000, lastAtMs: null, times: 0, open: 0, files: null });
+      expect(states()).toEqual([["reading", []], ["reading", []]]);
+      await h.monitor.setQuiet(true);
+      expect(states()).toEqual([["reading", []], ["paused", ["switch"]]]);
+      // The lists go on, as they ask no card.
+      await h.pass(MINUTE);
+      expect([h.one("services").times, h.its.helper.requests()]).toEqual([5, 5]);
+      expect(h.summary().services).toEqual({ ...AT_REST, atMs: T0 + MINUTE });
+      await h.monitor.setQuiet(false);
+      h.file.now = "there";
+      await h.pass(INTERVAL);
+      expect(states()).toEqual([["paused", ["file"]], ["paused", ["file"]]]);
+      await h.monitor.stop();
+    });
+
+    test("their pace follows the interval, as that of the groups", () => {
+      for (const [intervalMs, everyMs] of [[1_000, 15_000], [5_000, 15_000], [60_000, 180_000]] as const) {
+        const { monitor } = setup({ intervalMs, services: exampleServices(() => T0).part });
+        const paces = Object.fromEntries(monitor.reads().reads.map((read) => [read.kind, read.everyMs]));
+        expect([intervalMs, paces.services, paces.groups, paces["service-actions"]]).toEqual([intervalMs, everyMs, everyMs, null]);
+      }
+    });
+
+    test("a look that somebody asked for keeps both pauses from being in force until it came back, a list only the file's", async () => {
+      for (const by of ["switch", "file"] as const) {
+        for (const kind of KINDS) {
+          const h = await startedWith({ dir: ownDir() });
+          const gate = Promise.withResolvers<void>();
+          h.its.holdBack(gate.promise);
+          // The third sample after the first asks for the list.
+          await h.pass(kind === "services" ? 3 * INTERVAL : INTERVAL);
+          const looking = kind === "services" ? null : h.monitor.services()!.preview("embed-small", PERSON);
+          expect(h.one(kind)).toMatchObject({ open: 1 });
+          if (by === "switch") {
+            await h.monitor.setQuiet(true);
+          } else {
+            h.file.now = "there";
+            await h.pass(INTERVAL);
+          }
+          const holdsUp = by === "file" || kind === "service-actions";
+          expect([by, kind, h.monitor.reads().paused.stillOpen, h.summary().quietState]).toEqual([
+            by,
+            kind,
+            holdsUp ? [kind] : [],
+            holdsUp ? "stopping" : "on",
+          ]);
+          // For a preview the host may look at the cards.
+          expect([by, kind, h.summary().paused.cardsStopped]).toEqual([by, kind, kind === "services"]);
+          gate.resolve();
+          await looking;
+          await turn();
+          expect([by, kind, h.monitor.reads().paused.stillOpen, h.summary().quietState]).toEqual([by, kind, [], "on"]);
+          expect(h.summary().paused.cardsStopped).toBe(true);
+          // What came late tells nothing in a pause by the file.
+          expect(h.summary().services!.state).toBe(by === "file" ? "paused" : "ok");
+          await h.monitor.stop();
+        }
+      }
+    });
+
+    test("in an hour of a pause by the file the helper is asked nothing, and what was known of it is gone", async () => {
+      const h = await startedWith();
+      expect(h.summary().services).toEqual({ ...AT_REST, atMs: T0 });
+      h.file.now = "there";
+      await h.pass(INTERVAL);
+      const asked = h.its.helper.requests();
+      const nothing = async () => {
+        const services = h.monitor.services()!;
+        expect(h.summary().services).toEqual(NOT_KNOWN);
+        expect(services.answer(h.clock.deps.now(), PERSON)).toMatchObject({ state: "paused", list: null });
+        expect(await services.preview("embed-small", PERSON)).toMatchObject({ status: 409, body: { reason: "paused_by_host" } });
+      };
+      await nothing();
+      await h.pass(60 * MINUTE);
+      await nothing();
+      expect([h.its.helper.requests(), h.one("services").times, h.one("service-actions").times]).toEqual([asked, asked, 0]);
+
+      h.file.now = "gone";
+      await h.pass(INTERVAL);
+      // The pause is over, and nothing was asked yet.
+      expect([h.summary().quiet, h.summary().services!.state, h.its.helper.requests()]).toEqual([false, "not-asked-yet", asked]);
+      await h.pass(INTERVAL);
+      expect(h.its.helper.requests()).toBe(asked + 1);
+      expect(h.summary().services).toEqual({ ...AT_REST, atMs: h.clock.deps.now() });
+      await h.monitor.stop();
+    }, 60_000);
+
+    test("the cause of a pause is told, that of the file before that of the switch", async () => {
+      const h = await started();
+      expect(h.monitor.pauseCause()).toBeNull();
+      await h.monitor.setQuiet(true);
+      expect(h.monitor.pauseCause()).toBe("switch");
+      h.file.now = "there";
+      await h.pass(INTERVAL);
+      expect(h.monitor.pauseCause()).toBe("file");
+      h.file.now = "gone";
+      await h.pass(INTERVAL);
+      expect(h.monitor.pauseCause()).toBe("switch");
+      await h.monitor.setQuiet(false);
+      expect(h.monitor.pauseCause()).toBeNull();
+      await h.monitor.stop();
+
+      const unchecked = await started({ first: "denied", dir: ownDir() });
+      expect(unchecked.monitor.pauseCause()).toBe("unchecked");
+      await unchecked.monitor.stop();
+
+      const looking = watched({ first: "hangs", dir: ownDir() });
+      const starting = looking.monitor.start();
+      expect(looking.monitor.pauseCause()).toBe("first-look");
+      looking.file.now = "gone";
+      looking.file.release();
+      await starting;
+      expect(looking.monitor.pauseCause()).toBeNull();
+      await looking.monitor.stop();
+    });
+
+    test("it is the file from the turn in which a look saw it, before anything is dropped, and no sample's turn comes after that", async () => {
+      const turns: ["sample" | "drop", HostServicesPause][] = [];
+      const h = watched({
+        over: ({ now }) => {
+          const { part } = exampleServices(now);
+          return {
+            services: {
+              create: (ports) => {
+                const services = part.create(ports);
+                return {
+                  ...services,
+                  sample: (atMs) => {
+                    turns.push(["sample", ports.pauseCause()]);
+                    services.sample(atMs);
+                  },
+                  drop: () => {
+                    turns.push(["drop", ports.pauseCause()]);
+                    services.drop();
+                  },
+                };
+              },
+            },
+          };
+        },
+      });
+      await h.monitor.start();
+      await turn();
+      expect(turns).toEqual([["drop", "first-look"], ["sample", null]]);
+      turns.length = 0;
+      h.file.now = "there";
+      await h.pass(MINUTE);
+      // The sample of the same moment as the look came before it.
+      expect(turns).toEqual([["sample", null], ["drop", "file"]]);
+      await h.monitor.stop();
+    });
+
+    test("without the part the answers are as before there was one, and with it the summary has one field more", async () => {
+      const [without, h] = [await started({ dir: ownDir() }), await startedWith({ dir: ownDir() })];
+      expect(without.monitor.services()).toBeNull();
+      const { services, ...rest } = h.summary();
+      expect(services).toEqual({ ...AT_REST, atMs: T0 });
+      expect(without.summary()).toEqual(rest);
+      expect(without.summary()).not.toHaveProperty("services");
+      const kindsOf = ({ reads }: { reads: { kind: HostReadKind }[] }) => reads.map(({ kind }) => kind);
+      const others = HOST_READ_KINDS.filter((kind) => kind !== "services" && kind !== "service-actions");
+      for (const { monitor, pass } of [without, h]) {
+        await pass(MINUTE);
+        const expected = monitor === h.monitor ? [...HOST_READ_KINDS] : others;
+        expect([kindsOf(monitor.reads()), kindsOf(monitor.readsWindow(S0, S0 + 60)!)]).toEqual([expected, expected]);
+        await monitor.stop();
+      }
+
+      // Off, the monitor does not even make it.
+      const off = setup({
+        mode: "off",
+        services: {
+          create: () => {
+            throw new Error("made for nobody");
+          },
+        },
+      });
+      expect([off.monitor.services(), off.monitor.pauseCause()]).toEqual([null, null]);
+      expect(off.monitor.summary({ mayQuiet: true })).toEqual({ enabled: false });
+    });
+
+    test("what was counted while the part was on is told after it was switched off", async () => {
+      const h = await startedWith();
+      await h.pass(MINUTE);
+      await h.monitor.stop();
+      const later = await started({ atMs: 2 * MINUTE });
+      const { reads } = later.monitor.readsWindow(S0, S0 + 60)!;
+      expect(reads.find(({ kind }) => kind === "services")).toMatchObject({ of: "helper", times: 4, failures: 0 });
+      // Of what was never asked nothing is told.
+      expect(reads.some(({ kind }) => kind === "service-actions")).toBe(false);
+      expect(later.monitor.reads().reads.some(({ of }) => of === "helper")).toBe(false);
+      await later.monitor.stop();
+    });
+
+    test("a service that should run and does not needs a look, also through a pause, until the part is switched off", async () => {
+      const h = await startedWith();
+      const down = () => h.summary().watch!.concerns.filter(({ kind }) => kind === "service-down");
+      await h.pass(3 * INTERVAL);
+      const concerns = down();
+      expect(concerns).toMatchObject([
+        { subject: { service: { name: "rerank-small", part: "instance", reason: "host-restarted" } }, beganAtS: S0, endedAtS: null },
+      ]);
+      h.file.now = "there";
+      await h.pass(MINUTE);
+      expect(down()).toEqual(concerns);
+      h.file.now = "gone";
+      await h.pass(MINUTE);
+      expect(down()).toEqual(concerns);
+      await h.monitor.stop();
+
+      const without = await started({ atMs: 5 * MINUTE });
+      const told = without.monitor.events(3_600).concerns.filter(({ kind }) => kind === "service-down");
+      expect(told).toEqual([{ ...concerns[0]!, endedAtS: S0 + 300, endedUnseen: true }]);
+      await without.monitor.stop();
+    });
+
+    test("the example has the cards that only services hold where they are given, and no other card without them", async () => {
+      for (const hasCards of [true, false]) {
+        const clock = fakeClock();
+        const { part } = exampleServices(clock.deps.now);
+        const h = setup({
+          ...clock.deps,
+          mode: "synthetic",
+          gpuProvider: undefined,
+          stateDir: ownDir(),
+          services: hasCards ? part : { create: part.create },
+        });
+        await h.monitor.start();
+        clock.advance(MINUTE);
+        await turn();
+        const { gpus, holders } = h.summary();
+        expect([hasCards, gpus.map(({ index }) => index)]).toEqual([hasCards, hasCards ? [0, 1, 2, 3, 4, 5] : [0, 1, 2, 3]]);
+        const models = holders!.list.filter(({ cards }) => cards.some(({ index }) => index > 3)).map(({ model }) => model);
+        expect(models).toEqual(hasCards ? ["example-org/example-model-70b"] : []);
+        await h.monitor.stop();
+      }
+    });
+
+    test("a stop waits for what the helper is still asked, and counts it before the history is closed", async () => {
+      const h = await startedWith();
+      const gate = Promise.withResolvers<void>();
+      h.its.holdBack(gate.promise);
+      const looking = h.monitor.services()!.preview("embed-small", PERSON);
+      let isOver = false;
+      const stopping = h.monitor.stop().then(() => {
+        isOver = true;
+      });
+      await turn();
+      expect([isOver, h.cards.calls]).toEqual([false, ["start", "stop"]]);
+      gate.resolve();
+      await stopping;
+      expect((await looking).status).toBe(200);
+      expect(h.failures).toEqual([]);
+      const store = createHostMonitorStore({ dir: stateDir, intervalMs: INTERVAL, now: () => T0 + 2 * MINUTE });
+      store.record(T0 + 2 * MINUTE, {}, []);
+      const { sums } = store.readsBetween(S0, S0 + 60);
+      store.close();
+      expect(["reads.services", "reads.service-actions"].map((key) => sums.get(key)?.count)).toEqual([1, 1]);
+    });
+  });
+
+  describe("the energy", () => {
+    const HOUR_S = 3_600;
+    const PAUSE_S = 180;
+
+    test("by its rule: the mean stands for all that could be read, never for the time of the pause", () => {
+      const over = (coveredS: number, pauseS: number) => {
+        const figuresIn = (keys: string[]) => new Map(keys.map((key) => [key, { avg: 100, max: 120, coveredS }]));
+        const heldS = pauseS === 0 ? undefined : () => pauseS;
+        const usage = hostRunUsage({ figuresIn }, [0], S0, S0 + HOUR_S, null, heldS);
+        const { all, stretches } = hostEnergy({ figuresIn }, [S0, S0 + HOUR_S], [0], S0 + HOUR_S, S0 + HOUR_S, heldS);
+        expect(usage).toMatchObject({ lengthS: HOUR_S, coveredS });
+        expect(all).toEqual({ ...stretches[0]!.all, lengthS: HOUR_S });
+        expect(usage.energyWh).toBe(all.energyWh);
+        return [all.energyWh, all.coveredS, all.whole];
+      };
+      // The same time read: as today without a pause by the file, and with one only what lies outside it.
+      expect(over(3_420, 0)).toEqual([100, 3_420, true]);
+      expect(over(3_420, PAUSE_S)).toEqual([95, 3_420, false]);
+      // Nine tenths of what could be read are asked for, and not of the whole length.
+      expect(over(3_078, PAUSE_S)).toEqual([95, 3_078, false]);
+      expect(over(3_077, PAUSE_S)).toEqual([85.47, 3_077, false]);
+      // A stretch that lies wholly in the pause has no energy to tell, whatever a row of a minute lends it: never 0.
+      const lent = (keys: string[]) => new Map(keys.map((key) => [key, { avg: 100, max: 120, coveredS: 5 }]));
+      const inPause = hostEnergy({ figuresIn: lent }, [S0, S0 + HOUR_S], [0], S0 + HOUR_S, S0 + HOUR_S, () => HOUR_S);
+      expect(inPause.all).toEqual({ energyWh: null, coveredS: 0, lengthS: HOUR_S, whole: false });
+      expect(inPause.stretches[0]!.all).toEqual({ energyWh: null, coveredS: 0, whole: false });
+    });
+
+    test("of a run nothing is known for a time that lies in the pause, and no more is covered than could be read", () => {
+      // What a row of a minute lends each series, the engine's too.
+      const lent = (keys: string[]) => new Map(keys.map((key) => [key, { avg: 100, max: 120, coveredS: 5 }]));
+      const usage = (heldS: number) => hostRunUsage({ figuresIn: lent }, [0], S0, S0 + 10, 8000, () => heldS);
+      const nothing = { utilPercent: null, powerW: null, energyWh: null, hottestC: null, coveredS: 0, lengthS: 10, tokensOutPerS: null };
+      expect(usage(10)).toEqual(nothing);
+      // Less than a second is left.
+      expect(usage(9.5)).toEqual(nothing);
+      const known = { utilPercent: 100, powerW: 100, hottestC: 120, lengthS: 10, tokensOutPerS: 100 };
+      expect(usage(8)).toEqual({ ...known, energyWh: 0.06, coveredS: 2 });
+      expect(usage(4)).toEqual({ ...known, energyWh: 0.14, coveredS: 5 });
+      expect(usage(0)).toEqual({ ...known, energyWh: 0.14, coveredS: 5 });
+    });
+
+    test("the sum of a range has nothing that a row of a minute lends a stretch in the pause", () => {
+      /** Two stretches of ten seconds: what is lent to the first, of which so much lies in the pause, and what was read of the second. */
+      const over = (firstHeldS: number, second: { avg: number; max: number; coveredS: number } | null): unknown[] => {
+        const figuresIn = (keys: string[], fromS: number) => {
+          const line = fromS === S0 ? { avg: 360, max: 360, coveredS: 5 } : second;
+          return new Map(line === null ? [] : keys.map((key) => [key, line]));
+        };
+        const heldS = (fromS: number) => (fromS === S0 ? firstHeldS : 0);
+        const { stretches, all, cards } = hostEnergy({ figuresIn }, [S0, S0 + 10, S0 + 20], [0], S0 + 20, S0 + 20, heldS);
+        expect(cards).toEqual([{ index: 0, ...all }]);
+        return [...stretches.map((stretch) => stretch.all), all];
+      };
+      const nothing = { energyWh: null, coveredS: 0, whole: false };
+      expect(over(10, null)).toEqual([nothing, nothing, { ...nothing, lengthS: 20 }]);
+      const read = { energyWh: 0.28, coveredS: 10, whole: true };
+      const second = { avg: 100, max: 100, coveredS: 10 };
+      expect(over(10, second)).toEqual([nothing, read, { ...read, whole: false, lengthS: 20 }]);
+      // Of the first two seconds could be read, and no more of what is lent counts.
+      expect(over(8, second)).toEqual([
+        { energyWh: 0.2, coveredS: 2, whole: false },
+        read,
+        { energyWh: 0.48, coveredS: 12, lengthS: 20, whole: false },
+      ]);
+    });
+
+    test("a pause by the file is left out also when 200 pauses came after it and the page is not told of it any more", async () => {
+      const h = await started();
+      const deliver = (atMs: number) => {
+        if (h.cardsRun()) h.cards.deliver([card(0)], atMs);
+      };
+      deliver(T0);
+      await h.pass(30 * MINUTE - INTERVAL, deliver);
+      h.file.now = "there";
+      await h.pass(PAUSE_S * 1_000, deliver);
+      h.file.now = "gone";
+      await h.pass(HOUR_S * 1_000 - 30 * MINUTE - PAUSE_S * 1_000 + INTERVAL, deliver);
+      const energyOf = (monitor: typeof h.monitor) => monitor.energy([S0, S0 + HOUR_S], []).all;
+      const expected = { energyWh: 95, coveredS: 3_420, lengthS: HOUR_S, whole: false };
+      expect(energyOf(h.monitor)).toEqual(expected);
+      const isListed = (monitor: typeof h.monitor) => monitor.readsWindow(S0, S0 + HOUR_S)!.pauses.some(({ by }) => by === "file");
+      expect(isListed(h.monitor)).toBe(true);
+      for (let i = 0; i < MAX_PAUSES; i++) {
+        await h.monitor.setQuiet(true);
+        await h.monitor.setQuiet(false);
+      }
+      expect(isListed(h.monitor)).toBe(false);
+      expect(energyOf(h.monitor)).toEqual(expected);
+      await h.monitor.stop();
+      const again = await started({ atMs: HOUR_S * 1_000 });
+      expect([isListed(again.monitor), energyOf(again.monitor)]).toEqual([false, expected]);
+      await again.monitor.stop();
+    }, 60_000);
+
+    test("of a run and of a range with a pause of a twentieth; the switch and a reader that was silent come out as before", async () => {
+      const holder: HostHolder = {
+        ...{ id: "c:a", kind: "container", container: "a", account: "root", own: false, startedAtS: S0 - 60 },
+        ...{ engine: "vLLM", model: "example-org/example-model", program: "vllm", settings: [], enginePort: null, enginePage: true },
+        cards: [{ index: 0, memoryUsedBytes: 10 * GIB, processes: 1 }],
+      };
+      for (const [cause, energyWh, secondWh, whole] of [
+        ["file", 95, 45, false],
+        ["switch", 100, 50, true],
+        ["silent", 100, 50, true],
+      ] as const) {
+        const h = await started({ dir: ownDir() });
+        let isSilent = false;
+        const deliver = (atMs: number) => {
+          if (isSilent || !h.cardsRun()) return;
+          h.cards.deliver([card(0)], atMs);
+          if ((atMs - T0) % 15_000 === 0) h.cards.deliverHolders({ atMs, list: [holder] });
+        };
+        deliver(T0);
+        await h.pass(30 * MINUTE - INTERVAL, deliver);
+        if (cause === "file") h.file.now = "there";
+        await h.pass(INTERVAL, deliver);
+        if (cause === "switch") await h.monitor.setQuiet(true);
+        isSilent = cause === "silent";
+        await h.pass(PAUSE_S * 1_000 - INTERVAL, deliver);
+        if (cause === "file") h.file.now = "gone";
+        await h.pass(INTERVAL, deliver);
+        if (cause === "switch") await h.monitor.setQuiet(false);
+        isSilent = false;
+        await h.pass(HOUR_S * 1_000 - 30 * MINUTE - PAUSE_S * 1_000, deliver);
+
+        const { stretches, all, cards } = h.monitor.energy([S0, S0 + 1_800, S0 + HOUR_S], [0]);
+        expect([cause, stretches[0]!.all]).toEqual([cause, { energyWh: 50, coveredS: 1_800, whole: true }]);
+        expect([cause, stretches[1]!.all]).toEqual([cause, { energyWh: secondWh, coveredS: 1_620, whole }]);
+        const total = { energyWh, coveredS: 3_420, lengthS: HOUR_S, whole };
+        expect([cause, all, cards]).toEqual([cause, total, [{ index: 0, ...total }]]);
+        const [run] = h.monitor.runs(HOUR_S).runs;
+        expect([cause, run!.usage]).toMatchObject([cause, { powerW: 100, energyWh, coveredS: 3_420, lengthS: HOUR_S }]);
+        await h.monitor.stop();
+      }
+    }, 60_000);
+  });
+});
+
+test("a request for the counts has no times at all, or both of a span of up to 30 days", () => {
+  const FROM_S = T0 / 1000;
+  const span = (fromS: number, toS: number) => ({ ok: true as const, span: { fromS, toS } });
+  expect(parseHostReadsQuery(undefined, undefined)).toEqual({ ok: true, span: null });
+  for (const [fromS, toS] of [[FROM_S, FROM_S + 2_592_000], [FROM_S, FROM_S + 1], [FROM_S, FROM_S], [0, 60]] as const) {
+    expect(parseHostReadsQuery(String(fromS), String(toS))).toEqual(span(fromS, toS));
+  }
+  for (const [fromS, toS] of [
+    [`${FROM_S}`, undefined], [undefined, `${FROM_S}`], ["", ""], [`${FROM_S}`, ""], [`${FROM_S}`, `${FROM_S - 1}`],
+    [`${FROM_S}`, `${FROM_S + 2_592_001}`], ["-60", "60"], ["0", "1e3"], ["0.5", "60"], [" 0", "60"], ["0", "60\n"], ["now", "later"],
+    ["10000000000", "10000003600"],
+  ] as const) {
+    expect([fromS, toS, parseHostReadsQuery(fromS, toS)]).toEqual([fromS, toS, { ok: false, error: "invalid_span" }]);
+  }
+});
+
 describe("when something fails", () => {
   test("a reading older than three intervals is stale, the next one is not", async () => {
     const fake = fakeProvider();
@@ -4693,6 +7647,8 @@ describe("what is said when a request was not saved", () => {
       quiet: quietState !== "off",
       quietState,
       quietSinceMs: null,
+      refused: null,
+      paused: pausedBySwitch(null),
     });
 
   test("the text follows the state as it is", () => {
@@ -4707,6 +7663,47 @@ describe("what is said when a request was not saved", () => {
     );
     expect(text(false, "off")).toBe(
       "The pause has ended but that could not be saved: after a restart the pause may be back.",
+    );
+  });
+
+  test("a refused end of a pause says why, and by the host only where the file was seen", () => {
+    const refused = (file: HostPaused["file"], fileSinceMs: number | null) =>
+      quietRefusedText({ ...pausedBySwitch(null, true), fileSinceMs, file });
+    expect(refused("present", T0)).toBe("Reading is paused by the host. It goes on when the pause file is gone.");
+    expect(refused("unknown", T0)).toBe(
+      "Reading is paused, as the pause file could not be checked. It goes on when a check says that the file is not there.",
+    );
+    expect(refused("unknown", null)).toBe(
+      "Reading has not begun: DeckTerm is looking whether the pause file is there. Try again in a few seconds.",
+    );
+  });
+
+  test("a refused end says that reading or the cards are paused only when they are, and that reading goes on only when the switch is off", () => {
+    const SEEN = "The host has asked for a pause of reading, which is not in force yet.";
+    const UNCHECKED = "A pause of reading is asked for, as the pause file could not be checked, and is not in force yet.";
+    const open: Array<Pick<HostPaused, "stillOpen" | "cardsStopped">> = [
+      // The reader has not ended or could not be stopped; one of its reads is open; another read is.
+      { stillOpen: [], cardsStopped: false },
+      { stillOpen: ["card-list"], cardsStopped: false },
+      { stillOpen: ["volumes"], cardsStopped: true },
+    ];
+    for (const far of open) {
+      const text = (file: HostPaused["file"], switchSinceMs: number | null) =>
+        quietRefusedText({ ...pausedBySwitch(switchSinceMs), fileSinceMs: T0, file, ...far });
+      // While the cards may still be read the switch pauses nothing yet: it is on, and no more.
+      const byIt = far.cardsStopped ? "The switch pauses the cards too, and still does" : "The switch is on too, and stays on";
+      expect(text("present", null)).toBe(`${SEEN} The pause ends when the pause file is gone.`);
+      expect(text("present", T0)).toBe(`${SEEN} ${byIt} when the pause file is gone.`);
+      expect(text("unknown", null)).toBe(`${UNCHECKED} The pause ends when a check says that the file is not there.`);
+      expect(text("unknown", T0)).toBe(`${UNCHECKED} ${byIt} when a check says that the file is not there.`);
+    }
+    const inForce = (file: HostPaused["file"]) =>
+      quietRefusedText({ ...pausedBySwitch(T0), fileSinceMs: T0, file });
+    expect(inForce("present")).toBe(
+      "Reading is paused by the host. The switch pauses the cards too, and still does when the pause file is gone.",
+    );
+    expect(inForce("unknown")).toBe(
+      "Reading is paused, as the pause file could not be checked. The switch pauses the cards too, and still does when a check says that the file is not there.",
     );
   });
 

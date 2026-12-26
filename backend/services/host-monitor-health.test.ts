@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { HEALTH_EVERY_MS, createHostHealthReader } from "./host-monitor-health";
 import { readStart } from "./host-monitor-holders";
+import { createHostReadsLedger } from "./host-monitor-reads";
 import type { HostHealth } from "./host-monitor-types";
 import { createWatchRules } from "./host-monitor-watch";
 
@@ -630,5 +631,112 @@ describe("what cannot be read", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect((await reader(over).after(0)).temperatures).toMatchObject([{ celsius: 30 }]);
     expect(opened).toBe(2);
+  });
+});
+
+describe("what is counted", () => {
+  test("one read for all files together: whole, incomplete, or failed when it brings nothing at all", async () => {
+    const ledger = createHostReadsLedger();
+    const health = () => ledger.of("health");
+    chip(0, "nvme", "nvme0", { temp1_input: 30_000 });
+    const h = reader({ ledger });
+    await h.after(0);
+    expect(health()).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    remove("sys/block");
+    expect((await h.after(30_000)).incomplete).toBe(true);
+    expect(health()).toMatchObject({ times: 2, failures: 0, lastOutcome: "part" });
+    remove("sys/class");
+    await h.after(30_000);
+    expect(health()).toMatchObject({ times: 3, failures: 1, open: 0, lastOutcome: "failed" });
+  });
+
+  /** Lets what was released come back. */
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+  /** A ledger, how often it was told that a read came back, and a folder of the disks that hangs until it is let go. */
+  function hangingFolder() {
+    const ledger = createHostReadsLedger();
+    let ends = 0;
+    ledger.whenOneEnds(() => {
+      ends++;
+    });
+    let release = () => {};
+    let hangs = true;
+    const listFolder: Options["listFolder"] = (path) =>
+      hangs && path.endsWith("sys/block") ? new Promise((resolve) => (release = () => resolve([]))) : readdir(path);
+    return {
+      over: { ledger, listFolder },
+      health: () => ledger.of("health"),
+      ends: () => ends,
+      async letGo() {
+        hangs = false;
+        release();
+        await settle();
+      },
+    };
+  }
+
+  test("a folder that hangs keeps its read open until it comes back, and is counted at the limit", async () => {
+    const { over, health, ends, letGo } = hangingFolder();
+    const h = reader(over);
+    const reading = h.after(0);
+    expect(health()).toMatchObject({ times: 0, open: 1 });
+    await h.giveUp(reading);
+    expect(health()).toMatchObject({ times: 1, failures: 1, open: 1 });
+    expect(ends()).toBe(0);
+    // The next one is not held up by it, and ends by itself.
+    await h.after(30_000);
+    expect(health()).toMatchObject({ times: 2, failures: 2, open: 1 });
+    expect(ends()).toBe(1);
+    // It ends once, and is not counted again.
+    await letGo();
+    expect(health()).toMatchObject({ times: 2, failures: 2, open: 0 });
+    expect(ends()).toBe(2);
+    await h.after(30_000);
+    expect(health()).toMatchObject({ times: 3, failures: 2, open: 0, lastOutcome: "whole" });
+  });
+
+  test("the read of a reader that was dropped meanwhile ends too, and so does one that waited for the same answer", async () => {
+    const { over, health, ends, letGo } = hangingFolder();
+    const [first, second] = [reader(over), reader(over)];
+    const [early, late] = [first.after(0), second.after(0)];
+    expect(health()).toMatchObject({ times: 0, open: 2 });
+    await second.giveUp(late);
+    await first.giveUp(early);
+    expect(health()).toMatchObject({ times: 2, open: 2 });
+    // A new one does not ask for it at all.
+    await reader(over).after(0);
+    expect(health()).toMatchObject({ times: 3, open: 2 });
+    expect(ends()).toBe(1);
+    await letGo();
+    expect(health()).toMatchObject({ times: 3, open: 0 });
+    expect(ends()).toBe(3);
+  });
+
+  test("files that hang keep it open until the last of them, also where nothing is told as missing", async () => {
+    const ledger = createHostReadsLedger();
+    chip(0, "nvme", "nvme0", { temp1_input: 30_000 });
+    // One that refuses its temperature, and of which the limit hangs.
+    chip(1, "nvme", "nvme1", { temp1_input: 31_000, temp1_crit: 80_000 });
+    const releases: (() => void)[] = [];
+    const h = reader({
+      ledger,
+      readFile: (path, maxBytes) => {
+        if (path.endsWith("hwmon1/temp1_input")) return Promise.resolve(null);
+        const hangs = path.endsWith("hwmon0/temp1_input") || path.endsWith("hwmon1/temp1_crit");
+        return hangs ? new Promise((resolve) => releases.push(() => resolve(null))) : readStart(path, maxBytes);
+      },
+    });
+    expect(await h.giveUp(h.after(0))).toMatchObject({ incomplete: false, temperatures: [{ celsius: null }, { celsius: null }] });
+    expect(releases).toHaveLength(2);
+    expect(ledger.of("health")).toMatchObject({ times: 1, failures: 0, open: 1, lastOutcome: "whole" });
+    for (const [i, release] of releases.entries()) {
+      expect(ledger.of("health").open).toBe(1);
+      release();
+      await settle();
+      expect(ledger.of("health").open).toBe(i === 0 ? 1 : 0);
+    }
+    expect(ledger.of("health")).toMatchObject({ times: 1, failures: 0, lastOutcome: "whole" });
   });
 });

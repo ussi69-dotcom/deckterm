@@ -11,6 +11,7 @@
 import { readdir, readlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { readStart } from "./host-monitor-holders";
+import type { HostReadOutcome, HostReadsLedger } from "./host-monitor-reads";
 import type { HostArray, HostHealth, HostTemperature } from "./host-monitor-types";
 
 /** How often the server's health is read, or with every sample when those are rarer. */
@@ -19,7 +20,7 @@ export const HEALTH_EVERY_MS = 30_000;
 export type HealthReader = { read(): Promise<HostHealth> };
 
 /** A file of a device that does not answer can take for ever. */
-const ANSWER_WAIT_MS = 2_000;
+export const ANSWER_WAIT_MS = 2_000;
 /** Over a longer time a mean says nothing of any moment in it. */
 const MAX_GAP_INTERVALS = 10;
 /** None of these files has more than a few lines. */
@@ -143,8 +144,8 @@ type Chip = {
   /** The input that is read: "temp1". */
   input: string;
 };
-/** One read: was something there that could not be read? */
-type Turn = { incomplete: boolean };
+/** One read: was something there that could not be read? late: what it gave up and what may still come. */
+type Turn = { incomplete: boolean; late: Array<Promise<unknown>> };
 type Total = { usec: number; atMs: number };
 
 /**
@@ -167,6 +168,7 @@ export function createHostHealthReader({
     return timer;
   },
   clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  ledger,
 }: {
   root?: string;
   now?: () => number;
@@ -180,6 +182,8 @@ export function createHostHealthReader({
   readLink?: (path: string) => Promise<string>;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
+  /** Where every read is counted: all of the files are one. */
+  ledger?: HostReadsLedger;
 } = {}): HealthReader {
   /** The number of every device that has one, among those of its sort. */
   const numbers = createMemory<{ sort: string; number: number }>(clock);
@@ -189,7 +193,7 @@ export function createHostHealthReader({
   let totals = new Map<string, Total>();
 
   /** Null: it failed, or did not answer in time. */
-  function ask<T>(path: string, work: (path: string) => Promise<T | null>): Promise<T | null> {
+  function ask<T>(turn: Turn, path: string, work: (path: string) => Promise<T | null>): Promise<T | null> {
     if (isGivenUp(path)) return Promise.resolve(null);
     const whole = join(root, path);
     // The reader before a start may still wait for the same.
@@ -207,7 +211,10 @@ export function createHostHealthReader({
     const asked = answer;
     return new Promise((resolve) => {
       const timer = setTimer(() => {
-        if (underWay.get(whole) === asked) hanging.add(whole);
+        if (underWay.get(whole) === asked) {
+          hanging.add(whole);
+          turn.late.push(asked);
+        }
         resolve(null);
       }, ANSWER_WAIT_MS);
       void asked.then((came) => {
@@ -224,14 +231,14 @@ export function createHostHealthReader({
 
   /** What is in a file that is there. */
   async function textAt(turn: Turn, path: string): Promise<string | null> {
-    const text = await ask(path, (whole) => readFile(whole, MAX_FILE_BYTES));
+    const text = await ask(turn, path, (whole) => readFile(whole, MAX_FILE_BYTES));
     if (text === null) turn.incomplete = true;
     return text;
   }
 
   /** What is in a folder; "missing" is not a failure: the system does not have it. */
   async function namesIn(turn: Turn, path: string): Promise<string[] | "missing" | null> {
-    const names = await ask<string[] | "missing">(path, async (whole) => {
+    const names = await ask<string[] | "missing">(turn, path, async (whole) => {
       try {
         return await listFolder(whole);
       } catch (err) {
@@ -272,9 +279,9 @@ export function createHostHealthReader({
     const hasDevice = files.includes("device");
     const [name, link, deviceClass, labels] = await Promise.all([
       textAt(turn, `${at}/name`),
-      hasDevice ? ask(`${at}/device`, readLink) : folder,
+      hasDevice ? ask(turn, `${at}/device`, readLink) : folder,
       // Many devices have none, and no figure is missing without it.
-      hasDevice ? ask(`${at}/device/class`, (whole) => readFile(whole, MAX_FILE_BYTES)) : null,
+      hasDevice ? ask(turn, `${at}/device/class`, (whole) => readFile(whole, MAX_FILE_BYTES)) : null,
       Promise.all(labelled.map((input) => textAt(turn, `${at}/${input}_label`))),
     ]);
     const chip = shownName(wordsOf(name) ?? "");
@@ -374,8 +381,8 @@ export function createHostHealthReader({
       firstOf(turn, own, MAX_TEMPERATURES).map(async ({ chip, told }): Promise<HostTemperature> => {
         const input = `${HWMON}/${chip.folder}/${chip.input}_input`;
         // Some devices refuse it while they are switched off: the sensor is told without a figure, and nothing else is missing.
-        const text = await ask(input, (whole) => readFile(whole, MAX_FILE_BYTES));
-        const limitTurn = text === null ? { incomplete: false } : turn;
+        const text = await ask(turn, input, (whole) => readFile(whole, MAX_FILE_BYTES));
+        const limitTurn = text === null ? { incomplete: false, late: turn.late } : turn;
         // A device that hangs is not asked for its limit too.
         const limitC = isGivenUp(input) ? null : await limitOf(limitTurn, chip);
         return { ...told, celsius: degreesOf(text), limitC };
@@ -482,17 +489,37 @@ export function createHostHealthReader({
     };
   }
 
+  /** How a read that has returned is counted: failed is one that brought nothing at all. */
+  function outcomeOf({ incomplete, temperatures, arrays, memoryErrors, pressure }: HostHealth): HostReadOutcome {
+    if (!incomplete) return "whole";
+    return temperatures.length > 0 || arrays || memoryErrors || pressure ? "part" : "failed";
+  }
+
   return {
     async read() {
       const atMs = now();
-      const turn: Turn = { incomplete: false };
-      const [temperatures, arrays, memoryErrors, pressure] = await Promise.all([
-        readTemperatures(turn),
-        readArrays(turn),
-        readMemoryErrors(turn),
-        readPressure(turn),
-      ]);
-      return { atMs, incomplete: turn.incomplete, temperatures, arrays, memoryErrors, pressure };
+      const turn: Turn = { incomplete: false, late: [] };
+      const counted = ledger?.begin("health");
+      // Counted when it has returned, but open for as long as a file or a folder of it hangs.
+      const count = (outcome: HostReadOutcome) => {
+        if (turn.late.length === 0) return counted?.end(outcome);
+        counted?.gaveUp(outcome);
+        void Promise.all(turn.late).then(() => counted?.end(outcome));
+      };
+      try {
+        const [temperatures, arrays, memoryErrors, pressure] = await Promise.all([
+          readTemperatures(turn),
+          readArrays(turn),
+          readMemoryErrors(turn),
+          readPressure(turn),
+        ]);
+        const told: HostHealth = { atMs, incomplete: turn.incomplete, temperatures, arrays, memoryErrors, pressure };
+        count(outcomeOf(told));
+        return told;
+      } catch (err) {
+        count("failed");
+        throw err;
+      }
     },
   };
 }

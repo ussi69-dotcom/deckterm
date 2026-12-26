@@ -4,7 +4,8 @@ import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostConcern, HostRun, HostRunSteady, HostRunUsage, HostSeriesInfo } from "./host-monitor-types";
-import { HOST_MONITOR_FILE, createHostMonitorStore } from "./host-monitor-store";
+import type { HostReadRow } from "./host-monitor-reads";
+import { HOST_MONITOR_FILE, createHostMonitorStore, type HostMonitorStore } from "./host-monitor-store";
 
 // A full hour, so that minute, quarter and merged steps all start here.
 const T0 = 1_800_000_000_000;
@@ -305,6 +306,125 @@ describe("the rows of another interval in the minutes", () => {
   test("nor is there a hole after it was made longer in the middle of a minute", () => {
     const drawn = twoHours(5_000, 60_000, (minute) => (minute < 60 ? minute <= 57 : minute % 3 === 0), 20_000);
     expect(drawn.slice(57)).toEqual([57, null, null, ...minutes.slice(60).map((minute) => minute - (minute % 3))]);
+  });
+});
+
+describe("a figure and a stop behind it", () => {
+  const S0 = T0 / 1000;
+  const MINUTE = 60_000;
+
+  describe("in the raw hour", () => {
+    /** Ten steps of six seconds, the first six seconds after the figure 7; others: what came later, and when. */
+    function steps(stops: number[] | undefined, others: Array<[number, number]> = []) {
+      const store = createHostMonitorStore({
+        dir: null,
+        intervalMs: 5_000,
+        now: () => T0 + MINUTE,
+        everyMsOf: (key, every) => (key === "rare" ? MINUTE : every),
+        ...(stops && { stopsMs: () => stops.map((ms) => T0 + ms) }),
+      });
+      for (const [ms, rare] of [[0, 7], ...others] as Array<[number, number]>) store.record(T0 + ms, { rare });
+      const { stepS, t, series } = store.query(["rare"], 60, info);
+      store.close();
+      expect([stepS, t[0], t.at(-1)]).toEqual([6, S0 + 6, S0 + 60]);
+      return series[0]!.avg;
+    }
+    const sevens = (count: number) => Array.from({ length: 10 }, (_, step) => (step < count ? 7 : null));
+
+    test("without a stop it stands until the next one is due, as without the option", () => {
+      expect(steps(undefined)).toEqual(sevens(10));
+      expect(steps([])).toEqual(sevens(10));
+    });
+
+    test.each([
+      ["just before the figure", -1, 10],
+      ["at its moment", 0, 0],
+      ["just before the beginning of a step", 23_999, 3],
+      ["at the beginning of a step", 24_000, 3],
+      ["just behind the beginning of a step", 24_001, 4],
+      ["behind them all", 60_001, 10],
+    ])("a stop %s", (_name, stopMs, count) => {
+      expect(steps([stopMs])).toEqual(sevens(count));
+      // An older one and one that lies ahead change nothing.
+      expect(steps([-HOUR, stopMs, HOUR])).toEqual(sevens(count));
+    });
+
+    test("a figure that came after the stop stands again, and is shown in its own step", () => {
+      expect(steps([20_000], [[36_000, 9]])).toEqual([7, 7, 7, null, null, 9, 9, 9, 9, 9]);
+      expect(steps([20_000, 50_000], [[36_000, 9]])).toEqual([7, 7, 7, null, null, 9, 9, 9, null, null]);
+    });
+  });
+
+  describe("in the rows of minutes", () => {
+    /** Three minutes of a figure that comes every three: 10 and 30 in the first one. */
+    function rows(stops: number[], others: Array<[number, number]> = []) {
+      const store = createHostMonitorStore({
+        dir: null,
+        intervalMs: MINUTE,
+        now: () => T0 + 3 * MINUTE,
+        everyMsOf: (_key, every) => 3 * every,
+        stopsMs: () => stops.map((ms) => T0 + ms),
+      });
+      for (const [ms, rare] of [[0, 10], [20_000, 30], ...others] as Array<[number, number]>) store.record(T0 + ms, { rare });
+      const span = store.span(["rare"], S0, S0 + 180, info).series[0]!;
+      const range = store.query(["rare"], 7_200, info).series[0]!;
+      store.close();
+      // A range has the same three steps, and the minute that goes on behind them.
+      for (const column of ["min", "avg", "max"] as const) expect(range[column]!.slice(-4, -1)).toEqual(span[column]!);
+      return [span.min, span.avg, span.max];
+    }
+
+    test.each([
+      ["before the row", -1, 3],
+      ["at the beginning of the row", 0, 1],
+      ["inside the row", 30_000, 1],
+      ["at the beginning of the next step", 60_000, 1],
+      ["just behind it", 60_001, 2],
+      ["inside the last step", 150_000, 3],
+    ])("a stop %s: the lowest, the mean and the highest end alike", (_name, stopMs, count) => {
+      const column = (value: number) => [0, 1, 2].map((step) => (step < count ? value : null));
+      expect(rows([stopMs])).toEqual([column(10), column(20), column(30)]);
+    });
+
+    test("a figure of a later row stands again", () => {
+      expect(rows([30_000], [[MINUTE, 50]])).toEqual([[10, 50, 50], [20, 50, 50], [30, 50, 50]]);
+    });
+
+    test("in a step of several rows the newest row counts, not the beginning of the step", () => {
+      const drawn = (stopMs: number) => {
+        const store = createHostMonitorStore({
+          dir: null,
+          intervalMs: 10 * MINUTE,
+          now: () => T0 + 15 * MINUTE,
+          stopsMs: () => [T0 + stopMs],
+        });
+        store.record(T0 + 3 * MINUTE, { rare: 5 });
+        const { stepS, series } = store.query(["rare"], 2 * 86_400, info);
+        store.close();
+        expect(stepS).toBe(240);
+        return series[0]!.avg.slice(-4);
+      };
+      expect(drawn(MINUTE)).toEqual([5, 5, 5, null]);
+      expect(drawn(3 * MINUTE + 30_000)).toEqual([5, null, null, null]);
+    });
+  });
+
+  test("a stretch without rows is null in every step, also in steps of several rows, whether there was a stop or not", () => {
+    for (const stops of [[], [T0 + 4 * MINUTE]]) {
+      const store = createHostMonitorStore({ dir: null, intervalMs: 5_000, now: () => T0 + 16 * MINUTE - 1, stopsMs: () => stops });
+      for (let ms = 0; ms < 16 * MINUTE; ms += 5_000) {
+        if (ms < 4 * MINUTE || ms >= 12 * MINUTE) store.record(T0 + ms, { a: ms < 4 * MINUTE ? 1 : 2 });
+      }
+      const merged = store.query(["a"], 2 * 86_400, info);
+      expect(merged.stepS).toBe(240);
+      const minutes = store.span(["a"], S0, S0 + 960, info);
+      expect(minutes.stepS).toBe(60);
+      for (const column of ["min", "avg", "max"] as const) {
+        expect(merged.series[0]![column]!.slice(-4)).toEqual([1, null, null, 2]);
+        expect(minutes.series[0]![column]).toEqual(Array.from({ length: 16 }, (_, minute) => (minute < 4 ? 1 : minute < 12 ? null : 2)));
+      }
+      store.close();
+    }
   });
 });
 
@@ -1597,5 +1717,322 @@ describe("the file", () => {
     const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
     store.close();
     expect(() => store.close()).not.toThrow();
+  });
+});
+
+describe("the counts of the reads", () => {
+  const S0 = T0 / 1000;
+  const MINUTE = 60_000;
+  /** What ended at that time under one key. */
+  const row = (ms: number, key: string, count: number, total: number, max: number): HostReadRow => ({
+    atS: S0 + Math.floor(ms / MINUTE) * 60,
+    key,
+    count,
+    total,
+    max,
+  });
+  /** A sample every five seconds, each with one read of the server that took 2 ms. */
+  const sample = (store: HostMonitorStore, fromMs: number, toMs: number) => {
+    for (let ms = fromMs; ms < toMs; ms += 5_000) {
+      store.record(T0 + ms, { "host.mem": 1 }, [row(ms, "reads.server", 1, 2, 2)]);
+    }
+  };
+
+  test("each into the rows of its own minute; a window has the whole minutes inside it, and no more", () => {
+    const { store, at } = memoryStore();
+    sample(store, 0, 3 * MINUTE);
+    // Reads of the minute before that come with the first sample of the next, some at once.
+    store.record(T0 + 3 * MINUTE, {}, [row(2 * MINUTE, "reads.engines", 4, 10, 5), row(3 * MINUTE, "reads.engines", 1, 100, 100)]);
+    store.record(T0 + 3 * MINUTE + 1, {}, [row(2 * MINUTE, "reads.engines", 2, 20, 15)]);
+    sample(store, 3 * MINUTE, 10 * MINUTE);
+    at(T0 + 10 * MINUTE);
+    const { sums, ...all } = store.readsBetween(S0 + 20, S0 + 600);
+    // The first minute was not asked for as a whole, and the last one may still get some.
+    expect(all).toEqual({ fromS: S0 + 60, toS: S0 + 540, stepS: 60, sampledS: 480, othersCounted: false });
+    expect(sums.get("reads.server")).toMatchObject({ count: 96, max: 2 });
+    expect(sums.get("reads.server")!.total).toBeCloseTo(192, 6);
+    expect(sums.get("reads.engines")).toMatchObject({ count: 7, max: 100 });
+    expect(sums.get("reads.engines")!.total).toBeCloseTo(130, 6);
+    const third = store.readsBetween(S0 + 120, S0 + 180).sums.get("reads.engines")!;
+    expect([third.count, third.max]).toEqual([6, 15]);
+    expect(third.total).toBeCloseTo(30, 6);
+    // Nothing of this kind was read: there is no row, which is not a zero yet.
+    expect(sums.has("reads.engines.failed")).toBe(false);
+    store.close();
+  });
+
+  test("without a whole minute inside, or ahead of now, nothing is counted", () => {
+    const { store, at } = memoryStore();
+    sample(store, 0, 10 * MINUTE);
+    at(T0 + 10 * MINUTE);
+    for (const [fromS, toS, at] of [[70, 110, 120], [61, 179, 120], [120, 120, 120]] as const) {
+      const { sums, ...none } = store.readsBetween(S0 + fromS, S0 + toS);
+      expect([fromS, none]).toEqual([fromS, { fromS: S0 + at, toS: S0 + at, stepS: 60, sampledS: 0, othersCounted: false }]);
+      expect(sums.size).toBe(0);
+    }
+    const ahead = store.readsBetween(S0 + 3_600, S0 + 7_200);
+    expect([ahead.fromS, ahead.sampledS]).toEqual([ahead.toS, 0]);
+    store.close();
+  });
+
+  test("quarters of an hour for all of it where the minutes do not reach any more", () => {
+    const { store, at } = memoryStore();
+    sample(store, 0, 60 * MINUTE);
+    const now = 2 * DAY + 20 * MINUTE;
+    // The first quarter whose minutes are all still kept begins half an hour after T0.
+    store.record(T0 + now, {}, []);
+    at(T0 + now);
+    const { sums, ...old } = store.readsBetween(S0 + 60, S0 + 3_600);
+    expect(old).toEqual({ fromS: S0 + 900, toS: S0 + 3_600, stepS: 900, sampledS: 2_700, othersCounted: false });
+    expect(sums.get("reads.server")!.count).toBe(540);
+    const { sums: minutes, ...recent } = store.readsBetween(S0 + 1_800, S0 + 1_860);
+    expect(recent).toEqual({ fromS: S0 + 1_800, toS: S0 + 1_860, stepS: 60, sampledS: 60, othersCounted: false });
+    expect(minutes.get("reads.server")!.count).toBe(12);
+    // Less than a quarter, and before that border: no whole row.
+    expect(store.readsBetween(S0 + 60, S0 + 900)).toMatchObject({ fromS: S0 + 900, toS: S0 + 900, stepS: 900, sampledS: 0 });
+    store.close();
+  });
+
+  test("a time in which the monitor did not count is not sampled", () => {
+    const { store, at } = memoryStore();
+    sample(store, 0, 5 * MINUTE);
+    // As one that ran, but did not count.
+    for (let ms = 5 * MINUTE; ms < 10 * MINUTE; ms += 5_000) store.record(T0 + ms, { "host.mem": 1 });
+    sample(store, 10 * MINUTE, 15 * MINUTE);
+    store.record(T0 + 15 * MINUTE, {}, []);
+    at(T0 + 15 * MINUTE);
+    expect(store.readsBetween(S0, S0 + 900).sampledS).toBe(600);
+    expect(store.readsBetween(S0 + 300, S0 + 600)).toMatchObject({ toS: S0 + 600, sampledS: 0 });
+    store.close();
+  });
+
+  test("the rest of DeckTerm was counted only where every row of the server's own reads says so", () => {
+    const { store, at } = memoryStore();
+    /** The minutes from one to another, each with so many marks beside its 12 reads of the server. */
+    const minutes = (from: number, to: number, marks: number) => {
+      for (let minute = from; minute < to; minute++) {
+        const ms = minute * MINUTE;
+        const marker = marks > 0 ? [row(ms, "reads.deckterm", marks, marks, 1)] : [];
+        store.record(T0 + ms, {}, [row(ms, "reads.server", 12, 24, 2), ...marker]);
+      }
+    };
+    const counted = (from: number, to: number) => store.readsBetween(S0 + from * 60, S0 + to * 60).othersCounted;
+    // An older version; the minute of the change to this one; this one; nothing at all; this one; an older one again.
+    minutes(0, 20, 0);
+    minutes(20, 21, 5);
+    minutes(21, 35, 12);
+    minutes(40, 60, 12);
+    minutes(60, 75, 0);
+    store.record(T0 + 75 * MINUTE, {}, []);
+    at(T0 + 75 * MINUTE);
+    expect([counted(0, 20), counted(20, 21), counted(21, 35), counted(35, 40)]).toEqual([false, false, true, false]);
+    expect([counted(19, 35), counted(20, 35), counted(21, 60), counted(21, 61), counted(60, 75)]).toEqual([false, false, true, false, false]);
+    // By quarters of an hour: the second one was counted only in part.
+    const now = T0 + 3 * DAY;
+    store.record(now, {}, []);
+    at(now);
+    expect(store.readsBetween(S0, S0 + 900).stepS).toBe(900);
+    expect([counted(0, 15), counted(15, 30), counted(30, 60), counted(15, 60), counted(60, 75)]).toEqual([false, false, true, false, false]);
+    store.close();
+  });
+
+  /** Reads of the server in the minute that begins there, all written at once. */
+  const count = (store: HostMonitorStore, minute: number, times: number) =>
+    store.record(T0 + minute * MINUTE, {}, times === 0 ? [] : [row(minute * MINUTE, "reads.server", times, 2 * times, 2)]);
+
+  test("a minute that lacks one sample was counted as a whole, one that lacks more only for the time of its samples", () => {
+    /** The seconds counted in an hour of minutes with 12 samples each, but for these. */
+    const hourWith = (others: Record<number, number>) => {
+      const { store, at } = memoryStore();
+      for (let minute = 0; minute < 60; minute++) count(store, minute, others[minute] ?? 12);
+      count(store, 60, 0);
+      at(T0 + HOUR);
+      const { sampledS, stepS } = store.readsBetween(S0, S0 + 3_600);
+      store.close();
+      return [stepS, sampledS];
+    };
+    // A timer that is a little late every time: no time in which nothing was counted.
+    expect(hourWith({ 7: 11, 20: 11, 41: 11 })).toEqual([60, 3_600]);
+    expect(hourWith({ 7: 11, 20: 11, 41: 10 })).toEqual([60, 3_590]);
+    expect(hourWith({ 7: 11, 20: 11, 41: 6 })).toEqual([60, 3_570]);
+    expect(hourWith({ 7: 11, 20: 11, 41: 0 })).toEqual([60, 3_540]);
+    // One that was filled twice is no longer for it.
+    expect(hourWith({ 7: 24, 41: 0 })).toEqual([60, 3_540]);
+  });
+
+  test("a quarter of an hour may lack two samples", () => {
+    const { store, at } = memoryStore();
+    count(store, 0, 178);
+    count(store, 15, 170);
+    const now = T0 + 2 * DAY + 20 * MINUTE;
+    store.record(now, {}, []);
+    at(now);
+    const sampled = (fromS: number, toS: number) => store.readsBetween(S0 + fromS, S0 + toS);
+    expect(sampled(0, 900)).toMatchObject({ stepS: 900, sampledS: 900 });
+    expect(sampled(900, 1_800)).toMatchObject({ stepS: 900, sampledS: 850 });
+    expect(sampled(0, 1_800)).toMatchObject({ stepS: 900, sampledS: 1_750 });
+    store.close();
+  });
+
+  test("how many samples a row lacks goes by the interval of its own time", () => {
+    const first = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    for (let minute = 0; minute < 10; minute++) count(first, minute, minute === 4 ? 6 : 12);
+    first.close();
+    let now = T0 + 10 * MINUTE;
+    const later = createHostMonitorStore({ dir, intervalMs: 20_000, now: () => now });
+    for (let minute = 10; minute < 20; minute++) count(later, minute, minute === 14 ? 1 : 3);
+    now = T0 + 20 * MINUTE;
+    count(later, 20, 0);
+    // Half a minute is missing of the fifth, and two of three samples of the fifteenth.
+    expect(later.readsBetween(S0, S0 + 600).sampledS).toBe(570);
+    expect(later.readsBetween(S0 + 600, S0 + 1_200).sampledS).toBe(560);
+    expect(later.readsBetween(S0, S0 + 1_200).sampledS).toBe(1_130);
+    later.close();
+  });
+
+  describe("with the marker that is written with every sample, also when nothing is read", () => {
+    /** One minute that has so many reads of the server and so many marks. */
+    const minuteOf = (store: HostMonitorStore, minute: number, reads: number, marks: number) => {
+      const ms = minute * MINUTE;
+      store.record(T0 + ms, {}, [
+        ...(reads > 0 ? [row(ms, "reads.server", reads, 2 * reads, 2)] : []),
+        ...(marks > 0 ? [row(ms, "reads.deckterm", marks, marks, 1)] : []),
+      ]);
+    };
+
+    test("a minute counts by the larger of the two", () => {
+      const { store, at } = memoryStore();
+      /** Reads and marks, the seconds that were counted, and whether the rest of DeckTerm was. */
+      const minutes: Array<[number, number, number, boolean]> = [
+        // An older version; this one; a pause that begins in the minute; one that lasts; one in which the service stopped.
+        [12, 0, 60, false],
+        [12, 12, 60, true],
+        [5, 12, 60, true],
+        [0, 12, 60, true],
+        [0, 6, 30, true],
+        // The change from an older version, and one in which there were not enough of either.
+        [12, 5, 60, false],
+        [5, 3, 25, false],
+        [0, 0, 0, false],
+      ];
+      minutes.forEach(([reads, marks], minute) => minuteOf(store, minute, reads, marks));
+      store.record(T0 + 8 * MINUTE, {}, []);
+      at(T0 + 8 * MINUTE);
+      minutes.forEach(([reads, marks, sampledS, others], minute) => {
+        const { sums, ...told } = store.readsBetween(S0 + minute * 60, S0 + (minute + 1) * 60);
+        expect([minute, told.stepS, told.sampledS, told.othersCounted]).toEqual([minute, 60, sampledS, others]);
+        // The marks are no reads of the server.
+        expect([sums.get("reads.server")?.count ?? 0, sums.get("reads.deckterm")?.count ?? 0]).toEqual([reads, marks]);
+      });
+      expect(store.readsBetween(S0, S0 + 480)).toMatchObject({ sampledS: 355, othersCounted: false });
+      expect(store.readsBetween(S0 + 60, S0 + 300)).toMatchObject({ sampledS: 210, othersCounted: true });
+      store.close();
+    });
+
+    test("so does a quarter of an hour", () => {
+      const { store, at } = memoryStore();
+      // Five minutes until the pause; all of it in the pause; a part of it; an older version.
+      for (let minute = 0; minute < 60; minute++) {
+        const quarter = Math.floor(minute / 15);
+        if (quarter === 0) minuteOf(store, minute, minute < 5 ? 12 : 0, 12);
+        else if (quarter === 1) minuteOf(store, minute, 0, 12);
+        else if (quarter === 2 && minute < 40) minuteOf(store, minute, 0, 10);
+        else if (quarter === 3) minuteOf(store, minute, 12, 0);
+      }
+      const now = T0 + 3 * DAY;
+      store.record(now, {}, []);
+      at(now);
+      const quarters = [0, 1, 2, 3].map((quarter) => {
+        const { stepS, sampledS, othersCounted, sums } = store.readsBetween(S0 + quarter * 900, S0 + (quarter + 1) * 900);
+        return [stepS, sampledS, othersCounted, sums.get("reads.server")?.count ?? 0];
+      });
+      expect(quarters).toEqual([
+        [900, 900, true, 60],
+        [900, 900, true, 0],
+        [900, 500, true, 0],
+        [900, 900, false, 180],
+      ]);
+      expect(store.readsBetween(S0, S0 + 3_600)).toMatchObject({ sampledS: 3_200, othersCounted: false });
+      store.close();
+    });
+
+    test("a history that has the marker alone, or as the newest, is counted to its end, also reopened", () => {
+      for (const read of [0, 1]) {
+        const file = `from-${read}.sqlite`;
+        const first = createHostMonitorStore({ dir, file, intervalMs: 5_000, now: () => T0 });
+        for (let minute = 0; minute < 3; minute++) minuteOf(first, minute, minute < read ? 12 : 0, 12);
+        first.close();
+        const now = T0 + 10 * MINUTE;
+        const again = createHostMonitorStore({ dir, file, intervalMs: 5_000, now: () => now });
+        // The last minute counts only once something was written after it.
+        expect(again.readsBetween(S0, S0 + 600)).toMatchObject({ fromS: S0, toS: S0 + 120, sampledS: 120, othersCounted: true });
+        again.record(now, {}, []);
+        const { sums, ...told } = again.readsBetween(S0, S0 + 600);
+        expect(told).toEqual({ fromS: S0, toS: S0 + 600, stepS: 60, sampledS: 180, othersCounted: true });
+        expect(sums.has("reads.server")).toBe(read > 0);
+        again.close();
+      }
+    });
+  });
+
+  test("a write that fails leaves nothing of itself, and the window ends before it until it is made up for", () => {
+    let now = T0;
+    const store = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => now });
+    sample(store, 0, MINUTE);
+    const other = new Database(join(dir, HOST_MONITOR_FILE));
+    other.exec("CREATE TRIGGER full BEFORE INSERT ON quarters BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    const late = [row(MINUTE, "reads.server", 1, 2, 2), row(MINUTE, "reads.flows", 1, 3, 3)];
+    expect(() => store.record(T0 + 2 * MINUTE, { "host.mem": 1 }, late)).toThrow();
+    now = T0 + 2 * MINUTE;
+    expect(store.seriesKeys("reads.")).toEqual(["reads.server"]);
+    expect(store.readsBetween(S0, S0 + 120)).toMatchObject({ fromS: S0, toS: S0, sampledS: 0 });
+    other.exec("DROP TRIGGER full");
+    other.close();
+    store.record(T0 + 2 * MINUTE, { "host.mem": 1 }, late);
+    const { sums, toS } = store.readsBetween(S0, S0 + 120);
+    expect(toS).toBe(S0 + 120);
+    expect(sums.get("reads.server")!.count).toBe(13);
+    expect(sums.get("reads.flows")).toEqual({ count: 1, total: 3, max: 3 });
+    store.close();
+  });
+
+  test("on a full file they have places of their own and take none; a key outside the list has none", () => {
+    const { store } = memoryStore();
+    store.record(T0, Object.fromEntries(Array.from({ length: 256 }, (_, i) => [`s${i}`, i])));
+    store.record(T0 + 5_000, {}, [row(5_000, "reads.server", 1, 2, 2), row(5_000, "reads.unknown", 1, 2, 2)]);
+    expect([store.seriesCount(), store.ignoredCount(), store.seriesKeys("reads.")]).toEqual([256, 0, ["reads.server"]]);
+    store.record(T0 + 10_000, { next: 1 }, []);
+    expect(store.ignoredCount()).toBe(1);
+    store.close();
+
+    // The other way round the counts leave all 256 to the others.
+    const second = memoryStore().store;
+    second.record(T0, {}, [row(0, "reads.server", 1, 2, 2), row(0, "reads.flows", 1, 2, 2)]);
+    second.record(T0, Object.fromEntries(Array.from({ length: 256 }, (_, i) => [`s${i}`, i])));
+    expect([second.seriesCount(), second.ignoredCount()]).toEqual([256, 0]);
+    second.close();
+  });
+
+  test("a reopened file has its counts; the last minute counts only once something was written after it", () => {
+    const first = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => T0 });
+    sample(first, 0, 150_000);
+    first.close();
+    const now = T0 + 10 * MINUTE;
+    const again = createHostMonitorStore({ dir, intervalMs: 5_000, now: () => now });
+    expect(again.readsBetween(S0, S0 + 600)).toMatchObject({ fromS: S0, toS: S0 + 120, sampledS: 120 });
+    again.record(now, {}, []);
+    const { sums, ...all } = again.readsBetween(S0, S0 + 600);
+    expect(all).toEqual({ fromS: S0, toS: S0 + 600, stepS: 60, sampledS: 150, othersCounted: false });
+    expect(sums.get("reads.server")!.count).toBe(30);
+    again.close();
+  });
+
+  test("old counts go with the other rows", () => {
+    const { store, at } = memoryStore();
+    sample(store, 0, MINUTE);
+    at(T0 + 31 * DAY);
+    while (store.prune() > 0);
+    expect(store.seriesKeys("reads.")).toEqual([]);
+    store.close();
   });
 });

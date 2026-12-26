@@ -1,12 +1,14 @@
 import { dirname } from "node:path";
 import { hardenGitInvocation } from "./git-readonly";
+import { createHostHold, type HostHold } from "./services/host-hold";
+import { countHostRead } from "./services/host-read-counter";
 import { sanitizeTerminalEnv } from "./services/terminal-env";
 import { isAgentSessionId } from "./agent-resume";
 
 const BUSY_ACTIVITY_WINDOW_MS = 30_000;
 const BUSY_BOOTSTRAP_WINDOW_MS = 10_000;
 const MAX_SCROLLBACK_CHUNKS = 200;
-const GIT_COMMAND_TIMEOUT_MS = 3_000;
+export const GIT_COMMAND_TIMEOUT_MS = 3_000;
 const WORKTREE_CACHE_TTL_MS = 5_000;
 // The isWorktree flag of one folder (speed R3). Every GET /api/terminals asks
 // it for every listed row, and every page polls that list. The answer for a
@@ -84,7 +86,8 @@ export type TerminalTelemetry = {
   agentName: AgentName | null;
   agentState: AgentState | null;
   ports: number[];
-  isWorktree: boolean;
+  /** Null: not known, as the host pauses reading and this folder was not looked at before. */
+  isWorktree: boolean | null;
   projectRoot: string | null;
   backendMode: BackendMode;
 };
@@ -121,7 +124,7 @@ export type ShellIntegrationEvent =
   | { type: "agent-turn-complete"; agentName: "codex" }
   | { type: "tool-used"; name: string; summary: string };
 
-type WorktreeDetector = (cwd: string) => Promise<boolean>;
+type WorktreeDetector = (cwd: string) => Promise<boolean | null>;
 type ProjectRootDetector = (cwd: string) => Promise<string | null>;
 
 type GetTerminalTelemetryOptions = {
@@ -496,7 +499,7 @@ export async function getTerminalTelemetry(
     !hasDistinctActivity &&
     ageMs <= BUSY_BOOTSTRAP_WINDOW_MS &&
     terminal.scrollback.length > 0;
-  let isWorktree = false;
+  let isWorktree: boolean | null = false;
   let projectRoot: string | null = null;
 
   if (options.detectWorktree) {
@@ -686,30 +689,57 @@ export function parseShellIntegrationChunk(
   };
 }
 
+// While `hold` holds reads back, both detectors below answer what they know of a
+// folder, however old, and null for one they know nothing of. No answer is
+// thrown away then and that null is not kept, so the first request after the
+// pause looks. A look that began before is let finish, with its second program,
+// but no request of the pause waits for it: a git that hangs would keep it for ever.
+type FolderAnswer<T> = {
+  expiresAt: number;
+  /** The newest look, which may still be under way. */
+  value: Promise<T>;
+  /** What the last look that has come back said, this one or the one before it. */
+  finished?: T;
+};
+
 export function createGitWorktreeDetector(options: {
   resolveAllowedPath: (inputPath: string) => Promise<string | null>;
   now?: () => number;
   cacheTtlMs?: number;
   runGit?: (cwd: string, args: string[]) => Promise<GitCommandResult>;
+  hold?: Pick<HostHold, "run" | "why">;
 }): WorktreeDetector {
   const now = options.now ?? Date.now;
   const cacheTtlMs = options.cacheTtlMs ?? WORKTREE_CACHE_TTL_MS;
   const runGit = options.runGit ?? runGitCommand;
+  const hold = options.hold ?? createHostHold();
   // One answer per folder for WORKTREE_FLAG_CACHE_TTL_MS, misses included;
   // concurrent polls share one git run.
-  const flags = new Map<string, { expiresAt: number; value: Promise<boolean> }>();
+  const flags = new Map<string, FolderAnswer<boolean>>();
 
   return (cwd: string) => {
     const key = String(cwd || "");
     const at = now();
     const cached = flags.get(key);
-    if (cached && cached.expiresAt > at) return cached.value;
-    for (const [entryKey, entry] of flags) {
-      if (entry.expiresAt <= at) flags.delete(entryKey);
-    }
-    const value = detect(key).catch(() => false);
-    flags.set(key, { expiresAt: at + WORKTREE_FLAG_CACHE_TTL_MS, value });
-    return value;
+    if (cached && cached.expiresAt > at && hold.why() === null) return cached.value;
+    return hold.run<boolean | null>(
+      "list-git",
+      () => {
+        for (const [entryKey, entry] of flags) {
+          if (entry.expiresAt <= at) flags.delete(entryKey);
+        }
+        const value = detect(key).catch(() => false);
+        const entry: FolderAnswer<boolean> = {
+          expiresAt: at + WORKTREE_FLAG_CACHE_TTL_MS,
+          value,
+          finished: cached?.finished,
+        };
+        void value.then((answer) => (entry.finished = answer));
+        flags.set(key, entry);
+        return value;
+      },
+      () => cached?.finished ?? null,
+    );
   };
 
   async function detect(cwd: string): Promise<boolean> {
@@ -755,14 +785,13 @@ export function createGitProjectRootDetector(options: {
   now?: () => number;
   cacheTtlMs?: number;
   runGit?: GitRunner;
+  hold?: Pick<HostHold, "run" | "why">;
 }): ProjectRootDetector {
   const now = options.now ?? Date.now;
   const cacheTtlMs = options.cacheTtlMs ?? PROJECT_ROOT_CACHE_TTL_MS;
   const runGit = options.runGit ?? runGitCommand;
-  const cache = new Map<
-    string,
-    { expiresAt: number; value: Promise<string | null> }
-  >();
+  const hold = options.hold ?? createHostHold();
+  const cache = new Map<string, FolderAnswer<string | null>>();
 
   async function detect(cwd: string): Promise<string | null> {
     const resolvedCwd = await options.resolveAllowedPath(cwd);
@@ -780,13 +809,25 @@ export function createGitProjectRootDetector(options: {
     if (!key) return Promise.resolve(null);
     const at = now();
     const cached = cache.get(key);
-    if (cached && cached.expiresAt > at) return cached.value;
-    for (const [entryKey, entry] of cache) {
-      if (entry.expiresAt <= at) cache.delete(entryKey);
-    }
-    const value = detect(key).catch(() => null);
-    cache.set(key, { expiresAt: at + cacheTtlMs, value });
-    return value;
+    if (cached && cached.expiresAt > at && hold.why() === null) return cached.value;
+    return hold.run<string | null>(
+      "list-git",
+      () => {
+        for (const [entryKey, entry] of cache) {
+          if (entry.expiresAt <= at) cache.delete(entryKey);
+        }
+        const value = detect(key).catch(() => null);
+        const entry: FolderAnswer<string | null> = {
+          expiresAt: at + cacheTtlMs,
+          value,
+          finished: cached?.finished,
+        };
+        void value.then((answer) => (entry.finished = answer));
+        cache.set(key, entry);
+        return value;
+      },
+      () => cached?.finished ?? null,
+    );
   };
 }
 
@@ -877,26 +918,40 @@ async function runGitCommand(
   args: string[],
   extraEnv: Record<string, string> = {},
 ): Promise<GitCommandResult> {
-  const proc = Bun.spawn(["git", ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-    // git runs in a user's repo (config, hooks, fsmonitor): no service secrets.
-    env: { ...sanitizeTerminalEnv(process.env), ...extraEnv },
-  });
-
-  const timeoutId = setTimeout(() => proc.kill(), GIT_COMMAND_TIMEOUT_MS);
-
+  // Counted for the host monitor, which changes nothing here.
+  const read = countHostRead("list-git");
+  let outcome: "whole" | "failed" = "failed";
   try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
+    const proc = Bun.spawn(["git", ...args], {
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+      // git runs in a user's repo (config, hooks, fsmonitor): no service secrets.
+      env: { ...sanitizeTerminalEnv(process.env), ...extraEnv },
+    });
 
-    return { exitCode, stdout, stderr };
+    const timeoutId = setTimeout(() => {
+      read?.gaveUp();
+      proc.kill();
+    }, GIT_COMMAND_TIMEOUT_MS);
+
+    try {
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+
+      // rev-parse says by its exit code that a folder is in no repository: an answer. The
+      // list of worktrees is asked only in a repository, so there it is a failure.
+      const isAnswer = exitCode === 0 || args.includes("rev-parse");
+      if (isAnswer && proc.signalCode == null) outcome = "whole";
+      return { exitCode, stdout, stderr };
+    } finally {
+      clearTimeout(timeoutId);
+    }
   } finally {
-    clearTimeout(timeoutId);
+    read?.end(outcome);
   }
 }
 

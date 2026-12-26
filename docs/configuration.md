@@ -110,12 +110,46 @@ What the server and its GPUs are doing, in the toolbar strip and over time
 | `DECKTERM_HOST_MONITOR_GROUPS` | `auto` | `auto`: wherever the monitor is on, it also reads which accounts, services and containers use the server's processors and memory, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
 | `DECKTERM_HOST_MONITOR_HEALTH` | `auto` | `auto`: wherever the monitor is on, it also reads what the system reports about the machine: temperatures, software arrays, memory errors and how much of the time work waits, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
 | `DECKTERM_HOST_MONITOR_RUN_RECORDS` | none | The absolute path of one folder in which a harness (a tuning script, a benchmark) keeps a record of every engine run it started, see below. Unset or empty: nothing is read. A value that is not an absolute path is a configuration problem: the server says so and does not start. A folder that is not there is no such problem; the runs' answer then says that not everything could be read. |
+| `DECKTERM_HOST_MONITOR_QUIET_FILE` | none | The absolute path of one file by which the host pauses the monitor: while something is there under that path, or when that cannot be checked, the Monitor reads nothing of the machine, and some reads of the rest of DeckTerm are held back, see below. Unset or empty: there is no such file and nobody looks. A value that is not the absolute path of a file, or that is DeckTerm's own state file (`host-monitor-reader.json` in the state folder), is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_SERVICES` | `off` | What the Monitor does with the services that the host defines. `off`: nothing is asked and nothing is shown. `example`: example services, only together with `DECKTERM_HOST_MONITOR=synthetic`. `preview`: the host's helper is asked what there is and what an action would do, and no action is ever sent. `act`: start, stop and restart are sent too. `preview` and `act` need `DECKTERM_HOST_MONITOR=auto` and the socket below. A pair that does not fit is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_SERVICES_SOCKET` | none | The absolute path of the socket on which the host's helper listens, at most 107 bytes. Unset or empty: there is no helper. Before every request DeckTerm checks that it is a socket that root owns. |
 
-An owner or administrator can pause the card reader (`POST /api/host/quiet`): while paused, nothing queries the
-cards, the server's own counters keep being sampled, and the pause survives a restart. The answer and the summary
-say where the switch stands: `off`, `stopping` (the reader was told to end and has not ended yet), `on` (the stop
+**A person** can pause the card reader, if an owner or administrator (`POST /api/host/quiet`): while paused, nothing
+queries the cards, the server's own counters keep being sampled, and the pause survives a restart. The answer and the
+summary say where the switch stands: `off`, `stopping` (the reader was told to end and has not ended yet), `on` (the stop
 is confirmed) or `failed` (the reader could not be stopped and may still run). A pause that could not be written
 down is answered with an error, because it would not survive a restart.
+
+**The host can pause it too**, for a measurement on the same machine
+(`docs/plans/2026-12-25-host-monitor-host-pause-design.md`). With `DECKTERM_HOST_MONITOR_QUIET_FILE` set, the server
+looks every 5 seconds whether that file is there; its content is never read. While it is there the Monitor reads nothing
+else of the machine: not the cards, the driver, the processes that hold the cards, the engines, the run records and the
+control groups, and not the server's own counters, its disks and network, its filesystems and its health. The charts
+have a gap for that time, and the counts of reads are zero. The toolbar's figures, the process list for the pages'
+lists, the look for operator sessions and git for the list of terminals are not read either: each answers what was known
+before, or that nothing is known. The toolbar's answer says so (`pausedBy`) and how old its figures are (`ageMs`). Still
+running are DeckTerm's check of itself, its questions to its own tmux server, and its list of the processes when an
+agent ends or a session is taken up again; the Monitor shows and counts all of that. No button ends this pause: a
+request to resume is answered with 409, and its text says whether the pause is in force or only asked for, and whether
+the switch pauses the cards too. It is a pause of reading, not a stop of the service.
+
+**Whoever can create that file decides when the monitor reads.** Take a path for this alone. A path that other
+programs use too, such as a lock file, blinds the monitor whenever one of them holds it, and starts and stops its
+reads inside other people's measurements without anybody having decided that. Put it into a folder that a restart of
+the host clears: on a disk that keeps it, the monitor stays paused until somebody removes the file. The folder itself
+must be there again after a restart, before DeckTerm starts, and DeckTerm's account must be able to look into it: a
+missing folder or a missing right counts as a pause, and the Monitor says so. Setting this on a running service
+changes what is read on that host: tell whoever measures there before.
+
+**A script** creates the file, waits until `host-monitor-reader.json` in the state folder has `"pausedByFile": true` and
+was written by the process that runs now: its `"pid"` is that of the running service, and its `"writtenAtMs"` is not
+earlier than the start of that process (allow two seconds). It does not compare that time with the time of its own file,
+as a pause that already held is not written again. It gives up after a time of its own, for example 30 seconds:
+`stillOpen` in the file names what is waited for. After the measurement it removes the file. It needs the rights of
+DeckTerm's account to read that state file. `"reader": "stopped"` is not enough, as the switch in the page stops the
+reader too. The state file is a help for waiting and no proof: check from outside that no reader runs. The log line
+"pause asked for" says only that the file was seen or could not be checked, not that the pause is in force. What was
+read in the time of the measurement tells `GET /api/host/reads?fromS=…&toS=…`.
 
 Those who may read the monitor also get the **Monitor** (More menu, command palette, or a click on a GPU figure or on
 the CPU, RAM or Disk chip): one tile per card and charts of the recorded history from 5 minutes to 30 days
@@ -131,8 +165,8 @@ threads) of each account, service and container, now and over time
 are rarer, it reads the counts the system keeps for its control groups (version 2, in
 `/sys/fs/cgroup`); without them there is no such part. Programs that start and end within seconds are in these counts. No
 list of processes and no command line is read. Shown are account names, the names of units as the system has them, and the
-first 12 characters of a container's id. The pause of the card reader does not touch it;
-`DECKTERM_HOST_MONITOR_GROUPS=off` switches it off.
+first 12 characters of a container's id. The pause of the card reader does not touch it; the host's pause stops
+this too; `DECKTERM_HOST_MONITOR_GROUPS=off` switches it off.
 
 The summary also has **the server's health** (`health`, `docs/plans/2026-12-23-host-monitor-health-design.md`): one
 temperature per sensor chip of the processors, the NVMe devices, the network cards and others, with the limit the device
@@ -141,7 +175,7 @@ counted since its start; and the share of the time in which work waited for proc
 seconds, or with every sample when samples are rarer, it reads small files of the kernel in `/sys` and `/proc` that any
 account may read; no program is started and no rights are needed. The hottest sensor of each kind and the shares are
 recorded. What a system does not report is not known (`null`), never 0. The pause of the card reader does not touch it;
-`DECKTERM_HOST_MONITOR_HEALTH=off` switches it off.
+the host's pause stops this too; `DECKTERM_HOST_MONITOR_HEALTH=off` switches it off.
 
 A run can have **the record of the harness that started it** (`docs/plans/2026-12-23-host-monitor-records-design.md`):
 its label, whether the harness counts it as a measurement, which setting it varied, and its own figures. With
@@ -199,6 +233,17 @@ start or a pause. It does not wait for the rules that need longer: three reads o
 pressure, two minutes for an engine. A card that is gone is told, also across restarts, until it is back or for 7 days
 after it was last seen.
 The record is in the history file, at most 2000 entries. The thresholds cannot be set, and nothing is sent outside the page.
+
+With `DECKTERM_HOST_SERVICES` the Monitor also shows **the services that the host defines** and can start and stop them
+(`docs/plans/2026-12-25-host-monitor-services-design.md`). DeckTerm does not run containers or engines and has no rights on
+them. It asks a program of the host's, the helper, over a local socket: one line of JSON there, one back. The list is
+asked for about every 15 seconds, one service more often while something is going on with it, and nothing while the
+monitor is paused. The helper is not part of DeckTerm: a server that has none keeps the setting `off`. Whoever may read
+the Monitor sees the services; a look at what an action would do, and the action, need an owner or administrator who
+signed in, in every mode. A page that came in without a login has no such right on a real service. An action needs the id
+of a look that is less than a minute old. DeckTerm writes the action to the audit trail before it sends it, and sends
+nothing when it cannot. When the answer does not come, the page says that it is not known whether it began and asks for
+the state; it never sends an action a second time by itself.
 
 With `DECKTERM_HOST_MONITOR_ENGINES=auto` the monitor also shows **what the engines do**: requests running and
 waiting, tokens per second written and read, the mean time to the first token and the share of the KV-cache in use

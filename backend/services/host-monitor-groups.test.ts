@@ -14,6 +14,7 @@ import {
   type GroupReading,
 } from "./host-monitor-groups";
 import { readStart } from "./host-monitor-holders";
+import { createHostReadsLedger } from "./host-monitor-reads";
 import type { HostGroup } from "./host-monitor-types";
 
 // Every tree here is a folder of the test's own with made-up accounts, units and
@@ -1002,5 +1003,64 @@ describe("what a line is called", () => {
     expect(named(labels, [job], [job.family])).toEqual(["job-20260101T000000Z.service"]);
     named(labels, [], []);
     expect(named(labels, [], [job.family])).toEqual(["job-t-z-service"]);
+  });
+});
+
+describe("what is counted", () => {
+  test("one read for the whole tree: whole, incomplete, failed, or not there", async () => {
+    const ledger = createHostReadsLedger();
+    const groups = () => ledger.of("groups");
+    group("system.slice/web.service");
+    const h = reader({ ledger });
+    await h.after(EVERY);
+    expect(groups()).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    group("system.slice/mail.service", { usec: null });
+    await h.after(EVERY);
+    expect(groups()).toMatchObject({ times: 2, failures: 0, lastOutcome: "part" });
+    expect(await reader({ ledger, openFolder: () => Promise.reject(new Error("refused")) }).read(T0)).toBeNull();
+    expect(groups()).toMatchObject({ times: 3, failures: 1, lastOutcome: "failed" });
+    // A system without this tree has nothing that could fail.
+    rmSync(join(root, "cgroup.controllers"));
+    expect(await reader({ ledger }).read(T0)).toBeNull();
+    expect(groups()).toMatchObject({ times: 4, failures: 1, open: 0, lastOutcome: "missing" });
+  });
+
+  test("a file that is there and may not be read is a failure, not a system without this tree", async () => {
+    const ledger = createHostReadsLedger();
+    // No read of it brings anything, whoever runs the test: a folder has the file's name.
+    rmSync(join(root, "cgroup.controllers"));
+    mkdirSync(join(root, "cgroup.controllers"));
+    expect(await reader({ ledger }).read(T0)).toBeNull();
+    expect(ledger.of("groups")).toMatchObject({ times: 1, failures: 1, open: 0, lastOutcome: "failed" });
+  });
+
+  test("one that hangs fails after its limit and stays open; while it does none is begun", async () => {
+    const ledger = createHostReadsLedger();
+    const groups = () => ledger.of("groups");
+    group("system.slice/web.service");
+    let limit = () => {};
+    let release = () => {};
+    const h = reader({
+      ledger,
+      setTimer: (fn) => (limit = fn),
+      clearTimer: () => {},
+      readFile: (path, maxBytes) =>
+        path.endsWith("web.service/cpu.stat")
+          ? new Promise((resolve) => (release = () => resolve(null)))
+          : readStart(path, maxBytes),
+    });
+    const first = h.read(T0);
+    expect(groups()).toMatchObject({ times: 0, open: 1 });
+    limit();
+    expect(await first).toBeNull();
+    expect(groups()).toMatchObject({ times: 1, failures: 1, open: 1 });
+    expect(await h.read(T0 + EVERY)).toBeNull();
+    expect(groups()).toMatchObject({ times: 1, open: 1 });
+    // It ends by itself: a tree that was given up is not read any further.
+    for (let i = 0; i < 1_000 && groups().open > 0; i++) {
+      release();
+      await Bun.sleep(1);
+    }
+    expect(groups()).toMatchObject({ times: 1, failures: 1, open: 0 });
   });
 });

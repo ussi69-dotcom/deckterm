@@ -590,6 +590,25 @@ the agent-done check), `backend/services/socket-output-flow.test.ts` and a tmux 
 (output that looks like a message of the server), `web/untrusted-output.test.js` (the page shows it as text), `web/terminal-clipboard.test.js` (the clipboard rules), and the
 parser tests in `backend/telemetry.test.ts` and `web/live-cwd.test.js`.
 
+### 8.4 Services of the host
+
+With `DECKTERM_HOST_SERVICES=act` a button in DeckTerm can start and stop a model service of the host. DeckTerm has no
+rights of its own for that. It talks to a helper that root runs, over a unix socket, and before every request it checks
+that the socket belongs to root. The helper takes a verb, the name of a service it knows and the id of a look, never a
+command, a path or an image. It decides by its own conditions, again at the moment of the action.
+
+- Reading needs the same right as the Monitor. A look and an action need an enabled owner or administrator who signed in.
+  A mode that lets people in without asking for their role (a development instance, the tunnel for one person) gives no
+  such right by itself: only the role of the person who signed in counts, and who has no login has none.
+- A look is bound to the person who asked for it, and is good for one minute and one action.
+- At most 10 looks and 4 actions a minute per person, 30 and 8 in all.
+- Audit: `host.service.start`, `.stop` and `.restart` get a row before anything is sent and a second one with the outcome;
+  a refused read or look gets one as `host.service.read` or `host.service.preview`. The rows hold ids, card positions and words
+  of fixed lists, never the host's free text.
+- Whoever may connect to the socket can ask the helper without DeckTerm, and so without DeckTerm's audit row. The host
+  gives that right to DeckTerm's account alone; terminals of that account have it too. What holds for them are the
+  helper's own checks and its own record. Where several people work under that account, leave `act` off.
+
 ## 9. Per-user isolation
 
 ### 9.1 What it does and does not do

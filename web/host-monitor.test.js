@@ -45,6 +45,14 @@ const answer = (overrides = {}) => ({
   ...overrides,
 });
 
+// The three states of the pause file in which nothing is read: it is there, it could not be
+// looked at, and it was not yet.
+const HELD_BY = [
+  { switchSinceMs: null, fileSinceMs: 1_000_000, fileEndedMs: null, switchEndedMs: null, file: "present", stillOpen: [], cardsStopped: true },
+  { switchSinceMs: null, fileSinceMs: 1_000_000, fileEndedMs: null, switchEndedMs: null, file: "unknown", stillOpen: [], cardsStopped: true },
+  { switchSinceMs: null, fileSinceMs: null, fileEndedMs: null, switchEndedMs: null, file: "unknown", stillOpen: [], cardsStopped: true },
+];
+
 const ok = (body) => ({ ok: true, status: 200, json: async () => body });
 const refused = (status) => ({ ok: false, status, json: async () => ({}) });
 const settle = async () => {
@@ -428,6 +436,31 @@ describe("the strip", () => {
     expect(changes()).toBe(6);
   });
 
+  test("the last figures of a pause raise no warning; it comes back with the first reading", async () => {
+    const hot = (hottestC, overrides = {}) => ok(answer({ totals: { ...answer().totals, hottestC }, ...overrides }));
+    const on = { quiet: true, quietState: "on" };
+    const bySwitch = { ...on, paused: { switchSinceMs: 1_000_000, fileSinceMs: null, fileEndedMs: null, switchEndedMs: null, file: "absent", stillOpen: [], cardsStopped: true } };
+    for (const [degrees, level] of [[85, "warning"], [89, "danger"]]) {
+      for (const pause of [on, bySwitch, ...HELD_BY.map((paused) => ({ ...on, paused }))]) {
+        const { root, strip, buttons, tick } = stripHarness([
+          hot(degrees), hot(degrees, { ...pause, quietState: "stopping" }), hot(degrees, pause), hot(degrees),
+        ]);
+        const levels = () => ["warning", "danger"].filter((name) => buttons()[2].classList.contains(name));
+        const value = () => buttons()[2].find("host-gpu-value")[0].textContent;
+        strip.start();
+        await settle();
+        expect(levels()).toEqual([level]);
+        // Until it is in force the reader may still deliver.
+        await tick();
+        expect([root.dataset.state, levels()]).toEqual(["pausing", [level]]);
+        await tick();
+        expect([root.dataset.state, levels(), value()]).toEqual(["paused", [], `${degrees}°C`]);
+        await tick();
+        expect([root.dataset.state, levels()]).toEqual(["live", [level]]);
+      }
+    }
+  });
+
   // The toolbar never leaves out the busy figure, so neither the word in it.
   test("while the switch is not off its word stands where the busy share was, and the bars may go", async () => {
     const { root, strip, buttons, tick } = stripHarness([
@@ -627,6 +660,27 @@ describe("whether the server says how full its disks are", () => {
     expect(volumes).toEqual([true, false, true]);
   });
 
+  test("while the host pauses none is listed, and that changes nothing; what is said after it does", async () => {
+    for (const paused of HELD_BY) {
+      const held = ok(answer({ quiet: true, quietState: "on", paused, volumes: null }));
+      const { volumes, tick } = await start([full(), held, held, full(), ok(answer({ volumes: null }))]);
+      for (let i = 0; i < 3; i += 1) await tick();
+      expect(volumes).toEqual([true]);
+      await tick();
+      expect(volumes).toEqual([true, false]);
+      // A page that is opened meanwhile learns of them after the pause.
+      const early = await start([held, full()]);
+      expect(early.volumes).toEqual([]);
+      await early.tick();
+      expect(early.volumes).toEqual([true]);
+      // Who may not read the summary any more has no such chart either.
+      const ended = await start([full(), held, refused(403)]);
+      await ended.tick();
+      await ended.tick();
+      expect(ended.volumes).toEqual([true, false]);
+    }
+  });
+
   test("an older server, or one without a filesystem to show, never says so", async () => {
     for (const first of [ok(answer()), ok(answer({ volumes: null })), full([]), ok({ enabled: false }), refused(403)]) {
       const { volumes, tick } = await start([first]);
@@ -684,6 +738,26 @@ describe("the sign that something needs a look", () => {
     const refusedLater = await start([watching(1), refused(403)]);
     await refusedLater.tick();
     expect(refusedLater.onGroup()).toEqual([]);
+  });
+
+  test("while the host pauses its name is of the past; without anything open there is no sign", async () => {
+    for (const [place, words] of ["when the host paused", "when reading paused", "when reading paused"].entries()) {
+      const held = { quiet: true, quietState: "on", paused: HELD_BY[place] };
+      const { onGroup, tick, root } = await start([watching(1, held), watching(2, held), watching(0, held), watching(0, { ...held, watch: null }), watching(1)]);
+      expect(onGroup()).toEqual([`1 thing needed a look ${words}`]);
+      expect(root.find("host-look-sign")[0].title).toBe(`1 thing needed a look ${words}`);
+      await tick();
+      expect(onGroup()).toEqual([`2 things needed a look ${words}`]);
+      await tick();
+      expect(onGroup()).toEqual([]);
+      await tick();
+      expect(onGroup()).toEqual([]);
+      await tick();
+      expect(onGroup()).toEqual(["1 thing needs a look"]);
+      // On the chip too, where there is no group.
+      const chip = await start([watching(1, { ...alone, ...held })]);
+      expect(chip.onChip()).toEqual([`1 thing needed a look ${words}`]);
+    }
   });
 
   test("on a host without cards it is on the chip, and the server is asked on for it", async () => {
@@ -1441,7 +1515,7 @@ describe("the Monitor's window and sheet", () => {
     expect(panel.classList.contains("hidden")).toBe(true);
   });
 
-  test("the view's eight requests", async () => {
+  test("the view's ten requests", async () => {
     const { log, page, manager } = pageHarness();
     await manager.openMonitorPanel();
     log.length = 0;
@@ -1453,6 +1527,8 @@ describe("the Monitor's window and sheet", () => {
     await page.options.fetchRun("3f9a0c51d2e7", { signal });
     await page.options.fetchEvents(900, { signal });
     await page.options.fetchEnergy([1000, 4600], [0, 2], { signal });
+    await page.options.fetchReads({ signal });
+    await page.options.fetchReadsWindow(1020, 4560, { signal });
     await page.options.postQuiet(true);
     expect(log).toEqual([
       ["/api/host/summary", { signal }],
@@ -1462,6 +1538,8 @@ describe("the Monitor's window and sheet", () => {
       ["/api/host/run?ref=3f9a0c51d2e7", { signal }],
       ["/api/host/events?rangeS=900", { signal }],
       ["/api/host/energy?edges=1000,4600&cards=0,2", { signal }],
+      ["/api/host/reads", { signal }],
+      ["/api/host/reads?fromS=1020&toS=4560", { signal }],
       [
         "/api/host/quiet",
         {

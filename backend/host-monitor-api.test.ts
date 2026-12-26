@@ -1,12 +1,17 @@
 import { ApiRequest } from "./test-support/api-request";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInvitedUser, setUserDisabled, setUserRole } from "./services/foundation-state";
+import { createInvitedUser, recordTerminalSession, setUserDisabled, setUserRole } from "./services/foundation-state";
+import { createHostHold, hostHold } from "./services/host-hold";
 import { createHostMonitor, type HostMonitor, type HostMonitorMode } from "./services/host-monitor";
 import { toldGroups } from "./services/host-monitor-groups";
+import { HOST_READER_STATE_FILE } from "./services/host-monitor-pause";
+import { HOST_READ_KINDS, HOST_READ_SOURCES, createHostReadsLedger } from "./services/host-monitor-reads";
+import { countHostRead, setHostReadsLedger } from "./services/host-read-counter";
 import { createHostMonitorStore } from "./services/host-monitor-store";
 import {
   SYNTHETIC_CYCLE_MS,
@@ -24,14 +29,18 @@ import type {
   HostHistorySpan,
   HostOneRun,
   HostQuietResult,
+  HostReads,
+  HostReadsWindow,
   HostRun,
   HostRuns,
   HostSummary,
 } from "./services/host-monitor-types";
+import { parseProcessTable } from "./services/runtime-sync-cache";
+import { inferTmuxRuntimeState } from "./telemetry";
 
 // The routes of the host monitor (GET /api/host/summary, GET
-// /api/host/history, GET /api/host/runs, GET /api/host/run, GET /api/host/events, GET /api/host/energy, POST
-// /api/host/quiet): who may read, what is audited and what reaches the monitor. The monitor is a small fake, so no timer, file or
+// /api/host/history, GET /api/host/runs, GET /api/host/run, GET /api/host/events, GET /api/host/energy, GET
+// /api/host/reads, POST /api/host/quiet): who may read, what is audited and what reaches the monitor. The monitor is a small fake, so no timer, file or
 // card is involved; the real one has its own tests
 // (services/host-monitor.test.ts).
 //
@@ -45,6 +54,7 @@ let workDir: string;
 let stateDir: string;
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 let setHostMonitorForTests: (monitor: HostMonitor | null) => void;
+let served: typeof import("./server");
 
 const PRESERVED_ENV = [
   "DECKTERM_STATE_DIR",
@@ -148,6 +158,56 @@ const ENERGY: HostEnergy = {
   cards: [{ index: 0, energyWh: 12.5, coveredS: 1_800, lengthS: 3_600, whole: false }],
 };
 
+const NOT_PAUSED: HostReads["paused"] = { switchSinceMs: null, fileSinceMs: null, file: "none", stillOpen: [], cardsStopped: false, fileEndedMs: null, switchEndedMs: null };
+
+const READS: HostReads = {
+  atMs: 1_000_000,
+  sinceMs: 400_000,
+  example: false,
+  quietState: "off",
+  paused: NOT_PAUSED,
+  operatorAlerts: false,
+  reads: HOST_READ_KINDS.map((kind): HostReads["reads"][number] => ({
+    kind,
+    of: HOST_READ_SOURCES[kind],
+    state: "reading",
+    pausedBy: [],
+    failingSinceMs: null,
+    partly: false,
+    everyMs: 5_000,
+    limitMs: null,
+    lastAtMs: 999_000,
+    open: 0,
+    times: 120,
+    failures: 1,
+    totalMs: 240,
+    longestMs: 9.5,
+    files: null,
+  })),
+  cardReader: { pid: 4_711, startedAtMs: 400_100, intervalMs: 5_000, starts: 1 },
+  pauses: [{ by: "switch", askedMs: 500_000, stoppedMs: 500_700, endedMs: 560_000, endUnseen: false }],
+};
+
+const READS_WINDOW: HostReadsWindow = {
+  fromS: 1_020,
+  toS: 4_560,
+  stepS: 60,
+  sampledS: 3_540,
+  reads: HOST_READ_KINDS.map((kind): HostReadsWindow["reads"][number] => ({
+    kind,
+    of: HOST_READ_SOURCES[kind],
+    times: 0,
+    failures: 0,
+    totalMs: 0,
+    longestMs: 0,
+    files: null,
+  })),
+  readerStarts: 0,
+  pauses: READS.pauses,
+  pausesToS: 4_560,
+  pausesCut: false,
+};
+
 function summaryWith(mayQuiet: boolean): HostSummary {
   return {
     enabled: true,
@@ -155,6 +215,7 @@ function summaryWith(mayQuiet: boolean): HostSummary {
     quiet: false,
     quietState: "off",
     quietSinceMs: null,
+    paused: NOT_PAUSED,
     intervalMs: 5_000,
     atMs: 1_000_000,
     stale: false,
@@ -212,6 +273,8 @@ const QUIET_RESULT: HostQuietResult = {
   quietState: "on",
   quietSinceMs: 1_234_567,
   saved: true,
+  refused: null,
+  paused: { ...NOT_PAUSED, switchSinceMs: 1_234_567 },
 };
 const RESUMED: HostQuietResult = {
   requested: false,
@@ -219,6 +282,8 @@ const RESUMED: HostQuietResult = {
   quietState: "off",
   quietSinceMs: null,
   saved: true,
+  refused: null,
+  paused: NOT_PAUSED,
 };
 
 /** A monitor with fixed answers that records what the routes ask of it. */
@@ -227,6 +292,7 @@ function fakeMonitor(
   setQuietAnswer: () => ReturnType<HostMonitor["setQuiet"]> = async () => QUIET_RESULT,
   runAnswer: HostOneRun | null = ONE_RUN,
   spanAnswer: HostHistorySpan | null = SPAN,
+  windowAnswer: HostReadsWindow | null = READS_WINDOW,
 ) {
   const calls = {
     summary: [] as Array<{ mayQuiet: boolean }>,
@@ -236,6 +302,8 @@ function fakeMonitor(
     run: [] as string[],
     events: [] as number[],
     energy: [] as Array<{ edges: number[]; cards: number[] }>,
+    /** "now", or the times of a window. */
+    reads: [] as Array<"now" | { fromS: number; toS: number }>,
     setQuiet: [] as boolean[],
   };
   const monitor: HostMonitor = {
@@ -270,10 +338,20 @@ function fakeMonitor(
       calls.energy.push({ edges, cards });
       return ENERGY;
     },
+    reads: () => {
+      calls.reads.push("now");
+      return READS;
+    },
+    readsWindow: (fromS, toS) => {
+      calls.reads.push({ fromS, toS });
+      return windowAnswer;
+    },
     setQuiet: (quiet) => {
       calls.setQuiet.push(quiet);
       return setQuietAnswer();
     },
+    pauseCause: () => null,
+    services: () => null,
   };
   return { monitor, calls };
 }
@@ -349,6 +427,7 @@ const hourEdges = () => {
 };
 const getEnergy = (query = `?edges=${hourEdges()}&cards=0`) =>
   call(new ApiRequest(`http://deckterm.test/api/host/energy${query}`));
+const getReads = (query = "") => call(new ApiRequest(`http://deckterm.test/api/host/reads${query}`));
 const quietInit = (body: string) => ({
   method: "POST",
   headers: { "content-type": "application/json" },
@@ -392,6 +471,7 @@ beforeAll(async () => {
   process.env.TMUX_BACKEND = "0";
 
   const server = await import("./server");
+  served = server;
   setHostMonitorForTests = server.setHostMonitorForTests;
   app = server.createWebApp();
   // Opens the foundation state, so that its database exists for the counts.
@@ -402,6 +482,9 @@ beforeEach(() => useFake());
 
 afterEach(() => {
   setHostMonitorForTests(null);
+  setHostReadsLedger(null);
+  // One for the process: no other test may be held.
+  hostHold.set(null);
   delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
 });
 
@@ -411,6 +494,387 @@ afterAll(async () => {
     if (previousEnv[key] === undefined) delete process.env[key];
     else process.env[key] = previousEnv[key];
   }
+});
+
+// The reads of the server itself, with stand-ins for what they would ask of this machine.
+describe("what the server reads for its pages, counted", () => {
+  const counted = () => {
+    const ledger = createHostReadsLedger();
+    setHostReadsLedger(ledger);
+    return ledger;
+  };
+  const nothing = async (): Promise<never> => {
+    throw new Error("not there");
+  };
+
+  /** Stand-ins that write down what was asked of them, in its order. */
+  function toolbar(
+    over: { meminfo?: () => Promise<string>; statfs?: () => Promise<{ blocks: number; bfree: number; bavail: number }>; cpuUsage?: () => Promise<number | null> } = {},
+  ) {
+    const asked: string[] = [];
+    const sources = {
+      os: async () => {
+        asked.push("os");
+        return { totalmem: () => 1_024_000, freemem: () => 102_400 };
+      },
+      fs: async () => {
+        asked.push("fs");
+        return {
+          readFile: (path: string) => {
+            asked.push(path);
+            return over.meminfo?.() ?? Promise.resolve("MemTotal:  1000 kB\nMemAvailable:    250 kB\n");
+          },
+          statfs: (path: string) => {
+            asked.push(path);
+            return over.statfs?.() ?? Promise.resolve({ blocks: 100, bfree: 40, bavail: 40 });
+          },
+        };
+      },
+      cpuUsage: () => {
+        asked.push("cpu");
+        return over.cpuUsage?.() ?? Promise.resolve(12.4);
+      },
+    };
+    return { asked, sources };
+  }
+  const WHOLE = {
+    cpu: { usage: 12 },
+    memory: { percent: 75, availableBytes: 256_000, freeBytes: 102_400, totalBytes: 1_024_000 },
+    disk: { percent: 60 },
+  };
+  /** The answer when only the free memory is known. */
+  const FREE_ONLY = { ...WHOLE.memory, percent: 90, availableBytes: 102_400 };
+
+  test("the toolbar's figures are one read, with the same answer whether somebody counts or not", async () => {
+    expect(await served.readToolbarStats(toolbar().sources)).toEqual(WHOLE);
+    const ledger = counted();
+    expect(await served.readToolbarStats(toolbar().sources)).toEqual(WHOLE);
+    expect(ledger.of("toolbar")).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    await expect(served.readToolbarStats(toolbar({ cpuUsage: nothing }).sources)).rejects.toThrow("not there");
+    expect(ledger.of("toolbar")).toMatchObject({ times: 2, failures: 1, open: 0 });
+  });
+
+  test("both modules are there before the processor is read, and without one the request fails and nothing is read", async () => {
+    const { asked, sources } = toolbar();
+    await served.readToolbarStats(sources);
+    expect(asked).toEqual(["os", "fs", "cpu", "/proc/meminfo", "/"]);
+    const ledger = counted();
+    for (const module of ["os", "fs"] as const) {
+      const without = toolbar();
+      await expect(served.readToolbarStats({ ...without.sources, [module]: nothing })).rejects.toThrow("not there");
+      expect(without.asked).not.toContain("cpu");
+    }
+    expect(ledger.of("toolbar")).toMatchObject({ times: 0, open: 0 });
+  });
+
+  test("the toolbar's read is a part where a figure is a stand-in or no number, and the answer is as ever", async () => {
+    const ledger = counted();
+    const cases = [
+      [{ meminfo: nothing }, { ...WHOLE, memory: FREE_ONLY }],
+      [{ meminfo: async () => "MemTotal: 1000 kB\nMemFree: 100 kB\n" }, { ...WHOLE, memory: FREE_ONLY }],
+      // The disk's share is left out where its figures say nothing, and is never 0 then.
+      [{ statfs: nothing }, { ...WHOLE, disk: {} }],
+      [{ statfs: async () => ({ blocks: 0, bfree: 0, bavail: 0 }) }, { ...WHOLE, disk: {} }],
+      [{ statfs: async () => ({ blocks: 100, bfree: NaN, bavail: 40 }) }, { ...WHOLE, disk: {} }],
+      [{ statfs: async () => ({ blocks: 100, bfree: 140, bavail: 140 }) }, { ...WHOLE, disk: {} }],
+      [{ statfs: async () => ({ blocks: 100, bfree: 40, bavail: -1 }) }, { ...WHOLE, disk: {} }],
+      // The processor's share is left out where the meter does not know it, and is never 0 then.
+      [{ cpuUsage: async () => null }, { ...WHOLE, cpu: {} }],
+    ] as const;
+    for (const [i, [over, answer]] of cases.entries()) {
+      expect(await served.readToolbarStats(toolbar(over).sources)).toEqual(answer);
+      expect([i, ledger.of("toolbar")]).toMatchObject([i, { times: i + 1, failures: 0, open: 0, lastOutcome: "part" }]);
+    }
+  });
+
+  test("the toolbar's disk is as full as \"df\" says, also where a part is kept back from ordinary accounts", async () => {
+    const ledger = counted();
+    // 600 of the 704 blocks that can be reached are used, 85.2 %, which is rounded up; of all
+    // 1000 it would be 60 %.
+    const statfs = async () => ({ blocks: 1000, bfree: 400, bavail: 104 });
+    expect(await served.readToolbarStats(toolbar({ statfs }).sources)).toEqual({ ...WHOLE, disk: { percent: 86 } });
+    // Nothing left for them is full, and an empty disk is a 0 that is known.
+    const full = async () => ({ blocks: 1000, bfree: 50, bavail: 0 });
+    expect(await served.readToolbarStats(toolbar({ statfs: full }).sources)).toEqual({ ...WHOLE, disk: { percent: 100 } });
+    const empty = async () => ({ blocks: 1000, bfree: 1000, bavail: 950 });
+    expect(await served.readToolbarStats(toolbar({ statfs: empty }).sources)).toEqual({ ...WHOLE, disk: { percent: 0 } });
+    expect(ledger.of("toolbar")).toMatchObject({ times: 3, failures: 0, open: 0, lastOutcome: "whole" });
+  });
+
+  test("held, the toolbar has its last figures with their age, and none of its sources is asked", async () => {
+    let clock = 1_000;
+    const hold = createHostHold();
+    const read = served.createToolbarStats({ hold, now: () => clock });
+    const { asked, sources } = toolbar();
+    const ledger = counted();
+    const ask = () => read({ ...sources, restartCpuUsage: () => asked.push("restart") });
+
+    // Nothing was read yet: no figures, and none that is null.
+    hold.set("first-look");
+    expect(await ask()).toStrictEqual({ pausedBy: "first-look", ageMs: null });
+    expect(asked).toEqual([]);
+    expect(ledger.of("toolbar")).toMatchObject({ times: 0, open: 0 });
+
+    hold.set(null);
+    expect(await ask()).toEqual(WHOLE);
+    const count = asked.length;
+    hold.set("host");
+    clock += 252_000;
+    expect(await ask()).toStrictEqual({ ...WHOLE, pausedBy: "host", ageMs: 252_000 });
+    hold.set("unchecked");
+    expect(await ask()).toMatchObject({ pausedBy: "unchecked", ageMs: 252_000 });
+    clock = 0;
+    expect(await ask()).toStrictEqual({ ...WHOLE, pausedBy: "unchecked", ageMs: null });
+    expect(asked).toHaveLength(count);
+    expect(ledger.of("toolbar")).toMatchObject({ times: 1, open: 0 });
+  });
+
+  test("the processor's meter begins anew with the first read after a pause, and only with that one", async () => {
+    const hold = createHostHold();
+    const read = served.createToolbarStats({ hold });
+    const { asked, sources } = toolbar();
+    const ledger = counted();
+    const ask = () => read({ ...sources, restartCpuUsage: () => asked.push("restart") });
+    const once = ["os", "fs", "cpu", "/proc/meminfo", "/"];
+    await ask();
+    expect(asked).toEqual(once);
+    hold.set("host");
+    await ask();
+    hold.set(null);
+    asked.length = 0;
+    await ask();
+    expect(asked).toEqual(["os", "fs", "restart", "cpu", "/proc/meminfo", "/"]);
+    asked.length = 0;
+    await ask();
+    expect(asked).toEqual(once);
+    // Measuring over a short window is no second read.
+    expect(ledger.of("toolbar")).toMatchObject({ times: 3, failures: 0, open: 0 });
+  });
+
+  test("a read of the toolbar that began before the pause goes on to its end and is waited for", async () => {
+    const hold = createHostHold();
+    const read = served.createToolbarStats({ hold, now: () => 1_000 });
+    let answer = (_usage: number) => {};
+    const slow = toolbar({ cpuUsage: () => new Promise<number>((resolve) => (answer = resolve)) });
+    const begun = read(slow.sources);
+    while (!slow.asked.includes("cpu")) await Bun.sleep(1);
+    hold.set("host");
+    expect(hold.open()).toEqual(["toolbar"]);
+    expect(await read(slow.sources)).toStrictEqual({ pausedBy: "host", ageMs: null });
+    answer(12.4);
+    expect(await begun).toStrictEqual({ ...WHOLE, pausedBy: "host", ageMs: 0 });
+    expect(slow.asked).toEqual(["os", "fs", "cpu", "/proc/meminfo", "/"]);
+    expect(hold.open()).toEqual([]);
+    expect(await read(slow.sources)).toMatchObject({ ...WHOLE, pausedBy: "host" });
+  });
+
+  test("a slow read never replaces newer figures, and one that comes back in the pause says so, with the age from when it was taken", async () => {
+    let clock = 1_000;
+    const hold = createHostHold();
+    const read = served.createToolbarStats({ hold, now: () => clock });
+    /** A read that has all but the disk, which answers when the test says so. */
+    const readWithSlowDisk = async () => {
+      const disk = Promise.withResolvers<{ blocks: number; bfree: number; bavail: number }>();
+      const { asked, sources } = toolbar({ statfs: () => disk.promise });
+      const answer = read(sources);
+      while (!asked.includes("/")) await Bun.sleep(1);
+      return { answer, goOn: () => disk.resolve({ blocks: 100, bfree: 40, bavail: 40 }) };
+    };
+    const older = await readWithSlowDisk();
+    clock = 5_000;
+    const newer = { ...WHOLE, cpu: { usage: 50 } };
+    expect(await read(toolbar({ cpuUsage: async () => 50 }).sources)).toStrictEqual(newer);
+    hold.set("host");
+    clock = 9_000;
+    older.goOn();
+    expect(await older.answer).toStrictEqual({ ...newer, pausedBy: "host", ageMs: 4_000 });
+    expect(await read(toolbar().sources)).toStrictEqual({ ...newer, pausedBy: "host", ageMs: 4_000 });
+
+    // Without a newer one its own figures are told, as old as they are.
+    hold.set(null);
+    clock = 20_000;
+    const alone = await readWithSlowDisk();
+    hold.set("host");
+    clock = 23_000;
+    alone.goOn();
+    expect(await alone.answer).toStrictEqual({ ...WHOLE, pausedBy: "host", ageMs: 3_000 });
+  });
+
+  test("a read that began before a pause and comes back after it leaves out what it took before, and is not kept", async () => {
+    let clock = 1_000;
+    const hold = createHostHold();
+    const read = served.createToolbarStats({ hold, now: () => clock });
+    const ledger = counted();
+    const pause = () => {
+      hold.set("host");
+      hold.set(null);
+    };
+    const nothingOfNow = { cpu: {}, memory: {}, disk: {} };
+    /** A read that waits for its disk, over a pause that begins and ends. */
+    const acrossPause = async () => {
+      const disk = Promise.withResolvers<{ blocks: number; bfree: number; bavail: number }>();
+      const { asked, sources } = toolbar({ statfs: () => disk.promise });
+      const answer = read(sources);
+      while (!asked.includes("/")) await Bun.sleep(1);
+      pause();
+      return { answer, goOn: () => disk.resolve({ blocks: 100, bfree: 40, bavail: 40 }) };
+    };
+    const alone = await acrossPause();
+    alone.goOn();
+    expect(await alone.answer).toStrictEqual(nothingOfNow);
+    expect(ledger.of("toolbar")).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "part" });
+    hold.set("host");
+    expect(await read(toolbar().sources)).toStrictEqual({ pausedBy: "host", ageMs: null });
+    hold.set(null);
+
+    // Another request after the pause has read meanwhile: its figures are the newest.
+    const older = await acrossPause();
+    clock = 5_000;
+    const newer = { ...WHOLE, cpu: { usage: 50 } };
+    expect(await read(toolbar({ cpuUsage: async () => 50 }).sources)).toStrictEqual(newer);
+    older.goOn();
+    expect(await older.answer).toStrictEqual(nothingOfNow);
+    clock = 9_000;
+    hold.set("host");
+    expect(await read(toolbar().sources)).toStrictEqual({ ...newer, pausedBy: "host", ageMs: 4_000 });
+    hold.set(null);
+
+    // What it asked for only after the end of the pause is of now.
+    const usage = Promise.withResolvers<number>();
+    const slow = toolbar({ cpuUsage: () => usage.promise });
+    const begun = read(slow.sources);
+    while (!slow.asked.includes("cpu")) await Bun.sleep(1);
+    pause();
+    usage.resolve(12.4);
+    expect(await begun).toStrictEqual({ ...WHOLE, cpu: {} });
+    expect(ledger.of("toolbar")).toMatchObject({ times: 4, failures: 0, open: 0, lastOutcome: "part" });
+  });
+
+  test("the list of all processes: failed with an error, without a line and when it cannot be started", async () => {
+    const program = (text: string, exitCode: number | Promise<number>) => () => ({
+      stdout: new Response(text).body!,
+      exited: Promise.resolve(exitCode),
+    });
+    const ledger = counted();
+    const count = () => ledger.of("process-list");
+    let exit!: (code: number) => void;
+    const asked = served.takeProcessSnapshot(program("1 0 init\n7 1 sh -l\n", new Promise((resolve) => (exit = resolve))));
+    await Bun.sleep(1);
+    // It has no time limit: it is open for as long as it runs.
+    expect(count()).toMatchObject({ times: 0, open: 1 });
+    exit(0);
+    expect([...(await asked).argsByPid]).toEqual([[1, "init"], [7, "sh -l"]]);
+    expect(count()).toMatchObject({ times: 1, failures: 0, open: 0, lastOutcome: "whole" });
+    // The callers get what they got before.
+    expect((await served.takeProcessSnapshot(program("1 0 init\n", 1))).argsByPid.size).toBe(1);
+    expect(count()).toMatchObject({ times: 2, failures: 1 });
+    expect((await served.takeProcessSnapshot(program("", 0))).argsByPid.size).toBe(0);
+    expect(count()).toMatchObject({ times: 3, failures: 2 });
+    const broken = () => {
+      throw new Error("no such program");
+    };
+    await expect(served.takeProcessSnapshot(broken)).rejects.toThrow("no such program");
+    expect(count()).toMatchObject({ times: 4, failures: 3, open: 0 });
+  });
+
+  test("the empty table that a held list of terminals has makes the tree of a pane not known, and clears no agent", async () => {
+    const pane = 4_321;
+    const treeIn = (table: ReturnType<typeof parseProcessTable>) => served.readPaneProcessTree(pane, Promise.resolve(table));
+    const held = await treeIn(served.NO_PROCESSES);
+    expect(held).toBeNull();
+    // One sample without the agent was counted; another one that is known would clear it.
+    const agentAfter = (processTree: string[] | null) =>
+      inferTmuxRuntimeState({
+        paneCurrentCommand: "bash",
+        processTree,
+        capture: "> \n",
+        previousCapture: "> \n",
+        previousState: { running: false, lastExitCode: null, agentName: "claude", agentState: "thinking", agentMissedSamples: 1 },
+        hasUserPrompted: true,
+      });
+    expect(agentAfter(held)).toMatchObject({ agentName: "claude", agentMissedSamples: 1 });
+    const known = await treeIn(parseProcessTable(`${pane} 1 -bash\n`));
+    expect(known).toEqual(["-bash"]);
+    expect(agentAfter(known).agentName).toBeNull();
+    // A list that failed is not known either.
+    expect(await served.readPaneProcessTree(pane, Promise.reject(new Error("no such program")))).toBeNull();
+  });
+
+  test("the server's monitor lends its ledger from its start to its stop, and not when its start failed", async () => {
+    const isCounted = () => countHostRead("toolbar") !== null;
+    const unstarted = (): HostMonitor => ({ ...fakeMonitor().monitor, start: nothing });
+    const stop = served.runHostMonitor(fakeMonitor().monitor, createHostReadsLedger());
+    await Bun.sleep(1);
+    expect(isCounted()).toBe(true);
+    await stop();
+    expect(isCounted()).toBe(false);
+    await served.runHostMonitor(fakeMonitor("off").monitor, createHostReadsLedger())();
+    expect(isCounted()).toBe(false);
+
+    served.runHostMonitor(unstarted(), createHostReadsLedger());
+    await Bun.sleep(1);
+    expect(isCounted()).toBe(false);
+
+    // Neither the failed start nor the stop of an older one takes the ledger of a newer one away.
+    const stopOlder = served.runHostMonitor(unstarted(), createHostReadsLedger());
+    const newer = createHostReadsLedger();
+    const stopNewer = served.runHostMonitor(fakeMonitor().monitor, newer);
+    await Bun.sleep(1);
+    await stopOlder();
+    countHostRead("toolbar")!.end("whole");
+    expect(newer.of("toolbar").times).toBe(1);
+    await stopNewer();
+    expect(isCounted()).toBe(false);
+  });
+
+  test("without the tmux back end there is no own tmux server, no list of operators and no look for their alerts", () => {
+    expect(served.hostDeckTermParts()).toEqual({ tmux: false, operators: false, operatorAlerts: false });
+  });
+});
+
+describe("the pause from the host, before the server listens", () => {
+  /** A state folder with what an earlier process left, and the lines that the start wrote. */
+  async function start(mode: HostMonitorMode, isFileSet: boolean, prepare?: (stateFile: string) => Promise<unknown>) {
+    const dir = await mkdtemp(join(workDir, "pause-"));
+    const stateFile = join(dir, HOST_READER_STATE_FILE);
+    await (prepare ?? ((path: string) => writeFile(path, '{ "pausedByFile": true }\n')))(stateFile);
+    const hold = createHostHold();
+    const lines: string[] = [];
+    const take = (line: unknown) => void lines.push(String(line));
+    const spies = [spyOn(console, "log").mockImplementation(take), spyOn(console, "error").mockImplementation(take)];
+    try {
+      served.startHostPause(dir, mode, isFileSet ? join(dir, "quiet") : null, hold);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    return { dir, held: hold.why(), isStateLeft: existsSync(stateFile), lines };
+  }
+
+  test.each(["auto", "synthetic"] as const)("with a pause file reads are held until the first look: %s", async (mode) => {
+    expect(await start(mode, true)).toMatchObject({ held: "first-look", isStateLeft: false, lines: [] });
+  });
+
+  test("without one nothing is held, and what an earlier process left goes too", async () => {
+    expect(await start("auto", false)).toMatchObject({ held: null, isStateLeft: false, lines: [] });
+    expect(await start("off", false)).toMatchObject({ held: null, isStateLeft: false, lines: [] });
+  });
+
+  test("with the monitor off nothing is held, and the log says so once", async () => {
+    expect(await start("off", true)).toMatchObject({
+      held: null,
+      isStateLeft: false,
+      lines: [
+        "[host-monitor] a pause file is set, but the host monitor is off: nobody looks at it, and it pauses nothing.",
+      ],
+    });
+  });
+
+  test("an old state file that cannot be removed is one line in the log, without a path", async () => {
+    // A folder in its place cannot be removed as a file.
+    const { dir, held, isStateLeft, lines } = await start("auto", true, (stateFile) => mkdir(stateFile));
+    expect([held, isStateLeft, lines.length]).toEqual(["first-look", true, 1]);
+    expect(lines[0]).not.toContain(dir);
+  });
 });
 
 describe("before the first owner exists", () => {
@@ -485,6 +949,14 @@ describe("before the first owner exists", () => {
     expect(body.reason).toBe("bootstrap_required");
     expect(fake.calls.energy).toEqual([]);
   });
+
+  test("and what the monitor reads, now and between two times", async () => {
+    for (const query of ["", "?fromS=1000&toS=4600"]) {
+      const { status, body } = await getReads(query);
+      expect([status, body.reason]).toEqual([403, "bootstrap_required"]);
+    }
+    expect(fake.calls.reads).toEqual([]);
+  });
 });
 
 describe("with an owner", () => {
@@ -531,6 +1003,14 @@ describe("with an owner", () => {
         expect([status, body]).toEqual([404, { error: "The host monitor is off on this server." }]);
       }
       expect(fake.calls.run).toEqual([]);
+    });
+
+    test("what is read answers 404, also between two times that would be refused", async () => {
+      for (const query of ["", "?fromS=1000&toS=4600", "?fromS=1000"]) {
+        const { status, body } = await getReads(query);
+        expect([status, body]).toEqual([404, { error: "The host monitor is off on this server." }]);
+      }
+      expect(fake.calls.reads).toEqual([]);
     });
 
     test("the quiet switch answers 404 and flips nothing", async () => {
@@ -1042,6 +1522,120 @@ describe("with an owner", () => {
       expect(fake.calls.energy).toEqual([]);
     });
 
+    test("what the monitor reads is told to the owner and to an administrator, with no audit row", async () => {
+      const read = async () => {
+        const now = await getReads();
+        expect([now.status, now.body, now.audit]).toEqual([200, READS, []]);
+        const window = await getReads("?fromS=1000&toS=4600");
+        expect([window.status, window.body, window.audit]).toEqual([200, READS_WINDOW, []]);
+      };
+      await read();
+      await actingAs({ role: "admin" }, read);
+      const both = ["now", { fromS: 1_000, toS: 4_600 }] as const;
+      expect(fake.calls.reads).toEqual([...both, ...both]);
+    });
+
+    test("a member and a turned-off administrator are refused what is read, with one audit row for each request", async () => {
+      for (const [change, reason] of [
+        [{ role: "member" }, "missing_role"],
+        [{ role: "admin", disabled: true }, "user_disabled"],
+      ] as const) {
+        await actingAs(change, async () => {
+          // Refused before the times are looked at.
+          for (const query of ["", "?fromS=1000&toS=4600", "?fromS=nonsense"]) {
+            const { status, body, audit } = await getReads(query);
+            expect([status, body.reason]).toEqual([403, reason]);
+            expect(audit).toEqual([
+              { actor: "anonymous", action: "host.read", decision: "deny", reason, resourceType: "host", data: {} },
+            ]);
+          }
+        });
+      }
+      expect(fake.calls.reads).toEqual([]);
+    });
+
+    test("the answers of a real monitor name no path, command, account, port or device, and asking any route changes no count", async () => {
+      // The real monitor with its example provider; its clock stands still while the routes are asked.
+      let now = SYNTHETIC_CYCLE_MS * 1_000;
+      const end = now + 10 * 60_000;
+      let nextId = 1;
+      const timers = new Map<number, { at: number; every: number | null; fn: () => void }>();
+      const add = (fn: () => void, ms: number, every: number | null) => {
+        timers.set(nextId, { at: now + ms, every, fn });
+        return nextId++;
+      };
+      const drop = (id: unknown) => void timers.delete(id as number);
+      const monitor = createHostMonitor({
+        mode: "synthetic",
+        groups: "auto",
+        health: "auto",
+        intervalMs: 5_000,
+        stateDir: await mkdtemp(join(workDir, "monitor-")),
+        now: () => now,
+        setTimer: (fn, ms) => add(fn, ms, null),
+        clearTimer: drop,
+        setRepeat: (fn, ms) => add(fn, ms, ms),
+        clearRepeat: drop,
+      });
+      await monitor.start();
+      for (;;) {
+        const [id, timer] = [...timers].sort((a, b) => a[1].at - b[1].at)[0]!;
+        if (timer.at > end) break;
+        now = timer.at;
+        if (timer.every === null) timers.delete(id);
+        else timer.at += timer.every;
+        timer.fn();
+      }
+      now = end;
+      setHostMonitorForTests(monitor);
+      try {
+        const [fromS, toS] = [end / 1000 - 600, end / 1000];
+        const both = async () => [await getReads(), await getReads(`?fromS=${fromS}&toS=${toS}`)] as const;
+        const [reads, window] = await both();
+        expect([reads.status, window.status]).toEqual([200, 200]);
+        expect(Object.keys(reads.body).sort()).toEqual(Object.keys(READS).sort());
+        expect(Object.keys(window.body).sort()).toEqual(Object.keys(READS_WINDOW).sort());
+        for (const read of reads.body.reads) expect(Object.keys(read).sort()).toEqual(Object.keys(READS.reads[0]!).sort());
+        for (const read of window.body.reads) expect(Object.keys(read).sort()).toEqual(Object.keys(READS_WINDOW.reads[0]!).sort());
+        expect(reads.body).toMatchObject({ example: true, cardReader: null });
+        expect(window.body).toMatchObject({ fromS, toS, stepS: 60, sampledS: 600, readerStarts: 0, pauses: [], pausesToS: toS, pausesCut: false });
+        const timesOf = (body: any, kind: string) => body.reads.find((read: any) => read.kind === kind).times;
+        expect([timesOf(reads.body, "server"), timesOf(window.body, "server")]).toEqual([121, 120]);
+
+        const told = JSON.stringify([reads.body, window.body]);
+        const holders = syntheticHolders(end);
+        expect(holders).toHaveLength(3);
+        const names = [
+          ...holders.flatMap(({ id, container, account, model, program }) => [id, container, account, model, program]),
+          ...syntheticVolumes(end).list.map(({ mount }) => mount),
+          ...syntheticHealth(end).temperatures.map(({ name }) => name),
+          ...syntheticGroups(end).groups.map(({ label }) => label),
+        ];
+        for (const name of names) if (name !== null) expect([name, told.includes(name)]).toEqual([name, false]);
+
+        const ref = (await getRuns()).body.runs[0].ref;
+        for (let i = 0; i < 5; i++) {
+          for (const { status } of [
+            await getSummary(),
+            await getHistory(),
+            await getSpan(`?keys=gpus.util&fromS=${fromS}&toS=${toS}`),
+            await getRuns(),
+            await getRun(`?ref=${ref}`),
+            await getEvents(),
+            await getEnergy(),
+            ...(await both()),
+          ]) {
+            expect(status).toBe(200);
+          }
+        }
+        const [readsAfter, windowAfter] = await both();
+        expect(readsAfter.body).toEqual(reads.body);
+        expect(windowAfter.body).toEqual(window.body);
+      } finally {
+        await monitor.stop();
+      }
+    });
+
     test("an administrator reads the summary and may flip the switch", async () => {
       await actingAs({ role: "admin" }, async () => {
         const { status, body } = await getSummary();
@@ -1204,6 +1798,7 @@ describe("with an owner", () => {
       "/api/host/run?ref=3f9a0c51d2e7",
       "/api/host/events?rangeS=3600",
       `/api/host/energy?edges=${hourEdges()}&cards=0`,
+      "/api/host/reads",
     ];
     process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
     try {
@@ -1229,6 +1824,7 @@ describe("with an owner", () => {
         run: [],
         events: [],
         energy: [],
+        reads: [],
         setQuiet: [],
       });
 
@@ -1279,6 +1875,88 @@ describe("with an owner", () => {
         expect(audit).toEqual([]);
       },
     );
+
+    test.each([
+      ["present", 1_800_000_000_000, "Reading is paused by the host. It goes on when the pause file is gone."],
+      [
+        "unknown",
+        1_800_000_000_000,
+        "Reading is paused, as the pause file could not be checked. It goes on when a check says that the file is not there.",
+      ],
+      [
+        "unknown",
+        null,
+        "Reading has not begun: DeckTerm is looking whether the pause file is there. Try again in a few seconds.",
+      ],
+    ] as const)("a pause by the host is not ended by a request: %s, since %p", async (file, fileSinceMs, error) => {
+      const paused = { switchSinceMs: null, fileSinceMs, file, stillOpen: [], cardsStopped: true, fileEndedMs: null, switchEndedMs: null };
+      useFake("synthetic", async () => ({
+        ...{ requested: false, quiet: true, quietState: "on", quietSinceMs: fileSinceMs, saved: true },
+        ...{ refused: "paused_by_host", paused },
+      }));
+      const { status, body, audit } = await postQuiet(JSON.stringify({ quiet: false }));
+      expect(status).toBe(409);
+      expect(body).toEqual({
+        ...{ error, reason: "paused_by_host", quiet: true, quietState: "on", quietSinceMs: fileSinceMs },
+        paused,
+      });
+      expect(audit).toEqual([
+        {
+          actor: "anonymous",
+          action: "host.quiet",
+          decision: "deny",
+          reason: "paused_by_host",
+          resourceType: "host",
+          data: { quiet: false, file },
+        },
+      ]);
+    });
+
+    test("a pause that is asked for while the host pauses is carried out, and its audit row says that the file is there", async () => {
+      const paused = { switchSinceMs: 1_234_567, fileSinceMs: 1_200_000, file: "present" as const, stillOpen: [], cardsStopped: true, fileEndedMs: null, switchEndedMs: null };
+      const result: HostQuietResult = { ...QUIET_RESULT, quietSinceMs: 1_200_000, paused };
+      useFake("synthetic", async () => result);
+      const { status, body, audit } = await postQuiet();
+      expect([status, body]).toEqual([200, result]);
+      expect(audit.map((row) => [row.action, row.decision, row.reason, row.data])).toEqual([
+        [
+          ...["host.quiet", "allow", null],
+          { requested: true, saved: true, quiet: true, quietState: "on", file: "present" },
+        ],
+      ]);
+    });
+
+    test("no answer, no audit row and no line of the log says where the pause file is", async () => {
+      // The real monitor with its example; the file and the state folder are this test's own.
+      const dir = await mkdtemp(join(workDir, "paused-"));
+      await writeFile(join(dir, "example-quiet"), "");
+      const lines: string[] = [];
+      const monitor = createHostMonitor({
+        mode: "synthetic",
+        intervalMs: 5_000,
+        stateDir: dir,
+        now: () => SYNTHETIC_CYCLE_MS * 1_000,
+        setTimer: () => 0,
+        clearTimer: () => {},
+        setRepeat: () => 0,
+        clearRepeat: () => {},
+        pauseFile: join(dir, "example-quiet"),
+        hold: createHostHold(),
+        logNote: (line) => lines.push(line),
+      });
+      await monitor.start();
+      setHostMonitorForTests(monitor);
+      try {
+        const refused = await postQuiet(JSON.stringify({ quiet: false }));
+        expect([refused.status, refused.body.reason]).toEqual([409, "paused_by_host"]);
+        const summary = await getSummary();
+        expect(summary.body.paused.file).toBe("present");
+        const told = JSON.stringify([refused, summary, await getReads(), await getEvents(), lines]);
+        for (const part of [dir, "example-quiet"]) expect([part, told.includes(part)]).toEqual([part, false]);
+      } finally {
+        await monitor.stop();
+      }
+    });
 
     test("a request without the page's X-DeckTerm-Request header is refused", async () => {
       // The native Request adds no marker, unlike ApiRequest.
@@ -1373,6 +2051,40 @@ describe("with an owner", () => {
         { requested: true, saved: true, quiet: false, quietState: "off" },
         { requested: false, saved: false, quiet: false, quietState: "off" },
       ]);
+    });
+  });
+
+  describe("the rest of DeckTerm while the host pauses reading", () => {
+    test("the toolbar's route says so", async () => {
+      hostHold.set("host");
+      const { status, body } = await call(new ApiRequest("http://deckterm.test/api/stats"));
+      expect([status, body.pausedBy]).toEqual([200, "host"]);
+      expect(body).toHaveProperty("ageMs");
+    });
+
+    test("a server without operators answers none, as ever, and no 503", async () => {
+      hostHold.set("host");
+      const { status, body } = await call(new ApiRequest("http://deckterm.test/api/operators"));
+      expect([status, body]).toEqual([200, []]);
+    });
+
+    test("the list of terminals is answered, and what git would say of a new folder is not known", async () => {
+      const id = "held-list-session";
+      withDb((db) =>
+        recordTerminalSession(db, { id, actorUserId: "anonymous", cwd: join(workDir, "root"), status: "ended" }),
+      );
+      const ledger = createHostReadsLedger();
+      setHostReadsLedger(ledger);
+      hostHold.set("host");
+      try {
+        const { status, body } = await call(new ApiRequest("http://deckterm.test/api/terminals"));
+        expect(status).toBe(200);
+        const row = body.find((each: { id: string }) => each.id === id);
+        expect(row).toMatchObject({ isWorktree: null, projectRoot: null });
+        expect(ledger.of("list-git")).toMatchObject({ times: 0, open: 0 });
+      } finally {
+        withDb((db) => db.query("DELETE FROM terminal_sessions WHERE id = ?").run(id));
+      }
     });
   });
 
@@ -1489,6 +2201,38 @@ describe("with an owner", () => {
     ])("%p asks the monitor for %p seconds", async (query, rangeS) => {
       expect((await getEvents(query)).status).toBe(200);
       expect(fake.calls.events).toEqual([rangeS]);
+    });
+  });
+
+  describe("the times of the counts", () => {
+    test.each([
+      "?fromS=1000",
+      "?toS=4600",
+      "?fromS=&toS=4600",
+      "?fromS=4600&toS=1000",
+      "?fromS=1000&toS=2593001",
+      "?fromS=-1000&toS=4600",
+      "?fromS=1e3&toS=4600",
+      "?fromS=1000&toS=4600%0A",
+      "?fromS=now&toS=later",
+    ])("%p answers 400 and asks the monitor nothing", async (query) => {
+      const { status, body, audit } = await getReads(query);
+      expect([status, body, audit]).toEqual([400, { error: "invalid_span" }, []]);
+      expect(fake.calls.reads).toEqual([]);
+    });
+
+    test("both reach the monitor as they were sent, also 30 days apart and less than a minute", async () => {
+      for (const [fromS, toS] of [[1_000, 2_593_000], [1_000, 1_030]] as const) {
+        expect((await getReads(`?fromS=${fromS}&toS=${toS}`)).status).toBe(200);
+        expect(fake.calls.reads.at(-1)).toEqual({ fromS, toS });
+      }
+    });
+
+    test("a history that cannot be read answers 503, not that nothing was read; the counts of now are answered", async () => {
+      useFake("synthetic", undefined, undefined, undefined, null);
+      const { status, body, audit } = await getReads("?fromS=1000&toS=4600");
+      expect([status, body, audit]).toEqual([503, { error: "history_unreadable" }, []]);
+      expect((await getReads()).body).toEqual(READS);
     });
   });
 

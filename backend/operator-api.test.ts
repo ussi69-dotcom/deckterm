@@ -1,7 +1,7 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import net from "node:net";
 import { existsSync, readdirSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,6 +15,11 @@ import { join } from "node:path";
 // Isolation as in attach-exit-liveness.test.ts: the child gets a fully
 // explicit environment and `--no-env-file`; cleanup kills only processes
 // whose command line references this file's temp root.
+//
+// The child is another process, so its hold on reads (services/host-hold.ts) cannot be set from
+// here. It gets a pause file in the temp root and the monitor with its example data, which reads
+// nothing of the host but whether that file is there; the tests make and remove the file. The
+// child looks every 5 seconds, so each change is waited for.
 
 const SYSTEM_TMUX = "/usr/bin/tmux";
 const AVAILABLE = existsSync(SYSTEM_TMUX) && Boolean(Bun.which("tmux"));
@@ -26,6 +31,7 @@ let opDir = "";
 let workRoot = "";
 let outside = "";
 let stateDir = "";
+let quietFile = "";
 let child: Bun.Subprocess | null = null;
 const output: string[] = [];
 
@@ -102,6 +108,31 @@ async function waitFor<T>(probe: () => Promise<T | null | false>, ms = 8000): Pr
   throw new Error(`timed out\n${output.join("")}`);
 }
 
+/** Does the child hold reads back now? Its toolbar route says so to everybody. */
+async function isHeld(): Promise<boolean> {
+  return ((await (await api("/api/stats")).json()) as { pausedBy?: string }).pausedBy !== undefined;
+}
+
+async function pauseByHost() {
+  await writeFile(quietFile, "");
+  await waitFor(isHeld, 15_000);
+}
+
+async function endHostPause() {
+  if (!quietFile || !existsSync(quietFile)) return;
+  await rm(quietFile);
+  await waitFor(async () => !(await isHeld()), 15_000);
+}
+
+/** What an actor of an e2e run is told, who never sees the host's operators. */
+async function listAsE2ERun() {
+  // That actor exists only on the development port, which the child reads from the Host line.
+  const res = await api("/api/operators", {
+    headers: { host: "127.0.0.1:4174", cookie: `deckterm_e2e_run=${"a".repeat(32)}` },
+  });
+  return [res.status, await res.json()];
+}
+
 async function killUnderRoot() {
   if (!root) return;
   for (const signal of ["SIGTERM", "SIGKILL"] as const) {
@@ -133,9 +164,12 @@ beforeAll(async () => {
   workRoot = join(root, "w");
   outside = join(root, "x");
   stateDir = join(root, "s");
+  quietFile = join(root, "quiet");
   for (const dir of [opDir, workRoot, outside, join(root, "h"), join(workRoot, "proj")]) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
   }
+  // The child starts under a pause: no list of operators is known from before it.
+  await writeFile(quietFile, "");
   port = await getFreePort();
   const namespace = `op${port}`;
   const env: Record<string, string> = {
@@ -159,6 +193,8 @@ beforeAll(async () => {
     DECKTERM_STARTUP_TMUX_TIMEOUT_MS: "3000",
     DECKTERM_OPERATOR_TMUX_DIR: opDir,
     DECKTERM_OPERATOR_TMUX_BIN: SYSTEM_TMUX,
+    DECKTERM_HOST_MONITOR: "synthetic",
+    DECKTERM_HOST_MONITOR_QUIET_FILE: quietFile,
     CF_ACCESS_REQUIRED: "0",
     CF_ACCESS_TEAM_NAME: "",
     CF_ACCESS_AUD: "",
@@ -188,6 +224,22 @@ afterAll(async () => {
   await rm(root, { recursive: true, force: true });
 }, 30_000);
 
+// No test leaves the child paused for the next one.
+afterEach(endHostPause, 20_000);
+
+describeIf("started while the host pauses reading: no list is known, which is a 503 and not an empty list", async () => {
+  const res = await api("/api/operators");
+  expect([res.status, await res.json()]).toEqual([
+    503,
+    {
+      error: "Nobody looks for operator sessions while reading is paused, and no list is known from before the pause.",
+      reason: "paused_by_host",
+    },
+  ]);
+  // Who never sees operators is told what they are always told.
+  expect(await listAsE2ERun()).toEqual([200, []]);
+}, 20_000);
+
 describeIf("lists running operators, ignores stale sockets and folders outside the roots", async () => {
   expect(await listOperators()).toEqual([]);
   await startOperator("alpha", join(workRoot, "proj"));
@@ -209,6 +261,34 @@ describeIf("lists running operators, ignores stale sockets and folders outside t
     attachedTerminalId: null,
   });
 }, 20_000);
+
+describeIf("while the host pauses reading the last list is answered with its age, and nobody looks", async () => {
+  const before = await listOperators();
+  expect(before.map((o) => o.name)).toEqual(["alpha"]);
+  expect(before[0]).not.toHaveProperty("heldAgeMs");
+  await pauseByHost();
+  await startOperator("late", workRoot);
+  try {
+    // Older than a list is ever shared without a pause, so a look would have found the new one.
+    const held = await waitFor(async () => {
+      const rows = await listOperators();
+      return rows.every((o) => o.heldAgeMs > 3_500) ? rows : null;
+    });
+    // The one outside the roots stays hidden too.
+    expect(held).toEqual([{ ...before[0], heldAgeMs: expect.any(Number) }]);
+    expect(await listAsE2ERun()).toEqual([200, []]);
+
+    await endHostPause();
+    const after = await waitFor(async () => {
+      const rows = await listOperators();
+      return rows.some((o) => o.name === "late") ? rows : null;
+    });
+    expect(after.map((o) => o.name).sort()).toEqual(["alpha", "late"]);
+    for (const row of after) expect(row).not.toHaveProperty("heldAgeMs");
+  } finally {
+    await sys(opSock("late"), "kill-server");
+  }
+}, 60_000);
 
 describeIf("attach refuses bad names, ended operators and folders outside the roots", async () => {
   expect((await attach("Bad_Name")).status).toBe(400);

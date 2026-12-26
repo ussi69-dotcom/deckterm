@@ -109,7 +109,7 @@
   // without cards, whose own figures it still has. A missed poll changes
   // nothing. isAvailable() says the same when asked; false until an answer.
   // onVolumes(given) runs in the same way when the server begins or ceases to say
-  // how full its filesystems are.
+  // how full its filesystems are. A pause by the host changes nothing of that.
   // chip: the load chip that says that something needs a look on a host without
   // cards, where there is no group to say it.
   function createHostMonitorStrip({ root, chip = null, onChange, onAvailable, onVolumes, ...pollOptions }) {
@@ -140,15 +140,15 @@
       return sign;
     }
 
-    // count: how many things, null when that is not known.
-    function showLook(count, place) {
+    // count: how many things, null when that is not known; summary: for whether they are of now.
+    function showLook(count, place, summary = null) {
       for (const [other, sign] of signs) sign.hidden = !count || other !== place;
       // The chip is a button with a name of its own: what is on it is not read out.
       if (count && place && place === chip) chip.setAttribute("aria-describedby", "host-look-sign-chip");
       else chip?.removeAttribute("aria-describedby");
       if (!count || !place) return;
       const sign = signs.get(place) ?? buildSign(place);
-      sign.title = format.lookText(count);
+      sign.title = format.lookText(count, summary);
       sign.setAttribute("aria-label", sign.title);
     }
 
@@ -228,6 +228,8 @@
     function draw(view) {
       if (buttons.size === 0) build(view);
       const switched = SWITCH_STATES.includes(view.state);
+      // A level speaks of now, and in a pause that is in force the figures are the last ones read.
+      const isPaused = view.state === "paused";
       for (const figure of view.figures) {
         const { button, value, bars } = buttons.get(figure.id);
         const word = switched && Boolean(bars);
@@ -237,8 +239,8 @@
         const tooltip = format.figureTooltip(view, figure);
         button.title = tooltip;
         button.setAttribute("aria-label", tooltip);
-        button.classList.toggle("warning", figure.level === "warning");
-        button.classList.toggle("danger", figure.level === "danger");
+        button.classList.toggle("warning", !isPaused && figure.level === "warning");
+        button.classList.toggle("danger", !isPaused && figure.level === "danger");
         if (bars) {
           drawBars(bars, figure.bars, view.read);
           // Beside a word the toolbar may leave the bars out.
@@ -277,10 +279,11 @@
       ...pollOptions,
       onUpdate: (summary, missed) => {
         if (summary) setAvailable(true);
-        takeVolumes(summary);
+        // While the host pauses no filesystem is listed, and their history is still there.
+        if (!format?.hostPauses(summary)) takeVolumes(summary);
         const missedPolls = missed >= STALE_AFTER_MISSES ? missed : 0;
         show(format?.describeHostSummary(summary, { missedPolls }) || null);
-        showLook(format?.lookCount(summary, { missedPolls }), root.hidden ? chip : root);
+        showLook(format?.lookCount(summary, { missedPolls }), root.hidden ? chip : root, summary);
       },
       onEnd: (answer) => {
         setAvailable(answer?.enabled === true);

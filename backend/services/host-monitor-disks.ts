@@ -13,6 +13,7 @@ import { closeSync, existsSync, openSync, readSync } from "node:fs";
 import { statfs as statfsOfSystem } from "node:fs/promises";
 import { join } from "node:path";
 import { readStart } from "./host-monitor-holders";
+import type { HostReadsLedger } from "./host-monitor-reads";
 import type { HostFlows, HostVolume, HostVolumes } from "./host-monitor-types";
 
 /** More than any of these files has; one that reaches it was cut and says nothing. */
@@ -23,7 +24,7 @@ const READ_PART_BYTES = 64 * 1024;
 
 const MAX_VOLUMES = 12;
 /** A statfs of a disk that does not answer can take for ever. */
-const STATFS_WAIT_MS = 2_000;
+export const STATFS_WAIT_MS = 2_000;
 const MAX_ID_CHARS = 32;
 /** Images of a disc: always full, and nobody can write there. */
 const IMAGE_TYPES = ["squashfs", "iso9660", "udf"];
@@ -132,11 +133,14 @@ export function createVolumeReader({
     return timer;
   },
   clearTimer = (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+  ledger,
 }: {
   procRoot?: string;
   statfs?: StatFs;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (timer: unknown) => void;
+  /** Where every read is counted: the table and all that is asked after it are one. */
+  ledger?: HostReadsLedger;
 } = {}): (atMs: number) => Promise<HostVolumes | null> {
   /** The devices whose statfs has not come back yet. */
   const unanswered = new Set<string>();
@@ -152,12 +156,18 @@ export function createVolumeReader({
     }
   }
 
-  function askInTime(mounted: Mounted): Promise<HostVolume | null> {
+  /** late: where an answer goes that was given up and may still come. */
+  function askInTime(mounted: Mounted, late: Array<Promise<unknown>>): Promise<HostVolume | null> {
+    // The read that asked it waits for its answer; this one has nothing to wait for.
     if (unanswered.has(mounted.device)) return Promise.resolve(null);
     unanswered.add(mounted.device);
     return new Promise((resolve) => {
-      const timer = setTimer(() => resolve(null), STATFS_WAIT_MS);
-      void ask(mounted).then((volume) => {
+      const asked = ask(mounted);
+      const timer = setTimer(() => {
+        late.push(asked);
+        resolve(null);
+      }, STATFS_WAIT_MS);
+      void asked.then((volume) => {
         clearTimer(timer);
         resolve(volume);
       });
@@ -165,16 +175,29 @@ export function createVolumeReader({
   }
 
   return async (atMs) => {
+    const read = ledger?.begin("volumes");
     const table = await readStart(join(procRoot, "self", "mounts"), MAX_FILE_BYTES);
-    if (table === null || Buffer.byteLength(table) >= MAX_FILE_BYTES) return null;
+    if (table === null || Buffer.byteLength(table) >= MAX_FILE_BYTES) {
+      read?.end("failed");
+      return null;
+    }
     // Two hashes can begin alike: never two volumes under one name.
     const ids = new Set<string>();
     const named = volumeMounts(table).filter(({ mount }) => {
       const id = volumeId(mount);
       return !ids.has(id) && ids.add(id);
     });
-    const volumes = await Promise.all(named.map(askInTime));
-    return { atMs, list: volumes.filter((volume) => volume !== null) };
+    const late: Array<Promise<unknown>> = [];
+    const volumes = await Promise.all(named.map((mounted) => askInTime(mounted, late)));
+    const list = volumes.filter((volume) => volume !== null);
+    const outcome = list.length === named.length ? "whole" : list.length > 0 ? "part" : "failed";
+    if (late.length === 0) read?.end(outcome);
+    else {
+      // Counted now, but open for as long as a filesystem hangs: the system still works on it.
+      read?.gaveUp(outcome);
+      void Promise.all(late).then(() => read?.end(outcome));
+    }
+    return { atMs, list };
   };
 }
 
@@ -248,6 +271,8 @@ function readWhole(path: string): string | null {
 }
 
 type Rates = { in: number | null; out: number | null };
+/** came: the file was read, and every count in it that is wanted. */
+type RateRead = { rates: Rates; came: boolean };
 const NO_RATES: Rates = { in: null, out: null };
 
 /**
@@ -268,7 +293,7 @@ function createRateReader({
   folder: string;
   clock: () => number;
   maxGapMs: number;
-}): () => Rates {
+}): () => RateRead {
   let hardware = new Set<string>();
   /** The names at the last look-up, and when that was. */
   let looked: { names: Set<string>; atMs: number } | null = null;
@@ -289,30 +314,32 @@ function createRateReader({
     const text = readWhole(file);
     const atMs = clock();
     // The read before stays: the next rate is then a mean over the longer time.
-    if (text === null) return NO_RATES;
+    if (text === null) return { rates: NO_RATES, came: false };
     const all = countersOf(text);
     lookUp(all.map(({ name }) => name), atMs);
     const counters = new Map<string, { in: bigint; out: bigint }>();
     for (const each of all) {
       if (!hardware.has(each.name)) continue;
-      if (each.in === null || each.out === null) return NO_RATES;
+      if (each.in === null || each.out === null) return { rates: NO_RATES, came: false };
       counters.set(each.name, { in: each.in, out: each.out });
     }
     const last = before;
     before = { counters, atMs };
-    if (counters.size === 0 || last === null || last.counters.size !== counters.size) return NO_RATES;
+    /** Two reads that cannot be compared say no rate, and both came. */
+    const none = { rates: NO_RATES, came: true };
+    if (counters.size === 0 || last === null || last.counters.size !== counters.size) return none;
     const passedMs = atMs - last.atMs;
-    if (!(passedMs > 0 && passedMs <= maxGapMs)) return NO_RATES;
+    if (!(passedMs > 0 && passedMs <= maxGapMs)) return none;
     const growth = { in: 0, out: 0 };
     for (const [name, now] of counters) {
       const then = last.counters.get(name);
       // Another one than before, or one that began again: a sum could hide both.
-      if (!then || now.in < then.in || now.out < then.out) return NO_RATES;
+      if (!then || now.in < then.in || now.out < then.out) return none;
       growth.in += Number(now.in - then.in);
       growth.out += Number(now.out - then.out);
     }
     const perS = (bytes: number) => (bytes / passedMs) * 1_000;
-    return { in: perS(growth.in), out: perS(growth.out) };
+    return { rates: { in: perS(growth.in), out: perS(growth.out) }, came: true };
   };
 }
 
@@ -322,6 +349,7 @@ export function createFlowReader({
   sysRoot = "/sys",
   clock = () => performance.now(),
   intervalMs,
+  ledger,
 }: {
   procRoot?: string;
   sysRoot?: string;
@@ -329,6 +357,8 @@ export function createFlowReader({
   clock?: () => number;
   /** How far apart the reads are meant to be. */
   intervalMs: number;
+  /** Where every read is counted: both files are one. */
+  ledger?: HostReadsLedger;
 }): () => HostFlows {
   const maxGapMs = MAX_GAP_INTERVALS * intervalMs;
   const disks = createRateReader({
@@ -346,13 +376,20 @@ export function createFlowReader({
     maxGapMs,
   });
   return () => {
-    const disk = disks();
-    const net = adapters();
-    return {
-      diskReadBytesPerS: disk.in,
-      diskWrittenBytesPerS: disk.out,
-      netReceivedBytesPerS: net.in,
-      netSentBytesPerS: net.out,
-    };
+    const read = ledger?.begin("flows");
+    try {
+      const disk = disks();
+      const net = adapters();
+      read?.end(disk.came && net.came ? "whole" : disk.came || net.came ? "part" : "failed");
+      return {
+        diskReadBytesPerS: disk.rates.in,
+        diskWrittenBytesPerS: disk.rates.out,
+        netReceivedBytesPerS: net.rates.in,
+        netSentBytesPerS: net.rates.out,
+      };
+    } catch (err) {
+      read?.end("failed");
+      throw err;
+    }
   };
 }
